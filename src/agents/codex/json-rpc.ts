@@ -124,17 +124,21 @@ export class JsonRpc {
   private receive(line: string): void {
     try {
       const message = envelope.parse(JSON.parse(line));
+      const { method, id, error } = message;
 
-      if (
-        this.strict &&
-        !message.method &&
-        (typeof message.id !== 'number' ||
-          (message.error
-            ? !Number.isInteger(message.error.code) ||
-              Object.hasOwn(message, 'result')
-            : !Object.hasOwn(message, 'result')))
-      )
-        throw new Error('Witch could not read the Codex RPC message.');
+      if (this.strict) {
+        const result = Object.hasOwn(message, 'result');
+        const validId = typeof id !== 'number' || Number.isInteger(id);
+
+        const valid =
+          method !== undefined
+            ? !!method && !result && !error
+            : typeof id === 'number' &&
+              (error ? Number.isInteger(error.code) && !result : result);
+
+        if (!validId || !valid)
+          throw new Error('Witch could not read the Codex RPC message.');
+      }
 
       if (message.method) {
         this.onMessage(message);

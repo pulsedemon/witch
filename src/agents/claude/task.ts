@@ -280,7 +280,7 @@ export class ClaudeTask {
     return this.denials;
   }
 
-  get streamFailed(): boolean {
+  get hasFailure(): boolean {
     return this.failure !== undefined;
   }
 

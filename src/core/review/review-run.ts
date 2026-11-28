@@ -174,7 +174,7 @@ function reviewerFailure(
   return undefined;
 }
 
-/** runs review rounds until they settle or stop. undefined when routing is unavailable or a target is refused. */
+/** runs review rounds until they settle or stop. undefined when routing is unavailable or no targets are accepted. */
 async function runReview(
   argument: string,
   host: ReviewHost,

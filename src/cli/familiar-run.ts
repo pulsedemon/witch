@@ -286,8 +286,21 @@ export async function settlePlanReview(
     }
   }
 
-  if (receiptAvailable && terminal.status !== 'completed')
-    receiptAvailable = !(await receiptError());
+  if (receiptAvailable && terminal.status !== 'completed') {
+    const reason = await receiptError();
+
+    if (reason) {
+      receiptAvailable = false;
+
+      terminal = review.finish(
+        {
+          ...terminal,
+          report: [terminal.reason, reason].filter(Boolean).join('\n'),
+        },
+        '',
+      );
+    }
+  }
 
   return { ...terminal, receiptAvailable };
 }

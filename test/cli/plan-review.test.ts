@@ -101,6 +101,9 @@ type Fault =
   | 'no-model'
   | 'bad-envelope'
   | 'late-envelope'
+  | 'late-message'
+  | 'fractional-id'
+  | 'mixed-envelope'
   | 'bad-rpc-error'
   | 'stale-admission-identity'
   | 'stalled-final-check'
@@ -807,6 +810,7 @@ test('draft failure keeps its diagnostic when the receipt disappears too', async
   release();
   const log = await output(1);
   assert.match(log, /Could not reread the plan draft: ENOENT/);
+  assert.match(log, /Could not verify the plan review receipt: ENOENT/);
   assert.doesNotMatch(log, /Saved report:/);
   assert.equal(status(), 'failed');
 });
@@ -970,6 +974,9 @@ for (const [fault, reason] of [
   ['no-model', /did not identify the model/],
   ['bad-envelope', /could not read the Codex RPC message/],
   ['late-envelope', /could not read the Codex RPC message/],
+  ['late-message', /could not read Codex’s completed agent message/],
+  ['fractional-id', /could not read the Codex RPC message/],
+  ['mixed-envelope', /could not read the Codex RPC message/],
   ['bad-rpc-error', /could not read the Codex RPC message/],
   ['unknown-request', /Unsupported native request: review\/unknown/],
   ['malformed-question', /could not read Codex's item\/completed questions/],

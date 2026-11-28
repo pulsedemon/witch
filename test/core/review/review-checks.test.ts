@@ -954,7 +954,14 @@ test('a blob revision that looks like an option reads nothing and writes nothing
     '[a](https://github.com/owner/repo/blob/--output=written/x.ts)\n',
   );
 
+  const command = vi.mocked(runCommand);
+  command.mockClear();
   assert.deepEqual(await checkFiles(root, ['plan.md']), []);
+
+  assert.equal(
+    command.mock.calls.some(([, args]) => args[0] === 'show'),
+    false,
+  );
 
   await assert.rejects(readFile(join(root, 'written:x.ts')), {
     code: 'ENOENT',

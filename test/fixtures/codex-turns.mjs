@@ -1,3 +1,36 @@
+export function exitFamiliar(process, mode, threadId) {
+  const frame =
+    mode === 'late-envelope'
+      ? {}
+      : mode === 'late-message'
+        ? {
+            method: 'item/completed',
+            params: {
+              threadId,
+              turnId: 'turn-1',
+              item: { type: 'agentMessage', id: 'late', phase: 'final_answer' },
+            },
+          }
+        : undefined;
+
+  if (frame)
+    process.stdout.write(JSON.stringify(frame) + '\n', () => process.exit());
+  else process.exit();
+}
+
+export function reviewEnvelope(mode, threadId) {
+  if (mode === 'bad-envelope') return {};
+
+  if (mode === 'fractional-id') return { id: 1.5, result: null };
+
+  if (mode === 'mixed-envelope')
+    return {
+      method: 'turn/started',
+      params: { threadId, turn: { id: 'turn-1' } },
+      result: null,
+    };
+}
+
 function exitWhenIdle(context) {
   const { finish, process } = context;
   finish('completed');

@@ -908,11 +908,19 @@ test.each(['normal', 'deadline', 'restart', 'interrupt', 'expiry'])(
           else if (!timeout) release.resolve();
         }
 
-        await until(
+        const closureSeen = until(
           'native connection close',
           () => f.events.some(({ type }) => type === 'closed'),
-          mode === 'expiry' ? 10_000 : undefined,
+          mode === 'expiry' ? 500 : undefined,
         );
+
+        if (mode === 'expiry')
+          await within(
+            closureSeen,
+            10_000,
+            'bounded spontaneous receipt expiry',
+          );
+        else await closureSeen;
 
         const terminal = f.events.findIndex(
           (event) =>

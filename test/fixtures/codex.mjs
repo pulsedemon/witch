@@ -1,4 +1,4 @@
-import { turns } from './codex-turns.mjs';
+import { exitFamiliar, reviewEnvelope, turns } from './codex-turns.mjs';
 import { peerAnswer } from './peer-answer.mjs';
 import { clearInterval, setInterval, setTimeout } from 'node:timers';
 import process from 'node:process';
@@ -37,10 +37,9 @@ if (familiar) {
     process.stderr.write('close exit text\n');
   }
 
-  process.on('SIGTERM', () => process.exit());
+  process.on('SIGTERM', () => exitFamiliar(process, reviewMode, mainThreadId));
 }
 
-// modes that a prompt can't reach come from the command line
 const mode = familiar ? '' : (process.argv[2] ?? '');
 
 if (process.argv.includes('--ignore-term')) {
@@ -751,6 +750,9 @@ for await (const line of lines) {
         : undefined;
 
     permissionProfile = request.params.permissions;
+
+    if (reviewMode?.startsWith('late-')) setInterval(() => {}, 1000);
+
     effort = request.params.config?.model_reasoning_effort ?? effort;
     record(answering ? 'answer-connect.json' : 'connect.json', request);
 
@@ -1073,7 +1075,9 @@ for await (const line of lines) {
 
         finish('completed');
       } else {
-        if (mode === 'bad-envelope') send({});
+        const fault = reviewEnvelope(mode, mainThreadId);
+
+        if (fault) send(fault);
 
         if (mode === 'unknown-request')
           send({
@@ -1212,8 +1216,6 @@ for await (const line of lines) {
             },
           });
         else finish('completed');
-
-        if (mode === 'late-envelope') send({});
 
         if (mode === 'bad-start-reply') reply({ turn: {} });
       }

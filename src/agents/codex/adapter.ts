@@ -1290,7 +1290,7 @@ class CodexSession implements AgentSession {
     const { text, phase } = item;
     const turn = this.turn;
 
-    if (completed && turn?.reviewAnswers) {
+    if (completed && this.options.reviewControlDirectory) {
       const { threadId, turnId } = data;
 
       if (
@@ -1310,15 +1310,15 @@ class CodexSession implements AgentSession {
         return;
       }
 
-      if (threadId !== this.info.id || (turn.id && turn.id !== turnId)) return;
+      if (threadId !== this.info.id || (turn?.id && turn.id !== turnId)) return;
 
       if (
         phase === 'final_answer' ||
         (phase == null &&
           text.trim() &&
-          !turn.reviewAnswers.get(turnId)?.explicit)
+          !turn?.reviewAnswers?.get(turnId)?.explicit)
       )
-        turn.reviewAnswers.set(turnId, {
+        turn?.reviewAnswers?.set(turnId, {
           text,
           model: turn.reviewModels?.get(turnId) ?? turn.reviewInitialModel,
           explicit: phase === 'final_answer',

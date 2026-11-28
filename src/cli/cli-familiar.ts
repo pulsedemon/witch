@@ -206,7 +206,7 @@ export async function runClaudeFamiliar(
         task.failed(`Invalid Claude task JSON: ${errorMessage(error)}`);
       }
 
-      if (reviewing && task.streamFailed) terminate('SIGTERM');
+      if (reviewing && task.hasFailure) terminate('SIGTERM');
     });
 
     child.once('error', (error) =>
@@ -256,7 +256,7 @@ export async function runClaudeFamiliar(
 
     let terminal = closed(
       stopped ??
-        (reports.error || (reviewing && task.streamFailed) ? null : signal),
+        (reports.error || (reviewing && task.hasFailure) ? null : signal),
     );
 
     let receiptAvailable = !!file;
