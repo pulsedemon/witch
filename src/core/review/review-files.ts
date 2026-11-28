@@ -131,7 +131,8 @@ export async function verifyReviewReceipt(
   expected: string,
   scratch: string,
 ): Promise<void> {
-  const { file } = await openReviewFile(receipt.path, [scratch]);
+  const control = join(scratch, 'control');
+  const { file } = await openReviewFile(receipt.path, [scratch], control);
 
   try {
     const original = await file.stat({ bigint: true });
@@ -147,7 +148,11 @@ export async function verifyReviewReceipt(
     if (!(await readBytes(file, bytes.length + 1)).equals(bytes))
       throw new ReviewInputError('The plan review receipt contents changed.');
 
-    const { file: namedFile } = await openReviewFile(receipt.path, [scratch]);
+    const { file: namedFile } = await openReviewFile(
+      receipt.path,
+      [scratch],
+      control,
+    );
 
     try {
       const named = await namedFile.stat({ bigint: true });

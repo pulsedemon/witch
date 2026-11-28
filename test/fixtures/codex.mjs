@@ -687,30 +687,26 @@ for await (const line of lines) {
       });
   }
 
-  if (request.method === 'account/rateLimits/read' && mode === 'no-limits')
-    send({
-      id: request.id,
-      error: { message: 'rate limits need a ChatGPT login' },
-    });
-  else if (
-    request.method === 'account/rateLimits/read' &&
-    (mode === 'initial-account' || existsSync(file('hold-account')))
-  )
-    deferReply('account', ++accountReads, request);
-  else if (
-    request.method === 'account/rateLimits/read' &&
-    existsSync(file('account-usage.json'))
-  )
-    reply(JSON.parse(readFileSync(file('account-usage.json'), 'utf8')));
-  else if (request.method === 'account/rateLimits/read')
-    reply({
-      rateLimits: {
-        limitId: 'codex',
-        primary: window(12, 300, 2000000000),
-        secondary:
-          mode === 'sparse-limits' ? null : window(40, 10080, 2000500000),
-      },
-    });
+  if (request.method === 'account/rateLimits/read') {
+    if (mode === 'no-limits' || reviewMode === 'bad-rpc-error')
+      send({
+        id: request.id,
+        error: { message: 'rate limits need a ChatGPT login' },
+      });
+    else if (mode === 'initial-account' || existsSync(file('hold-account')))
+      deferReply('account', ++accountReads, request);
+    else if (existsSync(file('account-usage.json')))
+      reply(JSON.parse(readFileSync(file('account-usage.json'), 'utf8')));
+    else
+      reply({
+        rateLimits: {
+          limitId: 'codex',
+          primary: window(12, 300, 2000000000),
+          secondary:
+            mode === 'sparse-limits' ? null : window(40, 10080, 2000500000),
+        },
+      });
+  }
 
   if (request.method === 'thread/unsubscribe') {
     reply({ status: 'unsubscribed' });
@@ -1216,6 +1212,8 @@ for await (const line of lines) {
             },
           });
         else finish('completed');
+
+        if (mode === 'late-envelope') send({});
 
         if (mode === 'bad-start-reply') reply({ turn: {} });
       }

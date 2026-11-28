@@ -100,6 +100,10 @@ type Fault =
   | 'model-after-answer'
   | 'no-model'
   | 'bad-envelope'
+  | 'late-envelope'
+  | 'bad-rpc-error'
+  | 'stale-admission-identity'
+  | 'stalled-final-check'
   | 'checkout-moved-at-start'
   | 'empty-draft'
   | 'private-input'
@@ -190,6 +194,7 @@ const probeFaults = new Set<Fault>([
   'draft-after-save',
   'grow-on-read',
   'stalled-checkout',
+  'stalled-final-check',
 ]);
 
 async function launch(
@@ -316,7 +321,10 @@ async function launch(
 
         const reviewScope = {
           cwd: admitted.path,
-          identity: admitted.identity,
+          identity:
+            fault === 'stale-admission-identity'
+              ? { ...admitted.identity, inode: '0' }
+              : admitted.identity,
           scratch: fault === 'wrong-scratch' ? checkout : root,
         };
 
@@ -430,7 +438,12 @@ async function launch(
           PATH: `${root}:${process.env.PATH ?? ''}`,
         }),
         ...(probe && {
-          WITCH_TEST_PLAN_REVIEW: JSON.stringify({ fault, root, draftFile }),
+          WITCH_TEST_PLAN_REVIEW: JSON.stringify({
+            fault,
+            root,
+            draftFile,
+            checkout,
+          }),
         }),
         [`WITCH_${runtime.toUpperCase()}_EXECUTABLE`]: native,
         WITCH_CODEX_FAMILIAR_FIXTURE: 'plan-review',
@@ -705,6 +718,21 @@ test('host receipt confirmation rejects a checkout replaced after the wrapper ex
   }
 });
 
+test('the plan wrapper refuses a scope whose admitted checkout identity is stale', async (t) => {
+  const { checkout, outcome } = await launch(
+    t,
+    'codex',
+    'stale-admission-identity',
+  );
+
+  const result = await outcome(1);
+  assert.match(result.reason, /Review directory changed/);
+
+  await assert.rejects(access(join(checkout, 'launched.json')), {
+    code: 'ENOENT',
+  });
+});
+
 test('a changed checkout after native connect prevents the draft dispatch', async (t) => {
   const { checkout, outcome } = await launch(
     t,
@@ -720,6 +748,28 @@ test('a changed checkout after native connect prevents the draft dispatch', asyn
   await assert.rejects(access(join(previous, 'prompt.json')), {
     code: 'ENOENT',
   });
+
+  await assert.rejects(access(join(checkout, 'prompt.json')), {
+    code: 'ENOENT',
+  });
+});
+
+test('a stalled final directory check cannot hold the Codex startup deadline open', async (t) => {
+  const { root, checkout, outcome } = await launch(
+    t,
+    'codex',
+    'stalled-final-check',
+  );
+
+  const result = await outcome(1);
+
+  assert.match(
+    result.reason,
+    /did not send its turn .*waiting for the admitted checkout/,
+  );
+
+  await access(join(root, 'directory-check-stalled'));
+  await access(join(checkout, 'connect.json'));
 
   await assert.rejects(access(join(checkout, 'prompt.json')), {
     code: 'ENOENT',
@@ -919,6 +969,8 @@ for (const [fault, reason] of [
   ['question', /reviewer cannot request input/],
   ['no-model', /did not identify the model/],
   ['bad-envelope', /could not read the Codex RPC message/],
+  ['late-envelope', /could not read the Codex RPC message/],
+  ['bad-rpc-error', /could not read the Codex RPC message/],
   ['unknown-request', /Unsupported native request: review\/unknown/],
   ['malformed-question', /could not read Codex's item\/completed questions/],
   ['bad-notification', /could not read Codex's item\/completed notification/],

@@ -819,7 +819,7 @@ for (const [status, exitCode] of [
     }
   });
 
-test.each(['normal', 'deadline', 'restart', 'interrupt'])(
+test.each(['normal', 'deadline', 'restart', 'interrupt', 'expiry'])(
   'a confirmed Codex exit settles its receipt before connection closure (%s)',
   async (mode) => {
     const timeout = mode !== 'normal';
@@ -896,7 +896,7 @@ test.each(['normal', 'deadline', 'restart', 'interrupt'])(
             false,
           );
 
-          if (timeout)
+          if (timeout && mode !== 'expiry')
             await within(
               f.session.close({
                 deadline: performance.now() + 300,
@@ -905,11 +905,13 @@ test.each(['normal', 'deadline', 'restart', 'interrupt'])(
               1500,
               'bounded native closure',
             );
-          else release.resolve();
+          else if (!timeout) release.resolve();
         }
 
-        await until('native connection close', () =>
-          f.events.some(({ type }) => type === 'closed'),
+        await until(
+          'native connection close',
+          () => f.events.some(({ type }) => type === 'closed'),
+          mode === 'expiry' ? 10_000 : undefined,
         );
 
         const terminal = f.events.findIndex(
@@ -918,7 +920,9 @@ test.each(['normal', 'deadline', 'restart', 'interrupt'])(
             (timeout
               ? event.subagent.status === 'failed' &&
                 event.subagent.report?.includes(
-                  'before the plan review receipt could be verified',
+                  mode === 'expiry'
+                    ? 'receipt verification timed out'
+                    : 'before the plan review receipt could be verified',
                 )
               : event.subagent.status === 'completed' &&
                 event.subagent.report === report),

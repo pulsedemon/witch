@@ -161,7 +161,13 @@ else if (mode === 'held-pipe') {
   writeFileSync('descendant.pid', String(child.pid));
   child.unref();
 } else if (
-  ['gated', 'ignore-term', 'later-turn', 'repeat-turn'].includes(mode)
+  [
+    'gated',
+    'ignore-term',
+    'later-turn',
+    'repeat-turn',
+    'claude-bad-state',
+  ].includes(mode)
 ) {
   // exits once stdout drains: on macOS pipe writes are async, so process.exit would drop an unread result
   const timer = setInterval(() => {

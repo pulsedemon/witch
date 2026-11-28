@@ -61,6 +61,11 @@ export class Reviewers {
 
       if (!expected) return;
 
+      if (action.planReview)
+        throw new Error(
+          'A Witch-launched file reviewer cannot register as a plan reviewer.',
+        );
+
       if (expected.run === action.run)
         return { kind: 'familiar-registered', readOnlyReview: true };
 

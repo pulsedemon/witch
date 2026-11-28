@@ -82,6 +82,7 @@ export async function runCodexFamiliar(
   let file = review ? undefined : await open(reportFile, 'wx', 0o600);
   const run = randomUUID();
   const abort = new AbortController();
+  const cancelDirectoryCheck = Promise.withResolvers<void>();
   let session: AgentSession | undefined;
   let closing: Promise<void> | undefined;
   let stopped = false;
@@ -107,6 +108,7 @@ export async function runCodexFamiliar(
   >();
 
   const close = () => {
+    cancelDirectoryCheck.resolve();
     process.stdin.destroy();
 
     if (session) {
@@ -365,7 +367,18 @@ export async function runCodexFamiliar(
       ? dirname(await realpath(binding.directory))
       : undefined;
 
-    await prepared?.verifyDirectory();
+    const verifyDirectory = async () => {
+      if (prepared)
+        await Promise.race([
+          prepared.verifyDirectory(),
+          cancelDirectoryCheck.promise,
+        ]);
+
+      if (stopped || failure)
+        throw new Error(failure ?? 'Codex familiar stopped before its turn.');
+    };
+
+    await verifyDirectory();
 
     session = await adapter.connect({
       executable: codex,
@@ -387,11 +400,9 @@ export async function runCodexFamiliar(
       await session.skills().catch(() => {});
     }
 
-    await prepared?.verifyDirectory();
+    if (prepared) waiting = 'the admitted checkout';
 
-    if (stopped || failure)
-      throw new Error(failure ?? 'Codex familiar stopped before its turn.');
-
+    await verifyDirectory();
     clearTimeout(startup);
 
     for (;;) {

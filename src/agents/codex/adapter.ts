@@ -281,6 +281,7 @@ class CodexSession implements AgentSession {
     );
 
     rpc.onMessage = (message) => this.receive(message);
+    rpc.onProtocolError = (error) => this.malformedNotice('RPC', error.message);
 
     rpc.onExit = (error) => {
       // a turn or settings change in flight reports the exit itself

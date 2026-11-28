@@ -43,7 +43,7 @@ export const findingsFormat = [
   '```',
 ].join('\n');
 
-/** reads the last fenced json block and normalizes its paths to the targets. `requireEnd` permits only whitespace after it. */
+/** reads the last fenced json block unless a later fence remains open. `requireEnd` permits only whitespace after it. */
 export function parseFindings(
   report: string,
   cwd: string,

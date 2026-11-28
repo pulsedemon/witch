@@ -39,6 +39,7 @@ export async function* pages<T>(
 export class JsonRpc {
   onMessage: (message: RpcMessage) => void = () => {};
   onExit: (error: Error) => void = () => {};
+  onProtocolError: (error: Error) => void = () => {};
   private sequence = 0;
   private pending = new Map<
     number,
@@ -128,7 +129,10 @@ export class JsonRpc {
         this.strict &&
         !message.method &&
         (typeof message.id !== 'number' ||
-          (!message.error && !Object.hasOwn(message, 'result')))
+          (message.error
+            ? !Number.isInteger(message.error.code) ||
+              Object.hasOwn(message, 'result')
+            : !Object.hasOwn(message, 'result')))
       )
         throw new Error('Witch could not read the Codex RPC message.');
 
@@ -142,7 +146,11 @@ export class JsonRpc {
         else request?.resolve(message.result);
       }
     } catch (error) {
-      this.fail(error instanceof Error ? error : new Error(String(error)));
+      const failure = error instanceof Error ? error : new Error(String(error));
+
+      if (this.strict) this.onProtocolError(failure);
+
+      this.fail(failure);
     }
   }
 

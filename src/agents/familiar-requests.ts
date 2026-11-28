@@ -11,7 +11,12 @@ import {
 } from '../core/review/review-files.js';
 import type { ReviewReceiptFile } from '../core/review/review-files.js';
 import { errorMessage } from '../errors.js';
-import { terminateGraceMs } from './shutdown.js';
+import {
+  beforeDeadline,
+  NativeStopTimeout,
+  stopDeadline,
+  terminateGraceMs,
+} from './shutdown.js';
 import type { AgentEvent, Subagent, UserResponse } from './types.js';
 
 /** how long a wrapper stopping with its command may still send progress; past it a refusal makes a survivor stop itself. */
@@ -111,7 +116,7 @@ export class FamiliarRun {
   private endedAt?: number;
   private progressClosed = false;
   private verification?: Promise<void>;
-  private cancelVerification?: () => void;
+  private cancelVerification?: (report: string) => void;
   readonly planReview: boolean;
   /** a plan review can be acknowledged before the carrying command's exit confirms it. */
   private completion?: {
@@ -126,6 +131,9 @@ export class FamiliarRun {
     readonly reviewScope?: ReviewScope,
   ) {
     this.planReview = action.planReview === true;
+
+    if (this.planReview && !reviewScope)
+      throw new Error('Witch did not authorize the plan review inputs.');
 
     this.subagent = {
       id: `${action.runtime}-familiar/${action.run}`,
@@ -180,7 +188,6 @@ export class FamiliarRun {
         !receipt ||
         !report ||
         !receiptFile ||
-        !this.reviewScope ||
         receipt.runtime !== this.subagent.runtime ||
         receipt.model !== action.progress.model
       )
@@ -225,25 +232,35 @@ export class FamiliarRun {
       this.progressClosed = true;
       const cancelled = Promise.withResolvers<void>();
 
-      this.cancelVerification = () => {
+      this.cancelVerification = (report) => {
         this.subagent = {
           ...this.subagent,
           status: 'failed',
-          report:
-            'The native session closed before the plan review receipt could be verified.',
+          report,
         };
 
         cancelled.resolve();
         this.emit({ type: 'subagent', subagent: this.subagent });
       };
 
-      this.verification = Promise.race([
-        this.confirm(completed.progress, completed.receipt),
-        cancelled.promise,
-      ]).finally(() => {
-        this.verification = undefined;
-        this.cancelVerification = undefined;
-      });
+      this.verification = beforeDeadline(
+        Promise.race([
+          this.confirm(completed.progress, completed.receipt),
+          cancelled.promise,
+        ]),
+        stopDeadline(),
+      )
+        .catch((error: unknown) => {
+          if (!(error instanceof NativeStopTimeout)) throw error;
+
+          this.failPendingVerification(
+            'The plan review receipt verification timed out.',
+          );
+        })
+        .finally(() => {
+          this.verification = undefined;
+          this.cancelVerification = undefined;
+        });
 
       return;
     }
@@ -260,8 +277,10 @@ export class FamiliarRun {
     return this.verification;
   }
 
-  failPendingVerification(): void {
-    if (this.subagent.status === 'running') this.cancelVerification?.();
+  failPendingVerification(
+    report = 'The native session closed before the plan review receipt could be verified.',
+  ): void {
+    if (this.subagent.status === 'running') this.cancelVerification?.(report);
   }
 
   private async confirm(

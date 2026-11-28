@@ -152,12 +152,6 @@ export function createPlanReview(
 
     const cwd = admitted.path;
     directory = admitted;
-
-    if (cwd !== scope.cwd)
-      throw new Error(
-        'The admitted review directory changed after registration.',
-      );
-
     signal?.throwIfAborted();
 
     if (cwd !== caller) {

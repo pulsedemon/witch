@@ -293,6 +293,19 @@ test('the review root retains the exact checkout name from Git', async () => {
   assert.equal(await reviewRoot(checkout), checkout);
 });
 
+test('a timed out checkout lookup does not hide its process failure', async () => {
+  const root = await scratch('witch-review-');
+
+  const failure = Object.assign(new Error('Checkout lookup timed out.'), {
+    killed: true,
+    code: null,
+    stderr: 'fatal: not a git repository',
+  });
+
+  vi.mocked(runCommand).mockRejectedValueOnce(failure);
+  await assert.rejects(reviewRoot(root), failure);
+});
+
 test('reviewers share one staged copy for targets with the same text', async () => {
   const root = await scratch('witch-review-');
 
@@ -366,6 +379,41 @@ test('target capture refuses malformed UTF-8 instead of changing its bytes', asy
     snapshotTargets(root, ['plan.md'], [root]),
     /Review target must use UTF-8/,
   );
+});
+
+test('mechanical checks skip private control references even inside the checkout', async () => {
+  const root = await realpath(await scratch('witch-review-'));
+  const control = join(root, 'control');
+  await mkdir(control);
+  await writeFile(join(control, 'private.md'), '# Private\n');
+
+  const target = {
+    texts: { 'plan.md': '[private](control/private.md#missing)\n' },
+    canonical: {},
+  };
+
+  assert.deepEqual(await checkTargets(root, target, { root, control }), []);
+});
+
+test('a receipt in the private control directory fails host verification', async () => {
+  const root = await realpath(await scratch('witch-review-'));
+  const control = join(root, 'control');
+  await mkdir(control);
+  const path = join(control, 'receipt.json');
+  const file = await open(path, 'wx');
+  const contents = '{"findings":[]}';
+
+  try {
+    await file.writeFile(contents);
+    const receipt = await receiptFile(path, file);
+
+    await assert.rejects(
+      verifyReviewReceipt(receipt, contents, root),
+      /outside Witch control/,
+    );
+  } finally {
+    await file.close();
+  }
 });
 
 test('a reviewer dispatch failure removes its staged target', async () => {

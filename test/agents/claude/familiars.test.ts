@@ -260,8 +260,20 @@ test('an ordinary familiar cannot acquire plan-review scope on retry', async () 
   await assert.rejects(f.register('codex'), /runtime changed/);
 });
 
-test('a plan review cannot stage its first completion after native exit', async () => {
+test('a plan review is refused at registration without admitted scope', async () => {
   const f = commands();
+  f.start();
+
+  await assert.rejects(
+    f.register('claude', true),
+    /did not authorize the plan review inputs/,
+  );
+
+  assert.deepEqual(f.familiars(), []);
+});
+
+test('a plan review cannot stage its first completion after native exit', async () => {
+  const f = commands(await scratch('witch-review-exit-'));
   f.start();
 
   await until(

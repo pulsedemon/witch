@@ -174,7 +174,7 @@ function reviewerFailure(
   return undefined;
 }
 
-/** runs review rounds over the files `argument` names until they settle or stop; undefined when it refuses to start: no router, no files, a name that isn't a file in the directory, or one that holds a line break. */
+/** runs review rounds until they settle or stop. undefined when routing is unavailable or a target is refused. */
 async function runReview(
   argument: string,
   host: ReviewHost,

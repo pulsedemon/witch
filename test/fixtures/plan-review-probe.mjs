@@ -1,21 +1,44 @@
 import process from 'node:process';
 import { existsSync, writeFileSync } from 'node:fs';
+import files from 'node:fs/promises';
 import { appendFile, open, readFile, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { clearInterval, setImmediate, setInterval } from 'node:timers';
 
-const { fault, root, draftFile } = JSON.parse(
+const { fault, root, draftFile, checkout } = JSON.parse(
   process.env.WITCH_TEST_PLAN_REVIEW,
 );
 
-if (fault === 'stalled-checkout') {
+if (fault === 'stalled-checkout' || fault === 'stalled-final-check') {
+  const marker = join(
+    root,
+    fault === 'stalled-checkout' ? 'git-started' : 'directory-check-stalled',
+  );
+
+  if (fault === 'stalled-final-check') {
+    const realpath = files.realpath;
+
+    files.realpath = (path, ...args) => {
+      if (path === checkout && existsSync(join(checkout, 'connect.json'))) {
+        writeFileSync(marker, 'yes');
+
+        return new Promise(() => {});
+      }
+
+      return realpath(path, ...args);
+    };
+
+    syncBuiltinESMExports();
+  }
+
   const timer = globalThis.setTimeout;
 
   globalThis.setTimeout = (callback, milliseconds, ...args) => {
     if (milliseconds !== 180_000) return timer(callback, milliseconds, ...args);
 
     const startup = setInterval(() => {
-      if (!existsSync(join(root, 'git-started'))) return;
+      if (!existsSync(marker)) return;
 
       clearInterval(startup);
       callback(...args);

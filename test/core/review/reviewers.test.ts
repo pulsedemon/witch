@@ -14,9 +14,10 @@ import {
   copyFile,
   mkdir,
   readFile,
+  realpath,
   writeFile,
 } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { test, vi } from 'vitest';
@@ -124,7 +125,10 @@ function alive(pid: number): boolean {
 }
 
 test('a Witch-launched reviewer registers, reports and exits', async (t) => {
-  const { coordinator, root, reviewer } = await setup(t.onTestFinished);
+  const { coordinator, coordination, root, reviewer } = await setup(
+    t.onTestFinished,
+  );
+
   const one = await reviewer('review-a1-1-claude-0');
 
   const [result] = await within(
@@ -141,6 +145,21 @@ test('a Witch-launched reviewer registers, reports and exits', async (t) => {
   assert.equal(result!.status, 'completed');
   assert.equal(result!.model, 'claude-response');
   assert.equal(result!.report, 'Full review.\n'.repeat(7000));
+
+  const { argv } = JSON.parse(
+    await readFile(join(one.directory, 'launched.json'), 'utf8'),
+  );
+
+  const settings = JSON.parse(argv[argv.indexOf('--settings') + 1]);
+
+  const control = dirname(
+    await realpath(coordination.familiarBinding().directory),
+  );
+
+  assert.deepEqual(settings.permissions.deny, [
+    `Read(/${control})`,
+    `Read(/${control}/**)`,
+  ]);
 
   const entry = coordinator.snapshot.subagents.find(
     ({ name }) => name === one.name,
@@ -321,6 +340,18 @@ test('late updates never reopen a finished reviewer', () => {
   });
 
   const run = randomUUID();
+
+  assert.throws(
+    () =>
+      reviewers.report({
+        kind: 'familiar-register',
+        run,
+        name: 'r',
+        runtime: 'claude',
+        planReview: true,
+      }),
+    /cannot register as a plan reviewer/,
+  );
 
   assert.deepEqual(
     reviewers.report({

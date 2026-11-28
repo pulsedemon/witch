@@ -835,13 +835,21 @@ interface Repository {
 }
 
 const repositoryValue = (operation: Promise<string>) =>
-  operation.catch((error: { stderr?: unknown }) => {
-    // no repository means the working directory is the root, and no origin leaves blob links unchecked.
-    if (/not a git repository|No such remote/.test(String(error.stderr)))
-      return undefined;
+  operation.catch(
+    (error: { code?: unknown; killed?: boolean; stderr?: unknown }) => {
+      // no repository means the working directory is the root, and no origin leaves blob links unchecked.
+      const stderr = String(error.stderr);
 
-    throw error;
-  });
+      if (
+        !error.killed &&
+        ((error.code === 128 && /^fatal: not a git repository/m.test(stderr)) ||
+          (error.code === 2 && /^error: No such remote /m.test(stderr)))
+      )
+        return undefined;
+
+      throw error;
+    },
+  );
 
 export async function reviewRoot(cwd: string, signal?: AbortSignal) {
   return (await repositoryValue(topLevel(gitIn(cwd, signal)))) ?? cwd;
