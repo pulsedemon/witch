@@ -181,7 +181,14 @@ type Fault =
   | 'claude-failed-then-success'
   | 'hard-linked-input'
   | 'held-receipt-handle'
-  | 'stalled-mailbox';
+  | 'stalled-mailbox'
+  | 'stalled-receipt-open'
+  | 'completion-before-reply'
+  | 'malformed-summary'
+  | 'explicit-then-legacy-summary'
+  | 'string-retry'
+  | 'late-summary'
+  | 'late-answer';
 
 async function stageInputs(
   root: string,
@@ -237,6 +244,7 @@ const probeFaults = new Set<Fault>([
   'stalled-draft-check',
   'stalled-receipt-check',
   'stalled-mailbox',
+  'stalled-receipt-open',
 ]);
 
 async function launch(
@@ -822,16 +830,17 @@ test('a stalled initial checkout lookup fails at the Codex startup deadline', as
   });
 });
 
-test('a stalled mailbox lookup fails at the Codex startup deadline', async (t) => {
-  const { root, errors } = await launch(t, 'codex', 'stalled-mailbox');
+for (const fault of ['stalled-mailbox', 'stalled-receipt-open'] as const)
+  test(`a ${fault} fails at the Codex startup deadline`, async (t) => {
+    const { root, errors } = await launch(t, 'codex', fault);
 
-  assert.match(
-    await errors(1),
-    /did not send its turn .*waiting for the plan draft and brief/,
-  );
+    assert.match(
+      await errors(1),
+      /did not send its turn .*waiting for the plan draft and brief/,
+    );
 
-  await access(join(root, 'directory-check-stalled'));
-});
+    await access(join(root, 'directory-check-stalled'));
+  });
 
 test('stopping a Claude review releases a stalled mailbox lookup', async (t) => {
   const { root, child, errors } = await launch(t, 'claude', 'stalled-mailbox');
@@ -1151,6 +1160,14 @@ for (const [fault, reason] of [
   ],
   ['late-error', /native error during the review: Native late error/],
   ['summary-mismatch', /different final answer than it sent/],
+  [
+    'completion-before-reply',
+    /completed a turn before identifying the dispatched review turn/,
+  ],
+  ['malformed-summary', /could not read Codex’s completion summary/],
+  ['string-retry', /did not say whether it retries the review error/],
+  ['late-summary', /different final answer than it sent/],
+  ['late-answer', /changed the answer of an already completed review turn/],
 ] as const) {
   test(`a Codex plan review surfaces ${fault} without forwarding a request`, async (t) => {
     const { outcome, forwarded } = await launch(t, 'codex', fault);
@@ -1273,6 +1290,7 @@ for (const fault of [
   'different-turn-completion',
   'chunked-older-completion',
   'summary-match',
+  'explicit-then-legacy-summary',
 ] as const) {
   test(`${fault} retains the completed Codex answer and its model`, async (t) => {
     const { outcome } = await launch(t, 'codex', fault);

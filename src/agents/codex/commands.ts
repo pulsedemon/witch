@@ -132,7 +132,7 @@ export class CodexCommands {
 
     const entry = this.entries.get(key);
 
-    if (!entry || entry.done) return;
+    if (!entry) return;
 
     const familiars = admitted(entry.familiars);
 
@@ -141,6 +141,19 @@ export class CodexCommands {
       familiars.some((familiar) => familiar.planReview)
     )
       return;
+
+    if (entry.done) {
+      // a later record that does not confirm the zero exit contradicts it
+      if (item.exitCode !== 0 || item.status !== 'completed')
+        for (const familiar of familiars)
+          if (familiar.planReview)
+            familiar.end(
+              'failed',
+              'Codex reported a conflicting exit for the plan review command.',
+            );
+
+      return;
+    }
 
     const status =
       entry.command && !familiars.length

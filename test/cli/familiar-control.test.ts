@@ -161,11 +161,18 @@ test('a stalled checkout lookup during plan-review registration leaves the famil
   const cwd = client.coordinator.snapshot.conversation!.cwd;
   const held = Promise.withResolvers<string>();
   const actual = files.realpath;
+  let waiting = false;
 
-  const lookup = vi
-    .spyOn(files, 'realpath')
-    .mockImplementation(((path: string, ...rest: never[]) =>
-      path === cwd ? held.promise : actual(path, ...rest)) as typeof actual);
+  const lookup = vi.spyOn(files, 'realpath').mockImplementation(((
+    path: string,
+    ...rest: never[]
+  ) => {
+    if (path !== cwd) return actual(path, ...rest);
+
+    waiting = true;
+
+    return held.promise;
+  }) as typeof actual);
 
   syncBuiltinESMExports();
 
@@ -183,6 +190,7 @@ test('a stalled checkout lookup during plan-review registration leaves the famil
     ).catch(() => undefined);
 
     await within(registering, 5000, 'the bounded registration');
+    assert.ok(waiting, 'registration reached the checkout lookup');
 
     const update = await within(
       callControl(binding, {

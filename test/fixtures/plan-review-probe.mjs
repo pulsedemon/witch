@@ -34,6 +34,20 @@ if (fault.startsWith('stalled-')) {
             fault === 'stalled-final-check' ? 'connect.json' : 'prompt.json',
           );
 
+    if (fault === 'stalled-receipt-open') {
+      const opening = files.open;
+
+      files.open = (path, ...args) => {
+        if (!String(path).endsWith('/attempt.json'))
+          return opening(path, ...args);
+
+        writeFileSync(marker, 'yes');
+        setInterval(() => {}, 1000);
+
+        return new Promise(() => {});
+      };
+    }
+
     files.realpath = (path, ...args) => {
       if (path === blocked && (!gate || existsSync(gate))) {
         writeFileSync(marker, 'yes');

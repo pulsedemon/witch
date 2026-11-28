@@ -227,6 +227,16 @@ export class FamiliarRun {
 
     if (status === 'failed' && failure) this.exitFailure ??= failure;
 
+    // a failure reported after the zero exit contradicts the receipt being verified
+    if (status === 'failed' && this.cancelVerification) {
+      this.cancelVerification(
+        failure ??
+          'The plan review command reported a failure after its zero exit.',
+      );
+
+      return;
+    }
+
     if (this.progressClosed || this.subagent.status !== 'running') {
       const noted =
         status === 'failed' && failure

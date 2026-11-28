@@ -6,6 +6,7 @@ import { runCommand } from '../repository/command.js';
 import { gitIn, topLevel } from '../repository/checkout-git.js';
 import {
   insideDirectory,
+  interruptibleRead,
   openReviewFile,
   ReviewInputError,
 } from './review-files.js';
@@ -53,7 +54,11 @@ export async function checkTargets(
 ): Promise<CheckFailure[]> {
   const { signal } = scope;
   const repository = await repositoryOf(cwd, scope);
-  const root = scope.root ?? (await realpath(repository.root));
+
+  const root =
+    scope.root ??
+    (await interruptibleRead(() => realpath(repository.root), signal));
+
   const references = new Map<string, Promise<string | undefined>>();
 
   const cache = new Map<string, ReturnType<typeof readText>>(
@@ -87,10 +92,11 @@ export async function checkTargets(
     let path = references.get(target);
 
     if (!path) {
-      path = unlessGone(realpath(target)).then((resolved) =>
-        resolved && !insideDirectory(root, resolved)
-          ? undefined
-          : (resolved ?? target),
+      path = unlessGone(interruptibleRead(() => realpath(target), signal)).then(
+        (resolved) =>
+          resolved && !insideDirectory(root, resolved)
+            ? undefined
+            : (resolved ?? target),
       );
 
       references.set(target, path);
@@ -933,13 +939,16 @@ async function readText(
   control?: string,
 ): Promise<string | null | undefined> {
   try {
-    const opened = await openReviewFile(path, [root], control);
+    // Escape releases a stalled open, which still closes its own file
+    return await interruptibleRead(async () => {
+      const opened = await openReviewFile(path, [root], control);
 
-    try {
-      return await opened.file.readFile({ encoding: 'utf8', signal });
-    } finally {
-      await opened.file.close();
-    }
+      try {
+        return await opened.file.readFile({ encoding: 'utf8', signal });
+      } finally {
+        await opened.file.close();
+      }
+    }, signal);
   } catch (error) {
     if (error instanceof ReviewInputError) return null;
 

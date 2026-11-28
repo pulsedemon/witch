@@ -1144,6 +1144,40 @@ test('Escape ends a review whose control directory lookup stalls', async (t) => 
   }
 });
 
+test('Escape ends a review whose mechanical check stalls on a cited file', async (t) => {
+  const h = await harness(t, { plan: 'See [the notes](notes.md#notes).\n' });
+  await writeFile(join(h.cwd, 'notes.md'), '# Notes\n');
+  const actual = files.realpath;
+  const cited = join(await actual(h.cwd), 'notes.md');
+  const held = Promise.withResolvers<string>();
+  let waiting = false;
+
+  const lookup = vi.spyOn(files, 'realpath').mockImplementation(((
+    path: string,
+    ...rest: never[]
+  ) => {
+    if (path !== cited) return actual(path, ...rest);
+
+    waiting = true;
+
+    return held.promise;
+  }) as typeof actual);
+
+  syncBuiltinESMExports();
+
+  try {
+    const reviewing = h.coordinator.review('plan.md');
+    await until('the stalled citation lookup', () => waiting, 500);
+    await h.coordinator.interrupt();
+    assert.equal(await within(reviewing, 3000, 'the review'), false);
+    assert.equal(h.rounds.length, 0);
+  } finally {
+    lookup.mockRestore();
+    syncBuiltinESMExports();
+    held.resolve(cited);
+  }
+});
+
 test('Escape during routing launches no reviewer', async (t) => {
   const h = await harness(t);
   const held = Promise.withResolvers<void>();

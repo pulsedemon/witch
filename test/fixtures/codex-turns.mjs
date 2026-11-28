@@ -8,6 +8,28 @@ export function exitFamiliar(process, mode, threadId) {
   let frame;
 
   if (mode === 'late-envelope') frame = {};
+  else if (mode === 'late-summary')
+    frame = {
+      method: 'turn/completed',
+      params: {
+        threadId,
+        turn: {
+          id: 'turn-1',
+          status: 'completed',
+          error: null,
+          items: [summary('A different answer.', 'final_answer')],
+        },
+      },
+    };
+  else if (mode === 'late-answer')
+    frame = {
+      method: 'item/completed',
+      params: {
+        threadId,
+        turnId: 'turn-1',
+        item: summary('A different answer.', 'final_answer'),
+      },
+    };
   else if (mode === 'late-error')
     frame = {
       method: 'error',
@@ -106,6 +128,18 @@ export function reviewEnvelope(mode, threadId) {
     };
 }
 
+/** the completion summary each mode sends after the review answer. */
+const summaries = {
+  'summary-match': (text) => summary(text, 'final_answer'),
+  'summary-mismatch': () => summary('A different answer.', 'final_answer'),
+  'malformed-summary': () => ({ type: 'agentMessage', phase: 'final_answer' }),
+  'explicit-then-legacy-summary': () => summary('Follow-up.', null),
+};
+
+function summary(text, phase) {
+  return { type: 'agentMessage', id: 'review-report', text, phase };
+}
+
 /** a plan review's answer and completion, with the fault its mode names. */
 export function reviewAnswer(context) {
   const { mode, threadId, text, notify, send, finish } = context;
@@ -149,7 +183,7 @@ export function reviewAnswer(context) {
   if (mode === 'different-turn-completion')
     notify('turn/completed', {
       threadId: 'native-thread',
-      turn: { id: 'older-turn', status: 'completed', error: null },
+      turn: { id: 'older-turn', status: 'completed', error: null, items: [] },
     });
 
   notify(mode === 'started-only' ? 'item/started' : 'item/completed', {
@@ -179,7 +213,10 @@ export function reviewAnswer(context) {
       toModel: mode === 'no-model' ? 'model-a' : 'later-model',
     });
 
-  if (mode === 'explicit-then-legacy')
+  if (
+    mode === 'explicit-then-legacy' ||
+    mode === 'explicit-then-legacy-summary'
+  )
     notify('item/completed', {
       threadId: 'native-thread',
       turnId: 'turn-1',
@@ -235,33 +272,27 @@ export function reviewAnswer(context) {
         id: mode === 'empty-completed-turn' ? '' : 'turn-1',
         status: 'completed',
         error: null,
+        items: [],
       },
     });
   else if (mode === 'turn-error') finish('completed', { message: mode });
-  else if (mode === 'summary-match' || mode === 'summary-mismatch')
+  else if (Object.hasOwn(summaries, mode))
     notify('turn/completed', {
       threadId: 'native-thread',
       turn: {
         id: 'turn-1',
         status: 'completed',
         error: null,
-        items: [
-          {
-            type: 'agentMessage',
-            id: 'review-report',
-            text: mode === 'summary-match' ? text : 'A different answer.',
-            phase: 'final_answer',
-          },
-        ],
+        items: [summaries[mode](text)],
       },
     });
   else {
-    if (mode === 'error-before-completion')
+    if (mode === 'error-before-completion' || mode === 'string-retry')
       notify('error', {
         threadId: 'native-thread',
         turnId: 'turn-1',
         error: { message: 'Native final error.' },
-        willRetry: false,
+        willRetry: mode === 'string-retry' ? 'false' : false,
       });
 
     finish('completed');

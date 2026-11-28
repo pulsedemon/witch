@@ -38,7 +38,10 @@ import {
 } from './items.js';
 import { parseRequest, requestResult } from './requests.js';
 import {
+  checkLateReviewAnswer,
+  reviewDispatchDeadline,
   checkReviewTurn,
+  reportReviewError,
   readReviewMessage,
   readReviewReroute,
   recordReviewAnswer,
@@ -77,8 +80,6 @@ import type {
 } from '../types.js';
 
 const stringValue = z.string();
-/** a read-only review fails when Codex leaves its dispatch unacknowledged this long. */
-const reviewDispatchDeadlineMs = 120_000;
 const nullishString = stringValue.nullish();
 const turnDiff = z.object({ turnId: stringValue, diff: stringValue });
 
@@ -206,7 +207,7 @@ class CodexSession implements AgentSession {
   /** a turn ends at its own `turn/completed`, which no familiar holds back. */
   readonly replied = false;
   readonly takesModel = false;
-  private reviewedTurn?: string;
+  private reviewed?: ReviewTurn;
   private turn?: ReviewTurn & {
     started: ReturnType<typeof Promise.withResolvers<string>>;
     finished: ReturnType<typeof Promise.withResolvers<TurnResult>>;
@@ -586,12 +587,7 @@ class CodexSession implements AgentSession {
             turn.id = id;
             turn.started.resolve(id);
           },
-          ...(review && {
-            deadline: {
-              milliseconds: reviewDispatchDeadlineMs,
-              message: `Codex did not acknowledge the review turn within ${reviewDispatchDeadlineMs / 1000} seconds.`,
-            },
-          }),
+          ...(review && { deadline: reviewDispatchDeadline }),
         },
       );
 
@@ -917,7 +913,7 @@ class CodexSession implements AgentSession {
         (message.method === 'turn/started' ||
           message.method === 'turn/completed')
       )
-        checkReviewTurn(params, message.method, this.reviewedTurn);
+        checkReviewTurn(params, message.method, this.reviewed?.id);
 
       const diff = this.fileChangeDiff(notification);
       this.commands.receive(notification);
@@ -1194,7 +1190,9 @@ class CodexSession implements AgentSession {
 
       case 'turn/completed': {
         const turn = object.parse(data.turn);
-        const review = this.options.reviewControlDirectory && this.turn;
+
+        const review =
+          this.options.reviewControlDirectory && (this.turn ?? this.reviewed);
 
         if (
           (this.turn?.compaction && turn.id !== this.turn.id) ||
@@ -1277,13 +1275,8 @@ class CodexSession implements AgentSession {
       }
 
       case 'error':
-        // Codex fails the turn after a final error, so a review that still completes contradicts it
-        if (this.options.reviewControlDirectory && !data.willRetry)
-          this.options.onEvent({
-            type: 'notice',
-            text: `Codex reported a native error during the review: ${stringValue.parse(object.parse(data.error).message)}`,
-            protocolError: true,
-          });
+        if (this.options.reviewControlDirectory)
+          reportReviewError(data, this.options.onEvent);
         // a final error comes back as the failed turn's error, which the coordinator posts
         else if (data.willRetry || !this.turn)
           this.options.onEvent({
@@ -1321,6 +1314,8 @@ class CodexSession implements AgentSession {
         return;
 
       if (turn) recordReviewAnswer(turn, message);
+      else if (this.reviewed?.id === message.turnId)
+        checkLateReviewAnswer(this.reviewed, message);
     }
 
     if (typeof text === 'string') {
@@ -1470,10 +1465,7 @@ class CodexSession implements AgentSession {
       }
     }
 
-    if (turn?.reviewAnswers) turn.completedId = completedTurnId;
-
-    if (status === 'completed' && turn?.reviewAnswers)
-      this.reviewedTurn = completedTurnId;
+    if (status === 'completed' && turn?.reviewAnswers) this.reviewed = turn;
 
     turn?.finished.resolve({
       status,

@@ -128,7 +128,7 @@ const session = () => ({
 const finish = (status, error = null) =>
   notify('turn/completed', {
     threadId: 'native-thread',
-    turn: { id: 'turn-1', status, error },
+    turn: { id: 'turn-1', status, error, items: [] },
   });
 
 const held = async () => {
@@ -226,7 +226,7 @@ const spellTurn = (prompt, input, turnId) => {
 
   notify('turn/completed', {
     threadId: 'native-thread',
-    turn: { id: turnId, status: 'completed', error: null },
+    turn: { id: turnId, status: 'completed', error: null, items: [] },
   });
 };
 
@@ -293,7 +293,12 @@ const finishQuestion = () => {
 
   notify('turn/completed', {
     threadId: 'native-thread',
-    turn: { id: `turn-${questionTurn}`, status: 'completed', error: null },
+    turn: {
+      id: `turn-${questionTurn}`,
+      status: 'completed',
+      error: null,
+      items: [],
+    },
   });
 };
 
@@ -1066,7 +1071,12 @@ for await (const line of lines) {
           method: 'turn/completed',
           params: {
             threadId: mainThreadId,
-            turn: { id: 'older-turn', status: 'completed', error: null },
+            turn: {
+              id: 'older-turn',
+              status: 'completed',
+              error: null,
+              items: [],
+            },
           },
         },
         started('turn-1'),
@@ -1087,7 +1097,7 @@ for await (const line of lines) {
           method: 'turn/completed',
           params: {
             threadId: mainThreadId,
-            turn: { id: 'turn-1', status: 'completed', error: null },
+            turn: { id: 'turn-1', status: 'completed', error: null, items: [] },
           },
         },
       ];
@@ -1098,6 +1108,15 @@ for await (const line of lines) {
 
       continue;
     }
+
+    if (reviewMode === 'completion-before-reply')
+      send({
+        method: 'turn/completed',
+        params: {
+          threadId: mainThreadId,
+          turn: { id: 'turn-1', status: 'completed', error: null, items: [] },
+        },
+      });
 
     if (reviewMode === 'early-mismatched-start') send(started('turn-2'));
 

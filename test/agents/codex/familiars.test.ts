@@ -728,13 +728,14 @@ async function stageReviewReceipt(
   }
 }
 
-for (const [status, commandStatus, exitCode] of [
-  ['completed', 'completed', 0],
-  ['failed', 'failed', 0],
-  ['failed', 'failed', 1],
-  ['failed', 'completed', null],
+for (const [status, commandStatus, exitCode, conflict] of [
+  ['completed', 'completed', 0, false],
+  ['failed', 'failed', 0, false],
+  ['failed', 'failed', 1, false],
+  ['failed', 'completed', null, false],
+  ['failed', 'completed', 0, true],
 ] as const)
-  test(`a familiar command with native status ${commandStatus} and exit ${exitCode} leaves a terminal result`, async () => {
+  test(`a familiar command with native status ${commandStatus} and exit ${exitCode}${conflict ? ' then a failed exit' : ''} leaves a terminal result`, async () => {
     const root = await scratch('witch-review-exit-');
     const f = await reportedFixture(root);
 
@@ -781,13 +782,16 @@ for (const [status, commandStatus, exitCode] of [
 
       if (exitCode === null) await f.list(1);
 
-      await f.emit({
+      const completed = (status: string, exitCode: number | null) => ({
         method: 'item/completed',
-        params: {
-          ...f.params,
-          item: { ...f.item, status: commandStatus, exitCode },
-        },
+        params: { ...f.params, item: { ...f.item, status, exitCode } },
       });
+
+      // a conflicting record in the same chunk arrives while the receipt is verified
+      await f.emit(
+        completed(commandStatus, exitCode),
+        ...(conflict ? [completed('failed', 1)] : []),
+      );
 
       // a model read follows any cleanup request the completion sent, so the fixture has recorded it
       await f.session.models();
@@ -808,9 +812,11 @@ for (const [status, commandStatus, exitCode] of [
         f.familiarEvents().at(-1)!.report,
         status === 'completed'
           ? report
-          : exitCode === 1
-            ? 'The plan review command exited with code 1.'
-            : 'Codex did not confirm a successful zero exit for the plan review command.',
+          : conflict
+            ? 'Codex reported a conflicting exit for the plan review command.'
+            : exitCode === 1
+              ? 'The plan review command exited with code 1.'
+              : 'Codex did not confirm a successful zero exit for the plan review command.',
       );
 
       await f.session.close();

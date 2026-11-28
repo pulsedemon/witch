@@ -2,6 +2,7 @@ import { isUtf8 } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { realpath } from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import type {
   FamiliarProgress,
@@ -95,20 +96,24 @@ export function createPlanReview(
           `The plan review receipt must be in session scratch outside Witch control: ${path}`,
         );
 
-      const file = await openWithoutSymlinks(
+      const opening = openWithoutSymlinks(
         destination,
         constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
         0o600,
       );
 
+      let file: FileHandle;
+
       // identified now, so a stalled verification never holds the handle the wrapper closes
       try {
+        file = await interruptibleRead(() => opening, signal);
+
         receipt = await interruptibleRead(
           () => receiptFile(path, file),
           signal,
         );
       } catch (error) {
-        void file.close().catch(() => {});
+        void opening.then((opened) => opened.close()).catch(() => {});
 
         throw error;
       }

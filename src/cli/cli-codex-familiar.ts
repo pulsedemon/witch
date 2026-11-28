@@ -36,7 +36,7 @@ import type { ControlBinding } from '../persistence/control.js';
 import { elapsed } from '../ui/status/elapsed.js';
 import type { PlanReview } from './plan-review.js';
 
-/** after receipt creation, expiry cancels startup and prevents dispatch. */
+/** starts at admission; expiry cancels report setup and startup and prevents dispatch. */
 const startupDeadlineMs = 180_000;
 
 /** the wrapper owns transport and input; native configuration remains Codex's. */
