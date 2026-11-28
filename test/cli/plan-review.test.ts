@@ -105,6 +105,10 @@ type Fault =
   | 'late-turn-start'
   | 'late-turn-status'
   | 'late-no-start-status'
+  | 'late-turn-restarted'
+  | 'start-notification-error'
+  | 'missing-start-status'
+  | 'failed-start-status'
   | 'late-unknown-status'
   | 'late-turn-failure'
   | 'late-empty-thread'
@@ -117,6 +121,9 @@ type Fault =
   | 'bad-rpc-error'
   | 'stale-admission-identity'
   | 'stalled-final-check'
+  | 'stalled-initial-check'
+  | 'stalled-draft-check'
+  | 'stalled-receipt-check'
   | 'checkout-moved-at-start'
   | 'empty-draft'
   | 'private-input'
@@ -208,6 +215,9 @@ const probeFaults = new Set<Fault>([
   'grow-on-read',
   'stalled-checkout',
   'stalled-final-check',
+  'stalled-initial-check',
+  'stalled-draft-check',
+  'stalled-receipt-check',
 ]);
 
 async function launch(
@@ -767,6 +777,40 @@ test('a changed checkout after native connect prevents the draft dispatch', asyn
   });
 });
 
+test('a stalled initial checkout lookup fails at the Codex startup deadline', async (t) => {
+  const { root, checkout, outcome } = await launch(
+    t,
+    'codex',
+    'stalled-initial-check',
+  );
+
+  const result = await outcome(1);
+
+  assert.match(
+    result.reason,
+    /did not send its turn .*waiting for the plan draft and brief/,
+  );
+
+  await access(join(root, 'directory-check-stalled'));
+
+  await assert.rejects(access(join(checkout, 'launched.json')), {
+    code: 'ENOENT',
+  });
+});
+
+for (const [fault, reason] of [
+  ['stalled-draft-check', /Checking the plan review draft timed out/],
+  ['stalled-receipt-check', /Verifying the plan review receipt timed out/],
+] as const)
+  test(`a ${fault} fails after native review without publishing success`, async (t) => {
+    const { root, checkout, outcome, status } = await launch(t, 'codex', fault);
+    const result = await outcome(1);
+    assert.match(result.reason, reason);
+    assert.equal(status(), 'failed');
+    await access(join(root, 'directory-check-stalled'));
+    await access(join(checkout, 'prompt.json'));
+  });
+
 test('a stalled final directory check cannot hold the Codex startup deadline open', async (t) => {
   const { root, checkout, outcome } = await launch(
     t,
@@ -988,6 +1032,16 @@ for (const [fault, reason] of [
   ['late-turn-start', /did not identify the started review thread and turn/],
   ['late-turn-status', /did not report a terminal review turn status/],
   ['late-no-start-status', /did not report an in-progress review turn status/],
+  [
+    'late-turn-restarted',
+    /changed the outcome of an already completed review turn/,
+  ],
+  [
+    'start-notification-error',
+    /native error on a started review turn\. Native start error/,
+  ],
+  ['missing-start-status', /did not report an in-progress review turn status/],
+  ['failed-start-status', /did not report an in-progress review turn status/],
   ['late-unknown-status', /did not report a terminal review turn status/],
   [
     'late-turn-failure',

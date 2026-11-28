@@ -62,7 +62,10 @@ const imageContent = z.object({
 });
 
 const mcpResult = z.object({ content: z.array(z.unknown()) });
-export const turnId = z.object({ turn: z.object({ id: z.string() }) });
+
+export const turnId = z.object({
+  turn: z.object({ id: z.string() }).passthrough(),
+});
 
 const reviewTurn = z.object({
   threadId: z.string().min(1),
@@ -102,9 +105,9 @@ export function checkReviewTurn(
     );
 
   const failure =
-    status.data === 'completed' && turn.error != null
-      ? 'Codex reported a native error on a completed review turn.'
-      : !starting && turn.id === reviewedTurn && status.data !== 'completed'
+    (starting || status.data === 'completed') && turn.error != null
+      ? `Codex reported a native error on a ${starting ? 'started' : 'completed'} review turn.`
+      : turn.id === reviewedTurn && (starting || status.data !== 'completed')
         ? 'Codex changed the outcome of an already completed review turn.'
         : undefined;
 
@@ -113,6 +116,15 @@ export function checkReviewTurn(
 
     throw new Error([failure, native.data?.message].filter(Boolean).join(' '));
   }
+}
+
+export function readTurnStart(data: unknown, reviewThread?: string): string {
+  const { turn } = turnId.parse(data);
+
+  if (reviewThread !== undefined)
+    checkReviewTurn({ threadId: reviewThread, turn }, 'turn/started');
+
+  return turn.id;
 }
 
 export const completedTurn = z.object({

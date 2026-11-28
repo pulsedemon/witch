@@ -25,6 +25,24 @@ const digest = (bytes: Buffer) =>
 
 const inputLimit = 2 * 1024 * 1024;
 
+async function interruptibleRead<T>(
+  read: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return read();
+
+  signal.throwIfAborted();
+  const cancelled = Promise.withResolvers<never>();
+  const abort = () => cancelled.reject(signal.reason);
+  signal.addEventListener('abort', abort, { once: true });
+
+  try {
+    return await Promise.race([read(), cancelled.promise]);
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
+}
+
 async function readInput(
   path: string,
   roots: readonly string[],
@@ -145,17 +163,22 @@ export function createPlanReview(
   } as const;
 
   async function prepare(scope: ReviewScope, signal?: AbortSignal) {
-    const [admitted, caller] = await Promise.all([
-      reviewDirectory(scope.cwd, scope.identity),
-      realpath(process.cwd()),
-    ]);
+    const [admitted, caller] = await interruptibleRead(
+      () =>
+        Promise.all([
+          reviewDirectory(scope.cwd, scope.identity),
+          realpath(process.cwd()),
+        ]),
+      signal,
+    );
 
     const cwd = admitted.path;
     directory = admitted;
     signal?.throwIfAborted();
 
     if (cwd !== caller) {
-      const checkout = await realpath(await reviewRoot(caller, signal));
+      const root = await reviewRoot(caller, signal);
+      const checkout = await interruptibleRead(() => realpath(root), signal);
 
       if (
         !insideDirectory(cwd, caller) ||
@@ -167,9 +190,18 @@ export function createPlanReview(
     }
 
     roots = [cwd, scratch];
-    const draft = await readInput(input.plan, roots, control);
+
+    const draft = await interruptibleRead(
+      () => readInput(input.plan, roots, control),
+      signal,
+    );
+
     planSha256 = digest(draft);
-    const context = await readInput(input.brief, roots, control);
+
+    const context = await interruptibleRead(
+      () => readInput(input.brief, roots, control),
+      signal,
+    );
 
     if (!isUtf8(draft) || !isUtf8(context))
       throw new Error('The plan draft and brief must use UTF-8.');

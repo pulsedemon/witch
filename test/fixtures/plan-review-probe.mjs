@@ -10,17 +10,27 @@ const { fault, root, draftFile, checkout } = JSON.parse(
   process.env.WITCH_TEST_PLAN_REVIEW,
 );
 
-if (fault === 'stalled-checkout' || fault === 'stalled-final-check') {
+if (fault.startsWith('stalled-')) {
   const marker = join(
     root,
     fault === 'stalled-checkout' ? 'git-started' : 'directory-check-stalled',
   );
 
-  if (fault === 'stalled-final-check') {
+  if (fault !== 'stalled-checkout') {
     const realpath = files.realpath;
+    const checkingReceipt = fault === 'stalled-receipt-check';
+    const blocked = checkingReceipt ? join(root, 'attempt.json') : checkout;
+
+    const gate =
+      fault === 'stalled-initial-check'
+        ? undefined
+        : join(
+            checkout,
+            fault === 'stalled-final-check' ? 'connect.json' : 'prompt.json',
+          );
 
     files.realpath = (path, ...args) => {
-      if (path === checkout && existsSync(join(checkout, 'connect.json'))) {
+      if (path === blocked && (!gate || existsSync(gate))) {
         writeFileSync(marker, 'yes');
 
         return new Promise(() => {});
@@ -35,7 +45,12 @@ if (fault === 'stalled-checkout' || fault === 'stalled-final-check') {
   const timer = globalThis.setTimeout;
 
   globalThis.setTimeout = (callback, milliseconds, ...args) => {
-    if (milliseconds !== 180_000) return timer(callback, milliseconds, ...args);
+    if (
+      milliseconds !== 180_000 ||
+      fault === 'stalled-draft-check' ||
+      fault === 'stalled-receipt-check'
+    )
+      return timer(callback, milliseconds, ...args);
 
     const startup = setInterval(() => {
       if (!existsSync(marker)) return;

@@ -65,11 +65,15 @@ function commands(root?: string) {
       ...fields,
     } as SDKMessage);
 
-  const start = (id = 'review', runId = '2', background = true) =>
+  const start = (
+    id = 'review',
+    runId: string | null = '2',
+    background = true,
+  ) =>
     emit({
       subtype: 'task_started',
       task_id: id,
-      run_id: runId,
+      ...(runId && { run_id: runId }),
       task_type: 'local_bash',
       parent_task_id: 'parent',
       tool_use_id: `toolu_${id}`,
@@ -159,11 +163,16 @@ const completedReceipt = {
   findings: [],
 };
 
-for (const code of [0, 1, undefined]) {
-  test(`Claude confirms a staged plan review only with an observed zero exit (exit ${code})`, async () => {
+for (const [code, runId] of [
+  [0, '2'],
+  [1, '2'],
+  [undefined, '2'],
+  [0, null],
+] as const) {
+  test(`Claude confirms a staged review with an observed zero exit and run ID (exit ${code}, run ${runId})`, async () => {
     const root = await scratch('witch-review-exit-');
     const f = commands(root);
-    f.start();
+    f.start('review', runId);
 
     await until(
       'plan review registration',
@@ -236,7 +245,7 @@ for (const code of [0, 1, undefined]) {
     f.emit({
       subtype: 'task_notification',
       task_id: 'review',
-      run_id: '2',
+      ...(runId && { run_id: runId }),
       status: code === 1 ? 'failed' : 'completed',
       summary:
         code === undefined
@@ -249,14 +258,16 @@ for (const code of [0, 1, undefined]) {
       () => f.familiars().at(-1)!.status !== 'running',
     );
 
+    const confirmed = code === 0 && runId !== null;
+
     assert.equal(
       f.familiars().at(-1)!.status,
-      code === 0 ? 'completed' : 'failed',
+      confirmed ? 'completed' : 'failed',
     );
 
     const terminal = f.familiars().at(-1)!.report!;
 
-    if (code === 0) assert.equal(terminal, report);
+    if (confirmed) assert.equal(terminal, report);
     else assert.match(terminal, /did not confirm a successful zero exit/);
 
     if (code === 1) {
@@ -265,6 +276,26 @@ for (const code of [0, 1, undefined]) {
     }
   });
 }
+
+test('the first native Claude failure adds details to an already failed wrapper report', async () => {
+  const f = commands(await scratch('witch-review-exit-'));
+  f.start();
+  assert.equal((await f.register('claude', true)).kind, 'familiar-registered');
+  await f.update(0, 'failed', 'The wrapper refused the review.');
+
+  f.emit({
+    subtype: 'task_notification',
+    task_id: 'review',
+    run_id: '2',
+    status: 'failed',
+    summary: 'Background command "review" failed (exit code 7)',
+  });
+
+  const result = f.familiars().at(-1)!;
+  assert.equal(result.status, 'failed');
+  assert.match(result.report!, /The wrapper refused the review\./);
+  assert.match(result.report!, /exit code 7/);
+});
 
 test('an ordinary familiar cannot acquire plan-review scope on retry', async () => {
   const f = commands();

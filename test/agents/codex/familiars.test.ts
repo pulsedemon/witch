@@ -826,6 +826,54 @@ for (const [status, commandStatus, exitCode] of [
     }
   });
 
+test('the Codex carrying-command exit code survives a wrapper failure', async () => {
+  const root = await scratch('witch-review-exit-');
+  const f = await reportedFixture(root);
+
+  try {
+    await f.emit(
+      { method: 'item/started', params: { ...f.params, item: f.item } },
+      f.output(f.marker),
+    );
+
+    assert.equal(
+      (await f.register('claude', true)).kind,
+      'familiar-registered',
+    );
+
+    await f.session.familiar!.report(
+      {
+        kind: 'familiar-update',
+        run: f.run,
+        sequence: 0,
+        progress: {
+          status: 'failed',
+          report: 'The wrapper refused the review.',
+        },
+      },
+      Date.now() + 5000,
+    );
+
+    await f.emit({
+      method: 'item/completed',
+      params: {
+        ...f.params,
+        item: { ...f.item, status: 'failed', exitCode: 7 },
+      },
+    });
+
+    const result = f.familiarEvents().at(-1)!;
+    assert.equal(result.status, 'failed');
+
+    assert.equal(
+      result.report,
+      'The wrapper refused the review.\nThe plan review command exited with code 7.',
+    );
+  } finally {
+    await f.session.close();
+  }
+});
+
 test.each(['normal', 'deadline', 'restart', 'interrupt', 'expiry'])(
   'a confirmed Codex exit settles its receipt before connection closure (%s)',
   async (mode) => {

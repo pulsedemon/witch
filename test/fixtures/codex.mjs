@@ -1,4 +1,9 @@
-import { exitFamiliar, reviewEnvelope, turns } from './codex-turns.mjs';
+import {
+  dispatchReply,
+  exitFamiliar,
+  reviewEnvelope,
+  turns,
+} from './codex-turns.mjs';
 import { peerAnswer } from './peer-answer.mjs';
 import { clearInterval, setInterval, setTimeout } from 'node:timers';
 import process from 'node:process';
@@ -1048,7 +1053,7 @@ for await (const line of lines) {
       continue;
     }
 
-    if (reviewMode !== 'bad-start-reply') reply({ turn: { id: 'turn-1' } });
+    if (reviewMode !== 'bad-start-reply') reply(dispatchReply(reviewMode));
 
     if (familiar === 'plan-review') {
       const mode = readFileSync(file('review-mode'), 'utf8');

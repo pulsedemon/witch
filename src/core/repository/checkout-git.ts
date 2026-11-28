@@ -8,13 +8,17 @@ import { runCommand } from './command.js';
 
 /** a password prompt would draw over the TUI, and nothing could answer it. */
 export const gitIn =
-  (cwd: string, signal?: AbortSignal) =>
+  (cwd: string, signal?: AbortSignal, locale?: string) =>
   async (...args: string[]) =>
     (
       await runCommand('git', args, {
         cwd,
         timeout: 60_000,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+        env: {
+          ...process.env,
+          GIT_TERMINAL_PROMPT: '0',
+          ...(locale && { LC_ALL: locale }),
+        },
         ...(signal ? { signal } : {}),
       })
     ).stdout.replace(/\n$/, '');

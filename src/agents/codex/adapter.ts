@@ -33,6 +33,7 @@ import {
   fileChanges,
   fileDiffs,
   itemTool,
+  readTurnStart,
   turnId,
   untooled,
 } from './items.js';
@@ -554,7 +555,7 @@ class CodexSession implements AgentSession {
 
       submitted = true;
 
-      const response = turnId.parse(
+      const id = readTurnStart(
         await this.rpc.request('turn/start', {
           threadId: this.info.id,
           // the TUI sends a selected skill as an item, which Codex resolves by path
@@ -570,13 +571,11 @@ class CodexSession implements AgentSession {
             ? { outputSchema: this.options.answer.outputSchema }
             : {}),
         }),
+        this.options.reviewControlDirectory && this.info.id,
       );
 
-      if (this.options.reviewControlDirectory && !response.turn.id)
-        throw new Error('Codex did not identify the dispatched review turn.');
-
-      turn.started.resolve(response.turn.id);
-      turn.id = response.turn.id;
+      turn.started.resolve(id);
+      turn.id = id;
       this.setInfo({ ...this.info, hasHistory: true });
     } catch (error) {
       if (this.turn === turn) this.finish('failed', errorMessage(error));

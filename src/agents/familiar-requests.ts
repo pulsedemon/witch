@@ -223,7 +223,11 @@ export class FamiliarRun {
     this.endedAt ??= performance.now();
     this.requests.resolveAll();
 
-    if (this.progressClosed || this.subagent.status !== 'running') return;
+    if (this.progressClosed || this.subagent.status !== 'running') {
+      if (status === 'failed' && failure) this.noteExitFailure(failure);
+
+      return;
+    }
 
     const completed = status === 'completed' && this.completion;
     this.completion = undefined;
@@ -285,7 +289,7 @@ export class FamiliarRun {
     return this.verification;
   }
 
-  noteExitFailure(detail: string): void {
+  private noteExitFailure(detail: string): void {
     if (
       !this.planReview ||
       this.subagent.status !== 'failed' ||

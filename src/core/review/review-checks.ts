@@ -852,7 +852,7 @@ const repositoryValue = (operation: Promise<string>) =>
   );
 
 export async function reviewRoot(cwd: string, signal?: AbortSignal) {
-  return (await repositoryValue(topLevel(gitIn(cwd, signal)))) ?? cwd;
+  return (await repositoryValue(topLevel(gitIn(cwd, signal, 'C')))) ?? cwd;
 }
 
 async function repositoryOf(
@@ -862,7 +862,7 @@ async function repositoryOf(
   const [root, origin] = await Promise.all([
     knownRoot ?? reviewRoot(cwd, signal),
     repositoryValue(
-      gitIn(knownRoot ?? cwd, signal)('remote', 'get-url', 'origin'),
+      gitIn(knownRoot ?? cwd, signal, 'C')('remote', 'get-url', 'origin'),
     ),
   ]);
 

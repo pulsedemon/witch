@@ -213,7 +213,7 @@ export class ClaudeCommands {
     if (entry.status !== 'running') {
       if (status === 'failed' && detail)
         for (const familiar of admitted(entry.familiars))
-          familiar.noteExitFailure(detail);
+          familiar.end('failed', detail);
 
       return;
     }

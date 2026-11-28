@@ -10,10 +10,16 @@ export function exitFamiliar(process, mode, threadId) {
   if (mode === 'late-envelope') frame = {};
   else if (mode === 'late-turn-start')
     frame = { method: 'turn/started', params: { threadId } };
-  else if (mode === 'late-no-start-status')
+  else if (mode === 'late-no-start-status' || mode === 'late-turn-restarted')
     frame = {
       method: 'turn/started',
-      params: { threadId, turn: { id: 'turn-1' } },
+      params: {
+        threadId,
+        turn: {
+          id: 'turn-1',
+          ...(mode === 'late-turn-restarted' && { status: 'inProgress' }),
+        },
+      },
     };
   else if (completion)
     frame = {
@@ -67,6 +73,19 @@ export function reviewEnvelope(mode, threadId) {
       params: { threadId, turn: { id: 'turn-1', status: 'inProgress' } },
     };
 
+  if (mode === 'start-notification-error')
+    return {
+      method: 'turn/started',
+      params: {
+        threadId,
+        turn: {
+          id: 'turn-1',
+          status: 'inProgress',
+          error: { message: 'Native start error.' },
+        },
+      },
+    };
+
   if (mode === 'mixed-envelope' || mode === 'mixed-error')
     return {
       method: 'turn/started',
@@ -75,6 +94,20 @@ export function reviewEnvelope(mode, threadId) {
         ? { error: { code: -32603, message: 'Fixture error.' } }
         : { result: null }),
     };
+}
+
+export function dispatchReply(mode) {
+  return {
+    turn: {
+      id: 'turn-1',
+      status:
+        mode === 'missing-start-status'
+          ? undefined
+          : mode === 'failed-start-status'
+            ? 'failed'
+            : 'inProgress',
+    },
+  };
 }
 
 function exitWhenIdle(context) {

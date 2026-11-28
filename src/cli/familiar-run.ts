@@ -6,6 +6,11 @@ import type {
   FamiliarProgress,
 } from '../agents/familiar-report.js';
 import type { TaskStatus } from '../agents/types.js';
+import {
+  beforeDeadline,
+  NativeStopTimeout,
+  stopDeadline,
+} from '../agents/shutdown.js';
 import { receiptFile } from '../core/review/review-files.js';
 import type { ReviewReceiptFile } from '../core/review/review-files.js';
 import { errorMessage } from '../errors.js';
@@ -186,7 +191,14 @@ export async function settlePlanReview(
   const checkDraft = async () => {
     if (terminal.status !== 'completed') return;
 
-    const reason = await review.draftError();
+    const reason = await beforeDeadline(
+      review.draftError(),
+      stopDeadline(),
+    ).catch((error: unknown) => {
+      if (!(error instanceof NativeStopTimeout)) throw error;
+
+      return 'Checking the plan review draft timed out.';
+    });
 
     if (reason)
       terminal = review.finish(
@@ -198,10 +210,20 @@ export async function settlePlanReview(
   const receiptError = async () => {
     if (!file) return;
 
+    const expected = terminal.report;
+
     try {
-      receipt ??= await receiptFile(reportFile, file);
-      await review.verifyReceipt(receipt, terminal.report);
+      await beforeDeadline(
+        (async () => {
+          receipt ??= await receiptFile(reportFile, file);
+          await review.verifyReceipt(receipt, expected);
+        })(),
+        stopDeadline(),
+      );
     } catch (error) {
+      if (error instanceof NativeStopTimeout)
+        return 'Verifying the plan review receipt timed out.';
+
       return `Could not verify the plan review receipt: ${errorMessage(error)}`;
     }
   };

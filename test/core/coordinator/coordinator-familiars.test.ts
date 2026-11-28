@@ -667,6 +667,13 @@ test('a verified receipt from the closing native connection reaches the familiar
 
     assert.equal(saved?.status, 'completed');
     assert.equal(saved.report, receipt);
+
+    assert.equal(
+      coordinator.snapshot.items.find(({ title }) =>
+        title?.startsWith('Familiar completed  plan review'),
+      )?.text,
+      receipt,
+    );
   } finally {
     await coordinator.close();
   }
