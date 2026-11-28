@@ -16,6 +16,8 @@ import { fixture } from '../../fixtures/codex-adapter.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { until, within } from '../../fixtures/within.js';
 
+vi.mock('../../../src/core/review/review-files.js', { spy: true });
+
 async function reportedFixture(root?: string) {
   const events: AgentEvent[] = [];
 
@@ -848,6 +850,24 @@ test.each(['normal', 'deadline', 'restart', 'interrupt', 'expiry'])(
       const { report, prototype } = await stageReviewReceipt(f, root);
       const original = prototype.read;
 
+      const native = await vi.importActual<{
+        reviewDirectory: typeof reviewDirectory;
+      }>('../../../src/core/review/review-files.js');
+
+      const lookup = vi
+        .mocked(reviewDirectory)
+        .mockImplementationOnce(async (...args) => {
+          const scope = await native.reviewDirectory(...args);
+
+          return {
+            ...scope,
+            async verify() {
+              await scope.verify();
+              drained.resolve();
+            },
+          };
+        });
+
       const read = vi
         .spyOn(prototype, 'read')
         .mockImplementationOnce(async function (
@@ -855,13 +875,6 @@ test.each(['normal', 'deadline', 'restart', 'interrupt', 'expiry'])(
           ...args: Parameters<FileHandle['read']>
         ) {
           reading.resolve();
-          const close = this.close;
-
-          this.close = async () => {
-            await close.call(this);
-            drained.resolve();
-          };
-
           await release.promise;
 
           return (await Reflect.apply(original, this, args)) as Awaited<
@@ -954,13 +967,20 @@ test.each(['normal', 'deadline', 'restart', 'interrupt', 'expiry'])(
 
         if (timeout) {
           release.resolve();
-          await within(drained.promise, 1500, 'late verification read drained');
+
+          await within(
+            drained.promise,
+            1500,
+            'late verification finished its checkout check',
+          );
+
           await new Promise<void>((resolve) => setImmediate(resolve));
           assert.equal(f.familiarEvents().at(-1)!.status, 'failed');
         }
       } finally {
         release.resolve();
         read.mockRestore();
+        lookup.mockReset();
       }
     } finally {
       await f.session.close();

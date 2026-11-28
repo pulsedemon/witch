@@ -222,11 +222,22 @@ for (const code of [0, 1, undefined]) {
 
     assert.equal(f.familiars().at(-1)!.status, 'running');
 
+    if (code === 1)
+      f.emit({
+        subtype: 'task_updated',
+        task_id: 'review',
+        run_id: '2',
+        patch: {
+          status: 'failed',
+          error: 'The native task reported a failure.',
+        },
+      });
+
     f.emit({
       subtype: 'task_notification',
       task_id: 'review',
       run_id: '2',
-      status: 'completed',
+      status: code === 1 ? 'failed' : 'completed',
       summary:
         code === undefined
           ? 'review'
@@ -243,12 +254,15 @@ for (const code of [0, 1, undefined]) {
       code === 0 ? 'completed' : 'failed',
     );
 
-    assert.equal(
-      f.familiars().at(-1)!.report,
-      code === 0
-        ? report
-        : 'Claude did not confirm a successful zero exit for the plan review command.',
-    );
+    const terminal = f.familiars().at(-1)!.report!;
+
+    if (code === 0) assert.equal(terminal, report);
+    else assert.match(terminal, /did not confirm a successful zero exit/);
+
+    if (code === 1) {
+      assert.match(terminal, /The native task reported a failure/);
+      assert.match(terminal, /exit code 1/);
+    }
   });
 }
 

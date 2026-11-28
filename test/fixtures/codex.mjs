@@ -1114,12 +1114,6 @@ for await (const line of lines) {
             toModel: 'later-model',
           });
 
-        if (mode === 'different-turn-completion' || mode === 'bad-start-reply')
-          notify('turn/started', {
-            threadId: 'native-thread',
-            turn: { id: 'turn-1' },
-          });
-
         if (mode === 'different-turn-completion')
           notify('turn/completed', {
             threadId: 'native-thread',

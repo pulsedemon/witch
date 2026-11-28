@@ -68,16 +68,22 @@ const reviewTurn = z.object({
   threadId: z.string().min(1),
   turn: z.object({
     id: z.string().min(1),
-    status: z
-      .enum(['inProgress', 'completed', 'interrupted', 'failed'])
-      .optional(),
+    status: z.unknown().optional(),
     error: z.unknown().optional(),
   }),
 });
 
+const reviewTurnStatus = z.enum([
+  'inProgress',
+  'completed',
+  'interrupted',
+  'failed',
+]);
+
 export function checkReviewTurn(
   data: unknown,
   method: 'turn/started' | 'turn/completed',
+  reviewedTurn?: string,
 ): void {
   const parsed = reviewTurn.safeParse(data);
 
@@ -87,24 +93,25 @@ export function checkReviewTurn(
     );
 
   const { turn } = parsed.data;
+  const status = reviewTurnStatus.safeParse(turn.status);
+  const starting = method === 'turn/started';
 
-  if (
-    method === 'turn/completed' &&
-    (!turn.status || turn.status === 'inProgress')
-  )
-    throw new Error('Codex did not report a terminal review turn status.');
-
-  if (turn.status === 'completed' && turn.error != null) {
-    const failure = z.object({ message: z.string() }).safeParse(turn.error);
-
+  if (!status.success || starting !== (status.data === 'inProgress'))
     throw new Error(
-      [
-        'Codex reported a native error on a completed review turn.',
-        failure.data?.message,
-      ]
-        .filter(Boolean)
-        .join(' '),
+      `Codex did not report ${starting ? 'an in-progress' : 'a terminal'} review turn status.`,
     );
+
+  const failure =
+    status.data === 'completed' && turn.error != null
+      ? 'Codex reported a native error on a completed review turn.'
+      : !starting && turn.id === reviewedTurn && status.data !== 'completed'
+        ? 'Codex changed the outcome of an already completed review turn.'
+        : undefined;
+
+  if (failure) {
+    const native = z.object({ message: z.string() }).safeParse(turn.error);
+
+    throw new Error([failure, native.data?.message].filter(Boolean).join(' '));
   }
 }
 

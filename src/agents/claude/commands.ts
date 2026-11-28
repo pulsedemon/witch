@@ -118,9 +118,10 @@ export class ClaudeCommands {
             message.run_id === entry.run &&
             message.summary ===
               `Background command "${entry.description}" completed (exit code 0)`,
+          message.summary,
         );
       } else {
-        const { status, is_backgrounded: background } = message.patch;
+        const { status, error, is_backgrounded: background } = message.patch;
 
         if (background && !entry.background) {
           entry.background = true;
@@ -135,7 +136,12 @@ export class ClaudeCommands {
           status === 'failed' ||
           status === 'killed'
         )
-          this.end(entry, status === 'killed' ? 'stopped' : status);
+          this.end(
+            entry,
+            status === 'killed' ? 'stopped' : status,
+            false,
+            error,
+          );
       }
     }
   }
@@ -202,17 +208,31 @@ export class ClaudeCommands {
     entry: Command,
     status: Exclude<TaskStatus, 'running'>,
     zeroExit = false,
+    detail?: string,
   ): void {
-    if (entry.status !== 'running') return;
+    if (entry.status !== 'running') {
+      if (status === 'failed' && detail)
+        for (const familiar of admitted(entry.familiars))
+          familiar.noteExitFailure(detail);
+
+      return;
+    }
 
     entry.status = status;
+
+    const failure = [
+      'Claude did not confirm a successful zero exit for the plan review command.',
+      detail,
+    ]
+      .filter(Boolean)
+      .join('\n');
 
     for (const familiar of admitted(entry.familiars))
       familiar.end(
         familiar.planReview && status === 'completed' && !zeroExit
           ? 'failed'
           : status,
-        'Claude did not confirm a successful zero exit for the plan review command.',
+        failure,
       );
 
     this.publish(entry);

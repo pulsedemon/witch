@@ -104,8 +104,12 @@ type Fault =
   | 'late-message'
   | 'late-turn-start'
   | 'late-turn-status'
+  | 'late-no-start-status'
+  | 'late-unknown-status'
+  | 'late-turn-failure'
   | 'late-empty-thread'
   | 'late-empty-turn'
+  | 'late-empty-message'
   | 'turn-error'
   | 'fractional-id'
   | 'mixed-envelope'
@@ -983,8 +987,15 @@ for (const [fault, reason] of [
   ['late-message', /could not read Codex’s completed agent message/],
   ['late-turn-start', /did not identify the started review thread and turn/],
   ['late-turn-status', /did not report a terminal review turn status/],
+  ['late-no-start-status', /did not report an in-progress review turn status/],
+  ['late-unknown-status', /did not report a terminal review turn status/],
+  [
+    'late-turn-failure',
+    /changed the outcome of an already completed review turn\. Native late failure/,
+  ],
   ['late-empty-thread', /could not read Codex’s completed agent message/],
   ['late-empty-turn', /could not read Codex’s completed agent message/],
+  ['late-empty-message', /could not read Codex’s completed agent message/],
   ['turn-error', /native error on a completed review turn\. turn-error/],
   ['fractional-id', /could not read the Codex RPC message/],
   ['mixed-envelope', /could not read the Codex RPC message/],

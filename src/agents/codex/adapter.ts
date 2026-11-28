@@ -193,8 +193,8 @@ class CodexSession implements AgentSession {
   closed = false;
   /** a turn ends at its own `turn/completed`, which no familiar holds back. */
   readonly replied = false;
-  /** thread settings apply to subsequent turns. */
   readonly takesModel = false;
+  private reviewedTurn?: string;
   private turn?: {
     started: ReturnType<typeof Promise.withResolvers<string>>;
     finished: ReturnType<typeof Promise.withResolvers<TurnResult>>;
@@ -905,7 +905,7 @@ class CodexSession implements AgentSession {
         (message.method === 'turn/started' ||
           message.method === 'turn/completed')
       )
-        checkReviewTurn(params, message.method);
+        checkReviewTurn(params, message.method, this.reviewedTurn);
 
       const diff = this.fileChangeDiff(notification);
       this.commands.receive(notification);
@@ -1472,6 +1472,9 @@ class CodexSession implements AgentSession {
     }
 
     if (turn?.reviewAnswers) turn.completedId = completedTurnId;
+
+    if (status === 'completed' && turn?.reviewAnswers)
+      this.reviewedTurn = completedTurnId;
 
     turn?.finished.resolve({
       status,

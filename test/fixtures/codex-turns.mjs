@@ -1,16 +1,41 @@
 export function exitFamiliar(process, mode, threadId) {
+  const completion = {
+    'late-turn-status': 'inProgress',
+    'late-unknown-status': 'unknown',
+    'late-turn-failure': 'failed',
+  }[mode];
+
   let frame;
 
   if (mode === 'late-envelope') frame = {};
   else if (mode === 'late-turn-start')
     frame = { method: 'turn/started', params: { threadId } };
-  else if (mode === 'late-turn-status')
+  else if (mode === 'late-no-start-status')
+    frame = {
+      method: 'turn/started',
+      params: { threadId, turn: { id: 'turn-1' } },
+    };
+  else if (completion)
     frame = {
       method: 'turn/completed',
-      params: { threadId, turn: { id: 'turn-1', status: 'inProgress' } },
+      params: {
+        threadId,
+        turn: {
+          id: 'turn-1',
+          status: completion,
+          ...(completion === 'failed' && {
+            error: { message: 'Native late failure.' },
+          }),
+        },
+      },
     };
   else if (
-    ['late-message', 'late-empty-thread', 'late-empty-turn'].includes(mode)
+    [
+      'late-message',
+      'late-empty-thread',
+      'late-empty-turn',
+      'late-empty-message',
+    ].includes(mode)
   )
     frame = {
       method: 'item/completed',
@@ -19,7 +44,7 @@ export function exitFamiliar(process, mode, threadId) {
         turnId: mode === 'late-empty-turn' ? '' : 'turn-1',
         item: {
           type: 'agentMessage',
-          id: 'late',
+          id: mode === 'late-empty-message' ? '' : 'late',
           phase: 'final_answer',
           ...(mode !== 'late-message' && { text: 'A later answer.' }),
         },
@@ -35,6 +60,12 @@ export function reviewEnvelope(mode, threadId) {
   if (mode === 'bad-envelope') return {};
 
   if (mode === 'fractional-id') return { id: 1.5, result: null };
+
+  if (mode === 'different-turn-completion' || mode === 'bad-start-reply')
+    return {
+      method: 'turn/started',
+      params: { threadId, turn: { id: 'turn-1', status: 'inProgress' } },
+    };
 
   if (mode === 'mixed-envelope' || mode === 'mixed-error')
     return {

@@ -285,6 +285,22 @@ export class FamiliarRun {
     return this.verification;
   }
 
+  noteExitFailure(detail: string): void {
+    if (
+      !this.planReview ||
+      this.subagent.status !== 'failed' ||
+      this.subagent.report?.includes(detail)
+    )
+      return;
+
+    this.subagent = {
+      ...this.subagent,
+      report: [this.subagent.report, detail].filter(Boolean).join('\n'),
+    };
+
+    this.emit({ type: 'subagent', subagent: this.subagent });
+  }
+
   failPendingVerification(
     report = 'The native session closed before the plan review receipt could be verified.',
   ): void {
