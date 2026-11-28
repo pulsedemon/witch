@@ -145,7 +145,12 @@ export async function checkTargets(
         let content: string;
 
         if ('revision' in target) {
-          const read = await show(cwd, target.revision, target.path, signal);
+          const read = await show(
+            repository.root,
+            target.revision,
+            target.path,
+            signal,
+          );
 
           if (!read) continue;
 
@@ -457,11 +462,17 @@ function resolveLink(
       target,
     );
 
-  if (blob)
-    return repository.slug?.toLowerCase() ===
-      `${blob[1]}/${blob[2]}`.toLowerCase()
-      ? { revision: blob[3]!, path: decode(blob[4]!) }
-      : undefined;
+  if (blob) {
+    const [, owner, repo, revision, path] = blob;
+
+    if (
+      revision!.startsWith('-') ||
+      repository.slug?.toLowerCase() !== `${owner}/${repo}`.toLowerCase()
+    )
+      return;
+
+    return { revision: revision!, path: decode(path!) };
+  }
 
   if (/^[a-z][\w+.-]*:|^\/\//i.test(target)) return;
 
@@ -841,7 +852,9 @@ async function repositoryOf(
 ): Promise<Repository> {
   const [root, origin] = await Promise.all([
     knownRoot ?? reviewRoot(cwd, signal),
-    repositoryValue(gitIn(cwd, signal)('remote', 'get-url', 'origin')),
+    repositoryValue(
+      gitIn(knownRoot ?? cwd, signal)('remote', 'get-url', 'origin'),
+    ),
   ]);
 
   const match =
@@ -853,7 +866,7 @@ async function repositoryOf(
   };
 }
 
-/** missing paths produce a finding. unavailable revisions are skipped; failed command bounds stop the check. */
+/** missing paths produce a finding. an unavailable revision has no local content to check. */
 async function show(
   cwd: string,
   revision: string,
@@ -864,22 +877,42 @@ async function show(
     const { stdout } = await runCommand(
       'git',
       ['show', '--end-of-options', `${revision}:${path}`],
-      { cwd, signal, timeout: 60_000, maxBuffer: 64 * 1024 * 1024 },
+      {
+        cwd,
+        signal,
+        timeout: 60_000,
+        maxBuffer: 64 * 1024 * 1024,
+        env: { ...process.env, LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0' },
+      },
     );
 
     return { text: stdout };
   } catch (error) {
     signal?.throwIfAborted();
-    const failure = error as { killed?: boolean; code?: unknown };
 
-    if (failure.killed || failure.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')
-      throw error;
+    const { code, killed, stderr } = error as {
+      code?: unknown;
+      killed?: boolean;
+      stderr?: unknown;
+    };
 
-    return /does not exist in|exists on disk, but not in/.test(
-      String((error as { stderr?: unknown }).stderr ?? ''),
-    )
-      ? { missing: true }
-      : undefined;
+    if (!killed && code === 128 && typeof stderr === 'string') {
+      if (
+        /^fatal: path .* (?:does not exist in|exists on disk, but not in) /m.test(
+          stderr,
+        )
+      )
+        return { missing: true };
+
+      if (
+        /^fatal: (?:invalid object name |ambiguous argument .*: unknown revision or path )/m.test(
+          stderr,
+        )
+      )
+        return undefined;
+    }
+
+    throw error;
   }
 }
 

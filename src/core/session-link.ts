@@ -78,7 +78,7 @@ interface LinkHost {
 /** the open conversation's native session: connecting it, closing it and taking in its events. */
 export class SessionLink {
   private connected?: AgentSession;
-  private connection?: object;
+  private connection?: { receipts: Set<string> };
   private aborter?: AbortController;
   private compactions = 0;
   private readonly compactedListeners = new Set<() => void>();
@@ -236,7 +236,7 @@ export class SessionLink {
       quiesced: !!restoreAdmission,
     });
 
-    const connection = (this.connection = {});
+    const connection = (this.connection = { receipts: new Set<string>() });
     await this.coordination?.activate(conversation, scope.project);
     this.aborter = new AbortController();
 
@@ -299,6 +299,17 @@ export class SessionLink {
           )
             return;
 
+          if (event.type === 'subagent') {
+            if (event.verifyingReceipt) {
+              connection.receipts.add(event.subagent.id);
+
+              return;
+            }
+
+            if (event.subagent.status !== 'running')
+              connection.receipts.delete(event.subagent.id);
+          }
+
           if (!files.closed)
             this.receive(conversation, agent, event, tools, commands, files);
         },
@@ -359,7 +370,20 @@ export class SessionLink {
 
     const conversationId = this.host.record()?.id;
     const session = this.connected;
+    const receipts = this.connection?.receipts;
     this.connected = undefined;
+    const keep = (id: string) => this.reviewers.owns(id) || !!receipts?.has(id);
+    const ended = this.ended(keep);
+    const snapshot = this.host.snapshot();
+
+    this.host.publish({
+      ...ended,
+      skills: [],
+      subagents: snapshot.subagents.filter(({ id }) => keep(id)),
+      requests: keepQuestions
+        ? snapshot.requests.filter((request) => request.replyAsPrompt)
+        : [],
+    });
 
     try {
       await session?.close(stop);
@@ -371,18 +395,14 @@ export class SessionLink {
       await this.host.save();
     } finally {
       this.connection = undefined;
-      const ended = this.ended();
-      const snapshot = this.host.snapshot();
+
+      if (receipts?.size) this.ended();
 
       this.host.publish({
-        ...ended,
-        skills: [],
-        subagents: snapshot.subagents.filter(({ id }) =>
-          this.reviewers.owns(id),
-        ),
-        requests: keepQuestions
-          ? snapshot.requests.filter((request) => request.replyAsPrompt)
-          : [],
+        subagents: this.host
+          .snapshot()
+          .subagents.filter(({ id }) => this.reviewers.owns(id)),
+        ...(!keepQuestions && { requests: [] }),
       });
 
       if (conversationId)
@@ -392,11 +412,10 @@ export class SessionLink {
     }
   }
 
-  private ended(): Pick<
-    Snapshot,
-    'native' | 'nativeRunning' | 'nativeCompacting' | 'usage'
-  > {
-    const events = stoppedActivity(this.host.snapshot(), this.reviewers.owns);
+  private ended(
+    keep = this.reviewers.owns,
+  ): Pick<Snapshot, 'native' | 'nativeRunning' | 'nativeCompacting' | 'usage'> {
+    const events = stoppedActivity(this.host.snapshot(), keep);
     const record = this.host.record();
     const handoff = record?.handoff;
 

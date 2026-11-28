@@ -812,83 +812,93 @@ for (const [status, exitCode] of [
     }
   });
 
-test('a confirmed Codex exit settles its staged receipt before publishing connection closure', async () => {
-  const root = await scratch('witch-review-shutdown-');
-  const f = await reportedFixture(root);
-  const reading = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
-
-  try {
-    await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
-      f.output(f.marker),
-    );
-
-    assert.equal(
-      (await f.register('claude', true)).kind,
-      'familiar-registered',
-    );
-
-    const { report, prototype } = await stageReviewReceipt(f, root);
-    const original = prototype.read;
-
-    const read = vi
-      .spyOn(prototype, 'read')
-      .mockImplementationOnce(async function (
-        this: FileHandle,
-        ...args: Parameters<FileHandle['read']>
-      ) {
-        reading.resolve();
-        await release.promise;
-
-        return (await Reflect.apply(original, this, args)) as Awaited<
-          ReturnType<FileHandle['read']>
-        >;
-      });
+test.each([false, true])(
+  'a confirmed Codex exit settles its receipt before connection closure (deadline expired: %s)',
+  async (timeout) => {
+    const root = await scratch('witch-review-shutdown-');
+    const f = await reportedFixture(root);
+    const reading = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
 
     try {
-      await f.emit({
-        method: 'item/completed',
-        params: {
-          ...f.params,
-          item: { ...f.item, status: 'completed', exitCode: 0 },
-        },
-      });
-
-      await within(reading.promise, 1500, 'host receipt read');
-      const closed = once(f.child, 'close');
-      assert.equal(f.child.kill(), true);
-      await closed;
-      assert.equal(f.familiarEvents().at(-1)!.status, 'running');
+      await f.emit(
+        { method: 'item/started', params: { ...f.params, item: f.item } },
+        f.output(f.marker),
+      );
 
       assert.equal(
-        f.events.some(({ type }) => type === 'closed'),
-        false,
+        (await f.register('claude', true)).kind,
+        'familiar-registered',
       );
 
-      release.resolve();
+      const { report, prototype } = await stageReviewReceipt(f, root);
+      const original = prototype.read;
 
-      await until('native connection close', () =>
-        f.events.some(({ type }) => type === 'closed'),
-      );
+      const read = vi
+        .spyOn(prototype, 'read')
+        .mockImplementationOnce(async function (
+          this: FileHandle,
+          ...args: Parameters<FileHandle['read']>
+        ) {
+          reading.resolve();
+          await release.promise;
 
-      const verified = f.events.findIndex(
-        (event) =>
-          event.type === 'subagent' &&
-          event.subagent.status === 'completed' &&
-          event.subagent.report === report,
-      );
+          return (await Reflect.apply(original, this, args)) as Awaited<
+            ReturnType<FileHandle['read']>
+          >;
+        });
 
-      const closure = f.events.findIndex(({ type }) => type === 'closed');
-      assert.ok(verified >= 0 && verified < closure);
+      try {
+        await f.emit({
+          method: 'item/completed',
+          params: {
+            ...f.params,
+            item: { ...f.item, status: 'completed', exitCode: 0 },
+          },
+        });
+
+        await within(reading.promise, 1500, 'host receipt read');
+        const closed = once(f.child, 'close');
+        assert.equal(f.child.kill(), true);
+        await closed;
+        assert.equal(f.familiarEvents().at(-1)!.status, 'running');
+
+        assert.equal(
+          f.events.some(({ type }) => type === 'closed'),
+          false,
+        );
+
+        if (timeout)
+          await f.session.close({ deadline: performance.now() + 300 });
+        else release.resolve();
+
+        await until('native connection close', () =>
+          f.events.some(({ type }) => type === 'closed'),
+        );
+
+        const terminal = f.events.findIndex(
+          (event) =>
+            event.type === 'subagent' &&
+            (timeout
+              ? event.subagent.status === 'failed' &&
+                event.subagent.report?.includes(
+                  'before the plan review receipt could be verified',
+                )
+              : event.subagent.status === 'completed' &&
+                event.subagent.report === report),
+        );
+
+        const closure = f.events.findIndex(({ type }) => type === 'closed');
+        assert.ok(terminal >= 0 && terminal < closure);
+      } finally {
+        release.resolve();
+        read.mockRestore();
+      }
     } finally {
-      release.resolve();
-      read.mockRestore();
+      await f.session.close();
     }
-  } finally {
-    await f.session.close();
-  }
-});
+  },
+);
 
 test('a relayed marker cannot register a plan review under the outer command', async () => {
   const f = await reportedFixture();

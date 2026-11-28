@@ -202,7 +202,7 @@ test('a familiar request fails the reviewer', async (t) => {
 
   assert.notEqual(result!.code, 0);
   assert.equal(result!.status, 'failed');
-  assert.match(result!.report, /runs read-only and cannot ask for anything/);
+  assert.match(result!.report, /reviewer cannot request input/);
 });
 
 test('a Witch-launched Codex reviewer refuses a writable native policy before dispatch', async (t) => {
@@ -249,6 +249,41 @@ test('a Witch-launched Codex reviewer reports the model that finished its answer
     vi.unstubAllEnvs();
   }
 });
+
+for (const [runtime, fault, reason] of [
+  ['codex', 'bad-final', /could not read Codex’s completed agent message/],
+  ['codex', 'question', /reviewer cannot request input/],
+  [
+    'codex',
+    'missing-profile',
+    /did not confirm the required read-only review profile/,
+  ],
+  ['claude', 'claude-unreported-model', /ran on an unreported model/],
+  ['claude', 'claude-denied', /Permission denied:/],
+] as const)
+  test(`a Witch-launched ${runtime} reviewer refuses ${fault}`, async (t) => {
+    const { coordinator, root, reviewer } = await setup(t.onTestFinished);
+    const routed = await reviewer(`review-${fault}`, runtime, fault);
+    await writeFile(join(routed.directory, 'review-mode'), fault);
+    await writeFile(join(routed.directory, 'review-reply.txt'), 'Reviewed.');
+
+    if (runtime === 'codex')
+      vi.stubEnv('WITCH_CODEX_FAMILIAR_FIXTURE', 'plan-review');
+
+    try {
+      const [result] = await coordinator.reviewers.run({
+        cwd: root,
+        reviewers: [routed],
+        signal: new AbortController().signal,
+      });
+
+      assert.notEqual(result!.code, 0);
+      assert.equal(result!.status, 'failed');
+      assert.match(result!.report, reason);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 
 test('a reviewer that cannot spawn ends the run with its launch error', async () => {
   const root = await scratch('witch-reviewers-');

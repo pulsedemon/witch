@@ -132,7 +132,7 @@ export async function runClaudeFamiliar(
   });
 
   try {
-    const { reviewScope } = await registerFamiliar(
+    const { reviewScope, readOnlyReview } = await registerFamiliar(
       binding,
       run,
       name,
@@ -142,6 +142,7 @@ export async function runClaudeFamiliar(
     );
 
     registered = true;
+    const reviewing = !!review || readOnlyReview === true;
 
     const attempt = review
       ? await review.openReport(reportFile, reviewScope)
@@ -158,13 +159,15 @@ export async function runClaudeFamiliar(
     const task = new ClaudeTask(
       cwd,
       (progress) => reports.push(progress),
-      !!review,
+      reviewing,
     );
 
     activeTask = task;
     const claude = nativeExecutable('claude');
 
     if (!claude) throw new Error('Native executable not found: claude');
+
+    await prepared?.verifyDirectory();
 
     child = nativeLaunch(claude, (executable) =>
       spawn(executable, argv, {
@@ -236,32 +239,33 @@ export async function runClaudeFamiliar(
 
     let terminal = closed(stopped ?? (reports.error ? null : signal));
     let receiptAvailable = !!file;
+    const result = reviewing ? task.latestAnswer : undefined;
+    const answer = reviewing ? (result?.text ?? '') : task.answer;
 
-    if (review) {
-      const result = task.latestAnswer;
-      let progress = terminal;
-
-      if (terminal.status === 'completed') {
-        const reason = task.permissionDenials.length
-          ? task.permissionDenials.join('\n')
-          : !result
-            ? 'Claude exited before the final plan review turn returned a result.'
+    if (reviewing && terminal.status === 'completed') {
+      const reason = task.permissionDenials.length
+        ? task.permissionDenials.join('\n')
+        : !result
+          ? 'Claude exited before the final review turn returned a result.'
+          : !result.model
+            ? 'Claude ran on an unreported model.'
             : undefined;
 
-        progress = {
-          ...terminal,
-          model: result?.model,
-          ...(reason && { status: 'failed', report: reason }),
-          exhausted: task.pendingExhaustion,
-        };
-      }
+      terminal = {
+        ...terminal,
+        model: result?.model,
+        ...(reason && { status: 'failed', report: reason }),
+        exhausted: task.pendingExhaustion,
+      };
+    }
 
+    if (review) {
       const settled = await settlePlanReview(
         file,
         reportFile,
         review,
-        progress,
-        result?.text ?? '',
+        terminal,
+        answer,
         () => !!stopped,
         reports,
       );
@@ -269,14 +273,14 @@ export async function runClaudeFamiliar(
       terminal = settled;
       receiptAvailable = settled.receiptAvailable;
     } else {
-      await saveFinalReport(file!, terminal, task.answer);
+      await saveFinalReport(file!, terminal, answer);
 
       try {
         await reports.finish(terminal);
       } catch (error) {
         task.failed(errorMessage(error));
         terminal = closed(stopped ?? null);
-        await saveFinalReport(file!, terminal, task.answer);
+        await saveFinalReport(file!, terminal, answer);
       }
     }
 

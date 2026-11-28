@@ -839,7 +839,7 @@ class ClaudeSession implements AgentSession {
       if (!(error instanceof NativeStopTimeout)) throw error;
 
       this.reportStopTimeout();
-      void this.commands.stop();
+      this.commands.failPendingVerifications();
       this.requests.cancel();
       this.input.close();
       this.query.close();

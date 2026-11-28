@@ -74,6 +74,9 @@ test('mechanical checks retain the admitted checkout root after it moves', async
 test.each([
   ['timeout', { killed: true }],
   ['output limit', { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' }],
+  ['signal', { code: null, signal: 'SIGTERM', killed: false }],
+  ['spawn failure', { code: 'EACCES' }],
+  ['cleanup failure', {}],
 ] as const)(
   'a blob lookup %s reaches the mechanical review caller',
   async (name, code) => {
@@ -304,42 +307,65 @@ test('reviewers share one staged copy for targets with the same text', async () 
   );
 });
 
-test('cancellation closes the target being read and skips the next target', async () => {
+test.each(['during a read', 'before the next read'])(
+  'cancellation %s closes the target and skips the next one',
+  async (when) => {
+    const root = await realpath(await scratch('witch-review-'));
+    const path = join(root, 'first.md');
+    await writeFile(path, 'first');
+    const next = join(root, 'second.md');
+    await writeFile(next, 'second');
+    const probe = await open(path);
+    const prototype = Object.getPrototypeOf(probe) as NativeFiles.FileHandle;
+    await probe.close();
+    const abort = new AbortController();
+    const fault = new Error('Stop while reading the target');
+    let descriptor: (() => number) | undefined;
+    const resolve = vi.mocked(realpath);
+    resolve.mockClear();
+
+    const spy = vi
+      .spyOn(prototype, 'readFile')
+      .mockImplementationOnce(async function (
+        this: NativeFiles.FileHandle,
+        options,
+      ) {
+        assert.ok(options && typeof options === 'object');
+        assert.equal(options.signal, abort.signal);
+        descriptor = () => this.fd;
+        abort.abort(fault);
+
+        if (when === 'during a read') options.signal.throwIfAborted();
+
+        return Buffer.from('first');
+      });
+
+    try {
+      await assert.rejects(
+        snapshotTargets(root, ['first.md', 'second.md'], [root], abort.signal),
+        fault,
+      );
+
+      assert.equal(descriptor?.(), -1);
+
+      assert.equal(
+        resolve.mock.calls.some(([path]) => path === next),
+        false,
+      );
+    } finally {
+      spy.mockRestore();
+    }
+  },
+);
+
+test('target capture refuses malformed UTF-8 instead of changing its bytes', async () => {
   const root = await realpath(await scratch('witch-review-'));
-  const path = join(root, 'first.md');
-  await writeFile(path, 'first');
-  const probe = await open(path);
-  const prototype = Object.getPrototypeOf(probe) as NativeFiles.FileHandle;
-  await probe.close();
-  const abort = new AbortController();
-  const fault = new Error('Stop while reading the target');
-  let descriptor: (() => number) | undefined;
+  await writeFile(join(root, 'plan.md'), Buffer.from([0xff]));
 
-  const spy = vi
-    .spyOn(prototype, 'readFile')
-    .mockImplementationOnce(async function (
-      this: NativeFiles.FileHandle,
-      options,
-    ) {
-      assert.ok(options && typeof options === 'object');
-      assert.equal(options.signal, abort.signal);
-      descriptor = () => this.fd;
-      abort.abort(fault);
-      options.signal.throwIfAborted();
-
-      return '';
-    });
-
-  try {
-    await assert.rejects(
-      snapshotTargets(root, ['first.md', 'unread.md'], [root], abort.signal),
-      fault,
-    );
-
-    assert.equal(descriptor?.(), -1);
-  } finally {
-    spy.mockRestore();
-  }
+  await assert.rejects(
+    snapshotTargets(root, ['plan.md'], [root]),
+    /Review target must use UTF-8/,
+  );
 });
 
 test('a reviewer dispatch failure removes its staged target', async () => {

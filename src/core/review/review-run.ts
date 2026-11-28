@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdtemp, realpath, writeFile } from 'node:fs/promises';
+import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { errorMessage } from '../../errors.js';
@@ -8,6 +8,7 @@ import type { SessionCoordination } from '../coordination/coordination.js';
 import {
   insideDirectory,
   openReviewFile,
+  reviewDirectory,
   ReviewInputError,
   snapshotTargets,
   withTargetSnapshots,
@@ -168,7 +169,7 @@ async function runReview(
   host: ReviewHost,
 ): Promise<ReviewOutcome | undefined> {
   const { conversation, coordination, signal } = host;
-  const { cwd } = conversation;
+  const { cwd: requestedDirectory } = conversation;
   const router = coordination?.router;
 
   if (!coordination || !router) {
@@ -188,13 +189,16 @@ async function runReview(
     ),
   );
 
-  if (!named.length) {
+  if (!named.some(Boolean)) {
     host.notice('Use /review <files>.');
 
     return;
   }
 
-  const root = await realpath(await reviewRoot(cwd, signal));
+  const directoryAtStart = await reviewDirectory(requestedDirectory);
+  const cwd = directoryAtStart.path;
+  const checkout = await reviewDirectory(await reviewRoot(cwd, signal));
+  const root = checkout.path;
   const roots = [root];
   const files = await reviewTargets(named, cwd, roots, signal);
 
@@ -224,10 +228,30 @@ async function runReview(
 
   const directory = await mkdtemp(join(tmpdir(), 'review-'));
   const run = randomBytes(4).toString('hex');
-  const read = () => snapshotTargets(cwd, files, roots, signal);
 
-  const check = (snapshot: Awaited<ReturnType<typeof read>>) =>
-    checkTargets(cwd, snapshot, { root, signal });
+  const verifyDirectories = async () => {
+    await directoryAtStart.verify();
+
+    if (root !== cwd) await checkout.verify();
+
+    signal.throwIfAborted();
+  };
+
+  const read = async () => {
+    await verifyDirectories();
+    const snapshot = await snapshotTargets(cwd, files, roots, signal);
+    await verifyDirectories();
+
+    return snapshot;
+  };
+
+  const check = async (snapshot: Awaited<ReturnType<typeof read>>) => {
+    await verifyDirectories();
+    const failures = await checkTargets(cwd, snapshot, { root, signal });
+    await verifyDirectories();
+
+    return failures;
+  };
 
   const same = (a: Texts, b: Texts) =>
     files.every((file) => a[file] === b[file]);
@@ -383,7 +407,7 @@ async function runReview(
           { signal },
         );
 
-        signal.throwIfAborted();
+        await verifyDirectories();
 
         return host.reviewers.run({ cwd, reviewers, signal });
       },

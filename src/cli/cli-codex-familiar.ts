@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { open, realpath } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CodexAdapter } from '../agents/codex/adapter.js';
 import { nativeExecutable } from '../agents/executable.js';
@@ -84,6 +85,7 @@ export async function runCodexFamiliar(
   let session: AgentSession | undefined;
   let closing: Promise<void> | undefined;
   let stopped = false;
+  let readOnlyReview = !!review;
   let ending = false;
   let failure: string | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -212,7 +214,11 @@ export async function runCodexFamiliar(
     else if (event.type === 'tool' && !event.done && !event.append) {
       tools.add(event.id);
       progress = { ...progress, tools: tools.size, activity: event.title };
-    } else if (event.type === 'notice' && event.protocolError && review) {
+    } else if (
+      event.type === 'notice' &&
+      event.protocolError &&
+      readOnlyReview
+    ) {
       fail(new Error(event.text));
 
       return;
@@ -231,7 +237,7 @@ export async function runCodexFamiliar(
 
       progress = { ...progress, spells };
     } else if (event.type === 'request') {
-      if (review) fail(new Error('A plan reviewer cannot request input.'));
+      if (readOnlyReview) fail(new Error('A reviewer cannot request input.'));
       else request(event.request);
 
       return;
@@ -283,7 +289,7 @@ export async function runCodexFamiliar(
     );
 
     registered = true;
-    const readOnlyReview = !!review || registration.readOnlyReview === true;
+    readOnlyReview ||= registration.readOnlyReview === true;
 
     const attempt = review
       ? await review.openReport(reportFile, registration.reviewScope)
@@ -355,14 +361,18 @@ export async function runCodexFamiliar(
       return child;
     });
 
+    const reviewMailbox = readOnlyReview
+      ? dirname(await realpath(binding.directory))
+      : undefined;
+
+    await prepared?.verifyDirectory();
+
     session = await adapter.connect({
       executable: codex,
       cwd: prepared?.cwd ?? process.cwd(),
       memoryDirectories: [],
       withoutMcp: lean,
-      ...(readOnlyReview && {
-        reviewMailbox: await realpath(binding.directory),
-      }),
+      reviewMailbox,
       signal: abort.signal,
       onEvent: receive,
       onProcess: async () => {},
@@ -371,13 +381,14 @@ export async function runCodexFamiliar(
     if (stopped || failure)
       throw new Error(failure ?? 'Codex familiar stopped before its turn.');
 
-    if (!review) {
+    if (!readOnlyReview) {
       waiting = 'the spell listing';
       // only to recognize the spells it casts, so a failed listing costs only that
       await session.skills().catch(() => {});
     }
 
     clearTimeout(startup);
+    await prepared?.verifyDirectory();
 
     for (;;) {
       const result = await session.send(prompt);
@@ -389,8 +400,12 @@ export async function runCodexFamiliar(
         answer = result.reviewAnswer?.text ?? '';
         answerModel = result.reviewAnswer?.model;
 
-        if (status === 'completed' && !answer)
-          failure ??= 'Codex completed without a final answer.';
+        if (status === 'completed') {
+          if (!answer) failure ??= 'Codex completed without a final answer.';
+          else if (!answerModel)
+            failure ??=
+              'Codex did not identify the model that returned the review.';
+        }
 
         break;
       }
@@ -466,7 +481,7 @@ export async function runCodexFamiliar(
       ...progress,
       status,
       report,
-      ...(answerModel && { model: answerModel }),
+      ...(readOnlyReview && answer && { model: answerModel }),
       // codex names no limit, so routing holds the whole runtime
       ...(exhausted && status === 'failed' && { exhausted: {} }),
     };

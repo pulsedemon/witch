@@ -77,7 +77,7 @@ const result = {
       : [],
 };
 
-if (existsSync('review-reply.txt') && mode !== 'claude-unreported-model')
+if (mode !== 'claude-unreported-model')
   emit({
     type: 'assistant',
     ...(mode !== 'claude-missing-answer-id' && { session_id }),

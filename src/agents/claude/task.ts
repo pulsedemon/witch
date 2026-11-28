@@ -170,7 +170,7 @@ export class ClaudeTask {
             this.turn,
           );
 
-        this.open = true;
+        if (event?.rate_limit_info.status === 'rejected') this.open = true;
       } else if (message.type === 'assistant') {
         this.open = true;
 
@@ -267,7 +267,7 @@ export class ClaudeTask {
     return this.final?.text ?? '';
   }
 
-  /** plan review uses the latest result, including an empty result, once its turn closes. */
+  /** review uses the latest successful result once its turn closes, even if it is empty. */
   get latestAnswer() {
     return this.open ? undefined : this.latest;
   }

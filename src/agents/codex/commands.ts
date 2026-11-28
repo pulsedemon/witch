@@ -67,7 +67,7 @@ export class CodexCommands {
   private readonly entries = new Map<string, Command>();
   private stopped = false;
   private closing = false;
-  private finalizing?: Promise<void>;
+  private finalizing?: ReturnType<typeof pendingFamiliarVerifications>;
 
   constructor(
     private readonly rpc: JsonRpc,
@@ -273,7 +273,7 @@ export class CodexCommands {
   }
 
   stop(): Promise<void> | undefined {
-    if (this.stopped) return this.finalizing;
+    if (this.stopped) return this.finalizing?.done;
 
     this.stopped = true;
     this.finalizing = pendingFamiliarVerifications(this.entries.values());
@@ -292,7 +292,12 @@ export class CodexCommands {
 
     this.entries.clear();
 
-    return this.finalizing;
+    return this.finalizing?.done;
+  }
+
+  failPendingVerifications(): void {
+    void this.stop();
+    this.finalizing?.fail();
   }
 
   /**

@@ -12,6 +12,7 @@ import {
   insideDirectory,
   openReviewFile,
   readBytes,
+  reviewDirectory,
   verifyReviewReceipt,
 } from '../core/review/review-files.js';
 import type { ReviewReceiptFile } from '../core/review/review-files.js';
@@ -24,10 +25,20 @@ const digest = (bytes: Buffer) =>
 
 const inputLimit = 2 * 1024 * 1024;
 
-async function readInput(path: string, roots: readonly string[]) {
-  const { file, size } = await openReviewFile(path, roots);
+async function readInput(
+  path: string,
+  roots: readonly string[],
+  control: string,
+) {
+  const opened = await openReviewFile(path, roots);
+  const { file, size } = opened;
 
   try {
+    if (insideDirectory(control, opened.path))
+      throw new Error(
+        `Plan review inputs must be outside Witch control: ${path}`,
+      );
+
     if (size > inputLimit)
       throw new Error(`Plan review inputs must fit within 2 MiB: ${path}`);
 
@@ -48,9 +59,11 @@ export function createPlanReview(
   mailbox: string,
 ) {
   let scratch: string;
+  let control: string;
   let planSha256: string | null = null;
   let roots: string[] = [];
   let lines = 0;
+  let directory: Awaited<ReturnType<typeof reviewDirectory>> | undefined;
   const file = basename(input.plan);
 
   return {
@@ -66,11 +79,15 @@ export function createPlanReview(
           'Plan review requires the bound Witch familiar mailbox.',
         );
 
+      control = dirname(resolved);
       const destination = join(await realpath(dirname(path)), basename(path));
 
-      if (!insideDirectory(scratch, destination))
+      if (
+        !insideDirectory(scratch, destination) ||
+        insideDirectory(control, destination)
+      )
         throw new Error(
-          `The plan review receipt must be in session scratch: ${path}`,
+          `The plan review receipt must be in session scratch outside Witch control: ${path}`,
         );
 
       const file = await openWithoutSymlinks(
@@ -86,8 +103,12 @@ export function createPlanReview(
     },
     async draftError() {
       try {
-        if (digest(await readInput(input.plan, roots)) !== planSha256)
+        await directory?.verify();
+
+        if (digest(await readInput(input.plan, roots, control)) !== planSha256)
           return 'The plan draft changed during review.';
+
+        await directory?.verify();
       } catch (error) {
         return `Could not reread the plan draft: ${errorMessage(error)}`;
       }
@@ -129,10 +150,13 @@ export function createPlanReview(
   } as const;
 
   async function prepare(scope: ReviewScope, signal?: AbortSignal) {
-    const [cwd, caller] = await Promise.all([
-      realpath(scope.cwd),
+    const [admitted, caller] = await Promise.all([
+      reviewDirectory(scope.cwd),
       realpath(process.cwd()),
     ]);
+
+    const cwd = admitted.path;
+    directory = admitted;
 
     if (cwd !== scope.cwd)
       throw new Error(
@@ -149,20 +173,20 @@ export function createPlanReview(
         (checkout !== cwd && !insideDirectory(checkout, cwd))
       )
         throw new Error(
-          'Launch the plan review from its admitted session directory or its checkout.',
+          'Launch the plan review from its admitted session directory or a descendant in the same checkout.',
         );
     }
 
     roots = [cwd, scratch];
-    const draft = await readInput(input.plan, roots);
+    const draft = await readInput(input.plan, roots, control);
     planSha256 = digest(draft);
-    const context = await readInput(input.brief, roots);
+    const context = await readInput(input.brief, roots, control);
 
     if (!isUtf8(draft) || !isUtf8(context))
       throw new Error('The plan draft and brief must use UTF-8.');
 
     const text = draft.toString('utf8');
-    lines = text.split('\n').length - Number(text.endsWith('\n'));
+    lines = text ? text.split('\n').length - Number(text.endsWith('\n')) : 0;
 
     const prompt = [
       `Review the complete frozen plan below. Refer to it as ${JSON.stringify(file)} and cite its draft line numbers.`,
@@ -177,7 +201,7 @@ export function createPlanReview(
       text,
     ].join('\n');
 
-    return { cwd, prompt };
+    return { cwd, prompt, verifyDirectory: admitted.verify };
   }
 
   function reviewFindings(actual: string | undefined, answer: string) {

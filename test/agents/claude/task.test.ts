@@ -404,6 +404,35 @@ const failure = {
   permission_denials: [],
 };
 
+test.each(['allowed', 'allowed_warning'])(
+  'a Claude %s advisory leaves the completed review answer intact',
+  (status) => {
+    const task = new ClaudeTask('/work', () => {}, true);
+    task.message(init);
+
+    task.message({
+      type: 'assistant',
+      session_id: 'review',
+      message: {
+        model: 'observed',
+        content: [{ type: 'text', text: success.result }],
+      },
+    });
+
+    task.message(success);
+
+    task.message({
+      ...rejected,
+      rate_limit_info: { ...rejected.rate_limit_info, status },
+    });
+
+    assert.deepEqual(task.latestAnswer, {
+      text: success.result,
+      model: 'observed',
+    });
+  },
+);
+
 test('a rejected rate limit before a failed result or a dying CLI reports the usage refusal, and overage, a success or a stop do not', () => {
   const close = (
     frames: object[],

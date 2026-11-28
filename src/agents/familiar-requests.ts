@@ -107,6 +107,7 @@ export class FamiliarRun {
   private endedAt?: number;
   private progressClosed = false;
   private verification?: Promise<void>;
+  private cancelVerification?: () => void;
   readonly planReview: boolean;
   /** a plan review can be acknowledged before the carrying command's exit confirms it. */
   private completion?: {
@@ -164,8 +165,9 @@ export class FamiliarRun {
     )
       throw new Error('The familiar run has already ended.');
 
+    const { receiptFile, ...progress } = action.progress;
+
     if (stagesCompletion) {
-      const { receiptFile, ...progress } = action.progress;
       const report = progress.report;
       const receipt = readCompletedReceipt(report);
 
@@ -192,7 +194,7 @@ export class FamiliarRun {
     if (stagesCompletion) return { kind: 'familiar-updated' };
 
     this.completion = undefined;
-    this.subagent = { ...this.subagent, ...action.progress };
+    this.subagent = { ...this.subagent, ...progress };
 
     if (this.subagent.status !== 'running') {
       this.progressClosed = true;
@@ -216,12 +218,32 @@ export class FamiliarRun {
 
     if (completed) {
       this.progressClosed = true;
+      const cancelled = Promise.withResolvers<void>();
 
-      this.verification = this.confirm(
-        completed.progress,
-        completed.receipt,
-      ).finally(() => {
+      this.cancelVerification = () => {
+        this.subagent = {
+          ...this.subagent,
+          status: 'failed',
+          report:
+            'The native session closed before the plan review receipt could be verified.',
+        };
+
+        cancelled.resolve();
+        this.emit({ type: 'subagent', subagent: this.subagent });
+      };
+
+      this.verification = Promise.race([
+        this.confirm(completed.progress, completed.receipt),
+        cancelled.promise,
+      ]).finally(() => {
         this.verification = undefined;
+        this.cancelVerification = undefined;
+      });
+
+      this.emit({
+        type: 'subagent',
+        subagent: this.subagent,
+        verifyingReceipt: true,
       });
 
       return;
@@ -237,6 +259,10 @@ export class FamiliarRun {
 
   get pendingVerification(): Promise<void> | undefined {
     return this.verification;
+  }
+
+  failPendingVerification(): void {
+    if (this.subagent.status === 'running') this.cancelVerification?.();
   }
 
   private async confirm(

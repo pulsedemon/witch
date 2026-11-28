@@ -208,14 +208,22 @@ export function admitted(slots: readonly FamiliarSlot[]): FamiliarRun[] {
 
 export function pendingFamiliarVerifications(
   entries: Iterable<{ familiars: readonly FamiliarSlot[] }>,
-): Promise<void> | undefined {
-  const checks = [...entries].flatMap(({ familiars }) =>
-    admitted(familiars).flatMap(({ pendingVerification }) =>
-      pendingVerification ? [pendingVerification] : [],
+) {
+  const pending = [...entries].flatMap(({ familiars }) =>
+    admitted(familiars).filter(
+      ({ pendingVerification }) => pendingVerification,
     ),
   );
 
-  if (checks.length) return Promise.all(checks).then(() => {});
+  if (pending.length)
+    return {
+      done: Promise.all(
+        pending.map(({ pendingVerification }) => pendingVerification),
+      ).then(() => {}),
+      fail: () => {
+        for (const run of pending) run.failPendingVerification();
+      },
+    };
 }
 
 /** the command and slot whose marker names the action's run; undefined only for a registration whose marker hasn't appeared yet. */

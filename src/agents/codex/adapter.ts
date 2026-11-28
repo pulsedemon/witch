@@ -820,6 +820,7 @@ class CodexSession implements AgentSession {
       if (!(error instanceof NativeStopTimeout)) throw error;
 
       this.reportStopTimeout();
+      this.commands.failPendingVerifications();
     } finally {
       void this.commands.stop();
 

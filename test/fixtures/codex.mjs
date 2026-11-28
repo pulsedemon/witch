@@ -766,6 +766,8 @@ for await (const line of lines) {
         ? 'model-b'
         : run.model);
 
+    if (reviewMode === 'no-model') run.model = '';
+
     reply(session());
   }
 
@@ -1069,6 +1071,8 @@ for await (const line of lines) {
             ],
           },
         });
+
+        finish('completed');
       } else {
         if (mode === 'unknown-request')
           send({
@@ -1138,11 +1142,11 @@ for await (const line of lines) {
           },
         });
 
-        if (mode === 'model-after-answer')
+        if (mode === 'model-after-answer' || mode === 'no-model')
           notify('model/rerouted', {
             threadId: 'native-thread',
             turnId: 'turn-1',
-            toModel: 'later-model',
+            toModel: mode === 'no-model' ? 'model-a' : 'later-model',
           });
 
         if (mode === 'explicit-then-legacy')

@@ -1,11 +1,32 @@
+import { isUtf8 } from 'node:buffer';
 import { constants } from 'node:fs';
 import { mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
+import { identify, sameIdentity } from '../../persistence/directories.js';
 import { openWithoutSymlinks } from '../../persistence/open-file.js';
 
 export class ReviewInputError extends Error {}
+
+export async function reviewDirectory(path: string) {
+  const directory = await realpath(path);
+  const identity = await identify(directory);
+
+  if (!identity)
+    throw new ReviewInputError(`Review directory disappeared: ${directory}`);
+
+  return {
+    path: directory,
+    async verify() {
+      if (
+        (await realpath(directory)) !== directory ||
+        !sameIdentity(identity, await identify(directory))
+      )
+        throw new ReviewInputError(`Review directory changed: ${directory}`);
+    },
+  };
+}
 
 export function insideDirectory(root: string, path: string): boolean {
   const child = relative(root, path);
@@ -147,9 +168,16 @@ export async function snapshotTargets(
     const opened = await openReviewFile(resolve(cwd, name), roots);
 
     try {
-      const text =
-        canonical.get(opened.path) ??
-        (await opened.file.readFile({ encoding: 'utf8', signal }));
+      let text = canonical.get(opened.path);
+
+      if (text === undefined) {
+        const bytes = await opened.file.readFile({ signal });
+
+        if (!isUtf8(bytes))
+          throw new ReviewInputError(`Review target must use UTF-8: ${name}`);
+
+        text = bytes.toString('utf8');
+      }
 
       entries.push([name, text]);
       canonical.set(opened.path, text);

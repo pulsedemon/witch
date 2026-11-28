@@ -14,7 +14,7 @@ import {
   unlink,
   writeFile,
 } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'vitest';
 import { FamiliarRun } from '../../src/agents/familiar-requests.js';
@@ -97,6 +97,9 @@ type Fault =
   | 'commentary-only'
   | 'legacy-answer'
   | 'model-after-answer'
+  | 'no-model'
+  | 'empty-draft'
+  | 'private-input'
   | 'trailing-failure'
   | 'bad-notification'
   | 'bad-final'
@@ -239,11 +242,18 @@ async function launch(
       ? cwd
       : fault === 'checkout-input'
         ? checkout
-        : root,
+        : fault === 'private-input'
+          ? join(root, 'control')
+          : root,
     'plan.md',
   );
 
+  if (fault === 'private-input') await mkdir(dirname(draftFile));
+
   await stageInputs(root, draftFile, fault);
+
+  if (fault === 'empty-draft') await writeFile(draftFile, '');
+
   const probe = fault && probeFaults.has(fault);
 
   if (fault === 'aliased-receipt')
@@ -552,7 +562,7 @@ for (const runtime of ['claude', 'codex'] as const) {
       assert.equal(params.approvalPolicy, 'never');
 
       assert.deepEqual(profile.filesystem, {
-        [await realpath(join(root, 'control', 'familiars'))]: 'deny',
+        [await realpath(join(root, 'control'))]: 'deny',
       });
 
       const turn = JSON.parse(
@@ -743,6 +753,44 @@ test('an existing receipt refuses a new attempt before opening the inputs', asyn
   );
 });
 
+test('the plan preset never sends input from the private control directory', async (t) => {
+  const { checkout, outcome } = await launch(t, 'codex', 'private-input');
+  const result = await outcome(1);
+  assert.match(result.reason, /outside Witch control/);
+
+  await assert.rejects(access(join(checkout, 'launched.json')), {
+    code: 'ENOENT',
+  });
+});
+
+test('an empty plan has no line a finding can cite', async (t) => {
+  const { outcome } = await launch(t, 'codex', 'empty-draft');
+  const result = await outcome(1);
+  assert.match(result.reason, /line outside the frozen plan/);
+});
+
+test('unchanged scratch input cannot complete a review after its checkout is replaced', async (t) => {
+  const { checkout, outcome, pending, release } = await launch(
+    t,
+    'codex',
+    'pending-report',
+  );
+
+  await pending;
+  const original = `${checkout}-admitted`;
+  await rename(checkout, original);
+  await mkdir(checkout);
+  release();
+
+  try {
+    const result = await outcome(1);
+    assert.match(result.reason, /Review directory changed/);
+  } finally {
+    await rename(checkout, `${original}-replacement`);
+    await rename(original, checkout);
+  }
+});
+
 test('a nested caller can review a file in the admitted checkout root', async (t) => {
   const { checkout, outcome } = await launch(t, 'codex', 'checkout-input');
   assert.equal((await outcome(0)).planSha256, planSha256);
@@ -768,8 +816,8 @@ for (const [runtime, fault] of [
 }
 
 for (const [fault, reason] of [
-  ['claude-unfinished-turn', /final plan review turn returned/],
-  ['claude-started-turn', /final plan review turn returned/],
+  ['claude-unfinished-turn', /final review turn returned/],
+  ['claude-started-turn', /final review turn returned/],
   ['claude-bad-state', /Invalid Claude task stream/],
   ['claude-missing-state-id', /did not identify the session for a state event/],
   ['claude-unreported-model', /ran on an unreported model/],
@@ -799,7 +847,8 @@ test('an unanswered Claude usage rejection invalidates the earlier plan review',
 });
 
 for (const [fault, reason] of [
-  ['question', /plan reviewer cannot request input/],
+  ['question', /reviewer cannot request input/],
+  ['no-model', /did not identify the model/],
   ['unknown-request', /Unsupported native request: review\/unknown/],
   ['malformed-question', /could not read Codex's item\/completed questions/],
   ['bad-notification', /could not read Codex's item\/completed notification/],
@@ -836,7 +885,11 @@ for (const fault of [
   test(`${fault} prevents Codex from receiving the frozen draft`, async (t) => {
     const { checkout, outcome } = await launch(t, 'codex', fault);
     const receipt = await outcome(1);
-    assert.match(receipt.reason, /did not grant read-only permissions/);
+
+    assert.match(
+      receipt.reason,
+      /did not (?:grant read-only permissions|confirm the required read-only review profile)/,
+    );
 
     await assert.rejects(readFile(join(checkout, 'prompt.json')), {
       code: 'ENOENT',

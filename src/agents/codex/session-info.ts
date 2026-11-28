@@ -34,12 +34,14 @@ const readOnlySession = z.object({
 export function requireReadOnlySession(value: unknown, profile?: string): void {
   const result = readOnlySession.safeParse(value);
 
-  if (
-    !result.success ||
-    (profile && result.data.activePermissionProfile?.id !== profile)
-  )
+  if (!result.success)
     throw new Error(
       'Codex did not grant read-only permissions without network or approvals.',
+    );
+
+  if (profile && result.data.activePermissionProfile?.id !== profile)
+    throw new Error(
+      'Codex did not confirm the required read-only review profile.',
     );
 }
 

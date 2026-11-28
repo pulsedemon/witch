@@ -295,7 +295,7 @@ export type AgentEvent =
   /** the native skill list changed; it replaces the one `skills()` gave. */
   | { type: 'skills'; skills: Skill[] }
   | { type: 'spell'; cast: Cast }
-  | { type: 'subagent'; subagent: Subagent }
+  | { type: 'subagent'; subagent: Subagent; verifyingReceipt?: true }
   | { type: 'command'; command: BackgroundCommand }
   /** the native agent reports whether it runs, which Claude Code also does on its own between turns. */
   | { type: 'running'; running: boolean }

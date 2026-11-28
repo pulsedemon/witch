@@ -48,7 +48,7 @@ export class ClaudeCommands {
   private readonly entries = new Map<string, Command>();
   private stopped = false;
   private closing = false;
-  private finalizing?: Promise<void>;
+  private finalizing?: ReturnType<typeof pendingFamiliarVerifications>;
 
   constructor(
     private readonly query: ClaudeTaskControl,
@@ -114,7 +114,8 @@ export class ClaudeCommands {
         this.end(
           entry,
           message.status,
-          message.run_id === entry.run &&
+          !!message.run_id &&
+            message.run_id === entry.run &&
             message.summary ===
               `Background command "${entry.description}" completed (exit code 0)`,
         );
@@ -318,7 +319,7 @@ export class ClaudeCommands {
   }
 
   stop(): Promise<void> | undefined {
-    if (this.stopped) return this.finalizing;
+    if (this.stopped) return this.finalizing?.done;
 
     this.stopped = true;
     this.finalizing = pendingFamiliarVerifications(this.entries.values());
@@ -327,6 +328,11 @@ export class ClaudeCommands {
 
     this.entries.clear();
 
-    return this.finalizing;
+    return this.finalizing?.done;
+  }
+
+  failPendingVerifications(): void {
+    void this.stop();
+    this.finalizing?.fail();
   }
 }

@@ -4,6 +4,7 @@ import {
   chmod,
   mkdir,
   readFile,
+  rename,
   rm,
   symlink,
   unlink,
@@ -522,6 +523,25 @@ test('a large correction gets a full pass', async (t) => {
   assert.match(h.rounds[1]!.brief, /full text of every file/);
 });
 
+test('an empty review shows usage before looking up the checkout', async (t) => {
+  const h = await harness(t);
+
+  const lookup = vi
+    .spyOn(checks, 'reviewRoot')
+    .mockRejectedValue(new Error('Git is unavailable'));
+
+  try {
+    for (const argument of ['', '""', "''"]) {
+      assert.equal(await h.coordinator.review(argument), false);
+      assert.ok(h.notice('Use /review <files>.'));
+    }
+
+    assert.equal(lookup.mock.calls.length, 0);
+  } finally {
+    lookup.mockRestore();
+  }
+});
+
 test('an empty or bad target refuses', async (t) => {
   const h = await harness(t);
   await writeFile(join(h.cwd, '..', 'outside.md'), 'x\n');
@@ -635,6 +655,33 @@ test('manual review checks the same target text it dispatches after a disk edit'
     assert.deepEqual(h.correctionPrompts(), []);
   } finally {
     check.mockRestore();
+  }
+});
+
+test('manual review refuses a checkout replaced after capture and before reviewer launch', async (t) => {
+  const h = await harness(t);
+  const original = `${h.cwd}-admitted`;
+  const plan = await readFile(join(h.cwd, 'plan.md'));
+  const route = h.coordination.router!;
+
+  h.coordination.router = async (...args) => {
+    await rename(h.cwd, original);
+    await mkdir(h.cwd);
+    await writeFile(join(h.cwd, 'plan.md'), plan);
+
+    return route(...args);
+  };
+
+  try {
+    await assert.rejects(
+      h.coordinator.review('plan.md'),
+      /Review directory changed/,
+    );
+
+    assert.equal(h.rounds.length, 0);
+  } finally {
+    await rm(h.cwd, { recursive: true });
+    await rename(original, h.cwd);
   }
 });
 

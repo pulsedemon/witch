@@ -700,6 +700,13 @@ test('reconnect retains a familiar result received during the old connection clo
 
   try {
     emit({ type: 'subagent', subagent: { ...familiar, status: 'running' } });
+
+    emit({
+      type: 'subagent',
+      subagent: { ...familiar, status: 'running' },
+      verifyingReceipt: true,
+    });
+
     await close();
 
     session.close = async () => {
