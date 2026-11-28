@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { promises as files } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { dirname } from 'node:path';
 import { test, vi } from 'vitest';
 import type { FamiliarAction } from '../../src/agents/familiar-report.js';
@@ -142,6 +144,62 @@ test('familiar reports bypass a blocked task mailbox and preserve active-session
   } finally {
     release.resolve();
     assert.equal((await claiming).kind, 'claimed');
+  }
+});
+
+test('a stalled checkout lookup during plan-review registration leaves the familiar mailbox answering', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  pauseDiscovery(vi.spyOn);
+  const f = await coordinationFixture(cleanup);
+  const client = await f.start();
+
+  client.a.sessions[0]!.session.familiar = {
+    report: async () => ({ kind: 'familiar-updated' }),
+  };
+
+  const binding = client.coordination.familiarBinding();
+  const cwd = client.coordinator.snapshot.conversation!.cwd;
+  const held = Promise.withResolvers<string>();
+  const actual = files.realpath;
+
+  const lookup = vi
+    .spyOn(files, 'realpath')
+    .mockImplementation(((path: string, ...rest: never[]) =>
+      path === cwd ? held.promise : actual(path, ...rest)) as typeof actual);
+
+  syncBuiltinESMExports();
+
+  try {
+    const registering = callControl(
+      binding,
+      {
+        kind: 'familiar-register',
+        run: randomUUID(),
+        name: 'Plan review',
+        runtime: 'codex',
+        planReview: true,
+      },
+      Date.now() + 1000,
+    ).catch(() => undefined);
+
+    await within(registering, 5000, 'the bounded registration');
+
+    const update = await within(
+      callControl(binding, {
+        kind: 'familiar-update',
+        run: randomUUID(),
+        sequence: 0,
+        progress: { status: 'running', tools: 0 },
+      }),
+      5000,
+      'a later familiar report',
+    );
+
+    assert.equal(update.kind, 'familiar-updated');
+  } finally {
+    lookup.mockRestore();
+    syncBuiltinESMExports();
+    held.resolve(cwd);
   }
 });
 

@@ -159,6 +159,9 @@ export class ClaudeTask {
 
         if (!state.success && this.strictReview) throw state.error;
 
+        if (this.strictReview && state.data?.state === 'requires_action')
+          this.failed('Claude requested input during a read-only review.');
+
         if (state.data && state.data.state !== 'idle') this.open = true;
       } else if (message.type === 'rate_limit_event') {
         // only advisory: a frame of another shape is skipped rather than failing the task
@@ -251,7 +254,13 @@ export class ClaudeTask {
 
           this.rateLimit.clear();
           this.rejected = undefined;
-        } else this.rejected = this.rejection();
+        } else {
+          this.rejected = this.rejection();
+
+          // a later successful result cannot replace a failed review result
+          if (this.strictReview)
+            this.failed('Claude returned a failed result during the review.');
+        }
 
         this.turn = {};
         this.open = false;

@@ -5,6 +5,7 @@ import type { AgentSession } from '../../agents/types.js';
 import { errorMessage } from '../../errors.js';
 import type { Memory } from '../../memory/memory.js';
 import {
+  beforeDeadline,
   CoordinationStore,
   checkDeadline,
   DeadlineExpired,
@@ -362,8 +363,10 @@ export class SessionCoordination {
             throw new Error('This runtime cannot report delegated familiars.');
 
           if (action.kind === 'familiar-register' && action.planReview) {
-            const { path, identity } = await reviewDirectory(
-              active.conversation.cwd,
+            // the mailbox answers one request at a time, so a stalled lookup would hold every later one
+            const { path, identity } = await beforeDeadline(
+              reviewDirectory(active.conversation.cwd),
+              request.deadline,
             );
 
             coordination.admit(request);

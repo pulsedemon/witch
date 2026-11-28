@@ -1,7 +1,7 @@
 import {
   dispatchReply,
   exitFamiliar,
-  reviewEnvelope,
+  reviewAnswer,
   turns,
 } from './codex-turns.mjs';
 import { peerAnswer } from './peer-answer.mjs';
@@ -1053,7 +1053,78 @@ for await (const line of lines) {
       continue;
     }
 
-    if (reviewMode !== 'bad-start-reply') reply(dispatchReply(reviewMode));
+    const started = (id) => ({
+      method: 'turn/started',
+      params: { threadId: mainThreadId, turn: { id, status: 'inProgress' } },
+    });
+
+    if (reviewMode === 'chunked-older-completion') {
+      // one write, so the reader dispatches every frame before an awaiting continuation runs
+      const frames = [
+        { id: request.id, result: dispatchReply(reviewMode) },
+        {
+          method: 'turn/completed',
+          params: {
+            threadId: mainThreadId,
+            turn: { id: 'older-turn', status: 'completed', error: null },
+          },
+        },
+        started('turn-1'),
+        {
+          method: 'item/completed',
+          params: {
+            threadId: mainThreadId,
+            turnId: 'turn-1',
+            item: {
+              type: 'agentMessage',
+              id: 'review-report',
+              text: readFileSync(file('review-reply.txt'), 'utf8'),
+              phase: 'final_answer',
+            },
+          },
+        },
+        {
+          method: 'turn/completed',
+          params: {
+            threadId: mainThreadId,
+            turn: { id: 'turn-1', status: 'completed', error: null },
+          },
+        },
+      ];
+
+      process.stdout.write(
+        frames.map((frame) => `${JSON.stringify(frame)}\n`).join(''),
+      );
+
+      continue;
+    }
+
+    if (reviewMode === 'early-mismatched-start') send(started('turn-2'));
+
+    if (
+      reviewMode !== 'bad-start-reply' &&
+      reviewMode !== 'unacknowledged-start'
+    )
+      reply(dispatchReply(reviewMode));
+
+    if (reviewMode === 'duplicate-error-reply')
+      send({
+        id: request.id,
+        error: { code: -32603, message: 'Dispatch failed.' },
+      });
+
+    // these modes send their own start record, or none
+    if (
+      ![
+        'bad-start-reply',
+        'different-turn-completion',
+        'start-notification-error',
+        'mixed-envelope',
+        'mixed-error',
+        'missing-start-notification',
+      ].includes(reviewMode)
+    )
+      send(started(reviewMode === 'mismatched-start' ? 'turn-2' : 'turn-1'));
 
     if (familiar === 'plan-review') {
       const mode = readFileSync(file('review-mode'), 'utf8');
@@ -1079,142 +1150,14 @@ for await (const line of lines) {
 
         finish('completed');
       } else {
-        const fault = reviewEnvelope(mode, mainThreadId);
-
-        if (fault) send(fault);
-
-        if (mode === 'unknown-request')
-          send({
-            id: 'review-unsupported',
-            method: 'review/unknown',
-            params: {},
-          });
-
-        if (mode === 'partial-and-final')
-          notify('item/completed', {
-            threadId: 'native-thread',
-            turnId: 'turn-1',
-            item: {
-              type: 'agentMessage',
-              id: 'partial-answer',
-              phase: 'partial_answer',
-              text: 'Still reviewing.',
-            },
-          });
-
-        if (mode === 'reroute-before-answer')
-          notify('model/rerouted', {
-            threadId: 'native-thread',
-            turnId: 'turn-1',
-            toModel: 'later-model',
-          });
-
-        if (
-          mode === 'different-turn-reroute' ||
-          mode === 'missing-turn-reroute'
-        )
-          notify('model/rerouted', {
-            threadId: 'native-thread',
-            ...(mode === 'different-turn-reroute' && { turnId: 'older-turn' }),
-            toModel: 'later-model',
-          });
-
-        if (mode === 'different-turn-completion')
-          notify('turn/completed', {
-            threadId: 'native-thread',
-            turn: { id: 'older-turn', status: 'completed', error: null },
-          });
-
-        notify(mode === 'started-only' ? 'item/started' : 'item/completed', {
-          ...(mode !== 'missing-thread' && { threadId: 'native-thread' }),
-          turnId: mode === 'different-turn' ? 'older-turn' : 'turn-1',
-          item: {
-            type: 'agentMessage',
-            id: 'review-report',
-            text: readFileSync(file('review-reply.txt'), 'utf8'),
-            phase: mode.startsWith('legacy-')
-              ? null
-              : mode === 'partial-only'
-                ? 'partial_answer'
-                : mode === 'commentary-only'
-                  ? 'commentary'
-                  : 'final_answer',
-            ...(mode === 'malformed-question' && {
-              questions: [{ options: [123] }],
-            }),
-          },
+        reviewAnswer({
+          mode,
+          threadId: mainThreadId,
+          text: readFileSync(file('review-reply.txt'), 'utf8'),
+          notify,
+          send,
+          finish,
         });
-
-        if (mode === 'model-after-answer' || mode === 'no-model')
-          notify('model/rerouted', {
-            threadId: 'native-thread',
-            turnId: 'turn-1',
-            toModel: mode === 'no-model' ? 'model-a' : 'later-model',
-          });
-
-        if (mode === 'explicit-then-legacy')
-          notify('item/completed', {
-            threadId: 'native-thread',
-            turnId: 'turn-1',
-            item: {
-              type: 'agentMessage',
-              id: 'later-legacy',
-              phase: null,
-              text: 'Follow-up.',
-            },
-          });
-
-        if (mode === 'legacy-then-blank')
-          notify('item/completed', {
-            threadId: 'native-thread',
-            turnId: 'turn-1',
-            item: {
-              type: 'agentMessage',
-              id: 'blank-legacy',
-              phase: null,
-              text: '  ',
-            },
-          });
-
-        if (mode === 'bad-notification')
-          notify('item/completed', {
-            threadId: 'native-thread',
-            turnId: 'turn-1',
-            item: { type: 'agentMessage' },
-          });
-
-        if (mode === 'bad-final')
-          notify('item/completed', {
-            threadId: 'native-thread',
-            turnId: 'turn-1',
-            item: {
-              type: 'agentMessage',
-              id: 'bad-final',
-              phase: 'final_answer',
-            },
-          });
-
-        if (mode === 'bad-reroute')
-          notify('model/rerouted', {
-            threadId: 'native-thread',
-            turnId: 'turn-1',
-            toModel: null,
-          });
-
-        if (
-          mode === 'empty-completed-thread' ||
-          mode === 'empty-completed-turn'
-        )
-          notify('turn/completed', {
-            threadId: mode === 'empty-completed-thread' ? '' : 'native-thread',
-            turn: {
-              id: mode === 'empty-completed-turn' ? '' : 'turn-1',
-              status: 'completed',
-              error: null,
-            },
-          });
-        else if (mode === 'turn-error') finish('completed', { message: mode });
-        else finish('completed');
 
         if (mode === 'bad-start-reply') reply({ turn: {} });
       }

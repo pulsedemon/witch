@@ -7,6 +7,7 @@ import { gone } from '../../persistence/json.js';
 import type { SessionCoordination } from '../coordination/coordination.js';
 import {
   insideDirectory,
+  interruptibleRead,
   openReviewFile,
   reviewDirectory,
   ReviewInputError,
@@ -206,17 +207,30 @@ async function runReview(
     return;
   }
 
-  const directoryAtStart = await reviewDirectory(requestedDirectory);
+  // Escape releases a stalled filesystem lookup as well as Git
+  const bounded = <T>(read: () => Promise<T>) =>
+    interruptibleRead(read, signal);
+
+  const directoryAtStart = await bounded(() =>
+    reviewDirectory(requestedDirectory),
+  );
+
   const cwd = directoryAtStart.path;
-  const checkout = await reviewDirectory(await reviewRoot(cwd, signal));
+
+  const checkout = await bounded(async () =>
+    reviewDirectory(await reviewRoot(cwd, signal)),
+  );
+
   const root = checkout.path;
   const roots = [root];
 
   const control = dirname(
-    await realpath(coordination.familiarBinding().directory),
+    await bounded(() => realpath(coordination.familiarBinding().directory)),
   );
 
-  const files = await reviewTargets(named, cwd, roots, signal, control);
+  const files = await bounded(() =>
+    reviewTargets(named, cwd, roots, signal, control),
+  );
 
   if ('refused' in files) {
     host.notice(files.refused);
@@ -246,16 +260,22 @@ async function runReview(
   const run = randomBytes(4).toString('hex');
 
   const verifyDirectories = async () => {
-    await directoryAtStart.verify();
+    await bounded(async () => {
+      await directoryAtStart.verify();
 
-    if (root !== cwd) await checkout.verify();
+      if (root !== cwd) await checkout.verify();
+    });
 
     signal.throwIfAborted();
   };
 
   const read = async () => {
     await verifyDirectories();
-    const snapshot = await snapshotTargets(cwd, files, roots, signal, control);
+
+    const snapshot = await bounded(() =>
+      snapshotTargets(cwd, files, roots, signal, control),
+    );
+
     await verifyDirectories();
 
     return snapshot;

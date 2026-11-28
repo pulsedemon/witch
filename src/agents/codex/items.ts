@@ -8,6 +8,7 @@ import {
 } from '../tool-title.js';
 import type { CommandPrefixes, ToolTitle } from '../tool-title.js';
 import type { AgentEvent, FileDiff } from '../types.js';
+import { checkReviewTurn } from './review-turn.js';
 
 export function fileDiffs(changes: z.infer<typeof fileChanges>): FileDiff[] {
   return changes.map(({ path, kind, diff }) =>
@@ -66,57 +67,6 @@ const mcpResult = z.object({ content: z.array(z.unknown()) });
 export const turnId = z.object({
   turn: z.object({ id: z.string() }).passthrough(),
 });
-
-const reviewTurn = z.object({
-  threadId: z.string().min(1),
-  turn: z.object({
-    id: z.string().min(1),
-    status: z.unknown().optional(),
-    error: z.unknown().optional(),
-  }),
-});
-
-const reviewTurnStatus = z.enum([
-  'inProgress',
-  'completed',
-  'interrupted',
-  'failed',
-]);
-
-export function checkReviewTurn(
-  data: unknown,
-  method: 'turn/started' | 'turn/completed',
-  reviewedTurn?: string,
-): void {
-  const parsed = reviewTurn.safeParse(data);
-
-  if (!parsed.success)
-    throw new Error(
-      `Codex did not identify the ${method.slice('turn/'.length)} review thread and turn.`,
-    );
-
-  const { turn } = parsed.data;
-  const status = reviewTurnStatus.safeParse(turn.status);
-  const starting = method === 'turn/started';
-
-  if (!status.success || starting !== (status.data === 'inProgress'))
-    throw new Error(
-      `Codex did not report ${starting ? 'an in-progress' : 'a terminal'} review turn status.`,
-    );
-
-  const failure =
-    (starting || status.data === 'completed') && turn.error != null
-      ? `Codex reported a native error on a ${starting ? 'started' : 'completed'} review turn.`
-      : turn.id === reviewedTurn && (starting || status.data !== 'completed')
-        ? 'Codex changed the outcome of an already completed review turn.'
-        : undefined;
-
-  if (failure) {
-    const native = z.object({ message: z.string() }).safeParse(turn.error);
-
-    throw new Error([failure, native.data?.message].filter(Boolean).join(' '));
-  }
-}
 
 export function readTurnStart(data: unknown, reviewThread?: string): string {
   const { turn } = turnId.parse(data);

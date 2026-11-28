@@ -114,6 +114,8 @@ export class FamiliarRun {
   private sequence = -1;
   /** when the carrying command ended. */
   private endedAt?: number;
+  /** the carrying command's failure, which a later wrapper report keeps. */
+  private exitFailure?: string;
   private progressClosed = false;
   private verification?: Promise<void>;
   private cancelVerification?: (report: string) => void;
@@ -206,7 +208,7 @@ export class FamiliarRun {
     if (stagesCompletion) return { kind: 'familiar-updated' };
 
     this.completion = undefined;
-    this.subagent = { ...this.subagent, ...progress };
+    this.subagent = this.withExitFailure({ ...this.subagent, ...progress });
 
     if (this.subagent.status !== 'running') {
       this.progressClosed = true;
@@ -223,8 +225,18 @@ export class FamiliarRun {
     this.endedAt ??= performance.now();
     this.requests.resolveAll();
 
+    if (status === 'failed' && failure) this.exitFailure ??= failure;
+
     if (this.progressClosed || this.subagent.status !== 'running') {
-      if (status === 'failed' && failure) this.noteExitFailure(failure);
+      const noted =
+        status === 'failed' && failure
+          ? this.withExitFailure(this.subagent, failure)
+          : this.subagent;
+
+      if (noted !== this.subagent) {
+        this.subagent = noted;
+        this.emit({ type: 'subagent', subagent: noted });
+      }
 
       return;
     }
@@ -289,20 +301,22 @@ export class FamiliarRun {
     return this.verification;
   }
 
-  private noteExitFailure(detail: string): void {
+  private withExitFailure(
+    subagent: Subagent,
+    detail = this.exitFailure,
+  ): Subagent {
     if (
+      !detail ||
       !this.planReview ||
-      this.subagent.status !== 'failed' ||
-      this.subagent.report?.includes(detail)
+      subagent.status !== 'failed' ||
+      subagent.report?.includes(detail)
     )
-      return;
+      return subagent;
 
-    this.subagent = {
-      ...this.subagent,
-      report: [this.subagent.report, detail].filter(Boolean).join('\n'),
+    return {
+      ...subagent,
+      report: [subagent.report, detail].filter(Boolean).join('\n'),
     };
-
-    this.emit({ type: 'subagent', subagent: this.subagent });
   }
 
   failPendingVerification(

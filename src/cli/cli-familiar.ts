@@ -18,6 +18,7 @@ import {
   watchSuspension,
 } from './familiar-run.js';
 import type { PlanReview } from './plan-review.js';
+import { interruptibleRead } from '../core/review/review-files.js';
 import type { ControlBinding } from '../persistence/control.js';
 
 /** outranks user, project and local settings, so the routed model runs as named and an overload doesn't switch it; lean also turns hooks off. */
@@ -153,11 +154,16 @@ export async function runClaudeFamiliar(
     if (reviewing)
       argv[argv.indexOf('--settings') + 1] = settings(
         lean,
-        dirname(await realpath(binding.directory)),
+        dirname(
+          await interruptibleRead(
+            () => realpath(binding.directory),
+            preparation.signal,
+          ),
+        ),
       );
 
     const attempt = review
-      ? await review.openReport(reportFile, reviewScope)
+      ? await review.openReport(reportFile, reviewScope, preparation.signal)
       : undefined;
 
     if (attempt) file = attempt.file;
@@ -179,7 +185,8 @@ export async function runClaudeFamiliar(
 
     if (!claude) throw new Error('Native executable not found: claude');
 
-    await prepared?.verifyDirectory();
+    if (prepared)
+      await interruptibleRead(prepared.verifyDirectory, preparation.signal);
 
     if (reports.error) throw reports.error;
     if (stopped) throw new Error('Familiar stopped before launch.');
@@ -283,7 +290,6 @@ export async function runClaudeFamiliar(
     if (review) {
       const settled = await settlePlanReview(
         file,
-        reportFile,
         review,
         terminal,
         answer,
@@ -324,7 +330,6 @@ export async function runClaudeFamiliar(
       if (review) {
         const result = await settlePlanReview(
           file,
-          reportFile,
           review,
           progress,
           '',

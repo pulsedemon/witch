@@ -19,10 +19,15 @@ if (fault.startsWith('stalled-')) {
   if (fault !== 'stalled-checkout') {
     const realpath = files.realpath;
     const checkingReceipt = fault === 'stalled-receipt-check';
-    const blocked = checkingReceipt ? join(root, 'attempt.json') : checkout;
+
+    const blocked = checkingReceipt
+      ? join(root, 'attempt.json')
+      : fault === 'stalled-mailbox'
+        ? join(root, 'control', 'familiars')
+        : checkout;
 
     const gate =
-      fault === 'stalled-initial-check'
+      fault === 'stalled-initial-check' || fault === 'stalled-mailbox'
         ? undefined
         : join(
             checkout,
@@ -32,6 +37,8 @@ if (fault.startsWith('stalled-')) {
     files.realpath = (path, ...args) => {
       if (path === blocked && (!gate || existsSync(gate))) {
         writeFileSync(marker, 'yes');
+        // a stalled native lookup keeps the process alive
+        setInterval(() => {}, 1000);
 
         return new Promise(() => {});
       }
@@ -61,6 +68,11 @@ if (fault.startsWith('stalled-')) {
 
     return startup;
   };
+} else if (fault === 'unacknowledged-start') {
+  const timer = globalThis.setTimeout;
+
+  globalThis.setTimeout = (callback, milliseconds, ...args) =>
+    timer(callback, milliseconds === 120_000 ? 1000 : milliseconds, ...args);
 } else if (fault === 'stop-at-check' || fault === 'stop-at-publication') {
   process.on('SIGTERM', () =>
     setImmediate(() => writeFileSync(join(root, 'stop-observed'), 'yes')),
@@ -87,6 +99,36 @@ if (fault.startsWith('stalled-')) {
       await appendFile(draftFile, 'X');
 
       return read.apply(this, args);
+    };
+  } else if (fault === 'held-receipt-handle') {
+    const { close, stat, sync } = prototype;
+    const pending = new WeakMap();
+    let held = false;
+
+    prototype.sync = async function () {
+      await sync.call(this);
+
+      held ||= (
+        await readFile(join(root, 'attempt.json'), 'utf8').catch(() => '')
+      ).includes('"status":"completed"');
+    };
+
+    // a stat holds its handle until it settles, and close waits for it, as Node's binding does
+    prototype.stat = function (options) {
+      if (!held || !options?.bigint) return stat.call(this, options);
+
+      // the pending native request keeps the process alive
+      setInterval(() => {}, 1000);
+      const stalled = new Promise(() => {});
+      pending.set(this, stalled);
+
+      return stalled;
+    };
+
+    prototype.close = async function () {
+      await pending.get(this);
+
+      return close.call(this);
     };
   } else if (
     fault === 'draft-after-save' ||

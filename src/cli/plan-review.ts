@@ -10,8 +10,10 @@ import type {
 import { reviewRoot } from '../core/review/review-checks.js';
 import {
   insideDirectory,
+  interruptibleRead,
   openReviewFile,
   readBytes,
+  receiptFile,
   reviewDirectory,
   verifyReviewReceipt,
 } from '../core/review/review-files.js';
@@ -24,24 +26,6 @@ const digest = (bytes: Buffer) =>
   createHash('sha256').update(bytes).digest('hex');
 
 const inputLimit = 2 * 1024 * 1024;
-
-async function interruptibleRead<T>(
-  read: () => Promise<T>,
-  signal?: AbortSignal,
-): Promise<T> {
-  if (!signal) return read();
-
-  signal.throwIfAborted();
-  const cancelled = Promise.withResolvers<never>();
-  const abort = () => cancelled.reject(signal.reason);
-  signal.addEventListener('abort', abort, { once: true });
-
-  try {
-    return await Promise.race([read(), cancelled.promise]);
-  } finally {
-    signal.removeEventListener('abort', abort);
-  }
-}
 
 async function readInput(
   path: string,
@@ -76,14 +60,19 @@ export function createPlanReview(
   let roots: string[] = [];
   let lines = 0;
   let directory: Awaited<ReturnType<typeof reviewDirectory>> | undefined;
+  let receipt: ReviewReceiptFile | undefined;
   const file = basename(input.plan);
 
   return {
-    async openReport(path: string, scope: ReviewScope | undefined) {
+    async openReport(
+      path: string,
+      scope: ReviewScope | undefined,
+      signal: AbortSignal,
+    ) {
       if (!scope)
         throw new Error('Witch did not authorize the plan review inputs.');
 
-      const resolved = await realpath(mailbox);
+      const resolved = await interruptibleRead(() => realpath(mailbox), signal);
       scratch = scope.scratch;
 
       if (resolved !== join(scratch, 'control', 'familiars'))
@@ -92,7 +81,11 @@ export function createPlanReview(
         );
 
       control = dirname(resolved);
-      const destination = join(await realpath(dirname(path)), basename(path));
+
+      const destination = join(
+        await interruptibleRead(() => realpath(dirname(path)), signal),
+        basename(path),
+      );
 
       if (
         !insideDirectory(scratch, destination) ||
@@ -107,6 +100,18 @@ export function createPlanReview(
         constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
         0o600,
       );
+
+      // identified now, so a stalled verification never holds the handle the wrapper closes
+      try {
+        receipt = await interruptibleRead(
+          () => receiptFile(path, file),
+          signal,
+        );
+      } catch (error) {
+        void file.close().catch(() => {});
+
+        throw error;
+      }
 
       return {
         file,
@@ -126,8 +131,11 @@ export function createPlanReview(
         return `Could not reread the plan draft: ${errorMessage(error)}`;
       }
     },
-    verifyReceipt(receipt: ReviewReceiptFile, expected: string) {
-      return verifyReviewReceipt(receipt, expected, scratch);
+    get receipt() {
+      return receipt;
+    },
+    verifyReceipt(expected: string) {
+      return verifyReviewReceipt(receipt!, expected, scratch);
     },
     finish(progress: FamiliarProgress, answer: string) {
       const findings =

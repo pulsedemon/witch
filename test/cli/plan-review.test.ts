@@ -6,6 +6,7 @@ import {
   access,
   chmod,
   copyFile,
+  link,
   mkdir,
   readFile,
   realpath,
@@ -165,7 +166,22 @@ type Fault =
   | 'legacy-then-blank'
   | 'missing-draft-and-write'
   | 'edit-at-publication'
-  | 'missing-draft-and-reply';
+  | 'missing-draft-and-reply'
+  | 'missing-start-notification'
+  | 'mismatched-start'
+  | 'early-mismatched-start'
+  | 'chunked-older-completion'
+  | 'duplicate-error-reply'
+  | 'unacknowledged-start'
+  | 'error-before-completion'
+  | 'late-error'
+  | 'summary-match'
+  | 'summary-mismatch'
+  | 'claude-requires-action'
+  | 'claude-failed-then-success'
+  | 'hard-linked-input'
+  | 'held-receipt-handle'
+  | 'stalled-mailbox';
 
 async function stageInputs(
   root: string,
@@ -204,6 +220,8 @@ async function stageInputs(
 }
 
 const probeFaults = new Set<Fault>([
+  'unacknowledged-start',
+  'held-receipt-handle',
   'stop-at-check',
   'stop-at-publication',
   'lost-report',
@@ -218,6 +236,7 @@ const probeFaults = new Set<Fault>([
   'stalled-initial-check',
   'stalled-draft-check',
   'stalled-receipt-check',
+  'stalled-mailbox',
 ]);
 
 async function launch(
@@ -282,6 +301,11 @@ async function launch(
   if (fault === 'private-input') await mkdir(dirname(draftFile));
 
   await stageInputs(root, draftFile, fault);
+
+  if (fault === 'hard-linked-input') {
+    await mkdir(join(root, 'control'), { recursive: true });
+    await link(draftFile, join(root, 'control', 'private.md'));
+  }
 
   if (fault === 'empty-draft') await writeFile(draftFile, '');
 
@@ -798,6 +822,24 @@ test('a stalled initial checkout lookup fails at the Codex startup deadline', as
   });
 });
 
+test('a stalled mailbox lookup fails at the Codex startup deadline', async (t) => {
+  const { root, errors } = await launch(t, 'codex', 'stalled-mailbox');
+
+  assert.match(
+    await errors(1),
+    /did not send its turn .*waiting for the plan draft and brief/,
+  );
+
+  await access(join(root, 'directory-check-stalled'));
+});
+
+test('stopping a Claude review releases a stalled mailbox lookup', async (t) => {
+  const { root, child, errors } = await launch(t, 'claude', 'stalled-mailbox');
+  await appears(join(root, 'directory-check-stalled'));
+  child.kill('SIGTERM');
+  await errors(130);
+});
+
 for (const [fault, reason] of [
   ['stalled-draft-check', /Checking the plan review draft timed out/],
   ['stalled-receipt-check', /Verifying the plan review receipt timed out/],
@@ -810,6 +852,13 @@ for (const [fault, reason] of [
     await access(join(root, 'directory-check-stalled'));
     await access(join(checkout, 'prompt.json'));
   });
+
+test('a receipt verification timeout releases the report handle the wrapper closes', async (t) => {
+  const { outcome, status } = await launch(t, 'codex', 'held-receipt-handle');
+  const result = await outcome(1);
+  assert.match(result.reason, /Verifying the plan review receipt timed out/);
+  assert.equal(status(), 'failed');
+});
 
 test('a stalled final directory check cannot hold the Codex startup deadline open', async (t) => {
   const { root, checkout, outcome } = await launch(
@@ -940,6 +989,16 @@ test('the plan preset never sends input from the private control directory', asy
   });
 });
 
+test('the plan preset refuses a draft that another name links into Witch control', async (t) => {
+  const { checkout, outcome } = await launch(t, 'codex', 'hard-linked-input');
+  const result = await outcome(1);
+  assert.match(result.reason, /another hard link/);
+
+  await assert.rejects(access(join(checkout, 'launched.json')), {
+    code: 'ENOENT',
+  });
+});
+
 test('an empty plan has no line a finding can cite', async (t) => {
   const { outcome } = await launch(t, 'codex', 'empty-draft');
   const result = await outcome(1);
@@ -1005,6 +1064,8 @@ for (const [fault, reason] of [
   ],
   ['claude-denied', /Permission denied: Read .*plan\.md/],
   ['claude-denied-then-result', /Permission denied: Read .*plan\.md/],
+  ['claude-requires-action', /requested input during a read-only review/],
+  ['claude-failed-then-success', /failed result during the review/],
 ] as const) {
   test(`${fault} prevents a Claude review from completing`, async (t) => {
     const { outcome, status } = await launch(t, 'claude', fault);
@@ -1070,6 +1131,26 @@ for (const [fault, reason] of [
     /did not identify the completed review thread and turn/,
   ],
   ['missing-thread', /could not read Codex’s completed agent message/],
+  [
+    'missing-start-notification',
+    /did not report starting the dispatched review turn/,
+  ],
+  ['mismatched-start', /more than one dispatched review turn/],
+  ['early-mismatched-start', /more than one dispatched review turn/],
+  [
+    'duplicate-error-reply',
+    /replied to a request Witch did not send or had already settled/,
+  ],
+  [
+    'unacknowledged-start',
+    /did not acknowledge the review turn within 120 seconds/,
+  ],
+  [
+    'error-before-completion',
+    /native error during the review: Native final error/,
+  ],
+  ['late-error', /native error during the review: Native late error/],
+  ['summary-mismatch', /different final answer than it sent/],
 ] as const) {
   test(`a Codex plan review surfaces ${fault} without forwarding a request`, async (t) => {
     const { outcome, forwarded } = await launch(t, 'codex', fault);
@@ -1190,6 +1271,8 @@ for (const fault of [
   'explicit-then-legacy',
   'different-turn-reroute',
   'different-turn-completion',
+  'chunked-older-completion',
+  'summary-match',
 ] as const) {
   test(`${fault} retains the completed Codex answer and its model`, async (t) => {
     const { outcome } = await launch(t, 'codex', fault);

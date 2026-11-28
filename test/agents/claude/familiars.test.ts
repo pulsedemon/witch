@@ -297,6 +297,26 @@ test('the first native Claude failure adds details to an already failed wrapper 
   assert.match(result.report!, /exit code 7/);
 });
 
+test('a late wrapper failure keeps the native command failure', async () => {
+  const f = commands(await scratch('witch-review-exit-'));
+  f.start();
+  assert.equal((await f.register('claude', true)).kind, 'familiar-registered');
+
+  f.emit({
+    subtype: 'task_notification',
+    task_id: 'review',
+    run_id: '2',
+    status: 'failed',
+    summary: 'Background command "review" failed (exit code 7)',
+  });
+
+  await f.update(0, 'failed', 'The wrapper could not read its report.');
+  const result = f.familiars().at(-1)!;
+  assert.equal(result.status, 'failed');
+  assert.match(result.report!, /The wrapper could not read its report\./);
+  assert.match(result.report!, /exit code 7/);
+});
+
 test('an ordinary familiar cannot acquire plan-review scope on retry', async () => {
   const f = commands();
   f.start();

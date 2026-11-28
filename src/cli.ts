@@ -123,6 +123,14 @@ if (familiar) {
     process.stderr.write(`witch: ${errorMessage(error)}\n`);
     process.exitCode = 1;
   }
+
+  // a timed-out review check can leave a native file operation pending, which would hold the wrapper open
+  if (familiar.review) {
+    for (const stream of [process.stdout, process.stderr])
+      await new Promise((resolve) => stream.write('', resolve));
+
+    process.exit();
+  }
 } else if (control) {
   process.exitCode = await runControl(control);
 } else if (values.help) {

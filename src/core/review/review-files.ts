@@ -10,6 +10,25 @@ import { openWithoutSymlinks } from '../../persistence/open-file.js';
 
 export class ReviewInputError extends Error {}
 
+/** a filesystem lookup can stall indefinitely; stopping releases the caller and leaves the lookup to settle. */
+export async function interruptibleRead<T>(
+  read: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return read();
+
+  signal.throwIfAborted();
+  const cancelled = Promise.withResolvers<never>();
+  const abort = () => cancelled.reject(signal.reason);
+  signal.addEventListener('abort', abort, { once: true });
+
+  try {
+    return await Promise.race([read(), cancelled.promise]);
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
+}
+
 export async function reviewDirectory(path: string, expected?: Identity) {
   const directory = await realpath(path);
   const identity = await identify(directory);
@@ -85,6 +104,10 @@ export async function openReviewFile(
 
     if (!opened.isFile())
       throw new ReviewInputError(`Review input is not a regular file: ${path}`);
+
+    // another name for the same file could be inside Witch control
+    if (opened.nlink > 1)
+      throw new ReviewInputError(`Review input has another hard link: ${path}`);
 
     return { file, size: opened.size, path: resolved };
   } catch (error) {

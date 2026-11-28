@@ -77,6 +77,27 @@ const result = {
       : [],
 };
 
+if (
+  mode === 'claude-requires-action' &&
+  process.env.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS === '1'
+)
+  emit({
+    type: 'system',
+    subtype: 'session_state_changed',
+    session_id,
+    state: 'requires_action',
+  });
+
+if (mode === 'claude-failed-then-success')
+  emit({
+    type: 'result',
+    subtype: 'error_during_execution',
+    session_id,
+    is_error: true,
+    errors: ['Native execution error.'],
+    permission_denials: [],
+  });
+
 if (mode !== 'claude-unreported-model')
   emit({
     type: 'assistant',

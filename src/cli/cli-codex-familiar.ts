@@ -31,6 +31,7 @@ import {
   watchSuspension,
 } from './familiar-run.js';
 import { questionReply } from '../core/prompts.js';
+import { interruptibleRead } from '../core/review/review-files.js';
 import type { ControlBinding } from '../persistence/control.js';
 import { elapsed } from '../ui/status/elapsed.js';
 import type { PlanReview } from './plan-review.js';
@@ -293,12 +294,6 @@ export async function runCodexFamiliar(
     registered = true;
     readOnlyReview ||= registration.readOnlyReview === true;
 
-    const attempt = review
-      ? await review.openReport(reportFile, registration.reviewScope)
-      : undefined;
-
-    if (attempt) file = attempt.file;
-
     startup = setTimeout(() => {
       if (failure || stopped) return;
 
@@ -310,6 +305,16 @@ export async function runCodexFamiliar(
         ),
       );
     }, startupDeadlineMs);
+
+    const attempt = review
+      ? await review.openReport(
+          reportFile,
+          registration.reviewScope,
+          abort.signal,
+        )
+      : undefined;
+
+    if (attempt) file = attempt.file;
 
     reports.push(progress);
     heartbeat = setInterval(() => reports.push(progress), 2000);
@@ -364,7 +369,12 @@ export async function runCodexFamiliar(
     });
 
     const reviewControlDirectory = readOnlyReview
-      ? dirname(await realpath(binding.directory))
+      ? dirname(
+          await interruptibleRead(
+            () => realpath(binding.directory),
+            abort.signal,
+          ),
+        )
       : undefined;
 
     const verifyDirectory = async () => {
@@ -506,7 +516,6 @@ export async function runCodexFamiliar(
     const result = review
       ? await settlePlanReview(
           file,
-          reportFile,
           review,
           terminal,
           answer,

@@ -11,8 +11,6 @@ import {
   NativeStopTimeout,
   stopDeadline,
 } from '../agents/shutdown.js';
-import { receiptFile } from '../core/review/review-files.js';
-import type { ReviewReceiptFile } from '../core/review/review-files.js';
 import { errorMessage } from '../errors.js';
 import {
   callControl,
@@ -155,7 +153,6 @@ export async function saveFinalReport(
 
 export async function settlePlanReview(
   file: FileHandle | undefined,
-  reportFile: string,
   review: PlanReview,
   progress: FamiliarProgress,
   answer: string,
@@ -165,7 +162,6 @@ export async function settlePlanReview(
   let terminal = review.finish(progress, answer);
   let saved: string | undefined;
   let receiptAvailable = !!file;
-  let receipt: ReviewReceiptFile | undefined;
 
   const failure = (error: unknown) =>
     review.finish(
@@ -213,13 +209,7 @@ export async function settlePlanReview(
     const expected = terminal.report;
 
     try {
-      await beforeDeadline(
-        (async () => {
-          receipt ??= await receiptFile(reportFile, file);
-          await review.verifyReceipt(receipt, expected);
-        })(),
-        stopDeadline(),
-      );
+      await beforeDeadline(review.verifyReceipt(expected), stopDeadline());
     } catch (error) {
       if (error instanceof NativeStopTimeout)
         return 'Verifying the plan review receipt timed out.';
@@ -278,7 +268,7 @@ export async function settlePlanReview(
     const completed = terminal.status === 'completed';
 
     await reports?.finish(
-      completed ? { ...terminal, receiptFile: receipt } : terminal,
+      completed ? { ...terminal, receiptFile: review.receipt } : terminal,
     );
 
     if (completed) {

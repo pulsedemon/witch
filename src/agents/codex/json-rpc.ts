@@ -17,6 +17,12 @@ const envelope = z.object({
 
 export type RpcMessage = z.infer<typeof envelope>;
 
+interface PendingRequest {
+  result: ReturnType<typeof Promise.withResolvers<unknown>>;
+  accept?: (result: unknown) => void;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
 /** each page of an app-server list; the first request sends `params` exactly, since the native replays compare its keys. */
 export async function* pages<T>(
   rpc: JsonRpc,
@@ -41,10 +47,7 @@ export class JsonRpc {
   onExit: (error: Error) => void = () => {};
   onProtocolError: (error: Error) => void = () => {};
   private sequence = 0;
-  private pending = new Map<
-    number,
-    ReturnType<typeof Promise.withResolvers<unknown>>
-  >();
+  private pending = new Map<number, PendingRequest>();
   private failure?: Error;
   private readonly child: ChildExit;
   private closing?: Promise<boolean>;
@@ -70,12 +73,34 @@ export class JsonRpc {
     });
   }
 
-  request(method: string, params: unknown): Promise<unknown> {
+  /**
+   * `accept` reads the reply as its line arrives, before later lines in the same chunk.
+   * after `deadline`, the request fails and a strict connection treats a late reply as a protocol error.
+   */
+  request(
+    method: string,
+    params: unknown,
+    {
+      accept,
+      deadline,
+    }: {
+      accept?: (result: unknown) => void;
+      deadline?: { milliseconds: number; message: string };
+    } = {},
+  ): Promise<unknown> {
     if (this.failure) return Promise.reject(this.failure);
 
     const id = ++this.sequence;
     const result = Promise.withResolvers<unknown>();
-    this.pending.set(id, result);
+
+    const timer =
+      deadline &&
+      setTimeout(() => {
+        this.pending.delete(id);
+        result.reject(new Error(deadline.message));
+      }, deadline.milliseconds);
+
+    this.pending.set(id, { result, accept, timer });
     this.write({ id, method, params });
 
     return result.promise;
@@ -144,10 +169,22 @@ export class JsonRpc {
         this.onMessage(message);
       } else if (typeof message.id === 'number') {
         const request = this.pending.get(message.id);
-        this.pending.delete(message.id);
 
-        if (message.error) request?.reject(new Error(message.error.message));
-        else request?.resolve(message.result);
+        if (!request) {
+          if (this.strict && !this.failure)
+            throw new Error(
+              'Codex replied to a request Witch did not send or had already settled.',
+            );
+
+          return;
+        }
+
+        this.pending.delete(message.id);
+        clearTimeout(request.timer);
+
+        if (message.error)
+          request.result.reject(new Error(message.error.message));
+        else settle(request, message.result);
       }
     } catch (error) {
       const failure = error instanceof Error ? error : new Error(String(error));
@@ -167,9 +204,21 @@ export class JsonRpc {
     if (this.process.exitCode === null && this.process.signalCode === null)
       this.process.kill();
 
-    for (const request of this.pending.values()) request.reject(error);
+    for (const request of this.pending.values()) {
+      clearTimeout(request.timer);
+      request.result.reject(error);
+    }
 
     this.pending.clear();
     this.onExit(error);
+  }
+}
+
+function settle(request: PendingRequest, value: unknown): void {
+  try {
+    request.accept?.(value);
+    request.result.resolve(value);
+  } catch (error) {
+    request.result.reject(error);
   }
 }

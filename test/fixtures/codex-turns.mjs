@@ -8,6 +8,16 @@ export function exitFamiliar(process, mode, threadId) {
   let frame;
 
   if (mode === 'late-envelope') frame = {};
+  else if (mode === 'late-error')
+    frame = {
+      method: 'error',
+      params: {
+        threadId,
+        turnId: 'turn-1',
+        error: { message: 'Native late error.' },
+        willRetry: false,
+      },
+    };
   else if (mode === 'late-turn-start')
     frame = { method: 'turn/started', params: { threadId } };
   else if (mode === 'late-no-start-status' || mode === 'late-turn-restarted')
@@ -94,6 +104,168 @@ export function reviewEnvelope(mode, threadId) {
         ? { error: { code: -32603, message: 'Fixture error.' } }
         : { result: null }),
     };
+}
+
+/** a plan review's answer and completion, with the fault its mode names. */
+export function reviewAnswer(context) {
+  const { mode, threadId, text, notify, send, finish } = context;
+  const fault = reviewEnvelope(mode, threadId);
+
+  if (fault) send(fault);
+
+  if (mode === 'unknown-request')
+    send({
+      id: 'review-unsupported',
+      method: 'review/unknown',
+      params: {},
+    });
+
+  if (mode === 'partial-and-final')
+    notify('item/completed', {
+      threadId: 'native-thread',
+      turnId: 'turn-1',
+      item: {
+        type: 'agentMessage',
+        id: 'partial-answer',
+        phase: 'partial_answer',
+        text: 'Still reviewing.',
+      },
+    });
+
+  if (mode === 'reroute-before-answer')
+    notify('model/rerouted', {
+      threadId: 'native-thread',
+      turnId: 'turn-1',
+      toModel: 'later-model',
+    });
+
+  if (mode === 'different-turn-reroute' || mode === 'missing-turn-reroute')
+    notify('model/rerouted', {
+      threadId: 'native-thread',
+      ...(mode === 'different-turn-reroute' && { turnId: 'older-turn' }),
+      toModel: 'later-model',
+    });
+
+  if (mode === 'different-turn-completion')
+    notify('turn/completed', {
+      threadId: 'native-thread',
+      turn: { id: 'older-turn', status: 'completed', error: null },
+    });
+
+  notify(mode === 'started-only' ? 'item/started' : 'item/completed', {
+    ...(mode !== 'missing-thread' && { threadId: 'native-thread' }),
+    turnId: mode === 'different-turn' ? 'older-turn' : 'turn-1',
+    item: {
+      type: 'agentMessage',
+      id: 'review-report',
+      text: text,
+      phase: mode.startsWith('legacy-')
+        ? null
+        : mode === 'partial-only'
+          ? 'partial_answer'
+          : mode === 'commentary-only'
+            ? 'commentary'
+            : 'final_answer',
+      ...(mode === 'malformed-question' && {
+        questions: [{ options: [123] }],
+      }),
+    },
+  });
+
+  if (mode === 'model-after-answer' || mode === 'no-model')
+    notify('model/rerouted', {
+      threadId: 'native-thread',
+      turnId: 'turn-1',
+      toModel: mode === 'no-model' ? 'model-a' : 'later-model',
+    });
+
+  if (mode === 'explicit-then-legacy')
+    notify('item/completed', {
+      threadId: 'native-thread',
+      turnId: 'turn-1',
+      item: {
+        type: 'agentMessage',
+        id: 'later-legacy',
+        phase: null,
+        text: 'Follow-up.',
+      },
+    });
+
+  if (mode === 'legacy-then-blank')
+    notify('item/completed', {
+      threadId: 'native-thread',
+      turnId: 'turn-1',
+      item: {
+        type: 'agentMessage',
+        id: 'blank-legacy',
+        phase: null,
+        text: '  ',
+      },
+    });
+
+  if (mode === 'bad-notification')
+    notify('item/completed', {
+      threadId: 'native-thread',
+      turnId: 'turn-1',
+      item: { type: 'agentMessage' },
+    });
+
+  if (mode === 'bad-final')
+    notify('item/completed', {
+      threadId: 'native-thread',
+      turnId: 'turn-1',
+      item: {
+        type: 'agentMessage',
+        id: 'bad-final',
+        phase: 'final_answer',
+      },
+    });
+
+  if (mode === 'bad-reroute')
+    notify('model/rerouted', {
+      threadId: 'native-thread',
+      turnId: 'turn-1',
+      toModel: null,
+    });
+
+  if (mode === 'empty-completed-thread' || mode === 'empty-completed-turn')
+    notify('turn/completed', {
+      threadId: mode === 'empty-completed-thread' ? '' : 'native-thread',
+      turn: {
+        id: mode === 'empty-completed-turn' ? '' : 'turn-1',
+        status: 'completed',
+        error: null,
+      },
+    });
+  else if (mode === 'turn-error') finish('completed', { message: mode });
+  else if (mode === 'summary-match' || mode === 'summary-mismatch')
+    notify('turn/completed', {
+      threadId: 'native-thread',
+      turn: {
+        id: 'turn-1',
+        status: 'completed',
+        error: null,
+        items: [
+          {
+            type: 'agentMessage',
+            id: 'review-report',
+            text: mode === 'summary-match' ? text : 'A different answer.',
+            phase: 'final_answer',
+          },
+        ],
+      },
+    });
+  else {
+    if (mode === 'error-before-completion')
+      notify('error', {
+        threadId: 'native-thread',
+        turnId: 'turn-1',
+        error: { message: 'Native final error.' },
+        willRetry: false,
+      });
+
+    finish('completed');
+  }
 }
 
 export function dispatchReply(mode) {

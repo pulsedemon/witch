@@ -28,7 +28,6 @@ import type { FamiliarAction, FamiliarOutcome } from '../familiar-report.js';
 import { CodexFamiliars } from './familiars.js';
 import {
   fileChangeIdentity,
-  checkReviewTurn,
   fileChangeKey,
   fileChanges,
   fileDiffs,
@@ -38,6 +37,16 @@ import {
   untooled,
 } from './items.js';
 import { parseRequest, requestResult } from './requests.js';
+import {
+  checkReviewTurn,
+  readReviewMessage,
+  readReviewReroute,
+  recordReviewAnswer,
+  recordReviewStart,
+  reviewCompletes,
+  reviewTurnResult,
+} from './review-turn.js';
+import type { ReviewTurn } from './review-turn.js';
 import { diffLines } from '../file-diff.js';
 import { errorMessage } from '../../errors.js';
 import {
@@ -68,6 +77,8 @@ import type {
 } from '../types.js';
 
 const stringValue = z.string();
+/** a read-only review fails when Codex leaves its dispatch unacknowledged this long. */
+const reviewDispatchDeadlineMs = 120_000;
 const nullishString = stringValue.nullish();
 const turnDiff = z.object({ turnId: stringValue, diff: stringValue });
 
@@ -196,19 +207,11 @@ class CodexSession implements AgentSession {
   readonly replied = false;
   readonly takesModel = false;
   private reviewedTurn?: string;
-  private turn?: {
+  private turn?: ReviewTurn & {
     started: ReturnType<typeof Promise.withResolvers<string>>;
     finished: ReturnType<typeof Promise.withResolvers<TurnResult>>;
     messages: TurnText;
-    reviewAnswers?: Map<
-      string,
-      { text: string; model?: string; explicit: boolean }
-    >;
-    reviewModels?: Map<string, string>;
-    reviewInitialModel?: string;
-    completedId?: string;
     interrupted: boolean;
-    id?: string;
     compaction?: { item?: string; completed: boolean };
     /** the user's `!` command this turn runs, as typed. */
     command?: string;
@@ -554,9 +557,11 @@ class CodexSession implements AgentSession {
       }
 
       submitted = true;
+      const review = this.options.reviewControlDirectory;
 
-      const id = readTurnStart(
-        await this.rpc.request('turn/start', {
+      await this.rpc.request(
+        'turn/start',
+        {
           threadId: this.info.id,
           // the TUI sends a selected skill as an item, which Codex resolves by path
           input: [
@@ -570,12 +575,26 @@ class CodexSession implements AgentSession {
           ...(this.options.answer
             ? { outputSchema: this.options.answer.outputSchema }
             : {}),
-        }),
-        this.options.reviewControlDirectory && this.info.id,
+        },
+        {
+          // the turn's own records can share the reply's chunk, so its id is known before they run
+          accept: (reply) => {
+            const id = readTurnStart(reply, review && this.info.id);
+
+            if (review) recordReviewStart(turn, 'repliedId', id);
+
+            turn.id = id;
+            turn.started.resolve(id);
+          },
+          ...(review && {
+            deadline: {
+              milliseconds: reviewDispatchDeadlineMs,
+              message: `Codex did not acknowledge the review turn within ${reviewDispatchDeadlineMs / 1000} seconds.`,
+            },
+          }),
+        },
       );
 
-      turn.started.resolve(id);
-      turn.id = id;
       this.setInfo({ ...this.info, hasHistory: true });
     } catch (error) {
       if (this.turn === turn) this.finish('failed', errorMessage(error));
@@ -584,16 +603,10 @@ class CodexSession implements AgentSession {
 
     const result = await turn.finished.promise;
 
-    const reviewAnswer =
-      result.status === 'completed' && turn.id && turn.id === turn.completedId
-        ? turn.reviewAnswers?.get(turn.id)
-        : undefined;
+    const reviewed =
+      this.options.reviewControlDirectory && reviewTurnResult(turn, result);
 
-    if (reviewAnswer)
-      return {
-        ...result,
-        reviewAnswer: { text: reviewAnswer.text, model: reviewAnswer.model },
-      };
+    if (reviewed) return reviewed;
 
     return submitted ? result : { ...result, inputUnsent: true };
   }
@@ -916,7 +929,12 @@ class CodexSession implements AgentSession {
       const text = `Witch could not read Codex's ${message.method} notification: ${errorMessage(error)}`;
 
       // a subagent's notification settles nothing of this thread's
-      if (!child && message.method === 'turn/completed')
+      if (
+        !child &&
+        (message.method === 'turn/completed' ||
+          (this.options.reviewControlDirectory &&
+            message.method === 'turn/started'))
+      )
         this.finish('failed', text);
       else if (!child && message.method === 'thread/settings/updated')
         this.settings?.reject(new Error(text));
@@ -1009,14 +1027,20 @@ class CodexSession implements AgentSession {
         break;
       }
 
-      case 'turn/started':
+      case 'turn/started': {
+        const id = turnId.parse(data).turn.id;
+
+        if (this.turn && this.options.reviewControlDirectory)
+          recordReviewStart(this.turn, 'notifiedId', id);
+
         // a send learned the id from `turn/start` already, and a shell command learns it here
         if (this.turn && !this.turn.id) {
-          this.turn.id = turnId.parse(data).turn.id;
-          this.turn.started.resolve(this.turn.id);
+          this.turn.id = id;
+          this.turn.started.resolve(id);
         }
 
         break;
+      }
 
       case 'skills/changed':
         if (!this.closing)
@@ -1170,12 +1194,11 @@ class CodexSession implements AgentSession {
 
       case 'turn/completed': {
         const turn = object.parse(data.turn);
+        const review = this.options.reviewControlDirectory && this.turn;
 
         if (
           (this.turn?.compaction && turn.id !== this.turn.id) ||
-          (this.options.reviewControlDirectory &&
-            this.turn?.id &&
-            turn.id !== this.turn.id)
+          (review && !reviewCompletes(review, turn))
         )
           break;
 
@@ -1202,24 +1225,11 @@ class CodexSession implements AgentSession {
       }
 
       case 'model/rerouted': {
-        const { threadId, turnId, toModel } = data;
+        const { toModel } = data;
         const active = this.turn;
 
         if (this.options.reviewControlDirectory) {
-          if (typeof toModel !== 'string' || !toModel)
-            throw new Error(
-              'Witch could not read the model in Codex’s reroute.',
-            );
-
-          if (
-            typeof threadId !== 'string' ||
-            !threadId ||
-            typeof turnId !== 'string' ||
-            !turnId
-          )
-            throw new Error(
-              'Codex did not identify the thread and turn for its reroute.',
-            );
+          const { threadId, turnId, toModel: model } = readReviewReroute(data);
 
           if (
             !active ||
@@ -1228,7 +1238,7 @@ class CodexSession implements AgentSession {
           )
             break;
 
-          active.reviewModels?.set(turnId, toModel);
+          active.reviewModels?.set(turnId, model);
         }
 
         if (typeof toModel === 'string') {
@@ -1267,8 +1277,15 @@ class CodexSession implements AgentSession {
       }
 
       case 'error':
+        // Codex fails the turn after a final error, so a review that still completes contradicts it
+        if (this.options.reviewControlDirectory && !data.willRetry)
+          this.options.onEvent({
+            type: 'notice',
+            text: `Codex reported a native error during the review: ${stringValue.parse(object.parse(data.error).message)}`,
+            protocolError: true,
+          });
         // a final error comes back as the failed turn's error, which the coordinator posts
-        if (data.willRetry || !this.turn)
+        else if (data.willRetry || !this.turn)
           this.options.onEvent({
             type: 'notice',
             text: stringValue.parse(object.parse(data.error).message),
@@ -1282,24 +1299,13 @@ class CodexSession implements AgentSession {
     completed: boolean,
     data: Record<string, unknown>,
   ): void {
-    const { text, phase } = item;
+    const { text } = item;
     const turn = this.turn;
 
     if (completed && this.options.reviewControlDirectory) {
-      const { threadId, turnId } = data;
+      const message = readReviewMessage(item, id, data);
 
-      if (
-        typeof text !== 'string' ||
-        !id ||
-        typeof threadId !== 'string' ||
-        !threadId ||
-        typeof turnId !== 'string' ||
-        !turnId ||
-        (phase != null &&
-          phase !== 'commentary' &&
-          phase !== 'partial_answer' &&
-          phase !== 'final_answer')
-      ) {
+      if (!message) {
         this.malformedNotice(
           'item/completed',
           'Witch could not read Codex’s completed agent message.',
@@ -1308,19 +1314,13 @@ class CodexSession implements AgentSession {
         return;
       }
 
-      if (threadId !== this.info.id || (turn?.id && turn.id !== turnId)) return;
-
       if (
-        phase === 'final_answer' ||
-        (phase == null &&
-          text.trim() &&
-          !turn?.reviewAnswers?.get(turnId)?.explicit)
+        message.threadId !== this.info.id ||
+        (turn?.id && turn.id !== message.turnId)
       )
-        turn?.reviewAnswers?.set(turnId, {
-          text,
-          model: turn.reviewModels?.get(turnId) ?? turn.reviewInitialModel,
-          explicit: phase === 'final_answer',
-        });
+        return;
+
+      if (turn) recordReviewAnswer(turn, message);
     }
 
     if (typeof text === 'string') {

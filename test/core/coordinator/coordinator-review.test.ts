@@ -11,6 +11,8 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { getEventListeners } from 'node:events';
+import { promises as files } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { relative } from 'node:path';
 import { test, vi } from 'vitest';
@@ -1107,6 +1109,39 @@ test('closing Witch fails when a reviewer outlives the stop deadline', async (t)
   await until('the reviewers', () => started, 500);
   await assert.rejects(h.coordinator.close(), NativeStopTimeout);
   assert.ok((await reviewing) instanceof NativeStopTimeout);
+});
+
+test('Escape ends a review whose control directory lookup stalls', async (t) => {
+  const h = await harness(t);
+  const control = h.coordination.familiarBinding().directory;
+  const held = Promise.withResolvers<string>();
+  let waiting = false;
+  const actual = files.realpath;
+
+  const lookup = vi.spyOn(files, 'realpath').mockImplementation(((
+    path: string,
+    ...rest: never[]
+  ) => {
+    if (path !== control) return actual(path, ...rest);
+
+    waiting = true;
+
+    return held.promise;
+  }) as typeof actual);
+
+  syncBuiltinESMExports();
+
+  try {
+    const reviewing = h.coordinator.review('plan.md');
+    await until('the stalled lookup', () => waiting, 500);
+    await h.coordinator.interrupt();
+    assert.equal(await within(reviewing, 3000, 'the review'), false);
+    assert.equal(h.rounds.length, 0);
+  } finally {
+    lookup.mockRestore();
+    syncBuiltinESMExports();
+    held.resolve(control);
+  }
 });
 
 test('Escape during routing launches no reviewer', async (t) => {
