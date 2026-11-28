@@ -212,6 +212,7 @@ export class ClaudeCommands {
         familiar.planReview && status === 'completed' && !zeroExit
           ? 'failed'
           : status,
+        'Claude did not confirm a successful zero exit for the plan review command.',
       );
 
     this.publish(entry);

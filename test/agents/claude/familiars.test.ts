@@ -243,7 +243,12 @@ for (const code of [0, 1, undefined]) {
       code === 0 ? 'completed' : 'failed',
     );
 
-    assert.equal(f.familiars().at(-1)!.report, code === 0 ? report : undefined);
+    assert.equal(
+      f.familiars().at(-1)!.report,
+      code === 0
+        ? report
+        : 'Claude did not confirm a successful zero exit for the plan review command.',
+    );
   });
 }
 

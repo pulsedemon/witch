@@ -126,7 +126,6 @@ const finish = (status, error = null) =>
     turn: { id: 'turn-1', status, error },
   });
 
-// a held event waits for the test's release file after its reply is out
 const held = async () => {
   writeFileSync(file('replied'), 'yes');
 
@@ -1215,6 +1214,7 @@ for await (const line of lines) {
               error: null,
             },
           });
+        else if (mode === 'turn-error') finish('completed', { message: mode });
         else finish('completed');
 
         if (mode === 'bad-start-reply') reply({ turn: {} });

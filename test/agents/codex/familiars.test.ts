@@ -726,12 +726,13 @@ async function stageReviewReceipt(
   }
 }
 
-for (const [status, exitCode] of [
-  ['completed', 0],
-  ['failed', 1],
-  ['failed', null],
+for (const [status, commandStatus, exitCode] of [
+  ['completed', 'completed', 0],
+  ['failed', 'failed', 0],
+  ['failed', 'failed', 1],
+  ['failed', 'completed', null],
 ] as const)
-  test(`a familiar command that exited ${exitCode} leaves its native terminal for the parent to read`, async () => {
+  test(`a familiar command with native status ${commandStatus} and exit ${exitCode} leaves a terminal result`, async () => {
     const root = await scratch('witch-review-exit-');
     const f = await reportedFixture(root);
 
@@ -782,7 +783,7 @@ for (const [status, exitCode] of [
         method: 'item/completed',
         params: {
           ...f.params,
-          item: { ...f.item, status: 'completed', exitCode },
+          item: { ...f.item, status: commandStatus, exitCode },
         },
       });
 
@@ -803,7 +804,11 @@ for (const [status, exitCode] of [
 
       assert.equal(
         f.familiarEvents().at(-1)!.report,
-        exitCode === 0 ? report : undefined,
+        status === 'completed'
+          ? report
+          : exitCode === 1
+            ? 'The plan review command exited with code 1.'
+            : 'Codex did not confirm a successful zero exit for the plan review command.',
       );
 
       await f.session.close();
@@ -827,6 +832,7 @@ test.each(['normal', 'deadline', 'restart', 'interrupt', 'expiry'])(
     const f = await reportedFixture(root);
     const reading = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
+    const drained = Promise.withResolvers<void>();
 
     try {
       await f.emit(
@@ -849,6 +855,13 @@ test.each(['normal', 'deadline', 'restart', 'interrupt', 'expiry'])(
           ...args: Parameters<FileHandle['read']>
         ) {
           reading.resolve();
+          const close = this.close;
+
+          this.close = async () => {
+            await close.call(this);
+            drained.resolve();
+          };
+
           await release.promise;
 
           return (await Reflect.apply(original, this, args)) as Awaited<
@@ -938,6 +951,13 @@ test.each(['normal', 'deadline', 'restart', 'interrupt', 'expiry'])(
 
         const closure = f.events.findIndex(({ type }) => type === 'closed');
         assert.ok(terminal >= 0 && terminal < closure);
+
+        if (timeout) {
+          release.resolve();
+          await within(drained.promise, 1500, 'late verification read drained');
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          assert.equal(f.familiarEvents().at(-1)!.status, 'failed');
+        }
       } finally {
         release.resolve();
         read.mockRestore();

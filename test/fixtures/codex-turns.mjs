@@ -1,17 +1,30 @@
 export function exitFamiliar(process, mode, threadId) {
-  const frame =
-    mode === 'late-envelope'
-      ? {}
-      : mode === 'late-message'
-        ? {
-            method: 'item/completed',
-            params: {
-              threadId,
-              turnId: 'turn-1',
-              item: { type: 'agentMessage', id: 'late', phase: 'final_answer' },
-            },
-          }
-        : undefined;
+  let frame;
+
+  if (mode === 'late-envelope') frame = {};
+  else if (mode === 'late-turn-start')
+    frame = { method: 'turn/started', params: { threadId } };
+  else if (mode === 'late-turn-status')
+    frame = {
+      method: 'turn/completed',
+      params: { threadId, turn: { id: 'turn-1', status: 'inProgress' } },
+    };
+  else if (
+    ['late-message', 'late-empty-thread', 'late-empty-turn'].includes(mode)
+  )
+    frame = {
+      method: 'item/completed',
+      params: {
+        threadId: mode === 'late-empty-thread' ? '' : threadId,
+        turnId: mode === 'late-empty-turn' ? '' : 'turn-1',
+        item: {
+          type: 'agentMessage',
+          id: 'late',
+          phase: 'final_answer',
+          ...(mode !== 'late-message' && { text: 'A later answer.' }),
+        },
+      },
+    };
 
   if (frame)
     process.stdout.write(JSON.stringify(frame) + '\n', () => process.exit());
@@ -23,11 +36,13 @@ export function reviewEnvelope(mode, threadId) {
 
   if (mode === 'fractional-id') return { id: 1.5, result: null };
 
-  if (mode === 'mixed-envelope')
+  if (mode === 'mixed-envelope' || mode === 'mixed-error')
     return {
       method: 'turn/started',
       params: { threadId, turn: { id: 'turn-1' } },
-      result: null,
+      ...(mode === 'mixed-error'
+        ? { error: { code: -32603, message: 'Fixture error.' } }
+        : { result: null }),
     };
 }
 

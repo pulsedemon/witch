@@ -102,8 +102,14 @@ type Fault =
   | 'bad-envelope'
   | 'late-envelope'
   | 'late-message'
+  | 'late-turn-start'
+  | 'late-turn-status'
+  | 'late-empty-thread'
+  | 'late-empty-turn'
+  | 'turn-error'
   | 'fractional-id'
   | 'mixed-envelope'
+  | 'mixed-error'
   | 'bad-rpc-error'
   | 'stale-admission-identity'
   | 'stalled-final-check'
@@ -975,8 +981,14 @@ for (const [fault, reason] of [
   ['bad-envelope', /could not read the Codex RPC message/],
   ['late-envelope', /could not read the Codex RPC message/],
   ['late-message', /could not read Codex’s completed agent message/],
+  ['late-turn-start', /did not identify the started review thread and turn/],
+  ['late-turn-status', /did not report a terminal review turn status/],
+  ['late-empty-thread', /could not read Codex’s completed agent message/],
+  ['late-empty-turn', /could not read Codex’s completed agent message/],
+  ['turn-error', /native error on a completed review turn\. turn-error/],
   ['fractional-id', /could not read the Codex RPC message/],
   ['mixed-envelope', /could not read the Codex RPC message/],
+  ['mixed-error', /could not read the Codex RPC message/],
   ['bad-rpc-error', /could not read the Codex RPC message/],
   ['unknown-request', /Unsupported native request: review\/unknown/],
   ['malformed-question', /could not read Codex's item\/completed questions/],

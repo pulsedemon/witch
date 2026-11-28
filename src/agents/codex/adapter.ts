@@ -28,6 +28,7 @@ import type { FamiliarAction, FamiliarOutcome } from '../familiar-report.js';
 import { CodexFamiliars } from './familiars.js';
 import {
   fileChangeIdentity,
+  checkReviewTurn,
   fileChangeKey,
   fileChanges,
   fileDiffs,
@@ -901,15 +902,10 @@ class CodexSession implements AgentSession {
 
       if (
         this.options.reviewControlDirectory &&
-        message.method === 'turn/completed'
-      ) {
-        const id = turnId.parse(params).turn.id;
-
-        if (typeof params.threadId !== 'string' || !params.threadId || !id)
-          throw new Error(
-            'Codex did not identify the completed review thread and turn.',
-          );
-      }
+        (message.method === 'turn/started' ||
+          message.method === 'turn/completed')
+      )
+        checkReviewTurn(params, message.method);
 
       const diff = this.fileChangeDiff(notification);
       this.commands.receive(notification);
@@ -1295,8 +1291,11 @@ class CodexSession implements AgentSession {
 
       if (
         typeof text !== 'string' ||
+        !id ||
         typeof threadId !== 'string' ||
+        !threadId ||
         typeof turnId !== 'string' ||
+        !turnId ||
         (phase != null &&
           phase !== 'commentary' &&
           phase !== 'partial_answer' &&

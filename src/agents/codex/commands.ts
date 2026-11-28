@@ -155,10 +155,21 @@ export class CodexCommands {
         entry.interrupted ||
         this.interrupted(entry.threadId, entry.turnId);
 
-      for (const familiar of familiars)
+      const failure =
+        typeof item.exitCode === 'number' && item.exitCode !== 0
+          ? `The plan review command exited with code ${item.exitCode}.`
+          : 'Codex did not confirm a successful zero exit for the plan review command.';
+
+      for (const familiar of familiars) {
+        const success =
+          item.exitCode === 0 &&
+          (!familiar.planReview || item.status === 'completed');
+
         familiar.end(
-          stopped ? 'stopped' : item.exitCode === 0 ? 'completed' : 'failed',
+          stopped ? 'stopped' : success ? 'completed' : 'failed',
+          failure,
         );
+      }
 
       // the parent reads a real exit from Codex's record, and once read its process id can be reused.
       // codex never lists an exited record, so skipping cleanup also spares a list read

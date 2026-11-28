@@ -64,6 +64,50 @@ const imageContent = z.object({
 const mcpResult = z.object({ content: z.array(z.unknown()) });
 export const turnId = z.object({ turn: z.object({ id: z.string() }) });
 
+const reviewTurn = z.object({
+  threadId: z.string().min(1),
+  turn: z.object({
+    id: z.string().min(1),
+    status: z
+      .enum(['inProgress', 'completed', 'interrupted', 'failed'])
+      .optional(),
+    error: z.unknown().optional(),
+  }),
+});
+
+export function checkReviewTurn(
+  data: unknown,
+  method: 'turn/started' | 'turn/completed',
+): void {
+  const parsed = reviewTurn.safeParse(data);
+
+  if (!parsed.success)
+    throw new Error(
+      `Codex did not identify the ${method.slice('turn/'.length)} review thread and turn.`,
+    );
+
+  const { turn } = parsed.data;
+
+  if (
+    method === 'turn/completed' &&
+    (!turn.status || turn.status === 'inProgress')
+  )
+    throw new Error('Codex did not report a terminal review turn status.');
+
+  if (turn.status === 'completed' && turn.error != null) {
+    const failure = z.object({ message: z.string() }).safeParse(turn.error);
+
+    throw new Error(
+      [
+        'Codex reported a native error on a completed review turn.',
+        failure.data?.message,
+      ]
+        .filter(Boolean)
+        .join(' '),
+    );
+  }
+}
+
 export const completedTurn = z.object({
   turn: z.object({ id: z.string(), status: z.string() }),
 });

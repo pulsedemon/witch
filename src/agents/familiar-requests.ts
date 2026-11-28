@@ -218,8 +218,8 @@ export class FamiliarRun {
     return { kind: 'familiar-updated' };
   }
 
-  /** a zero exit starts receipt verification. ordinary terminal reports can arrive after command exit. */
-  end(status: 'completed' | 'stopped' | 'failed'): void {
+  /** a zero exit verifies a staged review receipt. ordinary terminal reports can arrive after command exit. */
+  end(status: 'completed' | 'stopped' | 'failed', failure?: string): void {
     this.endedAt ??= performance.now();
     this.requests.resolveAll();
 
@@ -268,6 +268,14 @@ export class FamiliarRun {
     this.subagent = {
       ...this.subagent,
       status: status === 'stopped' ? 'stopped' : 'failed',
+      ...(this.planReview &&
+        status !== 'stopped' && {
+          report:
+            status === 'failed'
+              ? (failure ??
+                'The plan review command failed before its receipt was confirmed.')
+              : 'The plan review command exited without a staged receipt.',
+        }),
     };
 
     this.emit({ type: 'subagent', subagent: this.subagent });

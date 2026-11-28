@@ -3,7 +3,7 @@ import type { SessionInfo } from '../types.js';
 
 const activePermissionProfile = z.object({ id: z.string() }).nullish();
 
-export function reviewPermissionSettings(mailbox: string) {
+export function reviewPermissionSettings(control: string) {
   const permissions = 'witch-read-only-review';
 
   return {
@@ -14,7 +14,7 @@ export function reviewPermissionSettings(mailbox: string) {
         [permissions]: {
           extends: ':read-only',
           // saved command grants keep the sandbox when the thread restricts reads
-          filesystem: { [mailbox]: 'deny' },
+          filesystem: { [control]: 'deny' },
           network: { enabled: false },
         },
       },
