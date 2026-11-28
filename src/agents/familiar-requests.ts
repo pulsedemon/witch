@@ -2,9 +2,13 @@ import type {
   FamiliarAction,
   FamiliarOutcome,
   FamiliarProgress,
+  ReviewScope,
 } from './familiar-report.js';
 import { readCompletedReceipt } from '../core/review/review.js';
-import { verifyReviewReceipt } from '../core/review/review-files.js';
+import {
+  reviewDirectory,
+  verifyReviewReceipt,
+} from '../core/review/review-files.js';
 import type { ReviewReceiptFile } from '../core/review/review-files.js';
 import { errorMessage } from '../errors.js';
 import { terminateGraceMs } from './shutdown.js';
@@ -119,7 +123,7 @@ export class FamiliarRun {
     action: Extract<FamiliarAction, { kind: 'familiar-register' }>,
     private readonly emit: (event: AgentEvent) => void,
     parent?: string,
-    private readonly reviewScratch?: string,
+    readonly reviewScope?: ReviewScope,
   ) {
     this.planReview = action.planReview === true;
 
@@ -131,6 +135,7 @@ export class FamiliarRun {
       runtime: action.runtime,
       status: 'running',
       tools: 0,
+      ...(this.planReview && { planReview: true }),
       ...(parent ? { parent } : {}),
     };
 
@@ -175,7 +180,7 @@ export class FamiliarRun {
         !receipt ||
         !report ||
         !receiptFile ||
-        !this.reviewScratch ||
+        !this.reviewScope ||
         receipt.runtime !== this.subagent.runtime ||
         receipt.model !== action.progress.model
       )
@@ -240,12 +245,6 @@ export class FamiliarRun {
         this.cancelVerification = undefined;
       });
 
-      this.emit({
-        type: 'subagent',
-        subagent: this.subagent,
-        verifyingReceipt: true,
-      });
-
       return;
     }
 
@@ -270,7 +269,10 @@ export class FamiliarRun {
     receipt: ReviewReceiptFile,
   ): Promise<void> {
     try {
-      await verifyReviewReceipt(receipt, progress.report, this.reviewScratch!);
+      const { cwd, identity, scratch } = this.reviewScope!;
+      const directory = await reviewDirectory(cwd, identity);
+      await verifyReviewReceipt(receipt, progress.report, scratch);
+      await directory.verify();
     } catch (error) {
       progress = {
         ...progress,

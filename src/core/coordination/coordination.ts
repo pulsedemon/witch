@@ -27,6 +27,7 @@ import {
   type SelectionScope,
 } from './coordination-state.js';
 import type { Reviewers } from '../review/reviewers.js';
+import { reviewDirectory } from '../review/review-files.js';
 import type { router } from '../runtime/router.js';
 import type { Snapshot } from '../snapshot.js';
 import {
@@ -360,22 +361,21 @@ export class SessionCoordination {
           if (!familiar)
             throw new Error('This runtime cannot report delegated familiars.');
 
-          const outcome = await familiar.report(action, request.deadline);
+          if (action.kind === 'familiar-register' && action.planReview) {
+            const { path, identity } = await reviewDirectory(
+              active.conversation.cwd,
+            );
 
-          if (
-            outcome.kind === 'familiar-registered' &&
-            action.kind === 'familiar-register' &&
-            action.planReview
-          )
-            return {
-              ...outcome,
-              reviewScope: {
-                cwd: active.conversation.cwd,
-                scratch: dirname(coordination.host.directory),
-              },
-            };
+            coordination.admit(request);
 
-          return outcome;
+            return familiar.report(action, request.deadline, {
+              cwd: path,
+              identity,
+              scratch: dirname(coordination.host.directory),
+            });
+          }
+
+          return familiar.report(action, request.deadline);
         },
         (error) => coordination.fail('familiar-control', error),
         () => coordination.recover('familiar-control'),

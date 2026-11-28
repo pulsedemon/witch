@@ -697,7 +697,8 @@ class ClaudeSession implements AgentSession {
     report: (
       action: Parameters<ClaudeCommands['report']>[0],
       deadline: number,
-    ) => this.commands.report(action, deadline),
+      scope?: Parameters<ClaudeCommands['report']>[2],
+    ) => this.commands.report(action, deadline, scope),
   };
 
   interrupt(options: AgentStopOptions = {}): Promise<void> {

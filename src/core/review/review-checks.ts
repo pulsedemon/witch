@@ -49,7 +49,7 @@ type Fail = (line: number, message: string) => void;
 export async function checkTargets(
   cwd: string,
   snapshot: TargetSnapshot,
-  scope: { root?: string; signal?: AbortSignal } = {},
+  scope: { root?: string; signal?: AbortSignal; control?: string } = {},
 ): Promise<CheckFailure[]> {
   const { signal } = scope;
   const repository = await repositoryOf(cwd, scope);
@@ -69,7 +69,8 @@ export async function checkTargets(
   const local = (path: string) => {
     let text = cache.get(path);
 
-    if (!text) cache.set(path, (text = readText(path, root, signal)));
+    if (!text)
+      cache.set(path, (text = readText(path, root, signal, scope.control)));
 
     return text;
   };
@@ -921,9 +922,10 @@ async function readText(
   path: string,
   root: string,
   signal?: AbortSignal,
+  control?: string,
 ): Promise<string | null | undefined> {
   try {
-    const opened = await openReviewFile(path, [root]);
+    const opened = await openReviewFile(path, [root], control);
 
     try {
       return await opened.file.readFile({ encoding: 'utf8', signal });

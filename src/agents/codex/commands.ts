@@ -1,5 +1,4 @@
 import { z } from 'zod';
-import { dirname } from 'node:path';
 import type { ControlBinding } from '../../persistence/control.js';
 import {
   addFamiliar,
@@ -17,6 +16,7 @@ import type {
   FamiliarOutcome,
   FamiliarSlot,
   MarkerLine,
+  ReviewScope,
 } from '../familiar-report.js';
 import { pages } from './json-rpc.js';
 import type { JsonRpc, RpcMessage } from './json-rpc.js';
@@ -209,7 +209,11 @@ export class CodexCommands {
     );
   }
 
-  report(action: FamiliarAction, deadline: number): FamiliarOutcome {
+  report(
+    action: FamiliarAction,
+    deadline: number,
+    scope?: ReviewScope,
+  ): FamiliarOutcome {
     checkReporting(deadline, !this.stopped && !this.closing && !!this.binding);
     const found = findFamiliar(this.entries.values(), action);
 
@@ -240,7 +244,7 @@ export class CodexCommands {
           action,
           this.emit,
           entry.threadId === this.mainThread() ? undefined : entry.threadId,
-          dirname(dirname(this.binding!.directory)),
+          scope,
         );
       },
       (run) => {

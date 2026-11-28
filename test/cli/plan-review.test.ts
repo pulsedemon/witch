@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'vitest';
 import { FamiliarRun } from '../../src/agents/familiar-requests.js';
 import { parseCommand } from '../../src/cli/cli-control.js';
+import { reviewDirectory } from '../../src/core/review/review-files.js';
 import { ControlHost } from '../../src/persistence/control.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
@@ -98,6 +99,8 @@ type Fault =
   | 'legacy-answer'
   | 'model-after-answer'
   | 'no-model'
+  | 'bad-envelope'
+  | 'checkout-moved-at-start'
   | 'empty-draft'
   | 'private-input'
   | 'trailing-failure'
@@ -309,17 +312,22 @@ async function launch(
         if (fault === 'stale')
           return { kind: 'error', message: 'Stale activation' };
 
-        familiar = new FamiliarRun(action, () => {}, undefined, root);
+        const admitted = await reviewDirectory(checkout);
+
+        const reviewScope = {
+          cwd: admitted.path,
+          identity: admitted.identity,
+          scratch: fault === 'wrong-scratch' ? checkout : root,
+        };
+
+        familiar = new FamiliarRun(action, () => {}, undefined, reviewScope);
 
         if (!action.planReview || fault === 'no-scope')
           return { kind: 'familiar-registered' };
 
         return {
           kind: 'familiar-registered',
-          reviewScope: {
-            cwd: checkout,
-            scratch: fault === 'wrong-scratch' ? checkout : root,
-          },
+          reviewScope,
         };
       }
 
@@ -535,6 +543,17 @@ for (const runtime of ['claude', 'codex'] as const) {
       assert.ok(launched.argv.includes('--strict-mcp-config'));
       assert.ok(launched.argv.includes('dontAsk'));
 
+      const settings = JSON.parse(
+        launched.argv[launched.argv.indexOf('--settings') + 1],
+      );
+
+      const control = await realpath(join(root, 'control'));
+
+      assert.deepEqual(settings.permissions.deny, [
+        `Read(/${control})`,
+        `Read(/${control}/**)`,
+      ]);
+
       assert.deepEqual(
         launched.argv.slice(
           launched.argv.indexOf('--tools') + 1,
@@ -656,6 +675,56 @@ for (const change of [
     await until('the failed receipt verification', () => status() === 'failed');
   });
 }
+
+test('host receipt confirmation rejects a checkout replaced after the wrapper exits', async (t) => {
+  const { checkout, end, outcome, receipt, status } = await launch(
+    t,
+    'codex',
+    'hold-carrying-exit',
+  );
+
+  assert.equal((await outcome(0)).status, 'completed');
+  assert.equal(status(), 'running');
+  const contents = await readFile(receipt, 'utf8');
+  const previous = `${checkout}-admitted`;
+  await rename(checkout, previous);
+  await mkdir(checkout);
+
+  try {
+    end(0);
+
+    await until(
+      'host refusal of the replaced checkout',
+      () => status() === 'failed',
+    );
+
+    assert.equal(await readFile(receipt, 'utf8'), contents);
+  } finally {
+    await rename(checkout, `${previous}-replacement`);
+    await rename(previous, checkout);
+  }
+});
+
+test('a changed checkout after native connect prevents the draft dispatch', async (t) => {
+  const { checkout, outcome } = await launch(
+    t,
+    'codex',
+    'checkout-moved-at-start',
+  );
+
+  const previous = `${checkout}-native`;
+  const result = await outcome(1);
+  assert.match(result.reason, /Review directory changed/);
+  await access(join(previous, 'connect.json'));
+
+  await assert.rejects(access(join(previous, 'prompt.json')), {
+    code: 'ENOENT',
+  });
+
+  await assert.rejects(access(join(checkout, 'prompt.json')), {
+    code: 'ENOENT',
+  });
+});
 
 test('Codex startup timeout stops a stalled checkout lookup before launch', async (t) => {
   const { root, checkout, outcome } = await launch(
@@ -849,6 +918,7 @@ test('an unanswered Claude usage rejection invalidates the earlier plan review',
 for (const [fault, reason] of [
   ['question', /reviewer cannot request input/],
   ['no-model', /did not identify the model/],
+  ['bad-envelope', /could not read the Codex RPC message/],
   ['unknown-request', /Unsupported native request: review\/unknown/],
   ['malformed-question', /could not read Codex's item\/completed questions/],
   ['bad-notification', /could not read Codex's item\/completed notification/],

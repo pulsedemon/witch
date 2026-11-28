@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdtemp, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, relative, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { errorMessage } from '../../errors.js';
 import { gone } from '../../persistence/json.js';
 import type { SessionCoordination } from '../coordination/coordination.js';
@@ -36,7 +36,11 @@ import type { ConversationRecord, DisplayUpdate } from '../state.js';
 interface ReviewHost {
   conversation: ConversationRecord;
   coordination:
-    Pick<SessionCoordination, 'router' | 'commandPrefixes'> | undefined;
+    | Pick<
+        SessionCoordination,
+        'router' | 'commandPrefixes' | 'familiarBinding'
+      >
+    | undefined;
   reviewers: Pick<Reviewers, 'run'>;
   agents: readonly { id: string; label: string }[];
   signal: AbortSignal;
@@ -107,6 +111,7 @@ async function reviewTargets(
   cwd: string,
   roots: readonly string[],
   signal: AbortSignal,
+  control: string,
 ): Promise<string[] | { refused: string }> {
   const files: string[] = [];
 
@@ -126,7 +131,7 @@ async function reviewTargets(
       };
 
     try {
-      const opened = await openReviewFile(path, roots);
+      const opened = await openReviewFile(path, roots, control);
       await opened.file.close();
     } catch (error) {
       if (!gone(error) && !(error instanceof ReviewInputError)) throw error;
@@ -147,10 +152,16 @@ function reviewerFailure(
   route: Routed,
   findings: Finding[] | { invalid: string },
 ): string | undefined {
-  if (result.status !== 'completed')
-    return result.status
-      ? `ended ${result.status}`
-      : 'ended without registering';
+  if (result.status !== 'completed') {
+    const lastLine = result.report.trim().split('\n').at(-1);
+
+    return [
+      result.status ? `ended ${result.status}` : 'ended without registering',
+      !lastLine?.startsWith('```') && lastLine?.slice(0, 500),
+    ]
+      .filter(Boolean)
+      .join(' · ');
+  }
 
   if (result.code !== 0) return `exited with code ${result.code}`;
 
@@ -200,7 +211,12 @@ async function runReview(
   const checkout = await reviewDirectory(await reviewRoot(cwd, signal));
   const root = checkout.path;
   const roots = [root];
-  const files = await reviewTargets(named, cwd, roots, signal);
+
+  const control = dirname(
+    await realpath(coordination.familiarBinding().directory),
+  );
+
+  const files = await reviewTargets(named, cwd, roots, signal, control);
 
   if ('refused' in files) {
     host.notice(files.refused);
@@ -239,7 +255,7 @@ async function runReview(
 
   const read = async () => {
     await verifyDirectories();
-    const snapshot = await snapshotTargets(cwd, files, roots, signal);
+    const snapshot = await snapshotTargets(cwd, files, roots, signal, control);
     await verifyDirectories();
 
     return snapshot;
@@ -247,7 +263,13 @@ async function runReview(
 
   const check = async (snapshot: Awaited<ReturnType<typeof read>>) => {
     await verifyDirectories();
-    const failures = await checkTargets(cwd, snapshot, { root, signal });
+
+    const failures = await checkTargets(cwd, snapshot, {
+      root,
+      signal,
+      control,
+    });
+
     await verifyDirectories();
 
     return failures;

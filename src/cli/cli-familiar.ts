@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { open } from 'node:fs/promises';
+import { open, realpath } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import { ClaudeTask } from '../agents/claude/task.js';
 import type { FamiliarProgress } from '../agents/familiar-report.js';
 import { nativeExecutable } from '../agents/executable.js';
@@ -20,13 +21,18 @@ import type { PlanReview } from './plan-review.js';
 import type { ControlBinding } from '../persistence/control.js';
 
 /** outranks user, project and local settings, so the routed model runs as named and an overload doesn't switch it; lean also turns hooks off. */
-function settings(lean: boolean) {
+function settings(lean: boolean, control?: string) {
+  const path = control?.replace(/[\\*?[\]]/g, '\\$&');
+
   return JSON.stringify({
     env: {
       CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP: '1',
       CLAUDE_CODE_NO_MODEL_FALLBACK: '1',
     },
     ...(lean && { disableAllHooks: true }),
+    ...(path && {
+      permissions: { deny: [`Read(/${path})`, `Read(/${path}/**)`] },
+    }),
   });
 }
 
@@ -144,6 +150,12 @@ export async function runClaudeFamiliar(
     registered = true;
     const reviewing = !!review || readOnlyReview === true;
 
+    if (reviewing)
+      argv[argv.indexOf('--settings') + 1] = settings(
+        lean,
+        dirname(await realpath(binding.directory)),
+      );
+
     const attempt = review
       ? await review.openReport(reportFile, reviewScope)
       : undefined;
@@ -169,10 +181,13 @@ export async function runClaudeFamiliar(
 
     await prepared?.verifyDirectory();
 
+    if (reports.error) throw reports.error;
+    if (stopped) throw new Error('Familiar stopped before launch.');
+
     child = nativeLaunch(claude, (executable) =>
       spawn(executable, argv, {
         cwd,
-        ...(review && {
+        ...(reviewing && {
           env: { ...process.env, CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1' },
         }),
         stdio: [review ? 'pipe' : 'inherit', 'pipe', 'pipe'],

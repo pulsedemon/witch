@@ -361,7 +361,7 @@ export async function runCodexFamiliar(
       return child;
     });
 
-    const reviewMailbox = readOnlyReview
+    const reviewControlDirectory = readOnlyReview
       ? dirname(await realpath(binding.directory))
       : undefined;
 
@@ -372,7 +372,7 @@ export async function runCodexFamiliar(
       cwd: prepared?.cwd ?? process.cwd(),
       memoryDirectories: [],
       withoutMcp: lean,
-      reviewMailbox,
+      reviewControlDirectory,
       signal: abort.signal,
       onEvent: receive,
       onProcess: async () => {},
@@ -387,8 +387,12 @@ export async function runCodexFamiliar(
       await session.skills().catch(() => {});
     }
 
-    clearTimeout(startup);
     await prepared?.verifyDirectory();
+
+    if (stopped || failure)
+      throw new Error(failure ?? 'Codex familiar stopped before its turn.');
+
+    clearTimeout(startup);
 
     for (;;) {
       const result = await session.send(prompt);
@@ -498,13 +502,7 @@ export async function runCodexFamiliar(
           () => stopped,
           reporting,
         )
-      : await reportOrdinaryResult(
-          file!,
-          terminal,
-          answer,
-          () => stopped,
-          reporting,
-        );
+      : await reportOrdinaryResult(file!, terminal, answer, stopped, reporting);
 
     const savedPath =
       !review || ('receiptAvailable' in result && result.receiptAvailable)
@@ -526,7 +524,7 @@ async function reportOrdinaryResult(
   file: FileHandle,
   result: FamiliarProgress,
   answer: string,
-  stopped: () => boolean,
+  stopped: boolean,
   reports?: FamiliarReports,
 ) {
   await saveFinalReport(file, result, answer);
@@ -538,7 +536,7 @@ async function reportOrdinaryResult(
   } catch (error) {
     const failed: FamiliarProgress = {
       ...result,
-      status: stopped() ? 'stopped' : 'failed',
+      status: stopped ? 'stopped' : 'failed',
       report: [result.report, errorMessage(error)].filter(Boolean).join('\n\n'),
     };
 

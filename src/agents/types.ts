@@ -1,7 +1,11 @@
 import { z } from 'zod';
 import { isAbsolute } from 'node:path';
 import type { ControlBinding } from '../persistence/control.js';
-import type { FamiliarAction, FamiliarOutcome } from './familiar-report.js';
+import type {
+  FamiliarAction,
+  FamiliarOutcome,
+  ReviewScope,
+} from './familiar-report.js';
 import type { CommandPrefixes, ToolTitle } from './tool-title.js';
 
 export const contextWindowChoiceSchema = z.enum(['default', 'maximum']);
@@ -171,6 +175,7 @@ export interface Subagent {
   status: TaskStatus;
   /** the run this state belongs to; a running start under another run is a restart. */
   run?: string;
+  planReview?: true;
   /** its latest tool call, titled as the transcript titles one. */
   activity?: string;
   /** the tool calls it has made. */
@@ -295,7 +300,7 @@ export type AgentEvent =
   /** the native skill list changed; it replaces the one `skills()` gave. */
   | { type: 'skills'; skills: Skill[] }
   | { type: 'spell'; cast: Cast }
-  | { type: 'subagent'; subagent: Subagent; verifyingReceipt?: true }
+  | { type: 'subagent'; subagent: Subagent }
   | { type: 'command'; command: BackgroundCommand }
   /** the native agent reports whether it runs, which Claude Code also does on its own between turns. */
   | { type: 'running'; running: boolean }
@@ -357,7 +362,11 @@ export interface SendOptions {
 
 export interface AgentSession {
   familiar?: {
-    report(action: FamiliarAction, deadline: number): Promise<FamiliarOutcome>;
+    report(
+      action: FamiliarAction,
+      deadline: number,
+      scope?: ReviewScope,
+    ): Promise<FamiliarOutcome>;
   };
   readonly info: SessionInfo;
   readonly usage: Usage;
@@ -484,7 +493,7 @@ export interface SessionOptions {
   /** Codex only: starts the thread with no MCP server and fails if Codex still exposes one. */
   withoutMcp?: boolean;
   /** Codex only: require isolated review permissions and keep the control mailbox private. */
-  reviewMailbox?: string;
+  reviewControlDirectory?: string;
   signal?: AbortSignal;
   onEvent(event: AgentEvent): void;
 

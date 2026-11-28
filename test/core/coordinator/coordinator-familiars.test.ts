@@ -695,18 +695,18 @@ test('reconnect retains a familiar result received during the old connection clo
   const close = session.close;
   const closing = Promise.withResolvers<void>();
   const verified = Promise.withResolvers<void>();
-  const familiar = { id: 'familiar', name: 'pending review', kind: '' };
+
+  const familiar = {
+    id: 'familiar',
+    name: 'pending review',
+    kind: '',
+    planReview: true as const,
+  };
+
   let sending: Promise<unknown> | undefined;
 
   try {
     emit({ type: 'subagent', subagent: { ...familiar, status: 'running' } });
-
-    emit({
-      type: 'subagent',
-      subagent: { ...familiar, status: 'running' },
-      verifyingReceipt: true,
-    });
-
     await close();
 
     session.close = async () => {

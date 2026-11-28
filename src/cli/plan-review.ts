@@ -30,15 +30,9 @@ async function readInput(
   roots: readonly string[],
   control: string,
 ) {
-  const opened = await openReviewFile(path, roots);
-  const { file, size } = opened;
+  const { file, size } = await openReviewFile(path, roots, control);
 
   try {
-    if (insideDirectory(control, opened.path))
-      throw new Error(
-        `Plan review inputs must be outside Witch control: ${path}`,
-      );
-
     if (size > inputLimit)
       throw new Error(`Plan review inputs must fit within 2 MiB: ${path}`);
 
@@ -103,12 +97,13 @@ export function createPlanReview(
     },
     async draftError() {
       try {
-        await directory?.verify();
+        const admitted = directory!;
+        await admitted.verify();
 
         if (digest(await readInput(input.plan, roots, control)) !== planSha256)
           return 'The plan draft changed during review.';
 
-        await directory?.verify();
+        await admitted.verify();
       } catch (error) {
         return `Could not reread the plan draft: ${errorMessage(error)}`;
       }
@@ -151,7 +146,7 @@ export function createPlanReview(
 
   async function prepare(scope: ReviewScope, signal?: AbortSignal) {
     const [admitted, caller] = await Promise.all([
-      reviewDirectory(scope.cwd),
+      reviewDirectory(scope.cwd, scope.identity),
       realpath(process.cwd()),
     ]);
 

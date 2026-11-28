@@ -7,7 +7,10 @@ import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { familiarMarker } from '../../../src/agents/familiar-report.js';
 import type { AgentEvent } from '../../../src/agents/types.js';
-import { receiptFile } from '../../../src/core/review/review-files.js';
+import {
+  receiptFile,
+  reviewDirectory,
+} from '../../../src/core/review/review-files.js';
 import { writeJson } from '../../../src/persistence/json.js';
 import { fixture } from '../../fixtures/codex-adapter.js';
 import { scratch } from '../../fixtures/scratch.js';
@@ -27,6 +30,7 @@ async function reportedFixture(root?: string) {
     familiarBinding: binding,
   });
 
+  const review = root ? await reviewDirectory(cwd) : undefined;
   let sequence = 0;
 
   const emit = async (...messages: unknown[]) => {
@@ -82,6 +86,9 @@ async function reportedFixture(root?: string) {
         ...(planReview && { planReview: true }),
       },
       Date.now() + 5000,
+      planReview && root && review
+        ? { cwd: review.path, identity: review.identity, scratch: root }
+        : undefined,
     );
 
   /** answers the fixture's deferred background list read with `index`. */
@@ -812,9 +819,10 @@ for (const [status, exitCode] of [
     }
   });
 
-test.each([false, true])(
-  'a confirmed Codex exit settles its receipt before connection closure (deadline expired: %s)',
-  async (timeout) => {
+test.each(['normal', 'deadline', 'restart', 'interrupt'])(
+  'a confirmed Codex exit settles its receipt before connection closure (%s)',
+  async (mode) => {
+    const timeout = mode !== 'normal';
     const root = await scratch('witch-review-shutdown-');
     const f = await reportedFixture(root);
     const reading = Promise.withResolvers<void>();
@@ -858,9 +866,6 @@ test.each([false, true])(
         });
 
         await within(reading.promise, 1500, 'host receipt read');
-        const closed = once(f.child, 'close');
-        assert.equal(f.child.kill(), true);
-        await closed;
         assert.equal(f.familiarEvents().at(-1)!.status, 'running');
 
         assert.equal(
@@ -868,9 +873,40 @@ test.each([false, true])(
           false,
         );
 
-        if (timeout)
-          await f.session.close({ deadline: performance.now() + 300 });
-        else release.resolve();
+        if (mode === 'interrupt') {
+          const turn = f.session.send('Wait in this turn');
+
+          await until('native turn before interrupt', () =>
+            readFile(join(f.cwd, 'turn-1.json')).then(
+              () => true,
+              () => false,
+            ),
+          );
+
+          await f.session.interrupt({ deadline: performance.now() + 1200 });
+          assert.equal((await turn).status, 'interrupted');
+        } else {
+          const closed = once(f.child, 'close');
+          assert.equal(f.child.kill(), true);
+          await closed;
+          assert.equal(f.familiarEvents().at(-1)!.status, 'running');
+
+          assert.equal(
+            f.events.some(({ type }) => type === 'closed'),
+            false,
+          );
+
+          if (timeout)
+            await within(
+              f.session.close({
+                deadline: performance.now() + 300,
+                restart: mode === 'restart',
+              }),
+              1500,
+              'bounded native closure',
+            );
+          else release.resolve();
+        }
 
         await until('native connection close', () =>
           f.events.some(({ type }) => type === 'closed'),

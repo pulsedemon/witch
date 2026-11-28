@@ -48,7 +48,10 @@ export class JsonRpc {
   private readonly child: ChildExit;
   private closing?: Promise<boolean>;
 
-  constructor(private readonly process: ChildProcessWithoutNullStreams) {
+  constructor(
+    private readonly process: ChildProcessWithoutNullStreams,
+    private readonly strict = false,
+  ) {
     this.child = watchChild(process);
     readLines(process.stdout, (line) => this.receive(line));
     process.stdin.on('error', (error) => this.fail(error));
@@ -120,6 +123,14 @@ export class JsonRpc {
   private receive(line: string): void {
     try {
       const message = envelope.parse(JSON.parse(line));
+
+      if (
+        this.strict &&
+        !message.method &&
+        (typeof message.id !== 'number' ||
+          (!message.error && !Object.hasOwn(message, 'result')))
+      )
+        throw new Error('Witch could not read the Codex RPC message.');
 
       if (message.method) {
         this.onMessage(message);

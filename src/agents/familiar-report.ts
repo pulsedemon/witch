@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { reviewReceiptFileSchema } from '../core/review/review-files.js';
 import type { ControlBinding } from '../persistence/control.js';
 import { checkDeadline } from '../persistence/coordination.js';
+import { identitySchema } from '../persistence/directories.js';
 import { FamiliarRun } from './familiar-requests.js';
 import type { Cast, UserResponse } from './types.js';
 import {
@@ -74,6 +75,7 @@ export type FamiliarAction = z.infer<typeof familiarActionSchema>;
 
 const reviewScopeSchema = z.object({
   cwd: z.string().min(1),
+  identity: identitySchema,
   scratch: z.string().min(1),
 });
 
@@ -279,7 +281,12 @@ export function admitFamiliar(
       if (slot.familiar.planReview !== (action.planReview === true))
         throw new Error('The familiar review mode changed.');
 
-      return { kind: 'familiar-registered' };
+      const { reviewScope } = slot.familiar;
+
+      return {
+        kind: 'familiar-registered',
+        ...(reviewScope && { reviewScope }),
+      };
     }
 
     const created = create(action);
@@ -288,8 +295,9 @@ export function admitFamiliar(
 
     slot.familiar = created;
     registered(created);
+    const { reviewScope } = created;
 
-    return { kind: 'familiar-registered' };
+    return { kind: 'familiar-registered', ...(reviewScope && { reviewScope }) };
   }
 
   if (!slot.familiar) throw new Error('The familiar run has not registered.');

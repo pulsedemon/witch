@@ -5,19 +5,24 @@ import type { FileHandle } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { identify, sameIdentity } from '../../persistence/directories.js';
+import type { Identity } from '../../persistence/directories.js';
 import { openWithoutSymlinks } from '../../persistence/open-file.js';
 
 export class ReviewInputError extends Error {}
 
-export async function reviewDirectory(path: string) {
+export async function reviewDirectory(path: string, expected?: Identity) {
   const directory = await realpath(path);
   const identity = await identify(directory);
 
-  if (!identity)
-    throw new ReviewInputError(`Review directory disappeared: ${directory}`);
+  if (
+    !identity ||
+    (expected && (directory !== path || !sameIdentity(expected, identity)))
+  )
+    throw new ReviewInputError(`Review directory changed: ${directory}`);
 
   return {
     path: directory,
+    identity,
     async verify() {
       if (
         (await realpath(directory)) !== directory ||
@@ -39,7 +44,11 @@ export function insideDirectory(root: string, path: string): boolean {
   );
 }
 
-async function reviewPath(path: string, roots: readonly string[]) {
+async function reviewPath(
+  path: string,
+  roots: readonly string[],
+  control?: string,
+) {
   const resolved = await realpath(path);
 
   if (!roots.some((root) => insideDirectory(root, resolved)))
@@ -47,12 +56,21 @@ async function reviewPath(path: string, roots: readonly string[]) {
       `Review input is outside the allowed directories: ${path}`,
     );
 
+  if (control && insideDirectory(control, resolved))
+    throw new ReviewInputError(
+      `Review input must be outside Witch control: ${path}`,
+    );
+
   return resolved;
 }
 
 /** canonical roots admit only regular files, even if a link is replaced before open. */
-export async function openReviewFile(path: string, roots: readonly string[]) {
-  const resolved = await reviewPath(path, roots);
+export async function openReviewFile(
+  path: string,
+  roots: readonly string[],
+  control?: string,
+) {
+  const resolved = await reviewPath(path, roots, control);
 
   if (!(await stat(resolved)).isFile())
     throw new ReviewInputError(`Review input is not a regular file: ${path}`);
@@ -159,13 +177,14 @@ export async function snapshotTargets(
   files: readonly string[],
   roots: readonly string[],
   signal?: AbortSignal,
+  control?: string,
 ): Promise<TargetSnapshot> {
   const entries: [string, string][] = [];
   const canonical = new Map<string, string>();
 
   for (const name of files) {
     signal?.throwIfAborted();
-    const opened = await openReviewFile(resolve(cwd, name), roots);
+    const opened = await openReviewFile(resolve(cwd, name), roots, control);
 
     try {
       let text = canonical.get(opened.path);

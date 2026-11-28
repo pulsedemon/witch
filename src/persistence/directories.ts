@@ -11,7 +11,7 @@ import { openLocked } from './lock.js';
 
 const execute = promisify(execFile);
 
-const identitySchema = z.object({
+export const identitySchema = z.object({
   device: z.string(),
   inode: z.string(),
   birthtimeNs: z.string().optional(),

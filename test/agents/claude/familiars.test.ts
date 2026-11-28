@@ -9,7 +9,10 @@ import { test, vi } from 'vitest';
 import { ClaudeCommands } from '../../../src/agents/claude/commands.js';
 import { familiarMarker } from '../../../src/agents/familiar-report.js';
 import type { AgentEvent, TaskStatus } from '../../../src/agents/types.js';
-import { receiptFile } from '../../../src/core/review/review-files.js';
+import {
+  receiptFile,
+  reviewDirectory,
+} from '../../../src/core/review/review-files.js';
 import type { ReviewReceiptFile } from '../../../src/core/review/review-files.js';
 import {
   frameWriter,
@@ -81,11 +84,13 @@ function commands(root?: string) {
     run,
   });
 
-  const register = (
+  const register = async (
     runtime: 'claude' | 'codex' = 'codex',
     planReview = false,
-  ) =>
-    owner.report(
+  ) => {
+    const scope = planReview && root ? await reviewDirectory(root) : undefined;
+
+    return owner.report(
       {
         kind: 'familiar-register',
         run,
@@ -94,7 +99,11 @@ function commands(root?: string) {
         ...(planReview && { planReview: true }),
       },
       Date.now() + 5000,
+      scope
+        ? { cwd: scope.path, identity: scope.identity, scratch: scope.path }
+        : undefined,
     );
+  };
 
   const update = (
     sequence: number,
@@ -333,6 +342,8 @@ test('a confirmed Claude exit settles its receipt before publishing connection c
       ],
     });
 
+    const scope = await reviewDirectory(f.cwd);
+
     assert.equal(
       (
         await session.familiar!.report(
@@ -344,6 +355,7 @@ test('a confirmed Claude exit settles its receipt before publishing connection c
             planReview: true,
           },
           Date.now() + 5000,
+          { cwd: scope.path, identity: scope.identity, scratch: scope.path },
         )
       ).kind,
       'familiar-registered',

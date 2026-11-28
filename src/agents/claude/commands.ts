@@ -1,5 +1,4 @@
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
-import { dirname } from 'node:path';
 import { z } from 'zod';
 import type { ControlBinding } from '../../persistence/control.js';
 import { beforeDeadline } from '../../persistence/coordination.js';
@@ -18,6 +17,7 @@ import type {
   FamiliarAction,
   FamiliarOutcome,
   FamiliarSlot,
+  ReviewScope,
 } from '../familiar-report.js';
 import type { AgentEvent, TaskStatus, UserResponse } from '../types.js';
 
@@ -222,6 +222,7 @@ export class ClaudeCommands {
   async report(
     action: FamiliarAction,
     deadline: number,
+    scope?: ReviewScope,
   ): Promise<FamiliarOutcome> {
     checkReporting(deadline, !this.stopped && !this.closing && !!this.binding);
 
@@ -290,7 +291,7 @@ export class ClaudeCommands {
           entry.parent && this.knownParent(entry.parent)
             ? entry.parent
             : undefined,
-          dirname(dirname(this.binding!.directory)),
+          scope,
         ),
       () => this.publish(entry),
     );

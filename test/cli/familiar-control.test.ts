@@ -16,6 +16,7 @@ import {
   controlRequestSchema,
 } from '../../src/persistence/control.js';
 import { checkDeadline } from '../../src/persistence/coordination.js';
+import { identify } from '../../src/persistence/directories.js';
 import {
   coordinationFixture,
   pauseDiscovery,
@@ -73,7 +74,7 @@ test('familiar reports bypass a blocked task mailbox and preserve active-session
   const client = await f.start();
 
   client.a.sessions[0]!.session.familiar = {
-    report: async (action) => {
+    report: async (action, _deadline, reviewScope) => {
       if (action.kind === 'familiar-update') {
         client.a.sessions[0]!.options.onEvent({
           type: 'subagent',
@@ -88,7 +89,7 @@ test('familiar reports bypass a blocked task mailbox and preserve active-session
         return { kind: 'familiar-updated' };
       }
 
-      return { kind: 'familiar-registered' };
+      return { kind: 'familiar-registered', reviewScope };
     },
   };
 
@@ -125,6 +126,7 @@ test('familiar reports bypass a blocked task mailbox and preserve active-session
 
     assert.deepEqual(review.reviewScope, {
       cwd: client.coordinator.snapshot.conversation!.cwd,
+      identity: await identify(client.coordinator.snapshot.conversation!.cwd),
       scratch: dirname(dirname(binding.directory)),
     });
 

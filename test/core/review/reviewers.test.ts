@@ -260,6 +260,7 @@ for (const [runtime, fault, reason] of [
   ],
   ['claude', 'claude-unreported-model', /ran on an unreported model/],
   ['claude', 'claude-denied', /Permission denied:/],
+  ['claude', 'claude-started-turn', /final review turn returned a result/],
 ] as const)
   test(`a Witch-launched ${runtime} reviewer refuses ${fault}`, async (t) => {
     const { coordinator, root, reviewer } = await setup(t.onTestFinished);

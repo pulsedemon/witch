@@ -12,6 +12,7 @@ import {
 } from 'node:fs/promises';
 import { getEventListeners } from 'node:events';
 import { join } from 'node:path';
+import { relative } from 'node:path';
 import { test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
 import { NativeStop, NativeStopTimeout } from '../../../src/agents/shutdown.js';
@@ -532,8 +533,9 @@ test('an empty review shows usage before looking up the checkout', async (t) => 
 
   try {
     for (const argument of ['', '""', "''"]) {
+      const before = h.notices().length;
       assert.equal(await h.coordinator.review(argument), false);
-      assert.ok(h.notice('Use /review <files>.'));
+      assert.ok(h.notices().slice(before).includes('Use /review <files>.'));
     }
 
     assert.equal(lookup.mock.calls.length, 0);
@@ -658,6 +660,20 @@ test('manual review checks the same target text it dispatches after a disk edit'
   }
 });
 
+test('manual review refuses private control targets inside a checkout', async (t) => {
+  const h = await harness(t);
+  const control = join(h.cwd, 'control');
+  const directory = join(control, 'familiars');
+  await mkdir(directory, { recursive: true });
+  const target = join(control, 'private.md');
+  await writeFile(target, 'Fixture private data.');
+  const binding = h.coordination.familiarBinding();
+  h.coordination.familiarBinding = () => ({ ...binding, directory });
+  assert.equal(await h.coordinator.review(relative(h.cwd, target)), false);
+  assert.match(h.notice('Review refused') ?? '', /outside Witch control/);
+  assert.deepEqual(h.actions, []);
+});
+
 test('manual review refuses a checkout replaced after capture and before reviewer launch', async (t) => {
   const h = await harness(t);
   const original = `${h.cwd}-admitted`;
@@ -773,6 +789,10 @@ test('a reviewer that fails, stops, exits non-zero, reports another model or wri
 
   const cases: [Outcome, RegExp][] = [
     [{ status: 'failed' }, /ended failed$/],
+    [
+      { status: 'failed', report: 'Native review evidence was incomplete.' },
+      /ended failed · Native review evidence was incomplete\.$/,
+    ],
     [
       { status: 'failed', diagnostics: 'witch: EIO: report.md' },
       /ended failed: witch: EIO: report\.md$/,

@@ -246,7 +246,6 @@ const shellItem = (method, command, fields) =>
     },
   });
 
-// prompt: [turn status, codexErrorInfo]
 const limitTurns = {
   'usage-limit': ['failed', 'usageLimitExceeded'],
   'rate-limit': ['failed', 'rateLimitExceeded'],
@@ -768,6 +767,11 @@ for await (const line of lines) {
 
     if (reviewMode === 'no-model') run.model = '';
 
+    if (reviewMode === 'checkout-moved-at-start') {
+      renameSync(request.params.cwd, `${request.params.cwd}-native`);
+      mkdirSync(request.params.cwd);
+    }
+
     reply(session());
   }
 
@@ -789,7 +793,6 @@ for await (const line of lines) {
 
     if (run.model === 'held') await held();
 
-    // as Codex does, only a change is notified
     if (`${run.model}/${effort}` !== previous)
       notify('thread/settings/updated', {
         threadId: 'native-thread',
@@ -1074,6 +1077,8 @@ for await (const line of lines) {
 
         finish('completed');
       } else {
+        if (mode === 'bad-envelope') send({});
+
         if (mode === 'unknown-request')
           send({
             id: 'review-unsupported',
@@ -1458,7 +1463,6 @@ for await (const line of lines) {
 
     if (lastPrompt === 'die on interrupt') process.exit(1);
 
-    // the turn ends on its own just as the interrupt arrives
     if (lastPrompt === 'complete before interrupt') {
       finish('completed');
 

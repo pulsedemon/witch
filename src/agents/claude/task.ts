@@ -101,7 +101,7 @@ export class ClaudeTask {
   constructor(
     private readonly cwd: string,
     private readonly emit: (progress: FamiliarProgress) => void,
-    private readonly planReview = false,
+    private readonly strictReview = false,
   ) {}
 
   message(value: unknown): void {
@@ -118,7 +118,7 @@ export class ClaudeTask {
       if (nested) return;
 
       if (
-        this.planReview &&
+        this.strictReview &&
         (message.type === 'assistant' ||
           message.type === 'result' ||
           (message.type === 'system' &&
@@ -157,7 +157,7 @@ export class ClaudeTask {
       ) {
         const state = sessionState.safeParse(value);
 
-        if (!state.success && this.planReview) throw state.error;
+        if (!state.success && this.strictReview) throw state.error;
 
         if (state.data && state.data.state !== 'idle') this.open = true;
       } else if (message.type === 'rate_limit_event') {
@@ -240,7 +240,7 @@ export class ClaudeTask {
 
           this.latest = {
             text,
-            model: this.planReview
+            model: this.strictReview
               ? text === this.draft
                 ? this.draftModel
                 : undefined

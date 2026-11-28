@@ -78,7 +78,7 @@ interface LinkHost {
 /** the open conversation's native session: connecting it, closing it and taking in its events. */
 export class SessionLink {
   private connected?: AgentSession;
-  private connection?: { receipts: Set<string> };
+  private connection?: object;
   private aborter?: AbortController;
   private compactions = 0;
   private readonly compactedListeners = new Set<() => void>();
@@ -236,7 +236,7 @@ export class SessionLink {
       quiesced: !!restoreAdmission,
     });
 
-    const connection = (this.connection = { receipts: new Set<string>() });
+    const connection = (this.connection = {});
     await this.coordination?.activate(conversation, scope.project);
     this.aborter = new AbortController();
 
@@ -299,17 +299,6 @@ export class SessionLink {
           )
             return;
 
-          if (event.type === 'subagent') {
-            if (event.verifyingReceipt) {
-              connection.receipts.add(event.subagent.id);
-
-              return;
-            }
-
-            if (event.subagent.status !== 'running')
-              connection.receipts.delete(event.subagent.id);
-          }
-
           if (!files.closed)
             this.receive(conversation, agent, event, tools, commands, files);
         },
@@ -370,9 +359,18 @@ export class SessionLink {
 
     const conversationId = this.host.record()?.id;
     const session = this.connected;
-    const receipts = this.connection?.receipts;
+
+    const reviews = new Set(
+      this.host
+        .snapshot()
+        .subagents.filter(
+          ({ planReview, status }) => planReview && status === 'running',
+        )
+        .map(({ id }) => id),
+    );
+
     this.connected = undefined;
-    const keep = (id: string) => this.reviewers.owns(id) || !!receipts?.has(id);
+    const keep = (id: string) => this.reviewers.owns(id) || reviews.has(id);
     const ended = this.ended(keep);
     const snapshot = this.host.snapshot();
 
@@ -396,7 +394,7 @@ export class SessionLink {
     } finally {
       this.connection = undefined;
 
-      if (receipts?.size) this.ended();
+      if (reviews.size) this.ended();
 
       this.host.publish({
         subagents: this.host
