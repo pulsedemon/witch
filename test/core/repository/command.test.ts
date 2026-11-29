@@ -433,21 +433,69 @@ test('a stopped command waits out a slow listing of its group', async () => {
 
 test("a stopped command fails at the caller's stop deadline while its group listing hangs", async () => {
   const command = await left(unreaped());
+  // settles in cleanup, so the released command's group watch ends with the test
+  const hung = Promise.withResolvers<string[]>();
+  let listed = false;
+
+  vi.mocked(ps).mockImplementation(async (format, pids, options) => {
+    if (format !== 'pgid=,stat=' || pids)
+      return actual.ps(format, pids, options);
+
+    listed = true;
+
+    return hung.promise;
+  });
+
+  try {
+    const stopped = performance.now();
+    command.abort(new NativeStop({ deadline: stopped + 300 }));
+
+    await assert.rejects(
+      within(command.run, 1500, 'the stopped command'),
+      NativeStopTimeout,
+    );
+
+    const elapsed = performance.now() - stopped;
+    assert.ok(listed);
+    assert.ok(elapsed >= 290 && elapsed < 1000, `rejected after ${elapsed} ms`);
+  } finally {
+    hung.resolve([]);
+    vi.mocked(ps).mockImplementation(actual.ps);
+    await command.close();
+  }
+});
+
+test('a command released at its stop deadline still stops its group when the leader exits later', async () => {
+  const command = await left(`${outside()}; echo $$ > leader.pid; sleep 30`, {
+    exits: false,
+    lost: 1,
+  });
+
+  const hung = Promise.withResolvers<string[]>();
 
   vi.mocked(ps).mockImplementation(async (format, pids, options) =>
     format === 'pgid=,stat=' && !pids
-      ? new Promise<never>(() => {})
+      ? hung.promise
       : actual.ps(format, pids, options),
   );
 
   try {
-    command.abort(new NativeStop({ deadline: performance.now() + 500 }));
+    command.abort(new NativeStop({ deadline: performance.now() + 300 }));
 
     await assert.rejects(
-      within(command.run, 3000, 'the stopped command'),
+      within(command.run, 1500, 'the stopped command'),
       NativeStopTimeout,
     );
+
+    const sent = command.signals().length;
+    process.kill(command.pid('leader')!, 'SIGKILL');
+
+    await until(
+      'a group kill after the late exit',
+      () => command.signals().length > sent,
+    );
   } finally {
+    hung.resolve([]);
     vi.mocked(ps).mockImplementation(actual.ps);
     await command.close();
   }

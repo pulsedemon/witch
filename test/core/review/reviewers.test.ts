@@ -5,6 +5,7 @@ import {
   closeSync,
   constants,
   openSync,
+  promises as files,
   readFileSync,
   writeSync,
 } from 'node:fs';
@@ -17,6 +18,7 @@ import {
   realpath,
   writeFile,
 } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
 import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -445,6 +447,45 @@ test("a command's stderr and a report read error come back as its diagnostics", 
     diagnostics: `first\ncannot open report\nENOENT: no such file or directory, open '${join(root, 'report.md')}'`,
     report: '',
   });
+});
+
+test('an abort releases a stalled report read', async () => {
+  const root = await scratch('witch-reviewers-');
+  const reportFile = join(root, 'report.md');
+  const controller = new AbortController();
+  const actual = files.readFile;
+  let reading = false;
+
+  const spy = vi.spyOn(files, 'readFile').mockImplementation(((
+    path: string,
+    ...rest: never[]
+  ) => {
+    if (path !== reportFile) return actual(path, ...rest);
+
+    reading = true;
+
+    return new Promise(() => {});
+  }) as never);
+
+  syncBuiltinESMExports();
+
+  try {
+    const running = new Reviewers(() => {}).run({
+      cwd: root,
+      reviewers: [{ name: 'r', command: 'echo found > report.md', reportFile }],
+      signal: controller.signal,
+    });
+
+    await until('the report read', () => reading, 5000);
+    controller.abort();
+
+    assert.deepEqual(await within(running, 3000, 'the run'), [
+      { code: 0, report: '' },
+    ]);
+  } finally {
+    spy.mockRestore();
+    syncBuiltinESMExports();
+  }
 });
 
 test('an aborted signal spawns nothing', async () => {

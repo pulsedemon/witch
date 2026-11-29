@@ -250,6 +250,22 @@ export async function snapshotTargets(
   };
 }
 
+/** Escape releases a stalled creation, and the directory goes once it appears. */
+export async function interruptibleDirectory(
+  prefix: string,
+  signal: AbortSignal | undefined,
+) {
+  const creating = mkdtemp(prefix);
+
+  return interruptibleRead(() => creating, signal).catch((error: unknown) => {
+    void creating
+      .then((path) => rm(path, { recursive: true, force: true }))
+      .catch(() => {});
+
+    throw error;
+  });
+}
+
 export async function withTargetSnapshots<T>(
   directory: string,
   texts: TargetSnapshot['texts'],
@@ -257,17 +273,10 @@ export async function withTargetSnapshots<T>(
   signal?: AbortSignal,
 ) {
   signal?.throwIfAborted();
-  const creating = mkdtemp(join(directory, 'targets-'));
 
-  // Escape releases a stalled creation, and the directory goes once it appears
-  const staged = await interruptibleRead(() => creating, signal).catch(
-    (error: unknown) => {
-      void creating
-        .then((path) => rm(path, { recursive: true, force: true }))
-        .catch(() => {});
-
-      throw error;
-    },
+  const staged = await interruptibleDirectory(
+    join(directory, 'targets-'),
+    signal,
   );
 
   try {

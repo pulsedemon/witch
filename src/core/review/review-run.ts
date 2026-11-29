@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdtemp, realpath, writeFile } from 'node:fs/promises';
+import { realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { errorMessage } from '../../errors.js';
@@ -7,6 +7,7 @@ import { gone } from '../../persistence/json.js';
 import type { SessionCoordination } from '../coordination/coordination.js';
 import {
   insideDirectory,
+  interruptibleDirectory,
   interruptibleRead,
   openReviewFile,
   reviewDirectory,
@@ -254,7 +255,11 @@ async function runReview(
     ...(model ? { of: { runtime: conversation.agent, model } } : {}),
   };
 
-  const directory = await bounded(() => mkdtemp(join(tmpdir(), 'review-')));
+  const directory = await interruptibleDirectory(
+    join(tmpdir(), 'review-'),
+    signal,
+  );
+
   const run = randomBytes(4).toString('hex');
 
   const verifyDirectories = async () => {

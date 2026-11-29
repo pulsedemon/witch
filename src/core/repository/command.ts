@@ -182,7 +182,16 @@ async function cancellable(
       return closed;
     })();
 
-    settling.catch(() => {});
+    // cleanup outlives a caller released at its deadline, so a late exit still releases the pipes
+    void settling
+      .catch(() => {})
+      .finally(() => {
+        clearTimeout(timer);
+        clearInterval(watch);
+        signal.removeEventListener('abort', interrupt);
+        child.off('exit', exited);
+      });
+
     const result = await Promise.race([settling, overdue.promise]);
     signal.throwIfAborted();
 
@@ -202,11 +211,7 @@ async function cancellable(
 
     return output;
   } finally {
-    clearTimeout(timer);
     clearTimeout(overdueTimer);
-    clearInterval(watch);
-    signal.removeEventListener('abort', interrupt);
     signal.removeEventListener('abort', expire);
-    child.off('exit', exited);
   }
 }
