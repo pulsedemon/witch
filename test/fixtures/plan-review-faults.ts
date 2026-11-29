@@ -130,6 +130,7 @@ export type Fault =
   | 'string-retry'
   | 'late-summary'
   | 'late-answer'
+  | 'late-retyped-answer'
   | 'extra-summary-item'
   | 'reused-summary-id'
   | 'retry-then-completion'

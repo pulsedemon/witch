@@ -30,6 +30,20 @@ export function exitFamiliar(process, mode, threadId) {
         item: summary('A different answer.', 'final_answer'),
       },
     };
+  else if (mode === 'late-retyped-answer')
+    frame = {
+      method: 'item/completed',
+      params: {
+        threadId,
+        turnId: 'turn-1',
+        item: {
+          type: 'reasoning',
+          id: 'review-report',
+          summary: [],
+          content: [],
+        },
+      },
+    };
   else if (mode === 'late-error')
     frame = {
       method: 'error',

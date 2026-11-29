@@ -1044,6 +1044,7 @@ for (const [fault, reason] of [
   ['string-retry', /did not say whether it retries the review error/],
   ['late-summary', /different final answer than it sent/],
   ['late-answer', /changed a completed review message/],
+  ['late-retyped-answer', /changed a completed review message/],
 ] as const) {
   test(`a Codex plan review surfaces ${fault} without forwarding a request`, async (t) => {
     const { outcome, forwarded } = await launch(t, 'codex', fault);

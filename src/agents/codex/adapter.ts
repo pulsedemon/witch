@@ -1068,6 +1068,15 @@ class CodexSession implements AgentSession {
         const id = stringValue.parse(item.id);
         const type = stringValue.parse(item.type);
 
+        // a review message's ID completing as another item type contradicts that message
+        if (
+          message.method === 'item/completed' &&
+          type !== 'agentMessage' &&
+          data.threadId === this.info.id &&
+          (this.turn ?? this.reviewed)?.completedMessages?.has(id)
+        )
+          throw new Error('Codex changed a completed review message.');
+
         if (type === 'contextCompaction') {
           const turn = this.turn;
           const compact = turn?.compaction;
