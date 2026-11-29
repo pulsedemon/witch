@@ -153,7 +153,7 @@ export class CodexCommands {
           if (familiar.planReview)
             familiar.end(
               'failed',
-              'Codex reported a conflicting exit for the plan review command.',
+              `Codex reported a conflicting exit for the plan review command: status ${String(item.status)}, exit code ${String(item.exitCode)}.`,
             );
 
       return;

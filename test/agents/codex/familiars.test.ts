@@ -794,7 +794,7 @@ for (const [status, commandStatus, exitCode, later] of [
         status === 'completed'
           ? report
           : later
-            ? 'Codex reported a conflicting exit for the plan review command.'
+            ? 'Codex reported a conflicting exit for the plan review command: status failed, exit code 1.'
             : exitCode === 1
               ? 'The plan review command exited with code 1.'
               : 'Codex did not confirm a successful zero exit for the plan review command.',
