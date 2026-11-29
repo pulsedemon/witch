@@ -824,7 +824,8 @@ test('a checkout whose Git directory is unusable stops the checks', async () => 
   const root = await scratch('witch-review-checks-');
   await writeFile(join(root, '.git'), `gitdir: ${join(root, 'gone')}\n`);
   await writeFile(join(root, 'plan.md'), 'x\n');
-  await assert.rejects(checkFiles(root, ['plan.md']), /not a git repository: /);
+  // Git names the broken gitfile differently across versions, so the exit code is the contract
+  await assert.rejects(checkFiles(root, ['plan.md']), { code: 128 });
 });
 
 test('a target that is not markdown gets no checks', async () => {
