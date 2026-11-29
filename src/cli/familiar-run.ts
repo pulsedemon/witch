@@ -160,6 +160,9 @@ export async function saveFinalReport(
   );
 }
 
+/** a timed out write may still land, so a later write to the same receipt, even by a retried settlement, could interleave with it. */
+const stalledReceipts = new WeakSet<FileHandle>();
+
 export async function settlePlanReview(
   file: FileHandle | undefined,
   review: PlanReview,
@@ -242,19 +245,17 @@ export async function settlePlanReview(
     }
   };
 
-  let stalled = false;
-
   const save = async () => {
     if (!file) return;
 
-    // a timed out write may still land, so a later one could interleave with it
-    if (stalled) throw new Error('An earlier receipt write is still pending.');
+    if (stalledReceipts.has(file))
+      throw new Error('An earlier receipt write is still pending.');
 
     const report = terminal.report;
 
     await beforeDeadline(saveReport(file, report), stopDeadline()).catch(
       (error: unknown) => {
-        stalled ||= error instanceof NativeStopTimeout;
+        if (error instanceof NativeStopTimeout) stalledReceipts.add(file);
 
         throw error;
       },

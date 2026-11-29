@@ -6,10 +6,12 @@ import {
   access,
   link,
   mkdir,
+  mkdtemp,
   open,
   readFile,
   realpath,
   rename,
+  rm,
   symlink,
   stat,
   unlink,
@@ -32,7 +34,7 @@ import {
 } from '../../../src/core/review/review-files.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { identity } from '../../fixtures/git.js';
-import { within } from '../../fixtures/within.js';
+import { until, within } from '../../fixtures/within.js';
 
 const execute = promisify(execFile);
 vi.mock('node:fs/promises', { spy: true });
@@ -433,6 +435,53 @@ test('a reviewer dispatch failure removes its staged target', async () => {
   );
 
   await assert.rejects(access(staged!), { code: 'ENOENT' });
+});
+
+test('Escape releases a stalled staging directory creation and removes the late directory', async () => {
+  const root = await scratch('witch-review-');
+  const abort = new AbortController();
+  const created = Promise.withResolvers<string>();
+  vi.mocked(mkdtemp).mockImplementationOnce(() => created.promise);
+
+  const staging = withTargetSnapshots(
+    root,
+    { 'target.md': '# Selected' },
+    async () => {},
+    abort.signal,
+  );
+
+  abort.abort();
+  await assert.rejects(staging, { name: 'AbortError' });
+  const late = join(root, 'targets-late');
+  await mkdir(late);
+  created.resolve(late);
+
+  await until('the late staging removal', async () =>
+    access(late).then(
+      () => false,
+      () => true,
+    ),
+  );
+});
+
+test('Escape releases a stalled staging removal', async () => {
+  const root = await scratch('witch-review-');
+  const abort = new AbortController();
+  vi.mocked(rm).mockImplementationOnce(() => new Promise(() => {}));
+
+  const staging = withTargetSnapshots(
+    root,
+    { 'target.md': '# Selected' },
+    async () => {},
+    abort.signal,
+  );
+
+  await until('the stalled removal', () => vi.mocked(rm).mock.calls.length > 0);
+  abort.abort();
+
+  await assert.rejects(within(staging, 3000, 'the staging'), {
+    name: 'AbortError',
+  });
 });
 
 test('cancellation interrupts target staging between copies and cleans up', async () => {

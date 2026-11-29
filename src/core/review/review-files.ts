@@ -251,7 +251,18 @@ export async function withTargetSnapshots<T>(
   signal?: AbortSignal,
 ) {
   signal?.throwIfAborted();
-  const staged = await mkdtemp(join(directory, 'targets-'));
+  const creating = mkdtemp(join(directory, 'targets-'));
+
+  // Escape releases a stalled creation, and the directory goes once it appears
+  const staged = await interruptibleRead(() => creating, signal).catch(
+    (error: unknown) => {
+      void creating
+        .then((path) => rm(path, { recursive: true, force: true }))
+        .catch(() => {});
+
+      throw error;
+    },
+  );
 
   try {
     const files: [string, string][] = [];
@@ -274,6 +285,13 @@ export async function withTargetSnapshots<T>(
 
     return await run(Object.fromEntries(files));
   } finally {
-    await rm(staged, { recursive: true, force: true });
+    const removing = rm(staged, { recursive: true, force: true });
+
+    // cancellation still cleans up, and an Escape during a stalled removal leaves it running
+    if (signal?.aborted) await removing;
+    else {
+      void removing.catch(() => {});
+      await interruptibleRead(() => removing, signal);
+    }
   }
 }

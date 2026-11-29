@@ -43,7 +43,20 @@ test('a stalled receipt sync cannot hold a stopped plan review open', async () =
     const settled = await Promise.race([settling, Promise.resolve('pending')]);
     assert.ok(settled instanceof Error, String(settled));
     assert.match(settled.message, /Could not save the plan review receipt/);
-    // a later write could interleave with the stalled one
+    // a later write, even by a retried settlement, could interleave with the stalled one
+    assert.equal(writes, 1);
+
+    await assert.rejects(
+      settlePlanReview(
+        file,
+        review,
+        { status: 'failed', tools: 0 },
+        '',
+        () => true,
+      ),
+      /still pending/,
+    );
+
     assert.equal(writes, 1);
   } finally {
     vi.useRealTimers();

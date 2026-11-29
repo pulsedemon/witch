@@ -222,9 +222,10 @@ export async function runClaudeFamiliar(
     );
 
     if (review) {
-      child.stdin!.on('error', (error) =>
-        task.failed(`Could not send the plan draft: ${error.message}`),
-      );
+      child.stdin!.on('error', (error) => {
+        task.failed(`Could not send the plan draft: ${error.message}`);
+        terminate('SIGTERM');
+      });
 
       child.stdin!.end(prepared!.prompt);
     }
