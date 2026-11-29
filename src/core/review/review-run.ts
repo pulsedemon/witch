@@ -448,7 +448,8 @@ async function runReview(
           known: reported,
         });
 
-        await bounded(() => writeFile(briefFile, text, { signal }));
+        // exclusive, so a link planted in agent-writable scratch is never followed
+        await bounded(() => writeFile(briefFile, text, { flag: 'wx', signal }));
         await verifyDirectories();
 
         return host.reviewers.run({ cwd, reviewers, signal });

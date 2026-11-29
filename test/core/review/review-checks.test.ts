@@ -521,6 +521,23 @@ for (const [when, deadline] of [
     }
   });
 
+test('a staged copy never writes through a link planted in its directory', async () => {
+  const root = await scratch('witch-review-');
+  const outside = join(root, 'outside.txt');
+  const staging = join(root, 'targets-planted');
+  await writeFile(outside, 'untouched');
+  await mkdir(staging);
+  await symlink(outside, join(staging, 'target-0.txt'));
+  vi.mocked(mkdtemp).mockResolvedValueOnce(staging);
+
+  await assert.rejects(
+    withTargetSnapshots(root, { 'target.md': '# Selected' }, async () => {}),
+    { code: 'EEXIST' },
+  );
+
+  assert.equal(await readFile(outside, 'utf8'), 'untouched');
+});
+
 test('Escape releases a stalled target copy', async () => {
   const root = await scratch('witch-review-');
   const abort = new AbortController();

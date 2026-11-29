@@ -466,10 +466,10 @@ test("a stopped command fails at the caller's stop deadline while its group list
 });
 
 test('a command released at its stop deadline still stops its group when the leader exits later', async () => {
-  const command = await left(`${outside()}; echo $$ > leader.pid; sleep 30`, {
-    exits: false,
-    lost: 1,
-  });
+  const command = await left(
+    `${outside()}; sleep 30 & echo $! > member.pid; echo $$ > leader.pid; wait`,
+    { exits: false, lost: 1 },
+  );
 
   const hung = Promise.withResolvers<string[]>();
 
@@ -490,10 +490,12 @@ test('a command released at its stop deadline still stops its group when the lea
     const sent = command.signals().length;
     process.kill(command.pid('leader')!, 'SIGKILL');
 
-    await until(
-      'a group kill after the late exit',
-      () => command.signals().length > sent,
+    await until('a group kill after the late exit', () =>
+      command.signals().slice(sent).includes('SIGKILL ok'),
     );
+
+    const member = command.pid('member')!;
+    await until('the member to stop', async () => !(await running(member)));
   } finally {
     hung.resolve([]);
     vi.mocked(ps).mockImplementation(actual.ps);
