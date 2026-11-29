@@ -207,7 +207,8 @@ async function runReview(
     return;
   }
 
-  // Escape releases a stalled filesystem lookup as well as Git
+  // Escape releases a stalled filesystem operation. Git stays outside, since it
+  // stops on the signal and reports a process group that failed to stop
   const bounded = <T>(read: () => Promise<T>) =>
     interruptibleRead(read, signal);
 
@@ -216,11 +217,8 @@ async function runReview(
   );
 
   const cwd = directoryAtStart.path;
-
-  const checkout = await bounded(async () =>
-    reviewDirectory(await reviewRoot(cwd, signal)),
-  );
-
+  const top = await reviewRoot(cwd, signal);
+  const checkout = await bounded(() => reviewDirectory(top));
   const root = checkout.path;
   const roots = [root];
 
@@ -445,12 +443,7 @@ async function runReview(
           known: reported,
         });
 
-        // the signal does not release a filesystem call already in flight
-        await interruptibleRead(
-          () => writeFile(briefFile, text, { signal }),
-          signal,
-        );
-
+        await bounded(() => writeFile(briefFile, text, { signal }));
         await verifyDirectories();
 
         return host.reviewers.run({ cwd, reviewers, signal });

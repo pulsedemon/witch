@@ -21,6 +21,7 @@ import type * as NativeFiles from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import { promisify } from 'node:util';
 import { test, vi } from 'vitest';
+import { NativeStop } from '../../../src/agents/shutdown.js';
 import { runCommand } from '../../../src/core/repository/command.js';
 import {
   checkTargets,
@@ -80,6 +81,8 @@ test.each([
   ['signal', { code: null, signal: 'SIGTERM', killed: false }],
   ['spawn failure', { code: 'EACCES' }],
   ['cleanup failure', {}],
+  // Escape interrupts a lookup whose Git process group then fails to stop
+  ['cleanup failure after Escape', {}],
 ] as const)(
   'a blob lookup %s reaches the mechanical review caller',
   async (name, code) => {
@@ -94,12 +97,15 @@ test.each([
     );
 
     const failure = Object.assign(new Error(`Git blob lookup ${name}`), code);
+    const controller = new AbortController();
 
-    command.mockImplementation((program, args, options) =>
-      args[0] === 'show'
-        ? Promise.reject(failure)
-        : native.runCommand(program, args, options),
-    );
+    command.mockImplementation((program, args, options) => {
+      if (args[0] !== 'show') return native.runCommand(program, args, options);
+
+      if (name.endsWith('after Escape')) controller.abort();
+
+      return Promise.reject(failure);
+    });
 
     try {
       await assert.rejects(
@@ -111,7 +117,7 @@ test.each([
             },
             canonical: {},
           },
-          { root, signal: new AbortController().signal },
+          { root, signal: controller.signal },
         ),
         failure,
       );
@@ -464,8 +470,12 @@ test('Escape releases a stalled staging directory creation and removes the late 
   );
 });
 
-for (const when of ['during', 'before'] as const)
-  test(`Escape releases a staging removal stalled ${when} it`, async () => {
+for (const [when, deadline] of [
+  ['during', false],
+  ['before', false],
+  ['before', true],
+] as const)
+  test(`Escape releases a staging removal stalled ${when} it${deadline ? ' by the stop deadline' : ''}`, async () => {
     const root = await scratch('witch-review-');
     const abort = new AbortController();
     let removing = false;
@@ -484,7 +494,12 @@ for (const when of ['during', 'before'] as const)
         root,
         { 'target.md': '# Selected' },
         async () => {
-          if (when === 'before') abort.abort();
+          if (when === 'before')
+            abort.abort(
+              deadline
+                ? new NativeStop({ deadline: performance.now() + 1000 })
+                : undefined,
+            );
         },
         abort.signal,
       );
@@ -498,7 +513,7 @@ for (const when of ['during', 'before'] as const)
         (error: unknown) => error,
       );
 
-      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.advanceTimersByTimeAsync(deadline ? 1000 : 10_000);
       const result = await Promise.race([settled, Promise.resolve('pending')]);
       assert.notEqual(result, 'pending');
     } finally {

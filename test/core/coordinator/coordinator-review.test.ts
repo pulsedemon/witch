@@ -1183,6 +1183,36 @@ for (const [stall, step, plan, blocks] of [
     }
   });
 
+test('Escape keeps a checkout lookup whose Git process fails to stop', async (t) => {
+  const h = await harness(t);
+  const failure = new Error('Command process group 1 did not stop');
+  let waiting = false;
+
+  const lookup = vi
+    .spyOn(checks, 'reviewRoot')
+    .mockImplementation((_, signal) => {
+      waiting = true;
+
+      return new Promise((_, reject) =>
+        signal!.addEventListener('abort', () => reject(failure), {
+          once: true,
+        }),
+      );
+    });
+
+  try {
+    const reviewing = h.coordinator
+      .review('plan.md')
+      .catch((error: unknown) => error);
+
+    await until('the checkout lookup', () => waiting, 500);
+    await assert.rejects(h.coordinator.interrupt(), failure);
+    assert.equal(await within(reviewing, 3000, 'the review'), failure);
+  } finally {
+    lookup.mockRestore();
+  }
+});
+
 test('Escape ends a review whose mechanical check stalls opening a cited file', async (t) => {
   const h = await harness(t, { plan: 'See [the notes](notes.md#notes).\n' });
   await writeFile(join(h.cwd, 'notes.md'), '# Notes\n');

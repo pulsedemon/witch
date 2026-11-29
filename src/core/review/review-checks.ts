@@ -905,7 +905,8 @@ async function show(
 
     return { text: stdout };
   } catch (error) {
-    signal?.throwIfAborted();
+    // after Escape the rejection is the stop itself or a Git process group that failed to stop
+    if (signal?.aborted) throw error;
 
     const { code, killed, stderr } = error as {
       code?: unknown;

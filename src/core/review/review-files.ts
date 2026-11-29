@@ -8,6 +8,7 @@ import {
   beforeDeadline,
   NativeStopTimeout,
   stopDeadline,
+  stopOptions,
 } from '../../agents/shutdown.js';
 import { identify, sameIdentity } from '../../persistence/directories.js';
 import type { Identity } from '../../persistence/directories.js';
@@ -300,7 +301,10 @@ export async function withTargetSnapshots<T>(
 
     // cancellation still cleans up, but a stalled removal is left running after Escape or the stop deadline
     if (signal?.aborted)
-      await beforeDeadline(removing, stopDeadline()).catch((error: unknown) => {
+      await beforeDeadline(
+        removing,
+        stopDeadline(stopOptions(signal)?.deadline),
+      ).catch((error: unknown) => {
         if (!(error instanceof NativeStopTimeout)) throw error;
       });
     else await interruptibleRead(() => removing, signal);
