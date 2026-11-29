@@ -1,7 +1,7 @@
 import process from 'node:process';
 import { existsSync, writeFileSync } from 'node:fs';
 import files from 'node:fs/promises';
-import { appendFile, open, readFile, writeFile } from 'node:fs/promises';
+import { appendFile, open, readFile, stat, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { clearInterval, setImmediate, setInterval } from 'node:timers';
@@ -143,6 +143,27 @@ if (fault.startsWith('stalled-')) {
       await pending.get(this);
 
       return close.call(this);
+    };
+  } else if (fault === 'claude-retry-save') {
+    const sync = prototype.sync;
+    const receiptFile = join(root, 'attempt.json');
+
+    // fails every receipt save until the fallback settlement writes its diagnostic
+    prototype.sync = async function () {
+      const [handle, receipt] = await Promise.all([
+        this.stat(),
+        stat(receiptFile).catch(() => undefined),
+      ]);
+
+      if (
+        handle.ino === receipt?.ino &&
+        !(await readFile(receiptFile, 'utf8')).includes(
+          'Could not save the plan review receipt',
+        )
+      )
+        throw new Error('Fixture receipt sync failed');
+
+      await sync.call(this);
     };
   } else if (
     fault === 'draft-after-save' ||

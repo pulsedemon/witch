@@ -211,7 +211,7 @@ export async function settlePlanReview(
     if (reason)
       terminal = review.finish(
         { ...progress, status: 'failed', report: reason },
-        '',
+        answer,
       );
   };
 
@@ -240,7 +240,7 @@ export async function settlePlanReview(
 
       terminal = review.finish(
         { ...progress, status: 'failed', report: reason },
-        '',
+        answer,
       );
     }
   };
@@ -332,7 +332,7 @@ export async function settlePlanReview(
           ...terminal,
           report: [terminal.reason, reason].filter(Boolean).join('\n'),
         },
-        '',
+        answer,
       );
     }
   }

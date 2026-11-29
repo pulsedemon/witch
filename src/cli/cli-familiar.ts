@@ -334,7 +334,7 @@ export async function runClaudeFamiliar(
           file,
           review,
           progress,
-          '',
+          activeTask?.latestAnswer?.text ?? '',
           () => !!stopped,
           registered ? reports : undefined,
         );
