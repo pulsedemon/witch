@@ -175,7 +175,11 @@ export function recordResult(
         turn.inputError ??= result.error;
     }
 
-  turn.result = result;
+  // Claude Code answers an interrupt with an error result whose text is its own diagnostic
+  turn.result =
+    turn.interrupted && result.status !== 'completed'
+      ? { status: 'interrupted', text: result.text }
+      : result;
 }
 
 export function idleResult(
