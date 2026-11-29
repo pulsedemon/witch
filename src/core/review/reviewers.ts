@@ -15,6 +15,7 @@ import {
   stopDeadline,
 } from '../../agents/shutdown.js';
 import { errorMessage } from '../../errors.js';
+import { interruptibleRead } from './review-files.js';
 import type { AgentEvent, TaskStatus } from '../../agents/types.js';
 
 export interface Reviewer {
@@ -61,7 +62,13 @@ export class Reviewers {
 
       if (!expected) return;
 
-      if (expected.run === action.run) return { kind: 'familiar-registered' };
+      if (action.planReview)
+        throw new Error(
+          'A Witch-launched file reviewer cannot register as a plan reviewer.',
+        );
+
+      if (expected.run === action.run)
+        return { kind: 'familiar-registered', readOnlyReview: true };
 
       if (expected.run)
         throw new Error('This reviewer has already registered.');
@@ -75,7 +82,7 @@ export class Reviewers {
         }),
       );
 
-      return { kind: 'familiar-registered' };
+      return { kind: 'familiar-registered', readOnlyReview: true };
     }
 
     const run = this.runs.get(action.run);
@@ -211,13 +218,15 @@ export class Reviewers {
           const run = finish(name);
           let unread: string | undefined;
 
-          const report = await readFile(reportFile, 'utf8').catch(
-            (error: unknown) => {
-              unread = errorMessage(error);
+          // Escape releases a stalled report read, since a stopped run's reports go unused
+          const report = await interruptibleRead(
+            () => readFile(reportFile, 'utf8'),
+            signal,
+          ).catch((error: unknown) => {
+            if (!signal.aborted) unread = errorMessage(error);
 
-              return '';
-            },
-          );
+            return '';
+          });
 
           const diagnosis = [
             diagnostics[index]!.trim(),

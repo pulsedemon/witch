@@ -1,33 +1,44 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { open } from 'node:fs/promises';
+import { open, realpath } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import { ClaudeTask } from '../agents/claude/task.js';
+import type { FamiliarProgress } from '../agents/familiar-report.js';
 import { nativeExecutable } from '../agents/executable.js';
 import { nativeLaunch } from '../agents/native-launch.js';
 import { running, terminateGraceMs } from '../agents/shutdown.js';
 import { errorMessage } from '../errors.js';
 import { readLines } from '../agents/stderr.js';
 import {
+  closeReport,
   exitCode,
   FamiliarReports,
   registerFamiliar,
-  saveReport,
+  saveFinalReport,
+  settlePlanReview,
   watchSuspension,
 } from './familiar-run.js';
+import type { PlanReview } from './plan-review.js';
+import { interruptibleRead } from '../core/review/review-files.js';
 import type { ControlBinding } from '../persistence/control.js';
 
 /** outranks user, project and local settings, so the routed model runs as named and an overload doesn't switch it; lean also turns hooks off. */
-function settings(lean: boolean) {
+function settings(lean: boolean, control?: string) {
+  const path = control?.replace(/[\\*?[\]]/g, '\\$&');
+
   return JSON.stringify({
     env: {
       CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP: '1',
       CLAUDE_CODE_NO_MODEL_FALLBACK: '1',
     },
     ...(lean && { disableAllHooks: true }),
+    ...(path && {
+      permissions: { deny: [`Read(/${path})`, `Read(/${path}/**)`] },
+    }),
   });
 }
 
-/** the report file keeps only the latest result, and native output can't tell an acknowledgement from an answer. */
+/** a later successful nonempty result replaces the saved answer, and native output cannot identify an acknowledgement. */
 export const repeatAnswerInstruction =
   'Your last reply is saved as your final answer. If a background task notification starts a turn after you have answered, end that turn by repeating your complete answer exactly, with nothing else.';
 
@@ -84,10 +95,12 @@ export async function runClaudeFamiliar(
   reportFile: string,
   args: readonly string[],
   lean: boolean,
+  review?: PlanReview,
 ): Promise<number> {
   const argv = claudeArguments(args, lean);
-  const file = await open(reportFile, 'wx', 0o600);
+  let file = review ? undefined : await open(reportFile, 'wx', 0o600);
   const run = randomUUID();
+  const preparation = new AbortController();
   let stopped: NodeJS.Signals | undefined;
   let child: ReturnType<typeof spawn> | undefined;
   let escalation: ReturnType<typeof setTimeout> | undefined;
@@ -105,37 +118,87 @@ export async function runClaudeFamiliar(
 
   const interrupt = () => {
     stopped = 'SIGINT';
+    preparation.abort();
     terminate('SIGINT');
   };
 
   const stop = () => {
     stopped = 'SIGTERM';
+    preparation.abort();
     terminate('SIGTERM');
   };
 
   process.on('SIGINT', interrupt);
   process.on('SIGTERM', stop);
   const suspension = watchSuspension();
+  let registered = false;
+  let activeTask: ClaudeTask | undefined;
+
+  const reports = new FamiliarReports(binding, run, (error) => {
+    activeTask?.failed(error.message);
+    terminate('SIGTERM');
+  });
 
   try {
-    await registerFamiliar(binding, run, name, 'claude', () => !!stopped);
-
-    const reports = new FamiliarReports(binding, run, (error) => {
-      task.failed(error.message);
-      terminate('SIGTERM');
-    });
-
-    const task = new ClaudeTask(process.cwd(), (progress) =>
-      reports.push(progress),
+    const { reviewScope, readOnlyReview } = await registerFamiliar(
+      binding,
+      run,
+      name,
+      'claude',
+      () => !!stopped,
+      !!review,
     );
 
+    registered = true;
+    const reviewing = !!review || readOnlyReview === true;
+
+    if (reviewing)
+      argv[argv.indexOf('--settings') + 1] = settings(
+        lean,
+        dirname(
+          await interruptibleRead(
+            () => realpath(binding.directory),
+            preparation.signal,
+          ),
+        ),
+      );
+
+    const attempt = review
+      ? await review.openReport(reportFile, reviewScope, preparation.signal)
+      : undefined;
+
+    if (attempt) file = attempt.file;
+
+    const prepared = await attempt?.prepare();
+
+    if (stopped) throw new Error('Familiar stopped before launch.');
+
+    const cwd = prepared?.cwd ?? process.cwd();
+
+    const task = new ClaudeTask(
+      cwd,
+      (progress) => reports.push(progress),
+      reviewing,
+    );
+
+    activeTask = task;
     const claude = nativeExecutable('claude');
 
     if (!claude) throw new Error('Native executable not found: claude');
 
+    if (prepared)
+      await interruptibleRead(prepared.verifyDirectory, preparation.signal);
+
+    if (reports.error) throw reports.error;
+    if (stopped) throw new Error('Familiar stopped before launch.');
+
     child = nativeLaunch(claude, (executable) =>
       spawn(executable, argv, {
-        stdio: ['inherit', 'pipe', 'pipe'],
+        cwd,
+        ...(reviewing && {
+          env: { ...process.env, CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1' },
+        }),
+        stdio: [review ? 'pipe' : 'inherit', 'pipe', 'pipe'],
         detached: false,
       }),
     );
@@ -150,11 +213,22 @@ export async function runClaudeFamiliar(
       } catch (error) {
         task.failed(`Invalid Claude task JSON: ${errorMessage(error)}`);
       }
+
+      if (reviewing && task.hasFailure) terminate('SIGTERM');
     });
 
     child.once('error', (error) =>
       task.failed(`Claude could not start: ${error.message}`),
     );
+
+    if (review) {
+      child.stdin!.on('error', (error) => {
+        task.failed(`Could not send the plan draft: ${error.message}`);
+        terminate('SIGTERM');
+      });
+
+      child.stdin!.end(prepared!.prompt);
+    }
 
     child.once('exit', () => {
       clearTimeout(escalation);
@@ -189,33 +263,90 @@ export async function runClaudeFamiliar(
         : terminal;
     };
 
-    let terminal = closed(stopped ?? (reports.error ? null : signal));
+    let terminal = closed(
+      stopped ??
+        (reports.error || (reviewing && task.hasFailure) ? null : signal),
+    );
 
-    const save = () =>
-      saveReport(
-        file,
-        terminal.status === 'completed' ? task.answer : (terminal.report ?? ''),
-      );
+    let receiptAvailable = !!file;
+    const result = reviewing ? task.latestAnswer : undefined;
+    const answer = reviewing ? (result?.text ?? '') : task.answer;
 
-    await save();
+    if (reviewing && terminal.status === 'completed') {
+      const reason = task.permissionDenials.length
+        ? task.permissionDenials.join('\n')
+        : !result
+          ? 'Claude exited before the final review turn returned a result.'
+          : !result.model
+            ? 'Claude ran on an unreported model.'
+            : undefined;
 
-    try {
-      await reports.finish(terminal);
-    } catch (error) {
-      task.failed(errorMessage(error));
-      terminal = closed(stopped ?? null);
-      await save();
+      terminal = {
+        ...terminal,
+        model: result?.model,
+        ...(reason && { status: 'failed', report: reason }),
+        exhausted: task.pendingExhaustion,
+      };
     }
 
-    process.stdout.write(
-      `${terminal.report ?? ''}\n\nSaved report: ${reportFile}\n`,
-    );
+    if (review) {
+      const settled = await settlePlanReview(
+        file,
+        review,
+        terminal,
+        answer,
+        () => !!stopped,
+        reports,
+      );
+
+      terminal = settled;
+      receiptAvailable = settled.receiptAvailable;
+    } else {
+      await saveFinalReport(file!, terminal, answer);
+
+      try {
+        await reports.finish(terminal);
+      } catch (error) {
+        task.failed(errorMessage(error));
+        terminal = closed(stopped ?? null);
+        await saveFinalReport(file!, terminal, answer);
+      }
+    }
+
+    const savedPath = receiptAvailable ? `\n\nSaved report: ${reportFile}` : '';
+    process.stdout.write(`${terminal.report ?? ''}${savedPath}\n`);
 
     return exitCode(terminal.status);
   } catch (error) {
     const message = errorMessage(error);
-    await file.writeFile(message);
-    process.stderr.write(`witch: ${message}\nSaved report: ${reportFile}\n`);
+
+    const progress: FamiliarProgress = {
+      status: stopped ? 'stopped' : 'failed',
+      report: message,
+    };
+
+    let diagnostic = message;
+    let receiptAvailable = !!file;
+
+    try {
+      if (review) {
+        const result = await settlePlanReview(
+          file,
+          review,
+          progress,
+          '',
+          () => !!stopped,
+          registered ? reports : undefined,
+        );
+
+        diagnostic = result.reason ?? message;
+        receiptAvailable = result.receiptAvailable;
+      } else await saveFinalReport(file!, progress, '');
+    } finally {
+      process.stderr.write(`witch: ${diagnostic}\n`);
+    }
+
+    if (receiptAvailable) process.stderr.write(`Saved report: ${reportFile}\n`);
 
     return stopped ? 130 : 1;
   } finally {
@@ -223,6 +354,6 @@ export async function runClaudeFamiliar(
     clearTimeout(drain);
     process.off('SIGINT', interrupt);
     process.off('SIGTERM', stop);
-    await file.close();
+    await closeReport(file);
   }
 }

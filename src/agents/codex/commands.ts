@@ -6,6 +6,7 @@ import {
   admitted,
   checkReporting,
   findFamiliar,
+  pendingFamiliarVerifications,
   respondFamiliar,
   scanMarkers,
 } from '../familiar-report.js';
@@ -15,6 +16,7 @@ import type {
   FamiliarOutcome,
   FamiliarSlot,
   MarkerLine,
+  ReviewScope,
 } from '../familiar-report.js';
 import { pages } from './json-rpc.js';
 import type { JsonRpc, RpcMessage } from './json-rpc.js';
@@ -65,6 +67,7 @@ export class CodexCommands {
   private readonly entries = new Map<string, Command>();
   private stopped = false;
   private closing = false;
+  private finalizing?: ReturnType<typeof pendingFamiliarVerifications>;
 
   constructor(
     private readonly rpc: JsonRpc,
@@ -76,7 +79,8 @@ export class CodexCommands {
   ) {}
 
   receive(message: Notification): void {
-    if (this.stopped) return;
+    // after stop only exit records apply, to the ended plan reviews stop keeps
+    if (this.stopped && message.method !== 'item/completed') return;
 
     const { params, item } = message;
 
@@ -113,6 +117,9 @@ export class CodexCommands {
     const key = `${threadId}/${itemId}`;
 
     if (message.method === 'item/started') {
+      // a repeated start keeps the command's familiar association
+      if (this.entries.has(key)) return;
+
       this.entries.set(key, {
         threadId,
         turnId: z.string().parse(params.turnId),
@@ -129,9 +136,28 @@ export class CodexCommands {
 
     const entry = this.entries.get(key);
 
-    if (!entry || entry.done) return;
+    if (!entry) return;
 
     const familiars = admitted(entry.familiars);
+
+    if (
+      params.turnId !== entry.turnId &&
+      familiars.some((familiar) => familiar.planReview)
+    )
+      return;
+
+    if (entry.done) {
+      // a later record that does not confirm the zero exit contradicts it
+      if (item.exitCode !== 0 || item.status !== 'completed')
+        for (const familiar of familiars)
+          if (familiar.planReview)
+            familiar.end(
+              'failed',
+              `Codex reported a conflicting exit for the plan review command: status ${String(item.status)}, exit code ${String(item.exitCode)}.`,
+            );
+
+      return;
+    }
 
     const status =
       entry.command && !familiars.length
@@ -146,8 +172,21 @@ export class CodexCommands {
         entry.interrupted ||
         this.interrupted(entry.threadId, entry.turnId);
 
-      for (const familiar of familiars)
-        familiar.end(stopped ? 'stopped' : 'failed');
+      const failure =
+        typeof item.exitCode === 'number' && item.exitCode !== 0
+          ? `The plan review command exited with code ${item.exitCode}.`
+          : 'Codex did not confirm a successful zero exit for the plan review command.';
+
+      for (const familiar of familiars) {
+        const success =
+          item.exitCode === 0 &&
+          (!familiar.planReview || item.status === 'completed');
+
+        familiar.end(
+          stopped ? 'stopped' : success ? 'completed' : 'failed',
+          failure,
+        );
+      }
 
       // the parent reads a real exit from Codex's record, and once read its process id can be reused.
       // codex never lists an exited record, so skipping cleanup also spares a list read
@@ -198,7 +237,11 @@ export class CodexCommands {
     );
   }
 
-  report(action: FamiliarAction, deadline: number): FamiliarOutcome {
+  report(
+    action: FamiliarAction,
+    deadline: number,
+    scope?: ReviewScope,
+  ): FamiliarOutcome {
     checkReporting(deadline, !this.stopped && !this.closing && !!this.binding);
     const found = findFamiliar(this.entries.values(), action);
 
@@ -229,6 +272,7 @@ export class CodexCommands {
           action,
           this.emit,
           entry.threadId === this.mainThread() ? undefined : entry.threadId,
+          scope,
         );
       },
       (run) => {
@@ -257,13 +301,16 @@ export class CodexCommands {
         .map((entry) => this.collect(entry)),
     );
 
-    this.stop();
+    await this.stop();
   }
 
-  stop(): void {
-    this.stopped = true;
+  stop(): Promise<void> | undefined {
+    if (this.stopped) return this.finalizing?.done;
 
-    for (const entry of this.entries.values()) {
+    this.stopped = true;
+    this.finalizing = pendingFamiliarVerifications(this.entries.values());
+
+    for (const [key, entry] of this.entries) {
       const familiars = admitted(entry.familiars);
 
       for (const familiar of familiars) familiar.end('stopped');
@@ -273,9 +320,18 @@ export class CodexCommands {
           type: 'command',
           command: { ...entry.command, status: 'stopped' },
         });
+
+      // an ended plan review stays until the stream closes, since a buffered record can still contradict its exit
+      if (!entry.done || !familiars.some(({ planReview }) => planReview))
+        this.entries.delete(key);
     }
 
-    this.entries.clear();
+    return this.finalizing?.done;
+  }
+
+  failPendingVerifications(): void {
+    void this.stop();
+    this.finalizing?.fail();
   }
 
   /**

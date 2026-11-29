@@ -697,7 +697,8 @@ class ClaudeSession implements AgentSession {
     report: (
       action: Parameters<ClaudeCommands['report']>[0],
       deadline: number,
-    ) => this.commands.report(action, deadline),
+      scope?: Parameters<ClaudeCommands['report']>[2],
+    ) => this.commands.report(action, deadline, scope),
   };
 
   interrupt(options: AgentStopOptions = {}): Promise<void> {
@@ -839,7 +840,7 @@ class ClaudeSession implements AgentSession {
       if (!(error instanceof NativeStopTimeout)) throw error;
 
       this.reportStopTimeout();
-      this.commands.stop();
+      this.commands.failPendingVerifications();
       this.requests.cancel();
       this.input.close();
       this.query.close();
@@ -935,8 +936,9 @@ class ClaudeSession implements AgentSession {
     } finally {
       // closed before stopped commands report, so their listeners can't start a turn
       const closing = this.markClosed();
-      this.commands.stop();
+      const verifications = this.commands.stop();
       await closing.catch(() => {});
+      await verifications;
       this.requests.cancel();
 
       if (this.connected) this.options.onEvent({ type: 'closed' });

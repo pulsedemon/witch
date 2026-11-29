@@ -292,7 +292,9 @@ export class SessionLink {
           }
 
           if (
-            (event.type === 'subagent' || event.type === 'command') &&
+            (event.type === 'subagent' ||
+              event.type === 'command' ||
+              event.type === 'closed') &&
             this.connection !== connection
           )
             return;
@@ -357,16 +359,24 @@ export class SessionLink {
 
     const conversationId = this.host.record()?.id;
     const session = this.connected;
-    this.connection = undefined;
+
+    // plan reviews stay while the old connection closes, since its native exit can still fail one
+    const reviews = new Set(
+      this.host
+        .snapshot()
+        .subagents.filter(({ planReview }) => planReview)
+        .map(({ id }) => id),
+    );
+
     this.connected = undefined;
-    const owned = this.reviewers.owns;
-    const ended = this.ended();
+    const keep = (id: string) => this.reviewers.owns(id) || reviews.has(id);
+    const ended = this.ended(keep);
     const snapshot = this.host.snapshot();
 
     this.host.publish({
       ...ended,
       skills: [],
-      subagents: snapshot.subagents.filter(({ id }) => owned(id)),
+      subagents: snapshot.subagents.filter(({ id }) => keep(id)),
       requests: keepQuestions
         ? snapshot.requests.filter((request) => request.replyAsPrompt)
         : [],
@@ -381,8 +391,16 @@ export class SessionLink {
       delete record.process;
       await this.host.save();
     } finally {
-      // discard questions delivered while the old process was closing
-      if (!keepQuestions) this.host.publish({ requests: [] });
+      this.connection = undefined;
+
+      if (reviews.size) this.ended();
+
+      this.host.publish({
+        subagents: this.host
+          .snapshot()
+          .subagents.filter(({ id }) => this.reviewers.owns(id)),
+        ...(!keepQuestions && { requests: [] }),
+      });
 
       if (conversationId)
         this.host.retain(conversationId, session?.takeUnreadContext?.());
@@ -391,11 +409,10 @@ export class SessionLink {
     }
   }
 
-  private ended(): Pick<
-    Snapshot,
-    'native' | 'nativeRunning' | 'nativeCompacting' | 'usage'
-  > {
-    const events = stoppedActivity(this.host.snapshot(), this.reviewers.owns);
+  private ended(
+    keep = this.reviewers.owns,
+  ): Pick<Snapshot, 'native' | 'nativeRunning' | 'nativeCompacting' | 'usage'> {
+    const events = stoppedActivity(this.host.snapshot(), keep);
     const record = this.host.record();
     const handoff = record?.handoff;
 
@@ -473,7 +490,22 @@ export class SessionLink {
       this.usage.report(agent, event.usage.account);
 
       if (this.live(agent)) host.publish({ usage: event.usage });
-    } else if (event.type === 'subagent' || event.type === 'command') {
+    } else if (event.type === 'subagent') {
+      // a plan review's late failure applies even after a turn dropped its row
+      const finishing =
+        event.subagent.status !== 'running' &&
+        ((event.subagent.planReview && event.subagent.status === 'failed') ||
+          host
+            .snapshot()
+            .subagents.some(
+              ({ id, status, planReview }) =>
+                id === event.subagent.id &&
+                (status === 'running' || planReview),
+            ));
+
+      if (this.live(agent) || finishing)
+        host.background(event, conversation.cwd);
+    } else if (event.type === 'command') {
       if (this.live(agent)) host.background(event, conversation.cwd);
     } else if (event.type === 'running') {
       if (this.live(agent)) host.publish({ nativeRunning: event.running });

@@ -27,7 +27,11 @@ export function updateFamiliar(
       notices: string[];
     }
   | undefined {
-  if (!previous && subagent.status !== 'running') return;
+  // a plan review's late failure still reaches the transcript after a new turn dropped its row
+  const revived =
+    !previous && subagent.planReview && subagent.status === 'failed';
+
+  if (!previous && !revived && subagent.status !== 'running') return;
 
   const running = subagent.status === 'running';
 
@@ -35,7 +39,7 @@ export function updateFamiliar(
     running &&
     (previous?.status !== 'running' || previous.run !== subagent.run);
 
-  const ended = !running && previous?.status === 'running';
+  const ended = !running && (revived || previous?.status === 'running');
 
   const amended =
     !running &&
@@ -45,10 +49,13 @@ export function updateFamiliar(
 
   const rows = started
     ? { start: randomUUID() }
-    : { ...previous!.rows, ...(ended ? { end: randomUUID() } : {}) };
+    : revived
+      ? { start: randomUUID(), end: randomUUID() }
+      : { ...previous!.rows, ...(ended ? { end: randomUUID() } : {}) };
 
   const renamed =
     !started &&
+    !revived &&
     (subagent.name !== previous!.name ||
       subagent.kind !== previous!.kind ||
       familiarIdentity(subagent) !== familiarIdentity(previous!));
@@ -56,7 +63,7 @@ export function updateFamiliar(
   return {
     entry: {
       ...subagent,
-      startedAt: started ? Date.now() : previous!.startedAt,
+      startedAt: started || revived ? Date.now() : previous!.startedAt,
       rows,
     },
     rows: [

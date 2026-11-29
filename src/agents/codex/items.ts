@@ -8,6 +8,7 @@ import {
 } from '../tool-title.js';
 import type { CommandPrefixes, ToolTitle } from '../tool-title.js';
 import type { AgentEvent, FileDiff } from '../types.js';
+import { checkReviewTurn } from './review-turn.js';
 
 export function fileDiffs(changes: z.infer<typeof fileChanges>): FileDiff[] {
   return changes.map(({ path, kind, diff }) =>
@@ -62,7 +63,19 @@ const imageContent = z.object({
 });
 
 const mcpResult = z.object({ content: z.array(z.unknown()) });
-export const turnId = z.object({ turn: z.object({ id: z.string() }) });
+
+export const turnId = z.object({
+  turn: z.object({ id: z.string() }).passthrough(),
+});
+
+export function readTurnStart(data: unknown, reviewThread?: string): string {
+  const { turn } = turnId.parse(data);
+
+  if (reviewThread !== undefined)
+    checkReviewTurn({ threadId: reviewThread, turn }, 'turn/started');
+
+  return turn.id;
+}
 
 export const completedTurn = z.object({
   turn: z.object({ id: z.string(), status: z.string() }),

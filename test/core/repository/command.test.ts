@@ -4,6 +4,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test, vi } from 'vitest';
+import { NativeStop, NativeStopTimeout } from '../../../src/agents/shutdown.js';
 import { runCommand } from '../../../src/core/repository/command.js';
 import { ps } from '../../../src/persistence/process.js';
 import type * as Process from '../../../src/persistence/process.js';
@@ -59,18 +60,18 @@ test('a cancelled command cannot start another checkout mutation', async () => {
   await assert.rejects(readFile(join(cwd, 'mutation')), { code: 'ENOENT' });
 });
 
-test("a cancellable command stops at the caller's maxBuffer", async () => {
+test('a cancellable command counts bytes across stream chunks', async () => {
   const cwd = await scratch('witch-command-');
 
   await assert.rejects(
     runCommand(
       process.execPath,
-      ['-e', "process.stdout.write('x'.repeat(64))"],
+      ['-e', "process.stdout.write('é'.repeat(65537))"],
       {
         cwd,
         timeout: 5000,
         signal: new AbortController().signal,
-        maxBuffer: 16,
+        maxBuffer: 64 * 1024 + 1,
       },
     ),
     {
@@ -78,6 +79,23 @@ test("a cancellable command stops at the caller's maxBuffer", async () => {
       message: /stdout maxBuffer length exceeded/,
     },
   );
+});
+
+test('a cancellable command counts bytes before decoding malformed UTF-8', async () => {
+  const cwd = await scratch('witch-command-');
+
+  const { stdout } = await runCommand(
+    process.execPath,
+    ['-e', 'process.stdout.write(Buffer.alloc(16, 255))'],
+    {
+      cwd,
+      timeout: 5000,
+      signal: new AbortController().signal,
+      maxBuffer: 16,
+    },
+  );
+
+  assert.equal(stdout, '�'.repeat(16));
 });
 
 for (const killSignal of [undefined, 'SIGKILL'] as const) {
@@ -263,7 +281,7 @@ async function left(
     cwd,
     run,
     pid,
-    abort: () => controller.abort(),
+    abort: (reason?: unknown) => controller.abort(reason),
     /** the signals sent to the command's group, each with its answer. */
     signals: () =>
       sent
@@ -408,6 +426,78 @@ test('a stopped command waits out a slow listing of its group', async () => {
     assert.equal(listings, 1);
     assert.equal(await running(member), false);
   } finally {
+    vi.mocked(ps).mockImplementation(actual.ps);
+    await command.close();
+  }
+});
+
+test("a stopped command fails at the caller's stop deadline while its group listing hangs", async () => {
+  const command = await left(unreaped());
+  // settles in cleanup, so the released command's group watch ends with the test
+  const hung = Promise.withResolvers<string[]>();
+  let listed = false;
+
+  vi.mocked(ps).mockImplementation(async (format, pids, options) => {
+    if (format !== 'pgid=,stat=' || pids)
+      return actual.ps(format, pids, options);
+
+    listed = true;
+
+    return hung.promise;
+  });
+
+  try {
+    const stopped = performance.now();
+    command.abort(new NativeStop({ deadline: stopped + 300 }));
+
+    await assert.rejects(
+      within(command.run, 1500, 'the stopped command'),
+      NativeStopTimeout,
+    );
+
+    const elapsed = performance.now() - stopped;
+    assert.ok(listed);
+    assert.ok(elapsed >= 290 && elapsed < 1000, `rejected after ${elapsed} ms`);
+  } finally {
+    hung.resolve([]);
+    vi.mocked(ps).mockImplementation(actual.ps);
+    await command.close();
+  }
+});
+
+test('a command released at its stop deadline still stops its group when the leader exits later', async () => {
+  const command = await left(
+    `${outside()}; sleep 30 & echo $! > member.pid; echo $$ > leader.pid; wait`,
+    { exits: false, lost: 1 },
+  );
+
+  const hung = Promise.withResolvers<string[]>();
+
+  vi.mocked(ps).mockImplementation(async (format, pids, options) =>
+    format === 'pgid=,stat=' && !pids
+      ? hung.promise
+      : actual.ps(format, pids, options),
+  );
+
+  try {
+    command.abort(new NativeStop({ deadline: performance.now() + 300 }));
+
+    await assert.rejects(
+      within(command.run, 1500, 'the stopped command'),
+      NativeStopTimeout,
+    );
+
+    const sent = command.signals().length;
+    process.kill(command.pid('leader')!, 'SIGKILL');
+
+    await until('a group kill after the late exit', () =>
+      command.signals().slice(sent).includes('SIGKILL ok'),
+    );
+
+    const member = command.pid('member')!;
+    await until('the member to stop', async () => !(await running(member)));
+  } finally {
+    hung.resolve([]);
     vi.mocked(ps).mockImplementation(actual.ps);
     await command.close();
   }

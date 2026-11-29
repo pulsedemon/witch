@@ -111,6 +111,13 @@ export async function close(session: AgentSession, cwd: string) {
   await session.close();
 }
 
+/** stops the session's command registry, as a close does before the native stream drains. */
+export function stopCommands(session: AgentSession): void {
+  void (
+    session as unknown as { commands: { stop(): unknown } }
+  ).commands.stop();
+}
+
 export const commandFrame = (
   id: string,
   turnId = 'turn-1',

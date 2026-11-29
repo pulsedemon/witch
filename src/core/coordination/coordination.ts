@@ -1,10 +1,11 @@
 import { isFamiliarAction } from '../../agents/familiar-report.js';
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { AgentSession } from '../../agents/types.js';
 import { errorMessage } from '../../errors.js';
 import type { Memory } from '../../memory/memory.js';
 import {
+  beforeDeadline,
   CoordinationStore,
   checkDeadline,
   DeadlineExpired,
@@ -27,6 +28,7 @@ import {
   type SelectionScope,
 } from './coordination-state.js';
 import type { Reviewers } from '../review/reviewers.js';
+import { reviewDirectory } from '../review/review-files.js';
 import type { router } from '../runtime/router.js';
 import type { Snapshot } from '../snapshot.js';
 import {
@@ -345,7 +347,7 @@ export class SessionCoordination {
       coordination.familiarHost = await ControlHost.open(
         join(directory, 'familiars'),
         async (request) => {
-          coordination.admit(request);
+          const active = coordination.admit(request);
           const { action } = request;
 
           if (!isFamiliarAction(action))
@@ -359,6 +361,22 @@ export class SessionCoordination {
 
           if (!familiar)
             throw new Error('This runtime cannot report delegated familiars.');
+
+          if (action.kind === 'familiar-register' && action.planReview) {
+            // the mailbox answers one request at a time, so a stalled lookup would hold every later one
+            const { path, identity } = await beforeDeadline(
+              reviewDirectory(active.conversation.cwd),
+              request.deadline,
+            );
+
+            coordination.admit(request);
+
+            return familiar.report(action, request.deadline, {
+              cwd: path,
+              identity,
+              scratch: dirname(coordination.host.directory),
+            });
+          }
 
           return familiar.report(action, request.deadline);
         },

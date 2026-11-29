@@ -1,262 +1,45 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import {
+  access,
+  chmod,
+  link,
+  mkdir,
+  readFile,
+  rename,
+  rm,
+  symlink,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
 import { getEventListeners } from 'node:events';
+import { promises as files } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
+import { relative } from 'node:path';
 import { test, vi } from 'vitest';
-import type { TestContext } from 'vitest';
 import { NativeStop, NativeStopTimeout } from '../../../src/agents/shutdown.js';
-import type { Usage } from '../../../src/agents/types.js';
 import type { ControlOutcome } from '../../../src/persistence/control.js';
 import { router } from '../../../src/core/runtime/router.js';
 import type { Demand } from '../../../src/core/runtime/demand.js';
-import type {
-  Reviewer,
-  ReviewerResult,
-} from '../../../src/core/review/reviewers.js';
-import type { Routed } from '../../../src/core/runtime/routing.js';
+import * as checks from '../../../src/core/review/review-checks.js';
 import { main } from '../../../src/memory/names.js';
 import { Workspace } from '../../../src/memory/workspace.js';
 import { ConversationStore } from '../../../src/persistence/store.js';
-import { CommandBatches } from '../../../src/ui/commands/command-batches.js';
-import type { WitchCommand } from '../../../src/ui/commands/commands.js';
-import { FixtureAgent, TurnGate } from '../../fixtures/agent.js';
-import { orderedCleanup } from '../../fixtures/cleanup.js';
-import {
-  coordinationFixture,
-  unitCoordinationFixture,
-} from '../../fixtures/coordination.js';
+import { TurnGate } from '../../fixtures/agent.js';
+import { coordinationFixture } from '../../fixtures/coordination.js';
 import { png } from '../../fixtures/png.js';
 import { scratch } from '../../fixtures/scratch.js';
+import { withGit } from '../../fixtures/merged.js';
 import { until, within } from '../../fixtures/within.js';
-
-const claudeRoute: Routed = {
-  runtime: 'claude',
-  model: 'claude-opus-5-5',
-  reason: 'test',
-};
-
-const codexRoute: Routed = {
-  runtime: 'codex',
-  model: 'gpt-6.1-sol',
-  reason: 'test',
-};
-
-interface Finding {
-  line: number;
-  blocking: boolean;
-  summary?: string;
-}
-
-/** what one scripted reviewer reports. */
-interface Outcome {
-  findings?: Finding[];
-  /** null for a reviewer that never registered. */
-  status?: ReviewerResult['status'] | null;
-  diagnostics?: string;
-  code?: number | null;
-  model?: string;
-  report?: string;
-}
-
-const target = Array.from({ length: 30 }, (_, index) => `line ${index + 1}`);
-/** the runtime a reviewer's name carries, as `review-<run>-<round>-<runtime>`. */
-const runtimeOf = ({ name }: Reviewer) => name.split('-')[3]!;
-
-async function harness(
-  t: TestContext,
-  options: { usage?: Usage; plan?: string } = {},
-  createFixture = unitCoordinationFixture,
-) {
-  const previous = process.env.TMPDIR;
-  process.env.TMPDIR = await scratch('witch-review-tmp-');
-
-  t.onTestFinished(() => {
-    if (previous === undefined) delete process.env.TMPDIR;
-    else process.env.TMPDIR = previous;
-  });
-
-  const f = await createFixture(orderedCleanup(t.onTestFinished));
-  const claude = new FixtureAgent('claude');
-  const codex = new FixtureAgent('codex');
-
-  if (options.usage) claude.connectUsage = options.usage;
-
-  const { coordinator, coordination } = await f.start(
-    'A',
-    {},
-    [claude, codex].map((adapter) => ({ adapter, executable: adapter.id })),
-  );
-
-  const cwd = coordinator.snapshot.conversation!.cwd;
-  const plan = join(cwd, 'plan.md');
-  await writeFile(plan, options.plan ?? `${target.join('\n')}\n`);
-  const lines = async () => (await readFile(plan, 'utf8')).split('\n');
-
-  const setLines = async (edits: Record<number, string>) => {
-    const text = await lines();
-
-    for (const [line, value] of Object.entries(edits))
-      text[Number(line) - 1] = value;
-
-    await writeFile(plan, text.join('\n'));
-  };
-
-  const actions: unknown[] = [];
-
-  const state: {
-    routes: (round: number) => Routed[];
-    outcome: (round: number, reviewer: { runtime: string }) => Outcome;
-    /** a round's reviewers wait for this before reporting, when set. */
-    hold?: Promise<void>;
-    during?: () => Promise<void>;
-  } = {
-    routes: () => [claudeRoute, codexRoute],
-    outcome: () => ({}),
-  };
-
-  coordination.router = async (action) => {
-    actions.push(action);
-
-    return { kind: 'route', routes: state.routes(actions.length) };
-  };
-
-  const rounds: {
-    reviewers: Reviewer[];
-    brief: string;
-    signal: AbortSignal;
-  }[] = [];
-
-  coordinator.reviewers.run = async ({ reviewers, signal }) => {
-    const briefFile = /< '([^']+)'$/.exec(reviewers[0]!.command)![1]!;
-
-    rounds.push({
-      reviewers: [...reviewers],
-      brief: await readFile(briefFile, 'utf8'),
-      signal,
-    });
-
-    await state.during?.();
-    await state.hold;
-
-    return reviewers.map((reviewer) => {
-      const outcome = state.outcome(rounds.length, {
-        runtime: runtimeOf(reviewer),
-      });
-
-      const model = /'--model' '([^']+)'|'model="([^"]+)"'/.exec(
-        reviewer.command,
-      )!;
-
-      return {
-        code: outcome.code === undefined ? 0 : outcome.code,
-        ...(outcome.status === null
-          ? {}
-          : { status: outcome.status ?? 'completed' }),
-        ...(outcome.diagnostics ? { diagnostics: outcome.diagnostics } : {}),
-        model: outcome.model ?? model[1] ?? model[2]!,
-        report:
-          outcome.report ??
-          `Report.\n\n\`\`\`json\n${JSON.stringify({
-            findings: (outcome.findings ?? []).map(
-              ({ line, blocking, summary }) => ({
-                file: 'plan.md',
-                line,
-                blocking,
-                summary: summary ?? `issue on line ${line}`,
-                correction: `fix line ${line}`,
-              }),
-            ),
-          })}\n\`\`\``,
-      };
-    });
-  };
-
-  /** the edit each correction turn makes, by its index among them. */
-  const corrections: ((prompt: string) => Promise<void>)[] = [];
-
-  claude.onSend = async (prompt) => {
-    if (!prompt.includes('Witch review')) return;
-
-    const index = claude.inputs.filter(({ prompt }) =>
-      prompt.includes('Witch review'),
-    ).length;
-
-    await corrections[index - 1]?.(prompt);
-  };
-
-  const correctionPrompts = () =>
-    claude.inputs
-      .filter(({ prompt }) => prompt.includes('Witch review'))
-      .map(({ prompt }) => prompt);
-
-  const notices = () =>
-    coordinator.snapshot.items
-      .filter(({ kind }) => kind === 'notice')
-      .map(({ text }) => text ?? '');
-
-  const notice = (start: string) =>
-    notices().find((text) => text.startsWith(start));
-
-  /** publishes a conflicting shared-memory note from another conversation. */
-  const publishOutside = async (text: string) => {
-    const id = 'outsider';
-
-    await mkdir(join(f.root, 'state', 'conversations', id), {
-      recursive: true,
-    });
-
-    const other = f.memory.workspace(
-      join(f.root, 'state', 'conversations', id),
-      id,
-    );
-
-    await other.ensureWorktree();
-    await other.scope(cwd);
-    const path = `${(await f.memory.scopePaths(cwd)).project}/notes.md`;
-    await mkdir(join(other.root, path, '..'), { recursive: true });
-    await writeFile(join(other.root, path), text);
-    await other.commit('chore(memory): save outside notes');
-    await other.publish();
-  };
-
-  return {
-    f,
-    coordinator,
-    coordination,
-    claude,
-    cwd,
-    lines,
-    setLines,
-    actions,
-    state,
-    rounds,
-    corrections,
-    correctionPrompts,
-    notices,
-    notice,
-    publishOutside,
-  };
-}
-
-/** runs commands as the UI's batches do, recording the ones that ran. */
-function batches(h: Awaited<ReturnType<typeof harness>>) {
-  const ran: string[] = [];
-  const runner = new CommandBatches(h.coordinator);
-
-  const submit = (commands: WitchCommand[]) =>
-    runner.submit(commands, async ({ name, argument }) => {
-      ran.push(name);
-
-      return name === 'review' ? h.coordinator.review(argument) : true;
-    });
-
-  const idle = () => until('the batches', () => !runner.pending, 500);
-
-  return { ran, submit, idle };
-}
-
-const names = (round: { reviewers: Reviewer[] }) =>
-  round.reviewers.map(runtimeOf);
+import type { Outcome } from '../../fixtures/review-harness.js';
+import {
+  claudeRoute,
+  codexRoute,
+  target,
+  harness,
+  batches,
+  names,
+} from '../../fixtures/review-harness.js';
 
 test('a single-harness change brings the quiet harness back', async (t) => {
   const h = await harness(t, undefined, coordinationFixture);
@@ -511,6 +294,26 @@ test('a large correction gets a full pass', async (t) => {
   assert.match(h.rounds[1]!.brief, /full text of every file/);
 });
 
+test('an empty review shows usage before looking up the checkout', async (t) => {
+  const h = await harness(t);
+
+  const lookup = vi
+    .spyOn(checks, 'reviewRoot')
+    .mockRejectedValue(new Error('Git is unavailable'));
+
+  try {
+    for (const argument of ['', '""', "''"]) {
+      const before = h.notices().length;
+      assert.equal(await h.coordinator.review(argument), false);
+      assert.ok(h.notices().slice(before).includes('Use /review <files>.'));
+    }
+
+    assert.equal(lookup.mock.calls.length, 0);
+  } finally {
+    lookup.mockRestore();
+  }
+});
+
 test('an empty or bad target refuses', async (t) => {
   const h = await harness(t);
   await writeFile(join(h.cwd, '..', 'outside.md'), 'x\n');
@@ -553,6 +356,128 @@ test('an empty or bad target refuses', async (t) => {
 
   await runs.idle();
   assert.deepEqual(runs.ran, ['review', 'review', 'review', 'clear']);
+});
+
+test('manual review refuses a checkout link to an outside file before routing', async (t) => {
+  const h = await harness(t);
+  const outside = join(h.cwd, '..', 'outside.md');
+  await writeFile(outside, 'Outside the checkout.\n');
+  await symlink(outside, join(h.cwd, 'link.md'));
+  assert.equal(await h.coordinator.review('link.md'), false);
+
+  assert.match(
+    h.notice('Review refused: link.md') ?? '',
+    /outside the allowed directories/,
+  );
+
+  assert.equal(h.actions.length, 0);
+  assert.equal(h.rounds.length, 0);
+});
+
+test('manual review refuses a target with another hard link before routing', async (t) => {
+  const h = await harness(t);
+  await link(join(h.cwd, 'plan.md'), join(h.cwd, '..', 'other-name.md'));
+  assert.equal(await h.coordinator.review('plan.md'), false);
+  assert.match(h.notice('Review refused: plan.md') ?? '', /another hard link/);
+  assert.equal(h.actions.length, 0);
+  assert.equal(h.rounds.length, 0);
+});
+
+test('reviewers receive the checked snapshot even when a target is redirected during dispatch', async (t) => {
+  const h = await harness(t);
+  const outside = join(h.cwd, '..', 'outside.md');
+  await writeFile(outside, 'Outside the checkout.\n');
+  let staged: string | undefined;
+
+  h.state.during = async () => {
+    await unlink(join(h.cwd, 'plan.md'));
+    await symlink(outside, join(h.cwd, 'plan.md'));
+    const [, json] = /^Target snapshots: (.+)$/m.exec(h.rounds[0]!.brief)!;
+    const paths = JSON.parse(json!) as Record<string, string>;
+    staged = paths['plan.md']!;
+    assert.equal(await readFile(staged, 'utf8'), `${target.join('\n')}\n`);
+  };
+
+  await assert.rejects(
+    h.coordinator.review('plan.md'),
+    /outside the allowed directories/,
+  );
+
+  assert.equal(h.correctionPrompts().length, 0);
+  await assert.rejects(access(staged!), { code: 'ENOENT' });
+});
+
+test('manual review checks the same target text it dispatches after a disk edit', async (t) => {
+  const h = await harness(t);
+  const original = checks.checkTargets;
+  const plan = join(h.cwd, 'plan.md');
+  const content = await readFile(plan, 'utf8');
+  const edited = 'see [changed](missing-file.md#test)\n';
+
+  const check = vi
+    .spyOn(checks, 'checkTargets')
+    .mockImplementation(async (cwd, snapshot) => {
+      await writeFile(plan, edited);
+
+      return original(cwd, snapshot);
+    });
+
+  h.state.during = async () => {
+    const [, json] = /^Target snapshots: (.+)$/m.exec(h.rounds[0]!.brief)!;
+    const paths = JSON.parse(json!) as Record<string, string>;
+    assert.equal(await readFile(plan, 'utf8'), edited);
+    assert.equal(await readFile(paths['plan.md']!, 'utf8'), content);
+    await writeFile(plan, content);
+  };
+
+  try {
+    assert.equal(await h.coordinator.review('plan.md'), true);
+    assert.equal(h.rounds.length, 1);
+    assert.deepEqual(h.correctionPrompts(), []);
+  } finally {
+    check.mockRestore();
+  }
+});
+
+test('manual review refuses private control targets inside a checkout', async (t) => {
+  const h = await harness(t);
+  const control = join(h.cwd, 'control');
+  const directory = join(control, 'familiars');
+  await mkdir(directory, { recursive: true });
+  const target = join(control, 'private.md');
+  await writeFile(target, 'Fixture private data.');
+  const binding = h.coordination.familiarBinding();
+  h.coordination.familiarBinding = () => ({ ...binding, directory });
+  assert.equal(await h.coordinator.review(relative(h.cwd, target)), false);
+  assert.match(h.notice('Review refused') ?? '', /outside Witch control/);
+  assert.deepEqual(h.actions, []);
+});
+
+test('manual review refuses a checkout replaced after capture and before reviewer launch', async (t) => {
+  const h = await harness(t);
+  const original = `${h.cwd}-admitted`;
+  const plan = await readFile(join(h.cwd, 'plan.md'));
+  const route = h.coordination.router!;
+
+  h.coordination.router = async (...args) => {
+    await rename(h.cwd, original);
+    await mkdir(h.cwd);
+    await writeFile(join(h.cwd, 'plan.md'), plan);
+
+    return route(...args);
+  };
+
+  try {
+    await assert.rejects(
+      h.coordinator.review('plan.md'),
+      /Review directory changed/,
+    );
+
+    assert.equal(h.rounds.length, 0);
+  } finally {
+    await rm(h.cwd, { recursive: true });
+    await rename(original, h.cwd);
+  }
 });
 
 test('quotes or a backslash keep a space inside a target name', async (t) => {
@@ -643,6 +568,10 @@ test('a reviewer that fails, stops, exits non-zero, reports another model or wri
 
   const cases: [Outcome, RegExp][] = [
     [{ status: 'failed' }, /ended failed$/],
+    [
+      { status: 'failed', report: 'Native review evidence was incomplete.' },
+      /ended failed · Native review evidence was incomplete\.$/,
+    ],
     [
       { status: 'failed', diagnostics: 'witch: EIO: report.md' },
       /ended failed: witch: EIO: report\.md$/,
@@ -864,9 +793,63 @@ test('closing Witch during a review aborts its reviewers', async (t) => {
   assert.equal(await reviewing, false);
 });
 
+for (const lookup of ['origin', 'blob'] as const) {
+  test(`Escape stops the ${lookup} lookup in the mechanical checks`, async (t) => {
+    const h = await harness(t, {
+      plan: '[reference](https://github.com/owner/repo/blob/HEAD/source.ts#L1)\n',
+    });
+
+    const probe = await scratch('witch-review-git-');
+    const started = join(h.cwd, 'mechanical-git-started');
+
+    await withGit(
+      probe,
+      `if (args.join(' ') === 'remote get-url origin' && ${lookup === 'blob'}) {
+  console.log('https://github.com/owner/repo.git');
+  return;
+}
+if (args.join(' ') === 'remote get-url origin' || args[0] === 'show') {
+  writeFileSync('mechanical-git-started', String(process.pid));
+  setInterval(() => {}, 1000);
+  return;
+}`,
+      async () => {
+        const reviewing = h.coordinator.review('plan.md');
+
+        await until('mechanical Git lookup', async () => {
+          try {
+            return !!(await readFile(started, 'utf8'));
+          } catch {
+            return false;
+          }
+        });
+
+        const pid = Number(await readFile(started, 'utf8'));
+        await h.coordinator.interrupt();
+
+        assert.equal(
+          await within(reviewing, 1500, 'interrupted review'),
+          false,
+        );
+
+        assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+      },
+    );
+
+    assert.equal(h.rounds.length, 0);
+  });
+}
+
 test('closing Witch as a round starts ends the review cleanly', async (t) => {
   const h = await harness(t);
   let closing: Promise<void> | undefined;
+  let dispatched = false;
+
+  h.coordinator.reviewers.run = async () => {
+    dispatched = true;
+
+    return [];
+  };
 
   const stop = h.coordinator.subscribe(() => {
     if (!closing && h.notice('Review round 1')) closing = h.coordinator.close();
@@ -877,6 +860,7 @@ test('closing Witch as a round starts ends the review cleanly', async (t) => {
   stop();
   await closing;
   assert.equal(await reviewing, false);
+  assert.equal(dispatched, false);
   assert.equal(h.notice('Review finished'), undefined);
 });
 
@@ -902,6 +886,149 @@ test('closing Witch fails when a reviewer outlives the stop deadline', async (t)
   await until('the reviewers', () => started, 500);
   await assert.rejects(h.coordinator.close(), NativeStopTimeout);
   assert.ok((await reviewing) instanceof NativeStopTimeout);
+});
+
+type Harness = Awaited<ReturnType<typeof harness>>;
+
+for (const [stall, step, plan, blocks] of [
+  [
+    'control directory lookup',
+    'realpath',
+    undefined,
+    (h: Harness) => {
+      const control = h.coordination.familiarBinding().directory;
+
+      return (path: string) => path === control;
+    },
+  ],
+  [
+    'mechanical check on a cited file',
+    'realpath',
+    'See [the notes](notes.md#notes).\n',
+    async (h: Harness) => {
+      await writeFile(join(h.cwd, 'notes.md'), '# Notes\n');
+      const cited = join(await files.realpath(h.cwd), 'notes.md');
+
+      return (path: string) => path === cited;
+    },
+  ],
+  [
+    'brief write',
+    'writeFile',
+    undefined,
+    () => (path: string) => String(path).endsWith('-brief.md'),
+  ],
+  [
+    'report directory creation',
+    'mkdtemp',
+    undefined,
+    () => (prefix: string) => String(prefix).endsWith('/review-'),
+  ],
+  [
+    'mechanical check opening a cited file',
+    'open',
+    'See [the notes](notes.md#notes).\n',
+    async (h: Harness) => {
+      await writeFile(join(h.cwd, 'notes.md'), '# Notes\n');
+
+      return (path: string) => String(path).endsWith('/notes.md');
+    },
+  ],
+] as const)
+  test(`Escape ends a review whose ${stall} stalls`, async (t) => {
+    const h = await harness(t, plan ? { plan } : {});
+    const blocked = await blocks(h);
+
+    // the harness already spies on open, so that stall wraps its implementation
+    const wrapped = vi.isMockFunction(files[step])
+      ? vi.mocked(files[step]).getMockImplementation()
+      : undefined;
+
+    const actual = (wrapped ?? files[step]) as (...args: unknown[]) => unknown;
+    let waiting = false;
+
+    const spy = vi.spyOn(files, step).mockImplementation(((
+      path: string,
+      ...rest: unknown[]
+    ) => {
+      if (!blocked(path)) return actual(path, ...rest);
+
+      waiting = true;
+
+      return new Promise(() => {});
+    }) as never);
+
+    syncBuiltinESMExports();
+
+    try {
+      const reviewing = h.coordinator.review('plan.md');
+      await until(`the stalled ${stall}`, () => waiting, 500);
+      await h.coordinator.interrupt();
+      assert.equal(await within(reviewing, 3000, 'the review'), false);
+      assert.equal(h.rounds.length, 0);
+    } finally {
+      if (wrapped) spy.mockImplementation(wrapped as never);
+      else spy.mockRestore();
+
+      syncBuiltinESMExports();
+    }
+  });
+
+test('a review brief never writes through a link planted in the report directory', async (t) => {
+  const h = await harness(t);
+  const reports = await scratch('witch-review-reports-');
+  const outside = join(reports, 'outside.md');
+  await writeFile(outside, 'untouched');
+  await symlink(outside, join(reports, 'round-1-brief.md'));
+  const actual = files.mkdtemp;
+
+  const creating = vi
+    .spyOn(files, 'mkdtemp')
+    .mockImplementation(((prefix: string, ...rest: never[]) =>
+      prefix.endsWith('/review-')
+        ? Promise.resolve(reports)
+        : actual(prefix, ...rest)) as typeof actual);
+
+  syncBuiltinESMExports();
+
+  try {
+    await assert.rejects(h.coordinator.review('plan.md'), { code: 'EEXIST' });
+    assert.equal(await readFile(outside, 'utf8'), 'untouched');
+    assert.equal(h.rounds.length, 0);
+  } finally {
+    creating.mockRestore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('Escape keeps a checkout lookup whose Git process fails to stop', async (t) => {
+  const h = await harness(t);
+  const failure = new Error('Command process group 1 did not stop');
+  let waiting = false;
+
+  const lookup = vi
+    .spyOn(checks, 'reviewRoot')
+    .mockImplementation((_, signal) => {
+      waiting = true;
+
+      return new Promise((_, reject) =>
+        signal!.addEventListener('abort', () => reject(failure), {
+          once: true,
+        }),
+      );
+    });
+
+  try {
+    const reviewing = h.coordinator
+      .review('plan.md')
+      .catch((error: unknown) => error);
+
+    await until('the checkout lookup', () => waiting, 500);
+    await assert.rejects(h.coordinator.interrupt(), failure);
+    assert.equal(await within(reviewing, 3000, 'the review'), failure);
+  } finally {
+    lookup.mockRestore();
+  }
 });
 
 test('Escape during routing launches no reviewer', async (t) => {

@@ -1,11 +1,20 @@
 #!/usr/bin/env node
-import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { closeSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import process from 'node:process';
 import { clearInterval, setInterval } from 'node:timers';
 import { spawn } from 'node:child_process';
 
 const mode = process.env.WITCH_FAMILIAR_FIXTURE;
+
+// the plan draft cannot arrive, and the native process stays up without output
+if (mode === 'claude-closed-input') {
+  // destroying process.stdin leaves file descriptor 0 open
+  closeSync(0);
+  setInterval(() => {}, 1000);
+  await new Promise(() => {});
+}
+
 const emit = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const session_id = 'native-review';
 
@@ -46,25 +55,132 @@ for (const id of ['read-a', 'read-a', 'read-b'])
 process.stderr.write('native stderr\n');
 const answer = '{"verdict":"final"}';
 
-emit({
+const deniedRead =
+  mode === 'claude-denied' || mode === 'claude-denied-then-result';
+
+const result = {
   type: 'result',
   subtype: 'success',
   session_id,
   is_error: false,
-  result: mode === 'repeat-turn' ? answer : 'Full review.\n'.repeat(7000),
+  result: existsSync('review-reply.txt')
+    ? readFileSync('review-reply.txt', 'utf8')
+    : mode === 'repeat-turn'
+      ? answer
+      : 'Full review.\n'.repeat(7000),
   permission_denials:
-    mode === 'denied'
+    mode === 'denied' || deniedRead
       ? [
-          {
-            tool_name: 'Write',
-            tool_use_id: 'denied-write',
-            tool_input: { file_path: join(process.cwd(), 'forbidden.txt') },
-          },
+          deniedRead
+            ? {
+                tool_name: 'Read',
+                tool_use_id: 'denied-read',
+                tool_input: { file_path: join(process.cwd(), 'plan.md') },
+              }
+            : {
+                tool_name: 'Write',
+                tool_use_id: 'denied-write',
+                tool_input: { file_path: join(process.cwd(), 'forbidden.txt') },
+              },
         ]
       : [],
-});
+};
+
+if (
+  mode === 'claude-requires-action' &&
+  process.env.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS === '1'
+)
+  emit({
+    type: 'system',
+    subtype: 'session_state_changed',
+    session_id,
+    state: 'requires_action',
+  });
+
+if (mode === 'claude-failed-then-success')
+  emit({
+    type: 'result',
+    subtype: 'error_during_execution',
+    session_id,
+    is_error: true,
+    errors: ['Native execution error.'],
+    permission_denials: [],
+  });
+
+if (mode !== 'claude-unreported-model')
+  emit({
+    type: 'assistant',
+    ...(mode !== 'claude-missing-answer-id' && { session_id }),
+    message: {
+      model: 'claude-response',
+      content: [
+        {
+          type: 'text',
+          text:
+            mode === 'claude-mismatched-answer'
+              ? 'Earlier assistant text.'
+              : result.result,
+        },
+      ],
+    },
+  });
+
+emit(result);
+
+if (mode === 'claude-denied-then-result')
+  emit({ ...result, permission_denials: [] });
+
+if (mode === 'claude-rate-after')
+  emit({
+    type: 'rate_limit_event',
+    session_id,
+    rate_limit_info: {
+      status: 'rejected',
+      rateLimitType: 'seven_day',
+      resetsAt: Math.floor(Date.now() / 1000) + 3600,
+    },
+  });
+
+if (
+  (mode === 'claude-started-turn' ||
+    mode === 'claude-bad-state' ||
+    mode === 'claude-missing-state-id') &&
+  process.env.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS === '1'
+) {
+  emit({
+    type: 'system',
+    subtype: 'session_state_changed',
+    ...(mode !== 'claude-missing-state-id' && { session_id }),
+    state: mode === 'claude-bad-state' ? 'unknown-state' : 'running',
+  });
+
+  emit({
+    type: 'system',
+    subtype: 'init',
+    session_id,
+    model: 'claude-response',
+  });
+}
 
 writeFileSync('result-sent', 'yes');
+
+if (mode === 'review-empty-turn' || mode === 'claude-unfinished-turn') {
+  emit({
+    type: 'assistant',
+    session_id,
+    message: { model: 'claude-observed', content: [] },
+  });
+
+  if (mode === 'review-empty-turn')
+    emit({
+      type: 'result',
+      subtype: 'success',
+      session_id,
+      is_error: false,
+      result: '',
+      permission_denials: [],
+    });
+}
 
 if (mode === 'nonzero') process.exitCode = 2;
 else if (mode === 'held-pipe') {
@@ -75,7 +191,13 @@ else if (mode === 'held-pipe') {
   writeFileSync('descendant.pid', String(child.pid));
   child.unref();
 } else if (
-  ['gated', 'ignore-term', 'later-turn', 'repeat-turn'].includes(mode)
+  [
+    'gated',
+    'ignore-term',
+    'later-turn',
+    'repeat-turn',
+    'claude-bad-state',
+  ].includes(mode)
 ) {
   // exits once stdout drains: on macOS pipe writes are async, so process.exit would drop an unread result
   const timer = setInterval(() => {

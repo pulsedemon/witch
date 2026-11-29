@@ -1,4 +1,9 @@
-import { turns } from './codex-turns.mjs';
+import {
+  dispatchReply,
+  exitFamiliar,
+  reviewAnswer,
+  turns,
+} from './codex-turns.mjs';
 import { peerAnswer } from './peer-answer.mjs';
 import { clearInterval, setInterval, setTimeout } from 'node:timers';
 import process from 'node:process';
@@ -37,10 +42,9 @@ if (familiar) {
     process.stderr.write('close exit text\n');
   }
 
-  process.on('SIGTERM', () => process.exit());
+  process.on('SIGTERM', () => exitFamiliar(process, reviewMode, mainThreadId));
 }
 
-// modes that a prompt can't reach come from the command line
 const mode = familiar ? '' : (process.argv[2] ?? '');
 
 if (process.argv.includes('--ignore-term')) {
@@ -55,8 +59,42 @@ let effort = 'low';
 const lines = readline.createInterface({ input: process.stdin });
 const send = (message) => process.stdout.write(JSON.stringify(message) + '\n');
 let answering = false;
+let reviewMode;
+let permissionProfile;
 
-const notify = (method, params) =>
+const readOnlyReview =
+  process.argv.includes('sandbox_mode="read-only"') &&
+  process.argv.includes('approval_policy="never"');
+
+/** like Codex, a completed review turn repeats its last final or unphased nonblank message unless the mode drops it. */
+const turnSummaries = new Map();
+
+const notify = (method, params) => {
+  const key = `${params.threadId}/${params.turnId ?? params.turn?.id}`;
+  const { item, turn } = params;
+
+  if (
+    method === 'item/completed' &&
+    item?.type === 'agentMessage' &&
+    (item.phase === 'final_answer' || item.phase == null) &&
+    item.text?.trim()
+  )
+    turnSummaries.set(key, item);
+
+  if (method === 'turn/completed') {
+    const summary = turnSummaries.get(key);
+    turnSummaries.delete(key);
+
+    if (
+      summary &&
+      (reviewMode || readOnlyReview) &&
+      turn.status === 'completed' &&
+      !turn.items.length &&
+      reviewMode !== 'empty-summary'
+    )
+      params = { ...params, turn: { ...turn, items: [summary] } };
+  }
+
   send({
     method,
     params:
@@ -66,6 +104,7 @@ const notify = (method, params) =>
           ? { ...params, threadId: 'answer-thread' }
           : params,
   });
+};
 
 const file = (name) => join(process.cwd(), name);
 
@@ -84,21 +123,43 @@ const session = () => ({
   thread: { id: answering ? 'answer-thread' : mainThreadId },
   model: run.model,
   cwd: process.cwd(),
-  approvalPolicy: 'on-request',
+  approvalPolicy:
+    (answering || readOnlyReview) &&
+    reviewMode !== 'approval-policy' &&
+    familiar !== 'ordinary-overrides'
+      ? 'never'
+      : 'on-request',
   approvalsReviewer: 'user',
   reasoningEffort: effort,
+  ...((answering || readOnlyReview) &&
+    reviewMode !== 'missing-policy' && {
+      sandbox: {
+        type:
+          reviewMode === 'writable-policy' ||
+          familiar === 'writable-review' ||
+          (answering && mode === 'writable-answer')
+            ? 'workspaceWrite'
+            : 'readOnly',
+        networkAccess: reviewMode === 'network-policy',
+      },
+    }),
   ...(mode === 'named-profile'
     ? { activePermissionProfile: { id: 'owner' } }
-    : {}),
+    : permissionProfile && reviewMode !== 'missing-profile'
+      ? {
+          activePermissionProfile: {
+            id: reviewMode === 'wrong-profile' ? 'owner' : permissionProfile,
+          },
+        }
+      : {}),
 });
 
 const finish = (status, error = null) =>
   notify('turn/completed', {
     threadId: 'native-thread',
-    turn: { id: 'turn-1', status, error },
+    turn: { id: 'turn-1', status, error, items: [] },
   });
 
-// a held event waits for the test's release file after its reply is out
 const held = async () => {
   writeFileSync(file('replied'), 'yes');
 
@@ -194,7 +255,7 @@ const spellTurn = (prompt, input, turnId) => {
 
   notify('turn/completed', {
     threadId: 'native-thread',
-    turn: { id: turnId, status: 'completed', error: null },
+    turn: { id: turnId, status: 'completed', error: null, items: [] },
   });
 };
 
@@ -217,7 +278,6 @@ const shellItem = (method, command, fields) =>
     },
   });
 
-// prompt: [turn status, codexErrorInfo]
 const limitTurns = {
   'usage-limit': ['failed', 'usageLimitExceeded'],
   'rate-limit': ['failed', 'rateLimitExceeded'],
@@ -262,7 +322,12 @@ const finishQuestion = () => {
 
   notify('turn/completed', {
     threadId: 'native-thread',
-    turn: { id: `turn-${questionTurn}`, status: 'completed', error: null },
+    turn: {
+      id: `turn-${questionTurn}`,
+      status: 'completed',
+      error: null,
+      items: [],
+    },
   });
 };
 
@@ -659,30 +724,26 @@ for await (const line of lines) {
       });
   }
 
-  if (request.method === 'account/rateLimits/read' && mode === 'no-limits')
-    send({
-      id: request.id,
-      error: { message: 'rate limits need a ChatGPT login' },
-    });
-  else if (
-    request.method === 'account/rateLimits/read' &&
-    (mode === 'initial-account' || existsSync(file('hold-account')))
-  )
-    deferReply('account', ++accountReads, request);
-  else if (
-    request.method === 'account/rateLimits/read' &&
-    existsSync(file('account-usage.json'))
-  )
-    reply(JSON.parse(readFileSync(file('account-usage.json'), 'utf8')));
-  else if (request.method === 'account/rateLimits/read')
-    reply({
-      rateLimits: {
-        limitId: 'codex',
-        primary: window(12, 300, 2000000000),
-        secondary:
-          mode === 'sparse-limits' ? null : window(40, 10080, 2000500000),
-      },
-    });
+  if (request.method === 'account/rateLimits/read') {
+    if (mode === 'no-limits' || reviewMode === 'bad-rpc-error')
+      send({
+        id: request.id,
+        error: { message: 'rate limits need a ChatGPT login' },
+      });
+    else if (mode === 'initial-account' || existsSync(file('hold-account')))
+      deferReply('account', ++accountReads, request);
+    else if (existsSync(file('account-usage.json')))
+      reply(JSON.parse(readFileSync(file('account-usage.json'), 'utf8')));
+    else
+      reply({
+        rateLimits: {
+          limitId: 'codex',
+          primary: window(12, 300, 2000000000),
+          secondary:
+            mode === 'sparse-limits' ? null : window(40, 10080, 2000500000),
+        },
+      });
+  }
 
   if (request.method === 'thread/unsubscribe') {
     reply({ status: 'unsubscribed' });
@@ -720,6 +781,16 @@ for await (const line of lines) {
       mainThreadId = `native-thread-${threadStarts}`;
 
     answering = request.params.ephemeral === true;
+
+    reviewMode =
+      familiar === 'plan-review'
+        ? readFileSync(file('review-mode'), 'utf8')
+        : undefined;
+
+    permissionProfile = request.params.permissions;
+
+    if (reviewMode?.startsWith('late-')) setInterval(() => {}, 1000);
+
     effort = request.params.config?.model_reasoning_effort ?? effort;
     record(answering ? 'answer-connect.json' : 'connect.json', request);
 
@@ -729,6 +800,13 @@ for await (const line of lines) {
       (request.method === 'thread/start' && existsSync(file('default-second'))
         ? 'model-b'
         : run.model);
+
+    if (reviewMode === 'no-model') run.model = '';
+
+    if (reviewMode === 'checkout-moved-at-start') {
+      renameSync(request.params.cwd, `${request.params.cwd}-native`);
+      mkdirSync(request.params.cwd);
+    }
 
     reply(session());
   }
@@ -751,7 +829,6 @@ for await (const line of lines) {
 
     if (run.model === 'held') await held();
 
-    // as Codex does, only a change is notified
     if (`${run.model}/${effort}` !== previous)
       notify('thread/settings/updated', {
         threadId: 'native-thread',
@@ -1010,7 +1087,138 @@ for await (const line of lines) {
       continue;
     }
 
-    reply({ turn: { id: 'turn-1' } });
+    const started = (id) => ({
+      method: 'turn/started',
+      params: { threadId: mainThreadId, turn: { id, status: 'inProgress' } },
+    });
+
+    if (reviewMode === 'chunked-older-completion') {
+      const answer = {
+        type: 'agentMessage',
+        id: 'review-report',
+        text: readFileSync(file('review-reply.txt'), 'utf8'),
+        phase: 'final_answer',
+      };
+
+      // one write, so the reader dispatches every frame before an awaiting continuation runs
+      const frames = [
+        { id: request.id, result: dispatchReply(reviewMode) },
+        {
+          method: 'turn/completed',
+          params: {
+            threadId: mainThreadId,
+            turn: {
+              id: 'older-turn',
+              status: 'completed',
+              error: null,
+              items: [],
+            },
+          },
+        },
+        started('turn-1'),
+        {
+          method: 'item/completed',
+          params: {
+            threadId: mainThreadId,
+            turnId: 'turn-1',
+            item: answer,
+          },
+        },
+        {
+          method: 'turn/completed',
+          params: {
+            threadId: mainThreadId,
+            turn: {
+              id: 'turn-1',
+              status: 'completed',
+              error: null,
+              items: [answer],
+            },
+          },
+        },
+      ];
+
+      process.stdout.write(
+        frames.map((frame) => `${JSON.stringify(frame)}\n`).join(''),
+      );
+
+      continue;
+    }
+
+    if (reviewMode === 'completion-before-reply')
+      send({
+        method: 'turn/completed',
+        params: {
+          threadId: mainThreadId,
+          turn: { id: 'turn-1', status: 'completed', error: null, items: [] },
+        },
+      });
+
+    if (reviewMode === 'early-mismatched-start') send(started('turn-2'));
+
+    if (
+      reviewMode !== 'bad-start-reply' &&
+      reviewMode !== 'unacknowledged-start'
+    )
+      reply(dispatchReply(reviewMode));
+
+    if (reviewMode === 'duplicate-error-reply')
+      send({
+        id: request.id,
+        error: { code: -32603, message: 'Dispatch failed.' },
+      });
+
+    // these modes send their own start record, or none
+    if (
+      ![
+        'bad-start-reply',
+        'different-turn-completion',
+        'start-notification-error',
+        'mixed-envelope',
+        'mixed-error',
+        'missing-start-notification',
+      ].includes(reviewMode)
+    )
+      send(started(reviewMode === 'mismatched-start' ? 'turn-2' : 'turn-1'));
+
+    if (familiar === 'plan-review') {
+      const mode = readFileSync(file('review-mode'), 'utf8');
+
+      if (Object.hasOwn(limitTurns, mode)) {
+        const [status, codexErrorInfo] = limitTurns[mode];
+        finish(status, { message: 'Review unavailable', codexErrorInfo });
+      } else if (mode === 'question') {
+        notify('item/completed', {
+          threadId: 'native-thread',
+          turnId: 'turn-1',
+          item: {
+            type: 'agentMessage',
+            id: 'review-question',
+            text: 'Which target?',
+            phase: 'final_answer',
+            delivery: 'async',
+            questions: [
+              { title: 'Which target?', options: ['draft', 'brief'] },
+            ],
+          },
+        });
+
+        finish('completed');
+      } else {
+        reviewAnswer({
+          mode,
+          threadId: mainThreadId,
+          text: readFileSync(file('review-reply.txt'), 'utf8'),
+          notify,
+          send,
+          finish,
+        });
+
+        if (mode === 'bad-start-reply') reply({ turn: {} });
+      }
+
+      continue;
+    }
 
     if (familiar === 'nested-markers') {
       const markers = JSON.parse(
@@ -1073,6 +1281,8 @@ for await (const line of lines) {
             },
           });
 
+        output('nested-a', markers.late);
+
         notify('item/completed', {
           threadId: 'native-thread',
           turnId: 'turn-1',
@@ -1089,9 +1299,33 @@ for await (const line of lines) {
       continue;
     }
 
+    if (familiar === 'review-model-after-answer') {
+      notify('item/completed', {
+        threadId: 'native-thread',
+        turnId: 'turn-1',
+        item: {
+          type: 'agentMessage',
+          id: 'review-answer',
+          text: 'Reviewed.',
+          phase: 'final_answer',
+        },
+      });
+
+      notify('model/rerouted', {
+        threadId: 'native-thread',
+        turnId: 'turn-1',
+        toModel: 'later-model',
+      });
+
+      finish('completed');
+
+      continue;
+    }
+
     if (familiar && prompt !== 'hold') {
       notify('model/rerouted', {
         threadId: 'native-thread',
+        turnId: 'turn-1',
         toModel: 'observed-codex',
       });
 
@@ -1226,7 +1460,6 @@ for await (const line of lines) {
 
     if (lastPrompt === 'die on interrupt') process.exit(1);
 
-    // the turn ends on its own just as the interrupt arrives
     if (lastPrompt === 'complete before interrupt') {
       finish('completed');
 

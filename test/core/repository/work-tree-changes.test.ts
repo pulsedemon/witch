@@ -1066,7 +1066,7 @@ test('close stops the Git call in flight and fails what is queued behind it with
   assert.equal(calls.length, started);
 });
 
-test('a directory outside a repository reads nothing, and another failure of the lookup rejects', async () => {
+test('a directory outside a repository reads nothing, and another failure of the lookup, including a broken .git file, rejects', async () => {
   const root = await scratch('witch-changes-');
   const calls: string[][] = [];
 
@@ -1087,22 +1087,21 @@ test('a directory outside a repository reads nothing, and another failure of the
   assert.deepEqual(await changes.read(root), none);
   assert.equal(calls.length, 2);
 
-  const refused: Run = () =>
-    Promise.reject(
-      Object.assign(new Error('failed'), {
-        code: 128,
-        stderr:
-          "fatal: detected dubious ownership in repository at '/x'\nmore\n",
-      }),
-    );
+  for (const [name, stderr] of [
+    [
+      'other',
+      "fatal: detected dubious ownership in repository at '/x'\nmore\n",
+    ],
+    ['broken', 'fatal: not a git repository: /x/.git/worktrees/gone\n'],
+  ] as const) {
+    const refused: Run = () =>
+      Promise.reject(Object.assign(new Error('failed'), { code: 128, stderr }));
 
-  await assert.rejects(
-    new WorkTreeChanges(join(root, 'other'), refused).read(root),
-    {
-      message:
-        "Couldn't read file changes: fatal: detected dubious ownership in repository at '/x'",
-    },
-  );
+    await assert.rejects(
+      new WorkTreeChanges(join(root, name), refused).read(root),
+      { message: `Couldn't read file changes: ${stderr.split('\n')[0]}` },
+    );
+  }
 });
 
 for (const wording of ['the installed', 'a newer'])

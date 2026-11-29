@@ -5,11 +5,21 @@ import {
   closeSync,
   constants,
   openSync,
+  promises as files,
   readFileSync,
   writeSync,
 } from 'node:fs';
-import { chmod, copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import {
+  access,
+  chmod,
+  copyFile,
+  mkdir,
+  readFile,
+  realpath,
+  writeFile,
+} from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { dirname, join } from 'node:path';
 import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { test, vi } from 'vitest';
@@ -117,7 +127,10 @@ function alive(pid: number): boolean {
 }
 
 test('a Witch-launched reviewer registers, reports and exits', async (t) => {
-  const { coordinator, root, reviewer } = await setup(t.onTestFinished);
+  const { coordinator, coordination, root, reviewer } = await setup(
+    t.onTestFinished,
+  );
+
   const one = await reviewer('review-a1-1-claude-0');
 
   const [result] = await within(
@@ -134,6 +147,21 @@ test('a Witch-launched reviewer registers, reports and exits', async (t) => {
   assert.equal(result!.status, 'completed');
   assert.equal(result!.model, 'claude-response');
   assert.equal(result!.report, 'Full review.\n'.repeat(7000));
+
+  const { argv } = JSON.parse(
+    await readFile(join(one.directory, 'launched.json'), 'utf8'),
+  );
+
+  const settings = JSON.parse(argv[argv.indexOf('--settings') + 1]);
+
+  const control = dirname(
+    await realpath(coordination.familiarBinding().directory),
+  );
+
+  assert.deepEqual(settings.permissions.deny, [
+    `Read(/${control})`,
+    `Read(/${control}/**)`,
+  ]);
 
   const entry = coordinator.snapshot.subagents.find(
     ({ name }) => name === one.name,
@@ -195,8 +223,89 @@ test('a familiar request fails the reviewer', async (t) => {
 
   assert.notEqual(result!.code, 0);
   assert.equal(result!.status, 'failed');
-  assert.match(result!.report, /runs read-only and cannot ask for anything/);
+  assert.match(result!.report, /reviewer cannot request input/);
 });
+
+test('a Witch-launched Codex reviewer refuses a writable native policy before dispatch', async (t) => {
+  const { coordinator, root, reviewer } = await setup(t.onTestFinished);
+  const routed = await reviewer('review-policy-codex', 'codex');
+  vi.stubEnv('WITCH_CODEX_FAMILIAR_FIXTURE', 'writable-review');
+
+  try {
+    const [result] = await coordinator.reviewers.run({
+      cwd: root,
+      reviewers: [routed],
+      signal: new AbortController().signal,
+    });
+
+    assert.notEqual(result!.code, 0);
+    assert.equal(result!.status, 'failed');
+    assert.match(result!.report, /did not grant read-only permissions/);
+
+    await assert.rejects(access(join(routed.directory, 'prompt.json')), {
+      code: 'ENOENT',
+    });
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+test('a Witch-launched Codex reviewer reports the model that finished its answer', async (t) => {
+  const { coordinator, root, reviewer } = await setup(t.onTestFinished);
+  const routed = await reviewer('review-model-codex', 'codex');
+  vi.stubEnv('WITCH_CODEX_FAMILIAR_FIXTURE', 'review-model-after-answer');
+
+  try {
+    const [result] = await coordinator.reviewers.run({
+      cwd: root,
+      reviewers: [routed],
+      signal: new AbortController().signal,
+    });
+
+    assert.equal(result!.code, 0);
+    assert.equal(result!.status, 'completed');
+    assert.equal(result!.report, 'Reviewed.');
+    assert.equal(result!.model, 'model-a');
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+for (const [runtime, fault, reason] of [
+  ['codex', 'bad-final', /could not read Codex’s completed agent message/],
+  ['codex', 'question', /reviewer cannot request input/],
+  [
+    'codex',
+    'missing-profile',
+    /did not confirm the required read-only review profile/,
+  ],
+  ['claude', 'claude-unreported-model', /ran on an unreported model/],
+  ['claude', 'claude-denied', /Permission denied:/],
+  ['claude', 'claude-started-turn', /final review turn returned a result/],
+] as const)
+  test(`a Witch-launched ${runtime} reviewer refuses ${fault}`, async (t) => {
+    const { coordinator, root, reviewer } = await setup(t.onTestFinished);
+    const routed = await reviewer(`review-${fault}`, runtime, fault);
+    await writeFile(join(routed.directory, 'review-mode'), fault);
+    await writeFile(join(routed.directory, 'review-reply.txt'), 'Reviewed.');
+
+    if (runtime === 'codex')
+      vi.stubEnv('WITCH_CODEX_FAMILIAR_FIXTURE', 'plan-review');
+
+    try {
+      const [result] = await coordinator.reviewers.run({
+        cwd: root,
+        reviewers: [routed],
+        signal: new AbortController().signal,
+      });
+
+      assert.notEqual(result!.code, 0);
+      assert.equal(result!.status, 'failed');
+      assert.match(result!.report, reason);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 
 test('a reviewer that cannot spawn ends the run with its launch error', async () => {
   const root = await scratch('witch-reviewers-');
@@ -234,6 +343,18 @@ test('late updates never reopen a finished reviewer', () => {
 
   const run = randomUUID();
 
+  assert.throws(
+    () =>
+      reviewers.report({
+        kind: 'familiar-register',
+        run,
+        name: 'r',
+        runtime: 'claude',
+        planReview: true,
+      }),
+    /cannot register as a plan reviewer/,
+  );
+
   assert.deepEqual(
     reviewers.report({
       kind: 'familiar-register',
@@ -241,7 +362,7 @@ test('late updates never reopen a finished reviewer', () => {
       name: 'r',
       runtime: 'claude',
     }),
-    { kind: 'familiar-registered' },
+    { kind: 'familiar-registered', readOnlyReview: true },
   );
 
   const update = (sequence: number, status: 'running' | 'completed') =>
@@ -286,8 +407,16 @@ test('a repeated registration is acknowledged again but published once, and anot
       runtime: 'claude',
     });
 
-  assert.deepEqual(register(run), { kind: 'familiar-registered' });
-  assert.deepEqual(register(run), { kind: 'familiar-registered' });
+  assert.deepEqual(register(run), {
+    kind: 'familiar-registered',
+    readOnlyReview: true,
+  });
+
+  assert.deepEqual(register(run), {
+    kind: 'familiar-registered',
+    readOnlyReview: true,
+  });
+
   const other = randomUUID();
   assert.throws(() => register(other), /already registered/);
   assert.deepEqual(events, [`${run} running`]);
@@ -318,6 +447,45 @@ test("a command's stderr and a report read error come back as its diagnostics", 
     diagnostics: `first\ncannot open report\nENOENT: no such file or directory, open '${join(root, 'report.md')}'`,
     report: '',
   });
+});
+
+test('an abort releases a stalled report read', async () => {
+  const root = await scratch('witch-reviewers-');
+  const reportFile = join(root, 'report.md');
+  const controller = new AbortController();
+  const actual = files.readFile;
+  let reading = false;
+
+  const spy = vi.spyOn(files, 'readFile').mockImplementation(((
+    path: string,
+    ...rest: never[]
+  ) => {
+    if (path !== reportFile) return actual(path, ...rest);
+
+    reading = true;
+
+    return new Promise(() => {});
+  }) as never);
+
+  syncBuiltinESMExports();
+
+  try {
+    const running = new Reviewers(() => {}).run({
+      cwd: root,
+      reviewers: [{ name: 'r', command: 'echo found > report.md', reportFile }],
+      signal: controller.signal,
+    });
+
+    await until('the report read', () => reading, 5000);
+    controller.abort();
+
+    assert.deepEqual(await within(running, 3000, 'the run'), [
+      { code: 0, report: '' },
+    ]);
+  } finally {
+    spy.mockRestore();
+    syncBuiltinESMExports();
+  }
 });
 
 test('an aborted signal spawns nothing', async () => {

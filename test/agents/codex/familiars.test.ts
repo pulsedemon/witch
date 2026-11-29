@@ -1,18 +1,28 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readdir, readFile, writeFile } from 'node:fs/promises';
+import { once } from 'node:events';
+import type { FileHandle } from 'node:fs/promises';
+import { open, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
+import { familiarMarker } from '../../../src/agents/familiar-report.js';
 import type { AgentEvent } from '../../../src/agents/types.js';
+import {
+  receiptFile,
+  reviewDirectory,
+} from '../../../src/core/review/review-files.js';
 import { writeJson } from '../../../src/persistence/json.js';
-import { fixture } from '../../fixtures/codex-adapter.js';
+import { fixture, stopCommands } from '../../fixtures/codex-adapter.js';
+import { scratch } from '../../fixtures/scratch.js';
 import { until, within } from '../../fixtures/within.js';
 
-async function reportedFixture() {
+vi.mock('../../../src/core/review/review-files.js', { spy: true });
+
+async function reportedFixture(root?: string) {
   const events: AgentEvent[] = [];
 
   const binding = {
-    directory: '/control/familiars',
+    directory: root ? join(root, 'control', 'familiars') : '/control/familiars',
     conversation: 'conversation',
     activation: randomUUID(),
   };
@@ -22,6 +32,7 @@ async function reportedFixture() {
     familiarBinding: binding,
   });
 
+  const review = root ? await reviewDirectory(cwd) : undefined;
   let sequence = 0;
 
   const emit = async (...messages: unknown[]) => {
@@ -64,15 +75,22 @@ async function reportedFixture() {
     params: { ...params, threadId, itemId: item.id, delta },
   });
 
-  const register = (runtime: 'claude' | 'codex' = 'claude') =>
+  const register = (
+    runtime: 'claude' | 'codex' = 'claude',
+    planReview = false,
+  ) =>
     session.familiar!.report(
       {
         kind: 'familiar-register',
         run,
         name: 'plan review',
         runtime,
+        ...(planReview && { planReview: true }),
       },
       Date.now() + 5000,
+      planReview && root && review
+        ? { cwd: review.path, identity: review.identity, scratch: root }
+        : undefined,
     );
 
   /** answers the fixture's deferred background list read with `index`. */
@@ -103,6 +121,7 @@ async function reportedFixture() {
     marker,
     params,
     item,
+    started: { method: 'item/started', params: { ...params, item } },
     emit,
     output,
     register,
@@ -137,11 +156,7 @@ test('a missing familiar cleanup acknowledgment cannot hold Codex close open', a
   const f = await reportedFixture();
 
   try {
-    await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
-      f.output(f.marker),
-    );
-
+    await f.emit(f.started, f.output(f.marker));
     assert.equal((await f.register()).kind, 'familiar-registered');
     await f.list(1, f.own);
     await writeFile(join(f.cwd, 'hold-termination'), '');
@@ -274,16 +289,13 @@ test('a registration accepted during native background listing cannot become a d
   const f = await reportedFixture();
 
   try {
-    await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
-      {
-        method: 'turn/completed',
-        params: {
-          threadId: f.params.threadId,
-          turn: { id: f.params.turnId, status: 'completed', error: null },
-        },
+    await f.emit(f.started, {
+      method: 'turn/completed',
+      params: {
+        threadId: f.params.threadId,
+        turn: { id: f.params.turnId, status: 'completed', error: null },
       },
-    );
+    });
 
     await until(
       'pending listing',
@@ -343,7 +355,7 @@ test('stale markers and expired admission cannot register, and another command c
 
   try {
     await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
+      f.started,
       f.output(f.marker.replace(f.binding.activation, randomUUID())),
     );
 
@@ -424,11 +436,7 @@ test('a registration renamed after its command ended reports the ended command, 
   const f = await reportedFixture();
 
   try {
-    await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
-      f.output(f.marker),
-    );
-
+    await f.emit(f.started, f.output(f.marker));
     assert.equal((await f.register()).kind, 'familiar-registered');
     await f.list(1);
 
@@ -560,11 +568,7 @@ test('a late wrapper exit retains the originating turn interruption', async () =
   const f = await reportedFixture();
 
   try {
-    await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
-      f.output(f.marker),
-    );
-
+    await f.emit(f.started, f.output(f.marker));
     await f.register();
 
     await f.emit({
@@ -594,11 +598,7 @@ test('closing a native connection reports stopped even when command completion a
   let closing: Promise<void> | undefined;
 
   try {
-    await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
-      f.output(f.marker),
-    );
-
+    await f.emit(f.started, f.output(f.marker));
     await f.register();
     await f.list(1, f.own);
     await writeFile(join(f.cwd, 'hold-termination'), 'yes');
@@ -630,15 +630,11 @@ for (const [status, exitCode] of [
   ['completed', 0],
   ['failed', 1],
 ] as const)
-  test(`a familiar command that exited ${exitCode} leaves its native terminal for the parent to read`, async () => {
+  test(`an ordinary familiar command that exited ${exitCode} leaves its native terminal for the parent to read`, async () => {
     const f = await reportedFixture();
 
     try {
-      await f.emit(
-        { method: 'item/started', params: { ...f.params, item: f.item } },
-        f.output(f.marker),
-      );
-
+      await f.emit(f.started, f.output(f.marker));
       assert.equal((await f.register()).kind, 'familiar-registered');
 
       if (status === 'completed')
@@ -670,15 +666,396 @@ for (const [status, exitCode] of [
     }
   });
 
+async function stageReviewReceipt(
+  f: Awaited<ReturnType<typeof reportedFixture>>,
+  root: string,
+) {
+  const report = JSON.stringify({
+    status: 'completed',
+    runtime: 'claude',
+    model: 'observed',
+    planSha256: 'b'.repeat(64),
+    findings: [],
+  });
+
+  const path = join(root, 'receipt.json');
+  const file = await open(path, 'wx');
+
+  try {
+    await file.writeFile(report);
+    const receipt = await receiptFile(path, file);
+
+    await f.session.familiar!.report(
+      {
+        kind: 'familiar-update',
+        run: f.run,
+        sequence: 0,
+        progress: {
+          status: 'completed',
+          model: 'observed',
+          report,
+          receiptFile: receipt,
+        },
+      },
+      Date.now() + 5000,
+    );
+
+    return { report, prototype: Object.getPrototypeOf(file) as FileHandle };
+  } finally {
+    await file.close();
+  }
+}
+
+// a later record arrives in the same chunk, during receipt verification, after confirmation or after stop
+for (const [status, commandStatus, exitCode, later] of [
+  ['completed', 'completed', 0, ''],
+  ['failed', 'failed', 0, ''],
+  ['failed', 'failed', 1, ''],
+  ['failed', 'completed', null, ''],
+  ['failed', 'completed', 0, 'conflicting'],
+  ['completed', 'completed', 0, 'repeated'],
+  ['failed', 'completed', 0, 'confirmed then conflicting'],
+  ['failed', 'completed', 0, 'stopped then conflicting'],
+  ['failed', 'completed', 0, 'restarted then conflicting'],
+] as const)
+  test(`a familiar command with native status ${commandStatus} and exit ${exitCode}${later && ` then ${later}`} leaves a terminal result`, async () => {
+    const root = await scratch('witch-review-exit-');
+    const f = await reportedFixture(root);
+
+    try {
+      await f.emit(f.started, f.output(f.marker));
+
+      assert.equal(
+        (await f.register('claude', true)).kind,
+        'familiar-registered',
+      );
+
+      const { report } = await stageReviewReceipt(f, root);
+      const latest = () => f.familiarEvents().at(-1)!;
+      assert.equal(latest().status, 'running');
+      const other = { ...f.item, id: 'other-command' };
+
+      const completed = (
+        status: string,
+        exitCode: number | null,
+        item = f.item,
+        params = {},
+      ) => ({
+        method: 'item/completed',
+        params: { ...f.params, ...params, item: { ...item, status, exitCode } },
+      });
+
+      await f.emit(
+        { method: 'item/started', params: { ...f.params, item: other } },
+        completed('completed', 0, other),
+      );
+
+      assert.equal(latest().status, 'running');
+
+      for (const turnId of ['another-turn', undefined]) {
+        await f.emit(completed('completed', 0, f.item, { turnId }));
+        assert.equal(latest().status, 'running');
+      }
+
+      if (exitCode === null) await f.list(1);
+
+      await f.emit(
+        completed(commandStatus, exitCode),
+        ...(later === 'conflicting' ? [completed('failed', 1)] : []),
+        ...(later === 'repeated' ? [completed('completed', 0)] : []),
+      );
+
+      // a model read follows any cleanup request the completion sent, so the fixture has recorded it
+      await f.session.models();
+
+      assert.equal(
+        (await listRequests(f.cwd)).length,
+        exitCode === null ? 1 : 0,
+      );
+
+      assert.deepEqual(await terminateRequests(f.cwd), []);
+
+      if (later.endsWith('then conflicting')) {
+        await until('the receipt', () => latest().status === 'completed');
+
+        if (later.startsWith('stopped')) stopCommands(f.session);
+
+        const restart = later.startsWith('restarted') ? [f.started] : [];
+        await f.emit(...restart, completed('failed', 1));
+      }
+
+      await until(
+        'the carrying command result',
+        () => latest().status === status,
+      );
+
+      assert.equal(
+        latest().report,
+        status === 'completed'
+          ? report
+          : later
+            ? 'Codex reported a conflicting exit for the plan review command: status failed, exit code 1.'
+            : exitCode === 1
+              ? 'The plan review command exited with code 1.'
+              : 'Codex did not confirm a successful zero exit for the plan review command.',
+      );
+
+      await f.session.close();
+
+      assert.equal(
+        (await listRequests(f.cwd)).length,
+        exitCode === null ? 1 : 0,
+      );
+
+      assert.deepEqual(await terminateRequests(f.cwd), []);
+    } finally {
+      await f.session.close();
+    }
+  });
+
+test('the Codex carrying-command exit code survives a wrapper failure', async () => {
+  const root = await scratch('witch-review-exit-');
+  const f = await reportedFixture(root);
+
+  try {
+    await f.emit(f.started, f.output(f.marker));
+
+    assert.equal(
+      (await f.register('claude', true)).kind,
+      'familiar-registered',
+    );
+
+    await f.session.familiar!.report(
+      {
+        kind: 'familiar-update',
+        run: f.run,
+        sequence: 0,
+        progress: {
+          status: 'failed',
+          report: 'The wrapper refused the review.',
+        },
+      },
+      Date.now() + 5000,
+    );
+
+    await f.emit({
+      method: 'item/completed',
+      params: {
+        ...f.params,
+        item: { ...f.item, status: 'failed', exitCode: 7 },
+      },
+    });
+
+    const result = f.familiarEvents().at(-1)!;
+    assert.equal(result.status, 'failed');
+
+    assert.equal(
+      result.report,
+      'The wrapper refused the review.\nThe plan review command exited with code 7.',
+    );
+  } finally {
+    await f.session.close();
+  }
+});
+
+test.each(['normal', 'deadline', 'restart', 'interrupt', 'expiry'])(
+  'a confirmed Codex exit settles its receipt before connection closure (%s)',
+  async (mode) => {
+    const timeout = mode !== 'normal';
+    const root = await scratch('witch-review-shutdown-');
+    const f = await reportedFixture(root);
+    const reading = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const drained = Promise.withResolvers<void>();
+
+    try {
+      await f.emit(f.started, f.output(f.marker));
+
+      assert.equal(
+        (await f.register('claude', true)).kind,
+        'familiar-registered',
+      );
+
+      const { report, prototype } = await stageReviewReceipt(f, root);
+      const original = prototype.read;
+
+      const native = await vi.importActual<{
+        reviewDirectory: typeof reviewDirectory;
+      }>('../../../src/core/review/review-files.js');
+
+      const lookup = vi
+        .mocked(reviewDirectory)
+        .mockImplementationOnce(async (...args) => {
+          const scope = await native.reviewDirectory(...args);
+
+          return {
+            ...scope,
+            async verify() {
+              await scope.verify();
+              drained.resolve();
+            },
+          };
+        });
+
+      const read = vi
+        .spyOn(prototype, 'read')
+        .mockImplementationOnce(async function (
+          this: FileHandle,
+          ...args: Parameters<FileHandle['read']>
+        ) {
+          reading.resolve();
+          await release.promise;
+
+          return (await Reflect.apply(original, this, args)) as Awaited<
+            ReturnType<FileHandle['read']>
+          >;
+        });
+
+      try {
+        await f.emit({
+          method: 'item/completed',
+          params: {
+            ...f.params,
+            item: { ...f.item, status: 'completed', exitCode: 0 },
+          },
+        });
+
+        await within(reading.promise, 1500, 'host receipt read');
+        assert.equal(f.familiarEvents().at(-1)!.status, 'running');
+
+        assert.equal(
+          f.events.some(({ type }) => type === 'closed'),
+          false,
+        );
+
+        if (mode === 'interrupt') {
+          const turn = f.session.send('Wait in this turn');
+
+          await until('native turn before interrupt', () =>
+            readFile(join(f.cwd, 'turn-1.json')).then(
+              () => true,
+              () => false,
+            ),
+          );
+
+          await f.session.interrupt({ deadline: performance.now() + 1200 });
+          assert.equal((await turn).status, 'interrupted');
+        } else {
+          const closed = once(f.child, 'close');
+          assert.equal(f.child.kill(), true);
+          await closed;
+          assert.equal(f.familiarEvents().at(-1)!.status, 'running');
+
+          assert.equal(
+            f.events.some(({ type }) => type === 'closed'),
+            false,
+          );
+
+          if (timeout && mode !== 'expiry')
+            await within(
+              f.session.close({
+                deadline: performance.now() + 300,
+                restart: mode === 'restart',
+              }),
+              1500,
+              'bounded native closure',
+            );
+          else if (!timeout) release.resolve();
+        }
+
+        const closureSeen = until(
+          'native connection close',
+          () => f.events.some(({ type }) => type === 'closed'),
+          mode === 'expiry' ? 500 : undefined,
+        );
+
+        if (mode === 'expiry')
+          await within(
+            closureSeen,
+            10_000,
+            'bounded spontaneous receipt expiry',
+          );
+        else await closureSeen;
+
+        const terminal = f.events.findIndex(
+          (event) =>
+            event.type === 'subagent' &&
+            (timeout
+              ? event.subagent.status === 'failed' &&
+                event.subagent.report?.includes(
+                  mode === 'expiry'
+                    ? 'receipt verification timed out'
+                    : 'before the plan review receipt could be verified',
+                )
+              : event.subagent.status === 'completed' &&
+                event.subagent.report === report),
+        );
+
+        const closure = f.events.findIndex(({ type }) => type === 'closed');
+        assert.ok(terminal >= 0 && terminal < closure);
+
+        if (timeout) {
+          release.resolve();
+
+          await within(
+            drained.promise,
+            1500,
+            'late verification finished its checkout check',
+          );
+
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          assert.equal(f.familiarEvents().at(-1)!.status, 'failed');
+        }
+      } finally {
+        release.resolve();
+        read.mockRestore();
+        lookup.mockReset();
+      }
+    } finally {
+      await f.session.close();
+    }
+  },
+);
+
+test('a relayed marker cannot register a plan review under the outer command', async () => {
+  const f = await reportedFixture();
+
+  try {
+    const marker = familiarMarker({
+      version: 1,
+      conversation: f.binding.conversation,
+      activation: f.binding.activation,
+      run: f.run,
+      relayed: true,
+    });
+
+    await f.emit(f.started, f.output(marker));
+
+    await assert.rejects(
+      f.register('claude', true),
+      /directly from the owning Witch session/,
+    );
+
+    assert.deepEqual(f.familiarEvents(), []);
+    assert.equal((await f.register('claude')).kind, 'familiar-registered');
+
+    await f.emit({
+      method: 'item/completed',
+      params: {
+        ...f.params,
+        item: { ...f.item, status: 'completed', exitCode: 0 },
+      },
+    });
+  } finally {
+    await f.session.close();
+  }
+});
+
 test('a familiar whose process id codex reassigned is not terminated', async () => {
   const f = await reportedFixture();
 
   try {
-    await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
-      f.output(f.marker),
-    );
-
+    await f.emit(f.started, f.output(f.marker));
     assert.equal((await f.register()).kind, 'familiar-registered');
 
     // 42 now belongs to another command and the familiar's item lists another id; no row holds both
@@ -712,11 +1089,7 @@ test('a failed list read leaves the familiar unterminated and reports cleanup', 
   const f = await reportedFixture();
 
   try {
-    await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
-      f.output(f.marker),
-    );
-
+    await f.emit(f.started, f.output(f.marker));
     assert.equal((await f.register()).kind, 'familiar-registered');
 
     await writeJson(join(f.cwd, 'list-reply-1.json'), {
@@ -739,11 +1112,7 @@ test('a familiar command that exits 0 while close is cleaning it up keeps the cl
   let closing: Promise<void> | undefined;
 
   try {
-    await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
-      f.output(f.marker),
-    );
-
+    await f.emit(f.started, f.output(f.marker));
     assert.equal((await f.register()).kind, 'familiar-registered');
     await f.list(1, f.own);
     await writeFile(join(f.cwd, 'terminal-gone'), '');
@@ -781,11 +1150,7 @@ test('a familiar that exits while close is listing it is left for the parent to 
   let closing: Promise<void> | undefined;
 
   try {
-    await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
-      f.output(f.marker),
-    );
-
+    await f.emit(f.started, f.output(f.marker));
     assert.equal((await f.register()).kind, 'familiar-registered');
     closing = f.session.close();
 
@@ -817,7 +1182,7 @@ test('registration transfers an existing brew and leaves an unrelated background
 
   try {
     await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
+      f.started,
       {
         method: 'item/started',
         params: {
@@ -892,11 +1257,7 @@ test('one native command registers each familiar whose marker appears in its out
   const second = randomUUID();
 
   try {
-    await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
-      f.output(f.marker),
-    );
-
+    await f.emit(f.started, f.output(f.marker));
     assert.equal((await f.register()).kind, 'familiar-registered');
 
     await f.emit(
@@ -1028,10 +1389,7 @@ test("a Codex session's Codex familiar forwards its requests, which an answer or
   ) => f.session.familiar!.report({ ...action, run: f.run }, Date.now() + 5000);
 
   try {
-    await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
-      f.output(f.marker),
-    );
+    await f.emit(f.started, f.output(f.marker));
 
     await until(
       'registration',

@@ -1,5 +1,22 @@
-import type { FamiliarAction, FamiliarOutcome } from './familiar-report.js';
-import { terminateGraceMs } from './shutdown.js';
+import type {
+  FamiliarAction,
+  FamiliarOutcome,
+  FamiliarProgress,
+  ReviewScope,
+} from './familiar-report.js';
+import { readCompletedReceipt } from '../core/review/review.js';
+import {
+  reviewDirectory,
+  verifyReviewReceipt,
+} from '../core/review/review-files.js';
+import type { ReviewReceiptFile } from '../core/review/review-files.js';
+import { errorMessage } from '../errors.js';
+import {
+  beforeDeadline,
+  NativeStopTimeout,
+  stopDeadline,
+  terminateGraceMs,
+} from './shutdown.js';
 import type { AgentEvent, Subagent, UserResponse } from './types.js';
 
 /** how long a wrapper stopping with its command may still send progress; past it a refusal makes a survivor stop itself. */
@@ -97,14 +114,29 @@ export class FamiliarRun {
   private sequence = -1;
   /** when the carrying command ended. */
   private endedAt?: number;
-  /** set by the familiar's own terminal update, which may arrive after its command ended. */
-  private reported = false;
+  /** the carrying command's failure, which a later wrapper report keeps. */
+  private exitFailure?: string;
+  private progressClosed = false;
+  private verification?: Promise<void>;
+  private cancelVerification?: (report: string) => void;
+  readonly planReview: boolean;
+  /** a plan review can be acknowledged before the carrying command's exit confirms it. */
+  private completion?: {
+    progress: FamiliarProgress & { report: string };
+    receipt: ReviewReceiptFile;
+  };
 
   constructor(
     action: Extract<FamiliarAction, { kind: 'familiar-register' }>,
     private readonly emit: (event: AgentEvent) => void,
     parent?: string,
+    readonly reviewScope?: ReviewScope,
   ) {
+    this.planReview = action.planReview === true;
+
+    if (this.planReview && !reviewScope)
+      throw new Error('Witch did not authorize the plan review inputs.');
+
     this.subagent = {
       id: `${action.runtime}-familiar/${action.run}`,
       run: action.run,
@@ -113,6 +145,7 @@ export class FamiliarRun {
       runtime: action.runtime,
       status: 'running',
       tools: 0,
+      ...(this.planReview && { planReview: true }),
       ...(parent ? { parent } : {}),
     };
 
@@ -137,20 +170,48 @@ export class FamiliarRun {
     const late =
       this.endedAt !== undefined && action.progress.status === 'running';
 
+    const stagesCompletion =
+      this.planReview && action.progress.status === 'completed';
+
     if (
-      this.reported ||
+      this.progressClosed ||
+      (stagesCompletion && this.endedAt !== undefined) ||
       (late && performance.now() - this.endedAt! > lateProgressMs)
     )
       throw new Error('The familiar run has already ended.');
+
+    const { receiptFile, ...progress } = action.progress;
+
+    if (stagesCompletion) {
+      const report = progress.report;
+      const receipt = readCompletedReceipt(report);
+
+      if (
+        !receipt ||
+        !report ||
+        !receiptFile ||
+        receipt.runtime !== this.subagent.runtime ||
+        receipt.model !== action.progress.model
+      )
+        throw new Error('The plan review did not supply a completed receipt.');
+
+      this.completion = {
+        progress: { ...progress, report },
+        receipt: receiptFile,
+      };
+    }
 
     this.sequence = action.sequence;
 
     if (late) return { kind: 'familiar-updated' };
 
-    this.subagent = { ...this.subagent, ...action.progress };
+    if (stagesCompletion) return { kind: 'familiar-updated' };
+
+    this.completion = undefined;
+    this.subagent = this.withExitFailure({ ...this.subagent, ...progress });
 
     if (this.subagent.status !== 'running') {
-      this.reported = true;
+      this.progressClosed = true;
       this.requests.resolveAll();
     }
 
@@ -159,14 +220,147 @@ export class FamiliarRun {
     return { kind: 'familiar-updated' };
   }
 
-  /** ends the run with the command that carried it, marking a familiar that hasn't reported its own end; a later terminal report replaces that mark. */
-  end(status: 'stopped' | 'failed'): void {
+  /** a zero exit verifies a staged review receipt. ordinary terminal reports can arrive after command exit. */
+  end(status: 'completed' | 'stopped' | 'failed', failure?: string): void {
     this.endedAt ??= performance.now();
     this.requests.resolveAll();
 
+    if (status === 'failed' && failure) {
+      this.exitFailure ??= failure;
+
+      // a failure after the zero exit contradicts the receipt being verified or already confirmed
+      if (this.cancelVerification && this.subagent.status === 'running') {
+        this.cancelVerification(failure);
+
+        return;
+      }
+
+      if (this.planReview && this.subagent.status === 'completed') {
+        this.subagent = { ...this.subagent, status: 'failed', report: failure };
+        this.emit({ type: 'subagent', subagent: this.subagent });
+
+        return;
+      }
+    }
+
+    if (this.progressClosed || this.subagent.status !== 'running') {
+      const noted =
+        status === 'failed' && failure
+          ? this.withExitFailure(this.subagent, failure)
+          : this.subagent;
+
+      if (noted !== this.subagent) {
+        this.subagent = noted;
+        this.emit({ type: 'subagent', subagent: noted });
+      }
+
+      return;
+    }
+
+    const completed = status === 'completed' && this.completion;
+    this.completion = undefined;
+
+    if (completed) {
+      this.progressClosed = true;
+      const cancelled = Promise.withResolvers<void>();
+
+      this.cancelVerification = (report) => {
+        this.subagent = {
+          ...this.subagent,
+          status: 'failed',
+          report,
+        };
+
+        cancelled.resolve();
+        this.emit({ type: 'subagent', subagent: this.subagent });
+      };
+
+      this.verification = beforeDeadline(
+        Promise.race([
+          this.confirm(completed.progress, completed.receipt),
+          cancelled.promise,
+        ]),
+        stopDeadline(),
+      )
+        .catch((error: unknown) => {
+          if (!(error instanceof NativeStopTimeout)) throw error;
+
+          this.failPendingVerification(
+            'The plan review receipt verification timed out.',
+          );
+        })
+        .finally(() => {
+          this.verification = undefined;
+          this.cancelVerification = undefined;
+        });
+
+      return;
+    }
+
+    this.subagent = {
+      ...this.subagent,
+      status: status === 'stopped' ? 'stopped' : 'failed',
+      ...(this.planReview &&
+        status !== 'stopped' && {
+          report:
+            status === 'failed'
+              ? (failure ??
+                'The plan review command failed before its receipt was confirmed.')
+              : 'The plan review command exited without a staged receipt.',
+        }),
+    };
+
+    this.emit({ type: 'subagent', subagent: this.subagent });
+  }
+
+  get pendingVerification(): Promise<void> | undefined {
+    return this.verification;
+  }
+
+  private withExitFailure(
+    subagent: Subagent,
+    detail = this.exitFailure,
+  ): Subagent {
+    if (
+      !detail ||
+      !this.planReview ||
+      subagent.status !== 'failed' ||
+      subagent.report?.includes(detail)
+    )
+      return subagent;
+
+    return {
+      ...subagent,
+      report: [subagent.report, detail].filter(Boolean).join('\n'),
+    };
+  }
+
+  failPendingVerification(
+    report = 'The native session closed before the plan review receipt could be verified.',
+  ): void {
+    if (this.subagent.status === 'running') this.cancelVerification?.(report);
+  }
+
+  private async confirm(
+    progress: FamiliarProgress & { report: string },
+    receipt: ReviewReceiptFile,
+  ): Promise<void> {
+    try {
+      const { cwd, identity, scratch } = this.reviewScope!;
+      const directory = await reviewDirectory(cwd, identity);
+      await verifyReviewReceipt(receipt, progress.report, scratch);
+      await directory.verify();
+    } catch (error) {
+      progress = {
+        ...progress,
+        status: 'failed',
+        report: `Could not verify the plan review receipt at command exit: ${errorMessage(error)}`,
+      };
+    }
+
     if (this.subagent.status !== 'running') return;
 
-    this.subagent = { ...this.subagent, status };
+    this.subagent = { ...this.subagent, ...progress };
     this.emit({ type: 'subagent', subagent: this.subagent });
   }
 

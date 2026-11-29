@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { writeFile } from 'node:fs/promises';
+import { once } from 'node:events';
+import { open, writeFile } from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { test, vi } from 'vitest';
@@ -8,15 +10,21 @@ import { ClaudeCommands } from '../../../src/agents/claude/commands.js';
 import { familiarMarker } from '../../../src/agents/familiar-report.js';
 import type { AgentEvent, TaskStatus } from '../../../src/agents/types.js';
 import {
+  receiptFile,
+  reviewDirectory,
+} from '../../../src/core/review/review-files.js';
+import type { ReviewReceiptFile } from '../../../src/core/review/review-files.js';
+import {
   frameWriter,
   jsonLines,
   launcher,
 } from '../../fixtures/claude-adapter.js';
-import { until } from '../../fixtures/within.js';
+import { until, within } from '../../fixtures/within.js';
+import { scratch } from '../../fixtures/scratch.js';
 
-function commands() {
+function commands(root?: string) {
   const binding = {
-    directory: '/control',
+    directory: root ? join(root, 'control', 'familiars') : '/control',
     conversation: 'owner',
     activation: randomUUID(),
   };
@@ -57,15 +65,19 @@ function commands() {
       ...fields,
     } as SDKMessage);
 
-  const start = (id = 'review', runId = '2', background = true) =>
+  const start = (
+    id = 'review',
+    runId: string | null = '2',
+    background = true,
+  ) =>
     emit({
       subtype: 'task_started',
       task_id: id,
-      run_id: runId,
+      ...(runId && { run_id: runId }),
       task_type: 'local_bash',
       parent_task_id: 'parent',
       tool_use_id: `toolu_${id}`,
-      description: 'review',
+      description: id,
       is_backgrounded: background,
     });
 
@@ -76,13 +88,33 @@ function commands() {
     run,
   });
 
-  const register = (runtime: 'claude' | 'codex' = 'codex') =>
-    owner.report(
-      { kind: 'familiar-register', run, name: 'review', runtime },
-      Date.now() + 5000,
-    );
+  const register = async (
+    runtime: 'claude' | 'codex' = 'codex',
+    planReview = false,
+  ) => {
+    const scope = planReview && root ? await reviewDirectory(root) : undefined;
 
-  const update = (sequence: number, status: TaskStatus = 'running') =>
+    return owner.report(
+      {
+        kind: 'familiar-register',
+        run,
+        name: 'review',
+        runtime,
+        ...(planReview && { planReview: true }),
+      },
+      Date.now() + 5000,
+      scope
+        ? { cwd: scope.path, identity: scope.identity, scratch: scope.path }
+        : undefined,
+    );
+  };
+
+  const update = (
+    sequence: number,
+    status: TaskStatus = 'running',
+    report = status === 'completed' ? 'Full report' : undefined,
+    receipt?: ReviewReceiptFile,
+  ) =>
     owner.report(
       {
         kind: 'familiar-update',
@@ -92,7 +124,8 @@ function commands() {
           status,
           tools: 3,
           model: 'observed',
-          report: status === 'completed' ? 'Full report' : undefined,
+          report,
+          receiptFile: receipt,
           notices: ['MCP down'],
         },
       },
@@ -121,6 +154,602 @@ function commands() {
     familiars,
   };
 }
+
+const completedReceipt = {
+  status: 'completed',
+  runtime: 'claude',
+  model: 'observed',
+  planSha256: 'a'.repeat(64),
+  findings: [],
+};
+
+for (const [code, runId] of [
+  [0, '2'],
+  [1, '2'],
+  [undefined, '2'],
+  [0, null],
+] as const) {
+  test(`Claude confirms a staged review with an observed zero exit and run ID (exit ${code}, run ${runId})`, async () => {
+    const root = await scratch('witch-review-exit-');
+    const f = commands(root);
+    f.start('review', runId);
+
+    await until(
+      'plan review registration',
+      async () =>
+        (await f.register('claude', true)).kind === 'familiar-registered',
+    );
+
+    await assert.rejects(
+      f.update(0, 'completed'),
+      /did not supply a completed receipt/,
+    );
+
+    const report = JSON.stringify(completedReceipt);
+    const path = join(root, 'receipt.json');
+    const file = await open(path, 'wx');
+
+    const receipt = await (async () => {
+      try {
+        await file.writeFile(report);
+
+        return await receiptFile(path, file);
+      } finally {
+        await file.close();
+      }
+    })();
+
+    for (const change of [{ runtime: 'codex' }, { model: 'different' }])
+      await assert.rejects(
+        f.update(
+          0,
+          'completed',
+          JSON.stringify({ ...completedReceipt, ...change }),
+          receipt,
+        ),
+        /did not supply a completed receipt/,
+      );
+
+    await f.update(0, 'completed', report, receipt);
+    assert.equal(f.familiars().at(-1)!.status, 'running');
+    f.start('other');
+
+    f.emit({
+      subtype: 'task_notification',
+      task_id: 'other',
+      run_id: '2',
+      status: 'completed',
+      summary: 'Background command "other" completed (exit code 0)',
+    });
+
+    f.emit({
+      subtype: 'task_updated',
+      task_id: 'review',
+      run_id: '2',
+      patch: { status: 'completed' },
+    });
+
+    assert.equal(f.familiars().at(-1)!.status, 'running');
+
+    if (code === 1)
+      f.emit({
+        subtype: 'task_updated',
+        task_id: 'review',
+        run_id: '2',
+        patch: {
+          status: 'failed',
+          error: 'The native task reported a failure.',
+        },
+      });
+
+    f.emit({
+      subtype: 'task_notification',
+      task_id: 'review',
+      ...(runId && { run_id: runId }),
+      status: code === 1 ? 'failed' : 'completed',
+      summary:
+        code === undefined
+          ? 'review'
+          : `Background command "review" completed (exit code ${code})`,
+    });
+
+    await until(
+      'the carrying shell exit',
+      () => f.familiars().at(-1)!.status !== 'running',
+    );
+
+    const confirmed = code === 0 && runId !== null;
+
+    assert.equal(
+      f.familiars().at(-1)!.status,
+      confirmed ? 'completed' : 'failed',
+    );
+
+    const terminal = f.familiars().at(-1)!.report!;
+
+    if (confirmed) assert.equal(terminal, report);
+    else assert.match(terminal, /did not confirm a successful zero exit/);
+
+    if (code === 1) {
+      assert.match(terminal, /The native task reported a failure/);
+      assert.match(terminal, /exit code 1/);
+    }
+  });
+}
+
+/** a Claude plan review command whose wrapper staged a completed receipt. */
+async function stagedReview(listed = false) {
+  const root = await scratch('witch-review-exit-');
+  const f = commands(root);
+  f.start('review', '2');
+
+  if (listed)
+    f.emit({
+      subtype: 'background_tasks_changed',
+      tasks: [
+        {
+          task_id: 'review',
+          run_id: '2',
+          task_type: 'local_bash',
+          description: 'review',
+        },
+      ],
+    });
+
+  assert.equal((await f.register('claude', true)).kind, 'familiar-registered');
+  const receipt = JSON.stringify(completedReceipt);
+  const path = join(root, 'receipt.json');
+  const file = await open(path, 'wx');
+
+  try {
+    await file.writeFile(receipt);
+    await f.update(0, 'completed', receipt, await receiptFile(path, file));
+  } finally {
+    await file.close();
+  }
+
+  return f;
+}
+
+const zeroExit = {
+  subtype: 'task_notification',
+  task_id: 'review',
+  run_id: '2',
+  status: 'completed',
+  summary: 'Background command "review" completed (exit code 0)',
+};
+
+test('a plan review whose command leaves the background list before its zero exit is still verified', async () => {
+  const f = await stagedReview(true);
+  f.emit({ subtype: 'background_tasks_changed', tasks: [] });
+  f.emit(zeroExit);
+
+  await until(
+    'the confirmed receipt',
+    () => f.familiars().at(-1)!.status === 'completed',
+  );
+});
+
+test('a plan review dropped from the background list fails when its exit notification never arrives', async () => {
+  const f = await stagedReview(true);
+  vi.useFakeTimers({ toFake: ['setTimeout'] });
+
+  try {
+    f.emit({ subtype: 'background_tasks_changed', tasks: [] });
+    vi.advanceTimersByTime(9_999);
+    assert.equal(f.familiars().at(-1)!.status, 'running');
+    vi.advanceTimersByTime(1);
+  } finally {
+    vi.useRealTimers();
+  }
+
+  assert.equal(f.familiars().at(-1)!.status, 'failed');
+  assert.match(f.familiars().at(-1)!.report!, /without reporting its exit/);
+});
+
+test('a plan review Claude lists again keeps waiting for its exit', async () => {
+  const f = await stagedReview(true);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+  try {
+    f.emit({ subtype: 'background_tasks_changed', tasks: [] });
+    vi.advanceTimersByTime(5_000);
+
+    f.emit({
+      subtype: 'background_tasks_changed',
+      tasks: [
+        {
+          task_id: 'review',
+          run_id: '2',
+          task_type: 'local_bash',
+          description: 'review',
+        },
+      ],
+    });
+
+    vi.advanceTimersByTime(20_000);
+  } finally {
+    vi.useRealTimers();
+  }
+
+  assert.equal(f.familiars().at(-1)!.status, 'running');
+});
+
+test('a contradiction as the confirmed receipt is published fails it', async () => {
+  const f = await stagedReview();
+  const push = f.events.push.bind(f.events);
+  let contradicted = false;
+
+  f.events.push = (...events) => {
+    const length = push(...events);
+
+    if (!contradicted && f.familiars().at(-1)?.status === 'completed') {
+      contradicted = true;
+      f.emit({ ...zeroExit, status: 'failed', summary: 'Late failure.' });
+    }
+
+    return length;
+  };
+
+  f.emit(zeroExit);
+  await until('the contradiction', () => contradicted);
+  assert.equal(f.familiars().at(-1)!.status, 'failed');
+  assert.match(f.familiars().at(-1)!.report!, /Late failure/);
+});
+
+test('the first contradiction during receipt verification keeps its detail', async () => {
+  const f = await stagedReview();
+  f.emit(zeroExit);
+
+  f.emit({
+    subtype: 'task_updated',
+    task_id: 'review',
+    run_id: '2',
+    patch: { status: 'failed', error: 'The native task reported a failure.' },
+  });
+
+  f.emit({ ...zeroExit, status: 'failed', summary: 'Generic failure.' });
+
+  await until(
+    'the failed receipt',
+    () => f.familiars().at(-1)!.status === 'failed',
+  );
+
+  assert.match(f.familiars().at(-1)!.report!, /native task reported a failure/);
+});
+
+const nativeFailure = 'The native task reported a failure.';
+
+for (const [when, record, report] of [
+  [
+    'during verification',
+    {
+      subtype: 'task_updated',
+      patch: { status: 'failed', error: nativeFailure },
+    },
+    /The native task reported a failure/,
+  ],
+  [
+    'during verification',
+    { subtype: 'task_updated', patch: { status: 'failed' } },
+    /Claude reported a failure/,
+  ],
+  [
+    'during verification',
+    { subtype: 'task_updated', patch: { status: 'failed', error: '' } },
+    /Claude reported a failure/,
+  ],
+  [
+    'after confirmation',
+    {
+      subtype: 'task_updated',
+      patch: { status: 'failed', error: nativeFailure },
+    },
+    /The native task reported a failure/,
+  ],
+  [
+    'during verification',
+    { subtype: 'task_updated', patch: { status: 'killed' } },
+    /Claude reported a failure/,
+  ],
+  [
+    'after confirmation',
+    { subtype: 'task_updated', patch: { status: 'killed' } },
+    /Claude reported a failure/,
+  ],
+  [
+    'after confirmation',
+    {
+      subtype: 'task_notification',
+      status: 'stopped',
+      summary: 'Background command "review" was stopped',
+    },
+    /was stopped/,
+  ],
+  [
+    'during verification',
+    {
+      subtype: 'task_notification',
+      status: 'completed',
+      summary: 'Background command "review" completed (exit code 1)',
+    },
+    /exit code 1/,
+  ],
+  [
+    'after stop',
+    {
+      subtype: 'task_updated',
+      patch: { status: 'failed', error: nativeFailure },
+    },
+    /The native task reported a failure/,
+  ],
+] as const)
+  test(`${JSON.stringify(record)} ${when} fails the plan review receipt`, async () => {
+    const f = await stagedReview();
+    f.emit(zeroExit);
+    const row = () => f.familiars().at(-1)!.status;
+
+    if (when !== 'during verification')
+      await until('the confirmed receipt', () => row() === 'completed');
+
+    if (when === 'after stop') await f.owner.stop();
+
+    f.emit({ task_id: 'review', run_id: '2', ...record });
+    await until('the failed receipt', () => row() === 'failed');
+    assert.match(f.familiars().at(-1)!.report!, report);
+  });
+
+test('the first native Claude failure adds details to an already failed wrapper report', async () => {
+  const f = commands(await scratch('witch-review-exit-'));
+  f.start();
+  assert.equal((await f.register('claude', true)).kind, 'familiar-registered');
+  await f.update(0, 'failed', 'The wrapper refused the review.');
+
+  f.emit({
+    subtype: 'task_notification',
+    task_id: 'review',
+    run_id: '2',
+    status: 'failed',
+    summary: 'Background command "review" failed (exit code 7)',
+  });
+
+  const result = f.familiars().at(-1)!;
+  assert.equal(result.status, 'failed');
+  assert.match(result.report!, /The wrapper refused the review\./);
+  assert.match(result.report!, /exit code 7/);
+});
+
+test('a late wrapper failure keeps the native command failure', async () => {
+  const f = commands(await scratch('witch-review-exit-'));
+  f.start();
+  assert.equal((await f.register('claude', true)).kind, 'familiar-registered');
+
+  f.emit({
+    subtype: 'task_notification',
+    task_id: 'review',
+    run_id: '2',
+    status: 'failed',
+    summary: 'Background command "review" failed (exit code 7)',
+  });
+
+  await f.update(0, 'failed', 'The wrapper could not read its report.');
+  const result = f.familiars().at(-1)!;
+  assert.equal(result.status, 'failed');
+  assert.match(result.report!, /The wrapper could not read its report\./);
+  assert.match(result.report!, /exit code 7/);
+});
+
+test('an ordinary familiar cannot acquire plan-review scope on retry', async () => {
+  const f = commands();
+  f.start();
+
+  await until(
+    'ordinary registration',
+    async () => (await f.register('claude')).kind === 'familiar-registered',
+  );
+
+  await assert.rejects(f.register('claude', true), /review mode changed/);
+  await assert.rejects(f.register('codex'), /runtime changed/);
+});
+
+test('a plan review is refused at registration without admitted scope', async () => {
+  const f = commands();
+  f.start();
+
+  await assert.rejects(
+    f.register('claude', true),
+    /did not authorize the plan review inputs/,
+  );
+
+  assert.deepEqual(f.familiars(), []);
+});
+
+test('a plan review cannot stage its first completion after native exit', async () => {
+  const f = commands(await scratch('witch-review-exit-'));
+  f.start();
+
+  await until(
+    'plan review registration',
+    async () =>
+      (await f.register('claude', true)).kind === 'familiar-registered',
+  );
+
+  f.emit({
+    subtype: 'task_notification',
+    task_id: 'review',
+    run_id: '2',
+    status: 'completed',
+  });
+
+  await assert.rejects(
+    f.update(0, 'completed', JSON.stringify(completedReceipt)),
+    /familiar run has already ended/,
+  );
+
+  assert.equal(f.familiars().at(-1)!.status, 'failed');
+});
+
+test('a confirmed Claude exit settles its receipt before publishing connection closure', async () => {
+  const f = await launcher('background');
+
+  const binding = {
+    directory: join(f.cwd, 'control', 'familiars'),
+    conversation: 'owner',
+    activation: randomUUID(),
+  };
+
+  const events: AgentEvent[] = [];
+
+  const session = await f.connect({
+    familiarBinding: binding,
+    onEvent: (e) => events.push(e),
+  });
+
+  const child = f.children[0]!;
+
+  const saw = (name: string) =>
+    events.some((e) => e.type === 'skills' && e.skills[0]?.name === name);
+
+  const emit = frameWriter(f.cwd, saw, child);
+  const run = randomUUID();
+  const report = JSON.stringify(completedReceipt);
+
+  try {
+    const turn = session.send('initial');
+    await until('parent reply', () => saw('result-1'));
+
+    await emit({
+      type: 'system',
+      subtype: 'session_state_changed',
+      state: 'idle',
+    });
+
+    assert.equal((await turn).status, 'completed');
+
+    await writeFile(
+      join(f.cwd, 'task-outputs.json'),
+      JSON.stringify({
+        review: familiarMarker({ version: 1, ...binding, run }),
+      }),
+    );
+
+    await emit({
+      type: 'system',
+      subtype: 'background_tasks_changed',
+      tasks: [
+        {
+          task_id: 'review',
+          run_id: '1',
+          task_type: 'local_bash',
+          description: 'review',
+        },
+      ],
+    });
+
+    const scope = await reviewDirectory(f.cwd);
+
+    assert.equal(
+      (
+        await session.familiar!.report(
+          {
+            kind: 'familiar-register',
+            run,
+            name: 'check',
+            runtime: 'claude',
+            planReview: true,
+          },
+          Date.now() + 5000,
+          { cwd: scope.path, identity: scope.identity, scratch: scope.path },
+        )
+      ).kind,
+      'familiar-registered',
+    );
+
+    const path = join(f.cwd, 'receipt.json');
+    const file = await open(path, 'wx');
+    const prototype = Object.getPrototypeOf(file) as FileHandle;
+
+    const receipt = await (async () => {
+      try {
+        await file.writeFile(report);
+
+        return await receiptFile(path, file);
+      } finally {
+        await file.close();
+      }
+    })();
+
+    await session.familiar!.report(
+      {
+        kind: 'familiar-update',
+        run,
+        sequence: 0,
+        progress: {
+          status: 'completed',
+          model: completedReceipt.model,
+          tools: 0,
+          report,
+          receiptFile: receipt,
+        },
+      },
+      Date.now() + 5000,
+    );
+
+    const reading = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const original = prototype.read;
+
+    const read = vi
+      .spyOn(prototype, 'read')
+      .mockImplementationOnce(async function (
+        this: FileHandle,
+        ...args: Parameters<FileHandle['read']>
+      ) {
+        reading.resolve();
+        await release.promise;
+
+        return (await Reflect.apply(original, this, args)) as Awaited<
+          ReturnType<FileHandle['read']>
+        >;
+      });
+
+    try {
+      await emit({
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'review',
+        run_id: '1',
+        status: 'completed',
+        summary: 'Background command "review" completed (exit code 0)',
+      });
+
+      await within(reading.promise, 1500, 'host receipt read');
+      const closed = once(child, 'close');
+      assert.equal(child.kill(), true);
+      await closed;
+      release.resolve();
+
+      await until('native connection close', () =>
+        events.some(({ type }) => type === 'closed'),
+      );
+
+      const verified = events.findIndex(
+        (event) =>
+          event.type === 'subagent' &&
+          event.subagent.status === 'completed' &&
+          event.subagent.report === report,
+      );
+
+      const closure = events.findIndex(({ type }) => type === 'closed');
+      assert.ok(verified >= 0 && verified < closure);
+    } finally {
+      release.resolve();
+      read.mockRestore();
+    }
+  } finally {
+    await session.close();
+  }
+});
 
 test('a Claude background command registers after the parent turn and closes only its native task', async () => {
   const events: AgentEvent[] = [];
@@ -617,7 +1246,7 @@ test('a task end or expired deadline during an output read prevents admission', 
         status: 'completed',
       });
 
-    if (change === 'connection') f.owner.stop();
+    if (change === 'connection') void f.owner.stop();
 
     output.resolve({ output: f.marker });
 
