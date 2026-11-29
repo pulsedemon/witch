@@ -503,7 +503,8 @@ export class WorkTreeChanges {
       if (
         exitCode(error) === 128 &&
         typeof stderr === 'string' &&
-        stderr.includes('not a git repository')
+        // a broken .git file says `not a git repository: <path>` instead
+        /^fatal: not a git repository \(/m.test(stderr)
       )
         return undefined;
 
