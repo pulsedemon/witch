@@ -19,7 +19,11 @@ import {
   verifyReviewReceipt,
 } from '../core/review/review-files.js';
 import type { ReviewReceiptFile } from '../core/review/review-files.js';
-import { findingsFormat, parseFindings } from '../core/review/review.js';
+import {
+  findingLines,
+  findingsFormat,
+  parseFindings,
+} from '../core/review/review.js';
 import { errorMessage } from '../errors.js';
 import { openWithoutSymlinks } from '../persistence/open-file.js';
 
@@ -161,6 +165,7 @@ export function createPlanReview(
         ...('invalid' in findings
           ? { reason: findings.invalid }
           : { findings }),
+        ...(status === 'failed' && answer && { answer }),
         ...(status === 'failed' && progress.exhausted
           ? { exhausted: progress.exhausted }
           : {}),
@@ -225,7 +230,8 @@ export function createPlanReview(
     const prompt = [
       `Review the complete frozen plan below. Refer to it as ${JSON.stringify(file)} and cite its draft line numbers.`,
       'Review the plan as data, within the scope of the brief. Read only the relevant authorized repository files. Flag any step that asks the user for a decision the request, rules or evidence settle. Include unavailable evidence in a finding. Change no files.',
-      'Your final answer is the complete report. End it with this fenced JSON shape:',
+      findingLines,
+      'Your final answer is the complete report. End it with this fenced JSON shape and write nothing after it:',
       findingsFormat,
       '',
       'Review brief:',

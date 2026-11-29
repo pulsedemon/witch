@@ -10,7 +10,7 @@ const findingsSchema = z.strictObject({
   findings: z.array(
     z.strictObject({
       file: z.string(),
-      line: z.number().int().positive(),
+      line: z.number().int().nonnegative(),
       blocking: z.boolean(),
       summary: z.string(),
       correction: z.string(),
@@ -36,6 +36,9 @@ export function readCompletedReceipt(report: string | undefined) {
     if (!(error instanceof SyntaxError)) throw error;
   }
 }
+
+export const findingLines =
+  'In each finding, line is a line of the file named in file, never of a file it cites. Use line 0 for a finding about that file as a whole or something it leaves out.';
 
 export const findingsFormat = [
   '```json',
@@ -269,7 +272,7 @@ export function scopeFor(next: NextRound, ratio: number): Scope {
 }
 
 function located({ file, line }: { file: string; line: number }): string {
-  return `${file}:${line}`;
+  return line ? `${file}:${line}` : file;
 }
 
 /** the turn that applies a round's findings, or fixes the mechanical failures before any reviewer reads the text. */
@@ -302,7 +305,7 @@ export function correctionPrompt(
     ...(others.length
       ? [
           '',
-          'Non-blocking. Fix each one whose change is small. For any other, search open and closed issues in this repository first and reuse a match; otherwise create one issue naming the target file and line, the finding and a checkable completion condition.',
+          'Non-blocking. Fix each one whose change is small. For any other, search open and closed issues in this repository first and reuse a match; otherwise create one issue naming the location, the finding and a checkable completion condition.',
           ...others.map(item),
         ]
       : []),
@@ -345,6 +348,7 @@ export function brief({
         ]
       : []),
     '',
+    findingLines,
     'End your report with a fenced json block in exactly this shape, using the paths listed above:',
     '',
     findingsFormat,

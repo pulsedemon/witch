@@ -140,7 +140,7 @@ test('parseFindings reads only the last json block and normalizes paths, and say
       /^findings\.0: Unrecognized key: "severity"$/,
     ],
     [
-      { findings: [{ ...finding(0, true), file: 'plan.md' }] },
+      { findings: [{ ...finding(-1, true), file: 'plan.md' }] },
       /^findings\.0\.line: /,
     ],
   ] as const)
@@ -472,13 +472,14 @@ test('brief carries the diff for a diff round and asks for the full text in a fu
   });
 
   assert.match(full, /full text of every file/);
+  assert.match(full, /Use line 0 for a finding about that file as a whole/);
   assert.doesNotMatch(full, /changes since the last round/);
   assert.doesNotMatch(full, /already reported/);
 });
 
 test('the correction prompt lists blockers and non-blocking findings with what to do for each', () => {
   const prompt = correctionPrompt({
-    findings: [finding(3, true), finding(8, false)],
+    findings: [finding(3, true), finding(8, false), finding(0, false)],
   });
 
   assert.match(
@@ -491,6 +492,7 @@ test('the correction prompt lists blockers and non-blocking findings with what t
     /search open and closed issues[^\n]*\n- plan\.md:8: summary 8/,
   );
 
+  assert.match(prompt, /^- plan\.md: summary 0$/m);
   assert.doesNotMatch(prompt, /--familiar-/);
 
   assert.match(

@@ -12,6 +12,8 @@ export type Fault =
   | 'pending-report'
   | 'draft-after-save'
   | 'wrong-line'
+  | 'whole-plan'
+  | 'claude-retry-save'
   | 'missing-brief'
   | 'invalid-draft'
   | 'invalid-brief'

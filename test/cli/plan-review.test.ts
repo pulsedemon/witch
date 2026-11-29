@@ -42,6 +42,16 @@ const finding = {
 
 const model = { claude: 'claude-response', codex: 'model-a' };
 
+/** the wrapper's last JSON line on stdout keeps the reviewer's scripted reply. */
+async function assertTerminalAnswer(stdout: string, checkout: string) {
+  const terminal = stdout.split('\n').findLast((line) => line.startsWith('{'));
+
+  assert.equal(
+    JSON.parse(terminal!).answer,
+    await readFile(join(checkout, 'review-reply.txt'), 'utf8'),
+  );
+}
+
 type Runtime = keyof typeof model;
 
 function reviewArgs(runtime: Runtime, requested = model[runtime]) {
@@ -106,6 +116,7 @@ const probeFaults = new Set<Fault>([
   'missing-draft-and-reply',
   'receipt-conflict-and-reply',
   'missing-draft-and-write',
+  'claude-retry-save',
   'draft-after-save',
   'grow-on-read',
   'stalled-checkout',
@@ -208,7 +219,11 @@ async function launch(
           '```json',
           JSON.stringify({
             findings: [
-              fault === 'wrong-line' ? { ...finding, line: 999 } : finding,
+              fault === 'wrong-line'
+                ? { ...finding, line: 999 }
+                : fault === 'whole-plan' || fault === 'trailing-failure'
+                  ? { ...finding, line: 0 }
+                  : finding,
             ],
           }),
           '```',
@@ -535,6 +550,7 @@ for (const runtime of ['claude', 'codex'] as const) {
 
     assert.match(prompt, /Use only the authorized files/);
     assert.match(prompt, /asks the user for a decision/);
+    assert.match(prompt, /Use line 0 for a finding about that file as a whole/);
     assert.equal(prompt.split('Frozen plan draft:\n')[1], draft);
   });
 }
@@ -554,6 +570,11 @@ for (const [fault, reason] of [
     assert.equal(result.findings, undefined);
     assert.match(result.reason, reason);
 
+    assert.equal(
+      result.answer,
+      await readFile(join(checkout, 'review-reply.txt'), 'utf8'),
+    );
+
     if (fault === 'model') {
       const launched = JSON.parse(
         await readFile(join(checkout, 'launched.json'), 'utf8'),
@@ -563,6 +584,30 @@ for (const [fault, reason] of [
     }
   });
 }
+
+test('a finding about the whole plan completes the review', async (t) => {
+  const { outcome } = await launch(t, 'codex', 'whole-plan');
+
+  assert.deepEqual(await outcome(0), {
+    planSha256,
+    runtime: 'codex',
+    model: model.codex,
+    status: 'completed',
+    findings: [{ ...finding, line: 0 }],
+  });
+});
+
+test('the Claude fallback settlement keeps the answer after the receipt saves fail', async (t) => {
+  const { checkout, outcome } = await launch(t, 'claude', 'claude-retry-save');
+  const result = await outcome(1);
+  assert.equal(result.status, 'failed');
+  assert.match(result.reason, /Could not save the plan review receipt/);
+
+  assert.equal(
+    result.answer,
+    await readFile(join(checkout, 'review-reply.txt'), 'utf8'),
+  );
+});
 
 test('an unreadable brief leaves a failed receipt tied to the readable draft', async (t) => {
   const { checkout, outcome } = await launch(t, 'codex', 'missing-brief');
@@ -780,11 +825,8 @@ test('Codex startup timeout stops a stalled checkout lookup before launch', asyn
 });
 
 test('draft failure keeps its diagnostic when the receipt disappears too', async (t) => {
-  const { root, receipt, pending, release, output, status } = await launch(
-    t,
-    'codex',
-    'draft-and-receipt-removed',
-  );
+  const { root, checkout, receipt, pending, release, output, stdout, status } =
+    await launch(t, 'codex', 'draft-and-receipt-removed');
 
   await pending;
   await unlink(join(root, 'plan.md'));
@@ -795,6 +837,7 @@ test('draft failure keeps its diagnostic when the receipt disappears too', async
   assert.match(log, /Could not verify the plan review receipt: ENOENT/);
   assert.doesNotMatch(log, /Saved report:/);
   assert.equal(status(), 'failed');
+  await assertTerminalAnswer(stdout(), checkout);
 });
 
 test('an empty Claude result cannot borrow an earlier answer from a different model', async (t) => {
@@ -1079,7 +1122,7 @@ for (const fault of [
 }
 
 test('a draft change during the receipt check leaves Witch and the receipt failed', async (t) => {
-  const { root, outcome, pending, release, status } = await launch(
+  const { root, checkout, outcome, pending, release, status } = await launch(
     t,
     'codex',
     'pending-report',
@@ -1094,6 +1137,11 @@ test('a draft change during the receipt check leaves Witch and the receipt faile
   assert.equal(result.status, 'failed');
   assert.equal(status(), result.status);
   assert.match(result.reason, /plan draft changed/);
+
+  assert.equal(
+    result.answer,
+    await readFile(join(checkout, 'review-reply.txt'), 'utf8'),
+  );
 });
 
 test('a missing draft at the receipt check leaves the reread error', async (t) => {
@@ -1215,11 +1263,8 @@ for (const [change, reason] of [
   ['edit', /plan review receipt contents changed/],
 ] as const) {
   test(`${change} during the host reply prevents receipt publication`, async (t) => {
-    const { receipt, pending, release, output, status } = await launch(
-      t,
-      'codex',
-      'receipt-at-publication',
-    );
+    const { checkout, receipt, pending, release, output, stdout, status } =
+      await launch(t, 'codex', 'receipt-at-publication');
 
     await pending;
     assert.equal(status(), 'running');
@@ -1238,6 +1283,7 @@ for (const [change, reason] of [
     assert.match(log, reason);
     assert.doesNotMatch(log, /Saved report:/);
     assert.equal(status(), 'failed');
+    await assertTerminalAnswer(stdout(), checkout);
   });
 }
 
