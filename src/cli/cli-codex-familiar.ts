@@ -22,6 +22,7 @@ import { watchChild, withTail } from '../agents/stderr.js';
 import type { AgentEvent, AgentSession, UserRequest } from '../agents/types.js';
 import {
   callFamiliar,
+  closeReport,
   exitCode,
   FamiliarReports,
   registerFamiliar,
@@ -536,7 +537,7 @@ export async function runCodexFamiliar(
   } finally {
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);
-    await file?.close();
+    await closeReport(file);
   }
 }
 

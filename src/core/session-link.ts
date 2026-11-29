@@ -491,14 +491,17 @@ export class SessionLink {
 
       if (this.live(agent)) host.publish({ usage: event.usage });
     } else if (event.type === 'subagent') {
+      // a plan review's late failure applies even after a turn dropped its row
       const finishing =
         event.subagent.status !== 'running' &&
-        host
-          .snapshot()
-          .subagents.some(
-            ({ id, status, planReview }) =>
-              id === event.subagent.id && (status === 'running' || planReview),
-          );
+        ((event.subagent.planReview && event.subagent.status === 'failed') ||
+          host
+            .snapshot()
+            .subagents.some(
+              ({ id, status, planReview }) =>
+                id === event.subagent.id &&
+                (status === 'running' || planReview),
+            ));
 
       if (this.live(agent) || finishing)
         host.background(event, conversation.cwd);

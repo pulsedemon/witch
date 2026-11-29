@@ -140,6 +140,15 @@ export async function saveReport(
   await file.sync();
 }
 
+/** a close waits for any stalled operation on its handle, which must not hold the wrapper open after stop. */
+export async function closeReport(file: FileHandle | undefined): Promise<void> {
+  if (!file) return;
+
+  await beforeDeadline(file.close(), stopDeadline()).catch((error: unknown) => {
+    if (!(error instanceof NativeStopTimeout)) throw error;
+  });
+}
+
 export async function saveFinalReport(
   file: FileHandle,
   progress: FamiliarProgress,
@@ -233,12 +242,24 @@ export async function settlePlanReview(
     }
   };
 
+  let stalled = false;
+
   const save = async () => {
     if (!file) return;
 
+    // a timed out write may still land, so a later one could interleave with it
+    if (stalled) throw new Error('An earlier receipt write is still pending.');
+
     const report = terminal.report;
-    // a stalled write must not hold the wrapper open after stop
-    await beforeDeadline(saveReport(file, report), stopDeadline());
+
+    await beforeDeadline(saveReport(file, report), stopDeadline()).catch(
+      (error: unknown) => {
+        stalled ||= error instanceof NativeStopTimeout;
+
+        throw error;
+      },
+    );
+
     saved = report;
   };
 

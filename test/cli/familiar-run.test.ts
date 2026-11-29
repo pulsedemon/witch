@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import type { FileHandle } from 'node:fs/promises';
 import { test, vi } from 'vitest';
-import { settlePlanReview } from '../../src/cli/familiar-run.js';
+import { closeReport, settlePlanReview } from '../../src/cli/familiar-run.js';
 import type { PlanReview } from '../../src/cli/plan-review.js';
 
 test('a stalled receipt sync cannot hold a stopped plan review open', async () => {
@@ -13,10 +13,14 @@ test('a stalled receipt sync cannot hold a stopped plan review open', async () =
     verifyReceipt: async () => {},
   } as unknown as PlanReview;
 
+  let writes = 0;
+
   const file = {
-    write: async (_: Buffer, __: number, length: number) => ({
-      bytesWritten: length,
-    }),
+    write: async (_: Buffer, __: number, length: number) => {
+      writes += 1;
+
+      return { bytesWritten: length };
+    },
     truncate: async () => {},
     sync: () => new Promise<never>(() => {}),
   } as unknown as FileHandle;
@@ -39,6 +43,25 @@ test('a stalled receipt sync cannot hold a stopped plan review open', async () =
     const settled = await Promise.race([settling, Promise.resolve('pending')]);
     assert.ok(settled instanceof Error, String(settled));
     assert.match(settled.message, /Could not save the plan review receipt/);
+    // a later write could interleave with the stalled one
+    assert.equal(writes, 1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('a close held by a stalled operation cannot hold the wrapper open', async () => {
+  const file = {
+    close: () => new Promise<never>(() => {}),
+  } as unknown as FileHandle;
+
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+
+  try {
+    let closed = false;
+    void closeReport(file).then(() => (closed = true));
+    await vi.advanceTimersByTimeAsync(60_000);
+    assert.equal(closed, true);
   } finally {
     vi.useRealTimers();
   }

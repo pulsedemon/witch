@@ -41,6 +41,8 @@ interface Command {
   description: string;
   background: boolean;
   listed: boolean;
+  /** a dropped plan review's wait for its exit notification, which a later listing cancels. */
+  exitWait?: NodeJS.Timeout;
   status: TaskStatus;
   familiars: FamiliarSlot[];
 }
@@ -102,7 +104,10 @@ export class ClaudeCommands {
           background: true,
         });
 
-        if (entry) entry.listed = true;
+        if (entry) {
+          entry.listed = true;
+          clearTimeout(entry.exitWait);
+        }
       }
 
       for (const entry of this.entries.values())
@@ -111,7 +116,7 @@ export class ClaudeCommands {
 
           // a plan review waits a while for its exit notification, which Claude can send after the list drops it
           if (admitted(entry.familiars).some(({ planReview }) => planReview))
-            setTimeout(() => {
+            entry.exitWait = setTimeout(() => {
               if (entry.status === 'running')
                 this.end(
                   entry,

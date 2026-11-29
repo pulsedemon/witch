@@ -336,14 +336,43 @@ test('a plan review dropped from the background list fails when its exit notific
 
   try {
     f.emit({ subtype: 'background_tasks_changed', tasks: [] });
+    vi.advanceTimersByTime(9_999);
     assert.equal(f.familiars().at(-1)!.status, 'running');
-    vi.advanceTimersByTime(10_000);
+    vi.advanceTimersByTime(1);
   } finally {
     vi.useRealTimers();
   }
 
   assert.equal(f.familiars().at(-1)!.status, 'failed');
   assert.match(f.familiars().at(-1)!.report!, /without reporting its exit/);
+});
+
+test('a plan review Claude lists again keeps waiting for its exit', async () => {
+  const f = await stagedReview(true);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+  try {
+    f.emit({ subtype: 'background_tasks_changed', tasks: [] });
+    vi.advanceTimersByTime(5_000);
+
+    f.emit({
+      subtype: 'background_tasks_changed',
+      tasks: [
+        {
+          task_id: 'review',
+          run_id: '2',
+          task_type: 'local_bash',
+          description: 'review',
+        },
+      ],
+    });
+
+    vi.advanceTimersByTime(20_000);
+  } finally {
+    vi.useRealTimers();
+  }
+
+  assert.equal(f.familiars().at(-1)!.status, 'running');
 });
 
 test('a contradiction as the confirmed receipt is published fails it', async () => {

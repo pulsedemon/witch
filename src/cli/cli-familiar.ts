@@ -10,6 +10,7 @@ import { running, terminateGraceMs } from '../agents/shutdown.js';
 import { errorMessage } from '../errors.js';
 import { readLines } from '../agents/stderr.js';
 import {
+  closeReport,
   exitCode,
   FamiliarReports,
   registerFamiliar,
@@ -352,6 +353,6 @@ export async function runClaudeFamiliar(
     clearTimeout(drain);
     process.off('SIGINT', interrupt);
     process.off('SIGTERM', stop);
-    await file?.close();
+    await closeReport(file);
   }
 }
