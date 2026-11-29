@@ -360,12 +360,11 @@ export class SessionLink {
     const conversationId = this.host.record()?.id;
     const session = this.connected;
 
+    // plan reviews stay while the old connection closes, since its native exit can still fail one
     const reviews = new Set(
       this.host
         .snapshot()
-        .subagents.filter(
-          ({ planReview, status }) => planReview && status === 'running',
-        )
+        .subagents.filter(({ planReview }) => planReview)
         .map(({ id }) => id),
     );
 
@@ -497,8 +496,8 @@ export class SessionLink {
         host
           .snapshot()
           .subagents.some(
-            ({ id, status }) =>
-              id === event.subagent.id && status === 'running',
+            ({ id, status, planReview }) =>
+              id === event.subagent.id && (status === 'running' || planReview),
           );
 
       if (this.live(agent) || finishing)

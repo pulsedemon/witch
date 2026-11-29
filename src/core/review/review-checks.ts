@@ -941,7 +941,9 @@ async function readText(
   try {
     // Escape releases a stalled open, which still closes its own file
     return await interruptibleRead(async () => {
-      const opened = await openReviewFile(path, [root], control);
+      const opened = await openReviewFile(path, [root], control, {
+        allowHardLinks: true,
+      });
 
       try {
         return await opened.file.readFile({ encoding: 'utf8', signal });

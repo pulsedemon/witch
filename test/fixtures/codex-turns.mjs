@@ -130,7 +130,6 @@ export function reviewEnvelope(mode, threadId) {
 
 /** the completion summary each mode sends after the review answer. */
 const summaries = {
-  'summary-match': (text) => [summary(text, 'final_answer')],
   'summary-mismatch': () => [summary('A different answer.', 'final_answer')],
   'malformed-summary': () => [{ type: 'agentMessage', phase: 'final_answer' }],
   'explicit-then-legacy-summary': () => [

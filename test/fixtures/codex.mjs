@@ -66,7 +66,35 @@ const readOnlyReview =
   process.argv.includes('sandbox_mode="read-only"') &&
   process.argv.includes('approval_policy="never"');
 
-const notify = (method, params) =>
+/** like Codex, a completed review turn repeats its last final or unphased nonblank message unless the mode drops it. */
+const turnSummaries = new Map();
+
+const notify = (method, params) => {
+  const key = `${params.threadId}/${params.turnId ?? params.turn?.id}`;
+  const { item, turn } = params;
+
+  if (
+    method === 'item/completed' &&
+    item?.type === 'agentMessage' &&
+    (item.phase === 'final_answer' || item.phase == null) &&
+    item.text?.trim()
+  )
+    turnSummaries.set(key, item);
+
+  if (method === 'turn/completed') {
+    const summary = turnSummaries.get(key);
+    turnSummaries.delete(key);
+
+    if (
+      summary &&
+      (reviewMode || readOnlyReview) &&
+      turn.status === 'completed' &&
+      !turn.items.length &&
+      reviewMode !== 'empty-summary'
+    )
+      params = { ...params, turn: { ...turn, items: [summary] } };
+  }
+
   send({
     method,
     params:
@@ -76,6 +104,7 @@ const notify = (method, params) =>
           ? { ...params, threadId: 'answer-thread' }
           : params,
   });
+};
 
 const file = (name) => join(process.cwd(), name);
 
@@ -1064,6 +1093,13 @@ for await (const line of lines) {
     });
 
     if (reviewMode === 'chunked-older-completion') {
+      const answer = {
+        type: 'agentMessage',
+        id: 'review-report',
+        text: readFileSync(file('review-reply.txt'), 'utf8'),
+        phase: 'final_answer',
+      };
+
       // one write, so the reader dispatches every frame before an awaiting continuation runs
       const frames = [
         { id: request.id, result: dispatchReply(reviewMode) },
@@ -1085,19 +1121,19 @@ for await (const line of lines) {
           params: {
             threadId: mainThreadId,
             turnId: 'turn-1',
-            item: {
-              type: 'agentMessage',
-              id: 'review-report',
-              text: readFileSync(file('review-reply.txt'), 'utf8'),
-              phase: 'final_answer',
-            },
+            item: answer,
           },
         },
         {
           method: 'turn/completed',
           params: {
             threadId: mainThreadId,
-            turn: { id: 'turn-1', status: 'completed', error: null, items: [] },
+            turn: {
+              id: 'turn-1',
+              status: 'completed',
+              error: null,
+              items: [answer],
+            },
           },
         },
       ];

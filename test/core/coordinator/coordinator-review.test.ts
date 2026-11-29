@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {
   access,
   chmod,
+  link,
   mkdir,
   readFile,
   rename,
@@ -602,6 +603,15 @@ test('manual review refuses a checkout link to an outside file before routing', 
     /outside the allowed directories/,
   );
 
+  assert.equal(h.actions.length, 0);
+  assert.equal(h.rounds.length, 0);
+});
+
+test('manual review refuses a target with another hard link before routing', async (t) => {
+  const h = await harness(t);
+  await link(join(h.cwd, 'plan.md'), join(h.cwd, '..', 'other-name.md'));
+  assert.equal(await h.coordinator.review('plan.md'), false);
+  assert.match(h.notice('Review refused: plan.md') ?? '', /another hard link/);
   assert.equal(h.actions.length, 0);
   assert.equal(h.rounds.length, 0);
 });

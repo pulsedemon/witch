@@ -277,12 +277,15 @@ for (const [code, runId] of [
   });
 }
 
-for (const [when, error] of [
-  ['during verification', 'The native task reported a failure.'],
-  ['during verification', undefined],
-  ['after confirmation', 'The native task reported a failure.'],
+for (const [when, status, error] of [
+  ['during verification', 'failed', 'The native task reported a failure.'],
+  ['during verification', 'failed', undefined],
+  ['during verification', 'failed', ''],
+  ['after confirmation', 'failed', 'The native task reported a failure.'],
+  ['during verification', 'killed', undefined],
+  ['after confirmation', 'killed', undefined],
 ] as const)
-  test(`a native failure ${when} ${error ? 'with' : 'without'} text fails the plan review receipt`, async () => {
+  test(`a native ${status} update ${when} with error ${JSON.stringify(error)} fails the plan review receipt`, async () => {
     const root = await scratch('witch-review-exit-');
     const f = commands(root);
     f.start('review', '2');
@@ -311,19 +314,19 @@ for (const [when, error] of [
       summary: 'Background command "review" completed (exit code 0)',
     });
 
-    const status = () => f.familiars().at(-1)!.status;
+    const row = () => f.familiars().at(-1)!.status;
 
     if (when === 'after confirmation')
-      await until('the confirmed receipt', () => status() === 'completed');
+      await until('the confirmed receipt', () => row() === 'completed');
 
     f.emit({
       subtype: 'task_updated',
       task_id: 'review',
       run_id: '2',
-      patch: { status: 'failed', ...(error && { error }) },
+      patch: { status, ...(error !== undefined && { error }) },
     });
 
-    await until('the failed receipt', () => status() === 'failed');
+    await until('the failed receipt', () => row() === 'failed');
 
     assert.match(
       f.familiars().at(-1)!.report!,

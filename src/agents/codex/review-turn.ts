@@ -14,13 +14,15 @@ export interface ReviewTurn {
   reviewModels?: Map<string, string>;
   reviewInitialModel?: string;
   /** the last message per turn that Codex repeats in its completion summary. */
-  summaries?: Map<string, SummaryMessage>;
+  summaries?: Map<string, CompletedMessage>;
+  /** every completed message by item ID, which a repeat cannot change. */
+  completedMessages?: Map<string, CompletedMessage>;
 }
 
-interface SummaryMessage {
+interface CompletedMessage {
   id: string;
   text: string;
-  phase: 'final_answer' | null;
+  phase: NonNullable<z.infer<typeof answerPhase>> | null;
 }
 
 const dispatchDeadlineMs = 120_000;
@@ -115,7 +117,7 @@ const summaryItems = z
   )
   .max(1);
 
-function checkReviewSummary(items: unknown, expected?: SummaryMessage): void {
+function checkReviewSummary(items: unknown, expected?: CompletedMessage): void {
   const parsed = summaryItems.safeParse(items);
 
   if (!parsed.success)
@@ -123,14 +125,14 @@ function checkReviewSummary(items: unknown, expected?: SummaryMessage): void {
 
   const [summary] = parsed.data;
 
-  if (summary && !sameSummary(expected, summary))
+  if (summary ? !sameMessage(expected, summary) : expected)
     throw new Error(
       'Codex completed the review with a different final answer than it sent.',
     );
 }
 
-function sameSummary(
-  expected: SummaryMessage | undefined,
+function sameMessage(
+  expected: CompletedMessage | undefined,
   { id, text, phase }: { id: string; text: string; phase?: string | null },
 ) {
   return (
@@ -219,15 +221,24 @@ function summarizes({ text, phase }: ReviewMessage) {
   return (phase === 'final_answer' || phase == null) && !!text.trim();
 }
 
-export function recordReviewAnswer(turn: ReviewTurn, message: ReviewMessage) {
-  const { id, text, phase, turnId } = message;
+function recordMessage(turn: ReviewTurn, message: ReviewMessage) {
+  const { id, text, phase } = message;
+  const recorded = { id, text, phase: phase ?? null };
+  const earlier = turn.completedMessages?.get(id);
 
-  if (summarizes(message))
-    (turn.summaries ??= new Map()).set(turnId, {
-      id,
-      text,
-      phase: phase ?? null,
-    });
+  if (earlier && !sameMessage(earlier, message))
+    throw new Error('Codex changed a completed review message.');
+
+  (turn.completedMessages ??= new Map()).set(id, recorded);
+
+  return recorded;
+}
+
+export function recordReviewAnswer(turn: ReviewTurn, message: ReviewMessage) {
+  const { text, phase, turnId } = message;
+  const recorded = recordMessage(turn, message);
+
+  if (summarizes(message)) (turn.summaries ??= new Map()).set(turnId, recorded);
 
   if (answers(turn, message))
     turn.reviewAnswers?.set(turnId, {
@@ -242,9 +253,11 @@ export function checkLateReviewAnswer(
   turn: ReviewTurn,
   message: ReviewMessage,
 ): void {
+  recordMessage(turn, message);
+
   if (
     summarizes(message) &&
-    !sameSummary(turn.summaries?.get(message.turnId), message)
+    !sameMessage(turn.summaries?.get(message.turnId), message)
   )
     throw new Error(
       'Codex changed the answer of an already completed review turn.',

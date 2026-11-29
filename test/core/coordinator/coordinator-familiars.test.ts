@@ -746,6 +746,70 @@ test('reconnect retains a familiar result received during the old connection clo
   }
 });
 
+for (const confirmed of ['before', 'during'] as const)
+  test(`a native failure during the old connection close fails a review confirmed ${confirmed} it`, async () => {
+    const { coordinator, a } = await unitFixture();
+    const { session, options } = a.sessions[0]!;
+    const emit = options.onEvent;
+    const close = session.close;
+    const closing = Promise.withResolvers<void>();
+    const failed = Promise.withResolvers<void>();
+
+    const familiar = {
+      id: 'familiar',
+      name: 'pending review',
+      kind: '',
+      planReview: true as const,
+    };
+
+    const verified = () =>
+      emit({
+        type: 'subagent',
+        subagent: { ...familiar, status: 'completed', report: 'Verified.' },
+      });
+
+    let sending: Promise<unknown> | undefined;
+
+    try {
+      emit({ type: 'subagent', subagent: { ...familiar, status: 'running' } });
+
+      if (confirmed === 'before') verified();
+
+      await close();
+
+      session.close = async () => {
+        closing.resolve();
+        await failed.promise;
+      };
+
+      sending = coordinator.send('Reconnect');
+      await within(closing.promise, 5000, 'previous session draining');
+
+      if (confirmed === 'during') verified();
+
+      emit({
+        type: 'subagent',
+        subagent: { ...familiar, status: 'failed', report: 'Native failure.' },
+      });
+
+      emit({ type: 'closed' });
+      failed.resolve();
+      await sending;
+      const titles = coordinator.snapshot.items.map(({ title }) => title);
+      assert.ok(!titles.includes('Familiar completed  pending review'));
+
+      const row = coordinator.snapshot.items.find(
+        ({ title }) => title === 'Familiar failed  pending review',
+      );
+
+      assert.equal(row?.text, 'Native failure.');
+    } finally {
+      failed.resolve();
+      await sending?.catch(() => {});
+      await coordinator.close();
+    }
+  });
+
 test('the pentacle spins while the session closes', async () => {
   const { coordinator } = await unitFixture();
   assert.equal(coordinator.pentacle.active, false);

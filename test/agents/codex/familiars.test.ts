@@ -738,7 +738,7 @@ for (const [status, commandStatus, exitCode, later] of [
   ['completed', 'completed', 0, 'repeated'],
   ['failed', 'completed', 0, 'confirmed then conflicting'],
 ] as const)
-  test(`a familiar command with native status ${commandStatus} and exit ${exitCode} ${later} leaves a terminal result`, async () => {
+  test(`a familiar command with native status ${commandStatus} and exit ${exitCode}${later && ` then ${later}`} leaves a terminal result`, async () => {
     const root = await scratch('witch-review-exit-');
     const f = await reportedFixture(root);
 

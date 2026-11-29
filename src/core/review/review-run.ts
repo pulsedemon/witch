@@ -132,10 +132,7 @@ async function reviewTargets(
       };
 
     try {
-      const opened = await openReviewFile(path, roots, control, {
-        forReviewer: true,
-      });
-
+      const opened = await openReviewFile(path, roots, control);
       await opened.file.close();
     } catch (error) {
       if (!gone(error) && !(error instanceof ReviewInputError)) throw error;

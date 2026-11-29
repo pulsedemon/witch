@@ -138,7 +138,12 @@ export class ClaudeCommands {
         )
           this.end(
             entry,
-            status === 'killed' ? 'stopped' : status,
+            // a kill reported after the command ended contradicts its exit
+            status !== 'killed'
+              ? status
+              : entry.status === 'running'
+                ? 'stopped'
+                : 'failed',
             false,
             error,
           );
@@ -215,7 +220,7 @@ export class ClaudeCommands {
         for (const familiar of admitted(entry.familiars))
           familiar.end(
             'failed',
-            detail ?? 'Claude reported a failure for the plan review command.',
+            detail || 'Claude reported a failure for the plan review command.',
           );
 
       return;

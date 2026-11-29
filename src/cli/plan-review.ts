@@ -33,9 +33,7 @@ async function readInput(
   roots: readonly string[],
   control: string,
 ) {
-  const { file, size } = await openReviewFile(path, roots, control, {
-    forReviewer: true,
-  });
+  const { file, size } = await openReviewFile(path, roots, control);
 
   try {
     if (size > inputLimit)
