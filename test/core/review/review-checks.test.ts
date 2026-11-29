@@ -464,10 +464,58 @@ test('Escape releases a stalled staging directory creation and removes the late 
   );
 });
 
-test('Escape releases a stalled staging removal', async () => {
+for (const when of ['during', 'before'] as const)
+  test(`Escape releases a staging removal stalled ${when} it`, async () => {
+    const root = await scratch('witch-review-');
+    const abort = new AbortController();
+    let removing = false;
+
+    vi.mocked(rm).mockImplementationOnce(() => {
+      removing = true;
+
+      return new Promise(() => {});
+    });
+
+    // the removal deadline must run on the fake clock, so the wait polls on setImmediate
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+
+    try {
+      const staging = withTargetSnapshots(
+        root,
+        { 'target.md': '# Selected' },
+        async () => {
+          if (when === 'before') abort.abort();
+        },
+        abort.signal,
+      );
+
+      while (!removing) await new Promise((resolve) => setImmediate(resolve));
+
+      if (when === 'during') abort.abort();
+
+      const settled = staging.then(
+        () => 'resolved',
+        (error: unknown) => error,
+      );
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      const result = await Promise.race([settled, Promise.resolve('pending')]);
+      assert.notEqual(result, 'pending');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+test('Escape releases a stalled target copy', async () => {
   const root = await scratch('witch-review-');
   const abort = new AbortController();
-  vi.mocked(rm).mockImplementationOnce(() => new Promise(() => {}));
+  let copying = false;
+
+  vi.mocked(writeFile).mockImplementationOnce(() => {
+    copying = true;
+
+    return new Promise(() => {});
+  });
 
   const staging = withTargetSnapshots(
     root,
@@ -476,7 +524,7 @@ test('Escape releases a stalled staging removal', async () => {
     abort.signal,
   );
 
-  await until('the stalled removal', () => vi.mocked(rm).mock.calls.length > 0);
+  await until('the stalled copy', () => copying);
   abort.abort();
 
   await assert.rejects(within(staging, 3000, 'the staging'), {

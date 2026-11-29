@@ -4,6 +4,11 @@ import { mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
+import {
+  beforeDeadline,
+  NativeStopTimeout,
+  stopDeadline,
+} from '../../agents/shutdown.js';
 import { identify, sameIdentity } from '../../persistence/directories.js';
 import type { Identity } from '../../persistence/directories.js';
 import { openWithoutSymlinks } from '../../persistence/open-file.js';
@@ -274,7 +279,13 @@ export async function withTargetSnapshots<T>(
 
       if (!path) {
         path = join(staged, `target-${copies.size}.txt`);
-        await writeFile(path, text, { mode: 0o600, signal });
+        const copy = path;
+
+        await interruptibleRead(
+          () => writeFile(copy, text, { mode: 0o600, signal }),
+          signal,
+        );
+
         copies.set(text, path);
       }
 
@@ -287,11 +298,11 @@ export async function withTargetSnapshots<T>(
   } finally {
     const removing = rm(staged, { recursive: true, force: true });
 
-    // cancellation still cleans up, and an Escape during a stalled removal leaves it running
-    if (signal?.aborted) await removing;
-    else {
-      void removing.catch(() => {});
-      await interruptibleRead(() => removing, signal);
-    }
+    // cancellation still cleans up, but a stalled removal is left running after Escape or the stop deadline
+    if (signal?.aborted)
+      await beforeDeadline(removing, stopDeadline()).catch((error: unknown) => {
+        if (!(error instanceof NativeStopTimeout)) throw error;
+      });
+    else await interruptibleRead(() => removing, signal);
   }
 }

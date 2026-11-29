@@ -1,11 +1,20 @@
 #!/usr/bin/env node
-import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { closeSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import process from 'node:process';
 import { clearInterval, setInterval } from 'node:timers';
 import { spawn } from 'node:child_process';
 
 const mode = process.env.WITCH_FAMILIAR_FIXTURE;
+
+// the plan draft cannot arrive, and the native process stays up without output
+if (mode === 'claude-closed-input') {
+  // destroying process.stdin leaves file descriptor 0 open
+  closeSync(0);
+  setInterval(() => {}, 1000);
+  await new Promise(() => {});
+}
+
 const emit = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const session_id = 'native-review';
 

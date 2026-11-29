@@ -1121,72 +1121,67 @@ test('closing Witch fails when a reviewer outlives the stop deadline', async (t)
   assert.ok((await reviewing) instanceof NativeStopTimeout);
 });
 
-test('Escape ends a review whose control directory lookup stalls', async (t) => {
-  const h = await harness(t);
-  const control = h.coordination.familiarBinding().directory;
-  const held = Promise.withResolvers<string>();
-  let waiting = false;
-  const actual = files.realpath;
+type Harness = Awaited<ReturnType<typeof harness>>;
 
-  const lookup = vi.spyOn(files, 'realpath').mockImplementation(((
-    path: string,
-    ...rest: never[]
-  ) => {
-    if (path !== control) return actual(path, ...rest);
+for (const [stall, step, plan, blocks] of [
+  [
+    'control directory lookup',
+    'realpath',
+    undefined,
+    (h: Harness) => {
+      const control = h.coordination.familiarBinding().directory;
 
-    waiting = true;
+      return (path: string) => path === control;
+    },
+  ],
+  [
+    'mechanical check on a cited file',
+    'realpath',
+    'See [the notes](notes.md#notes).\n',
+    async (h: Harness) => {
+      await writeFile(join(h.cwd, 'notes.md'), '# Notes\n');
+      const cited = join(await files.realpath(h.cwd), 'notes.md');
 
-    return held.promise;
-  }) as typeof actual);
+      return (path: string) => path === cited;
+    },
+  ],
+  [
+    'brief write',
+    'writeFile',
+    undefined,
+    () => (path: string) => String(path).endsWith('-brief.md'),
+  ],
+] as const)
+  test(`Escape ends a review whose ${stall} stalls`, async (t) => {
+    const h = await harness(t, plan ? { plan } : {});
+    const blocked = await blocks(h);
+    const actual = files[step] as (...args: unknown[]) => unknown;
+    let waiting = false;
 
-  syncBuiltinESMExports();
+    const spy = vi.spyOn(files, step).mockImplementation(((
+      path: string,
+      ...rest: unknown[]
+    ) => {
+      if (!blocked(path)) return actual(path, ...rest);
 
-  try {
-    const reviewing = h.coordinator.review('plan.md');
-    await until('the stalled lookup', () => waiting, 500);
-    await h.coordinator.interrupt();
-    assert.equal(await within(reviewing, 3000, 'the review'), false);
-    assert.equal(h.rounds.length, 0);
-  } finally {
-    lookup.mockRestore();
+      waiting = true;
+
+      return new Promise(() => {});
+    }) as never);
+
     syncBuiltinESMExports();
-    held.resolve(control);
-  }
-});
 
-test('Escape ends a review whose mechanical check stalls on a cited file', async (t) => {
-  const h = await harness(t, { plan: 'See [the notes](notes.md#notes).\n' });
-  await writeFile(join(h.cwd, 'notes.md'), '# Notes\n');
-  const actual = files.realpath;
-  const cited = join(await actual(h.cwd), 'notes.md');
-  const held = Promise.withResolvers<string>();
-  let waiting = false;
-
-  const lookup = vi.spyOn(files, 'realpath').mockImplementation(((
-    path: string,
-    ...rest: never[]
-  ) => {
-    if (path !== cited) return actual(path, ...rest);
-
-    waiting = true;
-
-    return held.promise;
-  }) as typeof actual);
-
-  syncBuiltinESMExports();
-
-  try {
-    const reviewing = h.coordinator.review('plan.md');
-    await until('the stalled citation lookup', () => waiting, 500);
-    await h.coordinator.interrupt();
-    assert.equal(await within(reviewing, 3000, 'the review'), false);
-    assert.equal(h.rounds.length, 0);
-  } finally {
-    lookup.mockRestore();
-    syncBuiltinESMExports();
-    held.resolve(cited);
-  }
-});
+    try {
+      const reviewing = h.coordinator.review('plan.md');
+      await until(`the stalled ${stall}`, () => waiting, 500);
+      await h.coordinator.interrupt();
+      assert.equal(await within(reviewing, 3000, 'the review'), false);
+      assert.equal(h.rounds.length, 0);
+    } finally {
+      spy.mockRestore();
+      syncBuiltinESMExports();
+    }
+  });
 
 test('Escape ends a review whose mechanical check stalls opening a cited file', async (t) => {
   const h = await harness(t, { plan: 'See [the notes](notes.md#notes).\n' });

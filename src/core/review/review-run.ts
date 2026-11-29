@@ -438,15 +438,17 @@ async function runReview(
       directory,
       texts,
       async (snapshots) => {
-        await writeFile(
-          briefFile,
-          brief({
-            snapshots,
-            scope,
-            ...(scope === 'diff' && delta ? { diff: delta.diff } : {}),
-            known: reported,
-          }),
-          { signal },
+        const text = brief({
+          snapshots,
+          scope,
+          ...(scope === 'diff' && delta ? { diff: delta.diff } : {}),
+          known: reported,
+        });
+
+        // the signal does not release a filesystem call already in flight
+        await interruptibleRead(
+          () => writeFile(briefFile, text, { signal }),
+          signal,
         );
 
         await verifyDirectories();
