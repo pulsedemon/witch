@@ -403,7 +403,11 @@ async function control(run: ScenarioRun): Promise<void> {
   if (live) await probeStarted(2);
 
   await run.session.interrupt();
-  assert.equal((await interrupted).status, 'interrupted');
+  const stopped = await interrupted;
+  assert.equal(stopped.status, 'interrupted');
+
+  // Codex can attach a native error to an interrupted turn
+  if (run.adapter.id === 'claude') assert.equal(stopped.error, undefined);
 }
 
 async function spell(run: ScenarioRun): Promise<void> {
