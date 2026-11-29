@@ -95,6 +95,15 @@ for (const success of [true, false]) {
       const note = await f.note();
       await writeFile(join(f.workspace().root, note), 'unfinished hook note');
       assert.deepEqual(f.a.steers, []);
+      // the context resend is detached, so it can be offered before or after the queued prompt
+      const steered: [string, string][] = [];
+      const steer = native.session.steer.bind(native.session);
+
+      native.session.steer = async (prompt, options) => {
+        steered.push([prompt, native.session.info.model]);
+
+        return steer(prompt, options);
+      };
 
       if (success) native.options.onEvent({ type: 'compacted' });
 
@@ -107,14 +116,6 @@ for (const success of [true, false]) {
       assert.equal(await within(compact, 3000, 'busy compact'), success);
       assert.equal(await f.workspace().isDirty(), true);
       assert.equal(await f.memory.read('main', note), 'Use port 4567.');
-      const steered: [string, string][] = [];
-      const steer = native.session.steer.bind(native.session);
-
-      native.session.steer = async (prompt, options) => {
-        steered.push([prompt, native.session.info.model]);
-
-        return steer(prompt, options);
-      };
 
       if (success)
         await c.selectModel({ agent: 'a', id: 'a-big', effort: 'high' });
@@ -123,10 +124,11 @@ for (const success of [true, false]) {
       release();
       assert.equal(c.snapshot.commandsPending, false);
 
-      if (success) {
-        await until('new-model steering', () => f.a.steers.length === 1);
-        assert.deepEqual(steered, [['later under new model', 'a-big']]);
-      }
+      if (success)
+        await until(
+          'resend and new-model steering',
+          () => steered.length === 2,
+        );
 
       gate.open();
       await parent;
@@ -135,6 +137,17 @@ for (const success of [true, false]) {
       assert.equal(c.snapshot.phase, success ? 'idle' : 'recovery');
 
       if (success) {
+        assert.deepEqual(f.a.steers, ['later under new model']);
+        assert.equal(f.a.contextSteers.length, 1);
+        const [resend] = f.a.contextSteers;
+        assert.match(resend!, /^Witch context, sent again after/);
+        assert.equal(steered.length, 2);
+
+        assert.deepEqual(
+          steered.filter(([prompt]) => prompt !== resend),
+          [['later under new model', 'a-big']],
+        );
+
         assert.equal(record.sessions.a!.deliveredRevision, undefined);
         assert.equal(await f.memory.read('main', note), 'unfinished hook note');
       } else {
