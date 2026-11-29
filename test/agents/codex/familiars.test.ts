@@ -12,7 +12,7 @@ import {
   reviewDirectory,
 } from '../../../src/core/review/review-files.js';
 import { writeJson } from '../../../src/persistence/json.js';
-import { fixture } from '../../fixtures/codex-adapter.js';
+import { fixture, stopCommands } from '../../fixtures/codex-adapter.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { until, within } from '../../fixtures/within.js';
 
@@ -728,7 +728,7 @@ async function stageReviewReceipt(
   }
 }
 
-// a later record arrives in the same chunk, during receipt verification, or after the receipt is confirmed
+// a later record arrives in the same chunk, during receipt verification, after confirmation or after stop
 for (const [status, commandStatus, exitCode, later] of [
   ['completed', 'completed', 0, ''],
   ['failed', 'failed', 0, ''],
@@ -737,6 +737,7 @@ for (const [status, commandStatus, exitCode, later] of [
   ['failed', 'completed', 0, 'conflicting'],
   ['completed', 'completed', 0, 'repeated'],
   ['failed', 'completed', 0, 'confirmed then conflicting'],
+  ['failed', 'completed', 0, 'stopped then conflicting'],
 ] as const)
   test(`a familiar command with native status ${commandStatus} and exit ${exitCode}${later && ` then ${later}`} leaves a terminal result`, async () => {
     const root = await scratch('witch-review-exit-');
@@ -798,8 +799,11 @@ for (const [status, commandStatus, exitCode, later] of [
 
       assert.deepEqual(await terminateRequests(f.cwd), []);
 
-      if (later === 'confirmed then conflicting') {
+      if (later.endsWith('then conflicting')) {
         await until('the receipt', () => latest().status === 'completed');
+
+        if (later[0] === 's') stopCommands(f.session);
+
         await f.emit(completed('failed', 1));
       }
 

@@ -22,7 +22,12 @@ function message(text: string, phase: string | null, id = 'answer') {
 }
 
 function answered(): ReviewTurn {
-  const turn: ReviewTurn = { id: 'turn', reviewAnswers: new Map() };
+  const turn: ReviewTurn = {
+    id: 'turn',
+    reviewAnswers: new Map(),
+    reviewInitialModel: 'fallback-model',
+  };
+
   recordReviewAnswer(turn, message(findings, 'final_answer'));
 
   return turn;
@@ -34,25 +39,34 @@ const completed = (items: unknown[]) => ({
   items,
 });
 
-test('a repeated Codex message may not change the text or phase under its item ID', () => {
+for (const [change, repeat] of [
+  ['text', message('Follow-up.', 'final_answer')],
+  ['phase', message(findings, null)],
+] as const)
+  test(`a repeated Codex message may not change its ${change} under its item ID`, () => {
+    assert.throws(
+      () => recordReviewAnswer(answered(), repeat),
+      /changed a completed review message/,
+    );
+  });
+
+test('a repeated Codex answer keeps the model that sent it', () => {
   const turn = answered();
+  turn.reviewModels = new Map([['turn', 'requested-model']]);
   recordReviewAnswer(turn, message(findings, 'final_answer'));
-
-  assert.throws(
-    () => recordReviewAnswer(turn, message('Follow-up.', null)),
-    /changed a completed review message/,
-  );
+  assert.equal(turn.reviewAnswers?.get('turn')?.model, 'fallback-model');
 });
 
-test('a late blank Codex message may not clear the captured answer', () => {
-  const turn = answered();
-  checkLateReviewAnswer(turn, message('Later note.', 'commentary', 'note'));
-
-  assert.throws(
-    () => checkLateReviewAnswer(turn, message('  ', 'final_answer')),
-    /changed a completed review message/,
-  );
-});
+for (const [change, late] of [
+  ['clearing it', message('  ', 'final_answer')],
+  ['a new blank final answer', message('  ', 'final_answer', 'later')],
+] as const)
+  test(`a late Codex message may not replace the captured answer by ${change}`, () => {
+    const turn = answered();
+    checkLateReviewAnswer(turn, message(findings, 'final_answer'));
+    checkLateReviewAnswer(turn, message('Later note.', 'commentary', 'note'));
+    assert.throws(() => checkLateReviewAnswer(turn, late), /Codex changed/);
+  });
 
 test('a Codex completion must repeat the last summarized message', () => {
   const summary = {

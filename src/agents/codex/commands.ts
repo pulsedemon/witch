@@ -79,7 +79,8 @@ export class CodexCommands {
   ) {}
 
   receive(message: Notification): void {
-    if (this.stopped) return;
+    // after stop only exit records apply, to the ended plan reviews stop keeps
+    if (this.stopped && message.method !== 'item/completed') return;
 
     const { params, item } = message;
 
@@ -306,7 +307,7 @@ export class CodexCommands {
     this.stopped = true;
     this.finalizing = pendingFamiliarVerifications(this.entries.values());
 
-    for (const entry of this.entries.values()) {
+    for (const [key, entry] of this.entries) {
       const familiars = admitted(entry.familiars);
 
       for (const familiar of familiars) familiar.end('stopped');
@@ -316,9 +317,11 @@ export class CodexCommands {
           type: 'command',
           command: { ...entry.command, status: 'stopped' },
         });
-    }
 
-    this.entries.clear();
+      // an ended plan review stays until the stream closes, since a buffered record can still contradict its exit
+      if (!entry.done || !familiars.some(({ planReview }) => planReview))
+        this.entries.delete(key);
+    }
 
     return this.finalizing?.done;
   }

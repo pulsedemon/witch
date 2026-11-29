@@ -277,15 +277,73 @@ for (const [code, runId] of [
   });
 }
 
-for (const [when, status, error] of [
-  ['during verification', 'failed', 'The native task reported a failure.'],
-  ['during verification', 'failed', undefined],
-  ['during verification', 'failed', ''],
-  ['after confirmation', 'failed', 'The native task reported a failure.'],
-  ['during verification', 'killed', undefined],
-  ['after confirmation', 'killed', undefined],
+const nativeFailure = 'The native task reported a failure.';
+
+for (const [when, record, report] of [
+  [
+    'during verification',
+    {
+      subtype: 'task_updated',
+      patch: { status: 'failed', error: nativeFailure },
+    },
+    /The native task reported a failure/,
+  ],
+  [
+    'during verification',
+    { subtype: 'task_updated', patch: { status: 'failed' } },
+    /Claude reported a failure/,
+  ],
+  [
+    'during verification',
+    { subtype: 'task_updated', patch: { status: 'failed', error: '' } },
+    /Claude reported a failure/,
+  ],
+  [
+    'after confirmation',
+    {
+      subtype: 'task_updated',
+      patch: { status: 'failed', error: nativeFailure },
+    },
+    /The native task reported a failure/,
+  ],
+  [
+    'during verification',
+    { subtype: 'task_updated', patch: { status: 'killed' } },
+    /Claude reported a failure/,
+  ],
+  [
+    'after confirmation',
+    { subtype: 'task_updated', patch: { status: 'killed' } },
+    /Claude reported a failure/,
+  ],
+  [
+    'after confirmation',
+    {
+      subtype: 'task_notification',
+      status: 'stopped',
+      summary: 'Background command "review" was stopped',
+    },
+    /was stopped/,
+  ],
+  [
+    'during verification',
+    {
+      subtype: 'task_notification',
+      status: 'completed',
+      summary: 'Background command "review" completed (exit code 1)',
+    },
+    /exit code 1/,
+  ],
+  [
+    'after stop',
+    {
+      subtype: 'task_updated',
+      patch: { status: 'failed', error: nativeFailure },
+    },
+    /The native task reported a failure/,
+  ],
 ] as const)
-  test(`a native ${status} update ${when} with error ${JSON.stringify(error)} fails the plan review receipt`, async () => {
+  test(`${JSON.stringify(record)} ${when} fails the plan review receipt`, async () => {
     const root = await scratch('witch-review-exit-');
     const f = commands(root);
     f.start('review', '2');
@@ -295,13 +353,13 @@ for (const [when, status, error] of [
       'familiar-registered',
     );
 
-    const report = JSON.stringify(completedReceipt);
+    const receipt = JSON.stringify(completedReceipt);
     const path = join(root, 'receipt.json');
     const file = await open(path, 'wx');
 
     try {
-      await file.writeFile(report);
-      await f.update(0, 'completed', report, await receiptFile(path, file));
+      await file.writeFile(receipt);
+      await f.update(0, 'completed', receipt, await receiptFile(path, file));
     } finally {
       await file.close();
     }
@@ -316,24 +374,14 @@ for (const [when, status, error] of [
 
     const row = () => f.familiars().at(-1)!.status;
 
-    if (when === 'after confirmation')
+    if (when !== 'during verification')
       await until('the confirmed receipt', () => row() === 'completed');
 
-    f.emit({
-      subtype: 'task_updated',
-      task_id: 'review',
-      run_id: '2',
-      patch: { status, ...(error !== undefined && { error }) },
-    });
+    if (when === 'after stop') await f.owner.stop();
 
+    f.emit({ task_id: 'review', run_id: '2', ...record });
     await until('the failed receipt', () => row() === 'failed');
-
-    assert.match(
-      f.familiars().at(-1)!.report!,
-      error
-        ? /The native task reported a failure/
-        : /Claude reported a failure/,
-    );
+    assert.match(f.familiars().at(-1)!.report!, report);
   });
 
 test('the first native Claude failure adds details to an already failed wrapper report', async () => {

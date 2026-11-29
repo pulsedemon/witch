@@ -105,7 +105,7 @@ const answerPhase = z
   .enum(['commentary', 'partial_answer', 'final_answer'])
   .nullish();
 
-/** Codex summarizes a completed turn with nothing or with its last final or unphased nonblank message, as sent. */
+/** Codex summarizes a completed turn with its last final or unphased nonblank message as sent, or with nothing when it sent none. */
 const summaryItems = z
   .array(
     z.object({
@@ -221,14 +221,19 @@ function summarizes({ text, phase }: ReviewMessage) {
   return (phase === 'final_answer' || phase == null) && !!text.trim();
 }
 
+/** a new message's record, or undefined for a repeat, which must match its record and changes nothing. */
 function recordMessage(turn: ReviewTurn, message: ReviewMessage) {
   const { id, text, phase } = message;
-  const recorded = { id, text, phase: phase ?? null };
   const earlier = turn.completedMessages?.get(id);
 
-  if (earlier && !sameMessage(earlier, message))
-    throw new Error('Codex changed a completed review message.');
+  if (earlier) {
+    if (!sameMessage(earlier, message))
+      throw new Error('Codex changed a completed review message.');
 
+    return;
+  }
+
+  const recorded = { id, text, phase: phase ?? null };
   (turn.completedMessages ??= new Map()).set(id, recorded);
 
   return recorded;
@@ -237,6 +242,8 @@ function recordMessage(turn: ReviewTurn, message: ReviewMessage) {
 export function recordReviewAnswer(turn: ReviewTurn, message: ReviewMessage) {
   const { text, phase, turnId } = message;
   const recorded = recordMessage(turn, message);
+
+  if (!recorded) return;
 
   if (summarizes(message)) (turn.summaries ??= new Map()).set(turnId, recorded);
 
@@ -248,16 +255,14 @@ export function recordReviewAnswer(turn: ReviewTurn, message: ReviewMessage) {
     });
 }
 
-/** a completed review's answer cannot change afterward, though Codex may repeat it. */
+/** after completion Codex may only repeat a message, so a new final or summarized one contradicts the answer. */
 export function checkLateReviewAnswer(
   turn: ReviewTurn,
   message: ReviewMessage,
 ): void {
-  recordMessage(turn, message);
-
   if (
-    summarizes(message) &&
-    !sameMessage(turn.summaries?.get(message.turnId), message)
+    recordMessage(turn, message) &&
+    (summarizes(message) || message.phase === 'final_answer')
   )
     throw new Error(
       'Codex changed the answer of an already completed review turn.',

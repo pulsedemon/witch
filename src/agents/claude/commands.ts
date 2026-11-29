@@ -59,10 +59,14 @@ export class ClaudeCommands {
   ) {}
 
   receive(message: SDKMessage): void {
+    if (message.type !== 'system' || message.session_id !== this.session())
+      return;
+
+    // after stop only task records apply, to the ended plan reviews stop keeps
     if (
-      this.stopped ||
-      message.type !== 'system' ||
-      message.session_id !== this.session()
+      this.stopped &&
+      message.subtype !== 'task_updated' &&
+      message.subtype !== 'task_notification'
     )
       return;
 
@@ -111,13 +115,20 @@ export class ClaudeCommands {
       if (!entry || this.late(entry, message.run_id)) return;
 
       if (message.subtype === 'task_notification') {
+        const zeroExit =
+          !!message.run_id &&
+          message.run_id === entry.run &&
+          message.summary ===
+            `Background command "${entry.description}" completed (exit code 0)`;
+
         this.end(
           entry,
-          message.status,
-          !!message.run_id &&
-            message.run_id === entry.run &&
-            message.summary ===
-              `Background command "${entry.description}" completed (exit code 0)`,
+          // a later notification that does not confirm the zero exit contradicts it
+          entry.status !== 'running' &&
+            !(message.status === 'completed' && zeroExit)
+            ? 'failed'
+            : message.status,
+          zeroExit,
           message.summary,
         );
       } else {
@@ -354,9 +365,19 @@ export class ClaudeCommands {
     this.stopped = true;
     this.finalizing = pendingFamiliarVerifications(this.entries.values());
 
+    const reviews = new Set(
+      [...this.entries.values()].filter(
+        ({ status, familiars }) =>
+          status !== 'running' &&
+          admitted(familiars).some(({ planReview }) => planReview),
+      ),
+    );
+
     for (const entry of this.entries.values()) this.end(entry, 'stopped');
 
-    this.entries.clear();
+    // an ended plan review stays until the stream closes, since a buffered record can still contradict its exit
+    for (const [id, entry] of this.entries)
+      if (!reviews.has(entry)) this.entries.delete(id);
 
     return this.finalizing?.done;
   }
