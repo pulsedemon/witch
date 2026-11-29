@@ -13,12 +13,22 @@ export interface ReviewTurn {
   >;
   reviewModels?: Map<string, string>;
   reviewInitialModel?: string;
+  /** the last message per turn that Codex repeats in its completion summary. */
+  summaries?: Map<string, SummaryMessage>;
 }
+
+interface SummaryMessage {
+  id: string;
+  text: string;
+  phase: 'final_answer' | null;
+}
+
+const dispatchDeadlineMs = 120_000;
 
 /** a read-only review fails when Codex leaves its dispatch unacknowledged this long. */
 export const reviewDispatchDeadline = {
-  milliseconds: 120_000,
-  message: 'Codex did not acknowledge the review turn within 120 seconds.',
+  milliseconds: dispatchDeadlineMs,
+  message: `Codex did not acknowledge the review turn within ${dispatchDeadlineMs / 1000} seconds.`,
 };
 
 const reviewTurn = z.object({
@@ -93,44 +103,41 @@ const answerPhase = z
   .enum(['commentary', 'partial_answer', 'final_answer'])
   .nullish();
 
-const summaryItems = z.array(
-  z.union([
+/** Codex summarizes a completed turn with nothing or with its last final or unphased nonblank message, as sent. */
+const summaryItems = z
+  .array(
     z.object({
       type: z.literal('agentMessage'),
+      id: z.string(),
       text: z.string(),
       phase: answerPhase,
     }),
-    z.object({ type: z.string().refine((type) => type !== 'agentMessage') }),
-  ]),
-);
+  )
+  .max(1);
 
-/**
- * Codex's completion summary repeats the turn's last unphased or final answer. a summarized final answer, or an
- * unphased one when Witch kept no explicit answer, must match the captured answer; Witch keeps an explicit answer
- * over a later unphased message.
- */
-function checkReviewSummary(
-  items: unknown,
-  captured?: { text: string; explicit: boolean },
-): void {
+function checkReviewSummary(items: unknown, expected?: SummaryMessage): void {
   const parsed = summaryItems.safeParse(items);
 
   if (!parsed.success)
     throw new Error('Witch could not read Codex’s completion summary.');
 
-  const summary = parsed.data
-    .flatMap((item) => ('text' in item ? [item] : []))
-    .at(-1);
+  const [summary] = parsed.data;
 
-  if (
-    summary &&
-    captured &&
-    (summary.phase === 'final_answer' || !captured.explicit) &&
-    summary.text !== captured.text
-  )
+  if (summary && !sameSummary(expected, summary))
     throw new Error(
       'Codex completed the review with a different final answer than it sent.',
     );
+}
+
+function sameSummary(
+  expected: SummaryMessage | undefined,
+  { id, text, phase }: { id: string; text: string; phase?: string | null },
+) {
+  return (
+    expected?.id === id &&
+    expected.text === text &&
+    expected.phase === (phase ?? null)
+  );
 }
 
 /** Codex retries an error only when it says so; a final one fails the turn, so a review that still completes contradicts it. */
@@ -191,7 +198,7 @@ export function readReviewMessage(
   const turn = messageTurn.safeParse(data);
 
   return id && message.success && turn.success
-    ? { ...message.data, ...turn.data }
+    ? { id, ...message.data, ...turn.data }
     : undefined;
 }
 
@@ -207,8 +214,20 @@ function answers(turn: ReviewTurn, { text, phase, turnId }: ReviewMessage) {
   );
 }
 
+/** the message Codex would repeat in its summary: the last final or unphased one with text. */
+function summarizes({ text, phase }: ReviewMessage) {
+  return (phase === 'final_answer' || phase == null) && !!text.trim();
+}
+
 export function recordReviewAnswer(turn: ReviewTurn, message: ReviewMessage) {
-  const { text, phase, turnId } = message;
+  const { id, text, phase, turnId } = message;
+
+  if (summarizes(message))
+    (turn.summaries ??= new Map()).set(turnId, {
+      id,
+      text,
+      phase: phase ?? null,
+    });
 
   if (answers(turn, message))
     turn.reviewAnswers?.set(turnId, {
@@ -224,15 +243,15 @@ export function checkLateReviewAnswer(
   message: ReviewMessage,
 ): void {
   if (
-    answers(turn, message) &&
-    message.text !== turn.reviewAnswers?.get(message.turnId)?.text
+    summarizes(message) &&
+    !sameSummary(turn.summaries?.get(message.turnId), message)
   )
     throw new Error(
       'Codex changed the answer of an already completed review turn.',
     );
 }
 
-/** a completed review returns its answer only when its start, answer and completion name the dispatched turn. */
+/** a completed review returns its captured answer once Codex reported starting the dispatched turn; reviewCompletes matched its completion. */
 export function reviewTurnResult(
   turn: ReviewTurn,
   result: TurnResult,
@@ -256,7 +275,7 @@ export function reviewTurnResult(
   );
 }
 
-/** whether a completion ends the dispatched review turn, which Witch must already know; a later completion of the reviewed turn must still agree with its answer. */
+/** whether a completion ends the review turn, which Witch must already know, and agrees with the turn's last answer. */
 export function reviewCompletes(
   turn: ReviewTurn,
   completed: Record<string, unknown>,
@@ -269,7 +288,7 @@ export function reviewCompletes(
   if (completed.id !== turn.id) return false;
 
   if (completed.status === 'completed')
-    checkReviewSummary(completed.items, turn.reviewAnswers?.get(turn.id));
+    checkReviewSummary(completed.items, turn.summaries?.get(turn.id));
 
   return true;
 }

@@ -211,9 +211,12 @@ export class ClaudeCommands {
     detail?: string,
   ): void {
     if (entry.status !== 'running') {
-      if (status === 'failed' && detail)
+      if (status === 'failed')
         for (const familiar of admitted(entry.familiars))
-          familiar.end('failed', detail);
+          familiar.end(
+            'failed',
+            detail ?? 'Claude reported a failure for the plan review command.',
+          );
 
       return;
     }

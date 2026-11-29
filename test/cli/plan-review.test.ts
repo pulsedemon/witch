@@ -188,7 +188,10 @@ type Fault =
   | 'explicit-then-legacy-summary'
   | 'string-retry'
   | 'late-summary'
-  | 'late-answer';
+  | 'late-answer'
+  | 'extra-summary-item'
+  | 'reused-summary-id'
+  | 'retry-then-completion';
 
 async function stageInputs(
   root: string,
@@ -1165,6 +1168,8 @@ for (const [fault, reason] of [
     /completed a turn before identifying the dispatched review turn/,
   ],
   ['malformed-summary', /could not read Codex’s completion summary/],
+  ['extra-summary-item', /could not read Codex’s completion summary/],
+  ['reused-summary-id', /different final answer than it sent/],
   ['string-retry', /did not say whether it retries the review error/],
   ['late-summary', /different final answer than it sent/],
   ['late-answer', /changed the answer of an already completed review turn/],
@@ -1291,6 +1296,7 @@ for (const fault of [
   'chunked-older-completion',
   'summary-match',
   'explicit-then-legacy-summary',
+  'retry-then-completion',
 ] as const) {
   test(`${fault} retains the completed Codex answer and its model`, async (t) => {
     const { outcome } = await launch(t, 'codex', fault);

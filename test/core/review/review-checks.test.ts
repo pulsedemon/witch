@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import {
   chmod,
   access,
+  link,
   mkdir,
   open,
   readFile,
@@ -891,6 +892,19 @@ test('line anchor past the end fails, and so does a citation', async () => {
       '1: src/a.ts:9 is past the end of src/a.ts (4 lines)',
       '1: src/a.ts:99 is past the end of src/a.ts (4 lines)',
     ],
+  );
+});
+
+test('a citation of a hard-linked file is still checked', async () => {
+  const root = await scratch('witch-review-checks-');
+  await mkdir(join(root, 'src'));
+  await writeFile(join(root, 'plan.md'), '`src/a.ts:99`\n');
+  await writeFile(join(root, 'src/a.ts'), a);
+  await link(join(root, 'src/a.ts'), join(root, 'copy.ts'));
+
+  assert.deepEqual(
+    (await checkFiles(root, ['plan.md'])).map(({ message }) => message),
+    ['src/a.ts:99 is past the end of src/a.ts (4 lines)'],
   );
 });
 

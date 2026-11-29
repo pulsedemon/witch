@@ -225,16 +225,22 @@ export class FamiliarRun {
     this.endedAt ??= performance.now();
     this.requests.resolveAll();
 
-    if (status === 'failed' && failure) this.exitFailure ??= failure;
+    if (status === 'failed' && failure) {
+      this.exitFailure ??= failure;
 
-    // a failure reported after the zero exit contradicts the receipt being verified
-    if (status === 'failed' && this.cancelVerification) {
-      this.cancelVerification(
-        failure ??
-          'The plan review command reported a failure after its zero exit.',
-      );
+      // a failure after the zero exit contradicts the receipt being verified or already confirmed
+      if (this.cancelVerification) {
+        this.cancelVerification(failure);
 
-      return;
+        return;
+      }
+
+      if (this.planReview && this.subagent.status === 'completed') {
+        this.subagent = { ...this.subagent, status: 'failed', report: failure };
+        this.emit({ type: 'subagent', subagent: this.subagent });
+
+        return;
+      }
     }
 
     if (this.progressClosed || this.subagent.status !== 'running') {

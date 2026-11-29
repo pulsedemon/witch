@@ -1178,6 +1178,33 @@ test('Escape ends a review whose mechanical check stalls on a cited file', async
   }
 });
 
+test('Escape ends a review whose mechanical check stalls opening a cited file', async (t) => {
+  const h = await harness(t, { plan: 'See [the notes](notes.md#notes).\n' });
+  await writeFile(join(h.cwd, 'notes.md'), '# Notes\n');
+  let waiting = false;
+  // the harness already spies on open, so this wraps its implementation
+  const opening = vi.spyOn(files, 'open');
+  const actual = opening.getMockImplementation()!;
+
+  opening.mockImplementation(((path: string, ...rest: never[]) => {
+    if (!String(path).endsWith('/notes.md')) return actual(path, ...rest);
+
+    waiting = true;
+
+    return new Promise<never>(() => {});
+  }) as typeof actual);
+
+  try {
+    const reviewing = h.coordinator.review('plan.md');
+    await until('the stalled citation open', () => waiting, 500);
+    await h.coordinator.interrupt();
+    assert.equal(await within(reviewing, 3000, 'the review'), false);
+    assert.equal(h.rounds.length, 0);
+  } finally {
+    opening.mockImplementation(actual);
+  }
+});
+
 test('Escape during routing launches no reviewer', async (t) => {
   const h = await harness(t);
   const held = Promise.withResolvers<void>();

@@ -728,14 +728,17 @@ async function stageReviewReceipt(
   }
 }
 
-for (const [status, commandStatus, exitCode, conflict] of [
-  ['completed', 'completed', 0, false],
-  ['failed', 'failed', 0, false],
-  ['failed', 'failed', 1, false],
-  ['failed', 'completed', null, false],
-  ['failed', 'completed', 0, true],
+// a later record arrives in the same chunk, during receipt verification, or after the receipt is confirmed
+for (const [status, commandStatus, exitCode, later] of [
+  ['completed', 'completed', 0, ''],
+  ['failed', 'failed', 0, ''],
+  ['failed', 'failed', 1, ''],
+  ['failed', 'completed', null, ''],
+  ['failed', 'completed', 0, 'conflicting'],
+  ['completed', 'completed', 0, 'repeated'],
+  ['failed', 'completed', 0, 'confirmed then conflicting'],
 ] as const)
-  test(`a familiar command with native status ${commandStatus} and exit ${exitCode}${conflict ? ' then a failed exit' : ''} leaves a terminal result`, async () => {
+  test(`a familiar command with native status ${commandStatus} and exit ${exitCode} ${later} leaves a terminal result`, async () => {
     const root = await scratch('witch-review-exit-');
     const f = await reportedFixture(root);
 
@@ -751,46 +754,38 @@ for (const [status, commandStatus, exitCode, conflict] of [
       );
 
       const { report } = await stageReviewReceipt(f, root);
-      assert.equal(f.familiarEvents().at(-1)!.status, 'running');
+      const latest = () => f.familiarEvents().at(-1)!;
+      assert.equal(latest().status, 'running');
       const other = { ...f.item, id: 'other-command' };
+
+      const completed = (
+        status: string,
+        exitCode: number | null,
+        item = f.item,
+        params = {},
+      ) => ({
+        method: 'item/completed',
+        params: { ...f.params, ...params, item: { ...item, status, exitCode } },
+      });
 
       await f.emit(
         { method: 'item/started', params: { ...f.params, item: other } },
-        {
-          method: 'item/completed',
-          params: {
-            ...f.params,
-            item: { ...other, status: 'completed', exitCode: 0 },
-          },
-        },
+        completed('completed', 0, other),
       );
 
-      assert.equal(f.familiarEvents().at(-1)!.status, 'running');
+      assert.equal(latest().status, 'running');
 
       for (const turnId of ['another-turn', undefined]) {
-        await f.emit({
-          method: 'item/completed',
-          params: {
-            ...f.params,
-            turnId,
-            item: { ...f.item, status: 'completed', exitCode: 0 },
-          },
-        });
-
-        assert.equal(f.familiarEvents().at(-1)!.status, 'running');
+        await f.emit(completed('completed', 0, f.item, { turnId }));
+        assert.equal(latest().status, 'running');
       }
 
       if (exitCode === null) await f.list(1);
 
-      const completed = (status: string, exitCode: number | null) => ({
-        method: 'item/completed',
-        params: { ...f.params, item: { ...f.item, status, exitCode } },
-      });
-
-      // a conflicting record in the same chunk arrives while the receipt is verified
       await f.emit(
         completed(commandStatus, exitCode),
-        ...(conflict ? [completed('failed', 1)] : []),
+        ...(later === 'conflicting' ? [completed('failed', 1)] : []),
+        ...(later === 'repeated' ? [completed('completed', 0)] : []),
       );
 
       // a model read follows any cleanup request the completion sent, so the fixture has recorded it
@@ -803,16 +798,21 @@ for (const [status, commandStatus, exitCode, conflict] of [
 
       assert.deepEqual(await terminateRequests(f.cwd), []);
 
+      if (later === 'confirmed then conflicting') {
+        await until('the receipt', () => latest().status === 'completed');
+        await f.emit(completed('failed', 1));
+      }
+
       await until(
         'the carrying command result',
-        () => f.familiarEvents().at(-1)!.status === status,
+        () => latest().status === status,
       );
 
       assert.equal(
-        f.familiarEvents().at(-1)!.report,
+        latest().report,
         status === 'completed'
           ? report
-          : conflict
+          : later
             ? 'Codex reported a conflicting exit for the plan review command.'
             : exitCode === 1
               ? 'The plan review command exited with code 1.'

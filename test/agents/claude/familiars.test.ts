@@ -277,46 +277,61 @@ for (const [code, runId] of [
   });
 }
 
-test('a native failure after the zero exit fails the receipt being verified', async () => {
-  const root = await scratch('witch-review-exit-');
-  const f = commands(root);
-  f.start('review', '2');
-  assert.equal((await f.register('claude', true)).kind, 'familiar-registered');
-  const report = JSON.stringify(completedReceipt);
-  const path = join(root, 'receipt.json');
-  const file = await open(path, 'wx');
+for (const [when, error] of [
+  ['during verification', 'The native task reported a failure.'],
+  ['during verification', undefined],
+  ['after confirmation', 'The native task reported a failure.'],
+] as const)
+  test(`a native failure ${when} ${error ? 'with' : 'without'} text fails the plan review receipt`, async () => {
+    const root = await scratch('witch-review-exit-');
+    const f = commands(root);
+    f.start('review', '2');
 
-  try {
-    await file.writeFile(report);
-    await f.update(0, 'completed', report, await receiptFile(path, file));
-  } finally {
-    await file.close();
-  }
+    assert.equal(
+      (await f.register('claude', true)).kind,
+      'familiar-registered',
+    );
 
-  f.emit({
-    subtype: 'task_notification',
-    task_id: 'review',
-    run_id: '2',
-    status: 'completed',
-    summary: 'Background command "review" completed (exit code 0)',
+    const report = JSON.stringify(completedReceipt);
+    const path = join(root, 'receipt.json');
+    const file = await open(path, 'wx');
+
+    try {
+      await file.writeFile(report);
+      await f.update(0, 'completed', report, await receiptFile(path, file));
+    } finally {
+      await file.close();
+    }
+
+    f.emit({
+      subtype: 'task_notification',
+      task_id: 'review',
+      run_id: '2',
+      status: 'completed',
+      summary: 'Background command "review" completed (exit code 0)',
+    });
+
+    const status = () => f.familiars().at(-1)!.status;
+
+    if (when === 'after confirmation')
+      await until('the confirmed receipt', () => status() === 'completed');
+
+    f.emit({
+      subtype: 'task_updated',
+      task_id: 'review',
+      run_id: '2',
+      patch: { status: 'failed', ...(error && { error }) },
+    });
+
+    await until('the failed receipt', () => status() === 'failed');
+
+    assert.match(
+      f.familiars().at(-1)!.report!,
+      error
+        ? /The native task reported a failure/
+        : /Claude reported a failure/,
+    );
   });
-
-  f.emit({
-    subtype: 'task_updated',
-    task_id: 'review',
-    run_id: '2',
-    patch: { status: 'failed', error: 'The native task reported a failure.' },
-  });
-
-  await until(
-    'the failed verification',
-    () => f.familiars().at(-1)!.status !== 'running',
-  );
-
-  const result = f.familiars().at(-1)!;
-  assert.equal(result.status, 'failed');
-  assert.match(result.report!, /The native task reported a failure/);
-});
 
 test('the first native Claude failure adds details to an already failed wrapper report', async () => {
   const f = commands(await scratch('witch-review-exit-'));

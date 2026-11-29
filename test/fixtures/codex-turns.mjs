@@ -130,15 +130,29 @@ export function reviewEnvelope(mode, threadId) {
 
 /** the completion summary each mode sends after the review answer. */
 const summaries = {
-  'summary-match': (text) => summary(text, 'final_answer'),
-  'summary-mismatch': () => summary('A different answer.', 'final_answer'),
-  'malformed-summary': () => ({ type: 'agentMessage', phase: 'final_answer' }),
-  'explicit-then-legacy-summary': () => summary('Follow-up.', null),
+  'summary-match': (text) => [summary(text, 'final_answer')],
+  'summary-mismatch': () => [summary('A different answer.', 'final_answer')],
+  'malformed-summary': () => [{ type: 'agentMessage', phase: 'final_answer' }],
+  'explicit-then-legacy-summary': () => [
+    summary('Follow-up.', null, 'later-legacy'),
+  ],
+  'reused-summary-id': () => [summary('Follow-up.', null)],
+  'extra-summary-item': (text) => [
+    summary(text, 'final_answer'),
+    summary(text, 'final_answer'),
+  ],
 };
 
-function summary(text, phase) {
-  return { type: 'agentMessage', id: 'review-report', text, phase };
+function summary(text, phase, id = 'review-report') {
+  return { type: 'agentMessage', id, text, phase };
 }
+
+/** the retry flag on the error each mode sends before completion. */
+const retries = {
+  'error-before-completion': false,
+  'string-retry': 'false',
+  'retry-then-completion': true,
+};
 
 /** a plan review's answer and completion, with the fault its mode names. */
 export function reviewAnswer(context) {
@@ -283,16 +297,16 @@ export function reviewAnswer(context) {
         id: 'turn-1',
         status: 'completed',
         error: null,
-        items: [summaries[mode](text)],
+        items: summaries[mode](text),
       },
     });
   else {
-    if (mode === 'error-before-completion' || mode === 'string-retry')
+    if (Object.hasOwn(retries, mode))
       notify('error', {
         threadId: 'native-thread',
         turnId: 'turn-1',
         error: { message: 'Native final error.' },
-        willRetry: mode === 'string-retry' ? 'false' : false,
+        willRetry: retries[mode],
       });
 
     finish('completed');

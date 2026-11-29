@@ -83,11 +83,15 @@ async function reviewPath(
   return resolved;
 }
 
-/** canonical roots admit only regular files, even if a link is replaced before open. */
+/**
+ * canonical roots admit only regular files, even if a link is replaced before open. a file whose bytes reach a
+ * reviewer must have no other name, which could be inside Witch control.
+ */
 export async function openReviewFile(
   path: string,
   roots: readonly string[],
   control?: string,
+  { forReviewer = false } = {},
 ) {
   const resolved = await reviewPath(path, roots, control);
 
@@ -105,8 +109,7 @@ export async function openReviewFile(
     if (!opened.isFile())
       throw new ReviewInputError(`Review input is not a regular file: ${path}`);
 
-    // another name for the same file could be inside Witch control
-    if (opened.nlink > 1)
+    if (forReviewer && opened.nlink > 1)
       throw new ReviewInputError(`Review input has another hard link: ${path}`);
 
     return { file, size: opened.size, path: resolved };
@@ -212,7 +215,10 @@ export async function snapshotTargets(
 
   for (const name of files) {
     signal?.throwIfAborted();
-    const opened = await openReviewFile(resolve(cwd, name), roots, control);
+
+    const opened = await openReviewFile(resolve(cwd, name), roots, control, {
+      forReviewer: true,
+    });
 
     try {
       let text = canonical.get(opened.path);
