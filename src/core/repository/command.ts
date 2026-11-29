@@ -3,7 +3,12 @@ import type { ExecFileException, ExecFileOptions } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
-import { running, signalGroup } from '../../agents/shutdown.js';
+import {
+  NativeStopTimeout,
+  running,
+  signalGroup,
+  stopOptions,
+} from '../../agents/shutdown.js';
 import { ps } from '../../persistence/process.js';
 import type { Run } from './repository.js';
 
@@ -122,42 +127,63 @@ async function cancellable(
   };
 
   child.once('exit', exited);
+  const overdue = Promise.withResolvers<never>();
+  let overdueTimer: ReturnType<typeof setTimeout> | undefined;
+
+  // a stop that carries a deadline gets the command's cleanup result or a timeout by then
+  const expire = () => {
+    const deadline = stopOptions(signal)?.deadline;
+
+    if (deadline !== undefined)
+      overdueTimer = setTimeout(
+        () => overdue.reject(new NativeStopTimeout()),
+        Math.max(0, deadline - performance.now()),
+      );
+  };
+
+  signal.addEventListener('abort', expire, { once: true });
 
   try {
-    const result = await new Promise<{
-      code: number | null;
-      signal: NodeJS.Signals | null;
-    }>((resolve) => {
-      child.once('error', (error) => {
-        failure = error;
+    const settling = (async () => {
+      const closed = await new Promise<{
+        code: number | null;
+        signal: NodeJS.Signals | null;
+      }>((resolve) => {
+        child.once('error', (error) => {
+          failure = error;
+        });
+
+        child.once('close', (code, signal) => resolve({ code, signal }));
       });
 
-      child.once('close', (code, signal) => resolve({ code, signal }));
-    });
+      if (stopped) {
+        const deadline = Date.now() + 3000;
 
-    if (stopped) {
-      const deadline = Date.now() + 3000;
+        // the watch can forget the group during any of these waits
+        const members = async () =>
+          group !== undefined &&
+          // bounds a hung listing; a slow one under load must not fail the stop
+          (await ps('pgid=,stat=', undefined, { timeout: 10_000 })).some(
+            (line) => {
+              const [id, state] = line.trim().split(/\s+/);
 
-      // the watch can forget the group during any of these waits
-      const members = async () =>
-        group !== undefined &&
-        // bounds a hung listing; a slow one under load must not fail the stop
-        (await ps('pgid=,stat=', undefined, { timeout: 10_000 })).some(
-          (line) => {
-            const [id, state] = line.trim().split(/\s+/);
+              return Number(id) === group && !state?.startsWith('Z');
+            },
+          );
 
-            return Number(id) === group && !state?.startsWith('Z');
-          },
-        );
+        while (await members()) {
+          if (Date.now() >= deadline)
+            throw new Error(`Command process group ${group} did not stop`);
 
-      while (await members()) {
-        if (Date.now() >= deadline)
-          throw new Error(`Command process group ${group} did not stop`);
-
-        await delay(20);
+          await delay(20);
+        }
       }
-    }
 
+      return closed;
+    })();
+
+    settling.catch(() => {});
+    const result = await Promise.race([settling, overdue.promise]);
     signal.throwIfAborted();
 
     if (failure) throw Object.assign(failure, output);
@@ -177,8 +203,10 @@ async function cancellable(
     return output;
   } finally {
     clearTimeout(timer);
+    clearTimeout(overdueTimer);
     clearInterval(watch);
     signal.removeEventListener('abort', interrupt);
+    signal.removeEventListener('abort', expire);
     child.off('exit', exited);
   }
 }

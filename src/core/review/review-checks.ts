@@ -905,7 +905,7 @@ async function show(
 
     return { text: stdout };
   } catch (error) {
-    // after Escape the rejection is the stop itself or a Git process group that failed to stop
+    // after Escape the caller gets the raw rejection, so a Git process group that failed to stop stays visible
     if (signal?.aborted) throw error;
 
     const { code, killed, stderr } = error as {

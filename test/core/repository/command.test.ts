@@ -4,6 +4,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test, vi } from 'vitest';
+import { NativeStop, NativeStopTimeout } from '../../../src/agents/shutdown.js';
 import { runCommand } from '../../../src/core/repository/command.js';
 import { ps } from '../../../src/persistence/process.js';
 import type * as Process from '../../../src/persistence/process.js';
@@ -280,7 +281,7 @@ async function left(
     cwd,
     run,
     pid,
-    abort: () => controller.abort(),
+    abort: (reason?: unknown) => controller.abort(reason),
     /** the signals sent to the command's group, each with its answer. */
     signals: () =>
       sent
@@ -424,6 +425,28 @@ test('a stopped command waits out a slow listing of its group', async () => {
 
     assert.equal(listings, 1);
     assert.equal(await running(member), false);
+  } finally {
+    vi.mocked(ps).mockImplementation(actual.ps);
+    await command.close();
+  }
+});
+
+test("a stopped command fails at the caller's stop deadline while its group listing hangs", async () => {
+  const command = await left(unreaped());
+
+  vi.mocked(ps).mockImplementation(async (format, pids, options) =>
+    format === 'pgid=,stat=' && !pids
+      ? new Promise<never>(() => {})
+      : actual.ps(format, pids, options),
+  );
+
+  try {
+    command.abort(new NativeStop({ deadline: performance.now() + 500 }));
+
+    await assert.rejects(
+      within(command.run, 3000, 'the stopped command'),
+      NativeStopTimeout,
+    );
   } finally {
     vi.mocked(ps).mockImplementation(actual.ps);
     await command.close();

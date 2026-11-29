@@ -254,7 +254,7 @@ async function runReview(
     ...(model ? { of: { runtime: conversation.agent, model } } : {}),
   };
 
-  const directory = await mkdtemp(join(tmpdir(), 'review-'));
+  const directory = await bounded(() => mkdtemp(join(tmpdir(), 'review-')));
   const run = randomBytes(4).toString('hex');
 
   const verifyDirectories = async () => {

@@ -1151,11 +1151,33 @@ for (const [stall, step, plan, blocks] of [
     undefined,
     () => (path: string) => String(path).endsWith('-brief.md'),
   ],
+  [
+    'report directory creation',
+    'mkdtemp',
+    undefined,
+    () => (prefix: string) => String(prefix).endsWith('/review-'),
+  ],
+  [
+    'mechanical check opening a cited file',
+    'open',
+    'See [the notes](notes.md#notes).\n',
+    async (h: Harness) => {
+      await writeFile(join(h.cwd, 'notes.md'), '# Notes\n');
+
+      return (path: string) => String(path).endsWith('/notes.md');
+    },
+  ],
 ] as const)
   test(`Escape ends a review whose ${stall} stalls`, async (t) => {
     const h = await harness(t, plan ? { plan } : {});
     const blocked = await blocks(h);
-    const actual = files[step] as (...args: unknown[]) => unknown;
+
+    // the harness already spies on open, so that stall wraps its implementation
+    const wrapped = vi.isMockFunction(files[step])
+      ? vi.mocked(files[step]).getMockImplementation()
+      : undefined;
+
+    const actual = (wrapped ?? files[step]) as (...args: unknown[]) => unknown;
     let waiting = false;
 
     const spy = vi.spyOn(files, step).mockImplementation(((
@@ -1178,7 +1200,9 @@ for (const [stall, step, plan, blocks] of [
       assert.equal(await within(reviewing, 3000, 'the review'), false);
       assert.equal(h.rounds.length, 0);
     } finally {
-      spy.mockRestore();
+      if (wrapped) spy.mockImplementation(wrapped as never);
+      else spy.mockRestore();
+
       syncBuiltinESMExports();
     }
   });
@@ -1210,33 +1234,6 @@ test('Escape keeps a checkout lookup whose Git process fails to stop', async (t)
     assert.equal(await within(reviewing, 3000, 'the review'), failure);
   } finally {
     lookup.mockRestore();
-  }
-});
-
-test('Escape ends a review whose mechanical check stalls opening a cited file', async (t) => {
-  const h = await harness(t, { plan: 'See [the notes](notes.md#notes).\n' });
-  await writeFile(join(h.cwd, 'notes.md'), '# Notes\n');
-  let waiting = false;
-  // the harness already spies on open, so this wraps its implementation
-  const opening = vi.spyOn(files, 'open');
-  const actual = opening.getMockImplementation()!;
-
-  opening.mockImplementation(((path: string, ...rest: never[]) => {
-    if (!String(path).endsWith('/notes.md')) return actual(path, ...rest);
-
-    waiting = true;
-
-    return new Promise<never>(() => {});
-  }) as typeof actual);
-
-  try {
-    const reviewing = h.coordinator.review('plan.md');
-    await until('the stalled citation open', () => waiting, 500);
-    await h.coordinator.interrupt();
-    assert.equal(await within(reviewing, 3000, 'the review'), false);
-    assert.equal(h.rounds.length, 0);
-  } finally {
-    opening.mockImplementation(actual);
   }
 });
 
