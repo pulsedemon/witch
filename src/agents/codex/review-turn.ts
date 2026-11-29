@@ -255,7 +255,7 @@ export function recordReviewAnswer(turn: ReviewTurn, message: ReviewMessage) {
     });
 }
 
-/** after completion Codex may only repeat a message, so a new final or summarized one contradicts the answer. */
+/** after completion a repeat must match its message, and a new final or summarized message contradicts the answer. */
 export function checkLateReviewAnswer(
   turn: ReviewTurn,
   message: ReviewMessage,

@@ -33,7 +33,7 @@ const planSha256 =
 
 const finding = {
   file: 'plan.md',
-  line: 3,
+  line: 1,
   blocking: true,
   summary: 'Missing proof',
   correction: 'Add a check',

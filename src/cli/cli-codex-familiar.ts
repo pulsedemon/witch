@@ -318,7 +318,7 @@ export async function runCodexFamiliar(
 
     reports.push(progress);
     heartbeat = setInterval(() => reports.push(progress), 2000);
-    const prepared = await attempt?.prepare(abort.signal);
+    const prepared = await attempt?.prepare();
     let prompt = prepared?.prompt ?? '';
 
     if (!review) {

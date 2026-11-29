@@ -265,6 +265,9 @@ export class FamiliarRun {
       const cancelled = Promise.withResolvers<void>();
 
       this.cancelVerification = (report) => {
+        // the first contradiction keeps its detail
+        if (this.subagent.status !== 'running') return;
+
         this.subagent = {
           ...this.subagent,
           status: 'failed',

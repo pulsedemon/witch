@@ -277,6 +277,80 @@ for (const [code, runId] of [
   });
 }
 
+/** a Claude plan review command whose wrapper staged a completed receipt. */
+async function stagedReview(listed = false) {
+  const root = await scratch('witch-review-exit-');
+  const f = commands(root);
+  f.start('review', '2');
+
+  if (listed)
+    f.emit({
+      subtype: 'background_tasks_changed',
+      tasks: [
+        {
+          task_id: 'review',
+          run_id: '2',
+          task_type: 'local_bash',
+          description: 'review',
+        },
+      ],
+    });
+
+  assert.equal((await f.register('claude', true)).kind, 'familiar-registered');
+  const receipt = JSON.stringify(completedReceipt);
+  const path = join(root, 'receipt.json');
+  const file = await open(path, 'wx');
+
+  try {
+    await file.writeFile(receipt);
+    await f.update(0, 'completed', receipt, await receiptFile(path, file));
+  } finally {
+    await file.close();
+  }
+
+  return f;
+}
+
+const zeroExit = {
+  subtype: 'task_notification',
+  task_id: 'review',
+  run_id: '2',
+  status: 'completed',
+  summary: 'Background command "review" completed (exit code 0)',
+};
+
+test('a plan review whose command leaves the background list before its zero exit is still verified', async () => {
+  const f = await stagedReview(true);
+  f.emit({ subtype: 'background_tasks_changed', tasks: [] });
+  f.emit(zeroExit);
+
+  await until(
+    'the confirmed receipt',
+    () => f.familiars().at(-1)!.status === 'completed',
+  );
+});
+
+test('the first contradiction during receipt verification keeps its detail', async () => {
+  const f = await stagedReview();
+  f.emit(zeroExit);
+
+  f.emit({
+    subtype: 'task_updated',
+    task_id: 'review',
+    run_id: '2',
+    patch: { status: 'failed', error: 'The native task reported a failure.' },
+  });
+
+  f.emit({ ...zeroExit, status: 'failed', summary: 'Generic failure.' });
+
+  await until(
+    'the failed receipt',
+    () => f.familiars().at(-1)!.status === 'failed',
+  );
+
+  assert.match(f.familiars().at(-1)!.report!, /native task reported a failure/);
+});
+
 const nativeFailure = 'The native task reported a failure.';
 
 for (const [when, record, report] of [
@@ -344,34 +418,8 @@ for (const [when, record, report] of [
   ],
 ] as const)
   test(`${JSON.stringify(record)} ${when} fails the plan review receipt`, async () => {
-    const root = await scratch('witch-review-exit-');
-    const f = commands(root);
-    f.start('review', '2');
-
-    assert.equal(
-      (await f.register('claude', true)).kind,
-      'familiar-registered',
-    );
-
-    const receipt = JSON.stringify(completedReceipt);
-    const path = join(root, 'receipt.json');
-    const file = await open(path, 'wx');
-
-    try {
-      await file.writeFile(receipt);
-      await f.update(0, 'completed', receipt, await receiptFile(path, file));
-    } finally {
-      await file.close();
-    }
-
-    f.emit({
-      subtype: 'task_notification',
-      task_id: 'review',
-      run_id: '2',
-      status: 'completed',
-      summary: 'Background command "review" completed (exit code 0)',
-    });
-
+    const f = await stagedReview();
+    f.emit(zeroExit);
     const row = () => f.familiars().at(-1)!.status;
 
     if (when !== 'during verification')

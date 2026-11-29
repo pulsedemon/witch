@@ -83,6 +83,22 @@ test('a Codex completion must repeat the last summarized message', () => {
     /different final answer than it sent/,
   );
 
+  const followed = answered();
+  recordReviewAnswer(followed, message('Follow-up.', null, 'later'));
+
+  assert.throws(
+    () => reviewCompletes(followed, completed([summary])),
+    /different final answer than it sent/,
+  );
+
+  assert.equal(
+    reviewCompletes(
+      followed,
+      completed([{ ...summary, id: 'later', text: 'Follow-up.', phase: null }]),
+    ),
+    true,
+  );
+
   const silent: ReviewTurn = { id: 'turn', reviewAnswers: new Map() };
   recordReviewAnswer(silent, message('Thinking.', 'commentary'));
   assert.equal(reviewCompletes(silent, completed([])), true);

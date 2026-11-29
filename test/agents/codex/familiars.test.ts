@@ -802,7 +802,7 @@ for (const [status, commandStatus, exitCode, later] of [
       if (later.endsWith('then conflicting')) {
         await until('the receipt', () => latest().status === 'completed');
 
-        if (later[0] === 's') stopCommands(f.session);
+        if (later.startsWith('stopped')) stopCommands(f.session);
 
         await f.emit(completed('failed', 1));
       }

@@ -820,6 +820,13 @@ test('a git failure other than a missing repository or origin stops the checks',
   await assert.rejects(checkFiles(root, ['plan.md']), /bad config/);
 });
 
+test('a checkout whose Git directory is unusable stops the checks', async () => {
+  const root = await scratch('witch-review-checks-');
+  await writeFile(join(root, '.git'), `gitdir: ${join(root, 'gone')}\n`);
+  await writeFile(join(root, 'plan.md'), 'x\n');
+  await assert.rejects(checkFiles(root, ['plan.md']), /not a git repository: /);
+});
+
 test('a target that is not markdown gets no checks', async () => {
   assert.deepEqual(
     await check({ 'plan.ts': '// a — PR, see [b](missing.md)\n' }, 'plan.ts'),
@@ -948,6 +955,24 @@ test('a blob link to a missing path fails and an unreadable revision is skipped'
     ),
     ['1: link target gone.ts does not exist'],
   );
+});
+
+test('a blob link Git cannot verify for a broken object store stops the checks', async () => {
+  const { root, commit } = await committed('git@github.com:owner/repo.git', {
+    'x.ts': 'one\n',
+  });
+
+  await writeFile(
+    join(root, '.git', 'objects', 'info', 'alternates'),
+    `${join(root, 'gone')}\n`,
+  );
+
+  await writeFile(
+    join(root, 'plan.md'),
+    `[a](https://github.com/owner/repo/blob/${commit}/gone.ts#L1)\n`,
+  );
+
+  await assert.rejects(checkFiles(root, ['plan.md']), /object directory/);
 });
 
 test('a blob revision that looks like an option reads nothing and writes nothing', async () => {

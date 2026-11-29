@@ -844,11 +844,13 @@ const repositoryValue = (operation: Promise<string>) =>
   operation.catch(
     (error: { code?: unknown; killed?: boolean; stderr?: unknown }) => {
       // no repository means the working directory is the root, and no origin leaves blob links unchecked.
+      // a named but unusable Git directory is an error.
       const stderr = String(error.stderr);
 
       if (
         !error.killed &&
-        ((error.code === 128 && /^fatal: not a git repository/m.test(stderr)) ||
+        ((error.code === 128 &&
+          /^fatal: not a git repository \(/m.test(stderr)) ||
           (error.code === 2 && /^error: No such remote /m.test(stderr)))
       )
         return undefined;
@@ -911,7 +913,13 @@ async function show(
       stderr?: unknown;
     };
 
-    if (!killed && code === 128 && typeof stderr === 'string') {
+    // an object store error makes the revision's absence unknown
+    if (
+      !killed &&
+      code === 128 &&
+      typeof stderr === 'string' &&
+      !/^error: /m.test(stderr)
+    ) {
       if (
         /^fatal: path .* (?:does not exist in|exists on disk, but not in) /m.test(
           stderr,

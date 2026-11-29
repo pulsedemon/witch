@@ -101,8 +101,13 @@ export class ClaudeCommands {
         if (entry) entry.listed = true;
       }
 
+      // a plan review waits for its exit notification, which Claude can send after the list drops it
       for (const entry of this.entries.values())
-        if (entry.listed && !listed.has(entry.id)) {
+        if (
+          entry.listed &&
+          !listed.has(entry.id) &&
+          !admitted(entry.familiars).some(({ planReview }) => planReview)
+        ) {
           entry.listed = false;
           this.end(entry, 'stopped');
         }

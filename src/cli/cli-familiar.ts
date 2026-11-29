@@ -168,7 +168,7 @@ export async function runClaudeFamiliar(
 
     if (attempt) file = attempt.file;
 
-    const prepared = await attempt?.prepare(preparation.signal);
+    const prepared = await attempt?.prepare();
 
     if (stopped) throw new Error('Familiar stopped before launch.');
 

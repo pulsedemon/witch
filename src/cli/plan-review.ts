@@ -120,7 +120,7 @@ export function createPlanReview(
 
       return {
         file,
-        prepare: (signal?: AbortSignal) => prepare(scope, signal),
+        prepare: () => prepare(scope, signal),
       };
     },
     async draftError() {
