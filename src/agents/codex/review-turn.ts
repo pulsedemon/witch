@@ -9,7 +9,7 @@ export interface ReviewTurn {
   notifiedId?: string;
   reviewAnswers?: Map<
     string,
-    { text: string; model?: string; explicit: boolean }
+    { id: string; text: string; model?: string; explicit: boolean }
   >;
   reviewModels?: Map<string, string>;
   reviewInitialModel?: string;
@@ -249,6 +249,7 @@ export function recordReviewAnswer(turn: ReviewTurn, message: ReviewMessage) {
 
   if (answers(turn, message))
     turn.reviewAnswers?.set(turnId, {
+      id: message.id,
       text,
       model: turn.reviewModels?.get(turnId) ?? turn.reviewInitialModel,
       explicit: phase === 'final_answer',
@@ -283,7 +284,7 @@ export function reviewTurnResult(
       error: 'Codex did not report starting the dispatched review turn.',
     };
 
-  const answer = turn.id ? turn.reviewAnswers?.get(turn.id) : undefined;
+  const answer = turn.reviewAnswers?.get(turn.id!);
 
   return (
     answer && {
@@ -305,8 +306,16 @@ export function reviewCompletes(
 
   if (completed.id !== turn.id) return false;
 
-  if (completed.status === 'completed')
-    checkReviewSummary(completed.items, turn.summaries?.get(turn.id));
+  if (completed.status === 'completed') {
+    const summary = turn.summaries?.get(turn.id);
+    checkReviewSummary(completed.items, summary);
+
+    // the receipt carries the captured answer, so Codex must confirm that message
+    if (summary && turn.reviewAnswers?.get(turn.id)?.id !== summary.id)
+      throw new Error(
+        'Codex completed the review with a different final answer than it sent.',
+      );
+  }
 
   return true;
 }

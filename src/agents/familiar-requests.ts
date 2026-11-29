@@ -229,7 +229,7 @@ export class FamiliarRun {
       this.exitFailure ??= failure;
 
       // a failure after the zero exit contradicts the receipt being verified or already confirmed
-      if (this.cancelVerification) {
+      if (this.cancelVerification && this.subagent.status === 'running') {
         this.cancelVerification(failure);
 
         return;
@@ -265,9 +265,6 @@ export class FamiliarRun {
       const cancelled = Promise.withResolvers<void>();
 
       this.cancelVerification = (report) => {
-        // the first contradiction keeps its detail
-        if (this.subagent.status !== 'running') return;
-
         this.subagent = {
           ...this.subagent,
           status: 'failed',

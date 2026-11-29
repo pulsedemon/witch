@@ -175,7 +175,7 @@ export function createPlanReview(
     },
   } as const;
 
-  async function prepare(scope: ReviewScope, signal?: AbortSignal) {
+  async function prepare(scope: ReviewScope, signal: AbortSignal) {
     const [admitted, caller] = await interruptibleRead(
       () =>
         Promise.all([
@@ -187,7 +187,7 @@ export function createPlanReview(
 
     const cwd = admitted.path;
     directory = admitted;
-    signal?.throwIfAborted();
+    signal.throwIfAborted();
 
     if (cwd !== caller) {
       const root = await reviewRoot(caller, signal);

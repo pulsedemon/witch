@@ -330,6 +330,44 @@ test('a plan review whose command leaves the background list before its zero exi
   );
 });
 
+test('a plan review dropped from the background list fails when its exit notification never arrives', async () => {
+  const f = await stagedReview(true);
+  vi.useFakeTimers({ toFake: ['setTimeout'] });
+
+  try {
+    f.emit({ subtype: 'background_tasks_changed', tasks: [] });
+    assert.equal(f.familiars().at(-1)!.status, 'running');
+    vi.advanceTimersByTime(10_000);
+  } finally {
+    vi.useRealTimers();
+  }
+
+  assert.equal(f.familiars().at(-1)!.status, 'failed');
+  assert.match(f.familiars().at(-1)!.report!, /without reporting its exit/);
+});
+
+test('a contradiction as the confirmed receipt is published fails it', async () => {
+  const f = await stagedReview();
+  const push = f.events.push.bind(f.events);
+  let contradicted = false;
+
+  f.events.push = (...events) => {
+    const length = push(...events);
+
+    if (!contradicted && f.familiars().at(-1)?.status === 'completed') {
+      contradicted = true;
+      f.emit({ ...zeroExit, status: 'failed', summary: 'Late failure.' });
+    }
+
+    return length;
+  };
+
+  f.emit(zeroExit);
+  await until('the contradiction', () => contradicted);
+  assert.equal(f.familiars().at(-1)!.status, 'failed');
+  assert.match(f.familiars().at(-1)!.report!, /Late failure/);
+});
+
 test('the first contradiction during receipt verification keeps its detail', async () => {
   const f = await stagedReview();
   f.emit(zeroExit);

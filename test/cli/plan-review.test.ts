@@ -1164,6 +1164,8 @@ for (const [fault, reason] of [
   ['late-error', /native error during the review: Native late error/],
   ['summary-mismatch', /different final answer than it sent/],
   ['empty-summary', /different final answer than it sent/],
+  ['explicit-then-legacy', /different final answer than it sent/],
+  ['explicit-then-legacy-summary', /different final answer than it sent/],
   [
     'completion-before-reply',
     /completed a turn before identifying the dispatched review turn/,
@@ -1291,11 +1293,9 @@ for (const fault of [
   'legacy-then-blank',
   'model-after-answer',
   'partial-and-final',
-  'explicit-then-legacy',
   'different-turn-reroute',
   'different-turn-completion',
   'chunked-older-completion',
-  'explicit-then-legacy-summary',
   'retry-then-completion',
 ] as const) {
   test(`${fault} retains the completed Codex answer and its model`, async (t) => {

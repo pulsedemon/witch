@@ -83,20 +83,25 @@ test('a Codex completion must repeat the last summarized message', () => {
     /different final answer than it sent/,
   );
 
+  const later = { ...summary, id: 'later', text: 'Follow-up.', phase: null };
   const followed = answered();
   recordReviewAnswer(followed, message('Follow-up.', null, 'later'));
 
-  assert.throws(
-    () => reviewCompletes(followed, completed([summary])),
-    /different final answer than it sent/,
-  );
+  // an explicit answer that Codex does not confirm as the turn's last message fails either way
+  for (const items of [[summary], [later]])
+    assert.throws(
+      () => reviewCompletes(followed, completed(items)),
+      /different final answer than it sent/,
+    );
 
-  assert.equal(
-    reviewCompletes(
-      followed,
-      completed([{ ...summary, id: 'later', text: 'Follow-up.', phase: null }]),
-    ),
-    true,
+  const unphased: ReviewTurn = { id: 'turn', reviewAnswers: new Map() };
+  recordReviewAnswer(unphased, message(findings, null));
+  recordReviewAnswer(unphased, message('Follow-up.', null, 'later'));
+  assert.equal(reviewCompletes(unphased, completed([later])), true);
+
+  assert.throws(
+    () => reviewCompletes(unphased, completed([{ ...summary, phase: null }])),
+    /different final answer than it sent/,
   );
 
   const silent: ReviewTurn = { id: 'turn', reviewAnswers: new Map() };

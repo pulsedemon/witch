@@ -13,6 +13,7 @@ import {
   respondFamiliar,
 } from '../familiar-report.js';
 import { FamiliarRun } from '../familiar-requests.js';
+import { terminateGraceMs } from '../shutdown.js';
 import type {
   FamiliarAction,
   FamiliarOutcome,
@@ -20,6 +21,9 @@ import type {
   ReviewScope,
 } from '../familiar-report.js';
 import type { AgentEvent, TaskStatus, UserResponse } from '../types.js';
+
+/** how long a plan review dropped from Claude's background list waits for its exit notification. */
+const exitNotificationMs = 5 * terminateGraceMs;
 
 export interface ClaudeTaskControl {
   getTaskOutput(taskId: string): Promise<unknown>;
@@ -101,15 +105,22 @@ export class ClaudeCommands {
         if (entry) entry.listed = true;
       }
 
-      // a plan review waits for its exit notification, which Claude can send after the list drops it
       for (const entry of this.entries.values())
-        if (
-          entry.listed &&
-          !listed.has(entry.id) &&
-          !admitted(entry.familiars).some(({ planReview }) => planReview)
-        ) {
+        if (entry.listed && !listed.has(entry.id)) {
           entry.listed = false;
-          this.end(entry, 'stopped');
+
+          // a plan review waits a while for its exit notification, which Claude can send after the list drops it
+          if (admitted(entry.familiars).some(({ planReview }) => planReview))
+            setTimeout(() => {
+              if (entry.status === 'running')
+                this.end(
+                  entry,
+                  'failed',
+                  false,
+                  'Claude dropped the plan review command without reporting its exit.',
+                );
+            }, exitNotificationMs).unref();
+          else this.end(entry, 'stopped');
         }
     } else if (
       message.subtype === 'task_updated' ||

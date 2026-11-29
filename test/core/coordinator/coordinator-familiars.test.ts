@@ -810,6 +810,43 @@ for (const confirmed of ['before', 'during'] as const)
     }
   });
 
+test('a late native failure reaches a confirmed review the next turn dropped', async () => {
+  const { coordinator, a } = await unitFixture();
+  const emit = a.sessions[0]!.options.onEvent;
+
+  const familiar = {
+    id: 'familiar',
+    name: 'review',
+    kind: '',
+    planReview: true as const,
+  };
+
+  try {
+    emit({ type: 'subagent', subagent: { ...familiar, status: 'running' } });
+
+    emit({
+      type: 'subagent',
+      subagent: { ...familiar, status: 'completed', report: 'Verified.' },
+    });
+
+    await coordinator.send('Next');
+    assert.deepEqual(coordinator.snapshot.subagents, []);
+
+    emit({
+      type: 'subagent',
+      subagent: { ...familiar, status: 'failed', report: 'Native failure.' },
+    });
+
+    const row = coordinator.snapshot.items.find(
+      ({ title }) => title === 'Familiar failed  review',
+    );
+
+    assert.equal(row?.text, 'Native failure.');
+  } finally {
+    await coordinator.close();
+  }
+});
+
 test('the pentacle spins while the session closes', async () => {
   const { coordinator } = await unitFixture();
   assert.equal(coordinator.pentacle.active, false);

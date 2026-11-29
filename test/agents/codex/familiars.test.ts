@@ -121,6 +121,7 @@ async function reportedFixture(root?: string) {
     marker,
     params,
     item,
+    started: { method: 'item/started', params: { ...params, item } },
     emit,
     output,
     register,
@@ -155,11 +156,7 @@ test('a missing familiar cleanup acknowledgment cannot hold Codex close open', a
   const f = await reportedFixture();
 
   try {
-    await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
-      f.output(f.marker),
-    );
-
+    await f.emit(f.started, f.output(f.marker));
     assert.equal((await f.register()).kind, 'familiar-registered');
     await f.list(1, f.own);
     await writeFile(join(f.cwd, 'hold-termination'), '');
@@ -292,16 +289,13 @@ test('a registration accepted during native background listing cannot become a d
   const f = await reportedFixture();
 
   try {
-    await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
-      {
-        method: 'turn/completed',
-        params: {
-          threadId: f.params.threadId,
-          turn: { id: f.params.turnId, status: 'completed', error: null },
-        },
+    await f.emit(f.started, {
+      method: 'turn/completed',
+      params: {
+        threadId: f.params.threadId,
+        turn: { id: f.params.turnId, status: 'completed', error: null },
       },
-    );
+    });
 
     await until(
       'pending listing',
@@ -361,7 +355,7 @@ test('stale markers and expired admission cannot register, and another command c
 
   try {
     await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
+      f.started,
       f.output(f.marker.replace(f.binding.activation, randomUUID())),
     );
 
@@ -442,11 +436,7 @@ test('a registration renamed after its command ended reports the ended command, 
   const f = await reportedFixture();
 
   try {
-    await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
-      f.output(f.marker),
-    );
-
+    await f.emit(f.started, f.output(f.marker));
     assert.equal((await f.register()).kind, 'familiar-registered');
     await f.list(1);
 
@@ -578,11 +568,7 @@ test('a late wrapper exit retains the originating turn interruption', async () =
   const f = await reportedFixture();
 
   try {
-    await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
-      f.output(f.marker),
-    );
-
+    await f.emit(f.started, f.output(f.marker));
     await f.register();
 
     await f.emit({
@@ -612,11 +598,7 @@ test('closing a native connection reports stopped even when command completion a
   let closing: Promise<void> | undefined;
 
   try {
-    await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
-      f.output(f.marker),
-    );
-
+    await f.emit(f.started, f.output(f.marker));
     await f.register();
     await f.list(1, f.own);
     await writeFile(join(f.cwd, 'hold-termination'), 'yes');
@@ -652,11 +634,7 @@ for (const [status, exitCode] of [
     const f = await reportedFixture();
 
     try {
-      await f.emit(
-        { method: 'item/started', params: { ...f.params, item: f.item } },
-        f.output(f.marker),
-      );
-
+      await f.emit(f.started, f.output(f.marker));
       assert.equal((await f.register()).kind, 'familiar-registered');
 
       if (status === 'completed')
@@ -738,16 +716,14 @@ for (const [status, commandStatus, exitCode, later] of [
   ['completed', 'completed', 0, 'repeated'],
   ['failed', 'completed', 0, 'confirmed then conflicting'],
   ['failed', 'completed', 0, 'stopped then conflicting'],
+  ['failed', 'completed', 0, 'restarted then conflicting'],
 ] as const)
   test(`a familiar command with native status ${commandStatus} and exit ${exitCode}${later && ` then ${later}`} leaves a terminal result`, async () => {
     const root = await scratch('witch-review-exit-');
     const f = await reportedFixture(root);
 
     try {
-      await f.emit(
-        { method: 'item/started', params: { ...f.params, item: f.item } },
-        f.output(f.marker),
-      );
+      await f.emit(f.started, f.output(f.marker));
 
       assert.equal(
         (await f.register('claude', true)).kind,
@@ -804,7 +780,8 @@ for (const [status, commandStatus, exitCode, later] of [
 
         if (later.startsWith('stopped')) stopCommands(f.session);
 
-        await f.emit(completed('failed', 1));
+        const restart = later.startsWith('restarted') ? [f.started] : [];
+        await f.emit(...restart, completed('failed', 1));
       }
 
       await until(
@@ -841,10 +818,7 @@ test('the Codex carrying-command exit code survives a wrapper failure', async ()
   const f = await reportedFixture(root);
 
   try {
-    await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
-      f.output(f.marker),
-    );
+    await f.emit(f.started, f.output(f.marker));
 
     assert.equal(
       (await f.register('claude', true)).kind,
@@ -895,10 +869,7 @@ test.each(['normal', 'deadline', 'restart', 'interrupt', 'expiry'])(
     const drained = Promise.withResolvers<void>();
 
     try {
-      await f.emit(
-        { method: 'item/started', params: { ...f.params, item: f.item } },
-        f.output(f.marker),
-      );
+      await f.emit(f.started, f.output(f.marker));
 
       assert.equal(
         (await f.register('claude', true)).kind,
@@ -1058,10 +1029,7 @@ test('a relayed marker cannot register a plan review under the outer command', a
       relayed: true,
     });
 
-    await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
-      f.output(marker),
-    );
+    await f.emit(f.started, f.output(marker));
 
     await assert.rejects(
       f.register('claude', true),
@@ -1087,11 +1055,7 @@ test('a familiar whose process id codex reassigned is not terminated', async () 
   const f = await reportedFixture();
 
   try {
-    await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
-      f.output(f.marker),
-    );
-
+    await f.emit(f.started, f.output(f.marker));
     assert.equal((await f.register()).kind, 'familiar-registered');
 
     // 42 now belongs to another command and the familiar's item lists another id; no row holds both
@@ -1125,11 +1089,7 @@ test('a failed list read leaves the familiar unterminated and reports cleanup', 
   const f = await reportedFixture();
 
   try {
-    await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
-      f.output(f.marker),
-    );
-
+    await f.emit(f.started, f.output(f.marker));
     assert.equal((await f.register()).kind, 'familiar-registered');
 
     await writeJson(join(f.cwd, 'list-reply-1.json'), {
@@ -1152,11 +1112,7 @@ test('a familiar command that exits 0 while close is cleaning it up keeps the cl
   let closing: Promise<void> | undefined;
 
   try {
-    await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
-      f.output(f.marker),
-    );
-
+    await f.emit(f.started, f.output(f.marker));
     assert.equal((await f.register()).kind, 'familiar-registered');
     await f.list(1, f.own);
     await writeFile(join(f.cwd, 'terminal-gone'), '');
@@ -1194,11 +1150,7 @@ test('a familiar that exits while close is listing it is left for the parent to 
   let closing: Promise<void> | undefined;
 
   try {
-    await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
-      f.output(f.marker),
-    );
-
+    await f.emit(f.started, f.output(f.marker));
     assert.equal((await f.register()).kind, 'familiar-registered');
     closing = f.session.close();
 
@@ -1230,7 +1182,7 @@ test('registration transfers an existing brew and leaves an unrelated background
 
   try {
     await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
+      f.started,
       {
         method: 'item/started',
         params: {
@@ -1305,11 +1257,7 @@ test('one native command registers each familiar whose marker appears in its out
   const second = randomUUID();
 
   try {
-    await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
-      f.output(f.marker),
-    );
-
+    await f.emit(f.started, f.output(f.marker));
     assert.equal((await f.register()).kind, 'familiar-registered');
 
     await f.emit(
@@ -1441,10 +1389,7 @@ test("a Codex session's Codex familiar forwards its requests, which an answer or
   ) => f.session.familiar!.report({ ...action, run: f.run }, Date.now() + 5000);
 
   try {
-    await f.emit(
-      { method: 'item/started', params: { ...f.params, item: f.item } },
-      f.output(f.marker),
-    );
+    await f.emit(f.started, f.output(f.marker));
 
     await until(
       'registration',

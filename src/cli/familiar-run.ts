@@ -237,7 +237,8 @@ export async function settlePlanReview(
     if (!file) return;
 
     const report = terminal.report;
-    await saveReport(file, report);
+    // a stalled write must not hold the wrapper open after stop
+    await beforeDeadline(saveReport(file, report), stopDeadline());
     saved = report;
   };
 

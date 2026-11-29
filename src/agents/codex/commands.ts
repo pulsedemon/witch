@@ -117,6 +117,9 @@ export class CodexCommands {
     const key = `${threadId}/${itemId}`;
 
     if (message.method === 'item/started') {
+      // a repeated start keeps the command's familiar association
+      if (this.entries.has(key)) return;
+
       this.entries.set(key, {
         threadId,
         turnId: z.string().parse(params.turnId),
