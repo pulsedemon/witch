@@ -917,7 +917,7 @@ class CodexSession implements AgentSession {
 
       const diff = this.fileChangeDiff(notification);
       this.commands.receive(notification);
-      this.familiars.cast(notification, child, this.castIndex);
+      this.familiars.observe(notification, child, this.castIndex);
 
       if (child) this.familiars.receive(notification, child);
       else this.notification(notification, diff);

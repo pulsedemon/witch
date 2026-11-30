@@ -263,6 +263,88 @@ test("a native child's thread read seeds its next run through a reroute and with
     );
 
     assert.equal('effort' in current(), false);
+
+    // settings received during a failing read are kept
+    await f.emit(turnFrame('four', 'inProgress', 'child'), {
+      method: 'thread/settings/updated',
+      params: {
+        threadId: 'child',
+        threadSettings: { model: 'child-model', effort: 'high' },
+      },
+    });
+
+    await f.reply(
+      4,
+      { error: { code: -32603, message: 'thread not loaded' } },
+      'read',
+    );
+
+    assert.equal(current().effort, 'high');
+
+    // a failed read of an earlier run leaves the next run's effort to its own read
+    await f.emit(
+      turnFrame('five', 'inProgress', 'child'),
+      turnFrame('six', 'inProgress', 'child'),
+    );
+
+    await f.reply(
+      5,
+      { error: { code: -32603, message: 'thread not loaded' } },
+      'read',
+    );
+
+    assert.equal(current().effort, 'high');
+    await f.reply(6, metadata('low', { subAgent: 'review' }), 'read');
+    assert.equal(current().effort, 'low');
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});
+
+test("a native child's spawn report seeds its first run, also when its thread read fails", async () => {
+  const f = await controlledFixture('identity');
+
+  const current = () =>
+    f.events
+      .flatMap((event) =>
+        event.type === 'subagent' && event.subagent.id === 'child'
+          ? [event.subagent]
+          : [],
+      )
+      .at(-1)!;
+
+  try {
+    await f.emit(
+      {
+        method: 'item/started',
+        params: {
+          threadId: 'native-thread',
+          turnId: 'parent-turn',
+          item: {
+            type: 'subAgentActivity',
+            id: 'spawn',
+            kind: 'started',
+            agentThreadId: 'child',
+            agentPath: '/root/probe',
+            model: 'spawn-model',
+            reasoningEffort: 'low',
+          },
+        },
+      },
+      turnFrame('one', 'inProgress', 'child'),
+    );
+
+    assert.equal(current().model, 'spawn-model');
+    assert.equal(current().effort, 'low');
+
+    await f.reply(
+      1,
+      { error: { code: -32603, message: 'thread not loaded' } },
+      'read',
+    );
+
+    assert.equal(current().model, 'spawn-model');
+    assert.equal(current().effort, 'low');
   } finally {
     await close(f.session, f.cwd);
   }

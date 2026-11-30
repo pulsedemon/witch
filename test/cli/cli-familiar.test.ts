@@ -449,12 +449,23 @@ test("a read-only Claude review whose empty last answer has no model ends withou
 });
 
 test('a Claude child killed by another process before the kill escalation reports a stop', async () => {
+  const root = await scratch('witch-held-escalation-');
+  const hook = join(root, 'held-escalation.mjs');
+
+  // holds the wrapper's kill escalation, so the external kill always comes first
+  await writeFile(
+    hook,
+    `const timeout = globalThis.setTimeout;
+globalThis.setTimeout = (callback, milliseconds, ...rest) => timeout(callback, milliseconds === 2000 ? 600_000 : milliseconds, ...rest);
+`,
+  );
+
   const f = await fixture(
     'claude-closed-input-ignore-term',
     undefined,
     undefined,
     [],
-    { prompt: 'x'.repeat(1 << 20) },
+    { prompt: 'x'.repeat(1 << 20), preload: ['--import', hook] },
   );
 
   try {
@@ -583,6 +594,17 @@ test('a Claude familiar with an empty stdin prompt fails before launch', async (
 });
 
 test('a stop while a failure is being reported keeps the exit code on the reported failure', async () => {
+  const root = await scratch('witch-stop-observed-');
+  const observed = join(root, 'stop-observed');
+  const hook = join(root, 'stop-observed.mjs');
+
+  await writeFile(
+    hook,
+    `import { writeFileSync } from 'node:fs';
+process.on('SIGTERM', () => setImmediate(() => writeFileSync(${JSON.stringify(observed)}, 'yes')));
+`,
+  );
+
   const wrapper: { stop?: () => void } = {};
 
   const f = await fixture(
@@ -591,8 +613,17 @@ test('a stop while a failure is being reported keeps the exit code on the report
       if (
         request.action.kind === 'familiar-update' &&
         request.action.progress.status === 'failed'
-      )
+      ) {
         wrapper.stop!();
+
+        // the reply waits until the wrapper has handled the stop
+        await until('the wrapper handling the stop', () =>
+          readFile(observed).then(
+            () => true,
+            () => false,
+          ),
+        );
+      }
 
       return {
         kind:
@@ -603,7 +634,7 @@ test('a stop while a failure is being reported keeps the exit code on the report
     },
     undefined,
     [],
-    { prompt: '' },
+    { prompt: '', preload: ['--import', hook] },
   );
 
   wrapper.stop = () => f.child.kill('SIGTERM');
