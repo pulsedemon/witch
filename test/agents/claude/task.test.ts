@@ -478,3 +478,97 @@ test('a rate limit frame of another shape is skipped and does not fail the task'
 
   assert.equal(task.closed(0, null).status, 'completed');
 });
+
+const settingsReply = (effort: string | null, model = 'native-model') => ({
+  type: 'control_response',
+  response: {
+    subtype: 'success',
+    request_id: 'witch-settings',
+    response: { applied: { model, effort } },
+  },
+});
+
+test('the applied effort reaches progress whether Claude replies before or after init', () => {
+  for (const order of ['before', 'after'] as const) {
+    const events: FamiliarProgress[] = [];
+    const task = new ClaudeTask('/work', (progress) => events.push(progress));
+
+    if (order === 'before') task.message(settingsReply('xhigh'));
+
+    task.message(init);
+
+    if (order === 'after') task.message(settingsReply('xhigh'));
+
+    task.message(read);
+    task.message(success);
+    assert.equal(events.at(-1)!.effort, 'xhigh', order);
+    assert.equal(task.closed(0, null).effort, 'xhigh', order);
+  }
+});
+
+test('a null or failed settings reply leaves effort absent', () => {
+  for (const reply of [
+    settingsReply(null),
+    {
+      type: 'control_response',
+      response: {
+        subtype: 'error',
+        request_id: 'witch-settings',
+        error: 'unsupported',
+      },
+    },
+  ]) {
+    const events: FamiliarProgress[] = [];
+    const task = new ClaudeTask('/work', (progress) => events.push(progress));
+    task.message(init);
+    task.message(reply);
+    task.message(read);
+    task.message(success);
+    const closed = task.closed(0, null);
+    assert.equal(closed.status, 'completed');
+
+    assert.equal(
+      [...events, closed].some((progress) => 'effort' in progress),
+      false,
+    );
+  }
+});
+
+test('a model change hides the effort reported for the previous model', () => {
+  const fallback = (scope: 'session' | 'local') => ({
+    type: 'system',
+    subtype: 'model_refusal_fallback',
+    session_id: 'review',
+    trigger: 'refusal',
+    direction: 'retry',
+    scope,
+    original_model: 'native-model',
+    fallback_model: 'fallback-model',
+    request_id: null,
+  });
+
+  for (const change of [
+    { ...read, message: { ...read.message, model: 'fallback-model' } },
+    fallback('session'),
+    fallback('local'),
+  ]) {
+    const events: FamiliarProgress[] = [];
+    const task = new ClaudeTask('/work', (progress) => events.push(progress));
+    task.message(init);
+    task.message(settingsReply('xhigh'));
+    const before = events.length;
+    task.message(change);
+    const after = events.slice(before);
+    const local = 'scope' in change && change.scope === 'local';
+
+    if (local) {
+      task.message(read);
+      assert.equal(events.at(-1)!.model, 'native-model');
+      assert.equal(events.at(-1)!.effort, 'xhigh');
+    } else {
+      const first = after.find(({ model }) => model === 'fallback-model');
+      assert.ok(first, 'a progress showing the fallback model');
+      assert.equal('effort' in first, false);
+    }
+  }
+});

@@ -2,7 +2,7 @@
 import { closeSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import process from 'node:process';
-import { clearInterval, setInterval } from 'node:timers';
+import { clearInterval, setInterval, setTimeout } from 'node:timers';
 import { spawn } from 'node:child_process';
 
 const mode = process.env.WITCH_FAMILIAR_FIXTURE;
@@ -18,10 +18,25 @@ if (mode === 'claude-closed-input') {
 const emit = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const session_id = 'native-review';
 
+const input = readFileSync(0, 'utf8')
+  .split('\n')
+  .filter(Boolean)
+  .map((line) => JSON.parse(line));
+
+const settings = input.find(
+  (frame) =>
+    frame.type === 'control_request' &&
+    frame.request.subtype === 'get_settings',
+);
+
+// effort-gated keeps one model throughout, so the applied effort stays attributed to it
+const responseModel =
+  mode === 'claude-effort-gated' ? 'claude-observed' : 'claude-response';
+
 const launch = {
   pid: process.pid,
   argv: process.argv.slice(2),
-  prompt: readFileSync(0, 'utf8'),
+  prompt: input.find((frame) => frame.type === 'user')?.message.content,
   mark: process.env.WITCH_FAMILIAR_MARK,
   tmp: process.env.TMPDIR,
 };
@@ -34,13 +49,23 @@ const init = `${JSON.stringify({ type: 'system', subtype: 'init', session_id, mo
 process.stdout.write(init.slice(0, 37));
 process.stdout.write(init.slice(37));
 
+if (settings)
+  emit({
+    type: 'control_response',
+    response: {
+      subtype: 'success',
+      request_id: settings.request_id,
+      response: { applied: { model: 'claude-observed', effort: 'xhigh' } },
+    },
+  });
+
 for (const id of ['read-a', 'read-a', 'read-b'])
   emit({
     type: 'assistant',
     session_id,
     parent_tool_use_id: null,
     message: {
-      model: 'claude-response',
+      model: responseModel,
       content: [
         {
           type: 'tool_use',
@@ -112,7 +137,7 @@ if (mode !== 'claude-unreported-model')
     type: 'assistant',
     ...(mode !== 'claude-missing-answer-id' && { session_id }),
     message: {
-      model: 'claude-response',
+      model: responseModel,
       content: [
         {
           type: 'text',
@@ -124,6 +149,10 @@ if (mode !== 'claude-unreported-model')
       ],
     },
   });
+
+if (mode === 'claude-effort-gated')
+  while (!existsSync('release'))
+    await new Promise((resolve) => setTimeout(resolve, 10));
 
 emit(result);
 

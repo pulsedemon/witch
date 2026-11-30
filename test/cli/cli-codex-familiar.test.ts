@@ -686,6 +686,35 @@ test('rejected registration and an existing report both prevent Codex from launc
   }
 });
 
+test('a Codex familiar reports the effort Codex confirms for its thread, not the one it requested', async () => {
+  // the fixture ignores the command-line override and confirms low on thread/start
+  const f = await fixture({
+    prompt: 'hold',
+    nativeOverrides: ['model_reasoning_effort="max"'],
+  });
+
+  try {
+    await until('a running update with the confirmed effort', () =>
+      f
+        .updates()
+        .some(
+          (progress) =>
+            progress.status === 'running' && progress.effort === 'low',
+        ),
+    );
+
+    assert.equal(
+      f.updates().some((progress) => progress.effort === 'max'),
+      false,
+    );
+
+    f.child.kill('SIGTERM');
+    assert.equal(await within(f.closed, 7000, 'held task stop'), 130);
+  } finally {
+    await f.close();
+  }
+});
+
 test('a silent Codex task stops on interruption or loss of its reporting connection', async () => {
   for (const cause of ['signal', 'connection'] as const) {
     const f = await fixture({ prompt: 'hold' });

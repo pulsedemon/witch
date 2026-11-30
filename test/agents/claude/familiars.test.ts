@@ -7,7 +7,10 @@ import { join } from 'node:path';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { test, vi } from 'vitest';
 import { ClaudeCommands } from '../../../src/agents/claude/commands.js';
-import { familiarMarker } from '../../../src/agents/familiar-report.js';
+import {
+  familiarActionSchema,
+  familiarMarker,
+} from '../../../src/agents/familiar-report.js';
 import type { AgentEvent, TaskStatus } from '../../../src/agents/types.js';
 import {
   receiptFile,
@@ -1406,6 +1409,33 @@ test("a familiar's own report after its stopped command replaces the stop mark o
   await assert.rejects(f.update(2, 'completed'), /already ended/);
   assert.equal(f.familiars().at(-1)!.report, 'Claude task stopped (SIGTERM).');
   now.mockRestore();
+  await f.owner.close();
+});
+
+test("a familiar's reported effort reaches its entry through the control schema and a later snapshot without it clears it", async () => {
+  const f = commands();
+  f.start();
+  assert.equal((await f.register('claude')).kind, 'familiar-registered');
+
+  const update = (sequence: number, effort?: string) =>
+    f.owner.report(
+      familiarActionSchema.parse(
+        JSON.parse(
+          JSON.stringify({
+            kind: 'familiar-update',
+            run: f.run,
+            sequence,
+            progress: { status: 'running', model: 'claude-opus-5-5', effort },
+          }),
+        ),
+      ),
+      Date.now() + 5000,
+    );
+
+  await update(0, 'xhigh');
+  assert.equal(f.familiars().at(-1)!.effort, 'xhigh');
+  await update(1);
+  assert.equal('effort' in f.familiars().at(-1)!, false);
   await f.owner.close();
 });
 

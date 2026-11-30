@@ -38,6 +38,11 @@ async function fixture(
   handle?: (request: ControlRequest) => Promise<ControlOutcome>,
   existing?: string,
   wrapper: readonly string[] = [],
+  {
+    prompt = 'Read the supplied plan.',
+    openStdin = false,
+    preload = [] as string[],
+  } = {},
 ) {
   const root = await scratch('witch-review-');
   await mkdir(join(root, 'bin'));
@@ -80,6 +85,7 @@ async function fixture(
   const child = spawn(
     process.execPath,
     [
+      ...preload,
       await compiledCli(),
       '--control-dir',
       binding.directory,
@@ -95,6 +101,8 @@ async function fixture(
       '--',
       '--model',
       'requested-alias',
+      '--effort',
+      'high',
       '--permission-prompts',
       'none',
     ],
@@ -125,7 +133,8 @@ async function fixture(
     child.once('close', (code) => resolve(code)),
   );
 
-  child.stdin.end('Read the supplied plan.');
+  if (openStdin) child.stdin.write(prompt);
+  else child.stdin.end(prompt);
 
   return {
     root,
@@ -269,6 +278,8 @@ test("the wrapper retries a lost marker, preserves native inputs and saves the l
     assert.deepEqual(launch.argv, [
       '--print',
       '--verbose',
+      '--input-format',
+      'stream-json',
       '--output-format',
       'stream-json',
       '--settings',
@@ -282,6 +293,8 @@ test("the wrapper retries a lost marker, preserves native inputs and saves the l
       repeatAnswerInstruction,
       '--model',
       'requested-alias',
+      '--effort',
+      'high',
       '--permission-prompts',
       'none',
     ]);
@@ -357,6 +370,92 @@ test('an empty later result leaves the saved answer attributed to its original m
     );
 
     assert.equal(f.updates().at(-1)!.progress.model, 'claude-response');
+    // Claude applied its effort to claude-observed, not to the answer's model
+    assert.equal('effort' in f.updates().at(-1)!.progress, false);
+  } finally {
+    await f.close();
+  }
+});
+
+test('a Claude familiar reports the effort Claude applied, not the one it requested', async () => {
+  const f = await fixture('claude-effort-gated');
+
+  try {
+    await until('a running update with the applied effort', () =>
+      f
+        .updates()
+        .some(
+          ({ progress }) =>
+            progress.status === 'running' && progress.effort === 'xhigh',
+        ),
+    );
+
+    await writeFile(join(f.root, 'release'), 'yes');
+    assert.equal(await f.closed, 0, f.output().stderr);
+    assert.equal(f.updates().at(-1)!.progress.status, 'completed');
+    assert.equal(f.updates().at(-1)!.progress.effort, 'xhigh');
+  } finally {
+    await f.close();
+  }
+});
+
+test('a Claude familiar with an empty stdin prompt fails before launch', async () => {
+  const f = await fixture('success', undefined, undefined, [], { prompt: '' });
+
+  try {
+    assert.notEqual(await f.closed, 0);
+
+    assert.match(
+      f.output().stderr,
+      /Supply the Claude familiar prompt on stdin\./,
+    );
+
+    await assert.rejects(readFile(join(f.root, 'launched.json')), {
+      code: 'ENOENT',
+    });
+  } finally {
+    await f.close();
+  }
+});
+
+test('a Claude familiar stopped while it reads its prompt from stdin exits', async () => {
+  const root = await scratch('familiar-stdin-read-');
+  const reading = join(root, 'reading');
+  const hook = join(root, 'reading.mjs');
+
+  await writeFile(
+    hook,
+    `import { writeFileSync } from 'node:fs';
+const setEncoding = process.stdin.setEncoding.bind(process.stdin);
+process.stdin.setEncoding = (encoding) => {
+  writeFileSync(${JSON.stringify(reading)}, 'yes');
+  return setEncoding(encoding);
+};
+`,
+  );
+
+  const f = await fixture('success', undefined, undefined, [], {
+    openStdin: true,
+    preload: ['--import', hook],
+  });
+
+  try {
+    await until('the wrapper reading stdin', () =>
+      readFile(reading).then(
+        () => true,
+        () => false,
+      ),
+    );
+
+    f.child.kill('SIGTERM');
+    assert.notEqual(await within(f.closed, 5000, 'stdin read stop'), 0);
+    const output = f.output().stdout + f.output().stderr;
+    assert.match(output, /Familiar stopped before launch\./);
+    assert.doesNotMatch(output, /Premature close/);
+
+    await assert.rejects(readFile(join(f.root, 'launched.json')), {
+      code: 'ENOENT',
+    });
   } finally {
     await f.close();
   }
@@ -373,6 +472,8 @@ test('a lean familiar starts Claude with hooks, MCP servers and slash commands o
     assert.deepEqual((await f.launch()).argv, [
       '--print',
       '--verbose',
+      '--input-format',
+      'stream-json',
       '--output-format',
       'stream-json',
       '--settings',
@@ -389,6 +490,8 @@ test('a lean familiar starts Claude with hooks, MCP servers and slash commands o
       '--disable-slash-commands',
       '--model',
       'requested-alias',
+      '--effort',
+      'high',
       '--permission-prompts',
       'none',
     ]);
