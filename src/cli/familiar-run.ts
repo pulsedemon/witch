@@ -160,6 +160,8 @@ export async function saveFinalReport(
   );
 }
 
+/** how long an admitted familiar has to take its input and start its native turn. */
+export const startupDeadlineMs = 180_000;
 /** a timed out write may still land, so a later write to the same receipt, even by a retried settlement, could interleave with it. */
 const stalledReceipts = new WeakSet<FileHandle>();
 

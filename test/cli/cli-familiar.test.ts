@@ -522,6 +522,40 @@ test("a read-only Claude review's failed effort lookup reaches stderr", async ()
   }
 });
 
+test('a Claude familiar whose stdin stays open fails at the startup deadline', async () => {
+  const root = await scratch('witch-stdin-deadline-');
+  const hook = join(root, 'startup-deadline.mjs');
+
+  await writeFile(
+    hook,
+    `const timeout = globalThis.setTimeout;
+globalThis.setTimeout = (callback, milliseconds, ...rest) => timeout(callback, milliseconds === 180_000 ? 500 : milliseconds, ...rest);
+`,
+  );
+
+  const f = await fixture('success', undefined, undefined, [], {
+    openStdin: true,
+    preload: ['--import', hook],
+  });
+
+  try {
+    assert.equal(await within(f.closed, 10_000, 'the deadline'), 1);
+    const { progress } = f.updates().at(-1)!;
+    assert.equal(progress.status, 'failed');
+
+    assert.match(
+      progress.report ?? '',
+      /Supply the Claude familiar prompt on stdin\. Its input did not end within/,
+    );
+
+    await assert.rejects(readFile(join(f.root, 'started')), {
+      code: 'ENOENT',
+    });
+  } finally {
+    await f.close();
+  }
+});
+
 test('a Claude familiar with an empty stdin prompt fails before launch', async () => {
   const f = await fixture('success', undefined, undefined, [], { prompt: '' });
 

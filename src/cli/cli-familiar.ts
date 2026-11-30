@@ -17,11 +17,13 @@ import {
   registerFamiliar,
   saveFinalReport,
   settlePlanReview,
+  startupDeadlineMs,
   watchSuspension,
 } from './familiar-run.js';
 import type { PlanReview } from './plan-review.js';
 import { interruptibleRead } from '../core/review/review-files.js';
 import type { ControlBinding } from '../persistence/control.js';
+import { elapsed } from '../ui/status/elapsed.js';
 
 /** outranks user, project and local settings, so the routed model runs as named and an overload doesn't switch it; lean also turns hooks off. */
 function settings(lean: boolean, control?: string) {
@@ -51,6 +53,17 @@ async function stdinPrompt(stopped: () => boolean): Promise<string> {
 
   let prompt = '';
 
+  // a pipe left open, as a positional-prompt launch leaves it, would otherwise hold the admitted familiar
+  const deadline = setTimeout(
+    () =>
+      process.stdin.destroy(
+        new Error(
+          `${missing} Its input did not end within ${elapsed(startupDeadlineMs)}.`,
+        ),
+      ),
+    startupDeadlineMs,
+  );
+
   try {
     process.stdin.setEncoding('utf8');
 
@@ -61,6 +74,8 @@ async function stdinPrompt(stopped: () => boolean): Promise<string> {
       throw new Error('Familiar stopped before launch.', { cause: error });
 
     throw error;
+  } finally {
+    clearTimeout(deadline);
   }
 
   if (!prompt.trim()) throw new Error(missing);

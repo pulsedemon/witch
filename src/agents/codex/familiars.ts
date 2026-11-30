@@ -250,7 +250,25 @@ export class CodexFamiliars {
         ),
       );
     } catch {
-      // the subagent keeps its defaults
+      // the subagent keeps its defaults, except an effort the read was to confirm for this run
+      const current = this.subagents.get(threadId);
+      const latest = this.subagentModels.get(threadId);
+
+      if (
+        this.closing() ||
+        !current ||
+        current.run !== run ||
+        current.effort === undefined ||
+        latest?.settings !== identity?.settings
+      )
+        return;
+
+      this.subagentModels.set(threadId, {
+        ...latest,
+        settings: { ...latest?.settings, effort: undefined },
+      });
+
+      this.subagent(withEffort(current, undefined));
     }
   }
 

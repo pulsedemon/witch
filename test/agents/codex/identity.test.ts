@@ -254,6 +254,15 @@ test("a native child's thread read seeds its next run through a reroute and with
     assert.equal(current().name, 'inspect source');
     await f.emit(turnFrame('three', 'inProgress', 'child'));
     assert.equal(current().effort, 'medium');
+
+    // a failed read leaves the inherited effort unconfirmed for this run
+    await f.reply(
+      3,
+      { error: { code: -32603, message: 'thread not loaded' } },
+      'read',
+    );
+
+    assert.equal('effort' in current(), false);
   } finally {
     await close(f.session, f.cwd);
   }
