@@ -408,6 +408,28 @@ test('a Claude familiar reports the effort Claude applied, not the one it reques
   }
 });
 
+test("a read-only Claude review's final update keeps the effort Claude applied to its answer's model", async () => {
+  const f = await fixture('claude-effort-gated', async (request) => ({
+    ...(request.action.kind === 'familiar-register'
+      ? { kind: 'familiar-registered', readOnlyReview: true }
+      : { kind: 'familiar-updated' }),
+  }));
+
+  try {
+    await until('a running update with the applied effort', () =>
+      f.updates().some(({ progress }) => progress.effort === 'xhigh'),
+    );
+
+    await writeFile(join(f.root, 'release'), 'yes');
+    assert.equal(await f.closed, 0, f.output().stderr);
+    assert.equal(f.updates().at(-1)!.progress.status, 'completed');
+    assert.equal(f.updates().at(-1)!.progress.model, 'claude-observed');
+    assert.equal(f.updates().at(-1)!.progress.effort, 'xhigh');
+  } finally {
+    await f.close();
+  }
+});
+
 test('a Claude familiar with an empty stdin prompt fails before launch', async () => {
   const f = await fixture('success', undefined, undefined, [], { prompt: '' });
 
@@ -504,18 +526,29 @@ test('a Claude familiar whose prompt cannot be sent fails when its child needs t
   }
 });
 
-test('a Claude familiar whose child is stopped while its prompt is sent reports a stop', async () => {
-  const f = await fixture('claude-signaled', undefined, undefined, [], {
-    prompt: 'x'.repeat(1 << 20),
-  });
+for (const readOnlyReview of [false, true])
+  test(`a Claude ${readOnlyReview ? 'review' : 'familiar'} whose child is stopped while its prompt is sent reports a stop`, async () => {
+    const f = await fixture(
+      'claude-signaled',
+      async (request) =>
+        request.action.kind === 'familiar-register'
+          ? {
+              kind: 'familiar-registered',
+              ...(readOnlyReview && { readOnlyReview: true }),
+            }
+          : { kind: 'familiar-updated' },
+      undefined,
+      [],
+      { prompt: 'x'.repeat(1 << 20) },
+    );
 
-  try {
-    assert.equal(await f.closed, 130, f.output().stderr);
-    assert.equal(f.updates().at(-1)!.progress.status, 'stopped');
-  } finally {
-    await f.close();
-  }
-});
+    try {
+      assert.equal(await f.closed, 130, f.output().stderr);
+      assert.equal(f.updates().at(-1)!.progress.status, 'stopped');
+    } finally {
+      await f.close();
+    }
+  });
 
 test('a Claude familiar stopped while it reads its prompt from stdin exits', async () => {
   const root = await scratch('familiar-stdin-read-');

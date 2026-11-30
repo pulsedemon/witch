@@ -308,10 +308,7 @@ export async function runClaudeFamiliar(
       !!failureSignal && (signal === failureSignal || signal === 'SIGKILL');
 
     let terminal = closed(
-      stopped ??
-        (reports.error || failedOut || (reviewing && task.hasFailure)
-          ? null
-          : signal),
+      stopped ?? (reports.error || failedOut ? null : signal),
     );
 
     let receiptAvailable = !!file;

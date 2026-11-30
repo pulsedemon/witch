@@ -9,7 +9,7 @@ const mode = process.env.WITCH_FAMILIAR_FIXTURE;
 // written before reading input, so a test can tell the wrapper never started Claude
 writeFileSync('started', 'yes');
 
-// the plan draft cannot arrive, and the native process stays up without output
+// the task input cannot arrive, and the native process stays up without output
 if (
   mode === 'claude-closed-input' ||
   mode === 'claude-closed-input-ignore-term'
