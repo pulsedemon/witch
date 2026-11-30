@@ -153,7 +153,11 @@ async function read(
         constants.O_RDONLY | constants.O_NONBLOCK,
       );
 
-    return await files.readFile(handle ?? file, { encoding: 'utf8' });
+    // a FIFO at the path with no writer reads empty at once instead of blocking a thread past the caller's deadline
+    return await files.readFile(handle ?? file, {
+      encoding: 'utf8',
+      flag: constants.O_RDONLY | constants.O_NONBLOCK,
+    });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
 
