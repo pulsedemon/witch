@@ -970,57 +970,71 @@ for (const { status, report, overturned, late } of [
     }
   });
 
+const exitFailures = [
+  {
+    exit: 'two failed exits',
+    ends: [
+      'The plan review command exited with code 7.',
+      'Codex reported a conflicting exit for the plan review command: status failed, exit code 1.',
+    ],
+  },
+  // a zero exit with no staged receipt fails the row with default text and no exit detail
+  {
+    exit: 'a zero exit without a receipt',
+    ends: [undefined],
+    report: 'The plan review command exited without a staged receipt.',
+  },
+];
+
 for (const status of ['stopped', 'failed'] as const)
-  test(`a wrapper's ${status} report after a plan review's failed exit keeps every failure detail`, async () => {
-    const { coordinator, a, root, project } = await unitFixture();
-    const run = randomUUID();
+  for (const { exit, ends, report } of exitFailures)
+    test(`a wrapper's ${status} report after ${exit} keeps the plan review's failure`, async () => {
+      const { coordinator, a, root, project } = await unitFixture();
+      const run = randomUUID();
 
-    try {
-      const review = await reviewDirectory(project);
+      try {
+        const review = await reviewDirectory(project);
 
-      const familiar = new FamiliarRun(
-        {
-          kind: 'familiar-register',
+        const familiar = new FamiliarRun(
+          {
+            kind: 'familiar-register',
+            run,
+            name: 'review',
+            runtime: 'codex',
+            planReview: true,
+          },
+          a.sessions[0]!.options.onEvent,
+          undefined,
+          { cwd: review.path, identity: review.identity, scratch: root },
+        );
+
+        for (const detail of ends)
+          if (detail) familiar.end('failed', detail);
+          else familiar.end('completed');
+
+        await coordinator.send('Next');
+        const [start, end] = familiarRows(coordinator);
+
+        familiar.report({
+          kind: 'familiar-update',
           run,
-          name: 'review',
-          runtime: 'codex',
-          planReview: true,
-        },
-        a.sessions[0]!.options.onEvent,
-        undefined,
-        { cwd: review.path, identity: review.identity, scratch: root },
-      );
+          sequence: 0,
+          progress: { status, report: `The wrapper ${status}.` },
+        });
 
-      familiar.end('failed', 'The plan review command exited with code 7.');
-
-      familiar.end(
-        'failed',
-        'Codex reported a conflicting exit for the plan review command: status failed, exit code 1.',
-      );
-
-      await coordinator.send('Next');
-      const [start, end] = familiarRows(coordinator);
-
-      familiar.report({
-        kind: 'familiar-update',
-        run,
-        sequence: 0,
-        progress: { status, report: `The wrapper ${status}.` },
-      });
-
-      assert.deepEqual(familiarRows(coordinator), [
-        start,
-        [
-          end![0],
-          'Familiar failed  review  codex',
-          `The wrapper ${status}.\nThe plan review command exited with code 7.\nCodex reported a conflicting exit for the plan review command: status failed, exit code 1.`,
-          true,
-        ],
-      ]);
-    } finally {
-      await coordinator.close();
-    }
-  });
+        assert.deepEqual(familiarRows(coordinator), [
+          start,
+          [
+            end![0],
+            'Familiar failed  review  codex',
+            [`The wrapper ${status}.`, report ?? ends.join('\n')].join('\n'),
+            true,
+          ],
+        ]);
+      } finally {
+        await coordinator.close();
+      }
+    });
 
 /** each familiar row as its id, title, text and failure, in transcript order. */
 function familiarRows(coordinator: { snapshot: Snapshot }) {
