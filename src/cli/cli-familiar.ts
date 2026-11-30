@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { open, realpath } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { ClaudeTask } from '../agents/claude/task.js';
+import { ClaudeTask, taskInput } from '../agents/claude/task.js';
 import type { FamiliarProgress } from '../agents/familiar-report.js';
 import { nativeExecutable } from '../agents/executable.js';
 import { nativeLaunch } from '../agents/native-launch.js';
@@ -42,6 +42,32 @@ function settings(lean: boolean, control?: string) {
 export const repeatAnswerInstruction =
   'Your last reply is saved as your final answer. If a background task notification starts a turn after you have answered, end that turn by repeating your complete answer exactly, with nothing else.';
 
+/** stream-json input ignores a positional prompt, so the task prompt comes only from stdin. */
+async function stdinPrompt(stopped: () => boolean): Promise<string> {
+  const missing = 'Supply the Claude familiar prompt on stdin.';
+
+  if (process.stdin.isTTY) throw new Error(missing);
+
+  let prompt = '';
+
+  try {
+    process.stdin.setEncoding('utf8');
+
+    for await (const chunk of process.stdin) prompt += chunk as string;
+  } catch (error) {
+    // a stop destroys stdin to end the read, which rejects it as a premature close
+    if (stopped())
+      throw new Error('Familiar stopped before launch.', { cause: error });
+
+    throw error;
+  }
+
+  if (stopped()) throw new Error('Familiar stopped before launch.');
+  if (!prompt.trim()) throw new Error(missing);
+
+  return prompt;
+}
+
 /** the wrapper owns the stream protocol and model settings; the native model and permissions remain caller arguments. */
 export function claudeArguments(
   args: readonly string[],
@@ -78,6 +104,8 @@ export function claudeArguments(
   return [
     '--print',
     '--verbose',
+    '--input-format',
+    'stream-json',
     '--output-format',
     'stream-json',
     '--settings',
@@ -119,12 +147,14 @@ export async function runClaudeFamiliar(
   const interrupt = () => {
     stopped = 'SIGINT';
     preparation.abort();
+    process.stdin.destroy();
     terminate('SIGINT');
   };
 
   const stop = () => {
     stopped = 'SIGTERM';
     preparation.abort();
+    process.stdin.destroy();
     terminate('SIGTERM');
   };
 
@@ -173,6 +203,7 @@ export async function runClaudeFamiliar(
 
     if (stopped) throw new Error('Familiar stopped before launch.');
 
+    const prompt = prepared?.prompt ?? (await stdinPrompt(() => !!stopped));
     const cwd = prepared?.cwd ?? process.cwd();
 
     const task = new ClaudeTask(
@@ -198,7 +229,7 @@ export async function runClaudeFamiliar(
         ...(reviewing && {
           env: { ...process.env, CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1' },
         }),
-        stdio: [review ? 'pipe' : 'inherit', 'pipe', 'pipe'],
+        stdio: ['pipe', 'pipe', 'pipe'],
         detached: false,
       }),
     );
@@ -221,14 +252,15 @@ export async function runClaudeFamiliar(
       task.failed(`Claude could not start: ${error.message}`),
     );
 
-    if (review) {
-      child.stdin!.on('error', (error) => {
-        task.failed(`Could not send the plan draft: ${error.message}`);
-        terminate('SIGTERM');
-      });
+    child.stdin!.on('error', (error) => {
+      task.failed(
+        `Could not send ${review ? 'the plan draft' : 'the prompt'}: ${error.message}`,
+      );
 
-      child.stdin!.end(prepared!.prompt);
-    }
+      terminate('SIGTERM');
+    });
+
+    child.stdin!.end(taskInput(prompt));
 
     child.once('exit', () => {
       clearTimeout(escalation);
@@ -281,12 +313,17 @@ export async function runClaudeFamiliar(
             ? 'Claude ran on an unreported model.'
             : undefined;
 
+      const effort = task.effortFor(result?.model);
+
       terminal = {
         ...terminal,
         model: result?.model,
         ...(reason && { status: 'failed', report: reason }),
         exhausted: task.pendingExhaustion,
       };
+
+      if (effort) terminal.effort = effort;
+      else delete terminal.effort;
     }
 
     if (review) {

@@ -67,6 +67,42 @@ const result = z.object({
   ),
 });
 
+const settingsRequest = 'witch-settings';
+
+/** get_settings reports the effort Claude applies for that model, after env overrides, caps and model-support downgrades. */
+const appliedSettings = z.object({
+  type: z.literal('control_response'),
+  response: z.object({
+    subtype: z.literal('success'),
+    request_id: z.literal(settingsRequest),
+    response: z.object({
+      applied: z.object({
+        model: z.string().min(1),
+        effort: z.string().min(1).nullable(),
+      }),
+    }),
+  }),
+});
+
+/** the stream-json input for a task: its prompt, then a request for the settings Claude applies to it. */
+export function taskInput(prompt: string): string {
+  return [
+    {
+      type: 'user',
+      message: { role: 'user', content: prompt },
+      parent_tool_use_id: null,
+      session_id: '',
+    },
+    {
+      type: 'control_request',
+      request_id: settingsRequest,
+      request: { subtype: 'get_settings' },
+    },
+  ]
+    .map((frame) => `${JSON.stringify(frame)}\n`)
+    .join('');
+}
+
 interface Answer {
   readonly text: string;
   readonly model?: string;
@@ -97,6 +133,7 @@ export class ClaudeTask {
   /** the current turn has activity and no result yet. */
   private open = false;
   private rejected?: ExhaustedLimit;
+  private applied?: { model: string; effort: string | null };
 
   constructor(
     private readonly cwd: string,
@@ -107,6 +144,21 @@ export class ClaudeTask {
   message(value: unknown): void {
     try {
       const message = frame.parse(value);
+
+      // a control reply carries no session, so it is read before the session filter
+      if (message.type === 'control_response') {
+        const settings = appliedSettings.safeParse(value).data;
+
+        if (settings) {
+          const shown = this.effortFor(this.identity?.model);
+          this.applied = settings.response.response.applied;
+
+          if (this.effortFor(this.identity?.model) !== shown)
+            this.emit(this.progress());
+        }
+
+        return;
+      }
 
       const nested =
         message.parent_tool_use_id != null || message.agent_id !== undefined;
@@ -320,15 +372,28 @@ export class ClaudeTask {
           : this.rejected
         : undefined;
 
-    return {
+    const model =
+      !signal && !reason && this.final
+        ? this.final.model
+        : this.identity?.model;
+
+    const effort = this.effortFor(model);
+
+    const snapshot: FamiliarProgress = {
       ...this.progress(),
-      ...(!signal && !reason && this.final && { model: this.final.model }),
+      model,
       status: signal ? 'stopped' : reason ? 'failed' : 'completed',
       report: [...this.reports, this.draft, reason]
         .filter(Boolean)
         .join('\n\n'),
       ...(exhausted && { exhausted }),
     };
+
+    // the answer's model can differ from the one the effort was applied for
+    if (effort) snapshot.effort = effort;
+    else delete snapshot.effort;
+
+    return snapshot;
   }
 
   private rejection(): ExhaustedLimit | undefined {
@@ -337,10 +402,20 @@ export class ClaudeTask {
     );
   }
 
+  /** the applied effort while `model` is the one Claude applied it for. */
+  effortFor(model: string | undefined): string | undefined {
+    return model !== undefined && model === this.applied?.model
+      ? (this.applied.effort ?? undefined)
+      : undefined;
+  }
+
   private progress(): FamiliarProgress {
+    const effort = this.effortFor(this.identity?.model);
+
     return {
       status: 'running',
       model: this.identity?.model,
+      ...(effort && { effort }),
       tools: this.tools.size,
       activity: this.activity,
       ...(this.spells ? { spells: this.spells } : {}),
