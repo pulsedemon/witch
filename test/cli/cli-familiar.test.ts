@@ -434,6 +434,40 @@ test('a Claude familiar with an empty stdin prompt fails before launch', async (
   }
 });
 
+test('a stop while a failure is being reported keeps the exit code on the reported failure', async () => {
+  const wrapper: { stop?: () => void } = {};
+
+  const f = await fixture(
+    'success',
+    async (request) => {
+      if (
+        request.action.kind === 'familiar-update' &&
+        request.action.progress.status === 'failed'
+      )
+        wrapper.stop!();
+
+      return {
+        kind:
+          request.action.kind === 'familiar-register'
+            ? 'familiar-registered'
+            : 'familiar-updated',
+      };
+    },
+    undefined,
+    [],
+    { prompt: '' },
+  );
+
+  wrapper.stop = () => f.child.kill('SIGTERM');
+
+  try {
+    assert.equal(await f.closed, 1, f.output().stderr);
+    assert.equal(f.updates().at(-1)!.progress.status, 'failed');
+  } finally {
+    await f.close();
+  }
+});
+
 test('a Claude familiar whose prompt cannot be sent fails rather than stopping', async () => {
   // larger than a pipe buffer, so the write is still pending when the child closes its input
   const f = await fixture('claude-closed-input', undefined, undefined, [], {
@@ -448,6 +482,23 @@ test('a Claude familiar whose prompt cannot be sent fails rather than stopping',
       f.updates().at(-1)!.progress.report ?? '',
       /Could not send the prompt/,
     );
+  } finally {
+    await f.close();
+  }
+});
+
+test('a Claude familiar whose prompt cannot be sent fails when its child needs the kill escalation', async () => {
+  const f = await fixture(
+    'claude-closed-input-ignore-term',
+    undefined,
+    undefined,
+    [],
+    { prompt: 'x'.repeat(1 << 20) },
+  );
+
+  try {
+    assert.equal(await f.closed, 1, f.output().stderr);
+    assert.equal(f.updates().at(-1)!.progress.status, 'failed');
   } finally {
     await f.close();
   }

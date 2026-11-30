@@ -206,7 +206,10 @@ export async function runClaudeFamiliar(
 
     if (stopped) throw new Error('Familiar stopped before launch.');
 
-    const prompt = prepared?.prompt ?? (await stdinPrompt(() => !!stopped));
+    const input = taskInput(
+      prepared?.prompt ?? (await stdinPrompt(() => !!stopped)),
+    );
+
     const cwd = prepared?.cwd ?? process.cwd();
 
     const task = new ClaudeTask(
@@ -263,7 +266,7 @@ export async function runClaudeFamiliar(
       terminate('SIGTERM');
     });
 
-    child.stdin!.end(taskInput(prompt));
+    child.stdin!.end(input);
 
     child.once('exit', () => {
       clearTimeout(escalation);
@@ -401,7 +404,8 @@ export async function runClaudeFamiliar(
 
     if (receiptAvailable) process.stderr.write(`Saved report: ${reportFile}\n`);
 
-    return stopped ? 130 : 1;
+    // a stop during an ordinary familiar's failure report leaves the published failure in place
+    return review ? (stopped ? 130 : 1) : exitCode(progress.status);
   } finally {
     clearTimeout(escalation);
     clearTimeout(drain);

@@ -8,7 +8,13 @@ import { spawn } from 'node:child_process';
 const mode = process.env.WITCH_FAMILIAR_FIXTURE;
 
 // the plan draft cannot arrive, and the native process stays up without output
-if (mode === 'claude-closed-input') {
+if (
+  mode === 'claude-closed-input' ||
+  mode === 'claude-closed-input-ignore-term'
+) {
+  if (mode === 'claude-closed-input-ignore-term')
+    process.on('SIGTERM', () => {});
+
   // destroying process.stdin leaves file descriptor 0 open
   closeSync(0);
   setInterval(() => {}, 1000);
