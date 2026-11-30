@@ -33,7 +33,7 @@ export interface Snapshot {
   requests: readonly UserRequest[];
   models: readonly ModelChoice[];
   skills: readonly Skill[];
-  /** the session's familiars and Witch's own reviewers in the order first listed; a turn drops the finished ones except completed plan reviews. */
+  /** the session's familiars and Witch's own reviewers in the order first listed; a turn drops the finished ones except plan reviews. */
   subagents: readonly TimedSubagent[];
   /** the live session's running background commands, which Witch calls brews, in start order. */
   backgroundCommands: readonly BackgroundCommand[];

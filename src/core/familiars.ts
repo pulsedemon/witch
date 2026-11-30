@@ -27,7 +27,7 @@ export function updateFamiliar(
       notices: string[];
     }
   | undefined {
-  // a plan review's late failure still reaches the transcript after a new turn dropped its row
+  // a plan review whose start was never listed still shows its failure
   const revived =
     !previous && subagent.planReview && subagent.status === 'failed';
 

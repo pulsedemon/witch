@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { test, vi } from 'vitest';
+import { FamiliarRun } from '../../../src/agents/familiar-requests.js';
+import { reviewDirectory } from '../../../src/core/review/review-files.js';
 import type { Snapshot } from '../../../src/core/snapshot.js';
 import { ConversationStore } from '../../../src/persistence/store.js';
 import { TurnGate } from '../../fixtures/agent.js';
@@ -903,6 +906,135 @@ test("a late native failure during reconnect overturns a completed review's row"
     await coordinator.close();
   }
 });
+
+for (const { status, report, overturned, late } of [
+  {
+    status: 'failed',
+    report: 'Wrapper failure.',
+    late: 'Wrapper failure.\nExit failure.',
+  },
+  {
+    status: 'completed',
+    report: 'Verified.',
+    overturned: 'Native failure.',
+    late: 'Native failure.\nExit detail.',
+  },
+  { status: 'stopped', late: 'Wrapper failure.' },
+] satisfies {
+  status: 'failed' | 'completed' | 'stopped';
+  report?: string;
+  overturned?: string;
+  late: string;
+}[])
+  test(`a late failure amends a ${status} plan review's row after a later turn`, async () => {
+    const { coordinator, a } = await unitFixture();
+    const emit = a.sessions[0]!.options.onEvent;
+
+    const familiar = {
+      id: 'familiar',
+      name: 'review',
+      kind: '',
+      planReview: true as const,
+    };
+
+    try {
+      emit({ type: 'subagent', subagent: { ...familiar, status: 'running' } });
+      emit({ type: 'subagent', subagent: { ...familiar, status, report } });
+      const [start, end] = familiarRows(coordinator);
+
+      if (overturned) {
+        emit({
+          type: 'subagent',
+          subagent: { ...familiar, status: 'failed', report: overturned },
+        });
+
+        assert.deepEqual(familiarRows(coordinator), [
+          start,
+          [end![0], 'Familiar failed  review', overturned, true],
+        ]);
+      }
+
+      await coordinator.send('Next');
+
+      emit({
+        type: 'subagent',
+        subagent: { ...familiar, status: 'failed', report: late },
+      });
+
+      assert.deepEqual(familiarRows(coordinator), [
+        start,
+        [end![0], 'Familiar failed  review', late, true],
+      ]);
+    } finally {
+      await coordinator.close();
+    }
+  });
+
+const exitFailures = [
+  {
+    exit: 'two failed exits',
+    ends: [
+      'The plan review command exited with code 7.',
+      'Codex reported a conflicting exit for the plan review command: status failed, exit code 1.',
+    ],
+  },
+  // a zero exit with no staged receipt fails the row with default text and no exit detail
+  {
+    exit: 'a zero exit without a receipt',
+    ends: [undefined],
+    report: 'The plan review command exited without a staged receipt.',
+  },
+];
+
+for (const status of ['stopped', 'failed'] as const)
+  for (const { exit, ends, report } of exitFailures)
+    test(`a wrapper's ${status} report after ${exit} keeps the plan review's failure`, async () => {
+      const { coordinator, a, root, project } = await unitFixture();
+      const run = randomUUID();
+
+      try {
+        const review = await reviewDirectory(project);
+
+        const familiar = new FamiliarRun(
+          {
+            kind: 'familiar-register',
+            run,
+            name: 'review',
+            runtime: 'codex',
+            planReview: true,
+          },
+          a.sessions[0]!.options.onEvent,
+          undefined,
+          { cwd: review.path, identity: review.identity, scratch: root },
+        );
+
+        for (const detail of ends)
+          if (detail) familiar.end('failed', detail);
+          else familiar.end('completed');
+
+        await coordinator.send('Next');
+        const [start, end] = familiarRows(coordinator);
+
+        familiar.report({
+          kind: 'familiar-update',
+          run,
+          sequence: 0,
+          progress: { status, report: `The wrapper ${status}.` },
+        });
+
+        assert.deepEqual(familiarRows(coordinator), [
+          start,
+          [
+            end![0],
+            'Familiar failed  review  codex',
+            [`The wrapper ${status}.`, report ?? ends.join('\n')].join('\n'),
+            true,
+          ],
+        ]);
+      } finally {
+        await coordinator.close();
+      }
+    });
 
 /** each familiar row as its id, title, text and failure, in transcript order. */
 function familiarRows(coordinator: { snapshot: Snapshot }) {

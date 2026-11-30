@@ -491,7 +491,7 @@ export class SessionLink {
 
       if (this.live(agent)) host.publish({ usage: event.usage });
     } else if (event.type === 'subagent') {
-      // a plan review's late failure applies even after a turn dropped its row
+      // a closing session can still end its listed rows, and fail a plan review whose start arrived while it wasn't live
       const finishing =
         event.subagent.status !== 'running' &&
         ((event.subagent.planReview && event.subagent.status === 'failed') ||
