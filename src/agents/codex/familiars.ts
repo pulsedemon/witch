@@ -100,7 +100,10 @@ export class CodexFamiliars {
       effort: spawned.reasoningEffort ?? undefined,
     };
 
-    this.subagentModels.set(id, { ...identity, settings });
+    // a seed, filled in place so a pending thread read still replaces it
+    if (identity) identity.settings = settings;
+    else this.subagentModels.set(id, { settings });
+
     const subagent = this.subagents.get(id);
     const model = subagent?.model ?? settings.configured;
 
@@ -247,9 +250,9 @@ export class CodexFamiliars {
         })
         .parse(await this.rpc.request('thread/read', { threadId }));
 
-      const current = this.subagents.get(threadId);
+      const current = this.subagents.get(threadId)!;
 
-      if (this.closing() || !current || current.run !== run) return;
+      if (this.closing() || current.run !== run) return;
 
       const latest = this.subagentModels.get(threadId);
 
@@ -305,13 +308,12 @@ export class CodexFamiliars {
       );
     } catch {
       // the subagent keeps its defaults, except an effort the read was to confirm for this run
-      const current = this.subagents.get(threadId);
+      const current = this.subagents.get(threadId)!;
       const latest = this.subagentModels.get(threadId);
 
       if (
         !inherited ||
         this.closing() ||
-        !current ||
         current.run !== run ||
         current.effort === undefined ||
         latest?.settings !== identity?.settings

@@ -197,7 +197,7 @@ test("a native child's reported effort follows its settings and thread read", as
     await f.emit(turnFrame('five', 'inProgress', 'child'), settings(null));
     await f.reply(5, metadata('low'), 'read');
     assert.equal('effort' in current(), false);
-    // a spawn without an agent path still reports its effort and keeps the row's name
+    // a thread read without an agent path still reports its effort and keeps the row's name
     await f.emit(turnFrame('six', 'inProgress', 'child'));
     await f.reply(6, metadata('medium', null), 'read');
     assert.equal(current().effort, 'medium');
@@ -350,38 +350,20 @@ for (const spawnFirst of [true, false])
     }
   });
 
-test("a native child's spawn report arriving after its thread read keeps the read's effort", async () => {
-  const f = await controlledFixture('identity');
+for (const during of [true, false])
+  test(`a native child's spawn report arriving ${during ? 'during' : 'after'} its thread read keeps the read's model and effort`, async () => {
+    const f = await controlledFixture('identity');
 
-  const current = () =>
-    f.events
-      .flatMap((event) =>
-        event.type === 'subagent' && event.subagent.id === 'child'
-          ? [event.subagent]
-          : [],
-      )
-      .at(-1)!;
+    const current = () =>
+      f.events
+        .flatMap((event) =>
+          event.type === 'subagent' && event.subagent.id === 'child'
+            ? [event.subagent]
+            : [],
+        )
+        .at(-1)!;
 
-  try {
-    await f.emit(turnFrame('one', 'inProgress', 'child'));
-
-    await f.reply(
-      1,
-      {
-        result: {
-          thread: {
-            parentThreadId: 'native-thread',
-            agentRole: 'explorer',
-            model: 'read-model',
-            reasoningEffort: 'xhigh',
-            source: { subAgent: 'review' },
-          },
-        },
-      },
-      'read',
-    );
-
-    await f.emit({
+    const spawn: RpcMessage = {
       method: 'item/started',
       params: {
         threadId: 'native-thread',
@@ -396,14 +378,37 @@ test("a native child's spawn report arriving after its thread read keeps the rea
           reasoningEffort: 'low',
         },
       },
-    });
+    };
 
-    assert.equal(current().model, 'read-model');
-    assert.equal(current().effort, 'xhigh');
-  } finally {
-    await close(f.session, f.cwd);
-  }
-});
+    try {
+      await f.emit(turnFrame('one', 'inProgress', 'child'));
+
+      if (during) await f.emit(spawn);
+
+      await f.reply(
+        1,
+        {
+          result: {
+            thread: {
+              parentThreadId: 'native-thread',
+              agentRole: 'explorer',
+              model: 'read-model',
+              reasoningEffort: 'xhigh',
+              source: { subAgent: 'review' },
+            },
+          },
+        },
+        'read',
+      );
+
+      if (!during) await f.emit(spawn);
+
+      assert.equal(current().model, 'read-model');
+      assert.equal(current().effort, 'xhigh');
+    } finally {
+      await close(f.session, f.cwd);
+    }
+  });
 
 test('child settings cannot settle parent settings', async () => {
   const f = await controlledFixture('identity');

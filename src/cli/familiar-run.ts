@@ -160,7 +160,7 @@ export async function saveFinalReport(
   );
 }
 
-/** how long an admitted familiar has to take its input, and a Codex familiar to start its native turn. */
+/** how long a Claude familiar has to read its stdin prompt, and an admitted Codex familiar to reach turn dispatch. */
 export const startupDeadlineMs = 180_000;
 /** a timed out write may still land, so a later write to the same receipt, even by a retried settlement, could interleave with it. */
 const stalledReceipts = new WeakSet<FileHandle>();
