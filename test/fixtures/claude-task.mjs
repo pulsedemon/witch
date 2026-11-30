@@ -6,6 +6,8 @@ import { clearInterval, setInterval, setTimeout } from 'node:timers';
 import { spawn } from 'node:child_process';
 
 const mode = process.env.WITCH_FAMILIAR_FIXTURE;
+// written before reading input, so a test can tell the wrapper never started Claude
+writeFileSync('started', 'yes');
 
 // the plan draft cannot arrive, and the native process stays up without output
 if (
@@ -21,8 +23,8 @@ if (
   await new Promise(() => {});
 }
 
-// a signal to the child alone, before it reads its input
-if (mode === 'claude-interrupted') process.kill(process.pid, 'SIGINT');
+// a stop signaled to the child alone, before it reads its input
+if (mode === 'claude-signaled') process.kill(process.pid, 'SIGTERM');
 
 const emit = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const session_id = 'native-review';

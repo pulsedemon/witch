@@ -132,6 +132,7 @@ export async function runClaudeFamiliar(
   let child: ReturnType<typeof spawn> | undefined;
   let escalation: ReturnType<typeof setTimeout> | undefined;
   let drain: ReturnType<typeof setTimeout> | undefined;
+  let unsent: ReturnType<typeof setTimeout> | undefined;
   /** the signal the wrapper sent after a failure; a child that exits on it, or on the escalation, did not stop. */
   let failureSignal: NodeJS.Signals | undefined;
 
@@ -263,12 +264,14 @@ export async function runClaudeFamiliar(
         `Could not send ${review ? 'the plan draft' : 'the prompt'}: ${error.message}`,
       );
 
-      terminate('SIGTERM');
+      // a child exiting on a signal of its own also breaks the pipe, so its exit gets a moment to arrive first
+      unsent = setTimeout(() => terminate('SIGTERM'), 100);
     });
 
     child.stdin!.end(input);
 
     child.once('exit', () => {
+      clearTimeout(unsent);
       clearTimeout(escalation);
 
       // descendants can retain output pipes after Claude exits; native command cleanup owns that group.
@@ -407,6 +410,7 @@ export async function runClaudeFamiliar(
     // a stop during an ordinary familiar's failure report leaves the published failure in place
     return review ? (stopped ? 130 : 1) : exitCode(progress.status);
   } finally {
+    clearTimeout(unsent);
     clearTimeout(escalation);
     clearTimeout(drain);
     process.off('SIGINT', interrupt);

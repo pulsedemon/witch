@@ -69,7 +69,7 @@ const result = z.object({
 
 const settingsRequest = 'witch-settings';
 
-/** get_settings reports the effort Claude applies for that model, after env overrides, caps and model-support downgrades. */
+/** get_settings reports the effort Claude resolves for that model, after env overrides, caps and model-support downgrades. */
 const appliedSettings = z.object({
   response: z.object({
     subtype: z.literal('success'),

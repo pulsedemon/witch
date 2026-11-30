@@ -426,7 +426,7 @@ test('a Claude familiar with an empty stdin prompt fails before launch', async (
       /Supply the Claude familiar prompt on stdin\./,
     );
 
-    await assert.rejects(readFile(join(f.root, 'launched.json')), {
+    await assert.rejects(readFile(join(f.root, 'started')), {
       code: 'ENOENT',
     });
   } finally {
@@ -504,8 +504,8 @@ test('a Claude familiar whose prompt cannot be sent fails when its child needs t
   }
 });
 
-test('a Claude familiar whose child is interrupted while its prompt is sent reports a stop', async () => {
-  const f = await fixture('claude-interrupted', undefined, undefined, [], {
+test('a Claude familiar whose child is stopped while its prompt is sent reports a stop', async () => {
+  const f = await fixture('claude-signaled', undefined, undefined, [], {
     prompt: 'x'.repeat(1 << 20),
   });
 
@@ -552,7 +552,7 @@ process.stdin.setEncoding = (encoding) => {
     assert.match(output, /Familiar stopped before launch\./);
     assert.doesNotMatch(output, /Premature close/);
 
-    await assert.rejects(readFile(join(f.root, 'launched.json')), {
+    await assert.rejects(readFile(join(f.root, 'started')), {
       code: 'ENOENT',
     });
   } finally {
