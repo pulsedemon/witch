@@ -149,7 +149,10 @@ test("a native child's reported effort follows its settings and thread read", as
     },
   });
 
-  const metadata = (reasoningEffort: string | null) => ({
+  const metadata = (
+    reasoningEffort: string | null,
+    agentPath: string | null = '/root/inspect_source',
+  ) => ({
     result: {
       thread: {
         parentThreadId: 'native-thread',
@@ -157,7 +160,7 @@ test("a native child's reported effort follows its settings and thread read", as
         model: 'child-model',
         reasoningEffort,
         source: {
-          subAgent: { thread_spawn: { agent_path: '/root/inspect_source' } },
+          subAgent: { thread_spawn: { agent_path: agentPath } },
         },
       },
     },
@@ -190,6 +193,15 @@ test("a native child's reported effort follows its settings and thread read", as
     await f.reply(4, metadata(null), 'read');
     assert.equal(current().model, 'child-rerouted');
     assert.equal('effort' in current(), false);
+    // a settings notification that repeats the cached values still supersedes the read
+    await f.emit(turnFrame('five', 'inProgress', 'child'), settings(null));
+    await f.reply(5, metadata('low'), 'read');
+    assert.equal('effort' in current(), false);
+    // a spawn without an agent path still reports its effort and keeps the row's name
+    await f.emit(turnFrame('six', 'inProgress', 'child'));
+    await f.reply(6, metadata('medium', null), 'read');
+    assert.equal(current().effort, 'medium');
+    assert.equal(current().name, 'inspect source');
   } finally {
     await close(f.session, f.cwd);
   }

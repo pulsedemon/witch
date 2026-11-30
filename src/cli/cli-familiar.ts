@@ -260,13 +260,17 @@ export async function runClaudeFamiliar(
       task.failed(`Claude could not start: ${error.message}`),
     );
 
+    // a child exiting on its own also breaks the pipe, so its exit gets a moment to arrive first and keep its own reason
     child.stdin!.on('error', (error) => {
-      task.failed(
-        `Could not send ${review ? 'the plan draft' : 'the prompt'}: ${error.message}`,
-      );
+      unsent = setTimeout(() => {
+        if (!running(child!)) return;
 
-      // a child exiting on a signal of its own also breaks the pipe, so its exit gets a moment to arrive first
-      unsent = setTimeout(() => terminate('SIGTERM'), 100);
+        task.failed(
+          `Could not send ${review ? 'the plan draft' : 'the prompt'}: ${error.message}`,
+        );
+
+        terminate('SIGTERM');
+      }, 100);
     });
 
     child.stdin!.end(input);
@@ -305,7 +309,7 @@ export async function runClaudeFamiliar(
         : terminal;
     };
 
-    // a review's receipt or failure reason replaces the report that carries this diagnostic
+    // a plan review's receipt can omit the report that carries this diagnostic, and /review reads only the saved answer and stderr
     if (reviewing && task.effortFailure)
       process.stderr.write(`witch: ${task.effortFailure}\n`);
 

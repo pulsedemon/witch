@@ -167,7 +167,7 @@ export class ClaudeTask {
 
           if (reply) {
             const { error } = reply.response;
-            this.unreportedEffort = `Claude did not report its effort: ${typeof error === 'string' ? error : errorMessage(settings.error)}`;
+            this.unreportedEffort = `Claude did not report its effort: ${typeof error === 'string' ? error : 'its settings reply had no applied settings'}`;
             this.reports.push(this.unreportedEffort);
           }
         }

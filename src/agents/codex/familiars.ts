@@ -19,9 +19,10 @@ function withEffort(subagent: Subagent, effort: string | undefined): Subagent {
 
 export class CodexFamiliars {
   private readonly subagents = new Map<string, Subagent>();
+  /** each settings notification stores a new `settings` object, so a read can tell one arrived during it even when the values repeat. */
   private readonly subagentModels = new Map<
     string,
-    { configured?: string; rerouted?: string; effort?: string }
+    { settings?: { configured?: string; effort?: string }; rerouted?: string }
   >();
 
   constructor(
@@ -75,7 +76,11 @@ export class CodexFamiliars {
       const configured = z.string().parse(settings.model);
       const effort = z.string().nullish().parse(settings.effort) ?? undefined;
       const { rerouted } = this.subagentModels.get(threadId) ?? {};
-      this.subagentModels.set(threadId, { configured, rerouted, effort });
+
+      this.subagentModels.set(threadId, {
+        settings: { configured, effort },
+        rerouted,
+      });
 
       this.subagent(
         withEffort({ ...subagent, model: rerouted ?? configured }, effort),
@@ -137,8 +142,9 @@ export class CodexFamiliars {
       };
 
       const run = turnId.safeParse(message.params).data?.turn.id;
-      const { configured, effort } = this.subagentModels.get(threadId) ?? {};
-      this.subagentModels.set(threadId, { configured, effort });
+      const settings = this.subagentModels.get(threadId)?.settings;
+      const { configured, effort } = settings ?? {};
+      this.subagentModels.set(threadId, { settings });
 
       this.subagent({
         id,
@@ -187,7 +193,7 @@ export class CodexFamiliars {
             reasoningEffort: z.string().nullish(),
             source: z.object({
               subAgent: z.object({
-                thread_spawn: z.object({ agent_path: z.string() }),
+                thread_spawn: z.object({ agent_path: z.string().nullish() }),
               }),
             }),
           }),
@@ -204,26 +210,30 @@ export class CodexFamiliars {
       const model =
         latest === identity && thread.model ? thread.model : undefined;
 
-      const effort =
-        latest?.configured === identity?.configured &&
-        latest?.effort === identity?.effort
-          ? (thread.reasoningEffort ?? undefined)
-          : current.effort;
+      const settled = latest?.settings === identity?.settings;
 
-      this.subagentModels.set(
-        threadId,
-        model ? { configured: model, effort } : { ...latest, effort },
-      );
+      const effort = settled
+        ? (thread.reasoningEffort ?? undefined)
+        : current.effort;
+
+      if (settled)
+        this.subagentModels.set(
+          threadId,
+          model
+            ? { settings: { configured: model, effort } }
+            : { ...latest, settings: { ...latest?.settings, effort } },
+        );
 
       const parent =
         thread.parentThreadId === this.mainThread()
           ? undefined
           : (thread.parentThreadId ?? undefined);
 
-      const name = thread.source.subAgent.thread_spawn.agent_path
-        .split('/')
-        .at(-1)!
-        .replaceAll('_', ' ');
+      const path = thread.source.subAgent.thread_spawn.agent_path;
+
+      const name = path
+        ? path.split('/').at(-1)!.replaceAll('_', ' ')
+        : current.name;
 
       const kind = thread.agentRole ?? '';
 

@@ -549,6 +549,11 @@ test('a null or failed settings reply leaves effort absent and the failure is re
 
     if ('error' in reply.response && reply.response.error)
       assert.match(closed.report ?? '', /its effort: unsupported/);
+    else if (reply !== nullEffort)
+      assert.match(
+        closed.report ?? '',
+        /its effort: its settings reply had no applied settings/,
+      );
 
     assert.equal(
       [...events, closed].some((progress) => 'effort' in progress),

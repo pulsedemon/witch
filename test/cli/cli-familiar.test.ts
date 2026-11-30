@@ -578,6 +578,22 @@ test('a Claude familiar whose prompt cannot be sent fails rather than stopping',
   }
 });
 
+test('a Claude familiar whose child exits before reading its prompt reports the exit, not the broken pipe', async () => {
+  const f = await fixture('claude-exit-unread', undefined, undefined, [], {
+    prompt: 'x'.repeat(1 << 20),
+  });
+
+  try {
+    assert.equal(await f.closed, 1, f.output().stderr);
+    const { progress } = f.updates().at(-1)!;
+    assert.equal(progress.status, 'failed');
+    assert.match(progress.report ?? '', /Claude exited with code 3/);
+    assert.doesNotMatch(progress.report ?? '', /Could not send/);
+  } finally {
+    await f.close();
+  }
+});
+
 test('a Claude familiar whose prompt cannot be sent fails when its child needs the kill escalation', async () => {
   const f = await fixture(
     'claude-closed-input-ignore-term',

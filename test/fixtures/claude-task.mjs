@@ -26,6 +26,9 @@ if (
 // a stop signaled to the child alone, before it reads its input
 if (mode === 'claude-signaled') process.kill(process.pid, 'SIGTERM');
 
+// a native failure, such as a rejected argument, before it reads its input
+if (mode === 'claude-exit-unread') process.exit(3);
+
 const emit = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const session_id = 'native-review';
 
