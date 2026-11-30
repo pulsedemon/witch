@@ -68,6 +68,8 @@ const result = z.object({
 });
 
 const settingsRequest = 'witch-settings';
+/** settings name a 1M-context model with its `[1m]` suffix, while the API names the model it ran without one. */
+const contextless = (model: string) => model.replace(/\[1m\]$/, '');
 
 /** get_settings reports the effort Claude resolves for that model, after env overrides, caps and model-support downgrades. */
 const appliedSettings = z.object({
@@ -417,7 +419,9 @@ export class ClaudeTask {
 
   /** the applied effort while `model` is the one Claude applied it for. */
   effortFor(model: string | undefined): string | undefined {
-    return model !== undefined && model === this.applied?.model
+    return model !== undefined &&
+      this.applied &&
+      contextless(model) === contextless(this.applied.model)
       ? (this.applied.effort ?? undefined)
       : undefined;
   }

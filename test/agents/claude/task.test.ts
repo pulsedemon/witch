@@ -573,6 +573,18 @@ test("a strict review's unattributed answer closes without the init model's effo
   assert.equal('effort' in closed, false);
 });
 
+test("a 1M-context model keeps its effort when the API names it without Claude's suffix", () => {
+  const events: FamiliarProgress[] = [];
+  const task = new ClaudeTask('/work', (progress) => events.push(progress));
+  const model = 'claude-sonnet-4-6';
+  // init and get_settings as the pinned CLI reported them for a `[1m]` launch
+  task.message({ ...init, model: `${model}[1m]` });
+  task.message(settingsReply('high', `${model}[1m]`));
+  task.message({ ...read, message: { ...read.message, model } });
+  assert.equal(events.at(-1)!.model, model);
+  assert.equal(events.at(-1)!.effort, 'high');
+});
+
 test('a model change hides the effort reported for the previous model', () => {
   const fallback = (scope: 'session' | 'local') => ({
     type: 'system',
