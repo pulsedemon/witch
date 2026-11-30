@@ -28,12 +28,22 @@ export type Tier = z.infer<typeof tier>;
 /** `auto` balances single-runtime work; `same` and `other` use a review's producer when supplied, or the caller otherwise. `both` targets each installed runtime; `<runtime>[:<model-or-family>]` selects a placement. */
 const target = z.string().regex(/^[a-z][\w-]*(:.+)?$/);
 
+const reviewEfforts: Readonly<Record<string, string>> = {
+  claude: 'high',
+  codex: 'high',
+};
+
 export const policySchema = z.object({
   /** reserve included allowance for active coordinators at this usage percent; `null` disables automatic movement. */
   shiftAt: z.number().int().min(1).max(100).nullable(),
   /** each runtime's family for work that names no model or tier. */
   families: z.record(z.string(), z.string()),
   work: z.partialRecord(work, target),
+  /** each runtime's reasoning effort for review familiars, in place of its native config; a stored policy keeps the defaults it doesn't override. */
+  efforts: z
+    .record(z.string(), z.string())
+    .default({})
+    .transform((stored) => ({ ...reviewEfforts, ...stored })),
 });
 
 export type Policy = z.infer<typeof policySchema>;
@@ -42,6 +52,7 @@ export const defaultPolicy: Policy = {
   shiftAt: 90,
   families: { claude: 'opus', codex: 'sol' },
   work: {},
+  efforts: { ...reviewEfforts },
 };
 
 interface Choice {
@@ -53,6 +64,8 @@ export type Routed = Choice & {
   reason: string;
   /** the runtime passed over when capacity moves the work. */
   from?: string;
+  /** the reasoning effort a review familiar starts with. */
+  effort?: string;
 };
 
 export type Route =
@@ -240,7 +253,23 @@ function reading(
     .join('; ');
 }
 
-export function route({
+/** a review's routes each carry the effort of the runtime they landed on, after any capacity shift. */
+export function route(input: Parameters<typeof placement>[0]): Route {
+  const decided = placement(input);
+
+  if (input.work !== 'review' || 'refused' in decided) return decided;
+
+  return {
+    ...decided,
+    routes: decided.routes.map((routed) => {
+      const effort = input.policy.efforts[routed.runtime];
+
+      return effort ? { ...routed, effort } : routed;
+    }),
+  };
+}
+
+function placement({
   work,
   caller,
   of,

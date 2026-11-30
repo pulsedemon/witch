@@ -12,7 +12,7 @@ import { describeReading } from '../../core/runtime/usage.js';
 import type { DelegationStore } from '../../persistence/delegation.js';
 
 const delegationUsage =
-  '/delegation <kind> <auto|same|other|both|runtime[:model or family]|clear>, /delegation family <runtime> <family> or /delegation shift <1-100|off>';
+  '/delegation <kind> <auto|same|other|both|runtime[:model or family]|clear>, /delegation family <runtime> <family>, /delegation effort <runtime> <effort> or /delegation shift <1-100|off>';
 
 /** the policy with one change from `/delegation`'s argument, or what is wrong with it. */
 export function changeDelegation(
@@ -43,6 +43,16 @@ export function changeDelegation(
     return 'refused' in resolved
       ? `${resolved.refused}.`
       : { ...policy, families: { ...policy.families, [second]: third } };
+  }
+
+  if (first === 'effort' && second && third) {
+    if (!installed.includes(second)) return `${second} is not installed.`;
+
+    return catalog.models.some(
+      ({ agent, efforts }) => agent === second && efforts.includes(third),
+    )
+      ? { ...policy, efforts: { ...policy.efforts, [second]: third } }
+      : `No ${second} model lists ${third} effort.`;
   }
 
   const kind = work.safeParse(first);
@@ -114,6 +124,11 @@ export function delegationPage(
     policy.shiftAt === null
       ? 'Automatic movement is off; auto keeps work on the runtime asking.'
       : `At ${policy.shiftAt}% usage, protect the remaining allowance for active coordinators. Unknown activity keeps that protection. Usable credits keep a runtime's own work; shifted model rules use a comparable model.`,
+    '',
+    "Review effort, in place of each runtime's own setting",
+    ...installed.map(
+      (runtime) => `${runtime}  ${policy.efforts[runtime] ?? 'native setting'}`,
+    ),
     '',
     'Usage',
     ...usage,

@@ -34,7 +34,7 @@ Flags and the state default are in `witch --help`. Use `/help` for keyboard cont
 
 Other Witch sessions and exclusive task claims are described under [session coordination](docs/rules.md#session-coordination).
 
-Agents delegate work through the [familiar reporting path](docs/rules.md#native-adapters-and-execution) on either runtime, with native identity, activity and a saved report. `/delegation` configures work placement, model families and the coordinator reserve threshold.
+Agents delegate work through the [familiar reporting path](docs/rules.md#native-adapters-and-execution) on either runtime, with native identity, activity and a saved report. `/delegation` configures work placement, model families, review familiars' effort and the coordinator reserve threshold.
 
 Using Witch means accepting that its agents fix small flaws they find in the same pull request, even outside the request's scope. [nativePrompt](src/core/prompts.ts) owns that rule and the precedence of Witch's rules over conflicting ones.
 

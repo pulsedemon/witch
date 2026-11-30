@@ -23,7 +23,10 @@ const window = (percent: number, observedAt = Date.now()): Limit => ({
   observedAt,
 });
 
-async function start(register: Parameters<typeof orderedCleanup>[0]) {
+async function start(
+  register: Parameters<typeof orderedCleanup>[0],
+  current = policy,
+) {
   const { start } = await unitCoordinationFixture(orderedCleanup(register));
   const session = await start('A');
   session.a.catalog.splice(0, 2, { id: 'a-2-model', label: 'A2', efforts: [] });
@@ -32,7 +35,7 @@ async function start(register: Parameters<typeof orderedCleanup>[0]) {
 
   session.coordination.router = router(
     session.coordinator,
-    { read: async () => policy },
+    { read: async () => current },
     (deadline) => session.coordination.routingDemand(deadline),
   );
 
@@ -86,8 +89,11 @@ test('a route answers during a running turn with no selection turn, and shows it
   }
 });
 
-test('a review with no rule answers a route for each runtime and shows each in the transcript', async (t) => {
-  const f = await start(t.onTestFinished);
+test("a review with no rule answers a route for each runtime with its policy effort, and shows each in the transcript and the command's text", async (t) => {
+  const f = await start(t.onTestFinished, {
+    ...policy,
+    efforts: { a: 'low', b: 'medium' },
+  });
 
   const reply = await f.route({
     work: 'review',
@@ -99,19 +105,33 @@ test('a review with no rule answers a route for each runtime and shows each in t
   if (reply.kind !== 'route') return;
 
   assert.deepEqual(
-    reply.routes.map(({ runtime, model }) => `${runtime} ${model}`),
-    ['a a-2-model', 'b b-3-model'],
+    reply.routes.map(
+      ({ runtime, model, effort }) => `${runtime} ${model} ${effort}`,
+    ),
+    ['a a-2-model low', 'b b-3-model medium'],
   );
 
-  for (const { runtime, model, reason } of reply.routes)
+  for (const { runtime, model, reason, effort } of reply.routes)
     assert.ok(
       f.coordinator.snapshot.items.some(
         (item) =>
           item.kind === 'notice' &&
-          item.text === `Routed review to ${runtime} · ${model}: ${reason}`,
+          item.text ===
+            `Routed review to ${runtime} · ${model} at ${effort} effort: ${reason}`,
       ),
       runtime,
     );
+
+  const write = vi
+    .spyOn(process.stdout, 'write')
+    .mockImplementation(() => true);
+
+  assert.equal(writeControl(reply, false), 0);
+
+  assert.match(
+    String(write.mock.calls[0]![0]),
+    /^Route: b b-3-model effort medium$/m,
+  );
 });
 
 test('automatic placement favors remaining allowance and refreshes stale readings first', async (t) => {

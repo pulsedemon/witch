@@ -66,6 +66,8 @@ function reviewArgs(runtime: Runtime, requested = model[runtime]) {
     'brief.md',
     '--review-model',
     requested,
+    '--review-effort',
+    'medium',
   ];
 }
 
@@ -493,6 +495,11 @@ for (const runtime of ['claude', 'codex'] as const) {
         model[runtime],
       );
 
+      assert.equal(
+        launched.argv[launched.argv.indexOf('--effort') + 1],
+        'medium',
+      );
+
       assert.ok(launched.argv.includes('--strict-mcp-config'));
       assert.ok(launched.argv.includes('dontAsk'));
 
@@ -518,6 +525,7 @@ for (const runtime of ['claude', 'codex'] as const) {
       prompt = launched.prompt;
     } else {
       assert.ok(launched.argv.includes(`model="${model[runtime]}"`));
+      assert.ok(launched.argv.includes('model_reasoning_effort="medium"'));
       assert.ok(launched.argv.includes('sandbox_mode="read-only"'));
       assert.ok(launched.argv.includes('approval_policy="never"'));
       assert.ok(launched.argv.includes('skills.include_instructions=false'));
@@ -1382,7 +1390,7 @@ test('the review preset rejects native argument overrides before launch', () => 
   );
 });
 
-test('the review preset requires all three values and rejects a flag as a model ID', () => {
+test('the review preset requires all four values and rejects a flag as a model ID or effort', () => {
   const binding = [
     '--control-dir',
     'control',
@@ -1392,7 +1400,12 @@ test('the review preset requires all three values and rejects a flag as a model 
     randomUUID(),
   ];
 
-  for (const option of ['--review-plan', '--review-brief', '--review-model']) {
+  for (const option of [
+    '--review-plan',
+    '--review-brief',
+    '--review-model',
+    '--review-effort',
+  ]) {
     const args = reviewArgs('claude');
     args.splice(args.indexOf(option), 2);
 
@@ -1406,9 +1419,20 @@ test('the review preset requires all three values and rejects a flag as a model 
     () =>
       parseCommand([
         ...binding,
-        ...reviewArgs('claude').slice(0, -2),
+        ...reviewArgs('claude').slice(0, -4),
         '--review-model=--help',
+        '--review-effort=high',
       ]),
     /Plan review needs a routed model ID/,
+  );
+
+  assert.throws(
+    () =>
+      parseCommand([
+        ...binding,
+        ...reviewArgs('claude').slice(0, -2),
+        '--review-effort=--help',
+      ]),
+    /Plan review needs a routed effort/,
   );
 });

@@ -61,7 +61,7 @@ Delegated tasks (use the familiar prefix supplied in the current Witch context):
   --familiar-codex <name> --report-file <file> [--lean] -- <native app-server options>
                       report a Codex task as a familiar; read its prompt from stdin
   --familiar-codex <name> --report-file <file> --review-plan <file>
-      --review-brief <file> --review-model <model>
+      --review-brief <file> --review-model <model> --review-effort <effort>
                       use the read-only preset; --familiar-claude also accepts this form
                       --lean starts either familiar without MCP servers or the spell catalog, and on Claude without hooks
 

@@ -358,11 +358,13 @@ export function brief({
 export function reviewerArguments(
   runtime: Routed['runtime'],
   model: string,
+  effort?: string,
 ): string[] {
   return runtime === 'claude'
     ? [
         '--model',
         model,
+        ...(effort ? ['--effort', effort] : []),
         '--tools',
         'Read',
         'Grep',
@@ -379,6 +381,9 @@ export function reviewerArguments(
     : [
         '-c',
         `model=${JSON.stringify(model)}`,
+        ...(effort
+          ? ['-c', `model_reasoning_effort=${JSON.stringify(effort)}`]
+          : []),
         '-c',
         'sandbox_mode="read-only"',
         '-c',
@@ -412,7 +417,7 @@ export function reviewerCommand({
     quote(reportFile),
     '--lean',
     '--',
-    ...reviewerArguments(route.runtime, route.model).map(quote),
+    ...reviewerArguments(route.runtime, route.model, route.effort).map(quote),
     '<',
     quote(briefFile),
   ].join(' ');

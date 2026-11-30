@@ -39,6 +39,7 @@ export const cliOptions = {
   'review-plan': { type: 'string' },
   'review-brief': { type: 'string' },
   'review-model': { type: 'string' },
+  'review-effort': { type: 'string' },
   lean: { type: 'boolean' },
   spawn: { type: 'string' },
 } as const;

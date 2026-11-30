@@ -379,7 +379,12 @@ test("reviewerCommand builds each wrapper's command", () => {
   const claude = words(
     reviewerCommand({
       prefix: "'/bin/node' '/w/cli.js' '--control-dir' '/s/familiars'",
-      route: { runtime: 'claude', model: 'claude-opus-5-5', reason: 'r' },
+      route: {
+        runtime: 'claude',
+        model: 'claude-opus-5-5',
+        reason: 'r',
+        effort: 'medium',
+      },
       name: 'review-1a2b3c4d-1-claude-0',
       reportFile: '/s/review dir/claude.md',
       briefFile: '/s/review dir/brief.md',
@@ -399,6 +404,8 @@ test("reviewerCommand builds each wrapper's command", () => {
     '--',
     '--model',
     'claude-opus-5-5',
+    '--effort',
+    'medium',
     '--tools',
     'Read',
     'Grep',
@@ -418,7 +425,12 @@ test("reviewerCommand builds each wrapper's command", () => {
   const codex = words(
     reviewerCommand({
       prefix: "'/bin/node'",
-      route: { runtime: 'codex', model: 'gpt-6.1-astra', reason: 'r' },
+      route: {
+        runtime: 'codex',
+        model: 'gpt-6.1-astra',
+        reason: 'r',
+        effort: 'low',
+      },
       name: 'n',
       reportFile: '/s/codex.md',
       briefFile: '/s/brief.md',
@@ -434,6 +446,8 @@ test("reviewerCommand builds each wrapper's command", () => {
     '--',
     '-c',
     'model="gpt-6.1-astra"',
+    '-c',
+    'model_reasoning_effort="low"',
     '-c',
     'sandbox_mode="read-only"',
     '-c',
