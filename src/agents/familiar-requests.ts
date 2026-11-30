@@ -208,7 +208,17 @@ export class FamiliarRun {
     if (stagesCompletion) return { kind: 'familiar-updated' };
 
     this.completion = undefined;
-    this.subagent = this.withExitFailure({ ...this.subagent, ...progress });
+    // once its command's exit failed a plan review, the wrapper's terminal report adds to that failure
+    const exited = this.planReview && this.subagent.status === 'failed';
+
+    this.subagent = this.withExitFailure(
+      {
+        ...this.subagent,
+        ...progress,
+        ...(exited && { status: 'failed' as const }),
+      },
+      exited ? this.subagent.report : undefined,
+    );
 
     if (this.subagent.status !== 'running') {
       this.progressClosed = true;

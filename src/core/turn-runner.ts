@@ -332,13 +332,12 @@ export class TurnRunner {
     try {
       batch = requests && (await preparePeerAnswers(requests));
 
-      // a completed plan review stays listed so a late native failure overturns its row
+      // plan reviews stay listed so a late failure amends their row
       this.host.publish({
         subagents: this.host
           .snapshot()
           .subagents.filter(
-            ({ status, planReview }) =>
-              status === 'running' || (planReview && status === 'completed'),
+            ({ status, planReview }) => status === 'running' || planReview,
           ),
       });
 
