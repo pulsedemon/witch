@@ -261,10 +261,10 @@ export async function runClaudeFamiliar(
       task.failed(`Claude could not start: ${error.message}`),
     );
 
-    // a child exiting on its own also breaks the pipe, so its exit gets a moment to arrive first and keep its own reason
+    // a child exiting on its own or handling a stop also breaks the pipe; its exit gets a moment to arrive and keep its own reason
     child.stdin!.on('error', (error) => {
       unsent ??= setTimeout(() => {
-        if (!running(child!)) return;
+        if (stopped || !running(child!)) return;
 
         task.failed(
           `Could not send ${review ? 'the plan draft' : 'the prompt'}: ${error.message}`,

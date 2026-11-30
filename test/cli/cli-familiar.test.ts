@@ -626,12 +626,19 @@ test('a Claude familiar whose prompt cannot be sent fails when its child needs t
     { prompt: 'x'.repeat(1 << 20) },
   );
 
+  let child: number | undefined;
+
   try {
     assert.equal(await f.closed, 1, f.output().stderr);
     assert.equal(f.updates().at(-1)!.progress.status, 'failed');
     // the escalation followed a SIGTERM rather than replacing it
     await readFile(join(f.root, 'terminated'));
+    child = Number(await readFile(join(f.root, 'started'), 'utf8'));
+    assert.throws(() => process.kill(child!, 0), { code: 'ESRCH' });
+    child = undefined;
   } finally {
+    if (child) process.kill(child, 'SIGKILL');
+
     await f.close();
   }
 });
