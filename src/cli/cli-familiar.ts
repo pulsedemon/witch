@@ -134,7 +134,7 @@ export async function runClaudeFamiliar(
   let escalation: ReturnType<typeof setTimeout> | undefined;
   let drain: ReturnType<typeof setTimeout> | undefined;
   let unsent: ReturnType<typeof setTimeout> | undefined;
-  /** signals the wrapper sent after a failure; a child that exits on one of them did not stop. */
+  /** signals the wrapper sent after a failure; a child that exits on one before any stop arrived failed rather than stopped. */
   const failureSignals = new Set<NodeJS.Signals>();
 
   const terminate = (signal: NodeJS.Signals) => {
@@ -263,7 +263,7 @@ export async function runClaudeFamiliar(
 
     // a child exiting on its own also breaks the pipe, so its exit gets a moment to arrive first and keep its own reason
     child.stdin!.on('error', (error) => {
-      unsent = setTimeout(() => {
+      unsent ??= setTimeout(() => {
         if (!running(child!)) return;
 
         task.failed(

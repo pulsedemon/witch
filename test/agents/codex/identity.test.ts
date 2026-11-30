@@ -252,6 +252,8 @@ test("a native child's thread read seeds its next run through a reroute and with
     await f.reply(2, metadata('medium', { subAgent: 'review' }), 'read');
     assert.equal(current().effort, 'medium');
     assert.equal(current().name, 'inspect source');
+    await f.emit(turnFrame('three', 'inProgress', 'child'));
+    assert.equal(current().effort, 'medium');
   } finally {
     await close(f.session, f.cwd);
   }

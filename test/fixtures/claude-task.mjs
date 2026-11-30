@@ -49,7 +49,7 @@ const settings = input.find(
     frame.request.subtype === 'get_settings',
 );
 
-// these answer on the model Claude applied its effort to
+// these first answer on the init model, the one a successful settings reply names
 const responseModel =
   mode === 'claude-effort-gated' || laterModel
     ? 'claude-observed'
