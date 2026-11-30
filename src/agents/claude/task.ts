@@ -86,7 +86,7 @@ const appliedSettings = z.object({
 const settingsReply = z.object({
   response: z.object({
     request_id: z.literal(settingsRequest),
-    error: z.string().optional(),
+    error: z.unknown(),
   }),
 });
 
@@ -166,7 +166,8 @@ export class ClaudeTask {
           const reply = settingsReply.safeParse(value).data;
 
           if (reply) {
-            this.unreportedEffort = `Claude did not report its effort: ${reply.response.error ?? errorMessage(settings.error)}`;
+            const { error } = reply.response;
+            this.unreportedEffort = `Claude did not report its effort: ${typeof error === 'string' ? error : errorMessage(settings.error)}`;
             this.reports.push(this.unreportedEffort);
           }
         }

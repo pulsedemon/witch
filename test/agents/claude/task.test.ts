@@ -518,6 +518,10 @@ test('a null or failed settings reply leaves effort absent and the failure is re
         error: 'unsupported',
       },
     },
+    {
+      type: 'control_response',
+      response: { subtype: 'error', request_id: 'witch-settings', error: null },
+    },
   ]) {
     const events: FamiliarProgress[] = [];
     const task = new ClaudeTask('/work', (progress) => events.push(progress));
@@ -529,11 +533,12 @@ test('a null or failed settings reply leaves effort absent and the failure is re
     assert.equal(closed.status, 'completed');
 
     assert.equal(
-      (closed.report ?? '').includes(
-        'Claude did not report its effort: unsupported',
-      ),
+      (closed.report ?? '').includes('Claude did not report its effort: '),
       reply.response.subtype === 'error',
     );
+
+    if ('error' in reply.response && reply.response.error)
+      assert.match(closed.report ?? '', /its effort: unsupported/);
 
     assert.equal(
       [...events, closed].some((progress) => 'effort' in progress),

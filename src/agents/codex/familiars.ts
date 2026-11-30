@@ -7,11 +7,21 @@ import type { Notification } from './commands.js';
 import type { JsonRpc } from './json-rpc.js';
 import type { SessionOptions, Subagent } from '../types.js';
 
+/** an absent effort clears the one an earlier snapshot reported. */
+function withEffort(subagent: Subagent, effort: string | undefined): Subagent {
+  const next = { ...subagent };
+
+  if (effort) next.effort = effort;
+  else delete next.effort;
+
+  return next;
+}
+
 export class CodexFamiliars {
   private readonly subagents = new Map<string, Subagent>();
   private readonly subagentModels = new Map<
     string,
-    { configured?: string; rerouted?: string }
+    { configured?: string; rerouted?: string; effort?: string }
   >();
 
   constructor(
@@ -61,13 +71,15 @@ export class CodexFamiliars {
     const { params, item } = message;
 
     if (subagent && message.method === 'thread/settings/updated') {
-      const configured = z
-        .string()
-        .parse(object.parse(params.threadSettings).model);
+      const settings = object.parse(params.threadSettings);
+      const configured = z.string().parse(settings.model);
+      const effort = z.string().nullish().parse(settings.effort) ?? undefined;
+      const { rerouted } = this.subagentModels.get(threadId) ?? {};
+      this.subagentModels.set(threadId, { configured, rerouted, effort });
 
-      const identity = { ...this.subagentModels.get(threadId), configured };
-      this.subagentModels.set(threadId, identity);
-      this.subagent({ ...subagent, model: identity.rerouted ?? configured });
+      this.subagent(
+        withEffort({ ...subagent, model: rerouted ?? configured }, effort),
+      );
 
       return;
     }
@@ -125,8 +137,8 @@ export class CodexFamiliars {
       };
 
       const run = turnId.safeParse(message.params).data?.turn.id;
-      const configured = this.subagentModels.get(threadId)?.configured;
-      this.subagentModels.set(threadId, { configured });
+      const { configured, effort } = this.subagentModels.get(threadId) ?? {};
+      this.subagentModels.set(threadId, { configured, effort });
 
       this.subagent({
         id,
@@ -135,6 +147,7 @@ export class CodexFamiliars {
         kind,
         runtime: 'codex',
         ...(configured ? { model: configured } : {}),
+        ...(effort ? { effort } : {}),
         status: 'running',
         ...(run ? { run } : {}),
       });
@@ -171,6 +184,7 @@ export class CodexFamiliars {
             parentThreadId: z.string().nullable(),
             agentRole: z.string().nullable(),
             model: z.string().nullish(),
+            reasoningEffort: z.string().nullish(),
             source: z.object({
               subAgent: z.object({
                 thread_spawn: z.object({ agent_path: z.string() }),
@@ -190,7 +204,12 @@ export class CodexFamiliars {
           ? thread.model
           : undefined;
 
-      if (model) this.subagentModels.set(threadId, { configured: model });
+      const effort = model
+        ? (thread.reasoningEffort ?? undefined)
+        : current.effort;
+
+      if (model)
+        this.subagentModels.set(threadId, { configured: model, effort });
 
       const parent =
         thread.parentThreadId === this.mainThread()
@@ -208,17 +227,17 @@ export class CodexFamiliars {
         current.parent === parent &&
         current.name === name &&
         current.kind === kind &&
-        (!model || current.model === model)
+        (!model || current.model === model) &&
+        current.effort === effort
       )
         return;
 
-      this.subagent({
-        ...current,
-        ...(model ? { model } : {}),
-        parent,
-        name,
-        kind,
-      });
+      this.subagent(
+        withEffort(
+          { ...current, ...(model ? { model } : {}), parent, name, kind },
+          effort,
+        ),
+      );
     } catch {
       // the subagent keeps its defaults
     }

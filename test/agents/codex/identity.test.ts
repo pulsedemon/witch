@@ -126,6 +126,65 @@ test('child model observations survive delayed reads and restarts', async () => 
   }
 });
 
+test("a native child's reported effort follows its settings and thread read", async () => {
+  const f = await controlledFixture('identity');
+
+  const current = () =>
+    f.events
+      .flatMap((event) =>
+        event.type === 'subagent' && event.subagent.id === 'child'
+          ? [event.subagent]
+          : [],
+      )
+      .at(-1)!;
+
+  const settings = (effort?: string | null): RpcMessage => ({
+    method: 'thread/settings/updated',
+    params: {
+      threadId: 'child',
+      threadSettings: {
+        model: 'child-model',
+        ...(effort !== undefined && { effort }),
+      },
+    },
+  });
+
+  const metadata = (reasoningEffort: string | null) => ({
+    result: {
+      thread: {
+        parentThreadId: 'native-thread',
+        agentRole: 'explorer',
+        model: 'child-model',
+        reasoningEffort,
+        source: {
+          subAgent: { thread_spawn: { agent_path: '/root/inspect_source' } },
+        },
+      },
+    },
+  });
+
+  try {
+    await f.emit(turnFrame('one', 'inProgress', 'child'));
+    assert.equal('effort' in current(), false);
+    await f.reply(1, metadata('low'), 'read');
+    assert.equal(current().effort, 'low');
+    await f.emit(settings('high'));
+    assert.equal(current().effort, 'high');
+    await f.emit(turnFrame('two', 'inProgress', 'child'));
+    assert.equal(current().effort, 'high');
+    await f.emit(settings(null));
+    assert.equal('effort' in current(), false);
+    // settings received during the read supersede its snapshot
+    await f.reply(2, metadata('xhigh'), 'read');
+    assert.equal('effort' in current(), false);
+    await f.emit(turnFrame('three', 'inProgress', 'child'));
+    await f.reply(3, metadata('xhigh'), 'read');
+    assert.equal(current().effort, 'xhigh');
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});
+
 test('child settings cannot settle parent settings', async () => {
   const f = await controlledFixture('identity');
 
