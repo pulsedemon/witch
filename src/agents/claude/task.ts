@@ -377,23 +377,14 @@ export class ClaudeTask {
         ? this.final.model
         : this.identity?.model;
 
-    const effort = this.effortFor(model);
-
-    const snapshot: FamiliarProgress = {
-      ...this.progress(),
-      model,
+    return {
+      ...this.progress(model),
       status: signal ? 'stopped' : reason ? 'failed' : 'completed',
       report: [...this.reports, this.draft, reason]
         .filter(Boolean)
         .join('\n\n'),
       ...(exhausted && { exhausted }),
     };
-
-    // the answer's model can differ from the one the effort was applied for
-    if (effort) snapshot.effort = effort;
-    else delete snapshot.effort;
-
-    return snapshot;
   }
 
   private rejection(): ExhaustedLimit | undefined {
@@ -409,12 +400,13 @@ export class ClaudeTask {
       : undefined;
   }
 
-  private progress(): FamiliarProgress {
-    const effort = this.effortFor(this.identity?.model);
+  /** the answer's model can differ from the one Claude applied its effort for. */
+  private progress(model = this.identity?.model): FamiliarProgress {
+    const effort = this.effortFor(model);
 
     return {
       status: 'running',
-      model: this.identity?.model,
+      model,
       ...(effort && { effort }),
       tools: this.tools.size,
       activity: this.activity,

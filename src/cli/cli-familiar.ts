@@ -62,7 +62,6 @@ async function stdinPrompt(stopped: () => boolean): Promise<string> {
     throw error;
   }
 
-  if (stopped()) throw new Error('Familiar stopped before launch.');
   if (!prompt.trim()) throw new Error(missing);
 
   return prompt;
