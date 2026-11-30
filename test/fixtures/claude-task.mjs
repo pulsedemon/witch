@@ -14,8 +14,9 @@ if (
   mode === 'claude-closed-input' ||
   mode === 'claude-closed-input-ignore-term'
 ) {
+  // the marker lets a test act only after the wrapper's SIGTERM arrived
   if (mode === 'claude-closed-input-ignore-term')
-    process.on('SIGTERM', () => {});
+    process.on('SIGTERM', () => writeFileSync('terminated', ''));
 
   // destroying process.stdin leaves file descriptor 0 open
   closeSync(0);

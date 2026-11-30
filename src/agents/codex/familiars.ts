@@ -3,19 +3,10 @@ import { object } from './config.js';
 import { completedTurn, itemTitle, turnId, untooled } from './items.js';
 import { castSkills } from './spells.js';
 import { mergeCasts } from '../familiar-report.js';
+import { withEffort } from '../familiar-requests.js';
 import type { Notification } from './commands.js';
 import type { JsonRpc } from './json-rpc.js';
 import type { SessionOptions, Subagent } from '../types.js';
-
-/** an absent effort clears the one an earlier snapshot reported. */
-function withEffort(subagent: Subagent, effort: string | undefined): Subagent {
-  const next = { ...subagent };
-
-  if (effort) next.effort = effort;
-  else delete next.effort;
-
-  return next;
-}
 
 export class CodexFamiliars {
   private readonly subagents = new Map<string, Subagent>();

@@ -4,6 +4,7 @@ import { open, realpath } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { ClaudeTask, taskInput } from '../agents/claude/task.js';
 import type { FamiliarProgress } from '../agents/familiar-report.js';
+import { withEffort } from '../agents/familiar-requests.js';
 import { nativeExecutable } from '../agents/executable.js';
 import { nativeLaunch } from '../agents/native-launch.js';
 import { running, terminateGraceMs } from '../agents/shutdown.js';
@@ -332,17 +333,15 @@ export async function runClaudeFamiliar(
             ? 'Claude ran on an unreported model.'
             : undefined;
 
-      const effort = task.effortFor(result?.model);
-
-      terminal = {
-        ...terminal,
-        model: result?.model,
-        ...(reason && { status: 'failed', report: reason }),
-        exhausted: task.pendingExhaustion,
-      };
-
-      if (effort) terminal.effort = effort;
-      else delete terminal.effort;
+      terminal = withEffort(
+        {
+          ...terminal,
+          model: result?.model,
+          ...(reason && { status: 'failed', report: reason }),
+          exhausted: task.pendingExhaustion,
+        },
+        task.effortFor(result?.model),
+      );
     }
 
     if (review) {

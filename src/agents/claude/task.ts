@@ -369,20 +369,22 @@ export class ClaudeTask {
     this.failure ??= message;
   }
 
+  /** a stop after a failure reports both, since the failure alone would hide what ended the child. */
   closed(code: number | null, signal: NodeJS.Signals | null): FamiliarProgress {
+    const stop = signal ? `Claude task stopped (${signal}).` : undefined;
+
     const reason =
       this.failure ??
-      (signal
-        ? `Claude task stopped (${signal}).`
-        : code !== 0
-          ? `Claude exited with code ${code}.`
-          : !this.identity
-            ? 'Claude did not report its native model.'
-            : !this.receivedResult
-              ? 'Claude exited without a final result.'
-              : !this.success
-                ? 'Claude task failed.'
-                : undefined);
+      stop ??
+      (code !== 0
+        ? `Claude exited with code ${code}.`
+        : !this.identity
+          ? 'Claude did not report its native model.'
+          : !this.receivedResult
+            ? 'Claude exited without a final result.'
+            : !this.success
+              ? 'Claude task failed.'
+              : undefined);
 
     // a CLI that dies after a rejection confirms it as a failed result would
     const exhausted =
@@ -400,7 +402,7 @@ export class ClaudeTask {
     return {
       ...this.snapshot(model),
       status: signal ? 'stopped' : reason ? 'failed' : 'completed',
-      report: [...this.reports, this.draft, reason]
+      report: [...this.reports, this.draft, reason, this.failure && stop]
         .filter(Boolean)
         .join('\n\n'),
       ...(exhausted && { exhausted }),

@@ -107,15 +107,24 @@ class FamiliarRequests {
   }
 }
 
-/** JSON drops an absent effort, so a progress without one clears it while other omitted fields keep their last value. */
-function merged(subagent: Subagent, progress: FamiliarProgress): Subagent {
-  const { effort, ...rest } = progress;
-  const next: Subagent = { ...subagent, ...rest };
+/** a snapshot without an effort clears an earlier one, since JSON drops an absent effort rather than sending a clear. */
+export function withEffort<T extends { effort?: string }>(
+  value: T,
+  effort: string | undefined,
+): T {
+  const next = { ...value };
 
   if (effort) next.effort = effort;
   else delete next.effort;
 
   return next;
+}
+
+/** other omitted progress fields keep their last value. */
+function merged(subagent: Subagent, progress: FamiliarProgress): Subagent {
+  const { effort, ...rest } = progress;
+
+  return withEffort({ ...subagent, ...rest }, effort);
 }
 
 /** a registered familiar's subagent row, update sequence and forwarded requests. */

@@ -430,7 +430,7 @@ test("a read-only Claude review's final update keeps the effort Claude applied t
   }
 });
 
-test("a read-only Claude review whose last turn reports no model ends without the earlier answer's effort", async () => {
+test("a read-only Claude review whose empty last answer has no model ends without the earlier answer's effort", async () => {
   const f = await fixture('review-effort-later-model', async (request) => ({
     ...(request.action.kind === 'familiar-register'
       ? { kind: 'familiar-registered', readOnlyReview: true }
@@ -458,15 +458,13 @@ test('a Claude child killed by another process before the kill escalation report
   );
 
   try {
-    await until('the child', () =>
-      readFile(join(f.root, 'started')).then(
+    // after the wrapper's SIGTERM for the failed send, before its kill escalation
+    await until('the SIGTERM for the failed send', () =>
+      readFile(join(f.root, 'terminated')).then(
         () => true,
         () => false,
       ),
     );
-
-    // after the wrapper's SIGTERM for the failed send, well before its 2 s escalation
-    await delay(500);
 
     process.kill(
       Number(await readFile(join(f.root, 'started'), 'utf8')),
@@ -474,7 +472,10 @@ test('a Claude child killed by another process before the kill escalation report
     );
 
     assert.equal(await f.closed, 130, f.output().stderr);
-    assert.equal(f.updates().at(-1)!.progress.status, 'stopped');
+    const { progress } = f.updates().at(-1)!;
+    assert.equal(progress.status, 'stopped');
+    assert.match(progress.report ?? '', /Could not send the prompt/);
+    assert.match(progress.report ?? '', /Claude task stopped \(SIGKILL\)/);
   } finally {
     await f.close();
   }
@@ -606,6 +607,8 @@ test('a Claude familiar whose prompt cannot be sent fails when its child needs t
   try {
     assert.equal(await f.closed, 1, f.output().stderr);
     assert.equal(f.updates().at(-1)!.progress.status, 'failed');
+    // the escalation followed a SIGTERM rather than replacing it
+    await readFile(join(f.root, 'terminated'));
   } finally {
     await f.close();
   }
