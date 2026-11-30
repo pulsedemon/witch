@@ -207,6 +207,56 @@ test("a native child's reported effort follows its settings and thread read", as
   }
 });
 
+test("a native child's thread read seeds its next run through a reroute and without spawn metadata", async () => {
+  const f = await controlledFixture('identity');
+
+  const current = () =>
+    f.events
+      .flatMap((event) =>
+        event.type === 'subagent' && event.subagent.id === 'child'
+          ? [event.subagent]
+          : [],
+      )
+      .at(-1)!;
+
+  const metadata = (reasoningEffort: string, source: unknown) => ({
+    result: {
+      thread: {
+        parentThreadId: 'native-thread',
+        agentRole: 'explorer',
+        model: 'child-model',
+        reasoningEffort,
+        source,
+      },
+    },
+  });
+
+  try {
+    await f.emit(turnFrame('one', 'inProgress', 'child'), {
+      method: 'model/rerouted',
+      params: { threadId: 'child', turnId: 'one', toModel: 'child-rerouted' },
+    });
+
+    await f.reply(
+      1,
+      metadata('xhigh', {
+        subAgent: { thread_spawn: { agent_path: '/root/inspect_source' } },
+      }),
+      'read',
+    );
+
+    assert.equal(current().model, 'child-rerouted');
+    await f.emit(turnFrame('two', 'inProgress', 'child'));
+    assert.equal(current().model, 'child-model');
+    assert.equal(current().effort, 'xhigh');
+    await f.reply(2, metadata('medium', { subAgent: 'review' }), 'read');
+    assert.equal(current().effort, 'medium');
+    assert.equal(current().name, 'inspect source');
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});
+
 test('child settings cannot settle parent settings', async () => {
   const f = await controlledFixture('identity');
 

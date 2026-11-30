@@ -38,6 +38,11 @@ const input = readFileSync(0, 'utf8')
   .filter(Boolean)
   .map((line) => JSON.parse(line));
 
+// a later empty turn on the response model, optionally after a failed settings lookup
+const laterModel =
+  mode === 'review-effort-later-model' ||
+  mode === 'review-later-model-settings-error';
+
 const settings = input.find(
   (frame) =>
     frame.type === 'control_request' &&
@@ -46,7 +51,7 @@ const settings = input.find(
 
 // these answer on the model Claude applied its effort to
 const responseModel =
-  mode === 'claude-effort-gated' || mode === 'review-effort-later-model'
+  mode === 'claude-effort-gated' || laterModel
     ? 'claude-observed'
     : 'claude-response';
 
@@ -70,7 +75,8 @@ if (settings)
   emit({
     type: 'control_response',
     response:
-      mode === 'claude-settings-error'
+      mode === 'claude-settings-error' ||
+      mode === 'review-later-model-settings-error'
         ? {
             subtype: 'error',
             request_id: settings.request_id,
@@ -222,16 +228,13 @@ writeFileSync('result-sent', 'yes');
 if (
   mode === 'review-empty-turn' ||
   mode === 'claude-unfinished-turn' ||
-  mode === 'review-effort-later-model'
+  laterModel
 ) {
   emit({
     type: 'assistant',
     session_id,
     message: {
-      model:
-        mode === 'review-effort-later-model'
-          ? 'claude-response'
-          : 'claude-observed',
+      model: laterModel ? 'claude-response' : 'claude-observed',
       content: [],
     },
   });

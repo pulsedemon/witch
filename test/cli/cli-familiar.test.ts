@@ -458,6 +458,12 @@ test('a Claude child killed by another process before the kill escalation report
   );
 
   try {
+    const started = () =>
+      readFile(join(f.root, 'started'), 'utf8').catch(() => '');
+
+    await until('the child', async () => !!(await started()));
+    const child = Number(await started());
+
     // after the wrapper's SIGTERM for the failed send, before its kill escalation
     await until('the SIGTERM for the failed send', () =>
       readFile(join(f.root, 'terminated')).then(
@@ -466,16 +472,32 @@ test('a Claude child killed by another process before the kill escalation report
       ),
     );
 
-    process.kill(
-      Number(await readFile(join(f.root, 'started'), 'utf8')),
-      'SIGKILL',
-    );
-
+    process.kill(child, 'SIGKILL');
     assert.equal(await f.closed, 130, f.output().stderr);
     const { progress } = f.updates().at(-1)!;
     assert.equal(progress.status, 'stopped');
     assert.match(progress.report ?? '', /Could not send the prompt/);
     assert.match(progress.report ?? '', /Claude task stopped \(SIGKILL\)/);
+  } finally {
+    await f.close();
+  }
+});
+
+test("a failed Claude review's report keeps its failed effort lookup", async () => {
+  const f = await fixture(
+    'review-later-model-settings-error',
+    async (request) => ({
+      ...(request.action.kind === 'familiar-register'
+        ? { kind: 'familiar-registered', readOnlyReview: true }
+        : { kind: 'familiar-updated' }),
+    }),
+  );
+
+  try {
+    assert.equal(await f.closed, 1, f.output().stderr);
+    const { report } = f.updates().at(-1)!.progress;
+    assert.match(report ?? '', /unreported model/);
+    assert.match(report ?? '', /Claude did not report its effort: unsupported/);
   } finally {
     await f.close();
   }

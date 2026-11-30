@@ -8,6 +8,12 @@ import type { Notification } from './commands.js';
 import type { JsonRpc } from './json-rpc.js';
 import type { SessionOptions, Subagent } from '../types.js';
 
+const spawnSource = z.object({
+  subAgent: z.object({
+    thread_spawn: z.object({ agent_path: z.string().nullish() }),
+  }),
+});
+
 export class CodexFamiliars {
   private readonly subagents = new Map<string, Subagent>();
   /** each settings notification stores a new `settings` object, so a read can tell one arrived during it even when the values repeat. */
@@ -182,11 +188,7 @@ export class CodexFamiliars {
             agentRole: z.string().nullable(),
             model: z.string().nullish(),
             reasoningEffort: z.string().nullish(),
-            source: z.object({
-              subAgent: z.object({
-                thread_spawn: z.object({ agent_path: z.string().nullish() }),
-              }),
-            }),
+            source: z.unknown(),
           }),
         })
         .parse(await this.rpc.request('thread/read', { threadId }));
@@ -207,20 +209,24 @@ export class CodexFamiliars {
         ? (thread.reasoningEffort ?? undefined)
         : current.effort;
 
+      // the read's configured model seeds the next run even when a reroute during it keeps the shown one
       if (settled)
-        this.subagentModels.set(
-          threadId,
-          model
-            ? { settings: { configured: model, effort } }
-            : { ...latest, settings: { ...latest?.settings, effort } },
-        );
+        this.subagentModels.set(threadId, {
+          ...latest,
+          settings: {
+            configured: thread.model ?? latest?.settings?.configured,
+            effort,
+          },
+        });
 
       const parent =
         thread.parentThreadId === this.mainThread()
           ? undefined
           : (thread.parentThreadId ?? undefined);
 
-      const path = thread.source.subAgent.thread_spawn.agent_path;
+      // a review child's source has no spawn metadata, and its effort still applies
+      const path = spawnSource.safeParse(thread.source).data?.subAgent
+        .thread_spawn.agent_path;
 
       const name = path
         ? path.split('/').at(-1)!.replaceAll('_', ' ')

@@ -337,7 +337,10 @@ export async function runClaudeFamiliar(
         {
           ...terminal,
           model: result?.model,
-          ...(reason && { status: 'failed', report: reason }),
+          ...(reason && {
+            status: 'failed',
+            report: [reason, task.effortFailure].filter(Boolean).join('\n\n'),
+          }),
           exhausted: task.pendingExhaustion,
         },
         task.effortFor(result?.model),
