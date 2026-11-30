@@ -91,7 +91,6 @@ await writeFile(
   `import { ChildProcess, execFileSync } from 'node:child_process';
 import { appendFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { StringDecoder } from 'node:string_decoder';
 
 export function identity(pid) {
   const started = execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], {
@@ -130,16 +129,14 @@ ChildProcess.prototype.spawn = function(options) {
         return 'unparsed stdout, ' + line.length + ' characters';
       }
     };
-    // a chunk can end inside a character, and the wrapper can destroy stdout without an end
-    const decoder = new StringDecoder('utf8');
     let partial = '';
     this.stdout.on('data', chunk => {
-      const lines = (partial + decoder.write(chunk)).split('\\n');
+      const lines = (partial + chunk).split('\\n');
       partial = lines.pop();
       for (const line of lines) appendFileSync(audit + '.jsonl', kept(line) + '\\n');
     });
+    // the wrapper can destroy stdout without an end
     this.stdout.once('close', () => {
-      partial += decoder.end();
       if (partial) appendFileSync(audit + '.jsonl', kept(partial));
     });
     this.once('exit', (code, signal) => publish(audit + '.exit.json', { code, signal }));

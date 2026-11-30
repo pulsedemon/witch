@@ -133,18 +133,19 @@ export async function runClaudeFamiliar(
   let escalation: ReturnType<typeof setTimeout> | undefined;
   let drain: ReturnType<typeof setTimeout> | undefined;
   let unsent: ReturnType<typeof setTimeout> | undefined;
-  /** the signal the wrapper sent after a failure; a child that exits on it, or on the escalation, did not stop. */
-  let failureSignal: NodeJS.Signals | undefined;
+  /** signals the wrapper sent after a failure; a child that exits on one of them did not stop. */
+  const failureSignals = new Set<NodeJS.Signals>();
 
   const terminate = (signal: NodeJS.Signals) => {
     if (!child || !running(child)) return;
 
-    if (!stopped) failureSignal ??= signal;
+    const failed = !stopped;
 
-    child.kill(signal);
+    if (child.kill(signal) && failed) failureSignals.add(signal);
 
     escalation ??= setTimeout(() => {
-      if (child && running(child)) child.kill('SIGKILL');
+      if (child && running(child) && child.kill('SIGKILL') && failed)
+        failureSignals.add('SIGKILL');
     }, terminateGraceMs);
   };
 
@@ -304,8 +305,11 @@ export async function runClaudeFamiliar(
         : terminal;
     };
 
-    const failedOut =
-      !!failureSignal && (signal === failureSignal || signal === 'SIGKILL');
+    // a review's receipt or failure reason replaces the report that carries this diagnostic
+    if (reviewing && task.effortFailure)
+      process.stderr.write(`witch: ${task.effortFailure}\n`);
+
+    const failedOut = !!signal && failureSignals.has(signal);
 
     let terminal = closed(
       stopped ?? (reports.error || failedOut ? null : signal),
@@ -349,10 +353,6 @@ export async function runClaudeFamiliar(
 
       terminal = settled;
       receiptAvailable = settled.receiptAvailable;
-
-      // the receipt replaces the report that carries this diagnostic
-      if (task.effortFailure)
-        process.stderr.write(`witch: ${task.effortFailure}\n`);
     } else {
       await saveFinalReport(file!, terminal, answer);
 

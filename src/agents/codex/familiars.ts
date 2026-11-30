@@ -198,18 +198,22 @@ export class CodexFamiliars {
 
       if (this.closing() || !current || current.run !== run) return;
 
-      // settings and reroutes received during the read supersede its model snapshot
+      const latest = this.subagentModels.get(threadId);
+
+      // settings and reroutes received during the read supersede its model snapshot; only settings change effort
       const model =
-        this.subagentModels.get(threadId) === identity && thread.model
-          ? thread.model
-          : undefined;
+        latest === identity && thread.model ? thread.model : undefined;
 
-      const effort = model
-        ? (thread.reasoningEffort ?? undefined)
-        : current.effort;
+      const effort =
+        latest?.configured === identity?.configured &&
+        latest?.effort === identity?.effort
+          ? (thread.reasoningEffort ?? undefined)
+          : current.effort;
 
-      if (model)
-        this.subagentModels.set(threadId, { configured: model, effort });
+      this.subagentModels.set(
+        threadId,
+        model ? { configured: model, effort } : { ...latest, effort },
+      );
 
       const parent =
         thread.parentThreadId === this.mainThread()

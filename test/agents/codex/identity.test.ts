@@ -180,6 +180,16 @@ test("a native child's reported effort follows its settings and thread read", as
     await f.emit(turnFrame('three', 'inProgress', 'child'));
     await f.reply(3, metadata('xhigh'), 'read');
     assert.equal(current().effort, 'xhigh');
+
+    // a reroute during the read supersedes only its model
+    await f.emit(turnFrame('four', 'inProgress', 'child'), {
+      method: 'model/rerouted',
+      params: { threadId: 'child', turnId: 'four', toModel: 'child-rerouted' },
+    });
+
+    await f.reply(4, metadata(null), 'read');
+    assert.equal(current().model, 'child-rerouted');
+    assert.equal('effort' in current(), false);
   } finally {
     await close(f.session, f.cwd);
   }

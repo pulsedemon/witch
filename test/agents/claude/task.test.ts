@@ -508,8 +508,10 @@ test('the applied effort reaches progress whether Claude replies before or after
 });
 
 test('a null or failed settings reply leaves effort absent and the failure is reported', () => {
+  const nullEffort = settingsReply(null);
+
   for (const reply of [
-    settingsReply(null),
+    nullEffort,
     {
       type: 'control_response',
       response: {
@@ -521,6 +523,14 @@ test('a null or failed settings reply leaves effort absent and the failure is re
     {
       type: 'control_response',
       response: { subtype: 'error', request_id: 'witch-settings', error: null },
+    },
+    {
+      type: 'control_response',
+      response: {
+        subtype: 'success',
+        request_id: 'witch-settings',
+        response: { effort: 'high' },
+      },
     },
   ]) {
     const events: FamiliarProgress[] = [];
@@ -534,7 +544,7 @@ test('a null or failed settings reply leaves effort absent and the failure is re
 
     assert.equal(
       (closed.report ?? '').includes('Claude did not report its effort: '),
-      reply.response.subtype === 'error',
+      reply !== nullEffort,
     );
 
     if ('error' in reply.response && reply.response.error)
@@ -545,6 +555,17 @@ test('a null or failed settings reply leaves effort absent and the failure is re
       false,
     );
   }
+});
+
+test("a strict review's unattributed answer closes without the init model's effort", () => {
+  const task = new ClaudeTask('/work', () => {}, true);
+  task.message(init);
+  task.message(settingsReply('xhigh'));
+  task.message(read);
+  task.message(success);
+  const closed = task.closed(0, null);
+  assert.equal(closed.model, undefined);
+  assert.equal('effort' in closed, false);
 });
 
 test('a model change hides the effort reported for the previous model', () => {

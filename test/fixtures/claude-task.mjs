@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 
 const mode = process.env.WITCH_FAMILIAR_FIXTURE;
 // written before reading input, so a test can tell the wrapper never started Claude
-writeFileSync('started', 'yes');
+writeFileSync('started', String(process.pid));
 
 // the task input cannot arrive, and the native process stays up without output
 if (
@@ -40,9 +40,11 @@ const settings = input.find(
     frame.request.subtype === 'get_settings',
 );
 
-// effort-gated keeps one model throughout, so the applied effort stays attributed to it
+// these answer on the model Claude applied its effort to
 const responseModel =
-  mode === 'claude-effort-gated' ? 'claude-observed' : 'claude-response';
+  mode === 'claude-effort-gated' || mode === 'review-effort-later-model'
+    ? 'claude-observed'
+    : 'claude-response';
 
 const launch = {
   pid: process.pid,
@@ -213,14 +215,24 @@ if (
 
 writeFileSync('result-sent', 'yes');
 
-if (mode === 'review-empty-turn' || mode === 'claude-unfinished-turn') {
+if (
+  mode === 'review-empty-turn' ||
+  mode === 'claude-unfinished-turn' ||
+  mode === 'review-effort-later-model'
+) {
   emit({
     type: 'assistant',
     session_id,
-    message: { model: 'claude-observed', content: [] },
+    message: {
+      model:
+        mode === 'review-effort-later-model'
+          ? 'claude-response'
+          : 'claude-observed',
+      content: [],
+    },
   });
 
-  if (mode === 'review-empty-turn')
+  if (mode !== 'claude-unfinished-turn')
     emit({
       type: 'result',
       subtype: 'success',

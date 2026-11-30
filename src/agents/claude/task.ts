@@ -86,11 +86,11 @@ const appliedSettings = z.object({
 const settingsReply = z.object({
   response: z.object({
     request_id: z.literal(settingsRequest),
-    error: z.unknown(),
+    error: z.unknown().optional(),
   }),
 });
 
-/** the stream-json input for a task: its prompt, then a request for the settings Claude applies to it. */
+/** the stream-json input for a task: its prompt, then a request for the session settings Claude resolves at launch. */
 export function taskInput(prompt: string): string {
   return [
     {
@@ -398,7 +398,7 @@ export class ClaudeTask {
         : this.identity?.model;
 
     return {
-      ...this.progress(model),
+      ...this.snapshot(model),
       status: signal ? 'stopped' : reason ? 'failed' : 'completed',
       report: [...this.reports, this.draft, reason]
         .filter(Boolean)
@@ -420,8 +420,12 @@ export class ClaudeTask {
       : undefined;
   }
 
-  /** the answer's model can differ from the one Claude applied its effort for. */
-  private progress(model = this.identity?.model): FamiliarProgress {
+  private progress(): FamiliarProgress {
+    return this.snapshot(this.identity?.model);
+  }
+
+  /** the answer's model can differ from the one Claude applied its effort for, or be unreported. */
+  private snapshot(model: string | undefined): FamiliarProgress {
     const effort = this.effortFor(model);
 
     return {

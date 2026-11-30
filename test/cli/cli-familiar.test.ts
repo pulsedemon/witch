@@ -430,6 +430,75 @@ test("a read-only Claude review's final update keeps the effort Claude applied t
   }
 });
 
+test("a read-only Claude review whose last turn reports no model ends without the earlier answer's effort", async () => {
+  const f = await fixture('review-effort-later-model', async (request) => ({
+    ...(request.action.kind === 'familiar-register'
+      ? { kind: 'familiar-registered', readOnlyReview: true }
+      : { kind: 'familiar-updated' }),
+  }));
+
+  try {
+    assert.equal(await f.closed, 1, f.output().stderr);
+    const last = f.updates().at(-1)!.progress;
+    assert.equal(last.status, 'failed');
+    assert.match(last.report ?? '', /unreported model/);
+    assert.equal('effort' in last, false);
+  } finally {
+    await f.close();
+  }
+});
+
+test('a Claude child killed by another process before the kill escalation reports a stop', async () => {
+  const f = await fixture(
+    'claude-closed-input-ignore-term',
+    undefined,
+    undefined,
+    [],
+    { prompt: 'x'.repeat(1 << 20) },
+  );
+
+  try {
+    await until('the child', () =>
+      readFile(join(f.root, 'started')).then(
+        () => true,
+        () => false,
+      ),
+    );
+
+    // after the wrapper's SIGTERM for the failed send, well before its 2 s escalation
+    await delay(500);
+
+    process.kill(
+      Number(await readFile(join(f.root, 'started'), 'utf8')),
+      'SIGKILL',
+    );
+
+    assert.equal(await f.closed, 130, f.output().stderr);
+    assert.equal(f.updates().at(-1)!.progress.status, 'stopped');
+  } finally {
+    await f.close();
+  }
+});
+
+test("a read-only Claude review's failed effort lookup reaches stderr", async () => {
+  const f = await fixture('claude-settings-error', async (request) => ({
+    ...(request.action.kind === 'familiar-register'
+      ? { kind: 'familiar-registered', readOnlyReview: true }
+      : { kind: 'familiar-updated' }),
+  }));
+
+  try {
+    await f.closed;
+
+    assert.match(
+      f.output().stderr,
+      /witch: Claude did not report its effort: unsupported/,
+    );
+  } finally {
+    await f.close();
+  }
+});
+
 test('a Claude familiar with an empty stdin prompt fails before launch', async () => {
   const f = await fixture('success', undefined, undefined, [], { prompt: '' });
 
