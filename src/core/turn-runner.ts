@@ -332,10 +332,14 @@ export class TurnRunner {
     try {
       batch = requests && (await preparePeerAnswers(requests));
 
+      // a completed plan review stays listed so a late native failure overturns its row
       this.host.publish({
         subagents: this.host
           .snapshot()
-          .subagents.filter(({ status }) => status === 'running'),
+          .subagents.filter(
+            ({ status, planReview }) =>
+              status === 'running' || (planReview && status === 'completed'),
+          ),
       });
 
       const command = kind === 'turn' ? shellCommand(prompt) : undefined;

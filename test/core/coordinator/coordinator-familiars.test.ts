@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test, vi } from 'vitest';
+import type { Snapshot } from '../../../src/core/snapshot.js';
 import { ConversationStore } from '../../../src/persistence/store.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { unitFixture } from '../../fixtures/coordinator.js';
@@ -810,7 +811,7 @@ for (const confirmed of ['before', 'during'] as const)
     }
   });
 
-test('a late native failure reaches a confirmed review the next turn dropped', async () => {
+test("a late native failure overturns a completed review's row after a later turn", async () => {
   const { coordinator, a } = await unitFixture();
   const emit = a.sessions[0]!.options.onEvent;
 
@@ -830,24 +831,23 @@ test('a late native failure reaches a confirmed review the next turn dropped', a
     });
 
     await coordinator.send('Next');
-    assert.deepEqual(coordinator.snapshot.subagents, []);
+    const [start, completed] = familiarRows(coordinator);
 
     emit({
       type: 'subagent',
       subagent: { ...familiar, status: 'failed', report: 'Native failure.' },
     });
 
-    const row = coordinator.snapshot.items.find(
-      ({ title }) => title === 'Familiar failed  review',
-    );
-
-    assert.equal(row?.text, 'Native failure.');
+    assert.deepEqual(familiarRows(coordinator), [
+      start,
+      [completed![0], 'Familiar failed  review', 'Native failure.', true],
+    ]);
   } finally {
     await coordinator.close();
   }
 });
 
-test('a late native failure during reconnect reaches a review the previous turn dropped', async () => {
+test("a late native failure during reconnect overturns a completed review's row", async () => {
   const { coordinator, a } = await unitFixture();
   const { session, options } = a.sessions[0]!;
   const emit = options.onEvent;
@@ -873,6 +873,7 @@ test('a late native failure during reconnect reaches a review the previous turn 
     });
 
     await coordinator.send('Next');
+    const [start, completed] = familiarRows(coordinator);
     await close();
 
     session.close = async () => {
@@ -892,17 +893,23 @@ test('a late native failure during reconnect reaches a review the previous turn 
     failed.resolve();
     await sending;
 
-    const row = coordinator.snapshot.items.find(
-      ({ title }) => title === 'Familiar failed  review',
-    );
-
-    assert.equal(row?.text, 'Native failure.');
+    assert.deepEqual(familiarRows(coordinator), [
+      start,
+      [completed![0], 'Familiar failed  review', 'Native failure.', true],
+    ]);
   } finally {
     failed.resolve();
     await sending?.catch(() => {});
     await coordinator.close();
   }
 });
+
+/** each familiar row as its id, title, text and failure, in transcript order. */
+function familiarRows(coordinator: { snapshot: Snapshot }) {
+  return coordinator.snapshot.items
+    .filter(({ title }) => title?.startsWith('Familiar '))
+    .map(({ id, title, text, failed }) => [id, title, text, failed === true]);
+}
 
 test('the pentacle spins while the session closes', async () => {
   const { coordinator } = await unitFixture();
