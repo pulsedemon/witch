@@ -172,6 +172,8 @@ export interface Subagent {
   kind: string;
   runtime?: string;
   model?: string;
+  /** the reasoning effort its runtime reports for this run; absent when it reports none. */
+  effort?: string;
   status: TaskStatus;
   /** the run this state belongs to; a running start under another run is a restart. */
   run?: string;

@@ -107,6 +107,17 @@ class FamiliarRequests {
   }
 }
 
+/** each progress is a full snapshot and JSON drops an absent effort, so only the new progress can supply it. */
+function merged(subagent: Subagent, progress: FamiliarProgress): Subagent {
+  const { effort, ...rest } = progress;
+  const next: Subagent = { ...subagent, ...rest };
+
+  if (effort) next.effort = effort;
+  else delete next.effort;
+
+  return next;
+}
+
 /** a registered familiar's subagent row, update sequence and forwarded requests. */
 export class FamiliarRun {
   subagent: Subagent;
@@ -213,8 +224,7 @@ export class FamiliarRun {
 
     this.subagent = this.withExitFailure(
       {
-        ...this.subagent,
-        ...progress,
+        ...merged(this.subagent, progress),
         ...(exited && { status: 'failed' as const }),
       },
       exited ? this.subagent.report : undefined,
@@ -370,7 +380,7 @@ export class FamiliarRun {
 
     if (this.subagent.status !== 'running') return;
 
-    this.subagent = { ...this.subagent, ...progress };
+    this.subagent = merged(this.subagent, progress);
     this.emit({ type: 'subagent', subagent: this.subagent });
   }
 
