@@ -1246,6 +1246,21 @@ test('a malformed Codex start reply cannot confirm a completed review', async (t
   assert.equal(receipt.findings, undefined);
 });
 
+test("a Claude review's failed effort lookup reaches stderr while the review completes", async (t) => {
+  const { outcome, errors } = await launch(
+    t,
+    'claude',
+    'claude-settings-error',
+  );
+
+  assert.equal((await outcome(0)).status, 'completed');
+
+  assert.match(
+    await errors(0),
+    /witch: Claude did not report its effort: unsupported/,
+  );
+});
+
 test('a failed receipt write preserves the draft reread diagnostic on stderr', async (t) => {
   const { root, pending, release, errors } = await launch(
     t,

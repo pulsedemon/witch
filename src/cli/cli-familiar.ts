@@ -349,6 +349,10 @@ export async function runClaudeFamiliar(
 
       terminal = settled;
       receiptAvailable = settled.receiptAvailable;
+
+      // the receipt replaces the report that carries this diagnostic
+      if (task.effortFailure)
+        process.stderr.write(`witch: ${task.effortFailure}\n`);
     } else {
       await saveFinalReport(file!, terminal, answer);
 

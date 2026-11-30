@@ -63,11 +63,20 @@ process.stdout.write(init.slice(37));
 if (settings)
   emit({
     type: 'control_response',
-    response: {
-      subtype: 'success',
-      request_id: settings.request_id,
-      response: { applied: { model: 'claude-observed', effort: 'xhigh' } },
-    },
+    response:
+      mode === 'claude-settings-error'
+        ? {
+            subtype: 'error',
+            request_id: settings.request_id,
+            error: 'unsupported',
+          }
+        : {
+            subtype: 'success',
+            request_id: settings.request_id,
+            response: {
+              applied: { model: 'claude-observed', effort: 'xhigh' },
+            },
+          },
   });
 
 for (const id of ['read-a', 'read-a', 'read-b'])

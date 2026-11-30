@@ -140,6 +140,7 @@ export class ClaudeTask {
   private open = false;
   private rejected?: ExhaustedLimit;
   private applied?: { model: string; effort: string | null };
+  private unreportedEffort?: string;
 
   constructor(
     private readonly cwd: string,
@@ -164,10 +165,10 @@ export class ClaudeTask {
         } else {
           const reply = settingsReply.safeParse(value).data;
 
-          if (reply)
-            this.reports.push(
-              `Claude did not report its effort: ${reply.response.error ?? errorMessage(settings.error)}`,
-            );
+          if (reply) {
+            this.unreportedEffort = `Claude did not report its effort: ${reply.response.error ?? errorMessage(settings.error)}`;
+            this.reports.push(this.unreportedEffort);
+          }
         }
 
         return;
@@ -352,6 +353,11 @@ export class ClaudeTask {
 
   get permissionDenials(): readonly string[] {
     return this.denials;
+  }
+
+  /** why a failed settings reply left the effort unreported. */
+  get effortFailure(): string | undefined {
+    return this.unreportedEffort;
   }
 
   get hasFailure(): boolean {
