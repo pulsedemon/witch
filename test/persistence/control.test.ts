@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { promises as files } from 'node:fs';
+import { closeSync, constants, promises as files, openSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { test, vi } from 'vitest';
-import { setImmediate } from 'node:timers/promises';
+import { setTimeout as delay, setImmediate } from 'node:timers/promises';
 import {
   callControl,
   ControlHost,
@@ -26,6 +27,22 @@ import {
 async function exchange(bound: ControlBinding): Promise<void> {
   await files.mkdir(join(bound.directory, 'inbox'));
   await files.mkdir(join(bound.directory, 'replies'));
+}
+
+/** a synchronous writer can't queue in the threadpool behind the reader it releases from the FIFO's open. */
+async function releaseReader(fifo: string): Promise<void> {
+  for (let attempt = 0; ; attempt++)
+    try {
+      closeSync(openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK));
+
+      return;
+    } catch (error) {
+      // ENXIO: no reader has it open yet
+      if ((error as NodeJS.ErrnoException).code !== 'ENXIO' || attempt >= 200)
+        throw error;
+
+      await delay(10);
+    }
 }
 
 /** the id of the request a client published to the inbox. */
@@ -146,6 +163,67 @@ test('a reply for another request is not accepted or acknowledged', async () => 
   assert.deepEqual(await files.readdir(join(bound.directory, 'replies')), [
     `${id}.json`,
   ]);
+});
+
+test('a FIFO planted at the reply path cannot hold a control call past its deadline', async () => {
+  const bound = await binding();
+  await exchange(bound);
+  const replies = join(bound.directory, 'replies');
+  const originalRead = files.readFile;
+  let fifo: string | undefined;
+  let fifoRead: { value?: unknown } | undefined;
+
+  vi.spyOn(files, 'readFile').mockImplementation(
+    async (...args: Parameters<typeof files.readFile>) => {
+      if (fifo || !String(args[0]).startsWith(replies))
+        return originalRead(...args);
+
+      fifo = String(args[0]);
+      execFileSync('/usr/bin/mkfifo', [fifo]);
+      const reading = originalRead(...args);
+
+      void reading.then(
+        (value) => (fifoRead = { value }),
+        () => (fifoRead = {}),
+      );
+
+      return reading;
+    },
+  );
+
+  const deadline = Date.now() + 2000;
+  let rejectedAt = 0;
+  const calling = callControl(bound, { kind: 'peers' }, deadline);
+
+  const rejected = assert.rejects(calling, (error: unknown) => {
+    rejectedAt = Date.now();
+    assert.ok(error instanceof ControlTimeoutError);
+
+    return true;
+  });
+
+  try {
+    await within(
+      rejected,
+      deadline - Date.now() + 1000,
+      'the FIFO reply timeout',
+    );
+
+    assert.deepEqual(fifoRead, { value: '' });
+    assert.ok(rejectedAt <= deadline + 1000);
+  } finally {
+    if (fifo && !fifoRead) {
+      await releaseReader(fifo);
+
+      await within(
+        calling.catch(() => {}),
+        2000,
+        'the released FIFO reader',
+      );
+    }
+
+    if (fifo) await files.rm(fifo, { force: true });
+  }
 });
 
 test('the client waits through an incomplete reply before accepting and acknowledging it', async () => {
