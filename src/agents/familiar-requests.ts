@@ -107,7 +107,7 @@ class FamiliarRequests {
   }
 }
 
-/** each progress is a full snapshot and JSON drops an absent effort, so only the new progress can supply it. */
+/** JSON drops an absent effort, so a progress without one clears it while other omitted fields keep their last value. */
 function merged(subagent: Subagent, progress: FamiliarProgress): Subagent {
   const { effort, ...rest } = progress;
   const next: Subagent = { ...subagent, ...rest };

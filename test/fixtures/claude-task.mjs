@@ -15,6 +15,9 @@ if (mode === 'claude-closed-input') {
   await new Promise(() => {});
 }
 
+// a signal to the child alone, before it reads its input
+if (mode === 'claude-interrupted') process.kill(process.pid, 'SIGINT');
+
 const emit = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const session_id = 'native-review';
 

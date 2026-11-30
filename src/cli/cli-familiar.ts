@@ -132,9 +132,13 @@ export async function runClaudeFamiliar(
   let child: ReturnType<typeof spawn> | undefined;
   let escalation: ReturnType<typeof setTimeout> | undefined;
   let drain: ReturnType<typeof setTimeout> | undefined;
+  /** the signal the wrapper sent after a failure; a child that exits on it, or on the escalation, did not stop. */
+  let failureSignal: NodeJS.Signals | undefined;
 
   const terminate = (signal: NodeJS.Signals) => {
     if (!child || !running(child)) return;
+
+    if (!stopped) failureSignal ??= signal;
 
     child.kill(signal);
 
@@ -294,9 +298,14 @@ export async function runClaudeFamiliar(
         : terminal;
     };
 
-    // the wrapper's own SIGTERM after a failure is not a stop
+    const failedOut =
+      !!failureSignal && (signal === failureSignal || signal === 'SIGKILL');
+
     let terminal = closed(
-      stopped ?? (reports.error || task.hasFailure ? null : signal),
+      stopped ??
+        (reports.error || failedOut || (reviewing && task.hasFailure)
+          ? null
+          : signal),
     );
 
     let receiptAvailable = !!file;

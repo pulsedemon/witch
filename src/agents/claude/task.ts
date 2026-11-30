@@ -71,7 +71,6 @@ const settingsRequest = 'witch-settings';
 
 /** get_settings reports the effort Claude applies for that model, after env overrides, caps and model-support downgrades. */
 const appliedSettings = z.object({
-  type: z.literal('control_response'),
   response: z.object({
     subtype: z.literal('success'),
     request_id: z.literal(settingsRequest),

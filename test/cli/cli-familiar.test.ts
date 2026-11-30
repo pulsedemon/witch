@@ -453,6 +453,19 @@ test('a Claude familiar whose prompt cannot be sent fails rather than stopping',
   }
 });
 
+test('a Claude familiar whose child is interrupted while its prompt is sent reports a stop', async () => {
+  const f = await fixture('claude-interrupted', undefined, undefined, [], {
+    prompt: 'x'.repeat(1 << 20),
+  });
+
+  try {
+    assert.equal(await f.closed, 130, f.output().stderr);
+    assert.equal(f.updates().at(-1)!.progress.status, 'stopped');
+  } finally {
+    await f.close();
+  }
+});
+
 test('a Claude familiar stopped while it reads its prompt from stdin exits', async () => {
   const root = await scratch('familiar-stdin-read-');
   const reading = join(root, 'reading');
