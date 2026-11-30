@@ -1056,6 +1056,7 @@ const routable = {
   shiftAt: null,
   families: {},
   work: { review: 'claude:claude-opus-5-5' },
+  efforts: {},
 };
 
 /** interrupts a review whose route is held, opens another conversation, then releases the route, which must answer cancelled and post nothing. */

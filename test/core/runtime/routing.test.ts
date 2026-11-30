@@ -47,6 +47,8 @@ const catalog: Catalog = {
 };
 
 const installed = ['claude', 'codex'];
+/** placement tests leave review effort out of their expected routes; the effort test sets it. */
+const placementPolicy: Policy = { ...defaultPolicy, efforts: {} };
 
 const window = (
   name: string,
@@ -99,7 +101,7 @@ function ask(
       of: fields.of,
       named: fields.named,
       tier: fields.tier,
-      policy: { ...defaultPolicy, ...fields.policy },
+      policy: { ...placementPolicy, ...fields.policy },
       installed: fields.installed ?? installed,
       catalog: fields.catalog ?? catalog,
       accounts:
@@ -739,7 +741,7 @@ test('with no rule, review goes to every runtime, and a reviewer over the level 
       work: 'review',
       caller: 'claude',
       of,
-      policy: defaultPolicy,
+      policy: placementPolicy,
       installed,
       catalog,
       accounts: {
@@ -792,7 +794,7 @@ test("a review whose first runtime is over the level folds its shift into the ne
       work: 'review',
       caller: 'claude',
       of: { runtime: 'claude', model: 'claude-opus-5-5' },
-      policy: defaultPolicy,
+      policy: placementPolicy,
       installed,
       catalog,
       accounts: {
@@ -1056,7 +1058,7 @@ test('a runtime with no runnable family at the tier runs its policy family, and 
       work: 'review',
       caller: 'claude',
       tier: 'cheap',
-      policy: defaultPolicy,
+      policy: placementPolicy,
       installed,
       catalog: without('luna'),
       accounts: {
@@ -1089,7 +1091,7 @@ test('a runtime with no runnable family at the tier runs its policy family, and 
     work: 'review',
     caller: 'claude',
     tier: 'cheap',
-    policy: defaultPolicy,
+    policy: placementPolicy,
     installed,
     catalog: without('luna'),
     accounts: {
@@ -1157,7 +1159,7 @@ test('a runtime refused for usage leaves a review to the other runtime even whil
     work: 'review',
     caller: 'claude',
     of,
-    policy: defaultPolicy,
+    policy: placementPolicy,
     installed,
     catalog,
     accounts: { claude, codex: refusedAt(credited(100)) },
@@ -1200,7 +1202,7 @@ test('a review leaves out a refused runtime whose share has nowhere to go, with 
       work: 'review',
       caller: 'claude',
       of,
-      policy: { ...defaultPolicy, ...policy },
+      policy: { ...placementPolicy, ...policy },
       installed,
       catalog,
       accounts: { claude, codex: refusedAt(credited(100)) },
@@ -1285,4 +1287,63 @@ test('a named model on a refused runtime still runs, and its reason says the run
   assert.ok(!('refused' in routed) && !Array.isArray(routed));
   assert.equal(routed.runtime, 'codex');
   assert.match(routed.reason, /codex ran out of usage/);
+});
+
+test('each review route carries the effort of the runtime it landed on, and other work carries none', () => {
+  const efforts = { claude: 'medium', codex: 'low' };
+  const of = { runtime: 'claude', model: 'claude-opus-5-5' };
+
+  const effort = (result: Route) =>
+    'refused' in result
+      ? result
+      : result.routes.map(({ runtime, from, effort }) => ({
+          runtime,
+          from,
+          effort,
+        }));
+
+  const review = (fields: Partial<Parameters<typeof route>[0]>) =>
+    effort(
+      route({
+        work: 'review',
+        caller: 'claude',
+        of,
+        installed,
+        catalog,
+        accounts: {
+          claude: { limits: fresh.claude },
+          codex: { limits: fresh.codex },
+        },
+        now,
+        ...fields,
+        policy: { ...defaultPolicy, efforts, ...fields.policy },
+      }),
+    );
+
+  assert.deepEqual(review({}), [
+    { runtime: 'claude', from: undefined, effort: 'medium' },
+    { runtime: 'codex', from: undefined, effort: 'low' },
+  ]);
+
+  assert.deepEqual(
+    review({ named: { runtime: 'codex', model: 'gpt-6.1-sol' } }),
+    [{ runtime: 'codex', from: undefined, effort: 'low' }],
+  );
+
+  assert.deepEqual(
+    review({
+      policy: { ...defaultPolicy, efforts, work: { review: 'claude' } },
+      accounts: {
+        claude: { limits: [window('7D', 95)] },
+        codex: { limits: fresh.codex },
+      },
+    }),
+    [{ runtime: 'codex', from: 'claude', effort: 'low' }],
+  );
+
+  assert.equal(
+    (ask({ work: 'planning', policy: { efforts } }) as { effort?: string })
+      .effort,
+    undefined,
+  );
 });

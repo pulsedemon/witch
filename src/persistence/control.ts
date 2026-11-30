@@ -74,6 +74,7 @@ const routedSchema = z.object({
   model: z.string(),
   reason: z.string(),
   from: z.string().optional(),
+  effort: z.string().optional(),
 });
 
 const controlOutcomeSchema = z.discriminatedUnion('kind', [

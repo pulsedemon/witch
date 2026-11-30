@@ -109,8 +109,8 @@ export function router(
       ? `${action.work} at the ${action.tier} tier`
       : action.work;
 
-    for (const { runtime, model, reason, from } of decision.routes) {
-      const text = `Routed ${work} to ${agentLabel(snapshot.agents, runtime)} · ${model}`;
+    for (const { runtime, model, reason, from, effort } of decision.routes) {
+      const text = `Routed ${work} to ${agentLabel(snapshot.agents, runtime)} · ${model}${effort ? ` at ${effort} effort` : ''}`;
 
       if (from)
         coordinator.notice(

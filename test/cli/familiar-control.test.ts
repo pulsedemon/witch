@@ -313,12 +313,12 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     input.context!,
-    /--familiar-claude <task-name> --report-file <new-file-under-task-scratch> -- --model <model>/,
+    /--familiar-claude <task-name> --report-file <new-file-under-task-scratch> -- --model <model> \[--effort <routed-effort>\]/,
   );
 
   assert.match(
     input.context!,
-    /--familiar-codex <task-name> --report-file <new-file-under-task-scratch> -- -c model="<model>"/,
+    /--familiar-codex <task-name> --report-file <new-file-under-task-scratch> -- -c model="<model>" \[-c model_reasoning_effort="<routed-effort>"\]/,
   );
 
   assert.match(input.context!, /--permission-prompts none/);
@@ -368,7 +368,7 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     rule,
-    /--review-plan <draft> --review-brief <brief> --review-model <routed-model>/,
+    /--review-plan <draft> --review-brief <brief> --review-model <routed-model> --review-effort <routed-effort>/,
   );
 
   assert.match(

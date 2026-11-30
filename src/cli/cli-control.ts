@@ -65,7 +65,12 @@ type CommandValues = ReturnType<
   typeof parseArgs<{ options: typeof cliOptions }>
 >['values'];
 
-const reviewOptions = ['review-plan', 'review-brief', 'review-model'] as const;
+const reviewOptions = [
+  'review-plan',
+  'review-brief',
+  'review-model',
+  'review-effort',
+] as const;
 
 function familiarMode(
   values: CommandValues,
@@ -81,6 +86,7 @@ function familiarMode(
   const plan = values['review-plan'];
   const brief = values['review-brief'];
   const model = values['review-model']?.trim();
+  const effort = values['review-effort']?.trim();
   const review = reviewOptions.some((key) => values[key] !== undefined);
 
   const allowed = new Set([
@@ -112,16 +118,19 @@ function familiarMode(
   let native = positionals;
 
   if (review) {
-    if (!plan || !brief || !model)
+    if (!plan || !brief || !model || !effort)
       throw new Error(
-        'Plan review needs --review-plan, --review-brief and --review-model.',
+        'Plan review needs --review-plan, --review-brief, --review-model and --review-effort.',
       );
 
     if (model.startsWith('-'))
       throw new Error('Plan review needs a routed model ID.');
 
+    if (effort.startsWith('-'))
+      throw new Error('Plan review needs a routed effort.');
+
     reviewInput = { plan: resolve(plan), brief: resolve(brief), model };
-    native = reviewerArguments(runtime, model);
+    native = reviewerArguments(runtime, model, effort);
   } else {
     (runtime === 'codex' ? codexArguments : claudeArguments)(positionals);
   }
@@ -475,8 +484,8 @@ function describe(outcome: ControlOutcome): string {
     case 'route':
       return [
         ...outcome.routes.map(
-          ({ runtime, model, reason }) =>
-            `Route: ${runtime} ${model}\nReason: ${reason}`,
+          ({ runtime, model, reason, effort }) =>
+            `Route: ${runtime} ${model}${effort ? ` effort ${effort}` : ''}\nReason: ${reason}`,
         ),
         ...(outcome.folded ?? []).map(
           ({ runtime, model, reason, from }) =>

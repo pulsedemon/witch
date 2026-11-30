@@ -19,7 +19,7 @@ const catalog: Catalog = {
     agent: 'codex',
     id,
     label: id,
-    efforts: [],
+    efforts: ['low', 'medium', 'high'],
   })),
   latest: { claude: { opus: 'claude-opus-5-5', sonnet: 'claude-sonnet-5-5' } },
 };
@@ -53,6 +53,7 @@ test('each /delegation change round-trips through the policy file', async () => 
     [
       'shift 75',
       {
+        ...policy,
         shiftAt: 75,
         families: { claude: 'sonnet', codex: 'sol' },
         work: { implementation: 'codex:astra' },
@@ -61,9 +62,20 @@ test('each /delegation change round-trips through the policy file', async () => 
     [
       'shift off',
       {
+        ...policy,
         shiftAt: null,
         families: { claude: 'sonnet', codex: 'sol' },
         work: { implementation: 'codex:astra' },
+      },
+    ],
+    [
+      'effort codex medium',
+      {
+        ...policy,
+        shiftAt: null,
+        families: { claude: 'sonnet', codex: 'sol' },
+        work: { implementation: 'codex:astra' },
+        efforts: { claude: 'high', codex: 'medium' },
       },
     ],
   ] as const) {
@@ -81,6 +93,26 @@ test('the policy page shows the rule each kind of work follows when it has none'
   assert.match(page, /^implementation +auto$/m);
   assert.match(page, /^planning +auto$/m);
   assert.match(page, /^investigation +auto$/m);
+  assert.match(page, /^claude {2}high$/m);
+  assert.match(page, /^codex {2}high$/m);
+});
+
+test('a stored policy keeps the default review effort of each runtime it does not set', async () => {
+  const directory = `${await scratch('witch-delegation-')}/delegation`;
+  const store = await DelegationStore.open(directory);
+  const { efforts, ...earlier } = defaultPolicy;
+  await writeFile(`${directory}/policy.json`, JSON.stringify(earlier));
+  assert.deepEqual((await store.read()).efforts, efforts);
+
+  await writeFile(
+    `${directory}/policy.json`,
+    JSON.stringify({ ...earlier, efforts: { codex: 'low' } }),
+  );
+
+  assert.deepEqual((await store.read()).efforts, {
+    claude: 'high',
+    codex: 'low',
+  });
 });
 
 test('automatic placement accepts single work and review keeps its coverage rule', () => {
@@ -144,6 +176,8 @@ test('/delegation refuses a default or versioned family, an unknown kind or runt
     ['review claude:haiku', 'claude lists no haiku model to run.'],
     ['shift 0', 'Use a whole percent from 1 to 100, or off.'],
     ['shift 101', 'Use a whole percent from 1 to 100, or off.'],
+    ['effort codex max', 'No codex model lists max effort.'],
+    ['effort gemini high', 'gemini is not installed.'],
   ] as const) {
     const changed = changeDelegation(
       argument,
