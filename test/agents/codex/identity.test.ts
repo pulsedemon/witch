@@ -301,21 +301,21 @@ test("a native child's thread read seeds its next run through a reroute and with
   }
 });
 
-test("a native child's spawn report seeds its first run, also when its thread read fails", async () => {
-  const f = await controlledFixture('identity');
+for (const spawnFirst of [true, false])
+  test(`a native child's spawn report seeds its first run when it arrives ${spawnFirst ? 'before' : 'after'} the turn starts, also when its thread read fails`, async () => {
+    const f = await controlledFixture('identity');
 
-  const current = () =>
-    f.events
-      .flatMap((event) =>
-        event.type === 'subagent' && event.subagent.id === 'child'
-          ? [event.subagent]
-          : [],
-      )
-      .at(-1)!;
+    const current = () =>
+      f.events
+        .flatMap((event) =>
+          event.type === 'subagent' && event.subagent.id === 'child'
+            ? [event.subagent]
+            : [],
+        )
+        .at(-1)!;
 
-  try {
-    await f.emit(
-      {
+    try {
+      const spawn: RpcMessage = {
         method: 'item/started',
         params: {
           threadId: 'native-thread',
@@ -330,21 +330,76 @@ test("a native child's spawn report seeds its first run, also when its thread re
             reasoningEffort: 'low',
           },
         },
-      },
-      turnFrame('one', 'inProgress', 'child'),
-    );
+      };
 
-    assert.equal(current().model, 'spawn-model');
-    assert.equal(current().effort, 'low');
+      const start = turnFrame('one', 'inProgress', 'child');
+      await f.emit(...(spawnFirst ? [spawn, start] : [start, spawn]));
+      assert.equal(current().model, 'spawn-model');
+      assert.equal(current().effort, 'low');
+
+      await f.reply(
+        1,
+        { error: { code: -32603, message: 'thread not loaded' } },
+        'read',
+      );
+
+      assert.equal(current().model, 'spawn-model');
+      assert.equal(current().effort, 'low');
+    } finally {
+      await close(f.session, f.cwd);
+    }
+  });
+
+test("a native child's spawn report arriving after its thread read keeps the read's effort", async () => {
+  const f = await controlledFixture('identity');
+
+  const current = () =>
+    f.events
+      .flatMap((event) =>
+        event.type === 'subagent' && event.subagent.id === 'child'
+          ? [event.subagent]
+          : [],
+      )
+      .at(-1)!;
+
+  try {
+    await f.emit(turnFrame('one', 'inProgress', 'child'));
 
     await f.reply(
       1,
-      { error: { code: -32603, message: 'thread not loaded' } },
+      {
+        result: {
+          thread: {
+            parentThreadId: 'native-thread',
+            agentRole: 'explorer',
+            model: 'read-model',
+            reasoningEffort: 'xhigh',
+            source: { subAgent: 'review' },
+          },
+        },
+      },
       'read',
     );
 
-    assert.equal(current().model, 'spawn-model');
-    assert.equal(current().effort, 'low');
+    await f.emit({
+      method: 'item/started',
+      params: {
+        threadId: 'native-thread',
+        turnId: 'parent-turn',
+        item: {
+          type: 'subAgentActivity',
+          id: 'spawn',
+          kind: 'started',
+          agentThreadId: 'child',
+          agentPath: '/root/probe',
+          model: 'spawn-model',
+          reasoningEffort: 'low',
+        },
+      },
+    });
+
+    assert.equal(current().model, 'read-model');
+    assert.equal(current().effort, 'xhigh');
   } finally {
     await close(f.session, f.cwd);
   }

@@ -448,6 +448,23 @@ test("a read-only Claude review whose empty last answer has no model ends withou
   }
 });
 
+/** the Claude fixture's pid, which it writes before reading its input. */
+async function nativeChild(root: string): Promise<number> {
+  const started = () => readFile(join(root, 'started'), 'utf8').catch(() => '');
+  await until('the child', async () => !!(await started()));
+
+  return Number(await started());
+}
+
+/** a fixture that ignores SIGTERM outlives its wrapper when the test fails before the child exits. */
+function killSurvivor(pid: number | undefined): void {
+  try {
+    if (pid !== undefined) process.kill(pid, 'SIGKILL');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+  }
+}
+
 test('a Claude child killed by another process before the kill escalation reports a stop', async () => {
   const root = await scratch('witch-held-escalation-');
   const hook = join(root, 'held-escalation.mjs');
@@ -468,12 +485,10 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => timeout(callback, m
     { prompt: 'x'.repeat(1 << 20), preload: ['--import', hook] },
   );
 
-  try {
-    const started = () =>
-      readFile(join(f.root, 'started'), 'utf8').catch(() => '');
+  let child: number | undefined;
 
-    await until('the child', async () => !!(await started()));
-    const child = Number(await started());
+  try {
+    child = await nativeChild(f.root);
 
     // after the wrapper's SIGTERM for the failed send, before its kill escalation
     await until('the SIGTERM for the failed send', () =>
@@ -490,6 +505,7 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => timeout(callback, m
     assert.match(progress.report ?? '', /Could not send the prompt/);
     assert.match(progress.report ?? '', /Claude task stopped \(SIGKILL\)/);
   } finally {
+    killSurvivor(child);
     await f.close();
   }
 });
@@ -653,8 +669,17 @@ test('a Claude familiar whose prompt cannot be sent fails rather than stopping',
     prompt: 'x'.repeat(1 << 20),
   });
 
+  let child: number | undefined;
+
   try {
-    assert.equal(await f.closed, 1, f.output().stderr);
+    child = await nativeChild(f.root);
+
+    assert.equal(
+      await within(f.closed, 10_000, 'the wrapper'),
+      1,
+      f.output().stderr,
+    );
+
     assert.equal(f.updates().at(-1)!.progress.status, 'failed');
 
     assert.match(
@@ -662,6 +687,7 @@ test('a Claude familiar whose prompt cannot be sent fails rather than stopping',
       /Could not send the prompt/,
     );
   } finally {
+    killSurvivor(child);
     await f.close();
   }
 });
@@ -694,16 +720,20 @@ test('a Claude familiar whose prompt cannot be sent fails when its child needs t
   let child: number | undefined;
 
   try {
-    assert.equal(await f.closed, 1, f.output().stderr);
+    child = await nativeChild(f.root);
+
+    assert.equal(
+      await within(f.closed, 10_000, 'the kill escalation'),
+      1,
+      f.output().stderr,
+    );
+
     assert.equal(f.updates().at(-1)!.progress.status, 'failed');
     // the escalation followed a SIGTERM rather than replacing it
     await readFile(join(f.root, 'terminated'));
-    child = Number(await readFile(join(f.root, 'started'), 'utf8'));
     assert.throws(() => process.kill(child!, 0), { code: 'ESRCH' });
-    child = undefined;
   } finally {
-    if (child) process.kill(child, 'SIGKILL');
-
+    killSurvivor(child);
     await f.close();
   }
 });

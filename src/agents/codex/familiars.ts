@@ -81,20 +81,36 @@ export class CodexFamiliars {
     }
   }
 
-  /** a spawn reports the child's model and effort on its parent's thread, before the child's first turn. */
+  /** a spawn reports the child's model and effort on its parent's thread, which can arrive before or after the child's first turn starts. */
   private spawn(message: Notification): void {
     const spawned =
       message.method === 'item/started' &&
       spawnActivity.safeParse(message.item).data;
 
-    if (!spawned || this.subagents.has(spawned.agentThreadId)) return;
+    if (!spawned) return;
 
-    this.subagentModels.set(spawned.agentThreadId, {
-      settings: {
-        configured: spawned.model ?? undefined,
-        effort: spawned.reasoningEffort ?? undefined,
-      },
-    });
+    const id = spawned.agentThreadId;
+    const identity = this.subagentModels.get(id);
+
+    // settings or a thread read already reported newer values
+    if (identity?.settings) return;
+
+    const settings = {
+      configured: spawned.model ?? undefined,
+      effort: spawned.reasoningEffort ?? undefined,
+    };
+
+    this.subagentModels.set(id, { ...identity, settings });
+    const subagent = this.subagents.get(id);
+    const model = subagent?.model ?? settings.configured;
+
+    if (subagent)
+      this.subagent(
+        withEffort(
+          { ...subagent, ...(model ? { model } : {}) },
+          settings.effort,
+        ),
+      );
   }
 
   /** a thread's next turn can start before its last turn's items and end arrive, which then belong to no run. */
