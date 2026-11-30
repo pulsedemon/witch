@@ -84,6 +84,13 @@ const appliedSettings = z.object({
   }),
 });
 
+const settingsReply = z.object({
+  response: z.object({
+    request_id: z.literal(settingsRequest),
+    error: z.string().optional(),
+  }),
+});
+
 /** the stream-json input for a task: its prompt, then a request for the settings Claude applies to it. */
 export function taskInput(prompt: string): string {
   return [
@@ -147,14 +154,21 @@ export class ClaudeTask {
 
       // a control reply carries no session, so it is read before the session filter
       if (message.type === 'control_response') {
-        const settings = appliedSettings.safeParse(value).data;
+        const settings = appliedSettings.safeParse(value);
 
-        if (settings) {
+        if (settings.success) {
           const shown = this.effortFor(this.identity?.model);
-          this.applied = settings.response.response.applied;
+          this.applied = settings.data.response.response.applied;
 
           if (this.effortFor(this.identity?.model) !== shown)
             this.emit(this.progress());
+        } else {
+          const reply = settingsReply.safeParse(value).data;
+
+          if (reply)
+            this.reports.push(
+              `Claude did not report its effort: ${reply.response.error ?? errorMessage(settings.error)}`,
+            );
         }
 
         return;

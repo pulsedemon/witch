@@ -499,14 +499,15 @@ test('the applied effort reaches progress whether Claude replies before or after
 
     if (order === 'after') task.message(settingsReply('xhigh'));
 
+    // asserted before a tool frame, which would emit its own progress
+    assert.equal(events.at(-1)!.effort, 'xhigh', order);
     task.message(read);
     task.message(success);
-    assert.equal(events.at(-1)!.effort, 'xhigh', order);
     assert.equal(task.closed(0, null).effort, 'xhigh', order);
   }
 });
 
-test('a null or failed settings reply leaves effort absent', () => {
+test('a null or failed settings reply leaves effort absent and the failure is reported', () => {
   for (const reply of [
     settingsReply(null),
     {
@@ -526,6 +527,13 @@ test('a null or failed settings reply leaves effort absent', () => {
     task.message(success);
     const closed = task.closed(0, null);
     assert.equal(closed.status, 'completed');
+
+    assert.equal(
+      (closed.report ?? '').includes(
+        'Claude did not report its effort: unsupported',
+      ),
+      reply.response.subtype === 'error',
+    );
 
     assert.equal(
       [...events, closed].some((progress) => 'effort' in progress),
@@ -562,6 +570,11 @@ test('a model change hides the effort reported for the previous model', () => {
     const local = 'scope' in change && change.scope === 'local';
 
     if (local) {
+      assert.equal(
+        after.some(({ model }) => model === 'fallback-model'),
+        false,
+      );
+
       task.message(read);
       assert.equal(events.at(-1)!.model, 'native-model');
       assert.equal(events.at(-1)!.effort, 'xhigh');

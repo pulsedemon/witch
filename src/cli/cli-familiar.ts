@@ -294,9 +294,9 @@ export async function runClaudeFamiliar(
         : terminal;
     };
 
+    // the wrapper's own SIGTERM after a failure is not a stop
     let terminal = closed(
-      stopped ??
-        (reports.error || (reviewing && task.hasFailure) ? null : signal),
+      stopped ?? (reports.error || task.hasFailure ? null : signal),
     );
 
     let receiptAvailable = !!file;
@@ -377,7 +377,15 @@ export async function runClaudeFamiliar(
 
         diagnostic = result.reason ?? message;
         receiptAvailable = result.receiptAvailable;
-      } else await saveFinalReport(file!, progress, '');
+      } else {
+        await saveFinalReport(file!, progress, '');
+
+        // the end row shows the reason, such as a missing prompt, instead of a bare failure
+        if (registered && !reports.error)
+          await reports.finish(progress).catch((error: unknown) => {
+            diagnostic += `\n${errorMessage(error)}`;
+          });
+      }
     } finally {
       process.stderr.write(`witch: ${diagnostic}\n`);
     }

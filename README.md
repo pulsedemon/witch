@@ -130,7 +130,8 @@ Witch uses these experimental or undeclared native interfaces:
 | Claude  | `usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET`                  | Session and account usage.                                                   |
 | Claude  | `command_lifecycle`                                                          | Input consumption acknowledgements, outside the SDK message union.           |
 | Claude  | `getTaskOutput`                                                              | Background output, implemented but undeclared by the SDK.                    |
-| Claude  | `getSettings`, `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`                             | Preserve session flags for the compaction limit; read a familiar's effort.   |
+| Claude  | `getSettings`, `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`                             | Preserve session flags while applying the automatic compaction limit.        |
+| Claude  | `get_settings` on a familiar's stream-json input                             | A familiar's applied effort.                                                 |
 
 ### Native protocol fixtures
 

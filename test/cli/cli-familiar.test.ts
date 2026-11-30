@@ -394,6 +394,15 @@ test('a Claude familiar reports the effort Claude applied, not the one it reques
     assert.equal(await f.closed, 0, f.output().stderr);
     assert.equal(f.updates().at(-1)!.progress.status, 'completed');
     assert.equal(f.updates().at(-1)!.progress.effort, 'xhigh');
+
+    // the fixture launches with --effort high
+    assert.ok(
+      f
+        .updates()
+        .every(({ progress }) =>
+          [undefined, 'xhigh'].includes(progress.effort),
+        ),
+    );
   } finally {
     await f.close();
   }
@@ -410,9 +419,35 @@ test('a Claude familiar with an empty stdin prompt fails before launch', async (
       /Supply the Claude familiar prompt on stdin\./,
     );
 
+    assert.equal(f.updates().at(-1)!.progress.status, 'failed');
+
+    assert.match(
+      f.updates().at(-1)!.progress.report ?? '',
+      /Supply the Claude familiar prompt on stdin\./,
+    );
+
     await assert.rejects(readFile(join(f.root, 'launched.json')), {
       code: 'ENOENT',
     });
+  } finally {
+    await f.close();
+  }
+});
+
+test('a Claude familiar whose prompt cannot be sent fails rather than stopping', async () => {
+  // larger than a pipe buffer, so the write is still pending when the child closes its input
+  const f = await fixture('claude-closed-input', undefined, undefined, [], {
+    prompt: 'x'.repeat(1 << 20),
+  });
+
+  try {
+    assert.equal(await f.closed, 1, f.output().stderr);
+    assert.equal(f.updates().at(-1)!.progress.status, 'failed');
+
+    assert.match(
+      f.updates().at(-1)!.progress.report ?? '',
+      /Could not send the prompt/,
+    );
   } finally {
     await f.close();
   }

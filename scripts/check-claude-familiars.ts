@@ -115,7 +115,8 @@ ChildProcess.prototype.spawn = function(options) {
     publish(audit + '.processes.json', {
       child: identity(this.pid), wrapper: identity(process.pid),
     });
-    // a settings reply carries raw per-source settings; keep only what identifies the applied effort
+    // a settings reply carries raw per-source settings; keep only what identifies the applied effort.
+    // an unparsed line, such as a reply cut off at exit, keeps only its length and still fails the stream check
     const kept = line => {
       try {
         const frame = JSON.parse(line);
@@ -125,7 +126,7 @@ ChildProcess.prototype.spawn = function(options) {
         return JSON.stringify({ type: frame.type, response: { subtype, request_id,
           ...(applied && { response: { applied: { model: applied.model, effort: applied.effort } } }) } });
       } catch {
-        return line;
+        return 'unparsed stdout, ' + line.length + ' characters';
       }
     };
     let partial = '';
