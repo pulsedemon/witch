@@ -175,6 +175,8 @@ export class ControlTimeoutError extends Error {}
 
 /** how long a control request waits by default; a host answering one request at a time can fall seconds behind under heavy load. */
 export const controlWindow = 30_000;
+/** how long a validated reply waits for its mailbox removals. */
+const removalWindow = 1000;
 
 export async function callControl(
   binding: ControlBinding,
@@ -211,8 +213,16 @@ export async function callControl(
         if (result.id !== request.id)
           throw new Error('Reply id does not match.');
 
-        await files.rm(inbox, { force: true });
-        await files.rm(reply, { force: true });
+        const removal = (async () => {
+          await files.rm(inbox, { force: true });
+          await files.rm(reply, { force: true });
+        })();
+
+        // a stalled removal is abandoned to the host's expiry or scratch reclamation rather than holding back the reply
+        await Promise.race([
+          removal,
+          delay(removalWindow, undefined, { ref: false }),
+        ]);
 
         return result;
       }

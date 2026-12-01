@@ -11,7 +11,12 @@ const { fault, root, draftFile, checkout } = JSON.parse(
   process.env.WITCH_TEST_PLAN_REVIEW,
 );
 
+/** more than a pipe buffer holds, so the output stays queued until the test reads it. */
+const backpressured = 1024 * 1024;
+
 if (fault.startsWith('stalled-')) {
+  process.on('exit', () => writeFileSync(join(root, 'exit-ran'), 'yes'));
+
   const marker = join(
     root,
     fault === 'stalled-checkout' ? 'git-started' : 'directory-check-stalled',
@@ -48,6 +53,43 @@ if (fault.startsWith('stalled-')) {
 
     // the checkout lookup after the brief read is the final directory check
     let inputsRead = fault !== 'stalled-verify';
+    const fifo = join(root, 'blocked');
+
+    const nativeStall =
+      fault === 'stalled-draft-check-native' ||
+      fault === 'stalled-draft-check-unreplaced';
+
+    const backpressure = () => {
+      process.stdout.write('o'.repeat(backpressured));
+      process.stderr.write('e'.repeat(backpressured));
+    };
+
+    // without replacement the finishing step makes no pending check, so the output goes out with the stall
+    if (fault === 'stalled-draft-check-unreplaced') process.execve = undefined;
+    else if (fault.startsWith('stalled-draft-check-')) {
+      const resources = process.getActiveResourcesInfo;
+      const late = fault === 'stalled-draft-check-late';
+      let written = false;
+
+      // output written at a pending check is what the finishing step's second wait drains
+      process.getActiveResourcesInfo = () => {
+        const names = resources.call(process);
+
+        // a late read starts at the check that ends the settle window, so only the final check can find it
+        if (
+          !written &&
+          !(late && names.some((name) => /^(FSReq|CloseReq)/.test(name)))
+        ) {
+          written = true;
+
+          if (late) void readFile(fifo);
+
+          backpressure();
+        }
+
+        return names;
+      };
+    }
 
     if (fault === 'stalled-receipt-open') {
       const opening = files.open;
@@ -68,6 +110,13 @@ if (fault.startsWith('stalled-')) {
 
       if (path === blocked && inputsRead && (!gate || existsSync(gate))) {
         writeFileSync(marker, 'yes');
+
+        if (fault === 'stalled-draft-check-unreplaced') backpressure();
+
+        // a FIFO with no writer holds this read in libuv's threadpool
+        if (nativeStall)
+          return readFile(fifo).then(() => realpath(path, ...args));
+
         // a stalled native lookup keeps the process alive
         setInterval(() => {}, 1000);
 
@@ -99,7 +148,7 @@ if (fault.startsWith('stalled-')) {
   globalThis.setTimeout = (callback, milliseconds, ...args) => {
     if (
       milliseconds !== 180_000 ||
-      fault === 'stalled-draft-check' ||
+      fault.startsWith('stalled-draft-check') ||
       fault === 'stalled-receipt-check' ||
       fault === 'stalled-mailbox-stop'
     )

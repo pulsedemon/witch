@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { closeSync, openSync } from 'node:fs';
 import {
   access,
   mkdir,
@@ -20,7 +21,7 @@ import {
   planSha256,
 } from '../fixtures/plan-review-launch.js';
 import { scratch } from '../fixtures/scratch.js';
-import { appears, until, within } from '../fixtures/within.js';
+import { appears, exists, until, within } from '../fixtures/within.js';
 
 for (const runtime of ['claude', 'codex'] as const) {
   test(`${runtime} reviews the frozen draft with read-only settings and reports validated findings`, async (t) => {
@@ -414,6 +415,35 @@ for (const [fault, reason] of [
     assert.equal(status(), 'failed');
     await access(join(root, 'directory-check-stalled'));
     await access(join(checkout, 'prompt.json'));
+    // with no native request pending the wrapper takes Node's exit rather than replacing itself
+    await access(join(root, 'exit-ran'));
+  });
+
+const backpressured = 1024 * 1024;
+
+for (const fault of [
+  'stalled-draft-check-native',
+  'stalled-draft-check-late',
+  'stalled-draft-check-unreplaced',
+] as const)
+  test(`a ${fault} read exits with the timeout status and complete output`, async (t) => {
+    const run = await launch(t, 'codex', fault);
+    const unreplaced = fault === 'stalled-draft-check-unreplaced';
+    const exitRan = join(run.root, 'exit-ran');
+    // a writer ends the blocked read, the only way out of a process stuck in its exit
+    const release = () => closeSync(openSync(join(run.root, 'blocked'), 'r+'));
+    t.onTestFinished(release);
+
+    if (unreplaced) {
+      await until('the exit event', () => exists(exitRan), 1000);
+      release();
+    }
+
+    const stderr = await within(run.errors(1), 20_000, 'the wrapper exit');
+    assert.match(run.stdout(), /Checking the plan review draft timed out/);
+    assert.ok(run.stdout().includes('o'.repeat(backpressured)));
+    assert.ok(stderr.includes('e'.repeat(backpressured)));
+    assert.equal(await exists(exitRan), unreplaced);
   });
 
 test('a receipt verification timeout releases the report handle the wrapper closes', async (t) => {

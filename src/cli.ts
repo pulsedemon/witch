@@ -2,12 +2,19 @@
 import { homedir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { errorMessage } from './errors.js';
-import { parseCommand, runControl, writeControl } from './cli/cli-control.js';
-import { runClaudeFamiliar } from './cli/cli-familiar.js';
-import { runCodexFamiliar } from './cli/cli-codex-familiar.js';
-import { createPlanReview } from './cli/plan-review.js';
+import { finishCommand, recordInheritedFlags } from './cli/blocked-exit.js';
 
+// the rest of the CLI makes piped stdio nonblocking as it loads; a source launch records the flags in its preload, before tsx
+if (import.meta.url.endsWith('.js')) await recordInheritedFlags();
+
+const { errorMessage } = await import('./errors.js');
+
+const { parseCommand, runControl, writeControl } =
+  await import('./cli/cli-control.js');
+
+const { runClaudeFamiliar } = await import('./cli/cli-familiar.js');
+const { runCodexFamiliar } = await import('./cli/cli-codex-familiar.js');
+const { createPlanReview } = await import('./cli/plan-review.js');
 const defaultState = join(homedir(), '.witch');
 
 const usage = `Usage: witch [options] [prompt...]
@@ -125,15 +132,13 @@ if (familiar) {
     process.exitCode = 1;
   }
 
-  // a timed-out review check can leave a native file operation pending, which would hold the wrapper open
-  if (familiar.review) {
-    for (const stream of [process.stdout, process.stderr])
-      await new Promise((resolve) => stream.write('', resolve));
+  await finishCommand();
 
-    process.exit();
-  }
+  // an abandoned review step can hold the event loop without a native file request
+  if (familiar.review) process.exit();
 } else if (control) {
   process.exitCode = await runControl(control);
+  await finishCommand();
 } else if (values.help) {
   process.stdout.write(usage);
 } else if (spawn !== undefined) {

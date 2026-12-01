@@ -105,6 +105,9 @@ const probeFaults = new Set<Fault>([
   'stalled-final-check',
   'stalled-initial-check',
   'stalled-draft-check',
+  'stalled-draft-check-native',
+  'stalled-draft-check-late',
+  'stalled-draft-check-unreplaced',
   'stalled-receipt-check',
   'stalled-mailbox',
   'stalled-mailbox-stop',
@@ -128,6 +131,9 @@ export async function launch(
       : fault === 'outside-cwd-input'
         ? await scratch('witch-review-caller-')
         : checkout;
+
+  if (fault?.startsWith('stalled-draft-check-'))
+    execFileSync('mkfifo', [join(root, 'blocked')]);
 
   if (fault === 'checkout-input' || fault === 'stalled-checkout') {
     execFileSync('git', ['init', '--quiet', checkout]);
