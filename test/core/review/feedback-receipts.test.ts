@@ -129,6 +129,29 @@ test('a summary claiming no open issues stays pending while it lists a previousl
   assert.equal(observeReviews(undefined, source).items[0]!.status, 'pending');
 });
 
+test('a summary with no open issues stays pending when its verdict asks for a closer look', () => {
+  const observe = (verdict: string) => {
+    const source = reviewSource();
+    source.threads = [];
+
+    source.reviews[0]!.body = [
+      '<!-- ccr-overview-v2 -->',
+      verdict,
+      'A short paragraph explaining the verdict.',
+      '**No open issues** 🎉',
+    ].join('\n\n');
+
+    return observeReviews(undefined, source).items[0]!;
+  };
+
+  const look = observe('### 🔵 Needs a closer look');
+  assert.equal(look.status, 'pending');
+  assert.deepEqual(look.receipts, []);
+  const approval = observe('### 🟢 Approval recommended');
+  assert.equal(approval.status, 'handled');
+  assert.equal(approval.receipts[0]!.disposition, 'covered');
+});
+
 test('a handled finding stays handled through rereads, head updates and human replies', async () => {
   const f = fixture();
 
