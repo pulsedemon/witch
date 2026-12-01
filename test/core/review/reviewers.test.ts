@@ -266,6 +266,14 @@ test('a Witch-launched Codex reviewer reports the model that finished its answer
     assert.equal(result!.status, 'completed');
     assert.equal(result!.report, 'Reviewed.');
     assert.equal(result!.model, 'model-a');
+
+    // the reroute after the answer leaves the answer model's own effort
+    const entry = coordinator.snapshot.subagents.find(
+      ({ name }) => name === routed.name,
+    );
+
+    assert.equal(entry?.model, 'model-a');
+    assert.equal(entry?.effort, 'low');
   } finally {
     vi.unstubAllEnvs();
   }

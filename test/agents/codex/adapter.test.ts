@@ -1165,13 +1165,35 @@ test("a spawned thread's task names its subagent under its parent with the turn 
 });
 
 test('a reroute shows the model in use, and choosing the thread model again returns', async () => {
-  const { session, cwd } = await fixture();
+  const infos: { model: string; effort?: string; effortModel?: string }[] = [];
+
+  const { session, cwd } = await fixture((event) => {
+    if (event.type === 'info')
+      infos.push({
+        model: event.info.model,
+        effort: event.info.nativeEffort,
+        effortModel: event.effortModel,
+      });
+  });
 
   try {
     assert.equal((await session.send('reroute')).status, 'completed');
     assert.equal(session.info.model, 'model-c');
+
+    assert.deepEqual(infos.at(-1), {
+      model: 'model-c',
+      effort: 'low',
+      effortModel: 'model-a',
+    });
+
     await within(session.selectModel('model-a'), 2000, 'the thread model');
     assert.equal(session.info.model, 'model-a');
+
+    assert.deepEqual(infos.at(-1), {
+      model: 'model-a',
+      effort: 'low',
+      effortModel: 'model-a',
+    });
   } finally {
     await close(session, cwd);
   }

@@ -3,7 +3,7 @@ import { object } from './config.js';
 import { completedTurn, itemTitle, turnId, untooled } from './items.js';
 import { castSkills } from './spells.js';
 import { mergeCasts } from '../familiar-report.js';
-import { withEffort } from '../familiar-requests.js';
+import { matchingEffort, withEffort } from '../familiar-requests.js';
 import type { Notification } from './commands.js';
 import type { JsonRpc } from './json-rpc.js';
 import type { SessionOptions, Subagent } from '../types.js';
@@ -79,9 +79,7 @@ export class CodexFamiliars {
         rerouted,
       });
 
-      this.subagent(
-        withEffort({ ...subagent, model: rerouted ?? configured }, effort),
-      );
+      this.show(subagent, rerouted ?? configured);
 
       return;
     }
@@ -96,7 +94,7 @@ export class CodexFamiliars {
         rerouted,
       });
 
-      this.subagent({ ...subagent, model: rerouted });
+      this.show(subagent, rerouted);
 
       return;
     }
@@ -150,7 +148,7 @@ export class CodexFamiliars {
         kind,
         runtime: 'codex',
         ...(configured ? { model: configured } : {}),
-        ...(effort ? { effort } : {}),
+        ...(configured && effort ? { effort } : {}),
         status: 'running',
         ...(run ? { run } : {}),
       });
@@ -203,19 +201,15 @@ export class CodexFamiliars {
       const model =
         latest === identity && thread.model ? thread.model : undefined;
 
-      const settled = latest?.settings === identity?.settings;
-
-      const effort = settled
-        ? (thread.reasoningEffort ?? undefined)
-        : current.effort;
-
       // the read's configured model seeds the next run even when a reroute during it keeps the shown one
-      if (settled)
+      if (latest?.settings === identity?.settings)
         this.subagentModels.set(threadId, {
           ...latest,
           settings: {
             configured: thread.model || latest?.settings?.configured,
-            effort,
+            effort: thread.model
+              ? (thread.reasoningEffort ?? undefined)
+              : undefined,
           },
         });
 
@@ -239,16 +233,11 @@ export class CodexFamiliars {
         current.name === name &&
         current.kind === kind &&
         (!model || current.model === model) &&
-        current.effort === effort
+        current.effort === this.effort(threadId, model ?? current.model)
       )
         return;
 
-      this.subagent(
-        withEffort(
-          { ...current, ...(model ? { model } : {}), parent, name, kind },
-          effort,
-        ),
-      );
+      this.show({ ...current, parent, name, kind }, model ?? current.model);
     } catch {
       // the subagent keeps its defaults, except an effort the read was to confirm for this run
       const current = this.subagents.get(threadId)!;
@@ -257,8 +246,8 @@ export class CodexFamiliars {
       if (
         this.closing() ||
         current.run !== run ||
-        current.effort === undefined ||
-        latest?.settings !== identity?.settings
+        latest?.settings?.effort === undefined ||
+        latest.settings !== identity?.settings
       )
         return;
 
@@ -267,8 +256,26 @@ export class CodexFamiliars {
         settings: { ...latest?.settings, effort: undefined },
       });
 
-      this.subagent(withEffort(current, undefined));
+      this.show(current, current.model);
     }
+  }
+
+  /** the configured effort when `model` is the one it was reported for. */
+  private effort(threadId: string, model: string | undefined) {
+    const { configured, effort } =
+      this.subagentModels.get(threadId)?.settings ?? {};
+
+    return matchingEffort(model, effort, configured);
+  }
+
+  /** publishes `subagent` on `model` with the effort that model is eligible for. */
+  private show(subagent: Subagent, model: string | undefined): void {
+    this.subagent(
+      withEffort(
+        { ...subagent, ...(model === undefined ? {} : { model }) },
+        this.effort(subagent.id, model),
+      ),
+    );
   }
 
   private subagent(subagent: Subagent): void {

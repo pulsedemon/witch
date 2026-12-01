@@ -23,6 +23,12 @@ import type {
   ControlRequest,
   ControlOutcome,
 } from '../../src/persistence/control.js';
+import {
+  reroute,
+  settings,
+  spawned,
+  turnStarted,
+} from '../fixtures/codex-native.js';
 import { identifyProcess } from '../../src/persistence/process.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
@@ -42,6 +48,7 @@ async function fixture(
     lean?: boolean;
     nativeOverrides?: string[];
     config?: Record<string, unknown>;
+    frames?: unknown[];
     tools?: unknown[];
   } = {},
   beforeReply?: (request: ControlRequest) => Promise<void>,
@@ -116,6 +123,9 @@ syncBuiltinESMExports();
 
   if (options.config)
     await writeFile(join(root, 'config.json'), JSON.stringify(options.config));
+
+  if (options.frames)
+    await writeFile(join(root, 'frames.json'), JSON.stringify(options.frames));
 
   if (options.tools)
     await writeFile(
@@ -735,6 +745,151 @@ test("a running Codex familiar follows its thread's effort changes, a cleared on
 
     f.child.kill('SIGTERM');
     assert.equal(await within(f.closed, 7000, 'held task stop'), 130);
+  } finally {
+    await f.close();
+  }
+});
+
+test('a Codex familiar shows its effort only beside the model it was reported for, and omits an empty model', async () => {
+  const frames = [
+    settings('native-thread', 'model-a', 'high'),
+    reroute('native-thread', 'turn-1', 'model-a', 'rr-2'),
+    // confirms the destination with the effort the configured model had
+    settings('native-thread', 'rr-2', 'high'),
+    reroute('native-thread', 'turn-1', 'rr-2', 'rr-3'),
+    reroute('native-thread', 'turn-1', 'rr-3', 'rr-2'),
+    settings('native-thread', '', 'medium'),
+  ];
+
+  const f = await fixture({ prompt: 'scripted frames', frames });
+
+  const pair = () => {
+    const { model, effort } = f.updates().at(-1)!;
+
+    return [model, effort];
+  };
+
+  const step = async (index: number, expected: (string | undefined)[]) => {
+    await writeFile(join(f.root, `go${index}`), 'yes');
+
+    await until(`running ${expected.join('/')}`, () => {
+      const [model, effort] = pair();
+
+      return model === expected[0] && effort === expected[1];
+    });
+  };
+
+  try {
+    await until('the confirmed pair', () =>
+      f
+        .updates()
+        .some(
+          (progress) =>
+            progress.model === 'model-a' && progress.effort === 'low',
+        ),
+    );
+
+    // the fixture's own reroute to another model, before any settings
+    await until('the rerouted model', () => pair()[0] === 'observed-codex');
+    assert.equal(pair()[1], undefined);
+    await step(0, ['model-a', 'high']);
+    // the reroute away from the configured model
+    await step(1, ['rr-2', undefined]);
+    await step(2, ['rr-2', 'high']);
+    await step(3, ['rr-3', undefined]);
+    // back to the configured model, with no settings update between
+    await step(4, ['rr-2', 'high']);
+    await step(5, [undefined, undefined]);
+    await writeFile(join(f.root, 'go6'), 'yes');
+    assert.equal(await within(f.closed, 8000, 'the familiar'), 0);
+
+    // the empty model and its effort are left out of the running and terminal updates alike
+    assert.equal(
+      f.updates().some((progress) => progress.model === ''),
+      false,
+    );
+
+    const last = f.updates().slice(-2);
+
+    assert.deepEqual(
+      last.map((progress) => progress.status),
+      ['running', 'completed'],
+    );
+
+    for (const progress of last) {
+      assert.equal('model' in progress, false);
+      assert.equal('effort' in progress, false);
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+test("a native child's model and effort stay out of its wrapper's progress", async () => {
+  const frames = [
+    spawned('child-thread', 'child-model', 'xhigh'),
+    turnStarted('child-thread', 'child-turn'),
+    settings('child-thread', 'child-model', 'medium'),
+  ];
+
+  const f = await fixture({ prompt: 'scripted frames', frames });
+
+  try {
+    await until('the confirmed pair', () =>
+      f
+        .updates()
+        .some(
+          (progress) =>
+            progress.model === 'model-a' && progress.effort === 'low',
+        ),
+    );
+
+    for (const index of [...frames.keys(), frames.length])
+      await writeFile(join(f.root, `go${index}`), 'yes');
+
+    assert.equal(await within(f.closed, 8000, 'the familiar'), 0);
+
+    for (const progress of f.updates()) {
+      assert.notEqual(progress.model, 'child-model');
+      assert.notEqual(progress.effort, 'xhigh');
+      assert.notEqual(progress.effort, 'medium');
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+test('a follow-up Codex turn keeps the rerouted model without its effort until a model observation changes it', async () => {
+  const f = await fixture({
+    mode: 'question-scripted',
+    waitForResponse: true,
+    frames: [reroute('native-thread', 'turn-1', 'model-a', 'rr-2')],
+  });
+
+  try {
+    await until('the rerouted model', () =>
+      f.updates().some((progress) => progress.model === 'rr-2'),
+    );
+
+    await until('the forwarded question', () =>
+      f.requests.some((request) => request.action.kind === 'familiar-request'),
+    );
+
+    f.answer({ decision: 'accept', answers: { '0': ['preview'] } });
+
+    await until('the follow-up turn tool', () =>
+      f.updates().some((progress) => progress.tools === 1),
+    );
+
+    const running = f.updates().filter((progress) => progress.tools === 1);
+    assert.notEqual(running.length, 0);
+
+    for (const progress of running) {
+      assert.equal(progress.model, 'rr-2');
+      assert.equal('effort' in progress, false);
+    }
+
+    assert.equal(await within(f.closed, 8000, 'answered task'), 0);
   } finally {
     await f.close();
   }

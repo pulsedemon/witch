@@ -44,6 +44,7 @@ export type Fault =
   | 'legacy-answer'
   | 'model-after-answer'
   | 'no-model'
+  | 'settings-after-answer'
   | 'bad-envelope'
   | 'late-envelope'
   | 'late-message'

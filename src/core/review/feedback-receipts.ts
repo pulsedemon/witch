@@ -167,9 +167,13 @@ function feedback(source: GitHubReviews): Feedback[] {
   ];
 }
 
+/** the verdict heading that opens Copilot's v2 overview when it asks for human validation. */
+const closerLook = /<!-- ccr-overview-v2 -->\s*### [^\n]*Needs a closer look/;
+
 /**
  * summaries Copilot marks as having no open issues, with no inline findings of their own, need no review turn.
- * its banner counts only new threads, so a summary listing previously missed issues still has findings.
+ * its banner counts only new threads, so a summary listing previously missed issues still has findings,
+ * and a closer-look verdict asks for a look even without findings.
  */
 function findingsFree(
   source: GitHubReviews,
@@ -186,6 +190,7 @@ function findingsFree(
           isCopilot(author) &&
           body.includes('**No open issues**') &&
           !body.includes('previously missed issue') &&
+          !closerLook.test(body) &&
           !threaded.has(id),
       )
       .map(({ id }) => id),
