@@ -191,7 +191,7 @@ export function Sidebar({
       <Box flexDirection="column" flexGrow={1} overflow="hidden">
         {peerRows > 0 && (
           <>
-            <Text color={accent}>SESSIONS</Text>
+            <Text color={accent}>SESSIONS [{peers.length}]</Text>
             {listedPeers.hidden > 0 && (
               <Text dimColor>+{listedPeers.hidden} MORE</Text>
             )}

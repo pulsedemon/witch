@@ -108,7 +108,7 @@ test('peer sidebar uses the task, agent, actual status and linked checkout on tw
     await until('peer rows', () => ui.text().includes('SESSIONS'));
 
     assert.deepEqual(sidebar(ui.text()).slice(0, 5), [
-      'SESSIONS',
+      'SESSIONS [2]',
       'Task 3',
       'agent-3 | waiting | checkout-3',
       'Conversation 1 (unclaimed)',
@@ -128,7 +128,7 @@ for (const [height, expected] of [
   [
     23,
     [
-      'SESSIONS',
+      'SESSIONS [5]',
       '+2 MORE',
       'Task 2',
       'agent-2 | idle | checkout-2',
@@ -145,7 +145,7 @@ for (const [height, expected] of [
   [
     19,
     [
-      'SESSIONS',
+      'SESSIONS [5]',
       '+4 MORE',
       'Task 4',
       'agent-4 | idle | checkout-4',
@@ -516,7 +516,7 @@ test('queue and suggestion rows preserve task links and detailed activity status
     await until('queue sidebar', () => ui.text().includes('queued #2'));
 
     assert.deepEqual(sidebar(ui.text()).slice(0, 7), [
-      'SESSIONS',
+      'SESSIONS [3]',
       'Conversation 1',
       'agent-1 | choosing | checkout-1',
       'Conversation 2',
