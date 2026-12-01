@@ -178,12 +178,9 @@ test("a later successful run leaves a failed run's notes for recovery", async ()
     await f.emit(failed, state('idle'));
     await f.run();
     await f.emit(result('Saved.'), state('idle'));
-    // a save would have taken the phase as the run's idle arrived
-    assert.equal(f.coordinator.snapshot.phase, 'idle');
+    await until('recovery', () => f.coordinator.snapshot.phase === 'recovery');
     assert.equal(await f.published(), before);
     assert.equal(await f.dirty(), true);
-    await f.coordinator.send('Next').catch(() => {});
-    await until('recovery', () => f.coordinator.snapshot.phase === 'recovery');
     assert.equal(f.coordinator.snapshot.recovery?.kind, 'pending');
 
     assert.match(
@@ -208,6 +205,96 @@ test('a run the user asked to stop keeps its notes for recovery', async () => {
     assert.equal(await f.published(), before);
     assert.equal(await f.dirty(), true);
   } finally {
+    await f.coordinator.close();
+  }
+});
+
+test('a run that ends before its start read reports still saves its notes', async () => {
+  const f = await idleClaude();
+  const status = Workspace.prototype.status;
+  const read = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+
+  // the read sees the worktree before the note lands, and reports only after the run ends
+  vi.spyOn(Workspace.prototype, 'status').mockImplementationOnce(
+    async function (this: Workspace) {
+      const result = await status.call(this);
+      read.resolve();
+      await release.promise;
+
+      return result;
+    },
+  );
+
+  try {
+    await f.emit(state('running'));
+    await read.promise;
+
+    await writeFile(
+      join(f.notes, 'brew.md'),
+      'saved before the read reported\n',
+    );
+
+    await f.emit(result('Saved.'), state('idle'));
+    assert.equal(f.coordinator.snapshot.phase, 'running');
+    release.resolve();
+
+    await until(
+      'saved note',
+      () => f.coordinator.snapshot.phase === 'idle',
+      500,
+    );
+
+    assert.equal(
+      (
+        await f.memory.git(f.memory.root, ['log', '-1', '--format=%s', main])
+      ).trim(),
+      'chore(memory): save claude notes',
+    );
+  } finally {
+    release.resolve();
+    await f.coordinator.close();
+  }
+});
+
+test('a run that starts while a save settles keeps the commit off main', async () => {
+  const f = await idleClaude();
+  const status = Workspace.prototype.status;
+  const reached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let reads = 0;
+
+  try {
+    const before = await f.published();
+    await f.run();
+    await writeFile(join(f.notes, 'brew.md'), 'saved before another run\n');
+
+    // the commit's own read comes first, then settlement's
+    vi.spyOn(Workspace.prototype, 'status').mockImplementation(async function (
+      this: Workspace,
+    ) {
+      if (++reads === 2) {
+        reached.resolve();
+        await release.promise;
+      }
+
+      return status.call(this);
+    });
+
+    await f.emit(result('Saved.'), state('idle'));
+    await reached.promise;
+    await f.emit(state('running'));
+    release.resolve();
+    await until('settled', () => f.coordinator.snapshot.phase === 'idle', 500);
+    assert.equal(await f.published(), before);
+    assert.equal(await f.dirty(), false);
+
+    assert.equal(
+      (await f.memory.git(f.notes, ['log', '-1', '--format=%s'])).trim(),
+      'chore(memory): save claude notes',
+    );
+  } finally {
+    release.resolve();
     await f.coordinator.close();
   }
 });

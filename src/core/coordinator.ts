@@ -99,7 +99,7 @@ export class Coordinator {
   /** counts native run starts, so a run's save can tell another one began. */
   private nativeStarts = 0;
   /** a native run that started with no turn open while idle: whether the worktree was clean at its start, and whether a stop was asked since. */
-  private noTurnRun?: { clean?: boolean; stopped: boolean };
+  private noTurnRun?: { clean: Promise<boolean>; stopped: boolean };
   private closed = false;
   /** a model change accepted during a turn can outlive it. */
   private changingModel?: Promise<void>;
@@ -1169,7 +1169,7 @@ export class Coordinator {
 
     const { recovery, failure } = await settleMemory(
       this.workspace!,
-      run === undefined || run === this.nativeStarts,
+      () => run === undefined || run === this.nativeStarts,
     );
 
     if (recovery?.kind !== 'pending') delete this.current().activity;
@@ -1261,13 +1261,13 @@ export class Coordinator {
     )
       return;
 
-    const run: { clean?: boolean; stopped: boolean } = { stopped: false };
-    this.noTurnRun = run;
-
-    void (async () =>
-      (await workspace.exists()) && !(await workspace.isDirty()))()
-      .then((clean) => (run.clean = clean))
-      .catch(() => {});
+    this.noTurnRun = {
+      clean: (async () =>
+        (await workspace.exists()) && !(await workspace.isDirty()))().catch(
+        () => false,
+      ),
+      stopped: false,
+    };
   }
 
   /** commits a no-turn run's notes as a completed turn's when it succeeded with nothing else holding the conversation; otherwise recovery keeps them. */
@@ -1277,7 +1277,7 @@ export class Coordinator {
 
     if (
       outcome !== 'completed' ||
-      !run?.clean ||
+      !run ||
       run.stopped ||
       this.snapshot.phase !== 'idle' ||
       this.task ||
@@ -1301,6 +1301,9 @@ export class Coordinator {
     void this.operate(
       'running',
       async () => {
+        // a dirty start leaves the notes to this operation's settlement, which enters recovery
+        if (!(await run.clean)) return;
+
         await this.files!.flush();
 
         await commitNotes(

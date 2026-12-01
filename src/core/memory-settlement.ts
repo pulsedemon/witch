@@ -2,10 +2,10 @@ import { errorMessage } from '../errors.js';
 import type { MemoryConflict, Workspace } from '../memory/workspace.js';
 import type { Recovery } from './snapshot.js';
 
-/** publish clean memory unless told not to, and retain unfinished writes or conflicting accepted history for recovery. */
+/** publish clean memory while `publish` allows it, and retain unfinished writes or conflicting accepted history for recovery. */
 export async function settleMemory(
   workspace: Workspace,
-  publish = true,
+  publish = () => true,
 ): Promise<{ recovery?: Recovery; failure?: string }> {
   let dirty = false;
   let conflict: MemoryConflict | undefined;
@@ -16,7 +16,7 @@ export async function settleMemory(
     dirty = status.dirty;
 
     // main already holds a clean worktree's commits
-    if (publish && !dirty && status.ahead !== 0)
+    if (!dirty && status.ahead !== 0 && publish())
       try {
         const result = await workspace.publish();
 
