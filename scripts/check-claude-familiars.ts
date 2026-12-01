@@ -41,6 +41,8 @@ assert.ok(
 
 const root = resolve(process.argv[2]);
 const project = join(root, 'project');
+// a URL, since Node splits NODE_OPTIONS at spaces in a path
+const auditModule = new URL('./familiar-audit.ts', import.meta.url).href;
 const checks: Check[] = [];
 let binding: ControlBinding | undefined;
 
@@ -87,71 +89,11 @@ await writeFile(
 );
 
 await writeFile(
-  join(project, 'audit.mjs'),
-  `import { ChildProcess, execFileSync } from 'node:child_process';
-import { appendFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
-import { isAbsolute } from 'node:path';
-
-export function identity(pid) {
-  const started = execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], {
-    encoding: 'utf8',
-    env: { ...process.env, LC_ALL: process.platform === 'linux' ? 'C.UTF-8' : undefined,
-      LC_TIME: 'C', LC_NUMERIC: 'C', TZ: 'UTC' },
-  }).trim();
-  return { pid, started };
-}
-
-export function publish(file, value) {
-  writeFileSync(file + '.tmp', JSON.stringify(value));
-  renameSync(file + '.tmp', file);
-}
-
-const original = ChildProcess.prototype.spawn;
-ChildProcess.prototype.spawn = function(options) {
-  const result = original.call(this, options);
-  const audit = process.env.WITCH_REVIEW_AUDIT;
-  if (audit && isAbsolute(options.file) &&
-      realpathSync.native(options.file) === process.env.WITCH_REVIEW_EXECUTABLE) {
-    publish(audit + '.processes.json', {
-      child: identity(this.pid), wrapper: identity(process.pid),
-    });
-    // a settings reply carries raw per-source settings; keep only what identifies the applied effort.
-    // an unparsed line, such as a reply cut off at exit, keeps only its length and still fails the stream check
-    const kept = line => {
-      try {
-        const frame = JSON.parse(line);
-        if (frame.type !== 'control_response') return line;
-        const { subtype, request_id, response } = frame.response ?? {};
-        const applied = response?.applied;
-        return JSON.stringify({ type: frame.type, response: { subtype, request_id,
-          ...(applied && { response: { applied: { model: applied.model, effort: applied.effort } } }) } });
-      } catch {
-        return 'unparsed stdout, ' + line.length + ' characters';
-      }
-    };
-    let partial = '';
-    this.stdout.on('data', chunk => {
-      const lines = (partial + chunk).split('\\n');
-      partial = lines.pop();
-      for (const line of lines) appendFileSync(audit + '.jsonl', kept(line) + '\\n');
-    });
-    // the wrapper can destroy stdout without an end
-    this.stdout.once('close', () => {
-      if (partial) appendFileSync(audit + '.jsonl', kept(partial));
-    });
-    this.once('exit', (code, signal) => publish(audit + '.exit.json', { code, signal }));
-  }
-  return result;
-};
-`,
-);
-
-await writeFile(
   join(project, 'gate.mjs'),
   `import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { identity, publish } from './audit.mjs';
+import { identity, publish } from ${JSON.stringify(auditModule)};
 
 const name = process.argv[2];
 const worker = identity(process.pid);
@@ -170,7 +112,7 @@ publish(name + '.released.json', worker);
 
 await writeFile(
   join(project, 'server.mjs'),
-  `import { identity, publish } from './audit.mjs';
+  `import { identity, publish } from ${JSON.stringify(auditModule)};
 publish('server.json', identity(process.pid));
 setTimeout(() => {}, 1200000);
 `,
@@ -465,7 +407,7 @@ async function command(
 
   const invocation = [
     'env',
-    'NODE_OPTIONS=' + quote('--import=' + join(project, 'audit.mjs')),
+    'NODE_OPTIONS=' + quote('--import=' + auditModule),
     'WITCH_REVIEW_AUDIT=' + quote(audit),
     'WITCH_REVIEW_EXECUTABLE=' + quote(realpathSync.native(executable)),
     coordination.commandPrefixes().familiar,
