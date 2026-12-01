@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { test } from 'vitest';
 import { ClaudeTask } from '../../../src/agents/claude/task.js';
 import type { FamiliarProgress } from '../../../src/agents/familiar-report.js';
@@ -672,4 +673,146 @@ test('a model change hides the effort reported for the previous model', () => {
       assert.equal('effort' in first, false);
     }
   }
+});
+
+const marker = 'witch-effort-test:';
+
+const hook = (stdout: string, outcome = 'success', event = 'PreToolUse') => ({
+  type: 'system',
+  subtype: 'hook_response',
+  session_id: 'review',
+  hook_id: randomUUID(),
+  hook_name: event === 'Stop' ? event : `${event}:Read`,
+  hook_event: event,
+  output: stdout,
+  stdout,
+  stderr: '',
+  exit_code: 0,
+  outcome,
+  uuid: randomUUID(),
+});
+
+/** a hooked task whose first turn is open on the init model. */
+function hooked() {
+  const events: FamiliarProgress[] = [];
+
+  const task = new ClaudeTask(
+    '/work',
+    (progress) => events.push(progress),
+    false,
+    marker,
+  );
+
+  task.message(init);
+  task.message(read);
+
+  return { task, events };
+}
+
+test("a turn's hook reports replace each other on the same model", () => {
+  const { task, events } = hooked();
+  assert.equal('effort' in events.at(-1)!, false);
+  task.message(hook(`${marker}low`));
+  assert.equal(events.at(-1)!.effort, 'low');
+  task.message(hook(`${marker}high`));
+  assert.equal(events.at(-1)!.effort, 'high');
+  assert.equal(events.at(-1)!.model, 'native-model');
+});
+
+test('a hook report without a level clears the shown effort', () => {
+  const { task, events } = hooked();
+  task.message(hook(`${marker}high`));
+  task.message(hook(marker));
+  assert.equal('effort' in events.at(-1)!, false);
+});
+
+test("another hook's output and a failed report change nothing", () => {
+  const { task, events } = hooked();
+  task.message(hook(`${marker}high`));
+  const before = events.length;
+  task.message(hook('witch-effort-other:low'));
+  task.message(hook(`${marker}low`, 'error'));
+  assert.equal(events.length, before);
+  task.message(read);
+  assert.equal(events.at(-1)!.effort, 'high');
+});
+
+test("a hooked task ignores Claude's launch settings", () => {
+  const { task, events } = hooked();
+  task.message(settingsReply('xhigh'));
+
+  assert.equal(
+    events.some((progress) => 'effort' in progress),
+    false,
+  );
+});
+
+test('a reported turn ends without its effort and the next turn shows none until it reports', () => {
+  const { task, events } = hooked();
+  task.message(hook(`${marker}high`, 'success', 'Stop'));
+  assert.equal(events.at(-1)!.effort, 'high');
+  task.message(success);
+  assert.equal('effort' in events.at(-1)!, false);
+
+  task.message({
+    ...read,
+    message: {
+      ...read.message,
+      content: [{ type: 'tool_use', id: 'next', name: 'Read', input: {} }],
+    },
+  });
+
+  assert.equal('effort' in events.at(-1)!, false);
+});
+
+test('a report outside an open turn is ignored', () => {
+  const events: FamiliarProgress[] = [];
+
+  const task = new ClaudeTask(
+    '/work',
+    (progress) => events.push(progress),
+    false,
+    marker,
+  );
+
+  // before init, then after the turn's result
+  task.message(hook(`${marker}high`));
+  task.message(init);
+  task.message(read);
+  task.message(success);
+  task.message(hook(`${marker}high`, 'success', 'Stop'));
+
+  task.message({
+    ...read,
+    message: {
+      ...read.message,
+      content: [{ type: 'tool_use', id: 'next', name: 'Read', input: {} }],
+    },
+  });
+
+  assert.equal(
+    events.some((progress) => 'effort' in progress),
+    false,
+  );
+});
+
+test('a report hides once the shown model changes', () => {
+  const { task, events } = hooked();
+  task.message(hook(`${marker}high`));
+
+  task.message({
+    ...read,
+    message: { ...read.message, model: 'fallback-model' },
+  });
+
+  assert.equal(events.at(-1)!.model, 'fallback-model');
+  assert.equal('effort' in events.at(-1)!, false);
+});
+
+test("a hooked task's stop mid-turn closes without the turn's effort", () => {
+  const { task } = hooked();
+  task.message(hook(`${marker}high`));
+  const closed = task.closed(null, 'SIGTERM');
+  assert.equal(closed.status, 'stopped');
+  assert.equal('effort' in closed, false);
 });

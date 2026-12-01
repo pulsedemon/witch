@@ -25,8 +25,28 @@ import { interruptibleRead } from '../core/review/review-files.js';
 import type { ControlBinding } from '../persistence/control.js';
 import { elapsed } from '../ui/status/elapsed.js';
 
-/** outranks user, project and local settings, so the routed model runs as named and an overload doesn't switch it; lean also turns hooks off. */
-function settings(lean: boolean, control?: string) {
+/**
+ * writes its marker argument and the main thread's effort; a subagent's hook carries `agent_id` and writes nothing. a
+ * skill's effort applies from the next request, so its own call reports none.
+ */
+const effortScript = `let input='';process.stdin.setEncoding('utf8').on('data',(chunk)=>{input+=chunk}).on('end',()=>{const hook=JSON.parse(input);if(hook.agent_id===undefined)process.stdout.write(process.argv[1]+(hook.tool_name==='Skill'?'':(hook.effort?.level??'')))})`;
+
+function effortHook(marker: string) {
+  return [
+    {
+      hooks: [
+        {
+          type: 'command',
+          command: process.execPath,
+          args: ['-e', effortScript, marker],
+        },
+      ],
+    },
+  ];
+}
+
+/** outranks user, project and local settings, so the routed model runs as named and an overload doesn't switch it; lean turns hooks off, and `marker` adds the effort hook. */
+function settings(lean: boolean, control?: string, marker?: string) {
   const path = control?.replace(/[\\*?[\]]/g, '\\$&');
 
   return JSON.stringify({
@@ -35,6 +55,9 @@ function settings(lean: boolean, control?: string) {
       CLAUDE_CODE_NO_MODEL_FALLBACK: '1',
     },
     ...(lean && { disableAllHooks: true }),
+    ...(marker && {
+      hooks: { PreToolUse: effortHook(marker), Stop: effortHook(marker) },
+    }),
     ...(path && {
       permissions: { deny: [`Read(/${path})`, `Read(/${path}/**)`] },
     }),
@@ -87,6 +110,7 @@ async function stdinPrompt(stopped: () => boolean): Promise<string> {
 export function claudeArguments(
   args: readonly string[],
   lean = false,
+  marker?: string,
 ): string[] {
   const conflicting = new Set([
     '--settings',
@@ -124,7 +148,8 @@ export function claudeArguments(
     '--output-format',
     'stream-json',
     '--settings',
-    settings(lean),
+    settings(lean, undefined, marker),
+    ...(marker ? ['--include-hook-events'] : []),
     '--append-system-prompt',
     repeatAnswerInstruction,
     ...(lean ? ['--strict-mcp-config', '--disable-slash-commands'] : []),
@@ -140,7 +165,9 @@ export async function runClaudeFamiliar(
   lean: boolean,
   review?: PlanReview,
 ): Promise<number> {
-  const argv = claudeArguments(args, lean);
+  // lean familiars run without hooks and keep the effort Claude reports at launch
+  const marker = lean ? undefined : `witch-effort-${randomUUID()}:`;
+  const argv = claudeArguments(args, lean, marker);
   let file = review ? undefined : await open(reportFile, 'wx', 0o600);
   const run = randomUUID();
   const preparation = new AbortController();
@@ -224,6 +251,7 @@ export async function runClaudeFamiliar(
             preparation.signal,
           ),
         ),
+        marker,
       );
 
     const attempt = review
@@ -238,6 +266,7 @@ export async function runClaudeFamiliar(
 
     const input = taskInput(
       prepared?.prompt ?? (await stdinPrompt(() => !!stopped)),
+      lean,
     );
 
     const cwd = prepared?.cwd ?? process.cwd();
@@ -246,6 +275,7 @@ export async function runClaudeFamiliar(
       cwd,
       (progress) => reports.push(progress),
       reviewing,
+      marker,
     );
 
     activeTask = task;

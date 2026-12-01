@@ -9,7 +9,7 @@ import {
 import { join } from 'node:path';
 import process from 'node:process';
 import { clearInterval, setInterval, setTimeout } from 'node:timers';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 
 const mode = process.env.WITCH_FAMILIAR_FIXTURE;
 // written before reading input, so a test can tell the wrapper never started Claude
@@ -207,6 +207,46 @@ if (mode !== 'claude-unreported-model')
       ],
     },
   });
+
+const { hooks } = JSON.parse(
+  launch.argv[launch.argv.indexOf('--settings') + 1],
+);
+
+// a hooked launch runs the wrapper's own Stop hook as Claude would, once the test has seen the turn without a report
+if (mode === 'claude-effort-gated' && hooks) {
+  while (!existsSync('report'))
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+  const [{ command, args }] = hooks.Stop[0].hooks;
+
+  const stdout = execFileSync(command, args, {
+    encoding: 'utf8',
+    input: JSON.stringify({
+      session_id,
+      transcript_path: join(process.cwd(), 'transcript.jsonl'),
+      cwd: process.cwd(),
+      permission_mode: 'default',
+      hook_event_name: 'Stop',
+      stop_hook_active: false,
+      effort: { level: 'medium' },
+    }),
+  });
+
+  emit({
+    type: 'system',
+    subtype: 'hook_response',
+    session_id,
+    hook_id: 'stop-hook',
+    hook_name: 'Stop',
+    hook_event: 'Stop',
+    output: stdout,
+    stdout,
+    stderr: '',
+    exit_code: 0,
+    outcome: 'success',
+    uuid: 'stop-hook-response',
+  });
+}
 
 if (mode === 'claude-effort-gated')
   while (!existsSync('release'))

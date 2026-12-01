@@ -85,6 +85,9 @@ const appliedSettings = z.object({
   }),
 });
 
+/** the wrapper's effort hook writes its marker and the current turn's effort to stdout. */
+const hookResponse = z.object({ outcome: z.string(), stdout: z.string() });
+
 const settingsReply = z.object({
   response: z.object({
     request_id: z.literal(settingsRequest),
@@ -92,8 +95,8 @@ const settingsReply = z.object({
   }),
 });
 
-/** the stream-json input for a task: its prompt, then a request for the session settings Claude resolves at launch. */
-export function taskInput(prompt: string): string {
+/** the stream-json input for a task: its prompt, then for a lean task, which has no effort hook, a request for the settings Claude resolves at launch. */
+export function taskInput(prompt: string, lean: boolean): string {
   return [
     {
       type: 'user',
@@ -101,14 +104,23 @@ export function taskInput(prompt: string): string {
       parent_tool_use_id: null,
       session_id: '',
     },
-    {
-      type: 'control_request',
-      request_id: settingsRequest,
-      request: { subtype: 'get_settings' },
-    },
+    ...(lean
+      ? [
+          {
+            type: 'control_request',
+            request_id: settingsRequest,
+            request: { subtype: 'get_settings' },
+          },
+        ]
+      : []),
   ]
     .map((frame) => `${JSON.stringify(frame)}\n`)
     .join('');
+}
+
+interface Effort {
+  readonly model: string;
+  readonly effort: string | null;
 }
 
 interface Answer {
@@ -141,13 +153,18 @@ export class ClaudeTask {
   /** the current turn has activity and no result yet. */
   private open = false;
   private rejected?: ExhaustedLimit;
-  private applied?: { model: string; effort: string | null };
+  /** the effort Claude resolved at launch, which describes a lean task's turns. */
+  private applied?: Effort;
+  /** the open turn's latest hook report, which alone describes a hooked task's turn. */
+  private report?: Effort;
   private unreportedEffort?: string;
 
+  /** `marker` prefixes the effort hook's output; a task without one is lean and has no hook. */
   constructor(
     private readonly cwd: string,
     private readonly emit: (progress: FamiliarProgress) => void,
     private readonly strictReview = false,
+    private readonly marker?: string,
   ) {}
 
   message(value: unknown): void {
@@ -232,6 +249,30 @@ export class ClaudeTask {
           this.failed('Claude requested input during a read-only review.');
 
         if (state.data && state.data.state !== 'idle') this.open = true;
+      } else if (
+        message.type === 'system' &&
+        message.subtype === 'hook_response'
+      ) {
+        const hook = hookResponse.safeParse(value).data;
+
+        if (
+          !this.marker ||
+          !this.identity ||
+          !this.open ||
+          hook?.outcome !== 'success' ||
+          !hook.stdout.startsWith(this.marker)
+        )
+          return;
+
+        const shown = this.effortFor(this.identity.model);
+
+        this.report = {
+          model: this.identity.model,
+          effort: hook.stdout.slice(this.marker.length).trim() || null,
+        };
+
+        if (this.effortFor(this.identity.model) !== shown)
+          this.emit(this.progress());
       } else if (message.type === 'rate_limit_event') {
         // only advisory: a frame of another shape is skipped rather than failing the task
         const event = rateLimitEvent.safeParse(value).data;
@@ -335,6 +376,14 @@ export class ClaudeTask {
         this.open = false;
         this.draft = '';
         this.draftModel = undefined;
+
+        // the next turn's effort is unknown until its hook reports
+        if (this.report) {
+          const shown = this.effortFor(this.identity?.model);
+          this.report = undefined;
+
+          if (shown) this.emit(this.progress());
+        }
       }
     } catch (error) {
       this.failed(`Invalid Claude task stream: ${errorMessage(error)}`);
@@ -403,7 +452,8 @@ export class ClaudeTask {
         : this.identity?.model;
 
     return {
-      ...this.snapshot(model),
+      // a hook report describes only a running turn
+      ...this.snapshot(model, this.marker ? undefined : this.effortFor(model)),
       status: signal ? 'stopped' : reason ? 'failed' : 'completed',
       report: [
         ...this.reports,
@@ -423,23 +473,28 @@ export class ClaudeTask {
     );
   }
 
-  /** the applied effort while `model` is the one Claude applied it for. */
+  /** the hook's report for a hooked task, or the launch effort for a lean one, while `model` is the one it was reported for. */
   effortFor(model: string | undefined): string | undefined {
+    const source = this.marker ? this.report : this.applied;
+
     return model !== undefined &&
-      this.applied &&
-      contextless(model) === contextless(this.applied.model)
-      ? (this.applied.effort ?? undefined)
+      source &&
+      contextless(model) === contextless(source.model)
+      ? (source.effort ?? undefined)
       : undefined;
   }
 
   private progress(): FamiliarProgress {
-    return this.snapshot(this.identity?.model);
+    const model = this.identity?.model;
+
+    return this.snapshot(model, this.effortFor(model));
   }
 
-  /** the answer's model can differ from the one Claude applied its effort for, or be unreported. */
-  private snapshot(model: string | undefined): FamiliarProgress {
-    const effort = this.effortFor(model);
-
+  /** the answer's model can differ from the one Claude reported its effort for, or be unreported. */
+  private snapshot(
+    model: string | undefined,
+    effort: string | undefined,
+  ): FamiliarProgress {
     return {
       status: 'running',
       model,
