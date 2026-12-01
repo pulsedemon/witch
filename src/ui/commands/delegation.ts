@@ -125,7 +125,7 @@ export function delegationPage(
       ? 'Automatic movement is off; auto keeps work on the runtime asking.'
       : `At ${policy.shiftAt}% usage, protect the remaining allowance for active coordinators. Unknown activity keeps that protection. Usable credits keep a runtime's own work; shifted model rules use a comparable model.`,
     '',
-    "Review effort, in place of each runtime's own setting",
+    "Review effort preferences, in place of each runtime's own setting; a listed model that lacks one gets a lower listed effort or a refusal",
     ...installed.map(
       (runtime) => `${runtime}  ${policy.efforts[runtime] ?? 'native setting'}`,
     ),
