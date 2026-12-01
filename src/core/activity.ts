@@ -112,6 +112,20 @@ export async function adoptMoved(
   return repointNotice(notices, adopted.repointed, adopted.notice);
 }
 
+/** commits the notes `agent` wrote in one turn or native run, which `accept` can still refuse. */
+export function commitNotes(
+  workspace: Workspace,
+  conversation: ConversationRecord,
+  agent: string,
+  run: string,
+  accept = () => true,
+): Promise<void> {
+  return workspace.commit(
+    `chore(memory): save ${agent} notes\n\n${memoryAttribution(conversation.id, run)}`,
+    accept,
+  );
+}
+
 /** commits a completed activity's notes; an unfinished one stays recorded while it left notes uncommitted. */
 export async function endActivity(
   workspace: Workspace,
@@ -121,8 +135,11 @@ export async function endActivity(
   accept = () => true,
 ): Promise<void> {
   if (completed)
-    await workspace.commit(
-      `chore(memory): save ${activity.agent} notes\n\n${memoryAttribution(conversation.id, activity.id)}`,
+    await commitNotes(
+      workspace,
+      conversation,
+      activity.agent,
+      activity.id,
       accept,
     );
 

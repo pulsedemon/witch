@@ -133,6 +133,47 @@ test('Claude Code running on its own between turns is reported until it is idle 
   }
 });
 
+test('a run Claude Code starts on its own reports how it ended at its idle', async () => {
+  const f = await background();
+
+  const ends = () =>
+    f.events.flatMap((e) =>
+      e.type === 'running' && !e.running ? [e.run] : [],
+    );
+
+  try {
+    await f.emit(state('idle'));
+    await within(f.turn, 2000, 'first turn');
+    await f.emit(state('running'), result('Saved.'), state('idle'));
+    // a repeated idle ends nothing
+    await f.emit(state('idle'));
+
+    await f.emit(
+      state('running'),
+      {
+        ...result('Failed.'),
+        subtype: 'error_during_execution',
+        is_error: true,
+        errors: ['Failed.'],
+      },
+      state('idle'),
+    );
+
+    await f.emit(state('running'), state('idle'));
+
+    // the turn's own idle ends no run of its own
+    assert.deepEqual(ends(), [
+      undefined,
+      'completed',
+      undefined,
+      'unfinished',
+      'unfinished',
+    ]);
+  } finally {
+    await f.session.close();
+  }
+});
+
 test("a prompt sent while Claude Code runs on its own settles on its own result, not the run's", async () => {
   const f = await background();
 
