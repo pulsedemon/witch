@@ -57,7 +57,6 @@ export function watchBuild(
     close() {
       closed = true;
       clearInterval(timer);
-      listeners.clear();
     },
   };
 }
