@@ -57,8 +57,12 @@ if (mode === 'claude-signaled' || mode === 'claude-exit-mid-prompt') {
 
 const emit = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const session_id = 'native-review';
+// a synchronous read of stdin fails with EAGAIN when the pipe is non-blocking and momentarily empty
+let stdin = '';
 
-const input = readFileSync(0, 'utf8')
+for await (const chunk of process.stdin.setEncoding('utf8')) stdin += chunk;
+
+const input = stdin
   .split('\n')
   .filter(Boolean)
   .map((line) => JSON.parse(line));
