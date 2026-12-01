@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { isUtf8 } from 'node:buffer';
 import { dirname, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { cliOptions, bindingOptions } from '../cli-options.js';
 import { parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -408,7 +409,18 @@ export function controlPrefix(binding: ControlBinding, entry: string): string {
         ]
       : []),
     process.execPath,
-    ...(source ? ['--import', import.meta.resolve('tsx')] : []),
+    ...(source
+      ? [
+          // the preload imports TypeScript before tsx, so it needs Node's type stripping even where NODE_OPTIONS turns it off
+          '--experimental-strip-types',
+          '--import',
+          pathToFileURL(
+            resolve(dirname(entry), '..', 'scripts', 'inherited-flags.mjs'),
+          ).href,
+          '--import',
+          import.meta.resolve('tsx'),
+        ]
+      : []),
     entry,
     '--control-dir',
     binding.directory,
