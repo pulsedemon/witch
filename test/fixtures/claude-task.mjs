@@ -1,5 +1,11 @@
 #!/usr/bin/env node
-import { closeSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import {
+  appendFileSync,
+  closeSync,
+  readFileSync,
+  writeFileSync,
+  existsSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import process from 'node:process';
 import { clearInterval, setInterval, setTimeout } from 'node:timers';
@@ -24,9 +30,14 @@ if (
   await new Promise(() => {});
 }
 
-// the wrapper's forwarded stop closes the unsent input, and only the kill escalation ends the native process
+// the first SIGTERM closes the unsent input, every one is counted in `terminated`, and only the kill escalation ends the native process
 if (mode === 'claude-closes-input-on-stop') {
-  process.once('SIGTERM', () => closeSync(0));
+  process.on('SIGTERM', () => {
+    if (!existsSync('terminated')) closeSync(0);
+
+    appendFileSync('terminated', 'x');
+  });
+
   writeFileSync('trapped', '');
   setInterval(() => {}, 1000);
   await new Promise(() => {});

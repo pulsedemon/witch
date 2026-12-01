@@ -149,6 +149,7 @@ export async function runClaudeFamiliar(
   let escalation: ReturnType<typeof setTimeout> | undefined;
   let drain: ReturnType<typeof setTimeout> | undefined;
   let unsent: ReturnType<typeof setTimeout> | undefined;
+  let sending: ReturnType<typeof setTimeout> | undefined;
   let startup: ReturnType<typeof setTimeout> | undefined;
   let expired: Error | undefined;
   /** signals the wrapper sent after a failure; a child that exits on one before any stop arrived failed rather than stopped. */
@@ -289,20 +290,35 @@ export async function runClaudeFamiliar(
       task.failed(`Claude could not start: ${error.message}`),
     );
 
+    const sendFailed = (reason: string) => {
+      task.failed(
+        `Could not send ${review ? 'the plan draft' : 'the prompt'}: ${reason}`,
+      );
+
+      terminate('SIGTERM');
+    };
+
     // a child exiting on its own or handling a stop also breaks the pipe; its exit gets a moment to arrive and keep its own reason
     child.stdin!.on('error', (error) => {
       unsent ??= setTimeout(() => {
         if (stopped || !running(child!)) return;
 
-        task.failed(
-          `Could not send ${review ? 'the plan draft' : 'the prompt'}: ${error.message}`,
-        );
-
-        terminate('SIGTERM');
+        sendFailed(error.message);
       }, 100);
     });
 
     child.stdin!.end(input);
+
+    // a finished or failed write leaves stdin destroyed; destroying without an error keeps the child's later close from failing the send twice
+    sending = setTimeout(() => {
+      if (child!.stdin!.destroyed || escalation || !running(child!)) return;
+
+      child!.stdin!.destroy();
+
+      sendFailed(
+        `its write did not finish within ${elapsed(startupDeadlineMs)}.`,
+      );
+    }, startupDeadlineMs);
 
     child.once('exit', () => {
       clearTimeout(unsent);
@@ -450,6 +466,7 @@ export async function runClaudeFamiliar(
     return review ? (stopped ? 130 : 1) : exitCode(progress.status);
   } finally {
     clearTimeout(startup);
+    clearTimeout(sending);
     clearTimeout(unsent);
     clearTimeout(escalation);
     clearTimeout(drain);
