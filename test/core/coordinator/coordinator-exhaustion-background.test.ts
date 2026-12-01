@@ -340,8 +340,10 @@ test('a background switch with no destination reports a blocker and retains queu
     assert.equal(claude.inputs.length, 1);
     assert.equal(codex.inputs.length, 0);
     assert.deepEqual(coordinator.snapshot.queue, ['Retain this']);
+    await until('switch settled', () => coordinator.snapshot.phase === 'idle');
+    await new Promise((resolve) => setTimeout(resolve, 100));
     // the composer takes the queue back only once delivery lets go of it
-    await until('queue released', () => !coordinator.snapshot.queueOwned);
+    assert.equal(coordinator.snapshot.queueOwned, false);
   } finally {
     await coordinator.close();
   }

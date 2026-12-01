@@ -433,7 +433,12 @@ export class PromptDelivery {
         if (this.runtimes.backgroundPending) {
           if (!this.backgroundSwitchReady()) return;
 
-          if (!(await this.runtimes.continueBackground())) return;
+          if (!(await this.runtimes.continueBackground())) {
+            // a switch that cleared without publishing left the queue's ownership stale
+            this.host.publish({});
+
+            return;
+          }
 
           if (this.host.halted()) return;
 
