@@ -5,7 +5,7 @@ import { TurnGate } from '../../fixtures/agent.js';
 import {
   setup as reviewSetup,
   autoReply,
-} from '../../fixtures/copilot-reviews.js';
+} from '../../fixtures/feedback-reviews.js';
 import { setup as repairSetup } from '../../fixtures/pr-repair.js';
 import { until, within } from '../../fixtures/within.js';
 
@@ -26,8 +26,8 @@ test('removing side references clears queued reviews without re-binding through 
     await x.observe();
     await x.a.query();
     const claim = x.a.coordination.snapshot.ownClaim!;
-    assert.ok(x.c.copilot.context());
-    assert.equal(x.c.copilot.ready(), true);
+    assert.ok(x.c.feedback.context());
+    assert.equal(x.c.feedback.ready(), true);
 
     const unrelated = await callControl(await x.a.binding(), {
       kind: 'release-references',
@@ -36,8 +36,8 @@ test('removing side references clears queued reviews without re-binding through 
     });
 
     assert.equal(unrelated.kind, 'references-released');
-    assert.ok(x.c.copilot.context());
-    assert.equal(x.c.copilot.ready(), true);
+    assert.ok(x.c.feedback.context());
+    assert.equal(x.c.feedback.ready(), true);
 
     const released = await callControl(await x.a.binding(), {
       kind: 'release-references',
@@ -46,8 +46,8 @@ test('removing side references clears queued reviews without re-binding through 
     });
 
     assert.equal(released.kind, 'references-released');
-    assert.equal(x.c.copilot.context(), undefined);
-    assert.equal(x.c.copilot.ready(), false);
+    assert.equal(x.c.feedback.context(), undefined);
+    assert.equal(x.c.feedback.ready(), false);
     assert.equal(await x.observe(), false);
     assert.equal(x.reviews().length, 0);
     assert.equal((await x.a.query()).ownClaim?.id, claim.id);
@@ -56,8 +56,8 @@ test('removing side references clears queued reviews without re-binding through 
       `task:${claim.owner.project}:main`,
     ]);
 
-    x.c.copilot.activate();
-    assert.equal(x.c.copilot.context(), undefined);
+    x.c.feedback.activate();
+    assert.equal(x.c.feedback.context(), undefined);
     assert.equal(await x.observe(), false);
 
     const reclaimed = await callControl(await x.a.binding(), {
@@ -72,7 +72,7 @@ test('removing side references clears queued reviews without re-binding through 
     assert.equal(reclaimed.kind, 'claimed');
     autoReply(x.f, x.a, x.source);
     assert.equal(await x.observe(), true);
-    assert.equal(x.c.copilot.ready(), true);
+    assert.equal(x.c.feedback.ready(), true);
   } finally {
     releaseDelivery();
   }
@@ -127,7 +127,7 @@ test('removing the PR reference interrupts an active review once while retaining
       `task:${claim.owner.project}:main`,
     ]);
 
-    assert.equal(x.c.copilot.context(), undefined);
+    assert.equal(x.c.feedback.context(), undefined);
     assert.equal(await x.observe(), false);
     assert.equal(x.reviews().length, 1);
   } finally {
@@ -151,7 +151,7 @@ test('persisted review state cannot regain a released PR when the main claim sur
 
   await x.observe();
   const claim = (await x.a.query()).ownClaim!;
-  assert.equal(x.c.copilot.ready(), true);
+  assert.equal(x.c.feedback.ready(), true);
 
   const released = await callControl(await x.a.binding(), {
     kind: 'release-references',
@@ -167,11 +167,11 @@ test('persisted review state cannot regain a released PR when the main claim sur
 
   try {
     reopened.coordination.updateRepository(x.repository);
-    reopened.coordinator.copilot.updateRepository(x.repository);
+    reopened.coordinator.feedback.updateRepository(x.repository);
     assert.equal((await reopened.query()).ownClaim?.id, claim.id);
-    assert.equal(reopened.coordinator.copilot.context(), undefined);
-    assert.equal(await reopened.coordinator.copilot.observe(x.source), false);
-    assert.equal(reopened.coordinator.copilot.ready(), false);
+    assert.equal(reopened.coordinator.feedback.context(), undefined);
+    assert.equal(await reopened.coordinator.feedback.observe(x.source), false);
+    assert.equal(reopened.coordinator.feedback.ready(), false);
     assert.equal(reopened.a.inputs.length, 0);
 
     assert.deepEqual((await reopened.query()).ownClaim?.references, [

@@ -24,13 +24,15 @@ const page = (nodes: unknown[], cursor: string | null = null) => ({
   pageInfo: { hasNextPage: cursor !== null, endCursor: cursor },
 });
 
-const comment = (id: string) => ({
+const comment = (id: string, state = 'SUBMITTED') => ({
   id,
   body: `finding ${id}`,
   url: `${pr.url}#discussion_${id}`,
   author: bot,
+  authorAssociation: 'NONE',
   createdAt: '2026-10-30T23:00:00Z',
   updatedAt: '2026-10-30T23:00:00Z',
+  state,
   pullRequestReview: { id: 'review-1' },
 });
 
@@ -39,6 +41,7 @@ const review = (id: string) => ({
   body: `summary ${id}`,
   url: `${pr.url}#${id}`,
   author: bot,
+  authorAssociation: 'NONE',
   state: 'COMMENTED',
   submittedAt: '2026-10-30T23:00:01Z',
   commit: { oid: 'fresh-head' },
@@ -77,6 +80,7 @@ function fixture() {
   };
 
   const tails = new Map<string, unknown>();
+  const queries: string[] = [];
   let final = { ...metadata };
 
   let checks = [
@@ -103,6 +107,7 @@ function fixture() {
 
     if (args.includes('graphql')) {
       const query = args.find((arg) => arg.startsWith('query='))!;
+      queries.push(query);
 
       if (query.includes('repository(owner:')) {
         assert.ok(args.includes('owner=team'));
@@ -164,6 +169,7 @@ function fixture() {
   return {
     first,
     tails,
+    queries,
     run,
     final(value: typeof final) {
       final = value;
@@ -271,7 +277,7 @@ test('every root page and nested thread-comment page reaches the snapshot', asyn
     });
 
   f.tails.set('thread-1/nested-next', {
-    data: { node: { comments: page([comment('second')]) } },
+    data: { node: { comments: page([comment('second', 'PENDING')]) } },
   });
 
   const result = await f.read();
@@ -303,6 +309,18 @@ test('every root page and nested thread-comment page reaches the snapshot', asyn
       ['thread-2', ['comment-thread-2']],
     ],
   );
+
+  assert.deepEqual(
+    result.threads[0]!.comments.map(({ state }) => state),
+    ['SUBMITTED', 'PENDING'],
+  );
+
+  // the stub answers any selection, so the queries themselves must ask for publication state
+  for (const query of [
+    f.queries.find((query) => query.includes('repository(owner:'))!,
+    f.queries.find((query) => query.includes('on PullRequestReviewThread'))!,
+  ])
+    assert.ok(query.includes('state pullRequestReview { id }'));
 });
 
 test('a failed nested page refuses an incomplete snapshot', async () => {

@@ -9,7 +9,7 @@ import type { RepositoryWatch } from '../repository/repository.js';
 import type { PullRequest } from '../repository/pull-requests.js';
 import type { Coordinator } from '../coordinator.js';
 
-export class CopilotReviewWatch {
+export class FeedbackWatch {
   private pr?: PullRequest;
   private generation = 0;
   private timer?: NodeJS.Timeout;
@@ -99,7 +99,7 @@ export class CopilotReviewWatch {
       if (!current()) return;
 
       if (this.failure)
-        this.notice(`Copilot review watching resumed for #${pr.number}.`);
+        this.notice(`Review watching resumed for #${pr.number}.`);
 
       this.failure = undefined;
       const checks = copilotChecks(source);
@@ -127,7 +127,7 @@ export class CopilotReviewWatch {
 
         if (failure !== this.failure)
           this.notice(
-            `Copilot review watch could not update #${pr.number}: ${failure}`,
+            `Review watch could not update #${pr.number}: ${failure}`,
           );
 
         this.failure = failure;
@@ -150,20 +150,20 @@ export class CopilotReviewWatch {
   }
 }
 
-export function watchCopilotReviews(
+export function watchFeedback(
   repository: Pick<
     RepositoryWatch,
     'snapshot' | 'subscribe' | 'refreshPullRequest'
   >,
   coordinator: Pick<
     Coordinator,
-    'snapshot' | 'subscribe' | 'coordination' | 'copilot' | 'notice'
+    'snapshot' | 'subscribe' | 'coordination' | 'feedback' | 'notice'
   >,
   cwd: string,
 ): () => void {
-  const watch = new CopilotReviewWatch(
+  const watch = new FeedbackWatch(
     cwd,
-    (source) => coordinator.copilot.observe(source),
+    (source) => coordinator.feedback.observe(source),
     (text) => {
       if (
         coordinator.snapshot.conversation &&
@@ -174,7 +174,7 @@ export function watchCopilotReviews(
   );
 
   const update = () => {
-    coordinator.copilot.updateRepository(repository.snapshot);
+    coordinator.feedback.updateRepository(repository.snapshot);
     const status = repository.snapshot;
 
     watch.update(

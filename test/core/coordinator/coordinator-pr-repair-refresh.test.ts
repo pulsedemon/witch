@@ -6,7 +6,7 @@ import { statusLines } from '../../../src/ui/status/status-rows.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { git, unitCoordinationFixture } from '../../fixtures/coordination.js';
 import { until, within } from '../../fixtures/within.js';
-import { record as savedRecord } from '../../fixtures/copilot-reviews.js';
+import { record as savedRecord } from '../../fixtures/feedback-reviews.js';
 import { head, repairPrefix, setup } from '../../fixtures/pr-repair.js';
 import { identity } from '../../fixtures/git.js';
 

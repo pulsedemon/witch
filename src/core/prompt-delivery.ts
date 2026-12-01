@@ -4,7 +4,7 @@ import type { Attachments } from './attachments.js';
 import type { Compaction } from './compaction.js';
 import type { SessionCoordination } from './coordination/coordination.js';
 import type { ConversationPauses } from './coordination/conversation-pauses.js';
-import type { CopilotReviewController } from './review/copilot-review-controller.js';
+import type { FeedbackController } from './review/feedback-controller.js';
 import type { PullRequestRepair } from './repository/pr-repair.js';
 import { shellCommand, skillCall, ranCommand } from './prompts.js';
 import {
@@ -78,7 +78,7 @@ export class PromptDelivery {
     private readonly runtimes: RuntimeSwitch,
     private readonly compaction: Compaction,
     private readonly pauses: ConversationPauses,
-    private readonly copilot: CopilotReviewController,
+    private readonly feedback: FeedbackController,
     private readonly repair: PullRequestRepair,
     private readonly coordination?: SessionCoordination,
   ) {}
@@ -120,7 +120,7 @@ export class PromptDelivery {
     // one sent during an operation runs after it only as drainAfter would, even when its steer is refused once it has ended
     const during = this.host.snapshot().phase !== 'idle';
     this.automaticHeld = false;
-    this.copilot.resume();
+    this.feedback.resume();
     this.repair.resume();
     // counted before the pause releases, so the automatic work its release wakes can't run ahead of this prompt
     this.admissions++;
@@ -303,7 +303,7 @@ export class PromptDelivery {
       !this.runtimes.backgroundPending &&
       !(
         this.automaticReady() &&
-        (this.answerReady() || this.repair.ready() || this.copilot.ready())
+        (this.answerReady() || this.repair.ready() || this.feedback.ready())
       )
     )
       return;
@@ -356,9 +356,9 @@ export class PromptDelivery {
             ran = await this.runAutomatic(() => this.turns.answerPeers());
           } else if (this.repair.ready())
             ran = await this.runAutomatic(() => this.repair.run());
-          else if (!tried.has('copilot') && this.copilot.ready()) {
-            tried.add('copilot');
-            ran = await this.runAutomatic(() => this.copilot.run());
+          else if (!tried.has('feedback') && this.feedback.ready()) {
+            tried.add('feedback');
+            ran = await this.runAutomatic(() => this.feedback.run());
           } else return;
 
           if (ran) {

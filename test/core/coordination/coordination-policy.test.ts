@@ -209,7 +209,7 @@ for (const owned of ['active claim', 'recorded suggestion']) {
 
     assert.match(
       input.instructions,
-      /Promote its suggestion to an active claim for Copilot watching/,
+      /Promote its suggestion to an active claim for review watching/,
     );
 
     assert.match(input.context, /New work needs no claim/);
