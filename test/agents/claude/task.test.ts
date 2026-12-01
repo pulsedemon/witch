@@ -580,6 +580,33 @@ test('a null or failed settings reply leaves effort absent and the failure is re
   }
 });
 
+test('a control reply to another request neither supplies the effort nor reports a failed lookup', () => {
+  const events: FamiliarProgress[] = [];
+  const task = new ClaudeTask('/work', (progress) => events.push(progress));
+
+  const other = (response: object) => ({
+    type: 'control_response',
+    response: { ...response, request_id: 'other-request' },
+  });
+
+  task.message(init);
+  task.message(other(settingsReply('max').response));
+  task.message(other({ subtype: 'error', error: 'unsupported' }));
+
+  assert.equal(
+    events.some((progress) => 'effort' in progress),
+    false,
+  );
+
+  task.message(settingsReply('low'));
+  assert.equal(events.at(-1)!.effort, 'low');
+  task.message(read);
+  task.message(success);
+  const closed = task.closed(0, null);
+  assert.equal(closed.effort, 'low');
+  assert.doesNotMatch(closed.report ?? '', /did not report its effort/);
+});
+
 test("a strict review's unattributed answer closes without the init model's effort", () => {
   const task = new ClaudeTask('/work', () => {}, true);
   task.message(init);

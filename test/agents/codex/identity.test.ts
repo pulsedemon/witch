@@ -181,6 +181,7 @@ test("a native child's reported effort follows its settings and thread read", as
     await f.reply(2, metadata('xhigh'), 'read');
     assert.equal('effort' in current(), false);
     await f.emit(turnFrame('three', 'inProgress', 'child'));
+    assert.equal('effort' in current(), false);
     await f.reply(3, metadata('xhigh'), 'read');
     assert.equal(current().effort, 'xhigh');
 
@@ -193,8 +194,10 @@ test("a native child's reported effort follows its settings and thread read", as
     await f.reply(4, metadata(null), 'read');
     assert.equal(current().model, 'child-rerouted');
     assert.equal('effort' in current(), false);
+    await f.emit(turnFrame('five', 'inProgress', 'child'));
+    assert.equal('effort' in current(), false);
     // a settings notification that repeats the cached values still supersedes the read
-    await f.emit(turnFrame('five', 'inProgress', 'child'), settings(null));
+    await f.emit(settings(null));
     await f.reply(5, metadata('low'), 'read');
     assert.equal('effort' in current(), false);
     // a thread read without an agent path still reports its effort and keeps the row's name
@@ -263,9 +266,11 @@ test("a native child's thread read seeds its next run through a reroute and with
     );
 
     assert.equal('effort' in current(), false);
+    await f.emit(turnFrame('four', 'inProgress', 'child'));
+    assert.equal('effort' in current(), false);
 
     // settings received during a failing read are kept
-    await f.emit(turnFrame('four', 'inProgress', 'child'), {
+    await f.emit({
       method: 'thread/settings/updated',
       params: {
         threadId: 'child',

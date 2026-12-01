@@ -715,6 +715,40 @@ test('a Codex familiar reports the effort Codex confirms for its thread, not the
   }
 });
 
+test("a running Codex familiar follows its thread's effort changes, a cleared one included", async () => {
+  const f = await fixture({ prompt: 'effort changes' });
+
+  const running = () =>
+    f.updates().filter((progress) => progress.status === 'running');
+
+  try {
+    await until('a running update with the changed effort', () =>
+      running().some((progress) => progress.effort === 'high'),
+    );
+
+    await writeFile(join(f.root, 'release'), 'yes');
+
+    await until(
+      'a running update after the effort clears',
+      () => !('effort' in running().at(-1)!),
+    );
+
+    const efforts = running().map((progress) => progress.effort);
+
+    assert.deepEqual(
+      efforts
+        .filter((effort, index) => effort !== efforts[index - 1])
+        .slice(-3),
+      ['low', 'high', undefined],
+    );
+
+    f.child.kill('SIGTERM');
+    assert.equal(await within(f.closed, 7000, 'held task stop'), 130);
+  } finally {
+    await f.close();
+  }
+});
+
 test('a silent Codex task stops on interruption or loss of its reporting connection', async () => {
   for (const cause of ['signal', 'connection'] as const) {
     const f = await fixture({ prompt: 'hold' });

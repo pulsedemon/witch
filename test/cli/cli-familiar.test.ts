@@ -656,6 +656,7 @@ process.on('SIGTERM', () => setImmediate(() => writeFileSync(${JSON.stringify(ob
   try {
     assert.equal(await f.closed, 1, f.output().stderr);
     assert.equal(f.updates().at(-1)!.progress.status, 'failed');
+    assert.equal(await readFile(observed, 'utf8'), 'yes');
   } finally {
     await f.close();
   }
