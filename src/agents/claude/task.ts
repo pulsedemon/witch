@@ -371,15 +371,16 @@ export class ClaudeTask {
     this.failure ??= message;
   }
 
-  /** a stop after a failure reports both, since the failure alone would hide what ended the child. */
+  /** a stop or exit code after a failure reports both, since the failure alone would hide what ended the child. */
   closed(code: number | null, signal: NodeJS.Signals | null): FamiliarProgress {
     const stop = signal ? `Claude task stopped (${signal}).` : undefined;
+    const exited = `Claude exited with code ${code}.`;
 
     const reason =
       this.failure ??
       stop ??
       (code !== 0
-        ? `Claude exited with code ${code}.`
+        ? exited
         : !this.identity
           ? 'Claude did not report its native model.'
           : !this.receivedResult
@@ -404,7 +405,12 @@ export class ClaudeTask {
     return {
       ...this.snapshot(model),
       status: signal ? 'stopped' : reason ? 'failed' : 'completed',
-      report: [...this.reports, this.draft, reason, this.failure && stop]
+      report: [
+        ...this.reports,
+        this.draft,
+        reason,
+        this.failure && (stop ?? (code ? exited : undefined)),
+      ]
         .filter(Boolean)
         .join('\n\n'),
       ...(exhausted && { exhausted }),

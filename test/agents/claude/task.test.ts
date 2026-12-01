@@ -383,6 +383,24 @@ test('malformed required protocol fails even if a later result claims success', 
   assert.match(result.report!, /^Reviewed\.\n\nInvalid Claude task stream:/);
 });
 
+test('a recorded failure keeps the exit code of a child that exited on its own', () => {
+  const task = new ClaudeTask('/work', () => {});
+  task.failed('Could not send the prompt: write EPIPE');
+  const failed = task.closed(3, null);
+  assert.equal(failed.status, 'failed');
+
+  assert.equal(
+    failed.report,
+    'Could not send the prompt: write EPIPE\n\nClaude exited with code 3.',
+  );
+
+  // a clean exit adds nothing to the failure
+  assert.equal(
+    task.closed(0, null).report,
+    'Could not send the prompt: write EPIPE',
+  );
+});
+
 const resetsAt = Math.floor(Date.now() / 1000) + 3600;
 
 const rejected = {
