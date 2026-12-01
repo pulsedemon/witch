@@ -46,12 +46,18 @@ export const findingsFormat = [
   '```',
 ].join('\n');
 
-/** reads the last fenced json block unless a later json fence remains open. `requireEnd` permits only whitespace after it. */
+/**
+ * reads the last fenced json block unless a later json fence remains open. `requireEnd` permits only whitespace after it.
+ * `anchorForeign` moves a finding outside `files` onto the first target at line 0, its citation prefixed to the summary.
+ */
 export function parseFindings(
   report: string,
   cwd: string,
   files: readonly string[],
-  { requireEnd = false }: { requireEnd?: boolean } = {},
+  {
+    requireEnd = false,
+    anchorForeign = false,
+  }: { requireEnd?: boolean; anchorForeign?: boolean } = {},
 ): Finding[] | { invalid: string } {
   let open:
     { start: number; marker: string; size: number; json: boolean } | undefined;
@@ -112,10 +118,15 @@ export function parseFindings(
       isAbsolute(finding.file) ? relative(cwd, finding.file) : finding.file,
     );
 
-    if (!files.includes(file))
-      return { invalid: `${finding.file} is not a review target` };
-
-    findings.push({ ...finding, file });
+    if (files.includes(file)) findings.push({ ...finding, file });
+    else if (anchorForeign)
+      findings.push({
+        ...finding,
+        file: files[0]!,
+        line: 0,
+        summary: `${located(finding)}: ${finding.summary}`,
+      });
+    else return { invalid: `${finding.file} is not a review target` };
   }
 
   return findings;

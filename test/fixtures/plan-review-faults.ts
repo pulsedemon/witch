@@ -13,6 +13,7 @@ export type Fault =
   | 'draft-after-save'
   | 'wrong-line'
   | 'whole-plan'
+  | 'foreign-file'
   | 'claude-retry-save'
   | 'missing-brief'
   | 'invalid-draft'
