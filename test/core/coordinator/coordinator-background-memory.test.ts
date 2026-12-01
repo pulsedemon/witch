@@ -445,3 +445,20 @@ test('an error reported while a run holds a prompt keeps the prompt from replayi
     await f.coordinator.close();
   }
 });
+
+test('an error reported while a held prompt is still being admitted keeps it from replaying', async () => {
+  const f = await idleClaude();
+
+  try {
+    await f.run();
+    const sending = f.coordinator.send('During the run');
+    f.coordinator.report(new Error('Reported during admission'));
+    await sending;
+    await f.emit(result('Done.'), state('idle'));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal((await f.inputs()).length, 1);
+    assert.equal(f.coordinator.snapshot.error, 'Reported during admission');
+  } finally {
+    await f.coordinator.close();
+  }
+});

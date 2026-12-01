@@ -205,6 +205,8 @@ export class PromptDelivery {
 
     // one sent during an operation runs after it only as drainAfter would, even when its steer is refused once it has ended
     const during = this.host.snapshot().phase !== 'idle';
+    // a halt raised while this prompt is admitted came after it
+    const halts = this.halts;
     this.automaticHeld = false;
     this.relinquished = false;
     this.feedback.resume();
@@ -253,7 +255,7 @@ export class PromptDelivery {
     this.restoredQueue = false;
 
     if (!steered && !(during && this.host.halted())) {
-      if (this.holdsForNativeRun()) this.defer({ submission: this.halts });
+      if (this.holdsForNativeRun()) this.defer({ submission: halts });
 
       await this.drain();
     }
