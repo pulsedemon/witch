@@ -848,3 +848,41 @@ test('a draft holding an image marker, left for another conversation and back, d
     await coordinator.close();
   }
 });
+
+test('an idle queue delivery still owns stays queued, and comes back to the composer once delivery lets go', async () => {
+  const { app, coordinator, calls } = fake({
+    queue: ['held'],
+    queueOwned: true,
+  });
+
+  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+
+  try {
+    await until('the queue', () => ui.text().includes('❯ held'));
+    await delay(100);
+    assert.deepEqual(calls, []);
+    coordinator.publish({ queueOwned: false });
+    await until('the queue taken back', () => calls.length > 0);
+    assert.deepEqual(calls, [['unqueue', 'held']]);
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('an error hands the queue back even while delivery owned it', async () => {
+  const { app, calls } = fake({
+    phase: 'error',
+    error: 'Restart Witch',
+    queue: ['held'],
+    queueOwned: true,
+  });
+
+  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+
+  try {
+    await until('the queue taken back', () => calls.length > 0);
+    assert.deepEqual(calls, [['unqueue', 'held']]);
+  } finally {
+    ui.unmount();
+  }
+});

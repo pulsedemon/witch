@@ -89,7 +89,8 @@ async function idleClaude() {
 
     await until(
       'start read',
-      () => reads.mock.settledResults[read] !== undefined,
+      // vitest records an incomplete entry when the call starts
+      () => reads.mock.settledResults[read]?.type === 'fulfilled',
       500,
     );
   };
@@ -108,6 +109,7 @@ async function idleClaude() {
     published,
     dirty,
     inputs: () => jsonLines(join(source.cwd, 'inputs.jsonl')),
+    children: source.children,
   };
 }
 
@@ -295,6 +297,204 @@ test('a run that starts while a save settles keeps the commit off main', async (
     );
   } finally {
     release.resolve();
+    await f.coordinator.close();
+  }
+});
+
+test('a prompt sent while Claude runs on its own waits for that run and its saved notes', async () => {
+  const f = await idleClaude();
+
+  try {
+    const before = await f.published();
+    await f.run();
+    await writeFile(join(f.notes, 'brew.md'), 'written by the run\n');
+    await f.coordinator.send('During the run');
+    assert.equal(f.coordinator.snapshot.queueOwned, true);
+    assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
+    assert.equal(f.coordinator.snapshot.phase, 'idle');
+    assert.equal((await f.inputs()).length, 1);
+    await f.emit(result('Saved.'), state('idle'));
+    await until('delivered', async () => (await f.inputs()).length === 2);
+    assert.notEqual(await f.published(), before);
+
+    assert.equal(
+      (
+        await f.memory.git(f.memory.root, ['log', '-1', '--format=%s', main])
+      ).trim(),
+      'chore(memory): save claude notes',
+    );
+
+    const uuid = ((await f.inputs())[1] as { uuid: string }).uuid;
+
+    await f.emit(
+      state('running'),
+      lifecycle(uuid, 'started'),
+      result('Answered.', [uuid]),
+      state('idle'),
+    );
+
+    await until('idle', () => f.coordinator.snapshot.phase === 'idle');
+    assert.equal(f.coordinator.snapshot.recovery, undefined);
+  } finally {
+    await f.coordinator.close();
+  }
+});
+
+test('a prompt held by a run that fails is delivered once the run ends', async () => {
+  const f = await idleClaude();
+
+  try {
+    await f.run();
+    void f.coordinator.send('During the run');
+    await until('held', () => f.coordinator.snapshot.queueOwned);
+    await f.emit(failed, state('idle'));
+    await until('delivered', async () => (await f.inputs()).length === 2);
+  } finally {
+    await f.coordinator.close();
+  }
+});
+
+test('a prompt sent after a failed turn and held by a run runs without being sent again', async () => {
+  const f = await idleClaude();
+
+  try {
+    const first = f.coordinator.send('Fails');
+    await until('first input', async () => (await f.inputs()).length === 2);
+    const uuid = ((await f.inputs())[1] as { uuid: string }).uuid;
+
+    await f.emit(
+      state('running'),
+      lifecycle(uuid, 'started'),
+      { ...failed, user_message_uuids: [uuid] },
+      state('idle'),
+    );
+
+    await first;
+    await f.run();
+    void f.coordinator.send('After the failure');
+    await until('held', () => f.coordinator.snapshot.queueOwned);
+    await f.emit(result('Done.'), state('idle'));
+    await until('delivered', async () => (await f.inputs()).length === 3);
+  } finally {
+    await f.coordinator.close();
+  }
+});
+
+test('an interrupt leaves a prompt a run held for the next submission', async () => {
+  const f = await idleClaude();
+
+  try {
+    await f.run();
+    void f.coordinator.send('During the run');
+    await until('held', () => f.coordinator.snapshot.queueOwned);
+    await f.coordinator.interrupt();
+    assert.equal(f.coordinator.snapshot.queueOwned, false);
+    await f.emit(result('Done.'), state('idle'));
+    // a later run's save ends an operation, which wakes delivery
+    await f.run();
+    await writeFile(join(f.notes, 'brew.md'), 'written by a later run\n');
+    await f.emit(result('Saved.'), state('idle'));
+
+    await until(
+      'later save',
+      async () => f.coordinator.snapshot.phase === 'idle' && !(await f.dirty()),
+      500,
+    );
+
+    assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
+    assert.equal((await f.inputs()).length, 1);
+  } finally {
+    await f.coordinator.close();
+  }
+});
+
+test('a prompt held by a run whose process exits runs once on a new Claude session', async () => {
+  const f = await idleClaude();
+
+  try {
+    await f.run();
+    await f.coordinator.send('During the run');
+    assert.equal(f.coordinator.snapshot.queueOwned, true);
+    f.children[0]!.kill();
+    await until('new session', () => f.children.length === 2);
+    await until('delivered', async () => (await f.inputs()).length === 2);
+    const [, input] = (await f.inputs()) as { message: { content: string } }[];
+    assert.match(input!.message.content, /During the run$/);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal((await f.inputs()).length, 2);
+  } finally {
+    await f.coordinator.close();
+  }
+});
+
+test('an error reported while a run holds a prompt keeps the prompt from replaying', async () => {
+  const f = await idleClaude();
+
+  try {
+    await f.run();
+    await f.coordinator.send('During the run');
+    assert.equal(f.coordinator.snapshot.queueOwned, true);
+    f.coordinator.report(new Error('Reported during the run'));
+    assert.equal(f.coordinator.snapshot.queueOwned, false);
+    await f.emit(result('Done.'), state('idle'));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal((await f.inputs()).length, 1);
+    assert.equal(f.coordinator.snapshot.error, 'Reported during the run');
+    assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
+  } finally {
+    await f.coordinator.close();
+  }
+});
+
+test('an error reported while a held prompt is still being admitted keeps it from replaying', async () => {
+  const f = await idleClaude();
+
+  try {
+    await f.run();
+    const sending = f.coordinator.send('During the run');
+    f.coordinator.report(new Error('Reported during admission'));
+    await sending;
+    await f.emit(result('Done.'), state('idle'));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal((await f.inputs()).length, 1);
+    assert.equal(f.coordinator.snapshot.error, 'Reported during admission');
+  } finally {
+    await f.coordinator.close();
+  }
+});
+
+test('an error that replaces an earlier one keeps a held prompt from replaying', async () => {
+  const f = await idleClaude();
+
+  try {
+    f.coordinator.report(new Error('Earlier'));
+    await f.run();
+    await f.coordinator.send('During the run');
+    f.coordinator.report(new Error('Later'));
+    await f.emit(result('Done.'), state('idle'));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal((await f.inputs()).length, 1);
+    assert.equal(f.coordinator.snapshot.error, 'Later');
+  } finally {
+    await f.coordinator.close();
+  }
+});
+
+test('an interrupt while a held prompt is still being admitted leaves it for the next submission', async () => {
+  const f = await idleClaude();
+
+  try {
+    await f.run();
+    const sending = f.coordinator.send('During the run');
+    const interrupted = f.coordinator.interrupt();
+    await sending;
+    await interrupted;
+    assert.equal(f.coordinator.snapshot.queueOwned, false);
+    await f.emit(result('Done.'), state('idle'));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal((await f.inputs()).length, 1);
+    assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
+  } finally {
     await f.coordinator.close();
   }
 });

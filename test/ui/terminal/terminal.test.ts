@@ -40,6 +40,7 @@ function fixture(
     items: [],
     queue: [],
     commandsPending: false,
+    queueOwned: false,
     pendingCompaction: false,
     requests: [],
     models: [],

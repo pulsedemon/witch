@@ -26,9 +26,11 @@ import { seededMemory } from '../../fixtures/seeded-memory.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { until, within } from '../../fixtures/within.js';
 
+// `waiting` sends during the run, which holds it; `late` and `exit` send before the run starts, so Claude has it
 for (const timing of ['queued', 'waiting', 'late', 'exit'] as const)
   test(`native background exhaustion preserves input with ${timing} delivery`, async () => {
     const waiting = timing !== 'queued';
+    const written = timing === 'late' || timing === 'exit';
     const root = await scratch('witch-background-exhaustion-');
     const project = join(root, 'project');
     await mkdir(project);
@@ -100,7 +102,7 @@ for (const timing of ['queued', 'waiting', 'late', 'exit'] as const)
 
       await initial;
 
-      if (timing !== 'late')
+      if (!written)
         await emit({
           type: 'system',
           subtype: 'session_state_changed',
@@ -109,14 +111,22 @@ for (const timing of ['queued', 'waiting', 'late', 'exit'] as const)
 
       const sent = waiting ? coordinator.send('Queued follow-up') : undefined;
 
-      if (waiting)
+      if (written)
         await until(
           'input waiting behind native work',
           async () =>
             (await jsonLines(join(source.cwd, 'inputs.jsonl'))).length === 2,
         );
 
-      if (timing === 'late')
+      if (timing === 'waiting') {
+        await until('held follow-up', () =>
+          coordinator.snapshot.queue.includes('Queued follow-up'),
+        );
+
+        assert.equal(coordinator.snapshot.queueOwned, true);
+      }
+
+      if (written)
         await emit({
           type: 'system',
           subtype: 'session_state_changed',
@@ -162,8 +172,8 @@ for (const timing of ['queued', 'waiting', 'late', 'exit'] as const)
         return;
       }
 
-      if (!waiting) {
-        await coordinator.send('Queued follow-up');
+      if (!written) {
+        if (!waiting) await coordinator.send('Queued follow-up');
 
         await emit({
           type: 'system',
@@ -199,7 +209,7 @@ for (const timing of ['queued', 'waiting', 'late', 'exit'] as const)
 
       assert.equal(
         (await jsonLines(join(source.cwd, 'inputs.jsonl'))).length,
-        waiting ? 2 : 1,
+        written ? 2 : 1,
       );
     } finally {
       await coordinator.close();
