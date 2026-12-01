@@ -72,6 +72,8 @@ export class PromptDelivery {
   /** a wake a native run outside a turn deferred. `submission` is the halt count when the user submitted into it: that submission runs past an earlier halt, as `send` would, and a later halt leaves it for the composer. */
   private deferred?: { submission?: number };
   private halts = 0;
+  /** errors reported so far; a drain stops at one reported after it began, while the failures its own turns raise don't stop it. */
+  private reports = 0;
   /** an interrupt took the queue from a deferred wake, so only the user's next send delivers it. */
   private relinquished = false;
 
@@ -117,7 +119,8 @@ export class PromptDelivery {
       snapshot.phase !== 'idle' ||
       this.restoredQueue ||
       this.relinquished ||
-      this.deliveryHeld
+      this.deliveryHeld ||
+      snapshot.error
     )
       return false;
 
@@ -125,16 +128,14 @@ export class PromptDelivery {
 
     if (this.deferred?.submission === this.halts) return true;
 
-    return (
-      (!!snapshot.nativeRunning || !!this.deferred) &&
-      !snapshot.error &&
-      !this.host.halted()
-    );
+    return (!!snapshot.nativeRunning || !!this.deferred) && !this.host.halted();
   }
 
-  /** a turn failed or a switch found nowhere to go, so a submission a native run held goes back to the composer. */
-  haltRaised(): void {
+  /** a turn failed, a switch found nowhere to go or an error was reported, so a submission a native run held goes back to the composer. */
+  haltRaised(reported = false): void {
     this.halts++;
+
+    if (reported) this.reports++;
   }
 
   /** an interrupt leaves a queue a native run held to the composer, including a prompt still being admitted into it. */
@@ -206,8 +207,10 @@ export class PromptDelivery {
 
     // one sent during an operation runs after it only as drainAfter would, even when its steer is refused once it has ended
     const during = this.host.snapshot().phase !== 'idle';
-    // a halt raised while this prompt is admitted came after it
+    // a halt raised while this prompt is admitted came after it, even when the run that held it ends meanwhile
     const halts = this.halts;
+    const reports = this.reports;
+    const held = this.holdsForNativeRun();
     this.automaticHeld = false;
     this.relinquished = false;
     this.feedback.resume();
@@ -258,7 +261,7 @@ export class PromptDelivery {
     if (!steered && !(during && this.host.halted())) {
       if (this.holdsForNativeRun()) this.defer({ submission: halts });
 
-      await this.drain();
+      await this.drain(held ? reports : this.reports);
     }
   }
 
@@ -422,7 +425,8 @@ export class PromptDelivery {
     );
   }
 
-  private async drain(): Promise<void> {
+  /** delivers what waits; an error reported after `since` stops it, so a drain still unwinding never runs past it. */
+  private async drain(since = this.reports): Promise<void> {
     if (this.draining) return;
 
     const draining = (this.draining = Promise.withResolvers<void>());
@@ -455,6 +459,8 @@ export class PromptDelivery {
 
           return;
         }
+
+        if (this.reports !== since) return;
 
         if (this.deferred) this.defer(undefined);
 

@@ -181,7 +181,7 @@ test('Escape cancels a pending background switch and late events cannot revive i
   }
 });
 
-test('Escape during a pending switch leaves a prompt the run held for the next submission', async () => {
+test('an interrupt during a pending switch leaves a prompt the run held for the next submission', async () => {
   const { coordinator, claude, codex, emit } = await completedForBackground();
 
   try {
@@ -195,6 +195,29 @@ test('Escape during a pending switch leaves a prompt the run held for the next s
     assert.equal(claude.inputs.length, 1);
     assert.equal(codex.inputs.length, 0);
     assert.deepEqual(coordinator.snapshot.queue, ['Held by the run']);
+    await coordinator.send('Resumed');
+    await until('resubmitted', () => claude.inputs.length === 2);
+    assert.match(claude.inputs[1]!.prompt, /Held by the run/);
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('an error reported while a switch is pending gives the held queue back', async () => {
+  const { coordinator, claude, codex, emit } = await completedForBackground();
+
+  try {
+    emit({ type: 'running', running: true });
+    emit({ type: 'exhausted' });
+    await coordinator.send('Held by the switch');
+    assert.equal(coordinator.snapshot.queueOwned, true);
+    coordinator.report(new Error('Reported during the switch'));
+    assert.equal(coordinator.snapshot.queueOwned, false);
+    emit({ type: 'running', running: false });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(coordinator.snapshot.queueOwned, false);
+    assert.equal(claude.inputs.length, 1);
+    assert.equal(codex.inputs.length, 0);
   } finally {
     await coordinator.close();
   }

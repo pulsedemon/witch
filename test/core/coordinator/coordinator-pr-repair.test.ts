@@ -426,6 +426,23 @@ test('a native run that starts during a repair admission holds the repair until 
   await until('repair', () => s.repairs().length === 1);
 });
 
+test('an error reported while a repair admission unwinds keeps a prompt the run held from dispatching', async (t) => {
+  const s = await setup(t, 'A');
+  const gate = gateOwnership(s);
+  s.observe(s.read());
+  await within(gate.entered, 5000, 'ownership check');
+  const emit = s.x.a.sessions.at(-1)!.options.onEvent;
+  emit({ type: 'running', running: true });
+  await s.c.send('held prompt');
+  s.c.report(new Error('Reported while held'));
+  emit({ type: 'running', running: false });
+  gate.release();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.ok(!s.x.a.inputs.some(({ prompt }) => prompt === 'held prompt'));
+  assert.equal(s.c.snapshot.error, 'Reported while held');
+  assert.deepEqual(s.c.snapshot.queue, ['held prompt']);
+});
+
 test("a head observed during another head's admission repairs in the same drain", async (t) => {
   const s = await setup(t);
   const gate = gateOwnership(s);
