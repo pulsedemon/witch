@@ -70,12 +70,14 @@ test('a single-harness change brings the quiet harness back', async (t) => {
     ['claude', 'codex'],
   ]);
 
-  for (const action of h.actions)
+  h.actions.forEach((action, index) =>
     assert.deepEqual(action, {
       kind: 'route',
       work: 'review',
       of: { runtime: 'claude', model: 'claude-model' },
-    });
+      ...(index === 1 ? { sitOut: ['codex'] } : {}),
+    }),
+  );
 
   const [first, second, ...rest] = h.correctionPrompts();
   assert.deepEqual(rest, []);

@@ -355,7 +355,7 @@ for (const height of [20, 19, 15])
         assert.deepEqual(
           [rows[0], rows[1], rows[2], rows[5], rows[6], rows[8]],
           [
-            'FAMILIARS',
+            'FAMILIARS [2]',
             '● astra review',
             '  codex · gpt-6-astra',
             '● opus review',
@@ -367,14 +367,20 @@ for (const height of [20, 19, 15])
         assert.deepEqual(
           [rows[0], rows[1], rows[2], rows[3], rows[5]],
           [
-            'FAMILIARS',
+            'FAMILIARS [2]',
             '+1 MORE',
             '● opus review',
             '  claude · opus 5.5',
             '  Read source',
           ],
         );
-      else assert.deepEqual(rows.slice(0, 4), ['FAMILIARS', '+2 MORE', '', '']);
+      else
+        assert.deepEqual(rows.slice(0, 4), [
+          'FAMILIARS [2]',
+          '+2 MORE',
+          '',
+          '',
+        ]);
 
       assert.equal(
         rows.slice(-11).filter((row) => /[⠁-⣿]/.test(row)).length,
@@ -476,7 +482,7 @@ for (const height of [21, 20, 16])
       const rows = sidebarRows(ui.text());
 
       if (height === 16) {
-        assert.deepEqual(rows.slice(0, 2), ['FAMILIARS', '+2 MORE']);
+        assert.deepEqual(rows.slice(0, 2), ['FAMILIARS [2]', '+2 MORE']);
 
         assert.equal(
           rows.some((row) => row.includes('●')),
@@ -634,7 +640,7 @@ test('the sidebar lists only running familiars, depth first under the familiar t
     assert.match(rows[8]!, /^ {2}\dS \| 0 TOOLS$/);
 
     assert.deepEqual(rows, [
-      'FAMILIARS',
+      'FAMILIARS [3]',
       '● map code Explore',
       rows[2],
       '  Read src/a.ts',
@@ -769,7 +775,7 @@ test('a terminal too narrow for the sidebar counts running familiars and brews i
   }
 });
 
-test('familiars that overflow the sidebar show the last whole familiars in tree order under a count of the rest, above the whole pentacle', async () => {
+test('familiars that overflow the sidebar show the last whole familiars in tree order under a heading that counts all of them and a +N MORE row for the rest, above the whole pentacle', async () => {
   const { app } = fake({
     // the newest, 6, started under the oldest, so tree order puts it second
     subagents: [1, 2, 3, 4, 5, 6].map((index) => ({
@@ -793,10 +799,10 @@ test('familiars that overflow the sidebar show the last whole familiars in tree 
     await until('the familiars', () => ui.text().includes('FAMILIARS'));
     const rows = sidebarRows(ui.text());
 
-    // eight rows above the pentacle: the heading, the count and two familiars of three rows each
+    // eight rows above the pentacle: the heading, the +N MORE row and two familiars of three rows each
     assert.deepEqual(
       [rows[0], rows[1], rows[2], rows[5]],
-      ['FAMILIARS', '+4 MORE', '● task 4', '● task 5'],
+      ['FAMILIARS [6]', '+4 MORE', '● task 4', '● task 5'],
     );
 
     assert.ok(
@@ -847,7 +853,7 @@ test('the sidebar lists running brews above the familiars, each with what it is 
     assert.deepEqual(sidebarRows(ui.text()).slice(0, 4), [
       'BREWS',
       '● start the documentation devel…',
-      'FAMILIARS',
+      'FAMILIARS [1]',
       '● map code',
     ]);
 
@@ -858,7 +864,7 @@ test('the sidebar lists running brews above the familiars, each with what it is 
   }
 });
 
-test('brews take the sidebar rows first and show their last whole brews under a count when they overflow, leave a running familiar its heading and count, and familiars take the rows they leave', async () => {
+test('brews take the sidebar rows first and show their last whole brews under a count when they overflow, leave a running familiar its heading and +N MORE row, and familiars take the rows they leave', async () => {
   const { app, coordinator } = fake({
     backgroundCommands: [1, 2, 3, 4, 5, 6, 7, 8].map(brew),
   });
@@ -905,7 +911,7 @@ test('brews take the sidebar rows first and show their last whole brews under a 
       '● brew 6',
       '● brew 7',
       '● brew 8',
-      'FAMILIARS',
+      'FAMILIARS [1]',
       '+1 MORE',
     ]);
 
@@ -922,7 +928,7 @@ test('brews take the sidebar rows first and show their last whole brews under a 
       'BREWS',
       '● brew 1',
       '● brew 2',
-      'FAMILIARS',
+      'FAMILIARS [2]',
       '+1 MORE',
       '● task 2',
       rows[6],

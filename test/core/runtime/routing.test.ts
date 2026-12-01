@@ -1370,3 +1370,124 @@ test('each review route carries the effort of the runtime it landed on, and othe
     undefined,
   );
 });
+
+test('a review leaves out the runtimes a request sits out, and keeps every route when that would leave none', () => {
+  const of = { runtime: 'claude', model: 'claude-opus-5-5' };
+
+  const listed: Catalog = {
+    ...catalog,
+    models: catalog.models.map((model) => ({
+      ...model,
+      efforts: ['low', 'medium'],
+    })),
+  };
+
+  const review = (
+    sitOut: string[],
+    fields: Partial<Parameters<typeof route>[0]> = {},
+  ) =>
+    route({
+      work: 'review',
+      caller: 'claude',
+      of,
+      policy: { ...defaultPolicy, efforts: { claude: 'medium', codex: 'low' } },
+      installed,
+      catalog: listed,
+      accounts: {
+        claude: { limits: fresh.claude },
+        codex: { limits: fresh.codex },
+      },
+      now,
+      sitOut,
+      ...fields,
+    });
+
+  const sat = review(['claude']);
+  assert.ok('routes' in sat);
+
+  assert.deepEqual(
+    sat.routes.map(({ runtime, effort }) => `${runtime} ${effort}`),
+    ['codex low'],
+  );
+
+  assert.deepEqual(
+    sat.sittingOut?.map(({ runtime }) => runtime),
+    ['claude'],
+  );
+
+  const everyone = review(['claude', 'codex']);
+  assert.ok('routes' in everyone);
+  assert.equal(everyone.routes.length, 2);
+  assert.equal(everyone.sittingOut, undefined);
+
+  const refusedCodex = review(['codex'], {
+    policy: { ...defaultPolicy, shiftAt: null, efforts: {} },
+    accounts: {
+      claude: { limits: fresh.claude },
+      codex: refusedAt(credited(100)),
+    },
+  });
+
+  assert.ok('routes' in refusedCodex);
+
+  assert.deepEqual(
+    refusedCodex.routes.map(({ runtime }) => runtime),
+    ['claude'],
+  );
+
+  assert.equal(refusedCodex.sittingOut, undefined);
+
+  assert.deepEqual(
+    refusedCodex.dropped?.map(({ runtime }) => runtime),
+    ['codex'],
+  );
+
+  const shifted = {
+    accounts: {
+      claude: {
+        limits: [{ ...window('7D', 40), resetsAt: now / 1000 + 7200 }],
+      },
+      codex: {
+        limits: [{ ...window('7D', 92), resetsAt: now / 1000 + 90_000 }],
+        funding: {
+          kind: 'credits' as const,
+          balance: '25966.0499470000',
+          unlimited: false,
+          available: true,
+          observedAt: now,
+        },
+      },
+    },
+  };
+
+  const plain = review([], shifted);
+
+  for (const sitOut of [['claude'], ['codex']])
+    assert.deepEqual(review(sitOut, shifted), plain);
+});
+
+test('a sat-out runtime whose routed model lists no usable effort still refuses the review', () => {
+  const listed: Catalog = {
+    ...catalog,
+    models: catalog.models.map((model) =>
+      model.agent === 'codex' ? { ...model, efforts: [] } : model,
+    ),
+  };
+
+  const routed = route({
+    work: 'review',
+    caller: 'claude',
+    of: { runtime: 'claude', model: 'claude-opus-5-5' },
+    policy: defaultPolicy,
+    installed,
+    catalog: listed,
+    accounts: {
+      claude: { limits: fresh.claude },
+      codex: { limits: fresh.codex },
+    },
+    now,
+    sitOut: ['codex'],
+  });
+
+  assert.ok('refused' in routed);
+});

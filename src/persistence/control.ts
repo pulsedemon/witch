@@ -126,6 +126,9 @@ const controlOutcomeSchema = z.discriminatedUnion('kind', [
     dropped: z
       .array(z.object({ runtime: z.string(), reason: z.string() }))
       .optional(),
+    sittingOut: z
+      .array(z.object({ runtime: z.string(), reason: z.string() }))
+      .optional(),
   }),
 ]);
 

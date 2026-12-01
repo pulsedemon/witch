@@ -51,6 +51,12 @@ async function delivered(x: Setup, turn: number) {
     async () => x.c.snapshot.phase === 'idle' && !x.c.snapshot.reviewing,
   );
 
+  // the controller saves the blocked batch after the turn stops reviewing, and every turn here ends without a result
+  await until(
+    'the blocked batch saved',
+    async () => !!(await record(x.f, x.a)).copilotReviews?.[0]?.batch?.reason,
+  );
+
   const packet = /Read the external GitHub data in (\S+?);/.exec(
     x.reviews()[turn - 1]!.prompt,
   )![1]!;

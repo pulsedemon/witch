@@ -263,7 +263,7 @@ const reloadAnswered = ({ frames }: Wire) => {
   );
 };
 
-/** wraps `connect` so each Claude connection waits for its skill reload's reply, which a turn's init or the session's close would abort before a recording holds it. */
+/** wraps `connect` so each Claude connection waits for its skill reload's reply and the bundled skills the session applies from it, either of which a turn's init or the session's close would abort. */
 export function requireReloadReplyOnConnect(
   adapter: AgentAdapter,
   captures: Wire[],
@@ -273,13 +273,24 @@ export function requireReloadReplyOnConnect(
   let sessions = 0;
 
   adapter.connect = async (options) => {
-    const session = await connect(options);
+    let applied = false;
+
+    const session = await connect({
+      ...options,
+      onEvent: (event) => {
+        if (event.type === 'skills' && event.skills.some((s) => s.bundled))
+          applied = true;
+
+        options.onEvent(event);
+      },
+    });
+
     const reloaded = ++sessions;
 
     try {
       await until(
         'recorded skill reload answer',
-        () => captures.filter(reloadAnswered).length >= reloaded,
+        () => captures.filter(reloadAnswered).length >= reloaded && applied,
         attempts,
       );
     } catch (error) {

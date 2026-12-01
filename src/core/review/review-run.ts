@@ -379,7 +379,12 @@ async function runReview(
     signal.addEventListener('abort', cancel, { once: true });
 
     const reply = await Promise.race([
-      router(action, signal),
+      router(
+        sittingOut.length
+          ? { ...action, sitOut: sittingOut.map(({ runtime }) => runtime) }
+          : action,
+        signal,
+      ),
       cancelled.promise,
     ]).finally(() => signal.removeEventListener('abort', cancel));
 
@@ -389,23 +394,15 @@ async function runReview(
 
     if (reply.kind !== 'route') return stopped('unexpected route reply');
 
-    const out = new Set(sittingOut.map(({ runtime }) => runtime));
-
-    let routes: Routed[] = reply.routes.filter(
-      ({ runtime }) => !out.has(runtime),
-    );
-
-    if (!routes.length) routes = reply.routes;
+    const { routes } = reply;
 
     if (!routes.length) return stopped('no reviewer was routed');
 
     // read before any notice, whose listeners can close Witch and make the lookup throw; a correction that reconnects gets a new prefix
     const prefix = coordination.commandPrefixes().familiar;
 
-    const dropped = sittingOut.filter(
-      ({ runtime }) =>
-        reply.routes.some((route) => route.runtime === runtime) &&
-        !routes.some((route) => route.runtime === runtime),
+    const dropped = sittingOut.filter(({ runtime }) =>
+      reply.sittingOut?.some((out) => out.runtime === runtime),
     );
 
     const catalog = { models: host.models() };

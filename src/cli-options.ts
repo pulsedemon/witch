@@ -32,6 +32,7 @@ export const cliOptions = {
   of: { type: 'string' },
   named: { type: 'string' },
   tier: { type: 'string' },
+  'sit-out': { type: 'string', multiple: true },
   json: { type: 'boolean' },
   'familiar-claude': { type: 'string' },
   'familiar-codex': { type: 'string' },

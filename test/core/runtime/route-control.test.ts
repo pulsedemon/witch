@@ -150,6 +150,64 @@ test("a review with no rule answers a route for each runtime with its policy eff
   );
 });
 
+test('a sat-out runtime is left out of the reply, the transcript and the command text, and never announced as routed', async (t) => {
+  const f = await start(t.onTestFinished, {
+    ...policy,
+    efforts: { a: 'low', b: 'medium' },
+  });
+
+  const reply = await f.route({
+    work: 'review',
+    of: { runtime: 'a', model: 'a-2-model' },
+    sitOut: ['a'],
+  });
+
+  assert.equal(reply.kind, 'route');
+
+  if (reply.kind !== 'route') return;
+
+  assert.deepEqual(
+    reply.routes.map(({ runtime }) => runtime),
+    ['b'],
+  );
+
+  assert.deepEqual(
+    reply.sittingOut?.map(({ runtime }) => runtime),
+    ['a'],
+  );
+
+  const notices = f.coordinator.snapshot.items.flatMap((item) =>
+    item.kind === 'notice' ? [item] : [],
+  );
+
+  assert.ok(!notices.some(({ text }) => text.startsWith('Routed review to a')));
+
+  const left = notices.find(({ text }) =>
+    text.startsWith('Left a out of review'),
+  );
+
+  assert.equal(
+    left?.text,
+    `Left a out of review: ${reply.sittingOut![0]!.reason}`,
+  );
+
+  assert.ok(!left?.warning);
+
+  const write = vi
+    .spyOn(process.stdout, 'write')
+    .mockImplementation(() => true);
+
+  assert.equal(writeControl(reply, false), 0);
+
+  assert.match(
+    String(write.mock.calls[0]![0]),
+    new RegExp(
+      `^Sitting out: a\\nReason: ${reply.sittingOut![0]!.reason}$`,
+      'm',
+    ),
+  );
+});
+
 test('automatic placement favors remaining allowance and refreshes stale readings first', async (t) => {
   const f = await start(t.onTestFinished);
   await until('the connect read of b', () => f.b.accountReads.length === 1);
@@ -483,6 +541,34 @@ test('--route takes the kind of work, the producer, a named model and a tier', (
       tier: 'cheap',
     },
   );
+
+  assert.deepEqual(
+    parseCommand([
+      ...prefix,
+      '--route',
+      'review',
+      '--sit-out',
+      'codex',
+      '--sit-out',
+      'claude',
+    ]).control?.action,
+    {
+      kind: 'route',
+      work: 'review',
+      of: undefined,
+      named: undefined,
+      tier: undefined,
+      sitOut: ['codex', 'claude'],
+    },
+  );
+
+  for (const args of [
+    ['--peers', '--sit-out', 'codex'],
+    ['--route', 'planning', '--sit-out', 'codex'],
+  ])
+    assert.throws(() => parseCommand([...prefix, ...args]), {
+      message: '--sit-out requires --route review.',
+    });
 
   for (const option of [
     ['--of', 'a:b'],

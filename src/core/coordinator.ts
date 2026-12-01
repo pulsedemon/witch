@@ -44,7 +44,12 @@ import {
 import { runMergeCleanup } from './repository/merged.js';
 import type { CleanupResult, MergeCleanup } from './repository/merged.js';
 import { PentacleActivity } from './pentacle-activity.js';
-import { adoptMoved, startActivity, type Activity } from './activity.js';
+import {
+  adoptMoved,
+  commitNotes,
+  startActivity,
+  type Activity,
+} from './activity.js';
 import { runReviewCommand } from './review/review-run.js';
 import { Reviewers } from './review/reviewers.js';
 import { ModelCatalog, type ModelSelection } from './runtime/models.js';
@@ -91,6 +96,10 @@ export class Coordinator {
   private operations = 0;
   private stops = 0;
   private readonly pendingStops = new Set<Promise<void>>();
+  /** counts native run starts, so a run's save can tell another one began. */
+  private nativeStarts = 0;
+  /** a native run that started with no turn open while idle: whether the worktree was clean at its start, and whether a stop was asked since. */
+  private noTurnRun?: { clean: Promise<boolean>; stopped: boolean };
   private closed = false;
   /** a model change accepted during a turn can outlive it. */
   private changingModel?: Promise<void>;
@@ -232,6 +241,7 @@ export class Coordinator {
           this.runtimes.backgroundExhausted(session, limit);
           this.delivery.drainAfter();
         },
+        runEnded: (run) => this.runEnded(run),
         publish: (update) => this.publish(update),
         display: (update) => this.display(update),
         notice: (text, options) => this.notice(text, options),
@@ -746,6 +756,9 @@ export class Coordinator {
   /** register the wait before stopping publishes state, so a new choice waits for the native reply too. */
   private stopCurrent(options: AgentStopOptions = {}): Promise<void> {
     this.stops++;
+
+    if (this.noTurnRun) this.noTurnRun.stopped = true;
+
     const stopped = Promise.withResolvers<void>();
     this.pendingStops.add(stopped.promise);
     void this.stop(options).then(stopped.resolve, stopped.reject);
@@ -1148,11 +1161,16 @@ export class Coordinator {
     return this.record;
   }
 
-  private async settle(report?: string): Promise<void> {
+  /** `run` settles the save of the native run counted then, which ends no turn and can't publish under a newer run. */
+  private async settle(report?: string, run?: number): Promise<void> {
     if (this.closed) return;
 
     await this.files!.flush();
-    const { recovery, failure } = await settleMemory(this.workspace!);
+
+    const { recovery, failure } = await settleMemory(
+      this.workspace!,
+      () => run === undefined || run === this.nativeStarts,
+    );
 
     if (recovery?.kind !== 'pending') delete this.current().activity;
 
@@ -1163,9 +1181,11 @@ export class Coordinator {
       // a close that began during settlement keeps its phase
       phase: this.closed ? 'closing' : recovery ? 'recovery' : 'idle',
       recovery,
-      requests: this.snapshot.requests.filter(
-        (request) => request.replyAsPrompt || request.survivesTurn,
-      ),
+      ...(run === undefined && {
+        requests: this.snapshot.requests.filter(
+          (request) => request.replyAsPrompt || request.survivesTurn,
+        ),
+      }),
       ...(error ? { error } : {}),
     });
   }
@@ -1174,6 +1194,7 @@ export class Coordinator {
     phase: Phase,
     operation: () => Promise<unknown>,
     expected: 'idle' | 'recovery' = 'idle',
+    run?: number,
   ): Promise<void> {
     if (this.snapshot.phase !== expected) {
       if (this.snapshot.phase === 'recovery')
@@ -1210,7 +1231,7 @@ export class Coordinator {
       // the selector reports its failure; the original operation still needs to settle
       await this.changingModel?.catch(() => {});
 
-      await this.settle().catch((error: unknown) => {
+      await this.settle(undefined, run).catch((error: unknown) => {
         throw this.enterError(error);
       });
 
@@ -1225,7 +1246,86 @@ export class Coordinator {
     }
   }
 
+  /** reads whether the worktree is clean as a native run starts with no turn open, so its end can own every change. */
+  private runStarted(): void {
+    this.nativeStarts++;
+    this.noTurnRun = undefined;
+    const workspace = this.workspace;
+
+    if (
+      this.snapshot.phase !== 'idle' ||
+      this.task ||
+      !this.record ||
+      this.record.activity ||
+      !workspace
+    )
+      return;
+
+    this.noTurnRun = {
+      clean: (async () =>
+        (await workspace.exists()) && !(await workspace.isDirty()))().catch(
+        () => false,
+      ),
+      stopped: false,
+    };
+  }
+
+  /** commits a no-turn run's notes as a completed turn's when it succeeded with nothing else holding the conversation; otherwise recovery keeps them. */
+  private runEnded(outcome: 'completed' | 'unfinished'): void {
+    const run = this.noTurnRun;
+    this.noTurnRun = undefined;
+
+    if (
+      outcome !== 'completed' ||
+      !run ||
+      run.stopped ||
+      this.snapshot.phase !== 'idle' ||
+      this.task ||
+      this.pendingStops.size ||
+      this.closed ||
+      this.record?.activity ||
+      this.halted() ||
+      this.snapshot.requests.length ||
+      this.snapshot.automatic ||
+      this.pauses.held ||
+      this.snapshot.pendingModel ||
+      this.compaction.pending ||
+      this.runtimes.backgroundPending
+    )
+      return;
+
+    const agent = this.current().agent;
+    const starts = this.nativeStarts;
+
+    // operate reports a failure itself, or enters the restart-required error
+    void this.operate(
+      'running',
+      async () => {
+        // a dirty start leaves the notes to this operation's settlement, which enters recovery
+        if (!(await run.clean)) return;
+
+        await this.files!.flush();
+
+        await commitNotes(
+          this.workspace!,
+          this.current(),
+          agent,
+          randomUUID(),
+          () =>
+            !this.cancelled &&
+            this.runtimes.acceptMemory(agent) &&
+            this.nativeStarts === starts,
+        );
+      },
+      'idle',
+      starts,
+    ).catch(() => {});
+  }
+
   private publish(update: Partial<Snapshot>): void {
+    const started =
+      update.nativeRunning === true && !this.snapshot.nativeRunning;
+
     this.runtimes.observe(update);
 
     this.snapshot = {
@@ -1248,7 +1348,11 @@ export class Coordinator {
     this.jobs?.setActive(sessionWorking(this.snapshot));
     this.coordination?.update(this.snapshot);
 
+    if (started) this.runStarted();
+
     if ('nativeRunning' in update && !update.nativeRunning) {
+      // a run that ended without reporting, such as on process exit, leaves nothing for the next one
+      this.noTurnRun = undefined;
       this.pauses.confirm();
 
       if (this.runtimes.backgroundPending) this.delivery.drainAfter();
