@@ -5,6 +5,7 @@ import {
   LATEST_READ_MS,
   ModelCatalog,
   modelKey,
+  modelName,
   modelTarget,
 } from '../../../src/core/runtime/models.js';
 import { FixtureAgent } from '../../fixtures/agent.js';
@@ -269,4 +270,120 @@ test('unprefixed IDs go to the runtime whose models or alias targets list them, 
       agent,
       id: text,
     });
+});
+
+const named = {
+  models: [
+    {
+      agent: 'claude',
+      id: 'default',
+      label: 'Default (recommended)',
+      resolved: 'claude-opus-5-5',
+      efforts: [],
+    },
+    {
+      agent: 'claude',
+      id: 'opus',
+      label: 'Opus',
+      resolved: 'claude-opus-5-5',
+      efforts: [],
+    },
+    {
+      agent: 'claude',
+      id: 'big',
+      label: 'Big',
+      resolved: 'claude-fable-5-2[1m]',
+      efforts: [],
+    },
+    {
+      agent: 'claude',
+      id: 'custom',
+      label: 'Custom Model',
+      resolved: 'in-house-7',
+      efforts: [],
+    },
+    {
+      agent: 'codex',
+      id: 'gpt-6.1-terra',
+      label: 'GPT-6.1 Terra',
+      efforts: [],
+    },
+  ],
+};
+
+const unlisted = { models: [] };
+
+test('a Claude alias or its concrete ID names the model with its version, which the alias label lacks', () => {
+  assert.equal(modelName(named, 'claude', 'opus'), 'Opus 5.5');
+  assert.equal(modelName(named, 'claude', 'claude-opus-5-5'), 'Opus 5.5');
+});
+
+test('a Claude model with no catalog row is named from its ID', () => {
+  assert.equal(modelName(unlisted, 'claude', 'claude-fable-5-2'), 'Fable 5.2');
+});
+
+test('a 1M suffix on the ID or on a row’s resolved ID is left out of the name', () => {
+  assert.equal(
+    modelName(unlisted, 'claude', 'claude-opus-5-5[1m]'),
+    'Opus 5.5',
+  );
+
+  assert.equal(modelName(named, 'claude', 'big'), 'Fable 5.2');
+});
+
+test('a dated Claude ID drops its date, and a zero minor drops the minor', () => {
+  assert.equal(
+    modelName(unlisted, 'claude', 'claude-sonnet-4-20250514'),
+    'Sonnet 4',
+  );
+
+  assert.equal(
+    modelName(unlisted, 'claude', 'claude-haiku-4-5-20251001'),
+    'Haiku 4.5',
+  );
+
+  assert.equal(modelName(unlisted, 'claude', 'claude-opus-4-0'), 'Opus 4');
+});
+
+test('a Codex row names its model by its label', () => {
+  assert.equal(modelName(named, 'codex', 'gpt-6.1-terra'), 'GPT-6.1 Terra');
+});
+
+test('a Claude alias row whose model fits no version form names it by its label, and the default row does not', () => {
+  assert.equal(modelName(named, 'claude', 'custom'), 'Custom Model');
+
+  assert.equal(
+    modelName(
+      {
+        models: [
+          {
+            agent: 'claude',
+            id: 'default',
+            label: 'Default (recommended)',
+            resolved: 'in-house-7',
+            efforts: [],
+          },
+        ],
+      },
+      'claude',
+      'default',
+    ),
+    'default',
+  );
+});
+
+test('a Claude-shaped ID on the Codex runtime is not parsed', () => {
+  assert.equal(
+    modelName(unlisted, 'codex', 'claude-opus-5-5'),
+    'claude-opus-5-5',
+  );
+});
+
+test('an unlisted ID that fits no known form comes back as given', () => {
+  assert.equal(
+    modelName(unlisted, 'claude', 'claude-3-5-sonnet-20241022'),
+    'claude-3-5-sonnet-20241022',
+  );
+
+  assert.equal(modelName(unlisted, 'codex', 'gpt-9-hidden'), 'gpt-9-hidden');
 });

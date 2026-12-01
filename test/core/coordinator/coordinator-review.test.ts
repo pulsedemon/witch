@@ -83,12 +83,12 @@ test('a single-harness change brings the quiet harness back', async (t) => {
   assert.match(first!, /Non-blocking[^\n]*\n- plan\.md:25: issue on line 25/);
   assert.match(second!, /- plan\.md:15: issue on line 15/);
   assert.doesNotMatch(second!, /plan\.md:5:/);
-  assert.match(h.notice('Review round 1')!, /claude · claude-opus-5-5/);
+  assert.match(h.notice('Review round 1')!, /claude · Opus 5\.5/);
   assert.match(h.notice('Review round 1')!, /codex · gpt-6\.1-sol/);
 
   assert.match(
     h.notice('Review round 2')!,
-    /claude · claude-opus-5-5; codex sits out: its reviewers found no blockers in round 1$/,
+    /claude · Opus 5\.5; codex sits out: its reviewers found no blockers in round 1$/,
   );
 
   assert.doesNotMatch(h.notice('Review round 3')!, /sits out/);

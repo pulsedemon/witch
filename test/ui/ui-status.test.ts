@@ -53,6 +53,36 @@ test('the status line waits for a live model and uses its runtime label, and the
   }
 });
 
+test('a Claude session reporting its concrete model ID shows the model name though the catalog lists only aliases', async () => {
+  const { app } = fake({
+    models: [
+      {
+        agent: 'claude',
+        id: 'opus',
+        label: 'Opus',
+        resolved: 'claude-opus-5-5',
+        efforts: [],
+      },
+    ],
+    native: {
+      id: 's',
+      agent: 'claude',
+      model: 'claude-opus-5-5',
+      permissionMode: 'on-request',
+      hasHistory: true,
+    },
+  });
+
+  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+
+  try {
+    await until('the model name', () => /^ OPUS 5\.5 \|/m.test(ui.text()));
+    assert.doesNotMatch(ui.text(), /CLAUDE-OPUS-5-5/);
+  } finally {
+    ui.unmount();
+  }
+});
+
 test('the phase row of an idle session reads background while a brew runs and running while the native agent runs on its own', async () => {
   const { app, coordinator } = fake({});
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
@@ -329,7 +359,7 @@ for (const height of [20, 19, 15])
             '● astra review',
             '  codex · gpt-6-astra',
             '● opus review',
-            '  claude · claude-opus-5-5',
+            '  claude · opus 5.5',
             '  Read source',
           ],
         );
@@ -340,7 +370,7 @@ for (const height of [20, 19, 15])
             'FAMILIARS',
             '+1 MORE',
             '● opus review',
-            '  claude · claude-opus-5-5',
+            '  claude · opus 5.5',
             '  Read source',
           ],
         );
@@ -392,10 +422,10 @@ test("a running familiar's identity row ends with the effort its runtime reporte
     await until('familiars', () => ui.text().includes('FAMILIARS'));
     const rows = sidebarRows(ui.text());
     assert.ok(rows.includes('  codex · gpt-6-astra · xhigh'));
-    assert.ok(rows.includes('  claude · claude-opus-5-5'));
+    assert.ok(rows.includes('  claude · opus 5.5'));
 
     assert.equal(
-      rows.some((row) => row.startsWith('  claude · claude-opus-5-5 ·')),
+      rows.some((row) => row.startsWith('  claude · opus 5.5 ·')),
       false,
     );
   } finally {
@@ -424,7 +454,7 @@ for (const height of [21, 20, 16])
         name: 'inspect tests',
         kind: '',
         runtime: 'claude',
-        model: 'claude-haiku-4-5-20251001',
+        model: 'claude-3-5-haiku-20241022',
         status: 'running',
         startedAt: Date.now(),
         rows: { start: 'b' },
@@ -458,7 +488,7 @@ for (const height of [21, 20, 16])
 
         assert.deepEqual(rows.slice(index + 1, index + 3), [
           '    claude ·',
-          '    claude-haiku-4-5-20251001',
+          '    claude-3-5-haiku-20241022',
         ]);
 
         assert.match(rows[index + 3]!, /^ {4}\d+S \| 3 TOOLS$/);
@@ -477,7 +507,7 @@ for (const height of [21, 20, 16])
           });
 
           await until('shorter identity', () =>
-            ui.text().includes('claude-opus-5-5'),
+            ui.text().includes('claude · opus 5.5'),
           );
 
           const updated = sidebarRows(ui.text());
@@ -523,7 +553,7 @@ test('a long task name does not consume the observed model row and late model id
     });
 
     await until('model', () =>
-      sidebarRows(ui.text()).includes('  claude · claude-opus-5-5'),
+      sidebarRows(ui.text()).includes('  claude · opus 5.5'),
     );
 
     assert.equal(

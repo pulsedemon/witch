@@ -1,5 +1,5 @@
 import type { Coordinator } from '../../core/coordinator.js';
-import { modelTarget } from '../../core/runtime/models.js';
+import { modelName, modelTarget } from '../../core/runtime/models.js';
 import { agentLabel } from '../../core/snapshot.js';
 import type { Picker } from './choices.js';
 import { tokenCount } from '../status/status-rows.js';
@@ -64,7 +64,7 @@ export function chooseModel(
             : undefined);
 
       return picker(
-        `Context window for ${selection.id}`,
+        `Context window for ${modelName(coordinator.snapshot, selection.agent, selection.id)}`,
         choices,
         async (id) => {
           toChat(selection.agent !== active);
@@ -92,7 +92,7 @@ export function chooseModel(
     if (!longContext) return;
 
     return picker(
-      `Context window for ${selection.id}`,
+      `Context window for ${modelName(coordinator.snapshot, selection.agent, selection.id)}`,
       [
         { id: longContext, label: '1M' },
         // an empty id would match the empty query and sort first
@@ -110,7 +110,7 @@ export function chooseModel(
 
   if (live && efforts.length)
     return picker(
-      `Reasoning for ${selection.id}`,
+      `Reasoning for ${modelName(coordinator.snapshot, selection.agent, selection.id)}`,
       [
         {
           id: '',

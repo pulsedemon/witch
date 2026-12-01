@@ -3,7 +3,8 @@ import { Box, Text } from 'ink';
 import { basename } from 'node:path';
 import type { BackgroundCommand } from '../../agents/types.js';
 import type { TimedSubagent } from '../../core/snapshot.js';
-import { familiarIdentity } from '../../core/familiars.js';
+import { familiarTitle } from '../../core/familiars.js';
+import type { ModelChoice } from '../../core/runtime/models.js';
 import type { CoordinationSnapshot } from '../../core/coordination/coordination-state.js';
 import type { PentacleActivity } from '../../core/pentacle-activity.js';
 import { elapsed } from './elapsed.js';
@@ -67,6 +68,7 @@ export function Sidebar({
   activity,
   brews,
   subagents,
+  models = [],
   peers = [],
   usage: usageText = [],
 }: {
@@ -74,6 +76,7 @@ export function Sidebar({
   activity: PentacleActivity;
   brews: readonly BackgroundCommand[];
   subagents: readonly TimedSubagent[];
+  models?: readonly ModelChoice[];
   peers?: CoordinationSnapshot['peers'];
   /** every runtime's usage, shown under the pentacle; empty when it doesn't fit. */
   usage?: readonly string[];
@@ -102,7 +105,10 @@ export function Sidebar({
     const indent = '  '.repeat(Math.min(depth + 1, 2));
 
     const identity = oneLine(
-      [familiarIdentity(subagent), subagent.effort].filter(Boolean).join(' · '),
+      [familiarTitle(subagent, { models }), subagent.effort]
+        .filter(Boolean)
+        .join(' · ')
+        .toLowerCase(),
     );
 
     return {

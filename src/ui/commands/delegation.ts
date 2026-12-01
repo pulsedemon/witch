@@ -6,6 +6,7 @@ import {
   ruleFor,
   work,
 } from '../../core/runtime/routing.js';
+import { modelName } from '../../core/runtime/models.js';
 import type { Catalog, Policy } from '../../core/runtime/routing.js';
 import type { Coordinator } from '../../core/coordinator.js';
 import { describeReading } from '../../core/runtime/usage.js';
@@ -104,7 +105,7 @@ export function delegationPage(
 
     const resolved = family(runtime, name, catalog);
 
-    return `${runtime}  ${name} → ${'refused' in resolved ? 'unavailable' : resolved.model}`;
+    return `${runtime}  ${name} → ${'refused' in resolved ? 'unavailable' : modelName(catalog, runtime, resolved.model)}`;
   });
 
   const usage = installed.map(

@@ -12,7 +12,7 @@ import type { Snapshot } from '../core/snapshot.js';
 import type { JobWatch } from '../core/jobs/jobs.js';
 import type { RepositoryWatch } from '../core/repository/repository.js';
 import { agentWorking, contextStart } from '../core/state.js';
-import { modelKey } from '../core/runtime/models.js';
+import { modelKey, modelName } from '../core/runtime/models.js';
 import type { StateStore } from '../persistence/store.js';
 import { parseCommands, safeQueueMerge } from './commands/commands.js';
 import { CommandView, useCommandViews } from './commands/CommandView.js';
@@ -311,10 +311,7 @@ export function App({
   } = statusFooter(
     {
       ...usage.status,
-      model:
-        state.models.find(
-          ({ id, agent }) => id === model && agent === liveAgent,
-        )?.label ?? model,
+      model: model && liveAgent ? modelName(state, liveAgent, model) : model,
       effort: state.native?.effort ?? state.native?.nativeEffort,
       usage: state.usage,
       openedAt: state.openedAt,
@@ -1036,6 +1033,7 @@ export function App({
             activity={coordinator.pentacle}
             brews={state.backgroundCommands}
             subagents={state.subagents}
+            models={state.models}
             peers={coordination?.peers}
             usage={usage.sidebar}
           />

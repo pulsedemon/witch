@@ -5,7 +5,10 @@ import { updateFamiliar } from './familiars.js';
 import { castRow } from './spells.js';
 import type { DisplayUpdate } from './state.js';
 
-type BackgroundState = Pick<Snapshot, 'subagents' | 'backgroundCommands'>;
+type BackgroundState = Pick<
+  Snapshot,
+  'subagents' | 'backgroundCommands' | 'models'
+>;
 
 type BackgroundEvent = Extract<AgentEvent, { type: 'subagent' | 'command' }>;
 
@@ -38,7 +41,11 @@ export function updateBackgroundActivity(
       ({ id }) => id === event.subagent.id,
     );
 
-    const update = updateFamiliar(state.subagents[index], event.subagent);
+    const update = updateFamiliar(
+      state.subagents[index],
+      event.subagent,
+      state,
+    );
 
     if (!update) return;
 

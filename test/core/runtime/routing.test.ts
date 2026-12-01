@@ -829,13 +829,25 @@ test('a rule that names a model or family shifts to the comparable model on a ru
   const claudeHot = { claude: [window('7D', 99)], codex: [window('7D', 1)] };
   const codexHot = { claude: [window('7D', 1)], codex: [window('7D', 99)] };
 
-  for (const [rule, limits, model, sourceModel] of [
-    ['claude:claude-opus-5', claudeHot, 'gpt-6-astra', 'claude-opus-5'],
-    ['claude:fable', claudeHot, 'gpt-6-astra', 'fable'],
-    ['codex:astra', codexHot, 'claude-opus-5-5', 'astra'],
-    ['claude:sonnet', claudeHot, 'gpt-6.1-sol', 'sonnet'],
-    ['codex:gpt-6.1-terra', codexHot, 'claude-sonnet-5-5', 'gpt-6.1-terra'],
-    ['codex:luna', codexHot, 'claude-haiku-5-5', 'luna'],
+  for (const [rule, limits, model, name, sourceModel] of [
+    [
+      'claude:claude-opus-5',
+      claudeHot,
+      'gpt-6-astra',
+      'gpt-6-astra',
+      'claude-opus-5',
+    ],
+    ['claude:fable', claudeHot, 'gpt-6-astra', 'gpt-6-astra', 'fable'],
+    ['codex:astra', codexHot, 'claude-opus-5-5', 'Opus 5.5', 'astra'],
+    ['claude:sonnet', claudeHot, 'gpt-6.1-sol', 'gpt-6.1-sol', 'sonnet'],
+    [
+      'codex:gpt-6.1-terra',
+      codexHot,
+      'claude-sonnet-5-5',
+      'Sonnet 5.5',
+      'gpt-6.1-terra',
+    ],
+    ['codex:luna', codexHot, 'claude-haiku-5-5', 'Haiku 5.5', 'luna'],
   ] as const) {
     const source = limits === claudeHot ? 'claude' : 'codex';
     const destination = source === 'claude' ? 'codex' : 'claude';
@@ -846,7 +858,7 @@ test('a rule that names a model or family shifts to the comparable model on a ru
         runtime: destination,
         model,
         from: source,
-        reason: `implementation prefers ${source}; ${source} (7D 99%); ${source} workload unknown; ${destination} (7D 1%); ${destination} workload unknown; ${source} needs a capacity reserve while coordinator activity is unknown; ${destination} has included usage left; ${model} is comparable to ${sourceModel}`,
+        reason: `implementation prefers ${source}; ${source} (7D 99%); ${source} workload unknown; ${destination} (7D 1%); ${destination} workload unknown; ${source} needs a capacity reserve while coordinator activity is unknown; ${destination} has included usage left; ${name} is comparable to ${sourceModel}`,
       },
       rule,
     );

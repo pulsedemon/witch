@@ -348,9 +348,9 @@ test('a reported familiar replaces its brew and retitles observed identity witho
     assert.deepEqual(
       rows.map((item) => [item.title, item.text]),
       [
-        ['Familiar started  plan review  claude · claude-opus-4-8', ''],
+        ['Familiar started  plan review  claude · Opus 4.8', ''],
         [
-          'Familiar completed  plan review  claude · claude-opus-4-8  2 tools',
+          'Familiar completed  plan review  claude · Opus 4.8  2 tools',
           'Reviewed once.',
         ],
       ],

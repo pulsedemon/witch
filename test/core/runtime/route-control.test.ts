@@ -17,6 +17,11 @@ const policy: Policy = {
   families: { a: 'model', b: 'model' },
 };
 
+const labels: Record<string, string> = {
+  'a-2-model': 'A2',
+  'b-3-model': 'B3',
+};
+
 const window = (percent: number, observedAt = Date.now()): Limit => ({
   window: '7D',
   percent,
@@ -91,7 +96,7 @@ test('a route answers during a running turn with no selection turn, and shows it
         (item) =>
           item.kind === 'notice' &&
           item.text ===
-            'Routed implementation to a · a-2-model: implementation stays on a; a has no usage reading; a: 1 active coordinator, 0 running familiars',
+            'Routed implementation to a · A2: implementation stays on a; a has no usage reading; a: 1 active coordinator, 0 running familiars',
       ),
     );
   } finally {
@@ -128,7 +133,7 @@ test("a review with no rule answers a route for each runtime with its policy eff
         (item) =>
           item.kind === 'notice' &&
           item.text ===
-            `Routed review to ${runtime} · ${model} at ${effort} effort: ${reason}`,
+            `Routed review to ${runtime} · ${labels[model]} at ${effort} effort: ${reason}`,
       ),
       runtime,
     );
@@ -183,7 +188,7 @@ test('automatic placement favors remaining allowance and refreshes stale reading
         item.kind === 'notice' &&
         item.warning &&
         item.text ===
-          `Routed implementation to b · b-3-model, passing over a for capacity: ${reason}`,
+          `Routed implementation to b · B3, passing over a for capacity: ${reason}`,
     ),
   );
 });
@@ -211,7 +216,7 @@ test('a route at a tier names it in the transcript, and a runtime with no family
         (item) =>
           item.kind === 'notice' &&
           item.text ===
-            `Routed review at the cheap tier to ${runtime} · ${model}: ${reason}`,
+            `Routed review at the cheap tier to ${runtime} · ${labels[model]}: ${reason}`,
       ),
       runtime,
     );
@@ -259,11 +264,11 @@ test('a review that loses a runtime to usage routes once and says on its own lin
 
     assert.deepEqual(notices, [
       {
-        text: 'Routed review to b · b-3-model: review of a work requests a familiar on each runtime; b (7D 40%); b: 0 active coordinators, 0 running familiars',
+        text: 'Routed review to b · B3: review of a work requests a familiar on each runtime; b (7D 40%); b: 0 active coordinators, 0 running familiars',
         warning: undefined,
       },
       {
-        text: `Passed over a for review for capacity; b · b-3-model already has it: ${reason}`,
+        text: `Passed over a for review for capacity; b · B3 already has it: ${reason}`,
         warning: true,
       },
     ]);

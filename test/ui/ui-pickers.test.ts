@@ -182,7 +182,7 @@ for (const [choice, keys, outcome] of [
       ui.stdin.write(ENTER);
 
       await until('the window picker', () =>
-        ui.text().includes('Context window for m'),
+        ui.text().includes('Context window for Model M'),
       );
 
       assert.match(ui.text(), /1M[\s\S]*Keep 200K/);
@@ -191,7 +191,7 @@ for (const [choice, keys, outcome] of [
 
       await until(
         'the picker closed',
-        () => !ui.text().includes('Context window for m'),
+        () => !ui.text().includes('Context window for Model M'),
       );
 
       await delay(30);
@@ -272,7 +272,7 @@ test('a failed 1M choice for a model without efforts stops the rest of the comma
     ui.stdin.write(ENTER);
 
     await until('the window picker', () =>
-      ui.text().includes('Context window for m'),
+      ui.text().includes('Context window for Model M'),
     );
 
     await delay(30);
@@ -323,13 +323,13 @@ test('a model picked on another runtime is never offered a context window', asyn
   }
 });
 
-test('a model id carrying a link sequence shows as plain text in the effort picker title', async () => {
+test('a model name carrying a link sequence shows as plain text in the effort picker title', async () => {
   const { app } = fake({
     models: [
       {
         agent: 'a',
         id: forgedLink('x-evil:payload', 'm'),
-        label: 'Model M',
+        label: forgedLink('x-evil:payload', 'Model M'),
         efforts: ['low', 'high'],
       },
     ],
@@ -344,7 +344,7 @@ test('a model id carrying a link sequence shows as plain text in the effort pick
     ui.stdin.write(ENTER);
 
     await until('the effort picker', () =>
-      ui.text().includes('Reasoning for m'),
+      ui.text().includes('Reasoning for Model M'),
     );
 
     assert.ok(
@@ -1094,7 +1094,7 @@ test('/model starts on and marks the live model, and Keep names its effort', asy
     ui.stdin.write(ENTER);
 
     await until('the effort picker', () =>
-      ui.text().includes('Reasoning for n'),
+      ui.text().includes('Reasoning for Model N'),
     );
 
     assert.match(ui.text(), /Keep current effort \(high\)/);

@@ -222,7 +222,7 @@ test('/delegation shows the policy and saves a change before showing it again', 
     });
 
     assert.match(ui.text(), /review +other/);
-    assert.match(ui.text(), /claude {2}opus → claude-opus-5-5/);
+    assert.match(ui.text(), /claude {2}opus → Opus 5\.5/);
     assert.match(ui.text(), /codex {2}sol → gpt-6\.1-sol/);
   } finally {
     ui.unmount();
