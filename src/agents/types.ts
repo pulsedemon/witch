@@ -174,7 +174,7 @@ export interface Subagent {
   kind: string;
   runtime?: string;
   model?: string;
-  /** the latest reasoning effort its runtime reported; a Codex child starts a new run with its last one, which a settings update or the run's thread read replaces, and a Claude task subagent's comes from its hooks in the current run. absent when it reports none. */
+  /** the latest reasoning effort its runtime reported that is eligible for display; absent when it reports none or the shown model isn't the one it was reported for. a Claude task subagent's comes from its hooks in the current run. */
   effort?: string;
   status: TaskStatus;
   /** the run this state belongs to; a running start under another run is a restart. */
@@ -299,7 +299,8 @@ export type AgentEvent =
   | { type: 'closed' }
   | { type: 'compacting'; compacting: boolean }
   | { type: 'compacted' }
-  | { type: 'info'; info: SessionInfo }
+  /** `effortModel`: the model `info.nativeEffort` was reported for, which a Codex reroute leaves behind `info.model`. */
+  | { type: 'info'; info: SessionInfo; effortModel?: string }
   | { type: 'usage'; usage: Usage }
   /** the native skill list changed; it replaces the one `skills()` gave. */
   | { type: 'skills'; skills: Skill[] }

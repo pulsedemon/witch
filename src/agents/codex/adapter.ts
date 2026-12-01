@@ -645,9 +645,8 @@ class CodexSession implements AgentSession {
 
     if (contextWindow === undefined) return;
 
-    if (this.info.contextWindow !== this.native.contextWindow) {
+    if (this.info.contextWindow !== this.native.contextWindow)
       this.setInfo({ ...this.info, contextWindow: this.native.contextWindow });
-    }
 
     if (contextWindow !== this.usage.contextWindow)
       this.report({ context: undefined, contextWindow });
@@ -853,8 +852,9 @@ class CodexSession implements AgentSession {
   }
 
   private setInfo(info: SessionInfo): void {
+    const { model: effortModel } = this.native;
     this.info = info;
-    this.options.onEvent({ type: 'info', info });
+    this.options.onEvent({ type: 'info', info, effortModel });
   }
 
   private updateInfo(response: unknown): void {

@@ -120,6 +120,15 @@ export function withEffort<T extends { effort?: string }>(
   return next;
 }
 
+/** the effort to show beside `shown`: only a nonempty model equal to the one it was reported for. */
+export function matchingEffort(
+  shown: string | undefined,
+  effort: string | undefined,
+  reported: string | undefined,
+): string | undefined {
+  return shown && shown === reported ? effort : undefined;
+}
+
 /** other omitted progress fields keep their last value. */
 function merged(subagent: Subagent, progress: FamiliarProgress): Subagent {
   const { effort, ...rest } = progress;

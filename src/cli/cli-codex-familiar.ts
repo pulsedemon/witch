@@ -5,6 +5,7 @@ import type { FileHandle } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CodexAdapter } from '../agents/codex/adapter.js';
+import { matchingEffort, withEffort } from '../agents/familiar-requests.js';
 import { nativeExecutable } from '../agents/executable.js';
 import { nativeLaunch } from '../agents/native-launch.js';
 import type {
@@ -99,6 +100,7 @@ export async function runCodexFamiliar(
     | undefined;
 
   let progress: FamiliarProgress = { status: 'running', tools: 0 };
+  let reported: { effort?: string; model?: string } = {};
   const tools = new Set<string>();
   const prompts: string[] = [];
 
@@ -211,13 +213,14 @@ export async function runCodexFamiliar(
 
     if (event.type === 'tool') forwardMarkers(event);
 
-    if (event.type === 'info')
-      progress = {
-        ...progress,
-        model: event.info.model,
-        effort: event.info.nativeEffort,
-      };
-    else if (event.type === 'tool' && !event.done && !event.append) {
+    if (event.type === 'info') {
+      reported = { effort: event.info.nativeEffort, model: event.effortModel };
+
+      progress = withEffort(
+        { ...progress, model: event.info.model || undefined },
+        matchingEffort(event.info.model, reported.effort, reported.model),
+      );
+    } else if (event.type === 'tool' && !event.done && !event.append) {
       tools.add(event.id);
       progress = { ...progress, tools: tools.size, activity: event.title };
     } else if (
@@ -507,10 +510,14 @@ export async function runCodexFamiliar(
       .join('\n\n');
 
     const terminal: FamiliarProgress = {
-      ...progress,
+      ...(readOnlyReview && answer
+        ? withEffort(
+            { ...progress, model: answerModel || undefined },
+            matchingEffort(answerModel, reported.effort, reported.model),
+          )
+        : progress),
       status,
       report,
-      ...(readOnlyReview && answer && { model: answerModel }),
       // codex names no limit, so routing holds the whole runtime
       ...(exhausted && status === 'failed' && { exhausted: {} }),
     };

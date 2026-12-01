@@ -186,6 +186,24 @@ export class CodexSchema {
     );
   }
 
+  notification(message: unknown): void {
+    const frame = message as { method: string };
+
+    this.check(
+      this.method('ServerNotification', frame.method),
+      message,
+      frame.method,
+    );
+  }
+
+  threadRead(result: unknown): void {
+    this.check(
+      this.reference('#/definitions/v2/ThreadReadResponse'),
+      result,
+      'thread/read',
+    );
+  }
+
   response(method: string, result: unknown): void {
     const params = this.method('ServerRequest', method).properties!
       .params as Schema;
