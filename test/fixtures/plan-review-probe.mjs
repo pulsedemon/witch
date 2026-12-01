@@ -1,5 +1,6 @@
 import process from 'node:process';
-import { existsSync, writeFileSync } from 'node:fs';
+import childProcess from 'node:child_process';
+import { existsSync, realpathSync, writeFileSync } from 'node:fs';
 import files from 'node:fs/promises';
 import { appendFile, open, readFile, stat, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
@@ -19,20 +20,34 @@ if (fault.startsWith('stalled-')) {
   if (fault !== 'stalled-checkout') {
     const realpath = files.realpath;
     const checkingReceipt = fault === 'stalled-receipt-check';
+    const brief = join(root, 'brief.md');
 
     const blocked = checkingReceipt
       ? join(root, 'attempt.json')
-      : fault === 'stalled-mailbox'
+      : fault === 'stalled-mailbox' || fault === 'stalled-mailbox-stop'
         ? join(root, 'control', 'familiars')
-        : checkout;
+        : fault === 'stalled-draft-read'
+          ? draftFile
+          : fault === 'stalled-brief-read'
+            ? brief
+            : checkout;
 
-    const gate =
-      fault === 'stalled-initial-check' || fault === 'stalled-mailbox'
-        ? undefined
-        : join(
-            checkout,
-            fault === 'stalled-final-check' ? 'connect.json' : 'prompt.json',
-          );
+    const gate = [
+      'stalled-initial-check',
+      'stalled-mailbox',
+      'stalled-mailbox-stop',
+      'stalled-draft-read',
+      'stalled-brief-read',
+      'stalled-verify',
+    ].includes(fault)
+      ? undefined
+      : join(
+          checkout,
+          fault === 'stalled-final-check' ? 'connect.json' : 'prompt.json',
+        );
+
+    // the checkout lookup after the brief read is the final directory check
+    let inputsRead = fault !== 'stalled-verify';
 
     if (fault === 'stalled-receipt-open') {
       const opening = files.open;
@@ -49,7 +64,9 @@ if (fault.startsWith('stalled-')) {
     }
 
     files.realpath = (path, ...args) => {
-      if (path === blocked && (!gate || existsSync(gate))) {
+      if (path === brief) inputsRead = true;
+
+      if (path === blocked && inputsRead && (!gate || existsSync(gate))) {
         writeFileSync(marker, 'yes');
         // a stalled native lookup keeps the process alive
         setInterval(() => {}, 1000);
@@ -63,13 +80,28 @@ if (fault.startsWith('stalled-')) {
     syncBuiltinESMExports();
   }
 
+  // the fixture marks its own start only once it runs, after a wrapper that failed at once may have exited
+  if (process.argv.includes('--familiar-claude')) {
+    const claude = realpathSync.native(process.env.WITCH_CLAUDE_EXECUTABLE);
+    const spawn = childProcess.spawn;
+
+    childProcess.spawn = (file, ...args) => {
+      if (file === claude) writeFileSync(join(root, 'native-spawned'), 'yes');
+
+      return spawn(file, ...args);
+    };
+
+    syncBuiltinESMExports();
+  }
+
   const timer = globalThis.setTimeout;
 
   globalThis.setTimeout = (callback, milliseconds, ...args) => {
     if (
       milliseconds !== 180_000 ||
       fault === 'stalled-draft-check' ||
-      fault === 'stalled-receipt-check'
+      fault === 'stalled-receipt-check' ||
+      fault === 'stalled-mailbox-stop'
     )
       return timer(callback, milliseconds, ...args);
 

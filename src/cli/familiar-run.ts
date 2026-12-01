@@ -160,7 +160,7 @@ export async function saveFinalReport(
   );
 }
 
-/** how long a Claude familiar has to read its stdin prompt and then deliver it to Claude, and an admitted Codex familiar to reach turn dispatch; each phase gets the full allowance. */
+/** how long a Claude familiar has to read its stdin prompt and then deliver it to Claude, an admitted Claude plan review to prepare its inputs, and an admitted Codex familiar to reach turn dispatch; each phase gets the full allowance. */
 export const startupDeadlineMs = 180_000;
 /** a timed out write may still land, so a later write to the same receipt, even by a retried settlement, could interleave with it. */
 const stalledReceipts = new WeakSet<FileHandle>();
