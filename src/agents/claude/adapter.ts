@@ -201,6 +201,8 @@ class ClaudeSession implements AgentSession {
     identity: object;
   };
   private backgroundEligible = false;
+  /** a native run that started with no turn open, until it idles or a turn opens. */
+  private noTurnRun?: { succeeded: boolean; failed: boolean };
   private nativeRunning = false;
   private compaction?: ClaudeCompaction;
   private readonly context: ClaudeContext;
@@ -575,6 +577,7 @@ class ClaudeSession implements AgentSession {
 
     if (!this.nativeRunning) this.backgroundRun = undefined;
 
+    this.noTurnRun = undefined;
     const turn = createTurn();
     this.turn = turn;
 
@@ -1147,15 +1150,31 @@ class ClaudeSession implements AgentSession {
     this.sessionLifecycle = true;
     const running = message.state !== 'idle';
 
-    if (running && !this.nativeRunning && !this.turn)
+    const run =
+      !running && this.nativeRunning && !this.turn ? this.noTurnRun : undefined;
+
+    if (running && !this.nativeRunning && !this.turn) {
       this.backgroundRun = {
         eligible: this.backgroundEligible,
         exhausted: false,
         identity: {},
       };
 
+      this.noTurnRun = { succeeded: false, failed: false };
+    }
+
+    if (run) this.noTurnRun = undefined;
+
     this.nativeRunning = running;
-    this.options.onEvent({ type: 'running', running });
+
+    this.options.onEvent({
+      type: 'running',
+      running,
+      ...(run && {
+        run: run.succeeded && !run.failed ? 'completed' : 'unfinished',
+      }),
+    });
+
     const turn = this.turn;
 
     if (turn) {
@@ -1196,6 +1215,10 @@ class ClaudeSession implements AgentSession {
     );
 
     if (!this.turn || (this.backgroundRun && !correlated)) {
+      if (this.noTurnRun)
+        if (success) this.noTurnRun.succeeded = true;
+        else this.noTurnRun.failed = true;
+
       if (success) this.rateLimit.clear();
       else if (this.confirmBackgroundExhaustion() && this.turn)
         void this.recoverBackgroundInput(this.turn);

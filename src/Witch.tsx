@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +11,7 @@ import type { parseCommand } from './cli/cli-control.js';
 import { Coordinator } from './core/coordinator.js';
 import { SessionCoordination } from './core/coordination/coordination.js';
 import { JobWatch, jobCheckpointSchema } from './core/jobs/jobs.js';
+import { watchBuild } from './core/repository/build-watch.js';
 import { watchMerges } from './core/repository/merge-watch.js';
 import { watchConflicts } from './core/repository/pr-repair.js';
 import { RepositoryWatch } from './core/repository/repository.js';
@@ -36,6 +38,17 @@ import { watchTerminal } from './ui/terminal/terminal.js';
 const install = import.meta.url.endsWith('/dist/Witch.js')
   ? dirname(dirname(fileURLToPath(import.meta.url)))
   : undefined;
+
+const buildFile = install && join(install, 'dist', 'build-id');
+
+// read before startup's slow work, so a build finished during it still counts as newer than this one
+const loadedBuild = (() => {
+  try {
+    return buildFile && readFileSync(buildFile, 'utf8').trim();
+  } catch {
+    return undefined;
+  }
+})();
 
 /** what a restart hands its replacement process through the environment. */
 interface Handover {
@@ -208,6 +221,10 @@ export async function runWitch(
   const stopFeedback = watchFeedback(repository, coordinator, process.cwd());
   const stopMerges = watchMerges(repository, coordinator, install);
   const stopConflicts = watchConflicts(repository, coordinator);
+
+  const build =
+    buildFile && loadedBuild ? watchBuild(buildFile, loadedBuild) : undefined;
+
   const screen = new Screen(process.stdout);
   const stdin = new MouseInput(process.stdin);
   // output can scroll another link under the pointer before the release, so a click opens the one it pressed
@@ -251,6 +268,7 @@ export async function runWitch(
     <App
       coordinator={coordinator}
       repository={repository}
+      build={build}
       jobs={jobs}
       store={store}
       policy={policy}
@@ -305,6 +323,7 @@ export async function runWitch(
 
   await application.waitUntilExit();
   stopMerges();
+  build?.close();
   stopConflicts();
   stopFeedback();
   stopCoordinationRepository();

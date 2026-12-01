@@ -425,12 +425,10 @@ test('background settlement failure releases pending compaction and keeps the so
     emit({ type: 'running', running: true });
     emit({ type: 'exhausted' });
 
+    // every status read fails, since a run's start reads the worktree before settlement does
     hook.current = async (command, run) => {
-      if (command[0] === 'status') {
-        hook.current = passThrough;
-
+      if (command[0] === 'status')
         throw new Error('background memory unavailable');
-      }
 
       return run();
     };
@@ -443,6 +441,7 @@ test('background settlement failure releases pending compaction and keeps the so
       false,
     );
 
+    hook.current = passThrough;
     assert.match(coordinator.snapshot.error!, /background memory unavailable/);
     assert.equal(codex.inputs.length, 0);
     assert.equal(coordinator.snapshot.conversation!.agent, 'claude');
