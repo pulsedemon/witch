@@ -24,6 +24,18 @@ if (
   await new Promise(() => {});
 }
 
+// the wrapper's forwarded stop closes the unsent input, and the native process takes a moment to exit
+if (mode === 'claude-closes-input-on-stop') {
+  process.once('SIGTERM', () => {
+    closeSync(0);
+    setTimeout(() => process.kill(process.pid, 'SIGTERM'), 500);
+  });
+
+  writeFileSync('trapped', '');
+  setInterval(() => {}, 1000);
+  await new Promise(() => {});
+}
+
 // a stop signaled to the child alone, or a native failure such as a rejected argument, after the first chunk of
 // the prompt, so the wrapper's write of a prompt larger than the pipe is still pending
 if (mode === 'claude-signaled' || mode === 'claude-exit-mid-prompt') {

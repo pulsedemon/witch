@@ -776,6 +776,44 @@ test('a Claude familiar whose prompt cannot be sent fails when its child needs t
   }
 });
 
+test('a Claude familiar stopped while its child closes the unsent prompt reports only the stop', async () => {
+  const f = await fixture(
+    'claude-closes-input-on-stop',
+    undefined,
+    undefined,
+    [],
+    { prompt: 'x'.repeat(1 << 20) },
+  );
+
+  let child: ProcessIdentity | undefined;
+
+  try {
+    child = await nativeChild(f.root);
+
+    await until('the native child trapping its stop', () =>
+      readFile(join(f.root, 'trapped')).then(
+        () => true,
+        () => false,
+      ),
+    );
+
+    f.child.kill('SIGTERM');
+
+    assert.equal(
+      await within(f.closed, 10_000, 'the stop'),
+      130,
+      f.output().stderr,
+    );
+
+    const { progress } = f.updates().at(-1)!;
+    assert.equal(progress.status, 'stopped');
+    assert.doesNotMatch(progress.report ?? '', /Could not send/);
+  } finally {
+    await killRecorded(child);
+    await f.close();
+  }
+});
+
 for (const readOnlyReview of [false, true])
   test(`a Claude ${readOnlyReview ? 'review' : 'familiar'} whose child is stopped while its prompt is sent reports a stop`, async () => {
     const f = await fixture(
@@ -830,10 +868,15 @@ process.stdin.setEncoding = (encoding) => {
     );
 
     f.child.kill('SIGTERM');
-    assert.notEqual(await within(f.closed, 5000, 'stdin read stop'), 0);
+    assert.equal(await within(f.closed, 5000, 'stdin read stop'), 130);
     const output = f.output().stdout + f.output().stderr;
     assert.match(output, /Familiar stopped before launch\./);
     assert.doesNotMatch(output, /Premature close/);
+
+    assert.deepEqual(f.updates().at(-1)!.progress, {
+      status: 'stopped',
+      report: 'Familiar stopped before launch.',
+    });
 
     await assert.rejects(readFile(join(f.root, 'started')), {
       code: 'ENOENT',
