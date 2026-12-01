@@ -1286,6 +1286,7 @@ export class Coordinator {
       this.record?.activity ||
       this.halted() ||
       this.snapshot.requests.length ||
+      this.snapshot.automatic ||
       this.pauses.held ||
       this.snapshot.pendingModel ||
       this.compaction.pending ||
