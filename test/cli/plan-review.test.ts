@@ -25,7 +25,7 @@ import { ControlHost } from '../../src/persistence/control.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import type { Fault } from '../fixtures/plan-review-faults.js';
 import { scratch } from '../fixtures/scratch.js';
-import { appears, until } from '../fixtures/within.js';
+import { appears, until, within } from '../fixtures/within.js';
 
 const draft = '# Review probe\n\nCheck exact bytes.\n';
 
@@ -127,7 +127,11 @@ const probeFaults = new Set<Fault>([
   'stalled-draft-check',
   'stalled-receipt-check',
   'stalled-mailbox',
+  'stalled-mailbox-stop',
   'stalled-receipt-open',
+  'stalled-draft-read',
+  'stalled-brief-read',
+  'stalled-verify',
 ]);
 
 async function launch(
@@ -153,7 +157,8 @@ async function launch(
   if (fault === 'stalled-checkout')
     await writeFile(
       join(root, 'git'),
-      `#!/bin/sh\nprintf '%s\\n' "$$" > ${quote(join(root, 'git-started'))}\nexec /bin/sleep 1000\n`,
+      // renamed into place, so a reader that sees the marker also sees the pid
+      `#!/bin/sh\nprintf '%s\\n' "$$" > ${quote(join(root, 'git-starting'))}\nmv ${quote(join(root, 'git-starting'))} ${quote(join(root, 'git-started'))}\nexec /bin/sleep 1000\n`,
       {
         mode: 0o700,
       },
@@ -766,11 +771,50 @@ for (const fault of ['stalled-mailbox', 'stalled-receipt-open'] as const)
   });
 
 test('stopping a Claude review releases a stalled mailbox lookup', async (t) => {
-  const { root, child, errors } = await launch(t, 'claude', 'stalled-mailbox');
-  await appears(join(root, 'directory-check-stalled'));
-  child.kill('SIGTERM');
-  await errors(130);
+  const run = await launch(t, 'claude', 'stalled-mailbox-stop');
+  await appears(join(run.root, 'directory-check-stalled'));
+  run.child.kill('SIGTERM');
+  await run.errors(130);
 });
+
+const startupDeadline = /Claude plan review inputs were not ready within/;
+
+for (const [fault, marker] of [
+  ['stalled-mailbox', 'directory-check-stalled'],
+  ['stalled-checkout', 'git-started'],
+  ['stalled-draft-read', 'directory-check-stalled'],
+  ['stalled-brief-read', 'directory-check-stalled'],
+  ['stalled-verify', 'directory-check-stalled'],
+] as const)
+  test(`a Claude ${fault} fails at the startup deadline without launching`, async (t) => {
+    const run = await launch(t, 'claude', fault);
+    // a hang before the stall fails here rather than at the exit window
+    await appears(join(run.root, marker));
+
+    const git =
+      fault === 'stalled-checkout' &&
+      Number(await readFile(join(run.root, marker), 'utf8'));
+
+    const stderr = await within(run.errors(1), 20_000, 'deadline exit');
+    assert.match(stderr, startupDeadline);
+
+    // the settings lookup stalls before the receipt opens
+    if (fault === 'stalled-mailbox')
+      await assert.rejects(access(run.receipt), { code: 'ENOENT' });
+    else {
+      const result = JSON.parse(await readFile(run.receipt, 'utf8'));
+      assert.equal(result.status, 'failed');
+      assert.match(result.reason, startupDeadline);
+    }
+
+    if (git) assert.throws(() => process.kill(git, 0), { code: 'ESRCH' });
+
+    for (const launched of [
+      join(run.checkout, 'started'),
+      join(run.root, 'native-spawned'),
+    ])
+      await assert.rejects(access(launched), { code: 'ENOENT' });
+  });
 
 for (const [fault, reason] of [
   ['stalled-draft-check', /Checking the plan review draft timed out/],

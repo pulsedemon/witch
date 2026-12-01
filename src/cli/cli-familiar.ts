@@ -149,6 +149,8 @@ export async function runClaudeFamiliar(
   let escalation: ReturnType<typeof setTimeout> | undefined;
   let drain: ReturnType<typeof setTimeout> | undefined;
   let unsent: ReturnType<typeof setTimeout> | undefined;
+  let startup: ReturnType<typeof setTimeout> | undefined;
+  let expired: Error | undefined;
   /** signals the wrapper sent after a failure; a child that exits on one before any stop arrived failed rather than stopped. */
   const failureSignals = new Set<NodeJS.Signals>();
 
@@ -203,6 +205,15 @@ export async function runClaudeFamiliar(
     registered = true;
     const reviewing = !!review || readOnlyReview === true;
 
+    if (review)
+      startup = setTimeout(() => {
+        expired = new Error(
+          `Claude plan review inputs were not ready within ${elapsed(startupDeadlineMs)}.`,
+        );
+
+        preparation.abort(expired);
+      }, startupDeadlineMs);
+
     if (reviewing)
       argv[argv.indexOf('--settings') + 1] = settings(
         lean,
@@ -243,6 +254,8 @@ export async function runClaudeFamiliar(
 
     if (prepared)
       await interruptibleRead(prepared.verifyDirectory, preparation.signal);
+
+    clearTimeout(startup);
 
     if (reports.error) throw reports.error;
     if (stopped) throw new Error('Familiar stopped before launch.');
@@ -391,7 +404,11 @@ export async function runClaudeFamiliar(
 
     return exitCode(terminal.status);
   } catch (error) {
-    const message = errorMessage(error);
+    // Git cleanup after the deadline's abort can throw its own error in place of the deadline's
+    const message =
+      expired && !stopped && error !== expired
+        ? `${expired.message}\n${errorMessage(error)}`
+        : errorMessage(error);
 
     const progress: FamiliarProgress = {
       status: stopped ? 'stopped' : 'failed',
@@ -432,6 +449,7 @@ export async function runClaudeFamiliar(
     // a stop during an ordinary familiar's failure report leaves the published failure in place
     return review ? (stopped ? 130 : 1) : exitCode(progress.status);
   } finally {
+    clearTimeout(startup);
     clearTimeout(unsent);
     clearTimeout(escalation);
     clearTimeout(drain);
