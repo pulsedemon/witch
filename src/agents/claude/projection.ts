@@ -41,6 +41,14 @@ export class ClaudeProjection {
     return this.subagents.has(id);
   }
 
+  /** a hook's report of the effort a task subagent's current run requests; a report for no running row is dropped. */
+  effort(id: string, level: string): void {
+    const subagent = this.subagents.get(id);
+
+    if (subagent?.status === 'running' && subagent.effort !== level)
+      this.subagent({ ...subagent, effort: level });
+  }
+
   pendingCast(id: string, name: string): void {
     this.pendingCasts.set(id, name);
   }

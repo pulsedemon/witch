@@ -132,6 +132,7 @@ Witch uses these experimental or undeclared native interfaces:
 | Claude  | `getTaskOutput`                                                              | Background output, implemented but undeclared by the SDK.                    |
 | Claude  | `getSettings`, `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`                             | Preserve session flags while applying the automatic compaction limit.        |
 | Claude  | `get_settings` on a familiar's stream-json input                             | A lean familiar's launch effort.                                             |
+| Claude  | A hook's `agent_id` as the task subagent's `task_id`                         | Native task subagent effort.                                                 |
 
 ### Native protocol fixtures
 

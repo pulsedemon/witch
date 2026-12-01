@@ -271,6 +271,14 @@ for (const history of [false, true]) {
     assert.equal(processes[0], f.children[1]!.pid);
     assert.deepEqual(processes.slice(1), [undefined]);
 
+    // the answer process shares its owner's directory and initializes last
+    const initialize = JSON.parse(
+      await readFile(join(f.cwd, 'initialize.json'), 'utf8'),
+    ) as { jsonSchema?: unknown; hooks?: unknown };
+
+    assert.deepEqual(initialize.jsonSchema, peerAnswerOutputSchema);
+    assert.equal(initialize.hooks, undefined);
+
     assert.ok(
       !events.some((event) =>
         ['text', 'info', 'request', 'closed', 'tool'].includes(event.type),
