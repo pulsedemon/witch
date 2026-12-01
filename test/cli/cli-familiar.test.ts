@@ -161,7 +161,7 @@ async function fixture(
       JSON.parse(await readFile(join(root, 'launched.json'), 'utf8')) as {
         pid: number;
         argv: string[];
-        prompt: string;
+        input: unknown[];
         mark: string;
         tmp: string;
       },
@@ -303,7 +303,20 @@ test("the wrapper retries a lost marker, preserves native inputs and saves the l
       'none',
     ]);
 
-    assert.equal(launch.prompt, 'Read the supplied plan.');
+    assert.deepEqual(launch.input, [
+      {
+        type: 'user',
+        message: { role: 'user', content: 'Read the supplied plan.' },
+        parent_tool_use_id: null,
+        session_id: '',
+      },
+      {
+        type: 'control_request',
+        request_id: 'witch-settings',
+        request: { subtype: 'get_settings' },
+      },
+    ]);
+
     assert.equal(launch.mark, 'kept');
     assert.equal(launch.tmp, process.env.TMPDIR);
     await writeFile(join(f.root, 'exit'), 'yes');

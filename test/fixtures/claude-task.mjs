@@ -73,6 +73,7 @@ const launch = {
   pid: process.pid,
   argv: process.argv.slice(2),
   prompt: input.find((frame) => frame.type === 'user')?.message.content,
+  input,
   mark: process.env.WITCH_FAMILIAR_MARK,
   tmp: process.env.TMPDIR,
 };
