@@ -451,7 +451,7 @@ test("the fixed instructions keep the checkout on an open pull request's branch"
   }
 });
 
-test("the fixed instructions file a Witch failure in Witch's tracker from a project that is not Witch's", async () => {
+test("the fixed instructions file a Witch defect in Witch's tracker, including where nothing failed and from a project that is not Witch's", async () => {
   const f = await unitFixture();
 
   try {
@@ -467,12 +467,27 @@ test("the fixed instructions file a Witch failure in Witch's tracker from a proj
 
     assert.match(
       rule,
-      /Unless your current task fixes it, file it at once in Witch's own tracker, pulsedemon\/witch, without asking, whatever project the task is in and also when you work around it and continue; that is the one exception to telling the user about another project's bug/,
+      /Unless your current task fixes it, file it at once in Witch's own tracker, pulsedemon\/witch, without asking, with the evidence that shows it, whatever project the task is in and also when you work around it and continue; that is the one exception to telling the user about another project's bug/,
     );
 
     assert.match(
       rule,
-      /That tracker is public, so when the task is in another project, describe the failure in Witch's terms and keep that project's name, paths, code, data and credentials out of the issue/,
+      /That tracker is public, so when the task is in another project, describe the defect and its evidence in Witch's terms and keep that project's name, paths, code, data and credentials out of the issue/,
+    );
+
+    assert.match(
+      rule,
+      /Link the pulsedemon\/witch issue or pull request the task serves, if it has one\./,
+    );
+
+    assert.match(
+      rule,
+      /and also a workflow problem or rule gap the task shows where nothing failed, such as plan review rounds that don't converge or Witch rules that conflict with each other/,
+    );
+
+    assert.match(
+      rule,
+      /are not bugs to file; a Witch workflow problem or rule gap the task shows is not among them/,
     );
 
     assert.doesNotMatch(context, /tell the user when the current repository/);
@@ -536,6 +551,53 @@ test('the fixed instructions fix small flaws in the current change and let Witch
     assert.match(
       context,
       /take precedence over conflicting user-global rules, project instructions and spell instructions/,
+    );
+  } finally {
+    await f.coordinator.close();
+  }
+});
+
+test('the fixed instructions file work a presented plan scopes out before presenting it', async () => {
+  const f = await unitFixture();
+
+  try {
+    await f.coordinator.send('Initial task');
+    const context = f.a.inputs.at(-1)!.context!;
+
+    const rule = context
+      .split('\n\n')
+      .find((paragraph) => paragraph.startsWith('When you present a plan'));
+
+    assert.ok(rule, context);
+
+    assert.match(
+      rule,
+      /file each concrete item of work it scopes out before presenting it, without waiting for the user to ask: work it names as out of scope, deferred or left for a follow-up, including a review finding you accept but leave out of the plan/,
+    );
+
+    assert.match(
+      rule,
+      /File once the plan you will present is final, after any review and its fixes, and list the issues in your reply, leaving the reviewed plan unchanged/,
+    );
+
+    assert.match(
+      rule,
+      /Do not file work the plan itself carries out, alternatives it rejects or speculative improvements/,
+    );
+
+    assert.match(
+      rule,
+      /Use the issue workflow below, linking the issue or pull request the plan serves, if it has one/,
+    );
+
+    assert.match(
+      rule,
+      /Filing them needs no further confirmation from the user, even where user rules ask for one/,
+    );
+
+    assert.match(
+      rule,
+      /If a search or write stays blocked, present the plan and name each unfiled item and the blocked step/,
     );
   } finally {
     await f.coordinator.close();
@@ -620,7 +682,7 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
 
     assert.match(
       rule,
-      /A failure of Witch itself seen during a task, such as a control command, a familiar launch or report, or coordination, is a bug even when its cause is undiagnosed or load looks responsible/,
+      /A defect of Witch itself seen during a task is a bug even when its cause is undiagnosed or load looks responsible: a failure, such as a control command, a familiar launch or report, or coordination/,
     );
 
     assert.match(
@@ -655,23 +717,34 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
       /report the audit as incomplete rather than saying no follow-ups remain/,
     );
 
+    const plan = paragraphs.find((paragraph) =>
+      paragraph.startsWith('When you present a plan'),
+    );
+
+    assert.ok(plan, context);
+
     const shared = paragraphs.filter((paragraph) =>
-      paragraph.startsWith('Issue workflow for the two rules above'),
+      paragraph.startsWith('Issue workflow for the three rules above'),
     );
 
     assert.equal(shared.length, 1, context);
     const workflow = shared[0]!;
-    // "the two rules above" means the workflow directly follows both triggers
+    // "the three rules above" means the workflow directly follows all three triggers
     const above = paragraphs.indexOf(workflow);
 
     assert.deepEqual(
-      new Set(paragraphs.slice(above - 2, above)),
-      new Set([audit, rule]),
+      new Set(paragraphs.slice(above - 3, above)),
+      new Set([plan, audit, rule]),
     );
 
     assert.match(
       workflow,
-      /use the pull request's repository for an audit follow-up, the current repository for a blocked bug and pulsedemon\/witch for a failure of Witch itself/,
+      /use the current repository for other work a plan scopes out and for a blocked bug, the pull request's repository for an audit follow-up and pulsedemon\/witch for a defect of Witch itself, whichever rule finds it/,
+    );
+
+    assert.match(
+      workflow,
+      /File such a defect at once with the bug rule's evidence, source link and public-tracker terms, in place of the plan rule's timing and source link and the audit's source pull request link/,
     );
 
     assert.match(
