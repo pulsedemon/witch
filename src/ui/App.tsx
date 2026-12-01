@@ -10,6 +10,7 @@ import type { DOMElement } from 'ink';
 import type { Coordinator } from '../core/coordinator.js';
 import type { Snapshot } from '../core/snapshot.js';
 import type { JobWatch } from '../core/jobs/jobs.js';
+import type { BuildWatch } from '../core/repository/build-watch.js';
 import type { RepositoryWatch } from '../core/repository/repository.js';
 import { agentWorking, contextStart } from '../core/state.js';
 import { modelKey, modelName } from '../core/runtime/models.js';
@@ -83,6 +84,7 @@ function queueMerges(
 export function App({
   coordinator,
   repository,
+  build,
   onExit,
   onRestart,
   initialPrompt,
@@ -95,6 +97,8 @@ export function App({
   coordinator: Coordinator;
   /** the project's Git status for the status line, which leaves Git out without it. */
   repository?: Pick<RepositoryWatch, 'snapshot' | 'subscribe'>;
+  /** whether a newer build waits for `/restart`, which the top row never shows without it. */
+  build?: Pick<BuildWatch, 'snapshot' | 'subscribe'>;
   /** draws images in the transcript, which leaves them out without it. */
   graphics?: Graphics;
   /** the agents' and `!` commands' jobs, which /jobs lists and stops; it lists none without them. */
@@ -140,6 +144,11 @@ export function App({
   const repositoryStatus = useSyncExternalStore(
     repository?.subscribe ?? unwatched,
     () => repository?.snapshot,
+  );
+
+  const update = useSyncExternalStore(
+    build?.subscribe ?? unwatched,
+    () => build?.snapshot ?? false,
   );
 
   const coordination = useSyncExternalStore(
@@ -1009,6 +1018,8 @@ export function App({
               counts={!sidebar}
               exitArmed={exit.armed}
               copied={copied}
+              update={update}
+              width={width}
             />
           </Box>
           <Box
