@@ -221,6 +221,21 @@ test('Claude limits a runtime reports unavailable read as none', async (t) => {
   );
 });
 
+test('a Claude alias row keeps the concrete model it runs', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const probe = await discovery(cleanup, 'claude', 'aliases');
+
+  assert.deepEqual(
+    (await probe.read()).map(({ id, resolved }) => ({ id, resolved })),
+    [
+      { id: 'default', resolved: 'claude-opus-5-5' },
+      { id: 'opus', resolved: 'claude-opus-5-5' },
+      { id: 'haiku', resolved: 'claude-haiku-5-5' },
+      { id: 'claude-a', resolved: undefined },
+    ],
+  );
+});
+
 test('the latest Claude models ignore native model pins', async (t) => {
   vi.stubEnv('ANTHROPIC_DEFAULT_OPUS_MODEL', 'claude-opus-5');
   vi.stubEnv('ANTHROPIC_MODEL', 'claude-opus-5');

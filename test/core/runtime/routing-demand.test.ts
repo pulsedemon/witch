@@ -31,8 +31,9 @@ const base: Parameters<typeof route>[0] = {
       agent: 'codex',
       id,
       label: id,
-      efforts: [],
+      efforts: ['high'],
     })),
+    // Claude routes here have no row, so they keep the policy effort
     latest: { claude: { opus: 'claude-opus-5-5', fable: 'claude-fable-5-1' } },
   },
   accounts: { claude: account(93, 67), codex: account(70, 141) },

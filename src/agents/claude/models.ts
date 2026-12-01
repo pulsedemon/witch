@@ -7,6 +7,7 @@ export function modelsOf(models: readonly ModelInfo[]): Model[] {
     id: model.value,
     label: model.displayName,
     efforts: model.supportedEffortLevels ?? [],
+    ...(model.resolvedModel && { resolved: model.resolvedModel }),
   }));
 }
 
