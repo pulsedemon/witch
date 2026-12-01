@@ -26,16 +26,20 @@ import type { ControlBinding } from '../persistence/control.js';
 import { elapsed } from '../ui/status/elapsed.js';
 
 /**
- * reports the main thread's effort after `marker`; a subagent's hook carries `agent_id` and reports nothing. a skill's
- * effort applies from the next request, so its own call reports none.
+ * writes its marker argument and the main thread's effort; a subagent's hook carries `agent_id` and writes nothing. a
+ * skill's effort applies from the next request, so its own call reports none.
  */
-function effortHook(marker: string) {
-  const script = `let input='';process.stdin.setEncoding('utf8').on('data',(chunk)=>{input+=chunk}).on('end',()=>{const hook=JSON.parse(input);if(hook.agent_id===undefined)process.stdout.write(${JSON.stringify(marker)}+(hook.tool_name==='Skill'?'':(hook.effort?.level??'')))})`;
+const effortScript = `let input='';process.stdin.setEncoding('utf8').on('data',(chunk)=>{input+=chunk}).on('end',()=>{const hook=JSON.parse(input);if(hook.agent_id===undefined)process.stdout.write(process.argv[1]+(hook.tool_name==='Skill'?'':(hook.effort?.level??'')))})`;
 
+function effortHook(marker: string) {
   return [
     {
       hooks: [
-        { type: 'command', command: process.execPath, args: ['-e', script] },
+        {
+          type: 'command',
+          command: process.execPath,
+          args: ['-e', effortScript, marker],
+        },
       ],
     },
   ];
