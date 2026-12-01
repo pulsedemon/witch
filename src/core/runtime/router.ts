@@ -5,6 +5,7 @@ import type { ControlOutcome } from '../../persistence/control.js';
 import type { RouteAction } from '../coordination/coordination-state.js';
 import type { Coordinator } from '../coordinator.js';
 import { agentLabel } from '../snapshot.js';
+import { modelName } from './models.js';
 import { route } from './routing.js';
 import type { Demand } from './demand.js';
 
@@ -109,8 +110,10 @@ export function router(
       ? `${action.work} at the ${action.tier} tier`
       : action.work;
 
+    const fresh = coordinator.snapshot;
+
     for (const { runtime, model, reason, from, effort } of decision.routes) {
-      const text = `Routed ${work} to ${agentLabel(snapshot.agents, runtime)} · ${model}${effort ? ` at ${effort} effort` : ''}`;
+      const text = `Routed ${work} to ${agentLabel(snapshot.agents, runtime)} · ${modelName(fresh, runtime, model)}${effort ? ` at ${effort} effort` : ''}`;
 
       if (from)
         coordinator.notice(
@@ -122,7 +125,7 @@ export function router(
 
     for (const { runtime, model, reason, from } of decision.folded ?? [])
       coordinator.notice(
-        `Passed over ${agentLabel(snapshot.agents, from!)} for ${work} for capacity; ${agentLabel(snapshot.agents, runtime)} · ${model} already has it: ${reason}`,
+        `Passed over ${agentLabel(snapshot.agents, from!)} for ${work} for capacity; ${agentLabel(snapshot.agents, runtime)} · ${modelName(fresh, runtime, model)} already has it: ${reason}`,
         { warning: true },
       );
 

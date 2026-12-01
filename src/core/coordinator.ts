@@ -921,6 +921,7 @@ export class Coordinator {
       coordination: this.coordination,
       reviewers: this.reviewers,
       agents: this.snapshot.agents,
+      models: () => this.snapshot.models,
       signal: abort.signal,
       notice: (text) => this.notice(text),
       display: (update) => this.display(update),

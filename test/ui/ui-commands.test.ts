@@ -278,7 +278,7 @@ test('model and nested effort selection include native application before the fo
     ui.stdin.write(ENTER);
 
     await until('effort picker', () =>
-      ui.text().includes('Reasoning for large'),
+      ui.text().includes('Reasoning for Large'),
     );
 
     assert.deepEqual(calls, [['refreshModels']]);

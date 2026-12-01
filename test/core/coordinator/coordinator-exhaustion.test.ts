@@ -986,7 +986,7 @@ test('the destination running out during the continuation stops at one hop, and 
 
     assert.ok(
       notices(coordinator).includes(
-        'codex is out of usage. Continuing on claude · claude-opus-5-5: claude 7D 10% has room',
+        'codex is out of usage. Continuing on claude · Opus 5.5: claude 7D 10% has room',
       ),
     );
 

@@ -7,7 +7,11 @@ import type { Memory } from '../memory/memory.js';
 import type { SessionCoordination } from './coordination/coordination.js';
 import { taskActivity } from './coordination/coordination-state.js';
 import { handoff } from './handoff.js';
-import { modelEffort, type ModelSelection } from './runtime/models.js';
+import {
+  modelEffort,
+  modelName,
+  type ModelSelection,
+} from './runtime/models.js';
 import { comparable, resolve } from './runtime/routing.js';
 import { agentLabel, type Snapshot } from './snapshot.js';
 import type { ConversationRecord } from './state.js';
@@ -540,14 +544,14 @@ export class RuntimeSwitch {
 
     if (!resolved)
       return {
-        reason: `${name} has no model comparable to ${model || 'the current one'}`,
+        reason: `${name} has no model comparable to ${model ? modelName({ models }, from, model) : 'the current one'}`,
       };
 
     if ('refused' in resolved) return { reason: resolved.refused };
 
     return {
       selection: { agent: to, id: resolved.model },
-      notice: `${describeExhaustion(agentLabel(this.host.snapshot().agents, from), limit, now)}. Continuing on ${name} · ${resolved.model}: ${describeReading(name, account, now, limits)} has ${room ? 'room' : 'usable credits'}`,
+      notice: `${describeExhaustion(agentLabel(this.host.snapshot().agents, from), limit, now)}. Continuing on ${name} · ${modelName({ models }, to, resolved.model)}: ${describeReading(name, account, now, limits)} has ${room ? 'room' : 'usable credits'}`,
     };
   }
 }

@@ -56,7 +56,7 @@ for (const [saved, choice, keys] of [
       ui.stdin.write(ENTER);
 
       await until('context picker', () =>
-        ui.text().includes('Context window for m'),
+        ui.text().includes('Context window for Model M'),
       );
 
       assert.match(ui.text(), /Default \(258\.4K\)/);
@@ -94,14 +94,14 @@ test('Escape from the Codex window picker changes no selection and completes dis
     ui.stdin.write(ENTER);
 
     await until('context picker', () =>
-      ui.text().includes('Context window for m'),
+      ui.text().includes('Context window for Model M'),
     );
 
     ui.stdin.write('\u001b');
 
     await until(
       'context picker dismissed',
-      () => !ui.text().includes('Context window for m'),
+      () => !ui.text().includes('Context window for Model M'),
     );
 
     await until(
@@ -134,7 +134,7 @@ test('a Codex choice on another runtime collects its window before a single hand
     {
       coordinator: app,
       picker: async (title, choices, choose) => {
-        assert.equal(title, 'Context window for m');
+        assert.equal(title, 'Context window for Model M');
         assert.deepEqual(calls, []);
 
         assert.deepEqual(
@@ -248,7 +248,7 @@ test('a refused Codex window choice stops the remaining command batch', async ()
     ui.stdin.write(ENTER);
 
     await until('window picker', () =>
-      ui.text().includes('Context window for m'),
+      ui.text().includes('Context window for Model M'),
     );
 
     ui.stdin.write(ENTER);
@@ -314,7 +314,7 @@ for (const [contextWindow, choice] of [
       ui.stdin.write(ENTER);
 
       await until('context picker', () =>
-        ui.text().includes('Context window for m'),
+        ui.text().includes('Context window for Model M'),
       );
 
       // a configured window that matches neither choice marks none

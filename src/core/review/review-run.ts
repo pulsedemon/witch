@@ -29,6 +29,7 @@ import type { Finding, Review, SitOut, Texts } from './review.js';
 import { checkTargets, reviewRoot } from './review-checks.js';
 import type { CheckFailure } from './review-checks.js';
 import type { Reviewer, ReviewerResult, Reviewers } from './reviewers.js';
+import { modelName, type ModelChoice } from '../runtime/models.js';
 import type { Routed } from '../runtime/routing.js';
 import { agentLabel } from '../snapshot.js';
 import { untitled } from '../state.js';
@@ -45,6 +46,10 @@ interface ReviewHost {
     | undefined;
   reviewers: Pick<Reviewers, 'run'>;
   agents: readonly { id: string; label: string }[];
+
+  /** read at each notice, since a refresh can replace the catalog mid-review. */
+  models(): readonly ModelChoice[];
+
   signal: AbortSignal;
   notice(text: string): void;
 
@@ -403,11 +408,13 @@ async function runReview(
         !routes.some((route) => route.runtime === runtime),
     );
 
+    const catalog = { models: host.models() };
+
     host.notice(
       `Review round ${number} · ${scope}: ${routes
         .map(
           ({ runtime, model }) =>
-            `${agentLabel(host.agents, runtime)} · ${model}`,
+            `${agentLabel(host.agents, runtime)} · ${modelName(catalog, runtime, model)}`,
         )
         .join(', ')}${dropped
         .map(

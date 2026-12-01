@@ -111,7 +111,7 @@ test("a review route's effort is lowered to one its model lists, or the review i
 
   assert.match(
     cheap.routes[1]!.reason,
-    /; gpt-6-luna lists no ultra effort; using max$/,
+    /; luna lists no ultra effort; using max$/,
   );
 
   assert.deepEqual(
@@ -142,7 +142,7 @@ test("a review route's effort is lowered to one its model lists, or the review i
     ),
     {
       refused:
-        'claude-haiku-5-5 lists no low effort or a lower one; change it with /delegation effort claude <effort>',
+        'Haiku 5.5 lists no low effort or a lower one; change it with /delegation effort claude <effort>',
     },
   );
 
@@ -153,7 +153,7 @@ test("a review route's effort is lowered to one its model lists, or the review i
     ),
     {
       refused:
-        'gpt-6-empty takes no effort setting; route the review to another model with /delegation family codex <family> or /delegation review <runtime>',
+        'empty takes no effort setting; route the review to another model with /delegation family codex <family> or /delegation review <runtime>',
     },
   );
 
@@ -164,7 +164,7 @@ test("a review route's effort is lowered to one its model lists, or the review i
     ),
     {
       refused:
-        'gpt-6-astra lists no turbo effort or a lower one; change it with /delegation effort codex <effort>',
+        'astra lists no turbo effort or a lower one; change it with /delegation effort codex <effort>',
     },
   );
 
@@ -172,7 +172,7 @@ test("a review route's effort is lowered to one its model lists, or the review i
     review({ claude: 'low', codex: 'high' }, { tier: 'cheap' }),
     {
       refused:
-        'claude-haiku-5-5 lists no low effort or a lower one; change it with /delegation effort claude <effort>',
+        'Haiku 5.5 lists no low effort or a lower one; change it with /delegation effort claude <effort>',
     },
   );
 });

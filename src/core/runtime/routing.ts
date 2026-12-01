@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { AccountReading, Limit } from '../../agents/types.js';
-import type { ModelChoice } from './models.js';
+import { modelName, row, type ModelChoice } from './models.js';
 import { capacity } from './capacity.js';
 import { demandText, type Demand } from './demand.js';
 import {
@@ -256,21 +256,6 @@ function reading(
 /** every level either runtime's catalog has reported, weakest first; a level outside it only ever matches exactly. */
 const levels = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 
-/** the model's own row first, then an alias row that resolves to it, with `default` last. */
-function row(
-  runtime: string,
-  model: string,
-  { models }: Catalog,
-): ModelChoice | undefined {
-  const rows = models.filter(({ agent }) => agent === runtime);
-
-  return (
-    rows.find(({ id }) => id === model) ??
-    rows.find(({ id, resolved }) => id !== 'default' && resolved === model) ??
-    rows.find(({ resolved }) => resolved === model)
-  );
-}
-
 /** a model without a catalog row keeps `wanted`, since an unlisted model or a failed catalog read leaves nothing to check it against. */
 function reviewEffort(
   runtime: string,
@@ -282,9 +267,11 @@ function reviewEffort(
 
   if (!listed || listed.includes(wanted)) return { effort: wanted };
 
+  const name = modelName(catalog, runtime, model);
+
   if (!listed.length)
     return {
-      refused: `${model} takes no effort setting; route the review to another model with /delegation family ${runtime} <family> or /delegation review <runtime>`,
+      refused: `${name} takes no effort setting; route the review to another model with /delegation family ${runtime} <family> or /delegation review <runtime>`,
     };
 
   const rank = levels.indexOf(wanted);
@@ -297,10 +284,10 @@ function reviewEffort(
   return lower
     ? {
         effort: lower,
-        note: `${model} lists no ${wanted} effort; using ${lower}`,
+        note: `${name} lists no ${wanted} effort; using ${lower}`,
       }
     : {
-        refused: `${model} lists no ${wanted} effort or a lower one; change it with /delegation effort ${runtime} <effort>`,
+        refused: `${name} lists no ${wanted} effort or a lower one; change it with /delegation effort ${runtime} <effort>`,
       };
 }
 
@@ -630,7 +617,9 @@ function placement({
           ? `${selected.runtime} has the most remaining allowance per worker among runtimes with the same coordinator protection, accounting for known reset times`
           : `${selected.runtime} has included usage left`,
       ...(pinned && selected.runtime !== runtime
-        ? [`${selected.model} is comparable to ${pinned}`]
+        ? [
+            `${modelName(catalog, selected.runtime, selected.model)} is comparable to ${pinned}`,
+          ]
         : []),
       ...(selected.note ? [selected.note] : []),
     ];

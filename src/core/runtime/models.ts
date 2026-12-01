@@ -35,6 +35,51 @@ export function modelKey(model: Pick<ModelChoice, 'agent' | 'id'>): string {
   return `${model.agent}:${model.id}`;
 }
 
+/** the model's own row first, then an alias row that resolves to it, with `default` last. */
+export function row(
+  runtime: string,
+  model: string,
+  { models }: Pick<Catalog, 'models'>,
+): ModelChoice | undefined {
+  const rows = models.filter(({ agent }) => agent === runtime);
+
+  return (
+    rows.find(({ id }) => id === model) ??
+    rows.find(({ id, resolved }) => id !== 'default' && resolved === model) ??
+    rows.find(({ resolved }) => resolved === model)
+  );
+}
+
+const claudeId = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?$/;
+
+function unsuffixed(id: string): string {
+  return id.replace(/\[1m\]$/, '');
+}
+
+/** the name to show for a model; Claude IDs are parsed because catalog labels carry no version and unlisted models have no row. */
+export function modelName(
+  catalog: Pick<Catalog, 'models'>,
+  agent: string,
+  id: string,
+): string {
+  const found =
+    row(agent, id, catalog) ??
+    (agent === 'claude' ? row(agent, unsuffixed(id), catalog) : undefined);
+
+  if (agent === 'claude') {
+    const match = claudeId.exec(unsuffixed(found?.resolved ?? id));
+
+    if (match) {
+      const [, family, major, minor] = match;
+      const version = Number(minor) ? `${major}.${Number(minor)}` : major;
+
+      return `${family![0]!.toUpperCase()}${family!.slice(1)} ${version}`;
+    }
+  }
+
+  return found && found.id !== 'default' ? found.label : id;
+}
+
 /** an unprefixed ID goes to a runtime whose models or alias targets include it, preferring the active one; an unlisted ID stays on the active runtime as written. */
 export function modelTarget(
   text: string,

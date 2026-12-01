@@ -1,9 +1,25 @@
 import { randomUUID } from 'node:crypto';
 import type { Subagent } from '../agents/types.js';
+import { modelName, type ModelChoice } from './runtime/models.js';
 import type { TimedSubagent } from './snapshot.js';
 
 export function familiarIdentity(subagent: Subagent): string {
   return [subagent.runtime, subagent.model].filter(Boolean).join(' · ');
+}
+
+/** the identity as displayed, naming the model by its catalog name when the familiar reports a runtime. */
+export function familiarTitle(
+  subagent: Subagent,
+  catalog: { models: readonly ModelChoice[] },
+): string {
+  const { runtime, model } = subagent;
+
+  return [
+    runtime,
+    runtime && model ? modelName(catalog, runtime, model) : model,
+  ]
+    .filter(Boolean)
+    .join(' · ');
 }
 
 /**
@@ -14,6 +30,7 @@ export function familiarIdentity(subagent: Subagent): string {
 export function updateFamiliar(
   previous: TimedSubagent | undefined,
   subagent: Subagent,
+  catalog: { models: readonly ModelChoice[] },
 ):
   | {
       entry: TimedSubagent;
@@ -75,7 +92,7 @@ export function updateFamiliar(
                 'Familiar started',
                 subagent.name,
                 subagent.kind,
-                familiarIdentity(subagent),
+                familiarTitle(subagent, catalog),
               ],
             },
           ]
@@ -87,7 +104,7 @@ export function updateFamiliar(
               title: [
                 `Familiar ${subagent.status}`,
                 subagent.name,
-                familiarIdentity(subagent),
+                familiarTitle(subagent, catalog),
                 subagent.tools
                   ? `${subagent.tools} tool${subagent.tools === 1 ? '' : 's'}`
                   : '',
