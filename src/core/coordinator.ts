@@ -170,7 +170,7 @@ export class Coordinator {
     publish: (update) => this.publish(update),
     notice: (text) => this.notice(text),
     operate: (operation) => this.operate('switching', operation),
-    failed: (failed) => (this.turnFailed = failed),
+    failed: (failed) => this.fail(failed),
     prepareBackground: () => this.operate('switching', async () => {}),
     changed: () => this.delivery.drainAfter(),
     compactionOnly: (): boolean =>
@@ -200,7 +200,7 @@ export class Coordinator {
       this.publish({});
       this.delivery.drainAfter();
     },
-    failed: () => (this.turnFailed = true),
+    failed: () => this.fail(true),
     notice: (text) => this.notice(text),
     report: (error) => this.report(error),
     exhaustion: () => this.runtimes.backgroundSettled,
@@ -282,7 +282,7 @@ export class Coordinator {
             this.files!,
           ),
         operate: (operation) => this.operate('running', operation),
-        failed: (failed) => (this.turnFailed = failed),
+        failed: (failed) => this.fail(failed),
         acceptMemory: (agent) =>
           !this.cancelled && this.runtimes.acceptMemory(agent),
       },
@@ -524,6 +524,13 @@ export class Coordinator {
   private get replied(): boolean {
     return this.snapshot.phase === 'running' && !!this.link.session?.replied;
   }
+
+  private fail(failed: boolean): void {
+    this.turnFailed = failed;
+
+    if (failed) this.delivery.haltRaised();
+  }
+
   /** a report or failed turn stays on screen, and the composer takes back what is queued; after an interrupt it runs, unless the interrupt stopped a switch after usage exhaustion. */
   private halted(): boolean {
     return !!this.snapshot.error || this.turnFailed;
@@ -749,6 +756,7 @@ export class Coordinator {
 
   interrupt(options: AgentStopOptions = {}): Promise<void> {
     this.delivery.automaticHeld = true;
+    this.delivery.relinquish();
 
     return this.stopCurrent(options);
   }
@@ -1328,7 +1336,7 @@ export class Coordinator {
 
     this.runtimes.observe(update);
 
-    this.snapshot = {
+    const next = {
       ...this.snapshot,
       ...update,
       activityStartedAt:
@@ -1340,6 +1348,8 @@ export class Coordinator {
       commandsPending: this.delivery.commandsPending,
       pendingCompaction: this.compaction.pending,
     };
+
+    this.snapshot = { ...next, queueOwned: this.delivery.queueOwned(next) };
 
     if ('queue' in update) this.delivery.saveQueue();
 
@@ -1356,6 +1366,7 @@ export class Coordinator {
       this.pauses.confirm();
 
       if (this.runtimes.backgroundPending) this.delivery.drainAfter();
+      else this.delivery.nativeRunEnded();
     }
 
     for (const listener of this.listeners) listener();

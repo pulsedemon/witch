@@ -69,6 +69,11 @@ export class PromptDelivery {
   private admitting: Promise<unknown> = Promise.resolve();
   /** a stop holds automatic turns until the user's next send or another conversation. */
   automaticHeld = false;
+  /** a wake a native run outside a turn deferred. `submission` is the halt count when the user submitted into it: that submission runs past an earlier halt, as `send` would, and a later halt leaves it for the composer. */
+  private deferred?: { submission?: number };
+  private halts = 0;
+  /** an interrupt took the queue from a deferred wake, so only the user's next send delivers it. */
+  private relinquished = false;
 
   constructor(
     private readonly host: DeliveryHost,
@@ -101,6 +106,83 @@ export class PromptDelivery {
 
   restore(queue: readonly string[]): void {
     this.restoredQueue = queue.length > 0;
+    this.deferred = undefined;
+    this.relinquished = false;
+  }
+
+  /** whether delivery will send `snapshot`'s queue without the user acting, so the composer leaves it queued. */
+  queueOwned(snapshot: Snapshot): boolean {
+    if (
+      !snapshot.queue.length ||
+      snapshot.phase !== 'idle' ||
+      this.restoredQueue ||
+      this.relinquished ||
+      this.deliveryHeld
+    )
+      return false;
+
+    if (this.runtimes.backgroundPending) return true;
+
+    if (this.deferred?.submission === this.halts) return true;
+
+    return (!!snapshot.nativeRunning || !!this.deferred) && !this.host.halted();
+  }
+
+  /** a turn failed or a switch found nowhere to go, so a submission a native run held goes back to the composer. */
+  haltRaised(): void {
+    this.halts++;
+  }
+
+  /** an interrupt leaves a queue a native run held to the composer. */
+  relinquish(): void {
+    if (!this.deferred) return;
+
+    this.relinquished = this.host.snapshot().queue.length > 0;
+    this.defer(undefined);
+  }
+
+  /** replays the wake the run deferred. an operation that took the phase as it ended, such as the run's own save, wakes delivery itself. */
+  nativeRunEnded(): void {
+    const deferred = this.deferred;
+
+    if (!deferred) return;
+
+    if (this.host.snapshot().phase !== 'idle') {
+      this.defer(undefined);
+
+      return;
+    }
+
+    const replay = () => {
+      if (this.deferred !== deferred) return;
+
+      this.defer(undefined);
+
+      if (this.host.closed()) return;
+
+      if (
+        deferred.submission === this.halts &&
+        !this.runtimes.backgroundPending
+      )
+        this.drain().catch((error: unknown) => this.host.report(error));
+      else this.drainAfter();
+    };
+
+    // a drain still unwinding would drop this wake, as it does any other
+    if (this.draining) void this.draining.promise.then(replay);
+    else replay();
+  }
+
+  private holdsForNativeRun(): boolean {
+    const { phase, nativeRunning } = this.host.snapshot();
+
+    return phase === 'idle' && !!nativeRunning;
+  }
+
+  /** publishes, since the composer reads the queue's ownership from the snapshot. */
+  private defer(deferred: { submission?: number } | undefined): void {
+    this.deferred = deferred;
+    this.host.publish({});
   }
 
   /** steers the turn in flight, or queues the prompt for a later turn; a queued turn that never reaches the agent leaves its prompts queued. */
@@ -120,6 +202,7 @@ export class PromptDelivery {
     // one sent during an operation runs after it only as drainAfter would, even when its steer is refused once it has ended
     const during = this.host.snapshot().phase !== 'idle';
     this.automaticHeld = false;
+    this.relinquished = false;
     this.feedback.resume();
     this.repair.resume();
     // counted before the pause releases, so the automatic work its release wakes can't run ahead of this prompt
@@ -165,7 +248,11 @@ export class PromptDelivery {
     const steered = await admitted;
     this.restoredQueue = false;
 
-    if (!steered && !(during && this.host.halted())) await this.drain();
+    if (!steered && !(during && this.host.halted())) {
+      if (this.holdsForNativeRun()) this.defer({ submission: this.halts });
+
+      await this.drain();
+    }
   }
 
   /** hands the queue to the composer, saving the composer's resulting text in the same save. */
@@ -177,6 +264,7 @@ export class PromptDelivery {
     if (draft) this.host.record()!.draft = draft;
     else delete this.host.record()!.draft;
 
+    this.relinquished = false;
     this.host.publish({ queue: [] });
 
     if (this.restoredQueue) {
@@ -287,6 +375,11 @@ export class PromptDelivery {
     if (this.runtimes.backgroundPending) {
       if (!this.backgroundSwitchReady()) return;
     } else if (this.deliveryHeld || this.host.halted()) return;
+    else if (this.holdsForNativeRun()) {
+      if (!this.deferred) this.defer({});
+
+      return;
+    }
 
     if (this.draining && !this.host.replied()) {
       if (releasedHold)
@@ -345,6 +438,14 @@ export class PromptDelivery {
 
         if (this.deliveryHeld) return;
 
+        if (this.holdsForNativeRun()) {
+          if (!this.deferred) this.defer({});
+
+          return;
+        }
+
+        if (this.deferred) this.defer(undefined);
+
         if (!this.host.snapshot().queue.length) {
           if (!this.automaticReady()) return;
 
@@ -369,6 +470,8 @@ export class PromptDelivery {
 
           continue;
         }
+
+        if (this.relinquished) return;
 
         const queue = this.host.snapshot().queue;
 

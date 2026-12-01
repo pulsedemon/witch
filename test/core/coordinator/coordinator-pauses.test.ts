@@ -407,6 +407,19 @@ test('a recipient that Claude Code runs on its own confirms once that run ends',
   );
 });
 
+test('an answer asked for while Claude Code runs on its own waits for that run to end', async (t) => {
+  const { f } = await arrange(t);
+  await f.checkout('I');
+  const i = await f.start('I');
+  const a = await f.start('A');
+  const emit = a.a.sessions.at(-1)!.options.onEvent;
+  emit({ type: 'running', running: true });
+  await holdsAutomatic(i, a, 'a-running');
+  const before = answerTurns(a).length;
+  emit({ type: 'running', running: false });
+  await until('answered after the run', () => answerTurns(a).length > before);
+});
+
 test('a resume cancels a scheduled stop retry, which never interrupts the next turn', async (t) => {
   const { f } = await arrange(t);
   await f.checkout('I');

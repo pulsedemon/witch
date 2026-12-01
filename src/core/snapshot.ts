@@ -28,6 +28,8 @@ export interface Snapshot {
   draft?: string;
   commandsPending: boolean;
   pendingCompaction: boolean;
+  /** the queue waits for delivery to send it without the user acting, so the composer leaves it queued. */
+  queueOwned: boolean;
   /** a selection waiting for the operation or background work it would discard. */
   pendingModel?: ModelSelection;
   requests: readonly UserRequest[];
@@ -87,6 +89,7 @@ export function initialSnapshot(agents: Snapshot['agents']): Snapshot {
     queue: [],
     commandsPending: false,
     pendingCompaction: false,
+    queueOwned: false,
     requests: [],
     models: [],
     skills: [],

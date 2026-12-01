@@ -642,11 +642,16 @@ export function App({
 
   // a queued turn that never reached the agent comes back to edit, or to copy once nothing will run it
   useEffect(() => {
-    if (['idle', 'error'].includes(state.phase) && state.queue.length)
+    if (
+      (state.phase === 'error' ||
+        (state.phase === 'idle' && !state.queueOwned)) &&
+      state.queue.length
+    )
       unqueue();
   }, [
     state.phase,
     state.queue,
+    state.queueOwned,
     state.commandsPending,
     state.pendingCompaction,
     draftEmpty,

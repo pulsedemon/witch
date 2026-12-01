@@ -181,6 +181,25 @@ test('Escape cancels a pending background switch and late events cannot revive i
   }
 });
 
+test('Escape during a pending switch leaves a prompt the run held for the next submission', async () => {
+  const { coordinator, claude, codex, emit } = await completedForBackground();
+
+  try {
+    emit({ type: 'running', running: true });
+    emit({ type: 'exhausted' });
+    await coordinator.send('Held by the run');
+    await coordinator.interrupt();
+    assert.equal(coordinator.snapshot.queueOwned, false);
+    emit({ type: 'running', running: false });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(claude.inputs.length, 1);
+    assert.equal(codex.inputs.length, 0);
+    assert.deepEqual(coordinator.snapshot.queue, ['Held by the run']);
+  } finally {
+    await coordinator.close();
+  }
+});
+
 test('background memory waits for recovery, then continues completed work on the destination', async () => {
   const { coordinator, claude, codex, emit, store } =
     await completedForBackground();
@@ -308,6 +327,7 @@ test('a background switch with no destination reports a blocker and retains queu
     emit({ type: 'running', running: true });
     emit({ type: 'exhausted' });
     await coordinator.send('Retain this');
+    assert.equal(coordinator.snapshot.queueOwned, true);
     emit({ type: 'running', running: false });
 
     await until('background capacity blocker', () =>
@@ -320,6 +340,8 @@ test('a background switch with no destination reports a blocker and retains queu
     assert.equal(claude.inputs.length, 1);
     assert.equal(codex.inputs.length, 0);
     assert.deepEqual(coordinator.snapshot.queue, ['Retain this']);
+    // the composer takes the queue back only once delivery lets go of it
+    await until('queue released', () => !coordinator.snapshot.queueOwned);
   } finally {
     await coordinator.close();
   }
