@@ -1036,6 +1036,46 @@ for (const status of ['stopped', 'failed'] as const)
       }
     });
 
+test("a wrapper's stopped report after a failed exit stops an ordinary familiar's row", async () => {
+  const { coordinator, a } = await unitFixture();
+  const run = randomUUID();
+
+  try {
+    const familiar = new FamiliarRun(
+      { kind: 'familiar-register', run, name: 'review', runtime: 'codex' },
+      a.sessions[0]!.options.onEvent,
+    );
+
+    familiar.end('failed', 'The familiar command exited with code 7.');
+    const [start, end] = familiarRows(coordinator);
+
+    assert.deepEqual(end!.slice(1), [
+      'Familiar failed  review  codex',
+      '',
+      true,
+    ]);
+
+    familiar.report({
+      kind: 'familiar-update',
+      run,
+      sequence: 0,
+      progress: { status: 'stopped', report: 'The wrapper stopped.' },
+    });
+
+    assert.deepEqual(familiarRows(coordinator), [
+      start,
+      [
+        end![0],
+        'Familiar stopped  review  codex',
+        'The wrapper stopped.',
+        false,
+      ],
+    ]);
+  } finally {
+    await coordinator.close();
+  }
+});
+
 /** each familiar row as its id, title, text and failure, in transcript order. */
 function familiarRows(coordinator: { snapshot: Snapshot }) {
   return coordinator.snapshot.items
