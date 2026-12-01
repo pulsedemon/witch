@@ -135,6 +135,11 @@ export function router(
         { warning: true },
       );
 
+    for (const { runtime, reason } of decision.sittingOut ?? [])
+      coordinator.notice(
+        `Left ${agentLabel(snapshot.agents, runtime)} out of ${work}: ${reason}`,
+      );
+
     return { kind: 'route', ...decision };
   };
 }

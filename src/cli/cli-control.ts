@@ -228,6 +228,7 @@ function controlAction(
         of: choice(values.of),
         named: choice(values.named),
         tier: values.tier,
+        ...(values['sit-out'] && { sitOut: values['sit-out'] }),
       };
 
     default:
@@ -305,6 +306,7 @@ export function parseCommand(args = process.argv.slice(2)) {
     'of',
     'named',
     'tier',
+    'sit-out',
     'json',
   ] as const;
 
@@ -337,6 +339,9 @@ export function parseCommand(args = process.argv.slice(2)) {
       values.tier !== undefined)
   )
     throw new Error('--of, --named and --tier require --route.');
+
+  if (values['sit-out'] && values.route !== 'review')
+    throw new Error('--sit-out requires --route review.');
 
   if (values.tier !== undefined && values.named !== undefined)
     throw new Error(
@@ -493,6 +498,9 @@ function describe(outcome: ControlOutcome): string {
         ),
         ...(outcome.dropped ?? []).map(
           ({ runtime, reason }) => `Left out: ${runtime}\nReason: ${reason}`,
+        ),
+        ...(outcome.sittingOut ?? []).map(
+          ({ runtime, reason }) => `Sitting out: ${runtime}\nReason: ${reason}`,
         ),
       ].join('\n');
 
