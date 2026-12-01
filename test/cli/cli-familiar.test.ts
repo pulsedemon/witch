@@ -581,6 +581,41 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => timeout(callback, m
   }
 });
 
+test('a Claude familiar on a terminal fails before it waits for stdin', async () => {
+  const root = await scratch('witch-stdin-tty-');
+  const hook = join(root, 'tty.mjs');
+
+  await writeFile(
+    hook,
+    `Object.defineProperty(process.stdin, 'isTTY', { value: true });\n`,
+  );
+
+  const f = await fixture('success', undefined, undefined, [], {
+    openStdin: true,
+    preload: ['--import', hook],
+  });
+
+  try {
+    // well inside the unshortened startup deadline
+    assert.equal(await within(f.closed, 10_000, 'the rejection'), 1);
+    const { progress } = f.updates().at(-1)!;
+    assert.equal(progress.status, 'failed');
+
+    assert.match(
+      progress.report ?? '',
+      /Supply the Claude familiar prompt on stdin\./,
+    );
+
+    assert.doesNotMatch(progress.report ?? '', /did not end/);
+
+    await assert.rejects(readFile(join(f.root, 'started')), {
+      code: 'ENOENT',
+    });
+  } finally {
+    await f.close();
+  }
+});
+
 test('a Claude familiar with an empty stdin prompt fails before launch', async () => {
   const f = await fixture('success', undefined, undefined, [], { prompt: '' });
 

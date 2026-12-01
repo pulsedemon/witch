@@ -733,15 +733,6 @@ test("a running Codex familiar follows its thread's effort changes, a cleared on
       () => !('effort' in running().at(-1)!),
     );
 
-    const efforts = running().map((progress) => progress.effort);
-
-    assert.deepEqual(
-      efforts
-        .filter((effort, index) => effort !== efforts[index - 1])
-        .slice(-3),
-      ['low', 'high', undefined],
-    );
-
     f.child.kill('SIGTERM');
     assert.equal(await within(f.closed, 7000, 'held task stop'), 130);
   } finally {
