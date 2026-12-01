@@ -210,9 +210,11 @@ export class CodexCommands {
       // the parent reads a real exit from Codex's record, and once read its process id can be reused.
       // codex never lists an exited record, so skipping cleanup also spares a list read
       entry.exited = typeof item.exitCode === 'number' && item.exitCode >= 0;
+      const settled = entry.exited ? Promise.resolve() : this.collect(entry);
 
-      if (!entry.exited) void this.collect(entry);
-      else for (const familiar of familiars) familiar.carrierCompleted();
+      void settled.then(() => {
+        for (const familiar of familiars) familiar.carrierCompleted();
+      });
     } else {
       if (entry.command)
         this.emit({

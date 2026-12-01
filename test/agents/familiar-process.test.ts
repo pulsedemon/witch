@@ -6,21 +6,28 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import { ClaudeCommands } from '../../src/agents/claude/commands.js';
 import {
   claudeFamiliarArgv,
   inspectFamiliarProcesses,
+  stopOrphan,
 } from '../../src/agents/familiar-process.js';
 import type { ReportedProcesses } from '../../src/agents/familiar-process.js';
 import { familiarMarker } from '../../src/agents/familiar-report.js';
 import type { AgentEvent } from '../../src/agents/types.js';
 import { writeJson } from '../../src/persistence/json.js';
-import { identifyProcess, runs } from '../../src/persistence/process.js';
+import {
+  identifyProcess,
+  runs,
+  runsBefore,
+} from '../../src/persistence/process.js';
 import { quote } from '../../src/shell.js';
 import { fixture } from '../fixtures/codex-adapter.js';
 import { scratch } from '../fixtures/scratch.js';
 import { until } from '../fixtures/within.js';
+
+vi.mock('../../src/persistence/process.js', { spy: true });
 
 test('a Claude familiar argv must start with the session prefix, select Claude mode and keep the binding', () => {
   const prefix = '/bin/node /witch/cli.js';
@@ -361,112 +368,145 @@ for (const [name, runtime, relayed] of [
     await assert.rejects(f.report(w.reported), /takes no process report/);
   });
 
-test('a Codex carrier whose exit Codex records stops the accepted native child once its wrapper is lost', async () => {
-  await using w = await wrapper();
-  const events: AgentEvent[] = [];
+// with no recorded exit, Witch first collects the carrier's terminal, which a lost wrapper no longer has
+for (const exitCode of [0, null] as const)
+  test(`a Codex carrier ending with exit ${exitCode} stops the accepted native child once its wrapper is lost`, async () => {
+    await using w = await wrapper();
+    const events: AgentEvent[] = [];
 
-  const binding = {
-    directory: '/control/familiars',
-    conversation: 'conversation',
-    activation: randomUUID(),
-  };
-
-  const { session, cwd } = await fixture((event) => events.push(event), {
-    mode: 'brews',
-    familiarBinding: binding,
-    commandPrefixes: { control: 'witch', familiar: w.prefix },
-  });
-
-  try {
-    let sequence = 0;
-
-    const emit = async (...messages: unknown[]) => {
-      const text = `process fixture barrier ${++sequence}`;
-
-      await writeJson(join(cwd, `events-${sequence}.json`), [
-        ...messages,
-        {
-          method: 'error',
-          params: { error: { message: text }, willRetry: true },
-        },
-      ]);
-
-      await until(text, () =>
-        events.some((event) => event.type === 'notice' && event.text === text),
-      );
+    const binding = {
+      directory: '/control/familiars',
+      conversation: 'conversation',
+      activation: randomUUID(),
     };
 
-    const run = randomUUID();
-    const params = { threadId: 'native-thread', turnId: 'reported-turn' };
-
-    const item = {
-      id: 'review-command',
-      type: 'commandExecution',
-      processId: '42',
-      command: 'review',
-      cwd,
-      source: 'unifiedExecStartup',
-      status: 'inProgress',
-      commandActions: [],
-      aggregatedOutput: null,
-      exitCode: null,
-      durationMs: null,
-    };
-
-    await emit(
-      { method: 'item/started', params: { ...params, item } },
-      {
-        method: 'item/commandExecution/outputDelta',
-        params: {
-          ...params,
-          itemId: item.id,
-          delta: familiarMarker({
-            version: 1,
-            conversation: binding.conversation,
-            activation: binding.activation,
-            run,
-          }),
-        },
-      },
-    );
-
-    const report = (action: object) =>
-      session.familiar!.report(
-        { run, ...action } as Parameters<
-          NonNullable<typeof session.familiar>['report']
-        >[0],
-        Date.now() + 5000,
-      );
-
-    assert.deepEqual(
-      await report({
-        kind: 'familiar-register',
-        name: 'review',
-        runtime: 'claude',
-      }),
-      { kind: 'familiar-registered', processReport: true },
-    );
-
-    await accept(
-      (processes) => report({ kind: 'familiar-process', ...processes }),
-      w.reported,
-    );
-
-    await w.lose();
-
-    await emit({
-      method: 'item/completed',
-      params: {
-        ...params,
-        item: { ...item, status: 'completed', exitCode: 0 },
-      },
+    const { session, cwd } = await fixture((event) => events.push(event), {
+      mode: 'brews',
+      familiarBinding: binding,
+      commandPrefixes: { control: 'witch', familiar: w.prefix },
     });
 
-    await until(
-      'the native child stopping',
-      async () => !(await runs(w.child)),
+    try {
+      let sequence = 0;
+
+      const emit = async (...messages: unknown[]) => {
+        const text = `process fixture barrier ${++sequence}`;
+
+        await writeJson(join(cwd, `events-${sequence}.json`), [
+          ...messages,
+          {
+            method: 'error',
+            params: { error: { message: text }, willRetry: true },
+          },
+        ]);
+
+        await until(text, () =>
+          events.some(
+            (event) => event.type === 'notice' && event.text === text,
+          ),
+        );
+      };
+
+      const run = randomUUID();
+      const params = { threadId: 'native-thread', turnId: 'reported-turn' };
+
+      const item = {
+        id: 'review-command',
+        type: 'commandExecution',
+        processId: '42',
+        command: 'review',
+        cwd,
+        source: 'unifiedExecStartup',
+        status: 'inProgress',
+        commandActions: [],
+        aggregatedOutput: null,
+        exitCode: null,
+        durationMs: null,
+      };
+
+      await emit(
+        { method: 'item/started', params: { ...params, item } },
+        {
+          method: 'item/commandExecution/outputDelta',
+          params: {
+            ...params,
+            itemId: item.id,
+            delta: familiarMarker({
+              version: 1,
+              conversation: binding.conversation,
+              activation: binding.activation,
+              run,
+            }),
+          },
+        },
+      );
+
+      const report = (action: object) =>
+        session.familiar!.report(
+          { run, ...action } as Parameters<
+            NonNullable<typeof session.familiar>['report']
+          >[0],
+          Date.now() + 5000,
+        );
+
+      assert.deepEqual(
+        await report({
+          kind: 'familiar-register',
+          name: 'review',
+          runtime: 'claude',
+        }),
+        { kind: 'familiar-registered', processReport: true },
+      );
+
+      await accept(
+        (processes) => report({ kind: 'familiar-process', ...processes }),
+        w.reported,
+      );
+
+      await w.lose();
+
+      await emit({
+        method: 'item/completed',
+        params: {
+          ...params,
+          item: { ...item, status: 'completed', exitCode },
+        },
+      });
+
+      if (exitCode === null)
+        await writeJson(join(cwd, 'list-reply-1.json'), {
+          result: { data: [], nextCursor: null },
+        });
+
+      await until(
+        'the native child stopping',
+        async () => !(await runs(w.child)),
+      );
+    } finally {
+      await session.close();
+    }
+  });
+
+for (const [stalled, answers] of [
+  ['wrapper', [undefined]],
+  ['child', [false, undefined]],
+] as const)
+  test(`a ${stalled} lookup that misses the cleanup deadline leaves the stop unconfirmed`, async () => {
+    for (const answer of answers)
+      vi.mocked(runsBefore).mockResolvedValueOnce(answer);
+
+    assert.deepEqual(
+      await stopOrphan(
+        {
+          wrapper: { pid: 1, started: 'wrapper' },
+          child: { pid: 2, started: 'child' },
+        },
+        () => false,
+      ),
+      {
+        kind: 'unconfirmed',
+        reason:
+          'its process lookup did not answer before the 5 s cleanup deadline',
+      },
     );
-  } finally {
-    await session.close();
-  }
-});
+  });

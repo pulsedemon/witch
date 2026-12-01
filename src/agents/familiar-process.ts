@@ -158,12 +158,23 @@ export async function stopOrphan(
 ): Promise<OrphanStop> {
   const deadline = Date.now() + inspectionMs;
 
-  try {
-    if ((await runsBefore(processes.wrapper, deadline)) !== false)
-      return { kind: 'skipped' };
+  const unanswered = {
+    kind: 'unconfirmed',
+    reason: 'its process lookup did not answer before the 5 s cleanup deadline',
+  } as const;
 
-    if (!(await runsBefore(processes.child, deadline)))
-      return { kind: 'skipped' };
+  try {
+    const wrapper = await runsBefore(processes.wrapper, deadline);
+
+    if (wrapper === undefined) return unanswered;
+
+    if (wrapper) return { kind: 'skipped' };
+
+    const child = await runsBefore(processes.child, deadline);
+
+    if (child === undefined) return unanswered;
+
+    if (!child) return { kind: 'skipped' };
 
     if (closing() || Date.now() >= deadline) return { kind: 'skipped' };
 
