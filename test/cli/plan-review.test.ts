@@ -558,9 +558,12 @@ for (const runtime of ['claude', 'codex'] as const) {
     }
 
     assert.match(prompt, /Use only the authorized files/);
-    assert.match(prompt, /asks the user for a decision/);
-    assert.match(prompt, /Use line 0 for a finding about that file as a whole/);
     assert.equal(prompt.split('Frozen plan draft:\n')[1], draft);
+
+    assert.match(
+      prompt,
+      /asks the user for a decision.*\nMark a finding blocking only when the plan, carried out as written, would act wrongly, miss a requirement of the request or get stuck\.\nDetails an implementer .* are not blocking unless the plan prescribes them wrongly\.\nA decision the plan or brief records with its reason stands unless your finding shows the decision wrong on the merits .*\nTreat evidence the brief or plan reports from runs or reads you can't repeat as reported; .* when it doesn't establish what the plan relies on it for\.\nAn existing defect that the plan neither causes, worsens nor depends on, .* is not blocking\.\nAn obligation the brief lists as carried by the author's standing instructions is a finding only when a step contradicts it.*\nIn each finding.*Use line 0 for a finding about that file as a whole/,
+    );
   });
 }
 
