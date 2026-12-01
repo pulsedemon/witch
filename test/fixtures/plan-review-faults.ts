@@ -11,7 +11,7 @@ export type Fault =
   | 'lost-after-stage'
   | 'pending-report'
   | 'draft-after-save'
-  | 'wrong-line'
+  | 'past-end'
   | 'whole-plan'
   | 'foreign-file'
   | 'claude-retry-save'
