@@ -104,11 +104,11 @@
     }
   },
   "claude": {
-    "version": "2.1.330",
+    "version": "2.1.332",
     "model": "haiku",
     "scenarios": {
       "basic": {
-        "capturedOn": "2026-11-26",
+        "capturedOn": "2026-12-01",
         "files": [
           "basic-0.jsonl",
           "basic-1.jsonl",
@@ -128,7 +128,7 @@
               "--model=haiku",
               "--permission-prompt-tool=stdio",
               "--include-partial-messages",
-              "--session-id=a15665e6-96f8-407d-979c-d1c3bfc83bc9",
+              "--session-id=8a6c03a7-86cf-4e2b-9bdd-4631bfa23a96",
               "--setting-sources=project",
               "--strict-mcp-config",
               "--permission-mode=default",
@@ -166,7 +166,7 @@
               "--effort=low",
               "--model=haiku",
               "--permission-prompt-tool=stdio",
-              "--resume=a15665e6-96f8-407d-979c-d1c3bfc83bc9",
+              "--resume=8a6c03a7-86cf-4e2b-9bdd-4631bfa23a96",
               "--include-partial-messages",
               "--setting-sources=project",
               "--strict-mcp-config",
@@ -197,7 +197,7 @@
         ]
       },
       "control": {
-        "capturedOn": "2026-11-26",
+        "capturedOn": "2026-12-01",
         "files": ["control-0.jsonl", "control-1.jsonl"],
         "launches": [
           {
@@ -212,7 +212,7 @@
               "--model=haiku",
               "--permission-prompt-tool=stdio",
               "--include-partial-messages",
-              "--session-id=bccc41d2-afd3-4518-8727-dc5bfe9e933b",
+              "--session-id=163ba78d-3425-4724-82ee-5d9a153455d0",
               "--setting-sources=project",
               "--strict-mcp-config",
               "--permission-mode=default",
@@ -242,7 +242,7 @@
         ]
       },
       "background": {
-        "capturedOn": "2026-11-26",
+        "capturedOn": "2026-12-01",
         "files": ["background-0.jsonl", "background-1.jsonl"],
         "launches": [
           {
@@ -257,7 +257,7 @@
               "--model=haiku",
               "--permission-prompt-tool=stdio",
               "--include-partial-messages",
-              "--session-id=b0c2bb17-21ff-47a0-8f4a-b5e26de1e5e5",
+              "--session-id=025cd022-3bd3-4934-984b-b6e183793158",
               "--setting-sources=project",
               "--strict-mcp-config",
               "--permission-mode=default",
@@ -287,7 +287,7 @@
         ]
       },
       "spell": {
-        "capturedOn": "2026-11-26",
+        "capturedOn": "2026-12-01",
         "files": ["spell-0.jsonl", "spell-1.jsonl"],
         "launches": [
           {
@@ -302,7 +302,7 @@
               "--model=haiku",
               "--permission-prompt-tool=stdio",
               "--include-partial-messages",
-              "--session-id=37656bd3-4081-4020-a14d-b75abafbbe1e",
+              "--session-id=6fe568a2-46b1-4b53-8a38-dd32ed8cfe99",
               "--setting-sources=project",
               "--strict-mcp-config",
               "--permission-mode=default",
@@ -332,7 +332,7 @@
         ]
       },
       "idle-run": {
-        "capturedOn": "2026-11-26",
+        "capturedOn": "2026-12-01",
         "files": ["idle-run-0.jsonl", "idle-run-1.jsonl"],
         "launches": [
           {
@@ -347,7 +347,7 @@
               "--model=haiku",
               "--permission-prompt-tool=stdio",
               "--include-partial-messages",
-              "--session-id=658fa4ec-590a-4f16-822f-d02f24ec5d0b",
+              "--session-id=f5239d9c-cd55-49b0-9ea1-ded5ebf7cae6",
               "--setting-sources=project",
               "--strict-mcp-config",
               "--permission-mode=default",
@@ -377,6 +377,6 @@
         ]
       }
     },
-    "sdk": "0.3.330"
+    "sdk": "0.3.332"
   }
 }

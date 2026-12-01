@@ -104,7 +104,8 @@ for (const runtime of ['codex', 'claude'] as const) {
 
       await replay.finished();
 
-      if (scenario === 'basic') {
+      // Claude 2.1.332 answers `basic`'s usage requests from its seed, so only `idle-run` records a full reading
+      if (scenario === (runtime === 'codex' ? 'basic' : 'idle-run')) {
         const limits = events
           .filter((event) => event.type === 'usage')
           .map((event) => untimed(event.usage.account?.limits))
@@ -113,7 +114,7 @@ for (const runtime of ['codex', 'claude'] as const) {
         const expected =
           runtime === 'codex'
             ? [{ window: '7D', percent: 37, resetsAt: 1793820572 }]
-            : [{ window: '7D', percent: 91, resetsAt: 1795903200.438 }];
+            : [{ window: '7D', percent: 37, resetsAt: 1796507999.952 }];
 
         assert.deepEqual(limits[0], expected);
 
@@ -131,21 +132,23 @@ for (const runtime of ['codex', 'claude'] as const) {
 
           for (const reading of limits.slice(1))
             assert.deepEqual(seconds(reading), seconds(expected));
-
-          // only the recorded reload marks `security-review` bundled; the turn's init names `batch` instead
-          const [reloaded] = events.flatMap((event) =>
-            event.type === 'skills' && event.skills.some((s) => s.bundled)
-              ? [new Map(event.skills.map((s) => [s.name, s]))]
-              : [],
-          );
-
-          assert.ok(reloaded);
-          assert.equal(reloaded.get('security-review')?.bundled, true);
-          assert.equal(reloaded.get('simplify')?.bundled, true);
-          assert.equal(reloaded.get('batch')?.bundled, undefined);
-          assert.equal(reloaded.get('compact')?.builtin, true);
-          assert.equal(reloaded.get('compact')?.bundled, undefined);
         }
+      }
+
+      if (runtime === 'claude' && scenario === 'basic') {
+        // only the recorded reload marks `security-review` bundled; the turn's init names `batch` instead
+        const [reloaded] = events.flatMap((event) =>
+          event.type === 'skills' && event.skills.some((s) => s.bundled)
+            ? [new Map(event.skills.map((s) => [s.name, s]))]
+            : [],
+        );
+
+        assert.ok(reloaded);
+        assert.equal(reloaded.get('security-review')?.bundled, true);
+        assert.equal(reloaded.get('simplify')?.bundled, true);
+        assert.equal(reloaded.get('batch')?.bundled, undefined);
+        assert.equal(reloaded.get('compact')?.builtin, true);
+        assert.equal(reloaded.get('compact')?.bundled, undefined);
       }
 
       if (runtime === 'codex') {

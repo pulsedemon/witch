@@ -9,6 +9,7 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { AbortError, query } from '@anthropic-ai/claude-agent-sdk';
 import type {
+  HookCallbackMatcher,
   Query,
   SDKMessage,
   SDKSystemMessage,
@@ -248,6 +249,20 @@ class ClaudeSession implements AgentSession {
 
     this.requests = new ClaudeRequests(options, () => this.closed);
 
+    // a task subagent's hooks carry its task id and its run's effort; a post-tool hook would keep tools from detaching
+    const reportEffort: HookCallbackMatcher[] = [
+      {
+        hooks: [
+          async ({ agent_id, effort }) => {
+            if (agent_id && effort)
+              this.projection.effort(agent_id, effort.level);
+
+            return {};
+          },
+        ],
+      },
+    ];
+
     this.query = query({
       prompt: this.input,
       options: {
@@ -276,7 +291,13 @@ class ClaudeSession implements AgentSession {
           : {}),
         systemPrompt: { type: 'preset', preset: 'claude_code' },
         includePartialMessages: true,
-        hooks: options.automaticCompaction ? this.context.hooks : undefined,
+        hooks: options.answer
+          ? undefined
+          : {
+              ...(options.automaticCompaction && this.context.hooks),
+              PreToolUse: reportEffort,
+              SubagentStop: reportEffort,
+            },
         // a familiar's last message is its report, which the sidebar and transcript show
         forwardSubagentText: true,
         env: {
