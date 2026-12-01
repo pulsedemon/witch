@@ -6,7 +6,7 @@ import type { GitHubReviews } from '../../../src/core/review/github-reviews.js';
 import type {
   ReviewBatch,
   ReviewResult,
-} from '../../../src/core/review/copilot-reviews.js';
+} from '../../../src/core/review/feedback-receipts.js';
 import { callControl } from '../../../src/persistence/control.js';
 import { answerInstruction } from '../../../src/core/coordination/peer-requests.js';
 import { TurnGate } from '../../fixtures/agent.js';
@@ -16,7 +16,7 @@ import {
   record,
   reply,
   setup,
-} from '../../fixtures/copilot-reviews.js';
+} from '../../fixtures/feedback-reviews.js';
 import { reviewSource } from '../../fixtures/github-reviews.js';
 import { until, within } from '../../fixtures/within.js';
 
@@ -34,8 +34,8 @@ test('a missing result after restart stays blocked until a user prompt reconcile
   await x.c.close({ restart: true });
   const reopened = await x.f.start('A', { conversation: id });
   reopened.coordination.updateRepository(x.repository);
-  reopened.coordinator.copilot.updateRepository(x.repository);
-  await reopened.coordinator.copilot.observe(structuredClone(x.source));
+  reopened.coordinator.feedback.updateRepository(x.repository);
+  await reopened.coordinator.feedback.observe(structuredClone(x.source));
   const blocked = (await record(x.f, reopened)).copilotReviews![0]!;
   assert.equal(blocked.batch!.id, oldBatch.id);
   assert.ok(blocked.items.every(({ status }) => status === 'blocked'));
@@ -69,9 +69,9 @@ for (const change of ['edit', 'addition']) {
   test(`a ${change} observed during ownership validation cannot enter an older feedback packet`, async (t) => {
     const x = await setup(t);
     const settled = Promise.withResolvers<boolean>();
-    const run = x.c.copilot.run.bind(x.c.copilot);
+    const run = x.c.feedback.run.bind(x.c.feedback);
 
-    vi.spyOn(x.c.copilot, 'run').mockImplementationOnce(async () => {
+    vi.spyOn(x.c.feedback, 'run').mockImplementationOnce(async () => {
       const result = await run();
       settled.resolve(result);
 
@@ -123,7 +123,7 @@ for (const change of ['edit', 'addition']) {
     let admitted: ReviewBatch | undefined;
 
     autoReply(x.f, x.a, x.source, () => {
-      admitted = x.c.copilot.context()!.state.batch;
+      admitted = x.c.feedback.context()!.state.batch;
 
       return true;
     });
@@ -194,15 +194,15 @@ for (const outcome of ['handled', 'uncertain']) {
     };
 
     x.a.coordination.updateRepository(repository);
-    x.c.copilot.updateRepository(repository);
-    await x.c.copilot.observe(other);
+    x.c.feedback.updateRepository(repository);
+    await x.c.feedback.observe(other);
     hold();
     await x.c.send('work on this second PR');
     await git('-C', x.cwd, 'symbolic-ref', 'HEAD', 'refs/heads/feat/reviews');
     x.a.coordination.updateRepository(x.repository);
-    x.c.copilot.updateRepository(x.repository);
+    x.c.feedback.updateRepository(x.repository);
     await x.observe();
-    assert.equal(x.c.copilot.ready(), false);
+    assert.equal(x.c.feedback.ready(), false);
     assert.equal(x.reviews().length, 1);
 
     const restored = (await record(x.f, x.a)).copilotReviews!.find(
@@ -212,17 +212,17 @@ for (const outcome of ['handled', 'uncertain']) {
     assert.deepEqual(restored.items, original.items);
 
     assert.equal(
-      x.c.copilot.context()!.state.pullRequest.url,
+      x.c.feedback.context()!.state.pullRequest.url,
       x.source.pullRequest.url,
     );
 
-    assert.equal(x.c.copilot.context()!.state.batch?.id, original.batch?.id);
+    assert.equal(x.c.feedback.context()!.state.batch?.id, original.batch?.id);
     const id = x.c.snapshot.conversation!.id;
     await x.c.close({ restart: true });
     const reopened = await x.f.start('A', { conversation: id });
     reopened.coordination.updateRepository(x.repository);
-    reopened.coordinator.copilot.updateRepository(x.repository);
-    await reopened.coordinator.copilot.observe(structuredClone(x.source));
+    reopened.coordinator.feedback.updateRepository(x.repository);
+    await reopened.coordinator.feedback.observe(structuredClone(x.source));
     const history = (await record(x.f, reopened)).copilotReviews!;
 
     assert.deepEqual(
@@ -246,7 +246,7 @@ test('absent feedback retains pending history without entering a packet until it
   let admitted: ReviewBatch | undefined;
 
   autoReply(x.f, x.a, x.source, () => {
-    admitted = x.c.copilot.context()!.state.batch;
+    admitted = x.c.feedback.context()!.state.batch;
 
     return true;
   });
@@ -268,9 +268,9 @@ test('absent feedback retains pending history without entering a packet until it
   );
 
   assert.equal(x.reviews().length, 1);
-  assert.equal(x.c.copilot.ready(), false);
+  assert.equal(x.c.feedback.ready(), false);
 
-  const absent = x.c.copilot
+  const absent = x.c.feedback
     .context()!
     .state.items.find(({ id }) => id === 'review-1')!;
 
@@ -371,7 +371,7 @@ test('review turns on a second PR settle its own receipts without changing the f
   };
 
   x.a.coordination.updateRepository(repository);
-  x.c.copilot.updateRepository(repository);
+  x.c.feedback.updateRepository(repository);
   await x.observe();
 
   await until(
@@ -409,9 +409,9 @@ test('review turns on a second PR settle its own receipts without changing the f
   Object.assign(x.source, first);
   await git('-C', x.cwd, 'symbolic-ref', 'HEAD', 'refs/heads/feat/reviews');
   x.a.coordination.updateRepository(x.repository);
-  x.c.copilot.updateRepository(x.repository);
+  x.c.feedback.updateRepository(x.repository);
   await x.observe();
-  assert.equal(x.c.copilot.ready(), false);
+  assert.equal(x.c.feedback.ready(), false);
   assert.equal(x.reviews().length, 2);
 });
 
@@ -438,7 +438,7 @@ for (const revoke of ['branch', 'CLOSED', 'MERGED'] as const) {
     if (revoke === 'branch') {
       await git('-C', x.cwd, 'symbolic-ref', 'HEAD', 'refs/heads/other-work');
 
-      x.c.copilot.updateRepository({
+      x.c.feedback.updateRepository({
         ...x.repository,
         branch: 'other-work',
         pullRequest: undefined,
@@ -473,7 +473,7 @@ for (const revoke of ['branch', 'CLOSED', 'MERGED'] as const) {
 
     assert.equal(
       x.a.a.inputs.filter(({ prompt }) =>
-        prompt.startsWith('Witch started this turn to handle Copilot'),
+        prompt.startsWith('Witch started this turn to handle review feedback'),
       ).length,
       1,
     );
@@ -524,14 +524,14 @@ test('ordinary prompts show present review counts only while the PR is bound', a
 
   await git('-C', x.cwd, 'symbolic-ref', 'HEAD', 'refs/heads/other-work');
 
-  x.c.copilot.updateRepository({
+  x.c.feedback.updateRepository({
     ...x.repository,
     branch: 'other-work',
     pullRequest: undefined,
   });
 
   await x.c.send('other branch status');
-  assert.ok(!x.a.a.inputs.at(-1)!.context?.includes('Copilot review watch:'));
+  assert.ok(!x.a.a.inputs.at(-1)!.context?.includes('Review watch:'));
 });
 
 test('a head GitHub never asks Copilot to review reports that no review is pending until one arrives', async (t) => {
@@ -545,7 +545,7 @@ test('a head GitHub never asks Copilot to review reports that no review is pendi
     x.c.snapshot.items.filter(({ text }) => text.includes(missing)).length;
 
   await x.observe();
-  assert.equal(x.c.copilot.context()!.unrequested, false);
+  assert.equal(x.c.feedback.context()!.unrequested, false);
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000);
 
   t.onTestFinished(() => {
@@ -554,15 +554,15 @@ test('a head GitHub never asks Copilot to review reports that no review is pendi
 
   x.source.draft = true;
   await x.observe();
-  assert.equal(x.c.copilot.context()!.unrequested, false);
+  assert.equal(x.c.feedback.context()!.unrequested, false);
   x.source.draft = false;
   const rules = x.source.copilotRules;
   x.source.copilotRules = [];
   await x.observe();
-  assert.equal(x.c.copilot.context()!.unrequested, false);
+  assert.equal(x.c.feedback.context()!.unrequested, false);
   x.source.copilotRules = rules;
   await x.observe();
-  assert.equal(x.c.copilot.context()!.unrequested, true);
+  assert.equal(x.c.feedback.context()!.unrequested, true);
   assert.equal(noticed(), 1);
   await x.c.send('unreviewed status');
 
@@ -576,7 +576,7 @@ test('a head GitHub never asks Copilot to review reports that no review is pendi
 
   x.source.reviews = review;
   assert.equal(await x.observe(), true);
-  assert.equal(x.c.copilot.context()!.unrequested, false);
+  assert.equal(x.c.feedback.context()!.unrequested, false);
   assert.equal(noticed(), 1);
 });
 

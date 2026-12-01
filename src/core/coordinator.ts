@@ -3,7 +3,7 @@ import { RuntimeSwitch } from './runtime-switch.js';
 import { SessionLink, type LinkJobs } from './session-link.js';
 import { TurnRunner } from './turn-runner.js';
 import { PromptDelivery } from './prompt-delivery.js';
-import { CopilotReviewController } from './review/copilot-review-controller.js';
+import { FeedbackController } from './review/feedback-controller.js';
 import { PullRequestRepair } from './repository/pr-repair.js';
 import { Compaction } from './compaction.js';
 import { Attachments, imagePaste, unnumbered } from './attachments.js';
@@ -115,7 +115,7 @@ export class Coordinator {
     changed: () => this.delivery.drainAfter(),
     notice: (text) => this.notice(text, { save: false }),
   });
-  readonly copilot = new CopilotReviewController({
+  readonly feedback = new FeedbackController({
     record: () => this.record,
     coordination: () => this.coordination,
     ready: () =>
@@ -128,7 +128,7 @@ export class Coordinator {
       if (!this.closed && this.record) this.notice(text);
     },
     changed: () => this.delivery.drainAfter(),
-    run: (batch) => this.turns.reviewCopilot(batch),
+    run: (batch) => this.turns.handleFeedback(batch),
     interrupt: () => this.stopCurrent(),
   });
   readonly repair = new PullRequestRepair({
@@ -280,7 +280,7 @@ export class Coordinator {
       this.link,
       this.compaction,
       this.accountUsage,
-      this.copilot,
+      this.feedback,
       coordination,
     );
 
@@ -309,7 +309,7 @@ export class Coordinator {
       this.runtimes,
       this.compaction,
       this.pauses,
-      this.copilot,
+      this.feedback,
       this.repair,
       coordination,
     );
@@ -328,7 +328,7 @@ export class Coordinator {
 
     coordination?.subscribe(() => {
       this.pauses.apply();
-      this.copilot.checkBinding();
+      this.feedback.checkBinding();
       this.repair.checkBinding();
 
       if (!this.snapshot.queue.length) this.delivery.drainAfter();
@@ -447,7 +447,7 @@ export class Coordinator {
       this.files = files;
       this.record = files.record;
       this.delivery.automaticHeld = false;
-      this.copilot.activate();
+      this.feedback.activate();
       this.repair.resume();
       this.workspace = workspace;
 
@@ -981,7 +981,7 @@ export class Coordinator {
 
     this.closed = true;
     this.pauses.close();
-    this.copilot.close();
+    this.feedback.close();
     const stop = { ...options, deadline: stopDeadline() };
     this.coordination?.attach(undefined);
     const quiescing = this.coordination?.quiesce();

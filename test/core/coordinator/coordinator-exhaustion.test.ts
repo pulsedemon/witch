@@ -17,7 +17,7 @@ import { passThrough } from '../../fixtures/git.js';
 import { png } from '../../fixtures/png.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { until, within } from '../../fixtures/within.js';
-import { setup } from '../../fixtures/copilot-reviews.js';
+import { setup } from '../../fixtures/feedback-reviews.js';
 import { notices } from '../../fixtures/coordinator.js';
 import {
   continuation,
@@ -1054,11 +1054,11 @@ test('an exhausted answer turn does not switch', async (t) => {
   assert.equal(owner.b.sessions.length, 0);
 });
 
-test('an exhausted Copilot review turn does not switch', async (t) => {
+test('an exhausted review-feedback turn does not switch', async (t) => {
   const { a: client, source } = await setup(t);
   const { coordinator, a, b } = client;
   a.exhaust = () => true;
-  await coordinator.copilot.observe(structuredClone(source));
+  await coordinator.feedback.observe(structuredClone(source));
 
   await until(
     'the review turn',

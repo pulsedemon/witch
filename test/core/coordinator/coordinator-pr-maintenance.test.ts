@@ -12,7 +12,7 @@ import { unitCoordinationFixture } from '../../fixtures/coordination.js';
 import { git } from '../../fixtures/git.js';
 import { withGh } from '../../fixtures/merged.js';
 import { notices } from '../../fixtures/coordinator.js';
-import { record } from '../../fixtures/copilot-reviews.js';
+import { record } from '../../fixtures/feedback-reviews.js';
 import { pullRequest, repositoryRead } from '../../fixtures/repository.js';
 import { until } from '../../fixtures/within.js';
 

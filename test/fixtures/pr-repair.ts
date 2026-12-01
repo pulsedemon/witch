@@ -5,7 +5,7 @@ import { orderedCleanup } from './cleanup.js';
 import { notices } from './coordinator.js';
 import { git, unitCoordinationFixture } from './coordination.js';
 import { until } from './within.js';
-import { record as savedRecord } from './copilot-reviews.js';
+import { record as savedRecord } from './feedback-reviews.js';
 import {
   pullRequest as openPullRequest,
   repositoryRead,

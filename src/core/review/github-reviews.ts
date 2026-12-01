@@ -20,6 +20,7 @@ const comment = z.object({
   body: z.string(),
   url: z.string(),
   author: actor.nullable(),
+  authorAssociation: z.string(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -31,6 +32,8 @@ const review = comment.omit({ createdAt: true, updatedAt: true }).extend({
 });
 
 const reviewComment = comment.extend({
+  /** GitHub can return the viewer's comments on a pending review, which are drafts. */
+  state: z.enum(['PENDING', 'SUBMITTED']),
   pullRequestReview: z.object({ id: z.string() }).nullable(),
 });
 
@@ -95,6 +98,28 @@ export function isCopilot(
   );
 }
 
+/** anyone can comment on a public repository, so only installed apps and people with access start review turns. */
+export function trusted({
+  author,
+  authorAssociation,
+}: {
+  author: z.infer<typeof actor> | null;
+  authorAssociation: string;
+}): boolean {
+  return (
+    author?.__typename === 'Bot' ||
+    ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(authorAssociation)
+  );
+}
+
+/** the signed-in user, who posts Witch's responses as well as their own findings. */
+export function isViewer(
+  author: z.infer<typeof actor> | null,
+  viewer: string,
+): boolean {
+  return author?.__typename === 'User' && author.login === viewer;
+}
+
 /** the check run Copilot's review runs as; it spells its bot login too, but GitHub could rename either alone. */
 const copilotCheck = 'copilot-pull-request-reviewer';
 
@@ -109,15 +134,15 @@ export function copilotRequested(source: GitHubReviews): boolean {
 }
 
 const commentFields =
-  'id body url author { __typename login } createdAt updatedAt';
+  'id body url author { __typename login } authorAssociation createdAt updatedAt';
 
-const reviewCommentFields = `${commentFields} pullRequestReview { id }`;
+const reviewCommentFields = `${commentFields} state pullRequestReview { id }`;
 
 const threadFields = `id isResolved isOutdated path line
   comments(first:100) { nodes { ${reviewCommentFields} } pageInfo { hasNextPage endCursor } }`;
 
 const reviewFields =
-  'id body url author { __typename login } state submittedAt commit { oid }';
+  'id body url author { __typename login } authorAssociation state submittedAt commit { oid }';
 
 const requestedFields =
   'requestedReviewer { __typename ... on Bot { login } ... on User { login } }';

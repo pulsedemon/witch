@@ -14,7 +14,7 @@ import { watchMerges } from './core/repository/merge-watch.js';
 import { watchConflicts } from './core/repository/pr-repair.js';
 import { RepositoryWatch } from './core/repository/repository.js';
 import { WorkTreeChanges } from './core/repository/work-tree-changes.js';
-import { watchCopilotReviews } from './core/review/copilot-review-watch.js';
+import { watchFeedback } from './core/review/feedback-watch.js';
 import { keepAwake } from './core/jobs/wake.js';
 import { Memory, memoryRepository } from './memory/memory.js';
 import { instanceDirectory } from './persistence/instance.js';
@@ -205,13 +205,7 @@ export async function runWitch(
   );
 
   coordination.updateRepository(repository.snapshot);
-
-  const stopCopilot = watchCopilotReviews(
-    repository,
-    coordinator,
-    process.cwd(),
-  );
-
+  const stopFeedback = watchFeedback(repository, coordinator, process.cwd());
   const stopMerges = watchMerges(repository, coordinator, install);
   const stopConflicts = watchConflicts(repository, coordinator);
   const screen = new Screen(process.stdout);
@@ -312,7 +306,7 @@ export async function runWitch(
   await application.waitUntilExit();
   stopMerges();
   stopConflicts();
-  stopCopilot();
+  stopFeedback();
   stopCoordinationRepository();
   repository.close();
   changes.close();

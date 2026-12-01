@@ -314,7 +314,7 @@ test('a solo PR suggestion binds only after the requested claim promotion', asyn
 
   assert.match(
     context.instructions,
-    /Promote its suggestion to an active claim for Copilot watching/,
+    /Promote its suggestion to an active claim for review watching/,
   );
 
   assert.equal(

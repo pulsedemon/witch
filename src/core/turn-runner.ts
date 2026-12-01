@@ -13,11 +13,11 @@ import {
   type ClaimPolicyWatch,
 } from './coordination/coordination-policy.js';
 import type { CoordinationSnapshot } from './coordination/coordination-state.js';
-import type { CopilotReviewController } from './review/copilot-review-controller.js';
+import type { FeedbackController } from './review/feedback-controller.js';
 import {
   reviewInstruction,
   type ReviewBatch,
-} from './review/copilot-reviews.js';
+} from './review/feedback-receipts.js';
 import {
   answerInstruction,
   answerNotice,
@@ -86,7 +86,7 @@ function turnNotice(
   if (requests) return answerNotice(requests);
 
   if (review)
-    return `Handling ${review.items.length} Copilot findings on #${review.pullRequest.number}.`;
+    return `Handling ${review.items.length} review findings on #${review.pullRequest.number}.`;
 
   if (repair) {
     if (repair.failed)
@@ -157,12 +157,12 @@ export class TurnRunner {
     private readonly link: SessionLink,
     private readonly compaction: Compaction,
     private readonly usage: AccountUsage,
-    private readonly copilot: CopilotReviewController,
+    private readonly feedback: FeedbackController,
     private readonly coordination?: SessionCoordination,
   ) {}
 
   /** a turn that never delivered its input returns its batch unsent, so the batch waits for a later attempt. */
-  async reviewCopilot(batch: ReviewBatch): Promise<TurnResult | undefined> {
+  async handleFeedback(batch: ReviewBatch): Promise<TurnResult | undefined> {
     let result: TurnResult | undefined;
     let delivered = false;
     this.host.publish({ reviewing: true });
@@ -386,7 +386,7 @@ export class TurnRunner {
           // a conflict repair's instruction carries it, and this context denies authorization to act on it
           conflict: repair && !repair.failed ? undefined : this.host.conflict(),
           usage: this.usage.context(this.host.snapshot().agents),
-          reviewWatch: this.copilot.context(),
+          reviewWatch: this.feedback.context(),
         });
 
       let input = await context();

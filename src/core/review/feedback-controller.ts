@@ -7,12 +7,15 @@ import { errorMessage } from '../../errors.js';
 import type { TurnResult } from '../../agents/types.js';
 import { readJson } from '../../persistence/json.js';
 import {
+  admit,
   blockReviewBatch,
   observeReviews,
+  open,
   reconcileReviews,
+  retireResolved,
   reviewResultSchema,
-} from './copilot-reviews.js';
-import type { CopilotReviewState, ReviewBatch } from './copilot-reviews.js';
+} from './feedback-receipts.js';
+import type { FeedbackState, ReviewBatch } from './feedback-receipts.js';
 import {
   copilotChecks,
   copilotRequested,
@@ -28,7 +31,7 @@ import { bindingChanged, revoke } from '../repository/review-ownership.js';
 import type { ConversationRecord } from '../state.js';
 
 export interface ReviewWatch {
-  state: CopilotReviewState;
+  state: FeedbackState;
   /** GitHub hasn't asked Copilot to review the open head a minute after Witch first saw it. */
   unrequested: boolean;
 }
@@ -51,7 +54,7 @@ interface ReviewHost {
   interrupt(): Promise<void>;
 }
 
-export class CopilotReviewController {
+export class FeedbackController {
   private repository?: Repository;
   private source?: GitHubReviews;
   private sourceOwner?: string;
@@ -106,7 +109,7 @@ export class CopilotReviewController {
 
       revoke(
         this.host,
-        'Copilot review handling stopped because its branch or task ownership changed.',
+        'Review handling stopped because its branch or task ownership changed.',
       );
     }
   }
@@ -144,10 +147,7 @@ export class CopilotReviewController {
     );
   }
 
-  private setState(
-    record: ConversationRecord,
-    state: CopilotReviewState,
-  ): void {
+  private setState(record: ConversationRecord, state: FeedbackState): void {
     const history = (record.copilotReviews ??= []);
 
     const index = history.findIndex(
@@ -159,10 +159,10 @@ export class CopilotReviewController {
   }
 
   private async recover(
-    state: CopilotReviewState,
+    state: FeedbackState,
     source: GitHubReviews,
     cwd: string,
-  ): Promise<CopilotReviewState> {
+  ): Promise<FeedbackState> {
     const batch = state.batch;
 
     if (!batch || this.executing?.id === batch.id) return state;
@@ -228,7 +228,7 @@ export class CopilotReviewController {
           this.unmatched = source.pullRequest.url;
 
           this.host.notice(
-            `Copilot review watching for #${source.pullRequest.number} needs a matching task claim before it can handle feedback.`,
+            `Review watching for #${source.pullRequest.number} needs a matching task claim before it can handle feedback.`,
           );
         }
 
@@ -247,7 +247,7 @@ export class CopilotReviewController {
       );
 
       state.claim = bound.claim.id;
-      state = await this.recover(state, source, record.cwd);
+      state = retireResolved(await this.recover(state, source, record.cwd));
 
       if (!this.matches(record, source)) return false;
 
@@ -259,7 +259,7 @@ export class CopilotReviewController {
       this.host.changed();
 
       return state.items.some(
-        ({ present, status }) => present && status !== 'handled',
+        (item) => open(item) && item.status !== 'handled',
       );
     });
   }
@@ -289,7 +289,7 @@ export class CopilotReviewController {
       );
   }
 
-  private unrequested(state: CopilotReviewState): boolean {
+  private unrequested(state: FeedbackState): boolean {
     return (
       !!this.head?.unrequested &&
       this.head.url === state.pullRequest.url &&
@@ -303,7 +303,7 @@ export class CopilotReviewController {
     return state && { state, unrequested: this.unrequested(state) };
   }
 
-  private current(): CopilotReviewState | undefined {
+  private current(): FeedbackState | undefined {
     if (this.abort.signal.aborted) return;
 
     const record = this.host.record();
@@ -340,7 +340,7 @@ export class CopilotReviewController {
       (!state.batch || (!state.batch.verifying && retry)) &&
       state.items.some(
         (item) =>
-          item.present &&
+          open(item) &&
           (item.status === 'pending' ||
             (retry &&
               state.batch?.items.some(
@@ -350,7 +350,7 @@ export class CopilotReviewController {
     );
   }
 
-  private resetBatch(state: CopilotReviewState): void {
+  private resetBatch(state: FeedbackState): void {
     for (const item of state.items)
       if (
         state.batch?.items.some(
@@ -417,7 +417,7 @@ export class CopilotReviewController {
         if (state.batch) return;
 
         const items = state.items.filter(
-          ({ present, status }) => present && status === 'pending',
+          (item) => open(item) && item.status === 'pending',
         );
 
         if (!items.length) return;
@@ -429,9 +429,9 @@ export class CopilotReviewController {
           claim: state.claim!,
           owner: record.id,
           pullRequest: fresh.pullRequest,
-          items: items.map(({ id, version }) => ({ id, version })),
-          packet: join(tmpdir(), `copilot-review-${id}.json`),
-          result: join(tmpdir(), `copilot-review-${id}-result.json`),
+          items: admit(state, items),
+          packet: join(tmpdir(), `review-feedback-${id}.json`),
+          result: join(tmpdir(), `review-feedback-${id}-result.json`),
         };
 
         await writeFile(
@@ -496,7 +496,7 @@ export class CopilotReviewController {
           after,
         );
 
-        state = await this.recover(state, after, record.cwd);
+        state = retireResolved(await this.recover(state, after, record.cwd));
 
         if (
           result?.status !== 'completed' &&
@@ -533,7 +533,7 @@ export class CopilotReviewController {
           await this.host.save();
 
           this.host.notice(
-            `Copilot review handling could not continue: ${errorMessage(error)}`,
+            `Review handling could not continue: ${errorMessage(error)}`,
           );
         });
       }
@@ -549,7 +549,7 @@ export class CopilotReviewController {
 
     if (!state) return;
 
-    const items = state.items.filter(({ present }) => present);
+    const items = state.items.filter(open);
     const handled = items.filter(({ status }) => status === 'handled').length;
     const blocked = items.filter(({ status }) => status === 'blocked');
     const pending = items.length - handled - blocked.length;
@@ -583,8 +583,8 @@ export class CopilotReviewController {
 
     this.host.notice(
       state.pullRequest.state !== 'OPEN'
-        ? `Copilot review watching stopped: #${state.pullRequest.number} is ${state.pullRequest.state.toLowerCase()}.`
-        : `Watching Copilot on #${state.pullRequest.number}: ${handled} handled, ${pending} pending, ${blocked.length} blocked.${
+        ? `Review watching stopped: #${state.pullRequest.number} is ${state.pullRequest.state.toLowerCase()}.`
+        : `Watching reviews on #${state.pullRequest.number}: ${handled} handled, ${pending} pending, ${blocked.length} blocked.${
             reasons.length ? ` ${reasons.join(' ')}` : ''
           }`,
     );

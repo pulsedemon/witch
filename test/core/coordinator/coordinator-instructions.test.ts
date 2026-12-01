@@ -404,7 +404,7 @@ test("the fixed instructions keep the checkout on an open pull request's branch"
 
     assert.match(
       rule,
-      /Witch handles Copilot's review feedback, conflicts and failed checks for a pull request you still claim only while its branch is checked out\./,
+      /Witch handles review feedback, conflicts and failed checks for a pull request you still claim only while its branch is checked out\./,
     );
 
     assert.match(
