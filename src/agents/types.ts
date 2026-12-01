@@ -16,6 +16,8 @@ export interface Model {
   id: string;
   label: string;
   efforts: string[];
+  /** the concrete model an alias row runs. */
+  resolved?: string;
   contextWindows?: { default: number; maximum: number };
 }
 
