@@ -53,6 +53,7 @@ Agent control (use the prefix supplied in the current Witch context):
   --of <runtime>:<model>    the runtime and model whose work a review checks
   --named <runtime>:<model> a model the user or agent named, which runs as named, or a family, at its newest
   --tier <tier>       strong, standard or cheap: the capability tier for work that names no model
+  --sit-out <runtime> leave a runtime out of a review route; repeatable
   --json              print the control result as JSON
 
 Delegated tasks (use the familiar prefix supplied in the current Witch context):

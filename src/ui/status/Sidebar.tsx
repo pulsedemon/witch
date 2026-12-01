@@ -5,6 +5,7 @@ import type { BackgroundCommand } from '../../agents/types.js';
 import type { TimedSubagent } from '../../core/snapshot.js';
 import { familiarTitle } from '../../core/familiars.js';
 import type { ModelChoice } from '../../core/runtime/models.js';
+import { taskActivity } from '../../core/coordination/coordination-state.js';
 import type { CoordinationSnapshot } from '../../core/coordination/coordination-state.js';
 import type { PentacleActivity } from '../../core/pentacle-activity.js';
 import { elapsed } from './elapsed.js';
@@ -62,7 +63,7 @@ function lineage(
   return lines;
 }
 
-/** peer sessions precede local work without taking its last heading and count rows or the space of the pentacle and usage block. */
+/** peer sessions precede local work without taking its last heading and `+N MORE` rows or the space of the pentacle and usage block. */
 export function Sidebar({
   height,
   activity,
@@ -123,6 +124,12 @@ export function Sidebar({
   });
 
   const running = familiars.length > 0;
+
+  const total = taskActivity({
+    subagents,
+    backgroundCommands: brews,
+  }).familiars;
+
   const usage = usageText.length > 0;
 
   useEffect(() => {
@@ -136,7 +143,7 @@ export function Sidebar({
   const lines = useMemo(() => pentacle(angle, columns, rows), [angle]);
   const below = rows + (usage ? 1 + usageText.length : 0);
 
-  // brews take the rows above the pentacle first, less a running familiar's heading and count
+  // brews take the rows above the pentacle first, less the familiars' heading and `+N MORE` rows
   const peerRoom = Math.min(
     8,
     Math.max(0, height - below) - (brews.length ? 2 : 0) - (running ? 2 : 0),
@@ -218,7 +225,7 @@ export function Sidebar({
         )}
         {running && room > 0 && (
           <>
-            <Text color={accent}>FAMILIARS</Text>
+            <Text color={accent}>FAMILIARS [{total}]</Text>
             {hidden > 0 && <Text dimColor>+{hidden} MORE</Text>}
             {shown.map(({ subagent, depth, identity }) => (
               <Box key={subagent.id} flexDirection="column">

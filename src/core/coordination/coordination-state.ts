@@ -121,6 +121,7 @@ export const coordinationActionSchema = z.discriminatedUnion('kind', [
     of: choiceSchema.optional(),
     named: choiceSchema.optional(),
     tier: tier.optional(),
+    sitOut: z.array(z.string().min(1)).min(1).optional(),
   }),
 ]);
 

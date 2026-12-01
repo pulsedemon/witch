@@ -390,7 +390,17 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     rule,
-    /every route of your latest routing has a matching completed report for the draft being reviewed and every earlier failure was a confirmed usage refusal on a route superseded by that routing/,
+    /add --sit-out <runtime> to the route for each runtime whose reviewers ran in the previous round and reported no blocking findings while another runtime's reviewers reported some, and for each runtime with a current report: a completed report made after the draft's last edit, from a route it was given, with matching runtime and model/,
+  );
+
+  assert.match(
+    rule,
+    /Run another round while the completion rule below fails for the current draft/,
+  );
+
+  assert.match(
+    rule,
+    /every route of your latest routing has a matching completed report for the draft being reviewed, each runtime that routing reports as sitting out has a current report, and every earlier failure was a confirmed usage refusal on a route superseded by that routing/,
   );
 
   assert.match(

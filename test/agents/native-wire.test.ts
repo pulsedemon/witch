@@ -358,7 +358,7 @@ for (const flag of ['--session-id', '--resume'])
     );
   });
 
-test('a connection waits for the reply to its skill reload, not another success', async () => {
+test('a connection waits for the reply to its skill reload, not another success, and for the session to apply it', async () => {
   const frames: { direction: 'client' | 'server'; message: unknown }[] = [
     {
       direction: 'client',
@@ -375,9 +375,14 @@ test('a connection waits for the reply to its skill reload, not another success'
   ];
 
   const session = { close: async () => {} } as AgentSession;
+  let emit: SessionOptions['onEvent'] = () => {};
 
   const adapter = {
-    connect: async () => session,
+    connect: async (options: SessionOptions) => {
+      emit = options.onEvent;
+
+      return session;
+    },
   } as unknown as AgentAdapter;
 
   requireReloadReplyOnConnect(adapter, [
@@ -387,7 +392,7 @@ test('a connection waits for the reply to its skill reload, not another success'
   let connected = false;
 
   const connecting = adapter
-    .connect({} as SessionOptions)
+    .connect({ onEvent: () => {} } as unknown as SessionOptions)
     .then(() => (connected = true));
 
   await delay(200);
@@ -398,7 +403,15 @@ test('a connection waits for the reply to its skill reload, not another success'
     message: { response: { subtype: 'success', request_id: 'reload' } },
   });
 
-  await within(connecting, 2000, 'reload reply');
+  await delay(200);
+  assert.equal(connected, false);
+
+  emit({
+    type: 'skills',
+    skills: [{ name: 'security-review', description: '', bundled: true }],
+  });
+
+  await within(connecting, 2000, 'applied reload');
 });
 
 test('closing replay with a missing client request fails instead of accepting a partial recording', async () => {
