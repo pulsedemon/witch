@@ -3,15 +3,23 @@ import { object } from './config.js';
 import { completedTurn, itemTitle, turnId, untooled } from './items.js';
 import { castSkills } from './spells.js';
 import { mergeCasts } from '../familiar-report.js';
+import { withEffort } from '../familiar-requests.js';
 import type { Notification } from './commands.js';
 import type { JsonRpc } from './json-rpc.js';
 import type { SessionOptions, Subagent } from '../types.js';
 
+const spawnSource = z.object({
+  subAgent: z.object({
+    thread_spawn: z.object({ agent_path: z.string().nullish() }),
+  }),
+});
+
 export class CodexFamiliars {
   private readonly subagents = new Map<string, Subagent>();
+  /** each settings notification stores a new `settings` object, so a read can tell one arrived during it even when the values repeat. */
   private readonly subagentModels = new Map<
     string,
-    { configured?: string; rerouted?: string }
+    { settings?: { configured?: string; effort?: string }; rerouted?: string }
   >();
 
   constructor(
@@ -61,13 +69,19 @@ export class CodexFamiliars {
     const { params, item } = message;
 
     if (subagent && message.method === 'thread/settings/updated') {
-      const configured = z
-        .string()
-        .parse(object.parse(params.threadSettings).model);
+      const settings = object.parse(params.threadSettings);
+      const configured = z.string().parse(settings.model);
+      const effort = z.string().nullish().parse(settings.effort) ?? undefined;
+      const { rerouted } = this.subagentModels.get(threadId) ?? {};
 
-      const identity = { ...this.subagentModels.get(threadId), configured };
-      this.subagentModels.set(threadId, identity);
-      this.subagent({ ...subagent, model: identity.rerouted ?? configured });
+      this.subagentModels.set(threadId, {
+        settings: { configured, effort },
+        rerouted,
+      });
+
+      this.subagent(
+        withEffort({ ...subagent, model: rerouted ?? configured }, effort),
+      );
 
       return;
     }
@@ -125,8 +139,9 @@ export class CodexFamiliars {
       };
 
       const run = turnId.safeParse(message.params).data?.turn.id;
-      const configured = this.subagentModels.get(threadId)?.configured;
-      this.subagentModels.set(threadId, { configured });
+      const settings = this.subagentModels.get(threadId)?.settings;
+      const { configured, effort } = settings ?? {};
+      this.subagentModels.set(threadId, { settings });
 
       this.subagent({
         id,
@@ -135,6 +150,7 @@ export class CodexFamiliars {
         kind,
         runtime: 'codex',
         ...(configured ? { model: configured } : {}),
+        ...(effort ? { effort } : {}),
         status: 'running',
         ...(run ? { run } : {}),
       });
@@ -171,36 +187,50 @@ export class CodexFamiliars {
             parentThreadId: z.string().nullable(),
             agentRole: z.string().nullable(),
             model: z.string().nullish(),
-            source: z.object({
-              subAgent: z.object({
-                thread_spawn: z.object({ agent_path: z.string() }),
-              }),
-            }),
+            reasoningEffort: z.string().nullish(),
+            source: z.unknown(),
           }),
         })
         .parse(await this.rpc.request('thread/read', { threadId }));
 
-      const current = this.subagents.get(threadId);
+      const current = this.subagents.get(threadId)!;
 
-      if (this.closing() || !current || current.run !== run) return;
+      if (this.closing() || current.run !== run) return;
 
-      // settings and reroutes received during the read supersede its model snapshot
+      const latest = this.subagentModels.get(threadId);
+
+      // settings and reroutes received during the read supersede its model snapshot; only settings change effort
       const model =
-        this.subagentModels.get(threadId) === identity && thread.model
-          ? thread.model
-          : undefined;
+        latest === identity && thread.model ? thread.model : undefined;
 
-      if (model) this.subagentModels.set(threadId, { configured: model });
+      const settled = latest?.settings === identity?.settings;
+
+      const effort = settled
+        ? (thread.reasoningEffort ?? undefined)
+        : current.effort;
+
+      // the read's configured model seeds the next run even when a reroute during it keeps the shown one
+      if (settled)
+        this.subagentModels.set(threadId, {
+          ...latest,
+          settings: {
+            configured: thread.model || latest?.settings?.configured,
+            effort,
+          },
+        });
 
       const parent =
         thread.parentThreadId === this.mainThread()
           ? undefined
           : (thread.parentThreadId ?? undefined);
 
-      const name = thread.source.subAgent.thread_spawn.agent_path
-        .split('/')
-        .at(-1)!
-        .replaceAll('_', ' ');
+      // a review child's source has no spawn metadata, and its effort still applies
+      const path = spawnSource.safeParse(thread.source).data?.subAgent
+        .thread_spawn.agent_path;
+
+      const name = path
+        ? path.split('/').at(-1)!.replaceAll('_', ' ')
+        : current.name;
 
       const kind = thread.agentRole ?? '';
 
@@ -208,19 +238,36 @@ export class CodexFamiliars {
         current.parent === parent &&
         current.name === name &&
         current.kind === kind &&
-        (!model || current.model === model)
+        (!model || current.model === model) &&
+        current.effort === effort
       )
         return;
 
-      this.subagent({
-        ...current,
-        ...(model ? { model } : {}),
-        parent,
-        name,
-        kind,
-      });
+      this.subagent(
+        withEffort(
+          { ...current, ...(model ? { model } : {}), parent, name, kind },
+          effort,
+        ),
+      );
     } catch {
-      // the subagent keeps its defaults
+      // the subagent keeps its defaults, except an effort the read was to confirm for this run
+      const current = this.subagents.get(threadId)!;
+      const latest = this.subagentModels.get(threadId);
+
+      if (
+        this.closing() ||
+        current.run !== run ||
+        current.effort === undefined ||
+        latest?.settings !== identity?.settings
+      )
+        return;
+
+      this.subagentModels.set(threadId, {
+        ...latest,
+        settings: { ...latest?.settings, effort: undefined },
+      });
+
+      this.subagent(withEffort(current, undefined));
     }
   }
 

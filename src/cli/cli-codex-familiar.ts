@@ -29,6 +29,7 @@ import {
   saveFinalReport,
   saveReport,
   settlePlanReview,
+  startupDeadlineMs,
   watchSuspension,
 } from './familiar-run.js';
 import { questionReply } from '../core/prompts.js';
@@ -36,9 +37,6 @@ import { interruptibleRead } from '../core/review/review-files.js';
 import type { ControlBinding } from '../persistence/control.js';
 import { elapsed } from '../ui/status/elapsed.js';
 import type { PlanReview } from './plan-review.js';
-
-/** starts at admission; expiry cancels report setup and startup and prevents dispatch. */
-const startupDeadlineMs = 180_000;
 
 /** the wrapper owns transport and input; native configuration remains Codex's. */
 export function codexArguments(args: readonly string[]): string[] {
@@ -214,7 +212,11 @@ export async function runCodexFamiliar(
     if (event.type === 'tool') forwardMarkers(event);
 
     if (event.type === 'info')
-      progress = { ...progress, model: event.info.model };
+      progress = {
+        ...progress,
+        model: event.info.model,
+        effort: event.info.nativeEffort,
+      };
     else if (event.type === 'tool' && !event.done && !event.append) {
       tools.add(event.id);
       progress = { ...progress, tools: tools.size, activity: event.title };
@@ -295,6 +297,7 @@ export async function runCodexFamiliar(
     registered = true;
     readOnlyReview ||= registration.readOnlyReview === true;
 
+    // expiry cancels report setup and startup and prevents dispatch
     startup = setTimeout(() => {
       if (failure || stopped) return;
 

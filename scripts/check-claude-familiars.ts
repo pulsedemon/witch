@@ -115,7 +115,30 @@ ChildProcess.prototype.spawn = function(options) {
     publish(audit + '.processes.json', {
       child: identity(this.pid), wrapper: identity(process.pid),
     });
-    this.stdout.on('data', chunk => appendFileSync(audit + '.jsonl', chunk));
+    // a settings reply carries raw per-source settings; keep only what identifies the applied effort.
+    // an unparsed line, such as a reply cut off at exit, keeps only its length and still fails the stream check
+    const kept = line => {
+      try {
+        const frame = JSON.parse(line);
+        if (frame.type !== 'control_response') return line;
+        const { subtype, request_id, response } = frame.response ?? {};
+        const applied = response?.applied;
+        return JSON.stringify({ type: frame.type, response: { subtype, request_id,
+          ...(applied && { response: { applied: { model: applied.model, effort: applied.effort } } }) } });
+      } catch {
+        return 'unparsed stdout, ' + line.length + ' characters';
+      }
+    };
+    let partial = '';
+    this.stdout.on('data', chunk => {
+      const lines = (partial + chunk).split('\\n');
+      partial = lines.pop();
+      for (const line of lines) appendFileSync(audit + '.jsonl', kept(line) + '\\n');
+    });
+    // the wrapper can destroy stdout without an end
+    this.stdout.once('close', () => {
+      if (partial) appendFileSync(audit + '.jsonl', kept(partial));
+    });
     this.once('exit', (code, signal) => publish(audit + '.exit.json', { code, signal }));
   }
   return result;

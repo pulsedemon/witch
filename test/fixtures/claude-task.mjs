@@ -2,26 +2,78 @@
 import { closeSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import process from 'node:process';
-import { clearInterval, setInterval } from 'node:timers';
+import { clearInterval, setInterval, setTimeout } from 'node:timers';
 import { spawn } from 'node:child_process';
 
 const mode = process.env.WITCH_FAMILIAR_FIXTURE;
+// written before reading input, so a test can tell the wrapper never started Claude
+writeFileSync('started', String(process.pid));
 
-// the plan draft cannot arrive, and the native process stays up without output
-if (mode === 'claude-closed-input') {
+// the task input cannot arrive, and the native process stays up without output
+if (
+  mode === 'claude-closed-input' ||
+  mode === 'claude-closed-input-ignore-term'
+) {
+  // the marker lets a test act only after the wrapper's SIGTERM arrived
+  if (mode === 'claude-closed-input-ignore-term')
+    process.on('SIGTERM', () => writeFileSync('terminated', ''));
+
   // destroying process.stdin leaves file descriptor 0 open
   closeSync(0);
   setInterval(() => {}, 1000);
   await new Promise(() => {});
 }
 
+// the wrapper's forwarded stop closes the unsent input, and only the kill escalation ends the native process
+if (mode === 'claude-closes-input-on-stop') {
+  process.once('SIGTERM', () => closeSync(0));
+  writeFileSync('trapped', '');
+  setInterval(() => {}, 1000);
+  await new Promise(() => {});
+}
+
+// a stop signaled to the child alone, or a native failure such as a rejected argument, after the first chunk of
+// the prompt, so the wrapper's write of a prompt larger than the pipe is still pending
+if (mode === 'claude-signaled' || mode === 'claude-exit-mid-prompt') {
+  // an input that ends without any prompt fails with its own code
+  process.stdin.once('end', () => process.exit(9));
+  await new Promise((resolve) => process.stdin.once('data', resolve));
+  process.stdin.pause();
+
+  if (mode === 'claude-signaled') process.kill(process.pid, 'SIGTERM');
+  else process.exit(3);
+}
+
 const emit = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const session_id = 'native-review';
+
+const input = readFileSync(0, 'utf8')
+  .split('\n')
+  .filter(Boolean)
+  .map((line) => JSON.parse(line));
+
+// a later empty turn on the response model, optionally after a failed settings lookup
+const laterModel =
+  mode === 'review-effort-later-model' ||
+  mode === 'review-later-model-settings-error';
+
+const settings = input.find(
+  (frame) =>
+    frame.type === 'control_request' &&
+    frame.request.subtype === 'get_settings',
+);
+
+// these first answer on the init model, the one a successful settings reply names
+const responseModel =
+  mode === 'claude-effort-gated' || laterModel
+    ? 'claude-observed'
+    : 'claude-response';
 
 const launch = {
   pid: process.pid,
   argv: process.argv.slice(2),
-  prompt: readFileSync(0, 'utf8'),
+  prompt: input.find((frame) => frame.type === 'user')?.message.content,
+  input,
   mark: process.env.WITCH_FAMILIAR_MARK,
   tmp: process.env.TMPDIR,
 };
@@ -34,13 +86,33 @@ const init = `${JSON.stringify({ type: 'system', subtype: 'init', session_id, mo
 process.stdout.write(init.slice(0, 37));
 process.stdout.write(init.slice(37));
 
+if (settings)
+  emit({
+    type: 'control_response',
+    response:
+      mode === 'claude-settings-error' ||
+      mode === 'review-later-model-settings-error'
+        ? {
+            subtype: 'error',
+            request_id: settings.request_id,
+            error: 'unsupported',
+          }
+        : {
+            subtype: 'success',
+            request_id: settings.request_id,
+            response: {
+              applied: { model: 'claude-observed', effort: 'xhigh' },
+            },
+          },
+  });
+
 for (const id of ['read-a', 'read-a', 'read-b'])
   emit({
     type: 'assistant',
     session_id,
     parent_tool_use_id: null,
     message: {
-      model: 'claude-response',
+      model: responseModel,
       content: [
         {
           type: 'tool_use',
@@ -112,7 +184,7 @@ if (mode !== 'claude-unreported-model')
     type: 'assistant',
     ...(mode !== 'claude-missing-answer-id' && { session_id }),
     message: {
-      model: 'claude-response',
+      model: responseModel,
       content: [
         {
           type: 'text',
@@ -124,6 +196,10 @@ if (mode !== 'claude-unreported-model')
       ],
     },
   });
+
+if (mode === 'claude-effort-gated')
+  while (!existsSync('release'))
+    await new Promise((resolve) => setTimeout(resolve, 10));
 
 emit(result);
 
@@ -164,14 +240,21 @@ if (
 
 writeFileSync('result-sent', 'yes');
 
-if (mode === 'review-empty-turn' || mode === 'claude-unfinished-turn') {
+if (
+  mode === 'review-empty-turn' ||
+  mode === 'claude-unfinished-turn' ||
+  laterModel
+) {
   emit({
     type: 'assistant',
     session_id,
-    message: { model: 'claude-observed', content: [] },
+    message: {
+      model: laterModel ? 'claude-response' : 'claude-observed',
+      content: [],
+    },
   });
 
-  if (mode === 'review-empty-turn')
+  if (mode !== 'claude-unfinished-turn')
     emit({
       type: 'result',
       subtype: 'success',

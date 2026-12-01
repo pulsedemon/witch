@@ -15,6 +15,7 @@ import {
 const familiarProgressSchema = z.object({
   status: z.enum(taskStatuses),
   model: z.string().min(1).optional(),
+  effort: z.string().min(1).optional(),
   activity: z.string().optional(),
   tools: z.number().int().nonnegative().optional(),
   report: z.string().optional(),

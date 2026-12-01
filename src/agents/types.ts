@@ -172,6 +172,8 @@ export interface Subagent {
   kind: string;
   runtime?: string;
   model?: string;
+  /** the latest reasoning effort its runtime reported; a Codex child starts a new run with its last one, which a settings update or the run's thread read replaces. absent when it reports none. */
+  effort?: string;
   status: TaskStatus;
   /** the run this state belongs to; a running start under another run is a restart. */
   run?: string;

@@ -7,7 +7,10 @@ import { join } from 'node:path';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { test, vi } from 'vitest';
 import { ClaudeCommands } from '../../../src/agents/claude/commands.js';
-import { familiarMarker } from '../../../src/agents/familiar-report.js';
+import {
+  familiarActionSchema,
+  familiarMarker,
+} from '../../../src/agents/familiar-report.js';
 import type { AgentEvent, TaskStatus } from '../../../src/agents/types.js';
 import {
   receiptFile,
@@ -114,6 +117,7 @@ function commands(root?: string) {
     status: TaskStatus = 'running',
     report = status === 'completed' ? 'Full report' : undefined,
     receipt?: ReviewReceiptFile,
+    effort?: string,
   ) =>
     owner.report(
       {
@@ -124,6 +128,7 @@ function commands(root?: string) {
           status,
           tools: 3,
           model: 'observed',
+          ...(effort && { effort }),
           report,
           receiptFile: receipt,
           notices: ['MCP down'],
@@ -318,6 +323,47 @@ const zeroExit = {
   status: 'completed',
   summary: 'Background command "review" completed (exit code 0)',
 };
+
+for (const effort of ['high', undefined])
+  test(`a confirmed plan review takes its effort from the staged completion (${effort ?? 'none'})`, async () => {
+    const root = await scratch('witch-review-effort-');
+    const f = commands(root);
+    f.start('review', '2');
+
+    assert.equal(
+      (await f.register('claude', true)).kind,
+      'familiar-registered',
+    );
+
+    await f.update(0, 'running', undefined, undefined, 'xhigh');
+    assert.equal(f.familiars().at(-1)!.effort, 'xhigh');
+    const path = join(root, 'receipt.json');
+    const file = await open(path, 'wx');
+
+    try {
+      const receipt = JSON.stringify(completedReceipt);
+      await file.writeFile(receipt);
+
+      await f.update(
+        1,
+        'completed',
+        receipt,
+        await receiptFile(path, file),
+        effort,
+      );
+    } finally {
+      await file.close();
+    }
+
+    f.emit(zeroExit);
+
+    await until(
+      'the confirmed receipt',
+      () => f.familiars().at(-1)!.status === 'completed',
+    );
+
+    assert.equal(f.familiars().at(-1)!.effort, effort);
+  });
 
 test('a plan review whose command leaves the background list before its zero exit is still verified', async () => {
   const f = await stagedReview(true);
@@ -1406,6 +1452,33 @@ test("a familiar's own report after its stopped command replaces the stop mark o
   await assert.rejects(f.update(2, 'completed'), /already ended/);
   assert.equal(f.familiars().at(-1)!.report, 'Claude task stopped (SIGTERM).');
   now.mockRestore();
+  await f.owner.close();
+});
+
+test("a familiar's reported effort reaches its entry through the control schema and a later snapshot without it clears it", async () => {
+  const f = commands();
+  f.start();
+  assert.equal((await f.register('claude')).kind, 'familiar-registered');
+
+  const update = (sequence: number, effort?: string) =>
+    f.owner.report(
+      familiarActionSchema.parse(
+        JSON.parse(
+          JSON.stringify({
+            kind: 'familiar-update',
+            run: f.run,
+            sequence,
+            progress: { status: 'running', model: 'claude-opus-5-5', effort },
+          }),
+        ),
+      ),
+      Date.now() + 5000,
+    );
+
+  await update(0, 'xhigh');
+  assert.equal(f.familiars().at(-1)!.effort, 'xhigh');
+  await update(1);
+  assert.equal('effort' in f.familiars().at(-1)!, false);
   await f.owner.close();
 });
 
