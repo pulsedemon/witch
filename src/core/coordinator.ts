@@ -234,6 +234,7 @@ export class Coordinator {
         workspace: () => this.workspace!,
         snapshot: () => this.snapshot,
         cancelled: () => this.cancelled,
+        closed: () => this.closed,
         exhausted: (session, limit) => {
           if (this.delivery.automaticHeld || this.pauses.held || this.closed)
             return;

@@ -11,6 +11,7 @@ import {
   identifyProcesses,
   processArguments,
   stopLeftProcesses,
+  terminateBefore,
 } from '../../src/persistence/process.js';
 import { countProbes } from '../fixtures/probes.js';
 import { within } from '../fixtures/within.js';
@@ -184,4 +185,29 @@ test('a left process that refuses to stop still lets the others stop, then fails
     stubborn.kill('SIGKILL');
     usage.kill('SIGKILL');
   }
+});
+
+test('a stop that finds its process already gone counts as stopped, and one it may not signal rejects', async () => {
+  const gone = spawn('/bin/sleep', ['30']);
+  const closed = once(gone, 'close');
+  await once(gone, 'spawn');
+  const identity = (await identifyProcess(gone.pid!))!;
+  gone.kill('SIGKILL');
+  await closed;
+  assert.equal(await terminateBefore(identity, Date.now() + 1000), true);
+
+  const { stdout } = await promisify(execFile)('/bin/ps', [
+    '-o',
+    'uid=',
+    '-p',
+    '1',
+  ]);
+
+  // only an unprivileged run against a root-owned pid 1 is sure to be refused rather than delivered
+  if (process.getuid!() === 0 || stdout.trim() !== '0') return;
+
+  await assert.rejects(
+    terminateBefore((await identifyProcess(1))!, Date.now() + 1000),
+    { code: 'EPERM' },
+  );
 });

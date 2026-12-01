@@ -178,11 +178,24 @@ export const controlWindow = 30_000;
 /** how long a validated reply waits for its mailbox removals. */
 const removalWindow = 1000;
 
+/** with a `signal`, abandoning the request stops every further step except cleanup, and its deadline is checked between them. */
 export async function callControl(
   binding: ControlBinding,
   action: CoordinationAction | FamiliarAction,
   deadline = Date.now() + controlWindow,
+  signal?: AbortSignal,
 ): Promise<ControlResult> {
+  const proceed = signal
+    ? () => {
+        signal.throwIfAborted();
+
+        if (Date.now() >= deadline)
+          throw new ControlTimeoutError(
+            'The host did not reply before the deadline.',
+          );
+      }
+    : undefined;
+
   const request = controlRequestSchema.parse({
     version: 1,
     id: randomUUID(),
@@ -195,7 +208,9 @@ export async function callControl(
   const inbox = join(binding.directory, 'inbox', `${request.id}.json`);
   const reply = join(binding.directory, 'replies', `${request.id}.json`);
 
-  await writeJson(inbox, request).catch((error: unknown) => {
+  await writeJson(inbox, request, proceed).catch((error: unknown) => {
+    if (signal?.aborted || error instanceof ControlTimeoutError) throw error;
+
     throw new Error(`Coordination host unavailable: ${errorMessage(error)}`, {
       cause: error,
     });
@@ -206,6 +221,7 @@ export async function callControl(
 
     while (Date.now() < request.deadline) {
       const text = await read(reply);
+      proceed?.();
 
       if (text?.endsWith('\n')) {
         const result = controlResultSchema.parse(JSON.parse(text));
@@ -243,7 +259,8 @@ export async function callControl(
         }
       }
 
-      await delay(25);
+      proceed?.();
+      await delay(25, undefined, signal && { signal });
     }
 
     throw new ControlTimeoutError(

@@ -1,0 +1,131 @@
+import assert from 'node:assert/strict';
+import { readFile, stat } from 'node:fs/promises';
+import { join } from 'node:path';
+import { test } from 'vitest';
+import type { FamiliarAction } from '../../src/agents/familiar-report.js';
+import type { ControlOutcome } from '../../src/persistence/control.js';
+import { claudeFamiliar } from '../fixtures/claude-familiar.js';
+import { until, within } from '../fixtures/within.js';
+
+type Process = Extract<FamiliarAction, { kind: 'familiar-process' }>;
+
+/** a host that offers process reports and answers each one with `answer`. */
+const offering =
+  (answer: (action: Process) => Promise<ControlOutcome> | ControlOutcome) =>
+  async (request: { action: FamiliarAction | { kind: string } }) => {
+    const { action } = request as { action: FamiliarAction };
+
+    if (action.kind === 'familiar-register')
+      return {
+        kind: 'familiar-registered' as const,
+        processReport: true as const,
+      };
+
+    if (action.kind === 'familiar-process') return answer(action);
+
+    return { kind: 'familiar-updated' as const };
+  };
+
+const reports = (requests: { action: { kind: string } }[]) =>
+  requests.flatMap(({ action }) =>
+    action.kind === 'familiar-process' ? [action as Process] : [],
+  );
+
+const nativePid = async (root: string) =>
+  Number(await readFile(join(root, 'started'), 'utf8'));
+
+const promptSent = (root: string) =>
+  stat(join(root, 'launched.json')).then(
+    () => true,
+    () => false,
+  );
+
+test('a Claude wrapper reports its own and its native child’s pids and sends the prompt only once Witch accepts them', async () => {
+  let polls = 0;
+
+  const f = await claudeFamiliar(
+    'success',
+    offering(() =>
+      ++polls < 3 ? { kind: 'familiar-pending' } : { kind: 'familiar-updated' },
+    ),
+  );
+
+  try {
+    assert.equal(await within(f.closed, 20_000, 'wrapper exit'), 0);
+    const [report, ...repeats] = reports(f.requests);
+    assert.ok(report);
+    assert.equal(report.wrapper, f.child.pid);
+    assert.equal(report.child, await nativePid(f.root));
+
+    assert.ok(
+      repeats.every(
+        (r) => r.wrapper === report.wrapper && r.child === report.child,
+      ),
+    );
+
+    assert.equal(polls, 3);
+    // no progress went out before the acceptance, and the prompt reached the native child after it
+    const kinds = f.requests.map(({ action }) => action.kind);
+    const accepted = kinds.lastIndexOf('familiar-process');
+    assert.ok(kinds.indexOf('familiar-update') > accepted);
+    assert.ok(await promptSent(f.root));
+  } finally {
+    await f.close();
+  }
+});
+
+test('a refused process report fails the familiar, stops its native child and never sends the prompt', async () => {
+  const f = await claudeFamiliar(
+    'success',
+    offering(() => {
+      throw new Error(
+        'The reported native process is not the wrapper’s child.',
+      );
+    }),
+  );
+
+  try {
+    assert.equal(await within(f.closed, 20_000, 'wrapper exit'), 1);
+    const terminal = f.updates().at(-1);
+    assert.equal(terminal?.progress.status, 'failed');
+    assert.match(terminal.progress.report ?? '', /process report/);
+    assert.equal(await promptSent(f.root), false);
+  } finally {
+    await f.close();
+  }
+});
+
+test('a wrapper stopped while its process report is still pending settles stopped and exits without sending the prompt', async () => {
+  const f = await claudeFamiliar(
+    'success',
+    offering(() => ({ kind: 'familiar-pending' })),
+  );
+
+  try {
+    await until(
+      'a pending process report',
+      () => reports(f.requests).length >= 2,
+    );
+
+    const started = performance.now();
+    f.child.kill('SIGTERM');
+    assert.equal(await within(f.closed, 15_000, 'wrapper exit'), 130);
+    assert.ok(performance.now() - started < 15_000);
+    assert.equal(f.updates().at(-1)?.progress.status, 'stopped');
+    assert.equal(await promptSent(f.root), false);
+  } finally {
+    await f.close();
+  }
+});
+
+test('a wrapper whose host offers no process reports sends none and dispatches its prompt as before', async () => {
+  const f = await claudeFamiliar('success');
+
+  try {
+    assert.equal(await within(f.closed, 20_000, 'wrapper exit'), 0);
+    assert.deepEqual(reports(f.requests), []);
+    assert.ok(await promptSent(f.root));
+  } finally {
+    await f.close();
+  }
+});

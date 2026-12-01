@@ -360,6 +360,11 @@ class ClaudeSession implements AgentSession {
       () => this.info.id,
       (id) => this.projection.hasSubagent(id),
       options.onEvent,
+      {
+        prefix: options.commandPrefixes?.familiar,
+        closing: () =>
+          this.closed || !!this.child?.exited || !!options.closing?.(),
+      },
     );
 
     this.usageReader = new ClaudeUsage(

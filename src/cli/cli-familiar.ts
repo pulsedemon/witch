@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { open, realpath } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { ClaudeTask, taskInput } from '../agents/claude/task.js';
 import type { FamiliarProgress } from '../agents/familiar-report.js';
 import { withEffort } from '../agents/familiar-requests.js';
@@ -11,6 +12,7 @@ import { running, terminateGraceMs } from '../agents/shutdown.js';
 import { errorMessage } from '../errors.js';
 import { readLines } from '../agents/stderr.js';
 import {
+  callFamiliar,
   closeReport,
   exitCode,
   FamiliarReports,
@@ -22,6 +24,7 @@ import {
 } from './familiar-run.js';
 import type { PlanReview } from './plan-review.js';
 import { interruptibleRead } from '../core/review/review-files.js';
+import { controlWindow } from '../persistence/control.js';
 import type { ControlBinding } from '../persistence/control.js';
 import { elapsed } from '../ui/status/elapsed.js';
 
@@ -221,14 +224,15 @@ export async function runClaudeFamiliar(
   });
 
   try {
-    const { reviewScope, readOnlyReview } = await registerFamiliar(
-      binding,
-      run,
-      name,
-      'claude',
-      () => !!stopped,
-      !!review,
-    );
+    const { reviewScope, readOnlyReview, processReport } =
+      await registerFamiliar(
+        binding,
+        run,
+        name,
+        'claude',
+        () => !!stopped,
+        !!review,
+      );
 
     registered = true;
     const reviewing = !!review || readOnlyReview === true;
@@ -303,6 +307,10 @@ export async function runClaudeFamiliar(
     );
 
     child.stderr!.pipe(process.stderr, { end: false });
+    const childPid = processReport ? child.pid : undefined;
+
+    // progress waits for Witch to accept the process report, so a stalled send can't hold the wrapper past it
+    if (childPid !== undefined) reports.hold();
 
     readLines(child.stdout!, (text) => {
       if (!text.trim()) return;
@@ -337,19 +345,6 @@ export async function runClaudeFamiliar(
       }, 100);
     });
 
-    child.stdin!.end(input);
-
-    // a finished or failed write leaves stdin destroyed; destroying without an error keeps the child's later close from failing the send twice
-    sending = setTimeout(() => {
-      if (child!.stdin!.destroyed || escalation || !running(child!)) return;
-
-      child!.stdin!.destroy();
-
-      sendFailed(
-        `its write did not finish within ${elapsed(startupDeadlineMs)}.`,
-      );
-    }, startupDeadlineMs);
-
     child.once('exit', () => {
       clearTimeout(unsent);
       clearTimeout(escalation);
@@ -363,13 +358,110 @@ export async function runClaudeFamiliar(
       }, 100);
     });
 
-    const { code, signal } = await new Promise<{
+    const exit = new Promise<{
       code: number | null;
       signal: NodeJS.Signals | null;
     }>((resolve) => {
       child!.once('close', (code, signal) => resolve({ code, signal }));
     });
 
+    /** whether Witch accepted this wrapper's and its child's pids in time for the prompt to go out. */
+    const reportProcesses = async (pid: number): Promise<boolean> => {
+      const deadline = Date.now() + controlWindow;
+      const exchange = new AbortController();
+      const abandon = () => exchange.abort();
+
+      if (preparation.signal.aborted) return false;
+
+      child!.once('exit', abandon);
+      child!.once('close', abandon);
+      preparation.signal.addEventListener('abort', abandon, { once: true });
+
+      const abandoned = new Promise<undefined>((resolve) =>
+        exchange.signal.addEventListener('abort', () => resolve(undefined), {
+          once: true,
+        }),
+      );
+
+      try {
+        for (;;) {
+          const call = callFamiliar(
+            binding,
+            { kind: 'familiar-process', run, wrapper: process.pid, child: pid },
+            { deadline, signal: exchange.signal },
+          );
+
+          // an abandoned call settles on its own; settlement doesn't wait for its pending mailbox I/O
+          call.catch(() => {});
+          const outcome = await Promise.race([call, abandoned]);
+
+          if (!outcome) return false;
+
+          if (outcome.kind === 'familiar-updated') break;
+
+          if (outcome.kind !== 'familiar-pending')
+            throw new Error(`Unexpected familiar reply: ${outcome.kind}`);
+
+          await Promise.race([delay(100), abandoned]);
+
+          if (exchange.signal.aborted) return false;
+
+          if (Date.now() >= deadline)
+            throw new Error(
+              `Witch did not accept it within ${elapsed(controlWindow)}.`,
+            );
+        }
+      } catch (error) {
+        if (exchange.signal.aborted) return false;
+
+        task.failed(
+          `Witch did not accept the familiar's process report: ${errorMessage(error)}`,
+        );
+
+        terminate('SIGTERM');
+
+        return false;
+      } finally {
+        exchange.abort();
+        child!.off('exit', abandon);
+        child!.off('close', abandon);
+        preparation.signal.removeEventListener('abort', abandon);
+      }
+
+      if (stopped || escalation || reports.error || !running(child!))
+        return false;
+
+      if (Date.now() >= deadline) {
+        task.failed(
+          "Witch accepted the familiar's process report after its deadline.",
+        );
+
+        terminate('SIGTERM');
+
+        return false;
+      }
+
+      reports.release();
+
+      return true;
+    };
+
+    if (childPid === undefined || (await reportProcesses(childPid))) {
+      child.stdin!.end(input);
+
+      // a finished or failed write leaves stdin destroyed; destroying without an error keeps the child's later close from failing the send twice
+      sending = setTimeout(() => {
+        if (child!.stdin!.destroyed || escalation || !running(child!)) return;
+
+        child!.stdin!.destroy();
+
+        sendFailed(
+          `its write did not finish within ${elapsed(startupDeadlineMs)}.`,
+        );
+      }, startupDeadlineMs);
+    }
+
+    const { code, signal } = await exit;
     clearTimeout(drain);
     const suspended = suspension();
 

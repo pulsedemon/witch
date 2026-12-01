@@ -18,7 +18,7 @@ import { spawn } from 'node:child_process';
 import { nativeLaunch } from '../native-launch.js';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { z } from 'zod';
-import { JsonRpc } from './json-rpc.js';
+import { initializeRpc, JsonRpc } from './json-rpc.js';
 import type { RpcMessage } from './json-rpc.js';
 import { TurnText } from '../turn-text.js';
 import { CodexCommands } from './commands.js';
@@ -113,15 +113,6 @@ const launch: Launch = (executable, cwd, signal) =>
   nativeLaunch(executable, (command) =>
     spawn(command, ['app-server', '--stdio'], { cwd, stdio: 'pipe', signal }),
   );
-
-async function initializeRpc(rpc: JsonRpc): Promise<void> {
-  await rpc.request('initialize', {
-    clientInfo: { name: 'witch', title: 'Witch', version: '0.1.0' },
-    capabilities: { experimentalApi: true },
-  });
-
-  rpc.notify('initialized');
-}
 
 function waitForStop(
   stopped: Promise<void>,
@@ -276,7 +267,7 @@ class CodexSession implements AgentSession {
 
     this.commands = new CodexCommands(
       rpc,
-      options.familiarBinding,
+      options,
       () => this.info.id,
       (thread) => thread === this.info.id || this.familiars.has(thread),
       (thread, turn) =>
@@ -284,6 +275,7 @@ class CodexSession implements AgentSession {
         this.turn?.id === turn &&
         this.turn.interrupted,
       options.onEvent,
+      () => this.closing || this.closed,
     );
 
     rpc.onMessage = (message) => this.receive(message);

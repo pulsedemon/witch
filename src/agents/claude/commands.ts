@@ -62,6 +62,8 @@ export class ClaudeCommands {
     private readonly session: () => string,
     private readonly knownParent: (id: string) => boolean,
     private readonly emit: (event: AgentEvent) => void,
+    /** the session's familiar prefix, and whether its adapter or owner is closing or its native process has exited. */
+    private readonly processes?: { prefix?: string; closing: () => boolean },
   ) {}
 
   receive(message: SDKMessage): void {
@@ -123,9 +125,10 @@ export class ClaudeCommands {
                   'failed',
                   false,
                   'Claude dropped the plan review command without reporting its exit.',
+                  true,
                 );
             }, exitNotificationMs).unref();
-          else this.end(entry, 'stopped');
+          else this.end(entry, 'stopped', false, undefined, true);
         }
     } else if (
       message.subtype === 'task_updated' ||
@@ -151,6 +154,7 @@ export class ClaudeCommands {
             : message.status,
           zeroExit,
           message.summary,
+          true,
         );
       } else {
         const { status, error, is_backgrounded: background } = message.patch;
@@ -178,6 +182,7 @@ export class ClaudeCommands {
                 : 'failed',
             false,
             error,
+            true,
           );
       }
     }
@@ -241,11 +246,13 @@ export class ClaudeCommands {
     });
   }
 
+  /** `carrier` marks a native record settling the command, which replacement and stop are not. */
   private end(
     entry: Command,
     status: Exclude<TaskStatus, 'running'>,
     zeroExit = false,
     detail?: string,
+    carrier = false,
   ): void {
     if (entry.status !== 'running') {
       if (status === 'failed')
@@ -274,6 +281,10 @@ export class ClaudeCommands {
           : status,
         failure,
       );
+
+    if (carrier)
+      for (const familiar of admitted(entry.familiars))
+        familiar.carrierCompleted();
 
     this.publish(entry);
 
@@ -340,6 +351,7 @@ export class ClaudeCommands {
     if (!found) return { kind: 'familiar-pending' };
 
     const { entry, slot } = found;
+    const prefix = this.processes?.prefix;
 
     return admitFamiliar(
       slot,
@@ -353,6 +365,13 @@ export class ClaudeCommands {
             ? entry.parent
             : undefined,
           scope,
+          prefix && !slot.relayed
+            ? {
+                prefix,
+                closing: () =>
+                  this.closing || this.stopped || this.processes!.closing(),
+              }
+            : undefined,
         ),
       () => this.publish(entry),
     );
