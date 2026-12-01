@@ -395,7 +395,7 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     rule,
-    /list in the brief the standing obligations your instructions already carry/,
+    /list in the brief the standing obligations your instructions already carry, such as claims, skills and the post-pr audit\. Resolve the verified blocking findings/,
   );
 
   assert.match(
