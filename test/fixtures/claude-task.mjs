@@ -24,13 +24,9 @@ if (
   await new Promise(() => {});
 }
 
-// the wrapper's forwarded stop closes the unsent input, and the native process takes a moment to exit
+// the wrapper's forwarded stop closes the unsent input, and only the kill escalation ends the native process
 if (mode === 'claude-closes-input-on-stop') {
-  process.once('SIGTERM', () => {
-    closeSync(0);
-    setTimeout(() => process.kill(process.pid, 'SIGTERM'), 500);
-  });
-
+  process.once('SIGTERM', () => closeSync(0));
   writeFileSync('trapped', '');
   setInterval(() => {}, 1000);
   await new Promise(() => {});

@@ -44,6 +44,7 @@ async function fixture(
     prompt = 'Read the supplied plan.',
     openStdin = false,
     preload = [] as string[],
+    positional = [] as string[],
   } = {},
 ) {
   const root = await scratch('witch-review-');
@@ -107,6 +108,7 @@ async function fixture(
       'high',
       '--permission-prompts',
       'none',
+      ...positional,
     ],
     {
       cwd: root,
@@ -616,8 +618,11 @@ test('a Claude familiar on a terminal fails before it waits for stdin', async ()
   }
 });
 
-test('a Claude familiar with an empty stdin prompt fails before launch', async () => {
-  const f = await fixture('success', undefined, undefined, [], { prompt: '' });
+test('a Claude familiar with an empty stdin prompt fails before launch, even beside a positional prompt', async () => {
+  const f = await fixture('success', undefined, undefined, [], {
+    prompt: '',
+    positional: ['Read the supplied plan.'],
+  });
 
   try {
     assert.notEqual(await f.closed, 0);

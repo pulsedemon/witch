@@ -214,7 +214,7 @@ export class CodexFamiliars {
         this.subagentModels.set(threadId, {
           ...latest,
           settings: {
-            configured: thread.model ?? latest?.settings?.configured,
+            configured: thread.model || latest?.settings?.configured,
             effort,
           },
         });

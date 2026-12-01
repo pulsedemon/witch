@@ -114,6 +114,9 @@ test('child model observations survive delayed reads and restarts', async () => 
     assert.equal(current().name, 'inspect source');
     assert.equal(current().model, 'fifth-model');
     await f.emit(start('seven'));
+    await f.reply(7, metadata(''), 'read');
+    await f.emit(start('eight'));
+    assert.equal(current().model, 'fifth-model');
     const count = f.events.filter((event) => event.type === 'subagent').length;
     await f.session.close();
 
