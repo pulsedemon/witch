@@ -48,7 +48,7 @@ export const findingsFormat = [
 
 /**
  * reads the last fenced json block unless a later json fence remains open. `requireEnd` permits only whitespace after it.
- * `anchorForeign` moves a finding outside `files` onto the first target at line 0, its citation prefixed to the summary.
+ * `anchorLines`, the line count of a single target, moves a finding outside it or past that line onto it at line 0, its citation prefixed to the summary.
  */
 export function parseFindings(
   report: string,
@@ -56,8 +56,8 @@ export function parseFindings(
   files: readonly string[],
   {
     requireEnd = false,
-    anchorForeign = false,
-  }: { requireEnd?: boolean; anchorForeign?: boolean } = {},
+    anchorLines,
+  }: { requireEnd?: boolean; anchorLines?: number } = {},
 ): Finding[] | { invalid: string } {
   let open:
     { start: number; marker: string; size: number; json: boolean } | undefined;
@@ -118,8 +118,9 @@ export function parseFindings(
       isAbsolute(finding.file) ? relative(cwd, finding.file) : finding.file,
     );
 
-    if (files.includes(file)) findings.push({ ...finding, file });
-    else if (anchorForeign)
+    if (files.includes(file) && finding.line <= (anchorLines ?? Infinity))
+      findings.push({ ...finding, file });
+    else if (anchorLines !== undefined)
       findings.push({
         ...finding,
         file: files[0]!,

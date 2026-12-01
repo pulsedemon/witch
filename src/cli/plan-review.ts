@@ -250,15 +250,10 @@ export function createPlanReview(
         invalid: `Reviewer ran on ${actual ?? 'an unreported model'}, expected ${input.model}.`,
       };
 
-    const findings = parseFindings(answer, process.cwd(), [file], {
+    return parseFindings(answer, process.cwd(), [file], {
       requireEnd: true,
-      anchorForeign: true,
+      anchorLines: lines,
     });
-
-    if (Array.isArray(findings) && findings.some(({ line }) => line > lines))
-      return { invalid: 'A finding cites a line outside the frozen plan.' };
-
-    return findings;
   }
 }
 

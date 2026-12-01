@@ -208,15 +208,19 @@ async function launch(
       : [
           '```json',
           JSON.stringify({
-            findings: [
-              fault === 'wrong-line'
-                ? { ...finding, line: 999 }
-                : fault === 'foreign-file'
-                  ? { ...finding, file: 'docs/plans/probe.md', line: 999 }
-                  : fault === 'whole-plan' || fault === 'trailing-failure'
-                    ? { ...finding, line: 0 }
-                    : finding,
-            ],
+            findings:
+              fault === 'past-end'
+                ? [
+                    { ...finding, line: 3 },
+                    { ...finding, line: 4 },
+                  ]
+                : [
+                    fault === 'foreign-file'
+                      ? { ...finding, file: 'docs/plans/probe.md', line: 999 }
+                      : fault === 'whole-plan' || fault === 'trailing-failure'
+                        ? { ...finding, line: 0 }
+                        : finding,
+                  ],
           }),
           '```',
         ].join('\n');
@@ -558,7 +562,6 @@ for (const [fault, reason] of [
   ['trailing-failure', /findings block must end the final answer/],
   ['model', /expected other-model/],
   ['lost-report', /host did not reply before the deadline/],
-  ['wrong-line', /outside the frozen plan/],
 ] as const) {
   test(`a ${fault} review leaves no completed receipt`, async (t) => {
     const { checkout, outcome } = await launch(t, 'codex', fault);
@@ -592,6 +595,21 @@ test('a finding about the whole plan completes the review', async (t) => {
     model: model.codex,
     status: 'completed',
     findings: [{ ...finding, line: 0 }],
+  });
+});
+
+test("a finding past the plan's last line completes at line 0 with its citation", async (t) => {
+  const { outcome } = await launch(t, 'codex', 'past-end');
+
+  assert.deepEqual(await outcome(0), {
+    planSha256,
+    runtime: 'codex',
+    model: model.codex,
+    status: 'completed',
+    findings: [
+      { ...finding, line: 3 },
+      { ...finding, line: 0, summary: `plan.md:4: ${finding.summary}` },
+    ],
   });
 });
 
@@ -976,10 +994,12 @@ test('the plan preset refuses a draft that another name links into Witch control
   });
 });
 
-test('an empty plan has no line a finding can cite', async (t) => {
+test('an empty plan moves any cited line to line 0', async (t) => {
   const { outcome } = await launch(t, 'codex', 'empty-draft');
-  const result = await outcome(1);
-  assert.match(result.reason, /line outside the frozen plan/);
+
+  assert.deepEqual((await outcome(0)).findings, [
+    { ...finding, line: 0, summary: `plan.md:1: ${finding.summary}` },
+  ]);
 });
 
 test('unchanged scratch input cannot complete a review after its checkout is replaced', async (t) => {
