@@ -89,7 +89,8 @@ async function idleClaude() {
 
     await until(
       'start read',
-      () => reads.mock.settledResults[read] !== undefined,
+      // vitest records an incomplete entry when the call starts
+      () => reads.mock.settledResults[read]?.type === 'fulfilled',
       500,
     );
   };
