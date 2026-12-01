@@ -24,11 +24,17 @@ if (
   await new Promise(() => {});
 }
 
-// a stop signaled to the child alone, before it reads its input
-if (mode === 'claude-signaled') process.kill(process.pid, 'SIGTERM');
+// a stop signaled to the child alone, or a native failure such as a rejected argument, after the first chunk of
+// the prompt, so the wrapper's write of a prompt larger than the pipe is still pending
+if (mode === 'claude-signaled' || mode === 'claude-exit-unread') {
+  // an input that ends without any prompt fails with its own code
+  process.stdin.once('end', () => process.exit(9));
+  await new Promise((resolve) => process.stdin.once('data', resolve));
+  process.stdin.pause();
 
-// a native failure, such as a rejected argument, before it reads its input
-if (mode === 'claude-exit-unread') process.exit(3);
+  if (mode === 'claude-signaled') process.kill(process.pid, 'SIGTERM');
+  else process.exit(3);
+}
 
 const emit = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const session_id = 'native-review';
