@@ -41,14 +41,22 @@ const promptSent = (root: string) =>
   );
 
 test('a Claude wrapper reports its own and its native child’s pids and sends the prompt only once Witch accepts them', async () => {
-  let polls = 0;
+  let root = '';
+  // whether the native child had its prompt at each poll, the accepting one included
+  const sent: (boolean | undefined)[] = [];
 
   const f = await claudeFamiliar(
     'success',
-    offering(() =>
-      ++polls < 3 ? { kind: 'familiar-pending' } : { kind: 'familiar-updated' },
-    ),
+    offering(async () => {
+      sent.push(root ? await promptSent(root) : undefined);
+
+      return sent.length < 3
+        ? { kind: 'familiar-pending' }
+        : { kind: 'familiar-updated' };
+    }),
   );
+
+  root = f.root;
 
   try {
     assert.equal(await within(f.closed, 20_000, 'wrapper exit'), 0);
@@ -63,11 +71,7 @@ test('a Claude wrapper reports its own and its native child’s pids and sends t
       ),
     );
 
-    assert.equal(polls, 3);
-    // no progress went out before the acceptance, and the prompt reached the native child after it
-    const kinds = f.requests.map(({ action }) => action.kind);
-    const accepted = kinds.lastIndexOf('familiar-process');
-    assert.ok(kinds.indexOf('familiar-update') > accepted);
+    assert.deepEqual(sent, [false, false, false]);
     assert.ok(await promptSent(f.root));
   } finally {
     await f.close();

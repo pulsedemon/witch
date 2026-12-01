@@ -383,6 +383,21 @@ export async function runClaudeFamiliar(
         }),
       );
 
+      // a stalled mailbox operation never reaches callControl's own deadline checks
+      let timer: NodeJS.Timeout | undefined;
+
+      const expired = new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () =>
+            reject(
+              new Error(
+                `Witch did not accept it within ${elapsed(controlWindow)}.`,
+              ),
+            ),
+          controlWindow,
+        );
+      });
+
       try {
         for (;;) {
           const call = callFamiliar(
@@ -393,7 +408,7 @@ export async function runClaudeFamiliar(
 
           // an abandoned call settles on its own; settlement doesn't wait for its pending mailbox I/O
           call.catch(() => {});
-          const outcome = await Promise.race([call, abandoned]);
+          const outcome = await Promise.race([call, abandoned, expired]);
 
           if (!outcome) return false;
 
@@ -402,14 +417,9 @@ export async function runClaudeFamiliar(
           if (outcome.kind !== 'familiar-pending')
             throw new Error(`Unexpected familiar reply: ${outcome.kind}`);
 
-          await Promise.race([delay(100), abandoned]);
+          await Promise.race([delay(100), abandoned, expired]);
 
           if (exchange.signal.aborted) return false;
-
-          if (Date.now() >= deadline)
-            throw new Error(
-              `Witch did not accept it within ${elapsed(controlWindow)}.`,
-            );
         }
       } catch (error) {
         if (exchange.signal.aborted) return false;
@@ -422,24 +432,14 @@ export async function runClaudeFamiliar(
 
         return false;
       } finally {
+        clearTimeout(timer);
         exchange.abort();
         child!.off('exit', abandon);
         child!.off('close', abandon);
         preparation.signal.removeEventListener('abort', abandon);
       }
 
-      if (stopped || escalation || reports.error || !running(child!))
-        return false;
-
-      if (Date.now() >= deadline) {
-        task.failed(
-          "Witch accepted the familiar's process report after its deadline.",
-        );
-
-        terminate('SIGTERM');
-
-        return false;
-      }
+      if (stopped || escalation || !running(child!)) return false;
 
       reports.release();
 

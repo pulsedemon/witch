@@ -368,7 +368,7 @@ for (const [name, runtime, relayed] of [
     await assert.rejects(f.report(w.reported), /takes no process report/);
   });
 
-// with no recorded exit, Witch first collects the carrier's terminal, which a lost wrapper no longer has
+// with no recorded exit, the fixture never answers the terminal collection's list read, which must not hold the stop back
 for (const exitCode of [0, null] as const)
   test(`a Codex carrier ending with exit ${exitCode} stops the accepted native child once its wrapper is lost`, async () => {
     await using w = await wrapper();
@@ -473,11 +473,6 @@ for (const exitCode of [0, null] as const)
         },
       });
 
-      if (exitCode === null)
-        await writeJson(join(cwd, 'list-reply-1.json'), {
-          result: { data: [], nextCursor: null },
-        });
-
       await until(
         'the native child stopping',
         async () => !(await runs(w.child)),
@@ -503,10 +498,6 @@ for (const [stalled, answers] of [
         },
         () => false,
       ),
-      {
-        kind: 'unconfirmed',
-        reason:
-          'its process lookup did not answer before the 5 s cleanup deadline',
-      },
+      'its process lookup did not answer before the 5 s cleanup deadline',
     );
   });

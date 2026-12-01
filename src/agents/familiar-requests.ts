@@ -375,12 +375,12 @@ export class FamiliarRun {
 
     if (!accepted || !processes || processes.closing()) return;
 
-    void stopOrphan(accepted, processes.closing).then((outcome) => {
-      if (outcome.kind !== 'unconfirmed' || processes.closing()) return;
+    void stopOrphan(accepted, processes.closing).then((reason) => {
+      if (reason === undefined || processes.closing()) return;
 
       this.emit({
         type: 'notice',
-        text: `Witch could not confirm cleanup of ${this.subagent.name}: ${outcome.reason}`,
+        text: `Witch could not confirm cleanup of ${this.subagent.name}: ${reason}`,
       });
     });
   }

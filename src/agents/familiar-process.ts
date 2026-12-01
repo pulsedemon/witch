@@ -142,49 +142,36 @@ export async function inspectFamiliarProcesses(
   };
 }
 
-/** the outcome of a cleanup decision; `unconfirmed` carries why Witch could not confirm the child ended. */
-export type OrphanStop =
-  | { kind: 'skipped' }
-  | { kind: 'stopped' }
-  | { kind: 'unconfirmed'; reason: string };
-
 /**
- * stops the accepted child once its wrapper is gone, within one 5 s deadline from the first lookup through the exit. a live
- * wrapper keeps its own cleanup, and `closing` is read again just before the signal.
+ * stops the accepted child once its wrapper is gone, within one 5 s deadline from the first lookup through the exit, and
+ * returns why Witch could not confirm the child ended, if it couldn't. a live wrapper keeps its own cleanup, and `closing`
+ * is read again just before the signal.
  */
 export async function stopOrphan(
   processes: FamiliarProcesses,
   closing: () => boolean,
-): Promise<OrphanStop> {
+): Promise<string | undefined> {
   const deadline = Date.now() + inspectionMs;
 
-  const unanswered = {
-    kind: 'unconfirmed',
-    reason: 'its process lookup did not answer before the 5 s cleanup deadline',
-  } as const;
+  const unanswered =
+    'its process lookup did not answer before the 5 s cleanup deadline';
 
   try {
     const wrapper = await runsBefore(processes.wrapper, deadline);
 
     if (wrapper === undefined) return unanswered;
 
-    if (wrapper) return { kind: 'skipped' };
+    if (wrapper) return;
 
     const child = await runsBefore(processes.child, deadline);
 
     if (child === undefined) return unanswered;
 
-    if (!child) return { kind: 'skipped' };
+    if (!child || closing()) return;
 
-    if (closing() || Date.now() >= deadline) return { kind: 'skipped' };
-
-    return (await terminateBefore(processes.child, deadline))
-      ? { kind: 'stopped' }
-      : {
-          kind: 'unconfirmed',
-          reason: `its native process ${processes.child.pid} was still running at the 5 s cleanup deadline`,
-        };
+    if (!(await terminateBefore(processes.child, deadline)))
+      return `its native process ${processes.child.pid} was still running at the 5 s cleanup deadline`;
   } catch (error) {
-    return { kind: 'unconfirmed', reason: errorMessage(error) };
+    return errorMessage(error);
   }
 }
