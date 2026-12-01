@@ -385,6 +385,21 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     rule,
+    /Carry each finding you decline into the next round's brief as a short decision with its reason, never the earlier report/,
+  );
+
+  assert.match(
+    rule,
+    /put evidence you captured that reviewers can't reach, such as command output, in the brief labeled as reported/,
+  );
+
+  assert.match(
+    rule,
+    /list in the brief the standing obligations your instructions already carry, such as claims, skills and the post-pr audit\. Resolve the verified blocking findings/,
+  );
+
+  assert.match(
+    rule,
     /launch only on a newly returned route that has no reviewer in this round, and in this round don't relaunch one that failed, stopped or was interrupted/,
   );
 
