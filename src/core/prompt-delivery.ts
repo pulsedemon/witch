@@ -125,7 +125,11 @@ export class PromptDelivery {
 
     if (this.deferred?.submission === this.halts) return true;
 
-    return (!!snapshot.nativeRunning || !!this.deferred) && !this.host.halted();
+    return (
+      (!!snapshot.nativeRunning || !!this.deferred) &&
+      !snapshot.error &&
+      !this.host.halted()
+    );
   }
 
   /** a turn failed or a switch found nowhere to go, so a submission a native run held goes back to the composer. */

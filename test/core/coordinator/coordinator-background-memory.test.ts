@@ -426,3 +426,22 @@ test('a prompt held by a run whose process exits runs once on a new Claude sessi
     await f.coordinator.close();
   }
 });
+
+test('an error reported while a run holds a prompt keeps the prompt from replaying', async () => {
+  const f = await idleClaude();
+
+  try {
+    await f.run();
+    await f.coordinator.send('During the run');
+    assert.equal(f.coordinator.snapshot.queueOwned, true);
+    f.coordinator.report(new Error('Reported during the run'));
+    assert.equal(f.coordinator.snapshot.queueOwned, false);
+    await f.emit(result('Done.'), state('idle'));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal((await f.inputs()).length, 1);
+    assert.equal(f.coordinator.snapshot.error, 'Reported during the run');
+    assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
+  } finally {
+    await f.coordinator.close();
+  }
+});
