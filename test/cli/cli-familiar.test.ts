@@ -23,6 +23,7 @@ import {
   FamiliarReports,
   watchSuspension,
 } from '../../src/cli/familiar-run.js';
+import type { ProcessIdentity } from '../../src/core/state.js';
 import { ControlHost } from '../../src/persistence/control.js';
 import type {
   ControlRequest,
@@ -448,21 +449,23 @@ test("a read-only Claude review whose empty last answer has no model ends withou
   }
 });
 
-/** the Claude fixture's pid, which it writes before reading its input. */
-async function nativeChild(root: string): Promise<number> {
-  const started = () => readFile(join(root, 'started'), 'utf8').catch(() => '');
-  await until('the child', async () => !!(await started()));
+/** the Claude fixture's process, from the pid it writes before reading its input; undefined once it has exited. */
+async function nativeChild(root: string): Promise<ProcessIdentity | undefined> {
+  let pid = 0;
 
-  return Number(await started());
+  await until('the child', async () => {
+    pid = Number(await readFile(join(root, 'started'), 'utf8').catch(() => ''));
+
+    return pid > 0;
+  });
+
+  return identifyProcess(pid);
 }
 
-/** a fixture that ignores SIGTERM outlives its wrapper when the test fails before the child exits. */
-function killSurvivor(pid: number | undefined): void {
-  try {
-    if (pid !== undefined) process.kill(pid, 'SIGKILL');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
-  }
+/** a fixture that ignores SIGTERM outlives its wrapper when the test fails before the child exits; a reused pid is left alone. */
+async function killSurvivor(child: ProcessIdentity | undefined): Promise<void> {
+  if (child && (await identifyProcess(child.pid))?.started === child.started)
+    process.kill(child.pid, 'SIGKILL');
 }
 
 test('a Claude child killed by another process before the kill escalation reports a stop', async () => {
@@ -485,7 +488,7 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => timeout(callback, m
     { prompt: 'x'.repeat(1 << 20), preload: ['--import', hook] },
   );
 
-  let child: number | undefined;
+  let child: ProcessIdentity | undefined;
 
   try {
     child = await nativeChild(f.root);
@@ -498,14 +501,14 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => timeout(callback, m
       ),
     );
 
-    process.kill(child, 'SIGKILL');
+    process.kill(child!.pid, 'SIGKILL');
     assert.equal(await f.closed, 130, f.output().stderr);
     const { progress } = f.updates().at(-1)!;
     assert.equal(progress.status, 'stopped');
     assert.match(progress.report ?? '', /Could not send the prompt/);
     assert.match(progress.report ?? '', /Claude task stopped \(SIGKILL\)/);
   } finally {
-    killSurvivor(child);
+    await killSurvivor(child);
     await f.close();
   }
 });
@@ -669,7 +672,7 @@ test('a Claude familiar whose prompt cannot be sent fails rather than stopping',
     prompt: 'x'.repeat(1 << 20),
   });
 
-  let child: number | undefined;
+  let child: ProcessIdentity | undefined;
 
   try {
     child = await nativeChild(f.root);
@@ -687,7 +690,7 @@ test('a Claude familiar whose prompt cannot be sent fails rather than stopping',
       /Could not send the prompt/,
     );
   } finally {
-    killSurvivor(child);
+    await killSurvivor(child);
     await f.close();
   }
 });
@@ -717,7 +720,7 @@ test('a Claude familiar whose prompt cannot be sent fails when its child needs t
     { prompt: 'x'.repeat(1 << 20) },
   );
 
-  let child: number | undefined;
+  let child: ProcessIdentity | undefined;
 
   try {
     child = await nativeChild(f.root);
@@ -731,9 +734,13 @@ test('a Claude familiar whose prompt cannot be sent fails when its child needs t
     assert.equal(f.updates().at(-1)!.progress.status, 'failed');
     // the escalation followed a SIGTERM rather than replacing it
     await readFile(join(f.root, 'terminated'));
-    assert.throws(() => process.kill(child!, 0), { code: 'ESRCH' });
+
+    assert.notEqual(
+      (await identifyProcess(child!.pid))?.started,
+      child!.started,
+    );
   } finally {
-    killSurvivor(child);
+    await killSurvivor(child);
     await f.close();
   }
 });
