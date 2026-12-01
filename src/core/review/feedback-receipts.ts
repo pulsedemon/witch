@@ -303,8 +303,9 @@ export async function reconcileReviews(
     ...result.items,
     ...batch.items
       .filter(({ id }) => !seen.has(id))
-      .map((item) => ({
-        ...item,
+      .map(({ id, version }) => ({
+        id,
+        version,
         disposition: 'blocked' as const,
         reason:
           'The review turn did not return a disposition for this finding.',
