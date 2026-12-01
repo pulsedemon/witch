@@ -462,3 +462,20 @@ test('an error reported while a held prompt is still being admitted keeps it fro
     await f.coordinator.close();
   }
 });
+
+test('an error that replaces an earlier one keeps a held prompt from replaying', async () => {
+  const f = await idleClaude();
+
+  try {
+    f.coordinator.report(new Error('Earlier'));
+    await f.run();
+    await f.coordinator.send('During the run');
+    f.coordinator.report(new Error('Later'));
+    await f.emit(result('Done.'), state('idle'));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal((await f.inputs()).length, 1);
+    assert.equal(f.coordinator.snapshot.error, 'Later');
+  } finally {
+    await f.coordinator.close();
+  }
+});
