@@ -86,7 +86,7 @@ function turnNotice(
   if (requests) return answerNotice(requests);
 
   if (review)
-    return `Handling ${review.items.length} Copilot findings on #${review.pullRequest.number}.`;
+    return `Handling ${review.items.length} review findings on #${review.pullRequest.number}.`;
 
   if (repair) {
     if (repair.failed)

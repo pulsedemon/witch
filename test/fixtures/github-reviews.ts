@@ -46,6 +46,7 @@ export function reviewSource(): GitHubReviews {
             author: bot,
             createdAt: '2026-10-30T23:00:00Z',
             updatedAt: '2026-10-30T23:00:00Z',
+            state: 'SUBMITTED',
             pullRequestReview: { id: 'review-1' },
           },
         ],

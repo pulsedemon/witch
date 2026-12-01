@@ -62,6 +62,7 @@ export function agentWorking(phase: Phase): boolean {
 }
 
 export const conversationRecordSchema = conversationSchema.extend({
+  // the review watch's state for every author; the key predates that and renaming it would drop saved receipts
   copilotReviews: z
     .union([
       z.array(copilotReviewStateSchema),

@@ -644,7 +644,7 @@ test('the CLI watcher wiring carries a real repository observation through a rev
 
     assert.ok(
       x.c.snapshot.items.some(({ text }) =>
-        text.startsWith('Watching Copilot on #12:'),
+        text.startsWith('Watching reviews on #12:'),
       ),
     );
   } finally {

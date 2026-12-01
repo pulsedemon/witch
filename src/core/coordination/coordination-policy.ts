@@ -37,7 +37,7 @@ function ownersLine(snapshot: CoordinationSnapshot): string {
 function coordinationStatus(snapshot: CoordinationSnapshot): string {
   return requiresClaim(snapshot)
     ? 'Claim coordination is required. This replaces earlier solo-session instructions. Claim any unclaimed task already underway before further task work.'
-    : 'Discovery found no other live session, reservation or unregistered owner in this project. New work needs no claim or pre-task peer query. Open pull requests still need an active claim for Copilot watching. This replaces other earlier claim requirements; task selection and existing ownership still apply.';
+    : 'Discovery found no other live session, reservation or unregistered owner in this project. New work needs no claim or pre-task peer query. Open pull requests still need an active claim for review watching. This replaces other earlier claim requirements; task selection and existing ownership still apply.';
 }
 
 export function coordinationContext(
@@ -93,7 +93,7 @@ export function coordinationInstructions(
         ]
       : snapshot.ownClaim
         ? [
-            'Requested work needs no claim promotion while this project remains solo, except opening or continuing work on an open pull request. Promote its suggestion to an active claim for Copilot watching. When the user replaces a recorded suggestion with different work, release that suggestion first.',
+            'Requested work needs no claim promotion while this project remains solo, except opening or continuing work on an open pull request. Promote its suggestion to an active claim for review watching. When the user replaces a recorded suggestion with different work, release that suggestion first.',
           ]
         : []),
     'Another --select-next releases the old suggestion and joins the tail. Cancel with --cancel-selection <ticket-id> when redirected or when no suitable work remains. Do not infer permission from a failed or timed-out command; query peers to reconcile its result.',

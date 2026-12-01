@@ -7,9 +7,12 @@ import { errorMessage } from '../../errors.js';
 import type { TurnResult } from '../../agents/types.js';
 import { readJson } from '../../persistence/json.js';
 import {
+  admit,
   blockReviewBatch,
   observeReviews,
+  open,
   reconcileReviews,
+  retireResolved,
   reviewResultSchema,
 } from './copilot-reviews.js';
 import type { CopilotReviewState, ReviewBatch } from './copilot-reviews.js';
@@ -106,7 +109,7 @@ export class CopilotReviewController {
 
       revoke(
         this.host,
-        'Copilot review handling stopped because its branch or task ownership changed.',
+        'Review handling stopped because its branch or task ownership changed.',
       );
     }
   }
@@ -228,7 +231,7 @@ export class CopilotReviewController {
           this.unmatched = source.pullRequest.url;
 
           this.host.notice(
-            `Copilot review watching for #${source.pullRequest.number} needs a matching task claim before it can handle feedback.`,
+            `Review watching for #${source.pullRequest.number} needs a matching task claim before it can handle feedback.`,
           );
         }
 
@@ -247,7 +250,7 @@ export class CopilotReviewController {
       );
 
       state.claim = bound.claim.id;
-      state = await this.recover(state, source, record.cwd);
+      state = retireResolved(await this.recover(state, source, record.cwd));
 
       if (!this.matches(record, source)) return false;
 
@@ -259,7 +262,7 @@ export class CopilotReviewController {
       this.host.changed();
 
       return state.items.some(
-        ({ present, status }) => present && status !== 'handled',
+        (item) => open(item) && item.status !== 'handled',
       );
     });
   }
@@ -340,7 +343,7 @@ export class CopilotReviewController {
       (!state.batch || (!state.batch.verifying && retry)) &&
       state.items.some(
         (item) =>
-          item.present &&
+          open(item) &&
           (item.status === 'pending' ||
             (retry &&
               state.batch?.items.some(
@@ -417,7 +420,7 @@ export class CopilotReviewController {
         if (state.batch) return;
 
         const items = state.items.filter(
-          ({ present, status }) => present && status === 'pending',
+          (item) => open(item) && item.status === 'pending',
         );
 
         if (!items.length) return;
@@ -429,7 +432,7 @@ export class CopilotReviewController {
           claim: state.claim!,
           owner: record.id,
           pullRequest: fresh.pullRequest,
-          items: items.map(({ id, version }) => ({ id, version })),
+          items: admit(state, items),
           packet: join(tmpdir(), `copilot-review-${id}.json`),
           result: join(tmpdir(), `copilot-review-${id}-result.json`),
         };
@@ -496,7 +499,7 @@ export class CopilotReviewController {
           after,
         );
 
-        state = await this.recover(state, after, record.cwd);
+        state = retireResolved(await this.recover(state, after, record.cwd));
 
         if (
           result?.status !== 'completed' &&
@@ -533,7 +536,7 @@ export class CopilotReviewController {
           await this.host.save();
 
           this.host.notice(
-            `Copilot review handling could not continue: ${errorMessage(error)}`,
+            `Review handling could not continue: ${errorMessage(error)}`,
           );
         });
       }
@@ -549,7 +552,7 @@ export class CopilotReviewController {
 
     if (!state) return;
 
-    const items = state.items.filter(({ present }) => present);
+    const items = state.items.filter(open);
     const handled = items.filter(({ status }) => status === 'handled').length;
     const blocked = items.filter(({ status }) => status === 'blocked');
     const pending = items.length - handled - blocked.length;
@@ -583,8 +586,8 @@ export class CopilotReviewController {
 
     this.host.notice(
       state.pullRequest.state !== 'OPEN'
-        ? `Copilot review watching stopped: #${state.pullRequest.number} is ${state.pullRequest.state.toLowerCase()}.`
-        : `Watching Copilot on #${state.pullRequest.number}: ${handled} handled, ${pending} pending, ${blocked.length} blocked.${
+        ? `Review watching stopped: #${state.pullRequest.number} is ${state.pullRequest.state.toLowerCase()}.`
+        : `Watching reviews on #${state.pullRequest.number}: ${handled} handled, ${pending} pending, ${blocked.length} blocked.${
             reasons.length ? ` ${reasons.join(' ')}` : ''
           }`,
     );

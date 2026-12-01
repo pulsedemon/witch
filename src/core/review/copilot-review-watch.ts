@@ -99,7 +99,7 @@ export class CopilotReviewWatch {
       if (!current()) return;
 
       if (this.failure)
-        this.notice(`Copilot review watching resumed for #${pr.number}.`);
+        this.notice(`Review watching resumed for #${pr.number}.`);
 
       this.failure = undefined;
       const checks = copilotChecks(source);
@@ -127,7 +127,7 @@ export class CopilotReviewWatch {
 
         if (failure !== this.failure)
           this.notice(
-            `Copilot review watch could not update #${pr.number}: ${failure}`,
+            `Review watch could not update #${pr.number}: ${failure}`,
           );
 
         this.failure = failure;

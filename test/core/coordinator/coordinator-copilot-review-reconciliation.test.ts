@@ -473,7 +473,7 @@ for (const revoke of ['branch', 'CLOSED', 'MERGED'] as const) {
 
     assert.equal(
       x.a.a.inputs.filter(({ prompt }) =>
-        prompt.startsWith('Witch started this turn to handle Copilot'),
+        prompt.startsWith('Witch started this turn to handle review feedback'),
       ).length,
       1,
     );
@@ -531,7 +531,7 @@ test('ordinary prompts show present review counts only while the PR is bound', a
   });
 
   await x.c.send('other branch status');
-  assert.ok(!x.a.a.inputs.at(-1)!.context?.includes('Copilot review watch:'));
+  assert.ok(!x.a.a.inputs.at(-1)!.context?.includes('Review watch:'));
 });
 
 test('a head GitHub never asks Copilot to review reports that no review is pending until one arrives', async (t) => {
