@@ -37,16 +37,27 @@ const review = (runtime: string, ...findings: Finding[]): Review => ({
 const both: Round = { number: 1, scope: 'full', runtimes: ['claude', 'codex'] };
 const json = (value: unknown) => `\`\`\`json\n${JSON.stringify(value)}\n\`\`\``;
 
-test('anchorForeign keeps a target finding and moves any other onto the target', () => {
-  const anchored = (file: string) =>
+test('anchorLines keeps a target finding within its lines and moves any other onto the target', () => {
+  const anchored = (file: string, line = 3) =>
     parseFindings(
-      json({ findings: [{ ...finding(3, true), file }] }),
+      json({ findings: [{ ...finding(line, true), file }] }),
       '/w/repo',
       ['plan.md'],
-      { anchorForeign: true },
+      { anchorLines: 3 },
     );
 
   assert.deepEqual(anchored('/w/repo/plan.md'), [finding(3, true)]);
+  assert.deepEqual(anchored('./plan.md'), [finding(3, true)]);
+
+  assert.deepEqual(anchored('./plan.md', 4), [
+    {
+      file: 'plan.md',
+      line: 0,
+      blocking: true,
+      summary: './plan.md:4: summary 4',
+      correction: 'correction 4',
+    },
+  ]);
 
   assert.deepEqual(anchored('/other/plan.md'), [
     {
