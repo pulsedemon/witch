@@ -14,14 +14,6 @@ const spawnSource = z.object({
   }),
 });
 
-const spawnActivity = z.object({
-  type: z.literal('subAgentActivity'),
-  kind: z.literal('started'),
-  agentThreadId: z.string(),
-  model: z.string().nullish(),
-  reasoningEffort: z.string().nullish(),
-});
-
 export class CodexFamiliars {
   private readonly subagents = new Map<string, Subagent>();
   /** each settings notification stores a new `settings` object, so a read can tell one arrived during it even when the values repeat. */
@@ -47,18 +39,8 @@ export class CodexFamiliars {
     );
   }
 
-  /** ahead of the familiar filters, since a cast or spawn reaches no familiar's run or arrives on its parent's thread. */
-  observe(
-    message: Notification,
-    threadId: string | undefined,
-    index: ReadonlyMap<string, string>,
-  ): void {
-    this.spawn(message);
-    this.cast(message, threadId, index);
-  }
-
-  /** a cast from a familiar's earlier turn or unknown thread still counts. */
-  private cast(
+  /** ahead of the familiar filters, so a cast from a familiar's earlier turn or unknown thread still counts. */
+  cast(
     message: Notification,
     threadId: string | undefined,
     index: ReadonlyMap<string, string>,
@@ -79,41 +61,6 @@ export class CodexFamiliars {
       if (!subagent) this.options.onEvent({ type: 'spell', cast });
       else if (spells) this.subagent({ ...subagent, spells });
     }
-  }
-
-  /** a spawn reports the child's model and effort on its parent's thread, which can arrive before or after the child's first turn starts. */
-  private spawn(message: Notification): void {
-    const spawned =
-      message.method === 'item/started' &&
-      spawnActivity.safeParse(message.item).data;
-
-    if (!spawned) return;
-
-    const id = spawned.agentThreadId;
-    const identity = this.subagentModels.get(id);
-
-    // settings or a thread read already reported newer values
-    if (identity?.settings) return;
-
-    const settings = {
-      configured: spawned.model ?? undefined,
-      effort: spawned.reasoningEffort ?? undefined,
-    };
-
-    // a seed, filled in place so a pending thread read still replaces it
-    if (identity) identity.settings = settings;
-    else this.subagentModels.set(id, { settings });
-
-    const subagent = this.subagents.get(id);
-    const model = subagent?.model ?? settings.configured;
-
-    if (subagent)
-      this.subagent(
-        withEffort(
-          { ...subagent, ...(model ? { model } : {}) },
-          settings.effort,
-        ),
-      );
   }
 
   /** a thread's next turn can start before its last turn's items and end arrive, which then belong to no run. */
@@ -208,7 +155,7 @@ export class CodexFamiliars {
         ...(run ? { run } : {}),
       });
 
-      void this.readSubagent(threadId, subagent !== undefined);
+      void this.readSubagent(threadId);
     }
 
     if (message.method === 'turn/completed') {
@@ -229,11 +176,7 @@ export class CodexFamiliars {
     }
   }
 
-  /** a new child's effort came from its spawn report, so only an `inherited` one waits on the read to confirm it. */
-  private async readSubagent(
-    threadId: string,
-    inherited: boolean,
-  ): Promise<void> {
+  private async readSubagent(threadId: string): Promise<void> {
     const run = this.subagents.get(threadId)!.run;
     const identity = this.subagentModels.get(threadId);
 
@@ -312,7 +255,6 @@ export class CodexFamiliars {
       const latest = this.subagentModels.get(threadId);
 
       if (
-        !inherited ||
         this.closing() ||
         current.run !== run ||
         current.effort === undefined ||
