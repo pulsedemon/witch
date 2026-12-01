@@ -1293,6 +1293,17 @@ test('each review route carries the effort of the runtime it landed on, and othe
   const efforts = { claude: 'medium', codex: 'low' };
   const of = { runtime: 'claude', model: 'claude-opus-5-5' };
 
+  const listed: Catalog = {
+    ...catalog,
+    models: catalog.models.map((model) =>
+      model.agent === 'codex'
+        ? { ...model, efforts: ['low'] }
+        : model.id === 'opus'
+          ? { ...model, resolved: 'claude-opus-5-5', efforts: ['medium'] }
+          : model,
+    ),
+  };
+
   const effort = (result: Route) =>
     'refused' in result
       ? result
@@ -1309,7 +1320,7 @@ test('each review route carries the effort of the runtime it landed on, and othe
         caller: 'claude',
         of,
         installed,
-        catalog,
+        catalog: listed,
         accounts: {
           claude: { limits: fresh.claude },
           codex: { limits: fresh.codex },

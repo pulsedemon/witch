@@ -253,20 +253,91 @@ function reading(
     .join('; ');
 }
 
-/** a review's routes each carry the effort of the runtime they landed on, after any capacity shift. */
+/** every level either runtime's catalog has reported, weakest first; a level outside it only ever matches exactly. */
+const levels = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+
+/** the model's own row first, then an alias row that resolves to it, with `default` last. */
+function row(
+  runtime: string,
+  model: string,
+  { models }: Catalog,
+): ModelChoice | undefined {
+  const rows = models.filter(({ agent }) => agent === runtime);
+
+  return (
+    rows.find(({ id }) => id === model) ??
+    rows.find(({ id, resolved }) => id !== 'default' && resolved === model) ??
+    rows.find(({ resolved }) => resolved === model)
+  );
+}
+
+/** a model without a catalog row keeps `wanted`, since an unlisted model or a failed catalog read leaves nothing to check it against. */
+function reviewEffort(
+  runtime: string,
+  model: string,
+  wanted: string,
+  catalog: Catalog,
+): { effort: string; note?: string } | { refused: string } {
+  const listed = row(runtime, model, catalog)?.efforts;
+
+  if (!listed || listed.includes(wanted)) return { effort: wanted };
+
+  if (!listed.length)
+    return {
+      refused: `${model} takes no effort setting; route the review to another model with /delegation family ${runtime} <family> or /delegation review <runtime>`,
+    };
+
+  const rank = levels.indexOf(wanted);
+
+  const lower =
+    rank < 0
+      ? undefined
+      : levels.slice(0, rank).findLast((level) => listed.includes(level));
+
+  return lower
+    ? {
+        effort: lower,
+        note: `${model} lists no ${wanted} effort; using ${lower}`,
+      }
+    : {
+        refused: `${model} lists no ${wanted} effort or a lower one; change it with /delegation effort ${runtime} <effort>`,
+      };
+}
+
+/** a review's routes each carry the policy effort of the runtime they landed on, after any capacity shift, lowered to one the routed model lists. */
 export function route(input: Parameters<typeof placement>[0]): Route {
   const decided = placement(input);
 
   if (input.work !== 'review' || 'refused' in decided) return decided;
 
-  return {
-    ...decided,
-    routes: decided.routes.map((routed) => {
-      const effort = input.policy.efforts[routed.runtime];
+  const routes: Routed[] = [];
 
-      return effort ? { ...routed, effort } : routed;
-    }),
-  };
+  for (const routed of decided.routes) {
+    const wanted = input.policy.efforts[routed.runtime];
+
+    if (!wanted) {
+      routes.push(routed);
+
+      continue;
+    }
+
+    const chosen = reviewEffort(
+      routed.runtime,
+      routed.model,
+      wanted,
+      input.catalog,
+    );
+
+    if ('refused' in chosen) return chosen;
+
+    routes.push({
+      ...routed,
+      effort: chosen.effort,
+      ...(chosen.note && { reason: `${routed.reason}; ${chosen.note}` }),
+    });
+  }
+
+  return { ...decided, routes };
 }
 
 function placement({

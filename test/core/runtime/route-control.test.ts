@@ -29,8 +29,19 @@ async function start(
 ) {
   const { start } = await unitCoordinationFixture(orderedCleanup(register));
   const session = await start('A');
-  session.a.catalog.splice(0, 2, { id: 'a-2-model', label: 'A2', efforts: [] });
-  session.b.catalog.splice(0, 2, { id: 'b-3-model', label: 'B3', efforts: [] });
+
+  session.a.catalog.splice(0, 2, {
+    id: 'a-2-model',
+    label: 'A2',
+    efforts: ['low'],
+  });
+
+  session.b.catalog.splice(0, 2, {
+    id: 'b-3-model',
+    label: 'B3',
+    efforts: ['medium'],
+  });
+
   await session.coordinator.refreshModels();
 
   session.coordination.router = router(
