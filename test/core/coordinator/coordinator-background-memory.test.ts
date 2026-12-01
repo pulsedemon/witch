@@ -479,3 +479,22 @@ test('an error that replaces an earlier one keeps a held prompt from replaying',
     await f.coordinator.close();
   }
 });
+
+test('an interrupt while a held prompt is still being admitted leaves it for the next submission', async () => {
+  const f = await idleClaude();
+
+  try {
+    await f.run();
+    const sending = f.coordinator.send('During the run');
+    const interrupted = f.coordinator.interrupt();
+    await sending;
+    await interrupted;
+    assert.equal(f.coordinator.snapshot.queueOwned, false);
+    await f.emit(result('Done.'), state('idle'));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal((await f.inputs()).length, 1);
+    assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
+  } finally {
+    await f.coordinator.close();
+  }
+});

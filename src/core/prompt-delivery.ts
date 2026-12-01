@@ -137,11 +137,12 @@ export class PromptDelivery {
     this.halts++;
   }
 
-  /** an interrupt leaves a queue a native run held to the composer. */
+  /** an interrupt leaves a queue a native run held to the composer, including a prompt still being admitted into it. */
   relinquish(): void {
-    if (!this.deferred) return;
+    if (!this.deferred && !(this.admissions && this.holdsForNativeRun()))
+      return;
 
-    this.relinquished = this.host.snapshot().queue.length > 0;
+    this.relinquished = true;
     this.defer(undefined);
   }
 
