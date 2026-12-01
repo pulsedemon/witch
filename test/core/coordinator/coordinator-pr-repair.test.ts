@@ -412,6 +412,20 @@ test('an admission overtaken by a prompt or a stop records nothing and repairs o
   }
 });
 
+test('a native run that starts during a repair admission holds the repair until it ends', async (t) => {
+  const s = await setup(t, 'A');
+  const gate = gateOwnership(s);
+  s.observe(s.read());
+  await within(gate.entered, 5000, 'ownership check');
+  const emit = s.x.a.sessions.at(-1)!.options.onEvent;
+  emit({ type: 'running', running: true });
+  gate.release();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(s.repairs().length, 0);
+  emit({ type: 'running', running: false });
+  await until('repair', () => s.repairs().length === 1);
+});
+
 test("a head observed during another head's admission repairs in the same drain", async (t) => {
   const s = await setup(t);
   const gate = gateOwnership(s);

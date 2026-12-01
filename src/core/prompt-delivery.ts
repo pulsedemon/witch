@@ -565,6 +565,8 @@ export class PromptDelivery {
       !this.host.halted() &&
       !this.host.snapshot().requests.length &&
       !!record &&
+      // an admission rechecks this before dispatch, so a native run that started meanwhile holds it too
+      !this.holdsForNativeRun() &&
       this.idleForAutomaticWork(() => record.id)
     );
   }
