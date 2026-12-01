@@ -1,3 +1,18 @@
+import process from 'node:process';
+import { existsSync, readFileSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
+
+/** a schema-valid reroute of the main thread's first turn. */
+export function firstTurnReroute(notify, fromModel, toModel) {
+  notify('model/rerouted', {
+    threadId: 'native-thread',
+    turnId: 'turn-1',
+    fromModel,
+    toModel,
+    reason: 'highRiskCyberActivity',
+  });
+}
+
 export function exitFamiliar(process, mode, threadId) {
   const completion = {
     'late-turn-status': 'inProgress',
@@ -169,7 +184,7 @@ const retries = {
 
 /** a plan review's answer and completion, with the fault its mode names. */
 export function reviewAnswer(context) {
-  const { mode, threadId, text, notify, send, finish } = context;
+  const { mode, threadId, text, notify, send, finish, file } = context;
   const fault = reviewEnvelope(mode, threadId);
 
   if (fault) send(fault);
@@ -233,12 +248,13 @@ export function reviewAnswer(context) {
     },
   });
 
-  if (mode === 'model-after-answer' || mode === 'no-model')
-    notify('model/rerouted', {
-      threadId: 'native-thread',
-      turnId: 'turn-1',
-      toModel: mode === 'no-model' ? 'model-a' : 'later-model',
-    });
+  if (mode === 'settings-after-answer')
+    for (const frame of JSON.parse(readFileSync(file('frames.json'), 'utf8')))
+      notify(frame.method, frame.params);
+
+  if (mode === 'model-after-answer')
+    firstTurnReroute(notify, 'model-a', 'later-model');
+  else if (mode === 'no-model') firstTurnReroute(notify, '', 'model-a');
 
   if (
     mode === 'explicit-then-legacy' ||
@@ -617,15 +633,7 @@ function usageLimit(context, request, prompt) {
 
 function reroute(context) {
   const { notify, run, finish } = context;
-
-  notify('model/rerouted', {
-    threadId: 'native-thread',
-    turnId: 'turn-1',
-    fromModel: run.model,
-    toModel: 'model-c',
-    reason: 'highRiskCyberActivity',
-  });
-
+  firstTurnReroute(notify, run.model, 'model-c');
   finish('completed');
 }
 
@@ -1006,7 +1014,26 @@ async function effortChanges(context) {
   change(null);
 }
 
+/** sends each frame in frames.json once its `go<index>` file exists, and completes once `go<frame count>` does. */
+async function scriptedFrames(context) {
+  const { notify, finish, file } = context;
+  const frames = JSON.parse(readFileSync(file('frames.json'), 'utf8'));
+
+  const release = async (index) => {
+    while (!existsSync(file(`go${index}`))) await delay(5);
+  };
+
+  for (const [index, frame] of frames.entries()) {
+    await release(index);
+    notify(frame.method, frame.params);
+  }
+
+  await release(frames.length);
+  finish('completed');
+}
+
 export const turns = {
+  'scripted frames': scriptedFrames,
   'effort changes': effortChanges,
   'exit when idle': exitWhenIdle,
   'add skill': addSkill,
@@ -1037,3 +1064,42 @@ export const turns = {
   elicitation,
   'mcp-flap': mcpFlap,
 };
+
+/** the `question-scripted` familiar replays frames.json on its first turn and runs a tool on its follow-up, which publishes its wrapper's progress. */
+export function scriptedQuestion(familiar, turn, notify, file) {
+  if (familiar !== 'question-scripted') return;
+
+  if (turn === 1)
+    for (const frame of JSON.parse(readFileSync(file('frames.json'), 'utf8')))
+      notify(frame.method, frame.params);
+  else {
+    notify('turn/started', {
+      threadId: 'native-thread',
+      turn: {
+        id: `turn-${turn}`,
+        items: [],
+        itemsView: 'notLoaded',
+        status: 'inProgress',
+        error: null,
+        startedAt: 1,
+        completedAt: null,
+        durationMs: null,
+      },
+    });
+
+    notify('item/started', {
+      threadId: 'native-thread',
+      turnId: `turn-${turn}`,
+      item: {
+        id: 'follow-up',
+        type: 'commandExecution',
+        processId: null,
+        command: 'cat source.ts',
+        cwd: process.cwd(),
+        source: 'unifiedExecStartup',
+        status: 'inProgress',
+        commandActions: [],
+      },
+    });
+  }
+}

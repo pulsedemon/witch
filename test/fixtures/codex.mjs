@@ -1,6 +1,8 @@
 import {
   dispatchReply,
   exitFamiliar,
+  scriptedQuestion,
+  firstTurnReroute,
   reviewAnswer,
   turns,
 } from './codex-turns.mjs';
@@ -1047,6 +1049,7 @@ for await (const line of lines) {
 
     if (familiar?.startsWith('question-')) {
       reply({ turn: { id: `turn-${++questionTurn}` } });
+      scriptedQuestion(familiar, questionTurn, notify, file);
 
       if (questionTurn > 1) {
         record('question-answer.json', request);
@@ -1212,6 +1215,7 @@ for await (const line of lines) {
           notify,
           send,
           finish,
+          file,
         });
 
         if (mode === 'bad-start-reply') reply({ turn: {} });
@@ -1311,23 +1315,14 @@ for await (const line of lines) {
         },
       });
 
-      notify('model/rerouted', {
-        threadId: 'native-thread',
-        turnId: 'turn-1',
-        toModel: 'later-model',
-      });
-
+      firstTurnReroute(notify, 'model-a', 'later-model');
       finish('completed');
 
       continue;
     }
 
     if (familiar && prompt !== 'hold') {
-      notify('model/rerouted', {
-        threadId: 'native-thread',
-        turnId: 'turn-1',
-        toModel: 'observed-codex',
-      });
+      firstTurnReroute(notify, 'model-a', 'observed-codex');
 
       for (const id of ['first', 'first', 'second'])
         notify('item/started', {

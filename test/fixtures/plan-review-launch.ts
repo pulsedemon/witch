@@ -1,0 +1,466 @@
+import { quote } from '../../src/shell.js';
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import {
+  chmod,
+  copyFile,
+  link,
+  mkdir,
+  readFile,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { FamiliarProgress } from '../../src/agents/familiar-report.js';
+import { FamiliarRun } from '../../src/agents/familiar-requests.js';
+import { reviewDirectory } from '../../src/core/review/review-files.js';
+import { ControlHost } from '../../src/persistence/control.js';
+import { compiledCli } from './compiled-cli.js';
+import { reroute, settings } from './codex-native.js';
+import { reviewArgs } from './plan-review-args.js';
+import type { Fault } from './plan-review-faults.js';
+import { scratch } from './scratch.js';
+import { until } from './within.js';
+
+export const draft = '# Review probe\n\nCheck exact bytes.\n';
+
+export const planSha256 =
+  '39b9102f8b41c703e0c017259f1c6096b6dc88ee9ead53eac4f39629647d6a65';
+
+export const finding = {
+  file: 'plan.md',
+  line: 1,
+  blocking: true,
+  summary: 'Missing proof',
+  correction: 'Add a check',
+};
+
+export const model = { claude: 'claude-response', codex: 'model-a' };
+
+/** the wrapper's last JSON line on stdout keeps the reviewer's scripted reply. */
+export async function assertTerminalAnswer(stdout: string, checkout: string) {
+  const terminal = stdout.split('\n').findLast((line) => line.startsWith('{'));
+
+  assert.equal(
+    JSON.parse(terminal!).answer,
+    await readFile(join(checkout, 'review-reply.txt'), 'utf8'),
+  );
+}
+
+export type Runtime = keyof typeof model;
+
+async function stageInputs(
+  root: string,
+  draftFile: string,
+  fault: Fault | undefined,
+) {
+  if (fault === 'fifo' || fault === 'existing-receipt' || fault === 'stale') {
+    execFileSync('mkfifo', [draftFile]);
+  } else if (fault === 'outside-draft') {
+    const external = join(await scratch('witch-outside-review-'), 'plan.md');
+    await writeFile(external, draft);
+    await symlink(external, draftFile);
+  } else {
+    await writeFile(
+      draftFile,
+      fault === 'invalid-draft'
+        ? Buffer.from([0xff])
+        : fault === 'large'
+          ? Buffer.alloc(2 * 1024 * 1024 + 1, 'A')
+          : // a draft larger than the pipe buffer makes delivery fail when Claude closes its input
+            fault === 'grow-on-read' || fault === 'claude-closed-input'
+            ? Buffer.alloc(2 * 1024 * 1024, 'A')
+            : draft,
+    );
+  }
+
+  if (fault !== 'missing-brief' && fault !== 'existing-receipt')
+    await writeFile(
+      join(root, 'brief.md'),
+      fault === 'invalid-brief'
+        ? Buffer.from([0xff])
+        : 'Use only the authorized files.\n',
+    );
+
+  if (fault === 'existing-receipt' || fault === 'receipt-conflict-and-reply')
+    await writeFile(join(root, 'attempt.json'), 'Earlier receipt.');
+}
+
+const probeFaults = new Set<Fault>([
+  'unacknowledged-start',
+  'held-receipt-handle',
+  'stop-at-check',
+  'stop-at-publication',
+  'lost-report',
+  'lost-after-stage',
+  'missing-draft-and-reply',
+  'receipt-conflict-and-reply',
+  'missing-draft-and-write',
+  'claude-retry-save',
+  'draft-after-save',
+  'grow-on-read',
+  'stalled-checkout',
+  'stalled-final-check',
+  'stalled-initial-check',
+  'stalled-draft-check',
+  'stalled-receipt-check',
+  'stalled-mailbox',
+  'stalled-mailbox-stop',
+  'stalled-receipt-open',
+  'stalled-draft-read',
+  'stalled-brief-read',
+  'stalled-verify',
+]);
+
+export async function launch(
+  t: { onTestFinished: (cleanup: () => Promise<void>) => void },
+  runtime: Runtime,
+  fault?: Fault,
+) {
+  const root = await scratch("witch-plan-review-'");
+  const checkout = await scratch('witch-review-checkout-');
+
+  const cwd =
+    fault === 'checkout-input' || fault === 'stalled-checkout'
+      ? join(checkout, 'nested')
+      : fault === 'outside-cwd-input'
+        ? await scratch('witch-review-caller-')
+        : checkout;
+
+  if (fault === 'checkout-input' || fault === 'stalled-checkout') {
+    execFileSync('git', ['init', '--quiet', checkout]);
+    await mkdir(cwd);
+  }
+
+  if (fault === 'stalled-checkout')
+    await writeFile(
+      join(root, 'git'),
+      // renamed into place, so a reader that sees the marker also sees the pid
+      `#!/bin/sh\nprintf '%s\\n' "$$" > ${quote(join(root, 'git-starting'))}\nmv ${quote(join(root, 'git-starting'))} ${quote(join(root, 'git-started'))}\nexec /bin/sleep 1000\n`,
+      {
+        mode: 0o700,
+      },
+    );
+
+  const native = join(root, runtime);
+
+  const fixture = (name: string) =>
+    fileURLToPath(new URL(`./${name}`, import.meta.url));
+
+  if (runtime === 'codex') {
+    for (const name of ['codex.mjs', 'codex-turns.mjs', 'peer-answer.mjs'])
+      await copyFile(fixture(name), join(root, name));
+
+    await writeFile(
+      native,
+      `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(join(root, 'codex.mjs'))} "$@"\n`,
+    );
+  } else {
+    await copyFile(fixture('claude-task.mjs'), native);
+  }
+
+  await chmod(native, 0o700);
+
+  const draftFile = join(
+    fault === 'outside-cwd-input'
+      ? cwd
+      : fault === 'checkout-input'
+        ? checkout
+        : fault === 'private-input'
+          ? join(root, 'control')
+          : root,
+    'plan.md',
+  );
+
+  if (fault === 'private-input') await mkdir(dirname(draftFile));
+
+  await stageInputs(root, draftFile, fault);
+
+  if (fault === 'hard-linked-input') {
+    await mkdir(join(root, 'control'), { recursive: true });
+    await link(draftFile, join(root, 'control', 'private.md'));
+  }
+
+  if (fault === 'empty-draft') await writeFile(draftFile, '');
+
+  const probe = fault && probeFaults.has(fault);
+
+  if (fault === 'aliased-receipt')
+    await symlink(checkout, join(root, 'receipt-link'));
+
+  const receipt =
+    fault === 'outside-receipt'
+      ? join(checkout, 'attempt.json')
+      : fault === 'aliased-receipt'
+        ? join(root, 'receipt-link', 'attempt.json')
+        : join(root, 'attempt.json');
+
+  await writeFile(join(checkout, 'review-mode'), fault ?? 'ok');
+
+  if (fault === 'settings-after-answer')
+    await writeFile(
+      join(checkout, 'frames.json'),
+      JSON.stringify([
+        reroute('native-thread', 'turn-1', 'model-a', 'later-model'),
+        settings('native-thread', 'later-model', 'high'),
+      ]),
+    );
+
+  const replyText =
+    fault === 'malformed'
+      ? 'No structured findings.'
+      : [
+          '```json',
+          JSON.stringify({
+            findings:
+              fault === 'past-end'
+                ? [
+                    { ...finding, line: 3 },
+                    { ...finding, line: 4 },
+                  ]
+                : [
+                    fault === 'foreign-file'
+                      ? { ...finding, file: 'docs/plans/probe.md', line: 999 }
+                      : fault === 'whole-plan' || fault === 'trailing-failure'
+                        ? { ...finding, line: 0 }
+                        : finding,
+                  ],
+          }),
+          '```',
+        ].join('\n');
+
+  await writeFile(
+    join(checkout, 'review-reply.txt'),
+    fault === 'trailing-failure'
+      ? `${replyText}\nI could not complete the review.`
+      : replyText,
+  );
+
+  const activation = randomUUID();
+
+  const control = join(
+    root,
+    fault === 'wrong-mailbox' ? 'other-control' : 'control',
+    'familiars',
+  );
+
+  const pending = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const dropReply = Promise.withResolvers<void>();
+  const forwarded: string[] = [];
+  const updates: FamiliarProgress[] = [];
+  let familiar: FamiliarRun | undefined;
+
+  const host = await ControlHost.open(
+    control,
+    async ({ action }) => {
+      if (action.kind === 'familiar-register') {
+        if (fault === 'stale')
+          return { kind: 'error', message: 'Stale activation' };
+
+        const admitted = await reviewDirectory(checkout);
+
+        const reviewScope = {
+          cwd: admitted.path,
+          identity:
+            fault === 'stale-admission-identity'
+              ? { ...admitted.identity, inode: '0' }
+              : admitted.identity,
+          scratch: fault === 'wrong-scratch' ? checkout : root,
+        };
+
+        familiar = new FamiliarRun(action, () => {}, undefined, reviewScope);
+
+        if (!action.planReview || fault === 'no-scope')
+          return { kind: 'familiar-registered' };
+
+        return {
+          kind: 'familiar-registered',
+          reviewScope,
+        };
+      }
+
+      if (action.kind !== 'familiar-update') {
+        forwarded.push(action.kind);
+
+        return { kind: 'error', message: 'Unexpected plan reviewer request' };
+      }
+
+      updates.push(action.progress);
+      const completed = action.progress.status === 'completed';
+
+      if (
+        (fault === 'lost-report' && completed) ||
+        ((fault === 'missing-draft-and-reply' ||
+          fault === 'receipt-conflict-and-reply') &&
+          action.progress.status === 'failed')
+      ) {
+        await writeFile(join(root, 'mail-timeout'), '');
+        await dropReply.promise;
+
+        return { kind: 'familiar-updated' };
+      }
+
+      if (
+        ((fault === 'pending-report' ||
+          fault === 'stop-at-check' ||
+          fault === 'missing-draft-and-reply' ||
+          fault === 'missing-draft-and-write') &&
+          action.progress.activity === 'Checking plan review receipt') ||
+        ((fault === 'stop-at-publication' ||
+          fault === 'edit-at-publication' ||
+          fault === 'receipt-at-publication' ||
+          fault === 'draft-and-receipt-removed') &&
+          completed)
+      ) {
+        pending.resolve();
+        await release.promise;
+      }
+
+      const reply = familiar!.report(action);
+
+      if (fault === 'lost-after-stage' && completed) {
+        await writeFile(join(root, 'mail-timeout'), '');
+        await dropReply.promise;
+      }
+
+      return reply;
+    },
+    () => {},
+  );
+
+  t.onTestFinished(() => {
+    release.resolve();
+    dropReply.resolve();
+
+    return host.close();
+  });
+
+  const requested =
+    fault === 'model'
+      ? 'other-model'
+      : fault === 'claude-empty-turn'
+        ? 'claude-observed'
+        : model[runtime];
+
+  const claudeMode =
+    fault === 'claude-empty-turn'
+      ? 'review-empty-turn'
+      : fault === 'edited' || fault === 'stopped'
+        ? 'gated'
+        : (fault ?? 'success');
+
+  const child = spawn(
+    process.execPath,
+    [
+      ...(probe ? ['--import', fixture('plan-review-probe.mjs')] : []),
+      await compiledCli(),
+      '--control-dir',
+      control,
+      '--control-conversation',
+      'parent',
+      '--control-activation',
+      activation,
+      ...reviewArgs(runtime, requested).map((arg) =>
+        arg === 'plan.md'
+          ? draftFile
+          : arg === 'attempt.json'
+            ? receipt
+            : arg === 'brief.md'
+              ? join(root, arg)
+              : arg,
+      ),
+    ],
+    {
+      cwd,
+      env: {
+        ...process.env,
+        TMPDIR: fault === 'native-tmpdir' ? checkout : root,
+        ...(fault === 'stalled-checkout' && {
+          PATH: `${root}:${process.env.PATH ?? ''}`,
+        }),
+        ...(probe && {
+          WITCH_TEST_PLAN_REVIEW: JSON.stringify({
+            fault,
+            root,
+            draftFile,
+            checkout,
+          }),
+        }),
+        [`WITCH_${runtime.toUpperCase()}_EXECUTABLE`]: native,
+        WITCH_CODEX_FAMILIAR_FIXTURE: 'plan-review',
+        WITCH_FAMILIAR_FIXTURE: claudeMode,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
+
+  let log = '';
+  let stdout = '';
+  let stderr = '';
+
+  for (const stream of [child.stdout, child.stderr])
+    stream.on('data', (chunk: Buffer) => (log += chunk.toString()));
+
+  child.stderr.on('data', (chunk: Buffer) => (stderr += chunk.toString()));
+  child.stdout.on('data', (chunk: Buffer) => (stdout += chunk.toString()));
+
+  const end = (code: number | null) =>
+    familiar?.end(
+      code === 0 ? 'completed' : code === 130 ? 'stopped' : 'failed',
+    );
+
+  const closed = new Promise<number | null>((resolve, reject) => {
+    child.once('close', (code) => {
+      if (fault === 'hold-carrying-exit') return resolve(code);
+
+      end(code);
+
+      if (code === 0)
+        void until(
+          'the published plan review',
+          () => familiar?.subagent.status === 'completed',
+        ).then(() => resolve(code), reject);
+      else resolve(code);
+    });
+  });
+
+  t.onTestFinished(async () => {
+    if (child.exitCode === null) child.kill();
+
+    await closed;
+  });
+
+  const outcome = async (code: number) => {
+    assert.equal(await closed, code, log);
+
+    return JSON.parse(await readFile(receipt, 'utf8'));
+  };
+
+  return {
+    root,
+    checkout,
+    receipt,
+    child,
+    outcome,
+    end,
+    async output(code: number) {
+      assert.equal(await closed, code, log);
+
+      return log;
+    },
+    async errors(code: number) {
+      assert.equal(await closed, code, log);
+
+      return stderr;
+    },
+    stdout: () => stdout,
+    forwarded,
+    updates,
+    status: () => familiar?.subagent.status,
+    pending: pending.promise,
+    release: release.resolve,
+  };
+}

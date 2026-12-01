@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { test } from 'vitest';
+import type { AgentEvent } from '../../../src/agents/types.js';
 import type { RpcMessage } from '../../../src/agents/codex/json-rpc.js';
 import {
   controlledFixture,
@@ -8,6 +9,12 @@ import {
   commandFrame,
   turnFrame,
 } from '../../fixtures/codex-adapter.js';
+import {
+  childRead,
+  reroute,
+  settings,
+  spawned,
+} from '../../fixtures/codex-native.js';
 import { appears, settled, within } from '../../fixtures/within.js';
 
 test('child model observations survive delayed reads and restarts', async () => {
@@ -352,6 +359,166 @@ test('child settings cannot settle parent settings', async () => {
 
     await within(selection, 2000, 'parent model change');
     assert.equal(f.session.info.model, 'parent-next');
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});
+
+const childRows = (events: AgentEvent[]) => () =>
+  events
+    .flatMap((event) =>
+      event.type === 'subagent' && event.subagent.id === 'child'
+        ? [event.subagent]
+        : [],
+    )
+    .at(-1)!;
+
+test("a native child's effort shows only beside the model it was reported for, from its first run on", async () => {
+  const f = await controlledFixture('identity');
+  const current = childRows(f.events);
+
+  try {
+    await f.emit(spawned('child', 'spawn-model', 'xhigh'));
+    await f.emit(turnFrame('one', 'inProgress', 'child'));
+    assert.equal(current().model, undefined);
+    assert.equal('effort' in current(), false);
+    await f.emit(settings('child', 'child-model', 'high'));
+
+    assert.deepEqual(
+      [current().model, current().effort],
+      ['child-model', 'high'],
+    );
+
+    await f.reply(1, childRead('child-model', 'high'), 'read');
+    assert.equal(current().effort, 'high');
+    await f.emit(reroute('child', 'one', 'child-model', 'child-rerouted'));
+
+    assert.deepEqual(
+      [current().model, current().effort],
+      ['child-rerouted', undefined],
+    );
+
+    // a settings update that leaves the models different keeps it hidden
+    await f.emit(settings('child', 'child-model', 'medium'));
+
+    assert.deepEqual(
+      [current().model, current().effort],
+      ['child-rerouted', undefined],
+    );
+
+    // one that confirms the destination as the configured model shows its effort
+    await f.emit(settings('child', 'child-rerouted', 'low'));
+
+    assert.deepEqual(
+      [current().model, current().effort],
+      ['child-rerouted', 'low'],
+    );
+
+    await f.emit(reroute('child', 'one', 'child-rerouted', 'child-other'));
+    assert.equal(current().effort, undefined);
+    // a reroute back to the configured model restores the cached effort before any settings or read
+    await f.emit(reroute('child', 'one', 'child-other', 'child-rerouted'));
+
+    assert.deepEqual(
+      [current().model, current().effort],
+      ['child-rerouted', 'low'],
+    );
+
+    await f.emit(reroute('child', 'one', 'child-rerouted', 'child-other'));
+    await f.emit(turnFrame('two', 'inProgress', 'child'));
+
+    assert.deepEqual(
+      [current().model, current().effort],
+      ['child-rerouted', 'low'],
+    );
+
+    await f.reply(2, childRead('child-rerouted', 'max'), 'read');
+    assert.equal(current().effort, 'max');
+    // a read pending through a reroute shows its effort only when it reports the displayed model
+    await f.emit(turnFrame('three', 'inProgress', 'child'));
+    await f.emit(reroute('child', 'three', 'child-rerouted', 'child-other'));
+    await f.reply(3, childRead('child-other', 'medium'), 'read');
+
+    assert.deepEqual(
+      [current().model, current().effort],
+      ['child-other', 'medium'],
+    );
+
+    await f.emit(turnFrame('four', 'inProgress', 'child'));
+    await f.emit(reroute('child', 'four', 'child-other', 'child-last'));
+    await f.reply(4, childRead('child-other', 'high'), 'read');
+
+    assert.deepEqual(
+      [current().model, current().effort],
+      ['child-last', undefined],
+    );
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});
+
+test("a native child's read that reports no model, or fails, leaves no effort paired with a model it wasn't reported for", async () => {
+  const f = await controlledFixture('identity');
+  const current = childRows(f.events);
+
+  try {
+    await f.emit(turnFrame('one', 'inProgress', 'child'));
+    await f.reply(1, childRead('child-model', 'high'), 'read');
+    assert.equal(current().effort, 'high');
+    await f.emit(turnFrame('two', 'inProgress', 'child'));
+    await f.reply(2, childRead(null, 'max'), 'read');
+
+    assert.deepEqual(
+      [current().model, current().effort],
+      ['child-model', undefined],
+    );
+
+    await f.emit(turnFrame('three', 'inProgress', 'child'));
+
+    assert.deepEqual(
+      [current().model, current().effort],
+      ['child-model', undefined],
+    );
+
+    await f.reply(3, childRead('child-model', 'high'), 'read');
+    assert.equal(current().effort, 'high');
+    // the failed read clears the inherited effort even while a reroute hides it
+    await f.emit(turnFrame('four', 'inProgress', 'child'));
+    await f.emit(reroute('child', 'four', 'child-model', 'child-rerouted'));
+    assert.equal(current().effort, undefined);
+
+    await f.reply(
+      4,
+      { error: { code: -32000, message: 'read failed' } },
+      'read',
+    );
+
+    await f.emit(turnFrame('five', 'inProgress', 'child'));
+
+    assert.deepEqual(
+      [current().model, current().effort],
+      ['child-model', undefined],
+    );
+
+    await f.reply(5, childRead('child-model', null), 'read');
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});
+
+test("a native child's settings with an empty model show no effort through its next run", async () => {
+  const f = await controlledFixture('identity');
+  const current = childRows(f.events);
+
+  try {
+    await f.emit(turnFrame('one', 'inProgress', 'child'));
+    await f.reply(1, childRead('child-model', 'low'), 'read');
+    await f.emit(settings('child', '', 'high'));
+    assert.equal(current().effort, undefined);
+    await f.emit(turnFrame('two', 'inProgress', 'child'));
+    assert.equal(current().model, undefined);
+    assert.equal('effort' in current(), false);
+    await f.reply(2, childRead('child-model', 'low'), 'read');
   } finally {
     await close(f.session, f.cwd);
   }
