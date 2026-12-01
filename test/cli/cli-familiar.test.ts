@@ -21,6 +21,7 @@ import { parseCommand } from '../../src/cli/cli-control.js';
 import { repeatAnswerInstruction } from '../../src/cli/cli-familiar.js';
 import {
   FamiliarReports,
+  startupDeadlineMs,
   watchSuspension,
 } from '../../src/cli/familiar-run.js';
 import type { ProcessIdentity } from '../../src/core/state.js';
@@ -29,11 +30,11 @@ import type {
   ControlRequest,
   ControlOutcome,
 } from '../../src/persistence/control.js';
-import { identifyProcess } from '../../src/persistence/process.js';
+import { identifyProcess, runs } from '../../src/persistence/process.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { killRecorded } from '../fixtures/processes.js';
 import { scratch } from '../fixtures/scratch.js';
-import { until, within } from '../fixtures/within.js';
+import { appears, until, within } from '../fixtures/within.js';
 
 async function fixture(
   mode = 'success',
@@ -169,8 +170,12 @@ async function fixture(
       if (child.exitCode === null && child.signalCode === null)
         child.kill('SIGTERM');
 
-      await within(closed, 4000, 'wrapper cleanup');
-      await host.close();
+      try {
+        await within(closed, 4000, 'wrapper cleanup');
+      } finally {
+        await host.close();
+      }
+
       assert.deepEqual(errors, []);
     },
   };
@@ -569,7 +574,7 @@ test('a Claude familiar whose stdin stays open fails at the startup deadline', a
   await writeFile(
     hook,
     `const timeout = globalThis.setTimeout;
-globalThis.setTimeout = (callback, milliseconds, ...rest) => timeout(callback, milliseconds === 180_000 ? 500 : milliseconds, ...rest);
+globalThis.setTimeout = (callback, milliseconds, ...rest) => timeout(callback, milliseconds === ${startupDeadlineMs} ? 500 : milliseconds, ...rest);
 `,
   );
 
@@ -591,6 +596,107 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => timeout(callback, m
     await assert.rejects(readFile(join(f.root, 'started')), {
       code: 'ENOENT',
     });
+  } finally {
+    await f.close();
+  }
+});
+
+/** holds each startup deadline until the test writes `go` in the wrapper's cwd, then runs it and writes `fired`. */
+async function deadlineHook(): Promise<string> {
+  const hook = join(await scratch('witch-send-deadline-'), 'deadline.mjs');
+
+  await writeFile(
+    hook,
+    `import { existsSync, writeFileSync } from 'node:fs';
+const timeout = globalThis.setTimeout;
+globalThis.setTimeout = (callback, milliseconds, ...rest) => {
+  if (milliseconds !== ${startupDeadlineMs}) return timeout(callback, milliseconds, ...rest);
+  const gate = setInterval(() => {
+    if (!existsSync('go')) return;
+    clearInterval(gate);
+    callback(...rest);
+    writeFileSync('fired', '');
+  }, 20);
+  return gate;
+};
+`,
+  );
+
+  return hook;
+}
+
+test('a Claude familiar whose prompt write never finishes fails at the startup deadline', async () => {
+  const f = await fixture(
+    'claude-closes-input-on-stop',
+    undefined,
+    undefined,
+    [],
+    {
+      prompt: 'x'.repeat(1 << 20),
+      preload: ['--import', await deadlineHook()],
+    },
+  );
+
+  let child: ProcessIdentity | undefined;
+
+  try {
+    child = await nativeChild(f.root);
+    assert.ok(child);
+    await appears(join(f.root, 'trapped'), 'the stop trap');
+    await writeFile(join(f.root, 'go'), '');
+
+    assert.equal(
+      await within(f.closed, 10_000, 'the send deadline'),
+      1,
+      f.output().stderr,
+    );
+
+    const { progress } = f.updates().at(-1)!;
+    assert.equal(progress.status, 'failed');
+
+    assert.match(
+      progress.report ?? '',
+      /Could not send the prompt: its write did not finish within/,
+    );
+
+    // the child's close after the deadline's SIGTERM must not fail the send again
+    assert.equal(await readFile(join(f.root, 'terminated'), 'utf8'), 'x');
+    assert.equal(await runs(child), false);
+  } finally {
+    try {
+      await killRecorded(child);
+    } finally {
+      await f.close();
+    }
+  }
+});
+
+test('a Claude familiar whose prompt was sent keeps running past the startup deadline', async () => {
+  const f = await fixture('claude-effort-gated', undefined, undefined, [], {
+    preload: ['--import', await deadlineHook()],
+  });
+
+  try {
+    await until('a running update with the applied effort', () =>
+      f
+        .updates()
+        .some(
+          ({ progress }) =>
+            progress.status === 'running' && progress.effort === 'xhigh',
+        ),
+    );
+
+    await writeFile(join(f.root, 'go'), '');
+    await appears(join(f.root, 'fired'), 'the send deadline');
+    await writeFile(join(f.root, 'release'), 'yes');
+
+    assert.equal(
+      await within(f.closed, 10_000, 'the released child'),
+      0,
+      f.output().stderr,
+    );
+
+    assert.equal(f.updates().at(-1)!.progress.status, 'completed');
   } finally {
     await f.close();
   }
