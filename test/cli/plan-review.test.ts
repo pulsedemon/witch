@@ -1,6 +1,7 @@
 import { quote } from '../../src/shell.js';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
+import { closeSync, openSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import {
   access,
@@ -25,7 +26,7 @@ import { compiledCli } from '../fixtures/compiled-cli.js';
 import { reviewArgs } from '../fixtures/plan-review-args.js';
 import type { Fault } from '../fixtures/plan-review-faults.js';
 import { scratch } from '../fixtures/scratch.js';
-import { appears, until, within } from '../fixtures/within.js';
+import { appears, exists, until, within } from '../fixtures/within.js';
 
 const draft = '# Review probe\n\nCheck exact bytes.\n';
 
@@ -108,6 +109,9 @@ const probeFaults = new Set<Fault>([
   'stalled-final-check',
   'stalled-initial-check',
   'stalled-draft-check',
+  'stalled-draft-check-native',
+  'stalled-draft-check-late',
+  'stalled-draft-check-unreplaced',
   'stalled-receipt-check',
   'stalled-mailbox',
   'stalled-mailbox-stop',
@@ -131,6 +135,9 @@ async function launch(
       : fault === 'outside-cwd-input'
         ? await scratch('witch-review-caller-')
         : checkout;
+
+  if (fault?.startsWith('stalled-draft-check-'))
+    execFileSync('mkfifo', [join(root, 'blocked')]);
 
   if (fault === 'checkout-input' || fault === 'stalled-checkout') {
     execFileSync('git', ['init', '--quiet', checkout]);
@@ -848,6 +855,35 @@ for (const [fault, reason] of [
     assert.equal(status(), 'failed');
     await access(join(root, 'directory-check-stalled'));
     await access(join(checkout, 'prompt.json'));
+    // with no native request pending the wrapper takes Node's exit rather than replacing itself
+    await access(join(root, 'exit-ran'));
+  });
+
+const backpressured = 1024 * 1024;
+
+for (const fault of [
+  'stalled-draft-check-native',
+  'stalled-draft-check-late',
+  'stalled-draft-check-unreplaced',
+] as const)
+  test(`a ${fault} read exits with the timeout status and complete output`, async (t) => {
+    const run = await launch(t, 'codex', fault);
+    const unreplaced = fault === 'stalled-draft-check-unreplaced';
+    const exitRan = join(run.root, 'exit-ran');
+    // a writer ends the blocked read, the only way out of a process stuck in its exit
+    const release = () => closeSync(openSync(join(run.root, 'blocked'), 'r+'));
+    t.onTestFinished(release);
+
+    if (unreplaced) {
+      await until('the exit event', () => exists(exitRan), 1000);
+      release();
+    }
+
+    const stderr = await within(run.errors(1), 20_000, 'the wrapper exit');
+    assert.match(run.stdout(), /Checking the plan review draft timed out/);
+    assert.ok(run.stdout().includes('o'.repeat(backpressured)));
+    assert.ok(stderr.includes('e'.repeat(backpressured)));
+    assert.equal(await exists(exitRan), unreplaced);
   });
 
 test('a receipt verification timeout releases the report handle the wrapper closes', async (t) => {

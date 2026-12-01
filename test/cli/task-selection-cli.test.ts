@@ -23,10 +23,11 @@ function invoke(
   prefix: string,
   cwd: string,
   args: string,
+  timeout = 45_000,
 ) {
   const operation = execute('/bin/zsh', ['-c', `${prefix} ${args} --json`], {
     cwd,
-    timeout: 45_000,
+    timeout,
   });
 
   const child = operation.child;
@@ -114,114 +115,122 @@ test('a later selection uses the retained prefix and rejects the previous turn i
   await next.finish();
 });
 
-test('waiting helpers leave the host responsive beyond a request deadline and start work in FIFO order', async (t) => {
-  const cleanup = orderedCleanup(t.onTestFinished);
-  const f = await coordinationFixture(cleanup);
-  await f.checkout('D');
+// a waiting helper outlives a 31 s wait plus several source launches, which a loaded machine stretches past the defaults
+const waitingHelper = 120_000;
 
-  const a = await f.start(),
-    b = await f.start('B'),
-    c = await f.start('D');
+test(
+  'waiting helpers leave the host responsive beyond a request deadline and start work in FIFO order',
+  async (t) => {
+    const cleanup = orderedCleanup(t.onTestFinished);
+    const f = await coordinationFixture(cleanup);
+    await f.checkout('D');
 
-  const first = await selectionTurn(cleanup, a),
-    second = await selectionTurn(cleanup, b),
-    third = await selectionTurn(cleanup, c);
+    const a = await f.start(),
+      b = await f.start('B'),
+      c = await f.start('D');
 
-  const markers = join(f.root, 'selected');
+    const first = await selectionTurn(cleanup, a),
+      second = await selectionTurn(cleanup, b),
+      third = await selectionTurn(cleanup, c);
 
-  const choose = async (turn: typeof first, name: string) => {
-    const result = await invoke(
+    const markers = join(f.root, 'selected');
+
+    const choose = async (turn: typeof first, name: string) => {
+      const result = await invoke(
+        cleanup,
+        turn.prefix,
+        f.root,
+        `--select-next ${turn.turn}`,
+        waitingHelper,
+      ).result;
+
+      assert.equal(result.code, 0);
+
+      if (result.outcome.kind !== 'selection')
+        assert.fail(JSON.stringify(result));
+
+      assert.equal(result.outcome.selection.position, 1);
+      await appendFile(markers, `${name}\n`);
+
+      return result.outcome;
+    };
+
+    const chosen = await choose(first, 'A');
+
+    let secondDone = false,
+      thirdDone = false;
+
+    const waiting = choose(second, 'B').then((result) => {
+      secondDone = true;
+
+      return result;
+    });
+
+    await until(
+      'second ticket',
+      async () => (await f.registry.state()).selections.length === 2,
+    );
+
+    const last = choose(third, 'C').then((result) => {
+      thirdDone = true;
+
+      return result;
+    });
+
+    await until(
+      'third ticket',
+      async () => (await f.registry.state()).selections.length === 3,
+    );
+
+    // longer than one request's window, so only a fresh request can still be waiting
+    await delay(31_000);
+    assert.equal(secondDone, false);
+    assert.equal(thirdDone, false);
+
+    const peers = await within(
+      invoke(cleanup, second.prefix, f.root, '--peers').result,
+      5000,
+      'peers while helper waits',
+    );
+
+    assert.equal(peers.outcome.kind, 'peers');
+
+    await invoke(
       cleanup,
-      turn.prefix,
+      first.prefix,
       f.root,
-      `--select-next ${turn.turn}`,
+      `--recommend https://github.com/acme/queue/issues/17 --selection ${chosen.selection.ticket.id} --summary 'Issue 17'`,
     ).result;
 
-    assert.equal(result.code, 0);
+    await first.finish();
+    const ready = await within(waiting, 5000, 'automatic second grant');
 
-    if (result.outcome.kind !== 'selection')
-      assert.fail(JSON.stringify(result));
-
-    assert.equal(result.outcome.selection.position, 1);
-    await appendFile(markers, `${name}\n`);
-
-    return result.outcome;
-  };
-
-  const chosen = await choose(first, 'A');
-
-  let secondDone = false,
-    thirdDone = false;
-
-  const waiting = choose(second, 'B').then((result) => {
-    secondDone = true;
-
-    return result;
-  });
-
-  await until(
-    'second ticket',
-    async () => (await f.registry.state()).selections.length === 2,
-  );
-
-  const last = choose(third, 'C').then((result) => {
-    thirdDone = true;
-
-    return result;
-  });
-
-  await until(
-    'third ticket',
-    async () => (await f.registry.state()).selections.length === 3,
-  );
-
-  // longer than one request's window, so only a fresh request can still be waiting
-  await delay(31_000);
-  assert.equal(secondDone, false);
-  assert.equal(thirdDone, false);
-
-  const peers = await within(
-    invoke(cleanup, second.prefix, f.root, '--peers').result,
-    5000,
-    'peers while helper waits',
-  );
-
-  assert.equal(peers.outcome.kind, 'peers');
-
-  await invoke(
-    cleanup,
-    first.prefix,
-    f.root,
-    `--recommend https://github.com/acme/queue/issues/17 --selection ${chosen.selection.ticket.id} --summary 'Issue 17'`,
-  ).result;
-
-  await first.finish();
-  const ready = await within(waiting, 5000, 'automatic second grant');
-
-  assert.deepEqual(
-    ready.snapshot.peers.find((peer) => peer.claim)?.claim?.references,
-    ['github:acme/queue#17'],
-  );
-
-  assert.equal(a.coordinator.snapshot.phase, 'idle');
-  await second.recommend(ready.selection.ticket.id, 18);
-  await second.finish();
-  const final = await within(last, 5000, 'automatic third grant');
-  await third.recommend(final.selection.ticket.id, 19);
-  await third.finish();
-  assert.equal(await readFile(markers, 'utf8'), 'A\nB\nC\n');
-
-  assert.deepEqual(
-    (await f.registry.claims()).map((claim) => claim.references),
-    [
+    assert.deepEqual(
+      ready.snapshot.peers.find((peer) => peer.claim)?.claim?.references,
       ['github:acme/queue#17'],
-      ['github:acme/queue#18'],
-      ['github:acme/queue#19'],
-    ],
-  );
+    );
 
-  assert.deepEqual((await f.registry.state()).selections, []);
-});
+    assert.equal(a.coordinator.snapshot.phase, 'idle');
+    await second.recommend(ready.selection.ticket.id, 18);
+    await second.finish();
+    const final = await within(last, 5000, 'automatic third grant');
+    await third.recommend(final.selection.ticket.id, 19);
+    await third.finish();
+    assert.equal(await readFile(markers, 'utf8'), 'A\nB\nC\n');
+
+    assert.deepEqual(
+      (await f.registry.claims()).map((claim) => claim.references),
+      [
+        ['github:acme/queue#17'],
+        ['github:acme/queue#18'],
+        ['github:acme/queue#19'],
+      ],
+    );
+
+    assert.deepEqual((await f.registry.state()).selections, []);
+  },
+  waitingHelper + 30_000,
+);
 
 test('a waiting helper can cancel without ending its native turn and rejoin at the tail', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
