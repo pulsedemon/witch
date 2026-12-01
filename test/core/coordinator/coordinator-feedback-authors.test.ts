@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'vitest';
 import type { GitHubReviews } from '../../../src/core/review/github-reviews.js';
-import { record, setup } from '../../fixtures/copilot-reviews.js';
+import { record, setup } from '../../fixtures/feedback-reviews.js';
 import { until } from '../../fixtures/within.js';
 
 type Setup = Awaited<ReturnType<typeof setup>>;

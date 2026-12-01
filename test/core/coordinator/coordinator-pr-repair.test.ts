@@ -555,7 +555,7 @@ test('a restart while the final ownership check runs keeps the head attempted', 
   assert.equal(s.repairs().length + s.repairs(reopened.a).length, 0);
 });
 
-test('a conflict observed while a Copilot admission reads GitHub repairs in the same drain', async (t) => {
+test('a conflict observed while a review-feedback admission reads GitHub repairs in the same drain', async (t) => {
   const s = await setup(t);
   const source = reviewSource();
   source.pullRequest = { ...s.pullRequest(), mergeable: undefined };
@@ -572,9 +572,9 @@ test('a conflict observed while a Copilot admission reads GitHub repairs in the 
 
   const mergeable = s.read({ mergeable: 'MERGEABLE' });
   s.x.coordination.updateRepository(mergeable);
-  s.c.copilot.updateRepository(mergeable);
+  s.c.feedback.updateRepository(mergeable);
   s.c.repair.observe(mergeable);
-  await s.c.copilot.observe(structuredClone(source));
+  await s.c.feedback.observe(structuredClone(source));
   await until('repair', () => s.repairs().length === 1);
   assert.ok(s.x.a.inputs[0]!.prompt.startsWith(repairPrefix));
 });

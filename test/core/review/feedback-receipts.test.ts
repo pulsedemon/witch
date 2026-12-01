@@ -9,11 +9,11 @@ import {
   reconcileReviews,
   reviewInstruction,
   reviewResultSchema,
-} from '../../../src/core/review/copilot-reviews.js';
+} from '../../../src/core/review/feedback-receipts.js';
 import type {
   ReviewBatch,
   ReviewResult,
-} from '../../../src/core/review/copilot-reviews.js';
+} from '../../../src/core/review/feedback-receipts.js';
 import {
   clearConversationContext,
   conversationRecordSchema,
@@ -159,7 +159,7 @@ test('a handled finding stays handled through rereads, head updates and human re
 });
 
 test.each(['edit', 'new comment'])(
-  'new Copilot content queues work and retains the prior disposition: %s',
+  'new reviewer content queues work and retains the prior disposition: %s',
   async (kind) => {
     const f = fixture();
 
@@ -179,6 +179,7 @@ test.each(['edit', 'new comment'])(
         ...f.source.threads[0]!.comments[0]!,
         id: 'followup',
         body: 'Check the final response too.',
+        author: { __typename: 'User', login: 'teammate' },
       });
 
     const observed = observeReviews(handled, f.source);

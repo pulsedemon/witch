@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { AgentEvent, SessionInfo, TurnResult } from '../agents/types.js';
 import { contextWindowChoiceSchema, fileDiffShape } from '../agents/types.js';
-import { copilotReviewStateSchema } from './review/copilot-reviews.js';
+import { feedbackStateSchema } from './review/feedback-receipts.js';
 import { pullRequestSchema } from './repository/pull-requests.js';
 
 const session = z.object({
@@ -65,8 +65,8 @@ export const conversationRecordSchema = conversationSchema.extend({
   // the review watch's state for every author; the key predates that and renaming it would drop saved receipts
   copilotReviews: z
     .union([
-      z.array(copilotReviewStateSchema),
-      copilotReviewStateSchema.transform((state) => [state]),
+      z.array(feedbackStateSchema),
+      feedbackStateSchema.transform((state) => [state]),
     ])
     .optional(),
   // each pull request head and base an automatic conflict repair was started for, so none is repaired twice

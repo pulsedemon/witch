@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test, vi } from 'vitest';
-import { CopilotReviewWatch } from '../../../src/core/review/copilot-review-watch.js';
+import { FeedbackWatch } from '../../../src/core/review/feedback-watch.js';
 import type { GitHubReviews } from '../../../src/core/review/github-reviews.js';
 import { reviewSource } from '../../fixtures/github-reviews.js';
 
@@ -20,7 +20,7 @@ test('polling speeds up for requests and outstanding feedback, then returns to q
   const reads: number[] = [];
   let pending = false;
 
-  const watch = new CopilotReviewWatch(
+  const watch = new FeedbackWatch(
     '/checkout',
     async () => pending,
     assert.fail,
@@ -74,7 +74,7 @@ test('a newly completed check triggers another read for delayed review publicati
   const published: number[] = [];
   let count = 0;
 
-  const watch = new CopilotReviewWatch(
+  const watch = new FeedbackWatch(
     '/checkout',
     async (value) => {
       published.push(value.reviews.length);
@@ -115,7 +115,7 @@ for (const state of ['CLOSED', 'MERGED'] as const) {
     const observations: string[] = [];
     let reads = 0;
 
-    const watch = new CopilotReviewWatch(
+    const watch = new FeedbackWatch(
       '/checkout',
       async (value) => {
         observations.push(value.pullRequest.state);
@@ -149,7 +149,7 @@ test.each(['switch', 'close'])(
     let calls = 0;
     let firstSignal: AbortSignal | undefined;
 
-    const watch = new CopilotReviewWatch(
+    const watch = new FeedbackWatch(
       '/checkout',
       async (value) => {
         published.push(value.pullRequest.url);
@@ -204,7 +204,7 @@ test('refresh requests coalesce while a read is running', async () => {
   let reads = 0;
   const publications: number[] = [];
 
-  const watch = new CopilotReviewWatch(
+  const watch = new FeedbackWatch(
     '/checkout',
     async () => {
       publications.push(reads);
@@ -233,7 +233,7 @@ test('repeated read errors do not erase published work or repeat the notice', as
   const notices: string[] = [];
   let fail = false;
 
-  const watch = new CopilotReviewWatch(
+  const watch = new FeedbackWatch(
     '/checkout',
     async (value) => {
       publications.push(value.threads[0]!.id);

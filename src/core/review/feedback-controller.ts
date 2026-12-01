@@ -14,8 +14,8 @@ import {
   reconcileReviews,
   retireResolved,
   reviewResultSchema,
-} from './copilot-reviews.js';
-import type { CopilotReviewState, ReviewBatch } from './copilot-reviews.js';
+} from './feedback-receipts.js';
+import type { FeedbackState, ReviewBatch } from './feedback-receipts.js';
 import {
   copilotChecks,
   copilotRequested,
@@ -31,7 +31,7 @@ import { bindingChanged, revoke } from '../repository/review-ownership.js';
 import type { ConversationRecord } from '../state.js';
 
 export interface ReviewWatch {
-  state: CopilotReviewState;
+  state: FeedbackState;
   /** GitHub hasn't asked Copilot to review the open head a minute after Witch first saw it. */
   unrequested: boolean;
 }
@@ -54,7 +54,7 @@ interface ReviewHost {
   interrupt(): Promise<void>;
 }
 
-export class CopilotReviewController {
+export class FeedbackController {
   private repository?: Repository;
   private source?: GitHubReviews;
   private sourceOwner?: string;
@@ -147,10 +147,7 @@ export class CopilotReviewController {
     );
   }
 
-  private setState(
-    record: ConversationRecord,
-    state: CopilotReviewState,
-  ): void {
+  private setState(record: ConversationRecord, state: FeedbackState): void {
     const history = (record.copilotReviews ??= []);
 
     const index = history.findIndex(
@@ -162,10 +159,10 @@ export class CopilotReviewController {
   }
 
   private async recover(
-    state: CopilotReviewState,
+    state: FeedbackState,
     source: GitHubReviews,
     cwd: string,
-  ): Promise<CopilotReviewState> {
+  ): Promise<FeedbackState> {
     const batch = state.batch;
 
     if (!batch || this.executing?.id === batch.id) return state;
@@ -292,7 +289,7 @@ export class CopilotReviewController {
       );
   }
 
-  private unrequested(state: CopilotReviewState): boolean {
+  private unrequested(state: FeedbackState): boolean {
     return (
       !!this.head?.unrequested &&
       this.head.url === state.pullRequest.url &&
@@ -306,7 +303,7 @@ export class CopilotReviewController {
     return state && { state, unrequested: this.unrequested(state) };
   }
 
-  private current(): CopilotReviewState | undefined {
+  private current(): FeedbackState | undefined {
     if (this.abort.signal.aborted) return;
 
     const record = this.host.record();
@@ -353,7 +350,7 @@ export class CopilotReviewController {
     );
   }
 
-  private resetBatch(state: CopilotReviewState): void {
+  private resetBatch(state: FeedbackState): void {
     for (const item of state.items)
       if (
         state.batch?.items.some(
@@ -433,8 +430,8 @@ export class CopilotReviewController {
           owner: record.id,
           pullRequest: fresh.pullRequest,
           items: admit(state, items),
-          packet: join(tmpdir(), `copilot-review-${id}.json`),
-          result: join(tmpdir(), `copilot-review-${id}-result.json`),
+          packet: join(tmpdir(), `review-feedback-${id}.json`),
+          result: join(tmpdir(), `review-feedback-${id}-result.json`),
         };
 
         await writeFile(

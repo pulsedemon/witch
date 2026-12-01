@@ -9,7 +9,7 @@ import type { RepositoryWatch } from '../repository/repository.js';
 import type { PullRequest } from '../repository/pull-requests.js';
 import type { Coordinator } from '../coordinator.js';
 
-export class CopilotReviewWatch {
+export class FeedbackWatch {
   private pr?: PullRequest;
   private generation = 0;
   private timer?: NodeJS.Timeout;
@@ -150,20 +150,20 @@ export class CopilotReviewWatch {
   }
 }
 
-export function watchCopilotReviews(
+export function watchFeedback(
   repository: Pick<
     RepositoryWatch,
     'snapshot' | 'subscribe' | 'refreshPullRequest'
   >,
   coordinator: Pick<
     Coordinator,
-    'snapshot' | 'subscribe' | 'coordination' | 'copilot' | 'notice'
+    'snapshot' | 'subscribe' | 'coordination' | 'feedback' | 'notice'
   >,
   cwd: string,
 ): () => void {
-  const watch = new CopilotReviewWatch(
+  const watch = new FeedbackWatch(
     cwd,
-    (source) => coordinator.copilot.observe(source),
+    (source) => coordinator.feedback.observe(source),
     (text) => {
       if (
         coordinator.snapshot.conversation &&
@@ -174,7 +174,7 @@ export function watchCopilotReviews(
   );
 
   const update = () => {
-    coordinator.copilot.updateRepository(repository.snapshot);
+    coordinator.feedback.updateRepository(repository.snapshot);
     const status = repository.snapshot;
 
     watch.update(

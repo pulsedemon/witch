@@ -8,7 +8,7 @@ import * as github from '../../../src/core/review/github-reviews.js';
 import type { GitHubReviews } from '../../../src/core/review/github-reviews.js';
 import { callControl } from '../../../src/persistence/control.js';
 import { RepositoryWatch } from '../../../src/core/repository/repository.js';
-import { watchCopilotReviews } from '../../../src/core/review/copilot-review-watch.js';
+import { watchFeedback } from '../../../src/core/review/feedback-watch.js';
 import { answerInstruction } from '../../../src/core/coordination/peer-requests.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { git } from '../../fixtures/coordination.js';
@@ -17,7 +17,7 @@ import {
   record,
   reply,
   setup,
-} from '../../fixtures/copilot-reviews.js';
+} from '../../fixtures/feedback-reviews.js';
 import { until, within } from '../../fixtures/within.js';
 
 test('delayed feedback runs once, verifies the reply and pushed commit, and preserves ordinary-turn metadata', async (t) => {
@@ -279,7 +279,7 @@ for (const mode of ['edited', 'interrupted']) {
     await x.observe();
     assert.equal(x.c.snapshot.items.length, notices);
     assert.equal(x.reviews().length, 1);
-    assert.equal(x.c.copilot.ready(), false);
+    assert.equal(x.c.feedback.ready(), false);
   });
 }
 
@@ -341,7 +341,7 @@ test('an uncertain content version stays blocked after a newer version is handle
   const item = (await record(x.f, x.a)).copilotReviews![0]!.items[0]!;
   assert.equal(item.status, 'blocked');
   assert.equal(item.receipts.length, 2);
-  assert.equal(x.c.copilot.ready(), false);
+  assert.equal(x.c.feedback.ready(), false);
   await x.observe();
   assert.equal(x.reviews().length, 2);
 });
@@ -380,7 +380,7 @@ for (const state of ['CLOSED', 'MERGED'] as const) {
     x.a.a.gate = undefined;
     await x.c.send('continue the task');
     await x.observe();
-    assert.equal(x.c.copilot.ready(), false);
+    assert.equal(x.c.feedback.ready(), false);
     assert.equal(x.reviews().length, 1);
   });
 }
@@ -396,7 +396,7 @@ for (const kind of ['branch', 'claim', 'project']) {
     if (kind === 'branch') {
       await git('-C', x.cwd, 'symbolic-ref', 'HEAD', 'refs/heads/other-work');
 
-      x.c.copilot.updateRepository({
+      x.c.feedback.updateRepository({
         ...x.repository,
         branch: 'other-work',
         pullRequest: undefined,
@@ -498,8 +498,8 @@ test('reopening reconciles a reply saved before interruption without another aut
   await x.c.close({ restart: true });
   const reopened = await x.f.start('A', { conversation: id });
   reopened.coordination.updateRepository(x.repository);
-  reopened.coordinator.copilot.updateRepository(x.repository);
-  await reopened.coordinator.copilot.observe(structuredClone(x.source));
+  reopened.coordinator.feedback.updateRepository(x.repository);
+  await reopened.coordinator.feedback.observe(structuredClone(x.source));
 
   await until('recovered receipts', async () =>
     (await record(x.f, reopened)).copilotReviews![0]!.items.every(
@@ -561,17 +561,17 @@ for (const kind of ['thread', 'reply']) {
     await x.c.close({ restart: true });
     const reopened = await x.f.start('A', { conversation: id });
     reopened.coordination.updateRepository(x.repository);
-    reopened.coordinator.copilot.updateRepository(x.repository);
-    await reopened.coordinator.copilot.observe(structuredClone(x.source));
+    reopened.coordinator.feedback.updateRepository(x.repository);
+    await reopened.coordinator.feedback.observe(structuredClone(x.source));
 
     assert.equal(
       (await record(x.f, reopened)).copilotReviews![0]!.batch!.id,
       waiting.batch!.id,
     );
 
-    assert.equal(reopened.coordinator.copilot.ready(), false);
+    assert.equal(reopened.coordinator.feedback.ready(), false);
     Object.assign(x.source, complete!);
-    await reopened.coordinator.copilot.observe(structuredClone(x.source));
+    await reopened.coordinator.feedback.observe(structuredClone(x.source));
     const settled = (await record(x.f, reopened)).copilotReviews![0]!;
     assert.ok(settled.items.every(({ status }) => status === 'handled'));
     assert.equal(settled.batch, undefined);
@@ -625,7 +625,7 @@ test('the CLI watcher wiring carries a real repository observation through a rev
   );
 
   autoReply(x.f, x.a, x.source);
-  const stop = watchCopilotReviews(repository, x.c, x.cwd);
+  const stop = watchFeedback(repository, x.c, x.cwd);
 
   try {
     await x.handled();
@@ -719,7 +719,7 @@ test('a prompt in another conversation cannot resume an uncertain review on retu
   await x.c.selectConversation(original);
   await x.a.claim(x.source.closingIssues[0]!);
   await x.observe();
-  assert.equal(x.c.copilot.ready(), false);
+  assert.equal(x.c.feedback.ready(), false);
   assert.equal(x.reviews().length, 1);
   assert.ok((await record(x.f, x.a)).copilotReviews![0]!.batch);
 });
@@ -742,7 +742,7 @@ test('review turns compact before native input and retain the feedback packet ac
   assert.equal(x.reviews().length, 1);
 });
 
-test('waiting peer answers run before a pending Copilot review', async (t) => {
+test('waiting peer answers run before pending review feedback', async (t) => {
   const x = await setup(t);
   const b = await x.f.start('B');
   await b.claim('task:asker');
@@ -925,7 +925,7 @@ test('an uncertain batch with new feedback does not cause admission reads before
   vi.mocked(github.readGitHubReviews).mockClear();
   await x.observe();
   await x.a.coordination.context();
-  assert.equal(x.c.copilot.ready(), false);
+  assert.equal(x.c.feedback.ready(), false);
   assert.equal(vi.mocked(github.readGitHubReviews).mock.calls.length, 0);
   assert.equal(x.reviews().length, 1);
 
@@ -975,7 +975,7 @@ test('an unrelated user prompt does not retry dispositions explicitly blocked fo
 
   await x.c.send('an unrelated question');
   await x.observe();
-  assert.equal(x.c.copilot.ready(), false);
+  assert.equal(x.c.feedback.ready(), false);
   assert.equal(x.reviews().length, 1);
   const state = (await record(x.f, x.a)).copilotReviews![0]!;
   assert.equal(state.batch, undefined);

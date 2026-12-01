@@ -21,8 +21,8 @@ import type { PeerRequest } from './coordination/peer-requests.js';
 import type { PeerAnswerBatch } from './coordination/peer-answers.js';
 import { conflictContext } from './repository/pr-repair.js';
 import type { Conflict } from './repository/repository.js';
-import type { ReviewWatch } from './review/copilot-review-controller.js';
-import { open } from './review/copilot-reviews.js';
+import type { ReviewWatch } from './review/feedback-controller.js';
+import { open } from './review/feedback-receipts.js';
 
 // an agent can read `!cmd` as a request to run it, which would run a git pull or a paid test run twice
 export const ranCommand =

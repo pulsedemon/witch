@@ -9,12 +9,12 @@ import {
   reconcileReviews,
   retireResolved,
   reviewInstruction,
-} from '../../../src/core/review/copilot-reviews.js';
+} from '../../../src/core/review/feedback-receipts.js';
 import type {
-  CopilotReviewState,
+  FeedbackState,
   ReviewBatch,
   ReviewResult,
-} from '../../../src/core/review/copilot-reviews.js';
+} from '../../../src/core/review/feedback-receipts.js';
 import type { GitHubReviews } from '../../../src/core/review/github-reviews.js';
 import { reviewSource } from '../../fixtures/github-reviews.js';
 
@@ -71,12 +71,12 @@ function prComment(
   };
 }
 
-function statuses(state: CopilotReviewState) {
+function statuses(state: FeedbackState) {
   return state.items.map(({ id, status }) => [id, status]);
 }
 
 /** a batch admitting every outstanding item, recorded as the controller records it. */
-function admitted(state: CopilotReviewState, source: GitHubReviews) {
+function admitted(state: FeedbackState, source: GitHubReviews) {
   const items = state.items.filter(
     (item) => open(item) && item.status === 'pending',
   );
@@ -101,7 +101,7 @@ function admitted(state: CopilotReviewState, source: GitHubReviews) {
 }
 
 const settle = (
-  state: CopilotReviewState,
+  state: FeedbackState,
   batch: ReviewBatch,
   items: ReviewResult['items'],
   source: GitHubReviews,

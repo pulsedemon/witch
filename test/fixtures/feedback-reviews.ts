@@ -5,7 +5,7 @@ import { vi } from 'vitest';
 import type { TestContext } from 'vitest';
 import * as github from '../../src/core/review/github-reviews.js';
 import type { GitHubReviews } from '../../src/core/review/github-reviews.js';
-import type { ReviewResult } from '../../src/core/review/copilot-reviews.js';
+import type { ReviewResult } from '../../src/core/review/feedback-receipts.js';
 import { conversationRecordSchema } from '../../src/core/state.js';
 import { orderedCleanup } from './cleanup.js';
 import { unitCoordinationFixture, git } from './coordination.js';
@@ -69,9 +69,9 @@ export async function setup(t: TestContext) {
   });
 
   a.coordination.updateRepository(repository);
-  c.copilot.updateRepository(repository);
+  c.feedback.updateRepository(repository);
   await a.claim(source.closingIssues[0]!);
-  const observe = () => c.copilot.observe(structuredClone(source));
+  const observe = () => c.feedback.observe(structuredClone(source));
   const reviews = () => a.a.inputs.filter(({ author }) => author === 'witch');
 
   const handled = () =>

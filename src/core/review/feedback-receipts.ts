@@ -67,7 +67,7 @@ const feedbackSchema = itemIdentity.extend({
   posts: z.array(z.string()).optional(),
 });
 
-export const copilotReviewStateSchema = z.object({
+export const feedbackStateSchema = z.object({
   pullRequest: pullRequestSchema,
   claim: z.string().uuid().optional(),
   items: z.array(
@@ -81,7 +81,7 @@ export const copilotReviewStateSchema = z.object({
   batch: reviewBatchSchema.optional(),
 });
 
-export type CopilotReviewState = z.infer<typeof copilotReviewStateSchema>;
+export type FeedbackState = z.infer<typeof feedbackStateSchema>;
 
 export type ReviewBatch = z.infer<typeof reviewBatchSchema>;
 
@@ -89,7 +89,7 @@ export type ReviewResult = z.infer<typeof reviewResultSchema>;
 
 type Feedback = z.infer<typeof feedbackSchema>;
 
-type Item = CopilotReviewState['items'][number];
+type Item = FeedbackState['items'][number];
 
 /** review-swarm starts its posts with this, so the signed-in user's posts that carry it are findings, not Witch's replies. */
 export const findingPrefix = '🤖 ';
@@ -192,9 +192,9 @@ function findingsFree(
 }
 
 export function observeReviews(
-  state: CopilotReviewState | undefined,
+  state: FeedbackState | undefined,
   source: GitHubReviews,
-): CopilotReviewState {
+): FeedbackState {
   const current = feedback(source);
   const present = new Set(current.map(({ id }) => id));
   const previous = new Map(state?.items.map((item) => [item.id, item]));
@@ -204,7 +204,7 @@ export function observeReviews(
     ...state,
     pullRequest: source.pullRequest,
     items: [
-      ...current.map((item): CopilotReviewState['items'][number] => {
+      ...current.map((item): FeedbackState['items'][number] => {
         const old = previous.get(item.id);
 
         if (old?.version === item.version) {
@@ -265,12 +265,12 @@ export function observeReviews(
 
 /** receipts belong to their original batch version, including when a reviewer edits a finding mid-turn. */
 export async function reconcileReviews(
-  current: CopilotReviewState,
+  current: FeedbackState,
   batch: ReviewBatch,
   result: ReviewResult,
   source: GitHubReviews,
   commitPushed: (commit: string) => Promise<boolean>,
-): Promise<CopilotReviewState> {
+): Promise<FeedbackState> {
   const state = structuredClone(current);
 
   if (
@@ -486,9 +486,9 @@ export async function reconcileReviews(
 }
 
 export function blockReviewBatch(
-  state: CopilotReviewState,
+  state: FeedbackState,
   reason: string,
-): CopilotReviewState {
+): FeedbackState {
   reason = reason.trim() || 'Review handling failed without a reported error.';
 
   return {
@@ -530,7 +530,7 @@ export function blockReviewBatch(
 
 /** what a batch keeps about each finding, so edits and deletions on GitHub during its turn cannot change how it verifies. */
 export function admit(
-  state: CopilotReviewState,
+  state: FeedbackState,
   items: readonly Item[],
 ): ReviewBatch['items'] {
   return items.map(({ id, version, kind, posts }) => ({
@@ -557,7 +557,7 @@ export function admit(
 }
 
 /** a failed batch whose unsettled findings were all resolved no longer holds back new feedback. */
-export function retireResolved(state: CopilotReviewState): CopilotReviewState {
+export function retireResolved(state: FeedbackState): FeedbackState {
   const batch = state.batch;
 
   if (
