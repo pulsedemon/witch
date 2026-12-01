@@ -31,6 +31,7 @@ import type {
 } from '../../src/persistence/control.js';
 import { identifyProcess } from '../../src/persistence/process.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
+import { killRecorded } from '../fixtures/processes.js';
 import { scratch } from '../fixtures/scratch.js';
 import { until, within } from '../fixtures/within.js';
 
@@ -462,12 +463,6 @@ async function nativeChild(root: string): Promise<ProcessIdentity | undefined> {
   return identifyProcess(pid);
 }
 
-/** a fixture that ignores SIGTERM outlives its wrapper when the test fails before the child exits; a reused pid is left alone. */
-async function killSurvivor(child: ProcessIdentity | undefined): Promise<void> {
-  if (child && (await identifyProcess(child.pid))?.started === child.started)
-    process.kill(child.pid, 'SIGKILL');
-}
-
 test('a Claude child killed by another process before the kill escalation reports a stop', async () => {
   const root = await scratch('witch-held-escalation-');
   const hook = join(root, 'held-escalation.mjs');
@@ -508,7 +503,7 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => timeout(callback, m
     assert.match(progress.report ?? '', /Could not send the prompt/);
     assert.match(progress.report ?? '', /Claude task stopped \(SIGKILL\)/);
   } finally {
-    await killSurvivor(child);
+    await killRecorded(child);
     await f.close();
   }
 });
@@ -690,7 +685,7 @@ test('a Claude familiar whose prompt cannot be sent fails rather than stopping',
       /Could not send the prompt/,
     );
   } finally {
-    await killSurvivor(child);
+    await killRecorded(child);
     await f.close();
   }
 });
@@ -740,7 +735,7 @@ test('a Claude familiar whose prompt cannot be sent fails when its child needs t
       child!.started,
     );
   } finally {
-    await killSurvivor(child);
+    await killRecorded(child);
     await f.close();
   }
 });
@@ -1177,17 +1172,11 @@ test('a descendant retaining stdout cannot hold the wrapper open after the revie
 
     assert.equal(f.updates().at(-1)!.progress.status, 'completed');
   } finally {
-    if (
-      descendant &&
-      (await identifyProcess(descendant.pid))?.started === descendant.started
-    ) {
-      process.kill(descendant.pid, 'SIGKILL');
-
+    if (await killRecorded(descendant))
       await until(
         'fixture descendant cleanup',
         async () => !(await identifyProcess(descendant!.pid)),
       );
-    }
 
     await f.close();
   }

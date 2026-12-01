@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { test } from 'vitest';
 import { writeJson } from '../../src/persistence/json.js';
 import { fileURLToPath } from 'node:url';
+import { killRecorded } from '../fixtures/processes.js';
 import { scratch } from '../fixtures/scratch.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { readRecord } from '../fixtures/coordinator.js';
@@ -286,10 +287,7 @@ async function check(
   } finally {
     await record().catch(() => {});
 
-    for (const identity of identities.values()) {
-      if (sameProcess(await identifyProcess(identity.pid), identity))
-        process.kill(identity.pid, 'SIGKILL');
-    }
+    for (const identity of identities.values()) await killRecorded(identity);
 
     if (child.exitCode === null && child.signalCode === null)
       child.kill('SIGKILL');
