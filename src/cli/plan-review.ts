@@ -252,6 +252,7 @@ export function createPlanReview(
 
     const findings = parseFindings(answer, process.cwd(), [file], {
       requireEnd: true,
+      anchorForeign: true,
     });
 
     if (Array.isArray(findings) && findings.some(({ line }) => line > lines))

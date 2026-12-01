@@ -19,10 +19,10 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'vitest';
 import { FamiliarRun } from '../../src/agents/familiar-requests.js';
-import { parseCommand } from '../../src/cli/cli-control.js';
 import { reviewDirectory } from '../../src/core/review/review-files.js';
 import { ControlHost } from '../../src/persistence/control.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
+import { reviewArgs } from '../fixtures/plan-review-args.js';
 import type { Fault } from '../fixtures/plan-review-faults.js';
 import { scratch } from '../fixtures/scratch.js';
 import { appears, until, within } from '../fixtures/within.js';
@@ -53,23 +53,6 @@ async function assertTerminalAnswer(stdout: string, checkout: string) {
 }
 
 type Runtime = keyof typeof model;
-
-function reviewArgs(runtime: Runtime, requested = model[runtime]) {
-  return [
-    `--familiar-${runtime}`,
-    'plan review',
-    '--report-file',
-    'attempt.json',
-    '--review-plan',
-    'plan.md',
-    '--review-brief',
-    'brief.md',
-    '--review-model',
-    requested,
-    '--review-effort',
-    'medium',
-  ];
-}
 
 async function stageInputs(
   root: string,
@@ -228,9 +211,11 @@ async function launch(
             findings: [
               fault === 'wrong-line'
                 ? { ...finding, line: 999 }
-                : fault === 'whole-plan' || fault === 'trailing-failure'
-                  ? { ...finding, line: 0 }
-                  : finding,
+                : fault === 'foreign-file'
+                  ? { ...finding, file: 'docs/plans/probe.md', line: 999 }
+                  : fault === 'whole-plan' || fault === 'trailing-failure'
+                    ? { ...finding, line: 0 }
+                    : finding,
             ],
           }),
           '```',
@@ -607,6 +592,24 @@ test('a finding about the whole plan completes the review', async (t) => {
     model: model.codex,
     status: 'completed',
     findings: [{ ...finding, line: 0 }],
+  });
+});
+
+test('a finding citing the plan by another path completes on the plan', async (t) => {
+  const { outcome } = await launch(t, 'codex', 'foreign-file');
+
+  assert.deepEqual(await outcome(0), {
+    planSha256,
+    runtime: 'codex',
+    model: model.codex,
+    status: 'completed',
+    findings: [
+      {
+        ...finding,
+        line: 0,
+        summary: `docs/plans/probe.md:999: ${finding.summary}`,
+      },
+    ],
   });
 });
 
@@ -1435,63 +1438,4 @@ test('a usage refusal supplies exhaustion evidence and a rate limit does not', a
     assert.equal(result.status, 'failed');
     assert.deepEqual(result.exhausted, exhausted);
   }
-});
-
-test('the review preset rejects native argument overrides before launch', () => {
-  assert.throws(
-    () =>
-      parseCommand([
-        ...reviewArgs('claude'),
-        '--',
-        '--dangerously-skip-permissions',
-      ]),
-    /Plan review supplies its own native arguments/,
-  );
-});
-
-test('the review preset requires all four values and rejects a flag as a model ID or effort', () => {
-  const binding = [
-    '--control-dir',
-    'control',
-    '--control-conversation',
-    'parent',
-    '--control-activation',
-    randomUUID(),
-  ];
-
-  for (const option of [
-    '--review-plan',
-    '--review-brief',
-    '--review-model',
-    '--review-effort',
-  ]) {
-    const args = reviewArgs('claude');
-    args.splice(args.indexOf(option), 2);
-
-    assert.throws(
-      () => parseCommand([...binding, ...args]),
-      /Plan review needs --review-plan/,
-    );
-  }
-
-  assert.throws(
-    () =>
-      parseCommand([
-        ...binding,
-        ...reviewArgs('claude').slice(0, -4),
-        '--review-model=--help',
-        '--review-effort=high',
-      ]),
-    /Plan review needs a routed model ID/,
-  );
-
-  assert.throws(
-    () =>
-      parseCommand([
-        ...binding,
-        ...reviewArgs('claude').slice(0, -2),
-        '--review-effort=--help',
-      ]),
-    /Plan review needs a routed effort/,
-  );
 });
