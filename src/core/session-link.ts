@@ -56,6 +56,9 @@ interface LinkHost {
 
   exhausted(session: AgentSession, limit?: ExhaustedLimit): void;
 
+  /** a run Claude Code started with no turn open ended, reported before `nativeRunning` goes false. */
+  runEnded(run: 'completed' | 'unfinished'): void;
+
   publish(update: Partial<Snapshot>): void;
 
   display(update: DisplayUpdate): void;
@@ -290,6 +293,16 @@ export class SessionLink {
 
             return;
           }
+
+          if (
+            event.type === 'running' &&
+            event.run &&
+            this.connection === connection &&
+            this.connected &&
+            !files.closed &&
+            this.host.record() === conversation
+          )
+            this.host.runEnded(event.run);
 
           if (
             (event.type === 'subagent' ||
