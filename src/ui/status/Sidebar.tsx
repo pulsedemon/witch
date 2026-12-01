@@ -100,7 +100,10 @@ export function Sidebar({
     subagents.filter(({ status }) => status === 'running'),
   ).map(({ subagent, depth }) => {
     const indent = '  '.repeat(Math.min(depth + 1, 2));
-    const identity = oneLine(familiarIdentity(subagent));
+
+    const identity = oneLine(
+      [familiarIdentity(subagent), subagent.effort].filter(Boolean).join(' · '),
+    );
 
     return {
       subagent,

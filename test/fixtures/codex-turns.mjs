@@ -991,7 +991,23 @@ function mcpFlap(context) {
   finish('completed');
 }
 
+/** a familiar's effort changes, then clears on release, while its turn runs. */
+async function effortChanges(context) {
+  const { notify, run, held } = context;
+
+  const change = (effort) =>
+    notify('thread/settings/updated', {
+      threadId: 'native-thread',
+      threadSettings: { model: run.model, effort },
+    });
+
+  change('high');
+  await held();
+  change(null);
+}
+
 export const turns = {
+  'effort changes': effortChanges,
   'exit when idle': exitWhenIdle,
   'add skill': addSkill,
   usage,

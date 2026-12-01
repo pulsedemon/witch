@@ -355,6 +355,54 @@ for (const height of [20, 19, 15])
     }
   });
 
+test("a running familiar's identity row ends with the effort its runtime reported, and one without a report shows none", async () => {
+  const { app } = fake({
+    subagents: [
+      {
+        id: 'astra',
+        name: 'astra review',
+        kind: '',
+        runtime: 'codex',
+        model: 'gpt-6-astra',
+        effort: 'xhigh',
+        status: 'running',
+        startedAt: Date.now(),
+        rows: { start: 'a' },
+      },
+      {
+        id: 'claude',
+        name: 'opus review',
+        kind: '',
+        runtime: 'claude',
+        model: 'claude-opus-5-5',
+        status: 'running',
+        startedAt: Date.now(),
+        rows: { start: 'b' },
+      },
+    ],
+  });
+
+  const ui = show(
+    createElement(SidebarView, { coordinator: app, height: 20 }),
+    115,
+    20,
+  );
+
+  try {
+    await until('familiars', () => ui.text().includes('FAMILIARS'));
+    const rows = sidebarRows(ui.text());
+    assert.ok(rows.includes('  codex · gpt-6-astra · xhigh'));
+    assert.ok(rows.includes('  claude · claude-opus-5-5'));
+
+    assert.equal(
+      rows.some((row) => row.startsWith('  claude · claude-opus-5-5 ·')),
+      false,
+    );
+  } finally {
+    ui.unmount();
+  }
+});
+
 for (const height of [21, 20, 16])
   test(`nested model wrapping preserves complete entries at height ${height}`, async () => {
     const subagents: Snapshot['subagents'] = [

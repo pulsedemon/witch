@@ -57,7 +57,7 @@ Agent control (use the prefix supplied in the current Witch context):
 
 Delegated tasks (use the familiar prefix supplied in the current Witch context):
   --familiar-claude <name> --report-file <file> [--lean] -- <native Claude arguments>
-                      report a native Claude task as a familiar
+                      report a native Claude task as a familiar; read its prompt from stdin
   --familiar-codex <name> --report-file <file> [--lean] -- <native app-server options>
                       report a Codex task as a familiar; read its prompt from stdin
   --familiar-codex <name> --report-file <file> --review-plan <file>

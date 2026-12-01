@@ -67,6 +67,50 @@ const result = z.object({
   ),
 });
 
+const settingsRequest = 'witch-settings';
+/** settings name a 1M-context model with its `[1m]` suffix, while the API names the model it ran without one. */
+const contextless = (model: string) => model.replace(/\[1m\]$/, '');
+
+/** get_settings reports the effort Claude resolves for that model, after env overrides, caps and model-support downgrades. */
+const appliedSettings = z.object({
+  response: z.object({
+    subtype: z.literal('success'),
+    request_id: z.literal(settingsRequest),
+    response: z.object({
+      applied: z.object({
+        model: z.string().min(1),
+        effort: z.string().min(1).nullable(),
+      }),
+    }),
+  }),
+});
+
+const settingsReply = z.object({
+  response: z.object({
+    request_id: z.literal(settingsRequest),
+    error: z.unknown().optional(),
+  }),
+});
+
+/** the stream-json input for a task: its prompt, then a request for the session settings Claude resolves at launch. */
+export function taskInput(prompt: string): string {
+  return [
+    {
+      type: 'user',
+      message: { role: 'user', content: prompt },
+      parent_tool_use_id: null,
+      session_id: '',
+    },
+    {
+      type: 'control_request',
+      request_id: settingsRequest,
+      request: { subtype: 'get_settings' },
+    },
+  ]
+    .map((frame) => `${JSON.stringify(frame)}\n`)
+    .join('');
+}
+
 interface Answer {
   readonly text: string;
   readonly model?: string;
@@ -97,6 +141,8 @@ export class ClaudeTask {
   /** the current turn has activity and no result yet. */
   private open = false;
   private rejected?: ExhaustedLimit;
+  private applied?: { model: string; effort: string | null };
+  private unreportedEffort?: string;
 
   constructor(
     private readonly cwd: string,
@@ -107,6 +153,29 @@ export class ClaudeTask {
   message(value: unknown): void {
     try {
       const message = frame.parse(value);
+
+      // a control reply carries no session, so it is read before the session filter
+      if (message.type === 'control_response') {
+        const settings = appliedSettings.safeParse(value);
+
+        if (settings.success) {
+          const shown = this.effortFor(this.identity?.model);
+          this.applied = settings.data.response.response.applied;
+
+          if (this.effortFor(this.identity?.model) !== shown)
+            this.emit(this.progress());
+        } else {
+          const reply = settingsReply.safeParse(value).data;
+
+          if (reply) {
+            const { error } = reply.response;
+            this.unreportedEffort = `Claude did not report its effort: ${typeof error === 'string' ? error : 'its settings reply had no applied settings'}`;
+            this.reports.push(this.unreportedEffort);
+          }
+        }
+
+        return;
+      }
 
       const nested =
         message.parent_tool_use_id != null || message.agent_id !== undefined;
@@ -289,6 +358,11 @@ export class ClaudeTask {
     return this.denials;
   }
 
+  /** why a failed settings reply left the effort unreported. */
+  get effortFailure(): string | undefined {
+    return this.unreportedEffort;
+  }
+
   get hasFailure(): boolean {
     return this.failure !== undefined;
   }
@@ -297,20 +371,23 @@ export class ClaudeTask {
     this.failure ??= message;
   }
 
+  /** a stop or exit code after a failure reports both, since the failure alone would hide what ended the child. */
   closed(code: number | null, signal: NodeJS.Signals | null): FamiliarProgress {
+    const stop = signal ? `Claude task stopped (${signal}).` : undefined;
+    const exited = `Claude exited with code ${code}.`;
+
     const reason =
       this.failure ??
-      (signal
-        ? `Claude task stopped (${signal}).`
-        : code !== 0
-          ? `Claude exited with code ${code}.`
-          : !this.identity
-            ? 'Claude did not report its native model.'
-            : !this.receivedResult
-              ? 'Claude exited without a final result.'
-              : !this.success
-                ? 'Claude task failed.'
-                : undefined);
+      stop ??
+      (code !== 0
+        ? exited
+        : !this.identity
+          ? 'Claude did not report its native model.'
+          : !this.receivedResult
+            ? 'Claude exited without a final result.'
+            : !this.success
+              ? 'Claude task failed.'
+              : undefined);
 
     // a CLI that dies after a rejection confirms it as a failed result would
     const exhausted =
@@ -320,11 +397,20 @@ export class ClaudeTask {
           : this.rejected
         : undefined;
 
+    const model =
+      !signal && !reason && this.final
+        ? this.final.model
+        : this.identity?.model;
+
     return {
-      ...this.progress(),
-      ...(!signal && !reason && this.final && { model: this.final.model }),
+      ...this.snapshot(model),
       status: signal ? 'stopped' : reason ? 'failed' : 'completed',
-      report: [...this.reports, this.draft, reason]
+      report: [
+        ...this.reports,
+        this.draft,
+        reason,
+        this.failure && (stop ?? (code ? exited : undefined)),
+      ]
         .filter(Boolean)
         .join('\n\n'),
       ...(exhausted && { exhausted }),
@@ -337,10 +423,27 @@ export class ClaudeTask {
     );
   }
 
+  /** the applied effort while `model` is the one Claude applied it for. */
+  effortFor(model: string | undefined): string | undefined {
+    return model !== undefined &&
+      this.applied &&
+      contextless(model) === contextless(this.applied.model)
+      ? (this.applied.effort ?? undefined)
+      : undefined;
+  }
+
   private progress(): FamiliarProgress {
+    return this.snapshot(this.identity?.model);
+  }
+
+  /** the answer's model can differ from the one Claude applied its effort for, or be unreported. */
+  private snapshot(model: string | undefined): FamiliarProgress {
+    const effort = this.effortFor(model);
+
     return {
       status: 'running',
-      model: this.identity?.model,
+      model,
+      ...(effort && { effort }),
       tools: this.tools.size,
       activity: this.activity,
       ...(this.spells ? { spells: this.spells } : {}),

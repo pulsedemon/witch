@@ -136,4 +136,5 @@ export type Fault =
   | 'extra-summary-item'
   | 'reused-summary-id'
   | 'retry-then-completion'
-  | 'claude-closed-input';
+  | 'claude-closed-input'
+  | 'claude-settings-error';

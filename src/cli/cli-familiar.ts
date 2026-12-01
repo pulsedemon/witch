@@ -2,8 +2,9 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { open, realpath } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { ClaudeTask } from '../agents/claude/task.js';
+import { ClaudeTask, taskInput } from '../agents/claude/task.js';
 import type { FamiliarProgress } from '../agents/familiar-report.js';
+import { withEffort } from '../agents/familiar-requests.js';
 import { nativeExecutable } from '../agents/executable.js';
 import { nativeLaunch } from '../agents/native-launch.js';
 import { running, terminateGraceMs } from '../agents/shutdown.js';
@@ -16,11 +17,13 @@ import {
   registerFamiliar,
   saveFinalReport,
   settlePlanReview,
+  startupDeadlineMs,
   watchSuspension,
 } from './familiar-run.js';
 import type { PlanReview } from './plan-review.js';
 import { interruptibleRead } from '../core/review/review-files.js';
 import type { ControlBinding } from '../persistence/control.js';
+import { elapsed } from '../ui/status/elapsed.js';
 
 /** outranks user, project and local settings, so the routed model runs as named and an overload doesn't switch it; lean also turns hooks off. */
 function settings(lean: boolean, control?: string) {
@@ -41,6 +44,44 @@ function settings(lean: boolean, control?: string) {
 /** a later successful nonempty result replaces the saved answer, and native output cannot identify an acknowledgement. */
 export const repeatAnswerInstruction =
   'Your last reply is saved as your final answer. If a background task notification starts a turn after you have answered, end that turn by repeating your complete answer exactly, with nothing else.';
+
+/** stream-json input ignores a positional prompt, so the task prompt comes only from stdin. */
+async function stdinPrompt(stopped: () => boolean): Promise<string> {
+  const missing = 'Supply the Claude familiar prompt on stdin.';
+
+  if (process.stdin.isTTY) throw new Error(missing);
+
+  let prompt = '';
+
+  // a pipe left open, as a positional-prompt launch leaves it, would otherwise hold the admitted familiar
+  const deadline = setTimeout(
+    () =>
+      process.stdin.destroy(
+        new Error(
+          `${missing} Its input did not end within ${elapsed(startupDeadlineMs)}.`,
+        ),
+      ),
+    startupDeadlineMs,
+  );
+
+  try {
+    process.stdin.setEncoding('utf8');
+
+    for await (const chunk of process.stdin) prompt += chunk as string;
+  } catch (error) {
+    // a stop destroys stdin to end the read, which rejects it as a premature close
+    if (stopped())
+      throw new Error('Familiar stopped before launch.', { cause: error });
+
+    throw error;
+  } finally {
+    clearTimeout(deadline);
+  }
+
+  if (!prompt.trim()) throw new Error(missing);
+
+  return prompt;
+}
 
 /** the wrapper owns the stream protocol and model settings; the native model and permissions remain caller arguments. */
 export function claudeArguments(
@@ -78,6 +119,8 @@ export function claudeArguments(
   return [
     '--print',
     '--verbose',
+    '--input-format',
+    'stream-json',
     '--output-format',
     'stream-json',
     '--settings',
@@ -105,26 +148,34 @@ export async function runClaudeFamiliar(
   let child: ReturnType<typeof spawn> | undefined;
   let escalation: ReturnType<typeof setTimeout> | undefined;
   let drain: ReturnType<typeof setTimeout> | undefined;
+  let unsent: ReturnType<typeof setTimeout> | undefined;
+  /** signals the wrapper sent after a failure; a child that exits on one before any stop arrived failed rather than stopped. */
+  const failureSignals = new Set<NodeJS.Signals>();
 
   const terminate = (signal: NodeJS.Signals) => {
     if (!child || !running(child)) return;
 
-    child.kill(signal);
+    const failed = !stopped;
+
+    if (child.kill(signal) && failed) failureSignals.add(signal);
 
     escalation ??= setTimeout(() => {
-      if (child && running(child)) child.kill('SIGKILL');
+      if (child && running(child) && child.kill('SIGKILL') && failed)
+        failureSignals.add('SIGKILL');
     }, terminateGraceMs);
   };
 
   const interrupt = () => {
     stopped = 'SIGINT';
     preparation.abort();
+    process.stdin.destroy();
     terminate('SIGINT');
   };
 
   const stop = () => {
     stopped = 'SIGTERM';
     preparation.abort();
+    process.stdin.destroy();
     terminate('SIGTERM');
   };
 
@@ -173,6 +224,10 @@ export async function runClaudeFamiliar(
 
     if (stopped) throw new Error('Familiar stopped before launch.');
 
+    const input = taskInput(
+      prepared?.prompt ?? (await stdinPrompt(() => !!stopped)),
+    );
+
     const cwd = prepared?.cwd ?? process.cwd();
 
     const task = new ClaudeTask(
@@ -198,7 +253,7 @@ export async function runClaudeFamiliar(
         ...(reviewing && {
           env: { ...process.env, CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1' },
         }),
-        stdio: [review ? 'pipe' : 'inherit', 'pipe', 'pipe'],
+        stdio: ['pipe', 'pipe', 'pipe'],
         detached: false,
       }),
     );
@@ -221,16 +276,23 @@ export async function runClaudeFamiliar(
       task.failed(`Claude could not start: ${error.message}`),
     );
 
-    if (review) {
-      child.stdin!.on('error', (error) => {
-        task.failed(`Could not send the plan draft: ${error.message}`);
-        terminate('SIGTERM');
-      });
+    // a child exiting on its own or handling a stop also breaks the pipe; its exit gets a moment to arrive and keep its own reason
+    child.stdin!.on('error', (error) => {
+      unsent ??= setTimeout(() => {
+        if (stopped || !running(child!)) return;
 
-      child.stdin!.end(prepared!.prompt);
-    }
+        task.failed(
+          `Could not send ${review ? 'the plan draft' : 'the prompt'}: ${error.message}`,
+        );
+
+        terminate('SIGTERM');
+      }, 100);
+    });
+
+    child.stdin!.end(input);
 
     child.once('exit', () => {
+      clearTimeout(unsent);
       clearTimeout(escalation);
 
       // descendants can retain output pipes after Claude exits; native command cleanup owns that group.
@@ -263,9 +325,14 @@ export async function runClaudeFamiliar(
         : terminal;
     };
 
+    // a plan review's receipt can omit the report that carries this diagnostic, and /review reads only the saved answer and stderr
+    if (reviewing && task.effortFailure)
+      process.stderr.write(`witch: ${task.effortFailure}\n`);
+
+    const failedOut = !!signal && failureSignals.has(signal);
+
     let terminal = closed(
-      stopped ??
-        (reports.error || (reviewing && task.hasFailure) ? null : signal),
+      stopped ?? (reports.error || failedOut ? null : signal),
     );
 
     let receiptAvailable = !!file;
@@ -281,12 +348,18 @@ export async function runClaudeFamiliar(
             ? 'Claude ran on an unreported model.'
             : undefined;
 
-      terminal = {
-        ...terminal,
-        model: result?.model,
-        ...(reason && { status: 'failed', report: reason }),
-        exhausted: task.pendingExhaustion,
-      };
+      terminal = withEffort(
+        {
+          ...terminal,
+          model: result?.model,
+          ...(reason && {
+            status: 'failed',
+            report: [reason, task.effortFailure].filter(Boolean).join('\n\n'),
+          }),
+          exhausted: task.pendingExhaustion,
+        },
+        task.effortFor(result?.model),
+      );
     }
 
     if (review) {
@@ -341,15 +414,25 @@ export async function runClaudeFamiliar(
 
         diagnostic = result.reason ?? message;
         receiptAvailable = result.receiptAvailable;
-      } else await saveFinalReport(file!, progress, '');
+      } else {
+        await saveFinalReport(file!, progress, '');
+
+        // the end row shows the reason, such as a missing prompt, instead of a bare failure
+        if (registered && !reports.error)
+          await reports.finish(progress).catch((error: unknown) => {
+            diagnostic += `\n${errorMessage(error)}`;
+          });
+      }
     } finally {
       process.stderr.write(`witch: ${diagnostic}\n`);
     }
 
     if (receiptAvailable) process.stderr.write(`Saved report: ${reportFile}\n`);
 
-    return stopped ? 130 : 1;
+    // a stop during an ordinary familiar's failure report leaves the published failure in place
+    return review ? (stopped ? 130 : 1) : exitCode(progress.status);
   } finally {
+    clearTimeout(unsent);
     clearTimeout(escalation);
     clearTimeout(drain);
     process.off('SIGINT', interrupt);
