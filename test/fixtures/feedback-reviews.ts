@@ -138,6 +138,7 @@ export async function reply(f: Fixture, client: Client, source: GitHubReviews) {
         url,
         body: `fixed in https://github.com/team/project/commit/${'b'.repeat(40)}`,
         author: { __typename: 'User', login: 'owner' },
+        authorAssociation: 'OWNER',
         createdAt: '2026-10-30T23:01:00Z',
         updatedAt: '2026-10-30T23:01:00Z',
         state: 'SUBMITTED',

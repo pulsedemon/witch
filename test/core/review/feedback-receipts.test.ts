@@ -47,6 +47,7 @@ function fixture() {
     body: `fixed in https://github.com/team/project/commit/${commit}`,
     url: `${source.pullRequest.url}#discussion_r2`,
     author: { __typename: 'User', login: 'owner' },
+    authorAssociation: 'OWNER',
     createdAt: '2026-10-30T23:01:00Z',
     updatedAt: '2026-10-30T23:01:00Z',
     state: 'SUBMITTED' as const,
@@ -180,6 +181,7 @@ test.each(['edit', 'new comment'])(
         id: 'followup',
         body: 'Check the final response too.',
         author: { __typename: 'User', login: 'teammate' },
+        authorAssociation: 'COLLABORATOR',
       });
 
     const observed = observeReviews(handled, f.source);

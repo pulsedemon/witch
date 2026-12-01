@@ -20,6 +20,7 @@ function codeqlThread(source: GitHubReviews) {
         body: '## CodeQL / Improper code sanitization',
         url: `${source.pullRequest.url}#discussion_r9`,
         author: { __typename: 'Bot', login: 'github-advanced-security' },
+        authorAssociation: 'NONE',
         createdAt: '2026-12-01T10:00:00Z',
         updatedAt: '2026-12-01T10:00:00Z',
         state: 'SUBMITTED' as const,
@@ -35,6 +36,7 @@ function humanComment(source: GitHubReviews, id: string) {
     body: `please also cover case ${id}`,
     url: `${source.pullRequest.url}#issuecomment-${id}`,
     author: { __typename: 'User', login: 'teammate' },
+    authorAssociation: 'COLLABORATOR',
     createdAt: '2026-12-01T10:02:00Z',
     updatedAt: '2026-12-01T10:02:00Z',
   };
