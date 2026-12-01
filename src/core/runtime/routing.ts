@@ -75,6 +75,8 @@ export type Route =
       folded?: Routed[];
       /** runtimes a review leaves out because they ran out of usage and their share has nowhere to go. */
       dropped?: { runtime: string; reason: string }[];
+      /** runtimes the request asked to sit out, whose routes were removed. */
+      sittingOut?: { runtime: string; reason: string }[];
     }
   | { refused: string };
 
@@ -291,8 +293,10 @@ function reviewEffort(
       };
 }
 
-/** a review's routes each carry the policy effort of the runtime they landed on, after any capacity shift, lowered to one the routed model lists. */
-export function route(input: Parameters<typeof placement>[0]): Route {
+/** a review's routes each carry the policy effort of the runtime they landed on, after any capacity shift, lowered to one the routed model lists. Runtimes in `sitOut` lose their routes unless that would leave none. */
+export function route(
+  input: Parameters<typeof placement>[0] & { sitOut?: readonly string[] },
+): Route {
   const decided = placement(input);
 
   if (input.work !== 'review' || 'refused' in decided) return decided;
@@ -324,7 +328,36 @@ export function route(input: Parameters<typeof placement>[0]): Route {
     });
   }
 
-  return { ...decided, routes };
+  const standing = routes.filter(
+    ({ runtime }) => !input.sitOut?.includes(runtime),
+  );
+
+  if (!standing.length || standing.length === routes.length)
+    return { ...decided, routes };
+
+  const sittingOut = [
+    ...new Set(
+      routes
+        .filter(({ runtime }) => input.sitOut!.includes(runtime))
+        .map(({ runtime }) => runtime),
+    ),
+  ].map((runtime) => ({
+    runtime,
+    reason: 'the request asked it to sit out this round',
+  }));
+
+  const { folded, ...rest } = decided;
+
+  const kept = folded?.filter(
+    ({ runtime }) => !input.sitOut!.includes(runtime),
+  );
+
+  return {
+    ...rest,
+    routes: standing,
+    ...(kept?.length ? { folded: kept } : {}),
+    sittingOut,
+  };
 }
 
 function placement({

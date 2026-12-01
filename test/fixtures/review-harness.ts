@@ -106,8 +106,21 @@ export async function harness(
 
   coordination.router = async (action) => {
     actions.push(action);
+    const routes = state.routes(actions.length);
+    const sitOut = action.kind === 'route' ? (action.sitOut ?? []) : [];
+    const standing = routes.filter(({ runtime }) => !sitOut.includes(runtime));
 
-    return { kind: 'route', routes: state.routes(actions.length) };
+    return standing.length === routes.length || !standing.length
+      ? { kind: 'route', routes }
+      : {
+          kind: 'route',
+          routes: standing,
+          sittingOut: sitOut
+            .filter((runtime) =>
+              routes.some((route) => route.runtime === runtime),
+            )
+            .map((runtime) => ({ runtime, reason: 'asked to sit out' })),
+        };
   };
 
   const rounds: {
