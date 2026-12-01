@@ -138,7 +138,7 @@ for (const [height, expected] of [
       'agent-4 | idle | checkout-4',
       'BREWS',
       '+3 MORE',
-      'FAMILIARS',
+      'FAMILIARS [1]',
       '+1 MORE',
     ],
   ],
@@ -151,11 +151,11 @@ for (const [height, expected] of [
       'agent-4 | idle | checkout-4',
       'BREWS',
       '+3 MORE',
-      'FAMILIARS',
+      'FAMILIARS [1]',
       '+1 MORE',
     ],
   ],
-  [16, ['BREWS', '+2 MORE', '● brew 3', 'FAMILIARS', '+1 MORE']],
+  [16, ['BREWS', '+2 MORE', '● brew 3', 'FAMILIARS [1]', '+1 MORE']],
 ] as const) {
   test(`at ${height} rows peers preserve local group counts and the whole pentacle`, async () => {
     const fixture = peersApp(snapshot([0, 1, 2, 3, 4].map(peer)));
