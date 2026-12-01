@@ -26,7 +26,7 @@ if (
 
 // a stop signaled to the child alone, or a native failure such as a rejected argument, after the first chunk of
 // the prompt, so the wrapper's write of a prompt larger than the pipe is still pending
-if (mode === 'claude-signaled' || mode === 'claude-exit-unread') {
+if (mode === 'claude-signaled' || mode === 'claude-exit-mid-prompt') {
   // an input that ends without any prompt fails with its own code
   process.stdin.once('end', () => process.exit(9));
   await new Promise((resolve) => process.stdin.once('data', resolve));

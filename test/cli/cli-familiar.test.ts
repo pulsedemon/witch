@@ -692,8 +692,8 @@ test('a Claude familiar whose prompt cannot be sent fails rather than stopping',
   }
 });
 
-test('a Claude familiar whose child exits before reading its prompt reports the exit, not the broken pipe', async () => {
-  const f = await fixture('claude-exit-unread', undefined, undefined, [], {
+test('a Claude familiar whose child exits while its prompt is sent reports the exit, not the broken pipe', async () => {
+  const f = await fixture('claude-exit-mid-prompt', undefined, undefined, [], {
     prompt: 'x'.repeat(1 << 20),
   });
 
