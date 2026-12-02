@@ -805,3 +805,28 @@ test('a save that fails to publish while a memory edit waits cancels the edit an
     await f.coordinator.close();
   }
 });
+
+test('an error reported again with the same text while a memory edit waits cancels the edit', async () => {
+  const opened: string[] = [];
+  const f = await idleClaude(async (file) => void opened.push(file));
+
+  try {
+    f.coordinator.report(new Error('Shown before the edit'));
+    await f.run();
+    const editing = f.coordinator.editMemory();
+
+    await until(
+      'pending edit',
+      () => f.coordinator.snapshot.pendingMemory !== undefined,
+    );
+
+    f.coordinator.report(new Error('Shown before the edit'));
+    await assert.rejects(editing, /Memory edit canceled/);
+    await f.emit(result('Done.'), state('idle'));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.deepEqual(opened, []);
+    assert.equal(f.coordinator.snapshot.error, 'Shown before the edit');
+  } finally {
+    await f.coordinator.close();
+  }
+});
