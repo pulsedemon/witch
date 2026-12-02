@@ -92,7 +92,8 @@ async function idleClaude({ signal, onTestFinished }: TestContext) {
   onTestFinished(() => coordinator.close());
   await coordinator.initialize(project);
   await coordinator.selectModel({ agent: 'claude', id: 'claude-fable-5-2' });
-  const child = source.children[0]!;
+  // setup can replace a Claude that failed to start, so the barrier watches the session that survived it
+  const child = source.children.at(-1)!;
 
   const barrier = frameWriter(
     source.cwd,
@@ -197,6 +198,7 @@ async function idleClaude({ signal, onTestFinished }: TestContext) {
     dirty,
     inputs,
     delivered,
+    child,
     children: source.children,
   };
 }
@@ -518,8 +520,9 @@ test('a prompt held by a run whose process exits runs once on a new Claude sessi
   assert.equal(f.coordinator.snapshot.queueOwned, true);
   // delivery takes the prompt off the queue before it sends, so the original session never had it
   assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
-  f.children[0]!.kill();
-  await f.eventually('new session', () => f.children.length === 2);
+  const sessions = f.children.length;
+  f.child.kill();
+  await f.eventually('new session', () => f.children.length === sessions + 1);
   await f.delivered(2, /During the run$/);
   await new Promise((resolve) => setTimeout(resolve, 200));
   assert.equal((await f.inputs()).length, 2);
