@@ -732,7 +732,7 @@ test('e on a note page while the agent runs on its own shows the edit as pending
   }
 });
 
-test('Escape right after e on a note page cancels the edit before its pending row renders', async () => {
+test('Escape in the same read as e on a note page cancels the edit', async () => {
   const edited: string[] = [];
 
   const { coordinator } = await memoryApp(async (file) => {
@@ -754,6 +754,12 @@ test('Escape right after e on a note page cancels the edit before its pending ro
       nativeRunning: true,
     });
 
+    const pending: (string | undefined)[] = [];
+
+    const unsubscribe = coordinator.subscribe(() =>
+      pending.push(coordinator.snapshot.pendingMemory?.note),
+    );
+
     // one read, as a terminal can deliver keys typed together
     ui.stdin.write('e\u001b[27u');
 
@@ -762,7 +768,9 @@ test('Escape right after e on a note page cancels the edit before its pending ro
       () => coordinator.snapshot.pendingMemory === undefined,
     );
 
+    unsubscribe();
     await delay(60);
+    assert.ok(pending.includes('global/other.md'));
     assert.deepEqual(edited, []);
   } finally {
     ui.unmount();
