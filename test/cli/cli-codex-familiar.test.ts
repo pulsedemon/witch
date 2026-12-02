@@ -272,7 +272,8 @@ syncBuiltinESMExports();
       if (child.exitCode === null && child.signalCode === null)
         child.kill('SIGTERM');
 
-      await within(closed, 5000, 'Codex wrapper cleanup');
+      // the runner fails the test if cleanup stalls; a shorter wall-clock bound fails under machine load
+      await closed;
       await host.close();
       assert.deepEqual(errors, []);
     },
