@@ -778,6 +778,73 @@ test('Escape in the same read as e on a note page cancels the edit', async () =>
   }
 });
 
+test('Escape just after a pending edit is admitted, before the next render, cancels the edit', async () => {
+  const edited: string[] = [];
+  let aborted = false;
+
+  const { coordinator } = await memoryApp(async (file, signal) => {
+    edited.push(file);
+
+    await new Promise((resolve) => {
+      if (signal.aborted) resolve(undefined);
+      else signal.addEventListener('abort', resolve);
+    });
+
+    aborted = true;
+  });
+
+  const ui = show(createElement(App, { coordinator, onExit: () => {} }));
+
+  const internals = coordinator as unknown as {
+    publish(update: object): void;
+    nativeStarts: number;
+    savedStart: number;
+  };
+
+  try {
+    await delay(60);
+    await openCommand(ui, '/memory', 'other.md');
+    await delay(30);
+    ui.stdin.write('other.md');
+    await delay(30);
+    ui.stdin.write('\r');
+    await until('the note page', () => ui.text().includes('e EDIT'));
+    internals.publish({ nativeRunning: true });
+    ui.stdin.write('e');
+
+    await until('the pending edit', () =>
+      ui.text().includes('Pending: memory edit global/other.md'),
+    );
+
+    const editing = new Promise<void>((resolve) => {
+      const unsubscribe = coordinator.subscribe(() => {
+        if (coordinator.snapshot.phase !== 'editing') return;
+
+        unsubscribe();
+        resolve();
+      });
+    });
+
+    // the run ends having saved its notes, which admits the edit
+    internals.savedStart = internals.nativeStarts;
+    internals.publish({ nativeRunning: false });
+    await editing;
+    assert.ok(ui.text().includes('Pending: memory edit global/other.md'));
+    // unambiguous, so Ink delivers it without waiting out a bare Escape's sequence timeout
+    ui.stdin.write('\u001b[27u');
+
+    await until(
+      'the edit stopped',
+      () => coordinator.snapshot.phase === 'idle',
+    );
+
+    assert.ok(edited.length === 0 || aborted);
+  } finally {
+    ui.unmount();
+    await coordinator.close();
+  }
+});
+
 test('a pending memory request shows its note name on one plain row', async () => {
   const { coordinator } = await memoryApp();
   const ui = show(createElement(App, { coordinator, onExit: () => {} }));
