@@ -23,8 +23,11 @@ import { StateStore } from '../../../src/persistence/store.js';
 import { reviewSource } from '../../fixtures/github-reviews.js';
 import { scratch } from '../../fixtures/scratch.js';
 
-function fixture() {
+function fixture(body?: string) {
   const source = reviewSource();
+
+  if (body) source.reviews[0]!.body = body;
+
   const state = observeReviews(undefined, source);
 
   const batch: ReviewBatch = {
@@ -154,9 +157,14 @@ test('a summary with no open issues stays pending when its verdict asks for a cl
 });
 
 /** a pending Copilot overview with the given verdict and no inline threads, admitted to a batch. */
-function overview(verdict: string) {
+function overview(verdict: string, reviewer?: string) {
   const source = reviewSource();
   source.threads = [];
+
+  if (reviewer) {
+    source.reviews[0]!.author = { __typename: 'User', login: reviewer };
+    source.reviews[0]!.authorAssociation = 'MEMBER';
+  }
 
   source.reviews[0]!.body = [
     '<!-- ccr-overview-v2 -->',
@@ -167,7 +175,6 @@ function overview(verdict: string) {
 
   const state = observeReviews(undefined, source);
   const item = state.items[0]!;
-  item.status = 'pending';
   item.receipts = [];
 
   const batch: ReviewBatch = {
@@ -200,12 +207,28 @@ function overview(verdict: string) {
 }
 
 test.each([
-  { verdict: '### 🔵 Needs a closer look', status: 'blocked' },
-  { verdict: '### 🟢 Approval recommended', status: 'handled' },
+  {
+    verdict: '### 🔵 Needs a closer look',
+    by: 'Copilot',
+    reviewer: undefined,
+    status: 'blocked',
+  },
+  {
+    verdict: '### 🟢 Approval recommended',
+    by: 'Copilot',
+    reviewer: undefined,
+    status: 'handled',
+  },
+  {
+    verdict: '### 🔵 Needs a closer look',
+    by: 'a teammate',
+    reviewer: 'teammate',
+    status: 'handled',
+  },
 ])(
-  'a covered result for a "$verdict" summary settles as $status',
-  async ({ verdict, status }) => {
-    const f = overview(verdict);
+  'a covered result for a "$verdict" summary from $by settles as $status',
+  async ({ verdict, reviewer, status }) => {
+    const f = overview(verdict, reviewer);
 
     const result = await reconcileReviews(
       f.state,
@@ -248,19 +271,64 @@ test.each([
   },
 );
 
-test('a covered closer-look summary in a batch saved without the flag stays blocked', async () => {
-  const f = overview('### 🔵 Needs a closer look');
-  delete f.batch.items[0]!.closerLook;
+test.each([
+  {
+    body: undefined,
+    reason: 'A closer-look verdict needs a reply on its concern.',
+  },
+  {
+    body: '',
+    reason:
+      'The admitted summary is unavailable, so a closer-look verdict cannot be ruled out.',
+  },
+])(
+  'a covered closer-look summary in a batch saved without the flag stays blocked: $reason',
+  async ({ body, reason }) => {
+    const f = overview('### 🔵 Needs a closer look');
+    delete f.batch.items[0]!.closerLook;
+    const original = f.source.reviews[0]!.body;
+
+    if (body !== undefined) f.source.reviews[0]!.body = body;
+
+    const result = await reconcileReviews(
+      f.state,
+      f.batch,
+      f.covered,
+      f.source,
+      async () => true,
+    );
+
+    assert.equal(result.items[0]!.reason, reason);
+    f.source.reviews[0]!.body = original;
+    assert.equal(observeReviews(result, f.source).items[0]!.status, 'blocked');
+  },
+);
+
+test('a closer-look summary stays blocked when its covered disposition lists its settled thread', async () => {
+  const f = fixture(
+    [
+      '<!-- ccr-overview-v2 -->',
+      '### 🔵 Needs a closer look',
+      'Check the retry deadline.',
+    ].join('\n\n'),
+  );
 
   const result = await reconcileReviews(
     f.state,
     f.batch,
-    f.covered,
+    f.result,
     f.source,
     async () => true,
   );
 
-  assert.equal(result.items[0]!.status, 'blocked');
+  const [summary, thread] = result.items;
+  assert.equal(thread!.status, 'handled');
+  assert.equal(summary!.status, 'blocked');
+
+  assert.equal(
+    summary!.reason,
+    'A closer-look verdict needs a reply on its concern.',
+  );
 });
 
 test('a declined closer-look concern settles through a pr comment linking its summary', async () => {
