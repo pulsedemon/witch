@@ -105,6 +105,30 @@ test('a run the agent starts on its own gets the working row from its start, wit
   }
 });
 
+test('a turn that takes over a run on its own keeps its clock, and a run after a fully idle interval restarts it', async () => {
+  const { coordinator, a } = await unitFixture();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(100_000);
+  const internals = coordinator as unknown as { publish(update: object): void };
+
+  try {
+    const { onEvent } = a.sessions.at(-1)!.options;
+    clock.mockReturnValue(130_000);
+    onEvent({ type: 'running', running: true });
+    clock.mockReturnValue(140_000);
+    // a turn that dispatches just as Claude Code starts a run of its own is taken into that run
+    internals.publish({ phase: 'running' });
+    assert.equal(coordinator.snapshot.activityStartedAt, 130_000);
+    internals.publish({ phase: 'idle', nativeRunning: false });
+    clock.mockReturnValue(160_000);
+    onEvent({ type: 'running', running: true });
+    assert.equal(coordinator.snapshot.activityStartedAt, 160_000);
+    onEvent({ type: 'running', running: false });
+  } finally {
+    clock.mockRestore();
+    await coordinator.close();
+  }
+});
+
 test('disconnect clears native compaction and ignores the closed session’s later events', async () => {
   const { coordinator, a } = await unitFixture();
 
