@@ -32,7 +32,7 @@ import {
 import { identifyProcess } from '../../src/persistence/process.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
-import { until, within } from '../fixtures/within.js';
+import { eventually, until, within } from '../fixtures/within.js';
 
 async function fixture(
   options: {
@@ -755,21 +755,6 @@ test('a Codex familiar shows its effort only beside the model it was reported fo
   signal,
   onTestFinished,
 }) => {
-  /** only the test timeout bounds these waits, and they stop once it fires. */
-  const eventually = (
-    what: string,
-    predicate: () => boolean | Promise<boolean>,
-  ) =>
-    until(
-      what,
-      () => {
-        signal.throwIfAborted();
-
-        return predicate();
-      },
-      Infinity,
-    );
-
   const frames = [
     settings('native-thread', 'model-a', 'high'),
     reroute('native-thread', 'turn-1', 'model-a', 'rr-2'),
@@ -793,14 +778,14 @@ test('a Codex familiar shows its effort only beside the model it was reported fo
   const step = async (index: number, expected: (string | undefined)[]) => {
     await writeFile(join(f.root, `go${index}`), 'yes');
 
-    await eventually(`running ${expected.join('/')}`, () => {
+    await eventually(signal, `running ${expected.join('/')}`, () => {
       const [model, effort] = pair();
 
       return model === expected[0] && effort === expected[1];
     });
   };
 
-  await eventually('the confirmed pair', () =>
+  await eventually(signal, 'the confirmed pair', () =>
     f
       .updates()
       .some(
@@ -809,7 +794,12 @@ test('a Codex familiar shows its effort only beside the model it was reported fo
   );
 
   // the fixture's own reroute to another model, before any settings
-  await eventually('the rerouted model', () => pair()[0] === 'observed-codex');
+  await eventually(
+    signal,
+    'the rerouted model',
+    () => pair()[0] === 'observed-codex',
+  );
+
   assert.equal(pair()[1], undefined);
   await step(0, ['model-a', 'high']);
   // the reroute away from the configured model
