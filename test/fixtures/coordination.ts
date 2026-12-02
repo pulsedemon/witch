@@ -164,7 +164,7 @@ export async function coordinationFixture(
       store,
       memory,
       directory,
-      (binding) => controlPrefix(binding, entry),
+      (binding, arbitrated) => controlPrefix(binding, entry, arbitrated),
       assign,
     );
 

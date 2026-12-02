@@ -1,0 +1,459 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { promises as files } from 'node:fs';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { onTestFinished, test, vi } from 'vitest';
+import {
+  callControl,
+  ControlHost,
+  ControlTimeoutError,
+  ControlWithdrawn,
+  NotHandled,
+} from '../../src/persistence/control.js';
+import type {
+  ControlBinding,
+  ControlOutcome,
+  ControlRequest,
+} from '../../src/persistence/control.js';
+import { writeJson } from '../../src/persistence/json.js';
+import { binding, envelope } from '../fixtures/control-host.js';
+import { until, within } from '../fixtures/within.js';
+
+vi.mock('../../src/persistence/control-window.js', () => ({
+  controlWindow: 400,
+}));
+
+const window = 400;
+const released: ControlOutcome = { kind: 'released' };
+const inbox = (bound: ControlBinding) => join(bound.directory, 'inbox');
+const replies = (bound: ControlBinding) => join(bound.directory, 'replies');
+const entries = (directory: string) => files.readdir(directory);
+
+const arbitrated = (bound: ControlBinding, deadline: number) =>
+  ({ ...envelope(bound), version: 2, deadline }) satisfies ControlRequest;
+
+async function host(
+  bound: ControlBinding,
+  handle: (request: ControlRequest) => Promise<ControlOutcome>,
+  allowed = true,
+) {
+  const failures: unknown[] = [];
+
+  const opened = await ControlHost.open(
+    bound.directory,
+    handle,
+    (error) => failures.push(error),
+    undefined,
+    allowed,
+  );
+
+  onTestFinished(() => opened.close());
+
+  return { host: opened, failures };
+}
+
+/** holds the host after it reads a request's file and before it looks again, so a test can act in that gap. */
+function pauseAfterRequestRead() {
+  const reached = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  let paused = false;
+  const read = files.readFile;
+
+  vi.spyOn(files, 'readFile').mockImplementation(
+    async (...args: Parameters<typeof files.readFile>) => {
+      const text = await read(...args);
+
+      if (!paused && typeof text === 'string' && text.includes('"deadline"')) {
+        paused = true;
+        reached.resolve();
+        await resume.promise;
+      }
+
+      return text;
+    },
+  );
+
+  onTestFinished(() => resume.resolve());
+
+  return { reached: reached.promise, resume: resume.resolve };
+}
+
+test('a request queued behind a slow handler is withdrawn at its deadline and never runs', async () => {
+  const bound = await binding();
+  const gate = Promise.withResolvers<void>();
+  const reached = Promise.withResolvers<void>();
+  const handled: string[] = [];
+  onTestFinished(() => gate.resolve());
+
+  const { host: opened, failures } = await host(bound, async (request) => {
+    handled.push(request.action.kind);
+
+    if (request.action.kind === 'peers') {
+      reached.resolve();
+      await gate.promise;
+    }
+
+    return released;
+  });
+
+  const slow = callControl(
+    bound,
+    { kind: 'peers' },
+    Date.now() + 10_000,
+    undefined,
+    true,
+  );
+
+  await within(reached.promise, 3000, 'the slow handler');
+
+  await assert.rejects(
+    callControl(
+      bound,
+      { kind: 'release', claim: randomUUID() },
+      Date.now() + 300,
+      undefined,
+      true,
+    ),
+    ControlWithdrawn,
+  );
+
+  gate.resolve();
+  assert.equal((await slow).kind, 'released');
+  await opened.drain();
+  assert.deepEqual(handled, ['peers']);
+  assert.deepEqual(await entries(inbox(bound)), []);
+  assert.deepEqual(await entries(replies(bound)), []);
+  assert.deepEqual(failures, []);
+});
+
+test('with no host reading the mailbox an arbitrated request is withdrawn at its deadline', async () => {
+  const bound = await binding();
+  await files.mkdir(inbox(bound));
+  await files.mkdir(replies(bound));
+
+  await assert.rejects(
+    callControl(bound, { kind: 'peers' }, Date.now() + 300, undefined, true),
+    (error: unknown) => {
+      assert.ok(error instanceof ControlWithdrawn);
+      assert.ok(error instanceof ControlTimeoutError);
+      assert.doesNotMatch(error.message, /Query peers/);
+
+      return true;
+    },
+  );
+
+  assert.deepEqual(await entries(inbox(bound)), []);
+  assert.deepEqual(await entries(replies(bound)), []);
+});
+
+test('a handler that takes an arbitrated request in time and finishes after its deadline still replies', async () => {
+  vi.useFakeTimers({ toFake: ['Date'], now: 1000 });
+  const bound = await binding();
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  onTestFinished(() => finish.resolve());
+
+  await host(bound, async () => {
+    entered.resolve();
+    await finish.promise;
+
+    return released;
+  });
+
+  const calling = callControl(bound, { kind: 'peers' }, 2000, undefined, true);
+  await within(entered.promise, 3000, 'the handler');
+  // past the client's deadline, inside its further window
+  vi.setSystemTime(2000 + window / 2);
+  finish.resolve();
+  assert.equal((await calling).kind, 'released');
+});
+
+test('a version 2 request found past its deadline gets the not-handled reply and no dispatch', async () => {
+  const bound = await binding();
+  const request = arbitrated(bound, Date.now() - 100);
+  let calls = 0;
+
+  const { failures } = await host(bound, async () => {
+    calls++;
+
+    return released;
+  });
+
+  await writeJson(join(inbox(bound), `${request.id}.json`), request);
+  const reply = join(replies(bound), `${request.id}.json`);
+
+  await until('the reply', async () =>
+    (await files.readFile(reply, 'utf8').catch(() => '')).endsWith('\n'),
+  );
+
+  assert.deepEqual(JSON.parse(await files.readFile(reply, 'utf8')), {
+    kind: 'not-handled',
+    id: request.id,
+  });
+
+  assert.equal(calls, 0);
+  assert.deepEqual(failures, []);
+});
+
+test('a handler that never ran anything reports not-handled for version 2 only', async () => {
+  const bound = await binding();
+
+  await host(bound, async () => {
+    throw new NotHandled();
+  });
+
+  await assert.rejects(
+    callControl(bound, { kind: 'peers' }, Date.now() + 3000, undefined, true),
+    ControlWithdrawn,
+  );
+
+  const outcome = await callControl(bound, { kind: 'peers' });
+  assert.equal(outcome.kind, 'error');
+});
+
+test('a host that takes a request after its client withdrew and cleaned up removes its reply and does not dispatch', async () => {
+  const bound = await binding();
+  let calls = 0;
+  const paused = pauseAfterRequestRead();
+
+  const { host: opened, failures } = await host(bound, async () => {
+    calls++;
+
+    return released;
+  });
+
+  const calling = callControl(
+    bound,
+    { kind: 'peers' },
+    Date.now() + 300,
+    undefined,
+    true,
+  );
+
+  await within(paused.reached, 3000, 'the host read');
+  await assert.rejects(calling, ControlWithdrawn);
+  paused.resume();
+  await opened.drain();
+  assert.equal(calls, 0);
+  assert.deepEqual(await entries(replies(bound)), []);
+  assert.deepEqual(await entries(inbox(bound)), []);
+  assert.deepEqual(failures, []);
+});
+
+test('a withdrawal created between the host reading a request and taking it is skipped without failing the scan', async () => {
+  const bound = await binding();
+  const request = arbitrated(bound, Date.now() + 5000);
+  const calls: string[] = [];
+  const paused = pauseAfterRequestRead();
+
+  const { failures } = await host(bound, async (received) => {
+    calls.push(received.id);
+
+    return released;
+  });
+
+  await writeJson(join(inbox(bound), `${request.id}.json`), request);
+  await within(paused.reached, 3000, 'the host read');
+
+  await files.writeFile(join(replies(bound), `${request.id}.json`), '', {
+    flag: 'wx',
+  });
+
+  paused.resume();
+
+  const next = await callControl(
+    bound,
+    { kind: 'peers' },
+    Date.now() + 3000,
+    undefined,
+    true,
+  );
+
+  assert.equal(next.kind, 'released');
+  assert.equal(calls.includes(request.id), false);
+  assert.deepEqual(failures, []);
+});
+
+test('a late reply stays until the host expires the exchange at its deadline plus two windows', async () => {
+  const bound = await binding();
+  const request = arbitrated(bound, Date.now() + 200);
+
+  await host(bound, async () => {
+    await delay(500);
+
+    return released;
+  });
+
+  await writeJson(join(inbox(bound), `${request.id}.json`), request);
+  const reply = join(replies(bound), `${request.id}.json`);
+
+  await until('the late reply', async () =>
+    (await files.readFile(reply, 'utf8').catch(() => '')).endsWith('\n'),
+  );
+
+  assert.ok(Date.now() > request.deadline);
+
+  // no further request wakes the host, so its own scan time removes both entries
+  await until(
+    'the expired exchange',
+    async () =>
+      (await entries(inbox(bound))).length === 0 &&
+      (await entries(replies(bound))).length === 0,
+    200,
+  );
+
+  assert.ok(Date.now() >= request.deadline + 2 * window);
+});
+
+test('a marker left by a withdrawal expires without another request', async () => {
+  const bound = await binding();
+  const request = arbitrated(bound, Date.now() + 200);
+  const name = `${request.id}.json`;
+  await files.mkdir(inbox(bound));
+  await files.mkdir(replies(bound));
+  await writeJson(join(inbox(bound), name), request);
+  await files.writeFile(join(replies(bound), name), '');
+  await host(bound, async () => released);
+
+  await until(
+    'the expired marker',
+    async () =>
+      (await entries(inbox(bound))).length === 0 &&
+      (await entries(replies(bound))).length === 0,
+    200,
+  );
+
+  assert.ok(Date.now() >= request.deadline + 2 * window);
+});
+
+test('a client that reaches its withdrawal after the host may be expiring the exchange reports unknown', async () => {
+  const bound = await binding();
+  await files.mkdir(inbox(bound));
+  await files.mkdir(replies(bound));
+
+  await assert.rejects(
+    callControl(
+      bound,
+      { kind: 'peers' },
+      Date.now() - 2 * window - 100,
+      undefined,
+      true,
+    ),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.ok(!(error instanceof ControlWithdrawn));
+      assert.match(error.message, /result unknown/);
+
+      return true;
+    },
+  );
+
+  assert.deepEqual(await entries(inbox(bound)), []);
+  assert.deepEqual(await entries(replies(bound)), []);
+});
+
+test('a version 2 request sent to a host that does not arbitrate is refused without dispatch', async () => {
+  const bound = await binding();
+  const request = arbitrated(bound, Date.now() + 5000);
+  let calls = 0;
+
+  await host(
+    bound,
+    async () => {
+      calls++;
+
+      return released;
+    },
+    false,
+  );
+
+  await writeJson(join(inbox(bound), `${request.id}.json`), request);
+  const reply = join(replies(bound), `${request.id}.json`);
+
+  await until('the reply', async () =>
+    (await files.readFile(reply, 'utf8').catch(() => '')).endsWith('\n'),
+  );
+
+  const refused = JSON.parse(await files.readFile(reply, 'utf8'));
+  assert.equal(refused.kind, 'error');
+  assert.match(refused.message, /version 2/);
+  assert.equal(calls, 0);
+});
+
+test('a symlink planted at the reply path leaves a version 2 result unknown', async () => {
+  const bound = await binding();
+  await files.mkdir(inbox(bound));
+  await files.mkdir(replies(bound));
+
+  const calling = callControl(
+    bound,
+    { kind: 'peers' },
+    Date.now() + 500,
+    undefined,
+    true,
+  );
+
+  let id = '';
+
+  await until('the published request', async () => {
+    id =
+      (await entries(inbox(bound)))
+        .find((name) => name.endsWith('.json'))
+        ?.slice(0, -5) ?? '';
+
+    return !!id;
+  });
+
+  const forged = join(bound.directory, 'forged.json');
+  await files.writeFile(forged, `${JSON.stringify({ ...released, id })}\n`);
+  await files.symlink(forged, join(replies(bound), `${id}.json`));
+
+  await assert.rejects(calling, (error: unknown) => {
+    assert.ok(error instanceof Error);
+    assert.ok(!(error instanceof ControlWithdrawn));
+    assert.match(error.message, /result unknown/);
+
+    return true;
+  });
+});
+
+test('a failed inbox removal after a withdrawal leaves the reply in place', async () => {
+  const bound = await binding();
+  await files.mkdir(inbox(bound));
+  await files.mkdir(replies(bound));
+  const remove = files.rm;
+
+  vi.spyOn(files, 'rm').mockImplementation(
+    async (...args: Parameters<typeof files.rm>) => {
+      if (String(args[0]).startsWith(inbox(bound)))
+        throw new Error('inbox removal failed');
+
+      return remove(...args);
+    },
+  );
+
+  await assert.rejects(
+    callControl(bound, { kind: 'peers' }, Date.now() + 300, undefined, true),
+    ControlWithdrawn,
+  );
+
+  assert.equal((await entries(replies(bound))).length, 1);
+  assert.equal((await entries(inbox(bound))).length, 1);
+});
+
+test('a stalled removal after a validated reply still returns that reply', async () => {
+  const bound = await binding();
+  await host(bound, async () => released);
+  vi.spyOn(files, 'rm').mockImplementation(() => new Promise<void>(() => {}));
+
+  const result = await callControl(
+    bound,
+    { kind: 'peers' },
+    Date.now() + 3000,
+    undefined,
+    true,
+  );
+
+  assert.equal(result.kind, 'released');
+});

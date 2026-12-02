@@ -133,7 +133,7 @@ export async function runWitch(
     store,
     memory,
     join(scratch.directory, 'control'),
-    (binding) => controlPrefix(binding, cli),
+    (binding, arbitrated) => controlPrefix(binding, cli, arbitrated),
   );
 
   const notifications = await NotificationSchedule.open(

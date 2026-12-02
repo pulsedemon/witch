@@ -1,0 +1,32 @@
+import assert from 'node:assert/strict';
+import { test } from 'vitest';
+import { controlPrefix } from '../../src/cli/cli-control.js';
+
+const binding = {
+  directory: '/task/control',
+  conversation: 'conversation-one',
+  activation: '11111111-1111-4111-8111-111111111111',
+};
+
+const protocol = "'WITCH_CONTROL_PROTOCOL=2'";
+
+test('only the arbitrated prefix sets the control protocol through one leading env', () => {
+  const plain = controlPrefix(binding, '/witch/dist/cli.js');
+  const task = controlPrefix(binding, '/witch/dist/cli.js', true);
+  assert.ok(!plain.includes('WITCH_CONTROL_PROTOCOL'));
+  assert.ok(!plain.startsWith("'env'"));
+  assert.ok(task.startsWith(`'env' ${protocol} `));
+  assert.equal(task.split("'env'").length, 2);
+});
+
+test('a source launch keeps one env for its loader path and the control protocol', () => {
+  const source = controlPrefix(binding, '/witch/src/cli.ts', true);
+  assert.match(source, new RegExp(`^'env' ${protocol} 'TSX_TSCONFIG_PATH=`));
+  assert.equal(source.split("'env'").length, 2);
+
+  assert.ok(
+    !controlPrefix(binding, '/witch/src/cli.ts').includes(
+      'WITCH_CONTROL_PROTOCOL',
+    ),
+  );
+});

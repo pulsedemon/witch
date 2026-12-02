@@ -715,6 +715,17 @@ test('bound tool titles use the delivered prefixes, refresh on reconnect and sur
   assert.equal(row?.done, true);
 });
 
+test('only the task mailbox prefix sets the control protocol', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const f = await unitCoordinationFixture(cleanup);
+  const client = await f.start();
+  await client.coordinator.send('Read the current bindings');
+  const { commandPrefixes } = client.a.sessions[0]!.options;
+  assert.ok(commandPrefixes);
+  assert.match(commandPrefixes.control, /WITCH_CONTROL_PROTOCOL=2/);
+  assert.doesNotMatch(commandPrefixes.familiar, /WITCH_CONTROL_PROTOCOL/);
+});
+
 for (const name of ['claude', 'codex'] as const) {
   test(
     name === 'claude'
