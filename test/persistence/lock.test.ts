@@ -212,6 +212,33 @@ test('query failure never reports an unlocked file', async () => {
   assert.deepEqual(await lockedFiles([file]), new Map());
 });
 
+test('a lock query that loses its paths or states rejects', async () => {
+  const root = await scratch('witch-lock-query-streams-');
+  const file = join(root, 'free');
+  await writeFile(file, '');
+
+  // the rejection's message repeats the query source, which holds the die text
+  const cases = {
+    CloseInput: ['close(STDIN);', { stderr: /^Read 0 of 1 lock paths/ }],
+    CloseOutput: [
+      'close(STDOUT);',
+      { stderr: /^Cannot write lock states: Bad file descriptor/ },
+    ],
+    DiscardOutput: [
+      'open(STDOUT, ">", "/dev/null") or die;',
+      { message: 'Lock query returned 0 states for 1 files' },
+    ],
+  } as const;
+
+  for (const [module, [source, error]] of Object.entries(cases)) {
+    await writeFile(join(root, `${module}.pm`), `${source}\n1;\n`);
+
+    await preloaded(root, module, () =>
+      assert.rejects(lockedFiles([file]), error),
+    );
+  }
+});
+
 test.skipIf(process.platform !== 'linux')(
   "a lock listed by any of the table's reads is reported, with the latest mode",
   async () => {
