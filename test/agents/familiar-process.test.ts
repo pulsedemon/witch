@@ -103,6 +103,8 @@ async function wrapper(
     `import { spawn } from 'node:child_process';
 const child = spawn(process.execPath, ['-e', process.argv.at(-1)], { stdio: ['ignore', 'pipe', 'ignore'] });
 child.stdout.once('data', () => console.log(child.pid));
+// a fixture that fails setup stops both through this handler, never by a pid that may be reused
+process.on('SIGTERM', () => { child.kill('SIGKILL'); process.exit(0); });
 setInterval(() => {}, 1000);
 `,
   );
@@ -123,10 +125,13 @@ setInterval(() => {}, 1000);
   let child: ProcessIdentity;
 
   try {
-    child = (await identifyProcess(reported.child))!;
+    const found = await identifyProcess(reported.child);
+
+    if (!found) throw new Error('The stand-in wrapper’s child is gone.');
+
+    child = found;
   } catch (error) {
-    launched.kill('SIGKILL');
-    process.kill(reported.child, 'SIGKILL');
+    launched.kill('SIGTERM');
 
     throw error;
   }
