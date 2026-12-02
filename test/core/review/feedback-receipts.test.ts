@@ -288,6 +288,24 @@ test.each([
       async () => true,
     );
 
+    const receipt = result.items[0]!.receipts.find(
+      ({ version }) => version === f.batch.items[0]!.version,
+    )!;
+
+    const submitted = f.covered.items[0]!;
+
+    assert.deepEqual(
+      receipt,
+      status === 'handled'
+        ? submitted
+        : {
+            id: submitted.id,
+            version: submitted.version,
+            disposition: 'blocked',
+            reason: 'A closer-look verdict needs a reply on its concern.',
+          },
+    );
+
     f.source.reviews[0]!.body = original;
     assert.equal(observeReviews(result, f.source).items[0]!.status, status);
   },
