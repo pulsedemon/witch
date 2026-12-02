@@ -537,6 +537,7 @@ test('an error reported while a run holds a prompt keeps the prompt from replayi
   f.coordinator.report(new Error('Reported during the run'));
   assert.equal(f.coordinator.snapshot.queueOwned, false);
   await f.emit(result('Done.'), state('idle'));
+  assert.equal(f.coordinator.snapshot.nativeRunning, false);
   await new Promise((resolve) => setTimeout(resolve, 200));
   assert.equal((await f.inputs()).length, 1);
   assert.equal(f.coordinator.snapshot.error, 'Reported during the run');
@@ -550,6 +551,7 @@ test('an error reported while a held prompt is still being admitted keeps it fro
   f.coordinator.report(new Error('Reported during admission'));
   await sending;
   await f.emit(result('Done.'), state('idle'));
+  assert.equal(f.coordinator.snapshot.nativeRunning, false);
   await new Promise((resolve) => setTimeout(resolve, 200));
   assert.equal((await f.inputs()).length, 1);
   assert.equal(f.coordinator.snapshot.error, 'Reported during admission');
@@ -564,6 +566,7 @@ test('an error that replaces an earlier one keeps a held prompt from replaying',
   assert.equal(f.coordinator.snapshot.queueOwned, true);
   f.coordinator.report(new Error('Later'));
   await f.emit(result('Done.'), state('idle'));
+  assert.equal(f.coordinator.snapshot.nativeRunning, false);
   await new Promise((resolve) => setTimeout(resolve, 200));
   assert.equal((await f.inputs()).length, 1);
   assert.equal(f.coordinator.snapshot.error, 'Later');
@@ -607,6 +610,7 @@ test('an error reported before a held prompt finishes admission keeps it queued 
   await f.eventually('admitting', () => steer.mock.calls.length === 1);
   f.coordinator.report(new Error('Reported during admission'));
   await f.emit(result('Done.'), state('idle'));
+  assert.equal(f.coordinator.snapshot.nativeRunning, false);
   gate.resolve();
   await sending;
   await new Promise((resolve) => setTimeout(resolve, 200));
