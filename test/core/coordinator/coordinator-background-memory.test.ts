@@ -307,6 +307,7 @@ test('a prompt sent while Claude runs on its own waits for that run and its save
   const publish = Workspace.prototype.publish;
   const publishing = Promise.withResolvers<void>();
   const released = Promise.withResolvers<void>();
+  onTestFinished(() => released.resolve());
 
   vi.spyOn(Workspace.prototype, 'publish').mockImplementationOnce(
     async function (this: Workspace) {
@@ -318,15 +319,10 @@ test('a prompt sent while Claude runs on its own waits for that run and its save
   );
 
   await f.emit(result('Saved.'), state('idle'));
-
-  try {
-    await publishing.promise;
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    assert.equal((await f.inputs()).length, 1);
-  } finally {
-    released.resolve();
-  }
-
+  await publishing.promise;
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal((await f.inputs()).length, 1);
+  released.resolve();
   await eventually('delivered', async () => (await f.inputs()).length === 2);
   assert.notEqual(await f.published(), before);
 
