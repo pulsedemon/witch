@@ -443,6 +443,20 @@ test('an error reported while a repair admission unwinds keeps a prompt the run 
   assert.deepEqual(s.c.snapshot.queue, ['held prompt']);
 });
 
+test('a prompt submitted after an error while a repair admission unwinds still runs', async (t) => {
+  const s = await setup(t, 'A');
+  const gate = gateOwnership(s);
+  s.observe(s.read());
+  await within(gate.entered, 5000, 'ownership check');
+  s.c.report(new Error('Reported during the admission'));
+  await s.c.send('after the error');
+  gate.release();
+
+  await until('the prompt', () =>
+    s.x.a.inputs.some(({ prompt }) => prompt === 'after the error'),
+  );
+});
+
 test("a head observed during another head's admission repairs in the same drain", async (t) => {
   const s = await setup(t);
   const gate = gateOwnership(s);

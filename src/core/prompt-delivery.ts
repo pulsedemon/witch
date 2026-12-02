@@ -263,7 +263,15 @@ export class PromptDelivery {
     if (!steered && !(during && this.host.halted())) {
       if (this.holdsForNativeRun()) this.defer({ submission: halts });
 
-      await this.drain(held ? reports : this.reports);
+      const since = held ? reports : this.reports;
+
+      // an older drain stops at an error this idle submission came after, so it drains again once that one settles
+      if (this.draining) {
+        if (!during)
+          void this.draining.promise
+            .then(() => (this.halts === halts ? this.drain(since) : undefined))
+            .catch((error: unknown) => this.host.report(error));
+      } else await this.drain(since);
     }
   }
 
