@@ -279,7 +279,9 @@ export class PromptDelivery {
     this.restoredQueue = false;
 
     if (!steered && !(during && this.host.halted())) {
-      if (this.holdsForNativeRun()) this.defer({ submission: halts });
+      // a hold that outlives the run that held this prompt replays it on release
+      if (this.holdsForNativeRun() || (held && this.deliveryHeld))
+        this.defer({ submission: halts });
 
       const since = held ? reports : this.reports;
 
