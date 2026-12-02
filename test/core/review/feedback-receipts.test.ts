@@ -6,6 +6,7 @@ import { test } from 'vitest';
 import {
   admit,
   blockReviewBatch,
+  feedbackStateSchema,
   observeReviews,
   reconcileReviews,
   reviewInstruction,
@@ -277,12 +278,14 @@ test.each([
   'a covered "$verdict" summary settles as $status when its body is $change during reconciliation',
   async ({ verdict, body, status }) => {
     const f = overview(verdict);
+    // the controller reconciles a batch reloaded from saved state
+    const batch = feedbackStateSchema.parse(f.state).batch!;
     const original = f.source.reviews[0]!.body;
     f.source.reviews[0]!.body = body;
 
     const result = await reconcileReviews(
       observeReviews(f.state, f.source),
-      f.batch,
+      batch,
       f.covered,
       f.source,
       async () => true,
