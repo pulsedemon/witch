@@ -687,6 +687,51 @@ test('e on a note page edits that note, letters typed with Ctrl, Option or Cmd l
   }
 });
 
+test('e on a note page while the agent runs on its own shows the edit as pending, and Escape cancels it', async () => {
+  const edited: string[] = [];
+
+  const { coordinator } = await memoryApp(async (file) => {
+    edited.push(file);
+  });
+
+  const ui = show(createElement(App, { coordinator, onExit: () => {} }));
+
+  try {
+    await delay(60);
+    await openCommand(ui, '/memory', 'other.md');
+    await delay(30);
+    ui.stdin.write('other.md');
+    await delay(30);
+    ui.stdin.write('\r');
+    await until('the note page', () => ui.text().includes('e EDIT'));
+
+    // a native run the agent starts on its own leaves the phase idle
+    (coordinator as unknown as { publish(update: object): void }).publish({
+      nativeRunning: true,
+    });
+
+    ui.stdin.write('e');
+
+    await until('the pending edit', () =>
+      ui.text().includes('Pending: memory edit global/other.md'),
+    );
+
+    ui.stdin.write('\u001b');
+
+    await until(
+      'the edit canceled',
+      () => coordinator.snapshot.pendingMemory === undefined,
+    );
+
+    await delay(60);
+    assert.doesNotMatch(ui.text(), /Pending:/);
+    assert.deepEqual(edited, []);
+  } finally {
+    ui.unmount();
+    await coordinator.close();
+  }
+});
+
 test('a note page links its relative Markdown targets beside the note once its worktree holds the revision', async () => {
   const { root, seed, coordinator } = await memoryApp();
   await writeFile(join(seed.root, 'global', 'index.md'), '- [Other](other.md)');
