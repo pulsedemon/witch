@@ -771,9 +771,11 @@ test('a conversation switch while a memory edit waits on a run cancels the edit'
       () => f.coordinator.snapshot.pendingMemory !== undefined,
     );
 
+    const before = f.coordinator.snapshot.conversation!.id;
     const switching = f.coordinator.newConversation();
     await assert.rejects(editing, /Memory edit canceled/);
-    await switching.catch(() => {});
+    await switching;
+    assert.notEqual(f.coordinator.snapshot.conversation!.id, before);
     assert.deepEqual(opened, []);
 
     assert.doesNotMatch(
@@ -867,6 +869,78 @@ test("a stop while a run's save stalls cancels a waiting memory edit before the 
     assert.deepEqual(opened, []);
   } finally {
     released.resolve();
+    await f.coordinator.close();
+  }
+});
+
+test('a memory edit waiting on a run that fails with unsaved notes is canceled without recovery', async () => {
+  const opened: string[] = [];
+  const f = await idleClaude(async (file) => void opened.push(file));
+
+  try {
+    await f.run();
+    await writeFile(join(f.notes, 'brew.md'), 'written by the run\n');
+
+    const canceled = assert.rejects(
+      f.coordinator.editMemory(),
+      /run left unsaved notes/,
+    );
+
+    await f.emit(failed, state('idle'));
+    await canceled;
+    assert.deepEqual(opened, []);
+    assert.equal(f.coordinator.snapshot.pendingMemory, undefined);
+    assert.equal(f.coordinator.snapshot.phase, 'idle');
+    assert.equal(f.coordinator.snapshot.recovery, undefined);
+    assert.equal(await f.dirty(), true);
+  } finally {
+    await f.coordinator.close();
+  }
+});
+
+test('closing the conversation cancels a memory edit waiting on a run', async () => {
+  const opened: string[] = [];
+  const f = await idleClaude(async (file) => void opened.push(file));
+
+  try {
+    await f.run();
+    const editing = f.coordinator.editMemory();
+
+    await until(
+      'pending edit',
+      () => f.coordinator.snapshot.pendingMemory !== undefined,
+    );
+
+    const canceled = assert.rejects(editing, /Memory edit canceled/);
+    await f.coordinator.close();
+    await canceled;
+    assert.deepEqual(opened, []);
+  } finally {
+    await f.coordinator.close();
+  }
+});
+
+test('a model choice waiting for the same run cancels a waiting memory edit', async () => {
+  const opened: string[] = [];
+  const f = await idleClaude(async (file) => void opened.push(file));
+
+  try {
+    await f.run();
+    const editing = f.coordinator.editMemory();
+
+    await until(
+      'pending edit',
+      () => f.coordinator.snapshot.pendingMemory !== undefined,
+    );
+
+    // the selection a model change publishes while it waits for the run
+    (f.coordinator as unknown as { publish(update: object): void }).publish({
+      pendingModel: { agent: 'claude', id: 'claude-fable-5-2' },
+    });
+
+    await assert.rejects(editing, /Memory edit canceled/);
+    assert.deepEqual(opened, []);
+  } finally {
     await f.coordinator.close();
   }
 });
