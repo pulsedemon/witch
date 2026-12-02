@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { test } from 'vitest';
 import { promisify } from 'node:util';
+import { settleMemory } from '../../src/core/memory-settlement.js';
 import { Memory } from '../../src/memory/memory.js';
 import { branchOf, main } from '../../src/memory/names.js';
 import { hookedGit, passThrough, identity } from '../fixtures/git.js';
@@ -807,6 +808,56 @@ test('a clean turn does not add an empty memory commit', async () => {
   await workspace.commit('no changes');
   assert.equal(await workspace.revision(), before);
 });
+
+test('notes reverted after the dirty check add no empty memory commit', async () => {
+  const { open, hook } = await fixture();
+  const { workspace, scope } = await open('a');
+  const note = join(scope.global, 'reverted.md');
+  await writeFile(note, 'Reverted.');
+  const before = await workspace.revision();
+
+  hook.current = async (command, run) => {
+    if (command[0] === 'add') await rm(note);
+
+    return run();
+  };
+
+  await workspace.commit('reverted');
+  assert.equal(await workspace.revision(), before);
+});
+
+for (const failure of ['refused', 'move'] as const)
+  test(`a ${failure === 'refused' ? 'refused memory commit' : 'memory commit whose HEAD move fails'} stays pending and unpublished`, async () => {
+    const { memory, open, hook } = await fixture();
+    const { workspace, scope } = await open('a');
+    await writeFile(join(scope.global, 'pending.md'), 'Pending.');
+    const before = await workspace.revision();
+    let accepted = true;
+
+    hook.current = async (command, run) => {
+      if (command[0] === 'reset') throw new Error('reset failed');
+
+      const result = await run();
+
+      // the refusal arrives once the commit object exists
+      if (failure === 'refused' && command[0] === 'commit-tree')
+        accepted = false;
+
+      return result;
+    };
+
+    const committing = workspace.commit('save', () => accepted);
+
+    if (failure === 'move') await assert.rejects(committing, /reset failed/);
+    else await committing;
+
+    hook.current = passThrough;
+    assert.equal(await workspace.revision(), before);
+    const { recovery } = await settleMemory(workspace);
+    assert.ok(recovery?.kind === 'pending');
+    assert.match(recovery.diff, /Pending\./);
+    assert.equal(await memory.resolve(main), before);
+  });
 
 test('commit, restore, note preparation and the note list refuse symlinked destinations and parent directories', async () => {
   for (const parent of [false, true]) {

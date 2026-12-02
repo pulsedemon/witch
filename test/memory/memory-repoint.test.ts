@@ -289,7 +289,7 @@ test('a failed repoint after the first publish is still reported', async () => {
   const hook = f.hook.current;
 
   f.hook.current = async (command, run, options) => {
-    if (f.raced() && command[0] === 'commit') throw new Error('disk full');
+    if (f.raced() && command[0] === 'commit-tree') throw new Error('disk full');
 
     return hook(command, run, options);
   };

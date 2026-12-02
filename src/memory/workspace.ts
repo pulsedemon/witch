@@ -817,10 +817,20 @@ export class Workspace {
 
     if (!accept()) return;
 
-    await this.git(['commit', '--quiet', '-m', message]);
+    const tree = (await this.git(['write-tree'])).trim();
 
-    // a rejection during git's commit leaves the notes pending for recovery.
-    if (!accept()) await this.git(['reset', '--soft', previous]);
+    // notes reverted since the dirty check leave nothing to commit
+    if (tree === (await this.git(['rev-parse', `${previous}^{tree}`])).trim())
+      return;
+
+    const commit = (
+      await this.git(['commit-tree', tree, '-p', previous, '-m', message])
+    ).trim();
+
+    // HEAD moves only after the last check, so a refused commit never needs undoing
+    if (!accept()) return;
+
+    await this.git(['reset', '--soft', commit]);
   }
 
   /** the pending changes, with new files shown whole. */

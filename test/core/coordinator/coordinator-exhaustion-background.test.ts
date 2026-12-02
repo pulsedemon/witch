@@ -277,7 +277,7 @@ test('background memory waits for recovery, then continues completed work on the
   }
 });
 
-for (const stage of ['add', 'commit'] as const)
+for (const stage of ['add', 'commit-tree'] as const)
   test(`background exhaustion during memory ${stage} retains dirty notes without changing the completed outcome`, async () => {
     const { coordinator, claude, codex, hook, store } = await exhaustion();
     let armed = false;
