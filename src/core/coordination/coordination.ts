@@ -199,7 +199,10 @@ export class SessionCoordination {
     private readonly memory: Memory,
     private readonly registry: CoordinationStore,
     private readonly directory: string,
-    private readonly prefix: (binding: ControlBinding) => string,
+    private readonly prefix: (
+      binding: ControlBinding,
+      arbitrated: boolean,
+    ) => string,
     private readonly process: ProcessIdentity,
     private readonly assign: typeof assignGitHubTask,
   ) {
@@ -316,7 +319,7 @@ export class SessionCoordination {
     store: StateStore,
     memory: Memory,
     directory: string,
-    prefix: (binding: ControlBinding) => string,
+    prefix: (binding: ControlBinding, arbitrated: boolean) => string,
     assign: typeof assignGitHubTask = assignGitHubTask,
   ): Promise<SessionCoordination> {
     const identity = await identifyProcess(process.pid);
@@ -341,6 +344,7 @@ export class SessionCoordination {
       (request) => coordination.handle(request),
       (error) => coordination.fail('control', error),
       () => coordination.recover('control'),
+      true,
     );
 
     try {
@@ -414,8 +418,8 @@ export class SessionCoordination {
 
   commandPrefixes() {
     return {
-      control: this.prefix(this.admit().binding),
-      familiar: this.prefix(this.familiarBinding()),
+      control: this.prefix(this.admit().binding, true),
+      familiar: this.prefix(this.familiarBinding(), false),
     };
   }
 

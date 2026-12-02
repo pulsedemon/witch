@@ -14,7 +14,11 @@ import {
   coordinationActionSchema,
   selectionStatus,
 } from '../core/coordination/coordination-state.js';
-import { callControl, controlBindingSchema } from '../persistence/control.js';
+import {
+  callControl,
+  controlBindingSchema,
+  ControlWithdrawn,
+} from '../persistence/control.js';
 import type { ControlBinding, ControlOutcome } from '../persistence/control.js';
 import { quote } from '../shell.js';
 import { oneLine } from '../ui/links.js';
@@ -402,16 +406,19 @@ export function parseCommand(args = process.argv.slice(2)) {
   };
 }
 
-/** source launches need absolute loader and config paths when a tool changes directories. */
-export function controlPrefix(binding: ControlBinding, entry: string): string {
+/** source launches need absolute loader and config paths when a tool changes directories; the task mailbox's prefix also asks its host to arbitrate. */
+export function controlPrefix(
+  binding: ControlBinding,
+  entry: string,
+  arbitrated = false,
+): string {
   const source = /\.tsx?$/.test(entry);
 
   return [
+    ...(source || arbitrated ? ['env'] : []),
+    ...(arbitrated ? ['WITCH_CONTROL_PROTOCOL=2'] : []),
     ...(source
-      ? [
-          'env',
-          `TSX_TSCONFIG_PATH=${resolve(dirname(entry), '..', 'tsconfig.json')}`,
-        ]
+      ? [`TSX_TSCONFIG_PATH=${resolve(dirname(entry), '..', 'tsconfig.json')}`]
       : []),
     process.execPath,
     ...(source
@@ -578,6 +585,11 @@ export async function runControl(
   const stopped = new AbortController();
   const stop = () => stopped.abort();
   const waiting = call.action.kind === 'select-next';
+  // a host from an older build never sets this, and gets version 1 requests
+  const arbitrated = process.env.WITCH_CONTROL_PROTOCOL === '2';
+
+  const send = (action: Parameters<typeof callControl>[1]) =>
+    callControl(call.binding, action, undefined, undefined, arbitrated);
 
   if (waiting) {
     process.once('SIGINT', stop);
@@ -603,7 +615,7 @@ export async function runControl(
       };
     } else action = call.action;
 
-    let outcome: ControlOutcome = await callControl(call.binding, action);
+    let outcome: ControlOutcome = await send(action);
     let position: number | undefined;
     let selection: string | undefined;
 
@@ -624,21 +636,31 @@ export async function runControl(
         },
       );
 
+      // an interrupt waits for the poll's window, up to 2 * controlWindow
       if (!stopped.signal.aborted)
-        outcome = await callControl(call.binding, {
+        outcome = await send({
           kind: 'selection-status',
           selection: ticket.id,
         }).catch((error: unknown): ControlOutcome => ({
           kind: 'error',
-          message: errorMessage(error),
+          message:
+            error instanceof ControlWithdrawn
+              ? `${errorMessage(error)} Selection ${ticket.id} is still queued. Run --select-next again to keep it.`
+              : errorMessage(error),
         }));
     }
 
     if (stopped.signal.aborted && selection) {
       writeControl(
-        await callControl(call.binding, {
+        await send({
           kind: 'cancel-selection',
           selection,
+        }).catch((error: unknown) => {
+          if (!(error instanceof ControlWithdrawn)) throw error;
+
+          throw new Error(
+            `${errorMessage(error)} Selection ${selection} is not cancelled. Run --cancel-selection ${selection}.`,
+          );
         }),
         call.json,
       );

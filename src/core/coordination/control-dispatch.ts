@@ -3,11 +3,13 @@ import type { assignGitHubTask } from './github-assignment.js';
 import { recordTaskAssignment } from './github-assignment.js';
 import {
   ClaimConflict,
+  DeadlineExpired,
   transactionBudget,
   type CoordinationStore,
   type Ledger,
   type Verify,
 } from '../../persistence/coordination.js';
+import { NotHandled } from '../../persistence/control.js';
 import type {
   ControlOutcome,
   ControlRequest,
@@ -103,7 +105,18 @@ export async function dispatchControl(
   human: boolean,
   state: RequestState = {},
 ): Promise<ControlOutcome> {
-  const active = host.admit(request);
+  let active;
+
+  try {
+    active = host.admit(request);
+  } catch (error) {
+    // the request waited in the serialization queue past its deadline, so nothing ran
+    if (error instanceof DeadlineExpired && request.version === 2)
+      throw new NotHandled();
+
+    throw error;
+  }
+
   state.deadline = request.deadline;
   let outcome: ControlOutcome | undefined;
 

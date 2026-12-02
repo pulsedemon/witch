@@ -64,7 +64,7 @@ export const controlBindingSchema = z.object({
 export const controlRequestSchema = controlBindingSchema
   .omit({ directory: true })
   .extend({
-    version: z.literal(1),
+    version: z.union([z.literal(1), z.literal(2)]),
     id: idSchema,
     deadline: z.number(),
     action: z.union([coordinationActionSchema, familiarActionSchema]),
@@ -137,6 +137,14 @@ const controlResultSchema = controlOutcomeSchema.and(
   z.object({ id: idSchema }),
 );
 
+/** the host took a version 2 request and found it expired before running anything. */
+const notHandled = { kind: 'not-handled' } as const;
+
+const replySchema = z.union([
+  controlResultSchema,
+  z.object({ kind: z.literal('not-handled'), id: idSchema }),
+]);
+
 export type ControlBinding = z.infer<typeof controlBindingSchema>;
 
 export type ControlRequest = z.infer<typeof controlRequestSchema>;
@@ -174,15 +182,36 @@ async function read(
 
 export class ControlTimeoutError extends Error {}
 
+/** when the host drops a request's exchange; a version 2 reply completed in the client's further window must outlive its last read. */
+function expiry(request: ControlRequest): number {
+  return request.deadline + (request.version === 2 ? 2 * controlWindow : 0);
+}
+
+/** the host never ran the request, so it can be sent again. */
+export class ControlWithdrawn extends ControlTimeoutError {
+  constructor() {
+    super(
+      'The host never handled this request, so running the command again is safe.',
+    );
+  }
+}
+
+/** a handler throws this for a version 2 request whose deadline passed before it ran anything. */
+export class NotHandled extends Error {}
+
 /** how long a validated reply waits for its mailbox removals. */
 const removalWindow = 1000;
 
-/** with a `signal`, abandoning the request stops every further step except cleanup, and its deadline is checked between them. */
+/**
+ * with a `signal`, abandoning the request stops every further step except cleanup, and its deadline is checked between them.
+ * an `arbitrated` request goes to the task mailbox's host as version 2: at its deadline the client either withdraws it, throwing `ControlWithdrawn`, or finds the host has it and waits `controlWindow` more.
+ */
 export async function callControl(
   binding: ControlBinding,
   action: CoordinationAction | FamiliarAction,
   deadline = Date.now() + controlWindow,
   signal?: AbortSignal,
+  arbitrated = false,
 ): Promise<ControlResult> {
   const proceed = signal
     ? () => {
@@ -196,7 +225,7 @@ export async function callControl(
     : undefined;
 
   const request = controlRequestSchema.parse({
-    version: 1,
+    version: arbitrated ? 2 : 1,
     id: randomUUID(),
     conversation: binding.conversation,
     activation: binding.activation,
@@ -215,58 +244,110 @@ export async function callControl(
     });
   });
 
+  /** the inbox entry first, so the host can't take a request already reported withdrawn. */
+  const clean = async () => {
+    const removal = (async () => {
+      await files.rm(inbox, { force: true });
+      await files.rm(reply, { force: true });
+    })();
+
+    // a stalled or failed removal is abandoned to the host's expiry or scratch reclamation rather than changing the result
+    await Promise.race([
+      removal.catch(() => {}),
+      delay(removalWindow, undefined, { ref: false }),
+    ]);
+  };
+
+  /** returns only when the host already holds the request. */
+  const withdraw = async (): Promise<void> => {
+    try {
+      await (
+        await openWithoutSymlinks(
+          reply,
+          constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
+          0o600,
+        )
+      ).close();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return;
+
+      throw error;
+    }
+
+    const present = await files.lstat(inbox).then(
+      () => true,
+      (error: unknown) => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+
+        throw error;
+      },
+    );
+
+    // past this time the host may be expiring a handled exchange, whose reply it removes first
+    const safe = present && Date.now() < expiry(request);
+    await clean();
+
+    if (safe) throw new ControlWithdrawn();
+
+    throw new Error('The host did not reply before the deadline.');
+  };
+
   try {
     let touched = performance.now();
+    let limit = request.deadline;
 
-    while (Date.now() < request.deadline) {
-      proceed?.();
-      const text = await read(reply);
-      proceed?.();
+    for (;;) {
+      while (Date.now() < limit) {
+        proceed?.();
+        const text = await read(reply, arbitrated);
+        proceed?.();
 
-      if (text?.endsWith('\n')) {
-        const result = controlResultSchema.parse(JSON.parse(text));
+        if (text?.endsWith('\n')) {
+          const result = replySchema.parse(JSON.parse(text));
 
-        if (result.id !== request.id)
-          throw new Error('Reply id does not match.');
+          if (result.id !== request.id)
+            throw new Error('Reply id does not match.');
 
-        const removal = (async () => {
-          await files.rm(inbox, { force: true });
-          await files.rm(reply, { force: true });
-        })();
+          await clean();
 
-        // a stalled removal is abandoned to the host's expiry or scratch reclamation rather than holding back the reply
-        await Promise.race([
-          removal,
-          delay(removalWindow, undefined, { ref: false }),
-        ]);
+          if (result.kind === 'not-handled') throw new ControlWithdrawn();
 
-        return result;
-      }
-
-      if (performance.now() - touched >= renotify) {
-        touched = performance.now();
-
-        try {
-          await files.lutimes(inbox, new Date(), new Date());
-        } catch (error) {
-          if (
-            (error as NodeJS.ErrnoException).code !== 'ENOENT' ||
-            Date.now() < request.deadline
-          )
-            throw error;
-
-          break;
+          return result;
         }
+
+        if (performance.now() - touched >= renotify) {
+          touched = performance.now();
+
+          try {
+            await files.lutimes(inbox, new Date(), new Date());
+          } catch (error) {
+            if (
+              (error as NodeJS.ErrnoException).code !== 'ENOENT' ||
+              Date.now() < request.deadline
+            )
+              throw error;
+
+            // a taken request's reply can still arrive without its inbox entry
+            if (!arbitrated) break;
+          }
+        }
+
+        proceed?.();
+        await delay(25, undefined, signal && { signal });
       }
 
-      proceed?.();
-      await delay(25, undefined, signal && { signal });
+      if (!arbitrated || limit > request.deadline) break;
+
+      await withdraw();
+      limit += controlWindow;
     }
 
     throw new ControlTimeoutError(
       'The host did not reply before the deadline.',
     );
   } catch (error) {
+    if (error instanceof ControlWithdrawn) throw error;
+
     const Failure =
       error instanceof ControlTimeoutError ? ControlTimeoutError : Error;
 
@@ -296,6 +377,7 @@ export class ControlHost {
     ) => Promise<ControlOutcome>,
     private readonly failed: (error: unknown) => void,
     private readonly recovered?: () => void,
+    private readonly arbitrated = false,
   ) {
     try {
       this.watcher = watch(
@@ -321,6 +403,8 @@ export class ControlHost {
     handle: (request: ControlRequest) => Promise<ControlOutcome>,
     failed: (error: unknown) => void,
     recovered?: () => void,
+    /** accepts version 2 requests, which it takes before running them; only the task mailbox's host does. */
+    arbitrated = false,
   ): Promise<ControlHost> {
     for (const name of ['inbox', 'replies'])
       await files.mkdir(join(directory, name), {
@@ -333,6 +417,7 @@ export class ControlHost {
       handle,
       failed,
       recovered,
+      arbitrated,
     );
   }
 
@@ -433,7 +518,38 @@ export class ControlHost {
     ]);
   }
 
-  /** resolves to the earliest deadline among the requests it leaves answered. */
+  /** creates the request's reply file, which only one of this host and a withdrawing client can win; `undefined` when the client did, or already cleaned up. */
+  private async take(id: string): Promise<FileHandle | undefined> {
+    let file: FileHandle;
+
+    try {
+      file = await openWithoutSymlinks(
+        join(this.directory, 'replies', `${id}.json`),
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
+        0o600,
+      );
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return undefined;
+
+      throw error;
+    }
+
+    try {
+      await files.lstat(join(this.directory, 'inbox', `${id}.json`));
+
+      return file;
+    } catch (error) {
+      await file.close();
+
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+
+      await this.expire(id);
+
+      return undefined;
+    }
+  }
+
+  /** resolves to the earliest time it must look again at a request it leaves answered. */
   private async read(): Promise<number | undefined> {
     let wake: number | undefined;
 
@@ -449,7 +565,7 @@ export class ControlHost {
       const id = parsed.data;
       const reply = join(this.directory, 'replies', name);
 
-      const answered = await files.access(reply).then(
+      let answered = await files.access(reply).then(
         () => true,
         (error: unknown) => {
           if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
@@ -463,7 +579,8 @@ export class ControlHost {
       if (text === undefined) continue;
 
       let request: ControlRequest | undefined;
-      let outcome: ControlOutcome | undefined;
+      let outcome: ControlOutcome | typeof notHandled | undefined;
+      let taken: FileHandle | undefined;
 
       try {
         const envelope = controlRequestSchema.parse(JSON.parse(text));
@@ -471,32 +588,53 @@ export class ControlHost {
         if (envelope.id !== id)
           throw new Error('Request id does not match its file.');
 
+        if (envelope.version === 2 && !this.arbitrated)
+          throw new Error('This mailbox does not take version 2 requests.');
+
         request = envelope;
 
         if (!answered) {
-          checkDeadline(request.deadline);
-          outcome = await this.handle(request);
+          if (request.version === 2) {
+            taken = await this.take(id);
+            answered = !taken;
+          }
+
+          if (!answered) {
+            // one reading of the clock decides a taken request, so a deadline passing in between can't turn not-handled into an error
+            if (taken && Date.now() >= request.deadline) outcome = notHandled;
+            else {
+              if (!taken) checkDeadline(request.deadline);
+
+              outcome = await this.handle(request);
+            }
+          }
         }
       } catch (error) {
-        outcome = { kind: 'error', message: errorMessage(error) };
+        outcome =
+          error instanceof NotHandled && request?.version === 2
+            ? notHandled
+            : { kind: 'error', message: errorMessage(error) };
       }
 
-      if (request && Date.now() >= request.deadline) {
+      if (request && Date.now() >= expiry(request)) {
+        await taken?.close();
         await this.expire(id);
 
         continue;
       }
 
-      if (request) wake = Math.min(wake ?? Infinity, request.deadline);
+      if (request) wake = Math.min(wake ?? Infinity, expiry(request));
 
       if (answered) continue;
 
       // a fresh descriptor cannot follow a redirected parent or overwrite an existing file.
-      const file = await openWithoutSymlinks(
-        reply,
-        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
-        0o600,
-      );
+      const file =
+        taken ??
+        (await openWithoutSymlinks(
+          reply,
+          constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
+          0o600,
+        ));
 
       try {
         // the final newline marks a complete reply while clients can observe a partial write.
