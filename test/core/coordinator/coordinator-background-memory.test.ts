@@ -591,7 +591,12 @@ test('a memory edit requested while Claude Code runs on its own opens after that
     await f.run();
     await writeFile(join(f.notes, 'brew.md'), 'written by the run\n');
     const editing = f.coordinator.editMemory();
-    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    await until(
+      'pending edit',
+      () => f.coordinator.snapshot.pendingMemory !== undefined,
+    );
+
     assert.deepEqual(opened, []);
     await f.emit(result('Saved.'), state('idle'));
     await within(editing, 5000, 'the edit');
@@ -640,7 +645,12 @@ test('a memory restore requested while Claude Code runs on its own lands after t
     await f.run();
     await writeFile(join(f.notes, 'brew.md'), 'written by the run\n');
     const restoring = f.coordinator.restoreMemory(note, first);
-    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    await until(
+      'pending restore',
+      () => f.coordinator.snapshot.pendingMemory !== undefined,
+    );
+
     assert.equal((await subjects())[0], 'chore(memory): save edited notes');
     await f.emit(result('Saved.'), state('idle'));
     await within(restoring, 5000, 'the restore');
@@ -938,6 +948,58 @@ test('a prompt held by a run after an earlier error still runs when a waiting me
     await canceled;
     await until('delivered', async () => (await f.inputs()).length === 2);
     assert.deepEqual(opened, []);
+  } finally {
+    await f.coordinator.close();
+  }
+});
+
+test('a listener cannot add a second memory request while the first one starts waiting', async () => {
+  const f = await idleClaude(async () => {});
+
+  try {
+    await f.run();
+    let second: Promise<void> | undefined;
+
+    const unsubscribe = f.coordinator.subscribe(() => {
+      second ??= f.coordinator.editMemory('global/other.md');
+    });
+
+    const editing = f.coordinator.editMemory();
+    unsubscribe();
+    await assert.rejects(second!, /already waiting/);
+    assert.equal(f.coordinator.snapshot.pendingMemory?.note, undefined);
+    const canceled = assert.rejects(editing, /Memory edit canceled/);
+    await f.coordinator.interrupt();
+    await canceled;
+  } finally {
+    await f.coordinator.close();
+  }
+});
+
+test("a delivery hold taken while an older drain unwinds keeps a held prompt's wake for its release", async () => {
+  const f = await idleClaude();
+
+  const delivery = (
+    f.coordinator as unknown as {
+      delivery: { draining?: PromiseWithResolvers<void> };
+    }
+  ).delivery;
+
+  try {
+    f.coordinator.report(new Error('Earlier'));
+    await f.run();
+    await f.coordinator.send('After the error');
+    const unwinding = Promise.withResolvers<void>();
+    // a drain from before the run still unwinding as the run ends
+    delivery.draining = unwinding;
+    await f.emit(result('Done.'), state('idle'));
+    const release = f.coordinator.holdPromptDelivery();
+    delivery.draining = undefined;
+    unwinding.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal((await f.inputs()).length, 1);
+    release();
+    await until('delivered', async () => (await f.inputs()).length === 2);
   } finally {
     await f.coordinator.close();
   }
