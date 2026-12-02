@@ -38,6 +38,7 @@ import { questionReply } from './prompts.js';
 import type { WorkTreeChanges } from './repository/work-tree-changes.js';
 import type { SessionCoordination } from './coordination/coordination.js';
 import {
+  agentActive,
   sessionWorking,
   witchWorking,
 } from './coordination/coordination-state.js';
@@ -59,7 +60,6 @@ import type { PullRequest } from './repository/pull-requests.js';
 import { watchEventNotices } from './coordination/conversation-events.js';
 import { ConversationPauses } from './coordination/conversation-pauses.js';
 import {
-  agentWorking,
   applyDisplayUpdate,
   createConversation,
   type Conversation,
@@ -1437,14 +1437,12 @@ export class Coordinator {
       update.nativeRunning === true && !this.snapshot.nativeRunning;
 
     this.runtimes.observe(update);
+    const merged = { ...this.snapshot, ...update };
 
     const next = {
-      ...this.snapshot,
-      ...update,
+      ...merged,
       activityStartedAt:
-        update.phase &&
-        agentWorking(update.phase) &&
-        !agentWorking(this.snapshot.phase)
+        agentActive(merged) && !agentActive(this.snapshot)
           ? Date.now()
           : this.snapshot.activityStartedAt,
       commandsPending: this.delivery.commandsPending,

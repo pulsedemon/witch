@@ -282,9 +282,23 @@ export function sessionStatus(
     'phase' | 'nativeRunning' | 'subagents' | 'backgroundCommands'
   >,
 ): string {
-  if (snapshot.phase === 'idle' && snapshot.nativeRunning) return 'running';
+  if (runningOnItsOwn(snapshot)) return 'running';
 
   return idleStatus(snapshot.phase, taskActivity(snapshot).running);
+}
+
+/** whether the native agent is in a run it started itself, such as Claude Code's after a familiar or brew reports. */
+export function runningOnItsOwn(
+  snapshot: Pick<Snapshot, 'phase' | 'nativeRunning'>,
+): boolean {
+  return snapshot.phase === 'idle' && !!snapshot.nativeRunning;
+}
+
+/** whether the working row shows: a Witch operation works or the native agent runs on its own. */
+export function agentActive(
+  snapshot: Pick<Snapshot, 'phase' | 'nativeRunning'>,
+): boolean {
+  return agentWorking(snapshot.phase) || runningOnItsOwn(snapshot);
 }
 
 /** whether a Witch operation, a familiar, a brew or the native agent on its own is running. */

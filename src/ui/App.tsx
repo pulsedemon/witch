@@ -12,6 +12,10 @@ import type { Snapshot } from '../core/snapshot.js';
 import type { JobWatch } from '../core/jobs/jobs.js';
 import type { BuildWatch } from '../core/repository/build-watch.js';
 import type { RepositoryWatch } from '../core/repository/repository.js';
+import {
+  agentActive,
+  runningOnItsOwn,
+} from '../core/coordination/coordination-state.js';
 import { agentWorking, contextStart } from '../core/state.js';
 import { modelKey, modelName } from '../core/runtime/models.js';
 import type { StateStore } from '../persistence/store.js';
@@ -273,6 +277,8 @@ export function App({
 
   const composerPhase = composerOpen(state, leaving);
   const working = agentWorking(state.phase);
+  const active = agentActive(state);
+  const own = runningOnItsOwn(state);
   const agent = agentActivity(state);
 
   const completion = useCompletion({
@@ -304,7 +310,7 @@ export function App({
   const toolHint = toolFocus.focused ? toolHintLines(bodyWidth, diffHint) : [];
 
   const controls = {
-    working,
+    working: active,
     pending:
       state.pendingCompaction || !!state.pendingModel || !!state.pendingMemory,
     message: agent !== undefined,
@@ -947,7 +953,7 @@ export function App({
           )}
         </Box>
         <Box height={fitted.activity} overflow="hidden" flexShrink={0}>
-          {working && (
+          {active && (
             <Activity
               key={state.activityStartedAt}
               startedAt={state.activityStartedAt}
@@ -955,6 +961,7 @@ export function App({
               quietSince={agent?.quietSince}
               reasonedAt={agent?.reasonedAt}
               doing={agent?.doing}
+              own={own}
             />
           )}
         </Box>

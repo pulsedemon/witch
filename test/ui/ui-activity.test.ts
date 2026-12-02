@@ -77,6 +77,34 @@ test('native compaction replaces the activity verb at narrow width without reset
   }
 });
 
+test('a run the agent starts on its own gets the working row from its start, without the Escape hint', async () => {
+  const { coordinator, a } = await unitFixture();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(100_000);
+  const ui = show(createElement(App, { coordinator, onExit() {} }), 80, 24);
+
+  const row = () =>
+    ui
+      .text()
+      .split('\n')
+      .find((line) => line.includes('ON ITS OWN')) ?? '';
+
+  try {
+    const { onEvent } = a.sessions.at(-1)!.options;
+    clock.mockReturnValue(130_000);
+    onEvent({ type: 'running', running: true });
+    assert.equal(coordinator.snapshot.phase, 'idle');
+    assert.equal(coordinator.snapshot.activityStartedAt, 130_000);
+    await until('the own-run row', () => /\| 0S \| ON ITS OWN \|/.test(row()));
+    assert.doesNotMatch(ui.text(), /ESC TO INTERRUPT/);
+    onEvent({ type: 'running', running: false });
+    await until('the row gone', () => !ui.text().includes('ON ITS OWN'));
+  } finally {
+    ui.unmount();
+    clock.mockRestore();
+    await coordinator.close();
+  }
+});
+
 test('disconnect clears native compaction and ignores the closed session’s later events', async () => {
   const { coordinator, a } = await unitFixture();
 
