@@ -119,13 +119,14 @@ test("agent activity passes on reasoning only while it is newer than the agent's
   assert.equal(activity(100_001, [])?.reasonedAt, 100_001);
 });
 
-test('agent activity covers the running phase and nothing else', () => {
+test('agent activity covers the running phase and an idle run the agent started on its own', () => {
   const state = { activityStartedAt: 100_000, items: [] };
 
   for (const phase of phaseSchema.options)
-    assert.equal(
-      agentActivity({ ...state, phase }) !== undefined,
-      phase === 'running',
-      phase,
-    );
+    for (const nativeRunning of [false, true])
+      assert.equal(
+        agentActivity({ ...state, phase, nativeRunning }) !== undefined,
+        phase === 'running' || (phase === 'idle' && nativeRunning),
+        `${phase} ${nativeRunning}`,
+      );
 });

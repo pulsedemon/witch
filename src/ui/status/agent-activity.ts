@@ -1,10 +1,11 @@
+import { runningOnItsOwn } from '../../core/coordination/coordination-state.js';
 import type { DisplayItem } from '../../core/state.js';
 import type { Snapshot } from '../../core/snapshot.js';
 import { oneLine } from '../links.js';
 
-/** what the agent's own rows, those after its newest row unchanged since the Witch operation began, and its last reported reasoning say of its work. */
+/** what the agent's own rows, those after its newest row unchanged since the working row's count began, and its last reported reasoning say of its work. */
 export interface AgentActivity {
-  /** when one of those rows last changed, else when that operation began, in epoch milliseconds. */
+  /** when one of those rows last changed, else when that count began, in epoch milliseconds. */
   quietSince: number;
   /** the newest unfinished tool call among them, as `RUNNING <title>`. */
   doing?: string;
@@ -22,15 +23,16 @@ export function agentRow(item: DisplayItem): boolean {
   return item.id.includes('/') && !item.shell;
 }
 
-export function agentActivity({
-  phase,
-  activityStartedAt,
-  items,
-  reasonedAt,
-}: Pick<Snapshot, 'phase' | 'activityStartedAt' | 'items' | 'reasonedAt'>):
-  AgentActivity | undefined {
+export function agentActivity(
+  state: Pick<
+    Snapshot,
+    'phase' | 'nativeRunning' | 'activityStartedAt' | 'items' | 'reasonedAt'
+  >,
+): AgentActivity | undefined {
+  const { phase, activityStartedAt, items, reasonedAt } = state;
+
   // a handoff's turns run in switching and keep the plain row, as every working phase but running does
-  if (phase !== 'running') return;
+  if (phase !== 'running' && !runningOnItsOwn(state)) return;
 
   let quietSince = activityStartedAt;
   let doing: string | undefined;
@@ -44,7 +46,7 @@ export function agentActivity({
 
     const at = item.at ? Date.parse(item.at) : NaN;
 
-    // rows from before the operation come before its own, even one that still changes
+    // rows from before the count come before its own, even one that still changes
     if (!(at >= activityStartedAt)) break;
 
     quietSince = Math.max(quietSince, at);

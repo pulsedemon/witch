@@ -77,6 +77,58 @@ test('native compaction replaces the activity verb at narrow width without reset
   }
 });
 
+test('a run the agent starts on its own gets the working row from its start, without the Escape hint', async () => {
+  const { coordinator, a } = await unitFixture();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(100_000);
+  const ui = show(createElement(App, { coordinator, onExit() {} }), 80, 24);
+
+  const row = () =>
+    ui
+      .text()
+      .split('\n')
+      .find((line) => line.includes('ON ITS OWN')) ?? '';
+
+  try {
+    const { onEvent } = a.sessions.at(-1)!.options;
+    clock.mockReturnValue(130_000);
+    onEvent({ type: 'running', running: true });
+    assert.equal(coordinator.snapshot.phase, 'idle');
+    assert.equal(coordinator.snapshot.activityStartedAt, 130_000);
+    await until('the own-run row', () => /\| 0S \| ON ITS OWN \|/.test(row()));
+    assert.doesNotMatch(ui.text(), /ESC TO INTERRUPT/);
+    onEvent({ type: 'running', running: false });
+    await until('the row gone', () => !ui.text().includes('ON ITS OWN'));
+  } finally {
+    ui.unmount();
+    clock.mockRestore();
+    await coordinator.close();
+  }
+});
+
+test('a turn that takes over a run on its own keeps its clock, and a run after a fully idle interval restarts it', async () => {
+  const { coordinator, a } = await unitFixture();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(100_000);
+  const internals = coordinator as unknown as { publish(update: object): void };
+
+  try {
+    const { onEvent } = a.sessions.at(-1)!.options;
+    clock.mockReturnValue(130_000);
+    onEvent({ type: 'running', running: true });
+    clock.mockReturnValue(140_000);
+    // a turn that dispatches just as Claude Code starts a run of its own is taken into that run
+    internals.publish({ phase: 'running' });
+    assert.equal(coordinator.snapshot.activityStartedAt, 130_000);
+    internals.publish({ phase: 'idle', nativeRunning: false });
+    clock.mockReturnValue(160_000);
+    onEvent({ type: 'running', running: true });
+    assert.equal(coordinator.snapshot.activityStartedAt, 160_000);
+    onEvent({ type: 'running', running: false });
+  } finally {
+    clock.mockRestore();
+    await coordinator.close();
+  }
+});
+
 test('disconnect clears native compaction and ignores the closed session’s later events', async () => {
   const { coordinator, a } = await unitFixture();
 

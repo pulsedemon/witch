@@ -24,12 +24,15 @@ export function Activity({
   reasonedAt,
   doing,
   compacting,
+  own,
 }: {
   startedAt: number;
   quietSince?: number;
   reasonedAt?: number;
   doing?: string;
   compacting?: boolean;
+  /** the native agent started the run itself, so Escape can't stop it */
+  own?: boolean;
 }) {
   const [verb] = useState(
     () => verbs[Math.floor(Math.random() * verbs.length)]!,
@@ -45,7 +48,7 @@ export function Activity({
       {piped([
         colors.hex(accent)(`${frame} ${compacting ? 'COMPACTING' : verb}`),
         colors.dim(elapsed(Math.max(0, now - startedAt))),
-        colors.dim('ESC TO INTERRUPT'),
+        colors.dim(own ? 'ON ITS OWN' : 'ESC TO INTERRUPT'),
         ...(quietSince === undefined
           ? []
           : [
