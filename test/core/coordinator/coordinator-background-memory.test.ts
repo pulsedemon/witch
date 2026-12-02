@@ -5,7 +5,6 @@ import { test, vi, type TestContext } from 'vitest';
 import type { AgentEvent } from '../../../src/agents/types.js';
 import { Coordinator } from '../../../src/core/coordinator.js';
 import { main } from '../../../src/memory/names.js';
-import { PromptDelivery } from '../../../src/core/prompt-delivery.js';
 import { Workspace } from '../../../src/memory/workspace.js';
 import { StateStore } from '../../../src/persistence/store.js';
 import { lifecycle, result, state } from '../../fixtures/claude-background.js';
@@ -156,7 +155,12 @@ async function idleClaude({ signal, onTestFinished }: TestContext) {
       );
 
       // vitest records an incomplete entry when the call starts
-      return reads.mock.settledResults[read]?.type === 'fulfilled';
+      const settled = reads.mock.settledResults[read];
+
+      // the coordinator turns a failed read into a dirty start, so the wait reports the failure itself
+      if (settled?.type === 'rejected') throw settled.value;
+
+      return settled?.type === 'fulfilled';
     });
   };
 
@@ -569,16 +573,16 @@ test('an error reported before a held prompt finishes admission keeps it queued 
   const gate = Promise.withResolvers<void>();
   context.onTestFinished(() => gate.resolve());
 
-  const steer = vi
-    .spyOn(
-      PromptDelivery.prototype as unknown as { steer(): Promise<boolean> },
-      'steer',
-    )
-    .mockImplementationOnce(async () => {
-      await gate.promise;
+  // a timed-out test's coordinator can outlive its test, so only this coordinator's admission takes the gate
+  const { delivery } = f.coordinator as unknown as {
+    delivery: { steer(): Promise<boolean> };
+  };
 
-      return false;
-    });
+  const steer = vi.spyOn(delivery, 'steer').mockImplementationOnce(async () => {
+    await gate.promise;
+
+    return false;
+  });
 
   await f.run();
   const sending = f.coordinator.send('During the run');
