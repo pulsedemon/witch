@@ -1,12 +1,10 @@
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
-import { rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { inject } from 'vitest';
 import { openLocked } from '../../src/persistence/lock.js';
-import { scratch } from './scratch.js';
 import { exists } from './within.js';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
@@ -28,20 +26,15 @@ async function buildCli(): Promise<string> {
   );
 
   try {
-    // tsc writes cli.js even when typechecking fails, so only the renamed directory marks a finished build
     if (!(await exists(dist))) {
-      const output = join(await scratch('witch-cli-build-'), 'dist');
-
       await promisify(execFile)(process.execPath, [
         join(repository, 'scripts/build.mjs'),
-        output,
+        dist,
       ]).catch((error: Error & { stdout: string }) => {
         if (error.stdout.trim()) error.message += `\n${error.stdout.trim()}`;
 
         throw error;
       });
-
-      await rename(output, dist);
     }
   } finally {
     await lock.close();

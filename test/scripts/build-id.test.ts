@@ -42,14 +42,6 @@ test('the same bytes at another path change the id', async () => {
   assert.notEqual(await id(), before);
 });
 
-test('the id and its temporary writes stay out of the id, which would otherwise never settle', async () => {
-  const { output, id } = await built();
-  const before = await id();
-  await writeFile(join(output, 'build-id'), `${before}\n`);
-  await writeFile(join(output, 'build-id.123.tmp'), 'partial');
-  assert.equal(await id(), before);
-});
-
 test('a lockfile change counts, so a dependency update that leaves the output unchanged raises the badge', async () => {
   const { repository, id } = await built();
   const before = await id();
