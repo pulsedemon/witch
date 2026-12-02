@@ -14,6 +14,7 @@ const nativeLocks =
 const query = `
 use Fcntl qw(F_GETLK F_RDLCK F_WRLCK F_UNLCK SEEK_SET);
 my @paths = do { local $/ = "\\0"; map { chomp; $_ } <STDIN> };
+@paths == $ARGV[0] or die "Read " . @paths . " of $ARGV[0] lock paths";
 my @results;
 for my $path (@paths) {
   my $file;
@@ -28,11 +29,12 @@ for my $path (@paths) {
     : -int($!);
   close($file) or die "Cannot close lock: $!";
 }
-print join(' ', @results);
+print(join(' ', @results)) && close(STDOUT) or die "Cannot write lock states: $!";
 `;
 
 const linuxQuery = `
 my @paths = do { local $/ = "\\0"; map { chomp; $_ } <STDIN> };
+@paths == $ARGV[0] or die "Read " . @paths . " of $ARGV[0] lock paths";
 my @files;
 my @results;
 for my $path (@paths) {
@@ -70,7 +72,7 @@ for my $file (@files) {
   next unless $file;
   close($file) or die "Cannot close lock: $!";
 }
-print join(' ', @results);
+print(join(' ', @results)) && close(STDOUT) or die "Cannot write lock states: $!";
 `;
 
 // macOS flock flags, which Node doesn't export
@@ -134,13 +136,20 @@ export async function lockedFiles(
 
   const result = execute(
     '/usr/bin/perl',
-    ['-e', nativeLocks ? linuxQuery : query],
+    ['-e', nativeLocks ? linuxQuery : query, String(files.length)],
     { ...options, killSignal: 'SIGKILL' },
   );
 
   // report the process failure even when stdin also fails with EPIPE.
   result.child.stdin?.on('error', () => {}).end(`${files.join('\0')}\0`);
   const { stdout } = await result;
+  // ''.split(' ') is [''], which would pass for one file
+  const output = stdout ? stdout.split(' ') : [];
+
+  if (output.length !== files.length)
+    throw new Error(
+      `Lock query returned ${output.length} states for ${files.length} files`,
+    );
 
   const states = z
     .array(
@@ -150,8 +159,7 @@ export async function lockedFiles(
         .transform(Number)
         .pipe(z.number().max(2)),
     )
-    .length(files.length)
-    .parse(stdout.split(' '));
+    .parse(output);
 
   const locked = new Map<string, 'shared' | 'exclusive'>();
 
