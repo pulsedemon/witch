@@ -877,10 +877,10 @@ export class Coordinator {
   }
 
   async editMemory(path?: string): Promise<void> {
-    const scope = await this.memory.scopePaths(this.current().cwd);
-    const note = path ?? `${scope.project}/${indexNote}`;
+    await this.afterOwnRun({ action: 'edit', note: path }, async () => {
+      const scope = await this.memory.scopePaths(this.current().cwd);
+      const note = path ?? `${scope.project}/${indexNote}`;
 
-    await this.afterOwnRun({ action: 'edit', note }, async () => {
       this.notice(`Memory edit: ${noticeText(note)}`, {
         cwd: this.workspace!.root,
       });

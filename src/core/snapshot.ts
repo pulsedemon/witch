@@ -32,8 +32,8 @@ export interface Snapshot {
   queueOwned: boolean;
   /** a selection waiting for the operation or background work it would discard. */
   pendingModel?: ModelSelection;
-  /** a memory edit or restore waiting for a native run the agent started on its own and its notes' save. */
-  pendingMemory?: { action: 'edit' | 'restore'; note: string };
+  /** a memory edit or restore waiting for a native run the agent started on its own and its notes' save; `note` is unset for the project essentials, whose path needs the scope. */
+  pendingMemory?: { action: 'edit' | 'restore'; note?: string };
   requests: readonly UserRequest[];
   models: readonly ModelChoice[];
   skills: readonly Skill[];

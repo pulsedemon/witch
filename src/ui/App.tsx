@@ -914,7 +914,7 @@ export function App({
                 : []),
               ...(state.pendingMemory
                 ? [
-                    `memory ${state.pendingMemory.action} ${state.pendingMemory.note}`,
+                    `memory ${state.pendingMemory.action} ${state.pendingMemory.note ?? 'project essentials'}`,
                   ]
                 : []),
             ].join('; ')}
