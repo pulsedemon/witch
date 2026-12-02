@@ -1084,22 +1084,30 @@ for (const condition of [
         },
       );
 
-      assert.equal(reported, join(directory, 'jobs'));
-      assert.equal(result.status, 'incomplete');
-      assert.equal(result.cleanup, 'verified');
-
       const entries = (await readFile(join(directory, 'events.jsonl'), 'utf8'))
         .trim()
         .split('\n')
         .map((line): unknown => JSON.parse(line));
 
-      assert.equal(
+      const fact = (name: string) =>
         field(
-          entries.find((entry) => field(entry, 'name') === 'destination-model'),
+          entries.find((entry) => field(entry, 'name') === name),
           'value',
-        ),
-        'gpt-6-astra',
+        );
+
+      assert.equal(reported, join(directory, 'jobs'));
+      assert.equal(result.status, 'incomplete');
+
+      assert.equal(
+        result.cleanup,
+        'verified',
+        JSON.stringify({
+          errors: fact('cleanup-errors'),
+          steps: fact('cleanup-steps'),
+        }),
       );
+
+      assert.equal(fact('destination-model'), 'gpt-6-astra');
     } finally {
       profile.mockRestore();
     }
