@@ -26,8 +26,8 @@ const failed = {
 
 /**
  * an idle conversation on the scripted Claude, after a first turn that wrote no notes. a timed-out test's body keeps
- * running, so the waits, emits and gate awaits returned here start nothing and reject once its own test aborts; the
- * body's other awaits don't.
+ * running, so the waits, emits and gate awaits returned here start nothing once its own test aborts and stop waiting
+ * when it does, though a frame write already underway can finish. the body's other awaits don't.
  */
 async function idleClaude(
   { signal, onTestFinished }: TestContext,
@@ -95,7 +95,8 @@ async function idleClaude(
     editFile,
   );
 
-  // a timed-out body may never resume to run its own cleanup
+  // a timed-out body may never resume to run its own cleanup. vitest runs finish hooks in reverse order, so a gate
+  // a test registers afterwards releases before this close waits on it
   onTestFinished(() => coordinator.close());
   await coordinator.initialize(project);
   await coordinator.selectModel({ agent: 'claude', id: 'claude-fable-5-2' });
@@ -503,7 +504,7 @@ test('a prompt held by a run whose process exits runs once on a new Claude sessi
   await f.run();
   await f.coordinator.send('During the run');
   assert.equal(f.coordinator.snapshot.queueOwned, true);
-  // delivery takes the prompt off the queue before it sends, so the original session never had it
+  // the run still holds the prompt as its process exits
   assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
   const sessions = f.children.length;
   f.child.kill();
@@ -768,7 +769,11 @@ test('a stop while a memory edit waits on a run cancels the edit without recover
   const f = await idleClaude(context, async (file) => void opened.push(file));
   await f.run();
   await writeFile(join(f.notes, 'brew.md'), 'written by the run\n');
-  const editing = f.coordinator.editMemory();
+
+  const canceled = assert.rejects(
+    f.coordinator.editMemory(),
+    /Memory edit canceled/,
+  );
 
   await f.eventually(
     'pending edit',
@@ -776,7 +781,7 @@ test('a stop while a memory edit waits on a run cancels the edit without recover
   );
 
   await f.coordinator.interrupt();
-  await assert.rejects(editing, /Memory edit canceled/);
+  await canceled;
   assert.equal(f.coordinator.snapshot.pendingMemory, undefined);
   await f.emit(result('Done.'), state('idle'));
   await new Promise((resolve) => setTimeout(resolve, 100));
@@ -789,7 +794,11 @@ test('a conversation switch while a memory edit waits on a run cancels the edit'
   const opened: string[] = [];
   const f = await idleClaude(context, async (file) => void opened.push(file));
   await f.run();
-  const editing = f.coordinator.editMemory();
+
+  const canceled = assert.rejects(
+    f.coordinator.editMemory(),
+    /Memory edit canceled/,
+  );
 
   await f.eventually(
     'pending edit',
@@ -798,7 +807,7 @@ test('a conversation switch while a memory edit waits on a run cancels the edit'
 
   const before = f.coordinator.snapshot.conversation!.id;
   const switching = f.coordinator.newConversation();
-  await assert.rejects(editing, /Memory edit canceled/);
+  await canceled;
   await switching;
   assert.notEqual(f.coordinator.snapshot.conversation!.id, before);
   assert.deepEqual(opened, []);
@@ -836,7 +845,11 @@ test('an error reported again with the same text while a memory edit waits cance
   const f = await idleClaude(context, async (file) => void opened.push(file));
   f.coordinator.report(new Error('Shown before the edit'));
   await f.run();
-  const editing = f.coordinator.editMemory();
+
+  const canceled = assert.rejects(
+    f.coordinator.editMemory(),
+    /Memory edit canceled/,
+  );
 
   await f.eventually(
     'pending edit',
@@ -844,7 +857,7 @@ test('an error reported again with the same text while a memory edit waits cance
   );
 
   f.coordinator.report(new Error('Shown before the edit'));
-  await assert.rejects(editing, /Memory edit canceled/);
+  await canceled;
   await f.emit(result('Done.'), state('idle'));
   await new Promise((resolve) => setTimeout(resolve, 100));
   assert.deepEqual(opened, []);
@@ -870,11 +883,16 @@ test("a stop while a run's save stalls cancels a waiting memory edit before the 
 
   await f.run();
   await writeFile(join(f.notes, 'brew.md'), 'written by the run\n');
-  const editing = f.coordinator.editMemory();
+
+  const canceled = assert.rejects(
+    f.coordinator.editMemory(),
+    /Memory edit canceled/,
+  );
+
   await f.emit(result('Saved.'), state('idle'));
   await f.reached(() => publishing.promise);
   void f.coordinator.interrupt();
-  await f.reached(() => assert.rejects(editing, /Memory edit canceled/));
+  await f.reached(() => canceled);
   assert.equal(f.coordinator.snapshot.pendingMemory, undefined);
   released.resolve();
   await f.eventually('saved', () => f.coordinator.snapshot.phase !== 'running');
@@ -905,14 +923,17 @@ test('closing the conversation cancels a memory edit waiting on a run', async (c
   const opened: string[] = [];
   const f = await idleClaude(context, async (file) => void opened.push(file));
   await f.run();
-  const editing = f.coordinator.editMemory();
+
+  const canceled = assert.rejects(
+    f.coordinator.editMemory(),
+    /Memory edit canceled/,
+  );
 
   await f.eventually(
     'pending edit',
     () => f.coordinator.snapshot.pendingMemory !== undefined,
   );
 
-  const canceled = assert.rejects(editing, /Memory edit canceled/);
   await f.coordinator.close();
   await canceled;
   assert.deepEqual(opened, []);
@@ -945,11 +966,14 @@ test('a listener cannot add a second memory request while the first one starts w
     second ??= f.coordinator.editMemory('global/other.md');
   });
 
-  const editing = f.coordinator.editMemory();
+  const canceled = assert.rejects(
+    f.coordinator.editMemory(),
+    /Memory edit canceled/,
+  );
+
   unsubscribe();
   await assert.rejects(second!, /already waiting/);
   assert.equal(f.coordinator.snapshot.pendingMemory?.note, undefined);
-  const canceled = assert.rejects(editing, /Memory edit canceled/);
   await f.coordinator.interrupt();
   await canceled;
 });
@@ -970,7 +994,8 @@ test("a delivery hold taken while an older drain unwinds keeps a held prompt's w
 
   // close waits on delivery's drain, so a test that ends early still lets it finish
   context.onTestFinished(() => {
-    delivery.draining = undefined;
+    if (delivery.draining === unwinding) delivery.draining = undefined;
+
     unwinding.resolve();
   });
 
@@ -1002,7 +1027,8 @@ test("a run that starts while an older drain unwinds keeps a held prompt's wake 
 
   // close waits on delivery's drain, so a test that ends early still lets it finish
   context.onTestFinished(() => {
-    delivery.draining = undefined;
+    if (delivery.draining === unwinding) delivery.draining = undefined;
+
     unwinding.resolve();
   });
 
@@ -1046,6 +1072,7 @@ test("a memory edit requested while a run's save is in flight waits for that sav
   await f.reached(() => publishing.promise);
   const editing = f.coordinator.editMemory();
   assert.notEqual(f.coordinator.snapshot.pendingMemory, undefined);
+  await new Promise((resolve) => setTimeout(resolve, 100));
   assert.deepEqual(opened, []);
   released.resolve();
   await f.reached(() => editing);
