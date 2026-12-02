@@ -108,7 +108,7 @@ async function idleClaude(
     ),
   );
 
-  // setup or the first turn can replace a Claude that exited, so the barrier watches the session that answered
+  // setup or the first turn can replace a Claude that exited, so the exit check and diagnostics watch the latest one
   const child = source.children.at(-1)!;
 
   const barrier = frameWriter(
@@ -144,55 +144,16 @@ async function idleClaude(
   );
 
   const [, notes] = await coordinator.memoryDirectories();
-  // a late resume would install this spy into the next test
-  signal.throwIfAborted();
-  const reads = vi.spyOn(Workspace.prototype, 'isDirty');
-
-  /** whether `workspace` is this test's worktree. a timed-out test's coordinator can outlive its test and reach the next test's prototype mocks. */
-  const owns = (workspace: Workspace) =>
-    notes!.startsWith(`${workspace.root}/`);
-
-  /** routes this worktree's first `method` call through `replace`; later calls and other worktrees' calls run the original. */
-  const intercept = <M extends 'commit' | 'publish' | 'status'>(
-    method: M,
-    replace: (
-      original: () => ReturnType<Workspace[M]>,
-    ) => ReturnType<Workspace[M]>,
-  ) => {
-    // a late resume would install this mock into the next test
-    signal.throwIfAborted();
-
-    const actual = Workspace.prototype[method] as (
-      this: Workspace,
-      ...args: unknown[]
-    ) => ReturnType<Workspace[M]>;
-
-    let taken = false;
-
-    vi.spyOn(Workspace.prototype, method).mockImplementation(function (
-      this: Workspace,
-      ...args: unknown[]
-    ) {
-      const original = () => actual.apply(this, args);
-
-      if (taken || !owns(this)) return original();
-
-      taken = true;
-
-      return replace(original);
-    } as never);
-  };
+  // the coordinator replaces its workspace only on opening a conversation, so its spies stay with this test
+  const { workspace } = coordinator as unknown as { workspace: Workspace };
+  const reads = vi.spyOn(workspace, 'isDirty');
 
   /** starts a run with no turn open and waits for the coordinator's read of the worktree at its start. */
   const run = async () => {
-    const after = reads.mock.calls.length;
+    const read = reads.mock.calls.length;
     await emit(state('running'));
 
     await eventually('start read', () => {
-      const read = (reads.mock.contexts as Workspace[]).findIndex(
-        (workspace, call) => call >= after && owns(workspace),
-      );
-
       // vitest records an incomplete entry when the call starts
       const settled = reads.mock.settledResults[read];
 
@@ -210,7 +171,7 @@ async function idleClaude(
 
   const inputs = () => jsonLines(join(source.cwd, 'inputs.jsonl'));
 
-  /** waits until Claude has `count` inputs, then checks there are exactly `count` and the last matches `prompt`. */
+  /** waits until the scripted Claude sessions have recorded `count` inputs between them, then checks there are exactly `count` and the last matches `prompt`. */
   const delivered = (count: number, prompt: RegExp) =>
     reached(async () => {
       await eventually(
@@ -230,8 +191,7 @@ async function idleClaude(
     eventually,
     reached,
     run,
-    owns,
-    intercept,
+    workspace,
     notes: notes!,
     published,
     dirty,
@@ -332,6 +292,7 @@ test('a run the user asked to stop keeps its notes for recovery', async (context
 
 test('a run that ends before its start read reports still saves its notes', async (context) => {
   const f = await idleClaude(context);
+  const status = Workspace.prototype.status;
   const read = Promise.withResolvers<void>();
   // a read that fails before the test awaits it isn't an unhandled rejection
   read.promise.catch(() => {});
@@ -339,9 +300,11 @@ test('a run that ends before its start read reports still saves its notes', asyn
   context.onTestFinished(() => release.resolve());
 
   // the read sees the worktree before the note lands, and reports only after the run ends
-  f.intercept('status', async (original) => {
+  vi.spyOn(f.workspace, 'status').mockImplementationOnce(async function (
+    this: Workspace,
+  ) {
     try {
-      return await original();
+      return await status.call(this);
     } catch (error) {
       // the coordinator turns a failed read into a dirty start, so the test reports it instead
       read.reject(error);
@@ -383,14 +346,12 @@ test('a run that starts while a save settles keeps the commit off main', async (
   const before = await f.published();
   await f.run();
   await writeFile(join(f.notes, 'brew.md'), 'saved before another run\n');
-  // a timed-out body that resumes here would install this mock into the next test
-  context.signal.throwIfAborted();
 
   // the commit's own read comes first, then settlement's
-  vi.spyOn(Workspace.prototype, 'status').mockImplementation(async function (
+  vi.spyOn(f.workspace, 'status').mockImplementation(async function (
     this: Workspace,
   ) {
-    if (f.owns(this) && ++reads === 2) {
+    if (++reads === 2) {
       settling.resolve();
       await release.promise;
     }
@@ -414,6 +375,7 @@ test('a run that starts while a save settles keeps the commit off main', async (
 
 test('a prompt sent while Claude runs on its own waits for that run and its saved notes', async (context) => {
   const f = await idleClaude(context);
+  const publish = Workspace.prototype.publish;
   const before = await f.published();
   await f.run();
   await writeFile(join(f.notes, 'brew.md'), 'written by the run\n');
@@ -429,9 +391,11 @@ test('a prompt sent while Claude runs on its own waits for that run and its save
   context.onTestFinished(() => released.resolve());
 
   // the save has published but not yet returned, so delivery still waits on it
-  f.intercept('publish', async (original) => {
+  vi.spyOn(f.workspace, 'publish').mockImplementationOnce(async function (
+    this: Workspace,
+  ) {
     try {
-      return await original();
+      return await publish.call(this);
     } catch (error) {
       // settlement reports a failed publish only after the gate releases, so the test reports it now
       publishSettled.reject(error);
@@ -531,7 +495,6 @@ test('an interrupt leaves a prompt a run held for the next submission', async (c
   assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
   assert.equal((await f.inputs()).length, 1);
   void f.coordinator.send('Again');
-  // the held prompt rides with the next submission, a line each
   await f.delivered(2, /During the run\nAgain$/);
 });
 
@@ -608,7 +571,6 @@ test('an interrupt while a held prompt is still being admitted leaves it for the
   assert.equal((await f.inputs()).length, 1);
   assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
   void f.coordinator.send('Again');
-  // the held prompt rides with the next submission, a line each
   await f.delivered(2, /During the run\nAgain$/);
 });
 
@@ -757,7 +719,7 @@ test('a memory edit waiting on a run opens before the prompt that run held', asy
   await f.emit(result('Saved.'), state('idle'));
   await f.reached(() => editing);
   assert.deepEqual(delivered, [1]);
-  await f.eventually('delivered', async () => (await f.inputs()).length === 2);
+  await f.delivered(2, /During the run$/);
   const uuid = ((await f.inputs())[1] as { uuid: string }).uuid;
 
   await f.emit(
@@ -850,7 +812,11 @@ test('a conversation switch while a memory edit waits on a run cancels the edit'
 test('a save that fails to publish while a memory edit waits cancels the edit and keeps the error', async (context) => {
   const opened: string[] = [];
   const f = await idleClaude(context, async (file) => void opened.push(file));
-  f.intercept('publish', () => Promise.reject(new Error('remote refused')));
+
+  vi.spyOn(f.workspace, 'publish').mockRejectedValueOnce(
+    new Error('remote refused'),
+  );
+
   await f.run();
   await writeFile(join(f.notes, 'brew.md'), 'written by the run\n');
 
@@ -888,15 +854,18 @@ test('an error reported again with the same text while a memory edit waits cance
 test("a stop while a run's save stalls cancels a waiting memory edit before the save finishes", async (context) => {
   const opened: string[] = [];
   const f = await idleClaude(context, async (file) => void opened.push(file));
+  const publish = Workspace.prototype.publish;
   const publishing = Promise.withResolvers<void>();
   const released = Promise.withResolvers<void>();
   context.onTestFinished(() => released.resolve());
 
-  f.intercept('publish', async (original) => {
+  vi.spyOn(f.workspace, 'publish').mockImplementationOnce(async function (
+    this: Workspace,
+  ) {
     publishing.resolve();
     await released.promise;
 
-    return original();
+    return publish.call(this);
   });
 
   await f.run();
@@ -963,7 +932,7 @@ test('a prompt held by a run after an earlier error still runs when a waiting me
 
   await f.emit(result('Done.'), state('idle'));
   await canceled;
-  await f.eventually('delivered', async () => (await f.inputs()).length === 2);
+  await f.delivered(2, /After the error$/);
   assert.deepEqual(opened, []);
 });
 
@@ -998,6 +967,13 @@ test("a delivery hold taken while an older drain unwinds keeps a held prompt's w
   await f.run();
   await f.coordinator.send('After the error');
   const unwinding = Promise.withResolvers<void>();
+
+  // close waits on delivery's drain, so a test that ends early still lets it finish
+  context.onTestFinished(() => {
+    delivery.draining = undefined;
+    unwinding.resolve();
+  });
+
   // a drain from before the run still unwinding as the run ends
   delivery.draining = unwinding;
   await f.emit(result('Done.'), state('idle'));
@@ -1007,7 +983,7 @@ test("a delivery hold taken while an older drain unwinds keeps a held prompt's w
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal((await f.inputs()).length, 1);
   release();
-  await f.eventually('delivered', async () => (await f.inputs()).length === 2);
+  await f.delivered(2, /After the error$/);
 });
 
 test("a run that starts while an older drain unwinds keeps a held prompt's wake for that run's end", async (context) => {
@@ -1023,6 +999,13 @@ test("a run that starts while an older drain unwinds keeps a held prompt's wake 
   await f.run();
   await f.coordinator.send('After the error');
   const unwinding = Promise.withResolvers<void>();
+
+  // close waits on delivery's drain, so a test that ends early still lets it finish
+  context.onTestFinished(() => {
+    delivery.draining = undefined;
+    unwinding.resolve();
+  });
+
   // a drain from before the run still unwinding as the run ends
   delivery.draining = unwinding;
   await f.emit(result('Done.'), state('idle'));
@@ -1032,7 +1015,7 @@ test("a run that starts while an older drain unwinds keeps a held prompt's wake 
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal((await f.inputs()).length, 1);
   await f.emit(result('Done again.'), state('idle'));
-  await f.eventually('delivered', async () => (await f.inputs()).length === 2);
+  await f.delivered(2, /After the error$/);
 });
 
 test("a memory edit requested while a run's save is in flight waits for that save", async (context) => {
@@ -1043,15 +1026,18 @@ test("a memory edit requested while a run's save is in flight waits for that sav
     await writeFile(file, 'edited by the user\n');
   });
 
+  const publish = Workspace.prototype.publish;
   const publishing = Promise.withResolvers<void>();
   const released = Promise.withResolvers<void>();
   context.onTestFinished(() => released.resolve());
 
-  f.intercept('publish', async (original) => {
+  vi.spyOn(f.workspace, 'publish').mockImplementationOnce(async function (
+    this: Workspace,
+  ) {
     publishing.resolve();
     await released.promise;
 
-    return original();
+    return publish.call(this);
   });
 
   await f.run();
@@ -1104,21 +1090,24 @@ test('a prompt the run held whose admission ends under a delivery hold runs when
   await sending;
   assert.equal((await f.inputs()).length, 1);
   release();
-  await f.eventually('delivered', async () => (await f.inputs()).length === 2);
+  await f.delivered(2, /After the error$/);
 });
 
 test("a compaction requested while a run's save is in flight cancels a waiting memory edit", async (context) => {
   const opened: string[] = [];
   const f = await idleClaude(context, async (file) => void opened.push(file));
+  const publish = Workspace.prototype.publish;
   const publishing = Promise.withResolvers<void>();
   const released = Promise.withResolvers<void>();
   context.onTestFinished(() => released.resolve());
 
-  f.intercept('publish', async (original) => {
+  vi.spyOn(f.workspace, 'publish').mockImplementationOnce(async function (
+    this: Workspace,
+  ) {
     publishing.resolve();
     await released.promise;
 
-    return original();
+    return publish.call(this);
   });
 
   await f.run();
@@ -1143,19 +1132,26 @@ test("a compaction requested while a run's save is in flight cancels a waiting m
 test("a memory edit requested after a run's save failed keeps the save's error", async (context) => {
   const opened: string[] = [];
   const f = await idleClaude(context, async (file) => void opened.push(file));
+  const status = Workspace.prototype.status;
   const reached = Promise.withResolvers<void>();
   const released = Promise.withResolvers<void>();
   context.onTestFinished(() => released.resolve());
-  f.intercept('commit', () => Promise.reject(new Error('index.lock exists')));
+
+  vi.spyOn(f.workspace, 'commit').mockRejectedValueOnce(
+    new Error('index.lock exists'),
+  );
+
   // no notes, so the failed save settles idle with its error rather than in recovery
   await f.run();
 
   // settlement's read, after the failed commit is reported
-  f.intercept('status', async (original) => {
+  vi.spyOn(f.workspace, 'status').mockImplementationOnce(async function (
+    this: Workspace,
+  ) {
     reached.resolve();
     await released.promise;
 
-    return original();
+    return status.call(this);
   });
 
   await f.emit(result('Saved.'), state('idle'));
@@ -1177,7 +1173,10 @@ test("a memory edit a listener requests on a failed save's idle publish keeps th
   const opened: string[] = [];
   const f = await idleClaude(context, async (file) => void opened.push(file));
   let requested: Promise<void> | undefined;
-  f.intercept('commit', () => Promise.reject(new Error('index.lock exists')));
+
+  vi.spyOn(f.workspace, 'commit').mockRejectedValueOnce(
+    new Error('index.lock exists'),
+  );
 
   const unsubscribe = f.coordinator.subscribe(() => {
     const { phase, error } = f.coordinator.snapshot;
@@ -1203,15 +1202,18 @@ test("a memory edit a listener requests on a failed save's idle publish keeps th
 test("a memory edit requested once closing has begun during a run's save is refused at once", async (context) => {
   const opened: string[] = [];
   const f = await idleClaude(context, async (file) => void opened.push(file));
+  const publish = Workspace.prototype.publish;
   const publishing = Promise.withResolvers<void>();
   const released = Promise.withResolvers<void>();
   context.onTestFinished(() => released.resolve());
 
-  f.intercept('publish', async (original) => {
+  vi.spyOn(f.workspace, 'publish').mockImplementationOnce(async function (
+    this: Workspace,
+  ) {
     publishing.resolve();
     await released.promise;
 
-    return original();
+    return publish.call(this);
   });
 
   await f.run();
