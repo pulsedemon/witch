@@ -57,10 +57,22 @@ const requests: RpcMessage[] = [];
 type Wire = ReturnType<typeof observeWire>;
 
 for (const runtime of ['codex', 'claude'] as const) {
-  for (const scenario of Object.keys(
+  const scenarios = Object.keys(
     manifest[runtime].scenarios,
-  ) as NativeScenario[]) {
-    test(`${runtime} replays native ${scenario} through its production adapter`, async () => {
+  ) as NativeScenario[];
+
+  // under load Claude's approval request reaches the scenario well after its tool start
+  const cases = scenarios.flatMap((scenario) =>
+    runtime === 'claude' && scenario === 'control'
+      ? [
+          { scenario, late: false },
+          { scenario, late: true },
+        ]
+      : [{ scenario, late: false }],
+  );
+
+  for (const { scenario, late } of cases) {
+    test(`${runtime} replays native ${scenario}${late ? ' with late approval requests' : ''} through its production adapter`, async () => {
       const cwd = await scratch('witch-native-protocol-');
       const files: string[] = manifest[runtime].scenarios[scenario].files;
 
@@ -89,6 +101,20 @@ for (const runtime of ['codex', 'claude'] as const) {
 
       if (adapter instanceof ClaudeAdapter)
         requireReloadReplyOnConnect(adapter, captures);
+
+      if (late) {
+        const connect = adapter.connect.bind(adapter);
+
+        adapter.connect = (options) =>
+          connect({
+            ...options,
+            onEvent: (event) => {
+              if (event.type === 'request')
+                setTimeout(() => options.onEvent(event), 200);
+              else options.onEvent(event);
+            },
+          });
+      }
 
       const events = await nativeScenario(
         adapter,
