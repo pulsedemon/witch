@@ -868,6 +868,15 @@ test('a pending memory request shows its note name on one plain row', async () =
 
     assert.match(row!, /Pending: memory restore global\/forged.* second\.md/);
     assert.ok(!ui.frame().includes('\u001b]8;;..:1'));
+
+    // an edit that names no note opens the project essentials
+    (coordinator as unknown as { publish(update: object): void }).publish({
+      pendingMemory: { action: 'edit' },
+    });
+
+    await until('the essentials row', () =>
+      ui.text().includes('Pending: memory edit project essentials'),
+    );
   } finally {
     ui.unmount();
     await coordinator.close();
