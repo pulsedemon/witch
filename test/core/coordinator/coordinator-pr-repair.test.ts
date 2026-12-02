@@ -729,7 +729,12 @@ test('failed checks on the claimed pull request start one repair turn per head a
 
   assert.match(
     repair!.prompt,
-    /only once that's settled rerun the failed jobs/,
+    /transient external-service failure, .*, rerun that check's failed jobs without filing an issue\./,
+  );
+
+  assert.match(
+    repair!.prompt,
+    /When another cause is outside the change, fix it here or match it to an existing open or closed issue, filing one .* when none matches, and only once that's settled rerun that check's failed jobs\./,
   );
 
   assert.ok(s.notices().includes('Repairing failed checks on #7: verify.'));
