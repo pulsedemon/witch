@@ -426,6 +426,43 @@ test('a native run that starts during a repair admission holds the repair until 
   await until('repair', () => s.repairs().length === 1);
 });
 
+test('an error reported while a repair admission unwinds keeps a prompt the run held from dispatching', async (t) => {
+  const s = await setup(t, 'A');
+  const gate = gateOwnership(s);
+  s.observe(s.read());
+  await within(gate.entered, 5000, 'ownership check');
+  const emit = s.x.a.sessions.at(-1)!.options.onEvent;
+  emit({ type: 'running', running: true });
+  await s.c.send('held prompt');
+  s.c.report(new Error('Reported while held'));
+  emit({ type: 'running', running: false });
+  gate.release();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.ok(!s.x.a.inputs.some(({ prompt }) => prompt === 'held prompt'));
+  assert.equal(s.c.snapshot.error, 'Reported while held');
+  assert.deepEqual(s.c.snapshot.queue, ['held prompt']);
+});
+
+test('a prompt submitted after an error while a repair admission unwinds still runs', async (t) => {
+  const s = await setup(t, 'A');
+  const gate = gateOwnership(s);
+  s.observe(s.read());
+  await within(gate.entered, 5000, 'ownership check');
+  s.c.report(new Error('Reported during the admission'));
+  await s.c.send('after the error');
+
+  try {
+    // the composer leaves the queue alone while the submission waits on the older drain
+    assert.equal(s.c.snapshot.queueOwned, true);
+  } finally {
+    gate.release();
+  }
+
+  await until('the prompt', () =>
+    s.x.a.inputs.some(({ prompt }) => prompt === 'after the error'),
+  );
+});
+
 test("a head observed during another head's admission repairs in the same drain", async (t) => {
   const s = await setup(t);
   const gate = gateOwnership(s);

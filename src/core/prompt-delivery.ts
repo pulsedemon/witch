@@ -72,8 +72,12 @@ export class PromptDelivery {
   /** a wake a native run outside a turn deferred. `submission` is the halt count when the user submitted into it: that submission runs past an earlier halt, as `send` would, and a later halt leaves it for the composer. */
   private deferred?: { submission?: number };
   private halts = 0;
+  /** errors reported so far; a drain stops at one reported after it began, while the failures its own turns raise don't stop it. */
+  private reports = 0;
   /** an interrupt took the queue from a deferred wake, so only the user's next send delivers it. */
   private relinquished = false;
+  /** the halt count of an idle submission waiting for an older drain to settle before it drains again. */
+  private waiting?: number;
 
   constructor(
     private readonly host: DeliveryHost,
@@ -107,6 +111,7 @@ export class PromptDelivery {
   restore(queue: readonly string[]): void {
     this.restoredQueue = queue.length > 0;
     this.deferred = undefined;
+    this.waiting = undefined;
     this.relinquished = false;
   }
 
@@ -121,20 +126,22 @@ export class PromptDelivery {
     )
       return false;
 
+    // a submission made after an error runs past it
+    if (this.deferred?.submission === this.halts || this.waiting === this.halts)
+      return true;
+
+    if (snapshot.error) return false;
+
     if (this.runtimes.backgroundPending) return true;
 
-    if (this.deferred?.submission === this.halts) return true;
-
-    return (
-      (!!snapshot.nativeRunning || !!this.deferred) &&
-      !snapshot.error &&
-      !this.host.halted()
-    );
+    return (!!snapshot.nativeRunning || !!this.deferred) && !this.host.halted();
   }
 
-  /** a turn failed or a switch found nowhere to go, so a submission a native run held goes back to the composer. */
-  haltRaised(): void {
+  /** a turn failed, a switch found nowhere to go or an error was reported, so a submission a native run held goes back to the composer. */
+  haltRaised(reported = false): void {
     this.halts++;
+
+    if (reported) this.reports++;
   }
 
   /** an interrupt leaves a queue a native run held to the composer, including a prompt still being admitted into it. */
@@ -206,8 +213,10 @@ export class PromptDelivery {
 
     // one sent during an operation runs after it only as drainAfter would, even when its steer is refused once it has ended
     const during = this.host.snapshot().phase !== 'idle';
-    // a halt raised while this prompt is admitted came after it
+    // a halt raised while this prompt is admitted came after it, even when the run that held it ends meanwhile
     const halts = this.halts;
+    const reports = this.reports;
+    const held = this.holdsForNativeRun();
     this.automaticHeld = false;
     this.relinquished = false;
     this.feedback.resume();
@@ -258,7 +267,26 @@ export class PromptDelivery {
     if (!steered && !(during && this.host.halted())) {
       if (this.holdsForNativeRun()) this.defer({ submission: halts });
 
-      await this.drain();
+      const since = held ? reports : this.reports;
+
+      // an older drain stops at an error this idle submission came after, so it drains again once that one settles
+      if (this.draining) {
+        if (!during) {
+          this.waiting = halts;
+          this.host.publish({});
+
+          void this.draining.promise
+            .then(() => {
+              this.waiting = undefined;
+
+              // a later halt leaves it for the composer; otherwise the drain's own updates publish
+              if (this.halts === halts) return this.drain(since);
+
+              this.host.publish({});
+            })
+            .catch((error: unknown) => this.host.report(error));
+        }
+      } else await this.drain(since);
     }
   }
 
@@ -422,7 +450,8 @@ export class PromptDelivery {
     );
   }
 
-  private async drain(): Promise<void> {
+  /** delivers what waits; an error reported after `since` stops it, so a drain still unwinding never runs past it. */
+  private async drain(since = this.reports): Promise<void> {
     if (this.draining) return;
 
     const draining = (this.draining = Promise.withResolvers<void>());
@@ -455,6 +484,8 @@ export class PromptDelivery {
 
           return;
         }
+
+        if (this.reports !== since) return;
 
         if (this.deferred) this.defer(undefined);
 

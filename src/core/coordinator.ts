@@ -1350,7 +1350,7 @@ export class Coordinator {
     };
 
     // a report halts like a failed turn, so a prompt held before it waits for the user
-    if (update.error) this.delivery.haltRaised();
+    if (update.error) this.delivery.haltRaised(true);
 
     this.snapshot = { ...next, queueOwned: this.delivery.queueOwned(next) };
 

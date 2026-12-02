@@ -5,6 +5,7 @@ import { test, vi } from 'vitest';
 import type { AgentEvent } from '../../../src/agents/types.js';
 import { Coordinator } from '../../../src/core/coordinator.js';
 import { main } from '../../../src/memory/names.js';
+import { PromptDelivery } from '../../../src/core/prompt-delivery.js';
 import { Workspace } from '../../../src/memory/workspace.js';
 import { StateStore } from '../../../src/persistence/store.js';
 import { lifecycle, result, state } from '../../fixtures/claude-background.js';
@@ -313,7 +314,29 @@ test('a prompt sent while Claude runs on its own waits for that run and its save
     assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
     assert.equal(f.coordinator.snapshot.phase, 'idle');
     assert.equal((await f.inputs()).length, 1);
+    const publish = Workspace.prototype.publish;
+    const publishing = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<void>();
+
+    vi.spyOn(Workspace.prototype, 'publish').mockImplementationOnce(
+      async function (this: Workspace) {
+        publishing.resolve();
+        await released.promise;
+
+        return publish.call(this);
+      },
+    );
+
     await f.emit(result('Saved.'), state('idle'));
+
+    try {
+      await within(publishing.promise, 5000, 'the save publishing');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal((await f.inputs()).length, 1);
+    } finally {
+      released.resolve();
+    }
+
     await until('delivered', async () => (await f.inputs()).length === 2);
     assert.notEqual(await f.published(), before);
 
@@ -403,6 +426,9 @@ test('an interrupt leaves a prompt a run held for the next submission', async ()
 
     assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
     assert.equal((await f.inputs()).length, 1);
+    void f.coordinator.send('Again');
+    await until('resubmitted', async () => (await f.inputs()).length === 2);
+    assert.match(JSON.stringify((await f.inputs())[1]), /During the run/);
   } finally {
     await f.coordinator.close();
   }
@@ -494,6 +520,56 @@ test('an interrupt while a held prompt is still being admitted leaves it for the
     await new Promise((resolve) => setTimeout(resolve, 200));
     assert.equal((await f.inputs()).length, 1);
     assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
+    void f.coordinator.send('Again');
+    await until('resubmitted', async () => (await f.inputs()).length === 2);
+    assert.match(JSON.stringify((await f.inputs())[1]), /During the run/);
+  } finally {
+    await f.coordinator.close();
+  }
+});
+
+test('an error reported before a held prompt finishes admission keeps it queued when the run ends first', async () => {
+  const f = await idleClaude();
+  const gate = Promise.withResolvers<void>();
+
+  const steer = vi
+    .spyOn(
+      PromptDelivery.prototype as unknown as { steer(): Promise<boolean> },
+      'steer',
+    )
+    .mockImplementationOnce(async () => {
+      await gate.promise;
+
+      return false;
+    });
+
+  try {
+    await f.run();
+    const sending = f.coordinator.send('During the run');
+    await until('admitting', () => steer.mock.calls.length === 1);
+    f.coordinator.report(new Error('Reported during admission'));
+    await f.emit(result('Done.'), state('idle'));
+    gate.resolve();
+    await sending;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal((await f.inputs()).length, 1);
+    assert.equal(f.coordinator.snapshot.error, 'Reported during admission');
+  } finally {
+    gate.resolve();
+    await f.coordinator.close();
+  }
+});
+
+test('a prompt submitted after an earlier error stays owned while a run holds it, then runs', async () => {
+  const f = await idleClaude();
+
+  try {
+    f.coordinator.report(new Error('Earlier'));
+    await f.run();
+    await f.coordinator.send('After the error');
+    assert.equal(f.coordinator.snapshot.queueOwned, true);
+    await f.emit(result('Done.'), state('idle'));
+    await until('delivered', async () => (await f.inputs()).length === 2);
   } finally {
     await f.coordinator.close();
   }
