@@ -1088,3 +1088,178 @@ test("a memory edit requested while a run's save is in flight waits for that sav
     await f.coordinator.close();
   }
 });
+
+test('a prompt the run held whose admission ends under a delivery hold runs when the hold releases', async () => {
+  const f = await idleClaude();
+  const gate = Promise.withResolvers<void>();
+
+  const steer = vi
+    .spyOn(
+      PromptDelivery.prototype as unknown as { steer(): Promise<boolean> },
+      'steer',
+    )
+    .mockImplementationOnce(async () => {
+      await gate.promise;
+
+      return false;
+    });
+
+  try {
+    f.coordinator.report(new Error('Earlier'));
+    await f.run();
+    const sending = f.coordinator.send('After the error');
+    await until('admitting', () => steer.mock.calls.length === 1);
+    const release = f.coordinator.holdPromptDelivery();
+    await f.emit(result('Done.'), state('idle'));
+    gate.resolve();
+    await sending;
+    assert.equal((await f.inputs()).length, 1);
+    release();
+    await until('delivered', async () => (await f.inputs()).length === 2);
+  } finally {
+    gate.resolve();
+    await f.coordinator.close();
+  }
+});
+
+test("a compaction requested while a run's save is in flight cancels a waiting memory edit", async () => {
+  const opened: string[] = [];
+  const f = await idleClaude(async (file) => void opened.push(file));
+  const publish = Workspace.prototype.publish;
+  const publishing = Promise.withResolvers<void>();
+  const released = Promise.withResolvers<void>();
+
+  vi.spyOn(Workspace.prototype, 'publish').mockImplementationOnce(
+    async function (this: Workspace) {
+      publishing.resolve();
+      await released.promise;
+
+      return publish.call(this);
+    },
+  );
+
+  try {
+    await f.run();
+    await writeFile(join(f.notes, 'brew.md'), 'written by the run\n');
+
+    const canceled = assert.rejects(
+      f.coordinator.editMemory(),
+      /Memory edit canceled/,
+    );
+
+    await f.emit(result('Saved.'), state('idle'));
+    await within(publishing.promise, 5000, 'the save publishing');
+    const compacting = f.coordinator.compact();
+    await canceled;
+    assert.equal(f.coordinator.snapshot.pendingCompaction, true);
+    assert.deepEqual(opened, []);
+    released.resolve();
+    await f.coordinator.interrupt();
+    await compacting.catch(() => {});
+  } finally {
+    released.resolve();
+    await f.coordinator.close();
+  }
+});
+
+test("a memory edit requested after a run's save failed keeps the save's error", async () => {
+  const opened: string[] = [];
+  const f = await idleClaude(async (file) => void opened.push(file));
+  const status = Workspace.prototype.status;
+  const reached = Promise.withResolvers<void>();
+  const released = Promise.withResolvers<void>();
+  let reads = 0;
+
+  vi.spyOn(Workspace.prototype, 'commit').mockRejectedValueOnce(
+    new Error('index.lock exists'),
+  );
+
+  try {
+    // no notes, so the failed save settles idle with its error rather than in recovery
+    await f.run();
+
+    // settlement's read, after the failed commit is reported
+    vi.spyOn(Workspace.prototype, 'status').mockImplementation(async function (
+      this: Workspace,
+    ) {
+      if (++reads === 1) {
+        reached.resolve();
+        await released.promise;
+      }
+
+      return status.call(this);
+    });
+
+    await f.emit(result('Saved.'), state('idle'));
+    await within(reached.promise, 5000, 'the save settling');
+    assert.match(f.coordinator.snapshot.error ?? '', /index\.lock exists/);
+
+    const canceled = assert.rejects(
+      f.coordinator.editMemory(),
+      /Memory edit canceled/,
+    );
+
+    released.resolve();
+    await canceled;
+    assert.deepEqual(opened, []);
+    assert.match(f.coordinator.snapshot.error ?? '', /index\.lock exists/);
+  } finally {
+    released.resolve();
+    await f.coordinator.close();
+  }
+});
+
+test("a memory edit requested once closing has begun during a run's save is refused at once", async () => {
+  const opened: string[] = [];
+  const f = await idleClaude(async (file) => void opened.push(file));
+  const publish = Workspace.prototype.publish;
+  const publishing = Promise.withResolvers<void>();
+  const released = Promise.withResolvers<void>();
+
+  vi.spyOn(Workspace.prototype, 'publish').mockImplementationOnce(
+    async function (this: Workspace) {
+      publishing.resolve();
+      await released.promise;
+
+      return publish.call(this);
+    },
+  );
+
+  try {
+    await f.run();
+    await writeFile(join(f.notes, 'brew.md'), 'written by the run\n');
+    await f.emit(result('Saved.'), state('idle'));
+    await within(publishing.promise, 5000, 'the save publishing');
+    const closing = f.coordinator.close();
+    await assert.rejects(f.coordinator.editMemory());
+    assert.equal(f.coordinator.snapshot.pendingMemory, undefined);
+    released.resolve();
+    await closing;
+    assert.deepEqual(opened, []);
+  } finally {
+    released.resolve();
+    await f.coordinator.close();
+  }
+});
+
+test('a memory edit waiting on a run that started with unsaved notes is canceled when its save ends in recovery', async () => {
+  const opened: string[] = [];
+  const f = await idleClaude(async (file) => void opened.push(file));
+
+  try {
+    await writeFile(join(f.notes, 'before.md'), 'left before the run\n');
+    await f.run();
+
+    const canceled = assert.rejects(
+      f.coordinator.editMemory(),
+      /Memory edit canceled$/,
+    );
+
+    await f.emit(result('Saved.'), state('idle'));
+    await canceled;
+    await until('recovery', () => f.coordinator.snapshot.phase === 'recovery');
+    assert.deepEqual(opened, []);
+  } finally {
+    await f.coordinator.close();
+  }
+});
