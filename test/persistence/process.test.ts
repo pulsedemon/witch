@@ -172,11 +172,6 @@ test('a left process that refuses to stop still lets the others stop, then fails
     "console.log('ready'); setTimeout(() => {}, 60_000);",
   );
 
-  const identities = {
-    process: await identifyProcess(stubborn.pid!),
-    usageProcess: await identifyProcess(usage.pid!),
-  };
-
   // a wall clock that keeps stepping back must not stretch the 5 s wait
   const now = Date.now();
   let steps = 0;
@@ -186,6 +181,11 @@ test('a left process that refuses to stop still lets the others stop, then fails
     .mockImplementation(() => now - ++steps * 1000);
 
   try {
+    const identities = {
+      process: await identifyProcess(stubborn.pid!),
+      usageProcess: await identifyProcess(usage.pid!),
+    };
+
     const exited = once(usage, 'exit');
 
     await assert.rejects(

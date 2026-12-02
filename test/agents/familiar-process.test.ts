@@ -16,6 +16,7 @@ import {
 import type { ReportedProcesses } from '../../src/agents/familiar-process.js';
 import { familiarMarker } from '../../src/agents/familiar-report.js';
 import type { AgentEvent } from '../../src/agents/types.js';
+import type { ProcessIdentity } from '../../src/core/state.js';
 import { writeJson } from '../../src/persistence/json.js';
 import {
   identifyProcess,
@@ -119,7 +120,16 @@ setInterval(() => {}, 1000);
     child: Number(String(line).trim()),
   };
 
-  const child = (await identifyProcess(reported.child))!;
+  let child: ProcessIdentity;
+
+  try {
+    child = (await identifyProcess(reported.child))!;
+  } catch (error) {
+    launched.kill('SIGKILL');
+    process.kill(reported.child, 'SIGKILL');
+
+    throw error;
+  }
 
   return {
     prefix: [process.execPath, path].map(quote).join(' '),

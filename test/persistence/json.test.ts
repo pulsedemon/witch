@@ -155,3 +155,21 @@ test('replaceFile never removes after a successful rename', async () => {
 
   assert.equal(await readFile(target, 'utf8'), 'new');
 });
+
+test('a write abandoned at each step leaves neither the file nor a temporary one', async () => {
+  const root = await scratch('witch-json-');
+  const file = join(root, 'state.json');
+
+  for (let step = 0; step < 4; step++) {
+    let checks = 0;
+
+    await assert.rejects(
+      replaceFile(file, '{}\n', undefined, () => {
+        if (checks++ === step) throw new Error('abandoned');
+      }),
+      /abandoned/,
+    );
+
+    assert.deepEqual(await readdir(root), []);
+  }
+});

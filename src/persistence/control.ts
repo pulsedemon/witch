@@ -220,6 +220,7 @@ export async function callControl(
     let touched = performance.now();
 
     while (Date.now() < request.deadline) {
+      proceed?.();
       const text = await read(reply);
       proceed?.();
 

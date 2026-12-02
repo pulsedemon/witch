@@ -27,6 +27,7 @@ export async function replaceFile(
   proceed: () => void = () => {},
 ): Promise<void> {
   const temporary = `${file}.${randomUUID()}.tmp`;
+  proceed();
   const handle = await open(temporary, 'wx', 0o600);
 
   try {
