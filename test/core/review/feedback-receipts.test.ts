@@ -4,6 +4,7 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
 import {
+  admit,
   blockReviewBatch,
   observeReviews,
   reconcileReviews,
@@ -150,6 +151,115 @@ test('a summary with no open issues stays pending when its verdict asks for a cl
   const approval = observe('### 🟢 Approval recommended');
   assert.equal(approval.status, 'handled');
   assert.equal(approval.receipts[0]!.disposition, 'covered');
+});
+
+/** a pending Copilot overview with the given verdict and no inline threads, admitted to a batch. */
+function overview(verdict: string) {
+  const source = reviewSource();
+  source.threads = [];
+
+  source.reviews[0]!.body = [
+    '<!-- ccr-overview-v2 -->',
+    verdict,
+    'A timing-sensitive interaction may allow a turn against dirty notes.',
+    '**No open issues** 🎉',
+  ].join('\n\n');
+
+  const state = observeReviews(undefined, source);
+  const item = state.items[0]!;
+  item.status = 'pending';
+  item.receipts = [];
+
+  const batch: ReviewBatch = {
+    id: randomUUID(),
+    claim: randomUUID(),
+    owner: 'conversation',
+    pullRequest: source.pullRequest,
+    items: admit(state, [item]),
+    packet: '/scratch/review-input.json',
+    result: '/scratch/review-result.json',
+  };
+
+  state.batch = batch;
+  item.status = 'attempted';
+
+  const covered: ReviewResult = {
+    batch: batch.id,
+    items: [
+      {
+        id: item.id,
+        version: item.version,
+        disposition: 'covered',
+        threads: [],
+        reason: 'the summary has no findings',
+      },
+    ],
+  };
+
+  return { source, state, batch, covered };
+}
+
+test.each([
+  { verdict: '### 🔵 Needs a closer look', status: 'blocked' },
+  { verdict: '### 🟢 Approval recommended', status: 'handled' },
+])(
+  'a covered result for a "$verdict" summary settles as $status',
+  async ({ verdict, status }) => {
+    const f = overview(verdict);
+
+    const result = await reconcileReviews(
+      f.state,
+      f.batch,
+      f.covered,
+      f.source,
+      async () => true,
+    );
+
+    assert.equal(result.items[0]!.status, status);
+
+    if (status === 'blocked')
+      assert.equal(
+        result.items[0]!.reason,
+        'A closer-look verdict needs a reply on its concern.',
+      );
+  },
+);
+
+test('a declined closer-look concern settles through a pr comment linking its summary', async () => {
+  const f = overview('### 🔵 Needs a closer look');
+
+  const reply = {
+    id: 'comment-reply',
+    body: `declined: ${f.source.reviews[0]!.url} admission already waits for the run`,
+    url: `${f.source.pullRequest.url}#issuecomment-1`,
+    author: { __typename: 'User', login: 'owner' },
+    authorAssociation: 'OWNER',
+    createdAt: '2026-10-30T23:01:00Z',
+    updatedAt: '2026-10-30T23:01:00Z',
+  };
+
+  f.source.comments.push(reply);
+
+  const result = await reconcileReviews(
+    f.state,
+    f.batch,
+    {
+      batch: f.batch.id,
+      items: [
+        {
+          ...f.batch.items[0]!,
+          disposition: 'declined',
+          reply: reply.url,
+          reason: 'admission already waits for the native run',
+        },
+      ],
+    },
+    f.source,
+    async () => true,
+  );
+
+  assert.equal(result.items[0]!.status, 'handled');
+  assert.equal(result.items[0]!.receipts[0]!.disposition, 'declined');
 });
 
 test('a handled finding stays handled through rereads, head updates and human replies', async () => {
@@ -637,6 +747,12 @@ test('the result schema and instruction keep source bodies out of native input',
   const prompt = reviewInstruction(f.batch);
   assert.ok(prompt.includes(f.batch.packet));
   assert.ok(prompt.includes(f.batch.result));
+
+  assert.match(
+    prompt,
+    /verdict reads "Needs a closer look" is a finding in itself[^.]*: check the concern[^.]*\. Never mark it covered\./,
+  );
+
   assert.ok(!prompt.includes(f.source.reviews[0]!.body));
   assert.ok(!prompt.includes(f.source.threads[0]!.comments[0]!.body));
 });
