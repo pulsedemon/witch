@@ -1024,7 +1024,8 @@ class ClaudeSession implements AgentSession {
 
     const turn = this.turn;
 
-    if (this.messageLifecycle && turn && message.session_id === this.info.id) {
+    // Claude Code acknowledges a launch's first prompt before init advertises the capability
+    if (turn && message.session_id === this.info.id) {
       const input = turn.inputs.get(message.command_uuid);
       const state = message.state;
 

@@ -32,7 +32,12 @@ const mcpServers = () =>
 
 const lines = readline.createInterface({ input: process.stdin });
 const send = (message) => process.stdout.write(JSON.stringify(message) + '\n');
-const session_id = randomUUID();
+
+// Claude Code echoes the launch's session id
+const session_id =
+  process.argv
+    .find((arg) => arg.startsWith('--session-id='))
+    ?.slice('--session-id='.length) ?? randomUUID();
 
 const nativeVersion = JSON.parse(
   readFileSync(new URL('./native/manifest.json', import.meta.url), 'utf8'),
@@ -864,7 +869,7 @@ for await (const line of lines) {
       run.lastPrompt = 'reporting familiar';
 
     // Claude Code starts a pushed input before init advertises lifecycle acknowledgements
-    if (mode === 'spell-user')
+    if (mode === 'spell-user' || mode === 'background')
       for (const state of ['queued', 'started'])
         send({
           type: 'command_lifecycle',
