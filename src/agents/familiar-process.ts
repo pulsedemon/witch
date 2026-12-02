@@ -4,6 +4,7 @@ import { errorMessage } from '../errors.js';
 import {
   processArguments,
   ps,
+  runs,
   runsBefore,
   settleBefore,
   terminateBefore,
@@ -84,12 +85,14 @@ export async function inspectFamiliarProcesses(
   reported: ReportedProcesses,
   prefix: string,
 ): Promise<FamiliarProcesses> {
-  const deadline = Date.now() + inspectionMs;
-  const timeout = () => Math.max(1, deadline - Date.now());
+  const deadline = performance.now() + inspectionMs;
+  const timeout = () => Math.max(1, Math.ceil(deadline - performance.now()));
 
   const within = async <T>(work: () => Promise<T>): Promise<T> => {
     const result =
-      Date.now() < deadline ? await settleBefore(work(), deadline) : undefined;
+      performance.now() < deadline
+        ? await settleBefore(work(), deadline)
+        : undefined;
 
     if (result === undefined)
       throw new Error('The familiar process inspection timed out.');
@@ -133,7 +136,7 @@ export async function inspectFamiliarProcesses(
   const identity = { pid: reported.wrapper, started: wrapper.started };
 
   // a pid reused between the two reads would pair one process's arguments with another's identity
-  if (!(await within(() => runsBefore(identity, deadline))))
+  if (!(await within(() => runs(identity, { timeout: timeout() }))))
     throw new Error('The reported wrapper exited during its inspection.');
 
   return {
@@ -151,7 +154,7 @@ export async function stopOrphan(
   processes: FamiliarProcesses,
   closing: () => boolean,
 ): Promise<string | undefined> {
-  const deadline = Date.now() + inspectionMs;
+  const deadline = performance.now() + inspectionMs;
 
   const unanswered =
     'its process lookup did not answer before the 5 s cleanup deadline';

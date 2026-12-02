@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { ProcessIdentity } from '../../src/core/state.js';
@@ -172,52 +172,62 @@ test('a left process that refuses to stop still lets the others stop, then fails
     "console.log('ready'); setTimeout(() => {}, 60_000);",
   );
 
+  const identities = {
+    process: await identifyProcess(stubborn.pid!),
+    usageProcess: await identifyProcess(usage.pid!),
+  };
+
+  // a wall clock that keeps stepping back must not stretch the 5 s wait
+  const now = Date.now();
+  let steps = 0;
+
+  const clock = vi
+    .spyOn(Date, 'now')
+    .mockImplementation(() => now - ++steps * 1000);
+
   try {
     const exited = once(usage, 'exit');
 
     await assert.rejects(
-      stopLeftProcesses({
-        process: await identifyProcess(stubborn.pid!),
-        usageProcess: await identifyProcess(usage.pid!),
-      }),
+      within(stopLeftProcesses(identities), 8000, 'the bounded stop'),
       /has not stopped/,
     );
 
+    clock.mockRestore();
     await within(exited, 1000, 'the usage process stopping');
   } finally {
+    clock.mockRestore();
     stubborn.kill('SIGKILL');
     usage.kill('SIGKILL');
   }
 });
 
-test('a stop that finds its process already gone counts as stopped, and one it may not signal rejects', async () => {
-  const gone = spawn('/bin/sleep', ['30']);
-  const closed = once(gone, 'close');
-  await once(gone, 'spawn');
-  const identity = (await identifyProcess(gone.pid!))!;
-  gone.kill('SIGKILL');
-  await closed;
-  assert.equal(await terminateBefore(identity, Date.now() + 1000), true);
+test('a stop counts a process gone before its signal as stopped, and rejects one it may not signal', async () => {
+  const identity = { pid: 2 ** 22, started: 'never read' };
+  const kill = vi.spyOn(process, 'kill');
 
-  const { stdout } = await promisify(execFile)('/bin/ps', [
-    '-o',
-    'uid=',
-    '-p',
-    '1',
-  ]);
+  try {
+    for (const code of ['ESRCH', 'EPERM'])
+      kill.mockImplementationOnce(() => {
+        throw Object.assign(new Error(code), { code });
+      });
 
-  // only an unprivileged run against a root-owned pid 1 is sure to be refused rather than delivered
-  if (process.getuid!() === 0 || stdout.trim() !== '0') return;
+    assert.equal(
+      await terminateBefore(identity, performance.now() + 1000),
+      true,
+    );
 
-  await assert.rejects(
-    terminateBefore((await identifyProcess(1))!, Date.now() + 1000),
-    { code: 'EPERM' },
-  );
+    await assert.rejects(terminateBefore(identity, performance.now() + 1000), {
+      code: 'EPERM',
+    });
+  } finally {
+    kill.mockRestore();
+  }
 });
 
 test('a lookup or stop that reaches its deadline acts on nothing', async (t) => {
   assert.equal(
-    await settleBefore(Promise.resolve(true), Date.now() - 1),
+    await settleBefore(Promise.resolve(true), performance.now() - 1),
     undefined,
   );
 
@@ -231,7 +241,7 @@ test('a lookup or stop that reaches its deadline acts on nothing', async (t) => 
 
   await once(live, 'spawn');
   const identity = (await identifyProcess(live.pid!))!;
-  assert.equal(await terminateBefore(identity, Date.now() - 1), false);
+  assert.equal(await terminateBefore(identity, performance.now() - 1), false);
   await delay(300);
   assert.ok(await runs(identity));
 });

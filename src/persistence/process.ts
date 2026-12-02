@@ -255,7 +255,7 @@ export async function runs(
   return sameProcess(await identifyProcess(recorded.pid, options), recorded);
 }
 
-/** `work`'s result, or undefined once `deadline` passes first; a late result is dropped. */
+/** `work`'s result, or undefined once `deadline`, a `performance.now()` time, passes first; a late result is dropped. */
 export async function settleBefore<T>(
   work: Promise<T>,
   deadline: number,
@@ -265,17 +265,17 @@ export async function settleBefore<T>(
   const expired = new Promise<undefined>((resolve) => {
     timer = setTimeout(
       () => resolve(undefined),
-      Math.max(0, deadline - Date.now()),
+      Math.max(0, deadline - performance.now()),
     );
   });
 
   try {
     const result = await Promise.race([work, expired]);
 
-    return Date.now() < deadline ? result : undefined;
+    return performance.now() < deadline ? result : undefined;
   } catch (error) {
     // a lookup killed by its own timeout at the deadline is the deadline passing, not a failure
-    if (Date.now() >= deadline) return undefined;
+    if (performance.now() >= deadline) return undefined;
 
     throw error;
   } finally {
@@ -288,11 +288,11 @@ export function runsBefore(
   recorded: ProcessIdentity,
   deadline: number,
 ): Promise<boolean | undefined> {
-  const left = deadline - Date.now();
+  const left = deadline - performance.now();
 
   if (left <= 0) return Promise.resolve(undefined);
 
-  return settleBefore(runs(recorded, { timeout: left }), deadline);
+  return settleBefore(runs(recorded, { timeout: Math.ceil(left) }), deadline);
 }
 
 /** true once the recorded process has exited, false when `deadline` passes first. */
@@ -301,7 +301,7 @@ async function exitsBefore(
   deadline: number,
 ): Promise<boolean> {
   for (;;) {
-    const left = deadline - Date.now();
+    const left = deadline - performance.now();
 
     if (left <= 0) return false;
 
@@ -314,13 +314,16 @@ async function exitsBefore(
   }
 }
 
-/** sends SIGTERM and waits for the exit: true once the process ended, false when `deadline` passes first. */
+/**
+ * sends SIGTERM and waits for the exit: true once the process ended, false when `deadline` passes before Witch sees it end.
+ * the caller confirms `recorded` still runs just before, since this signals its pid without another identity read.
+ */
 export async function terminateBefore(
   recorded: ProcessIdentity,
   deadline: number,
 ): Promise<boolean> {
   // past the deadline the identity read is stale, and its pid may already be another process's
-  if (Date.now() >= deadline) return false;
+  if (performance.now() >= deadline) return false;
 
   try {
     process.kill(recorded.pid, 'SIGTERM');
@@ -335,7 +338,7 @@ export async function terminateBefore(
 
 /** waits up to 5 s for the recorded process to exit, and throws if it hasn't. */
 async function ends(recorded: ProcessIdentity, what: string): Promise<void> {
-  if (await exitsBefore(recorded, Date.now() + 5000)) return;
+  if (await exitsBefore(recorded, performance.now() + 5000)) return;
 
   throw new Error(
     `The previous ${what} (${recorded.pid}) has not stopped. Stop it before restarting Witch.`,

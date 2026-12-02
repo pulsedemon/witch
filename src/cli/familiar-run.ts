@@ -107,8 +107,9 @@ export class FamiliarReports {
 }
 
 /**
- * waits up to `controlWindow`, or the caller's `deadline`, on one request, publishing another only after a failure that isn't
- * a timeout, then throws the last failure. a `signal` abandons it without further mailbox work besides cleanup.
+ * polls one request until `controlWindow`, or the caller's `deadline`, publishing another only after a failure that isn't a
+ * timeout, then throws the last failure. a stalled file operation can hold it past that cutoff; a `signal` abandons it
+ * without further mailbox work besides cleanup.
  */
 export async function callFamiliar(
   binding: ControlBinding,

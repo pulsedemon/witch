@@ -127,11 +127,8 @@ setInterval(() => {}, 1000);
     [Symbol.asyncDispose]: async () => {
       launched.kill('SIGKILL');
 
-      try {
-        process.kill(reported.child, 'SIGKILL');
-      } catch {
-        // already gone
-      }
+      // the test may already have stopped it, freeing its pid for reuse
+      if (await runs(child)) process.kill(reported.child, 'SIGKILL');
     },
   };
 }

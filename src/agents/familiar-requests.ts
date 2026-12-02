@@ -154,7 +154,6 @@ export class FamiliarRun {
     result?: { processes: FamiliarProcesses } | { error: string };
   };
   private accepted?: FamiliarProcesses;
-  private carrierSettled = false;
 
   /**
    * `processes` lets a Claude wrapper report its native child: the session's familiar prefix and whether it is closing. a
@@ -364,13 +363,10 @@ export class FamiliarRun {
   }
 
   /**
-   * the carrying command's first settlement outside shutdown. a later call does nothing, and a wrapper still running keeps
-   * its own cleanup, so Witch stops the accepted child only when that first settlement finds the wrapper gone.
+   * the carrying command's settlement, which each adapter reports once per command. a wrapper still running keeps its own
+   * cleanup, so Witch stops the accepted child only when the wrapper is gone.
    */
   carrierCompleted(): void {
-    if (this.carrierSettled) return;
-
-    this.carrierSettled = true;
     const { accepted, processes } = this;
 
     if (!accepted || !processes || processes.closing()) return;

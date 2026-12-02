@@ -246,7 +246,7 @@ export class ClaudeCommands {
     });
   }
 
-  /** `carrier` marks a native record settling the command, which replacement and stop are not. */
+  /** `carrier` marks the command's own settlement: a native record, or a dropped plan review's exit wait running out. */
   private end(
     entry: Command,
     status: Exclude<TaskStatus, 'running'>,
