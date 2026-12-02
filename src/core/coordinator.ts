@@ -101,7 +101,7 @@ export class Coordinator {
   /** a native run that started with no turn open while idle: whether the worktree was clean at its start, and whether a stop was asked since. */
   private noTurnRun?: { clean: Promise<boolean>; stopped: boolean };
   /** a no-turn run's save, set before it takes the phase and cleared once it settles, so a waiting memory request can tell its admission from other work. */
-  private runSave?: { operation: number };
+  private runSave?: { operation: number; halts: number };
   /** the native start count when a no-turn run's save last began, so a waiting memory request can tell the latest run ended without reaching its save. */
   private savedStart = 0;
   private closed = false;
@@ -1214,10 +1214,13 @@ export class Coordinator {
     if (this.snapshot.pendingMemory)
       throw new Refusal('Another memory edit or restore is already waiting');
 
-    if (!this.runSave && !running()) return this.operate('editing', operation);
+    // closing or a restart-required error takes the phase from a save in flight, so neither waits
+    const saving = !!this.runSave && this.snapshot.phase === 'running';
+
+    if (!saving && !running()) return this.operate('editing', operation);
 
     const { stops } = this;
-    const halts = this.delivery.haltCount;
+    let halts = this.delivery.haltCount;
     let { operations } = this;
     let admitted: Promise<void>;
     // published before the hold's own publish, so a listener can't add a second request
@@ -1229,9 +1232,11 @@ export class Coordinator {
       for (;;) {
         const save = this.runSave;
 
-        // the run's save is the one admission the wait expects
-        if (save && save.operation <= operations + 1)
+        // the run's save is the one admission the wait expects, and a halt it raises counts even from before the request
+        if (save && save.operation <= operations + 1) {
           operations = Math.max(operations, save.operation);
+          halts = Math.min(halts, save.halts);
+        }
 
         if (
           // close stops through interrupt, so it counts here too
@@ -1239,8 +1244,9 @@ export class Coordinator {
           // a conversation switch is an operation too
           this.operations !== operations ||
           this.delivery.haltCount !== halts ||
-          // admitting the edit would cancel a model choice waiting for the same idle
-          this.snapshot.pendingModel
+          // admitting the edit would cancel a model choice or compaction waiting for the same idle
+          this.snapshot.pendingModel ||
+          this.compaction.pending
         )
           throw new Refusal(`Memory ${pending.action} canceled`);
 
@@ -1250,6 +1256,10 @@ export class Coordinator {
             throw new Refusal(
               `Memory ${pending.action} canceled: the agent's run ended without saving its notes`,
             );
+
+          // a save that ended in recovery or an error leaves that on screen
+          if (this.snapshot.phase !== 'idle')
+            throw new Refusal(`Memory ${pending.action} canceled`);
 
           break;
         }
@@ -1378,7 +1388,12 @@ export class Coordinator {
 
     const agent = this.current().agent;
     const starts = this.nativeStarts;
-    const save = { operation: this.operations + 1 };
+
+    const save = {
+      operation: this.operations + 1,
+      halts: this.delivery.haltCount,
+    };
+
     this.runSave = save;
     this.savedStart = starts;
 
