@@ -1164,7 +1164,7 @@ test("a memory edit requested after a run's save failed keeps the save's error",
   const opened: string[] = [];
   const f = await idleClaude(context, async (file) => void opened.push(file));
   const status = Workspace.prototype.status;
-  const reached = Promise.withResolvers<void>();
+  const read = Promise.withResolvers<void>();
   const released = Promise.withResolvers<void>();
   context.onTestFinished(() => released.resolve());
 
@@ -1179,14 +1179,14 @@ test("a memory edit requested after a run's save failed keeps the save's error",
   vi.spyOn(f.workspace, 'status').mockImplementationOnce(async function (
     this: Workspace,
   ) {
-    reached.resolve();
+    read.resolve();
     await released.promise;
 
     return status.call(this);
   });
 
   await f.emit(result('Saved.'), state('idle'));
-  await f.reached(() => reached.promise);
+  await f.reached(() => read.promise);
   assert.match(f.coordinator.snapshot.error ?? '', /index\.lock exists/);
 
   const canceled = assert.rejects(
