@@ -92,7 +92,16 @@ async function idleClaude({ signal, onTestFinished }: TestContext) {
   onTestFinished(() => coordinator.close());
   await coordinator.initialize(project);
   await coordinator.selectModel({ agent: 'claude', id: 'claude-fable-5-2' });
-  // setup can replace a Claude that failed to start, so the barrier watches the session that survived it
+  const initial = coordinator.send('Start the brew');
+
+  await eventually('initial native result', () =>
+    events.some(
+      (event) =>
+        event.type === 'skills' && event.skills[0]?.name === 'result-1',
+    ),
+  );
+
+  // setup or the first turn can replace a Claude that exited, so the barrier watches the session that answered
   const child = source.children.at(-1)!;
 
   const barrier = frameWriter(
@@ -118,15 +127,6 @@ async function idleClaude({ signal, onTestFinished }: TestContext) {
   );
 
   const emit = (...frames: object[]) => reached(() => barrier(...frames));
-  const initial = coordinator.send('Start the brew');
-
-  await eventually('initial native result', () =>
-    events.some(
-      (event) =>
-        event.type === 'skills' && event.skills[0]?.name === 'result-1',
-    ),
-  );
-
   await emit(state('idle'));
   await initial;
 
@@ -553,6 +553,7 @@ test('an error reported while a held prompt is still being admitted keeps it fro
   await new Promise((resolve) => setTimeout(resolve, 200));
   assert.equal((await f.inputs()).length, 1);
   assert.equal(f.coordinator.snapshot.error, 'Reported during admission');
+  assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
 });
 
 test('an error that replaces an earlier one keeps a held prompt from replaying', async (context) => {
