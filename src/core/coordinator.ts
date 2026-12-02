@@ -981,6 +981,10 @@ export class Coordinator {
       );
 
       await this.beginActivity('memory-edit');
+
+      // a stop can reach a restore admitted after its pending row last rendered
+      if (this.cancelled) return;
+
       await this.workspace!.restore(path, revision);
       delete this.current().activity;
       await this.save();
