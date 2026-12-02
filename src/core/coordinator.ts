@@ -1201,7 +1201,7 @@ export class Coordinator {
     });
   }
 
-  /** admits a memory edit or restore after a native run the agent started on its own and its notes' save, so those notes commit as the agent's; a stop, close, report or other operation meanwhile cancels it. */
+  /** admits a memory edit or restore after a native run the agent started on its own and its notes' save, so those notes commit as the agent's; a stop, close, halt or other operation meanwhile cancels it. */
   private async afterOwnRun(
     pending: NonNullable<Snapshot['pendingMemory']>,
     operation: () => Promise<void>,
@@ -1215,8 +1215,7 @@ export class Coordinator {
       throw new Refusal('Another memory edit or restore is already waiting');
 
     const { record, stops } = this;
-    const { error } = this.snapshot;
-    const failed = this.turnFailed;
+    const halts = this.delivery.haltCount;
     let { operations } = this;
     let admitted: Promise<void>;
     // a prompt the run held would otherwise take the phase as its save ends
@@ -1239,8 +1238,7 @@ export class Coordinator {
           this.closed ||
           this.record !== record ||
           this.operations !== operations ||
-          this.snapshot.error !== error ||
-          this.turnFailed !== failed
+          this.delivery.haltCount !== halts
         )
           throw new Refusal(`Memory ${pending.action} canceled`);
 

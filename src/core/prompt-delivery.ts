@@ -137,6 +137,11 @@ export class PromptDelivery {
     return (!!snapshot.nativeRunning || !!this.deferred) && !this.host.halted();
   }
 
+  /** halts raised so far, so work waiting across one can tell it was halted. */
+  get haltCount(): number {
+    return this.halts;
+  }
+
   /** a turn failed, a switch found nowhere to go or an error was reported, so a submission a native run held goes back to the composer. */
   haltRaised(reported = false): void {
     this.halts++;
