@@ -158,8 +158,8 @@ export class PromptDelivery {
     this.defer(undefined);
   }
 
-  /** replays the wake the run deferred, once any delivery hold releases. an operation that took the phase as it ended, such as the run's own save, wakes delivery itself. */
-  nativeRunEnded(): void {
+  /** replays the wake a native run deferred, once the run has ended and no delivery hold remains. an operation that took the phase meanwhile, such as the run's own save, wakes delivery itself. */
+  replayDeferred(): void {
     const deferred = this.deferred;
 
     if (!deferred) return;
@@ -174,8 +174,13 @@ export class PromptDelivery {
     if (this.deliveryHeld) return;
 
     const replay = () => {
-      // a hold taken while a drain unwound replays it on release
-      if (this.deferred !== deferred || this.deliveryHeld) return;
+      // a hold taken while a drain unwound replays it on release, and a newer run at its own end
+      if (
+        this.deferred !== deferred ||
+        this.deliveryHeld ||
+        this.holdsForNativeRun()
+      )
+        return;
 
       this.defer(undefined);
 
@@ -344,7 +349,7 @@ export class PromptDelivery {
       this.host.publish({});
 
       if (this.deferred && !this.deliveryHeld && !this.holdsForNativeRun())
-        this.nativeRunEnded();
+        this.replayDeferred();
       else this.drainAfter(true);
     };
   }
