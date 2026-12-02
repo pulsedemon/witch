@@ -531,7 +531,8 @@ test('an interrupt leaves a prompt a run held for the next submission', async (c
   assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
   assert.equal((await f.inputs()).length, 1);
   void f.coordinator.send('Again');
-  await f.delivered(2, /During the run/);
+  // the held prompt rides with the next submission, a line each
+  await f.delivered(2, /During the run\nAgain$/);
 });
 
 test('a prompt held by a run whose process exits runs once on a new Claude session', async (context) => {
@@ -607,7 +608,8 @@ test('an interrupt while a held prompt is still being admitted leaves it for the
   assert.equal((await f.inputs()).length, 1);
   assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
   void f.coordinator.send('Again');
-  await f.delivered(2, /During the run/);
+  // the held prompt rides with the next submission, a line each
+  await f.delivered(2, /During the run\nAgain$/);
 });
 
 test('an error reported before a held prompt finishes admission keeps it queued when the run ends first', async (context) => {
