@@ -919,6 +919,73 @@ test('the result schema and instruction keep source bodies out of native input',
   assert.ok(!prompt.includes(f.source.threads[0]!.comments[0]!.body));
 });
 
+test('the instruction hands undone finding work to issues and resolves only settled threads', () => {
+  const prompt = reviewInstruction(fixture().batch);
+
+  for (const direction of [
+    /When a declined, acknowledged or partly fixed finding names concrete remaining work outside this pull request, hand it to an issue/,
+    /search open and closed issues before creating one/,
+    /File it in the pull request's repository, or in pulsedemon\/witch [^.]*defect of Witch itself\./,
+    /Comment the remaining work on a reused issue that doesn't already record it\./,
+    /needs no separate user confirmation/,
+    /Link every issue in the reply and record them as the disposition's issues/,
+    /Resolve a thread only when every finding in it was fixed, already addressed or handed to issues[^.]*before writing the result file, using GitHub's resolveReviewThread mutation/,
+    /Just before resolving, re-read the thread[^.]*leave it open if a finding isn't among those posts/,
+    /reopen it with unresolveReviewThread/,
+    /can't be completed or confirmed, record the finding blocked naming the failed step, leave its thread open/,
+    /only create or comment on these issues and resolve or reopen these threads/,
+  ])
+    assert.match(prompt, direction);
+});
+
+test.each(['fixed', 'declined', 'acknowledged'] as const)(
+  'the %s disposition keeps the issues it hands work to',
+  (disposition) => {
+    const f = fixture();
+
+    const issues = [
+      'https://github.com/team/project/issues/12',
+      'https://github.com/pulsedemon/witch/issues/345',
+    ];
+
+    const entry = {
+      ...f.batch.items[1]!,
+      disposition,
+      reply: f.response.url,
+      ...(disposition === 'fixed' ? { commit: f.commit } : { reason: 'later' }),
+    };
+
+    const parse = (value: unknown) =>
+      reviewResultSchema.safeParse({
+        batch: f.batch.id,
+        items: [{ ...entry, issues: value }],
+      });
+
+    assert.deepEqual(parse(issues).data?.items[0], { ...entry, issues });
+
+    for (const refused of [
+      [],
+      ['https://github.com/team/project/pull/12'],
+      [`https://github.com/team/project/commit/${f.commit}`],
+    ])
+      assert.equal(parse(refused).success, false);
+
+    const saved = feedbackStateSchema.parse({
+      ...f.state,
+      items: f.state.items.map((item) =>
+        item.id === entry.id
+          ? { ...item, receipts: [{ ...entry, issues }] }
+          : item,
+      ),
+    });
+
+    assert.deepEqual(
+      saved.items.find(({ id }) => id === entry.id)?.receipts[0],
+      { ...entry, issues },
+    );
+  },
+);
+
 for (const disposition of ['handled', 'blocked']) {
   test(`temporarily absent review bodies preserve their ${disposition} receipts`, async () => {
     const f = fixture();
