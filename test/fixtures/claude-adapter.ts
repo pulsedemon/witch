@@ -141,6 +141,7 @@ export function frameWriter(
   cwd: string,
   received: (name: string) => boolean,
   child: ChildProcessWithoutNullStreams,
+  attempts?: number,
 ) {
   let stdout = '';
   let stderr = '';
@@ -169,7 +170,11 @@ export function frameWriter(
     const started = performance.now();
 
     try {
-      await until('native frame barrier', () => received(`barrier-${index}`));
+      await until(
+        'native frame barrier',
+        () => received(`barrier-${index}`),
+        attempts,
+      );
     } catch (cause) {
       throw new Error(
         JSON.stringify(

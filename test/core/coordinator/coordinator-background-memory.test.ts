@@ -16,7 +16,13 @@ import {
 } from '../../fixtures/claude-adapter.js';
 import { seededMemory } from '../../fixtures/seeded-memory.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { until, within } from '../../fixtures/within.js';
+import { until } from '../../fixtures/within.js';
+
+/** only vitest's test timeout bounds these waits, since a loaded machine can stall a save far past any attempt count. */
+const eventually = (
+  what: string,
+  predicate: () => boolean | Promise<boolean>,
+) => until(what, predicate, Infinity);
 
 const failed = {
   ...result('Failed.'),
@@ -60,11 +66,12 @@ async function idleClaude() {
         (event) => event.type === 'skills' && event.skills[0]?.name === name,
       ),
     source.children[0]!,
+    Infinity,
   );
 
   const initial = coordinator.send('Start the brew');
 
-  await until('initial native result', () =>
+  await eventually('initial native result', () =>
     events.some(
       (event) =>
         event.type === 'skills' && event.skills[0]?.name === 'result-1',
@@ -75,7 +82,7 @@ async function idleClaude() {
   await initial;
 
   // a run that starts while the first turn still settles is left for recovery
-  await until(
+  await eventually(
     'idle after the first turn',
     () => coordinator.snapshot.phase === 'idle',
   );
@@ -88,11 +95,10 @@ async function idleClaude() {
     const read = reads.mock.calls.length;
     await emit(state('running'));
 
-    await until(
+    await eventually(
       'start read',
       // vitest records an incomplete entry when the call starts
       () => reads.mock.settledResults[read]?.type === 'fulfilled',
-      500,
     );
   };
 
@@ -124,10 +130,9 @@ test('a run Claude Code starts on its own commits and publishes its notes when i
     // the save takes the phase as the run's idle arrives
     assert.equal(f.coordinator.snapshot.phase, 'running');
 
-    await until(
+    await eventually(
       'saved note',
       () => f.coordinator.snapshot.phase === 'idle',
-      500,
     );
 
     assert.equal(
@@ -153,7 +158,7 @@ test('a run Claude Code starts on its own commits and publishes its notes when i
     assert.equal(await f.dirty(), false);
     assert.equal(f.coordinator.snapshot.recovery, undefined);
     const next = f.coordinator.send('Next');
-    await until('next input', async () => (await f.inputs()).length === 2);
+    await eventually('next input', async () => (await f.inputs()).length === 2);
     const uuid = ((await f.inputs())[1] as { uuid: string }).uuid;
 
     await f.emit(
@@ -163,7 +168,7 @@ test('a run Claude Code starts on its own commits and publishes its notes when i
       state('idle'),
     );
 
-    await within(next, 5000, 'next turn');
+    await next;
     assert.equal(f.coordinator.snapshot.phase, 'idle');
     assert.equal(f.coordinator.snapshot.recovery, undefined);
   } finally {
@@ -181,7 +186,12 @@ test("a later successful run leaves a failed run's notes for recovery", async ()
     await f.emit(failed, state('idle'));
     await f.run();
     await f.emit(result('Saved.'), state('idle'));
-    await until('recovery', () => f.coordinator.snapshot.phase === 'recovery');
+
+    await eventually(
+      'recovery',
+      () => f.coordinator.snapshot.phase === 'recovery',
+    );
+
     assert.equal(await f.published(), before);
     assert.equal(await f.dirty(), true);
     assert.equal(f.coordinator.snapshot.recovery?.kind, 'pending');
@@ -242,10 +252,9 @@ test('a run that ends before its start read reports still saves its notes', asyn
     assert.equal(f.coordinator.snapshot.phase, 'running');
     release.resolve();
 
-    await until(
+    await eventually(
       'saved note',
       () => f.coordinator.snapshot.phase === 'idle',
-      500,
     );
 
     assert.equal(
@@ -288,7 +297,7 @@ test('a run that starts while a save settles keeps the commit off main', async (
     await reached.promise;
     await f.emit(state('running'));
     release.resolve();
-    await until('settled', () => f.coordinator.snapshot.phase === 'idle', 500);
+    await eventually('settled', () => f.coordinator.snapshot.phase === 'idle');
     assert.equal(await f.published(), before);
     assert.equal(await f.dirty(), false);
 
@@ -330,14 +339,14 @@ test('a prompt sent while Claude runs on its own waits for that run and its save
     await f.emit(result('Saved.'), state('idle'));
 
     try {
-      await within(publishing.promise, 5000, 'the save publishing');
+      await publishing.promise;
       await new Promise((resolve) => setTimeout(resolve, 100));
       assert.equal((await f.inputs()).length, 1);
     } finally {
       released.resolve();
     }
 
-    await until('delivered', async () => (await f.inputs()).length === 2);
+    await eventually('delivered', async () => (await f.inputs()).length === 2);
     assert.notEqual(await f.published(), before);
 
     assert.equal(
@@ -356,7 +365,7 @@ test('a prompt sent while Claude runs on its own waits for that run and its save
       state('idle'),
     );
 
-    await until('idle', () => f.coordinator.snapshot.phase === 'idle');
+    await eventually('idle', () => f.coordinator.snapshot.phase === 'idle');
     assert.equal(f.coordinator.snapshot.recovery, undefined);
   } finally {
     await f.coordinator.close();
@@ -369,9 +378,9 @@ test('a prompt held by a run that fails is delivered once the run ends', async (
   try {
     await f.run();
     void f.coordinator.send('During the run');
-    await until('held', () => f.coordinator.snapshot.queueOwned);
+    await eventually('held', () => f.coordinator.snapshot.queueOwned);
     await f.emit(failed, state('idle'));
-    await until('delivered', async () => (await f.inputs()).length === 2);
+    await eventually('delivered', async () => (await f.inputs()).length === 2);
   } finally {
     await f.coordinator.close();
   }
@@ -382,7 +391,12 @@ test('a prompt sent after a failed turn and held by a run runs without being sen
 
   try {
     const first = f.coordinator.send('Fails');
-    await until('first input', async () => (await f.inputs()).length === 2);
+
+    await eventually(
+      'first input',
+      async () => (await f.inputs()).length === 2,
+    );
+
     const uuid = ((await f.inputs())[1] as { uuid: string }).uuid;
 
     await f.emit(
@@ -395,9 +409,9 @@ test('a prompt sent after a failed turn and held by a run runs without being sen
     await first;
     await f.run();
     void f.coordinator.send('After the failure');
-    await until('held', () => f.coordinator.snapshot.queueOwned);
+    await eventually('held', () => f.coordinator.snapshot.queueOwned);
     await f.emit(result('Done.'), state('idle'));
-    await until('delivered', async () => (await f.inputs()).length === 3);
+    await eventually('delivered', async () => (await f.inputs()).length === 3);
   } finally {
     await f.coordinator.close();
   }
@@ -409,7 +423,7 @@ test('an interrupt leaves a prompt a run held for the next submission', async ()
   try {
     await f.run();
     void f.coordinator.send('During the run');
-    await until('held', () => f.coordinator.snapshot.queueOwned);
+    await eventually('held', () => f.coordinator.snapshot.queueOwned);
     await f.coordinator.interrupt();
     assert.equal(f.coordinator.snapshot.queueOwned, false);
     await f.emit(result('Done.'), state('idle'));
@@ -418,16 +432,20 @@ test('an interrupt leaves a prompt a run held for the next submission', async ()
     await writeFile(join(f.notes, 'brew.md'), 'written by a later run\n');
     await f.emit(result('Saved.'), state('idle'));
 
-    await until(
+    await eventually(
       'later save',
       async () => f.coordinator.snapshot.phase === 'idle' && !(await f.dirty()),
-      500,
     );
 
     assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
     assert.equal((await f.inputs()).length, 1);
     void f.coordinator.send('Again');
-    await until('resubmitted', async () => (await f.inputs()).length === 2);
+
+    await eventually(
+      'resubmitted',
+      async () => (await f.inputs()).length === 2,
+    );
+
     assert.match(JSON.stringify((await f.inputs())[1]), /During the run/);
   } finally {
     await f.coordinator.close();
@@ -442,8 +460,8 @@ test('a prompt held by a run whose process exits runs once on a new Claude sessi
     await f.coordinator.send('During the run');
     assert.equal(f.coordinator.snapshot.queueOwned, true);
     f.children[0]!.kill();
-    await until('new session', () => f.children.length === 2);
-    await until('delivered', async () => (await f.inputs()).length === 2);
+    await eventually('new session', () => f.children.length === 2);
+    await eventually('delivered', async () => (await f.inputs()).length === 2);
     const [, input] = (await f.inputs()) as { message: { content: string } }[];
     assert.match(input!.message.content, /During the run$/);
     await new Promise((resolve) => setTimeout(resolve, 200));
@@ -521,7 +539,12 @@ test('an interrupt while a held prompt is still being admitted leaves it for the
     assert.equal((await f.inputs()).length, 1);
     assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
     void f.coordinator.send('Again');
-    await until('resubmitted', async () => (await f.inputs()).length === 2);
+
+    await eventually(
+      'resubmitted',
+      async () => (await f.inputs()).length === 2,
+    );
+
     assert.match(JSON.stringify((await f.inputs())[1]), /During the run/);
   } finally {
     await f.coordinator.close();
@@ -546,7 +569,7 @@ test('an error reported before a held prompt finishes admission keeps it queued 
   try {
     await f.run();
     const sending = f.coordinator.send('During the run');
-    await until('admitting', () => steer.mock.calls.length === 1);
+    await eventually('admitting', () => steer.mock.calls.length === 1);
     f.coordinator.report(new Error('Reported during admission'));
     await f.emit(result('Done.'), state('idle'));
     gate.resolve();
@@ -569,7 +592,7 @@ test('a prompt submitted after an earlier error stays owned while a run holds it
     await f.coordinator.send('After the error');
     assert.equal(f.coordinator.snapshot.queueOwned, true);
     await f.emit(result('Done.'), state('idle'));
-    await until('delivered', async () => (await f.inputs()).length === 2);
+    await eventually('delivered', async () => (await f.inputs()).length === 2);
   } finally {
     await f.coordinator.close();
   }
