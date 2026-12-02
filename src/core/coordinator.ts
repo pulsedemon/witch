@@ -102,7 +102,7 @@ export class Coordinator {
   private noTurnRun?: { clean: Promise<boolean>; stopped: boolean };
   /** a no-turn run's save, set before it takes the phase and cleared once it settles, so a waiting memory request can tell its admission from other work. */
   private runSave?: { operation: number };
-  /** the native start count when a no-turn run's save last began, so a waiting memory request can tell the latest run left its notes unsaved. */
+  /** the native start count when a no-turn run's save last began, so a waiting memory request can tell the latest run ended without reaching its save. */
   private savedStart = 0;
   private closed = false;
   /** a model change accepted during a turn can outlive it. */
@@ -1216,13 +1216,14 @@ export class Coordinator {
 
     if (!this.runSave && !running()) return this.operate('editing', operation);
 
-    const { record, stops } = this;
+    const { stops } = this;
     const halts = this.delivery.haltCount;
     let { operations } = this;
     let admitted: Promise<void>;
+    // published before the hold's own publish, so a listener can't add a second request
+    this.publish({ pendingMemory: pending });
     // a prompt the run held would otherwise take the phase as its save ends
     const release = this.holdPromptDelivery();
-    this.publish({ pendingMemory: pending });
 
     try {
       for (;;) {
@@ -1235,7 +1236,7 @@ export class Coordinator {
         if (
           // close stops through interrupt, so it counts here too
           this.stops !== stops ||
-          this.record !== record ||
+          // a conversation switch is an operation too
           this.operations !== operations ||
           this.delivery.haltCount !== halts ||
           // admitting the edit would cancel a model choice waiting for the same idle
@@ -1244,7 +1245,7 @@ export class Coordinator {
           throw new Refusal(`Memory ${pending.action} canceled`);
 
         if (!save && !running()) {
-          // notes a run left unsaved would send the edit into recovery
+          // a run that never reached its save may have left notes that would send the edit into recovery
           if (this.savedStart !== this.nativeStarts)
             throw new Refusal(
               `Memory ${pending.action} canceled: the agent's run ended without saving its notes`,
