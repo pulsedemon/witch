@@ -380,6 +380,11 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     rule,
+    /A missing result, failed launch or a different digest is not a matching report\./,
+  );
+
+  assert.match(
+    rule,
     /Resolve verified findings about settled decisions by making the decision in the plan/,
   );
 
@@ -415,12 +420,12 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     rule,
-    /every route of your latest routing has a matching completed report for the draft being reviewed, each runtime that routing reports as sitting out has a current report, and every earlier failure was a confirmed usage refusal on a route superseded by that routing/,
+    /every route of your latest routing has a matching completed report for the draft being reviewed, each runtime that routing reports as sitting out has a current report, and every earlier failure in the latest round was a confirmed usage refusal on a route superseded by that routing/,
   );
 
   assert.match(
     rule,
-    /If routing is refused or any other attempt failed, stopped, was interrupted or has no matching report, say the plan's review is incomplete and never call it reviewed/,
+    /If routing is refused or any other attempt in the latest round failed, stopped, was interrupted or has no matching report, say the plan's review is incomplete and never call it reviewed/,
   );
 
   await client.coordinator.send(prompt);
