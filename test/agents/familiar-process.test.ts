@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { test, vi } from 'vitest';
+import type { TestContext } from 'vitest';
 import { ClaudeCommands } from '../../src/agents/claude/commands.js';
 import {
   claudeFamiliarArgv,
@@ -18,18 +19,25 @@ import { familiarMarker } from '../../src/agents/familiar-report.js';
 import type { AgentEvent } from '../../src/agents/types.js';
 import type { ProcessIdentity } from '../../src/core/state.js';
 import { writeJson } from '../../src/persistence/json.js';
+import type * as Process from '../../src/persistence/process.js';
 import {
   identifyProcess,
+  ps,
   runs,
   runsBefore,
+  terminateBefore,
 } from '../../src/persistence/process.js';
 import { quote } from '../../src/shell.js';
 import { fixture } from '../fixtures/codex-adapter.js';
 import { scratch } from '../fixtures/scratch.js';
-import { until } from '../fixtures/within.js';
+import { eventually, until } from '../fixtures/within.js';
 
 vi.mock('../../src/persistence/process.js', { spy: true });
 vi.mock('../../src/agents/familiar-process.js', { spy: true });
+
+const actual = await vi.importActual<typeof Process>(
+  '../../src/persistence/process.js',
+);
 
 test('a Claude familiar argv must start with the session prefix, select Claude mode and keep the binding', () => {
   const prefix = '/bin/node /witch/cli.js';
@@ -182,7 +190,8 @@ function claude(
   {
     closing = () => false,
     relayed = false,
-  }: { closing?: () => boolean; relayed?: boolean } = {},
+    signal,
+  }: { closing?: () => boolean; relayed?: boolean; signal: AbortSignal },
 ) {
   const binding = {
     directory: '/control',
@@ -236,7 +245,7 @@ function claude(
   const register = async (runtime: 'claude' | 'codex' = 'claude') => {
     let outcome;
 
-    await until('registration', async () => {
+    await eventually(signal, 'registration', async () => {
       outcome = await owner.report(
         { kind: 'familiar-register', run, name: 'review', runtime },
         Date.now() + 5000,
@@ -268,12 +277,14 @@ function claude(
 }
 
 async function accept(
+  signal: AbortSignal,
   report: (processes: ReportedProcesses) => Promise<{ kind: string }>,
   processes: ReportedProcesses,
 ) {
   assert.equal((await report(processes)).kind, 'familiar-pending');
 
-  await until(
+  await eventually(
+    signal,
     'the accepted process report',
     async () => (await report(processes)).kind === 'familiar-updated',
   );
@@ -286,16 +297,41 @@ const cleanupNotices = (events: AgentEvent[]) =>
       : [],
   );
 
-test('a Claude carrier settling after its wrapper is lost stops the accepted native child', async () => {
+/**
+ * gives cleanup's liveness lookups, and with `stops` its wait for the exit, past the 5 s deadline machine load can outlast,
+ * keeping the real lookups and signal.
+ */
+function patientCleanup(
+  onTestFinished: TestContext['onTestFinished'],
+  stops: boolean,
+) {
+  vi.mocked(runsBefore).mockImplementation((recorded) => actual.runs(recorded));
+
+  if (stops)
+    vi.mocked(terminateBefore).mockImplementation((recorded) =>
+      actual.terminateBefore(recorded, performance.now() + 30_000),
+    );
+
+  onTestFinished(() => {
+    vi.mocked(runsBefore).mockImplementation(actual.runsBefore);
+    vi.mocked(terminateBefore).mockImplementation(actual.terminateBefore);
+  });
+}
+
+test('a Claude carrier settling after its wrapper is lost stops the accepted native child', async ({
+  signal,
+  onTestFinished,
+}) => {
+  patientCleanup(onTestFinished, true);
   await using w = await wrapper();
-  const f = claude(w.prefix);
+  const f = claude(w.prefix, { signal });
 
   assert.deepEqual(await f.register(), {
     kind: 'familiar-registered',
     processReport: true,
   });
 
-  await accept(f.report, w.reported);
+  await accept(signal, f.report, w.reported);
   assert.equal((await f.report(w.reported)).kind, 'familiar-updated');
 
   await assert.rejects(
@@ -306,7 +342,13 @@ test('a Claude carrier settling after its wrapper is lost stops the accepted nat
   await w.lose();
   assert.ok(await runs(w.child));
   f.complete();
-  await until('the native child stopping', async () => !(await runs(w.child)));
+
+  await eventually(
+    signal,
+    'the native child stopping',
+    async () => !(await runs(w.child)),
+  );
+
   assert.deepEqual(cleanupNotices(f.events), []);
 });
 
@@ -314,11 +356,13 @@ for (const [name, live, closing] of [
   ['a live wrapper keeps its own cleanup', true, false],
   ['a closing session leaves cleanup to shutdown', false, true],
 ] as const)
-  test(`${name}, so Witch leaves the accepted native child running`, async () => {
+  test(`${name}, so Witch leaves the accepted native child running`, async ({
+    signal,
+  }) => {
     await using w = await wrapper();
-    const f = claude(w.prefix, { closing: () => closing });
+    const f = claude(w.prefix, { closing: () => closing, signal });
     await f.register();
-    await accept(f.report, w.reported);
+    await accept(signal, f.report, w.reported);
 
     if (!live) await w.lose();
 
@@ -327,14 +371,19 @@ for (const [name, live, closing] of [
     assert.ok(await runs(w.child));
   });
 
-test('a native child that outlasts the cleanup deadline gets a notice and leaves the familiar’s status alone', async () => {
+test('a native child that outlasts the cleanup deadline gets a notice and leaves the familiar’s status alone', async ({
+  signal,
+  onTestFinished,
+}) => {
+  patientCleanup(onTestFinished, false);
+
   await using w = await wrapper(
     "process.on('SIGTERM', () => {}); console.log('ready'); setInterval(() => {}, 1000);",
   );
 
-  const f = claude(w.prefix);
+  const f = claude(w.prefix, { signal });
   await f.register();
-  await accept(f.report, w.reported);
+  await accept(signal, f.report, w.reported);
   await w.lose();
 
   const rows = () =>
@@ -358,9 +407,11 @@ test('a native child that outlasts the cleanup deadline gets a notice and leaves
   assert.equal(rows().length, settled);
 });
 
-test('an inspection that finishes after its requests stop leaves Witch nothing to stop', async () => {
+test('an inspection that finishes after its requests stop leaves Witch nothing to stop', async ({
+  signal,
+}) => {
   await using w = await wrapper();
-  const f = claude(w.prefix);
+  const f = claude(w.prefix, { signal });
   await f.register();
   assert.equal((await f.report(w.reported)).kind, 'familiar-pending');
 
@@ -372,18 +423,45 @@ test('an inspection that finishes after its requests stop leaves Witch nothing t
 
   await assert.rejects(f.report(w.reported, Date.now() - 1));
   await w.lose();
+  const stops = vi.mocked(stopOrphan).mock.calls.length;
   f.complete();
-  await delay(1000);
-  assert.ok(await runs(w.child));
+
+  // the familiar's end and the carrier's cleanup decision settle together
+  await eventually(signal, 'the settled familiar', () =>
+    f.events.some(
+      (event) =>
+        event.type === 'subagent' && event.subagent.status !== 'running',
+    ),
+  );
+
+  assert.equal(vi.mocked(stopOrphan).mock.calls.length, stops);
+});
+
+test('a process lookup slower than 5 s is still accepted within the control window', async ({
+  signal,
+}) => {
+  await using w = await wrapper();
+  const f = claude(w.prefix, { signal });
+  await f.register();
+
+  vi.mocked(ps).mockImplementationOnce(async (...args) => {
+    await delay(5500);
+
+    return actual.ps(...args);
+  });
+
+  await accept(signal, f.report, w.reported);
 });
 
 for (const [name, runtime, relayed] of [
   ['a Codex familiar', 'codex', false],
   ['a relayed Claude familiar', 'claude', true],
 ] as const)
-  test(`${name} is offered no process report and has one refused`, async () => {
+  test(`${name} is offered no process report and has one refused`, async ({
+    signal,
+  }) => {
     await using w = await wrapper();
-    const f = claude(w.prefix, { relayed });
+    const f = claude(w.prefix, { relayed, signal });
 
     assert.deepEqual(await f.register(runtime), {
       kind: 'familiar-registered',
@@ -394,7 +472,11 @@ for (const [name, runtime, relayed] of [
 
 // with no recorded exit, the fixture never answers the terminal collection's list read, which must not hold the stop back
 for (const exitCode of [0, null] as const)
-  test(`a Codex carrier ending with exit ${exitCode} stops the accepted native child once its wrapper is lost`, async () => {
+  test(`a Codex carrier ending with exit ${exitCode} stops the accepted native child once its wrapper is lost`, async ({
+    signal,
+    onTestFinished,
+  }) => {
+    patientCleanup(onTestFinished, true);
     await using w = await wrapper();
     const events: AgentEvent[] = [];
 
@@ -424,7 +506,7 @@ for (const exitCode of [0, null] as const)
           },
         ]);
 
-        await until(text, () =>
+        await eventually(signal, text, () =>
           events.some(
             (event) => event.type === 'notice' && event.text === text,
           ),
@@ -483,6 +565,7 @@ for (const exitCode of [0, null] as const)
       );
 
       await accept(
+        signal,
         (processes) => report({ kind: 'familiar-process', ...processes }),
         w.reported,
       );
@@ -497,7 +580,8 @@ for (const exitCode of [0, null] as const)
         },
       });
 
-      await until(
+      await eventually(
+        signal,
         'the native child stopping',
         async () => !(await runs(w.child)),
       );

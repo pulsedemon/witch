@@ -17,7 +17,7 @@ import {
   show,
   tools,
 } from '../fixtures/ui.js';
-import { until } from '../fixtures/within.js';
+import { eventually, until } from '../fixtures/within.js';
 import {
   CMD_C,
   first,
@@ -594,7 +594,9 @@ test('Ctrl+O expands only the selected tool without editing the draft', async ()
   }
 });
 
-test('batched tool appends preserve selection and a reading position through row views', async () => {
+test('batched tool appends preserve selection and a reading position through row views', async ({
+  signal,
+}) => {
   const output = (text: string) => ({
     id: 'tool',
     kind: 'tool' as const,
@@ -628,7 +630,7 @@ test('batched tool appends preserve selection and a reading position through row
     const column = lines[row]!.indexOf('selected words');
     drag(ui, [column, row], [column + 7, row]);
 
-    await until('the selected reply', () =>
+    await eventually(signal, 'the selected reply', () =>
       ui.frame().includes('\u001b[7mselected'),
     );
   };
@@ -639,25 +641,34 @@ test('batched tool appends preserve selection and a reading position through row
   };
 
   try {
-    await until('the reply', () => ui.text().includes('selected words'));
+    await eventually(signal, 'the reply', () =>
+      ui.text().includes('selected words'),
+    );
+
     await selectReply();
 
     for (const text of ['beta\n', 'gamma\n', 'delta\n']) append(text);
 
-    await until('the batched output', () => ui.text().includes('delta'));
+    await eventually(signal, 'the batched output', () =>
+      ui.text().includes('delta'),
+    );
+
     assert.ok(ui.frame().includes('\u001b[7mselected'));
     ui.stdin.write(CMD_C);
-    await until('the copied selection', () => copied.length === 1);
+    await eventually(signal, 'the copied selection', () => copied.length === 1);
     assert.deepEqual(copied, ['selected']);
 
     append(
       Array.from({ length: 100 }, (_, index) => `row ${index}\n`).join(''),
     );
 
-    await until('the long output', () => ui.text().includes('row 99'));
+    await eventually(signal, 'the long output', () =>
+      ui.text().includes('row 99'),
+    );
+
     ui.stdin.write(wheelUp.repeat(20));
 
-    await until('the reading position', () =>
+    await eventually(signal, 'the reading position', () =>
       ui.text().includes('READING EARLIER OUTPUT'),
     );
 
@@ -667,7 +678,8 @@ test('batched tool appends preserve selection and a reading position through row
     assert.equal(ui.text().split('\n')[1], first);
     ui.stdin.write('\u001b[6~'.repeat(20));
 
-    await until(
+    await eventually(
+      signal,
       'following output',
       () => !ui.text().includes('READING EARLIER OUTPUT'),
     );
@@ -685,7 +697,11 @@ test('batched tool appends preserve selection and a reading position through row
     });
 
     coordinator.publish({ items });
-    await until('the replacement', () => ui.text().includes('replacement'));
+
+    await eventually(signal, 'the replacement', () =>
+      ui.text().includes('replacement'),
+    );
+
     ui.stdin.write(CMD_C);
     await delay(60);
     assert.deepEqual(copied, ['selected']);

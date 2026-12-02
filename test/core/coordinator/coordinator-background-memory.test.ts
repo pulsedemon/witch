@@ -15,7 +15,7 @@ import {
 } from '../../fixtures/claude-adapter.js';
 import { seededMemory } from '../../fixtures/seeded-memory.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { until } from '../../fixtures/within.js';
+import { eventually as polled } from '../../fixtures/within.js';
 
 const failed = {
   ...result('Failed.'),
@@ -49,22 +49,10 @@ async function idleClaude(
     }
   };
 
-  /** only vitest's test timeout bounds these waits, since a stall of unknown cause can outlast any attempt count. */
   const eventually = (
     what: string,
     predicate: () => boolean | Promise<boolean>,
-  ) =>
-    reached(() =>
-      until(
-        what,
-        () => {
-          signal.throwIfAborted();
-
-          return predicate();
-        },
-        Infinity,
-      ),
-    );
+  ) => reached(() => polled(signal, what, predicate));
 
   const root = await scratch('witch-background-memory-');
   const project = join(root, 'project');

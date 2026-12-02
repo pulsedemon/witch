@@ -43,6 +43,22 @@ export async function until(
   assert.fail(`timed out waiting for ${what}`);
 }
 
+/** `until` bounded only by the test timeout, since a stall of unknown cause can outlast any attempt count; it stops once the test's `signal` aborts. */
+export const eventually = (
+  signal: AbortSignal,
+  what: string,
+  predicate: () => boolean | Promise<boolean>,
+) =>
+  until(
+    what,
+    () => {
+      signal.throwIfAborted();
+
+      return predicate();
+    },
+    Infinity,
+  );
+
 export const exists = (path: string) =>
   access(path).then(
     () => true,

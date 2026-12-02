@@ -24,7 +24,7 @@ import {
 } from './familiar-run.js';
 import type { PlanReview } from './plan-review.js';
 import { interruptibleRead } from '../core/review/review-files.js';
-import { controlWindow } from '../persistence/control.js';
+import { controlWindow } from '../persistence/control-window.js';
 import type { ControlBinding } from '../persistence/control.js';
 import { elapsed } from '../ui/status/elapsed.js';
 
