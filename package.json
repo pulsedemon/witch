@@ -36,7 +36,8 @@
     ],
     "overrides": {
       "@hono/node-server": "^2.1.6",
-      "hono": "^4.13.16"
+      "hono": "^4.13.16",
+      "cross-spawn": "^7.1.0"
     },
     "patchedDependencies": {
       "ink@8.0.0": "patches/ink@8.0.0.patch"
