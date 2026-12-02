@@ -307,7 +307,7 @@ export async function runCase(
 
   const helpers = new Map<string, ProcessIdentity>();
   const familiars: Familiar[] = [];
-  const cleanupErrors: unknown[] = [];
+  const cleanupErrors: string[] = [];
   const unverifiedProcesses: { pid: number; started?: string }[] = [];
   let token = '';
   let codexOptions: string[] = [];
@@ -846,28 +846,43 @@ export async function runCase(
           : 'execution-interrupted-or-barrier-unverified',
     });
   } finally {
-    const deadline = performance.now() + 30_000;
+    const cleanupStart = performance.now();
+    const deadline = cleanupStart + 30_000;
+    const elapsed = () => Math.round(performance.now() - cleanupStart);
+    // a step without `end` was still waiting when the steps were recorded
+    const cleanupSteps: { step: string; start: number; end?: number }[] = [];
 
     const clean = async (
+      step: string,
       action: () => Promise<unknown>,
       identity?: { pid: number; started?: string },
     ) => {
+      const entry: (typeof cleanupSteps)[number] = { step, start: elapsed() };
+      cleanupSteps.push(entry);
+
       try {
         await beforeDeadline(action(), deadline);
       } catch (error) {
-        cleanupErrors.push(String(error));
+        cleanupErrors.push(`${step}: ${String(error)}`);
 
         if (identity) unverifiedProcesses.push(identity);
+      } finally {
+        entry.end = elapsed();
       }
     };
 
-    await clean(async () => {
+    await clean('interrupt', async () => {
       await coordinator?.interrupt({ deadline });
     });
 
-    await clean(async () => {
+    const jobStops = 'job listing and stops';
+
+    await clean(jobStops, async () => {
       if (jobs)
-        for (const job of await jobs.list()) await clean(() => jobs!.stop(job));
+        for (const job of await jobs.list())
+          await clean(`${jobStops}: stop of job ${job.group}`, () =>
+            jobs!.stop(job),
+          );
     });
 
     for (const name of [
@@ -877,7 +892,9 @@ export async function runCase(
       ...familiars.map((familiar) => familiar.tokenHelper),
     ]) {
       for (const suffix of ['.ready.json', '.child.json']) {
-        await clean(async () => {
+        const helperStop = `helper ${name}${suffix} identity read and stop`;
+
+        await clean(helperStop, async () => {
           const identity = await read(name + suffix);
 
           if (
@@ -885,17 +902,22 @@ export async function runCase(
             typeof identity.started === 'string'
           ) {
             const owned = { pid: identity.pid, started: identity.started };
-            await clean(() => stopLeftProcesses({ process: owned }), owned);
+
+            await clean(
+              `${helperStop}: stop of process ${owned.pid}`,
+              () => stopLeftProcesses({ process: owned }),
+              owned,
+            );
           }
         });
       }
     }
 
-    await clean(async () => {
+    await clean('coordinator close', async () => {
       await coordinator?.close();
     });
 
-    await clean(async () => {
+    await clean('coordination close', async () => {
       await coordination?.close();
     });
 
@@ -904,6 +926,7 @@ export async function runCase(
 
     for (const process of processes) {
       await clean(
+        `${process.runtime} process ${process.child.pid}`,
         async () => {
           if (process.identity && (await runs(process.identity)))
             await stopLeftProcesses({ process: process.identity });
@@ -930,15 +953,16 @@ export async function runCase(
       );
     }
 
-    await clean(() => Promise.allSettled(pending));
+    await clean('pending operations', () => Promise.allSettled(pending));
 
-    await clean(async () => {
+    await clean('Codex auth link', async () => {
       const auth = join(directory, 'codex', 'config', 'auth.json');
 
       if ((await unlessGone(lstat(auth)))?.isSymbolicLink()) await unlink(auth);
     });
 
     journal.fact('cleanup-errors', cleanupErrors);
+    journal.fact('cleanup-steps', cleanupSteps);
     journal.fact('cleanup', cleanupErrors.length === 0);
   }
 
