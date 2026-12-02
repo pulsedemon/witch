@@ -119,14 +119,16 @@ export class PromptDelivery {
       snapshot.phase !== 'idle' ||
       this.restoredQueue ||
       this.relinquished ||
-      this.deliveryHeld ||
-      snapshot.error
+      this.deliveryHeld
     )
       return false;
 
-    if (this.runtimes.backgroundPending) return true;
-
+    // a submission made after an error runs past it
     if (this.deferred?.submission === this.halts) return true;
+
+    if (snapshot.error) return false;
+
+    if (this.runtimes.backgroundPending) return true;
 
     return (!!snapshot.nativeRunning || !!this.deferred) && !this.host.halted();
   }

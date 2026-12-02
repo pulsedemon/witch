@@ -554,3 +554,18 @@ test('an error reported before a held prompt finishes admission keeps it queued 
     await f.coordinator.close();
   }
 });
+
+test('a prompt submitted after an earlier error stays owned while a run holds it, then runs', async () => {
+  const f = await idleClaude();
+
+  try {
+    f.coordinator.report(new Error('Earlier'));
+    await f.run();
+    await f.coordinator.send('After the error');
+    assert.equal(f.coordinator.snapshot.queueOwned, true);
+    await f.emit(result('Done.'), state('idle'));
+    await until('delivered', async () => (await f.inputs()).length === 2);
+  } finally {
+    await f.coordinator.close();
+  }
+});
