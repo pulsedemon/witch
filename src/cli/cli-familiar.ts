@@ -336,13 +336,13 @@ export async function runClaudeFamiliar(
       terminate('SIGTERM');
     };
 
-    // a child exiting on its own or handling a stop also breaks the pipe; its exit gets a moment to arrive and keep its own reason
+    // a child exiting on its own or handling a stop also breaks the pipe; its exit, which a loaded host can deliver late, keeps its own reason
     child.stdin!.on('error', (error) => {
       unsent ??= setTimeout(() => {
         if (stopped || !running(child!)) return;
 
         sendFailed(error.message);
-      }, 100);
+      }, 1000);
     });
 
     child.once('exit', () => {

@@ -51,8 +51,12 @@ if (mode === 'claude-signaled' || mode === 'claude-exit-mid-prompt') {
   await new Promise((resolve) => process.stdin.once('data', resolve));
   process.stdin.pause();
 
-  if (mode === 'claude-signaled') process.kill(process.pid, 'SIGTERM');
-  else process.exit(3);
+  if (mode === 'claude-exit-mid-prompt') process.exit(3);
+
+  // the broken pipe reaches the wrapper before the exit, as when a loaded host delivers the exit late
+  closeSync(0);
+  setTimeout(() => process.kill(process.pid, 'SIGTERM'), 300);
+  await new Promise(() => {});
 }
 
 const emit = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
