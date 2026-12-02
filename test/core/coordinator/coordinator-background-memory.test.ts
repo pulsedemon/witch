@@ -808,9 +808,14 @@ test('a save that fails to publish while a memory edit waits cancels the edit an
   try {
     await f.run();
     await writeFile(join(f.notes, 'brew.md'), 'written by the run\n');
-    const editing = f.coordinator.editMemory();
+
+    const canceled = assert.rejects(
+      f.coordinator.editMemory(),
+      /Memory edit canceled/,
+    );
+
     await f.emit(result('Saved.'), state('idle'));
-    await assert.rejects(editing, /Memory edit canceled/);
+    await canceled;
     assert.deepEqual(opened, []);
     assert.match(f.coordinator.snapshot.error ?? '', /remote refused/);
   } finally {
@@ -1001,6 +1006,85 @@ test("a delivery hold taken while an older drain unwinds keeps a held prompt's w
     release();
     await until('delivered', async () => (await f.inputs()).length === 2);
   } finally {
+    await f.coordinator.close();
+  }
+});
+
+test("a run that starts while an older drain unwinds keeps a held prompt's wake for that run's end", async () => {
+  const f = await idleClaude();
+
+  const delivery = (
+    f.coordinator as unknown as {
+      delivery: { draining?: PromiseWithResolvers<void> };
+    }
+  ).delivery;
+
+  try {
+    f.coordinator.report(new Error('Earlier'));
+    await f.run();
+    await f.coordinator.send('After the error');
+    const unwinding = Promise.withResolvers<void>();
+    // a drain from before the run still unwinding as the run ends
+    delivery.draining = unwinding;
+    await f.emit(result('Done.'), state('idle'));
+    await f.run();
+    delivery.draining = undefined;
+    unwinding.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal((await f.inputs()).length, 1);
+    await f.emit(result('Done again.'), state('idle'));
+    await until('delivered', async () => (await f.inputs()).length === 2);
+  } finally {
+    await f.coordinator.close();
+  }
+});
+
+test("a memory edit requested while a run's save is in flight waits for that save", async () => {
+  const opened: string[] = [];
+
+  const f = await idleClaude(async (file) => {
+    opened.push(file);
+    await writeFile(file, 'edited by the user\n');
+  });
+
+  const publish = Workspace.prototype.publish;
+  const publishing = Promise.withResolvers<void>();
+  const released = Promise.withResolvers<void>();
+
+  vi.spyOn(Workspace.prototype, 'publish').mockImplementationOnce(
+    async function (this: Workspace) {
+      publishing.resolve();
+      await released.promise;
+
+      return publish.call(this);
+    },
+  );
+
+  try {
+    await f.run();
+    await writeFile(join(f.notes, 'brew.md'), 'written by the run\n');
+    await f.emit(result('Saved.'), state('idle'));
+    await within(publishing.promise, 5000, 'the save publishing');
+    const editing = f.coordinator.editMemory();
+    assert.notEqual(f.coordinator.snapshot.pendingMemory, undefined);
+    assert.deepEqual(opened, []);
+    released.resolve();
+    await within(editing, 5000, 'the edit');
+    assert.equal(opened.length, 1);
+
+    assert.doesNotMatch(
+      await f.memory.git(f.memory.root, [
+        'show',
+        '--name-only',
+        '--format=',
+        main,
+      ]),
+      /brew\.md/,
+    );
+
+    assert.equal(f.coordinator.snapshot.recovery, undefined);
+  } finally {
+    released.resolve();
     await f.coordinator.close();
   }
 });
