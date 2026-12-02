@@ -102,6 +102,8 @@ export class Coordinator {
   private noTurnRun?: { clean: Promise<boolean>; stopped: boolean };
   /** a no-turn run's save, set before it takes the phase and cleared once it settles, so a waiting memory request can tell its admission from other work. */
   private runSave?: { operation: number };
+  /** the native start count when a no-turn run's save last began, so a waiting memory request can tell the latest run left its notes unsaved. */
+  private savedStart = 0;
   private closed = false;
   /** a model change accepted during a turn can outlive it. */
   private changingModel?: Promise<void>;
@@ -1209,16 +1211,15 @@ export class Coordinator {
     const running = () =>
       this.snapshot.phase === 'idle' && !!this.snapshot.nativeRunning;
 
-    if (!this.runSave && !running()) return this.operate('editing', operation);
-
     if (this.snapshot.pendingMemory)
       throw new Refusal('Another memory edit or restore is already waiting');
+
+    if (!this.runSave && !running()) return this.operate('editing', operation);
 
     const { record, stops } = this;
     const halts = this.delivery.haltCount;
     let { operations } = this;
     let admitted: Promise<void>;
-    let clean = false;
     // a prompt the run held would otherwise take the phase as its save ends
     const release = this.holdPromptDelivery();
     this.publish({ pendingMemory: pending });
@@ -1242,30 +1243,22 @@ export class Coordinator {
         )
           throw new Refusal(`Memory ${pending.action} canceled`);
 
-        if (save || running()) {
-          clean = false;
+        if (!save && !running()) {
+          // notes a run left unsaved would send the edit into recovery
+          if (this.savedStart !== this.nativeStarts)
+            throw new Refusal(
+              `Memory ${pending.action} canceled: the agent's run ended without saving its notes`,
+            );
 
-          await new Promise<void>((resolve) => {
-            const unsubscribe = this.subscribe(() => {
-              unsubscribe();
-              resolve();
-            });
-          });
-
-          continue;
+          break;
         }
 
-        if (clean) break;
-
-        // notes a run left unsaved would send the edit into recovery
-        const workspace = this.workspace!;
-
-        if ((await workspace.exists()) && (await workspace.isDirty()))
-          throw new Refusal(
-            `Memory ${pending.action} canceled: the agent's run left unsaved notes`,
-          );
-
-        clean = true;
+        await new Promise<void>((resolve) => {
+          const unsubscribe = this.subscribe(() => {
+            unsubscribe();
+            resolve();
+          });
+        });
       }
 
       // no await since the last check, so a run starting now can't slip under the admission
@@ -1386,6 +1379,7 @@ export class Coordinator {
     const starts = this.nativeStarts;
     const save = { operation: this.operations + 1 };
     this.runSave = save;
+    this.savedStart = starts;
 
     // operate reports a failure itself, or enters the restart-required error
     void this.operate(
