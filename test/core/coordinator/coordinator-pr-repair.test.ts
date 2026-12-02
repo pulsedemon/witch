@@ -450,7 +450,13 @@ test('a prompt submitted after an error while a repair admission unwinds still r
   await within(gate.entered, 5000, 'ownership check');
   s.c.report(new Error('Reported during the admission'));
   await s.c.send('after the error');
-  gate.release();
+
+  try {
+    // the composer leaves the queue alone while the submission waits on the older drain
+    assert.equal(s.c.snapshot.queueOwned, true);
+  } finally {
+    gate.release();
+  }
 
   await until('the prompt', () =>
     s.x.a.inputs.some(({ prompt }) => prompt === 'after the error'),

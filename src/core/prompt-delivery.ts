@@ -76,6 +76,8 @@ export class PromptDelivery {
   private reports = 0;
   /** an interrupt took the queue from a deferred wake, so only the user's next send delivers it. */
   private relinquished = false;
+  /** the halt count of an idle submission waiting for an older drain to settle before it drains again. */
+  private waiting?: number;
 
   constructor(
     private readonly host: DeliveryHost,
@@ -109,6 +111,7 @@ export class PromptDelivery {
   restore(queue: readonly string[]): void {
     this.restoredQueue = queue.length > 0;
     this.deferred = undefined;
+    this.waiting = undefined;
     this.relinquished = false;
   }
 
@@ -124,7 +127,8 @@ export class PromptDelivery {
       return false;
 
     // a submission made after an error runs past it
-    if (this.deferred?.submission === this.halts) return true;
+    if (this.deferred?.submission === this.halts || this.waiting === this.halts)
+      return true;
 
     if (snapshot.error) return false;
 
@@ -267,10 +271,21 @@ export class PromptDelivery {
 
       // an older drain stops at an error this idle submission came after, so it drains again once that one settles
       if (this.draining) {
-        if (!during)
+        if (!during) {
+          this.waiting = halts;
+          this.host.publish({});
+
           void this.draining.promise
-            .then(() => (this.halts === halts ? this.drain(since) : undefined))
+            .then(() => {
+              this.waiting = undefined;
+
+              // a later halt leaves it for the composer; otherwise the drain's own updates publish
+              if (this.halts === halts) return this.drain(since);
+
+              this.host.publish({});
+            })
             .catch((error: unknown) => this.host.report(error));
+        }
       } else await this.drain(since);
     }
   }
