@@ -71,6 +71,9 @@ export function claudeFamiliarArgv(
       if (value === undefined || value.startsWith('--')) return false;
     }
 
+    // the CLI runs a wrapper given both modes as a Codex familiar
+    if (name === 'familiar-codex') return false;
+
     if (name === 'familiar-claude') claude = true;
   }
 

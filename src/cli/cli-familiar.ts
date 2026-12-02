@@ -367,12 +367,11 @@ export async function runClaudeFamiliar(
 
     /** whether Witch accepted this wrapper's and its child's pids in time for the prompt to go out. */
     const reportProcesses = async (pid: number): Promise<boolean> => {
+      // the mailbox request carries a wall-clock deadline for the host; the wrapper's own cutoff is elapsed time
       const deadline = Date.now() + controlWindow;
+      const cutoff = performance.now() + controlWindow;
       const exchange = new AbortController();
       const abandon = () => exchange.abort();
-
-      if (preparation.signal.aborted) return false;
-
       child!.once('exit', abandon);
       child!.once('close', abandon);
       preparation.signal.addEventListener('abort', abandon, { once: true });
@@ -440,7 +439,7 @@ export async function runClaudeFamiliar(
       if (stopped || escalation || !running(child!)) return false;
 
       // an acceptance and the deadline can land in the same turn, and the race may pick the acceptance
-      if (Date.now() >= deadline) {
+      if (performance.now() >= cutoff) {
         task.failed(
           "Witch accepted the familiar's process report after its deadline.",
         );

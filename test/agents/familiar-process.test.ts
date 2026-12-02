@@ -28,6 +28,7 @@ import { scratch } from '../fixtures/scratch.js';
 import { until } from '../fixtures/within.js';
 
 vi.mock('../../src/persistence/process.js', { spy: true });
+vi.mock('../../src/agents/familiar-process.js', { spy: true });
 
 test('a Claude familiar argv must start with the session prefix, select Claude mode and keep the binding', () => {
   const prefix = '/bin/node /witch/cli.js';
@@ -63,6 +64,11 @@ test('a Claude familiar argv must start with the session prefix, select Claude m
   );
 
   assert.equal(accepts([...base, '--familiar-codex', 'review', '--']), false);
+
+  assert.equal(
+    accepts([...base, '--familiar-claude', 'r', '--familiar-codex', 'r', '--']),
+    false,
+  );
 
   assert.equal(
     accepts([...base, '--familiar-claude', 'r', '--control-dir', '/x', '--']),
@@ -342,7 +348,13 @@ test('an inspection that finishes after its requests stop leaves Witch nothing t
   const f = claude(w.prefix);
   await f.register();
   assert.equal((await f.report(w.reported)).kind, 'familiar-pending');
-  await delay(1000);
+
+  // the inspection itself accepts the pair; only the missing in-deadline poll keeps it from counting
+  assert.deepEqual(
+    await vi.mocked(inspectFamiliarProcesses).mock.results.at(-1)!.value,
+    { wrapper: await identifyProcess(w.reported.wrapper), child: w.child },
+  );
+
   await assert.rejects(f.report(w.reported, Date.now() - 1));
   await w.lose();
   f.complete();
