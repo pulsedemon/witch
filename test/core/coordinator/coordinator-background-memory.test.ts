@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { beforeEach, onTestFinished, test, vi } from 'vitest';
+import { beforeEach, test, vi, type TestContext } from 'vitest';
 import type { AgentEvent } from '../../../src/agents/types.js';
 import { Coordinator } from '../../../src/core/coordinator.js';
 import { main } from '../../../src/memory/names.js';
@@ -18,26 +18,11 @@ import { seededMemory } from '../../fixtures/seeded-memory.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { until } from '../../fixtures/within.js';
 
-let signal: AbortSignal;
+let current: TestContext;
 
 beforeEach((context) => {
-  signal = context.signal;
+  current = context;
 });
-
-/** only vitest's test timeout bounds these waits, since a loaded machine can stall a save far past any attempt count; a timeout aborts them. */
-const eventually = (
-  what: string,
-  predicate: () => boolean | Promise<boolean>,
-) =>
-  until(
-    what,
-    () => {
-      signal.throwIfAborted();
-
-      return predicate();
-    },
-    Infinity,
-  );
 
 const failed = {
   ...result('Failed.'),
@@ -48,6 +33,39 @@ const failed = {
 
 /** an idle conversation on the scripted Claude, after a first turn that wrote no notes. */
 async function idleClaude() {
+  // a timed-out test's body keeps running, so it holds its own test's signal and cleanup rather than the next test's
+  const { signal, onTestFinished } = current;
+
+  /** only vitest's test timeout bounds these waits, since a stall of unknown cause can outlast any attempt count. */
+  const eventually = (
+    what: string,
+    predicate: () => boolean | Promise<boolean>,
+  ) =>
+    until(
+      what,
+      async () => {
+        signal.throwIfAborted();
+        const held = await predicate();
+        signal.throwIfAborted();
+
+        return held;
+      },
+      Infinity,
+    );
+
+  /** a gate the test body waits on, given up when the test times out. */
+  const reached = <T>(promise: Promise<T>) =>
+    Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        signal.throwIfAborted();
+
+        signal.addEventListener('abort', () => reject(signal.reason), {
+          once: true,
+        });
+      }),
+    ]);
+
   const root = await scratch('witch-background-memory-');
   const project = join(root, 'project');
   await mkdir(project);
@@ -67,6 +85,8 @@ async function idleClaude() {
     }),
   );
 
+  signal.throwIfAborted();
+
   const coordinator = new Coordinator(store, memory, [
     { adapter: source.adapter, executable: '/fake/claude' },
   ]);
@@ -76,7 +96,7 @@ async function idleClaude() {
   await coordinator.initialize(project);
   await coordinator.selectModel({ agent: 'claude', id: 'claude-fable-5-2' });
 
-  const emit = frameWriter(
+  const barrier = frameWriter(
     source.cwd,
     (name) => {
       signal.throwIfAborted();
@@ -88,6 +108,12 @@ async function idleClaude() {
     source.children[0]!,
     Infinity,
   );
+
+  const emit = (...frames: object[]) => {
+    signal.throwIfAborted();
+
+    return barrier(...frames);
+  };
 
   const initial = coordinator.send('Start the brew');
 
@@ -131,6 +157,9 @@ async function idleClaude() {
     coordinator,
     memory,
     emit,
+    eventually,
+    reached,
+    onTestFinished,
     run,
     notes: notes!,
     published,
@@ -144,10 +173,15 @@ test('a run Claude Code starts on its own commits and publishes its notes when i
   const f = await idleClaude();
   await f.run();
   await writeFile(join(f.notes, 'brew.md'), 'saved by the brew report\n');
+  const phases: string[] = [];
+  f.coordinator.subscribe(() => phases.push(f.coordinator.snapshot.phase));
   await f.emit(result('Saved.'), state('idle'));
-  // the save takes the phase as the run's idle arrives
-  assert.equal(f.coordinator.snapshot.phase, 'running');
-  await eventually('saved note', () => f.coordinator.snapshot.phase === 'idle');
+
+  // the save takes the phase as the run's idle arrives, and can settle before the frame barrier does
+  await f.eventually(
+    'saved note',
+    () => phases.includes('running') && f.coordinator.snapshot.phase === 'idle',
+  );
 
   assert.equal(
     (
@@ -172,7 +206,7 @@ test('a run Claude Code starts on its own commits and publishes its notes when i
   assert.equal(await f.dirty(), false);
   assert.equal(f.coordinator.snapshot.recovery, undefined);
   const next = f.coordinator.send('Next');
-  await eventually('next input', async () => (await f.inputs()).length === 2);
+  await f.eventually('next input', async () => (await f.inputs()).length === 2);
   const uuid = ((await f.inputs())[1] as { uuid: string }).uuid;
 
   await f.emit(
@@ -196,7 +230,7 @@ test("a later successful run leaves a failed run's notes for recovery", async ()
   await f.run();
   await f.emit(result('Saved.'), state('idle'));
 
-  await eventually(
+  await f.eventually(
     'recovery',
     () => f.coordinator.snapshot.phase === 'recovery',
   );
@@ -228,7 +262,7 @@ test('a run that ends before its start read reports still saves its notes', asyn
   const status = Workspace.prototype.status;
   const read = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
-  onTestFinished(() => release.resolve());
+  f.onTestFinished(() => release.resolve());
 
   // the read sees the worktree before the note lands, and reports only after the run ends
   vi.spyOn(Workspace.prototype, 'status').mockImplementationOnce(
@@ -242,12 +276,16 @@ test('a run that ends before its start read reports still saves its notes', asyn
   );
 
   await f.emit(state('running'));
-  await read.promise;
+  await f.reached(read.promise);
   await writeFile(join(f.notes, 'brew.md'), 'saved before the read reported\n');
   await f.emit(result('Saved.'), state('idle'));
   assert.equal(f.coordinator.snapshot.phase, 'running');
   release.resolve();
-  await eventually('saved note', () => f.coordinator.snapshot.phase === 'idle');
+
+  await f.eventually(
+    'saved note',
+    () => f.coordinator.snapshot.phase === 'idle',
+  );
 
   assert.equal(
     (
@@ -262,7 +300,7 @@ test('a run that starts while a save settles keeps the commit off main', async (
   const status = Workspace.prototype.status;
   const reached = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
-  onTestFinished(() => release.resolve());
+  f.onTestFinished(() => release.resolve());
   let reads = 0;
   const before = await f.published();
   await f.run();
@@ -281,10 +319,10 @@ test('a run that starts while a save settles keeps the commit off main', async (
   });
 
   await f.emit(result('Saved.'), state('idle'));
-  await reached.promise;
+  await f.reached(reached.promise);
   await f.emit(state('running'));
   release.resolve();
-  await eventually('settled', () => f.coordinator.snapshot.phase === 'idle');
+  await f.eventually('settled', () => f.coordinator.snapshot.phase === 'idle');
   assert.equal(await f.published(), before);
   assert.equal(await f.dirty(), false);
 
@@ -305,26 +343,28 @@ test('a prompt sent while Claude runs on its own waits for that run and its save
   assert.equal(f.coordinator.snapshot.phase, 'idle');
   assert.equal((await f.inputs()).length, 1);
   const publish = Workspace.prototype.publish;
-  const publishing = Promise.withResolvers<void>();
+  const published = Promise.withResolvers<void>();
   const released = Promise.withResolvers<void>();
-  onTestFinished(() => released.resolve());
+  f.onTestFinished(() => released.resolve());
 
+  // the save has published but not yet returned, so delivery still waits on it
   vi.spyOn(Workspace.prototype, 'publish').mockImplementationOnce(
     async function (this: Workspace) {
-      publishing.resolve();
+      const outcome = await publish.call(this);
+      published.resolve();
       await released.promise;
 
-      return publish.call(this);
+      return outcome;
     },
   );
 
   await f.emit(result('Saved.'), state('idle'));
-  await publishing.promise;
+  await f.reached(published.promise);
+  assert.notEqual(await f.published(), before);
   await new Promise((resolve) => setTimeout(resolve, 100));
   assert.equal((await f.inputs()).length, 1);
   released.resolve();
-  await eventually('delivered', async () => (await f.inputs()).length === 2);
-  assert.notEqual(await f.published(), before);
+  await f.eventually('delivered', async () => (await f.inputs()).length === 2);
 
   assert.equal(
     (
@@ -342,7 +382,7 @@ test('a prompt sent while Claude runs on its own waits for that run and its save
     state('idle'),
   );
 
-  await eventually('idle', () => f.coordinator.snapshot.phase === 'idle');
+  await f.eventually('idle', () => f.coordinator.snapshot.phase === 'idle');
   assert.equal(f.coordinator.snapshot.recovery, undefined);
 });
 
@@ -350,15 +390,20 @@ test('a prompt held by a run that fails is delivered once the run ends', async (
   const f = await idleClaude();
   await f.run();
   void f.coordinator.send('During the run');
-  await eventually('held', () => f.coordinator.snapshot.queueOwned);
+  await f.eventually('held', () => f.coordinator.snapshot.queueOwned);
   await f.emit(failed, state('idle'));
-  await eventually('delivered', async () => (await f.inputs()).length === 2);
+  await f.eventually('delivered', async () => (await f.inputs()).length === 2);
 });
 
 test('a prompt sent after a failed turn and held by a run runs without being sent again', async () => {
   const f = await idleClaude();
   const first = f.coordinator.send('Fails');
-  await eventually('first input', async () => (await f.inputs()).length === 2);
+
+  await f.eventually(
+    'first input',
+    async () => (await f.inputs()).length === 2,
+  );
+
   const uuid = ((await f.inputs())[1] as { uuid: string }).uuid;
 
   await f.emit(
@@ -371,16 +416,16 @@ test('a prompt sent after a failed turn and held by a run runs without being sen
   await first;
   await f.run();
   void f.coordinator.send('After the failure');
-  await eventually('held', () => f.coordinator.snapshot.queueOwned);
+  await f.eventually('held', () => f.coordinator.snapshot.queueOwned);
   await f.emit(result('Done.'), state('idle'));
-  await eventually('delivered', async () => (await f.inputs()).length === 3);
+  await f.eventually('delivered', async () => (await f.inputs()).length === 3);
 });
 
 test('an interrupt leaves a prompt a run held for the next submission', async () => {
   const f = await idleClaude();
   await f.run();
   void f.coordinator.send('During the run');
-  await eventually('held', () => f.coordinator.snapshot.queueOwned);
+  await f.eventually('held', () => f.coordinator.snapshot.queueOwned);
   await f.coordinator.interrupt();
   assert.equal(f.coordinator.snapshot.queueOwned, false);
   await f.emit(result('Done.'), state('idle'));
@@ -389,7 +434,7 @@ test('an interrupt leaves a prompt a run held for the next submission', async ()
   await writeFile(join(f.notes, 'brew.md'), 'written by a later run\n');
   await f.emit(result('Saved.'), state('idle'));
 
-  await eventually(
+  await f.eventually(
     'later save',
     async () => f.coordinator.snapshot.phase === 'idle' && !(await f.dirty()),
   );
@@ -397,7 +442,12 @@ test('an interrupt leaves a prompt a run held for the next submission', async ()
   assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
   assert.equal((await f.inputs()).length, 1);
   void f.coordinator.send('Again');
-  await eventually('resubmitted', async () => (await f.inputs()).length === 2);
+
+  await f.eventually(
+    'resubmitted',
+    async () => (await f.inputs()).length === 2,
+  );
+
   assert.match(JSON.stringify((await f.inputs())[1]), /During the run/);
 });
 
@@ -407,8 +457,8 @@ test('a prompt held by a run whose process exits runs once on a new Claude sessi
   await f.coordinator.send('During the run');
   assert.equal(f.coordinator.snapshot.queueOwned, true);
   f.children[0]!.kill();
-  await eventually('new session', () => f.children.length === 2);
-  await eventually('delivered', async () => (await f.inputs()).length === 2);
+  await f.eventually('new session', () => f.children.length === 2);
+  await f.eventually('delivered', async () => (await f.inputs()).length === 2);
   const [, input] = (await f.inputs()) as { message: { content: string } }[];
   assert.match(input!.message.content, /During the run$/);
   await new Promise((resolve) => setTimeout(resolve, 200));
@@ -466,14 +516,19 @@ test('an interrupt while a held prompt is still being admitted leaves it for the
   assert.equal((await f.inputs()).length, 1);
   assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
   void f.coordinator.send('Again');
-  await eventually('resubmitted', async () => (await f.inputs()).length === 2);
+
+  await f.eventually(
+    'resubmitted',
+    async () => (await f.inputs()).length === 2,
+  );
+
   assert.match(JSON.stringify((await f.inputs())[1]), /During the run/);
 });
 
 test('an error reported before a held prompt finishes admission keeps it queued when the run ends first', async () => {
   const f = await idleClaude();
   const gate = Promise.withResolvers<void>();
-  onTestFinished(() => gate.resolve());
+  f.onTestFinished(() => gate.resolve());
 
   const steer = vi
     .spyOn(
@@ -488,7 +543,7 @@ test('an error reported before a held prompt finishes admission keeps it queued 
 
   await f.run();
   const sending = f.coordinator.send('During the run');
-  await eventually('admitting', () => steer.mock.calls.length === 1);
+  await f.eventually('admitting', () => steer.mock.calls.length === 1);
   f.coordinator.report(new Error('Reported during admission'));
   await f.emit(result('Done.'), state('idle'));
   gate.resolve();
@@ -496,6 +551,7 @@ test('an error reported before a held prompt finishes admission keeps it queued 
   await new Promise((resolve) => setTimeout(resolve, 200));
   assert.equal((await f.inputs()).length, 1);
   assert.equal(f.coordinator.snapshot.error, 'Reported during admission');
+  assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
 });
 
 test('a prompt submitted after an earlier error stays owned while a run holds it, then runs', async () => {
@@ -505,5 +561,5 @@ test('a prompt submitted after an earlier error stays owned while a run holds it
   await f.coordinator.send('After the error');
   assert.equal(f.coordinator.snapshot.queueOwned, true);
   await f.emit(result('Done.'), state('idle'));
-  await eventually('delivered', async () => (await f.inputs()).length === 2);
+  await f.eventually('delivered', async () => (await f.inputs()).length === 2);
 });
