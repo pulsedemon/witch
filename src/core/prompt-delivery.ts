@@ -174,7 +174,8 @@ export class PromptDelivery {
     if (this.deliveryHeld) return;
 
     const replay = () => {
-      if (this.deferred !== deferred) return;
+      // a hold taken while a drain unwound replays it on release
+      if (this.deferred !== deferred || this.deliveryHeld) return;
 
       this.defer(undefined);
 
