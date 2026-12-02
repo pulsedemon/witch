@@ -2,9 +2,21 @@ import { randomUUID } from 'node:crypto';
 import { open, readFile, rename, rm } from 'node:fs/promises';
 import type { ZodType } from 'zod';
 
-/** readers see the complete old or new value, and private files never inherit permissive defaults. */
-export async function writeJson(file: string, value: unknown): Promise<void> {
-  await replaceFile(file, `${JSON.stringify(value, null, 2)}\n`);
+/**
+ * readers see the complete old or new value, and private files never inherit permissive defaults. `proceed` runs before each
+ * further step and throws to abandon the write, leaving only cleanup of the temporary file.
+ */
+export async function writeJson(
+  file: string,
+  value: unknown,
+  proceed?: () => void,
+): Promise<void> {
+  await replaceFile(
+    file,
+    `${JSON.stringify(value, null, 2)}\n`,
+    undefined,
+    proceed,
+  );
 }
 
 /** replaces a file whole, keeping `times` when given, so a reader ordering files by mtime sees no change. */
@@ -12,17 +24,22 @@ export async function replaceFile(
   file: string,
   content: string | Buffer,
   times?: { atime: Date; mtime: Date },
+  proceed: () => void = () => {},
 ): Promise<void> {
   const temporary = `${file}.${randomUUID()}.tmp`;
+  proceed();
   const handle = await open(temporary, 'wx', 0o600);
 
   try {
+    proceed();
     await handle.writeFile(content);
+    proceed();
     await handle.sync();
 
     if (times) await handle.utimes(times.atime, times.mtime);
 
     await handle.close();
+    proceed();
     await rename(temporary, file);
   } catch (error) {
     // the original failure is the one worth reporting, so cleanup failures stay quiet

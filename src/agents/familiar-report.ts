@@ -60,6 +60,13 @@ export const familiarActionSchema = z.discriminatedUnion('kind', [
     run: z.string().uuid(),
     request: userRequestSchema,
   }),
+  /** a Claude wrapper's own pid and its native child's, sent before the prompt when registration offered `processReport`. */
+  z.object({
+    kind: z.literal('familiar-process'),
+    run: z.string().uuid(),
+    wrapper: z.number().int().positive(),
+    child: z.number().int().positive(),
+  }),
   z.object({
     kind: z.literal('familiar-request-poll'),
     run: z.string().uuid(),
@@ -87,6 +94,8 @@ export const familiarOutcomeSchema = z.discriminatedUnion('kind', [
     kind: z.literal('familiar-registered'),
     reviewScope: reviewScopeSchema.optional(),
     readOnlyReview: z.literal(true).optional(),
+    /** the host accepts `familiar-process`; a wrapper without it sends none and dispatches its prompt at once. */
+    processReport: z.literal(true).optional(),
   }),
   z.object({
     kind: z.enum([
@@ -264,6 +273,9 @@ export function admitFamiliar(
   ) => FamiliarRun | FamiliarOutcome,
   registered: (run: FamiliarRun) => void,
 ): FamiliarOutcome {
+  const processReport = (run: FamiliarRun) =>
+    run.takesProcessReport ? { processReport: true as const } : {};
+
   if (action.kind === 'familiar-register') {
     if (done) throw new Error('The familiar command has already ended.');
 
@@ -287,6 +299,7 @@ export function admitFamiliar(
       return {
         kind: 'familiar-registered',
         ...(reviewScope && { reviewScope }),
+        ...processReport(slot.familiar),
       };
     }
 
@@ -298,7 +311,11 @@ export function admitFamiliar(
     registered(created);
     const { reviewScope } = created;
 
-    return { kind: 'familiar-registered', ...(reviewScope && { reviewScope }) };
+    return {
+      kind: 'familiar-registered',
+      ...(reviewScope && { reviewScope }),
+      ...processReport(created),
+    };
   }
 
   if (!slot.familiar) throw new Error('The familiar run has not registered.');

@@ -486,6 +486,8 @@ export interface SessionOptions {
   };
   familiarBinding?: ControlBinding;
   commandPrefixes?: CommandPrefixes;
+  /** true once the session's owner has begun shutting down, before it interrupts the session. */
+  closing?: () => boolean;
   cwd: string;
   executable: string;
   resume?: string;

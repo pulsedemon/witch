@@ -21,7 +21,12 @@ import type {
 import { pages } from './json-rpc.js';
 import type { JsonRpc, RpcMessage } from './json-rpc.js';
 import { errorMessage } from '../../errors.js';
-import type { AgentEvent, BackgroundCommand, UserResponse } from '../types.js';
+import type {
+  AgentEvent,
+  BackgroundCommand,
+  SessionOptions,
+  UserResponse,
+} from '../types.js';
 
 interface Command {
   threadId: string;
@@ -68,15 +73,29 @@ export class CodexCommands {
   private stopped = false;
   private closing = false;
   private finalizing?: ReturnType<typeof pendingFamiliarVerifications>;
+  private readonly binding: ControlBinding | undefined;
+  private readonly prefix: string | undefined;
+  /** whether the adapter or the session's owner is closing, or the app-server has exited with output still draining. */
+  private readonly sessionClosing: () => boolean;
 
   constructor(
     private readonly rpc: JsonRpc,
-    private readonly binding: ControlBinding | undefined,
+    options: Pick<
+      SessionOptions,
+      'familiarBinding' | 'commandPrefixes' | 'closing'
+    >,
     private readonly mainThread: () => string,
     private readonly knownThread: (thread: string) => boolean,
     private readonly interrupted: (thread: string, turn: string) => boolean,
     private readonly emit: (event: AgentEvent) => void,
-  ) {}
+    adapterClosing: () => boolean,
+  ) {
+    this.binding = options.familiarBinding;
+    this.prefix = options.commandPrefixes?.familiar;
+
+    this.sessionClosing = () =>
+      adapterClosing() || rpc.exited || !!options.closing?.();
+  }
 
   receive(message: Notification): void {
     // after stop only exit records apply, to the ended plan reviews stop keeps
@@ -189,10 +208,12 @@ export class CodexCommands {
       }
 
       // the parent reads a real exit from Codex's record, and once read its process id can be reused.
-      // codex never lists an exited record, so skipping cleanup also spares a list read
+      // codex never lists an exited record, so skipping terminal collection also spares a list read
       entry.exited = typeof item.exitCode === 'number' && item.exitCode >= 0;
 
       if (!entry.exited) void this.collect(entry);
+
+      for (const familiar of familiars) familiar.carrierCompleted();
     } else {
       if (entry.command)
         this.emit({
@@ -248,6 +269,7 @@ export class CodexCommands {
     if (!found) return { kind: 'familiar-pending' };
 
     const { entry, slot } = found;
+    const { prefix } = this;
 
     return admitFamiliar(
       slot,
@@ -273,6 +295,13 @@ export class CodexCommands {
           this.emit,
           entry.threadId === this.mainThread() ? undefined : entry.threadId,
           scope,
+          prefix && !slot.relayed
+            ? {
+                prefix,
+                closing: () =>
+                  this.closing || this.stopped || this.sessionClosing(),
+              }
+            : undefined,
         );
       },
       (run) => {

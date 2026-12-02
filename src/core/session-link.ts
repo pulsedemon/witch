@@ -54,6 +54,9 @@ interface LinkHost {
 
   cancelled(): boolean;
 
+  /** true once the owner has begun shutting down. */
+  closed(): boolean;
+
   exhausted(session: AgentSession, limit?: ExhaustedLimit): void;
 
   /** a run Claude Code started with no turn open ended, reported before `nativeRunning` goes false. */
@@ -318,6 +321,7 @@ export class SessionLink {
         ...processReports(conversation, files, (pid) => this.jobs?.track(pid)),
         mark: this.jobs,
         familiarBinding: this.coordination?.familiarBinding(),
+        closing: () => this.host.closed(),
         commandPrefixes: this.coordination?.commandPrefixes(),
       });
 

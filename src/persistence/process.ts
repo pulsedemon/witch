@@ -34,6 +34,7 @@ for my $pid (@ARGV) {
 /** preserves argv boundaries; exited or inaccessible processes are omitted. */
 export async function processArguments(
   pids: readonly number[],
+  options: { timeout?: number } = {},
 ): Promise<Map<number, string[]>> {
   const result = new Map<number, string[]>();
 
@@ -58,11 +59,13 @@ export async function processArguments(
     return result;
   }
 
-  const { stdout } = await execute('/usr/bin/perl', [
-    '-e',
-    argumentsQuery,
-    ...pids.map(String),
-  ]);
+  const { stdout } = await execute(
+    '/usr/bin/perl',
+    ['-e', argumentsQuery, ...pids.map(String)],
+    options.timeout === undefined
+      ? {}
+      : { timeout: options.timeout, killSignal: 'SIGKILL' },
+  );
 
   const fields = stdout.split('\0');
 
@@ -169,8 +172,9 @@ export async function identifyProcesses(
 
 export async function identifyProcess(
   pid: number,
+  options: { timeout?: number } = {},
 ): Promise<ProcessIdentity | undefined> {
-  return (await identifyProcesses([pid])).get(pid);
+  return (await identifyProcesses([pid], options)).get(pid);
 }
 
 /** the native processes a conversation records, besides its `!` shell. */
@@ -244,17 +248,97 @@ export function sameProcess(
 }
 
 /** false once the recorded process has exited, even when a later one holds its pid. */
-export async function runs(recorded: ProcessIdentity): Promise<boolean> {
-  return sameProcess(await identifyProcess(recorded.pid), recorded);
+export async function runs(
+  recorded: ProcessIdentity,
+  options: { timeout?: number } = {},
+): Promise<boolean> {
+  return sameProcess(await identifyProcess(recorded.pid, options), recorded);
+}
+
+/** `work`'s result, or undefined once `deadline`, a `performance.now()` time, passes first; a late result is dropped. */
+export async function settleBefore<T>(
+  work: Promise<T>,
+  deadline: number,
+): Promise<T | undefined> {
+  let timer: NodeJS.Timeout | undefined;
+
+  const expired = new Promise<undefined>((resolve) => {
+    timer = setTimeout(
+      () => resolve(undefined),
+      Math.max(0, deadline - performance.now()),
+    );
+  });
+
+  try {
+    const result = await Promise.race([work, expired]);
+
+    return performance.now() < deadline ? result : undefined;
+  } catch (error) {
+    // a lookup killed by its own timeout at the deadline is the deadline passing, not a failure
+    if (performance.now() >= deadline) return undefined;
+
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** the recorded process's liveness, or undefined when `deadline` passes before the lookup answers. */
+export function runsBefore(
+  recorded: ProcessIdentity,
+  deadline: number,
+): Promise<boolean | undefined> {
+  const left = deadline - performance.now();
+
+  if (left <= 0) return Promise.resolve(undefined);
+
+  return settleBefore(runs(recorded, { timeout: Math.ceil(left) }), deadline);
+}
+
+/** true once the recorded process has exited, false when `deadline` passes first. */
+async function exitsBefore(
+  recorded: ProcessIdentity,
+  deadline: number,
+): Promise<boolean> {
+  for (;;) {
+    const left = deadline - performance.now();
+
+    if (left <= 0) return false;
+
+    await delay(Math.min(100, left));
+    const running = await runsBefore(recorded, deadline);
+
+    if (running === undefined) return false;
+
+    if (!running) return true;
+  }
+}
+
+/**
+ * sends SIGTERM and waits for the exit: true once the process ended, false when `deadline` passes before Witch sees it end.
+ * the caller confirms `recorded` still runs just before, since this signals its pid without another identity read.
+ */
+export async function terminateBefore(
+  recorded: ProcessIdentity,
+  deadline: number,
+): Promise<boolean> {
+  // past the deadline the identity read is stale, and its pid may already be another process's
+  if (performance.now() >= deadline) return false;
+
+  try {
+    process.kill(recorded.pid, 'SIGTERM');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return true;
+
+    throw error;
+  }
+
+  return exitsBefore(recorded, deadline);
 }
 
 /** waits up to 5 s for the recorded process to exit, and throws if it hasn't. */
 async function ends(recorded: ProcessIdentity, what: string): Promise<void> {
-  for (let attempt = 0; attempt < 50; attempt++) {
-    await delay(100);
-
-    if (!(await runs(recorded))) return;
-  }
+  if (await exitsBefore(recorded, performance.now() + 5000)) return;
 
   throw new Error(
     `The previous ${what} (${recorded.pid}) has not stopped. Stop it before restarting Witch.`,

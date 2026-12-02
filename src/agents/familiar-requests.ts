@@ -11,6 +11,8 @@ import {
 } from '../core/review/review-files.js';
 import type { ReviewReceiptFile } from '../core/review/review-files.js';
 import { errorMessage } from '../errors.js';
+import { inspectFamiliarProcesses, stopOrphan } from './familiar-process.js';
+import type { FamiliarProcesses } from './familiar-process.js';
 import {
   beforeDeadline,
   NativeStopTimeout,
@@ -154,12 +156,24 @@ export class FamiliarRun {
     progress: FamiliarProgress & { report: string };
     receipt: ReviewReceiptFile;
   };
+  /** the reported pair being checked, kept so a repeat waits on the same inspection. */
+  private inspection?: {
+    wrapper: number;
+    child: number;
+    result?: { processes: FamiliarProcesses } | { error: string };
+  };
+  private accepted?: FamiliarProcesses;
 
+  /**
+   * `processes` lets a Claude wrapper report its native child: the session's familiar prefix and whether it is closing. a
+   * relayed run gets none, since its launch prefix belongs to the familiar that relays it.
+   */
   constructor(
     action: Extract<FamiliarAction, { kind: 'familiar-register' }>,
     private readonly emit: (event: AgentEvent) => void,
     parent?: string,
     readonly reviewScope?: ReviewScope,
+    private readonly processes?: { prefix: string; closing: () => boolean },
   ) {
     this.planReview = action.planReview === true;
 
@@ -182,9 +196,15 @@ export class FamiliarRun {
     emit({ type: 'subagent', subagent: this.subagent });
   }
 
+  get takesProcessReport(): boolean {
+    return !!this.processes && this.subagent.runtime === 'claude';
+  }
+
   report(
     action: Exclude<FamiliarAction, { kind: 'familiar-register' }>,
   ): FamiliarOutcome {
+    if (action.kind === 'familiar-process') return this.reportProcesses(action);
+
     if (action.kind !== 'familiar-update') {
       // resolving is idempotent, so the wrapper's cleanup after its command ended isn't refused
       if (action.kind !== 'familiar-request-resolved') this.checkRunning();
@@ -349,6 +369,63 @@ export class FamiliarRun {
     };
 
     this.emit({ type: 'subagent', subagent: this.subagent });
+  }
+
+  /**
+   * the carrying command's settlement, which each adapter reports once per command. a wrapper still running keeps its own
+   * cleanup, so Witch stops the accepted child only when the wrapper is gone.
+   */
+  carrierCompleted(): void {
+    const { accepted, processes } = this;
+
+    if (!accepted || !processes || processes.closing()) return;
+
+    void stopOrphan(accepted, processes.closing).then((reason) => {
+      if (reason === undefined || processes.closing()) return;
+
+      this.emit({
+        type: 'notice',
+        text: `Witch could not confirm cleanup of ${this.subagent.name}: ${reason}`,
+      });
+    });
+  }
+
+  private reportProcesses(
+    action: Extract<FamiliarAction, { kind: 'familiar-process' }>,
+  ): FamiliarOutcome {
+    if (!this.takesProcessReport)
+      throw new Error('This familiar run takes no process report.');
+
+    this.checkRunning();
+    const { wrapper, child } = action;
+    const inspection = this.inspection;
+
+    if (!inspection) {
+      const started: NonNullable<typeof this.inspection> = { wrapper, child };
+      this.inspection = started;
+
+      inspectFamiliarProcesses({ wrapper, child }, this.processes!.prefix).then(
+        (processes) => {
+          started.result = { processes };
+        },
+        (error: unknown) => {
+          started.result = { error: errorMessage(error) };
+        },
+      );
+
+      return { kind: 'familiar-pending' };
+    }
+
+    if (inspection.wrapper !== wrapper || inspection.child !== child)
+      throw new Error('The familiar run reported a different process pair.');
+
+    if (!inspection.result) return { kind: 'familiar-pending' };
+
+    if ('error' in inspection.result) throw new Error(inspection.result.error);
+
+    this.accepted ??= inspection.result.processes;
+
+    return { kind: 'familiar-updated' };
   }
 
   get pendingVerification(): Promise<void> | undefined {

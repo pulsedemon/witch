@@ -26,6 +26,8 @@ export class FamiliarReports {
   private sequence = 0;
   private pending?: FamiliarProgress;
   private sending?: Promise<void>;
+  /** progress waits while Witch has yet to accept the wrapper's process report; the terminal report releases it. */
+  private held = false;
   error?: Error;
 
   constructor(
@@ -34,10 +36,22 @@ export class FamiliarReports {
     private readonly failed: (error: Error) => void,
   ) {}
 
+  hold(): void {
+    this.held = true;
+  }
+
+  release(): void {
+    this.held = false;
+
+    if (this.pending) this.push(this.pending);
+  }
+
   push(progress: FamiliarProgress): void {
     if (this.error) return;
 
     this.pending = progress;
+
+    if (this.held) return;
 
     this.sending ??= this.send()
       .catch((error: unknown) => {
@@ -55,6 +69,7 @@ export class FamiliarReports {
   }
 
   async finish(progress: FamiliarProgress): Promise<void> {
+    this.held = false;
     this.push(progress);
 
     while (this.sending) await this.sending;
@@ -91,20 +106,28 @@ export class FamiliarReports {
   }
 }
 
-/** waits up to `controlWindow` on one request, publishing another only after a failure that isn't a timeout, then throws the last failure. */
+/**
+ * polls one request until `controlWindow`, or the caller's `deadline`, publishing another only after a failure that isn't a
+ * timeout, then throws the last failure. a stalled file operation can hold it past that cutoff; a `signal` abandons it
+ * without further mailbox work besides cleanup.
+ */
 export async function callFamiliar(
   binding: ControlBinding,
   action: FamiliarAction,
+  options: { deadline?: number; signal?: AbortSignal } = {},
 ): Promise<Exclude<ControlResult, { kind: 'error' }>> {
-  const deadline = Date.now() + controlWindow;
+  const { deadline = Date.now() + controlWindow, signal } = options;
 
   for (;;) {
     let outcome: ControlResult;
 
     try {
-      outcome = await callControl(binding, action, deadline);
+      outcome = await callControl(binding, action, deadline, signal);
     } catch (error) {
-      if (Date.now() < deadline) await delay(100);
+      signal?.throwIfAborted();
+
+      if (Date.now() < deadline)
+        await delay(100, undefined, signal && { signal });
 
       if (Date.now() >= deadline) throw error;
 

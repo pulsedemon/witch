@@ -23,6 +23,16 @@ interface PendingRequest {
   timer?: ReturnType<typeof setTimeout>;
 }
 
+/** the app-server handshake every connection opens with. */
+export async function initializeRpc(rpc: JsonRpc): Promise<void> {
+  await rpc.request('initialize', {
+    clientInfo: { name: 'witch', title: 'Witch', version: '0.1.0' },
+    capabilities: { experimentalApi: true },
+  });
+
+  rpc.notify('initialized');
+}
+
 /** each page of an app-server list; the first request sends `params` exactly, since the native replays compare its keys. */
 export async function* pages<T>(
   rpc: JsonRpc,
@@ -71,6 +81,11 @@ export class JsonRpc {
         ),
       );
     });
+  }
+
+  /** true once the app-server process has exited, while its buffered output can still be draining. */
+  get exited(): boolean {
+    return this.child.exited;
   }
 
   /**

@@ -1,8 +1,56 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import type { FileHandle } from 'node:fs/promises';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { test, vi } from 'vitest';
-import { closeReport, settlePlanReview } from '../../src/cli/familiar-run.js';
+import {
+  closeReport,
+  FamiliarReports,
+  settlePlanReview,
+} from '../../src/cli/familiar-run.js';
 import type { PlanReview } from '../../src/cli/plan-review.js';
+import { ControlHost } from '../../src/persistence/control.js';
+import { scratch } from '../fixtures/scratch.js';
+import { until } from '../fixtures/within.js';
+
+test('held progress waits for release, and a terminal report still goes out while held', async () => {
+  const directory = join(await scratch('witch-familiar-reports-'), 'control');
+  const statuses: string[] = [];
+
+  const host = await ControlHost.open(
+    directory,
+    async ({ action }) => {
+      statuses.push(
+        (action as { progress: { status: string } }).progress.status,
+      );
+
+      return { kind: 'familiar-updated' };
+    },
+    () => {},
+  );
+
+  try {
+    const reports = new FamiliarReports(
+      { directory, conversation: 'conversation', activation: randomUUID() },
+      randomUUID(),
+      () => {},
+    );
+
+    reports.hold();
+    reports.push({ status: 'running', tools: 1 });
+    await delay(300);
+    assert.deepEqual(statuses, []);
+    reports.release();
+    await until('the released progress', () => statuses.length === 1);
+    reports.hold();
+    reports.push({ status: 'running', tools: 2 });
+    await reports.finish({ status: 'completed', tools: 2, report: 'Done.' });
+    assert.deepEqual(statuses, ['running', 'completed']);
+  } finally {
+    await host.close();
+  }
+});
 
 test('a stalled receipt sync cannot hold a stopped plan review open', async () => {
   const review = {
