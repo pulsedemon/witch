@@ -175,7 +175,7 @@ function overview(verdict: string) {
     claim: randomUUID(),
     owner: 'conversation',
     pullRequest: source.pullRequest,
-    items: admit(state, [item]),
+    items: admit(state, [item], source),
     packet: '/scratch/review-input.json',
     result: '/scratch/review-result.json',
   };
@@ -224,6 +224,44 @@ test.each([
       );
   },
 );
+
+test.each([
+  { change: 'blanked', body: '' },
+  { change: 'edited', body: 'A different summary.' },
+])(
+  'a covered closer-look summary stays blocked when its body is $change during reconciliation',
+  async ({ body }) => {
+    const f = overview('### 🔵 Needs a closer look');
+    const original = f.source.reviews[0]!.body;
+    f.source.reviews[0]!.body = body;
+
+    const result = await reconcileReviews(
+      f.state,
+      f.batch,
+      f.covered,
+      f.source,
+      async () => true,
+    );
+
+    f.source.reviews[0]!.body = original;
+    assert.equal(observeReviews(result, f.source).items[0]!.status, 'blocked');
+  },
+);
+
+test('a covered closer-look summary in a batch saved without the flag stays blocked', async () => {
+  const f = overview('### 🔵 Needs a closer look');
+  delete f.batch.items[0]!.closerLook;
+
+  const result = await reconcileReviews(
+    f.state,
+    f.batch,
+    f.covered,
+    f.source,
+    async () => true,
+  );
+
+  assert.equal(result.items[0]!.status, 'blocked');
+});
 
 test('a declined closer-look concern settles through a pr comment linking its summary', async () => {
   const f = overview('### 🔵 Needs a closer look');

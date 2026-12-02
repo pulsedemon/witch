@@ -37,6 +37,8 @@ export const reviewResultSchema = z.object({
 const admittedItem = itemIdentity.extend({
   /** a finding's own posts can never be its reply. */
   posts: z.array(z.string()).optional(),
+  /** a Copilot closer-look summary, which a covered disposition never settles. */
+  closerLook: z.literal(true).optional(),
   /** a summary's inline threads; one resolved outside the batch needs no disposition. */
   links: z
     .array(
@@ -337,12 +339,14 @@ export async function reconcileReviews(
     if (entry.disposition === 'blocked') failure = entry.reason;
     else if (
       entry.disposition === 'covered' &&
-      source.reviews.some(
-        (review) =>
-          review.id === item.id &&
-          version([review]) === entry.version &&
-          closerLook(review),
-      )
+      (recorded.get(item.id)?.closerLook ||
+        // batches admitted without the flag read the review at its admitted version
+        source.reviews.some(
+          (review) =>
+            review.id === item.id &&
+            version([review]) === entry.version &&
+            closerLook(review),
+        ))
     )
       failure = 'A closer-look verdict needs a reply on its concern.';
     else if (entry.disposition === 'covered') {
@@ -554,6 +558,7 @@ export function blockReviewBatch(
 export function admit(
   state: FeedbackState,
   items: readonly Item[],
+  source: GitHubReviews,
 ): ReviewBatch['items'] {
   return items.map(({ id, version, kind, posts }) => ({
     id,
@@ -561,6 +566,11 @@ export function admit(
     posts: posts ?? [],
     ...(kind === 'review'
       ? {
+          ...(source.reviews.some(
+            (review) => review.id === id && closerLook(review),
+          )
+            ? { closerLook: true as const }
+            : {}),
           links: state.items
             .filter(
               (thread) =>
