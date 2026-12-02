@@ -169,6 +169,44 @@ test('a handler that takes an arbitrated request in time and finishes after its 
   assert.equal((await calling).kind, 'released');
 });
 
+test('a taken request whose deadline passes right after the host reads the clock still runs', async () => {
+  const bound = await binding();
+  const request = arbitrated(bound, Date.now() + 60_000);
+  const lstat = files.lstat;
+  const now = Date.now;
+  let reads = 0;
+
+  // the take's inbox recheck marks the moment; the clock then reads once before the deadline, and after it from then on
+  vi.spyOn(files, 'lstat').mockImplementation(async (...args) => {
+    const stats = await lstat(...args);
+
+    if (String(args[0]).endsWith(`${request.id}.json`)) reads = 1;
+
+    return stats;
+  });
+
+  vi.spyOn(Date, 'now').mockImplementation(() => {
+    if (reads === 0) return now();
+
+    return reads++ === 1 ? request.deadline - 1 : request.deadline + 1;
+  });
+
+  const { failures } = await host(bound, async () => released);
+  await writeJson(join(inbox(bound), `${request.id}.json`), request);
+  const reply = join(replies(bound), `${request.id}.json`);
+
+  await until('the reply', async () =>
+    (await files.readFile(reply, 'utf8').catch(() => '')).endsWith('\n'),
+  );
+
+  assert.deepEqual(JSON.parse(await files.readFile(reply, 'utf8')), {
+    ...released,
+    id: request.id,
+  });
+
+  assert.deepEqual(failures, []);
+});
+
 test('a version 2 request found past its deadline gets the not-handled reply and no dispatch', async () => {
   const bound = await binding();
   const request = arbitrated(bound, Date.now() - 100);

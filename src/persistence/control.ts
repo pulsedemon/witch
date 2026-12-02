@@ -600,9 +600,11 @@ export class ControlHost {
           }
 
           if (!answered) {
+            // one reading of the clock decides a taken request, so a deadline passing in between can't turn not-handled into an error
             if (taken && Date.now() >= request.deadline) outcome = notHandled;
             else {
-              checkDeadline(request.deadline);
+              if (!taken) checkDeadline(request.deadline);
+
               outcome = await this.handle(request);
             }
           }
