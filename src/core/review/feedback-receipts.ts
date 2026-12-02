@@ -357,13 +357,13 @@ export async function reconcileReviews(
 
     let failure: string | undefined;
 
-    const verdict =
+    const refusal =
       entry.disposition === 'covered' && item.kind === 'review'
         ? closerLookFailure(recorded.get(item.id)?.closerLook, entry, source)
         : undefined;
 
     if (entry.disposition === 'blocked') failure = entry.reason;
-    else if (verdict) failure = verdict;
+    else if (refusal) failure = refusal;
     else if (entry.disposition === 'covered') {
       const links = recorded.get(item.id)?.links;
 
