@@ -40,6 +40,77 @@ test('two workspaces publish different notes, each with its own attribution', as
   assert.match(bodies, /conversation: second/);
 });
 
+test('lines both sides added at the same place publish together, in every replayed commit', async () => {
+  const { memory, open } = await fixture();
+  const { workspace: theirs } = await open('theirs');
+  await save(theirs, { 'global/n.md': lines() });
+  await theirs.publish();
+  const { workspace: mine } = await open('mine');
+
+  await save(
+    mine,
+    { 'global/n.md': lines({ 1: 'line 1\nmine 1' }) },
+    'first\n\nmine',
+  );
+
+  await save(
+    mine,
+    { 'global/n.md': lines({ 1: 'line 1\nmine 1', 5: 'line 5\nmine 5' }) },
+    'second\n\nmine',
+  );
+
+  await save(theirs, {
+    'global/n.md': lines({ 1: 'line 1\ntheirs 1', 5: 'line 5\ntheirs 5' }),
+  });
+
+  await theirs.publish();
+  assert.equal(await mine.publish(), 'published');
+
+  assert.equal(
+    await memory.read(main, 'global/n.md'),
+    lines({
+      1: 'line 1\ntheirs 1\nmine 1',
+      5: 'line 5\ntheirs 5\nmine 5',
+    }),
+  );
+
+  assert.equal(
+    await git(memory.root, 'log', '--format=%B', '-2', main),
+    'second\n\nmine\n\nfirst\n\nmine\n\n',
+  );
+
+  assert.equal(await mine.isDirty(), false);
+  assert.equal(await mine.rebaseStopped(), false);
+});
+
+test('a conflict that changes a line, or whose addition holds a separator line, still stops publication', async () => {
+  for (const [mineText, theirsText] of [
+    ['base\nmine\n', 'changed\ntheirs\n'],
+    ['base\n=======\n', 'base\ntheirs\n'],
+  ]) {
+    const { memory, open } = await fixture();
+    const { workspace: theirs } = await open('theirs');
+    await save(theirs, { 'global/n.md': 'base\n', 'global/a.md': 'base\n' });
+    await theirs.publish();
+    const { workspace: mine } = await open('mine');
+    // an additive conflict merged before the stop is undone with the rest
+    await save(mine, { 'global/a.md': 'base\nmine\n' });
+    await save(mine, { 'global/n.md': mineText! });
+    await save(theirs, { 'global/a.md': 'base\ntheirs\n' });
+    await save(theirs, { 'global/n.md': theirsText! });
+    await theirs.publish();
+    const head = await mine.revision();
+    const accepted = await memory.resolve(main);
+    const result = await mine.publish();
+    assert.ok(result !== 'published');
+    assert.deepEqual(result.paths, ['global/n.md']);
+    assert.equal(await mine.revision(), head);
+    assert.equal(await memory.resolve(main), accepted);
+    assert.equal(await mine.isDirty(), false);
+    assert.equal(await mine.rebaseStopped(), false);
+  }
+});
+
 test('publication reports the conflicting commit even when a later commit reverted it', async () => {
   const { memory, open } = await fixture();
   const { workspace: theirs } = await open('theirs');
