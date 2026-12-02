@@ -226,13 +226,15 @@ export async function launch(
                     { ...finding, line: 3 },
                     { ...finding, line: 4 },
                   ]
-                : [
-                    fault === 'foreign-file'
-                      ? { ...finding, file: 'docs/plans/probe.md', line: 999 }
-                      : fault === 'whole-plan' || fault === 'trailing-failure'
-                        ? { ...finding, line: 0 }
-                        : finding,
-                  ],
+                : fault === 'extra-key'
+                  ? [finding, { field: 'x', ...finding, line: 2 }]
+                  : [
+                      fault === 'foreign-file'
+                        ? { ...finding, file: 'docs/plans/probe.md', line: 999 }
+                        : fault === 'whole-plan' || fault === 'trailing-failure'
+                          ? { ...finding, line: 0 }
+                          : finding,
+                    ],
           }),
           '```',
         ].join('\n');
