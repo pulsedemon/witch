@@ -33,7 +33,7 @@ export const reviewResultSchema = z.object({
   items: z.array(disposition),
 });
 
-/** a batch's view of its findings when admitted; batches saved without one verify by the earlier rules. */
+/** a batch's view of its findings when admitted; batches saved without `posts` or `links` verify by the earlier rules. */
 const admittedItem = itemIdentity.extend({
   /** a finding's own posts can never be its reply. */
   posts: z.array(z.string()).optional(),
@@ -575,15 +575,15 @@ export function admit(
   items: readonly Item[],
   source: GitHubReviews,
 ): ReviewBatch['items'] {
+  const closer = new Set(source.reviews.filter(closerLook).map(({ id }) => id));
+
   return items.map(({ id, version, kind, posts }) => ({
     id,
     version,
     posts: posts ?? [],
     ...(kind === 'review'
       ? {
-          closerLook: source.reviews.some(
-            (review) => review.id === id && closerLook(review),
-          ),
+          closerLook: closer.has(id),
           links: state.items
             .filter(
               (thread) =>

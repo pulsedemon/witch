@@ -272,7 +272,7 @@ syncBuiltinESMExports();
       if (child.exitCode === null && child.signalCode === null)
         child.kill('SIGTERM');
 
-      // the runner's test timeout bounds a hung cleanup; a shorter wall-clock bound fails under machine load
+      // the runner fails the test if cleanup stalls; a shorter wall-clock bound fails under machine load
       await closed;
       await host.close();
       assert.deepEqual(errors, []);

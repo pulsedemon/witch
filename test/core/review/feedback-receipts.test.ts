@@ -156,7 +156,7 @@ test('a summary with no open issues stays pending when its verdict asks for a cl
   assert.equal(approval.receipts[0]!.disposition, 'covered');
 });
 
-/** a pending Copilot overview with the given verdict and no inline threads, admitted to a batch. */
+/** an overview with the given verdict and no inline threads, in an attempted batch awaiting reconciliation. */
 function overview(verdict: string, reviewer?: string) {
   const source = reviewSource();
   source.threads = [];
@@ -249,12 +249,34 @@ test.each([
 );
 
 test.each([
-  { change: 'blanked', body: '' },
-  { change: 'edited', body: 'A different summary.' },
+  {
+    verdict: '### 🔵 Needs a closer look',
+    change: 'blanked',
+    body: '',
+    status: 'blocked',
+  },
+  {
+    verdict: '### 🔵 Needs a closer look',
+    change: 'edited',
+    body: 'A different summary.',
+    status: 'blocked',
+  },
+  {
+    verdict: '### 🟢 Approval recommended',
+    change: 'blanked',
+    body: '',
+    status: 'handled',
+  },
+  {
+    verdict: '### 🟢 Approval recommended',
+    change: 'edited',
+    body: 'A different summary.',
+    status: 'handled',
+  },
 ])(
-  'a covered closer-look summary stays blocked when its body is $change during reconciliation',
-  async ({ body }) => {
-    const f = overview('### 🔵 Needs a closer look');
+  'a covered "$verdict" summary settles as $status when its body is $change during reconciliation',
+  async ({ verdict, body, status }) => {
+    const f = overview(verdict);
     const original = f.source.reviews[0]!.body;
     f.source.reviews[0]!.body = body;
 
@@ -267,7 +289,7 @@ test.each([
     );
 
     f.source.reviews[0]!.body = original;
-    assert.equal(observeReviews(result, f.source).items[0]!.status, 'blocked');
+    assert.equal(observeReviews(result, f.source).items[0]!.status, status);
   },
 );
 
@@ -857,6 +879,11 @@ test('the result schema and instruction keep source bodies out of native input',
   assert.match(
     prompt,
     /verdict reads "Needs a closer look" is a finding in itself[^.]*: check the concern[^.]*\. Never mark it covered\./,
+  );
+
+  assert.match(
+    prompt,
+    /fix it or decline it with the evidence, replying in a pr comment that links the review\./,
   );
 
   assert.ok(!prompt.includes(f.source.reviews[0]!.body));
