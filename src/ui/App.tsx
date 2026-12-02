@@ -775,7 +775,8 @@ export function App({
         busy ||
         batches.pending ||
         state.phase === 'cleaning' ||
-        state.pendingMemory
+        // a note page's edit can start in the same read, before its pending row renders
+        coordinator.snapshot.pendingMemory
       ) {
         run(coordinator.interrupt());
         batches.cancel();
