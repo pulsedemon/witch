@@ -346,6 +346,39 @@ test('unverified waiting input stays failed without a speculative replay', async
   }
 });
 
+test("an exit after an allowed rate limit in a launch's first turn reports the exit", async () => {
+  const events: AgentEvent[] = [];
+
+  const f = await fixture((event) => events.push(event), 'background', {
+    sessionState: false,
+  });
+
+  try {
+    const turn = f.session.send('initial');
+
+    await until('initial reply', () =>
+      events.some(
+        (event) => event.type === 'text' && event.text === 'Working.',
+      ),
+    );
+
+    const reported = (name: string) =>
+      events.some((e) => e.type === 'skills' && e.skills[0]?.name === name);
+
+    await frameWriter(f.cwd, reported, f.child)(limit({ status: 'allowed' }));
+    f.child.kill();
+    const outcome = await within(turn, 3000, 'killed first turn');
+    assert.equal(outcome.status, 'failed');
+
+    assert.equal(
+      outcome.error,
+      'Claude Code process terminated by signal SIGTERM',
+    );
+  } finally {
+    await f.session.close();
+  }
+});
+
 test('background work from an automatic review does not switch the parent runtime', async () => {
   const f = await background();
 
