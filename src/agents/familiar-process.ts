@@ -1,6 +1,7 @@
 import { bindingOptions, cliOptions } from '../cli-options.js';
 import type { ProcessIdentity } from '../core/state.js';
 import { errorMessage } from '../errors.js';
+import { controlWindow } from '../persistence/control-window.js';
 import {
   processArguments,
   ps,
@@ -23,7 +24,7 @@ export interface FamiliarProcesses {
   child: ProcessIdentity;
 }
 
-const inspectionMs = 5000;
+const cleanupMs = 5000;
 
 /** true when `argv` is `prefix`'s exec'd words followed by Witch options that select Claude familiar mode and keep the binding. */
 export function claudeFamiliarArgv(
@@ -82,13 +83,14 @@ export function claudeFamiliarArgv(
 
 /**
  * Witch's own identities for a reported pair, accepted only when the child's parent is the wrapper and the wrapper runs as
- * this session's Claude familiar. throws the reason it refuses, including the 5 s inspection deadline passing.
+ * this session's Claude familiar. throws the reason it refuses, including the inspection outlasting the control window the
+ * wrapper waits for its answer.
  */
 export async function inspectFamiliarProcesses(
   reported: ReportedProcesses,
   prefix: string,
 ): Promise<FamiliarProcesses> {
-  const deadline = performance.now() + inspectionMs;
+  const deadline = performance.now() + controlWindow;
   const timeout = () => Math.max(1, Math.ceil(deadline - performance.now()));
 
   const within = async <T>(work: () => Promise<T>): Promise<T> => {
@@ -157,7 +159,7 @@ export async function stopOrphan(
   processes: FamiliarProcesses,
   closing: () => boolean,
 ): Promise<string | undefined> {
-  const deadline = performance.now() + inspectionMs;
+  const deadline = performance.now() + cleanupMs;
 
   const unanswered =
     'its process lookup did not answer before the 5 s cleanup deadline';

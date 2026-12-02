@@ -28,6 +28,7 @@ import {
 } from '../core/coordination/peer-requests.js';
 import { pauseSchema, pauseStatusSchema } from '../core/coordination/pauses.js';
 import { checkDeadline } from './coordination.js';
+import { controlWindow } from './control-window.js';
 import { writeJson } from './json.js';
 import { noFollowAny, openWithoutSymlinks } from './open-file.js';
 
@@ -173,8 +174,6 @@ async function read(
 
 export class ControlTimeoutError extends Error {}
 
-/** how long a control request waits by default; a host answering one request at a time can fall seconds behind under heavy load. */
-export const controlWindow = 30_000;
 /** how long a validated reply waits for its mailbox removals. */
 const removalWindow = 1000;
 

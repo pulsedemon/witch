@@ -12,11 +12,8 @@ import {
   stopDeadline,
 } from '../agents/shutdown.js';
 import { errorMessage } from '../errors.js';
-import {
-  callControl,
-  controlWindow,
-  ControlTimeoutError,
-} from '../persistence/control.js';
+import { callControl, ControlTimeoutError } from '../persistence/control.js';
+import { controlWindow } from '../persistence/control-window.js';
 import type { ControlBinding, ControlResult } from '../persistence/control.js';
 import { elapsed } from '../ui/status/elapsed.js';
 import type { PlanReview } from './plan-review.js';
