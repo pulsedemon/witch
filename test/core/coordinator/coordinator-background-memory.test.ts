@@ -1286,6 +1286,58 @@ test('a stop as a waiting memory restore is admitted leaves the note unrestored'
   }
 });
 
+test("a memory edit a listener requests as close interrupts a run's save is canceled", async () => {
+  const opened: string[] = [];
+  const f = await idleClaude(async (file) => void opened.push(file));
+  const publish = Workspace.prototype.publish;
+  const publishing = Promise.withResolvers<void>();
+  const released = Promise.withResolvers<void>();
+  let closing = false;
+  let requested: Promise<void> | undefined;
+
+  vi.spyOn(Workspace.prototype, 'publish').mockImplementationOnce(
+    async function (this: Workspace) {
+      publishing.resolve();
+      await released.promise;
+
+      return publish.call(this);
+    },
+  );
+
+  const unsubscribe = f.coordinator.subscribe(() => {
+    if (!closing || requested) return;
+
+    requested = f.coordinator.editMemory();
+    // asserted below; attached now so the refusal is never unhandled
+    requested.catch(() => {});
+  });
+
+  try {
+    await f.run();
+    await writeFile(join(f.notes, 'brew.md'), 'written by the run\n');
+    await f.emit(result('Saved.'), state('idle'));
+    await within(publishing.promise, 5000, 'the save publishing');
+    closing = true;
+    const closed = f.coordinator.close();
+    assert.ok(requested);
+
+    await within(
+      assert.rejects(requested, /Memory edit canceled/),
+      2000,
+      'the request canceled',
+    );
+
+    assert.equal(f.coordinator.snapshot.pendingMemory, undefined);
+    released.resolve();
+    await closed;
+    assert.deepEqual(opened, []);
+  } finally {
+    unsubscribe();
+    released.resolve();
+    await f.coordinator.close();
+  }
+});
+
 test("a memory edit requested once closing has begun during a run's save is refused at once", async () => {
   const opened: string[] = [];
   const f = await idleClaude(async (file) => void opened.push(file));

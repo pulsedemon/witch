@@ -1245,8 +1245,9 @@ export class Coordinator {
         }
 
         if (
-          // close stops through interrupt, so it counts here too
+          // close stops through interrupt, so it counts here too, unless its stop came first
           this.stops !== stops ||
+          this.closed ||
           // a conversation switch is an operation too
           this.operations !== operations ||
           this.delivery.haltCount !== halts ||
