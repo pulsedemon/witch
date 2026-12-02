@@ -883,7 +883,7 @@ test('a memory edit waiting on a run that fails with unsaved notes is canceled w
 
     const canceled = assert.rejects(
       f.coordinator.editMemory(),
-      /run left unsaved notes/,
+      /run ended without saving its notes/,
     );
 
     await f.emit(failed, state('idle'));
@@ -920,25 +920,23 @@ test('closing the conversation cancels a memory edit waiting on a run', async ()
   }
 });
 
-test('a model choice waiting for the same run cancels a waiting memory edit', async () => {
+test('a prompt held by a run after an earlier error still runs when a waiting memory edit is canceled', async () => {
   const opened: string[] = [];
   const f = await idleClaude(async (file) => void opened.push(file));
 
   try {
+    f.coordinator.report(new Error('Earlier'));
     await f.run();
-    const editing = f.coordinator.editMemory();
+    await f.coordinator.send('After the error');
 
-    await until(
-      'pending edit',
-      () => f.coordinator.snapshot.pendingMemory !== undefined,
+    const canceled = assert.rejects(
+      f.coordinator.editMemory(),
+      /run ended without saving its notes/,
     );
 
-    // the selection a model change publishes while it waits for the run
-    (f.coordinator as unknown as { publish(update: object): void }).publish({
-      pendingModel: { agent: 'claude', id: 'claude-fable-5-2' },
-    });
-
-    await assert.rejects(editing, /Memory edit canceled/);
+    await f.emit(result('Done.'), state('idle'));
+    await canceled;
+    await until('delivered', async () => (await f.inputs()).length === 2);
     assert.deepEqual(opened, []);
   } finally {
     await f.coordinator.close();
