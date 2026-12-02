@@ -218,6 +218,35 @@ function mergeResult(output: Buffer): {
   };
 }
 
+/** `git merge-file` exits with its conflict count, capped at 127. */
+const conflictCounts = Array.from({ length: 128 }, (_, count) => count);
+
+/**
+ * whether each of a diff3 merge's `conflicts` hunks has an empty base. a separator line in the replayed side's
+ * addition makes the hunk ambiguous, so it counts as a change.
+ */
+function onlyAdditions(
+  merged: string,
+  label: string,
+  conflicts: number,
+): boolean {
+  const lines = merged.split('\n');
+  let hunks = 0;
+
+  for (const [index, line] of lines.entries()) {
+    if (line !== `||||||| ${label}`) continue;
+
+    const end = lines.indexOf(`>>>>>>> ${label}`, index);
+    const hunk = lines.slice(index + 1, end);
+
+    if (hunk.lastIndexOf('=======') !== 0) return false;
+
+    hunks++;
+  }
+
+  return hunks === conflicts;
+}
+
 /** one conversation's memory: a worktree of the shared bare repository on its own branch. ignore rules never apply, so no `.gitignore` or user excludes file can hide a note. */
 export class Workspace {
   private readonly branch: string;
@@ -775,10 +804,14 @@ export class Workspace {
           if (!(await this.rebaseStopped()))
             throw new Error(rebase.stderr.trim() || 'Memory rebase failed');
 
+          let merged = false;
+
           try {
-            return await this.rebaseConflict();
+            merged = await this.mergeAdditions();
+
+            if (!merged) return await this.rebaseConflict();
           } finally {
-            await this.git(['rebase', '--abort']);
+            if (!merged) await this.git(['rebase', '--abort']);
           }
         }
       }
@@ -852,6 +885,84 @@ export class Workspace {
     );
 
     return [tracked, ...additions].filter(Boolean).join('\n\n');
+  }
+
+  /**
+   * finishes a stopped rebase when every conflict in every replayed commit only adds lines at the same place on both
+   * sides, keeping both additions. returns false, leaving the rebase stopped, at the first conflict that isn't.
+   */
+  private async mergeAdditions(): Promise<boolean> {
+    for (;;) {
+      const stages = new Map<string, Map<string, string>>();
+
+      for (const entry of (await this.git(['ls-files', '--unmerged', '-z']))
+        .split('\0')
+        .filter(Boolean)) {
+        const [, mode, blob, stage, path] = /^(\d+) (\S+) (\d)\t(.*)$/s.exec(
+          entry,
+        )!;
+
+        if (mode !== '100644' && mode !== '100755') return false;
+
+        stages.set(path!, (stages.get(path!) ?? new Map()).set(stage!, blob!));
+      }
+
+      // a stop without unmerged notes, such as a file/directory conflict, isn't one this can settle
+      if (!stages.size) return false;
+
+      for (const [path, blobs] of stages) {
+        const [base, ours, theirs] = ['1', '2', '3'].map((s) => blobs.get(s));
+
+        if (!base || !ours || !theirs) return false;
+
+        // a label no note contains marks the conflict hunks unambiguously
+        const label = randomUUID();
+
+        const diff3 = await this.memory.run(
+          this.root,
+          [
+            'merge-file',
+            '--object-id',
+            '-p',
+            '--diff3',
+            ...['-L', label, '-L', label, '-L', label],
+            ours,
+            base,
+            theirs,
+          ],
+          { codes: [...conflictCounts, 255] },
+        );
+
+        // 255 is merge-file refusing a binary note, which goes to recovery
+        if (diff3.code === 255) return false;
+
+        if (!onlyAdditions(diff3.stdout.toString('utf8'), label, diff3.code))
+          return false;
+
+        const union = await this.memory.run(
+          this.root,
+          ['merge-file', '--object-id', '-p', '--union', ours, base, theirs],
+          { codes: conflictCounts },
+        );
+
+        await writeFile(await this.checkedPath(path), union.stdout);
+        await this.git(['add', '--', path]);
+      }
+
+      const resumed = await this.memory.run(
+        this.root,
+        ['rebase', '--continue'],
+        {
+          env: { GIT_EDITOR: 'true' },
+          codes: [0, 1],
+        },
+      );
+
+      if (resumed.code === 0) return true;
+
+      if (!(await this.rebaseStopped()))
+        throw new Error(resumed.stderr.trim() || 'Memory rebase failed');
+    }
   }
 
   /** the original branch can undo the commit that stopped replay. */

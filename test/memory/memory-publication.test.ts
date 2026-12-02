@@ -1,9 +1,17 @@
 import assert from 'node:assert/strict';
-import { mkdir, readdir, readFile, rm } from 'node:fs/promises';
+import {
+  chmod,
+  mkdir,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { test } from 'vitest';
 import { Memory } from '../../src/memory/memory.js';
 import { main } from '../../src/memory/names.js';
+import type { Workspace } from '../../src/memory/workspace.js';
 import { passThrough } from '../fixtures/git.js';
 import { fixture, git, save } from '../fixtures/memory.js';
 import { scratch } from '../fixtures/scratch.js';
@@ -38,6 +46,105 @@ test('two workspaces publish different notes, each with its own attribution', as
   const bodies = await git(memory.root, 'log', '--format=%b', main);
   assert.match(bodies, /conversation: first/);
   assert.match(bodies, /conversation: second/);
+});
+
+test('lines both sides added at the same place publish together, in every replayed commit', async () => {
+  const { memory, open } = await fixture();
+  const { workspace: theirs } = await open('theirs');
+  await save(theirs, { 'global/n.md': lines() });
+  await theirs.publish();
+  const { workspace: mine } = await open('mine');
+
+  await save(
+    mine,
+    { 'global/n.md': lines({ 1: 'line 1\nmine 1' }) },
+    'first\n\nmine',
+  );
+
+  await save(
+    mine,
+    { 'global/n.md': lines({ 1: 'line 1\nmine 1', 5: 'line 5\nmine 5' }) },
+    'second\n\nmine',
+  );
+
+  await save(theirs, {
+    'global/n.md': lines({ 1: 'line 1\ntheirs 1', 5: 'line 5\ntheirs 5' }),
+  });
+
+  await theirs.publish();
+  assert.equal(await mine.publish(), 'published');
+
+  assert.equal(
+    await memory.read(main, 'global/n.md'),
+    lines({
+      1: 'line 1\ntheirs 1\nmine 1',
+      5: 'line 5\ntheirs 5\nmine 5',
+    }),
+  );
+
+  assert.equal(
+    await git(memory.root, 'log', '--format=%B', '-2', main),
+    'second\n\nmine\n\nfirst\n\nmine\n\n',
+  );
+
+  assert.equal(await mine.isDirty(), false);
+  assert.equal(await mine.rebaseStopped(), false);
+});
+
+test('an executable note publishes both additions and stays executable', async () => {
+  const { memory, open } = await fixture();
+  const { workspace: theirs } = await open('theirs');
+
+  const write = async (workspace: Workspace, text: string) => {
+    const file = join(workspace.root, 'global/n.md');
+    await mkdir(join(file, '..'), { recursive: true });
+    await writeFile(file, text);
+    await chmod(file, 0o755);
+    await workspace.commit('save');
+  };
+
+  await write(theirs, 'base\n');
+  await theirs.publish();
+  const { workspace: mine } = await open('mine');
+  await write(mine, 'base\nmine\n');
+  await write(theirs, 'base\ntheirs\n');
+  await theirs.publish();
+  assert.equal(await mine.publish(), 'published');
+  assert.equal(await memory.read(main, 'global/n.md'), 'base\ntheirs\nmine\n');
+
+  assert.match(
+    await git(memory.root, 'ls-tree', main, 'global/n.md'),
+    /^100755 /,
+  );
+});
+
+test('a conflict that changes a line, adds a separator line or binary content still stops publication', async () => {
+  for (const [mineText, theirsText] of [
+    ['base\nmine\n', 'changed\ntheirs\n'],
+    ['base\n=======\n', 'base\ntheirs\n'],
+    ['base\nmine\0\n', 'base\ntheirs\n'],
+  ]) {
+    const { memory, open } = await fixture();
+    const { workspace: theirs } = await open('theirs');
+    await save(theirs, { 'global/n.md': 'base\n', 'global/a.md': 'base\n' });
+    await theirs.publish();
+    const { workspace: mine } = await open('mine');
+    // an additive conflict merged before the stop is undone with the rest
+    await save(mine, { 'global/a.md': 'base\nmine\n' });
+    await save(mine, { 'global/n.md': mineText! });
+    await save(theirs, { 'global/a.md': 'base\ntheirs\n' });
+    await save(theirs, { 'global/n.md': theirsText! });
+    await theirs.publish();
+    const head = await mine.revision();
+    const accepted = await memory.resolve(main);
+    const result = await mine.publish();
+    assert.ok(result !== 'published');
+    assert.deepEqual(result.paths, ['global/n.md']);
+    assert.equal(await mine.revision(), head);
+    assert.equal(await memory.resolve(main), accepted);
+    assert.equal(await mine.isDirty(), false);
+    assert.equal(await mine.rebaseStopped(), false);
+  }
 });
 
 test('publication reports the conflicting commit even when a later commit reverted it', async () => {
