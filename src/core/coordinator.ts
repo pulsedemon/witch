@@ -1203,7 +1203,7 @@ export class Coordinator {
     });
   }
 
-  /** admits a memory edit or restore after a native run the agent started on its own and its notes' save, so those notes commit as the agent's; a stop, close, halt, model choice, other operation or a run that ends without reaching its save, even one that wrote nothing, cancel it instead. */
+  /** admits a memory edit or restore after a native run the agent started on its own and its notes' save, so those notes commit as the agent's; a stop, close, halt, model choice, compaction, other operation, a save that fails or ends in recovery, or a run that ends without reaching its save, even one that wrote nothing, cancel it instead. */
   private async afterOwnRun(
     pending: NonNullable<Snapshot['pendingMemory']>,
     operation: () => Promise<void>,
