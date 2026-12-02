@@ -732,6 +732,73 @@ test('e on a note page while the agent runs on its own shows the edit as pending
   }
 });
 
+test('Escape right after e on a note page cancels the edit before its pending row renders', async () => {
+  const edited: string[] = [];
+
+  const { coordinator } = await memoryApp(async (file) => {
+    edited.push(file);
+  });
+
+  const ui = show(createElement(App, { coordinator, onExit: () => {} }));
+
+  try {
+    await delay(60);
+    await openCommand(ui, '/memory', 'other.md');
+    await delay(30);
+    ui.stdin.write('other.md');
+    await delay(30);
+    ui.stdin.write('\r');
+    await until('the note page', () => ui.text().includes('e EDIT'));
+
+    (coordinator as unknown as { publish(update: object): void }).publish({
+      nativeRunning: true,
+    });
+
+    // one read, as a terminal can deliver keys typed together
+    ui.stdin.write('e\u001b[27u');
+
+    await until(
+      'the edit canceled',
+      () => coordinator.snapshot.pendingMemory === undefined,
+    );
+
+    await delay(60);
+    assert.deepEqual(edited, []);
+  } finally {
+    ui.unmount();
+    await coordinator.close();
+  }
+});
+
+test('a pending memory request shows its note name on one plain row', async () => {
+  const { coordinator } = await memoryApp();
+  const ui = show(createElement(App, { coordinator, onExit: () => {} }));
+
+  try {
+    await delay(60);
+
+    (coordinator as unknown as { publish(update: object): void }).publish({
+      pendingMemory: {
+        action: 'restore',
+        note: `global/${forgedLink('..:1', 'forged')}\nsecond.md`,
+      },
+    });
+
+    await until('the pending row', () => ui.text().includes('Pending:'));
+
+    const row = ui
+      .text()
+      .split('\n')
+      .find((line) => line.includes('Pending:'));
+
+    assert.match(row!, /Pending: memory restore global\/forged.* second\.md/);
+    assert.ok(!ui.frame().includes('\u001b]8;;..:1'));
+  } finally {
+    ui.unmount();
+    await coordinator.close();
+  }
+});
+
 test('a note page links its relative Markdown targets beside the note once its worktree holds the revision', async () => {
   const { root, seed, coordinator } = await memoryApp();
   await writeFile(join(seed.root, 'global', 'index.md'), '- [Other](other.md)');
