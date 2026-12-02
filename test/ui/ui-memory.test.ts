@@ -687,6 +687,193 @@ test('e on a note page edits that note, letters typed with Ctrl, Option or Cmd l
   }
 });
 
+test('e on a note page while the agent runs on its own shows the edit as pending, and Escape cancels it', async () => {
+  const edited: string[] = [];
+
+  const { coordinator } = await memoryApp(async (file) => {
+    edited.push(file);
+  });
+
+  const ui = show(createElement(App, { coordinator, onExit: () => {} }));
+
+  try {
+    await delay(60);
+    await openCommand(ui, '/memory', 'other.md');
+    await delay(30);
+    ui.stdin.write('other.md');
+    await delay(30);
+    ui.stdin.write('\r');
+    await until('the note page', () => ui.text().includes('e EDIT'));
+
+    // a native run the agent starts on its own leaves the phase idle
+    (coordinator as unknown as { publish(update: object): void }).publish({
+      nativeRunning: true,
+    });
+
+    ui.stdin.write('e');
+
+    await until('the pending edit', () =>
+      ui.text().includes('Pending: memory edit global/other.md'),
+    );
+
+    ui.stdin.write('\u001b');
+
+    await until(
+      'the edit canceled',
+      () => coordinator.snapshot.pendingMemory === undefined,
+    );
+
+    await delay(60);
+    assert.doesNotMatch(ui.text(), /Pending:/);
+    assert.deepEqual(edited, []);
+  } finally {
+    ui.unmount();
+    await coordinator.close();
+  }
+});
+
+test('Escape in the same read as e on a note page cancels the edit', async () => {
+  const edited: string[] = [];
+
+  const { coordinator } = await memoryApp(async (file) => {
+    edited.push(file);
+  });
+
+  const ui = show(createElement(App, { coordinator, onExit: () => {} }));
+
+  try {
+    await delay(60);
+    await openCommand(ui, '/memory', 'other.md');
+    await delay(30);
+    ui.stdin.write('other.md');
+    await delay(30);
+    ui.stdin.write('\r');
+    await until('the note page', () => ui.text().includes('e EDIT'));
+
+    (coordinator as unknown as { publish(update: object): void }).publish({
+      nativeRunning: true,
+    });
+
+    const pending: (string | undefined)[] = [];
+
+    const unsubscribe = coordinator.subscribe(() =>
+      pending.push(coordinator.snapshot.pendingMemory?.note),
+    );
+
+    // one read, as a terminal can deliver keys typed together
+    ui.stdin.write('e\u001b[27u');
+
+    await until(
+      'the edit canceled',
+      () => coordinator.snapshot.pendingMemory === undefined,
+    );
+
+    unsubscribe();
+    await delay(60);
+    assert.ok(pending.includes('global/other.md'));
+    assert.deepEqual(edited, []);
+  } finally {
+    ui.unmount();
+    await coordinator.close();
+  }
+});
+
+test('Escape just after a pending edit is admitted, before the next render, cancels the edit', async () => {
+  const edited: string[] = [];
+  let aborted = false;
+
+  const { coordinator } = await memoryApp(async (file, signal) => {
+    edited.push(file);
+
+    await new Promise((resolve) => {
+      if (signal.aborted) resolve(undefined);
+      else signal.addEventListener('abort', resolve);
+    });
+
+    aborted = true;
+  });
+
+  const ui = show(createElement(App, { coordinator, onExit: () => {} }));
+
+  const internals = coordinator as unknown as {
+    publish(update: object): void;
+    nativeStarts: number;
+    savedStart: number;
+  };
+
+  try {
+    await delay(60);
+    await openCommand(ui, '/memory', 'other.md');
+    await delay(30);
+    ui.stdin.write('other.md');
+    await delay(30);
+    ui.stdin.write('\r');
+    await until('the note page', () => ui.text().includes('e EDIT'));
+    internals.publish({ nativeRunning: true });
+    ui.stdin.write('e');
+
+    await until('the pending edit', () =>
+      ui.text().includes('Pending: memory edit global/other.md'),
+    );
+
+    const editing = new Promise<void>((resolve) => {
+      const unsubscribe = coordinator.subscribe(() => {
+        if (coordinator.snapshot.phase !== 'editing') return;
+
+        unsubscribe();
+        resolve();
+      });
+    });
+
+    // the run ends having saved its notes, which admits the edit
+    internals.savedStart = internals.nativeStarts;
+    internals.publish({ nativeRunning: false });
+    await editing;
+    assert.ok(ui.text().includes('Pending: memory edit global/other.md'));
+    // unambiguous, so Ink delivers it without waiting out a bare Escape's sequence timeout
+    ui.stdin.write('\u001b[27u');
+
+    await until(
+      'the edit stopped',
+      () => coordinator.snapshot.phase === 'idle',
+    );
+
+    assert.ok(edited.length === 0 || aborted);
+  } finally {
+    ui.unmount();
+    await coordinator.close();
+  }
+});
+
+test('a pending memory request shows its note name on one plain row', async () => {
+  const { coordinator } = await memoryApp();
+  const ui = show(createElement(App, { coordinator, onExit: () => {} }));
+
+  try {
+    await delay(60);
+
+    (coordinator as unknown as { publish(update: object): void }).publish({
+      pendingMemory: {
+        action: 'restore',
+        note: `global/${forgedLink('..:1', 'forged')}\nsecond.md`,
+      },
+    });
+
+    await until('the pending row', () => ui.text().includes('Pending:'));
+
+    const row = ui
+      .text()
+      .split('\n')
+      .find((line) => line.includes('Pending:'));
+
+    assert.match(row!, /Pending: memory restore global\/forged.* second\.md/);
+    assert.ok(!ui.frame().includes('\u001b]8;;..:1'));
+  } finally {
+    ui.unmount();
+    await coordinator.close();
+  }
+});
+
 test('a note page links its relative Markdown targets beside the note once its worktree holds the revision', async () => {
   const { root, seed, coordinator } = await memoryApp();
   await writeFile(join(seed.root, 'global', 'index.md'), '- [Other](other.md)');

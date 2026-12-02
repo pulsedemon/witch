@@ -100,6 +100,10 @@ export class Coordinator {
   private nativeStarts = 0;
   /** a native run that started with no turn open while idle: whether the worktree was clean at its start, and whether a stop was asked since. */
   private noTurnRun?: { clean: Promise<boolean>; stopped: boolean };
+  /** a no-turn run's save, set before it takes the phase and cleared once it settles, so a waiting memory request can tell its admission from other work. */
+  private runSave?: { operation: number; halts: number };
+  /** the native start count when a no-turn run's save last began, so a waiting memory request can tell the latest run ended without reaching its save. */
+  private savedStart = 0;
   private closed = false;
   /** a model change accepted during a turn can outlive it. */
   private changingModel?: Promise<void>;
@@ -875,7 +879,7 @@ export class Coordinator {
   }
 
   async editMemory(path?: string): Promise<void> {
-    await this.operate('editing', async () => {
+    await this.afterOwnRun({ action: 'edit', note: path }, async () => {
       const scope = await this.memory.scopePaths(this.current().cwd);
       const note = path ?? `${scope.project}/${indexNote}`;
 
@@ -970,7 +974,7 @@ export class Coordinator {
   }
 
   async restoreMemory(path: string, revision: string): Promise<void> {
-    await this.operate('editing', async () => {
+    await this.afterOwnRun({ action: 'restore', note: path }, async () => {
       this.notice(
         `Memory restore: ${noticeText(path)} at ${revision.slice(0, 8)}`,
         { cwd: this.workspace!.root },
@@ -1199,6 +1203,87 @@ export class Coordinator {
     });
   }
 
+  /** admits a memory edit or restore after a native run the agent started on its own and its notes' save, so those notes commit as the agent's; a stop, close, halt, model choice, compaction, other operation, a save that fails or ends in recovery, or a run that ends without reaching its save, even one that wrote nothing, cancel it instead. */
+  private async afterOwnRun(
+    pending: NonNullable<Snapshot['pendingMemory']>,
+    operation: () => Promise<void>,
+  ): Promise<void> {
+    const running = () =>
+      this.snapshot.phase === 'idle' && !!this.snapshot.nativeRunning;
+
+    if (this.snapshot.pendingMemory)
+      throw new Refusal('Another memory edit or restore is already waiting');
+
+    // a save still owns its settlement's idle publish; closing, recovery or a restart-required error takes the phase, so none waits
+    const saving =
+      !!this.runSave &&
+      (this.snapshot.phase === 'running' || this.snapshot.phase === 'idle');
+
+    if (!saving && !running()) return this.operate('editing', operation);
+
+    const { stops } = this;
+    let halts = this.delivery.haltCount;
+    let { operations } = this;
+    let admitted: Promise<void>;
+    // published before the hold's own publish, so a listener can't add a second request
+    this.publish({ pendingMemory: pending });
+    // a prompt the run held would otherwise take the phase as its save ends
+    const release = this.holdPromptDelivery();
+
+    try {
+      for (;;) {
+        const save = this.runSave;
+
+        // the run's save is the one admission the wait expects, and a halt it raises counts even from before the request
+        if (save && save.operation <= operations + 1) {
+          operations = Math.max(operations, save.operation);
+          halts = Math.min(halts, save.halts);
+        }
+
+        if (
+          // close stops through interrupt, so it counts here too
+          this.stops !== stops ||
+          // a conversation switch is an operation too
+          this.operations !== operations ||
+          this.delivery.haltCount !== halts ||
+          // admitting the edit would cancel a model choice or compaction waiting for the same idle
+          this.snapshot.pendingModel ||
+          this.compaction.pending
+        )
+          throw new Refusal(`Memory ${pending.action} canceled`);
+
+        if (!save && !running()) {
+          // a run that never reached its save may have left notes that would send the edit into recovery
+          if (this.savedStart !== this.nativeStarts)
+            throw new Refusal(
+              `Memory ${pending.action} canceled: the agent's run ended without saving its notes`,
+            );
+
+          // a save that ended in recovery or an error leaves that on screen
+          if (this.snapshot.phase !== 'idle')
+            throw new Refusal(`Memory ${pending.action} canceled`);
+
+          break;
+        }
+
+        await new Promise<void>((resolve) => {
+          const unsubscribe = this.subscribe(() => {
+            unsubscribe();
+            resolve();
+          });
+        });
+      }
+
+      // no await since the last check, so a run starting now can't slip under the admission
+      admitted = this.operate('editing', operation);
+    } finally {
+      this.publish({ pendingMemory: undefined });
+      release();
+    }
+
+    await admitted;
+  }
+
   private async operate(
     phase: Phase,
     operation: () => Promise<unknown>,
@@ -1306,6 +1391,14 @@ export class Coordinator {
     const agent = this.current().agent;
     const starts = this.nativeStarts;
 
+    const save = {
+      operation: this.operations + 1,
+      halts: this.delivery.haltCount,
+    };
+
+    this.runSave = save;
+    this.savedStart = starts;
+
     // operate reports a failure itself, or enters the restart-required error
     void this.operate(
       'running',
@@ -1328,7 +1421,15 @@ export class Coordinator {
       },
       'idle',
       starts,
-    ).catch(() => {});
+    )
+      .catch(() => {})
+      .finally(() => {
+        if (this.runSave !== save) return;
+
+        this.runSave = undefined;
+        // wakes a memory request waiting for this save
+        this.publish({});
+      });
   }
 
   private publish(update: Partial<Snapshot>): void {
@@ -1370,7 +1471,7 @@ export class Coordinator {
       this.pauses.confirm();
 
       if (this.runtimes.backgroundPending) this.delivery.drainAfter();
-      else this.delivery.nativeRunEnded();
+      else this.delivery.replayDeferred();
     }
 
     for (const listener of this.listeners) listener();
