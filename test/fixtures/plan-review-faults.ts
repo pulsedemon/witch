@@ -14,6 +14,7 @@ export type Fault =
   | 'past-end'
   | 'whole-plan'
   | 'foreign-file'
+  | 'extra-key'
   | 'claude-retry-save'
   | 'missing-brief'
   | 'invalid-draft'

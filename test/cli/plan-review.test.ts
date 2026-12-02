@@ -183,6 +183,18 @@ test("a finding past the plan's last line completes at line 0 with its citation"
   });
 });
 
+test('a finding with an extra key completes with only the schema keys', async (t) => {
+  const { outcome } = await launch(t, 'codex', 'extra-key');
+
+  assert.deepEqual(await outcome(0), {
+    planSha256,
+    runtime: 'codex',
+    model: model.codex,
+    status: 'completed',
+    findings: [finding, { ...finding, line: 2 }],
+  });
+});
+
 test('a finding citing the plan by another path completes on the plan', async (t) => {
   const { outcome } = await launch(t, 'codex', 'foreign-file');
 

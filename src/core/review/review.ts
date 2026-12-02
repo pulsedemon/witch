@@ -6,21 +6,23 @@ import { quote } from '../../shell.js';
 import type { CheckFailure } from './review-checks.js';
 import type { Routed } from '../runtime/routing.js';
 
+const finding = {
+  file: z.string(),
+  line: z.number().int().nonnegative(),
+  blocking: z.boolean(),
+  summary: z.string(),
+  correction: z.string(),
+};
+
+/** a reviewer's stray key on one finding is dropped rather than failing its whole report. */
 const findingsSchema = z.strictObject({
-  findings: z.array(
-    z.strictObject({
-      file: z.string(),
-      line: z.number().int().nonnegative(),
-      blocking: z.boolean(),
-      summary: z.string(),
-      correction: z.string(),
-    }),
-  ),
+  findings: z.array(z.object(finding)),
 });
 
 export type Finding = z.infer<typeof findingsSchema>['findings'][number];
 
-const completedReceipt = findingsSchema.extend({
+const completedReceipt = z.strictObject({
+  findings: z.array(z.strictObject(finding)),
   status: z.literal('completed'),
   runtime: z.enum(['claude', 'codex']),
   model: z.string().min(1),

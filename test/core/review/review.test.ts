@@ -8,6 +8,7 @@ import {
   correctionPrompt,
   decide,
   parseFindings,
+  readCompletedReceipt,
   reviewerCommand,
   scopeFor,
 } from '../../../src/core/review/review.js';
@@ -167,17 +168,33 @@ test('parseFindings reads only the last json block and normalizes paths, and say
       /^Unrecognized key: "error"$/,
     ],
     [
-      {
-        findings: [{ ...finding(3, true), file: 'plan.md', severity: 'high' }],
-      },
-      /^findings\.0: Unrecognized key: "severity"$/,
-    ],
-    [
       { findings: [{ ...finding(-1, true), file: 'plan.md' }] },
       /^findings\.0\.line: /,
     ],
   ] as const)
     assert.match(invalid(json(value)), reason);
+});
+
+test('a completed receipt rejects a finding key outside the schema', () => {
+  const receipt = {
+    status: 'completed',
+    runtime: 'codex',
+    model: 'model-a',
+    planSha256: 'a'.repeat(64),
+    findings: [finding(3, true)],
+  };
+
+  assert.deepEqual(readCompletedReceipt(JSON.stringify(receipt)), receipt);
+
+  assert.equal(
+    readCompletedReceipt(
+      JSON.stringify({
+        ...receipt,
+        findings: [{ ...finding(3, true), severity: 'high' }],
+      }),
+    ),
+    undefined,
+  );
 });
 
 test('changes counts deletions', () => {
