@@ -1226,12 +1226,9 @@ export class Coordinator {
       for (;;) {
         const save = this.runSave;
 
-        if (save && save.operation <= operations + 1) {
-          await save.settled;
+        // the run's save is the one admission the wait expects
+        if (save && save.operation <= operations + 1)
           operations = Math.max(operations, save.operation);
-
-          continue;
-        }
 
         if (
           this.stops !== stops ||
@@ -1242,14 +1239,16 @@ export class Coordinator {
         )
           throw new Refusal(`Memory ${pending.action} canceled`);
 
-        if (!running()) break;
+        if (!save && !running()) break;
 
-        await new Promise<void>((resolve) => {
+        const changed = new Promise<void>((resolve) => {
           const unsubscribe = this.subscribe(() => {
             unsubscribe();
             resolve();
           });
         });
+
+        await (save ? Promise.race([save.settled, changed]) : changed);
       }
 
       // no await since the last check, so a run starting now can't slip under the admission
