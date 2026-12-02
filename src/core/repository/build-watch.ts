@@ -10,7 +10,7 @@ export interface BuildWatch {
 
 /**
  * compares the build id `file` holds with `loaded` at once and then every `interval` ms. a failed read keeps the
- * last answer, since a rebuild can remove `dist` before writing it again.
+ * last answer, since the swap briefly leaves no `dist`.
  */
 export function watchBuild(
   file: string,
@@ -36,7 +36,7 @@ export function watchBuild(
 
       for (const listener of listeners) listener();
     } catch {
-      // the id is replaced by rename, so a failure means it is missing for now
+      return;
     } finally {
       reading = false;
     }

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-/** names the id itself and its temporary writes use, which the id leaves out so it never hashes a previous value. */
+/** the file that holds a completed build's id. */
 export const buildIdName = 'build-id';
 
 /**
@@ -28,7 +28,6 @@ export async function buildId(
   )
     .filter((entry) => entry.isFile())
     .map((entry) => join(entry.parentPath, entry.name).slice(output.length + 1))
-    .filter((path) => !path.startsWith(buildIdName))
     .sort();
 
   for (const path of files) {
