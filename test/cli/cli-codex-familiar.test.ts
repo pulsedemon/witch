@@ -751,7 +751,25 @@ test("a running Codex familiar follows its thread's effort changes, a cleared on
   }
 });
 
-test('a Codex familiar shows its effort only beside the model it was reported for, and omits an empty model', async () => {
+test('a Codex familiar shows its effort only beside the model it was reported for, and omits an empty model', async ({
+  signal,
+  onTestFinished,
+}) => {
+  /** only the test timeout bounds these waits, and they stop once it fires. */
+  const eventually = (
+    what: string,
+    predicate: () => boolean | Promise<boolean>,
+  ) =>
+    until(
+      what,
+      () => {
+        signal.throwIfAborted();
+
+        return predicate();
+      },
+      Infinity,
+    );
+
   const frames = [
     settings('native-thread', 'model-a', 'high'),
     reroute('native-thread', 'turn-1', 'model-a', 'rr-2'),
@@ -763,6 +781,8 @@ test('a Codex familiar shows its effort only beside the model it was reported fo
   ];
 
   const f = await fixture({ prompt: 'scripted frames', frames });
+  // vitest ends the file without waiting for a timed-out body's own cleanup
+  onTestFinished(f.close);
 
   const pair = () => {
     const { model, effort } = f.updates().at(-1)!;
@@ -773,56 +793,51 @@ test('a Codex familiar shows its effort only beside the model it was reported fo
   const step = async (index: number, expected: (string | undefined)[]) => {
     await writeFile(join(f.root, `go${index}`), 'yes');
 
-    await until(`running ${expected.join('/')}`, () => {
+    await eventually(`running ${expected.join('/')}`, () => {
       const [model, effort] = pair();
 
       return model === expected[0] && effort === expected[1];
     });
   };
 
-  try {
-    await until('the confirmed pair', () =>
-      f
-        .updates()
-        .some(
-          (progress) =>
-            progress.model === 'model-a' && progress.effort === 'low',
-        ),
-    );
+  await eventually('the confirmed pair', () =>
+    f
+      .updates()
+      .some(
+        (progress) => progress.model === 'model-a' && progress.effort === 'low',
+      ),
+  );
 
-    // the fixture's own reroute to another model, before any settings
-    await until('the rerouted model', () => pair()[0] === 'observed-codex');
-    assert.equal(pair()[1], undefined);
-    await step(0, ['model-a', 'high']);
-    // the reroute away from the configured model
-    await step(1, ['rr-2', undefined]);
-    await step(2, ['rr-2', 'high']);
-    await step(3, ['rr-3', undefined]);
-    // back to the configured model, with no settings update between
-    await step(4, ['rr-2', 'high']);
-    await step(5, [undefined, undefined]);
-    await writeFile(join(f.root, 'go6'), 'yes');
-    assert.equal(await within(f.closed, 8000, 'the familiar'), 0);
+  // the fixture's own reroute to another model, before any settings
+  await eventually('the rerouted model', () => pair()[0] === 'observed-codex');
+  assert.equal(pair()[1], undefined);
+  await step(0, ['model-a', 'high']);
+  // the reroute away from the configured model
+  await step(1, ['rr-2', undefined]);
+  await step(2, ['rr-2', 'high']);
+  await step(3, ['rr-3', undefined]);
+  // back to the configured model, with no settings update between
+  await step(4, ['rr-2', 'high']);
+  await step(5, [undefined, undefined]);
+  await writeFile(join(f.root, 'go6'), 'yes');
+  assert.equal(await f.closed, 0);
 
-    // the empty model and its effort are left out of the running and terminal updates alike
-    assert.equal(
-      f.updates().some((progress) => progress.model === ''),
-      false,
-    );
+  // the empty model and its effort are left out of the running and terminal updates alike
+  assert.equal(
+    f.updates().some((progress) => progress.model === ''),
+    false,
+  );
 
-    const last = f.updates().slice(-2);
+  const last = f.updates().slice(-2);
 
-    assert.deepEqual(
-      last.map((progress) => progress.status),
-      ['running', 'completed'],
-    );
+  assert.deepEqual(
+    last.map((progress) => progress.status),
+    ['running', 'completed'],
+  );
 
-    for (const progress of last) {
-      assert.equal('model' in progress, false);
-      assert.equal('effort' in progress, false);
-    }
-  } finally {
-    await f.close();
+  for (const progress of last) {
+    assert.equal('model' in progress, false);
+    assert.equal('effort' in progress, false);
   }
 });
 
