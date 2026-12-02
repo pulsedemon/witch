@@ -101,7 +101,7 @@ export class Coordinator {
   /** a native run that started with no turn open while idle: whether the worktree was clean at its start, and whether a stop was asked since. */
   private noTurnRun?: { clean: Promise<boolean>; stopped: boolean };
   /** a no-turn run's save, set before it takes the phase and cleared once it settles, so a waiting memory request can tell its admission from other work. */
-  private runSave?: { operation: number; settled: Promise<void> };
+  private runSave?: { operation: number };
   private closed = false;
   /** a model change accepted during a turn can outlive it. */
   private changingModel?: Promise<void>;
@@ -1201,7 +1201,7 @@ export class Coordinator {
     });
   }
 
-  /** admits a memory edit or restore after a native run the agent started on its own and its notes' save, so those notes commit as the agent's; a stop, close, halt or other operation meanwhile cancels it. */
+  /** admits a memory edit or restore after a native run the agent started on its own and its notes' save, so those notes commit as the agent's; a stop, close, halt, model choice, other operation or notes the run left unsaved cancel it instead. */
   private async afterOwnRun(
     pending: NonNullable<Snapshot['pendingMemory']>,
     operation: () => Promise<void>,
@@ -1218,6 +1218,7 @@ export class Coordinator {
     const halts = this.delivery.haltCount;
     let { operations } = this;
     let admitted: Promise<void>;
+    let clean = false;
     // a prompt the run held would otherwise take the phase as its save ends
     const release = this.holdPromptDelivery();
     this.publish({ pendingMemory: pending });
@@ -1231,24 +1232,40 @@ export class Coordinator {
           operations = Math.max(operations, save.operation);
 
         if (
+          // close stops through interrupt, so it counts here too
           this.stops !== stops ||
-          this.closed ||
           this.record !== record ||
           this.operations !== operations ||
-          this.delivery.haltCount !== halts
+          this.delivery.haltCount !== halts ||
+          // admitting the edit would cancel a model choice waiting for the same idle
+          this.snapshot.pendingModel
         )
           throw new Refusal(`Memory ${pending.action} canceled`);
 
-        if (!save && !running()) break;
+        if (save || running()) {
+          clean = false;
 
-        const changed = new Promise<void>((resolve) => {
-          const unsubscribe = this.subscribe(() => {
-            unsubscribe();
-            resolve();
+          await new Promise<void>((resolve) => {
+            const unsubscribe = this.subscribe(() => {
+              unsubscribe();
+              resolve();
+            });
           });
-        });
 
-        await (save ? Promise.race([save.settled, changed]) : changed);
+          continue;
+        }
+
+        if (clean) break;
+
+        // notes a run left unsaved would send the edit into recovery
+        const workspace = this.workspace!;
+
+        if ((await workspace.exists()) && (await workspace.isDirty()))
+          throw new Refusal(
+            `Memory ${pending.action} canceled: the agent's run left unsaved notes`,
+          );
+
+        clean = true;
       }
 
       // no await since the last check, so a run starting now can't slip under the admission
@@ -1367,8 +1384,7 @@ export class Coordinator {
 
     const agent = this.current().agent;
     const starts = this.nativeStarts;
-    const saved = Promise.withResolvers<void>();
-    const save = { operation: this.operations + 1, settled: saved.promise };
+    const save = { operation: this.operations + 1 };
     this.runSave = save;
 
     // operate reports a failure itself, or enters the restart-required error
@@ -1396,9 +1412,11 @@ export class Coordinator {
     )
       .catch(() => {})
       .finally(() => {
-        if (this.runSave === save) this.runSave = undefined;
+        if (this.runSave !== save) return;
 
-        saved.resolve();
+        this.runSave = undefined;
+        // wakes a memory request waiting for this save
+        this.publish({});
       });
   }
 
