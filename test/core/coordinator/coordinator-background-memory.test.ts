@@ -32,7 +32,7 @@ const failed = {
  */
 async function idleClaude({ signal, onTestFinished }: TestContext) {
   /** runs `start` unless the test has aborted, and rejects once it aborts, even if the work settles afterwards. */
-  const reached = async <T>(start: () => Promise<T>) => {
+  const reached = async (start: () => Promise<unknown>): Promise<void> => {
     signal.throwIfAborted();
     const work = start();
     const aborted = Promise.withResolvers<never>();
@@ -40,7 +40,7 @@ async function idleClaude({ signal, onTestFinished }: TestContext) {
     signal.addEventListener('abort', abort);
 
     try {
-      return await Promise.race([work, aborted.promise]);
+      await Promise.race([work, aborted.promise]);
     } finally {
       signal.removeEventListener('abort', abort);
       signal.throwIfAborted();
@@ -159,14 +159,12 @@ async function idleClaude({ signal, onTestFinished }: TestContext) {
   const delivered = async (count: number, prompt: string) => {
     await eventually(
       `input ${count}`,
-      async () => (await inputs()).length === count,
+      async () => (await inputs()).length >= count,
     );
 
-    const input = (await inputs())[count - 1] as {
-      message: { content: string };
-    };
-
-    assert.match(input.message.content, new RegExp(prompt));
+    const received = (await inputs()) as { message: { content: string } }[];
+    assert.equal(received.length, count);
+    assert.match(received[count - 1]!.message.content, new RegExp(prompt));
   };
 
   return {
@@ -472,13 +470,14 @@ test('a prompt held by a run whose process exits runs once on a new Claude sessi
   await f.run();
   await f.coordinator.send('During the run');
   assert.equal(f.coordinator.snapshot.queueOwned, true);
-  // the original session never received the held prompt
-  assert.equal((await f.inputs()).length, 1);
+  // delivery takes the prompt off the queue before it sends, so the original session never had it
+  assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
   f.children[0]!.kill();
   await f.eventually('new session', () => f.children.length === 2);
   await f.delivered(2, 'During the run$');
   await new Promise((resolve) => setTimeout(resolve, 200));
   assert.equal((await f.inputs()).length, 2);
+  assert.deepEqual(f.coordinator.snapshot.queue, []);
 });
 
 test('an error reported while a run holds a prompt keeps the prompt from replaying', async (context) => {
@@ -512,11 +511,13 @@ test('an error that replaces an earlier one keeps a held prompt from replaying',
   f.coordinator.report(new Error('Earlier'));
   await f.run();
   await f.coordinator.send('During the run');
+  assert.equal(f.coordinator.snapshot.queueOwned, true);
   f.coordinator.report(new Error('Later'));
   await f.emit(result('Done.'), state('idle'));
   await new Promise((resolve) => setTimeout(resolve, 200));
   assert.equal((await f.inputs()).length, 1);
   assert.equal(f.coordinator.snapshot.error, 'Later');
+  assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
 });
 
 test('an interrupt while a held prompt is still being admitted leaves it for the next submission', async (context) => {
