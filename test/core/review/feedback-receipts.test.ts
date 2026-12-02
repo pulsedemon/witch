@@ -907,6 +907,11 @@ test('the result schema and instruction keep source bodies out of native input',
     /fix it or decline it with the evidence, replying in a pr comment that links the review\./,
   );
 
+  assert.match(
+    prompt,
+    /check the concern its verdict states against the current code/,
+  );
+
   assert.ok(!prompt.includes(f.source.reviews[0]!.body));
   assert.ok(!prompt.includes(f.source.threads[0]!.comments[0]!.body));
 });

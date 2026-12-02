@@ -33,7 +33,7 @@ export const reviewResultSchema = z.object({
   items: z.array(disposition),
 });
 
-/** a batch's view of its findings when admitted; batches saved without `posts` or `links` verify by the earlier rules. */
+/** a batch's view of its findings when admitted; batches saved without `posts` or `links` check replies and threads by the earlier rules. */
 const admittedItem = itemIdentity.extend({
   /** a finding's own posts can never be its reply. */
   posts: z.array(z.string()).optional(),
