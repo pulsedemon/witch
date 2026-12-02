@@ -89,7 +89,7 @@ async function idleClaude({ signal, onTestFinished }: TestContext) {
     { adapter: source.adapter, executable: '/fake/claude' },
   ]);
 
-  // a timeout skips the test body's own cleanup
+  // a timed-out body may never resume to run its own cleanup
   onTestFinished(() => coordinator.close());
   await coordinator.initialize(project);
   await coordinator.selectModel({ agent: 'claude', id: 'claude-fable-5-2' });
@@ -100,13 +100,18 @@ async function idleClaude({ signal, onTestFinished }: TestContext) {
     (name) => {
       signal.throwIfAborted();
 
+      if (
+        events.some(
+          (event) => event.type === 'skills' && event.skills[0]?.name === name,
+        )
+      )
+        return true;
+
       // an exited child never writes its barrier, so the wait fails now with frameWriter's diagnostics
       if (child.exitCode !== null || child.signalCode !== null)
         throw new Error('the scripted Claude exited before its barrier');
 
-      return events.some(
-        (event) => event.type === 'skills' && event.skills[0]?.name === name,
-      );
+      return false;
     },
     child,
     Infinity,
@@ -155,17 +160,18 @@ async function idleClaude({ signal, onTestFinished }: TestContext) {
 
   const inputs = () => jsonLines(join(source.cwd, 'inputs.jsonl'));
 
-  /** waits for Claude's `count`th input and checks it carries `prompt`. */
-  const delivered = async (count: number, prompt: string) => {
-    await eventually(
-      `input ${count}`,
-      async () => (await inputs()).length >= count,
-    );
+  /** waits until Claude has `count` inputs, then checks there are exactly `count` and the last matches `prompt`. */
+  const delivered = (count: number, prompt: RegExp) =>
+    reached(async () => {
+      await eventually(
+        `input ${count}`,
+        async () => (await inputs()).length >= count,
+      );
 
-    const received = (await inputs()) as { message: { content: string } }[];
-    assert.equal(received.length, count);
-    assert.match(received[count - 1]!.message.content, new RegExp(prompt));
-  };
+      const received = (await inputs()) as { message: { content: string } }[];
+      assert.equal(received.length, count);
+      assert.match(received[count - 1]!.message.content, prompt);
+    });
 
   return {
     coordinator,
@@ -220,7 +226,7 @@ test('a run Claude Code starts on its own commits and publishes its notes when i
   assert.equal(await f.dirty(), false);
   assert.equal(f.coordinator.snapshot.recovery, undefined);
   const next = f.coordinator.send('Next');
-  await f.delivered(2, 'Next');
+  await f.delivered(2, /Next/);
   const uuid = ((await f.inputs())[1] as { uuid: string }).uuid;
 
   await f.emit(
@@ -362,7 +368,7 @@ test('a prompt sent while Claude runs on its own waits for that run and its save
   // a timed-out body that resumes here would install this mock into the next test
   context.signal.throwIfAborted();
   const publish = Workspace.prototype.publish;
-  const published = Promise.withResolvers<void>();
+  const publishSettled = Promise.withResolvers<void>();
   const released = Promise.withResolvers<void>();
   context.onTestFinished(() => released.resolve());
 
@@ -372,21 +378,21 @@ test('a prompt sent while Claude runs on its own waits for that run and its save
       try {
         return await publish.call(this);
       } finally {
-        published.resolve();
+        publishSettled.resolve();
         await released.promise;
       }
     },
   );
 
   await f.emit(result('Saved.'), state('idle'));
-  await f.reached(() => published.promise);
+  await f.reached(() => publishSettled.promise);
   assert.notEqual(await f.published(), before);
   await new Promise((resolve) => setTimeout(resolve, 100));
   // delivery takes the batch off the queue before it sends
   assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
   assert.equal((await f.inputs()).length, 1);
   released.resolve();
-  await f.delivered(2, 'During the run');
+  await f.delivered(2, /During the run/);
 
   assert.equal(
     (
@@ -413,14 +419,18 @@ test('a prompt held by a run that fails is delivered once the run ends', async (
   await f.run();
   void f.coordinator.send('During the run');
   await f.eventually('held', () => f.coordinator.snapshot.queueOwned);
-  await f.emit(failed, state('idle'));
-  await f.delivered(2, 'During the run');
+  await f.emit(failed);
+  // the run holds the prompt until its idle, not its result
+  assert.equal(f.coordinator.snapshot.queueOwned, true);
+  assert.equal((await f.inputs()).length, 1);
+  await f.emit(state('idle'));
+  await f.delivered(2, /During the run/);
 });
 
 test('a prompt sent after a failed turn and held by a run runs without being sent again', async (context) => {
   const f = await idleClaude(context);
   const first = f.coordinator.send('Fails');
-  await f.delivered(2, 'Fails');
+  await f.delivered(2, /Fails/);
   const uuid = ((await f.inputs())[1] as { uuid: string }).uuid;
 
   await f.emit(
@@ -435,7 +445,7 @@ test('a prompt sent after a failed turn and held by a run runs without being sen
   void f.coordinator.send('After the failure');
   await f.eventually('held', () => f.coordinator.snapshot.queueOwned);
   await f.emit(result('Done.'), state('idle'));
-  await f.delivered(3, 'After the failure');
+  await f.delivered(3, /After the failure/);
 });
 
 test('an interrupt leaves a prompt a run held for the next submission', async (context) => {
@@ -462,7 +472,7 @@ test('an interrupt leaves a prompt a run held for the next submission', async (c
   assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
   assert.equal((await f.inputs()).length, 1);
   void f.coordinator.send('Again');
-  await f.delivered(2, 'During the run');
+  await f.delivered(2, /During the run/);
 });
 
 test('a prompt held by a run whose process exits runs once on a new Claude session', async (context) => {
@@ -474,7 +484,7 @@ test('a prompt held by a run whose process exits runs once on a new Claude sessi
   assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
   f.children[0]!.kill();
   await f.eventually('new session', () => f.children.length === 2);
-  await f.delivered(2, 'During the run$');
+  await f.delivered(2, /During the run$/);
   await new Promise((resolve) => setTimeout(resolve, 200));
   assert.equal((await f.inputs()).length, 2);
   assert.deepEqual(f.coordinator.snapshot.queue, []);
@@ -533,7 +543,7 @@ test('an interrupt while a held prompt is still being admitted leaves it for the
   assert.equal((await f.inputs()).length, 1);
   assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
   void f.coordinator.send('Again');
-  await f.delivered(2, 'During the run');
+  await f.delivered(2, /During the run/);
 });
 
 test('an error reported before a held prompt finishes admission keeps it queued when the run ends first', async (context) => {
@@ -571,6 +581,9 @@ test('a prompt submitted after an earlier error stays owned while a run holds it
   await f.run();
   await f.coordinator.send('After the error');
   assert.equal(f.coordinator.snapshot.queueOwned, true);
-  await f.emit(result('Done.'), state('idle'));
-  await f.delivered(2, 'After the error');
+  await f.emit(result('Done.'));
+  assert.equal(f.coordinator.snapshot.queueOwned, true);
+  assert.equal((await f.inputs()).length, 1);
+  await f.emit(state('idle'));
+  await f.delivered(2, /After the error/);
 });
