@@ -3,6 +3,7 @@ import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { test } from 'vitest';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { ProcessIdentity } from '../../src/core/state.js';
 import {
@@ -10,6 +11,8 @@ import {
   identifyProcess,
   identifyProcesses,
   processArguments,
+  runs,
+  settleBefore,
   stopLeftProcesses,
   terminateBefore,
 } from '../../src/persistence/process.js';
@@ -210,4 +213,25 @@ test('a stop that finds its process already gone counts as stopped, and one it m
     terminateBefore((await identifyProcess(1))!, Date.now() + 1000),
     { code: 'EPERM' },
   );
+});
+
+test('a lookup or stop that reaches its deadline acts on nothing', async (t) => {
+  assert.equal(
+    await settleBefore(Promise.resolve(true), Date.now() - 1),
+    undefined,
+  );
+
+  const live = spawn('/bin/sleep', ['30']);
+  const ended = once(live, 'close');
+
+  t.onTestFinished(async () => {
+    live.kill('SIGKILL');
+    await ended;
+  });
+
+  await once(live, 'spawn');
+  const identity = (await identifyProcess(live.pid!))!;
+  assert.equal(await terminateBefore(identity, Date.now() - 1), false);
+  await delay(300);
+  assert.ok(await runs(identity));
 });

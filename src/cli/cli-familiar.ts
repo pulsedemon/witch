@@ -406,8 +406,6 @@ export async function runClaudeFamiliar(
             { deadline, signal: exchange.signal },
           );
 
-          // an abandoned call settles on its own; settlement doesn't wait for its pending mailbox I/O
-          call.catch(() => {});
           const outcome = await Promise.race([call, abandoned, expired]);
 
           if (!outcome) return false;
@@ -440,6 +438,17 @@ export async function runClaudeFamiliar(
       }
 
       if (stopped || escalation || !running(child!)) return false;
+
+      // an acceptance and the deadline can land in the same turn, and the race may pick the acceptance
+      if (Date.now() >= deadline) {
+        task.failed(
+          "Witch accepted the familiar's process report after its deadline.",
+        );
+
+        terminate('SIGTERM');
+
+        return false;
+      }
 
       reports.release();
 

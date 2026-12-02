@@ -270,7 +270,9 @@ export async function settleBefore<T>(
   });
 
   try {
-    return await Promise.race([work, expired]);
+    const result = await Promise.race([work, expired]);
+
+    return Date.now() < deadline ? result : undefined;
   } catch (error) {
     // a lookup killed by its own timeout at the deadline is the deadline passing, not a failure
     if (Date.now() >= deadline) return undefined;
@@ -317,6 +319,9 @@ export async function terminateBefore(
   recorded: ProcessIdentity,
   deadline: number,
 ): Promise<boolean> {
+  // past the deadline the identity read is stale, and its pid may already be another process's
+  if (Date.now() >= deadline) return false;
+
   try {
     process.kill(recorded.pid, 'SIGTERM');
   } catch (error) {
