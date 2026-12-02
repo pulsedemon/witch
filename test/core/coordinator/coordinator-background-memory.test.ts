@@ -293,6 +293,8 @@ test('a run that ends before its start read reports still saves its notes', asyn
   const f = await idleClaude(context);
   const status = Workspace.prototype.status;
   const read = Promise.withResolvers<void>();
+  // a read that fails before the test awaits it isn't an unhandled rejection
+  read.promise.catch(() => {});
   const release = Promise.withResolvers<void>();
   context.onTestFinished(() => release.resolve());
   let held = false;
@@ -307,6 +309,11 @@ test('a run that ends before its start read reports still saves its notes', asyn
 
     try {
       return await status.call(this);
+    } catch (error) {
+      // the coordinator turns a failed read into a dirty start, so the test reports it instead
+      read.reject(error);
+
+      throw error;
     } finally {
       read.resolve();
       await release.promise;
@@ -386,6 +393,8 @@ test('a prompt sent while Claude runs on its own waits for that run and its save
   context.signal.throwIfAborted();
   const publish = Workspace.prototype.publish;
   const publishSettled = Promise.withResolvers<void>();
+  // a publish that fails before the test awaits it isn't an unhandled rejection
+  publishSettled.promise.catch(() => {});
   const released = Promise.withResolvers<void>();
   context.onTestFinished(() => released.resolve());
   let held = false;
@@ -400,6 +409,11 @@ test('a prompt sent while Claude runs on its own waits for that run and its save
 
     try {
       return await publish.call(this);
+    } catch (error) {
+      // settlement reports a failed publish only after the gate releases, so the test reports it now
+      publishSettled.reject(error);
+
+      throw error;
     } finally {
       publishSettled.resolve();
       await released.promise;
