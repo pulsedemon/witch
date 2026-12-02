@@ -830,3 +830,43 @@ test('an error reported again with the same text while a memory edit waits cance
     await f.coordinator.close();
   }
 });
+
+test("a stop while a run's save stalls cancels a waiting memory edit before the save finishes", async () => {
+  const opened: string[] = [];
+  const f = await idleClaude(async (file) => void opened.push(file));
+  const publish = Workspace.prototype.publish;
+  const publishing = Promise.withResolvers<void>();
+  const released = Promise.withResolvers<void>();
+
+  vi.spyOn(Workspace.prototype, 'publish').mockImplementationOnce(
+    async function (this: Workspace) {
+      publishing.resolve();
+      await released.promise;
+
+      return publish.call(this);
+    },
+  );
+
+  try {
+    await f.run();
+    await writeFile(join(f.notes, 'brew.md'), 'written by the run\n');
+    const editing = f.coordinator.editMemory();
+    await f.emit(result('Saved.'), state('idle'));
+    await within(publishing.promise, 5000, 'the save publishing');
+    void f.coordinator.interrupt();
+
+    await within(
+      assert.rejects(editing, /Memory edit canceled/),
+      5000,
+      'the edit canceled',
+    );
+
+    assert.equal(f.coordinator.snapshot.pendingMemory, undefined);
+    released.resolve();
+    await until('saved', () => f.coordinator.snapshot.phase !== 'running');
+    assert.deepEqual(opened, []);
+  } finally {
+    released.resolve();
+    await f.coordinator.close();
+  }
+});
