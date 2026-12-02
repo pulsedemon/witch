@@ -902,7 +902,7 @@ export class Workspace {
           entry,
         )!;
 
-        if (mode !== '100644') return false;
+        if (mode !== '100644' && mode !== '100755') return false;
 
         stages.set(path!, (stages.get(path!) ?? new Map()).set(stage!, blob!));
       }
@@ -930,8 +930,11 @@ export class Workspace {
             base,
             theirs,
           ],
-          { codes: conflictCounts },
+          { codes: [...conflictCounts, 255] },
         );
+
+        // 255 is merge-file refusing a binary note, which goes to recovery
+        if (diff3.code === 255) return false;
 
         if (!onlyAdditions(diff3.stdout.toString('utf8'), label, diff3.code))
           return false;
