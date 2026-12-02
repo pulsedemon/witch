@@ -1209,6 +1209,40 @@ test("a memory edit requested after a run's save failed keeps the save's error",
   }
 });
 
+test("a memory edit a listener requests on a failed save's idle publish keeps the save's error", async () => {
+  const opened: string[] = [];
+  const f = await idleClaude(async (file) => void opened.push(file));
+  let requested: Promise<void> | undefined;
+
+  vi.spyOn(Workspace.prototype, 'commit').mockRejectedValueOnce(
+    new Error('index.lock exists'),
+  );
+
+  const unsubscribe = f.coordinator.subscribe(() => {
+    const { phase, error } = f.coordinator.snapshot;
+
+    if (requested || phase !== 'idle' || !error?.includes('index.lock exists'))
+      return;
+
+    requested = f.coordinator.editMemory();
+    // asserted below; attached now so the refusal is never unhandled
+    requested.catch(() => {});
+  });
+
+  try {
+    // no notes, so the failed save settles idle with its error rather than in recovery
+    await f.run();
+    await f.emit(result('Saved.'), state('idle'));
+    await until('the request', () => requested !== undefined);
+    await assert.rejects(requested!, /Memory edit canceled/);
+    assert.deepEqual(opened, []);
+    assert.match(f.coordinator.snapshot.error ?? '', /index\.lock exists/);
+  } finally {
+    unsubscribe();
+    await f.coordinator.close();
+  }
+});
+
 test("a memory edit requested once closing has begun during a run's save is refused at once", async () => {
   const opened: string[] = [];
   const f = await idleClaude(async (file) => void opened.push(file));

@@ -1214,8 +1214,10 @@ export class Coordinator {
     if (this.snapshot.pendingMemory)
       throw new Refusal('Another memory edit or restore is already waiting');
 
-    // closing or a restart-required error takes the phase from a save in flight, so neither waits
-    const saving = !!this.runSave && this.snapshot.phase === 'running';
+    // a save still owns its settlement's idle publish; closing, recovery or a restart-required error takes the phase, so none waits
+    const saving =
+      !!this.runSave &&
+      (this.snapshot.phase === 'running' || this.snapshot.phase === 'idle');
 
     if (!saving && !running()) return this.operate('editing', operation);
 
