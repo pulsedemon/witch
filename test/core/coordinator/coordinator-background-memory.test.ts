@@ -328,10 +328,15 @@ test('a prompt sent while Claude runs on its own waits for that run and its save
     );
 
     await f.emit(result('Saved.'), state('idle'));
-    await within(publishing.promise, 5000, 'the save publishing');
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    assert.equal((await f.inputs()).length, 1);
-    released.resolve();
+
+    try {
+      await within(publishing.promise, 5000, 'the save publishing');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal((await f.inputs()).length, 1);
+    } finally {
+      released.resolve();
+    }
+
     await until('delivered', async () => (await f.inputs()).length === 2);
     assert.notEqual(await f.published(), before);
 
