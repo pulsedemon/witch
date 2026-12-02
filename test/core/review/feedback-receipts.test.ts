@@ -281,7 +281,7 @@ test.each([
     f.source.reviews[0]!.body = body;
 
     const result = await reconcileReviews(
-      f.state,
+      observeReviews(f.state, f.source),
       f.batch,
       f.covered,
       f.source,
@@ -313,7 +313,7 @@ test.each([
     if (body !== undefined) f.source.reviews[0]!.body = body;
 
     const result = await reconcileReviews(
-      f.state,
+      observeReviews(f.state, f.source),
       f.batch,
       f.covered,
       f.source,
@@ -334,6 +334,9 @@ test('a closer-look summary stays blocked when its covered disposition lists its
       'Check the retry deadline.',
     ].join('\n\n'),
   );
+
+  f.batch.items = admit(f.state, f.state.items, f.source);
+  assert.equal(f.batch.items[0]!.closerLook, true);
 
   const result = await reconcileReviews(
     f.state,
