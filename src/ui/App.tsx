@@ -305,7 +305,8 @@ export function App({
 
   const controls = {
     working,
-    pending: state.pendingCompaction || !!state.pendingModel,
+    pending:
+      state.pendingCompaction || !!state.pendingModel || !!state.pendingMemory,
     message: agent !== undefined,
     list: list?.items.length ?? 0,
     hints: toolHint.length,
@@ -770,7 +771,12 @@ export function App({
     if (key.escape) {
       if (viewRef.current.kind !== 'chat') dismissPicker();
       else if (toolFocus.focusedRef.current) toolFocus.setFocused(false);
-      else if (busy || batches.pending || state.phase === 'cleaning') {
+      else if (
+        busy ||
+        batches.pending ||
+        state.phase === 'cleaning' ||
+        state.pendingMemory
+      ) {
         run(coordinator.interrupt());
         batches.cancel();
       }
@@ -904,6 +910,11 @@ export function App({
               ...(state.pendingModel
                 ? [
                     `/model ${modelKey(state.pendingModel)}${state.pendingModel.effort ? ` ${state.pendingModel.effort}` : ''}`,
+                  ]
+                : []),
+              ...(state.pendingMemory
+                ? [
+                    `memory ${state.pendingMemory.action} ${state.pendingMemory.note}`,
                   ]
                 : []),
             ].join('; ')}

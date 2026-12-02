@@ -100,6 +100,8 @@ export class Coordinator {
   private nativeStarts = 0;
   /** a native run that started with no turn open while idle: whether the worktree was clean at its start, and whether a stop was asked since. */
   private noTurnRun?: { clean: Promise<boolean>; stopped: boolean };
+  /** a no-turn run's save, set before it takes the phase and cleared once it settles, so a waiting memory request can tell its admission from other work. */
+  private runSave?: { operation: number; settled: Promise<void> };
   private closed = false;
   /** a model change accepted during a turn can outlive it. */
   private changingModel?: Promise<void>;
@@ -875,10 +877,10 @@ export class Coordinator {
   }
 
   async editMemory(path?: string): Promise<void> {
-    await this.operate('editing', async () => {
-      const scope = await this.memory.scopePaths(this.current().cwd);
-      const note = path ?? `${scope.project}/${indexNote}`;
+    const scope = await this.memory.scopePaths(this.current().cwd);
+    const note = path ?? `${scope.project}/${indexNote}`;
 
+    await this.afterOwnRun({ action: 'edit', note }, async () => {
       this.notice(`Memory edit: ${noticeText(note)}`, {
         cwd: this.workspace!.root,
       });
@@ -970,7 +972,7 @@ export class Coordinator {
   }
 
   async restoreMemory(path: string, revision: string): Promise<void> {
-    await this.operate('editing', async () => {
+    await this.afterOwnRun({ action: 'restore', note: path }, async () => {
       this.notice(
         `Memory restore: ${noticeText(path)} at ${revision.slice(0, 8)}`,
         { cwd: this.workspace!.root },
@@ -1199,6 +1201,69 @@ export class Coordinator {
     });
   }
 
+  /** admits a memory edit or restore after a native run the agent started on its own and its notes' save, so those notes commit as the agent's; a stop, close, report or other operation meanwhile cancels it. */
+  private async afterOwnRun(
+    pending: NonNullable<Snapshot['pendingMemory']>,
+    operation: () => Promise<void>,
+  ): Promise<void> {
+    const running = () =>
+      this.snapshot.phase === 'idle' && !!this.snapshot.nativeRunning;
+
+    if (!this.runSave && !running()) return this.operate('editing', operation);
+
+    if (this.snapshot.pendingMemory)
+      throw new Refusal('Another memory edit or restore is already waiting');
+
+    const { record, stops } = this;
+    const { error } = this.snapshot;
+    const failed = this.turnFailed;
+    let { operations } = this;
+    let admitted: Promise<void>;
+    // a prompt the run held would otherwise take the phase as its save ends
+    const release = this.holdPromptDelivery();
+    this.publish({ pendingMemory: pending });
+
+    try {
+      for (;;) {
+        const save = this.runSave;
+
+        if (save && save.operation <= operations + 1) {
+          await save.settled;
+          operations = Math.max(operations, save.operation);
+
+          continue;
+        }
+
+        if (
+          this.stops !== stops ||
+          this.closed ||
+          this.record !== record ||
+          this.operations !== operations ||
+          this.snapshot.error !== error ||
+          this.turnFailed !== failed
+        )
+          throw new Refusal(`Memory ${pending.action} canceled`);
+
+        if (!running()) break;
+
+        await new Promise<void>((resolve) => {
+          const unsubscribe = this.subscribe(() => {
+            unsubscribe();
+            resolve();
+          });
+        });
+      }
+
+      // no await since the last check, so a run starting now can't slip under the admission
+      admitted = this.operate('editing', operation);
+    } finally {
+      this.publish({ pendingMemory: undefined });
+      release();
+    }
+
+    await admitted;
+  }
+
   private async operate(
     phase: Phase,
     operation: () => Promise<unknown>,
@@ -1305,6 +1370,9 @@ export class Coordinator {
 
     const agent = this.current().agent;
     const starts = this.nativeStarts;
+    const saved = Promise.withResolvers<void>();
+    const save = { operation: this.operations + 1, settled: saved.promise };
+    this.runSave = save;
 
     // operate reports a failure itself, or enters the restart-required error
     void this.operate(
@@ -1328,7 +1396,13 @@ export class Coordinator {
       },
       'idle',
       starts,
-    ).catch(() => {});
+    )
+      .catch(() => {})
+      .finally(() => {
+        if (this.runSave === save) this.runSave = undefined;
+
+        saved.resolve();
+      });
   }
 
   private publish(update: Partial<Snapshot>): void {
