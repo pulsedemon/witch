@@ -7,7 +7,7 @@ import { watchBuild } from '../../../src/core/repository/build-watch.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { until } from '../../fixtures/within.js';
 
-/** a build id file replaced by rename, as the build publishes it. */
+/** a build id that appears atomically. */
 async function published(id: string) {
   const directory = await scratch('build-watch-');
   const file = join(directory, 'build-id');
@@ -59,7 +59,7 @@ test('a newer build notifies once, and rebuilding the loaded one clears it', asy
   }
 });
 
-test('a missing build id keeps the badge, since a rebuild can remove dist before writing it again', async () => {
+test('a missing build id keeps the badge while the swap briefly leaves no dist', async () => {
   const { file, publish } = await published('newer');
   const watch = watchBuild(file, 'loaded', 10);
 

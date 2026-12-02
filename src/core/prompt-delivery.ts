@@ -137,6 +137,11 @@ export class PromptDelivery {
     return (!!snapshot.nativeRunning || !!this.deferred) && !this.host.halted();
   }
 
+  /** halts raised so far, so work waiting across one can tell it was halted. */
+  get haltCount(): number {
+    return this.halts;
+  }
+
   /** a turn failed, a switch found nowhere to go or an error was reported, so a submission a native run held goes back to the composer. */
   haltRaised(reported = false): void {
     this.halts++;
@@ -153,8 +158,8 @@ export class PromptDelivery {
     this.defer(undefined);
   }
 
-  /** replays the wake the run deferred. an operation that took the phase as it ended, such as the run's own save, wakes delivery itself. */
-  nativeRunEnded(): void {
+  /** replays the wake a native run deferred, once the run has ended and no delivery hold remains. an operation that took the phase meanwhile, such as the run's own save, wakes delivery itself. */
+  replayDeferred(): void {
     const deferred = this.deferred;
 
     if (!deferred) return;
@@ -165,8 +170,17 @@ export class PromptDelivery {
       return;
     }
 
+    // the hold's release replays it
+    if (this.deliveryHeld) return;
+
     const replay = () => {
-      if (this.deferred !== deferred) return;
+      // a hold taken while a drain unwound replays it on release, and a newer run at its own end
+      if (
+        this.deferred !== deferred ||
+        this.deliveryHeld ||
+        this.holdsForNativeRun()
+      )
+        return;
 
       this.defer(undefined);
 
@@ -265,7 +279,9 @@ export class PromptDelivery {
     this.restoredQueue = false;
 
     if (!steered && !(during && this.host.halted())) {
-      if (this.holdsForNativeRun()) this.defer({ submission: halts });
+      // a hold that outlives the run that held this prompt replays it on release
+      if (this.holdsForNativeRun() || (held && this.deliveryHeld))
+        this.defer({ submission: halts });
 
       const since = held ? reports : this.reports;
 
@@ -333,7 +349,10 @@ export class PromptDelivery {
       if (!this.deliveryHolds.delete(hold)) return;
 
       this.host.publish({});
-      this.drainAfter(true);
+
+      if (this.deferred && !this.deliveryHeld && !this.holdsForNativeRun())
+        this.replayDeferred();
+      else this.drainAfter(true);
     };
   }
 

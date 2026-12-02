@@ -73,6 +73,7 @@ export async function launcher(
           ? 'peer-answer'
           : (mode ?? ''),
         ...(!sessionState ? ['--no-session-state'] : []),
+        ...options.args.filter((arg) => arg.startsWith('--session-id')),
       ],
       { cwd, stdio: 'pipe', signal: options.signal },
     );

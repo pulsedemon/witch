@@ -429,7 +429,7 @@ export class FeedbackController {
           claim: state.claim!,
           owner: record.id,
           pullRequest: fresh.pullRequest,
-          items: admit(state, items),
+          items: admit(state, items, fresh),
           packet: join(tmpdir(), `review-feedback-${id}.json`),
           result: join(tmpdir(), `review-feedback-${id}-result.json`),
         };

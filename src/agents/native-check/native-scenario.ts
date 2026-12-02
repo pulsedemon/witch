@@ -10,7 +10,7 @@ import type {
   UserRequest,
   UserResponse,
 } from '../types.js';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import { familiarMarker } from '../familiar-report.js';
 import { skillCall } from '../../core/prompts.js';
 import type { ProcessIdentity } from '../../core/state.js';
@@ -370,8 +370,30 @@ async function basic(run: ScenarioRun): Promise<void> {
 }
 
 async function control(run: ScenarioRun): Promise<void> {
-  const { events, probeStarted, watchTurn, writeProbe, live, toolStarted } =
-    run;
+  const {
+    events,
+    probeStarted,
+    watchTurn,
+    writeProbe,
+    live,
+    toolStarted,
+    waitFor,
+  } = run;
+
+  // a Claude replay keeps recorded order, which answers the approval before the steer or interrupt
+  const probeRunning = async (from: number, what: string, count: number) => {
+    await toolStarted(from, what);
+
+    if (live) await probeStarted(count);
+    else if (run.adapter.id === 'claude') {
+      await waitFor(`${what} approval`, () =>
+        events.slice(from).some((event) => event.type === 'request'),
+      );
+
+      // onEvent answered the request, but the SDK writes that reply only after its callback settles
+      await setImmediate();
+    }
+  };
 
   await writeProbe(
     "console.log('WITCH_WAIT_309'); setTimeout(() => {}, 15000);\n",
@@ -383,9 +405,7 @@ async function control(run: ScenarioRun): Promise<void> {
   const started = events.length;
   const sending = run.session.send(prompt);
   watchTurn(sending);
-  await toolStarted(started, 'native tool start');
-
-  if (live) await probeStarted(1);
+  await probeRunning(started, 'native tool start', 1);
 
   assert.equal(
     await run.session.steer('Also include STEER_309 in the final reply.'),
@@ -398,10 +418,7 @@ async function control(run: ScenarioRun): Promise<void> {
   const before = events.length;
   const interrupted = run.session.send(prompt);
   watchTurn(interrupted);
-  await toolStarted(before, 'interrupt tool start');
-
-  if (live) await probeStarted(2);
-
+  await probeRunning(before, 'interrupt tool start', 2);
   await run.session.interrupt();
   const stopped = await interrupted;
   assert.equal(stopped.status, 'interrupted');

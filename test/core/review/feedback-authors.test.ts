@@ -93,7 +93,7 @@ function admitted(state: FeedbackState, source: GitHubReviews) {
     claim: randomUUID(),
     owner: 'conversation',
     pullRequest: source.pullRequest,
-    items: admit(state, items),
+    items: admit(state, items, source),
     packet: '/scratch/packet.json',
     result: '/scratch/result.json',
   };

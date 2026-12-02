@@ -83,7 +83,9 @@ const hookFilename = {
 };
 
 export default defineConfig(
-  { ignores: ['dist/**', '.superpowers/**', 'docs/superpowers/**'] },
+  {
+    ignores: ['dist/**', 'dist.*/**', '.superpowers/**', 'docs/superpowers/**'],
+  },
   js.configs.recommended,
   tseslint.configs.recommended,
   {

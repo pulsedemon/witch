@@ -1,12 +1,53 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, renameSync, statSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import console from 'node:console';
+import { lstatSync, realpathSync } from 'node:fs';
+import { chmod, mkdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import process from 'node:process';
+import { setImmediate } from 'node:timers/promises';
 import { fileURLToPath, URL } from 'node:url';
 import { buildId, buildIdName } from './build-id.ts';
 
-const repository = fileURLToPath(new URL('../', import.meta.url));
-const output = resolve(process.argv[2] ?? join(repository, 'dist'));
+const repository = realpathSync.native(
+  fileURLToPath(new URL('../', import.meta.url)),
+);
+
+const dist = join(repository, 'dist');
+
+function canonicalPath(path) {
+  try {
+    return realpathSync.native(path);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+
+    return join(canonicalPath(dirname(path)), basename(path));
+  }
+}
+
+const contains = (directory, path) =>
+  relative(directory, path).split(sep, 1)[0] !== '..';
+
+function buildOutput(requested) {
+  const output = join(canonicalPath(dirname(requested)), basename(requested));
+
+  if (output === dist) return output;
+
+  const entry = lstatSync(output, { throwIfNoEntry: false });
+
+  if (
+    contains(repository, output) ||
+    contains(output, repository) ||
+    (entry &&
+      (!entry.isDirectory() ||
+        !lstatSync(join(output, buildIdName), {
+          throwIfNoEntry: false,
+        })?.isFile()))
+  )
+    throw new Error(`Refusing to replace build output at ${requested}`);
+
+  return output;
+}
 
 const execute = (module, args) =>
   execFileSync(
@@ -18,24 +59,103 @@ const execute = (module, args) =>
     },
   );
 
-execute('typescript/bin/tsc', [
-  '-p',
-  'tsconfig.build.json',
-  '--outDir',
-  output,
-]);
+async function remove(directory) {
+  try {
+    await rm(directory, { recursive: true, force: true });
+  } catch (error) {
+    console.warn(`Could not remove ${directory}: ${error.message}`);
+  }
+}
 
-execute('@babel/cli/bin/babel.js', [
-  'src/ui',
-  '--out-dir',
-  join(output, 'ui'),
-  '--extensions',
-  '.ts,.tsx',
-]);
+async function swap(staging, output) {
+  const retired = `${staging}.retired`;
+  let moved = false;
 
-const cli = join(output, 'cli.js');
-chmodSync(cli, statSync(cli).mode | 0o111);
-// last and atomic, so a running Witch sees a new id only once the build is complete
-const temporary = join(output, `${buildIdName}.${process.pid}.tmp`);
-writeFileSync(temporary, `${await buildId(output, repository)}\n`);
-renameSync(temporary, join(output, buildIdName));
+  try {
+    await rename(output, retired);
+    moved = true;
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+
+  try {
+    await rename(staging, output);
+  } catch (error) {
+    if (error.code === 'ENOTEMPTY' || error.code === 'EEXIST') {
+      if (moved) await remove(retired);
+
+      throw new Error(`Another build's output is in place at ${output}`, {
+        cause: error,
+      });
+    }
+
+    if (moved)
+      await rename(retired, output).catch((rollback) => {
+        throw new Error(
+          `${error.message}\nPrevious build remains at ${retired}: ${rollback.message}`,
+          { cause: rollback },
+        );
+      });
+
+    throw error;
+  }
+
+  if (moved) await remove(retired);
+}
+
+const signals = ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT'];
+let interrupted;
+let staging;
+
+const defer = (signal) => {
+  interrupted ??= signal;
+};
+
+try {
+  const output = buildOutput(resolve(process.argv[2] ?? dist));
+  await mkdir(dirname(output), { recursive: true });
+  // unlike mkdtemp, mkdir gives the directory dist's usual mode
+  const directory = `${output}.build-${randomBytes(4).toString('hex')}`;
+  await mkdir(directory);
+  staging = directory;
+
+  execute('typescript/bin/tsc', [
+    '-p',
+    'tsconfig.build.json',
+    '--outDir',
+    staging,
+  ]);
+
+  execute('@babel/cli/bin/babel.js', [
+    'src/ui',
+    '--out-dir',
+    join(staging, 'ui'),
+    '--extensions',
+    '.ts,.tsx',
+  ]);
+
+  const cli = join(staging, 'cli.js');
+  await chmod(cli, (await stat(cli)).mode | 0o111);
+
+  await writeFile(
+    join(staging, buildIdName),
+    `${await buildId(staging, repository)}\n`,
+  );
+
+  for (const signal of signals) process.on(signal, defer);
+
+  await swap(staging, output);
+} catch (error) {
+  if (staging) await remove(staging);
+
+  console.error(error.message);
+  process.exitCode = error.status ?? 1;
+} finally {
+  // the first immediate can run in the same poll turn as the final rename
+  await setImmediate();
+  await setImmediate();
+
+  for (const signal of signals) process.off(signal, defer);
+
+  if (interrupted) process.kill(process.pid, interrupted);
+}
