@@ -95,9 +95,12 @@ async function idleClaude(
     editFile,
   );
 
+  let closing: Promise<void> | undefined;
+  // a second close returns before the first finishes, so the test and its hook share one
+  const close = () => (closing ??= coordinator.close());
   // a timed-out body may never resume to run its own cleanup. vitest runs finish hooks in reverse order, so a gate
   // a test registers afterwards releases before this close waits on it
-  onTestFinished(() => coordinator.close());
+  onTestFinished(close);
   await coordinator.initialize(project);
   await coordinator.selectModel({ agent: 'claude', id: 'claude-fable-5-2' });
   const initial = coordinator.send('Start the brew');
@@ -124,7 +127,7 @@ async function idleClaude(
       )
         return true;
 
-      // an exited child never writes its barrier, so the wait fails now with frameWriter's diagnostics
+      // the wait fails with frameWriter's diagnostics once the child has exited without the adapter reporting its barrier
       if (child.exitCode !== null || child.signalCode !== null)
         throw new Error('the scripted Claude exited before its barrier');
 
@@ -200,6 +203,7 @@ async function idleClaude(
     delivered,
     child,
     children: source.children,
+    close,
   };
 }
 
@@ -934,7 +938,7 @@ test('closing the conversation cancels a memory edit waiting on a run', async (c
     () => f.coordinator.snapshot.pendingMemory !== undefined,
   );
 
-  await f.coordinator.close();
+  await f.close();
   await canceled;
   assert.deepEqual(opened, []);
 });
@@ -1247,7 +1251,7 @@ test("a memory edit requested once closing has begun during a run's save is refu
   await writeFile(join(f.notes, 'brew.md'), 'written by the run\n');
   await f.emit(result('Saved.'), state('idle'));
   await f.reached(() => publishing.promise);
-  const closing = f.coordinator.close();
+  const closing = f.close();
   await assert.rejects(f.coordinator.editMemory());
   assert.equal(f.coordinator.snapshot.pendingMemory, undefined);
   released.resolve();
