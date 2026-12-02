@@ -141,16 +141,23 @@ async function idleClaude({ signal, onTestFinished }: TestContext) {
   signal.throwIfAborted();
   const reads = vi.spyOn(Workspace.prototype, 'isDirty');
 
+  /** whether `workspace` is this test's worktree. a timed-out test's coordinator can outlive its test and reach the next test's prototype mocks. */
+  const owns = (workspace: Workspace) =>
+    notes!.startsWith(`${workspace.root}/`);
+
   /** starts a run with no turn open and waits for the coordinator's read of the worktree at its start. */
   const run = async () => {
-    const read = reads.mock.calls.length;
+    const after = reads.mock.calls.length;
     await emit(state('running'));
 
-    await eventually(
-      'start read',
+    await eventually('start read', () => {
+      const read = (reads.mock.contexts as Workspace[]).findIndex(
+        (workspace, call) => call >= after && owns(workspace),
+      );
+
       // vitest records an incomplete entry when the call starts
-      () => reads.mock.settledResults[read]?.type === 'fulfilled',
-    );
+      return reads.mock.settledResults[read]?.type === 'fulfilled';
+    });
   };
 
   const published = () => memory.resolve(main);
@@ -180,6 +187,7 @@ async function idleClaude({ signal, onTestFinished }: TestContext) {
     eventually,
     reached,
     run,
+    owns,
     notes: notes!,
     published,
     dirty,
@@ -283,18 +291,23 @@ test('a run that ends before its start read reports still saves its notes', asyn
   const read = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   context.onTestFinished(() => release.resolve());
+  let held = false;
 
   // the read sees the worktree before the note lands, and reports only after the run ends
-  vi.spyOn(Workspace.prototype, 'status').mockImplementationOnce(
-    async function (this: Workspace) {
-      try {
-        return await status.call(this);
-      } finally {
-        read.resolve();
-        await release.promise;
-      }
-    },
-  );
+  vi.spyOn(Workspace.prototype, 'status').mockImplementation(async function (
+    this: Workspace,
+  ) {
+    if (held || !f.owns(this)) return status.call(this);
+
+    held = true;
+
+    try {
+      return await status.call(this);
+    } finally {
+      read.resolve();
+      await release.promise;
+    }
+  });
 
   await f.emit(state('running'));
   await f.reached(() => read.promise);
@@ -333,7 +346,7 @@ test('a run that starts while a save settles keeps the commit off main', async (
   vi.spyOn(Workspace.prototype, 'status').mockImplementation(async function (
     this: Workspace,
   ) {
-    if (++reads === 2) {
+    if (f.owns(this) && ++reads === 2) {
       settling.resolve();
       await release.promise;
     }
@@ -371,18 +384,23 @@ test('a prompt sent while Claude runs on its own waits for that run and its save
   const publishSettled = Promise.withResolvers<void>();
   const released = Promise.withResolvers<void>();
   context.onTestFinished(() => released.resolve());
+  let held = false;
 
   // the save has published but not yet returned, so delivery still waits on it
-  vi.spyOn(Workspace.prototype, 'publish').mockImplementationOnce(
-    async function (this: Workspace) {
-      try {
-        return await publish.call(this);
-      } finally {
-        publishSettled.resolve();
-        await released.promise;
-      }
-    },
-  );
+  vi.spyOn(Workspace.prototype, 'publish').mockImplementation(async function (
+    this: Workspace,
+  ) {
+    if (held || !f.owns(this)) return publish.call(this);
+
+    held = true;
+
+    try {
+      return await publish.call(this);
+    } finally {
+      publishSettled.resolve();
+      await released.promise;
+    }
+  });
 
   await f.emit(result('Saved.'), state('idle'));
   await f.reached(() => publishSettled.promise);
