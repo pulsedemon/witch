@@ -2,6 +2,7 @@ import { quote } from '../../src/shell.js';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import {
   chmod,
   copyFile,
@@ -12,11 +13,17 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { PassThrough, type Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import type { FamiliarProgress } from '../../src/agents/familiar-report.js';
 import { FamiliarRun } from '../../src/agents/familiar-requests.js';
 import { reviewDirectory } from '../../src/core/review/review-files.js';
 import { ControlHost } from '../../src/persistence/control.js';
+import { parseCommand } from '../../src/cli/cli-control.js';
+import { runCodexFamiliar } from '../../src/cli/cli-codex-familiar.js';
+import { runClaudeFamiliar } from '../../src/cli/cli-familiar.js';
+import { createPlanReview } from '../../src/cli/plan-review.js';
+import { errorMessage } from '../../src/errors.js';
 import { cliDeadlineHook } from './cli-deadline.js';
 import { compiledCli } from './compiled-cli.js';
 import { reroute, settings } from './codex-native.js';
@@ -367,51 +374,60 @@ export async function launch(
         ? 'gated'
         : (fault ?? 'success');
 
-  const child = spawn(
-    process.execPath,
-    [
-      ...(probe ? ['--import', fixture('plan-review-probe.mjs')] : []),
-      ...(deadline ? ['--import', cliDeadlineHook(deadline)] : []),
-      await compiledCli(),
-      '--control-dir',
-      control,
-      '--control-conversation',
-      'parent',
-      '--control-activation',
-      activation,
-      ...reviewArgs(runtime, requested).map((arg) =>
-        arg === 'plan.md'
-          ? draftFile
-          : arg === 'attempt.json'
-            ? receipt
-            : arg === 'brief.md'
-              ? join(root, arg)
-              : arg,
-      ),
-    ],
-    {
-      cwd,
-      env: {
-        ...process.env,
-        TMPDIR: fault === 'native-tmpdir' ? checkout : root,
-        ...(fault === 'stalled-checkout' && {
-          PATH: `${root}:${process.env.PATH ?? ''}`,
-        }),
-        ...(probe && {
-          WITCH_TEST_PLAN_REVIEW: JSON.stringify({
-            fault,
-            root,
-            draftFile,
-            checkout,
-          }),
-        }),
-        [`WITCH_${runtime.toUpperCase()}_EXECUTABLE`]: native,
-        WITCH_CODEX_FAMILIAR_FIXTURE: 'plan-review',
-        WITCH_FAMILIAR_FIXTURE: claudeMode,
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    },
-  );
+  const args = [
+    '--control-dir',
+    control,
+    '--control-conversation',
+    'parent',
+    '--control-activation',
+    activation,
+    ...reviewArgs(runtime, requested).map((arg) =>
+      arg === 'plan.md'
+        ? draftFile
+        : arg === 'attempt.json'
+          ? receipt
+          : arg === 'brief.md'
+            ? join(root, arg)
+            : arg,
+    ),
+  ];
+
+  const env = {
+    TMPDIR: fault === 'native-tmpdir' ? checkout : root,
+    ...(fault === 'stalled-checkout' && {
+      PATH: `${root}:${process.env.PATH ?? ''}`,
+    }),
+    ...(probe && {
+      WITCH_TEST_PLAN_REVIEW: JSON.stringify({
+        fault,
+        root,
+        draftFile,
+        checkout,
+      }),
+    }),
+    [`WITCH_${runtime.toUpperCase()}_EXECUTABLE`]: native,
+    WITCH_CODEX_FAMILIAR_FIXTURE: 'plan-review',
+    WITCH_FAMILIAR_FIXTURE: claudeMode,
+  };
+
+  // the successful reviews stay on the compiled CLI end to end, as do cases that patch or signal its process
+  const child: Wrapper =
+    fault && !probe && fault !== 'stopped'
+      ? reviewInProcess(args, cwd, env)
+      : spawn(
+          process.execPath,
+          [
+            ...(probe ? ['--import', fixture('plan-review-probe.mjs')] : []),
+            ...(deadline ? ['--import', cliDeadlineHook(deadline)] : []),
+            await compiledCli(),
+            ...args,
+          ],
+          {
+            cwd,
+            env: { ...process.env, ...env },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          },
+        );
 
   let log = '';
   let stdout = '';
@@ -479,4 +495,98 @@ export async function launch(
     pending: pending.promise,
     release: release.resolve,
   };
+}
+
+/** the part of the wrapper process the cases read: its output, exit and stop. */
+interface Wrapper extends EventEmitter {
+  stdout: Readable;
+  stderr: Readable;
+  exitCode: number | null;
+  kill(signal?: NodeJS.Signals): boolean;
+}
+
+/**
+ * runs the wrapper's review in this worker, as `src/cli.ts` does after parsing, for cases whose regression is in the
+ * review rather than its process. the native fixture is still spawned; cwd, env and stdout follow the run and are restored.
+ */
+function reviewInProcess(
+  args: string[],
+  cwd: string,
+  env: Record<string, string>,
+): Wrapper {
+  const handlers = new Set(process.listeners('SIGTERM'));
+
+  const wrapper = Object.assign(new EventEmitter(), {
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+    exitCode: null as number | null,
+    // the runner's own stop handlers, without signalling the worker's
+    kill: () => {
+      for (const stop of process.listeners('SIGTERM'))
+        if (!handlers.has(stop)) stop('SIGTERM');
+
+      return true;
+    },
+  });
+
+  const restoredEnv = Object.fromEntries(
+    Object.keys(env).map((key) => [key, process.env[key]]),
+  );
+
+  const restoredCwd = process.cwd();
+  const { write: stdout } = process.stdout;
+  const { write: stderr } = process.stderr;
+  Object.assign(process.env, env);
+  process.chdir(cwd);
+
+  process.stdout.write = (chunk: string | Uint8Array) =>
+    wrapper.stdout.write(chunk);
+
+  process.stderr.write = (chunk: string | Uint8Array) =>
+    wrapper.stderr.write(chunk);
+
+  const run = async () => {
+    const {
+      runtime,
+      binding,
+      name,
+      reportFile,
+      args: native,
+      lean,
+      review,
+    } = parseCommand(args).familiar!;
+
+    return (runtime === 'codex' ? runCodexFamiliar : runClaudeFamiliar)(
+      binding,
+      name,
+      reportFile,
+      native,
+      lean,
+      review && createPlanReview(runtime, review, binding.directory),
+    );
+  };
+
+  void run()
+    .catch((error: unknown) => {
+      process.stderr.write(`witch: ${errorMessage(error)}\n`);
+
+      return 1;
+    })
+    .then((code) => {
+      process.stdout.write = stdout;
+      process.stderr.write = stderr;
+      process.chdir(restoredCwd);
+
+      for (const [key, value] of Object.entries(restoredEnv))
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+
+      wrapper.exitCode = code;
+      wrapper.stdout.end();
+      wrapper.stderr.end();
+      // after the streams' last data events, as a process's close comes after its output
+      setImmediate(() => wrapper.emit('close', code));
+    });
+
+  return wrapper;
 }
