@@ -238,7 +238,13 @@ for (const acknowledgement of ['cancelled', 'discarded', 'refused'])
     try {
       const { outcome, uuid } = await f.push('Never mind.');
       const isSettled = settled(outcome);
-      await f.emit(lifecycle(uuid, 'queued'), lifecycle(uuid, acknowledgement));
+
+      // Claude Code refuses input before queueing it
+      await f.emit(
+        ...(acknowledgement === 'refused' ? [] : [lifecycle(uuid, 'queued')]),
+        lifecycle(uuid, acknowledgement),
+      );
+
       assert.equal(isSettled(), false);
       await f.emit(state('idle'));
 
@@ -345,7 +351,7 @@ test('input Claude Code refuses after the cycle went idle is taken back at once'
 
   try {
     const { outcome, uuid } = await f.push('Refused.');
-    await f.emit(lifecycle(uuid, 'queued'), state('idle'));
+    await f.emit(state('idle'));
     await f.emit(lifecycle(uuid, 'refused'));
 
     assert.deepEqual(await within(outcome, 2000, 'refused'), {
@@ -1377,6 +1383,77 @@ test('a listener added while another holder still runs hears the settlement that
     // one frame ends both: the listener the first ending adds still sees the second running
     await f.emit(listed());
     assert.equal(calls, 1);
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('a workflow leaving the live set with no notification settles', async () => {
+  const f = await running();
+  let calls = 0;
+
+  f.session.onBackgroundSettled!(() => {
+    calls++;
+  });
+
+  try {
+    await f.emit(
+      {
+        type: 'system',
+        subtype: 'task_started',
+        task_id: 'workflow',
+        description: 'workflow',
+        task_type: 'local_workflow',
+      },
+      {
+        type: 'system',
+        subtype: 'background_tasks_changed',
+        tasks: [
+          {
+            task_id: 'workflow',
+            task_type: 'local_workflow',
+            description: 'workflow',
+          },
+        ],
+      },
+    );
+
+    assert.equal(calls, 0);
+
+    await f.emit({
+      type: 'system',
+      subtype: 'background_tasks_changed',
+      tasks: [],
+    });
+
+    assert.equal(calls, 1);
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('the exhausted event at native exit finds the session closed', async () => {
+  const f = await running({ automatic: true });
+  let refused: unknown;
+
+  f.listen((event) => {
+    if (event.type === 'exhausted')
+      f.session.send('After exit.').catch((error: unknown) => {
+        refused = error;
+      });
+  });
+
+  try {
+    assert.ok(f.session.steerRun!('Keep going.'));
+    await f.emit(rejection);
+    f.child.kill();
+
+    await until('native closure', () =>
+      f.events.some((event) => event.type === 'closed'),
+    );
+
+    await until('send refused', () => refused !== undefined);
+    assert.match(String(refused), /closed/);
   } finally {
     await f.session.close();
   }

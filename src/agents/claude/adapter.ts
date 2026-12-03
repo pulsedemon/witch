@@ -1373,6 +1373,9 @@ class ClaudeSession implements AgentSession {
   private async end(error: string): Promise<void> {
     const closed = this.closed;
     const limit = closed ? undefined : this.backgroundExhaustion();
+    this.stopUntil ??= stopDeadline();
+    // closed first, so the exhausted event's listeners can't open a turn on the exited CLI
+    void this.markClosed().catch(() => {});
 
     // like a throw in the read loop, a listener's failure ends the session with the rest of the error
     try {
@@ -1381,8 +1384,6 @@ class ClaudeSession implements AgentSession {
       error = `${error}: ${errorMessage(failure)}`;
     }
 
-    this.stopUntil ??= stopDeadline();
-    void this.markClosed().catch(() => {});
     const turn = this.turn;
 
     // a command running beside a turn was steered into it, and one run with no turn open outlives the CLI

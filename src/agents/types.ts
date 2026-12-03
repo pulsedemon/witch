@@ -478,11 +478,13 @@ export interface AgentSession {
    * resolves once: `answered` when a result names the input; `unconfirmed` when the agent started it and no result
    * named it by that cycle's idle, or the session's stream ended after the SDK took it from Witch's queue; and
    * `taken-back` when the agent cancelled, discarded or refused it before starting it and no result named it by the
-   * idle, or Witch withdrew it before the SDK took it. a stream ending before that idle leaves such an input
-   * `unconfirmed`. an input the agent has only queued stays unresolved across an idle. while any input without
-   * `contextOnly` is unresolved and no turn is open, a usage rejection in the run that a failed result or the agent's
-   * exit then confirms counts as exhaustion whatever the previous turn was, and the confirmation withdraws inputs the
-   * agent hasn't taken; the failed result that confirms the rejection answers each input it names with `exhausted`.
+   * idle, or Witch withdrew it before the SDK took it; a failing turn that took input in can also report it cancelled
+   * without a start, so a failed result leaving it off makes it look the same. a stream ending before that idle leaves
+   * such an input `unconfirmed`. an input the agent has only queued stays unresolved across an idle. while any input
+   * without `contextOnly` is unresolved and no turn is open, a usage rejection in the run that a failed result or the
+   * agent's exit then confirms counts as exhaustion whatever the previous turn was, and the confirmation withdraws
+   * inputs the agent hasn't taken; the failed result that confirms the rejection answers each input it names with
+   * `exhausted`.
    */
   steerRun?(
     prompt: string,
