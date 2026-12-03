@@ -220,8 +220,8 @@ function parties(
 
 /** a caller ran out of its own time; it says nothing about what it was reading. */
 export class DeadlineExpired extends Error {
-  constructor() {
-    super('Coordination request expired.');
+  constructor(message = 'Coordination request expired.') {
+    super(message);
   }
 }
 
@@ -245,7 +245,7 @@ export function remaining(deadline: number | undefined): number | undefined {
 }
 
 /** a probe killed at its timeout rejects as a failed command. `killed` alone also marks one that exited by itself as the timeout fired. */
-export function killedProbe(error: unknown): boolean {
+function killedProbe(error: unknown): boolean {
   return (
     error instanceof Error &&
     'killed' in error &&
@@ -253,6 +253,15 @@ export function killedProbe(error: unknown): boolean {
     'signal' in error &&
     error.signal === 'SIGKILL'
   );
+}
+
+/** a probe killed once `deadline` has passed ran out of the caller's time; any other failure is the probe's own. */
+export function probeFailure(error: unknown, deadline?: number): unknown {
+  return deadline !== undefined && Date.now() >= deadline && killedProbe(error)
+    ? new DeadlineExpired(
+        'Coordination request expired: a coordination probe ran past its deadline.',
+      )
+    : error;
 }
 
 /** `work`'s result, or DeadlineExpired once the deadline passes first, so a request that is never answered can't hold its caller. */
@@ -1264,11 +1273,11 @@ export class CoordinationStore {
     );
 
     // killed probes alone fail on the deadline's account
-    if (deadline !== undefined && failed.length && failed.every(killedProbe))
-      checkDeadline(deadline);
-
     if (failed.length)
-      throw failed.find((error) => !killedProbe(error)) ?? failed[0];
+      throw probeFailure(
+        failed.find((error) => !killedProbe(error)) ?? failed[0],
+        deadline,
+      );
 
     const [processes, opened, active] = await Promise.all(probes);
     const now = Date.now();

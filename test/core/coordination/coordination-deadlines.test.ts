@@ -33,6 +33,7 @@ import { within } from '../../fixtures/within.js';
 const identity = (await identifyProcess(process.pid))!;
 const input = { reference: 'task:chosen', summary: 'Chosen task' };
 const requestTimeout = 1500;
+const probeTimeout = /a coordination probe ran past its deadline/;
 
 async function foreignProcess(cleanup: RegisterCleanup, cwd: string) {
   const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
@@ -146,7 +147,7 @@ for (const probe of ['process', 'conversation', 'activation'] as const)
       async () => {},
     );
 
-    const rejected = assert.rejects(request);
+    const rejected = assert.rejects(request, probeTimeout);
 
     try {
       const child = await within(paused.started, 5000, 'probe started');
@@ -292,7 +293,11 @@ for (const probe of [
     );
 
     const request = f.claim(Date.now() + requestTimeout);
-    const rejected = assert.rejects(request);
+
+    const rejected =
+      probe === 'project' || probe === 'legacy-project'
+        ? assert.rejects(request)
+        : assert.rejects(request, probeTimeout);
 
     try {
       const child = await within(paused.started, 5000, 'probe started');
