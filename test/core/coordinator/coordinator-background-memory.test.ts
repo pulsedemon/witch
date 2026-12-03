@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi, type TestContext } from 'vitest';
 import { Coordinator } from '../../../src/core/coordinator.js';
@@ -183,6 +183,30 @@ async function idleClaude(
       assert.match(received[count - 1]!.message.content, prompt);
     });
 
+  /** closes this coordinator and opens the conversation again on a new one, as a restart does. */
+  const reopen = async () => {
+    await close();
+
+    // a new scripted Claude would replay the frames the closed one already read
+    for (const file of await readdir(source.cwd))
+      if (/^events-\d+\.json$/.test(file)) await rm(join(source.cwd, file));
+
+    const reopened = new Coordinator(store, memory, [
+      { adapter: source.adapter, executable: '/fake/claude' },
+    ]);
+
+    onTestFinished(() => reopened.close());
+    await reopened.initialize(project, { continue: true });
+
+    return reopened;
+  };
+
+  /** the message of the commit an accepted recovery put on `main`. */
+  const recovered = async () =>
+    (
+      await memory.git(memory.root, ['log', '-1', '--format=%B', main])
+    ).trimEnd();
+
   return {
     coordinator,
     memory,
@@ -199,6 +223,8 @@ async function idleClaude(
     child,
     children: source.children,
     close,
+    reopen,
+    recovered,
   };
 }
 
@@ -1356,4 +1382,99 @@ test('a memory edit waiting on a run that started with unsaved notes is canceled
   );
 
   assert.deepEqual(opened, []);
+});
+
+/** the commit message recovery writes for notes it attributes to the agent of conversation `id`. */
+const agentRecovery = (id: string) =>
+  new RegExp(
+    `^chore\\(memory\\): recover claude changes\\n\\nconversation: ${id}\\nturn: [0-9a-f-]{36}$`,
+  );
+
+const manualRecovery =
+  'chore(memory): recover manual changes\n\nconversation: manual\nturn: manual';
+
+test("a failed run's notes accepted in recovery after a restart are the agent's", async (context) => {
+  const f = await idleClaude(context);
+  const id = f.coordinator.snapshot.conversation!.id;
+  await f.run();
+  await writeFile(join(f.notes, 'brew.md'), 'written before a failure\n');
+  await f.emit(failed, state('idle'));
+  const resumed = await f.reopen();
+  assert.equal(resumed.snapshot.recovery?.kind, 'pending');
+  await resumed.recoverMemory('accept');
+  assert.match(await f.recovered(), agentRecovery(id));
+});
+
+test("a run whose Claude exits before reporting leaves notes recovery commits as the agent's", async (context) => {
+  const f = await idleClaude(context);
+  const id = f.coordinator.snapshot.conversation!.id;
+  await f.run();
+  await writeFile(join(f.notes, 'brew.md'), 'written before the exit\n');
+  f.child.kill();
+  await f.eventually('run ended', () => !f.coordinator.snapshot.nativeRunning);
+  const resumed = await f.reopen();
+  assert.equal(resumed.snapshot.recovery?.kind, 'pending');
+  await resumed.recoverMemory('accept');
+  assert.match(await f.recovered(), agentRecovery(id));
+});
+
+test("a successful run's notes whose save a stop vetoes are recovered as the agent's", async (context) => {
+  const f = await idleClaude(context);
+  const id = f.coordinator.snapshot.conversation!.id;
+  const commit = Workspace.prototype.commit;
+  const committing = Promise.withResolvers<void>();
+  const released = Promise.withResolvers<void>();
+  context.onTestFinished(() => released.resolve());
+
+  vi.spyOn(f.workspace, 'commit').mockImplementationOnce(async function (
+    this: Workspace,
+    ...args: Parameters<Workspace['commit']>
+  ) {
+    committing.resolve();
+    await released.promise;
+
+    return commit.apply(this, args);
+  });
+
+  await f.run();
+  await writeFile(join(f.notes, 'brew.md'), 'written by the run\n');
+  await f.emit(result('Saved.'), state('idle'));
+  await f.reached(() => committing.promise);
+  await f.coordinator.interrupt();
+  released.resolve();
+
+  await f.eventually(
+    'recovery',
+    () => f.coordinator.snapshot.phase === 'recovery',
+  );
+
+  await f.coordinator.recoverMemory('accept');
+  assert.match(await f.recovered(), agentRecovery(id));
+});
+
+test("notes from a run that starts while recovery holds an earlier run's notes are recovered as manual", async (context) => {
+  const f = await idleClaude(context);
+  await f.run();
+  await writeFile(join(f.notes, 'first.md'), 'written by the first run\n');
+  await f.emit(failed, state('idle'));
+  await f.coordinator.send('Next');
+  assert.equal(f.coordinator.snapshot.phase, 'recovery');
+  // the conversation isn't idle, so this run isn't tracked
+  await f.emit(state('running'));
+  await writeFile(join(f.notes, 'second.md'), 'written by the second run\n');
+  await f.emit(failed, state('idle'));
+  await f.coordinator.recoverMemory('accept');
+  assert.equal(await f.recovered(), manualRecovery);
+});
+
+test('a failed run that started with pending notes leaves them recovered as manual', async (context) => {
+  const f = await idleClaude(context);
+  await writeFile(join(f.notes, 'hand.md'), 'written by hand\n');
+  await f.run();
+  await writeFile(join(f.notes, 'brew.md'), 'written by the run\n');
+  await f.emit(failed, state('idle'));
+  await f.coordinator.send('Next');
+  assert.equal(f.coordinator.snapshot.phase, 'recovery');
+  await f.coordinator.recoverMemory('accept');
+  assert.equal(await f.recovered(), manualRecovery);
 });

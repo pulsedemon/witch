@@ -42,10 +42,12 @@ export async function recoverMemory(
     else if (decision === 'discard') await workspace.discardMine();
     else throw new Error('Keep your memory changes or discard them.');
   } else {
-    const origin = conversation.activity;
+    const origin = conversation.activity ?? conversation.notesRun;
 
     const actor =
-      origin?.kind === 'memory-edit' ? 'manual' : (origin?.agent ?? 'manual');
+      conversation.activity?.kind === 'memory-edit'
+        ? 'manual'
+        : (origin?.agent ?? 'manual');
 
     if (decision === 'accept')
       await workspace.commit(
@@ -55,6 +57,7 @@ export async function recoverMemory(
     else throw new Error('Accept these memory changes or discard them.');
 
     delete conversation.activity;
+    delete conversation.notesRun;
   }
 
   if (decision === 'discard')
