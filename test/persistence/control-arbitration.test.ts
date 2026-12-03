@@ -18,6 +18,7 @@ import type {
 } from '../../src/persistence/control.js';
 import { writeJson } from '../../src/persistence/json.js';
 import { binding, envelope } from '../fixtures/control-host.js';
+import { descriptorPath } from '../fixtures/descriptor-path.js';
 import { eventually, until, within } from '../fixtures/within.js';
 
 vi.mock('../../src/persistence/control-window.js', () => ({
@@ -530,7 +531,7 @@ function watchWithdrawal(
       const [path, flags] = args;
 
       if (
-        String(path).startsWith(replies(bound)) &&
+        descriptorPath(String(path)).startsWith(replies(bound)) &&
         typeof flags === 'number' &&
         flags & constants.O_EXCL &&
         Date.now() >= deadline
@@ -606,9 +607,22 @@ test('a bounded call that has entered withdrawal still returns a reply the host 
 test('a bounded call keeps a reply validated before its last limit while the removals stall past it', async () => {
   const bound = await binding();
   await host(bound, async () => released);
-  vi.spyOn(files, 'rm').mockImplementation(() => new Promise<void>(() => {}));
+  const rm = files.rm;
+  const stall = Promise.withResolvers<void>();
+  // the host's own expiry removal stalls too, and its close waits for it
+  onTestFinished(() => stall.resolve());
+
+  vi.spyOn(files, 'rm').mockImplementation(
+    async (...args: Parameters<typeof files.rm>) => {
+      await stall.promise;
+
+      return rm(...args);
+    },
+  );
+
   const deadline = Date.now() + 200;
   const result = await bounded(bound, deadline);
+  stall.resolve();
   assert.ok(Date.now() >= deadline + window, 'the removals ran past the limit');
   assert.equal(result.kind, 'released');
 });

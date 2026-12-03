@@ -2,6 +2,7 @@
 import { appendFileSync } from 'node:fs';
 import files, { open, readFile } from 'node:fs/promises';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
+import { descriptorPath } from './descriptor-path.ts';
 
 // importing node:process would read the stdio getters, which make piped stdio nonblocking
 const { process, URL } = globalThis;
@@ -103,9 +104,11 @@ else if (mode === 'release') {
     const original = files[name];
 
     files[name] = (path, ...rest) => {
-      if (!String(path).includes(part)) return original(path, ...rest);
+      const named = descriptorPath(String(path));
 
-      record({ stalled: String(path) });
+      if (!named.includes(part)) return original(path, ...rest);
+
+      record({ stalled: named });
 
       return hold(fifo).then(() => original(path, ...rest));
     };
