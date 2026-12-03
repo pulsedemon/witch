@@ -469,9 +469,14 @@ test('a closed session refuses run input', async () => {
 
 test('a throwing exhausted listener still leaves the rejected input answered', async () => {
   const f = await running();
+  let thrown = 0;
 
   f.listen((event) => {
-    if (event.type === 'exhausted') throw new Error('listener failed');
+    if (event.type !== 'exhausted') return;
+
+    thrown++;
+
+    throw new Error('listener failed');
   });
 
   try {
@@ -487,6 +492,38 @@ test('a throwing exhausted listener still leaves the rejected input answered', a
       status: 'failed',
       exhausted: true,
     });
+
+    assert.equal(thrown, 1);
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('a native exit after a rejection confirms exhaustion for unresolved input after an automatic turn', async () => {
+  const f = await background();
+
+  try {
+    await f.emit(state('idle'));
+    await within(f.turn, 2000, 'first turn');
+
+    const automatic = f.session.send('Review feedback.', {
+      purpose: 'pr-review',
+    });
+
+    await until('automatic input', async () => (await f.inputs()).length === 2);
+    const uuid = (await f.inputs())[1]!.uuid!;
+    await f.emit(result('Reviewed.', [uuid]), state('idle'));
+    await within(automatic, 2000, 'automatic turn');
+    await f.emit(state('running'));
+    assert.ok(f.session.steerRun!('Keep going.'));
+    await f.emit(rejection);
+    f.child.kill();
+
+    await until('native closure', () =>
+      f.events.some((event) => event.type === 'closed'),
+    );
+
+    assert.equal(f.events.filter((e) => e.type === 'exhausted').length, 1);
   } finally {
     await f.session.close();
   }
@@ -947,6 +984,66 @@ test('a task subagent holds settlement, and a listener its ending events add wai
     // a registry removal can end a task subagent with no notification
     await f.emit(listed());
     assert.deepEqual([settledCount, late], [2, 1]);
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('an exhausted result naming no input takes back what the agent has not taken', async () => {
+  const inputs = new RunInputs((uuids) => [...uuids]);
+  const queued = inputs.add('queued');
+  inputs.resulted([], { success: false, exhausted: true });
+
+  assert.deepEqual(await within(queued, 1000, 'queued'), {
+    outcome: 'taken-back',
+  });
+});
+
+test('input acknowledged only as completed is unconfirmed at idle', async () => {
+  const inputs = new RunInputs(() => []);
+  const completed = inputs.add('completed');
+  inputs.acknowledge('completed', 'completed', false);
+  inputs.idle();
+
+  assert.deepEqual(await within(completed, 1000, 'completed'), {
+    outcome: 'unconfirmed',
+  });
+});
+
+test('a settled listener its own frame removes is not called', async () => {
+  const f = await running();
+  let calls = 0;
+
+  const stop = f.session.onBackgroundSettled!(() => {
+    calls++;
+  });
+
+  f.listen((event) => {
+    if (event.type === 'subagent' && event.subagent.status !== 'running')
+      stop();
+  });
+
+  try {
+    await f.emit(
+      {
+        type: 'system',
+        subtype: 'task_started',
+        task_id: 'agent',
+        description: 'agent',
+        task_type: 'local_agent',
+        subagent_type: 'general-purpose',
+      },
+      {
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'agent',
+        status: 'completed',
+        output_file: '',
+        summary: 'done',
+      },
+    );
+
+    assert.equal(calls, 0);
   } finally {
     await f.session.close();
   }

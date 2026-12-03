@@ -151,8 +151,10 @@ test('a withdrawal whose match throws leaves the queue and its flush as they wer
     }),
   );
 
+  const fresh = settled(queue.flush());
   await setImmediate();
   assert.equal(first(), false, 'flush waits for the first input');
+  assert.equal(fresh(), false, 'a later flush waits too');
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const consumed: number[] = [];

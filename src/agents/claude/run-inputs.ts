@@ -42,7 +42,7 @@ export class RunInputs {
     else input.cancelled = true;
   }
 
-  /** `exhausted` says a failed result confirmed a usage rejection. returns whether the result named any run input. */
+  /** `exhausted` says a failed result confirmed a usage rejection. returns whether it named unresolved run input. */
   resulted(
     uuids: readonly (string | undefined)[],
     { success, exhausted }: { success: boolean; exhausted?: boolean },

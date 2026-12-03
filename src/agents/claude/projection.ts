@@ -65,14 +65,15 @@ export class ClaudeProjection {
   }
 
   /**
-   * reports a task that may have ended to the session, and once nothing holds it to the settled `listeners`, taken
-   * before the frame's events so a listener those events add waits for the next settlement.
+   * reports a task that may have ended to the session, and once nothing holds it to the settled `listeners` still
+   * registered, taken before the frame's events so a listener those events add waits for the next settlement.
    */
   private settled(listeners: (() => undefined)[]): void {
     if (this.held && !this.holding) {
       this.held = false;
 
-      for (const listener of listeners) listener();
+      for (const listener of listeners)
+        if (this.settledListeners.has(listener)) listener();
     }
 
     this.settledHolder();
@@ -326,7 +327,8 @@ export class ClaudeProjection {
     if (subagent.status === 'running') this.running.add(subagent.id);
     else this.running.delete(subagent.id);
 
-    this.options.onEvent({ type: 'subagent', subagent });
+    // a copy, so a caller can't change the row the running index follows
+    this.options.onEvent({ type: 'subagent', subagent: { ...subagent } });
   }
 
   private retract(uuids: readonly string[]): void {
