@@ -1168,7 +1168,6 @@ test("a throwing exhausted listener at native exit joins the session's exit noti
       f.events.some(
         (event) =>
           event.type === 'notice' &&
-          // the exit's own error leads, then the listener's
           /terminated by signal SIGTERM.*: listener failed/.test(event.text),
       ),
     );

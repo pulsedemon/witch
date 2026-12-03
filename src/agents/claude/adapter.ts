@@ -677,7 +677,7 @@ class ClaudeSession implements AgentSession {
       this.turn ||
       !this.nativeRunning ||
       !this.messageLifecycle ||
-      // a run that ran out of usage is being handed off, and its next rejection would go unconfirmed
+      // a run that confirmed exhaustion takes no more input, since its next rejection would go unconfirmed
       this.backgroundRun?.exhausted ||
       this.userShell.running ||
       this.userShell.unread

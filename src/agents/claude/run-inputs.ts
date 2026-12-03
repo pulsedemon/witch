@@ -1,4 +1,6 @@
+import type { z } from 'zod';
 import type { RunInputOutcome } from '../types.js';
+import type { commandLifecycle } from './turn.js';
 
 /** input pushed into a run Claude Code started with no turn open, each resolved once. */
 export class RunInputs {
@@ -30,7 +32,11 @@ export class RunInputs {
   }
 
   /** `idle` says the cycle has already gone idle, so no result can still name an input cancelled now. */
-  acknowledge(uuid: string, state: string, idle: boolean): void {
+  acknowledge(
+    uuid: string,
+    state: z.infer<typeof commandLifecycle>['state'],
+    idle: boolean,
+  ): void {
     const input = this.inputs.get(uuid);
 
     if (!input || state === 'queued') return;
