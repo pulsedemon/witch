@@ -619,7 +619,7 @@ test('an interrupt while a turn saves its images sends nothing and leaves the pr
   }
 });
 
-test('an interrupt while a pasted image converts stops the conversion, sends nothing, reports no error and leaves the prompt queued', async (t) => {
+test('a pasted image converts under the coordinator staging, and an interrupt there stops the conversion, sends nothing, reports no error and leaves the prompt queued', async (t) => {
   const f = await unitFixture();
   const started = hangingSips(t);
 
@@ -629,6 +629,8 @@ test('an interrupt while a pasted image converts stops the conversion, sends not
     const marker = f.coordinator.paste(path, '')!;
     const sending = f.coordinator.send(`look ${marker}`);
     await within(started, 2000, 'the conversion');
+    const [, args] = vi.mocked(childProcess.execFile).mock.calls[0]!;
+    assert.equal(dirname(dirname((args as string[]).at(-1)!)), f.staging);
     await f.coordinator.interrupt();
     await within(sending, 2000, 'the stopped turn');
     assert.deepEqual(f.a.inputs, []);

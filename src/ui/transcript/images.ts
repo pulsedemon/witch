@@ -61,7 +61,7 @@ export class Graphics {
   /** holds the files a click opens for `data:` images, which have none of their own. */
   private readonly directory: string;
 
-  /** `staging` holds conversions and click files: outside agent scratch from app startup, `tmpdir()` in tests. */
+  /** `staging` holds conversions and click files; app startup passes one outside agent scratch, and omitting it means `tmpdir()`. */
   constructor(
     private readonly write: (data: string) => void,
     private readonly staging = tmpdir(),

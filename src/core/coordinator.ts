@@ -247,7 +247,7 @@ export class Coordinator {
     private readonly editFile = editInVSCode,
     readonly coordination?: SessionCoordination,
     changes?: WorkTreeChanges,
-    /** where `/review` and image conversion stage files: outside agent scratch from app startup, `tmpdir()` in tests and scripts. */
+    /** where `/review` and image conversion stage files; app startup passes one outside agent scratch, and omitting it means `tmpdir()`. */
     private readonly staging = tmpdir(),
   ) {
     this.attachments = new Attachments(staging);

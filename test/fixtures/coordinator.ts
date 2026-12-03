@@ -110,6 +110,10 @@ export async function fixture(
     environment: {},
   };
 
+  // apart from the TMPDIR tests run in, so a staging path shows which directory the coordinator forwarded
+  const staging = join(root, 'staging');
+  await mkdir(staging);
+
   const coordinator = new Coordinator(
     store,
     memory,
@@ -118,6 +122,7 @@ export async function fixture(
     editFile,
     undefined,
     changes,
+    staging,
   );
 
   prepare?.(a, b);
@@ -168,6 +173,7 @@ export async function fixture(
     a,
     b,
     root,
+    staging,
     project,
     workspace,
     note,

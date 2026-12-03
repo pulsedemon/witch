@@ -20,6 +20,7 @@ import { test, vi } from 'vitest';
 import { NativeStop, NativeStopTimeout } from '../../../src/agents/shutdown.js';
 import type { ControlOutcome } from '../../../src/persistence/control.js';
 import { router } from '../../../src/core/runtime/router.js';
+import { quote } from '../../../src/shell.js';
 import type { Demand } from '../../../src/core/runtime/demand.js';
 import * as checks from '../../../src/core/review/review-checks.js';
 import { main } from '../../../src/memory/names.js';
@@ -148,6 +149,7 @@ test('reviewers read the brief and targets Witch wrote, and get report paths out
     ({ reviewers }) => reviewers,
   )) {
     assert.ok(relative(tmp, reportFile).startsWith('..'), reportFile);
+    assert.ok(command.includes(`--report-file ${quote(reportFile)}`), command);
     assert.ok(!command.includes(tmp), command);
   }
 });
