@@ -35,6 +35,12 @@ const patches = {
     match: /(review\.draftError\(\),\s*)stopDeadline\(\)/,
     replacement: `$1stopDeadline(performance.now() + ${reviewCheckWindow})`,
   },
+  // for children that ignore SIGTERM, whose stop always runs the whole grace before the kill
+  'kill-escalation': {
+    file: 'agents/shutdown',
+    match: /terminateGraceMs = 2_?000/,
+    replacement: 'terminateGraceMs = 500',
+  },
   'receipt-check': {
     file: 'cli/familiar-run',
     match: /(review\.verifyReceipt\(expected\),\s*)stopDeadline\(\)/,
