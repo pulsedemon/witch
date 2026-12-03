@@ -275,7 +275,6 @@ class CodexSession implements AgentSession {
         this.turn?.id === turn &&
         this.turn.interrupted,
       options.onEvent,
-      () => this.closing || this.closed,
     );
 
     rpc.onMessage = (message) => this.receive(message);

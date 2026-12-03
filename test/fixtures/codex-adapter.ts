@@ -34,6 +34,7 @@ export async function fixture(
     mark,
     familiarBinding,
     commandPrefixes,
+    familiarCleanup,
     onClient,
     onAnswerProcess,
     model,
@@ -49,6 +50,7 @@ export async function fixture(
     mark?: CommandMark;
     familiarBinding?: ControlBinding;
     commandPrefixes?: CommandPrefixes;
+    familiarCleanup?: SessionOptions['familiarCleanup'];
     onClient?: (message: RpcMessage) => void;
     onAnswerProcess?: SessionOptions['onAnswerProcess'];
     model?: string;
@@ -100,6 +102,7 @@ export async function fixture(
     mark,
     familiarBinding,
     commandPrefixes,
+    familiarCleanup,
   });
 
   return { session, cwd, child: child!, adapter };

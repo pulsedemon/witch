@@ -6,6 +6,7 @@ import type {
   FamiliarOutcome,
   ReviewScope,
 } from './familiar-report.js';
+import type { FamiliarCleanup } from './familiar-process.js';
 import type { CommandPrefixes, ToolTitle } from './tool-title.js';
 
 export const contextWindowChoiceSchema = z.enum(['default', 'maximum']);
@@ -495,8 +496,8 @@ export interface SessionOptions {
   };
   familiarBinding?: ControlBinding;
   commandPrefixes?: CommandPrefixes;
-  /** true once the session's owner has begun shutting down, before it interrupts the session. */
-  closing?: () => boolean;
+  /** watches accepted Claude familiars' native children past this session's close. */
+  familiarCleanup?: FamiliarCleanup;
   cwd: string;
   executable: string;
   resume?: string;

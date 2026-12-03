@@ -10,6 +10,7 @@ import { test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
 import { ClaudeCommands } from '../../src/agents/claude/commands.js';
 import {
+  FamiliarCleanup,
   claudeFamiliarArgv,
   inspectFamiliarProcesses,
   stopOrphan,
@@ -29,8 +30,9 @@ import {
 } from '../../src/persistence/process.js';
 import { quote } from '../../src/shell.js';
 import { fixture } from '../fixtures/codex-adapter.js';
+import { orphan } from '../fixtures/familiar-orphan.js';
 import { scratch } from '../fixtures/scratch.js';
-import { eventually, until } from '../fixtures/within.js';
+import { eventually, until, within } from '../fixtures/within.js';
 
 vi.mock('../../src/persistence/process.js', { spy: true });
 vi.mock('../../src/agents/familiar-process.js', { spy: true });
@@ -97,6 +99,77 @@ test('a Claude familiar argv must start with the session prefix, select Claude m
   );
 
   assert.equal(accepts([...base, 'stray', '--familiar-claude', 'r']), false);
+  const bound = `env WITCH_CONTROL_PROTOCOL=2 /bin/node --import /tsx.mjs /witch/cli.ts --control-dir /c --control-conversation x --control-activation y`;
+  const launch = ['/bin/node', '--import', '/tsx.mjs', '/witch/cli.ts'];
+  const familiar = ['--familiar-claude', 'r', '--'];
+
+  // a nested familiar copies the binding however its parent spells it
+  assert.ok(
+    accepts(
+      [
+        ...launch,
+        '--control-dir=/c/',
+        '--control-conversation=x',
+        '--control-activation',
+        'y',
+        ...familiar,
+      ],
+      bound,
+    ),
+  );
+
+  assert.equal(
+    accepts(
+      [
+        ...launch,
+        '--control-dir',
+        '/other',
+        '--control-conversation',
+        'x',
+        '--control-activation',
+        'y',
+        ...familiar,
+      ],
+      bound,
+    ),
+    false,
+  );
+
+  // Witch can't tell what a relative directory meant in the wrapper's cwd
+  assert.equal(
+    accepts(
+      [
+        ...launch,
+        '--control-dir',
+        'c',
+        '--control-conversation',
+        'x',
+        '--control-activation',
+        'y',
+        ...familiar,
+      ],
+      bound,
+    ),
+    false,
+  );
+
+  assert.equal(
+    accepts(
+      [
+        '/bin/node',
+        '/witch/cli.ts',
+        '--control-dir',
+        '/c',
+        '--control-conversation',
+        'x',
+        '--control-activation',
+        'y',
+        ...familiar,
+      ],
+      bound,
+    ),
+    false,
+  );
 });
 
 /** a stand-in wrapper whose argv selects Claude familiar mode and whose child runs `script` once it prints. */
@@ -187,11 +260,7 @@ test('Witch accepts a reported pair only when the child is the wrapper’s and t
 /** a Claude session's background command carrying one familiar run, with process reports enabled for `prefix`. */
 function claude(
   prefix: string,
-  {
-    closing = () => false,
-    relayed = false,
-    signal,
-  }: { closing?: () => boolean; relayed?: boolean; signal: AbortSignal },
+  { relayed = false, signal }: { relayed?: boolean; signal: AbortSignal },
 ) {
   const binding = {
     directory: '/control',
@@ -201,6 +270,8 @@ function claude(
 
   const run = randomUUID();
   const events: AgentEvent[] = [];
+  const notices: string[] = [];
+  const cleanup = new FamiliarCleanup(() => notices.push(...cleanup.take()));
 
   const marker = familiarMarker({
     version: 1,
@@ -220,7 +291,7 @@ function claude(
     () => 'session',
     (id) => id === 'parent',
     (event) => events.push(event),
-    { prefix, closing },
+    { prefix, cleanup },
   );
 
   const emit = (fields: object) =>
@@ -262,6 +333,8 @@ function claude(
 
   return {
     events,
+    notices,
+    cleanup,
     register,
     report,
     /** the carrier's native exit record. */
@@ -290,13 +363,6 @@ async function accept(
   );
 }
 
-const cleanupNotices = (events: AgentEvent[]) =>
-  events.flatMap((event) =>
-    event.type === 'notice' && /could not confirm cleanup/.test(event.text)
-      ? [event.text]
-      : [],
-  );
-
 /**
  * gives cleanup's liveness lookups, and with `stops` its wait for the exit, past the 5 s deadline machine load can outlast,
  * keeping the real lookups and signal.
@@ -318,13 +384,14 @@ function patientCleanup(
   });
 }
 
-test('a Claude carrier settling after its wrapper is lost stops the accepted native child', async ({
+test('a wrapper lost while its carrier still runs has its accepted native child stopped', async ({
   signal,
   onTestFinished,
 }) => {
   patientCleanup(onTestFinished, true);
   await using w = await wrapper();
   const f = claude(w.prefix, { signal });
+  const watch = vi.spyOn(f.cleanup, 'watch');
 
   assert.deepEqual(await f.register(), {
     kind: 'familiar-registered',
@@ -333,6 +400,8 @@ test('a Claude carrier settling after its wrapper is lost stops the accepted nat
 
   await accept(signal, f.report, w.reported);
   assert.equal((await f.report(w.reported)).kind, 'familiar-updated');
+  // a repeated report after acceptance watches the pair once
+  assert.equal(watch.mock.calls.length, 1);
 
   await assert.rejects(
     f.report({ ...w.reported, child: w.reported.wrapper }),
@@ -340,8 +409,6 @@ test('a Claude carrier settling after its wrapper is lost stops the accepted nat
   );
 
   await w.lose();
-  assert.ok(await runs(w.child));
-  f.complete();
 
   await eventually(
     signal,
@@ -349,27 +416,44 @@ test('a Claude carrier settling after its wrapper is lost stops the accepted nat
     async () => !(await runs(w.child)),
   );
 
-  assert.deepEqual(cleanupNotices(f.events), []);
+  assert.deepEqual(f.notices, []);
 });
 
-for (const [name, live, closing] of [
-  ['a live wrapper keeps its own cleanup', true, false],
-  ['a closing session leaves cleanup to shutdown', false, true],
-] as const)
-  test(`${name}, so Witch leaves the accepted native child running`, async ({
+test('a wrapper lost after its command ended still has its native child stopped', async ({
+  signal,
+  onTestFinished,
+}) => {
+  patientCleanup(onTestFinished, true);
+  await using w = await wrapper();
+  const f = claude(w.prefix, { signal });
+  await f.register();
+  await accept(signal, f.report, w.reported);
+  f.complete();
+  await delay(1500);
+  assert.ok(await runs(w.child));
+  await w.lose();
+
+  await eventually(
     signal,
-  }) => {
-    await using w = await wrapper();
-    const f = claude(w.prefix, { closing: () => closing, signal });
-    await f.register();
-    await accept(signal, f.report, w.reported);
+    'the native child stopping',
+    async () => !(await runs(w.child)),
+  );
+});
 
-    if (!live) await w.lose();
-
-    f.complete();
-    await delay(1000);
-    assert.ok(await runs(w.child));
-  });
+test('a live wrapper keeps its own cleanup, so Witch leaves the accepted native child running', async ({
+  signal,
+}) => {
+  await using w = await wrapper();
+  const f = claude(w.prefix, { signal });
+  await f.register();
+  await accept(signal, f.report, w.reported);
+  f.complete();
+  await delay(1500);
+  assert.ok(await runs(w.child));
+  await f.cleanup.join();
+  assert.ok(await runs(w.child));
+  assert.deepEqual(f.notices, []);
+});
 
 test('a native child that outlasts the cleanup deadline gets a notice and leaves the familiar’s status alone', async ({
   signal,
@@ -393,30 +477,24 @@ test('a native child that outlasts the cleanup deadline gets a notice and leaves
   const f = claude(w.prefix, { signal });
   await f.register();
   await accept(signal, f.report, w.reported);
-  await w.lose();
 
   const rows = () =>
     f.events.flatMap((event) =>
       event.type === 'subagent' ? [event.subagent] : [],
     );
 
-  f.complete();
   const settled = rows().length;
+  await w.lose();
+  await until('the cleanup notice', () => f.notices.length > 0, 400);
 
-  await until(
-    'the cleanup notice',
-    () => cleanupNotices(f.events).length > 0,
-    400,
-  );
-
-  assert.deepEqual(cleanupNotices(f.events), [
+  assert.deepEqual(f.notices, [
     `Witch could not confirm cleanup of review: its native process ${w.reported.child} was still running at the 5 s cleanup deadline`,
   ]);
 
   assert.equal(rows().length, settled);
 });
 
-test('an inspection that finishes after its requests stop leaves Witch nothing to stop', async ({
+test('an inspection that finishes after its requests stop leaves Witch nothing to watch', async ({
   signal,
 }) => {
   await using w = await wrapper();
@@ -433,17 +511,9 @@ test('an inspection that finishes after its requests stop leaves Witch nothing t
   await assert.rejects(f.report(w.reported, Date.now() - 1));
   await w.lose();
   const stops = vi.mocked(stopOrphan).mock.calls.length;
-  f.complete();
-
-  // the familiar's end and the carrier's cleanup decision settle together
-  await eventually(signal, 'the settled familiar', () =>
-    f.events.some(
-      (event) =>
-        event.type === 'subagent' && event.subagent.status !== 'running',
-    ),
-  );
-
+  await delay(1500);
   assert.equal(vi.mocked(stopOrphan).mock.calls.length, stops);
+  assert.ok(await runs(w.child));
 });
 
 test('a process lookup slower than 5 s is still accepted within the control window', async ({
@@ -475,149 +545,254 @@ test('a process lookup slower than 5 s is still accepted within the control wind
   );
 });
 
-for (const [name, runtime, relayed] of [
-  ['a Codex familiar', 'codex', false],
-  ['a relayed Claude familiar', 'claude', true],
-] as const)
-  test(`${name} is offered no process report and has one refused`, async ({
-    signal,
-  }) => {
-    await using w = await wrapper();
-    const f = claude(w.prefix, { relayed, signal });
+test('a Codex familiar is offered no process report and has one refused', async ({
+  signal,
+}) => {
+  await using w = await wrapper();
+  const f = claude(w.prefix, { signal });
 
-    assert.deepEqual(await f.register(runtime), {
-      kind: 'familiar-registered',
-    });
-
-    await assert.rejects(f.report(w.reported), /takes no process report/);
+  assert.deepEqual(await f.register('codex'), {
+    kind: 'familiar-registered',
   });
 
-// with no recorded exit, the fixture never answers the terminal collection's list read, which must not hold the stop back
-for (const exitCode of [0, null] as const)
-  test(`a Codex carrier ending with exit ${exitCode} stops the accepted native child once its wrapper is lost`, async ({
+  await assert.rejects(f.report(w.reported), /takes no process report/);
+});
+
+test('a relayed Claude familiar whose wrapper is lost while the outer command runs has its native child stopped', async ({
+  signal,
+  onTestFinished,
+}) => {
+  patientCleanup(onTestFinished, true);
+  await using w = await wrapper();
+  const f = claude(w.prefix, { relayed: true, signal });
+
+  assert.deepEqual(await f.register(), {
+    kind: 'familiar-registered',
+    processReport: true,
+  });
+
+  await accept(signal, f.report, w.reported);
+  await w.lose();
+
+  await eventually(
     signal,
-    onTestFinished,
-  }) => {
-    patientCleanup(onTestFinished, true);
-    await using w = await wrapper();
-    const events: AgentEvent[] = [];
+    'the native child stopping',
+    async () => !(await runs(w.child)),
+  );
+});
 
-    const binding = {
-      directory: '/control/familiars',
-      conversation: 'conversation',
-      activation: randomUUID(),
-    };
+test('a Claude familiar under a Codex session has its native child stopped once its wrapper is lost', async ({
+  signal,
+  onTestFinished,
+}) => {
+  patientCleanup(onTestFinished, true);
+  await using w = await wrapper();
+  const events: AgentEvent[] = [];
 
-    const { session, cwd } = await fixture((event) => events.push(event), {
-      mode: 'brews',
-      familiarBinding: binding,
-      commandPrefixes: { control: 'witch', familiar: w.prefix },
-    });
+  const binding = {
+    directory: '/control/familiars',
+    conversation: 'conversation',
+    activation: randomUUID(),
+  };
 
-    try {
-      let sequence = 0;
+  const { session, cwd } = await fixture((event) => events.push(event), {
+    mode: 'brews',
+    familiarBinding: binding,
+    commandPrefixes: { control: 'witch', familiar: w.prefix },
+    familiarCleanup: new FamiliarCleanup(() => {}),
+  });
 
-      const emit = async (...messages: unknown[]) => {
-        const text = `process fixture barrier ${++sequence}`;
+  try {
+    const run = randomUUID();
+    const params = { threadId: 'native-thread', turnId: 'reported-turn' };
+    const text = 'process fixture barrier';
 
-        await writeJson(join(cwd, `events-${sequence}.json`), [
-          ...messages,
-          {
-            method: 'error',
-            params: { error: { message: text }, willRetry: true },
-          },
-        ]);
-
-        await eventually(signal, text, () =>
-          events.some(
-            (event) => event.type === 'notice' && event.text === text,
-          ),
-        );
-      };
-
-      const run = randomUUID();
-      const params = { threadId: 'native-thread', turnId: 'reported-turn' };
-
-      const item = {
-        id: 'review-command',
-        type: 'commandExecution',
-        processId: '42',
-        command: 'review',
-        cwd,
-        source: 'unifiedExecStartup',
-        status: 'inProgress',
-        commandActions: [],
-        aggregatedOutput: null,
-        exitCode: null,
-        durationMs: null,
-      };
-
-      await emit(
-        { method: 'item/started', params: { ...params, item } },
-        {
-          method: 'item/commandExecution/outputDelta',
-          params: {
-            ...params,
-            itemId: item.id,
-            delta: familiarMarker({
-              version: 1,
-              conversation: binding.conversation,
-              activation: binding.activation,
-              run,
-            }),
-          },
-        },
-      );
-
-      const report = (action: object) =>
-        session.familiar!.report(
-          { run, ...action } as Parameters<
-            NonNullable<typeof session.familiar>['report']
-          >[0],
-          Date.now() + 5000,
-        );
-
-      assert.deepEqual(
-        await report({
-          kind: 'familiar-register',
-          name: 'review',
-          runtime: 'claude',
-        }),
-        { kind: 'familiar-registered', processReport: true },
-      );
-
-      await accept(
-        signal,
-        (processes) => report({ kind: 'familiar-process', ...processes }),
-        w.reported,
-      );
-
-      await w.lose();
-
-      await emit({
-        method: 'item/completed',
+    await writeJson(join(cwd, 'events-1.json'), [
+      {
+        method: 'item/started',
         params: {
           ...params,
-          item: { ...item, status: 'completed', exitCode },
+          item: {
+            id: 'review-command',
+            type: 'commandExecution',
+            processId: '42',
+            command: 'review',
+            cwd,
+            source: 'unifiedExecStartup',
+            status: 'inProgress',
+            commandActions: [],
+            aggregatedOutput: null,
+            exitCode: null,
+            durationMs: null,
+          },
         },
-      });
+      },
+      {
+        method: 'item/commandExecution/outputDelta',
+        params: {
+          ...params,
+          itemId: 'review-command',
+          delta: familiarMarker({
+            version: 1,
+            conversation: binding.conversation,
+            activation: binding.activation,
+            run,
+          }),
+        },
+      },
+      {
+        method: 'error',
+        params: { error: { message: text }, willRetry: true },
+      },
+    ]);
 
-      await eventually(
-        signal,
-        'the native child stopping',
-        async () => !(await runs(w.child)),
+    await eventually(signal, text, () =>
+      events.some((event) => event.type === 'notice' && event.text === text),
+    );
+
+    const report = (action: object) =>
+      session.familiar!.report(
+        { run, ...action } as Parameters<
+          NonNullable<typeof session.familiar>['report']
+        >[0],
+        Date.now() + 5000,
       );
-    } finally {
-      // the unanswered list read would hold a default close for its whole cooperative budget
-      await session.close({ deadline: performance.now() + 3500 });
-    }
+
+    assert.deepEqual(
+      await report({
+        kind: 'familiar-register',
+        name: 'review',
+        runtime: 'claude',
+      }),
+      { kind: 'familiar-registered', processReport: true },
+    );
+
+    await accept(
+      signal,
+      (processes) => report({ kind: 'familiar-process', ...processes }),
+      w.reported,
+    );
+
+    await w.lose();
+
+    await eventually(
+      signal,
+      'the native child stopping',
+      async () => !(await runs(w.child)),
+    );
+  } finally {
+    // the command never exits, so its list read would hold a default close for its whole cooperative budget
+    await session.close({ deadline: performance.now() + 3500 });
+  }
+});
+
+test('a wrapper that exited without being reaped counts as gone', async () => {
+  // `exec` leaves sleep as the parent, which never reaps the exited child
+  const parent = spawn(
+    '/bin/sh',
+    ['-c', 'sh -c "exit 0" & echo $!; exec sleep 30'],
+    { stdio: ['ignore', 'pipe', 'ignore'] },
+  );
+
+  try {
+    const [line] = (await once(parent.stdout, 'data')) as [Buffer];
+    const pid = Number(String(line).trim());
+
+    await until(
+      'the unreaped wrapper',
+      async () => /^Z/.test((await ps('stat=', [pid]))[0]?.trim() ?? ''),
+      10,
+    );
+
+    await using o = await orphan();
+    const wrapper = (await identifyProcess(pid))!;
+    assert.equal(await stopOrphan({ wrapper, child: o.child }), undefined);
+    assert.equal(await runs(o.child), false);
+  } finally {
+    parent.kill('SIGKILL');
+  }
+});
+
+test('shutdown’s join waits for a stop already running and for a wrapper it finds gone', async ({
+  onTestFinished,
+}) => {
+  await using started = await orphan();
+  await using found = await orphan();
+  const notices: string[] = [];
+  const cleanup = new FamiliarCleanup(() => notices.push(...cleanup.take()));
+  const signalled = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+
+  vi.mocked(terminateBefore).mockImplementationOnce(
+    async (recorded, deadline) => {
+      signalled.resolve();
+      await release.promise;
+
+      return actual.terminateBefore(recorded, deadline);
+    },
+  );
+
+  onTestFinished(() => release.resolve());
+  cleanup.watch('started', started.processes);
+  await within(signalled.promise, 5000, 'the first stop');
+  cleanup.watch('found', found.processes);
+  let joined = false;
+  const joining = cleanup.join().then(() => (joined = true));
+  await delay(200);
+  assert.equal(joined, false);
+  release.resolve();
+  await joining;
+  assert.equal(await runs(started.child), false);
+  assert.equal(await runs(found.child), false);
+  assert.deepEqual(notices, []);
+});
+
+test('shutdown’s join reports a stop it could not confirm by its deadline, and nothing after', async ({
+  onTestFinished,
+}) => {
+  vi.useFakeTimers({ toFake: ['performance'], shouldAdvanceTime: true });
+
+  vi.mocked(terminateBefore).mockImplementation((recorded, deadline) => {
+    const exited = actual.terminateBefore(recorded, deadline);
+    vi.advanceTimersByTime(deadline - performance.now());
+
+    return exited;
   });
 
+  onTestFinished(() => {
+    vi.mocked(terminateBefore).mockImplementation(actual.terminateBefore);
+  });
+
+  await using o = await orphan(
+    "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)",
+  );
+
+  const notices: string[] = [];
+  const cleanup = new FamiliarCleanup(() => notices.push(...cleanup.take()));
+  cleanup.watch('stubborn', o.processes);
+  await cleanup.join();
+
+  assert.deepEqual(notices, [
+    `Witch could not confirm cleanup of stubborn: its native process ${o.child.pid} was still running at the 5 s cleanup deadline`,
+  ]);
+
+  // a watch registered once the join began is never started
+  cleanup.watch('late', o.processes);
+  await delay(1500);
+  assert.equal(notices.length, 1);
+  assert.ok(await runs(o.child));
+});
+
 for (const [stalled, answers] of [
-  ['wrapper', [undefined]],
-  ['child', [false, undefined]],
+  ['wrapper', []],
+  ['child', [undefined]],
 ] as const)
   test(`a ${stalled} lookup that misses the cleanup deadline leaves the stop unconfirmed`, async () => {
+    // the wrapper's lookup never answers, or answers that it is gone
+    if (stalled === 'wrapper')
+      vi.mocked(ps).mockImplementationOnce(() => new Promise(() => {}));
+    else vi.mocked(ps).mockResolvedValueOnce([]);
+
     for (const answer of answers)
       vi.mocked(runsBefore).mockResolvedValueOnce(answer);
 
@@ -627,7 +802,7 @@ for (const [stalled, answers] of [
           wrapper: { pid: 1, started: 'wrapper' },
           child: { pid: 2, started: 'child' },
         },
-        () => false,
+        performance.now() + 100,
       ),
       'its process lookup did not answer before the 5 s cleanup deadline',
     );

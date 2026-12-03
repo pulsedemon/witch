@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { errorMessage } from '../errors.js';
+import { FamiliarCleanup } from '../agents/familiar-process.js';
 import type {
   AgentEvent,
   AgentSession,
@@ -54,9 +55,6 @@ interface LinkHost {
 
   cancelled(): boolean;
 
-  /** true once the owner has begun shutting down. */
-  closed(): boolean;
-
   exhausted(session: AgentSession, limit?: ExhaustedLimit): void;
 
   /** a run Claude Code started with no turn open ended, reported before `nativeRunning` goes false. */
@@ -101,6 +99,8 @@ export class SessionLink {
   private sessionProject?: string;
   /** the failure to read file changes each conversation last posted, until a success, so a repeat in a row stays quiet. */
   private readonly changeFailures = new WeakMap<ConversationStore, string>();
+  /** watches accepted Claude familiars' native children past each session's close. */
+  readonly familiarCleanup = new FamiliarCleanup(() => this.postCleanups());
 
   constructor(
     private readonly host: LinkHost,
@@ -111,6 +111,13 @@ export class SessionLink {
     private readonly jobs?: LinkJobs,
     private readonly changes?: WorkTreeChanges,
   ) {}
+
+  /** a store a conversation switch is closing can't take a notice, so it waits until the switch posts it. */
+  postCleanups(): void {
+    if (!this.host.record() || this.host.files().closed) return;
+
+    for (const text of this.familiarCleanup.take()) this.host.notice(text);
+  }
 
   async clear(scope: MemoryScope, forget: () => void): Promise<void> {
     const conversation = this.host.conversation();
@@ -342,7 +349,7 @@ export class SessionLink {
         ...processReports(conversation, files, (pid) => this.jobs?.track(pid)),
         mark: this.jobs,
         familiarBinding: this.coordination?.familiarBinding(),
-        closing: () => this.host.closed(),
+        familiarCleanup: this.familiarCleanup,
         commandPrefixes: this.coordination?.commandPrefixes(),
       });
 

@@ -1,3 +1,4 @@
+import { isAbsolute, resolve } from 'node:path';
 import { bindingOptions, cliOptions } from '../cli-options.js';
 import type { ProcessIdentity } from '../core/state.js';
 import { errorMessage } from '../errors.js';
@@ -26,59 +27,101 @@ export interface FamiliarProcesses {
 
 const cleanupMs = 5000;
 
-/** true when `argv` is `prefix`'s exec'd words followed by Witch options that select Claude familiar mode and keep the binding. */
-export function claudeFamiliarArgv(
-  argv: readonly string[],
-  prefix: string,
-): boolean {
-  let expected = shellWords(prefix)?.words ?? [];
-
-  // `env` replaces itself with node, so the running wrapper's argv starts after its assignments
-  if (expected[0] === 'env') {
-    let after = 1;
-
-    while (/^[A-Za-z_][A-Za-z_0-9]*=/.test(expected[after] ?? '')) after++;
-
-    expected = expected.slice(after);
-  }
-
-  if (!expected.length || !expected.every((word, i) => argv[i] === word))
-    return false;
-
+/** the binding and modes a wrapper's Witch options select, or undefined when one isn't a Witch option. */
+function witchOptions(words: readonly string[]) {
+  const binding: Partial<Record<(typeof bindingOptions)[number], string>> = {};
   let claude = false;
+  let codex = false;
 
-  for (let at = expected.length; at < argv.length; at++) {
-    const word = argv[at]!;
+  for (let at = 0; at < words.length; at++) {
+    const word = words[at]!;
 
     if (word === '--') break;
 
-    const option = /^--([^=]+)(=[\s\S]*)?$/.exec(word);
+    const option = /^--([^=]+)(?:=([\s\S]*))?$/.exec(word);
 
-    if (!option) return false;
+    if (!option) return;
 
     const name = option[1]!;
-
-    if ((bindingOptions as readonly string[]).includes(name)) return false;
 
     const config = (cliOptions as Record<string, { type: string } | undefined>)[
       name
     ];
 
-    if (!config) return false;
+    if (!config) return;
 
-    if (config.type === 'string' && option[2] === undefined) {
-      const value = argv[++at];
+    let value = option[2];
 
-      if (value === undefined || value.startsWith('--')) return false;
+    if (config.type === 'string' && value === undefined) {
+      value = words[++at];
+
+      if (value === undefined || value.startsWith('--')) return;
     }
 
-    // the CLI refuses a wrapper given both modes, so it never runs as this session's Claude familiar
-    if (name === 'familiar-codex') return false;
+    if ((bindingOptions as readonly string[]).includes(name))
+      binding[name as (typeof bindingOptions)[number]] = value;
 
     if (name === 'familiar-claude') claude = true;
+
+    if (name === 'familiar-codex') codex = true;
   }
 
-  return claude;
+  return { binding, claude, codex };
+}
+
+/**
+ * true when `argv` runs `prefix`'s launch words, through its CLI entry, with Witch options that select Claude familiar mode
+ * and the prefix's binding however they are spelled. the control directory must be absolute, since Witch doesn't know the
+ * wrapper's cwd.
+ */
+export function claudeFamiliarArgv(
+  argv: readonly string[],
+  prefix: string,
+): boolean {
+  let words = shellWords(prefix)?.words ?? [];
+
+  // `env` replaces itself with node, so the running wrapper's argv starts after its assignments
+  if (words[0] === 'env') {
+    let after = 1;
+
+    while (/^[A-Za-z_][A-Za-z_0-9]*=/.test(words[after] ?? '')) after++;
+
+    words = words.slice(after);
+  }
+
+  const binds = (word: string) =>
+    bindingOptions.some(
+      (name) => word === `--${name}` || word.startsWith(`--${name}=`),
+    );
+
+  const entry = words.findIndex(binds);
+  const launch = entry < 0 ? words : words.slice(0, entry);
+  const host = witchOptions(words.slice(launch.length));
+  const wrapper = witchOptions(argv.slice(launch.length));
+
+  if (
+    !host ||
+    !wrapper ||
+    !launch.length ||
+    !launch.every((word, i) => argv[i] === word)
+  )
+    return false;
+
+  const directory = wrapper.binding['control-dir'];
+
+  if (directory !== undefined && !isAbsolute(directory)) return false;
+
+  const same = (name: (typeof bindingOptions)[number]) => {
+    const value = wrapper.binding[name];
+    const expected = host.binding[name];
+
+    return name === 'control-dir' && value && expected
+      ? resolve(value) === resolve(expected)
+      : value === expected;
+  };
+
+  // the CLI refuses a wrapper given both modes, so it never runs as this session's Claude familiar
+  return wrapper.claude && !wrapper.codex && bindingOptions.every(same);
 }
 
 /**
@@ -150,22 +193,47 @@ export async function inspectFamiliarProcesses(
   };
 }
 
+const unanswered =
+  'its process lookup did not answer before the 5 s cleanup deadline';
+
+/** whether the wrapper still runs, or undefined when `deadline` passes first. an exited wrapper its parent hasn't reaped is gone. */
+async function wrapperRunsBefore(
+  wrapper: ProcessIdentity,
+  deadline: number,
+): Promise<boolean | undefined> {
+  const left = deadline - performance.now();
+
+  if (left <= 0) return;
+
+  const rows = await settleBefore(
+    ps('pid=,stat=,lstart=', [wrapper.pid], { timeout: Math.ceil(left) }),
+    deadline,
+  );
+
+  return rows?.some((line) => {
+    const row = /^\s*(\d+)\s+(\S+)\s+(.+?)\s*$/.exec(line);
+
+    return (
+      Number(row?.[1]) === wrapper.pid &&
+      row![3] === wrapper.started &&
+      !row![2]!.startsWith('Z')
+    );
+  });
+}
+
 /**
- * stops the accepted child once its wrapper is gone, within one 5 s deadline from the first lookup through the exit, and
- * returns why Witch could not confirm the child ended, if it couldn't. a live wrapper keeps its own cleanup, and `closing`
- * is read again just before the signal.
+ * stops the accepted child once its wrapper is gone, within one 5 s deadline from the first lookup through the exit, cut
+ * short by `cutoff`, and returns why Witch could not confirm the child ended, if it couldn't. a live wrapper keeps its own
+ * cleanup.
  */
 export async function stopOrphan(
   processes: FamiliarProcesses,
-  closing: () => boolean,
+  cutoff = Infinity,
 ): Promise<string | undefined> {
-  const deadline = performance.now() + cleanupMs;
-
-  const unanswered =
-    'its process lookup did not answer before the 5 s cleanup deadline';
+  const deadline = Math.min(performance.now() + cleanupMs, cutoff);
 
   try {
-    const wrapper = await runsBefore(processes.wrapper, deadline);
+    const wrapper = await wrapperRunsBefore(processes.wrapper, deadline);
 
     if (wrapper === undefined) return unanswered;
 
@@ -175,11 +243,121 @@ export async function stopOrphan(
 
     if (child === undefined) return unanswered;
 
-    if (!child || closing()) return;
+    if (!child) return;
 
     if (!(await terminateBefore(processes.child, deadline)))
       return `its native process ${processes.child.pid} was still running at the 5 s cleanup deadline`;
   } catch (error) {
     return errorMessage(error);
+  }
+}
+
+const watchMs = 1000;
+
+interface Watch {
+  name: string;
+  processes: FamiliarProcesses;
+  timer?: NodeJS.Timeout;
+  stop?: Promise<void>;
+  reported?: true;
+}
+
+/**
+ * watches each accepted pair until its wrapper is gone, then stops the child, whatever became of the command and session
+ * that carried it. a stop Witch couldn't confirm leaves a notice in `take()` until its owner can post it.
+ */
+export class FamiliarCleanup {
+  private readonly watches = new Set<Watch>();
+  private readonly pending: string[] = [];
+  private cutoff?: number;
+  private finished = false;
+
+  /** `posted` runs whenever a notice is waiting. */
+  constructor(private readonly posted: () => void) {}
+
+  watch(name: string, processes: FamiliarProcesses): void {
+    if (this.cutoff !== undefined) return;
+
+    const watch: Watch = { name, processes };
+    this.watches.add(watch);
+    this.schedule(watch);
+  }
+
+  /** the notices waiting to be posted, which the caller now owns. */
+  take(): string[] {
+    return this.pending.splice(0);
+  }
+
+  /**
+   * shutdown's last look, within one 5 s deadline: a wrapper still running keeps its own cleanup, and the stops of those
+   * that are gone are awaited. nothing is signalled or reported once it returns.
+   */
+  async join(): Promise<void> {
+    const deadline = performance.now() + cleanupMs;
+    this.cutoff = deadline;
+
+    await Promise.all(
+      [...this.watches].map(async (watch) => {
+        clearTimeout(watch.timer);
+
+        if (!watch.stop) {
+          const running = await wrapperRunsBefore(
+            watch.processes.wrapper,
+            deadline,
+          ).catch(() => undefined);
+
+          if (running === undefined) this.report(watch, unanswered);
+
+          if (running !== false) return;
+
+          this.stop(watch);
+        }
+
+        await settleBefore(watch.stop!, deadline);
+        this.report(watch, unanswered);
+      }),
+    );
+
+    this.finished = true;
+    this.watches.clear();
+  }
+
+  private schedule(watch: Watch): void {
+    watch.timer = setTimeout(() => void this.check(watch), watchMs).unref();
+  }
+
+  private async check(watch: Watch): Promise<void> {
+    const running = await wrapperRunsBefore(
+      watch.processes.wrapper,
+      performance.now() + watchMs,
+    ).catch(() => undefined);
+
+    // shutdown's join has taken the watch over
+    if (this.cutoff !== undefined) return;
+
+    if (running === false) this.stop(watch);
+    else this.schedule(watch);
+  }
+
+  private stop(watch: Watch): void {
+    watch.stop = stopOrphan(watch.processes, this.cutoff).then((reason) => {
+      if (reason === undefined) watch.reported = true;
+      else this.report(watch, reason);
+
+      this.watches.delete(watch);
+    });
+  }
+
+  /** each watch reports once, so a stop settling as shutdown's deadline passes isn't counted twice. */
+  private report(watch: Watch, reason: string): void {
+    if (this.finished || watch.reported) return;
+
+    watch.reported = true;
+
+    this.pending.push(
+      `Witch could not confirm cleanup of ${watch.name}: ${reason}`,
+    );
+
+    this.posted();
   }
 }

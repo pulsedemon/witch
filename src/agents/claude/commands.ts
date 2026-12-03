@@ -12,6 +12,7 @@ import {
   pendingFamiliarVerifications,
   respondFamiliar,
 } from '../familiar-report.js';
+import type { FamiliarCleanup } from '../familiar-process.js';
 import { FamiliarRun } from '../familiar-requests.js';
 import { terminateGraceMs } from '../shutdown.js';
 import type {
@@ -62,8 +63,8 @@ export class ClaudeCommands {
     private readonly session: () => string,
     private readonly knownParent: (id: string) => boolean,
     private readonly emit: (event: AgentEvent) => void,
-    /** the session's familiar prefix, and whether its adapter or owner is closing or its native process has exited. */
-    private readonly processes?: { prefix?: string; closing: () => boolean },
+    /** the session's familiar prefix and the cleanup that watches its Claude familiars' native children. */
+    private readonly processes?: { prefix?: string; cleanup?: FamiliarCleanup },
   ) {}
 
   receive(message: SDKMessage): void {
@@ -125,10 +126,9 @@ export class ClaudeCommands {
                   'failed',
                   false,
                   'Claude dropped the plan review command without reporting its exit.',
-                  true,
                 );
             }, exitNotificationMs).unref();
-          else this.end(entry, 'stopped', false, undefined, true);
+          else this.end(entry, 'stopped');
         }
     } else if (
       message.subtype === 'task_updated' ||
@@ -154,7 +154,6 @@ export class ClaudeCommands {
             : message.status,
           zeroExit,
           message.summary,
-          true,
         );
       } else {
         const { status, error, is_backgrounded: background } = message.patch;
@@ -182,7 +181,6 @@ export class ClaudeCommands {
                 : 'failed',
             false,
             error,
-            true,
           );
       }
     }
@@ -246,13 +244,11 @@ export class ClaudeCommands {
     });
   }
 
-  /** `carrier` marks the command's own settlement: a native record, or a dropped plan review's exit wait running out. */
   private end(
     entry: Command,
     status: Exclude<TaskStatus, 'running'>,
     zeroExit = false,
     detail?: string,
-    carrier = false,
   ): void {
     if (entry.status !== 'running') {
       if (status === 'failed')
@@ -281,10 +277,6 @@ export class ClaudeCommands {
           : status,
         failure,
       );
-
-    if (carrier)
-      for (const familiar of admitted(entry.familiars))
-        familiar.carrierCompleted();
 
     this.publish(entry);
 
@@ -351,7 +343,7 @@ export class ClaudeCommands {
     if (!found) return { kind: 'familiar-pending' };
 
     const { entry, slot } = found;
-    const prefix = this.processes?.prefix;
+    const { prefix, cleanup } = this.processes ?? {};
 
     return admitFamiliar(
       slot,
@@ -365,13 +357,7 @@ export class ClaudeCommands {
             ? entry.parent
             : undefined,
           scope,
-          prefix && !slot.relayed
-            ? {
-                prefix,
-                closing: () =>
-                  this.closing || this.stopped || this.processes!.closing(),
-              }
-            : undefined,
+          prefix && cleanup ? { prefix, cleanup } : undefined,
         ),
       () => this.publish(entry),
     );
