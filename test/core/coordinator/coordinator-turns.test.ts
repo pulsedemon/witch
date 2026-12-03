@@ -4,6 +4,7 @@ import { describe, test } from 'vitest';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Coordinator } from '../../../src/core/coordinator.js';
 import type { DisplayItem } from '../../../src/core/state.js';
+import type { Snapshot } from '../../../src/core/snapshot.js';
 import {
   ConversationStore,
   StateStore,
@@ -1144,6 +1145,62 @@ test('a failed handoff continuation leaves what was queued during the switch for
     assert.equal(coordinator.snapshot.phase, 'idle');
     assert.deepEqual(coordinator.snapshot.queue, ['/review']);
     assert.equal(b.inputs.length, 1);
+  } finally {
+    gate.open();
+    await coordinator.close();
+  }
+});
+
+test("a switch continuation clears a self-started run's pending completion until it ends", async () => {
+  const { coordinator, a, b } = await unitFixture();
+  const gate = new TurnGate();
+
+  const run = (agent: FixtureAgent) => {
+    const { options } = agent.sessions.at(-1)!;
+    options.onEvent({ type: 'running', running: true });
+    options.onEvent({ type: 'running', running: false, run: 'completed' });
+  };
+
+  try {
+    a.interruptNext = true;
+    await coordinator.send('Start');
+    run(a);
+
+    await until(
+      'completion after the save',
+      () =>
+        !!coordinator.snapshot.completedRun &&
+        coordinator.snapshot.phase === 'idle',
+    );
+
+    b.gate = gate;
+
+    // the source summary clears the first completion itself, so one arriving before the destination connects shows the continuation clears its own
+    b.beforeConnect = async () =>
+      (
+        coordinator as unknown as { publish(update: Partial<Snapshot>): void }
+      ).publish({ completedRun: 'before the continuation' });
+
+    const switching = coordinator.selectModel({ agent: 'b', id: 'b-model' });
+    await within(gate.entered, 2000, 'the continuation');
+    assert.equal(coordinator.snapshot.completedRun, undefined);
+    // the continuation stays open, so a run ending under it can't announce
+    run(b);
+    assert.equal(coordinator.snapshot.completedRun, undefined);
+    gate.open();
+    await switching;
+
+    await until(
+      'idle after the switch',
+      () => coordinator.snapshot.phase === 'idle',
+    );
+
+    run(b);
+
+    await until(
+      'a later completion',
+      () => !!coordinator.snapshot.completedRun,
+    );
   } finally {
     gate.open();
     await coordinator.close();

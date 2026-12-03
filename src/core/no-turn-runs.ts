@@ -2,11 +2,10 @@ import { randomUUID } from 'node:crypto';
 import type { Workspace } from '../memory/workspace.js';
 import type { ConversationRecord } from './state.js';
 
-/** a native run that started with no turn open while idle: whether the worktree was clean at its start, that read once it settles, and whether a stop was asked since. */
+/** a native run that started with no turn open while idle: whether the worktree was clean at its start, and that read once it settles. */
 export interface NoTurnRun {
   clean: Promise<boolean>;
   read?: boolean;
-  stopped: boolean;
   record: ConversationRecord;
   agent: string;
 }
@@ -24,6 +23,9 @@ interface Host {
 
   /** saves the current record while its store is open. */
   save(): void;
+
+  /** the clean read at a run's start failed. this only reports it; the notes wait for the next settlement, which recovers them. */
+  readFailed(error: unknown, workspace: Workspace): void;
 }
 
 /** tracks runs Claude Code starts on its own, and which one alone wrote the pending notes recovery may accept. */
@@ -43,11 +45,11 @@ export class NoTurnRuns {
     if (!this.host.idle() || !record || record.activity || !workspace) return;
 
     const run: NoTurnRun = {
-      clean: (async () =>
-        (await workspace.exists()) && !(await workspace.isDirty()))().catch(
-        () => false,
-      ),
-      stopped: false,
+      clean: workspace.isClean().catch((error: unknown) => {
+        this.host.readFailed(error, workspace);
+
+        return false;
+      }),
       record,
       agent: record.agent,
     };

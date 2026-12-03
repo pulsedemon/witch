@@ -108,7 +108,13 @@ export class Coordinator {
     save: () => {
       if (!this.files?.closed) this.persist(this.save());
     },
+    readFailed: (error, workspace) => {
+      if (this.workspace === workspace && !this.closed)
+        this.notice(errorMessage(error), { warning: true, save: false });
+    },
   });
+  /** the native start current at the last stop, even one a peer answer took, since which process a stop reaches isn't known here; kept apart from `runs.current`, which a run starting during a save never gets. */
+  private stoppedStart?: number;
   /** a no-turn run's save, set before it takes the phase and cleared once it settles, so a waiting memory request can tell its admission from other work. */
   private runSave?: { operation: number; halts: number };
   /** the native start count when a no-turn run's save last began, so a waiting memory request can tell the latest run ended without reaching its save. */
@@ -267,6 +273,8 @@ export class Coordinator {
           this.delivery.drainAfter();
         },
         runEnded: (run) => this.runEnded(run),
+        stopAsked: () => this.stoppedStart === this.nativeStarts,
+        turnOpen: () => this.turns.turnOpen,
         unlistedRunStarted: (conversation) => this.runs.forget(conversation),
         publish: (update) => this.publish(update),
         display: (update) => this.display(update),
@@ -505,6 +513,7 @@ export class Coordinator {
         usage: {},
         openedAt: Date.now(),
         completedTurn: undefined,
+        completedRun: undefined,
       });
 
       if (failure !== undefined) this.report(failure);
@@ -793,9 +802,7 @@ export class Coordinator {
   /** register the wait before stopping publishes state, so a new choice waits for the native reply too. */
   private stopCurrent(options: AgentStopOptions = {}): Promise<void> {
     this.stops++;
-
-    if (this.runs.current) this.runs.current.stopped = true;
-
+    this.stoppedStart = this.nativeStarts;
     const stopped = Promise.withResolvers<void>();
     this.pendingStops.add(stopped.promise);
     void this.stop(options).then(stopped.resolve, stopped.reject);
@@ -1383,7 +1390,7 @@ export class Coordinator {
     if (
       outcome !== 'completed' ||
       !run ||
-      run.stopped ||
+      this.stoppedStart === this.nativeStarts ||
       this.snapshot.phase !== 'idle' ||
       this.task ||
       this.pendingStops.size ||

@@ -1,6 +1,9 @@
 import type { SessionCoordination } from '../../core/coordination/coordination.js';
 import type { Coordinator } from '../../core/coordinator.js';
-import { sessionStatus } from '../../core/coordination/coordination-state.js';
+import {
+  sessionStatus,
+  taskActivity,
+} from '../../core/coordination/coordination-state.js';
 import type { Snapshot } from '../../core/snapshot.js';
 import type { NotificationSchedule } from '../../persistence/notifications.js';
 import { oneLine } from '../links.js';
@@ -59,6 +62,26 @@ function settled(snapshot: Snapshot): boolean {
   );
 }
 
+/** a self-started run's completion waits for the session to rest: nothing Witch or the native agent still runs. */
+function runSettled(snapshot: Snapshot): boolean {
+  return (
+    snapshot.phase === 'idle' &&
+    !snapshot.nativeRunning &&
+    !snapshot.automatic &&
+    !taskActivity(snapshot).running &&
+    settled(snapshot)
+  );
+}
+
+interface DesktopAlert {
+  reason: () => string | undefined;
+  /** the latest run completion that joined it; an earlier one can't hold once a later run cleared its completion. */
+  joined?: () => string | undefined;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+const valid = (alert: DesktopAlert) => alert.reason() ?? alert.joined?.();
+
 /** cancellation writes nothing, so a failed stdout cannot force a second shutdown. */
 export function watchTerminal(
   coordinator: Pick<Coordinator, 'snapshot' | 'subscribe' | 'report'>,
@@ -73,14 +96,12 @@ export function watchTerminal(
   let conversationId = coordinator.snapshot.conversation?.id;
   let delivered = coordinator.snapshot.completedTurn;
   let pending: ReturnType<typeof setImmediate> | undefined;
+  let deliveredRun = coordinator.snapshot.completedRun;
+  let pendingRun: ReturnType<typeof setImmediate> | undefined;
   let disabled = false;
-
-  let desktop:
-    | {
-        reason: () => string | undefined;
-        timer?: ReturnType<typeof setTimeout>;
-      }
-    | undefined;
+  let desktop: DesktopAlert | undefined;
+  /** a written alert whose schedule save hasn't returned, which a run's alert waits out even once it lapses. */
+  let saving: DesktopAlert | undefined;
 
   const message = (reason: string) =>
     `\u001b]777;notify;Witch;${bounded(`${reason}: ${taskName()}`)}\u001b\\`;
@@ -90,7 +111,8 @@ export function watchTerminal(
     desktop = undefined;
   }
 
-  function notify(reason: () => string | undefined) {
+  /** `join` lets an alert still waiting for its desktop write carry this reason too, so either keeps it valid. */
+  function notify(reason: () => string | undefined, join = false) {
     const current = reason();
 
     if (current === undefined) return;
@@ -103,35 +125,55 @@ export function watchTerminal(
 
     write('\u0007');
 
-    if (disabled || desktop) return;
+    if (disabled) return;
 
-    const alert = {
-      reason,
-      timer: undefined as ReturnType<typeof setTimeout> | undefined,
-    };
+    if (desktop) {
+      if (join) desktop.joined = reason;
 
+      return;
+    }
+
+    const alert: DesktopAlert = { reason };
     desktop = alert;
 
     const attempt = () => {
       void schedule
-        .attempt(() => {
-          if (stopped || desktop !== alert) return undefined;
+        .attempt(
+          () => {
+            if (stopped || desktop !== alert) return undefined;
 
-          const current = reason();
+            const current = valid(alert);
 
-          return current === undefined ? undefined : message(current);
-        }, write)
+            return current === undefined ? undefined : message(current);
+          },
+          (data) => {
+            saving = alert;
+            write(data);
+          },
+        )
         .then((retry) => {
-          if (desktop !== alert) return;
+          const saved = saving === alert;
+
+          if (saved) saving = undefined;
+
+          if (desktop !== alert) {
+            if (saved) update();
+
+            return;
+          }
 
           if (retry === undefined) {
             desktop = undefined;
+            // a run completion that couldn't join the written alert takes the free slot
+            update();
           } else {
             alert.timer = setTimeout(attempt, retry);
             alert.timer.unref();
           }
         })
         .catch((error: unknown) => {
+          if (saving === alert) saving = undefined;
+
           if (stopped || disabled) return;
 
           disabled = true;
@@ -167,15 +209,18 @@ export function watchTerminal(
       return;
     }
 
-    if (desktop && desktop.reason() === undefined) cancelDesktop();
+    if (desktop && valid(desktop) === undefined) cancelDesktop();
 
     const conversation = snapshot.conversation;
 
     if (conversation?.id !== conversationId) {
       conversationId = conversation?.id;
       delivered = snapshot.completedTurn;
+      deliveredRun = snapshot.completedRun;
       clearImmediate(pending);
       pending = undefined;
+      clearImmediate(pendingRun);
+      pendingRun = undefined;
       cancelDesktop();
     }
 
@@ -213,13 +258,16 @@ export function watchTerminal(
     }
 
     const completed = snapshot.completedTurn;
+    const run = snapshot.completedRun;
 
     if (
       snapshot.phase === 'recovery' ||
       snapshot.phase === 'error' ||
       snapshot.error
-    )
+    ) {
       delivered = completed;
+      deliveredRun = run;
+    }
 
     if (!completed || completed === delivered || !settled(snapshot)) {
       clearImmediate(pending);
@@ -248,6 +296,42 @@ export function watchTerminal(
 
       pending.unref();
     }
+
+    if (!run || run === deliveredRun || !runSettled(snapshot)) {
+      clearImmediate(pendingRun);
+      pendingRun = undefined;
+    } else if (!pendingRun) {
+      const owner = conversationId;
+
+      // once scheduled it cancels as a turn's does, riding through a peer answer, and when a familiar or brew starts
+      const current = () => {
+        const latest = coordinator.snapshot;
+
+        return (
+          latest.conversation?.id === owner &&
+          latest.completedRun === run &&
+          settled(latest) &&
+          !taskActivity(latest).running
+        );
+      };
+
+      pendingRun = setImmediate(() => {
+        pendingRun = undefined;
+
+        if (
+          stopped ||
+          !current() ||
+          !runSettled(coordinator.snapshot) ||
+          saving
+        )
+          return;
+
+        deliveredRun = run;
+        notify(() => (current() ? 'Turn complete' : undefined), true);
+      });
+
+      pendingRun.unref();
+    }
   }
 
   const unsubscribe = coordinator.subscribe(update);
@@ -261,6 +345,7 @@ export function watchTerminal(
     unsubscribeCoordination?.();
     clearInterval(timer);
     clearImmediate(pending);
+    clearImmediate(pendingRun);
     cancelDesktop();
   }
 

@@ -77,6 +77,28 @@ test('clear starts a new native session while retaining the conversation, settin
   }
 });
 
+test("clear drops a self-started run's pending completion", async () => {
+  const f = await unitFixture();
+  const c = f.coordinator;
+
+  try {
+    await c.send('first');
+    const { options } = f.a.sessions.at(-1)!;
+    options.onEvent({ type: 'running', running: true });
+    options.onEvent({ type: 'running', running: false, run: 'completed' });
+
+    await until(
+      'completion after the save',
+      () => !!c.snapshot.completedRun && c.snapshot.phase === 'idle',
+    );
+
+    await c.clear();
+    assert.equal(c.snapshot.completedRun, undefined);
+  } finally {
+    await c.close();
+  }
+});
+
 test('clear reapplies reported default model and effort before the next turn', async () => {
   const f = await unitFixture(undefined, (a) => {
     const connect = a.connect.bind(a);

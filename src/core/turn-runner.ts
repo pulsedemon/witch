@@ -164,6 +164,7 @@ export class TurnRunner {
   /** the turn in flight replies to a `!` command, so the prompts queued behind it wait for a later turn. */
   answeringCommand = false;
   private readonly pendingContext = new Map<string, string[]>();
+  private openTurns = 0;
 
   constructor(
     private readonly host: TurnHost,
@@ -276,6 +277,8 @@ export class TurnRunner {
     kind: Exclude<TurnKind, 'handoff'>,
     options: TurnOptions,
   ): Promise<TurnResult | undefined> {
+    if (kind !== 'answer') this.admit();
+
     try {
       const scope = await this.memory.scopePaths(this.host.conversation().cwd);
 
@@ -316,13 +319,41 @@ export class TurnRunner {
 
       if (options.queued && this.host.deliveryHeld()) return;
 
-      return await this.perform(prompt, kind, options, scope);
+      return await this.performTurn(prompt, kind, options, scope);
     } catch (error) {
       this.host.report(error);
+    } finally {
+      if (kind !== 'answer') this.openTurns--;
     }
   }
 
+  /** a Witch turn other than a peer answer is admitted, from before its first setup await until it ends. */
+  get turnOpen(): boolean {
+    return this.openTurns > 0;
+  }
+
+  /** an admitted turn owns the next completion, so a self-started run's earlier one can't announce after it. */
+  private admit(): void {
+    // a publish that throws leaves no count for the caller's finally to miss
+    this.host.publish({ completedRun: undefined });
+    this.openTurns++;
+  }
+
   async perform(
+    prompt: string,
+    kind: Exclude<TurnKind, 'answer'>,
+    options: TurnOptions,
+  ): Promise<TurnResult> {
+    this.admit();
+
+    try {
+      return await this.performTurn(prompt, kind, options);
+    } finally {
+      this.openTurns--;
+    }
+  }
+
+  private async performTurn(
     prompt: string,
     kind: TurnKind,
     {
@@ -337,7 +368,7 @@ export class TurnRunner {
       refused,
       merge,
       ...options
-    }: TurnOptions = {},
+    }: TurnOptions,
     read?: MemoryScope,
   ): Promise<TurnResult> {
     const conversation = this.host.conversation();

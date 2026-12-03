@@ -365,10 +365,13 @@ for (const effort of ['high', undefined])
     assert.equal(f.familiars().at(-1)!.effort, effort);
   });
 
-test('a plan review whose command leaves the background list before its zero exit is still verified', async () => {
+test('a plan review whose command leaves the background list before its zero exit is still verified, and stops counting as background work at its exit', async () => {
   const f = await stagedReview(true);
   f.emit({ subtype: 'background_tasks_changed', tasks: [] });
+  assert.equal(f.owner.backgroundRunning(), true);
   f.emit(zeroExit);
+  assert.equal(f.familiars().at(-1)!.status, 'running');
+  assert.equal(f.owner.backgroundRunning(), false);
 
   await until(
     'the confirmed receipt',

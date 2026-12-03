@@ -62,6 +62,12 @@ interface LinkHost {
   /** a run Claude Code started with no turn open ended, reported before `nativeRunning` goes false. */
   runEnded(run: 'completed' | 'unfinished'): void;
 
+  /** whether any stop, the user's or Witch's own, was asked since the current or last native run started, whether or not it reached the run. read it before `runEnded`, whose save can ask one. */
+  stopAsked(): boolean;
+
+  /** a Witch turn other than a peer answer is admitted, including its setup before any activity opens. */
+  turnOpen(): boolean;
+
   /** a session no longer live, such as one closing, started a native run that can still write `conversation`'s memory. */
   unlistedRunStarted(conversation: ConversationRecord): void;
 
@@ -127,7 +133,7 @@ export class SessionLink {
 
     clearConversationContext(conversation, info);
     forget();
-    this.host.publish({ completedTurn: undefined });
+    this.host.publish({ completedTurn: undefined, completedRun: undefined });
     await this.host.save();
 
     this.host.display({
@@ -307,8 +313,20 @@ export class SessionLink {
             this.connected &&
             !files.closed &&
             this.host.record() === conversation
-          )
+          ) {
+            // a Witch turn this run raced owns the next completion; a peer answer or memory edit doesn't
+            const eligible =
+              event.run === 'completed' &&
+              !event.background &&
+              !this.host.turnOpen();
+
+            // the save runEnded starts publishes, and a stop asked there comes after this run
+            const stopped = this.host.stopAsked();
             this.host.runEnded(event.run);
+
+            if (eligible && !stopped)
+              this.host.publish({ completedRun: randomUUID() });
+          }
 
           if (
             (event.type === 'subagent' ||
@@ -528,7 +546,12 @@ export class SessionLink {
     } else if (event.type === 'command') {
       if (this.live(agent)) host.background(event, conversation.cwd);
     } else if (event.type === 'running') {
-      if (this.live(agent)) host.publish({ nativeRunning: event.running });
+      if (this.live(agent))
+        host.publish({
+          nativeRunning: event.running,
+          // a later run owns the next completion
+          ...(event.running && { completedRun: undefined }),
+        });
       else if (event.running) host.unlistedRunStarted(conversation);
     } else if (event.type === 'compacting') {
       if (this.live(agent))

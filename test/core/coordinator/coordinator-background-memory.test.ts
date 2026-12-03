@@ -59,6 +59,156 @@ test('a run Claude Code starts on its own commits and publishes its notes when i
   assert.equal(f.coordinator.snapshot.recovery, undefined);
 });
 
+test('a successful run Claude Code starts on its own announces its completion until another run starts, unless its brew still runs', async (context) => {
+  const f = await idleClaude(context);
+  assert.equal(f.coordinator.snapshot.completedRun, undefined);
+  await f.run();
+  await f.emit(result('Done.'), state('idle'));
+
+  // the next run reads its start only once this run's save has returned the phase to idle
+  await f.eventually(
+    'completion after the save',
+    () =>
+      !!f.coordinator.snapshot.completedRun &&
+      f.coordinator.snapshot.phase === 'idle',
+  );
+
+  await f.run();
+  assert.equal(f.coordinator.snapshot.completedRun, undefined);
+
+  await f.emit(
+    {
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'brew',
+      task_type: 'local_bash',
+      description: 'Brew',
+      tool_use_id: 'brew-tool',
+      is_backgrounded: true,
+    },
+    result('Started the brew.'),
+    state('idle'),
+  );
+
+  await f.eventually(
+    'brew run saved',
+    () =>
+      f.coordinator.snapshot.nativeRunning === false &&
+      f.coordinator.snapshot.phase === 'idle',
+  );
+
+  assert.equal(f.coordinator.snapshot.completedRun, undefined);
+  await f.run();
+
+  // the brew ends first, so only the failure keeps this run from announcing
+  await f.emit(
+    {
+      type: 'system',
+      subtype: 'task_notification',
+      task_id: 'brew',
+      status: 'completed',
+      output_file: '',
+      summary: 'Background command "Brew" completed (exit code 0)',
+    },
+    failed,
+    state('idle'),
+  );
+
+  await f.eventually(
+    'failed run idle',
+    () => f.coordinator.snapshot.nativeRunning === false,
+  );
+
+  assert.equal(f.coordinator.snapshot.completedRun, undefined);
+  await f.run();
+  await f.emit(result('Replied to the brew.'), state('idle'));
+
+  await f.eventually(
+    'completion once the brew has reported',
+    () => !!f.coordinator.snapshot.completedRun,
+  );
+});
+
+test("a prompt's turn clears an announced completion as it is admitted, before its setup", async (context) => {
+  const f = await idleClaude(context);
+  await f.run();
+  await f.emit(result('Done.'), state('idle'));
+
+  await f.eventually(
+    'completion after the save',
+    () =>
+      !!f.coordinator.snapshot.completedRun &&
+      f.coordinator.snapshot.phase === 'idle',
+  );
+
+  const scopePaths = f.memory.scopePaths.bind(f.memory);
+  const opened = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+
+  vi.spyOn(f.memory, 'scopePaths').mockImplementationOnce(async (...args) => {
+    opened.resolve();
+    await release.promise;
+
+    return scopePaths(...args);
+  });
+
+  const next = f.coordinator.send('Next');
+  context.onTestFinished(() => release.resolve());
+  await f.reached(() => opened.promise);
+  assert.equal(f.coordinator.snapshot.completedRun, undefined);
+  release.resolve();
+  await f.delivered(2, /Next/);
+  const uuid = ((await f.inputs())[1] as { uuid: string }).uuid;
+
+  await f.emit(
+    state('running'),
+    lifecycle(uuid, 'started'),
+    result('Next answer.', [uuid]),
+    state('idle'),
+  );
+
+  await next;
+});
+
+test("a run that ends while a prompt's turn sets up, before its activity opens, announces no completion", async (context) => {
+  const f = await idleClaude(context);
+  const scopePaths = f.memory.scopePaths.bind(f.memory);
+  const opened = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  context.onTestFinished(() => release.resolve());
+
+  // the turn's first setup read, which comes before its activity opens
+  vi.spyOn(f.memory, 'scopePaths').mockImplementationOnce(async (...args) => {
+    opened.resolve();
+    await release.promise;
+
+    return scopePaths(...args);
+  });
+
+  const next = f.coordinator.send('Next');
+  await f.reached(() => opened.promise);
+  await f.emit(state('running'), result('Done.'), state('idle'));
+
+  await f.eventually(
+    'run idle',
+    () => f.coordinator.snapshot.nativeRunning === false,
+  );
+
+  assert.equal(f.coordinator.snapshot.completedRun, undefined);
+  release.resolve();
+  await f.delivered(2, /Next/);
+  const uuid = ((await f.inputs())[1] as { uuid: string }).uuid;
+
+  await f.emit(
+    state('running'),
+    lifecycle(uuid, 'started'),
+    result('Next answer.', [uuid]),
+    state('idle'),
+  );
+
+  await next;
+});
+
 test("a later successful run leaves a failed run's notes for recovery", async (context) => {
   const f = await idleClaude(context);
   const before = await f.published();
@@ -91,8 +241,79 @@ test('a run the user asked to stop keeps its notes for recovery', async (context
   await f.coordinator.interrupt();
   await f.emit(result('Saved.'), state('idle'));
   assert.equal(f.coordinator.snapshot.phase, 'idle');
+  assert.equal(f.coordinator.snapshot.nativeRunning, false);
+  assert.equal(f.coordinator.snapshot.completedRun, undefined);
   assert.equal(await f.published(), before);
   assert.equal(await f.dirty(), true);
+});
+
+test("a failed worktree read at a self-started run's start is noted, and its notes still reach recovery", async (context) => {
+  const f = await idleClaude(context);
+
+  vi.spyOn(f.workspace, 'isDirty').mockRejectedValueOnce(
+    new Error('read failed'),
+  );
+
+  await assert.rejects(f.run(), /read failed/);
+  await writeFile(join(f.notes, 'unread.md'), 'saved while the read failed\n');
+  await f.emit(result('Done.'), state('idle'));
+
+  await f.eventually(
+    'recovery for the notes',
+    () => f.coordinator.snapshot.phase === 'recovery',
+  );
+
+  assert.ok(
+    f.coordinator.snapshot.items.some(
+      ({ kind, text }) => kind === 'notice' && text === 'read failed',
+    ),
+  );
+
+  assert.equal(f.coordinator.snapshot.error, undefined);
+});
+
+for (const ending of ['switch', 'close'] as const)
+  test(`a failed worktree read that settles after a ${ending} leaves no notice or error`, async (context) => {
+    const f = await idleClaude(context);
+    const read = Promise.withResolvers<boolean>();
+    const reads = vi.spyOn(f.workspace, 'isDirty');
+    const before = reads.mock.calls.length;
+    reads.mockReturnValueOnce(read.promise);
+    await f.emit(state('running'));
+    await f.eventually('start read', () => reads.mock.calls.length > before);
+
+    if (ending === 'switch') await f.coordinator.newConversation();
+    else await f.close();
+
+    read.reject(new Error('read failed'));
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.ok(
+      !f.coordinator.snapshot.items.some(({ text }) => text === 'read failed'),
+    );
+
+    assert.equal(f.coordinator.snapshot.error, undefined);
+  });
+
+test("a stop asked as a finished run's save starts leaves its completion", async (context) => {
+  const f = await idleClaude(context);
+  await f.run();
+  let asked = false;
+  let stopping: Promise<void> | undefined;
+
+  const unsubscribe = f.coordinator.subscribe(() => {
+    if (asked || f.coordinator.snapshot.phase !== 'running') return;
+
+    // interrupt publishes as it starts, which calls this listener again
+    asked = true;
+    stopping = f.coordinator.interrupt();
+  });
+
+  await f.emit(result('Done.'), state('idle'));
+  unsubscribe();
+  assert.ok(stopping);
+  await stopping;
+  assert.ok(f.coordinator.snapshot.completedRun);
 });
 
 test('a run that ends before its start read reports still saves its notes', async (context) => {
@@ -139,6 +360,39 @@ test('a run that ends before its start read reports still saves its notes', asyn
     ).trim(),
     'chore(memory): save claude notes',
   );
+});
+
+test('a run stopped while it started during a save announces no completion', async (context) => {
+  const f = await idleClaude(context);
+  const status = Workspace.prototype.status;
+  const settling = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  context.onTestFinished(() => release.resolve());
+  let reads = 0;
+  await f.run();
+  await writeFile(join(f.notes, 'brew.md'), 'saved before another run\n');
+
+  vi.spyOn(f.workspace, 'status').mockImplementation(async function (
+    this: Workspace,
+  ) {
+    if (++reads === 2) {
+      settling.resolve();
+      await release.promise;
+    }
+
+    return status.call(this);
+  });
+
+  await f.emit(result('Saved.'), state('idle'));
+  await f.reached(() => settling.promise);
+  await f.emit(state('running'));
+  const stopped = f.coordinator.interrupt();
+  release.resolve();
+  await f.reached(() => stopped);
+  await f.emit(result('Done.'), state('idle'));
+  await f.eventually('settled', () => f.coordinator.snapshot.phase === 'idle');
+  assert.equal(f.coordinator.snapshot.nativeRunning, false);
+  assert.equal(f.coordinator.snapshot.completedRun, undefined);
 });
 
 test('a run that starts while a save settles keeps the commit off main', async (context) => {
@@ -420,6 +674,32 @@ test('a prompt submitted after an earlier error stays owned while a run holds it
   assert.equal((await f.inputs()).length, 1);
   await f.emit(state('idle'));
   await f.delivered(2, /After the error/);
+});
+
+test('a run that ends while a memory edit is open still announces its completion', async (context) => {
+  const opened = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<void>();
+
+  const f = await idleClaude(context, async () => {
+    opened.resolve();
+    await closed.promise;
+  });
+
+  // registered after the fixture's close, so it runs first and lets that close finish
+  context.onTestFinished(() => closed.resolve());
+  const editing = f.coordinator.editMemory();
+  await f.reached(() => opened.promise);
+  await f.emit(state('running'), result('Done.'), state('idle'));
+
+  await f.eventually(
+    'run idle',
+    () => f.coordinator.snapshot.nativeRunning === false,
+  );
+
+  assert.ok(f.coordinator.snapshot.completedRun);
+  closed.resolve();
+  await f.reached(() => editing);
+  assert.ok(f.coordinator.snapshot.completedRun);
 });
 
 test('a memory edit requested while Claude Code runs on its own opens after that run saves its notes', async (context) => {
