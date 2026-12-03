@@ -310,7 +310,8 @@ export type AgentEvent =
   /**
    * the native agent reports whether it runs, which Claude Code also does on its own between turns. `run` ends a run
    * that started with no turn open: `completed` when it gave a result and every result succeeded. `background` marks
-   * a run that ended while any native background command in the session still ran, whose report starts another run.
+   * a run that ended while any native background command in the session still ran; a command's report usually starts
+   * another run, but a stopped one can end without one.
    */
   | {
       type: 'running';

@@ -127,6 +127,13 @@ test('a successful run Claude Code starts on its own announces its completion un
   );
 
   assert.equal(f.coordinator.snapshot.completedRun, undefined);
+  await f.run();
+  await f.emit(result('Replied to the brew.'), state('idle'));
+
+  await f.eventually(
+    'completion once the brew has reported',
+    () => !!f.coordinator.snapshot.completedRun,
+  );
 });
 
 test("a prompt's turn clears an announced completion as it is admitted, before its setup", async (context) => {

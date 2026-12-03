@@ -62,7 +62,7 @@ interface LinkHost {
   /** a run Claude Code started with no turn open ended, reported before `nativeRunning` goes false. */
   runEnded(run: 'completed' | 'unfinished'): void;
 
-  /** whether a stop, by Escape or a pause, reached the current or last native run. */
+  /** whether the user asked, by Escape or a pause, to stop the current or last native run, whether or not Claude was interrupted. */
   runStopped(): boolean;
 
   /** a Witch turn other than a peer answer is admitted, including its setup before any activity opens. */

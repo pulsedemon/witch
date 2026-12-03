@@ -479,10 +479,9 @@ for (const condition of [
     else if (condition === 'report')
       coordinator.publish({ error: 'Idle report' });
     else if (condition === 'switch')
+      // completions carried into the new conversation are its baseline, not new work
       coordinator.publish({
         conversation: { ...record('second', '/project'), title: 'Second task' },
-        completedTurn: undefined,
-        completedRun: undefined,
       });
     else stop();
 
@@ -764,6 +763,22 @@ for (const invalid of [
     const f = await scheduled();
     t.onTestFinished(f.stop);
     f.coordinator.publish({ completedTurn: 'done' });
+    await next();
+    f.coordinator.publish(invalid);
+    assert.equal(f.attempts[0]!.message(), undefined);
+    await f.finish(0);
+    assert.deepEqual(f.notices(), []);
+  });
+
+for (const invalid of [
+  { nativeRunning: true, completedRun: undefined },
+  { queue: ['next'] },
+  { conversation: record('other', '/elsewhere') },
+] satisfies Partial<Snapshot>[])
+  test(`a delayed run completion cancels when ${JSON.stringify(invalid)} replaces its eligible state`, async (t) => {
+    const f = await scheduled();
+    t.onTestFinished(f.stop);
+    f.coordinator.publish({ completedRun: 'ran' });
     await next();
     f.coordinator.publish(invalid);
     assert.equal(f.attempts[0]!.message(), undefined);

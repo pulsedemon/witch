@@ -306,8 +306,9 @@ export class TurnRunner {
 
   /** an admitted turn owns the next completion, so a self-started run's earlier one can't announce after it. */
   private admit(): void {
-    this.openTurns++;
+    // a publish that throws leaves no count for the caller's finally to miss
     this.host.publish({ completedRun: undefined });
+    this.openTurns++;
   }
 
   async perform(
@@ -339,7 +340,7 @@ export class TurnRunner {
       refused,
       merge,
       ...options
-    }: TurnOptions = {},
+    }: TurnOptions,
     read?: MemoryScope,
   ): Promise<TurnResult> {
     const conversation = this.host.conversation();

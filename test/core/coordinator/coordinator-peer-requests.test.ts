@@ -703,7 +703,10 @@ test('an answer turn keeps a pending run completion, and a run ending during it 
   await gate.entered;
   assert.equal(b.coordinator.snapshot.answering, true);
   assert.equal(b.coordinator.snapshot.completedRun, earlier);
-  run();
+  options.onEvent({ type: 'running', running: true });
+  // Escape stops the answer, so the main session's run still announces
+  const stopping = b.coordinator.interrupt();
+  options.onEvent({ type: 'running', running: false, run: 'completed' });
 
   await until('completion during the answer', () => {
     const current = b.coordinator.snapshot.completedRun;
@@ -712,5 +715,6 @@ test('an answer turn keeps a pending run completion, and a run ending during it 
   });
 
   gate.open();
+  await stopping;
   await until('answered', () => answerTurns(b).length === 1 && settled(b));
 });

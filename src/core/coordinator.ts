@@ -101,7 +101,7 @@ export class Coordinator {
   private nativeStarts = 0;
   /** set while a native run that started with no turn open while idle runs: whether the worktree was clean at its start. */
   private noTurnRunClean?: Promise<boolean>;
-  /** the native start a stop reached, kept apart from `noTurnRunClean`, which a run starting during a save never gets. */
+  /** the native start a stop reached, outside a peer answer that takes the stop, kept apart from `noTurnRunClean`, which a run starting during a save never gets. */
   private stoppedStart?: number;
   /** a no-turn run's save, set before it takes the phase and cleared once it settles, so a waiting memory request can tell its admission from other work. */
   private runSave?: { operation: number; halts: number };
@@ -790,7 +790,8 @@ export class Coordinator {
   private stopCurrent(options: AgentStopOptions = {}): Promise<void> {
     this.stops++;
 
-    if (this.snapshot.nativeRunning) this.stoppedStart = this.nativeStarts;
+    if (this.snapshot.nativeRunning && !this.snapshot.answering)
+      this.stoppedStart = this.nativeStarts;
 
     const stopped = Promise.withResolvers<void>();
     this.pendingStops.add(stopped.promise);
