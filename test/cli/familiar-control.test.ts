@@ -400,7 +400,7 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     rule,
-    /list in the brief the standing obligations your instructions already carry, such as claims, skills and the post-pr audit\. Resolve the verified blocking findings/,
+    /list in the brief the standing obligations your instructions already carry, such as claims, skills and the post-pr audit\. Until five review rounds of this plan, counted across revisions, have each left a verified blocking finding, resolve the verified blocking findings in the plan and let your applicable review rules decide any further rounds\. From then on, keep that draft unchanged, settled decisions included: run any further round the completion rule below still needs for it, then present it to the user, even when the task already authorizes carrying it out, with each verified finding these rules would otherwise have you put in the plan and its correction listed as unapplied\. Ask the user about each finding that overturns a user decision or needs a product or scope choice, including a split when the blockers fall in separate parts of the change and the evidence leaves that choice open, and apply its correction only on the user's answer\. Approving the plan approves the other listed corrections; they stay part of this plan's work rather than scoped-out work to file\./,
   );
 
   assert.match(
