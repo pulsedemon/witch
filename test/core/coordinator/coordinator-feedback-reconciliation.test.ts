@@ -613,88 +613,105 @@ test('a failed post-turn GitHub read retains the result and recovers without ano
   assert.equal(x.reviews().length, 1);
 });
 
-test('an ordinary turn can reconcile a missing reply receipt before later feedback runs', async (t) => {
-  const x = await setup(t);
-  const session = x.a.a.sessions.at(-1)!.session;
-  const send = session.send;
+for (const retry of [false, true])
+  test(`an ordinary turn can reconcile a missing reply receipt ${retry ? 'that the same prompt retries' : 'before later feedback runs'}`, async (t) => {
+    const x = await setup(t);
+    const session = x.a.a.sessions.at(-1)!.session;
+    const send = session.send;
 
-  session.send = async (...args) => {
-    if (args[1]?.purpose === 'pr-review') {
-      await reply(x.f, x.a, x.source);
-      x.source.threads[0]!.comments.pop();
+    session.send = async (...args) => {
+      if (args[1]?.purpose === 'pr-review') {
+        await reply(x.f, x.a, x.source);
+        x.source.threads[0]!.comments.pop();
+      }
+
+      return send(...args);
+    };
+
+    await x.observe();
+
+    await until(
+      'waiting receipt',
+      async () =>
+        x.c.snapshot.phase === 'idle' &&
+        !!(await record(x.f, x.a)).copilotReviews![0]!.batch?.verifying,
+    );
+
+    const batch = (await record(x.f, x.a)).copilotReviews![0]!.batch!;
+
+    await until('GitHub verification notice', () =>
+      x.c.snapshot.items.some(({ text }) =>
+        text.includes('Waiting for GitHub'),
+      ),
+    );
+
+    session.send = async (...args) => {
+      if (args[0] === 'reconcile the previous review result') {
+        assert.ok(args[1]?.context?.includes(batch.result));
+
+        assert.match(
+          args[1]!.context!,
+          /if its reply was deleted, with "retry": true unless replacing the reply needs new authorization/,
+        );
+
+        await writeFile(
+          batch.result,
+          JSON.stringify({
+            batch: batch.id,
+            items: batch.items.map((item) => ({
+              ...item,
+              disposition: 'blocked',
+              reason: 'The recorded reply does not exist.',
+              ...(retry ? { retry } : {}),
+            })),
+          } satisfies ReviewResult),
+        );
+      } else if (args[1]?.purpose === 'pr-review')
+        await reply(x.f, x.a, x.source);
+
+      return send(...args);
+    };
+
+    await x.c.send('reconcile the previous review result');
+    await x.observe();
+
+    if (retry) {
+      await x.handled();
+      assert.equal(x.reviews().length, 2);
+
+      return;
     }
 
-    return send(...args);
-  };
+    const reconciled = (await record(x.f, x.a)).copilotReviews![0]!;
+    assert.equal(reconciled.batch, undefined);
+    assert.ok(reconciled.items.every(({ status }) => status === 'blocked'));
+    assert.equal(x.reviews().length, 1);
+    const original = x.source.threads[0]!;
 
-  await x.observe();
+    x.source.threads.push({
+      ...original,
+      id: 'later-thread',
+      comments: [
+        {
+          ...original.comments[0]!,
+          id: 'later-comment',
+          body: 'Inspect later feedback.',
+          url: `${x.source.pullRequest.url}#discussion_later`,
+        },
+      ],
+    });
 
-  await until(
-    'waiting receipt',
-    async () =>
-      x.c.snapshot.phase === 'idle' &&
-      !!(await record(x.f, x.a)).copilotReviews![0]!.batch?.verifying,
-  );
+    await x.observe();
 
-  const batch = (await record(x.f, x.a)).copilotReviews![0]!.batch!;
+    await until(
+      'later feedback handled',
+      async () =>
+        x.c.snapshot.phase === 'idle' &&
+        (await record(x.f, x.a)).copilotReviews![0]!.items.find(
+          ({ id }) => id === 'later-thread',
+        )?.status === 'handled',
+    );
 
-  await until('GitHub verification notice', () =>
-    x.c.snapshot.items.some(({ text }) => text.includes('Waiting for GitHub')),
-  );
-
-  session.send = async (...args) => {
-    if (args[0] === 'reconcile the previous review result') {
-      assert.ok(args[1]?.context?.includes(batch.result));
-
-      await writeFile(
-        batch.result,
-        JSON.stringify({
-          batch: batch.id,
-          items: batch.items.map((item) => ({
-            ...item,
-            disposition: 'blocked',
-            reason: 'The recorded reply does not exist.',
-          })),
-        } satisfies ReviewResult),
-      );
-    } else if (args[1]?.purpose === 'pr-review')
-      await reply(x.f, x.a, x.source);
-
-    return send(...args);
-  };
-
-  await x.c.send('reconcile the previous review result');
-  await x.observe();
-  const reconciled = (await record(x.f, x.a)).copilotReviews![0]!;
-  assert.equal(reconciled.batch, undefined);
-  assert.ok(reconciled.items.every(({ status }) => status === 'blocked'));
-  assert.equal(x.reviews().length, 1);
-  const original = x.source.threads[0]!;
-
-  x.source.threads.push({
-    ...original,
-    id: 'later-thread',
-    comments: [
-      {
-        ...original.comments[0]!,
-        id: 'later-comment',
-        body: 'Inspect later feedback.',
-        url: `${x.source.pullRequest.url}#discussion_later`,
-      },
-    ],
+    assert.equal(x.reviews().length, 2);
+    assert.equal(x.source.threads[0]!.comments.length, 1);
   });
-
-  await x.observe();
-
-  await until(
-    'later feedback handled',
-    async () =>
-      x.c.snapshot.phase === 'idle' &&
-      (await record(x.f, x.a)).copilotReviews![0]!.items.find(
-        ({ id }) => id === 'later-thread',
-      )?.status === 'handled',
-  );
-
-  assert.equal(x.reviews().length, 2);
-  assert.equal(x.source.threads[0]!.comments.length, 1);
-});

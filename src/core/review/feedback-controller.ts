@@ -13,6 +13,7 @@ import {
   open,
   reconcileReviews,
   retireResolved,
+  retryable,
   reviewResultSchema,
 } from './feedback-receipts.js';
 import type { FeedbackState, ReviewBatch } from './feedback-receipts.js';
@@ -343,9 +344,11 @@ export class FeedbackController {
           open(item) &&
           (item.status === 'pending' ||
             (retry &&
-              state.batch?.items.some(
-                ({ id, version }) => item.id === id && item.version === version,
-              ))),
+              (retryable(item) ||
+                state.batch?.items.some(
+                  ({ id, version }) =>
+                    item.id === id && item.version === version,
+                )))),
       )
     );
   }
@@ -410,7 +413,15 @@ export class FeedbackController {
 
         const state = this.state(record, fresh.pullRequest.url)!;
 
-        if (this.retry === state.pullRequest.url) this.resetBatch(state);
+        if (this.retry === state.pullRequest.url) {
+          this.resetBatch(state);
+
+          for (const item of state.items)
+            if (retryable(item)) {
+              item.status = 'pending';
+              delete item.reason;
+            }
+        }
 
         this.retry = undefined;
 
@@ -563,6 +574,9 @@ export class FeedbackController {
             'Waiting for GitHub to verify the previous review replies. Send a prompt to reconcile the recorded result if that evidence stays missing.',
           state.batch?.reason,
           ...blocked.map(({ reason }) => reason),
+          !state.batch?.verifying &&
+            blocked.some(retryable) &&
+            'Send a prompt to retry the findings a failed step blocked.',
         ].filter(Boolean),
       ),
     ];

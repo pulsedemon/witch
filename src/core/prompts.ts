@@ -217,7 +217,7 @@ export async function nativePrompt({
             : []),
           ...(reviewWatch.state.batch?.verifying
             ? [
-                `GitHub verification of the previous review result is pending. Reconcile ${reviewWatch.state.batch.result} against current replies before further review work. Correct a receipt whose reply URL is wrong, or record a blocked disposition if its reply was deleted. Keep the result unchanged while the evidence may be delayed, and do not repeat an uncertain post.`,
+                `GitHub verification of the previous review result is pending. Reconcile ${reviewWatch.state.batch.result} against current replies before further review work. Correct a receipt whose reply URL is wrong, or record a blocked disposition if its reply was deleted, with "retry": true unless replacing the reply needs new authorization. Keep the result unchanged while the evidence may be delayed, and do not repeat an uncertain post.`,
               ]
             : []),
         ]

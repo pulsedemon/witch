@@ -9,6 +9,7 @@ import {
   feedbackStateSchema,
   observeReviews,
   reconcileReviews,
+  retryable,
   reviewInstruction,
   reviewResultSchema,
 } from '../../../src/core/review/feedback-receipts.js';
@@ -306,6 +307,7 @@ test.each([
             version: submitted.version,
             disposition: 'blocked',
             reason: 'A closer-look verdict needs a reply on its concern.',
+            retry: true,
           },
     );
 
@@ -934,6 +936,8 @@ test('the instruction hands undone finding work to issues and resolves only sett
     /reopen it with unresolveReviewThread/,
     /can't be completed or confirmed, record the finding blocked naming the failed step, leave its thread open/,
     /only create or comment on these issues and resolve or reopen these threads/,
+    /Add "retry": true to a blocked disposition when the step that failed[^.]*may succeed on a later attempt without new authorization or a decision/,
+    /Leave it out when the finding needs new authorization, a product decision or anything else from the user, and record such a finding as blocked rather than leaving it out of the result\./,
   ])
     assert.match(prompt, direction);
 });
@@ -1049,3 +1053,165 @@ test('an omitted thread retains its attempted version and batch for reconciliati
 
   assert.equal(restored.batch!.id, f.batch.id);
 });
+
+test.each([
+  { case: 'an omitted disposition', retry: true },
+  { case: 'a reply outside the pull request', retry: true },
+  { case: 'a fix commit missing from the remote head', retry: true },
+  { case: 'an agent block without the marker', retry: false },
+  { case: 'an agent block with the marker', retry: true },
+])(
+  '$case blocks the thread with retry $retry',
+  async ({ case: name, retry }) => {
+    const f = fixture();
+    const [, fixed] = f.result.items;
+    const thread = f.batch.items[1]!;
+
+    const items: ReviewResult['items'] = {
+      'an omitted disposition': [],
+      'a reply outside the pull request': [
+        { ...fixed!, reply: 'https://github.com/team/project/pull/99#r1' },
+      ] as ReviewResult['items'],
+      'a fix commit missing from the remote head': [fixed!],
+      'an agent block without the marker': [
+        {
+          ...thread,
+          disposition: 'blocked' as const,
+          reason: 'Needs a decision.',
+        },
+      ],
+      'an agent block with the marker': [
+        {
+          ...thread,
+          disposition: 'blocked' as const,
+          reason: 'The reply post failed.',
+          retry: true,
+        },
+      ],
+    }[name]!;
+
+    const result = await reconcileReviews(
+      f.state,
+      f.batch,
+      { batch: f.batch.id, items },
+      f.source,
+      async () => name !== 'a fix commit missing from the remote head',
+    );
+
+    const item = result.items.find(({ id }) => id === 'thread-1')!;
+    assert.equal(item.status, 'blocked');
+    assert.equal(retryable(item), retry);
+    assert.equal('retry' in item.receipts.at(-1)!, retry);
+  },
+);
+
+/** a summary with its inline thread admitted, plus a second thread resolved before the batch. */
+function linkedSummary() {
+  const source = reviewSource();
+  const resolved = structuredClone(source.threads[0]!);
+  resolved.id = 'thread-2';
+  resolved.isResolved = true;
+  resolved.comments[0]!.id = 'comment-2';
+  resolved.comments[0]!.url = `${source.pullRequest.url}#discussion_r3`;
+  resolved.comments[0]!.body = 'The timeout is unbounded.';
+  source.threads.push(resolved);
+  const state = observeReviews(undefined, source);
+  const admitted = state.items.filter(({ id }) => id !== 'thread-2');
+
+  const batch: ReviewBatch = {
+    id: randomUUID(),
+    claim: randomUUID(),
+    owner: 'conversation',
+    pullRequest: source.pullRequest,
+    items: admit(state, admitted, source),
+    packet: '/scratch/review-input.json',
+    result: '/scratch/review-result.json',
+  };
+
+  state.batch = batch;
+
+  for (const item of admitted) item.status = 'attempted';
+
+  const [summary, thread] = batch.items;
+
+  const covered = {
+    ...summary!,
+    disposition: 'covered' as const,
+    threads: ['thread-1'],
+    reason: 'the inline finding covers the summary',
+  };
+
+  const blocked = (retry: boolean) => ({
+    ...thread!,
+    disposition: 'blocked' as const,
+    reason: retry ? 'The reply post failed.' : 'Needs new authorization.',
+    ...(retry ? { retry } : {}),
+  });
+
+  /** gives a thread an earlier block that a prompt can't retry. */
+  const held = (id: string) => {
+    const item = state.items.find((candidate) => candidate.id === id)!;
+    item.status = 'blocked';
+    item.reason = 'Needs new authorization.';
+
+    item.receipts.push({
+      id,
+      version: item.version,
+      disposition: 'blocked',
+      reason: 'Needs new authorization.',
+    });
+  };
+
+  return { source, state, batch, covered, blocked, held };
+}
+
+test.each([
+  { case: 'its thread needs authorization', retry: false },
+  { case: 'its thread failed a step', retry: true },
+  { case: 'only an exempt resolved link needs authorization', retry: true },
+  { case: 'a thread entry claiming covered follows it', retry: true },
+])(
+  'a covered summary gets retry $retry when $case',
+  async ({ case: name, retry }) => {
+    const f = linkedSummary();
+
+    const items: ReviewResult['items'] =
+      name === 'its thread needs authorization'
+        ? [f.covered, f.blocked(false)]
+        : name === 'a thread entry claiming covered follows it'
+          ? [
+              f.covered,
+              {
+                ...f.batch.items[1]!,
+                disposition: 'covered',
+                threads: [],
+                reason: 'the summary covers it',
+              },
+            ]
+          : [f.covered, f.blocked(true)];
+
+    if (name === 'only an exempt resolved link needs authorization')
+      f.held('thread-2');
+
+    // the thread's earlier receipt is stale once its own entry settles
+    if (name === 'a thread entry claiming covered follows it')
+      f.held('thread-1');
+
+    const result = await reconcileReviews(
+      f.state,
+      f.batch,
+      { batch: f.batch.id, items },
+      f.source,
+      async () => true,
+    );
+
+    const summary = result.items.find(({ id }) => id === 'review-1')!;
+
+    assert.equal(
+      summary.reason,
+      'The review summary still has findings without verified dispositions.',
+    );
+
+    assert.equal(retryable(summary), retry);
+  },
+);
