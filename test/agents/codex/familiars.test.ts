@@ -912,6 +912,13 @@ test.each(['normal', 'deadline', 'restart', 'interrupt', 'expiry'])(
         });
 
       try {
+        // the verification budget starts at completion, so its clock is fake from there
+        if (mode === 'expiry')
+          vi.useFakeTimers({
+            toFake: ['setTimeout', 'clearTimeout', 'performance'],
+            shouldAdvanceTime: true,
+          });
+
         await f.emit({
           method: 'item/completed',
           params: {
@@ -969,13 +976,10 @@ test.each(['normal', 'deadline', 'restart', 'interrupt', 'expiry'])(
           mode === 'expiry' ? 500 : undefined,
         );
 
-        if (mode === 'expiry')
-          await within(
-            closureSeen,
-            10_000,
-            'bounded spontaneous receipt expiry',
-          );
-        else await closureSeen;
+        if (mode === 'expiry') {
+          await vi.advanceTimersByTimeAsync(8000);
+          await within(closureSeen, 2000, 'bounded spontaneous receipt expiry');
+        } else await closureSeen;
 
         const terminal = f.events.findIndex(
           (event) =>
