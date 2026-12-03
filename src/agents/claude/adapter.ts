@@ -1050,25 +1050,18 @@ class ClaudeSession implements AgentSession {
   }
 
   private lifecycle(message: z.infer<typeof commandLifecycle>): void {
-    if (
-      message.session_id === this.info.id &&
-      this.compaction?.lifecycle(message.command_uuid, message.state)
-    )
-      this.completeCompaction();
+    if (message.session_id !== this.info.id) return;
 
-    if (message.session_id === this.info.id)
-      this.runInputs.acknowledge(
-        message.command_uuid,
-        message.state,
-        !this.nativeRunning,
-      );
+    const { command_uuid: uuid, state } = message;
 
+    if (this.compaction?.lifecycle(uuid, state)) this.completeCompaction();
+
+    this.runInputs.acknowledge(uuid, state, !this.nativeRunning);
     const turn = this.turn;
 
     // Claude Code acknowledges a launch's first prompt before init advertises the capability
-    if (turn && message.session_id === this.info.id) {
-      const input = turn.inputs.get(message.command_uuid);
-      const state = message.state;
+    if (turn) {
+      const input = turn.inputs.get(uuid);
 
       if (input && state !== 'queued') {
         if (state === 'started') this.backgroundRun = undefined;
@@ -1282,9 +1275,18 @@ class ClaudeSession implements AgentSession {
       return;
     }
 
-    this.runInputs.resulted(uuids, success ? undefined : { exhausted: false });
+    const steered = this.runInputs.resulted(
+      uuids,
+      success ? undefined : { exhausted: false },
+    );
 
-    if (!this.turn.initialInput || this.turn.compaction) return;
+    // the reply to run input a turn opened after idle took in isn't the turn's answer
+    if (
+      (steered && !correlated) ||
+      !this.turn.initialInput ||
+      this.turn.compaction
+    )
+      return;
 
     if (correlated) this.backgroundRun = undefined;
 

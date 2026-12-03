@@ -371,6 +371,56 @@ test('a turn the exhausted listener opens is left to its own result', async () =
   }
 });
 
+test('a result naming only run input leaves a turn opened after idle to its own result', async () => {
+  const f = await running();
+
+  try {
+    const steered = await f.push('Steered.');
+    await f.emit(lifecycle(steered.uuid, 'queued'), state('idle'));
+    const turn = f.session.send('Witch turn.');
+    let uuid = '';
+
+    await until('turn input', async () => {
+      uuid =
+        (await f.inputs()).find(
+          (input) => input.message.content === 'Witch turn.',
+        )?.uuid ?? '';
+
+      return !!uuid;
+    });
+
+    const turnSettled = settled(turn);
+
+    await f.emit(
+      state('running'),
+      lifecycle(steered.uuid, 'started'),
+      lifecycle(uuid, 'started'),
+      result('Steer reply.', [steered.uuid]),
+      state('idle'),
+    );
+
+    assert.deepEqual(await within(steered.outcome, 2000, 'steered'), {
+      outcome: 'answered',
+      status: 'completed',
+    });
+
+    assert.equal(turnSettled(), false);
+
+    await f.emit(
+      state('running'),
+      result('Turn reply.', [uuid]),
+      state('idle'),
+    );
+
+    assert.deepEqual(await within(turn, 2000, 'turn'), {
+      status: 'completed',
+      text: 'Turn reply.',
+    });
+  } finally {
+    await f.session.close();
+  }
+});
+
 test('started input a result leaves off its capped list resolves unconfirmed at idle', async () => {
   const f = await running();
 

@@ -474,7 +474,10 @@ export interface AgentSession {
     options?: { contextOnly?: true },
   ): Promise<RunInputOutcome> | undefined;
 
-  /** calls `listener` whenever the native workflows and task subagents holding the session have all ended. */
+  /**
+   * calls `listener` whenever the native workflows and task subagents holding the session have all ended. listeners
+   * run synchronously in the session's reader, so, as with `onEvent`, a throw ends the session.
+   */
   onBackgroundSettled?(listener: () => void): () => void;
 
   /** whether the selection can apply without interrupting native execution or discarding background work. */
