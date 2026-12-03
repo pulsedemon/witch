@@ -271,6 +271,8 @@ test('a blocked merge cleanup retries after a peer turn ends without a repositor
       return acted;
     };
 
+    // the cleanup's 5 s retry is armed on this clock, which otherwise keeps real pace
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     stop = watchMerges(repository, coordinator);
 
     assert.equal(
@@ -280,7 +282,8 @@ test('a blocked merge cleanup retries after a peer turn ends without a repositor
 
     gate.open();
     await sending;
-    await within(completed.promise, 15_000, 'automatic cleanup');
+    await vi.advanceTimersByTimeAsync(5000);
+    await within(completed.promise, 10_000, 'automatic cleanup');
     assert.equal(statuses.length, 2);
     assert.equal(statuses[1], statuses[0]);
     assert.equal(await git(project, 'branch', '--show-current'), 'main');
