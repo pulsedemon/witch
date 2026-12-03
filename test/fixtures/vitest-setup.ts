@@ -4,6 +4,15 @@ import { delimiter, join } from 'node:path';
 import { afterAll, beforeEach, vi } from 'vitest';
 import { cleanScratch, scratch } from './scratch.js';
 
+// commits would otherwise start git's background maintenance, which nothing under test relies on
+const count = Number(process.env.GIT_CONFIG_COUNT) || 0;
+
+Object.assign(process.env, {
+  [`GIT_CONFIG_KEY_${count}`]: 'maintenance.auto',
+  [`GIT_CONFIG_VALUE_${count}`]: 'false',
+  GIT_CONFIG_COUNT: String(count + 1),
+});
+
 // each PATH directory before git's costs every git spawn a failed execve
 const git = await scratch('witch-git-');
 
