@@ -456,7 +456,9 @@ test("a Codex familiar lists its spells before its turn and reports its own and 
   }
 });
 
-test('a Codex familiar relays only live bound command markers', async () => {
+test('a Codex familiar relays only live bound command markers', async ({
+  signal,
+}) => {
   const f = await fixture({ mode: 'nested-markers', openStdin: true });
 
   const marker = () => ({
@@ -495,7 +497,7 @@ test('a Codex familiar relays only live bound command markers', async () => {
 
     f.child.stdin.end();
 
-    await until('bound markers before command completion', () =>
+    await eventually(signal, 'bound markers before command completion', () =>
       f.output().stdout.includes(relayed[1]!),
     );
 
