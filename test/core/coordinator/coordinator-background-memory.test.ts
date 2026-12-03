@@ -254,6 +254,23 @@ test('a run the user asked to stop keeps its notes for recovery', async (context
   assert.equal(await f.dirty(), true);
 });
 
+test("a failed worktree read at a self-started run's start is reported, and its notes wait for settlement", async (context) => {
+  const f = await idleClaude(context);
+
+  vi.spyOn(f.workspace, 'isDirty').mockRejectedValueOnce(
+    new Error('read failed'),
+  );
+
+  await assert.rejects(f.run(), /read failed/);
+  assert.equal(f.coordinator.snapshot.error, 'read failed');
+  await f.emit(result('Done.'), state('idle'));
+
+  await f.eventually(
+    'idle after the run',
+    () => f.coordinator.snapshot.phase === 'idle',
+  );
+});
+
 test('a run that ends before its start read reports still saves its notes', async (context) => {
   const f = await idleClaude(context);
   const status = Workspace.prototype.status;

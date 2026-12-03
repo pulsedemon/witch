@@ -76,7 +76,6 @@ function runSettled(snapshot: Snapshot): boolean {
 interface DesktopAlert {
   reason: () => string | undefined;
   timer?: ReturnType<typeof setTimeout>;
-  written?: boolean;
 }
 
 /** cancellation writes nothing, so a failed stdout cannot force a second shutdown. */
@@ -97,6 +96,8 @@ export function watchTerminal(
   let pendingRun: ReturnType<typeof setImmediate> | undefined;
   let disabled = false;
   let desktop: DesktopAlert | undefined;
+  /** a written alert whose schedule save hasn't returned, which a run's alert waits out even once it lapses. */
+  let saving: DesktopAlert | undefined;
 
   const message = (reason: string) =>
     `\u001b]777;notify;Witch;${bounded(`${reason}: ${taskName()}`)}\u001b\\`;
@@ -144,12 +145,20 @@ export function watchTerminal(
             return current === undefined ? undefined : message(current);
           },
           (data) => {
-            alert.written = true;
+            saving = alert;
             write(data);
           },
         )
         .then((retry) => {
-          if (desktop !== alert) return;
+          const saved = saving === alert;
+
+          if (saved) saving = undefined;
+
+          if (desktop !== alert) {
+            if (saved) update();
+
+            return;
+          }
 
           if (retry === undefined) {
             desktop = undefined;
@@ -161,6 +170,8 @@ export function watchTerminal(
           }
         })
         .catch((error: unknown) => {
+          if (saving === alert) saving = undefined;
+
           if (stopped || disabled) return;
 
           disabled = true;
@@ -308,7 +319,7 @@ export function watchTerminal(
           stopped ||
           !current() ||
           !runSettled(coordinator.snapshot) ||
-          desktop?.written
+          saving
         )
           return;
 

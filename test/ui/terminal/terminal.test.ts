@@ -846,6 +846,24 @@ test('a run completion after a written alert waits for its slot and then gets it
   ]);
 });
 
+test("a run completion waits out a written alert's save even after that alert lapses", async (t) => {
+  const f = await scheduled();
+  t.onTestFinished(f.stop);
+  f.coordinator.publish({ completedTurn: 'done' });
+  await next();
+  const first = f.attempts[0]!;
+  first.write(first.message()!);
+  f.coordinator.publish({ completedTurn: undefined, completedRun: 'ran' });
+  await next();
+  assert.equal(f.attempts.length, 1);
+  assert.equal(f.output.filter((x) => x === '\u0007').length, 1);
+  first.result.resolve(undefined);
+  await next();
+  await next();
+  assert.equal(f.attempts.length, 2);
+  assert.equal(f.output.filter((x) => x === '\u0007').length, 2);
+});
+
 test('a scheduling failure reports once without retrying output while bells and titles continue', async (t) => {
   vi.useFakeTimers({
     toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],

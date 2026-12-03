@@ -1378,7 +1378,12 @@ export class Coordinator {
     )
       return;
 
-    this.noTurnRunClean = workspace.isClean().catch(() => false);
+    this.noTurnRunClean = workspace.isClean().catch((error: unknown) => {
+      // the run's notes then wait for settlement, which recovers them
+      this.report(error);
+
+      return false;
+    });
   }
 
   /** commits a no-turn run's notes as a completed turn's when it succeeded with nothing else holding the conversation; otherwise recovery keeps them. */
