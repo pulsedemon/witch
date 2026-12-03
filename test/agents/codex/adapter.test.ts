@@ -936,10 +936,11 @@ test('a null effort stops requesting one', async () => {
   }
 });
 
-test("a turn after connecting with an effort requests it, not Codex's own", async () => {
+test('the thread and its first turn use the selected effort', async () => {
   const { session, cwd } = await fixture(() => {}, { effort: 'high' });
 
   try {
+    assert.equal(session.info.nativeEffort, 'high');
     assert.equal((await session.send('tool')).status, 'completed');
     const prompt = JSON.parse(await readFile(join(cwd, 'prompt.json'), 'utf8'));
     assert.equal(prompt.params.effort, 'high');
@@ -955,16 +956,16 @@ test('a model choice that changes no native setting returns and shows the choice
     assert.equal(session.info.effort, 'high');
     await within(session.selectModel('model-a'), 2000, 'the same model');
     assert.equal(session.info.effort, 'high');
+    await within(session.selectModel('model-a', null), 2000, 'a null effort');
+    assert.equal(session.info.effort, undefined);
 
     await within(
-      session.selectModel('model-a', 'low'),
+      session.selectModel('model-a', 'high'),
       2000,
       'the native effort',
     );
 
-    assert.equal(session.info.effort, 'low');
-    await within(session.selectModel('model-a', null), 2000, 'a null effort');
-    assert.equal(session.info.effort, undefined);
+    assert.equal(session.info.effort, 'high');
   } finally {
     await close(session, cwd);
   }
@@ -1018,7 +1019,6 @@ test("a spawned thread's tool items, not its prompt or thinking, give its famili
       ],
     );
 
-    // and what is ignored posts no notice either
     assert.deepEqual(
       events.filter(({ type }) => type === 'notice'),
       [],

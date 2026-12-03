@@ -42,13 +42,10 @@ export class RunInputs {
     else input.cancelled = true;
   }
 
-  /**
-   * `failure` is the result's failure, and whether it confirmed a usage rejection; undefined for a success. returns
-   * whether the result named any run input.
-   */
+  /** `exhausted` says a failed result confirmed a usage rejection. returns whether the result named any run input. */
   resulted(
     uuids: readonly (string | undefined)[],
-    failure?: { exhausted: boolean },
+    { success, exhausted }: { success: boolean; exhausted?: boolean },
   ): boolean {
     let named = false;
 
@@ -58,17 +55,17 @@ export class RunInputs {
 
         this.resolve(
           uuid,
-          failure
-            ? {
+          success
+            ? { outcome: 'answered', status: 'completed' }
+            : {
                 outcome: 'answered',
                 status: 'failed',
-                ...(failure.exhausted && { exhausted: true }),
-              }
-            : { outcome: 'answered', status: 'completed' },
+                ...(exhausted && { exhausted: true }),
+              },
         );
       }
 
-    if (failure?.exhausted) this.takeBack();
+    if (exhausted) this.takeBack();
 
     return named;
   }

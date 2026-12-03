@@ -824,7 +824,7 @@ test("a confirmed rejection takes back input Claude Code hasn't taken and leaves
   const queued = inputs.add('queued');
   const taken = inputs.add('taken', true);
   const isSettled = settled(taken);
-  inputs.resulted(['rejected'], { exhausted: true });
+  inputs.resulted(['rejected'], { success: false, exhausted: true });
 
   assert.deepEqual(await rejected, {
     outcome: 'answered',

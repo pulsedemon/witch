@@ -13,6 +13,33 @@ export function firstTurnReroute(notify, fromModel, toModel) {
   });
 }
 
+/** a fork's total starts at its parent's, so only `last` is the answer's own. */
+export function answerUsage(notify) {
+  notify('thread/tokenUsage/updated', {
+    threadId: 'answer-thread',
+    turnId: 'turn-1',
+    tokenUsage: {
+      total: {
+        totalTokens: 21300,
+        inputTokens: 21000,
+        cachedInputTokens: 16000,
+        cacheWriteInputTokens: 0,
+        outputTokens: 300,
+        reasoningOutputTokens: 120,
+      },
+      last: {
+        totalTokens: 1300,
+        inputTokens: 1250,
+        cachedInputTokens: 1000,
+        cacheWriteInputTokens: 0,
+        outputTokens: 50,
+        reasoningOutputTokens: 20,
+      },
+      modelContextWindow: 256000,
+    },
+  });
+}
+
 export function exitFamiliar(process, mode, threadId) {
   const completion = {
     'late-turn-status': 'inProgress',

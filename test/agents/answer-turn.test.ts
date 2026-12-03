@@ -4,6 +4,7 @@ import { AnswerTurn } from '../../src/agents/answer-turn.js';
 import { NativeStop, NativeStopTimeout } from '../../src/agents/shutdown.js';
 import type {
   AgentSession,
+  AnswerTokens,
   SessionOptions,
   TurnResult,
 } from '../../src/agents/types.js';
@@ -225,4 +226,70 @@ test('a refused interrupt closes the child and joins the pending answer before r
   assert.equal((await running).status, 'interrupted');
   assert.equal(turn.busy, false);
   assert.deepEqual(vi.mocked(session.close).mock.calls[0], [stop]);
+});
+
+const spent: AnswerTokens = {
+  model: 'answer-model',
+  requests: 1,
+  uncached: 3,
+  write: 5,
+  read: 7,
+  output: 11,
+  thinking: 2,
+};
+
+test('the answer hands over its spend when close rejects, and the rejection still stands', async () => {
+  const session = child();
+  session.answerUsage = { tokens: () => [spent] };
+
+  session.close = async () => {
+    throw new Error('close');
+  };
+
+  const handed: AnswerTokens[][] = [];
+
+  const turn = new AnswerTurn(
+    {
+      ...options,
+      onAnswerUsage: async (tokens) => {
+        handed.push(tokens);
+      },
+    },
+    async () => session,
+  );
+
+  await assert.rejects(
+    turn.run(open, source, 'answer', undefined, input),
+    /close/,
+  );
+
+  assert.deepEqual(handed, [[spent]]);
+});
+
+test('a completed answer returns before its spend is recorded, and nothing is handed over when none was spent', async () => {
+  const recorded = Promise.withResolvers<void>();
+  const handed: AnswerTokens[][] = [];
+
+  const recording = {
+    ...options,
+    onAnswerUsage: async (tokens: AnswerTokens[]) => {
+      handed.push(tokens);
+      await recorded.promise;
+    },
+  };
+
+  const session = child();
+  session.answerUsage = { tokens: () => [spent] };
+  const turn = new AnswerTurn(recording, async () => session);
+
+  assert.deepEqual(
+    await turn.run(open, source, 'answer', undefined, input),
+    completed,
+  );
+
+  assert.deepEqual(handed, [[spent]]);
+  recorded.resolve();
+  const idle = new AnswerTurn(recording, async () => child());
+  await idle.run(open, source, 'answer', undefined, input);
+  assert.equal(handed.length, 1);
 });

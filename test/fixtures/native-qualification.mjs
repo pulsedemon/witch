@@ -70,6 +70,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         approvalPolicy: restricted ? 'never' : 'on-request',
         ...(restricted && {
           sandbox: { type: 'readOnly', networkAccess: false },
+          activePermissionProfile: { id: request.params.permissions },
         }),
         approvalsReviewer: 'user',
         reasoningEffort: 'low',

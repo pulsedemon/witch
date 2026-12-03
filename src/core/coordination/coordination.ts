@@ -50,6 +50,7 @@ import type { Repository } from '../repository/repository.js';
 import { ConversationEvents } from './conversation-events.js';
 import {
   activationOwner,
+  answerPeers,
   dispatchControl,
   type DispatchHost,
 } from './control-dispatch.js';
@@ -348,6 +349,7 @@ export class SessionCoordination {
       (error) => coordination.fail('control', error),
       () => coordination.recover('control'),
       true,
+      (request) => request.version === 2 && request.action.kind === 'peers',
     );
 
     try {
@@ -1178,6 +1180,9 @@ export class SessionCoordination {
 
       return this.router(request.action);
     }
+
+    if (request.action.kind === 'peers' && request.version === 2)
+      return answerPeers(this.control, request);
 
     return this.serialize(() => dispatchControl(this.control, request, false));
   }

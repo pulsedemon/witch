@@ -5,12 +5,13 @@ import type {
   AgentEvent,
   AgentSession,
   AgentStopOptions,
+  AnswerTokens,
   ExhaustedLimit,
 } from '../agents/types.js';
 import type { MemoryScope } from '../memory/memory.js';
 import type { Workspace } from '../memory/workspace.js';
 import { processReports } from '../persistence/process.js';
-import type { ConversationStore } from '../persistence/store.js';
+import type { ConversationStore, StateStore } from '../persistence/store.js';
 import { stoppedActivity } from './background-activity.js';
 import { interruptedFamiliarContext } from './handoff.js';
 import type { Coordinator } from './coordinator.js';
@@ -86,6 +87,8 @@ interface LinkHost {
 
   /** keeps Witch context the closing session never read for the next turn. */
   retain(id: string, context?: readonly string[]): void;
+
+  addAnswerUsage: StateStore['addAnswerUsage'];
 }
 
 /** the open conversation's native session: connecting it, closing it and taking in its events. */
@@ -94,6 +97,7 @@ export class SessionLink {
   private connection?: object;
   private aborter?: AbortController;
   private compactions = 0;
+  private readonly answerUsage = new Set<Promise<void>>();
   private readonly compactedListeners = new Set<() => undefined>();
   /** the project memory the live session may write; native permissions are fixed at connect. */
   private sessionProject?: string;
@@ -347,6 +351,8 @@ export class SessionLink {
             this.receive(conversation, agent, event, tools, commands, files);
         },
         ...processReports(conversation, files, (pid) => this.jobs?.track(pid)),
+        onAnswerUsage: (tokens) =>
+          this.recordAnswerUsage(conversation.id, agent, tokens),
         mark: this.jobs,
         familiarBinding: this.coordination?.familiarBinding(),
         familiarCleanup: this.familiarCleanup,
@@ -437,6 +443,7 @@ export class SessionLink {
       await this.host.save();
     } finally {
       this.connection = undefined;
+      await Promise.all(this.answerUsage);
 
       if (reviews.size) this.ended();
 
@@ -452,6 +459,29 @@ export class SessionLink {
 
       if (!keepActivation) await this.coordination?.deactivate();
     }
+  }
+
+  /** disconnect waits for the append; a failure only shows a notice, so the answer and its delivery never depend on it. */
+  private recordAnswerUsage(
+    conversation: string,
+    runtime: string,
+    tokens: AnswerTokens[],
+  ): Promise<void> {
+    const at = new Date().toISOString();
+
+    const append = this.host
+      .addAnswerUsage({ at, conversation, runtime }, tokens)
+      .catch((error: unknown) => {
+        if (this.host.record() && !this.host.files().closed)
+          this.host.notice(
+            `Witch could not record a peer answer's token use: ${errorMessage(error)}`,
+          );
+      })
+      .finally(() => this.answerUsage.delete(append));
+
+    this.answerUsage.add(append);
+
+    return append;
   }
 
   private ended(

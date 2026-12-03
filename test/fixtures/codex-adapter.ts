@@ -37,6 +37,7 @@ export async function fixture(
     familiarCleanup,
     onClient,
     onAnswerProcess,
+    onAnswerUsage,
     model,
     automaticCompaction,
     configuration,
@@ -53,6 +54,7 @@ export async function fixture(
     familiarCleanup?: SessionOptions['familiarCleanup'];
     onClient?: (message: RpcMessage) => void;
     onAnswerProcess?: SessionOptions['onAnswerProcess'];
+    onAnswerUsage?: SessionOptions['onAnswerUsage'];
     model?: string;
     automaticCompaction?: true;
     configuration?: Record<string, unknown>;
@@ -99,6 +101,7 @@ export async function fixture(
     onEvent,
     onProcess: async () => {},
     onAnswerProcess,
+    onAnswerUsage,
     mark,
     familiarBinding,
     commandPrefixes,
@@ -181,12 +184,14 @@ export function frameWriter(
 export async function controlledFixture(
   mode = 'brews',
   commandPrefixes?: CommandPrefixes,
+  familiarBinding?: ControlBinding,
 ) {
   const events: AgentEvent[] = [];
 
   const context = await fixture((event) => events.push(event), {
     mode,
     commandPrefixes,
+    familiarBinding,
   });
 
   const { session, cwd } = context;

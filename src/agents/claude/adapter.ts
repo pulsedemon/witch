@@ -1,4 +1,5 @@
 import { AnswerTurn } from '../answer-turn.js';
+import { AnswerUsage } from './answer-usage.js';
 import { ClaudeRequests } from './permissions.js';
 import { ClaudeMcp } from './mcp.js';
 import { ClaudeProjection } from './projection.js';
@@ -173,6 +174,7 @@ export class ClaudeAdapter implements AgentAdapter {
 
 class ClaudeSession implements AgentSession {
   private readonly answers: AnswerTurn;
+  readonly answerUsage?: AnswerUsage;
   info: SessionInfo;
   usage: Usage = {};
   closed = false;
@@ -227,6 +229,7 @@ class ClaudeSession implements AgentSession {
     connect: (options: SessionOptions) => Promise<AgentSession>,
   ) {
     this.answers = new AnswerTurn(options, connect);
+    this.answerUsage = options.answer ? new AnswerUsage() : undefined;
     this.userShell = new ClaudeShell(options);
 
     options.signal?.addEventListener('abort', this.cancelConnection, {
@@ -1009,6 +1012,7 @@ class ClaudeSession implements AgentSession {
   }
 
   private receive(message: SDKMessage): void {
+    this.answerUsage?.receive(message);
     this.commands.receive(message);
     this.projection.started(message);
 
@@ -1267,11 +1271,7 @@ class ClaudeSession implements AgentSession {
         else this.noTurnRun.failed = true;
 
       const limit = success ? undefined : this.backgroundExhaustion();
-
-      this.runInputs.resulted(
-        uuids,
-        success ? undefined : { exhausted: !!limit },
-      );
+      this.runInputs.resulted(uuids, { success, exhausted: !!limit });
 
       if (limit) this.options.onEvent({ type: 'exhausted', limit });
 
@@ -1281,10 +1281,7 @@ class ClaudeSession implements AgentSession {
       return;
     }
 
-    const steered = this.runInputs.resulted(
-      uuids,
-      success ? undefined : { exhausted: false },
-    );
+    const steered = this.runInputs.resulted(uuids, { success });
 
     // the reply to run input a turn opened after idle took in isn't the turn's answer
     if (
