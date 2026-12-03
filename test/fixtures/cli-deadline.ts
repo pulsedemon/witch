@@ -4,6 +4,7 @@ import { extname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const shortControlWindow = 4000;
+export const shortStopWindow = 4000;
 const reviewCheckWindow = 1500;
 
 const familiarUpdate = {
@@ -34,6 +35,11 @@ const patches = {
     file: 'cli/familiar-run',
     match: /(review\.draftError\(\),\s*)stopDeadline\(\)/,
     replacement: `$1stopDeadline(performance.now() + ${reviewCheckWindow})`,
+  },
+  'stop-window': {
+    file: 'agents/shutdown',
+    match: /nativeStopTimeoutMs = 8_?000/,
+    replacement: `nativeStopTimeoutMs = ${shortStopWindow}`,
   },
   // for children that ignore SIGTERM, whose stop always runs the whole grace before the kill
   'kill-escalation': {

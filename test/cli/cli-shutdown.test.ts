@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { killRecorded } from '../fixtures/processes.js';
 import { scratch } from '../fixtures/scratch.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
+import { cliDeadlineHook, shortStopWindow } from '../fixtures/cli-deadline.js';
 import { readRecord } from '../fixtures/coordinator.js';
 import { exists, until, within } from '../fixtures/within.js';
 import { promisify, stripVTControlCharacters } from 'node:util';
@@ -24,11 +25,17 @@ const git = (
   await promisify(execFile)('/usr/bin/which', ['git'])
 ).stdout.trim();
 
+/** the slowest stop, a child that ignores SIGTERM, keeps the shipped window so its ten-second bound covers the real constants. */
+function realStop(runtime: 'codex' | 'claude', action: string) {
+  return runtime === 'codex' && action === 'exit';
+}
+
 async function check(
   runtime: 'codex' | 'claude',
   action: 'escape' | 'exit' | 'restart',
 ) {
   const root = await scratch(`witch-${runtime}-${action}-`);
+  const ignoresTerm = realStop(runtime, action);
 
   const cli = await within(
     compiledCli(),
@@ -47,7 +54,7 @@ async function check(
 
   await writeFile(
     join(bin, runtime),
-    `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fixture)} ${quote(mode)} ${runtime === 'codex' && action === 'exit' ? '--ignore-term' : ''} "$@"\n`,
+    `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fixture)} ${quote(mode)} ${ignoresTerm ? '--ignore-term' : ''} "$@"\n`,
     { mode: 0o755 },
   );
 
@@ -70,6 +77,7 @@ async function check(
     [
       '--import',
       join(repo, 'test/fixtures/cli-terminal.mjs'),
+      ...(ignoresTerm ? [] : ['--import', cliDeadlineHook('stop-window')]),
       cli,
       '--state-dir',
       store.root,
@@ -202,7 +210,12 @@ async function check(
     }
 
     const elapsedMs = Math.round(performance.now() - start);
-    assert.ok(elapsedMs < 10000, `${runtime} ${action}: ${elapsedMs} ms`);
+
+    assert.ok(
+      elapsedMs < (ignoresTerm ? 10_000 : shortStopWindow + 2000),
+      `${runtime} ${action}: ${elapsedMs} ms`,
+    );
+
     assert.equal(sameProcess(await identifyProcess(native.pid), native), false);
 
     const history = await readFile(
@@ -303,5 +316,5 @@ for (const [runtime, action] of [
   ['claude', 'exit'],
   ['claude', 'restart'],
 ] as const)
-  test(`the compiled CLI completes ${runtime} ${action === 'restart' ? 'restart handoff' : action} within ten seconds after a stalled interrupt`, () =>
+  test(`the compiled CLI completes ${runtime} ${action === 'restart' ? 'restart handoff' : action} ${realStop(runtime, action) ? 'within ten seconds' : 'by its stop deadline'} after a stalled interrupt`, () =>
     check(runtime, action));
