@@ -421,10 +421,9 @@ test('a discovery error waits for its stalled lock probe before releasing the le
 
   const paused = pauseProbe((child) => child.spawnfile === '/usr/bin/perl');
 
-  const rejected = assert.rejects(
-    f.claim(Date.now() + requestTimeout),
-    failure,
-  );
+  const rejected = assert.rejects(f.claim(Date.now() + requestTimeout), {
+    message: `Presence read failed. Nothing was applied, so the command can be run again once its cause is fixed.`,
+  });
 
   try {
     const child = await within(paused.started, 5000, 'lock probe started');
