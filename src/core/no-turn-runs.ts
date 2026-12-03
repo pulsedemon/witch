@@ -24,7 +24,7 @@ interface Host {
   /** saves the current record while its store is open. */
   save(): void;
 
-  /** the clean read at a run's start failed. the run's settlement still recovers its notes, so this only reports the failure. */
+  /** the clean read at a run's start failed. this only reports it; the notes wait for the next settlement, which recovers them. */
   readFailed(error: unknown, workspace: Workspace): void;
 }
 
