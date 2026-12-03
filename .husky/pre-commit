@@ -1,1 +1,6 @@
-pnpm lint
+staged() { git diff --cached --name-only --diff-filter=ACMR -z -- "$@"; }
+
+staged | xargs -0 -r prettier --check --ignore-unknown --
+staged '*.js' '*.mjs' '*.cjs' '*.ts' '*.mts' '*.cts' '*.tsx' | xargs -0 -r eslint --no-warn-ignored --
+# the flags match lint:compiler in package.json
+staged 'src/ui/*.ts' 'src/ui/*.tsx' | xargs -0 -r babel --extensions .ts,.tsx --out-file /dev/null --env-name lint --
