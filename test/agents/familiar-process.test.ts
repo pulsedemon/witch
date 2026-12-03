@@ -443,14 +443,27 @@ test('a process lookup slower than 5 s is still accepted within the control wind
   await using w = await wrapper();
   const f = claude(w.prefix, { signal });
   await f.register();
+  const lookup = Promise.withResolvers<void>();
+  vi.useFakeTimers({ toFake: ['Date', 'performance'] });
 
   vi.mocked(ps).mockImplementationOnce(async (...args) => {
-    await delay(5500);
+    await lookup.promise;
 
     return actual.ps(...args);
   });
 
-  await accept(signal, f.report, w.reported);
+  const deadline = Date.now() + 5000;
+  const first = await f.report(w.reported, deadline);
+  vi.advanceTimersByTime(5500);
+  lookup.resolve();
+  assert.equal(first.kind, 'familiar-pending');
+  await assert.rejects(f.report(w.reported, deadline), /request expired/);
+
+  await eventually(
+    signal,
+    'the accepted process report',
+    async () => (await f.report(w.reported)).kind === 'familiar-updated',
+  );
 });
 
 for (const [name, runtime, relayed] of [

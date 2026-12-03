@@ -17,6 +17,7 @@ import type { FamiliarProgress } from '../../src/agents/familiar-report.js';
 import { FamiliarRun } from '../../src/agents/familiar-requests.js';
 import { reviewDirectory } from '../../src/core/review/review-files.js';
 import { ControlHost } from '../../src/persistence/control.js';
+import { cliDeadlineHook } from './cli-deadline.js';
 import { compiledCli } from './compiled-cli.js';
 import { reroute, settings } from './codex-native.js';
 import { reviewArgs } from './plan-review-args.js';
@@ -193,6 +194,12 @@ export async function launch(
 
   const probe = fault && probeFaults.has(fault);
 
+  const deadline = fault?.startsWith('stalled-draft-check')
+    ? 'draft-check'
+    : fault === 'stalled-receipt-check' || fault === 'held-receipt-handle'
+      ? 'receipt-check'
+      : undefined;
+
   if (fault === 'aliased-receipt')
     await symlink(checkout, join(root, 'receipt-link'));
 
@@ -364,6 +371,7 @@ export async function launch(
     process.execPath,
     [
       ...(probe ? ['--import', fixture('plan-review-probe.mjs')] : []),
+      ...(deadline ? ['--import', cliDeadlineHook(deadline)] : []),
       await compiledCli(),
       '--control-dir',
       control,

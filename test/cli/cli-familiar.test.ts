@@ -22,6 +22,10 @@ import {
   claudeFamiliar,
   launchedSettings,
 } from '../fixtures/claude-familiar.js';
+import {
+  cliDeadlineHook,
+  shortControlWindow,
+} from '../fixtures/cli-deadline.js';
 import { killRecorded } from '../fixtures/processes.js';
 import { scratch } from '../fixtures/scratch.js';
 import { appears, until, within } from '../fixtures/within.js';
@@ -988,15 +992,21 @@ test('an exhausted progress timeout leaves the child running and delivers its fi
   const gate = Promise.withResolvers<void>();
   const entered = Promise.withResolvers<void>();
 
-  const f = await claudeFamiliar('gated', async (request) => {
-    if (request.action.kind === 'familiar-register')
-      return { kind: 'familiar-registered' };
+  const f = await claudeFamiliar(
+    'gated',
+    async (request) => {
+      if (request.action.kind === 'familiar-register')
+        return { kind: 'familiar-registered' };
 
-    entered.resolve();
-    await gate.promise;
+      entered.resolve();
+      await gate.promise;
 
-    return { kind: 'familiar-updated' };
-  });
+      return { kind: 'familiar-updated' };
+    },
+    undefined,
+    [],
+    { preload: ['--import', cliDeadlineHook('progress-report')] },
+  );
 
   try {
     await f.ready();
@@ -1004,7 +1014,7 @@ test('an exhausted progress timeout leaves the child running and delivers its fi
     const native = await identifyProcess(launch.pid);
     assert.ok(native);
     await within(entered.promise, 3000, 'stalled progress');
-    await delay(32_000);
+    await delay(shortControlWindow + 2000);
     assert.equal(f.child.exitCode, null);
     assert.deepEqual(await identifyProcess(launch.pid), native);
     await writeFile(join(f.root, 'exit'), 'yes');
@@ -1071,21 +1081,35 @@ test('registration and the final report succeed when the host answers after 10 s
 test('an exhausted final report timeout retains the result and exits failed', async () => {
   const gate = Promise.withResolvers<void>();
 
-  const f = await claudeFamiliar('success', async (request) => {
-    if (request.action.kind === 'familiar-register')
-      return { kind: 'familiar-registered' };
+  const f = await claudeFamiliar(
+    'success',
+    async (request) => {
+      if (request.action.kind === 'familiar-register')
+        return { kind: 'familiar-registered' };
 
-    if (
-      request.action.kind === 'familiar-update' &&
-      request.action.progress.status !== 'running'
-    )
-      await gate.promise;
+      if (
+        request.action.kind === 'familiar-update' &&
+        request.action.progress.status !== 'running'
+      )
+        await gate.promise;
 
-    return { kind: 'familiar-updated' };
-  });
+      return { kind: 'familiar-updated' };
+    },
+    undefined,
+    [],
+    { preload: ['--import', cliDeadlineHook('final-report')] },
+  );
 
   try {
-    assert.equal(await within(f.closed, 36_000, 'final delivery budget'), 1);
+    assert.equal(
+      await within(
+        f.closed,
+        shortControlWindow + 6000,
+        'final delivery budget',
+      ),
+      1,
+    );
+
     const report = await readFile(join(f.root, 'report.txt'), 'utf8');
     assert.ok(report.startsWith('Full review.\n'.repeat(7000)));
 
