@@ -27,7 +27,7 @@
     "lint:compiler": "babel src/ui --extensions .ts,.tsx --out-file /dev/null --env-name lint",
     "lint:format": "prettier --check .",
     "lint": "pnpm run \"/^lint:/\"",
-    "check": "pnpm run \"/^(typecheck|lint:.+)$/\" && pnpm test && pnpm build && node dist/cli.js --help > /dev/null && echo check passed",
+    "check": "pnpm run \"/^(typecheck|lint:.+|build)$/\" && pnpm test && node dist/cli.js --help > /dev/null && echo check passed",
     "format": "prettier --write ."
   },
   "pnpm": {
