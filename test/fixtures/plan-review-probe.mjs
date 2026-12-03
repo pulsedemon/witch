@@ -225,28 +225,8 @@ if (fault.startsWith('stalled-')) {
 
       return close.call(this);
     };
-  } else if (fault === 'claude-retry-save') {
-    const sync = prototype.sync;
-    const receiptFile = join(root, 'attempt.json');
-
-    // fails every receipt save until the fallback settlement writes its diagnostic
-    prototype.sync = async function () {
-      const [handle, receipt] = await Promise.all([
-        this.stat(),
-        stat(receiptFile).catch(() => undefined),
-      ]);
-
-      if (
-        handle.ino === receipt?.ino &&
-        !(await readFile(receiptFile, 'utf8')).includes(
-          'Could not save the plan review receipt',
-        )
-      )
-        throw new Error('Fixture receipt sync failed');
-
-      await sync.call(this);
-    };
   } else if (
+    fault === 'claude-retry-save' ||
     fault === 'draft-after-save' ||
     fault === 'missing-draft-and-write'
   ) {
@@ -254,17 +234,31 @@ if (fault.startsWith('stalled-')) {
     const receiptFile = join(root, 'attempt.json');
 
     prototype.sync = async function () {
-      const receipt = await readFile(receiptFile, 'utf8').catch(() => '');
+      const [handle, named] = await Promise.all([
+        this.stat(),
+        stat(receiptFile).catch(() => undefined),
+      ]);
 
-      if (
-        fault === 'missing-draft-and-write' &&
-        receipt.includes('Could not reread the plan draft')
-      )
-        throw new Error('Fixture receipt sync failed');
+      // the mailbox syncs its requests through this prototype too
+      if (handle.ino !== named?.ino || handle.dev !== named.dev)
+        return sync.call(this);
+
+      const receipt = await readFile(receiptFile, 'utf8');
+
+      const fail =
+        fault === 'claude-retry-save'
+          ? !receipt.includes('Could not save the plan review receipt')
+          : fault === 'missing-draft-and-write' &&
+            receipt.includes('Could not reread the plan draft');
+
+      if (fail) throw new Error('Fixture receipt sync failed');
 
       await sync.call(this);
 
-      if (receipt.includes('"status":"completed"')) {
+      if (
+        fault === 'draft-after-save' &&
+        receipt.includes('"status":"completed"')
+      ) {
         prototype.sync = sync;
         await writeFile(draftFile, 'Edited during receipt sync');
       }

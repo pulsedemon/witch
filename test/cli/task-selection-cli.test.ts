@@ -10,6 +10,10 @@ import { promisify } from 'node:util';
 import { controlPrefix, parseCommand } from '../../src/cli/cli-control.js';
 import { ControlHost, callControl } from '../../src/persistence/control.js';
 import type { ControlOutcome } from '../../src/persistence/control.js';
+import {
+  cliDeadlineHook,
+  shortControlWindow,
+} from '../fixtures/cli-deadline.js';
 import { coordinationFixture } from '../fixtures/coordination.js';
 import { selectionTurn } from '../fixtures/task-selection.js';
 import { until, within } from '../fixtures/within.js';
@@ -24,9 +28,16 @@ function invoke(
   cwd: string,
   args: string,
   timeout = 45_000,
+  preload?: string,
 ) {
+  const env = { ...process.env };
+
+  if (preload)
+    env.NODE_OPTIONS = `${env.NODE_OPTIONS ?? ''} --import=${preload}`.trim();
+
   const operation = execute('/bin/zsh', ['-c', `${prefix} ${args} --json`], {
     cwd,
+    env,
     timeout,
   });
 
@@ -115,7 +126,7 @@ test('a later selection uses the retained prefix and rejects the previous turn i
   await next.finish();
 });
 
-// a waiting helper outlives a 31 s wait plus several source launches, which a loaded machine stretches past the defaults
+// a waiting helper outlives several source launches under load
 const waitingHelper = 120_000;
 
 test(
@@ -142,6 +153,7 @@ test(
         f.root,
         `--select-next ${turn.turn}`,
         waitingHelper,
+        cliDeadlineHook('selection-request'),
       ).result;
 
       assert.equal(result.code, 0);
@@ -183,7 +195,7 @@ test(
     );
 
     // longer than one request's window, so only a fresh request can still be waiting
-    await delay(31_000);
+    await delay(shortControlWindow + 1000);
     assert.equal(secondDone, false);
     assert.equal(thirdDone, false);
 

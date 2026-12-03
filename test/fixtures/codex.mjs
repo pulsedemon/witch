@@ -537,6 +537,7 @@ for await (const line of lines) {
       process.stderr.write('init hang text\n');
       // past the familiar's stall bound, so an ignored abort fails the test instead of hanging it
       setTimeout(() => process.exit(1), 30_000);
+      writeFileSync(file('startup-stalled'), '');
 
       continue;
     }
@@ -631,6 +632,7 @@ for await (const line of lines) {
 
   if (request.method === 'skills/list' && familiar === 'hang-on-skills') {
     setTimeout(() => process.exit(1), 30_000);
+    writeFileSync(file('startup-stalled'), '');
 
     continue;
   }

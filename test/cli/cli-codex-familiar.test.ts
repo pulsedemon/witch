@@ -17,6 +17,7 @@ import { test } from 'vitest';
 import { codexArguments } from '../../src/cli/cli-codex-familiar.js';
 import { familiarMarker } from '../../src/agents/familiar-report.js';
 import { parseCommand } from '../../src/cli/cli-control.js';
+import { startupDeadlineMs } from '../../src/cli/familiar-run.js';
 import type { UserResponse } from '../../src/agents/types.js';
 import { ControlHost } from '../../src/persistence/control.js';
 import type {
@@ -30,9 +31,13 @@ import {
   turnStarted,
 } from '../fixtures/codex-native.js';
 import { identifyProcess } from '../../src/persistence/process.js';
+import {
+  cliDeadlineHook,
+  shortControlWindow,
+} from '../fixtures/cli-deadline.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
-import { eventually, until, within } from '../fixtures/within.js';
+import { eventually, exists, until, within } from '../fixtures/within.js';
 
 async function fixture(
   options: {
@@ -40,7 +45,8 @@ async function fixture(
     prompt?: string;
     openStdin?: boolean;
     pauseIntervals?: boolean;
-    startupDeadline?: boolean;
+    preload?: string[];
+    startupDeadline?: 'stalled' | number;
     response?: UserResponse;
     waitForResponse?: boolean;
     reject?: boolean;
@@ -70,7 +76,7 @@ async function fixture(
 
   await chmod(join(bin, 'codex'), 0o700);
   const report = join(root, 'report.txt');
-  const preload: string[] = [];
+  const preload = [...(options.preload ?? [])];
 
   if (options.pauseIntervals) {
     const hook = join(root, 'pause-intervals.mjs');
@@ -88,10 +94,29 @@ globalThis.setInterval = (_callback, milliseconds) => interval(() => {}, millise
   if (options.startupDeadline) {
     const hook = join(root, 'startup-deadline.mjs');
 
+    const stalled = options.openStdin
+      ? "process.stdin.readableEncoding === 'utf8'"
+      : "existsSync('startup-stalled')";
+
+    const schedule =
+      options.startupDeadline === 'stalled'
+        ? `const gate = setInterval(() => {
+    if (!(${stalled})) return;
+    clearInterval(gate);
+    callback(...rest);
+    writeFileSync('startup-deadline-fired', '');
+  }, 20);
+  return gate;`
+        : `return timeout(callback, ${options.startupDeadline}, ...rest);`;
+
     await writeFile(
       hook,
-      `const timeout = globalThis.setTimeout;
-globalThis.setTimeout = (callback, milliseconds, ...rest) => timeout(callback, milliseconds === 180_000 ? 8000 : milliseconds, ...rest);
+      `import { existsSync, writeFileSync } from 'node:fs';
+const timeout = globalThis.setTimeout;
+globalThis.setTimeout = (callback, milliseconds, ...rest) => {
+  if (milliseconds !== ${startupDeadlineMs}) return timeout(callback, milliseconds, ...rest);
+  ${schedule}
+};
 `,
     );
 
@@ -937,7 +962,11 @@ test('a Codex familiar survives an exhausted progress timeout and delivers its p
 
   const f = await fixture(
     // its turn outlasts the startup deadline, which must not end it
-    { mode: 'gated-completion', startupDeadline: true },
+    {
+      mode: 'gated-completion',
+      startupDeadline: 8000,
+      preload: ['--import', cliDeadlineHook('progress-report')],
+    },
     async (request) => {
       if (request.action.kind === 'familiar-request-resolved')
         approvalResolved = true;
@@ -958,7 +987,7 @@ test('a Codex familiar survives an exhausted progress timeout and delivers its p
     const launch = await f.launch();
     const native = await identifyProcess(launch.pid);
     assert.ok(native);
-    await delay(32_000);
+    await delay(shortControlWindow + 2000);
     assert.equal(f.child.exitCode, null);
     assert.deepEqual(await identifyProcess(launch.pid), native);
     await writeFile(join(f.root, 'release'), 'yes');
@@ -1059,12 +1088,18 @@ for (const stall of [
   },
   { step: 'the spell listing', options: { mode: 'hang-on-skills' } },
 ])
-  test(`a Codex familiar stalled waiting for ${stall.step} fails at its startup deadline and names the step`, async () => {
-    const f = await fixture({ ...stall.options, startupDeadline: true });
+  test(`a Codex familiar stalled waiting for ${stall.step} fails at its startup deadline and names the step`, async ({
+    signal,
+  }) => {
+    const f = await fixture({ ...stall.options, startupDeadline: 'stalled' });
 
     try {
-      // past the 8 s deadline with room for shutdown, and before the fixture's own 30 s exit
-      assert.equal(await within(f.closed, 20_000, 'startup deadline'), 1);
+      await eventually(signal, 'the startup deadline', () =>
+        exists(join(f.root, 'startup-deadline-fired')),
+      );
+
+      // the fixture exits on its own after 30 s
+      assert.equal(await within(f.closed, 20_000, 'startup cleanup'), 1);
       const report = await readFile(f.report, 'utf8');
 
       assert.match(
