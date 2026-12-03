@@ -30,6 +30,8 @@ import { killRecorded } from '../fixtures/processes.js';
 import { scratch } from '../fixtures/scratch.js';
 import { appears, until, within } from '../fixtures/within.js';
 
+const escalation = ['--import', cliDeadlineHook('kill-escalation')];
+
 test('a familiar launched from a foreground Claude command is backgrounded, registers and exits 0', async () => {
   let owner: ClaudeCommands | undefined;
   let stdout = () => '';
@@ -615,7 +617,7 @@ test('a Claude familiar whose prompt cannot be sent fails when its child needs t
     undefined,
     undefined,
     [],
-    { prompt: 'x'.repeat(1 << 20) },
+    { prompt: 'x'.repeat(1 << 20), preload: escalation },
   );
 
   let child: ProcessIdentity | undefined;
@@ -873,7 +875,9 @@ test('a slow accepted progress reply is not republished and the terminal snapsho
 });
 
 test('SIGTERM escalates for an unresponsive child and reports stopped without accepting its early success result', async () => {
-  const f = await claudeFamiliar('ignore-term');
+  const f = await claudeFamiliar('ignore-term', undefined, undefined, [], {
+    preload: escalation,
+  });
 
   try {
     await f.ready();
@@ -944,14 +948,20 @@ for (const kind of ['permission', 'malformed'] as const)
 test('an explicit reporting rejection stops its child and exits failed', async () => {
   const reject = Promise.withResolvers<void>();
 
-  const f = await claudeFamiliar('ignore-term', async (request) => {
-    if (request.action.kind === 'familiar-register')
-      return { kind: 'familiar-registered' };
+  const f = await claudeFamiliar(
+    'ignore-term',
+    async (request) => {
+      if (request.action.kind === 'familiar-register')
+        return { kind: 'familiar-registered' };
 
-    await reject.promise;
+      await reject.promise;
 
-    return { kind: 'error', message: 'This native session closed.' };
-  });
+      return { kind: 'error', message: 'This native session closed.' };
+    },
+    undefined,
+    [],
+    { preload: escalation },
+  );
 
   try {
     await f.ready();
