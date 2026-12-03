@@ -221,6 +221,7 @@ export async function runWitch(
   const stopFeedback = watchFeedback(repository, coordinator, process.cwd());
   const stopMerges = watchMerges(repository, coordinator, install);
   const stopConflicts = watchConflicts(repository, coordinator);
+  coordinator.merges.setRead((url) => repository.closingIssues(url));
 
   const build =
     buildFile && loadedBuild ? watchBuild(buildFile, loadedBuild) : undefined;

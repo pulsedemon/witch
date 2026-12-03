@@ -693,6 +693,22 @@ export class RepositoryWatch {
     return parsePullRequest(stdout);
   }
 
+  /** the URLs of the issues the pull request at `url` closes. */
+  async closingIssues(url: string): Promise<string[]> {
+    const { stdout } = await this.run(
+      'gh',
+      ['pr', 'view', url, '--json', 'closingIssuesReferences'],
+      { cwd: this.cwd, timeout: 30_000 },
+    );
+
+    return z
+      .object({
+        closingIssuesReferences: z.array(z.object({ url: z.string() })),
+      })
+      .parse(JSON.parse(stdout))
+      .closingIssuesReferences.map(({ url }) => url);
+  }
+
   /** an empty rollup reads as pending while the head's workflows will report checks. */
   private async withChecks(
     value: PullRequest,

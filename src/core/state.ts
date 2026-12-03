@@ -81,6 +81,8 @@ export const conversationRecordSchema = conversationSchema.extend({
         .extend({ check: z.string() }),
     )
     .optional(),
+  // each merge event a continuation turn was started for
+  mergeTurns: z.array(z.string()).optional(),
   lastTurn: z
     .object({
       id: z.string(),

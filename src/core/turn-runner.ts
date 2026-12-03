@@ -30,6 +30,8 @@ import {
   type PeerAnswerBatch,
 } from './coordination/peer-answers.js';
 import { nativePrompt, shellCommand, skillCall } from './prompts.js';
+import { mergeInstruction } from './repository/merge-continuation.js';
+import type { MergeEvent } from './repository/merge-events.js';
 import { repairInstruction, type Repair } from './repository/pr-repair.js';
 import type { Conflict } from './repository/repository.js';
 import type { SessionLink } from './session-link.js';
@@ -47,7 +49,7 @@ import {
   defaultCompactionPercent,
 } from './compaction-policy.js';
 
-type TurnKind = 'turn' | 'handoff' | 'answer' | 'review' | 'repair';
+type TurnKind = 'turn' | 'handoff' | 'answer' | 'review' | 'repair' | 'merge';
 
 const purposes = {
   turn: 'user',
@@ -55,6 +57,7 @@ const purposes = {
   answer: 'peer-answer',
   review: 'pr-review',
   repair: 'pr-repair',
+  merge: 'pr-merge',
 } as const satisfies Record<TurnKind, TurnPurpose>;
 
 interface TurnOptions {
@@ -71,6 +74,7 @@ interface TurnOptions {
   repair?: Repair;
   /** a repair refused before native input, with the ownership check's error when it threw. */
   refused?: (error: string) => void;
+  merge?: MergeEvent;
   /** saved images the turn sends as they are, as a handoff's continuation resends its unfinished turn's. */
   images?: readonly string[];
 }
@@ -81,7 +85,8 @@ function turnNotice(
     requests,
     review,
     repair,
-  }: Pick<TurnOptions, 'requests' | 'review' | 'repair'>,
+    merge,
+  }: Pick<TurnOptions, 'requests' | 'review' | 'repair' | 'merge'>,
 ): string {
   if (requests) return answerNotice(requests);
 
@@ -94,6 +99,8 @@ function turnNotice(
 
     return `Repairing the conflict on #${repair.pullRequest.number} with ${repair.pullRequest.base}.`;
   }
+
+  if (merge) return `Continuing after #${merge.pullRequest.number} merged.`;
 
   return prompt;
 }
@@ -145,8 +152,8 @@ interface TurnHost {
 
 /** runs the open conversation's turns and compactions, and holds the Witch context they have yet to deliver. */
 export class TurnRunner {
-  /** a repair turn takes no steering, so prompts sent during it queue. */
-  repairing = false;
+  /** a repair or merge turn takes no steering, so prompts sent during it queue. */
+  unsteerable = false;
   /** the turn in flight replies to a `!` command, so the prompts queued behind it wait for a later turn. */
   answeringCommand = false;
   private readonly pendingContext = new Map<string, string[]>();
@@ -188,7 +195,7 @@ export class TurnRunner {
     refused: (error: string) => void,
   ): Promise<TurnResult | undefined> {
     let result: TurnResult | undefined;
-    this.repairing = true;
+    this.unsteerable = true;
 
     try {
       await this.host.operate(async () => {
@@ -198,7 +205,22 @@ export class TurnRunner {
         });
       });
     } finally {
-      this.repairing = false;
+      this.unsteerable = false;
+    }
+
+    return result;
+  }
+
+  async continueAfterMerge(merge: MergeEvent): Promise<TurnResult | undefined> {
+    let result: TurnResult | undefined;
+    this.unsteerable = true;
+
+    try {
+      await this.host.operate(async () => {
+        result = await this.run(mergeInstruction(merge), 'merge', { merge });
+      });
+    } finally {
+      this.unsteerable = false;
     }
 
     return result;
@@ -285,6 +307,7 @@ export class TurnRunner {
       review,
       repair,
       refused,
+      merge,
       ...options
     }: TurnOptions = {},
     read?: MemoryScope,
@@ -445,7 +468,7 @@ export class TurnRunner {
         this.host.display({
           id: row,
           kind: kind === 'turn' ? 'user' : 'notice',
-          text: turnNotice(prompt, { requests, review, repair }),
+          text: turnNotice(prompt, { requests, review, repair, merge }),
           cwd: conversation.cwd,
           ...(images.length ? { images } : {}),
         });
