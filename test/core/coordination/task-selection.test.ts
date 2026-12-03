@@ -1093,3 +1093,36 @@ test('select-next says nothing was applied only before its ticket is committed',
 
   assert.equal((await f.registry.state()).selections.length, 1);
 });
+
+test("a request steered into a running turn selects with that turn's id until the turn ends", async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const f = await unitCoordinationFixture(cleanup);
+  const a = await f.start();
+  const open = await selectionTurn(cleanup, a);
+  const inputs = a.a.inputs.length;
+  await a.coordinator.send('plan the next task');
+  // the steer carries no context, so the agent has only the open turn's selection line
+  assert.deepEqual(a.a.steers, ['plan the next task']);
+  assert.equal(a.a.inputs.length, inputs);
+  assert.deepEqual(a.a.contextSteers, []);
+
+  const instructions = a.a.inputs.findLast(({ context }) =>
+    context?.includes('Control command:'),
+  )!.context!;
+
+  assert.match(
+    instructions,
+    /steered into the running turn and uses that value/,
+  );
+
+  assert.equal((await open.select()).position, 1);
+  await open.finish();
+
+  const stale = await callControl(open.binding, {
+    kind: 'select-next',
+    turn: open.turn,
+  });
+
+  assert.equal(stale.kind, 'error');
+  assert.match(stale.message, /selection turn is no longer current/);
+});
