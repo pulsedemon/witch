@@ -1,4 +1,5 @@
 import { AnswerTurn } from '../answer-turn.js';
+import { AnswerUsage } from './answer-usage.js';
 import { ClaudeRequests } from './permissions.js';
 import { ClaudeMcp } from './mcp.js';
 import { ClaudeProjection } from './projection.js';
@@ -70,6 +71,7 @@ import type {
   AgentSession,
   AgentStopOptions,
   AccountReading,
+  AnswerTokens,
   Model,
   ModelDiscoveryOptions,
   SessionInfo,
@@ -171,6 +173,7 @@ export class ClaudeAdapter implements AgentAdapter {
 
 class ClaudeSession implements AgentSession {
   private readonly answers: AnswerTurn;
+  private readonly answerUsage?: AnswerUsage;
   info: SessionInfo;
   usage: Usage = {};
   closed = false;
@@ -222,6 +225,9 @@ class ClaudeSession implements AgentSession {
     connect: (options: SessionOptions) => Promise<AgentSession>,
   ) {
     this.answers = new AnswerTurn(options, connect);
+
+    if (options.answer) this.answerUsage = new AnswerUsage();
+
     this.userShell = new ClaudeShell(options);
 
     options.signal?.addEventListener('abort', this.cancelConnection, {
@@ -973,7 +979,12 @@ class ClaudeSession implements AgentSession {
     }
   }
 
+  answerTokens(): AnswerTokens[] {
+    return this.answerUsage?.tokens() ?? [];
+  }
+
   private receive(message: SDKMessage): void {
+    this.answerUsage?.receive(message);
     this.commands.receive(message);
     this.projection.started(message);
 

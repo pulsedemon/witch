@@ -94,6 +94,10 @@ export class AnswerTurn {
       try {
         await active.session?.close(active.stop);
       } finally {
+        const tokens = active.session?.answerTokens?.() ?? [];
+
+        if (tokens.length) void this.options.onAnswerUsage?.(tokens);
+
         this.active = undefined;
         active.finished.resolve();
       }

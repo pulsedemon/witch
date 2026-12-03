@@ -37,6 +37,7 @@ export async function fixture(
     familiarCleanup,
     onClient,
     onAnswerProcess,
+    onAnswerUsage,
     model,
     automaticCompaction,
     configuration,
@@ -53,6 +54,7 @@ export async function fixture(
     familiarCleanup?: SessionOptions['familiarCleanup'];
     onClient?: (message: RpcMessage) => void;
     onAnswerProcess?: SessionOptions['onAnswerProcess'];
+    onAnswerUsage?: SessionOptions['onAnswerUsage'];
     model?: string;
     automaticCompaction?: true;
     configuration?: Record<string, unknown>;
@@ -99,6 +101,7 @@ export async function fixture(
     onEvent,
     onProcess: async () => {},
     onAnswerProcess,
+    onAnswerUsage,
     mark,
     familiarBinding,
     commandPrefixes,

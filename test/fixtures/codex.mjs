@@ -1,4 +1,5 @@
 import {
+  answerUsage,
   dispatchReply,
   exitFamiliar,
   scriptedQuestion,
@@ -394,6 +395,8 @@ const finishPeerAnswer = () => {
   const text = context.items
     .flatMap((item) => item.content.map((part) => part.text))
     .join('\n');
+
+  answerUsage(notify);
 
   for (const [id, message] of [
     ['commentary', 'Reading requests.'],

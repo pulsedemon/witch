@@ -359,3 +359,82 @@ test("first-request input covers a session's first request only when it falls in
   assert.equal(firsts.has('codex main'), false);
   assert.deepEqual(firsts.get('codex familiar'), ['1', '600', '600']);
 });
+
+const answer = (at: string, runtime: string, model: string, output: number) =>
+  JSON.stringify({
+    at,
+    conversation: 'owner',
+    runtime,
+    model,
+    requests: 1,
+    uncached: 10,
+    write: 20,
+    read: 70,
+    output,
+    thinking: 5,
+  });
+
+/** a home with no native logs, whose peer answer ledger sits in `state`, passed with `--state-dir` unless it's the default. */
+async function answerTables(state?: string): Promise<string> {
+  const root = await scratch('token-usage-answers-');
+  const directory = join(root, state ?? '.witch');
+  await mkdir(directory, { recursive: true });
+
+  await writeFile(
+    join(directory, 'peer-answer-usage.jsonl'),
+    [
+      answer(inside(10), 'claude', 'claude-o', 40),
+      answer(before, 'claude', 'claude-o', 1000),
+      // an append a crash cut short, then the next answer's
+      '{"at":"2026-11-20T11',
+      answer(inside(11), 'codex', 'gpt-x', 60),
+      answer(inside(12), 'claude', 'claude-o', 60),
+      '',
+    ].join('\n'),
+  );
+
+  const { stdout } = await execute(
+    process.execPath,
+    [
+      '--import',
+      import.meta.resolve('tsx'),
+      script,
+      '--since',
+      '2026-11-10',
+      ...(state ? ['--state-dir', directory] : []),
+    ],
+    { env: { ...process.env, HOME: root, TZ: 'UTC' } },
+  );
+
+  return stdout;
+}
+
+test('peer answers from the ledger get their own role and join the model and day totals', async () => {
+  for (const state of [undefined, 'custom-state']) {
+    const output = await answerTables(state);
+
+    const rows = (title: string) =>
+      output
+        .split(`\n${title}\n`)[1]!
+        .split('\n\n')[0]!
+        .split('\n')
+        .slice(1)
+        .map((line) => line.split(/\s{2,}/));
+
+    // requests, uncached, cache write, cache read, output, thinking, hit; the earlier record and the cut line are left out
+    assert.deepEqual(rows('by role'), [
+      ['claude peer answer', '2', '20', '40', '140', '100', '10%', '70%'],
+      ['codex peer answer', '1', '10', '20', '70', '60', '8%', '70%'],
+    ]);
+
+    assert.deepEqual(rows('by runtime and model'), [
+      ['claude claude-o', '2', '20', '40', '140', '100', '10%', '70%'],
+      ['codex gpt-x', '1', '10', '20', '70', '60', '8%', '70%'],
+    ]);
+
+    assert.deepEqual(rows('per local day'), [
+      ['2026-11-20 claude', '2', '20', '40', '140', '100', '10%', '70%'],
+      ['2026-11-20 codex', '1', '10', '20', '70', '60', '8%', '70%'],
+    ]);
+  }
+});

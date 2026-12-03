@@ -24,6 +24,7 @@ import type {
   DisplayItem,
   DisplayUpdate,
 } from '../core/state.js';
+import type { AnswerTokens } from '../agents/types.js';
 import { mapper, newestMoveTime, readLedger } from './directories.js';
 import { within } from '../paths.js';
 import { gone, replaceFile, unlessGone, writeJson } from './json.js';
@@ -313,6 +314,29 @@ export class StateStore {
     this.adding = added.catch(() => {});
 
     return added;
+  }
+
+  /** appends one peer answer's spend for `scripts/token-usage.ts`, one line per model. */
+  async addAnswerUsage(
+    answer: { at: string; conversation: string; runtime: string },
+    tokens: readonly AnswerTokens[],
+  ): Promise<void> {
+    const lines = tokens.map(
+      (model) => `${JSON.stringify({ ...answer, ...model })}\n`,
+    );
+
+    const file = await open(
+      join(this.root, 'peer-answer-usage.jsonl'),
+      'a',
+      0o600,
+    );
+
+    try {
+      // one write call, which other instances' appends never split
+      await file.write(Buffer.from(lines.join('')));
+    } finally {
+      await file.close();
+    }
   }
 
   /**
