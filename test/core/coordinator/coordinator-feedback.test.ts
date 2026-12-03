@@ -995,3 +995,57 @@ test('an unrelated user prompt does not retry dispositions explicitly blocked fo
     ),
   );
 });
+
+test('a user prompt retries findings a failed step blocked', async (t) => {
+  const x = await setup(t);
+  const session = x.a.a.sessions.at(-1)!.session;
+  const send = session.send;
+  let turns = 0;
+
+  vi.spyOn(session, 'send').mockImplementation(async (...args) => {
+    if (args[1]?.purpose === 'pr-review' && turns++ === 0) {
+      const batch = (await record(x.f, x.a)).copilotReviews![0]!.batch!;
+
+      await writeFile(
+        batch.result,
+        JSON.stringify({
+          batch: batch.id,
+          items: batch.items.map((item) => ({
+            ...item,
+            disposition: 'blocked',
+            reason: 'The reply post failed.',
+            retry: true,
+          })),
+        }),
+      );
+    } else if (args[1]?.purpose === 'pr-review')
+      await reply(x.f, x.a, x.source);
+
+    return send(...args);
+  });
+
+  await x.observe();
+
+  await until(
+    'blocked dispositions',
+    async () =>
+      !x.c.snapshot.reviewing &&
+      (await record(x.f, x.a)).copilotReviews![0]!.items.every(
+        ({ status }) => status === 'blocked',
+      ),
+  );
+
+  assert.ok(
+    x.c.snapshot.items.some(
+      ({ text }) =>
+        text.startsWith('Watching reviews on #') &&
+        text.includes(
+          'Send a prompt to retry the findings a failed step blocked.',
+        ),
+    ),
+  );
+
+  await x.c.send('an unrelated question');
+  await x.handled();
+  assert.equal(x.reviews().length, 2);
+});
