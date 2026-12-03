@@ -5,7 +5,8 @@ export class RunInputs {
   private readonly inputs = new Map<
     string,
     {
-      acknowledged?: 'started' | 'completed' | 'cancelled';
+      started?: true;
+      cancelled?: true;
       contextOnly?: true;
       resolve(outcome: RunInputOutcome): void;
     }
@@ -32,8 +33,8 @@ export class RunInputs {
     if (!input || state === 'queued') return;
 
     // Claude Code cancels input a failing turn took in before the result that can still name it
-    input.acknowledged =
-      state === 'started' || state === 'completed' ? state : 'cancelled';
+    if (state === 'started' || state === 'completed') input.started = true;
+    else input.cancelled = true;
   }
 
   resulted(
@@ -49,27 +50,17 @@ export class RunInputs {
           ...(exhausted && { exhausted: true }),
         });
 
-    // a turn's result follows its inputs' completion and can leave them off its capped uuid list
-    for (const [uuid, { acknowledged }] of this.inputs)
-      if (
-        acknowledged === 'completed' ||
-        (acknowledged === 'started' && !success)
-      )
-        this.resolve(
-          uuid,
-          success
-            ? { outcome: 'answered', status: 'completed' }
-            : { outcome: 'unconfirmed' },
-        );
-
     if (exhausted) this.takeBack();
   }
 
-  /** input Claude Code cancelled that no result named by its idle wasn't answered. */
+  /**
+   * settles input no result named by the cycle's idle: started input is unconfirmed, since a result's uuid list is
+   * capped and a hook can drop a started prompt; input cancelled before it started was never read; queued input waits.
+   */
   idle(): void {
-    for (const [uuid, { acknowledged }] of this.inputs)
-      if (acknowledged === 'cancelled')
-        this.resolve(uuid, { outcome: 'taken-back' });
+    for (const [uuid, { started, cancelled }] of this.inputs)
+      if (started) this.resolve(uuid, { outcome: 'unconfirmed' });
+      else if (cancelled) this.resolve(uuid, { outcome: 'taken-back' });
   }
 
   /** takes back input Claude Code hasn't taken from the queue; it may already act on the rest. */

@@ -29,6 +29,20 @@ const rejection = {
   },
 };
 
+/** the CLI reads stdin in order, so once it logs input pushed now, it has read any interrupt Witch sent before it. */
+async function assertNoInterrupt(
+  f: Awaited<ReturnType<typeof background>>,
+  text: string,
+) {
+  assert.ok(f.session.steerRun!(text), 'session refused input');
+
+  await until('later input', async () =>
+    (await f.inputs()).some((input) => input.message.content === text),
+  );
+
+  assert.equal(existsSync(join(f.cwd, 'interrupts.log')), false);
+}
+
 /** a session whose first turn has ended and that Claude Code then started running on its own. */
 async function running() {
   const f = await background();
@@ -301,26 +315,47 @@ test('an error ending the cycle leaves started input unconfirmed and queued inpu
   }
 });
 
-test('input acknowledged complete but missing from a capped result resolves with that result', async () => {
+test('started input a result leaves off its capped list resolves unconfirmed at idle', async () => {
   const f = await running();
 
   try {
     const named = await f.push('Named.');
     const omitted = await f.push('Omitted.', { contextOnly: true });
+    const omittedSettled = settled(omitted.outcome);
 
     await f.emit(
       lifecycle(named.uuid, 'started'),
       lifecycle(omitted.uuid, 'started'),
       lifecycle(omitted.uuid, 'completed'),
       result('Both done.', [named.uuid]),
-      // a later failure before idle belongs to a later turn
+    );
+
+    assert.equal(omittedSettled(), false);
+    await f.emit(state('idle'));
+
+    assert.deepEqual(await within(omitted.outcome, 2000, 'omitted'), {
+      outcome: 'unconfirmed',
+    });
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('started input Claude Code then cancels resolves unconfirmed when no result names it', async () => {
+  const f = await running();
+
+  try {
+    const { outcome, uuid } = await f.push('Read, then cancelled.');
+
+    await f.emit(
+      lifecycle(uuid, 'started'),
+      lifecycle(uuid, 'cancelled'),
       failed(),
       state('idle'),
     );
 
-    assert.deepEqual(await within(omitted.outcome, 2000, 'omitted'), {
-      outcome: 'answered',
-      status: 'completed',
+    assert.deepEqual(await within(outcome, 2000, 'outcome'), {
+      outcome: 'unconfirmed',
     });
   } finally {
     await f.session.close();
@@ -381,8 +416,7 @@ test('a usage rejection naming the input after an automatic turn confirms exhaus
       outcome: 'taken-back',
     });
 
-    assert.equal(f.session.closed, false);
-    assert.equal(existsSync(join(f.cwd, 'interrupts.log')), false);
+    await assertNoInterrupt(f, 'Still open.');
   } finally {
     await f.session.close();
   }
@@ -410,8 +444,7 @@ test('a rejection that names no input confirms exhaustion while input is unresol
       status: 'completed',
     });
 
-    assert.equal(f.session.closed, false);
-    assert.equal(existsSync(join(f.cwd, 'interrupts.log')), false);
+    await assertNoInterrupt(f, 'Still open.');
   } finally {
     await f.session.close();
   }
@@ -477,13 +510,24 @@ test('a rejection while a turn is open neither confirms exhaustion for the input
     await f.emit(state('running'));
     const steered = f.session.steerRun!('Keep going.')!;
     const isSettled = settled(steered);
-    void f.session.send('Next.', { purpose: 'pr-review' });
+    const next = f.session.send('Next.', { purpose: 'pr-review' });
     await until('next input', async () => (await f.inputs()).length === 4);
+    const nextUuid = (await f.inputs())[3]!.uuid!;
     await f.emit(rejection, failed());
     assert.equal(f.events.filter((e) => e.type === 'exhausted').length, 0);
     assert.equal(isSettled(), false);
-    assert.equal(f.session.closed, false);
-    assert.equal(existsSync(join(f.cwd, 'interrupts.log')), false);
+
+    // turn recovery would have ended the turn on the rejection
+    await f.emit(
+      lifecycle(nextUuid, 'started'),
+      result('Next done.', [nextUuid]),
+      state('idle'),
+    );
+
+    assert.deepEqual(await within(next, 2000, 'next turn'), {
+      status: 'completed',
+      text: 'Next done.',
+    });
   } finally {
     await f.session.close();
   }
@@ -523,6 +567,50 @@ test('a settled listener that registers itself again runs once per settlement', 
     );
 
     assert.equal(calls, 1);
+
+    await f.emit(
+      {
+        type: 'system',
+        subtype: 'task_started',
+        task_id: 'again',
+        description: 'again',
+        task_type: 'local_workflow',
+      },
+      {
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'again',
+        status: 'completed',
+        output_file: '',
+        summary: 'done',
+      },
+    );
+
+    assert.equal(calls, 2);
+  } finally {
+    await f.session.close();
+  }
+});
+
+test("context-only input alone doesn't make a rejection after an automatic turn confirm exhaustion", async () => {
+  const f = await background();
+
+  try {
+    await f.emit(state('idle'));
+    await within(f.turn, 2000, 'first turn');
+
+    const automatic = f.session.send('Review feedback.', {
+      purpose: 'pr-review',
+    });
+
+    await until('automatic input', async () => (await f.inputs()).length === 2);
+    const uuid = (await f.inputs())[1]!.uuid!;
+    await f.emit(result('Reviewed.', [uuid]), state('idle'));
+    await within(automatic, 2000, 'automatic turn');
+    await f.emit(state('running'));
+    assert.ok(f.session.steerRun!('Witch context.', { contextOnly: true }));
+    await f.emit(rejection, failed());
+    assert.equal(f.events.filter((e) => e.type === 'exhausted').length, 0);
   } finally {
     await f.session.close();
   }

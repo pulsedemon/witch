@@ -668,13 +668,12 @@ class ClaudeSession implements AgentSession {
     prompt: string,
     { contextOnly }: { contextOnly?: true } = {},
   ): Promise<RunInputOutcome> | undefined {
-    // without acknowledgements and session state, nothing can tell an answered input from a lost one
+    // without acknowledgements nothing can tell an answered input from a lost one
     if (
       this.closed ||
       this.turn ||
       !this.nativeRunning ||
       !this.messageLifecycle ||
-      !this.sessionLifecycle ||
       this.userShell.running ||
       this.userShell.unread
     )
