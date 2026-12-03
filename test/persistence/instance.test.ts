@@ -54,10 +54,30 @@ test("an instance directory goes when its process exits, read-only contents incl
     fs.readdirSync = list;
 
     const observed = [];
+    const open = fs.promises.open.bind(fs.promises);
+    let owner;
+    fs.promises.open = async (path, ...args) => {
+      const handle = await open(path, ...args);
+      if (path === parent) {
+        assert.equal(owner, undefined, 'one acquisition covers the whole sweep');
+        owner = handle;
+      }
+      return handle;
+    };
+    const checkOwner = () => assert.ok(owner && owner.fd >= 0, 'the original handle stays open');
+    const checkPid = process.kill;
+    process.kill = (pid, signal) => {
+      if (String(pid) === ${JSON.stringify(String(exited.pid))}) {
+        checkOwner();
+        observed.push('liveness');
+      }
+      return checkPid(pid, signal);
+    };
     for (const [method, target] of [['readdirSync', parent], ['rmSync', stale], ['mkdirSync', own]]) {
       const original = fs[method];
       fs[method] = function(path, ...args) {
         if (path === target) {
+          checkOwner();
           assert.equal(probe('shared'), 1, method + ' requires the exclusive parent lock');
           observed.push(method);
         }
@@ -66,7 +86,8 @@ test("an instance directory goes when its process exits, read-only contents incl
     }
     syncBuiltinESMExports();
     const directory = await instanceDirectory(parent);
-    assert.deepEqual(observed, ['readdirSync', 'rmSync', 'mkdirSync']);
+    assert.deepEqual(observed, ['readdirSync', 'liveness', 'rmSync', 'mkdirSync']);
+    assert.equal(owner.fd, -1);
     assert.equal(probe('exclusive'), 0, 'startup released the parent lock');
     if (existsSync(join(directory, 'stale'))) throw new Error('stale');
     mkdirSync(join(directory, 'locked'));
@@ -128,9 +149,23 @@ test('a queued startup replaces its stale PID directory and keeps its files thro
     const own = join(parent, String(process.pid));
     mkdirSync(own);
     writeFileSync(join(own, 'old'), 'previous owner');
-    const startup = instanceDirectory(parent);
-    process.send('starting');
-    const directory = await startup;
+    const { promises, constants } = await import('node:fs');
+    const { syncBuiltinESMExports } = await import('node:module');
+    const { default: assert } = await import('node:assert/strict');
+    const { tryOpenLocked } = await import(${JSON.stringify(fileURLToPath(new URL('../../src/persistence/lock.ts', import.meta.url)))});
+    const open = promises.open.bind(promises);
+    promises.open = async (path, flags, mode) => {
+      promises.open = open;
+      syncBuiltinESMExports();
+      assert.equal(path, parent);
+      assert.equal(flags & constants.O_NONBLOCK, 0, 'startup must wait for the lock');
+      assert.equal(await tryOpenLocked(parent, constants.O_RDONLY | constants.O_DIRECTORY), undefined);
+      const pending = open(path, flags, mode);
+      process.send('contended');
+      return pending;
+    };
+    syncBuiltinESMExports();
+    const directory = await instanceDirectory(parent);
     writeFileSync(join(directory, 'new'), 'current owner');
     const finish = once(process, 'message');
     process.send('ready');
@@ -156,7 +191,7 @@ test('a queued startup replaces its stale PID directory and keeps its files thro
 
   try {
     const options = { signal: AbortSignal.timeout(30_000) };
-    assert.equal((await once(child, 'message', options))[0], 'starting');
+    assert.equal((await once(child, 'message', options))[0], 'contended');
     assert.deepEqual(await readdir(own), ['old']);
 
     const [[ready]] = await Promise.all([
