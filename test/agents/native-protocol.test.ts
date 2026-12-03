@@ -462,6 +462,12 @@ test('a restricted Codex fork and its structured reply use the generated native 
 
   const f = await fixture(undefined, {
     resume: 'native-thread',
+    // a Codex answer denies the control directory its owner's binding names
+    familiarBinding: {
+      directory: join(await scratch('witch-control-'), 'familiars'),
+      conversation: 'owner',
+      activation: randomUUID(),
+    },
     onClient(message) {
       if (message.method) {
         contract.client(message);

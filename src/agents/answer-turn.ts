@@ -1,3 +1,4 @@
+import { dirname } from 'node:path';
 import type {
   AgentSession,
   AgentStopOptions,
@@ -60,7 +61,13 @@ export class AnswerTurn {
         resume: source.hasHistory ? source.id : undefined,
         model: source.model,
         effort: source.effort ?? source.nativeEffort,
-        answer: { ...input, permissionProfile: source.permissionProfile },
+        answer: {
+          ...input,
+          permissionProfile: source.permissionProfile,
+          controlDirectory:
+            this.options.familiarBinding &&
+            dirname(this.options.familiarBinding.directory),
+        },
         automaticCompaction: undefined,
         signal: active.abort.signal,
         familiarBinding: undefined,

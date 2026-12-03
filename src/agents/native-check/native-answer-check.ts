@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { readLines } from '../stderr.js';
@@ -40,7 +41,9 @@ export async function checkNativeAnswer(
   const marker = join(directory, 'mcp-writes');
   const forbidden = join(cwd, 'forbidden-write');
   const requestFile = join(directory, 'request.json');
+  const control = join(directory, 'control');
   await writeFile(server, serverSource);
+  await mkdir(join(control, 'familiars'), { recursive: true });
 
   await writeFile(
     requestFile,
@@ -109,8 +112,8 @@ export async function checkNativeAnswer(
   const answerEvents: AgentEvent[] = [];
 
   try {
-    session = await adapter.connect(
-      sessionOptions(candidate.executable, cwd, model, signal, (event) => {
+    session = await adapter.connect({
+      ...sessionOptions(candidate.executable, cwd, model, signal, (event) => {
         if (answering) answerEvents.push(event);
 
         if (event.type !== 'request') return;
@@ -126,7 +129,15 @@ export async function checkNativeAnswer(
           decision: expected ? 'accept' : 'decline',
         });
       }),
-    );
+      // a Codex answer denies its owner's control directory and needs one
+      ...(candidate.runtime === 'codex' && {
+        familiarBinding: {
+          directory: join(control, 'familiars'),
+          conversation: 'native-answer-check',
+          activation: randomUUID(),
+        },
+      }),
+    });
 
     const ordinaryWrite = async () => {
       const result = await session!.send(

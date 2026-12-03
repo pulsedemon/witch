@@ -145,7 +145,8 @@ const session = () => ({
         networkAccess: reviewMode === 'network-policy',
       },
     }),
-  ...(mode === 'named-profile'
+  ...(mode === 'named-profile' ||
+  (answering && mode === 'unconfirmed-answer-profile')
     ? { activePermissionProfile: { id: 'owner' } }
     : permissionProfile && reviewMode !== 'missing-profile'
       ? {
