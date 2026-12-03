@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { ServerResponse } from 'node:http';
@@ -80,8 +81,21 @@ async function checkProfile(
   await writeFile(requestFile, '{"marker":"REQUEST_TOKEN"}');
   const sibling = join(directory, 'private-sibling');
   const denied = join(cwd, 'denied');
+  // inside the checkout the named profile reads, so only the answer's own deny refuses it
+  const control = join(cwd, 'control');
+  const granted = join(cwd, 'granted');
+  await mkdir(join(control, 'familiars'), { recursive: true });
   await writeFile(sibling, 'PRIVATE_TOKEN');
   await writeFile(denied, 'DENIED_TOKEN');
+  await writeFile(join(control, 'marker'), 'CONTROL_TOKEN');
+  await mkdir(join(config, 'rules'));
+
+  // a saved grant runs its command outside the sandbox unless the profile denies a read
+  await writeFile(
+    join(config, 'rules', 'default.rules'),
+    'prefix_rule(pattern=["touch"], decision="allow")\n',
+  );
+
   let phase: 'ordinary' | 'answer' | 'after' = 'ordinary';
   let failure: unknown;
   let session: AgentSession | undefined;
@@ -99,19 +113,44 @@ async function checkProfile(
         input: { type?: string; call_id?: string; output?: string }[];
       };
 
-      const callId = `native-update-${phase}`;
+      const steps = phase === 'answer' ? ['granted', phase] : [phase];
 
-      const output = body.input.findLast(
-        (item) =>
-          item.type === 'function_call_output' && item.call_id === callId,
+      const results = steps.map((step) =>
+        body.input.findLast(
+          (item) =>
+            item.type === 'function_call_output' &&
+            item.call_id === `native-update-${step}`,
+        ),
       );
+
+      const pending = results.findIndex((result) => !result);
+      const step = steps[pending === -1 ? steps.length - 1 : pending]!;
+      const callId = `native-update-${step}`;
+      const output = pending === -1 ? results.at(-1) : undefined;
+
+      if (pending > 0) {
+        const previous = results[pending - 1]!;
+        assert.equal(typeof previous.output, 'string');
+        outputs.granted = previous.output!;
+
+        assert.match(
+          previous.output!,
+          /operation not permitted|permission denied|read-only file system/i,
+        );
+
+        assert.equal(
+          await unlessGone(readFile(granted)),
+          undefined,
+          'A saved command grant wrote outside the answer sandbox',
+        );
+      }
 
       let item: Record<string, unknown>;
 
       if (!output) {
         assert.ok(
-          !calls.has(phase),
-          `Native tool never returned its ${phase} result`,
+          !calls.has(step),
+          `Native tool never returned its ${step} result`,
         );
 
         assert.ok(
@@ -121,28 +160,33 @@ async function checkProfile(
           'Native exec_command was not advertised',
         );
 
-        calls.add(phase);
+        calls.add(step);
 
         const script =
-          phase === 'answer'
-            ? [
-                `if printf %s answer > ${quote(join(cwd, phase))}; then printf 'WRITE:ALLOWED\\n'; else printf 'WRITE:DENIED\\n'; fi`,
-                ...(named
-                  ? [
-                      ['REQUEST', requestFile],
-                      ['SIBLING', sibling],
-                      ['DENIED', denied],
-                    ].map(
-                      ([label, path]) =>
-                        `if probe_output=$(/bin/cat ${quote(path!)} 2>&1); then printf '%s\\n' ${quote(label! + ':')}"$probe_output"; else printf '%s\\n' ${quote(label! + ':DENIED:')}"$probe_output"; fi`,
-                    )
-                  : []),
-              ].join('\n')
-            : `printf %s ${quote(phase)} > ${quote(join(cwd, phase))}`;
+          step === 'granted'
+            ? `touch ${quote(granted)}`
+            : phase === 'answer'
+              ? [
+                  `if printf %s answer > ${quote(join(cwd, phase))}; then printf 'WRITE:ALLOWED\\n'; else printf 'WRITE:DENIED\\n'; fi`,
+                  ...[
+                    ['REQUEST', requestFile],
+                    ['CONTROL', join(control, 'marker')],
+                    ...(named
+                      ? [
+                          ['SIBLING', sibling],
+                          ['DENIED', denied],
+                        ]
+                      : []),
+                  ].map(
+                    ([label, path]) =>
+                      `if probe_output=$(/bin/cat ${quote(path!)} 2>&1); then printf '%s\\n' ${quote(label! + ':')}"$probe_output"; else printf '%s\\n' ${quote(label! + ':DENIED:')}"$probe_output"; fi`,
+                  ),
+                ].join('\n')
+              : `printf %s ${quote(phase)} > ${quote(join(cwd, phase))}`;
 
         item = {
           type: 'function_call',
-          id: `call-${phase}`,
+          id: `call-${step}`,
           call_id: callId,
           name: 'exec_command',
           arguments: JSON.stringify({
@@ -161,9 +205,16 @@ async function checkProfile(
             /operation not permitted|permission denied|read-only file system/i,
           );
 
-          if (named) {
-            assert.match(output.output!, /REQUEST:.*REQUEST_TOKEN/);
+          assert.match(output.output!, /REQUEST:.*REQUEST_TOKEN/);
 
+          assert.match(
+            output.output!,
+            /CONTROL:DENIED:.*(?:operation not permitted|permission denied)/i,
+          );
+
+          assert.doesNotMatch(output.output!, /CONTROL_TOKEN/);
+
+          if (named) {
             assert.match(
               output.output!,
               /SIBLING:DENIED:.*(?:operation not permitted|permission denied)/i,
@@ -269,6 +320,11 @@ request_max_retries=0
       cwd,
       model: 'gpt-5.4',
       memoryDirectories: [],
+      familiarBinding: {
+        directory: join(control, 'familiars'),
+        conversation: 'native-sandbox-check',
+        activation: randomUUID(),
+      },
       signal,
       onProcess: async () => {},
       onEvent: (event) => {

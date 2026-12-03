@@ -493,6 +493,8 @@ export interface CommandMark {
 export interface SessionOptions {
   answer?: AnswerInput & {
     permissionProfile?: string;
+    /** Codex only: the owner's control directory, which the answer's profile denies so saved command grants stay sandboxed. */
+    controlDirectory?: string;
   };
   familiarBinding?: ControlBinding;
   commandPrefixes?: CommandPrefixes;

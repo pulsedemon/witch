@@ -181,12 +181,14 @@ export function frameWriter(
 export async function controlledFixture(
   mode = 'brews',
   commandPrefixes?: CommandPrefixes,
+  familiarBinding?: ControlBinding,
 ) {
   const events: AgentEvent[] = [];
 
   const context = await fixture((event) => events.push(event), {
     mode,
     commandPrefixes,
+    familiarBinding,
   });
 
   const { session, cwd } = context;
