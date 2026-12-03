@@ -419,7 +419,7 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     rule,
-    /Finish any permitted usage rerouting within the round\. If the frozen draft's return round still falls short of completion, stop and present the draft as incompletely reviewed with its unapplied corrections\. Otherwise run another round only when the completion rule still requires one and no failure below ends the review\./,
+    /Finish any permitted usage rerouting within the round\. If the frozen draft's return round still falls short of completion, stop and present the draft as incompletely reviewed with its unapplied corrections\. Unless a failure below ends the review, run another round when the completion rule requires one or, before the draft freezes, when an applicable review rule requires one\./,
   );
 
   assert.match(
