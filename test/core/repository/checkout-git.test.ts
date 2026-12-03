@@ -77,6 +77,7 @@ test('fastForward refuses a base committed ahead during its ancestry read', asyn
 
   const result = await withGit(
     root,
+    ['merge-base'],
     `if (args[0] === 'merge-base' && !existsSync(${JSON.stringify(marker)})) {
   writeFileSync(${JSON.stringify(marker)}, '');
   if (run([...${JSON.stringify(identity)}, 'merge', '--ff-only', ${JSON.stringify(target)}], 'ignore').status) process.exit(1);

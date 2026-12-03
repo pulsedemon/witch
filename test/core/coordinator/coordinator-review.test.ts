@@ -806,6 +806,7 @@ for (const lookup of ['origin', 'blob'] as const) {
 
     await withGit(
       probe,
+      ['remote', 'show'],
       `if (args.join(' ') === 'remote get-url origin' && ${lookup === 'blob'}) {
   console.log('https://github.com/owner/repo.git');
   return;

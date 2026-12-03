@@ -486,6 +486,7 @@ test('a bisect that a worktree starts from the merged branch right before the de
 
   const result = await withGit(
     root,
+    ['for-each-ref'],
     `
 if (args[0] === 'for-each-ref' && args[1] === '--format=%(refname)%09%(worktreepath)') {
   for (const command of [['worktree', 'add', ${JSON.stringify(holder)}, 'feat/x'], ['-C', ${JSON.stringify(holder)}, 'bisect', 'start', 'feat/x', ${JSON.stringify(base)}]]) {
@@ -520,8 +521,11 @@ test('a failed deletion off the merged branch says the branch stays, and leaves 
   await git(checkout, 'switch', '-c', 'feat/y', 'main');
 
   await assert.rejects(
-    withGit(root, failing(`update-ref -d refs/heads/feat/x ${tip}`), () =>
-      cleanUpMerge(checkout, pullRequest(tip), idle),
+    withGit(
+      root,
+      ['update-ref'],
+      failing(`update-ref -d refs/heads/feat/x ${tip}`),
+      () => cleanUpMerge(checkout, pullRequest(tip), idle),
     ),
     {
       message: `#7 merged: left feat/y checked out, but feat/x wasn't deleted: Command failed: git update-ref -d refs/heads/feat/x ${tip}\nfatal: injected\n`,
@@ -545,6 +549,7 @@ test('a run resumed after the deletion that then fails says the branch was delet
   await assert.rejects(
     withGit(
       root,
+      ['status'],
       failing(
         '-c core.fsmonitor=false --no-optional-locks status --porcelain=v2 --branch',
       ),
@@ -568,8 +573,11 @@ test("a base that can't be read after the fast-forward says what the cleanup did
   await git(checkout, 'branch', '-D', 'feat/x');
 
   await assert.rejects(
-    withGit(root, failing('rev-parse --verify --quiet refs/heads/main'), () =>
-      cleanUpMerge(checkout, pullRequest(tip), idle),
+    withGit(
+      root,
+      ['rev-parse'],
+      failing('rev-parse --verify --quiet refs/heads/main'),
+      () => cleanUpMerge(checkout, pullRequest(tip), idle),
     ),
     {
       message:
@@ -589,8 +597,11 @@ test("a branch config that can't be read after the deletion says the branch was 
   await git(checkout, 'switch', 'main');
 
   await assert.rejects(
-    withGit(root, failing('config --get-regexp ^branch\\.feat/x\\.'), () =>
-      cleanUpMerge(checkout, pullRequest(tip), idle),
+    withGit(
+      root,
+      ['config'],
+      failing('config --get-regexp ^branch\\.feat/x\\.'),
+      () => cleanUpMerge(checkout, pullRequest(tip), idle),
     ),
     {
       message:
@@ -855,6 +866,7 @@ for (const back of [false, true])
 
     const cleanup = withGit(
       root,
+      ['rev-parse'],
       `
 if (args[0] === 'rev-parse' && args.at(-1).includes('@{upstream}')) {
   if (run(['switch', 'feat/y'], 'pipe').status) process.exit(1);
