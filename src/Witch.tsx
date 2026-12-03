@@ -126,6 +126,16 @@ export async function runWitch(
     resume,
   });
 
+  // outside scratch, which agents can write: a symlink planted there would redirect Witch's own writes
+  const changes = new WorkTreeChanges(
+    instanceDirectory(join(store.root, 'changes')),
+  );
+
+  // outside scratch for the same reason; kept across `/restart`, since a saved review notice names its reports
+  const staging = instanceDirectory(join(store.root, 'staging'), {
+    keep: scratchResume !== undefined,
+  });
+
   process.env.TMPDIR = scratch.directory;
   const memory = new Memory(memoryRepository(store.root));
 
@@ -141,16 +151,6 @@ export async function runWitch(
   );
 
   const registrations = await installedAgents();
-
-  // outside scratch, which agents can write: a symlink planted there would redirect Witch's own writes
-  const changes = new WorkTreeChanges(
-    instanceDirectory(join(store.root, 'changes')),
-  );
-
-  // outside scratch for the same reason; kept across `/restart`, since a saved review notice names its reports
-  const staging = instanceDirectory(join(store.root, 'staging'), {
-    keep: scratchResume !== undefined,
-  });
 
   const coordinator = new Coordinator(
     store,
