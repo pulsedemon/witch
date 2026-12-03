@@ -92,3 +92,44 @@ test('a withdrawn input never reaches the consumer and leaves flush free', async
   await reader;
   assert.deepEqual(consumed, [1]);
 });
+
+test('withdrawing the newest input leaves flush waiting for earlier input', async () => {
+  const queue = new InputQueue<number>();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+
+  const reader = (async () => {
+    for await (const value of queue) {
+      if (value !== 1) continue;
+
+      entered.resolve();
+      await release.promise;
+    }
+  })();
+
+  try {
+    queue.push(1);
+    await entered.promise;
+    queue.push(2);
+
+    assert.equal(
+      queue.withdraw((value) => value === 2),
+      true,
+    );
+
+    let flushed = false;
+
+    const drained = queue.flush().then(() => {
+      flushed = true;
+    });
+
+    await setImmediate();
+    assert.equal(flushed, false);
+    release.resolve();
+    await within(drained, 1000, 'flush after the first input');
+  } finally {
+    release.resolve();
+    queue.close();
+    await reader;
+  }
+});

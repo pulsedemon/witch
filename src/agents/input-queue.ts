@@ -8,7 +8,8 @@ export class InputQueue<T> implements AsyncIterable<T> {
     if (this.ended) throw new Error('Agent input is closed');
 
     const consumed = Promise.withResolvers<void>();
-    this.flushed = consumed.promise;
+    // chained, so withdrawing this input can't release a flush before earlier input is processed
+    this.flushed = Promise.all([this.flushed, consumed.promise]).then(() => {});
     this.items.push({ value: item, consumed: consumed.resolve });
     this.waiting.resolve();
   }
