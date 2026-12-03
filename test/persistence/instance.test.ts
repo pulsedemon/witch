@@ -46,7 +46,15 @@ test("an instance directory goes when its process exits, read-only contents incl
       'open(my $d, "<", $ARGV[0]) or die $!; exit 0 if flock($d, ($ARGV[1] eq "shared" ? LOCK_SH : LOCK_EX) | LOCK_NB); exit($!{EWOULDBLOCK} ? 1 : 2)',
       parent, mode]).status;
 
+    const open = fs.promises.open.bind(fs.promises);
     const list = fs.readdirSync;
+    fs.promises.open = async () => { throw new Error('lock unavailable'); };
+    fs.readdirSync = () => assert.fail('sweep ran before acquisition');
+    syncBuiltinESMExports();
+    await assert.rejects(instanceDirectory(parent), /lock unavailable/);
+    assert.ok(existsSync(stale));
+    fs.promises.open = open;
+
     fs.readdirSync = () => { throw new Error('listing failed'); };
     syncBuiltinESMExports();
     await assert.rejects(instanceDirectory(parent), /listing failed/);
@@ -54,7 +62,6 @@ test("an instance directory goes when its process exits, read-only contents incl
     fs.readdirSync = list;
 
     const observed = [];
-    const open = fs.promises.open.bind(fs.promises);
     let owner;
     fs.promises.open = async (path, ...args) => {
       const handle = await open(path, ...args);
