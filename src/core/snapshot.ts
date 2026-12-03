@@ -54,7 +54,7 @@ export interface Snapshot {
   openedAt?: number;
   /** a live completion signal; reopening never announces a stored result. */
   completedTurn?: string;
-  /** a live completion signal for a run the native agent started on its own that ended with no brew running. */
+  /** a live completion signal for a run the native agent started on its own; `SessionLink` decides which runs earn one. */
   completedRun?: string;
   /** the native agent reports it runs, as Claude Code does on its own when a brew ends. */
   nativeRunning?: boolean;

@@ -63,7 +63,7 @@ interface LinkHost {
   runEnded(run: 'completed' | 'unfinished'): void;
 
   /** whether the user asked, by Escape, a cancelled request or a pause, to stop work while the current or last native run ran, whether or not the stop reached it. */
-  runStopped(): boolean;
+  stopAsked(): boolean;
 
   /** a Witch turn other than a peer answer is admitted, including its setup before any activity opens. */
   turnOpen(): boolean;
@@ -319,7 +319,7 @@ export class SessionLink {
 
             this.host.runEnded(event.run);
 
-            if (eligible && !this.host.runStopped())
+            if (eligible && !this.host.stopAsked())
               this.host.publish({ completedRun: randomUUID() });
           }
 

@@ -261,7 +261,7 @@ export class Coordinator {
           this.delivery.drainAfter();
         },
         runEnded: (run) => this.runEnded(run),
-        runStopped: () => this.stoppedStart === this.nativeStarts,
+        stopAsked: () => this.stoppedStart === this.nativeStarts,
         turnOpen: () => this.turns.turnOpen,
         publish: (update) => this.publish(update),
         display: (update) => this.display(update),
