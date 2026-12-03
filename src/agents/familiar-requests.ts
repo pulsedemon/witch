@@ -11,8 +11,8 @@ import {
 } from '../core/review/review-files.js';
 import type { ReviewReceiptFile } from '../core/review/review-files.js';
 import { errorMessage } from '../errors.js';
-import { inspectFamiliarProcesses, stopOrphan } from './familiar-process.js';
-import type { FamiliarProcesses } from './familiar-process.js';
+import { inspectFamiliarProcesses } from './familiar-process.js';
+import type { FamiliarCleanup, FamiliarProcesses } from './familiar-process.js';
 import {
   beforeDeadline,
   NativeStopTimeout,
@@ -162,18 +162,15 @@ export class FamiliarRun {
     child: number;
     result?: { processes: FamiliarProcesses } | { error: string };
   };
-  private accepted?: FamiliarProcesses;
+  private accepted = false;
 
-  /**
-   * `processes` lets a Claude wrapper report its native child: the session's familiar prefix and whether it is closing. a
-   * relayed run gets none, since its launch prefix belongs to the familiar that relays it.
-   */
+  /** `processes` lets a Claude wrapper report its native child: the session's familiar prefix and the cleanup that watches it. */
   constructor(
     action: Extract<FamiliarAction, { kind: 'familiar-register' }>,
     private readonly emit: (event: AgentEvent) => void,
     parent?: string,
     readonly reviewScope?: ReviewScope,
-    private readonly processes?: { prefix: string; closing: () => boolean },
+    private readonly processes?: { prefix: string; cleanup: FamiliarCleanup },
   ) {
     this.planReview = action.planReview === true;
 
@@ -371,25 +368,6 @@ export class FamiliarRun {
     this.emit({ type: 'subagent', subagent: this.subagent });
   }
 
-  /**
-   * the carrying command's settlement, which each adapter reports once per command. a wrapper still running keeps its own
-   * cleanup, so Witch stops the accepted child only when the wrapper is gone.
-   */
-  carrierCompleted(): void {
-    const { accepted, processes } = this;
-
-    if (!accepted || !processes || processes.closing()) return;
-
-    void stopOrphan(accepted, processes.closing).then((reason) => {
-      if (reason === undefined || processes.closing()) return;
-
-      this.emit({
-        type: 'notice',
-        text: `Witch could not confirm cleanup of ${this.subagent.name}: ${reason}`,
-      });
-    });
-  }
-
   private reportProcesses(
     action: Extract<FamiliarAction, { kind: 'familiar-process' }>,
   ): FamiliarOutcome {
@@ -423,7 +401,14 @@ export class FamiliarRun {
 
     if ('error' in inspection.result) throw new Error(inspection.result.error);
 
-    this.accepted ??= inspection.result.processes;
+    if (!this.accepted) {
+      this.accepted = true;
+
+      this.processes!.cleanup.watch(
+        this.subagent.name,
+        inspection.result.processes,
+      );
+    }
 
     return { kind: 'familiar-updated' };
   }

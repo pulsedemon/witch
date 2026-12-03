@@ -10,6 +10,7 @@ import {
   respondFamiliar,
   scanMarkers,
 } from '../familiar-report.js';
+import type { FamiliarCleanup } from '../familiar-process.js';
 import { FamiliarRun } from '../familiar-requests.js';
 import type {
   FamiliarAction,
@@ -75,26 +76,22 @@ export class CodexCommands {
   private finalizing?: ReturnType<typeof pendingFamiliarVerifications>;
   private readonly binding: ControlBinding | undefined;
   private readonly prefix: string | undefined;
-  /** whether the adapter or the session's owner is closing, or the app-server has exited with output still draining. */
-  private readonly sessionClosing: () => boolean;
+  private readonly cleanup: FamiliarCleanup | undefined;
 
   constructor(
     private readonly rpc: JsonRpc,
     options: Pick<
       SessionOptions,
-      'familiarBinding' | 'commandPrefixes' | 'closing'
+      'familiarBinding' | 'commandPrefixes' | 'familiarCleanup'
     >,
     private readonly mainThread: () => string,
     private readonly knownThread: (thread: string) => boolean,
     private readonly interrupted: (thread: string, turn: string) => boolean,
     private readonly emit: (event: AgentEvent) => void,
-    adapterClosing: () => boolean,
   ) {
     this.binding = options.familiarBinding;
     this.prefix = options.commandPrefixes?.familiar;
-
-    this.sessionClosing = () =>
-      adapterClosing() || rpc.exited || !!options.closing?.();
+    this.cleanup = options.familiarCleanup;
   }
 
   receive(message: Notification): void {
@@ -212,8 +209,6 @@ export class CodexCommands {
       entry.exited = typeof item.exitCode === 'number' && item.exitCode >= 0;
 
       if (!entry.exited) void this.collect(entry);
-
-      for (const familiar of familiars) familiar.carrierCompleted();
     } else {
       if (entry.command)
         this.emit({
@@ -269,7 +264,7 @@ export class CodexCommands {
     if (!found) return { kind: 'familiar-pending' };
 
     const { entry, slot } = found;
-    const { prefix } = this;
+    const { prefix, cleanup } = this;
 
     return admitFamiliar(
       slot,
@@ -295,13 +290,7 @@ export class CodexCommands {
           this.emit,
           entry.threadId === this.mainThread() ? undefined : entry.threadId,
           scope,
-          prefix && !slot.relayed
-            ? {
-                prefix,
-                closing: () =>
-                  this.closing || this.stopped || this.sessionClosing(),
-              }
-            : undefined,
+          prefix && cleanup ? { prefix, cleanup } : undefined,
         );
       },
       (run) => {

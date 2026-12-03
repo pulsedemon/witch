@@ -264,7 +264,6 @@ export class Coordinator {
         workspace: () => this.workspace!,
         snapshot: () => this.snapshot,
         cancelled: () => this.cancelled,
-        closed: () => this.closed,
         exhausted: (session, limit) => {
           if (this.delivery.automaticHeld || this.pauses.held || this.closed)
             return;
@@ -524,6 +523,7 @@ export class Coordinator {
       return scope;
     } finally {
       this.opening = false;
+      this.link.postCleanups();
     }
   }
 
@@ -1079,6 +1079,7 @@ export class Coordinator {
         try {
           await this.coordination?.close(options);
         } finally {
+          await this.link.familiarCleanup.join();
           await this.files?.close();
         }
       }

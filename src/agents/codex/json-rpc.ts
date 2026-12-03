@@ -83,11 +83,6 @@ export class JsonRpc {
     });
   }
 
-  /** true once the app-server process has exited, while its buffered output can still be draining. */
-  get exited(): boolean {
-    return this.child.exited;
-  }
-
   /**
    * `accept` reads the reply as its line arrives, before later lines in the same chunk.
    * after `deadline`, the request fails and a strict connection treats a late reply as a protocol error.

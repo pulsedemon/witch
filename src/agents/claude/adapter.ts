@@ -362,8 +362,7 @@ class ClaudeSession implements AgentSession {
       options.onEvent,
       {
         prefix: options.commandPrefixes?.familiar,
-        closing: () =>
-          this.closed || !!this.child?.exited || !!options.closing?.(),
+        cleanup: options.familiarCleanup,
       },
     );
 
