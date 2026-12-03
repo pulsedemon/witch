@@ -358,7 +358,8 @@ export interface AnswerInput {
   requestFile: string;
 }
 
-export type TurnPurpose = 'user' | 'peer-answer' | 'pr-review' | 'pr-repair';
+export type TurnPurpose =
+  'user' | 'peer-answer' | 'pr-review' | 'pr-repair' | 'pr-merge';
 
 export interface SendOptions {
   skill?: SkillCall;
