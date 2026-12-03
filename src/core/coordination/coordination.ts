@@ -9,7 +9,7 @@ import {
   CoordinationStore,
   checkDeadline,
   DeadlineExpired,
-  killedProbe,
+  probeFailure,
   transactionBudget,
 } from '../../persistence/coordination.js';
 import type { Ledger, Verify } from '../../persistence/coordination.js';
@@ -1422,14 +1422,7 @@ export class SessionCoordination {
 
   async routingDemand(deadline: number): Promise<Demand> {
     const active = this.admit();
-
-    const discovery = await this.discover(++this.revision, deadline).catch(
-      (error: unknown) => {
-        if (killedProbe(error)) checkDeadline(deadline);
-
-        throw error;
-      },
-    );
+    const discovery = await this.discover(++this.revision, deadline);
 
     if (this.admit() !== active)
       throw new Error(
@@ -1450,7 +1443,9 @@ export class SessionCoordination {
       revision,
       held,
       deadline,
-    );
+    ).catch((error: unknown) => {
+      throw probeFailure(error, deadline);
+    });
   }
 
   private recover(source: FailureSource): void {
