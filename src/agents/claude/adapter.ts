@@ -675,9 +675,6 @@ class ClaudeSession implements AgentSession {
       !this.nativeRunning ||
       !this.messageLifecycle ||
       !this.sessionLifecycle ||
-      this.compacting ||
-      this.answers.busy ||
-      this.options.answer ||
       this.userShell.running ||
       this.userShell.unread
     )
@@ -1210,8 +1207,7 @@ class ClaudeSession implements AgentSession {
 
     if (run) this.noTurnRun = undefined;
 
-    if (running && !this.nativeRunning) this.runInputs.started();
-    else if (!running && this.nativeRunning) this.runInputs.idle();
+    if (!running && this.nativeRunning) this.runInputs.idle();
 
     this.nativeRunning = running;
 
@@ -1260,6 +1256,8 @@ class ClaudeSession implements AgentSession {
 
     const success = result.status === 'completed';
     const uuids = resultInputs(message);
+    // the exhausted event's listener can open a turn the rejection doesn't belong to
+    const turn = this.turn;
 
     const correlated = uuids.some(
       (uuid) => uuid !== undefined && this.turn?.inputs.has(uuid),
@@ -1274,8 +1272,7 @@ class ClaudeSession implements AgentSession {
       this.runInputs.resulted(uuids, success, exhausted);
 
       if (success) this.rateLimit.clear();
-      else if (exhausted && this.turn)
-        void this.recoverBackgroundInput(this.turn);
+      else if (exhausted && turn) void this.recoverBackgroundInput(turn);
 
       return;
     }
@@ -1294,10 +1291,10 @@ class ClaudeSession implements AgentSession {
   private confirmBackgroundExhaustion(): boolean {
     const run = this.backgroundRun;
 
-    // the user's own prompt in the run gets the detection an ordinary user turn gets
+    // the user's own prompt in a run with no turn open gets the detection an ordinary user turn gets
     if (
       !run ||
-      !(run.eligible || this.runInputs.steered) ||
+      !(run.eligible || (!this.turn && this.runInputs.steered)) ||
       run.exhausted ||
       this.closed
     )

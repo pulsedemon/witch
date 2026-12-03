@@ -83,7 +83,7 @@ test('input pushed into a run Claude Code started on its own is answered by the 
   }
 });
 
-test('a prompt shaped like a slash command joins the run as text', async () => {
+test('a prompt shaped like a slash command goes to Claude Code marked as composed text', async () => {
   const f = await running();
 
   try {
@@ -149,6 +149,19 @@ test('input is refused outside a run Claude Code started on its own', async () =
   }
 });
 
+test("input is refused while the user's `!` command runs and while its output is unread", async () => {
+  const f = await running();
+
+  try {
+    const shell = f.session.shell('printf done');
+    assert.equal(f.session.steerRun!('during the command'), undefined);
+    assert.equal((await within(shell, 2000, 'command')).status, 'completed');
+    assert.equal(f.session.steerRun!('before its output is read'), undefined);
+  } finally {
+    await f.session.close();
+  }
+});
+
 test('turn steering still refuses input while Claude Code runs on its own', async () => {
   const f = await running();
 
@@ -178,12 +191,15 @@ test('a failed result answers the input as failed and ends the run unfinished', 
 });
 
 for (const acknowledgement of ['cancelled', 'discarded', 'refused'])
-  test(`input Claude Code ${acknowledgement} is taken back`, async () => {
+  test(`input Claude Code ${acknowledgement} is taken back once no result names it by idle`, async () => {
     const f = await running();
 
     try {
       const { outcome, uuid } = await f.push('Never mind.');
+      const isSettled = settled(outcome);
       await f.emit(lifecycle(uuid, 'queued'), lifecycle(uuid, acknowledgement));
+      assert.equal(isSettled(), false);
+      await f.emit(state('idle'));
 
       assert.deepEqual(await within(outcome, 2000, 'outcome'), {
         outcome: 'taken-back',
@@ -192,6 +208,29 @@ for (const acknowledgement of ['cancelled', 'discarded', 'refused'])
       await f.session.close();
     }
   });
+
+test('input Claude Code cancels is answered by a failed result that names it', async () => {
+  const f = await running();
+
+  try {
+    const { outcome, uuid } = await f.push('Folded in.');
+
+    // as Claude Code reports input a turn took in when the turn hits a hard failure
+    await f.emit(
+      lifecycle(uuid, 'queued'),
+      lifecycle(uuid, 'cancelled'),
+      failed([uuid]),
+      state('idle'),
+    );
+
+    assert.deepEqual(await within(outcome, 2000, 'outcome'), {
+      outcome: 'answered',
+      status: 'failed',
+    });
+  } finally {
+    await f.session.close();
+  }
+});
 
 test('a close takes back input Claude Code has not taken and leaves input it took unconfirmed', async () => {
   const f = await running();
@@ -235,6 +274,8 @@ test('an error ending the cycle leaves started input unconfirmed and queued inpu
       lifecycle(started.uuid, 'started'),
       lifecycle(queued.uuid, 'queued'),
       failed(),
+      // a later success in the same cycle doesn't make the started input answered
+      result('Later.'),
       state('idle'),
     );
 
@@ -260,23 +301,22 @@ test('an error ending the cycle leaves started input unconfirmed and queued inpu
   }
 });
 
-test('input acknowledged complete but missing from a capped result resolves at idle', async () => {
+test('input acknowledged complete but missing from a capped result resolves with that result', async () => {
   const f = await running();
 
   try {
     const named = await f.push('Named.');
     const omitted = await f.push('Omitted.', { contextOnly: true });
-    const omittedSettled = settled(omitted.outcome);
 
     await f.emit(
       lifecycle(named.uuid, 'started'),
       lifecycle(omitted.uuid, 'started'),
       lifecycle(omitted.uuid, 'completed'),
       result('Both done.', [named.uuid]),
+      // a later failure before idle belongs to a later turn
+      failed(),
+      state('idle'),
     );
-
-    assert.equal(omittedSettled(), false);
-    await f.emit(state('idle'));
 
     assert.deepEqual(await within(omitted.outcome, 2000, 'omitted'), {
       outcome: 'answered',
@@ -414,6 +454,75 @@ test('the settled listener fires once the last workflow ends after idle', async 
     stop();
     await f.emit(state('running'), workflow('third'), done('third'));
     assert.equal(settledCount, 1);
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('a rejection while a turn is open neither confirms exhaustion for the input nor interrupts the turn', async () => {
+  const f = await background();
+
+  try {
+    await f.emit(state('idle'));
+    await within(f.turn, 2000, 'first turn');
+
+    const automatic = f.session.send('Review feedback.', {
+      purpose: 'pr-review',
+    });
+
+    await until('automatic input', async () => (await f.inputs()).length === 2);
+    const uuid = (await f.inputs())[1]!.uuid!;
+    await f.emit(result('Reviewed.', [uuid]), state('idle'));
+    await within(automatic, 2000, 'automatic turn');
+    await f.emit(state('running'));
+    const steered = f.session.steerRun!('Keep going.')!;
+    const isSettled = settled(steered);
+    void f.session.send('Next.', { purpose: 'pr-review' });
+    await until('next input', async () => (await f.inputs()).length === 4);
+    await f.emit(rejection, failed());
+    assert.equal(f.events.filter((e) => e.type === 'exhausted').length, 0);
+    assert.equal(isSettled(), false);
+    assert.equal(f.session.closed, false);
+    assert.equal(existsSync(join(f.cwd, 'interrupts.log')), false);
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('a settled listener that registers itself again runs once per settlement', async () => {
+  const f = await running();
+  let calls = 0;
+
+  const listen = () => {
+    const stop = f.session.onBackgroundSettled!(() => {
+      calls++;
+      stop();
+      listen();
+    });
+  };
+
+  listen();
+
+  try {
+    await f.emit(
+      {
+        type: 'system',
+        subtype: 'task_started',
+        task_id: 'workflow',
+        description: 'workflow',
+        task_type: 'local_workflow',
+      },
+      {
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'workflow',
+        status: 'completed',
+        output_file: '',
+        summary: 'done',
+      },
+    );
+
+    assert.equal(calls, 1);
   } finally {
     await f.session.close();
   }

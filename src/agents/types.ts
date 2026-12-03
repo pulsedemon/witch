@@ -459,13 +459,14 @@ export interface AgentSession {
 
   /**
    * pushes input into a run the native agent started on its own, with no turn open; undefined refuses. the promise
-   * resolves once: `answered` when a result names the input, or when the agent acknowledged completing it and its
-   * cycle's result succeeded; `taken-back` when the agent cancelled, discarded or refused it, or Witch withdrew it
-   * before the agent took it; and `unconfirmed` when the agent took it but can't be shown to have answered, as when
-   * its cycle ends with an error that doesn't name it or the session closes first. an input the agent has only queued
-   * stays unresolved across an idle. while any input without `contextOnly` is unresolved, a usage rejection in the
-   * run confirms exhaustion whatever the previous turn was, and the confirmation withdraws inputs the agent hasn't
-   * taken; a rejection's result that names an input answers it with `exhausted`.
+   * resolves once: `answered` when a result names the input, or when the agent acknowledged completing it and the
+   * result that follows succeeded; `taken-back` when the agent cancelled, discarded or refused it and no result named
+   * it by the cycle's idle, or Witch withdrew it before the agent took it; and `unconfirmed` when the agent took it but
+   * can't be shown to have answered, as when a failed result follows its start without naming it or the session
+   * closes first. an input the agent has only queued stays unresolved across an idle. while any input without
+   * `contextOnly` is unresolved and no turn is open, a usage rejection in the run confirms exhaustion whatever the
+   * previous turn was, and the confirmation withdraws inputs the agent hasn't taken; a rejection's result that names
+   * an input answers it with `exhausted`.
    */
   steerRun?(
     prompt: string,

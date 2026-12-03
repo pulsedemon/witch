@@ -5,14 +5,11 @@ export class RunInputs {
   private readonly inputs = new Map<
     string,
     {
-      acknowledged?: 'started' | 'completed';
+      acknowledged?: 'started' | 'completed' | 'cancelled';
       contextOnly?: true;
       resolve(outcome: RunInputOutcome): void;
     }
   >();
-
-  /** whether the native cycle's last result failed, undefined before it has one. */
-  private cycleFailed?: boolean;
 
   /** `withdraw` removes the input from Witch's queue, false once Claude Code has taken it. */
   constructor(private readonly withdraw: (uuid: string) => boolean) {}
@@ -34,13 +31,9 @@ export class RunInputs {
 
     if (!input || state === 'queued') return;
 
-    if (state === 'started' || state === 'completed')
-      input.acknowledged = state;
-    else this.resolve(uuid, { outcome: 'taken-back' });
-  }
-
-  started(): void {
-    this.cycleFailed = undefined;
+    // Claude Code cancels input a failing turn took in before the result that can still name it
+    input.acknowledged =
+      state === 'started' || state === 'completed' ? state : 'cancelled';
   }
 
   resulted(
@@ -48,8 +41,6 @@ export class RunInputs {
     success: boolean,
     exhausted: boolean,
   ): void {
-    this.cycleFailed = !success;
-
     for (const uuid of uuids)
       if (uuid !== undefined && this.inputs.has(uuid))
         this.resolve(uuid, {
@@ -58,20 +49,27 @@ export class RunInputs {
           ...(exhausted && { exhausted: true }),
         });
 
+    // a turn's result follows its inputs' completion and can leave them off its capped uuid list
+    for (const [uuid, { acknowledged }] of this.inputs)
+      if (
+        acknowledged === 'completed' ||
+        (acknowledged === 'started' && !success)
+      )
+        this.resolve(
+          uuid,
+          success
+            ? { outcome: 'answered', status: 'completed' }
+            : { outcome: 'unconfirmed' },
+        );
+
     if (exhausted) this.takeBack();
   }
 
-  /** resolves started input the cycle's result didn't name; a result's uuid list is capped, and only queued input runs later. */
+  /** input Claude Code cancelled that no result named by its idle wasn't answered. */
   idle(): void {
-    const failed = this.cycleFailed;
-
-    if (failed === undefined) return;
-
     for (const [uuid, { acknowledged }] of this.inputs)
-      if (failed && acknowledged)
-        this.resolve(uuid, { outcome: 'unconfirmed' });
-      else if (acknowledged === 'completed')
-        this.resolve(uuid, { outcome: 'answered', status: 'completed' });
+      if (acknowledged === 'cancelled')
+        this.resolve(uuid, { outcome: 'taken-back' });
   }
 
   /** takes back input Claude Code hasn't taken from the queue; it may already act on the rest. */

@@ -67,7 +67,8 @@ export class ClaudeProjection {
     if (this.held && !this.holding) {
       this.held = false;
 
-      for (const listener of this.settledListeners) listener();
+      // a listener can re-register itself, which a live set would visit again
+      for (const listener of [...this.settledListeners]) listener();
     }
 
     this.settledHolder();
