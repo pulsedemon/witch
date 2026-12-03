@@ -227,6 +227,8 @@ function client(pr: PullRequest, cwd: string, signal: AbortSignal, run: Run) {
   return { api, graphql, owner, name, number };
 }
 
+const readAttempts = 3;
+
 /** every connection must finish before a snapshot can replace the previous one. */
 export async function readGitHubReviews(
   pr: PullRequest,
@@ -234,8 +236,27 @@ export async function readGitHubReviews(
   signal: AbortSignal,
   run: Run = runCommand,
 ): Promise<GitHubReviews> {
-  const { api, graphql, owner, name, number } = client(pr, cwd, signal, run);
+  const github = client(pr, cwd, signal, run);
 
+  for (let attempt = 0; attempt < readAttempts; attempt++) {
+    const reviews = await collect(github);
+
+    if (reviews) return reviews;
+  }
+
+  throw new Error(
+    'The pull request changed while its reviews were being read.',
+  );
+}
+
+/** returns nothing when the pull request moved during collection, since its connections may mix revisions. */
+async function collect({
+  api,
+  graphql,
+  owner,
+  name,
+  number,
+}: ReturnType<typeof client>): Promise<GitHubReviews | undefined> {
   const data = await graphql(
     `query($owner:String!,$name:String!,$number:Int!) {
     viewer { login }
@@ -386,11 +407,11 @@ export async function readGitHubReviews(
   if (
     current.headRefOid !== found.headRefOid ||
     current.state !== found.state ||
-    current.headRefName !== found.headRefName
+    current.headRefName !== found.headRefName ||
+    current.baseRefName !== found.baseRefName ||
+    current.isDraft !== found.isDraft
   )
-    throw new Error(
-      'The pull request changed while its reviews were being read.',
-    );
+    return;
 
   const checks = z
     .array(z.object({ check_runs: z.array(check) }))

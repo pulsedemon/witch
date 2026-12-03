@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict';
 import { test, vi } from 'vitest';
 import { FeedbackWatch } from '../../../src/core/review/feedback-watch.js';
+import { readGitHubReviews } from '../../../src/core/review/github-reviews.js';
 import type { GitHubReviews } from '../../../src/core/review/github-reviews.js';
-import { reviewSource } from '../../fixtures/github-reviews.js';
+import {
+  reviewSource,
+  scriptedMetadata,
+  scriptedPr,
+  scriptedReviews,
+} from '../../fixtures/github-reviews.js';
 
 test('polling speeds up for requests and outstanding feedback, then returns to quiet reads', async (t) => {
   vi.useFakeTimers();
@@ -260,4 +266,46 @@ test('repeated read errors do not erase published work or repeat the notice', as
   await vi.advanceTimersByTimeAsync(30_000);
   assert.deepEqual(publications, ['thread-1', 'thread-1']);
   assert.equal(notices.length, 2);
+});
+
+test('a push during a read publishes the new head instead of a notice', async (t) => {
+  const github = scriptedReviews();
+  github.final({ ...scriptedMetadata, headRefOid: 'pushed-head' });
+
+  github.onRoot((attempt) => {
+    if (attempt !== 2) return;
+
+    github.first.headRefOid = 'pushed-head';
+
+    github.checks([
+      {
+        check_runs: [
+          {
+            id: 9,
+            name: 'copilot-pull-request-reviewer',
+            status: 'completed',
+            conclusion: 'success',
+            head_sha: 'pushed-head',
+          },
+        ],
+      },
+    ]);
+  });
+
+  const outcome = Promise.withResolvers<string>();
+
+  const watch = new FeedbackWatch(
+    '/checkout',
+    async (source) => {
+      outcome.resolve(`published ${source.pullRequest.commit}`);
+
+      return false;
+    },
+    (text) => outcome.resolve(text),
+    (pr, cwd, signal) => readGitHubReviews(pr, cwd, signal, github.run),
+  );
+
+  t.onTestFinished(() => watch.close());
+  watch.update(scriptedPr);
+  assert.equal(await outcome.promise, 'published pushed-head');
 });

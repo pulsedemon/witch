@@ -2,188 +2,22 @@ import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import {
   isCopilot,
-  readGitHubReviews,
   reviewCommitPushed,
 } from '../../../src/core/review/github-reviews.js';
 import type { Run } from '../../../src/core/repository/repository.js';
-import type { PullRequest } from '../../../src/core/repository/pull-requests.js';
-
-const pr: PullRequest = {
-  number: 12,
-  url: 'https://github.com/team/project/pull/12',
-  state: 'OPEN',
-  branch: 'feat/reviews',
-  commit: 'old-head',
-  base: 'main',
-};
-
-const bot = { __typename: 'Bot', login: 'copilot-pull-request-reviewer' };
-
-const page = (nodes: unknown[], cursor: string | null = null) => ({
-  nodes,
-  pageInfo: { hasNextPage: cursor !== null, endCursor: cursor },
-});
-
-const comment = (id: string, state = 'SUBMITTED') => ({
-  id,
-  body: `finding ${id}`,
-  url: `${pr.url}#discussion_${id}`,
-  author: bot,
-  authorAssociation: 'NONE',
-  createdAt: '2026-10-30T23:00:00Z',
-  updatedAt: '2026-10-30T23:00:00Z',
-  state,
-  pullRequestReview: { id: 'review-1' },
-});
-
-const review = (id: string) => ({
-  id,
-  body: `summary ${id}`,
-  url: `${pr.url}#${id}`,
-  author: bot,
-  authorAssociation: 'NONE',
-  state: 'COMMENTED',
-  submittedAt: '2026-10-30T23:00:01Z',
-  commit: { oid: 'fresh-head' },
-});
-
-const thread = (id: string, comments = page([comment(`comment-${id}`)])) => ({
-  id,
-  isResolved: false,
-  isOutdated: true,
-  path: 'src/example.ts',
-  line: null,
-  comments,
-});
-
-const metadata = {
-  id: 'pr-id',
-  number: 12,
-  url: pr.url,
-  state: 'OPEN',
-  headRefName: 'feat/reviews',
-  headRefOid: 'fresh-head',
-  baseRefName: 'main',
-  isDraft: false,
-};
-
-function fixture() {
-  const first = {
-    ...metadata,
-    closingIssuesReferences: page([
-      { url: 'https://github.com/team/project/issues/4' },
-    ]),
-    reviewRequests: page([]),
-    reviews: page([review('review-1')]),
-    comments: page([]),
-    reviewThreads: page([thread('thread-1')]),
-  };
-
-  const tails = new Map<string, unknown>();
-  const queries: string[] = [];
-  let final = { ...metadata };
-
-  let checks = [
-    {
-      check_runs: [
-        {
-          id: 7,
-          name: 'copilot-pull-request-reviewer',
-          status: 'completed',
-          conclusion: 'success',
-          head_sha: 'fresh-head',
-        },
-      ],
-    },
-  ];
-
-  const run: Run = async (command, args, options) => {
-    assert.equal(command, 'gh');
-    assert.equal(options.cwd, '/checkout');
-    assert.equal(options.timeout, 30_000);
-    assert.ok(options.signal);
-    assert.deepEqual(args.slice(0, 3), ['api', '--hostname', 'github.com']);
-    let result: unknown;
-
-    if (args.includes('graphql')) {
-      const query = args.find((arg) => arg.startsWith('query='))!;
-      queries.push(query);
-
-      if (query.includes('repository(owner:')) {
-        assert.ok(args.includes('owner=team'));
-        assert.ok(args.includes('name=project'));
-        assert.ok(args.includes('number=12'));
-
-        result = {
-          data: {
-            viewer: { login: 'owner' },
-            repository: { pullRequest: first },
-          },
-        };
-      } else if (args.some((arg) => arg.startsWith('cursor='))) {
-        const id = args.find((arg) => arg.startsWith('id='))!.slice(3);
-        const cursor = args.find((arg) => arg.startsWith('cursor='))!.slice(7);
-        assert.ok(query.includes('after:$cursor'));
-        result = tails.get(`${id}/${cursor}`);
-        assert.ok(result, `unexpected page ${id}/${cursor}`);
-      } else result = { data: { node: final } };
-    } else if (args[3]!.startsWith('repos/team/project/rules/')) {
-      assert.equal(
-        args[3],
-        'repos/team/project/rules/branches/main?per_page=100',
-      );
-
-      assert.deepEqual(args.slice(4), ['--paginate', '--slurp']);
-
-      result = [
-        [
-          { type: 'deletion' },
-          {
-            type: 'copilot_code_review',
-            parameters: {
-              review_on_push: true,
-              review_draft_pull_requests: false,
-            },
-          },
-        ],
-        [
-          {
-            type: 'pull_request',
-            parameters: { required_approving_review_count: 0 },
-          },
-        ],
-      ];
-    } else {
-      assert.equal(
-        args[3],
-        'repos/team/project/commits/fresh-head/check-runs?per_page=100&filter=all',
-      );
-
-      assert.deepEqual(args.slice(4), ['--paginate', '--slurp']);
-      result = checks;
-    }
-
-    return { stdout: JSON.stringify(result) };
-  };
-
-  return {
-    first,
-    tails,
-    queries,
-    run,
-    final(value: typeof final) {
-      final = value;
-    },
-    checks(value: typeof checks) {
-      checks = value;
-    },
-    read: () =>
-      readGitHubReviews(pr, '/checkout', new AbortController().signal, run),
-  };
-}
+import {
+  bot,
+  comment,
+  page,
+  review,
+  scriptedMetadata,
+  scriptedPr,
+  scriptedReviews,
+  thread,
+} from '../../fixtures/github-reviews.js';
 
 test('submitted feedback survives removal of the request and preserves source relationships', async () => {
-  const f = fixture();
+  const f = scriptedReviews();
 
   f.first.reviews.nodes.push({
     ...review('draft'),
@@ -233,7 +67,7 @@ test('submitted feedback survives removal of the request and preserves source re
 });
 
 test('a completed check does not hide a review that arrives on the next read', async () => {
-  const f = fixture();
+  const f = scriptedReviews();
   f.first.reviews = page([]);
   f.first.reviewThreads = page([]);
   const before = await f.read();
@@ -248,7 +82,7 @@ test('a completed check does not hide a review that arrives on the next read', a
 });
 
 test('every root page and nested thread-comment page reaches the snapshot', async () => {
-  const f = fixture();
+  const f = scriptedReviews();
   f.first.closingIssuesReferences.pageInfo = page([], 'issues-next').pageInfo;
   f.first.reviewRequests.pageInfo = page([], 'requests-next').pageInfo;
   f.first.reviews.pageInfo = page([], 'reviews-next').pageInfo;
@@ -324,7 +158,7 @@ test('every root page and nested thread-comment page reaches the snapshot', asyn
 });
 
 test('a failed nested page refuses an incomplete snapshot', async () => {
-  const f = fixture();
+  const f = scriptedReviews();
 
   f.first.reviewThreads = page([
     thread('thread-1', page([comment('first')], 'next')),
@@ -341,7 +175,7 @@ test('a failed nested page refuses an incomplete snapshot', async () => {
 test.each(['null', 'repeat'])(
   'an unfinished cursor cannot masquerade as complete: %s',
   async (kind) => {
-    const f = fixture();
+    const f = scriptedReviews();
 
     f.first.comments.pageInfo = {
       hasNextPage: true,
@@ -356,14 +190,105 @@ test.each(['null', 'repeat'])(
   },
 );
 
-test('a head change during collection rejects mixed-revision feedback', async () => {
-  const f = fixture();
-  f.final({ ...metadata, headRefOid: 'another-head' });
+test('a push during collection is read again from the new head', async () => {
+  const f = scriptedReviews();
+  f.final({ ...scriptedMetadata, headRefOid: 'pushed-head' });
+
+  f.onRoot((attempt) => {
+    if (attempt !== 2) return;
+
+    f.first.headRefOid = 'pushed-head';
+    f.first.reviews = page([review('after-push')]);
+
+    f.checks([
+      {
+        check_runs: [
+          {
+            id: 9,
+            name: 'copilot-pull-request-reviewer',
+            status: 'completed',
+            conclusion: 'success',
+            head_sha: 'pushed-head',
+          },
+        ],
+      },
+    ]);
+  });
+
+  const result = await f.read();
+  assert.equal(result.pullRequest.commit, 'pushed-head');
+
+  assert.deepEqual(
+    result.reviews.map(({ id }) => id),
+    ['after-push'],
+  );
+
+  assert.deepEqual(
+    result.checks.map(({ id }) => id),
+    [9],
+  );
+});
+
+test('a retarget during collection reads the rules of the new base', async () => {
+  const f = scriptedReviews();
+  f.final({ ...scriptedMetadata, baseRefName: 'release' });
+
+  f.onRoot((attempt) => {
+    if (attempt !== 2) return;
+
+    f.first.baseRefName = 'release';
+
+    f.rules([
+      [
+        {
+          type: 'copilot_code_review',
+          parameters: {
+            review_on_push: false,
+            review_draft_pull_requests: true,
+          },
+        },
+      ],
+    ]);
+  });
+
+  const result = await f.read();
+  assert.equal(result.pullRequest.base, 'release');
+
+  assert.deepEqual(result.copilotRules, [
+    { review_on_push: false, review_draft_pull_requests: true },
+  ]);
+});
+
+test('a draft marked ready during collection reads the requests made for it', async () => {
+  const f = scriptedReviews();
+  f.first.isDraft = true;
+  f.final({ ...scriptedMetadata, isDraft: false });
+
+  f.onRoot((attempt) => {
+    if (attempt !== 2) return;
+
+    f.first.isDraft = false;
+    f.first.reviewRequests = page([{ requestedReviewer: bot }]);
+  });
+
+  const result = await f.read();
+  assert.equal(result.draft, false);
+  assert.deepEqual(result.requested, [{ requestedReviewer: bot }]);
+});
+
+test('a pull request that keeps changing past the attempt bound rejects mixed-revision feedback', async () => {
+  const f = scriptedReviews();
+  f.final({ ...scriptedMetadata, headRefOid: 'another-head' });
   await assert.rejects(f.read(), /changed while its reviews/);
+
+  assert.equal(
+    f.queries.filter((query) => query.includes('repository(owner:')).length,
+    3,
+  );
 });
 
 test('a check from another commit cannot establish this heads progress', async () => {
-  const f = fixture();
+  const f = scriptedReviews();
 
   f.checks([
     {
@@ -398,7 +323,7 @@ test('pushed commit verification treats a commit GitHub lacks as unpushed and re
 
   const verify = (run: Run) =>
     reviewCommitPushed(
-      pr,
+      scriptedPr,
       'fix-sha',
       '/checkout',
       new AbortController().signal,
@@ -429,7 +354,7 @@ test.each([
 
     assert.equal(
       await reviewCommitPushed(
-        pr,
+        scriptedPr,
         'fix-sha',
         '/checkout',
         new AbortController().signal,
