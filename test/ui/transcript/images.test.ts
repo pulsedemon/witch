@@ -115,9 +115,11 @@ test('a GIF is sent converted to PNG through staging, links a click file there t
   const writes: string[] = [];
   const staging = await scratch('witch-staging-');
   const graphics = new Graphics((data) => writes.push(data), staging);
+  // one buffer for both conversions, since `png` draws random pixels
+  const pixel = png(1, 1);
 
   const calls = sips(t, (output) => {
-    writeFileSync(output, png(1, 1));
+    writeFileSync(output, pixel);
 
     return null;
   });
