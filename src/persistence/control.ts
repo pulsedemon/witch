@@ -400,12 +400,16 @@ function unknown(error: unknown) {
   );
 }
 
-/** reads its inbox on a change, at an answered request's deadline, `interval` after a failed read, and every `interval` while unwatched. */
+/** reads its inbox on a change, when a handler settles, at an answered request's deadline, `interval` after a failed read, and every `interval` while unwatched. */
 export class ControlHost {
   /** unset while polling. */
   private watcher?: FSWatcher;
   private timer?: ReturnType<typeof setTimeout>;
   private reading?: Promise<void>;
+  /** requests whose handlers are running, by id. */
+  private readonly handling = new Map<string, Promise<void>>();
+  /** a request outside `concurrent` is being handled, so the others wait untaken. */
+  private serial = false;
   /** a change arrived during the read in progress. */
   private stale = false;
   /** a failed read waits for its retry, so a burst of events doesn't repeat the failure. */
@@ -420,6 +424,7 @@ export class ControlHost {
     private readonly failed: (error: unknown) => void,
     private readonly recovered?: () => void,
     private readonly arbitrated = false,
+    private readonly concurrent?: (request: ControlRequest) => boolean,
   ) {
     try {
       this.watcher = watch(
@@ -447,6 +452,8 @@ export class ControlHost {
     recovered?: () => void,
     /** accepts version 2 requests, which it takes before running them; only the task mailbox's host does. */
     arbitrated = false,
+    /** requests answered while another request's handler runs; every other request is taken and handled one at a time. */
+    concurrent?: (request: ControlRequest) => boolean,
   ): Promise<ControlHost> {
     for (const name of ['inbox', 'replies'])
       await files.mkdir(join(directory, name), {
@@ -460,11 +467,13 @@ export class ControlHost {
       failed,
       recovered,
       arbitrated,
+      concurrent,
     );
   }
 
   async drain(): Promise<void> {
-    while (this.reading) await this.reading;
+    while (this.reading || this.handling.size)
+      await Promise.all([this.reading, ...this.handling.values()]);
   }
 
   async close(): Promise<void> {
@@ -591,7 +600,7 @@ export class ControlHost {
     }
   }
 
-  /** resolves to the earliest time it must look again at a request it leaves answered. */
+  /** resolves to the earliest time it must look again at a request it leaves answered; a request it starts is looked at again when its handler settles. */
   private async read(): Promise<number | undefined> {
     let wake: number | undefined;
 
@@ -602,27 +611,27 @@ export class ControlHost {
 
       const parsed = idSchema.safeParse(name.slice(0, -5));
 
-      if (!parsed.success) continue;
+      if (!parsed.success || this.handling.has(parsed.data)) continue;
 
       const id = parsed.data;
-      const reply = join(this.directory, 'replies', name);
 
-      let answered = await files.access(reply).then(
-        () => true,
-        (error: unknown) => {
-          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      const answered = await files
+        .access(join(this.directory, 'replies', name))
+        .then(
+          () => true,
+          (error: unknown) => {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT')
+              return false;
 
-          throw error;
-        },
-      );
+            throw error;
+          },
+        );
 
       const text = await read(join(this.directory, 'inbox', name), true);
 
       if (text === undefined) continue;
 
-      let request: ControlRequest | undefined;
-      let outcome: ControlOutcome | typeof notHandled | undefined;
-      let taken: FileHandle | undefined;
+      let request: ControlRequest;
 
       try {
         const envelope = controlRequestSchema.parse(JSON.parse(text));
@@ -634,59 +643,110 @@ export class ControlHost {
           throw new Error('This mailbox does not take version 2 requests.');
 
         request = envelope;
-
-        if (!answered) {
-          if (request.version === 2) {
-            taken = await this.take(id);
-            answered = !taken;
-          }
-
-          if (!answered) {
-            // one reading of the clock decides a taken request, so a deadline passing in between can't turn not-handled into an error
-            if (taken && Date.now() >= request.deadline) outcome = notHandled;
-            else {
-              if (!taken) checkDeadline(request.deadline);
-
-              outcome = await this.handle(request);
-            }
-          }
-        }
       } catch (error) {
-        outcome =
-          error instanceof NotHandled && request?.version === 2
-            ? notHandled
-            : { kind: 'error', message: errorMessage(error) };
+        if (!answered)
+          await this.reply(id, { kind: 'error', message: errorMessage(error) });
+
+        continue;
       }
 
-      if (request && Date.now() >= expiry(request)) {
-        await taken?.close();
+      if (!answered) {
+        const concurrent = this.concurrent?.(request) ?? false;
+
+        if (concurrent || !this.serial) this.start(id, request, concurrent);
+
+        continue;
+      }
+
+      if (Date.now() >= expiry(request)) {
         await this.expire(id);
 
         continue;
       }
 
-      if (request) wake = Math.min(wake ?? Infinity, expiry(request));
-
-      if (answered) continue;
-
-      // a fresh descriptor cannot follow a redirected parent or overwrite an existing file.
-      const file =
-        taken ??
-        (await openWithoutSymlinks(
-          reply,
-          constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
-          0o600,
-        ));
-
-      try {
-        // the final newline marks a complete reply while clients can observe a partial write.
-        await file.writeFile(`${JSON.stringify({ ...outcome, id })}\n`);
-        await file.sync();
-      } finally {
-        await file.close();
-      }
+      wake = Math.min(wake ?? Infinity, expiry(request));
     }
 
     return wake;
+  }
+
+  /** a failed handler backs off like a failed read; either way the inbox is read again once it settles. */
+  private start(id: string, request: ControlRequest, concurrent: boolean) {
+    if (!concurrent) this.serial = true;
+
+    const handling = this.respond(id, request)
+      .catch((error: unknown) => {
+        this.failed(error);
+        this.backoff = true;
+        clearTimeout(this.timer);
+        this.schedule(Date.now() + interval);
+      })
+      .finally(() => {
+        this.handling.delete(id);
+
+        if (!concurrent) this.serial = false;
+
+        this.poll();
+      });
+
+    this.handling.set(id, handling);
+  }
+
+  private async respond(id: string, request: ControlRequest): Promise<void> {
+    let outcome: ControlOutcome | typeof notHandled;
+    let taken: FileHandle | undefined;
+
+    try {
+      if (request.version === 2) {
+        taken = await this.take(id);
+
+        if (!taken) return;
+      }
+
+      // one reading of the clock decides a taken request, so a deadline passing in between can't turn not-handled into an error
+      if (taken && Date.now() >= request.deadline) outcome = notHandled;
+      else {
+        if (!taken) checkDeadline(request.deadline);
+
+        outcome = await this.handle(request);
+      }
+    } catch (error) {
+      outcome =
+        error instanceof NotHandled && request.version === 2
+          ? notHandled
+          : { kind: 'error', message: errorMessage(error) };
+    }
+
+    if (Date.now() >= expiry(request)) {
+      await taken?.close();
+      await this.expire(id);
+
+      return;
+    }
+
+    await this.reply(id, outcome, taken);
+  }
+
+  private async reply(
+    id: string,
+    outcome: ControlOutcome | typeof notHandled,
+    taken?: FileHandle,
+  ): Promise<void> {
+    // a fresh descriptor cannot follow a redirected parent or overwrite an existing file.
+    const file =
+      taken ??
+      (await openWithoutSymlinks(
+        join(this.directory, 'replies', `${id}.json`),
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
+        0o600,
+      ));
+
+    try {
+      // the final newline marks a complete reply while clients can observe a partial write.
+      await file.writeFile(`${JSON.stringify({ ...outcome, id })}\n`);
+      await file.sync();
+    } finally {
+      await file.close();
+    }
   }
 }

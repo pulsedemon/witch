@@ -38,6 +38,7 @@ async function host(
   bound: ControlBinding,
   handle: (request: ControlRequest) => Promise<ControlOutcome>,
   allowed = true,
+  concurrent?: (request: ControlRequest) => boolean,
 ) {
   const failures: unknown[] = [];
 
@@ -47,6 +48,7 @@ async function host(
     (error) => failures.push(error),
     undefined,
     allowed,
+    concurrent,
   );
 
   onTestFinished(() => opened.close());
@@ -126,6 +128,83 @@ test('a request queued behind a slow handler is withdrawn at its deadline and ne
   assert.deepEqual(await entries(inbox(bound)), []);
   assert.deepEqual(await entries(replies(bound)), []);
   assert.deepEqual(failures, []);
+});
+
+test('a concurrent request is answered beside a stalled handler while other requests wait untaken for their turn', async () => {
+  const bound = await binding();
+  const gate = Promise.withResolvers<void>();
+  const reached = Promise.withResolvers<void>();
+  const handled: string[] = [];
+  onTestFinished(() => gate.resolve());
+
+  const { host: opened, failures } = await host(
+    bound,
+    async (request) => {
+      handled.push(request.action.kind);
+
+      if (request.action.kind === 'release') {
+        reached.resolve();
+        await gate.promise;
+      }
+
+      return released;
+    },
+    true,
+    (request) => request.action.kind === 'peers',
+  );
+
+  const send = (action: ControlRequest['action'], deadline: number) =>
+    callControl(bound, action, deadline, undefined, true);
+
+  const release = () => ({ kind: 'release', claim: randomUUID() }) as const;
+  const slow = send(release(), Date.now() + 10_000);
+  await within(reached.promise, 3000, 'the stalled handler');
+  const queued = send(release(), Date.now() + 10_000);
+  await assert.rejects(send(release(), Date.now() + 300), ControlWithdrawn);
+
+  assert.equal(
+    (await send({ kind: 'peers' }, Date.now() + 3000)).kind,
+    'released',
+  );
+
+  assert.deepEqual(handled, ['release', 'peers']);
+  gate.resolve();
+  assert.equal((await slow).kind, 'released');
+  assert.equal((await queued).kind, 'released');
+  await opened.drain();
+  assert.deepEqual(handled, ['release', 'peers', 'release']);
+  assert.deepEqual(failures, []);
+});
+
+test('closing waits for a handler still running after its scan ended', async () => {
+  const bound = await binding();
+  const gate = Promise.withResolvers<void>();
+  const reached = Promise.withResolvers<void>();
+  onTestFinished(() => gate.resolve());
+
+  const { host: opened } = await host(bound, async () => {
+    reached.resolve();
+    await gate.promise;
+
+    return released;
+  });
+
+  const slow = callControl(
+    bound,
+    { kind: 'peers' },
+    Date.now() + 10_000,
+    undefined,
+    true,
+  );
+
+  await within(reached.promise, 3000, 'the stalled handler');
+  let closed = false;
+  const closing = opened.close().then(() => (closed = true));
+  await delay(200);
+  assert.equal(closed, false);
+  gate.resolve();
+  await closing;
+  assert.equal((await slow).kind, 'released');
 });
 
 test('with no host reading the mailbox an arbitrated request is withdrawn at its deadline', async () => {
