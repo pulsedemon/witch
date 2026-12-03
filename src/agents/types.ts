@@ -389,6 +389,13 @@ export interface SendOptions {
   images?: readonly string[];
 }
 
+export type RunInputOutcome = Readonly<
+  | { outcome: 'answered'; status: 'completed' }
+  | { outcome: 'answered'; status: 'failed'; exhausted?: true }
+  | { outcome: 'unconfirmed' }
+  | { outcome: 'taken-back' }
+>;
+
 export interface AgentSession {
   familiar?: {
     report(
@@ -465,6 +472,32 @@ export interface AgentSession {
       images?: readonly string[];
     },
   ): Promise<boolean>;
+
+  /**
+   * pushes input into a run the native agent started on its own, with no turn open; undefined refuses. the promise
+   * resolves once: `answered` when a result names the input; `unconfirmed` when the agent started it and no result
+   * named it by that cycle's idle, or the session's stream ended after the SDK took it from Witch's queue; and
+   * `taken-back` when the agent cancelled, discarded or refused it before starting it and no result named it by the
+   * idle, or Witch withdrew it before the SDK took it; a failing turn that took input in can also report it cancelled
+   * without a start, so a failed result leaving it off makes it look the same. a stream ending before that idle leaves
+   * such an input `unconfirmed`. an input the agent has only queued stays unresolved across an idle. while any input
+   * without `contextOnly` is unresolved and no turn is open, a usage rejection in the run that a failed result or the
+   * agent's exit then confirms counts as exhaustion whatever the previous turn was, and the confirmation withdraws
+   * inputs the agent hasn't taken; the failed result that confirms the rejection answers each input it names with
+   * `exhausted`.
+   */
+  steerRun?(
+    prompt: string,
+    options?: { contextOnly?: true },
+  ): Promise<RunInputOutcome> | undefined;
+
+  /**
+   * calls `listener` whenever the native workflows and task subagents holding the session, those whose start the agent
+   * reported, have all ended. a listener registered while one still held it hears that settlement; one registered by
+   * the last one's ending event waits for the next. listeners run synchronously in the session's reader, so, as with `onEvent`, a throw
+   * ends the session; the `undefined` return type keeps out async listeners, whose rejection nothing would handle.
+   */
+  onBackgroundSettled?(listener: () => undefined): () => void;
 
   /** whether the selection can apply without interrupting native execution or discarding background work. */
   canSelectModel(model: string, contextWindow?: ContextWindowChoice): boolean;

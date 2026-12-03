@@ -15,6 +15,8 @@ import type { Cast, SessionOptions, Subagent } from '../types.js';
 export class ClaudeProjection {
   private currentMessage = '';
   private readonly subagents = new Map<string, Subagent>();
+  /** the subagents still running, kept beside the rows so a settlement needn't scan every finished one. */
+  private readonly running = new Set<string>();
   private readonly pendingCasts = new Map<string, string>();
   private readonly workflows = new Set<string>();
   /** the task ids the last live set listed. a foreground familiar is never listed, so only a task listed before can end by leaving it. */
@@ -26,6 +28,11 @@ export class ClaudeProjection {
   private readonly produced = new Map<string, string[]>();
   /** the frame whose text each message's row shows. a fallback's replacement can keep the refused message's id, and withdrawing the refused frames must leave its text. */
   private readonly textFrames = new Map<string, string>();
+  /** one entry per registration, so a function registered again is a new listener. */
+  private readonly settledListeners = new Set<{ listener: () => undefined }>();
+  /** the listeners registered when the last holder ended, taken before its event so one that event adds waits. */
+  private releasing: { listener: () => undefined }[] | undefined;
+  private held = false;
 
   constructor(
     private readonly options: Pick<
@@ -53,11 +60,36 @@ export class ClaudeProjection {
     this.pendingCasts.set(id, name);
   }
 
+  /** calls `listener` whenever the workflows and task subagents holding the session have all ended. */
+  onSettled(listener: () => undefined): () => void {
+    const entry = { listener };
+    this.settledListeners.add(entry);
+
+    return () => this.settledListeners.delete(entry);
+  }
+
+  /** reports a task that may have ended to the session, and a settlement to the listeners still registered. */
+  private settled(): void {
+    const listeners = this.releasing;
+    this.releasing = undefined;
+
+    if (listeners) {
+      this.held = false;
+
+      for (const entry of listeners)
+        if (this.settledListeners.has(entry)) entry.listener();
+    }
+
+    this.settledHolder();
+  }
+
+  private released(): void {
+    if (this.held && !this.holding)
+      this.releasing ??= [...this.settledListeners];
+  }
+
   get holding(): boolean {
-    return (
-      this.workflows.size > 0 ||
-      [...this.subagents.values()].some(({ status }) => status === 'running')
-    );
+    return this.workflows.size > 0 || this.running.size > 0;
   }
 
   receive(message: SDKMessage): void {
@@ -110,6 +142,7 @@ export class ClaudeProjection {
         });
       }
 
+      this.held = true;
       this.startedHolder();
     } else if (message.subtype === 'background_tasks_changed') {
       const listed = new Set(message.tasks.map(({ task_id }) => task_id));
@@ -119,6 +152,7 @@ export class ClaudeProjection {
         if (listed.has(id)) continue;
 
         this.workflows.delete(id);
+        this.released();
         const subagent = this.subagents.get(id);
 
         if (subagent?.status === 'running')
@@ -126,16 +160,17 @@ export class ClaudeProjection {
       }
 
       this.listed = listed;
-      this.settledHolder();
+      this.settled();
     } else if (message.subtype === 'task_notification') {
       if (this.late(message)) return;
 
       this.workflows.delete(message.task_id);
+      this.released();
       const subagent = this.subagents.get(message.task_id);
 
       if (subagent) this.subagent({ ...subagent, status: message.status });
 
-      this.settledHolder();
+      this.settled();
     } else if (message.subtype === 'model_refusal_fallback')
       this.retract(message.retracted_message_uuids ?? []);
   }
@@ -297,7 +332,13 @@ export class ClaudeProjection {
 
   private subagent(subagent: Subagent): void {
     this.subagents.set(subagent.id, subagent);
-    this.options.onEvent({ type: 'subagent', subagent });
+
+    if (subagent.status === 'running') this.running.add(subagent.id);
+    else this.running.delete(subagent.id);
+
+    this.released();
+    // a copy, so a caller can't change the row the running index follows
+    this.options.onEvent({ type: 'subagent', subagent: { ...subagent } });
   }
 
   private retract(uuids: readonly string[]): void {

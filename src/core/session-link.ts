@@ -98,7 +98,7 @@ export class SessionLink {
   private aborter?: AbortController;
   private compactions = 0;
   private readonly answerUsage = new Set<Promise<void>>();
-  private readonly compactedListeners = new Set<() => void>();
+  private readonly compactedListeners = new Set<() => undefined>();
   /** the project memory the live session may write; native permissions are fixed at connect. */
   private sessionProject?: string;
   /** the failure to read file changes each conversation last posted, until a success, so a repeat in a row stays quiet. */
@@ -194,7 +194,7 @@ export class SessionLink {
   }
 
   /** calls `listener` after each native compaction until the returned function removes it. */
-  onCompacted(listener: () => void): () => void {
+  onCompacted(listener: () => undefined): () => void {
     this.compactedListeners.add(listener);
 
     return () => this.compactedListeners.delete(listener);
