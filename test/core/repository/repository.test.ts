@@ -454,6 +454,49 @@ test('a failing pull request lists its failed runs and statuses with their detai
   assert.equal(read([run('lint', 'SUCCESS')]).failed, undefined);
 });
 
+test('a stale status preserves the recorded outcome and names only finished checks still marked unfinished', () => {
+  const run = {
+    __typename: 'CheckRun',
+    status: 'IN_PROGRESS',
+    name: 'verify',
+    detailsUrl: 'https://ci.test/job/1',
+  };
+
+  const read = (...checks: object[]) =>
+    parsePullRequest(view({ state: 'OPEN', statusCheckRollup: checks }));
+
+  const finished = { ...run, completedAt: '2026-12-03T20:43:15Z' };
+  const success = { ...finished, conclusion: 'SUCCESS' };
+
+  const running = {
+    ...run,
+    name: 'lint',
+    conclusion: '',
+    completedAt: '0001-01-01T00:00:00Z',
+  };
+
+  const passing = read(success);
+  assert.equal(passing.checks, 'passing');
+  assert.deepEqual(passing.staleChecks, ['verify']);
+  assert.equal(passing.failed, undefined);
+  const pending = read(success, running);
+  assert.equal(pending.checks, 'pending');
+  assert.deepEqual(pending.staleChecks, ['verify']);
+  const failing = read({ ...run, conclusion: 'FAILURE' }, running);
+  assert.equal(failing.checks, 'failing');
+  assert.deepEqual(failing.staleChecks, ['verify']);
+  assert.deepEqual(failing.failed, [{ name: 'verify', url: run.detailsUrl }]);
+  const unknown = read({ ...finished, conclusion: '' });
+  assert.equal(unknown.checks, 'failing');
+  assert.deepEqual(unknown.staleChecks, ['verify']);
+  assert.equal(unknown.failed, undefined);
+
+  assert.equal(
+    read({ ...success, status: 'COMPLETED' }).staleChecks,
+    undefined,
+  );
+});
+
 test("a pull request's check rollup distinguishes no checks, running checks and completed checks, and only an open one carries its mergeability", () => {
   const checks = (rollup: object[]) =>
     parsePullRequest(view({ state: 'OPEN', statusCheckRollup: rollup })).checks;

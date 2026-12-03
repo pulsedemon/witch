@@ -46,6 +46,7 @@ import { movedNotices, TransferResponder } from './task-transfer.js';
 import type { Discovery } from './discovery.js';
 import { assignGitHubTask } from './github-assignment.js';
 import { ReviewOwnership } from '../repository/review-ownership.js';
+import { visiblePullRequest } from '../repository/repository.js';
 import type { Repository } from '../repository/repository.js';
 import { ConversationEvents } from './conversation-events.js';
 import {
@@ -600,6 +601,10 @@ export class SessionCoordination {
     this.presence.schedule(active);
   }
 
+  observedPullRequest(project: string) {
+    return visiblePullRequest(this.repository, project);
+  }
+
   updateRepository(repository: Repository | undefined): void {
     this.repository = repository;
 
@@ -635,11 +640,7 @@ export class SessionCoordination {
     try {
       return await this.serialize(async () => {
         const active = this.admit();
-
-        const scope = {
-          conversation: active.conversation.id,
-          project: active.project,
-        };
+        const scope = activationOwner(active);
 
         const current = () =>
           this.active === active && active.project === scope.project;

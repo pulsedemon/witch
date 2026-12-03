@@ -1,5 +1,6 @@
 import { basename } from 'node:path';
 import stringWidth from 'string-width';
+import wrapAnsi from 'wrap-ansi';
 import type {
   AccountReading,
   Funding,
@@ -7,7 +8,11 @@ import type {
   Usage,
 } from '../../agents/types.js';
 import { current, fundingText, untilReset } from '../../core/runtime/usage.js';
-import type { Repository } from '../../core/repository/repository.js';
+import {
+  visiblePullRequest,
+  type Repository,
+} from '../../core/repository/repository.js';
+import type { PullRequest } from '../../core/repository/pull-requests.js';
 import { hyperlink, linkify, oneLine, plain } from '../links.js';
 import { colors, piped } from '../theme.js';
 import { wrapLines } from '../wrap.js';
@@ -167,19 +172,11 @@ function git(repository: Repository): string {
   ].join(' ');
 }
 
-/**
- * a conflict outlasts a failed read of its pull request, which shows it without checks. a branch read as having no
- * pull request shows the one followed for the branch the checkout left most recently.
- */
-function pullRequest({
-  pullRequest: own,
-  pullRequestAbsent,
-  conflict,
-  followed,
-}: Repository): string | undefined {
-  const request =
-    own ?? (pullRequestAbsent && !conflict ? followed?.[0] : undefined);
-
+/** a conflict outlasts a failed read of its pull request, which shows it without checks. */
+function pullRequest(
+  request: PullRequest | undefined,
+  conflict: Repository['conflict'],
+): string | undefined {
   const shown = request ?? conflict?.pullRequest;
 
   if (!shown) return;
@@ -204,6 +201,13 @@ function pullRequest({
         ]
       : []),
     ...(conflict ? [colors.red('CONFLICT')] : []),
+    ...(request?.staleChecks?.length
+      ? [
+          colors.yellow(
+            `stale status: ${request.staleChecks.map(oneLine).join(', ')}`,
+          ),
+        ]
+      : []),
   ].join(' ');
 }
 
@@ -250,17 +254,21 @@ export function statusLines(
   const full = first(true);
   const compact = stringWidth(full) > width ? first(false) : full;
   const funded = hasFunding(status);
-  const request = repository && pullRequest(repository);
+  const selected = visiblePullRequest(repository);
+  const request = pullRequest(selected, repository?.conflict);
+
+  const checkout = [
+    `${white('CTX')} ${context}%${capacity} ${bar(context)}`,
+    white(hyperlink(oneLine(basename(status.cwd)), status.cwd, status.cwd)),
+    ...(repository ? [white(git(repository))] : []),
+  ];
+
+  const edits = `${usage.lines?.added ?? 0}+/${usage.lines?.removed ?? 0}-`;
+  const details = piped([...checkout, ...(request ? [white(request)] : [])]);
 
   const lines: [string, string, ...string[]] = [
     compact,
-    piped([
-      `${white('CTX')} ${context}%${capacity} ${bar(context)}`,
-      white(hyperlink(oneLine(basename(status.cwd)), status.cwd, status.cwd)),
-      ...(repository ? [white(git(repository))] : []),
-      ...(request ? [white(request)] : []),
-      `${usage.lines?.added ?? 0}+/${usage.lines?.removed ?? 0}-`,
-    ]),
+    piped([details, edits]),
   ];
 
   if (funded) lines.splice(0, 1, ...wrapLines(compact, width, true));
@@ -284,6 +292,28 @@ export function statusLines(
     if (fallback.length < maxRows) fallback.unshift(piped([model, ...effort]));
 
     return fallback;
+  }
+
+  if (
+    request &&
+    selected?.state === 'OPEN' &&
+    selected.staleChecks?.length &&
+    stringWidth(details) >= width
+  ) {
+    // a long check name still needs to start on the PR row when no further rows fit.
+    const rows = wrapAnsi(white(request), width, {
+      hard: true,
+      wordWrap: false,
+    }).split('\n');
+
+    const visible = rows.slice(0, Math.max(1, maxRows - lines.length + 1));
+    const last = visible.length - 1;
+
+    if (visible.length < rows.length) visible[last] += '…';
+    else if (stringWidth(visible[last]!) < width - 1)
+      visible[last] = piped([visible[last]!, ...checkout, edits]);
+
+    lines.splice(-1, 1, ...visible);
   }
 
   return lines;

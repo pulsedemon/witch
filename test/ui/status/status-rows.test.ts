@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
+import { createElement } from 'react';
 import stripAnsi from 'strip-ansi';
 import stringWidth from 'string-width';
 import type { Limit } from '../../../src/agents/types.js';
@@ -7,7 +8,10 @@ import {
   statusFooter,
   statusLines,
 } from '../../../src/ui/status/status-rows.js';
-import { repositoryRead } from '../../fixtures/repository.js';
+import { StatusLine } from '../../../src/ui/status/StatusLine.js';
+import { pullRequest, repositoryRead } from '../../fixtures/repository.js';
+import { show } from '../../fixtures/ui.js';
+import { until } from '../../fixtures/within.js';
 
 const now = Date.parse('2026-10-13T12:00:00Z');
 
@@ -394,6 +398,43 @@ test('a merged pull request says so in magenta, a closed one plainly, checks get
       '| PR#3 CONFLICT |',
     ),
   );
+});
+
+test('a crowded footer keeps the stale check name visible beside its result and wraps within its row budget', async () => {
+  const name = 'verify-' + 'x'.repeat(80);
+
+  const status = {
+    cwd: '/work/witch',
+    usage: { context: 12, contextWindow: 200_000 },
+    repository: repositoryRead({
+      branch: 'fix/stale-check-status',
+      pullRequest: pullRequest({ checks: 'failing', staleChecks: [name] }),
+    }),
+  };
+
+  const render = async (rows: number) => {
+    const lines = statusLines(status, now, 78, rows);
+    const ui = show(createElement(StatusLine, { lines }), 80);
+
+    try {
+      await until('PR rendered', () => ui.text().includes('PR#7'));
+
+      return ui.text().trim();
+    } finally {
+      ui.unmount();
+    }
+  };
+
+  const wrapped = await render(4);
+  assert.match(wrapped, /PR#7 ✗ stale status:/);
+  assert.ok(wrapped.replace(/\s/g, '').includes(name), wrapped);
+  const limited = await render(2);
+  assert.equal(limited.split('\n').length, 2);
+  assert.match(limited, /PR#7 ✗ stale status: verify-x+…$/);
+  status.repository.pullRequest = pullRequest({ checks: 'failing' });
+  const clean = await render(2);
+  assert.match(clean, /PR#7 ✗/);
+  assert.doesNotMatch(clean, /stale status/);
 });
 
 test('a followed pull request shows only once the branch is read as having none of its own', () => {
