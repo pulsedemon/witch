@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'vitest';
-import type { AgentEvent, RunInputOutcome } from '../../../src/agents/types.js';
+import type { AgentEvent } from '../../../src/agents/types.js';
+import { RunInputs } from '../../../src/agents/claude/run-inputs.js';
 import { fixture, frameWriter } from '../../fixtures/claude-adapter.js';
 import { settled, until, within } from '../../fixtures/within.js';
 import {
@@ -34,7 +35,8 @@ async function assertNoInterrupt(
   f: Awaited<ReturnType<typeof background>>,
   text: string,
 ) {
-  assert.ok(f.session.steerRun!(text), 'session refused input');
+  // a turn's input goes on the same stdin, and a run that ran out of usage takes no more run input
+  void f.session.send(text);
 
   await until('later input', async () =>
     (await f.inputs()).some((input) => input.message.content === text),
@@ -390,17 +392,6 @@ test('a usage rejection naming the input after an automatic turn confirms exhaus
       return !!steered;
     });
 
-    let late: Promise<RunInputOutcome> | undefined;
-    const push = f.events.push.bind(f.events);
-
-    // input pushed as the rejection is confirmed hasn't reached Claude Code, so the confirmation withdraws it
-    f.events.push = (...events: AgentEvent[]) => {
-      if (events.some((e) => e.type === 'exhausted'))
-        late = f.session.steerRun!('Pushed late.');
-
-      return push(...events);
-    };
-
     await f.emit(lifecycle(steered, 'started'), rejection, failed([steered]));
 
     assert.deepEqual(await within(outcome, 2000, 'outcome'), {
@@ -410,13 +401,26 @@ test('a usage rejection naming the input after an automatic turn confirms exhaus
     });
 
     assert.equal(f.events.filter((e) => e.type === 'exhausted').length, 1);
-    assert.ok(late);
-
-    assert.deepEqual(await within(late, 2000, 'late'), {
-      outcome: 'taken-back',
-    });
-
     await assertNoInterrupt(f, 'Still open.');
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('a run that ran out of usage takes no more input', async () => {
+  const f = await running();
+
+  try {
+    const first = await f.push('Before the rejection.');
+
+    await f.emit(
+      lifecycle(first.uuid, 'started'),
+      rejection,
+      failed([first.uuid]),
+    );
+
+    assert.equal(f.events.filter((e) => e.type === 'exhausted').length, 1);
+    assert.equal(f.session.steerRun!('After the rejection.'), undefined);
   } finally {
     await f.session.close();
   }
@@ -614,4 +618,34 @@ test("context-only input alone doesn't make a rejection after an automatic turn 
   } finally {
     await f.session.close();
   }
+});
+
+test("a confirmed rejection takes back input Claude Code hasn't taken and leaves the rest open", async () => {
+  const withdrawn: string[][] = [];
+
+  const inputs = new RunInputs((uuids) => {
+    withdrawn.push([...uuids]);
+
+    return ['queued'];
+  });
+
+  const rejected = inputs.add('rejected');
+  const queued = inputs.add('queued');
+  const taken = inputs.add('taken', true);
+  const isSettled = settled(taken);
+  inputs.resulted(['rejected'], { exhausted: true });
+
+  assert.deepEqual(await rejected, {
+    outcome: 'answered',
+    status: 'failed',
+    exhausted: true,
+  });
+
+  assert.deepEqual(await within(queued, 1000, 'queued'), {
+    outcome: 'taken-back',
+  });
+
+  assert.deepEqual(withdrawn, [['queued', 'taken']]);
+  await Promise.resolve();
+  assert.equal(isSettled(), false);
 });

@@ -60,19 +60,21 @@ test('flush waits for queued inputs to finish consumer processing', async () => 
   }
 });
 
-test('a withdrawn input never reaches the consumer and leaves flush free', async () => {
+test('withdrawn inputs never reach the consumer and leave flush free', async () => {
   const queue = new InputQueue<number>();
   queue.push(1);
   queue.push(2);
+  queue.push(3);
+  queue.push(4);
 
-  assert.equal(
-    queue.withdraw((value) => value === 2),
-    true,
+  assert.deepEqual(
+    queue.withdraw((value) => value % 2 === 0),
+    [2, 4],
   );
 
-  assert.equal(
+  assert.deepEqual(
     queue.withdraw((value) => value === 2),
-    false,
+    [],
   );
 
   const consumed: number[] = [];
@@ -83,14 +85,14 @@ test('a withdrawn input never reaches the consumer and leaves flush free', async
 
   await within(queue.flush(), 1000, 'flush after withdrawal');
 
-  assert.equal(
+  assert.deepEqual(
     queue.withdraw((value) => value === 1),
-    false,
+    [],
   );
 
   queue.close();
   await reader;
-  assert.deepEqual(consumed, [1]);
+  assert.deepEqual(consumed, [1, 3]);
 });
 
 test('withdrawing the newest input leaves flush waiting for earlier input', async () => {
@@ -112,9 +114,9 @@ test('withdrawing the newest input leaves flush waiting for earlier input', asyn
     await entered.promise;
     queue.push(2);
 
-    assert.equal(
+    assert.deepEqual(
       queue.withdraw((value) => value === 2),
-      true,
+      [2],
     );
 
     let flushed = false;

@@ -12,8 +12,10 @@ export class RunInputs {
     }
   >();
 
-  /** `withdraw` removes the input from Witch's queue, false once Claude Code has taken it. */
-  constructor(private readonly withdraw: (uuid: string) => boolean) {}
+  /** `withdraw` removes inputs from Witch's queue and returns the uuids it removed; Claude Code may act on the rest. */
+  constructor(
+    private readonly withdraw: (uuids: ReadonlySet<string>) => string[],
+  ) {}
 
   add(uuid: string, contextOnly?: true): Promise<RunInputOutcome> {
     const { promise, resolve } = Promise.withResolvers<RunInputOutcome>();
@@ -37,20 +39,25 @@ export class RunInputs {
     else input.cancelled = true;
   }
 
+  /** `failure` is the result's failure, and whether it confirmed a usage rejection; undefined for a success. */
   resulted(
     uuids: readonly (string | undefined)[],
-    success: boolean,
-    exhausted: boolean,
+    failure?: { exhausted: boolean },
   ): void {
     for (const uuid of uuids)
-      if (uuid !== undefined && this.inputs.has(uuid))
-        this.resolve(uuid, {
-          outcome: 'answered',
-          status: success ? 'completed' : 'failed',
-          ...(exhausted && { exhausted: true }),
-        });
+      if (uuid !== undefined)
+        this.resolve(
+          uuid,
+          failure
+            ? {
+                outcome: 'answered',
+                status: 'failed',
+                ...(failure.exhausted && { exhausted: true }),
+              }
+            : { outcome: 'answered', status: 'completed' },
+        );
 
-    if (exhausted) this.takeBack();
+    if (failure?.exhausted) this.takeBack();
   }
 
   /**
@@ -65,8 +72,8 @@ export class RunInputs {
 
   /** takes back input Claude Code hasn't taken from the queue; it may already act on the rest. */
   takeBack(): void {
-    for (const uuid of this.inputs.keys())
-      if (this.withdraw(uuid)) this.resolve(uuid, { outcome: 'taken-back' });
+    for (const uuid of this.withdraw(new Set(this.inputs.keys())))
+      this.resolve(uuid, { outcome: 'taken-back' });
   }
 
   /** once the stream has ended no result can name what Claude Code already took. */

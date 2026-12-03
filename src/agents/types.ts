@@ -379,7 +379,8 @@ export interface SendOptions {
 }
 
 export type RunInputOutcome =
-  | { outcome: 'answered'; status: 'completed' | 'failed'; exhausted?: true }
+  | { outcome: 'answered'; status: 'completed' }
+  | { outcome: 'answered'; status: 'failed'; exhausted?: true }
   | { outcome: 'unconfirmed' }
   | { outcome: 'taken-back' };
 

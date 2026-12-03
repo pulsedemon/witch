@@ -14,15 +14,20 @@ export class InputQueue<T> implements AsyncIterable<T> {
     this.waiting.resolve();
   }
 
-  /** removes the first input matching `match` that the consumer hasn't taken; false when there is none. */
-  withdraw(match: (item: T) => boolean): boolean {
-    const index = this.items.findIndex(({ value }) => match(value));
+  /** removes and returns the inputs matching `match` that the consumer hasn't taken. */
+  withdraw(match: (item: T) => boolean): T[] {
+    const withdrawn: T[] = [];
 
-    if (index < 0) return false;
+    this.items = this.items.filter(({ value, consumed }) => {
+      if (!match(value)) return true;
 
-    this.items.splice(index, 1)[0]!.consumed();
+      consumed();
+      withdrawn.push(value);
 
-    return true;
+      return false;
+    });
+
+    return withdrawn;
   }
 
   /** waits for consumer processing of all inputs queued before this call. */

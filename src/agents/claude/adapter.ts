@@ -205,8 +205,10 @@ class ClaudeSession implements AgentSession {
   private backgroundEligible = false;
   /** a native run that started with no turn open, until it idles or a turn opens. */
   private noTurnRun?: { succeeded: boolean; failed: boolean };
-  private readonly runInputs = new RunInputs((uuid) =>
-    this.input.withdraw((message) => message.uuid === uuid),
+  private readonly runInputs = new RunInputs((uuids) =>
+    this.input
+      .withdraw(({ uuid }) => uuid !== undefined && uuids.has(uuid))
+      .map(({ uuid }) => uuid!),
   );
   private nativeRunning = false;
   private compaction?: ClaudeCompaction;
@@ -674,6 +676,8 @@ class ClaudeSession implements AgentSession {
       this.turn ||
       !this.nativeRunning ||
       !this.messageLifecycle ||
+      // a run that ran out of usage is being handed off, and its next rejection would go unconfirmed
+      this.backgroundRun?.exhausted ||
       this.userShell.running ||
       this.userShell.unread
     )
@@ -1268,7 +1272,7 @@ class ClaudeSession implements AgentSession {
         else this.noTurnRun.failed = true;
 
       const exhausted = !success && this.confirmBackgroundExhaustion();
-      this.runInputs.resulted(uuids, success, exhausted);
+      this.runInputs.resulted(uuids, success ? undefined : { exhausted });
 
       if (success) this.rateLimit.clear();
       else if (exhausted && turn) void this.recoverBackgroundInput(turn);
@@ -1276,7 +1280,7 @@ class ClaudeSession implements AgentSession {
       return;
     }
 
-    this.runInputs.resulted(uuids, success, false);
+    this.runInputs.resulted(uuids, success ? undefined : { exhausted: false });
 
     if (!this.turn.initialInput || this.turn.compaction) return;
 
