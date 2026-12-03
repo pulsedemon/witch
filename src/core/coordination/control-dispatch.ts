@@ -3,6 +3,8 @@ import { errorMessage } from '../../errors.js';
 import type { assignGitHubTask } from './github-assignment.js';
 import { recordTaskAssignment } from './github-assignment.js';
 import {
+  beforeDeadline,
+  checkDeadline,
   ClaimConflict,
   DeadlineExpired,
   LedgerWritten,
@@ -127,6 +129,73 @@ function applying<T>(
       throw error;
     }
   };
+}
+
+/**
+ * answers a version 2 peers request outside SessionCoordination.serialize, so work stalled there can't hold it.
+ * each read gives up at the request's deadline, and each ledger attempt holds the lock no longer than the tick's refresh does.
+ */
+export async function answerPeers(
+  host: DispatchHost,
+  request: ControlRequest,
+): Promise<ControlOutcome> {
+  let active;
+
+  try {
+    active = host.admit(request);
+  } catch (error) {
+    // the request waited in the mailbox past its deadline, so nothing ran
+    if (error instanceof DeadlineExpired) throw new NotHandled();
+
+    throw error;
+  }
+
+  checkAnswering(host.state()?.answering, { kind: 'peers' });
+  const { deadline } = request;
+  const state: RequestState = { deadline };
+
+  const bounded = async <T>(read: Promise<T>, name: string): Promise<T> => {
+    try {
+      const value = await beforeDeadline(read, deadline);
+      checkDeadline(deadline);
+
+      return value;
+    } catch (error) {
+      if (!(error instanceof DeadlineExpired) && Date.now() < deadline)
+        throw error;
+
+      throw new Error(
+        `Peers were not read before the deadline: ${name} did not finish.`,
+        { cause: error },
+      );
+    }
+  };
+
+  const ledger = async () => {
+    for (;;) {
+      try {
+        return await host.readLedger({
+          deadline: Math.min(deadline, Date.now() + transactionBudget),
+        });
+      } catch (error) {
+        if (!(error instanceof DeadlineExpired) || Date.now() >= deadline)
+          throw error;
+      }
+    }
+  };
+
+  // started beside the ledger read; the snapshot reuses it and records its failure
+  host.observe(state).catch(() => {});
+  state.ledger = await bounded(ledger(), 'the ledger read');
+
+  const snapshot = await bounded(
+    host.requestSnapshot(active, state),
+    'session discovery',
+  );
+
+  if (snapshot.error) throw new Error(snapshot.error);
+
+  return { kind: 'peers', snapshot };
 }
 
 /** runs inside SessionCoordination.serialize; every ledger write goes through host.change. */

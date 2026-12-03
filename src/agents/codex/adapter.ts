@@ -1,5 +1,10 @@
 import { AnswerTurn } from '../answer-turn.js';
-import { answerConfiguration, checkNoMcpTools, AnswerUsage } from './answer.js';
+import {
+  answerConfiguration,
+  answerOptions,
+  checkNoMcpTools,
+  AnswerUsage,
+} from './answer.js';
 import { object, readConfig, withoutMcp } from './config.js';
 import { readModels } from './models.js';
 import {
@@ -65,7 +70,6 @@ import type {
   AgentAdapter,
   AccountReading,
   AgentSession,
-  AnswerTokens,
   ContextWindowChoice,
   AgentStopOptions,
   FileDiff,
@@ -166,6 +170,7 @@ export class CodexAdapter implements AgentAdapter {
   }
 
   async connect(options: SessionOptions): Promise<AgentSession> {
+    options = await answerOptions(options);
     const child = this.start(options.executable, options.cwd, options.signal);
     const rpc = new JsonRpc(child, !!options.reviewControlDirectory);
 
@@ -193,7 +198,7 @@ export class CodexAdapter implements AgentAdapter {
 
 class CodexSession implements AgentSession {
   private readonly answers: AnswerTurn;
-  private readonly answerUsage?: AnswerUsage;
+  readonly answerUsage?: AnswerUsage;
   info: SessionInfo;
   usage: Usage = {};
   closed = false;
@@ -248,8 +253,7 @@ class CodexSession implements AgentSession {
     private readonly contextCatalog: typeof readContextCatalog,
   ) {
     this.answers = new AnswerTurn(options, connect);
-
-    if (options.answer) this.answerUsage = new AnswerUsage();
+    this.answerUsage = options.answer ? new AnswerUsage() : undefined;
 
     this.info = {
       id: options.resume ?? '',
@@ -317,8 +321,7 @@ class CodexSession implements AgentSession {
       (await answerConfiguration(
         this.rpc,
         this.options.cwd,
-        this.options.answer.requestFile,
-        this.options.answer.permissionProfile,
+        this.options.answer,
       ));
 
     const isolated = !answer && this.options.withoutMcp;
@@ -376,7 +379,9 @@ class CodexSession implements AgentSession {
       parameters,
     );
 
-    if (answer || review) requireReadOnlySession(started, review?.permissions);
+    if (review) requireReadOnlySession(started, review.permissions, 'review');
+
+    if (answer) requireReadOnlySession(started, answer.permissions, 'answer');
 
     this.updateInfo(started);
     const holder = answer ? 'a peer answer' : isolated && 'a familiar';
@@ -387,10 +392,6 @@ class CodexSession implements AgentSession {
     this.publishContext();
 
     if (!answer) void this.readAccountUsage();
-  }
-
-  answerTokens(): AnswerTokens[] {
-    return this.answerUsage?.tokens() ?? [];
   }
 
   async models(): Promise<Model[]> {

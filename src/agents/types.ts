@@ -400,7 +400,7 @@ export interface AgentSession {
   readonly info: SessionInfo;
   readonly usage: Usage;
   /** a peer answer session's own requests, as the native reported them so far; inherited history is never included. */
-  answerTokens?(): AnswerTokens[];
+  answerUsage?: { tokens(): AnswerTokens[] };
 
   /** reads the account again, joining a read already in flight; the result arrives as a `usage` event. */
   readAccountUsage?(): Promise<void>;
@@ -507,6 +507,8 @@ export interface CommandMark {
 export interface SessionOptions {
   answer?: AnswerInput & {
     permissionProfile?: string;
+    /** Codex only: the owner's control directory, which the answer's profile denies so saved command grants stay sandboxed. */
+    controlDirectory?: string;
   };
   familiarBinding?: ControlBinding;
   commandPrefixes?: CommandPrefixes;

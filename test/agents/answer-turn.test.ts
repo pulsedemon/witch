@@ -240,7 +240,7 @@ const spent: AnswerTokens = {
 
 test('the answer hands over its spend when close rejects, and the rejection still stands', async () => {
   const session = child();
-  session.answerTokens = () => [spent];
+  session.answerUsage = { tokens: () => [spent] };
 
   session.close = async () => {
     throw new Error('close');
@@ -279,7 +279,7 @@ test('a completed answer returns before its spend is recorded, and nothing is ha
   };
 
   const session = child();
-  session.answerTokens = () => [spent];
+  session.answerUsage = { tokens: () => [spent] };
   const turn = new AnswerTurn(recording, async () => session);
 
   assert.deepEqual(

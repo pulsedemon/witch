@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { access, readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { access, readFile, realpath, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { test, vi } from 'vitest';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { claudeResult } from '../../src/agents/claude/turn.js';
@@ -28,6 +28,16 @@ import {
 import { launcher as claude } from '../fixtures/claude-adapter.js';
 import { until } from '../fixtures/within.js';
 import { scratch } from '../fixtures/scratch.js';
+import type { ControlBinding } from '../../src/persistence/control.js';
+
+/** a Codex answer denies the control directory its owner's binding names. */
+async function owner(): Promise<ControlBinding> {
+  return {
+    directory: join(await scratch('witch-control-'), 'familiars'),
+    conversation: 'owner',
+    activation: randomUUID(),
+  };
+}
 
 async function input(cwd: string) {
   const requests = ['First private question', 'Second private question'].map(
@@ -88,7 +98,10 @@ for (const runtime of ['codex', 'claude']) {
 
     const f =
       runtime === 'codex'
-        ? await codex(onEvent, { onAnswerProcess })
+        ? await codex(onEvent, {
+            onAnswerProcess,
+            familiarBinding: await owner(),
+          })
         : await claude();
 
     const session: AgentSession =
@@ -133,7 +146,11 @@ for (const runtime of ['codex', 'claude']) {
 }
 
 test('an effective writable Codex policy prevents peer-answer dispatch', async (t) => {
-  const { session, cwd } = await codex(undefined, { mode: 'writable-answer' });
+  const { session, cwd } = await codex(undefined, {
+    mode: 'writable-answer',
+    familiarBinding: await owner(),
+  });
+
   t.onTestFinished(() => session.close());
   const batch = await input(cwd);
 
@@ -155,6 +172,7 @@ for (const history of [false, true]) {
     const events: AgentEvent[] = [];
     const processes: (number | undefined)[] = [];
     const spent: AnswerTokens[][] = [];
+    const binding = await owner();
 
     const { session, cwd, child } = await codex(
       (event) => {
@@ -164,6 +182,7 @@ for (const history of [false, true]) {
           session.respond(event.request.id, { decision: 'accept' });
       },
       {
+        familiarBinding: binding,
         onAnswerProcess: async (pid) => {
           if (pid === undefined)
             assert.throws(() => process.kill(processes[0]!, 0), {
@@ -230,9 +249,22 @@ for (const history of [false, true]) {
     assert.equal(request.params.threadId, history ? before.id : undefined);
     assert.equal(request.params.excludeTurns, history ? true : undefined);
     assert.equal(request.params.approvalPolicy, 'never');
-    assert.equal(request.params.sandbox, 'read-only');
+    assert.equal(request.params.sandbox, undefined);
     assert.equal(request.params.ephemeral, true);
     const config = request.params.config as Record<string, unknown>;
+    const profile = request.params.permissions as string;
+    assert.match(profile, /^witch-read-only-answer-[\da-f-]{36}$/);
+
+    // without a denied read, a saved command grant would run outside the sandbox
+    assert.deepEqual(config.permissions, {
+      [profile]: {
+        extends: ':read-only',
+        filesystem: {
+          [await realpath(dirname(binding.directory))]: { '.': 'deny' },
+        },
+        network: { enabled: false },
+      },
+    });
 
     for (const feature of [
       'apps',
@@ -395,12 +427,14 @@ for (const [name, explanation, expectedError] of [
 
 for (const builtin of [undefined, ':workspace']) {
   test(`Codex permits the request file and preserves named boundaries${builtin ? ' with a builtin parent' : ''}`, async (t) => {
+    const binding = await owner();
+
     const { session, cwd } = await codex(
       (event) => {
         if (event.type === 'request')
           session.respond(event.request.id, { decision: 'accept' });
       },
-      { mode: 'named-profile' },
+      { mode: 'named-profile', familiarBinding: binding },
     );
 
     t.onTestFinished(() => session.close());
@@ -451,10 +485,11 @@ for (const builtin of [undefined, ':workspace']) {
       owner: {
         extends: 'base',
         filesystem: {
-          [batch.file]: 'read',
           '/project': 'read',
           '/secret': 'deny',
           ':workspace_roots': { cache: 'read', denied: 'deny' },
+          [batch.file]: { '.': 'read' },
+          [await realpath(dirname(binding.directory))]: { '.': 'deny' },
         },
         network: { enabled: false, domains: { 'example.com': 'allow' } },
       },
@@ -472,7 +507,7 @@ for (const builtin of [undefined, ':workspace']) {
 }
 
 test('Codex answers follow changed and cleared native permission profiles', async (t) => {
-  const f = await controlledFixture('identity');
+  const f = await controlledFixture('identity', undefined, await owner());
   t.onTestFinished(() => f.session.close());
 
   await writeJson(join(f.cwd, 'config.json'), {
@@ -486,7 +521,11 @@ test('Codex answers follow changed and cleared native permission profiles', asyn
 
   for (const expected of [
     { profile: { id: 'updated' }, permissions: 'updated', sandbox: undefined },
-    { profile: null, permissions: undefined, sandbox: 'read-only' },
+    {
+      profile: null,
+      permissions: /^witch-read-only-answer-/,
+      sandbox: undefined,
+    },
   ]) {
     await f.emit({
       method: 'thread/settings/updated',
@@ -519,12 +558,20 @@ test('Codex answers follow changed and cleared native permission profiles', asyn
       await readFile(join(f.cwd, 'answer-connect.json'), 'utf8'),
     ) as { params: Record<string, unknown> };
 
-    assert.equal(params.permissions, expected.permissions);
+    if (expected.permissions instanceof RegExp)
+      assert.match(params.permissions as string, expected.permissions);
+    else assert.equal(params.permissions, expected.permissions);
+
     assert.equal(params.sandbox, expected.sandbox);
   }
 });
 
-for (const reason of ['missing profile', 'exposed tool', 'registration']) {
+for (const reason of [
+  'missing profile',
+  'unconfirmed profile',
+  'exposed tool',
+  'registration',
+]) {
   test(`Codex refuses an answer before sending input on ${reason} failure`, async (t) => {
     const { session, cwd, child } = await codex(
       (event) => {
@@ -532,7 +579,11 @@ for (const reason of ['missing profile', 'exposed tool', 'registration']) {
           session.respond(event.request.id, { decision: 'accept' });
       },
       {
-        mode: reason === 'missing profile' ? 'named-profile' : undefined,
+        mode: {
+          'missing profile': 'named-profile',
+          'unconfirmed profile': 'unconfirmed-answer-profile',
+        }[reason],
+        familiarBinding: await owner(),
         onAnswerProcess: async (pid) => {
           if (pid && reason === 'registration')
             throw new Error('Registration failed');
@@ -561,7 +612,7 @@ for (const reason of ['missing profile', 'exposed tool', 'registration']) {
 
     await assert.rejects(
       answer(session, cwd),
-      /permission profile|exposed MCP|Registration failed/,
+      /permission profile|read-only answer profile|exposed MCP|Registration failed/,
     );
 
     await assert.rejects(readFile(join(cwd, 'prompt.json')), {
@@ -573,11 +624,57 @@ for (const reason of ['missing profile', 'exposed tool', 'registration']) {
   });
 }
 
+for (const control of ['missing', 'unresolvable'] as const) {
+  test(`Codex refuses an answer before its process starts with a ${control} control directory`, async (t) => {
+    const launches: (number | undefined)[] = [];
+
+    const { session, cwd, child } = await codex(
+      (event) => {
+        if (event.type === 'request')
+          session.respond(event.request.id, { decision: 'accept' });
+      },
+      {
+        // the binding names a directory whose parent, the control directory, doesn't exist
+        familiarBinding:
+          control === 'unresolvable'
+            ? {
+                ...(await owner()),
+                directory: join(
+                  await scratch('witch-gone-'),
+                  'gone',
+                  'familiars',
+                ),
+              }
+            : undefined,
+        onAnswerProcess: async (pid) => {
+          launches.push(pid);
+        },
+      },
+    );
+
+    t.onTestFinished(() => session.close());
+
+    await assert.rejects(
+      answer(session, cwd),
+      control === 'missing' ? /requires the control directory/ : /ENOENT/,
+    );
+
+    assert.deepEqual(launches, []);
+    assert.equal(child.exitCode, null);
+    assert.equal((await session.send('normal afterward')).status, 'completed');
+  });
+}
+
 for (const runtime of ['codex', 'claude'] as const) {
   test(`${runtime} declines interactive answer requests without prompting the owner`, async (t) => {
     const events: AgentEvent[] = [];
     const onEvent = (event: AgentEvent) => events.push(event);
-    const f = runtime === 'codex' ? await codex(onEvent) : await claude();
+
+    const f =
+      runtime === 'codex'
+        ? await codex(onEvent, { familiarBinding: await owner() })
+        : await claude();
+
     const session = 'session' in f ? f.session : await f.connect({ onEvent });
     t.onTestFinished(() => session.close());
     await writeFile(join(f.cwd, 'answer-approval'), '');
@@ -811,7 +908,10 @@ for (const runtime of ['codex', 'claude'] as const) {
 
       const f =
         runtime === 'codex'
-          ? await codex(undefined, { onAnswerProcess })
+          ? await codex(undefined, {
+              onAnswerProcess,
+              familiarBinding: await owner(),
+            })
           : await claude();
 
       const session =
@@ -855,7 +955,10 @@ for (const runtime of ['codex', 'claude'] as const) {
 
     const f =
       runtime === 'codex'
-        ? await codex(undefined, { onAnswerProcess })
+        ? await codex(undefined, {
+            onAnswerProcess,
+            familiarBinding: await owner(),
+          })
         : await claude();
 
     const session =

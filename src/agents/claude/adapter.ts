@@ -71,7 +71,6 @@ import type {
   AgentSession,
   AgentStopOptions,
   AccountReading,
-  AnswerTokens,
   Model,
   ModelDiscoveryOptions,
   SessionInfo,
@@ -173,7 +172,7 @@ export class ClaudeAdapter implements AgentAdapter {
 
 class ClaudeSession implements AgentSession {
   private readonly answers: AnswerTurn;
-  private readonly answerUsage?: AnswerUsage;
+  readonly answerUsage?: AnswerUsage;
   info: SessionInfo;
   usage: Usage = {};
   closed = false;
@@ -225,9 +224,7 @@ class ClaudeSession implements AgentSession {
     connect: (options: SessionOptions) => Promise<AgentSession>,
   ) {
     this.answers = new AnswerTurn(options, connect);
-
-    if (options.answer) this.answerUsage = new AnswerUsage();
-
+    this.answerUsage = options.answer ? new AnswerUsage() : undefined;
     this.userShell = new ClaudeShell(options);
 
     options.signal?.addEventListener('abort', this.cancelConnection, {
@@ -977,10 +974,6 @@ class ClaudeSession implements AgentSession {
 
       if (this.connected) this.options.onEvent({ type: 'closed' });
     }
-  }
-
-  answerTokens(): AnswerTokens[] {
-    return this.answerUsage?.tokens() ?? [];
   }
 
   private receive(message: SDKMessage): void {
