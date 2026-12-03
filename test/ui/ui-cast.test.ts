@@ -572,6 +572,8 @@ test('the shared clock releases cast subscriptions after expiry and on unmount',
 });
 
 test('a cast published again after its window, while hidden, shows final from its first frame', async () => {
+  // the wall clock keeps real pace until it skips the rest of the window
+  vi.useFakeTimers({ toFake: ['Date'], shouldAdvanceTime: true });
   const live = cast('review', Date.now());
   const { ui, coordinator } = render([live]);
 
@@ -579,7 +581,7 @@ test('a cast published again after its window, while hidden, shows final from it
     await until('the animated title', () => animating(ui));
     coordinator.publish({ items: [] });
     await until('the hidden title', () => titles(ui).length === 0);
-    await delay(castMs + 300 - (Date.now() - Date.parse(live.at!)));
+    vi.setSystemTime(Date.parse(live.at!) + castMs + 300);
     coordinator.publish({ items: [live] });
     let seen = 0;
 
