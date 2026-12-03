@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { killRecorded } from '../fixtures/processes.js';
 import { scratch } from '../fixtures/scratch.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
+import { cliDeadlineHook, shortStopWindow } from '../fixtures/cli-deadline.js';
 import { readRecord } from '../fixtures/coordinator.js';
 import { exists, until, within } from '../fixtures/within.js';
 import { promisify, stripVTControlCharacters } from 'node:util';
@@ -70,6 +71,8 @@ async function check(
     [
       '--import',
       join(repo, 'test/fixtures/cli-terminal.mjs'),
+      '--import',
+      cliDeadlineHook('stop-window'),
       cli,
       '--state-dir',
       store.root,
@@ -202,7 +205,12 @@ async function check(
     }
 
     const elapsedMs = Math.round(performance.now() - start);
-    assert.ok(elapsedMs < 10000, `${runtime} ${action}: ${elapsedMs} ms`);
+
+    assert.ok(
+      elapsedMs < shortStopWindow + 2000,
+      `${runtime} ${action}: ${elapsedMs} ms`,
+    );
+
     assert.equal(sameProcess(await identifyProcess(native.pid), native), false);
 
     const history = await readFile(
@@ -303,5 +311,5 @@ for (const [runtime, action] of [
   ['claude', 'exit'],
   ['claude', 'restart'],
 ] as const)
-  test(`the compiled CLI completes ${runtime} ${action === 'restart' ? 'restart handoff' : action} within ten seconds after a stalled interrupt`, () =>
+  test(`the compiled CLI completes ${runtime} ${action === 'restart' ? 'restart handoff' : action} by its stop deadline after a stalled interrupt`, () =>
     check(runtime, action));
