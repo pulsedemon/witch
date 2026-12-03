@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { constants } from 'node:fs';
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
 import { fileURLToPath } from 'node:url';
+import { instanceDirectory } from '../../src/persistence/instance.js';
+import { openLocked } from '../../src/persistence/lock.js';
 import { scratch } from '../fixtures/scratch.js';
 
 const instance = fileURLToPath(
@@ -42,6 +45,13 @@ test("an instance directory goes when its process exits, read-only contents incl
     const probe = (mode) => spawnSync('/usr/bin/perl', ['-MFcntl=:flock', '-e',
       'open(my $d, "<", $ARGV[0]) or die $!; exit 0 if flock($d, ($ARGV[1] eq "shared" ? LOCK_SH : LOCK_EX) | LOCK_NB); exit($!{EWOULDBLOCK} ? 1 : 2)',
       parent, mode]).status;
+
+    const list = fs.readdirSync;
+    fs.readdirSync = () => { throw new Error('listing failed'); };
+    syncBuiltinESMExports();
+    await assert.rejects(instanceDirectory(parent), /listing failed/);
+    assert.equal(probe('exclusive'), 0, 'failed startup released the parent lock');
+    fs.readdirSync = list;
 
     const observed = [];
     for (const [method, target] of [['readdirSync', parent], ['rmSync', stale], ['mkdirSync', own]]) {
@@ -99,4 +109,66 @@ test("an instance directory goes when its process exits, read-only contents incl
     await readFile(join(parent, '100001', 'marker'), 'utf8'),
     'kept',
   );
+});
+
+test('a queued startup replaces its stale PID directory and keeps its files through another startup', async () => {
+  const parent = await scratch('witch-instance-queue-');
+
+  const lock = await openLocked(
+    parent,
+    constants.O_RDONLY | constants.O_DIRECTORY,
+  );
+
+  const script = `
+    import { once } from 'node:events';
+    import { mkdirSync, writeFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    import { instanceDirectory } from ${JSON.stringify(instance)};
+    const parent = ${JSON.stringify(parent)};
+    const own = join(parent, String(process.pid));
+    mkdirSync(own);
+    writeFileSync(join(own, 'old'), 'previous owner');
+    const startup = instanceDirectory(parent);
+    process.send('starting');
+    const directory = await startup;
+    writeFileSync(join(directory, 'new'), 'current owner');
+    const finish = once(process, 'message');
+    process.send('ready');
+    await finish;
+  `;
+
+  const child = spawn(
+    process.execPath,
+    [
+      '--import',
+      import.meta.resolve('tsx'),
+      '--input-type=module',
+      '--eval',
+      script,
+    ],
+    {
+      stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+      timeout: 30000,
+    },
+  );
+
+  const closed = once(child, 'close');
+  const own = join(parent, String(child.pid));
+
+  try {
+    const options = { signal: AbortSignal.timeout(30_000) };
+    assert.equal((await once(child, 'message', options))[0], 'starting');
+    assert.deepEqual(await readdir(own), ['old']);
+    const ready = once(child, 'message', options);
+    await lock.close();
+    assert.equal((await ready)[0], 'ready');
+    await instanceDirectory(parent);
+    assert.deepEqual(await readdir(own), ['new']);
+    assert.equal(await readFile(join(own, 'new'), 'utf8'), 'current owner');
+    child.send('finish');
+    assert.deepEqual(await closed, [0, null]);
+  } finally {
+    child.kill();
+    await lock.close();
+  }
 });
