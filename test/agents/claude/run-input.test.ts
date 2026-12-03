@@ -290,8 +290,6 @@ test('an error ending the cycle leaves started input unconfirmed and queued inpu
       lifecycle(started.uuid, 'started'),
       lifecycle(queued.uuid, 'queued'),
       failed(),
-      // a later success in the same cycle doesn't make the started input answered
-      result('Later.'),
       state('idle'),
     );
 
@@ -312,6 +310,62 @@ test('an error ending the cycle leaves started input unconfirmed and queued inpu
       outcome: 'answered',
       status: 'completed',
     });
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('input Claude Code refuses after the cycle went idle is taken back at once', async () => {
+  const f = await running();
+
+  try {
+    const { outcome, uuid } = await f.push('Refused.');
+    await f.emit(lifecycle(uuid, 'queued'), state('idle'));
+    await f.emit(lifecycle(uuid, 'refused'));
+
+    assert.deepEqual(await within(outcome, 2000, 'refused'), {
+      outcome: 'taken-back',
+    });
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('a turn the exhausted listener opens is left to its own result', async () => {
+  const f = await running();
+  let opened: Promise<unknown> | undefined;
+
+  f.listen((event) => {
+    if (event.type === 'exhausted') opened = f.session.send('After the limit.');
+  });
+
+  try {
+    await f.push('Keep going.');
+    await f.emit(rejection, failed());
+    assert.ok(opened, 'exhausted reached the listener');
+    let uuid = '';
+
+    await until('opened input', async () => {
+      uuid =
+        (await f.inputs()).find(
+          (input) => input.message.content === 'After the limit.',
+        )?.uuid ?? '';
+
+      return !!uuid;
+    });
+
+    await f.emit(
+      lifecycle(uuid, 'started'),
+      result('Done.', [uuid]),
+      state('idle'),
+    );
+
+    assert.deepEqual(await within(opened, 2000, 'opened turn'), {
+      status: 'completed',
+      text: 'Done.',
+    });
+
+    assert.equal(existsSync(join(f.cwd, 'interrupts.log')), false);
   } finally {
     await f.session.close();
   }

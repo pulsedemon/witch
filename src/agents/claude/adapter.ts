@@ -668,7 +668,7 @@ class ClaudeSession implements AgentSession {
     prompt: string,
     { contextOnly }: { contextOnly?: true } = {},
   ): Promise<RunInputOutcome> | undefined {
-    // without acknowledgements nothing can tell an answered input from a lost one
+    // without acknowledgements an input no result names can't be told unread from answered
     if (
       this.closed ||
       this.turn ||
@@ -1057,7 +1057,11 @@ class ClaudeSession implements AgentSession {
       this.completeCompaction();
 
     if (message.session_id === this.info.id)
-      this.runInputs.acknowledge(message.command_uuid, message.state);
+      this.runInputs.acknowledge(
+        message.command_uuid,
+        message.state,
+        !this.nativeRunning,
+      );
 
     const turn = this.turn;
 

@@ -30,10 +30,16 @@ export const result = (text: string, uuids?: string[]) => ({
 
 export async function background(sessionState = true) {
   const events: AgentEvent[] = [];
+  let listener: ((event: AgentEvent) => void) | undefined;
 
-  const f = await fixture((e) => events.push(e), 'background', {
-    sessionState,
-  });
+  const f = await fixture(
+    (e) => {
+      events.push(e);
+      listener?.(e);
+    },
+    'background',
+    { sessionState },
+  );
 
   const emit = frameWriter(
     f.cwd,
@@ -85,6 +91,10 @@ export async function background(sessionState = true) {
   return {
     ...f,
     events,
+    /** runs `next` on each later event, as the session's caller would. */
+    listen: (next: (event: AgentEvent) => void) => {
+      listener = next;
+    },
     emit,
     turn,
     initial,

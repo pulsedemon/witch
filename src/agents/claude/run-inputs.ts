@@ -29,13 +29,16 @@ export class RunInputs {
     return [...this.inputs.values()].some(({ contextOnly }) => !contextOnly);
   }
 
-  acknowledge(uuid: string, state: string): void {
+  /** `idle` says the cycle has already gone idle, so no result can still name an input cancelled now. */
+  acknowledge(uuid: string, state: string, idle: boolean): void {
     const input = this.inputs.get(uuid);
 
     if (!input || state === 'queued') return;
 
     // Claude Code cancels input a failing turn took in before the result that can still name it
     if (state === 'started' || state === 'completed') input.started = true;
+    else if (idle && !input.started)
+      this.resolve(uuid, { outcome: 'taken-back' });
     else input.cancelled = true;
   }
 
