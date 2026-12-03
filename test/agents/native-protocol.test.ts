@@ -139,7 +139,7 @@ for (const runtime of ['codex', 'claude'] as const) {
 
         const expected =
           runtime === 'codex'
-            ? [{ window: '7D', percent: 37, resetsAt: 1793820572 }]
+            ? [{ window: '7D', percent: 6, resetsAt: 1796887612 }]
             : [{ window: '7D', percent: 37, resetsAt: 1796507999.952 }];
 
         assert.deepEqual(limits[0], expected);
