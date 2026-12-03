@@ -103,7 +103,7 @@ for (const runtime of ['claude', 'codex'] as const) {
       assert.equal(params.approvalPolicy, 'never');
 
       assert.deepEqual(profile.filesystem, {
-        [await realpath(join(root, 'control'))]: 'deny',
+        [await realpath(join(root, 'control'))]: { '.': 'deny' },
       });
 
       const turn = JSON.parse(

@@ -122,17 +122,17 @@ export async function runWitch(
 
   // the pid keeps another live instance's mark from matching
   const jobs = new JobWatch({
-    directory: instanceDirectory(join(store.root, 'jobs')),
+    directory: await instanceDirectory(join(store.root, 'jobs')),
     resume,
   });
 
   // outside scratch, which agents can write: a symlink planted there would redirect Witch's own writes
   const changes = new WorkTreeChanges(
-    instanceDirectory(join(store.root, 'changes')),
+    await instanceDirectory(join(store.root, 'changes')),
   );
 
   // outside scratch for the same reason; kept across `/restart`, since a saved review notice names its reports
-  const staging = instanceDirectory(join(store.root, 'staging'), {
+  const staging = await instanceDirectory(join(store.root, 'staging'), {
     keep: scratchResume !== undefined,
   });
 

@@ -1,24 +1,26 @@
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { SessionInfo } from '../types.js';
 
 const activePermissionProfile = z.object({ id: z.string() }).nullish();
 
+/** saved command grants keep the sandbox only while the thread denies a read; a scoped `.` entry keeps a path with glob characters literal. */
+export function readOnlyProfile(control: string) {
+  return {
+    extends: ':read-only',
+    filesystem: { [control]: { '.': 'deny' } },
+    network: { enabled: false },
+  };
+}
+
 export function reviewPermissionSettings(control: string) {
-  const permissions = 'witch-read-only-review';
+  // a fixed id would merge with a configured profile of the same name
+  const permissions = `witch-read-only-review-${randomUUID()}`;
 
   return {
     permissions,
     approvalPolicy: 'never',
-    config: {
-      permissions: {
-        [permissions]: {
-          extends: ':read-only',
-          // saved command grants keep the sandbox when the thread restricts reads
-          filesystem: { [control]: 'deny' },
-          network: { enabled: false },
-        },
-      },
-    },
+    config: { permissions: { [permissions]: readOnlyProfile(control) } },
   };
 }
 
@@ -31,7 +33,11 @@ const readOnlySession = z.object({
   activePermissionProfile,
 });
 
-export function requireReadOnlySession(value: unknown, profile?: string): void {
+export function requireReadOnlySession(
+  value: unknown,
+  profile: string,
+  holder: 'review' | 'answer',
+): void {
   const result = readOnlySession.safeParse(value);
 
   if (!result.success)
@@ -39,9 +45,9 @@ export function requireReadOnlySession(value: unknown, profile?: string): void {
       'Codex did not grant read-only permissions without network or approvals.',
     );
 
-  if (profile && result.data.activePermissionProfile?.id !== profile)
+  if (result.data.activePermissionProfile?.id !== profile)
     throw new Error(
-      'Codex did not confirm the required read-only review profile.',
+      `Codex did not confirm the required read-only ${holder} profile.`,
     );
 }
 

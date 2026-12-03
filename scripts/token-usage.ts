@@ -1,11 +1,14 @@
-// reports token use and spend from Claude Code and Codex logs since a local date, by model, role, day and session.
-import { stat } from 'node:fs/promises';
+// reports token use and spend from Claude Code and Codex logs and Witch's peer answer ledger since a local date, by model, role, day and session.
+import { readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
 import { parseArgs } from 'node:util';
-import { jsonl, lines } from './jsonl.js';
+import { absent, jsonl, lines } from './jsonl.js';
 
-const { values } = parseArgs({ options: { since: { type: 'string' } } });
+const { values } = parseArgs({
+  options: { since: { type: 'string' }, 'state-dir': { type: 'string' } },
+});
+
 const fortnight = new Date();
 fortnight.setDate(fortnight.getDate() - 14);
 
@@ -377,6 +380,33 @@ async function codex(file: string): Promise<void> {
   sessions.push(session);
 }
 
+/** one model's spend on one peer answer, as Witch's `StateStore.addAnswerUsage` writes it. */
+interface AnswerRecord extends Tokens {
+  at: string;
+  runtime: string;
+  model: string;
+}
+
+/** peer answers keep no native log, so Witch records them; a line a crash cut short is skipped. */
+async function answers(): Promise<AnswerRecord[]> {
+  const state = values['state-dir'] ?? join(homedir(), '.witch');
+
+  const text = await readFile(
+    join(state, 'peer-answer-usage.jsonl'),
+    'utf8',
+  ).catch(absent(''));
+
+  return text.split('\n').flatMap((line) => {
+    try {
+      const record = JSON.parse(line) as AnswerRecord;
+
+      return Date.parse(record.at) >= since ? [record] : [];
+    } catch {
+      return [];
+    }
+  });
+}
+
 const started = Date.now();
 
 for await (const file of recent(join(homedir(), '.claude', 'projects')))
@@ -494,6 +524,12 @@ for (const session of sessions)
     tally(byRole, `${session.runtime} ${session.role}`, tokens);
   }
 
+for (const { at, runtime, model, ...tokens } of await answers()) {
+  tally(byModel, `${runtime} ${model}`, tokens);
+  tally(byRole, `${runtime} peer answer`, tokens);
+  tally(days, day(at, runtime), tokens);
+}
+
 const sorted = <K>(map: Map<K, Tokens>) =>
   [...map].sort(([a], [b]) => String(a).localeCompare(String(b)));
 
@@ -513,7 +549,9 @@ print(
   sorted(byRole).map(([name, tokens]) => [name, ...tokenCells(tokens)]),
 );
 
-console.log("\noutside Witch includes Witch's own probe rollouts.");
+console.log(
+  "\noutside Witch includes Witch's own probe rollouts. peer answers have no USD estimate, count on the day they ended and leave out native compaction.",
+);
 
 if (unrecorded)
   console.log(

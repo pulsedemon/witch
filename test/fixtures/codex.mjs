@@ -1,4 +1,5 @@
 import {
+  answerUsage,
   dispatchReply,
   exitFamiliar,
   scriptedQuestion,
@@ -145,7 +146,8 @@ const session = () => ({
         networkAccess: reviewMode === 'network-policy',
       },
     }),
-  ...(mode === 'named-profile'
+  ...(mode === 'named-profile' ||
+  (answering && mode === 'unconfirmed-answer-profile')
     ? { activePermissionProfile: { id: 'owner' } }
     : permissionProfile && reviewMode !== 'missing-profile'
       ? {
@@ -394,6 +396,8 @@ const finishPeerAnswer = () => {
   const text = context.items
     .flatMap((item) => item.content.map((part) => part.text))
     .join('\n');
+
+  answerUsage(notify);
 
   for (const [id, message] of [
     ['commentary', 'Reading requests.'],

@@ -286,6 +286,7 @@ export class Coordinator {
         save: () => this.save(),
         persist: (operation) => this.persist(operation),
         retain: (id, context) => this.turns.retain(id, context),
+        addAnswerUsage: (...usage) => this.store.addAnswerUsage(...usage),
       },
       this.catalog,
       this.accountUsage,

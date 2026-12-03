@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { test } from 'vitest';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { test, vi } from 'vitest';
 import { identifyProcess } from '../../../src/persistence/process.js';
-import { unitFixture, readRecord } from '../../fixtures/coordinator.js';
+import {
+  notices,
+  unitFixture,
+  readRecord,
+} from '../../fixtures/coordinator.js';
 import { until } from '../../fixtures/within.js';
 
 test('usage process registration preserves the main identity and ignores reports after its conversation closes', async () => {
@@ -115,5 +121,77 @@ test('new credit observations reach each next turn without resending fixed instr
     assert.doesNotMatch(context, /12345\.678900|You are running inside Witch/);
   } finally {
     await f.coordinator.close();
+  }
+});
+
+test("a peer answer's spend goes to the state ledger, a failed append only shows a notice, and close waits for an append", async () => {
+  const { coordinator, a, store } = await unitFixture();
+
+  try {
+    const id = coordinator.snapshot.conversation!.id;
+    const report = a.sessions[0]!.options.onAnswerUsage!;
+
+    const tokens = {
+      model: 'a-model',
+      requests: 2,
+      uncached: 3,
+      write: 5,
+      read: 7,
+      output: 11,
+      thinking: 4,
+    };
+
+    await report([tokens, { ...tokens, model: 'a-other' }]);
+    const ledger = join(store.root, 'peer-answer-usage.jsonl');
+    const lines = (await readFile(ledger, 'utf8')).split('\n');
+    assert.equal(lines.shift(), '');
+
+    const records = lines.map(
+      (line) => JSON.parse(line) as Record<string, unknown>,
+    );
+
+    for (const record of records) {
+      assert.ok(Date.parse(String(record.at)) > 0);
+      delete record.at;
+    }
+
+    assert.deepEqual(
+      records,
+      ['a-model', 'a-other'].map((model) => ({
+        conversation: id,
+        runtime: 'a',
+        ...tokens,
+        model,
+      })),
+    );
+
+    vi.spyOn(store, 'addAnswerUsage').mockRejectedValueOnce(
+      new Error('disk full'),
+    );
+
+    await report([tokens]);
+
+    assert.ok(
+      notices(coordinator).includes(
+        "Witch could not record a peer answer's token use: disk full",
+      ),
+    );
+
+    const held = Promise.withResolvers<void>();
+    vi.spyOn(store, 'addAnswerUsage').mockReturnValueOnce(held.promise);
+    void report([tokens]);
+    let closed = false;
+
+    const closing = coordinator.close().then(() => {
+      closed = true;
+    });
+
+    await until('the session closes', () => a.sessions[0]!.session.closed);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(closed, false);
+    held.resolve();
+    await closing;
+  } finally {
+    await coordinator.close();
   }
 });

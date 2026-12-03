@@ -139,7 +139,7 @@ for (const runtime of ['codex', 'claude'] as const) {
 
         const expected =
           runtime === 'codex'
-            ? [{ window: '7D', percent: 37, resetsAt: 1793820572 }]
+            ? [{ window: '7D', percent: 6, resetsAt: 1796887612 }]
             : [{ window: '7D', percent: 37, resetsAt: 1796507999.952 }];
 
         assert.deepEqual(limits[0], expected);
@@ -462,6 +462,12 @@ test('a restricted Codex fork and its structured reply use the generated native 
 
   const f = await fixture(undefined, {
     resume: 'native-thread',
+    // a Codex answer denies the control directory its owner's binding names
+    familiarBinding: {
+      directory: join(await scratch('witch-control-'), 'familiars'),
+      conversation: 'owner',
+      activation: randomUUID(),
+    },
     onClient(message) {
       if (message.method) {
         contract.client(message);
