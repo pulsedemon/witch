@@ -63,6 +63,8 @@ export interface SessionInfo {
   contextWindow?: ContextWindowChoice;
   /** the effort the agent reports in force, its own default included. */
   nativeEffort?: string;
+  /** the model `nativeEffort` was reported for, set by an adapter whose shown model can move without a new effort report, as a Codex reroute does. */
+  effortModel?: string;
 }
 
 /** a session's usage as its agent reports it; each part is absent until reported. */
@@ -299,8 +301,7 @@ export type AgentEvent =
   | { type: 'closed' }
   | { type: 'compacting'; compacting: boolean }
   | { type: 'compacted' }
-  /** `effortModel`: the model `info.nativeEffort` was reported for, which a Codex reroute leaves behind `info.model`. */
-  | { type: 'info'; info: SessionInfo; effortModel?: string }
+  | { type: 'info'; info: SessionInfo }
   | { type: 'usage'; usage: Usage }
   /** the native skill list changed; it replaces the one `skills()` gave. */
   | { type: 'skills'; skills: Skill[] }

@@ -844,9 +844,8 @@ class CodexSession implements AgentSession {
   }
 
   private setInfo(info: SessionInfo): void {
-    const { model: effortModel } = this.native;
-    this.info = info;
-    this.options.onEvent({ type: 'info', info, effortModel });
+    this.info = { ...info, effortModel: this.native.model };
+    this.options.onEvent({ type: 'info', info: this.info });
   }
 
   private updateInfo(response: unknown): void {

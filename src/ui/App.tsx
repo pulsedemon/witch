@@ -143,7 +143,16 @@ export function App({
   );
 
   const state = useSyncExternalStore(subscription, () => coordinator.snapshot);
-  const model = state.native?.model;
+  const native = state.native;
+  const model = native?.model;
+
+  // the reported pair rather than the requested effort, which a model selection updates only after the new model reports
+  const effort =
+    native?.effortModel === undefined
+      ? (native?.effort ?? native?.nativeEffort)
+      : model && model === native.effortModel
+        ? native.nativeEffort
+        : null;
 
   const repositoryStatus = useSyncExternalStore(
     repository?.subscribe ?? unwatched,
@@ -328,7 +337,7 @@ export function App({
     {
       ...usage.status,
       model: model && liveAgent ? modelName(state, liveAgent, model) : model,
-      effort: state.native?.effort ?? state.native?.nativeEffort,
+      effort,
       usage: state.usage,
       openedAt: state.openedAt,
       cwd,

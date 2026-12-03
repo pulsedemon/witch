@@ -1,10 +1,19 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test, vi } from 'vitest';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createElement } from 'react';
 import type { Snapshot } from '../../src/core/snapshot.js';
 import { SidebarView } from '../fixtures/ui.js';
 import { App } from '../../src/ui/App.js';
+import { CodexAdapter } from '../../src/agents/codex/adapter.js';
+import { Coordinator } from '../../src/core/coordinator.js';
+import { StateStore } from '../../src/persistence/store.js';
+import { frameWriter } from '../fixtures/codex-adapter.js';
+import { EmptyMemory } from '../fixtures/empty-memory.js';
+import { scratch } from '../fixtures/scratch.js';
 import { show, forgedLink, fake } from '../fixtures/ui.js';
 import { until } from '../fixtures/within.js';
 import { unitFixture as coordinatorFixture } from '../fixtures/coordinator.js';
@@ -1007,6 +1016,80 @@ test("the status line shows the model's label, the effort the agent runs, its us
     await until('the new branch', () => status()[1]!.includes('feat/y ↑1'));
   } finally {
     ui.unmount();
+  }
+});
+
+test('after a Codex reroute the status line drops the effort until the shown model reports one, and shows the reported effort over the requested one', async () => {
+  const cwd = await scratch('witch-ui-reroute-');
+
+  const adapter = new CodexAdapter(
+    (_, directory, signal) =>
+      spawn(
+        process.execPath,
+        [
+          fileURLToPath(new URL('../fixtures/codex.mjs', import.meta.url)),
+          'compaction',
+        ],
+        { cwd: directory, stdio: 'pipe', signal },
+      ),
+    async () => ({ models: [] }),
+  );
+
+  const store = await StateStore.open(join(cwd, 'state'));
+
+  const coordinator = new Coordinator(
+    store,
+    new EmptyMemory(join(cwd, 'memory')),
+    [{ adapter, executable: 'scripted-codex' }],
+  );
+
+  await coordinator.initialize(cwd);
+
+  const emit = frameWriter(cwd, (text) =>
+    coordinator.snapshot.items.some((item) => item.text === text),
+  );
+
+  const settings = (model: string, effort: string | null) => ({
+    method: 'thread/settings/updated',
+    params: { threadId: 'native-thread', threadSettings: { model, effort } },
+  });
+
+  const ui = show(createElement(App, { coordinator, onExit: () => {} }));
+  const first = () => ui.text().trimEnd().split('\n').at(-2)!.trim();
+
+  const shows = (label: string, row: RegExp) =>
+    until(label, () => row.test(first()));
+
+  try {
+    await coordinator.selectModel({
+      agent: 'codex',
+      id: 'model-a',
+      effort: 'high',
+    });
+
+    await shows('the requested effort', /^A \| HIGH \| \d+M/);
+    await coordinator.send('reroute');
+    await shows('the rerouted model', /^MODEL-C \| \d+M/);
+    await emit(settings('model-c', 'medium'));
+    await shows('the reported effort', /^MODEL-C \| MEDIUM \| \d+M/);
+    await emit(settings('model-c', null));
+    await shows('the model default', /^MODEL-C \| DEFAULT \| \d+M/);
+
+    await emit(settings('', 'medium'), {
+      method: 'model/rerouted',
+      params: {
+        threadId: 'native-thread',
+        turnId: 'turn-1',
+        fromModel: '',
+        toModel: 'model-d',
+        reason: 'highRiskCyberActivity',
+      },
+    });
+
+    await shows('a reroute after an empty model', /^MODEL-D \| \d+M/);
+  } finally {
+    ui.unmount();
+    await coordinator.close();
   }
 });
 
