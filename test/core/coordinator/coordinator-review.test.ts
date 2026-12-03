@@ -150,7 +150,8 @@ test('reviewers read the brief and targets Witch wrote, and get report paths out
   )) {
     assert.ok(relative(tmp, reportFile).startsWith('..'), reportFile);
     assert.ok(command.includes(`--report-file ${quote(reportFile)}`), command);
-    assert.ok(!command.includes(tmp), command);
+    const brief = /< '([^']+)'$/.exec(command)![1]!;
+    assert.ok(relative(tmp, brief).startsWith('..'), brief);
   }
 });
 

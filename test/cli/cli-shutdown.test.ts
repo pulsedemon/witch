@@ -324,7 +324,6 @@ async function check(
     await (action === 'restart' ? closed : within(closed, 5000, 'final exit'));
     assert.equal(child.exitCode, 0, stderr);
 
-    // the replacement's own exit removes the staging it kept
     if (action === 'restart') await assert.rejects(readFile(staged));
   }
 }

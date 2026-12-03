@@ -163,6 +163,7 @@ export async function coordinationFixture(
 
   const registry = await CoordinationStore.open(store);
   const clients: Coordinator[] = [];
+  let started = 0;
 
   register(async () => {
     for (const coordinator of clients) await coordinator.close();
@@ -173,9 +174,11 @@ export async function coordinationFixture(
     launch: Parameters<Coordinator['initialize']>[1] = {},
     agents?: ConstructorParameters<typeof Coordinator>[2],
   ) => {
-    const directory = join(root, `control-${clients.length}`);
+    // taken before any await, so overlapping starts get distinct directories
+    const index = started++;
+    const directory = join(root, `control-${index}`);
     // a directory of its own, as `Witch.tsx` gives one; made first, so a failure leaves nothing open
-    const staging = join(root, `staging-${clients.length}`);
+    const staging = join(root, `staging-${index}`);
     await files.mkdir(staging);
 
     const coordination = await SessionCoordination.open(
