@@ -298,7 +298,6 @@ test('only a supporting session receives familiar instructions and the exact use
     input.context!.includes(client.coordination.commandPrefixes().familiar),
   );
 
-  // both wrappers, the route first, and the launch tool of a session that isn't Claude
   assert.match(
     input.context!,
     /Delegate work only through Witch, never your own subagent tool/,
@@ -373,7 +372,7 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     rule,
-    /Require exit code 0 and a JSON report with status completed, the routed runtime and model, and planSha256 matching the exact draft you will present or carry out/,
+    /Require exit code 0 and a JSON report with status completed, the routed runtime and model, and planSha256 matching the exact draft staged for that round/,
   );
 
   assert.match(rule, /The receipt file must match the command’s terminal JSON/);
@@ -400,7 +399,7 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     rule,
-    /list in the brief the standing obligations your instructions already carry, such as claims, skills and the post-pr audit\. Until five review rounds of this plan, counted across revisions, have each left a verified blocking finding, resolve the verified blocking findings in the plan and let your applicable review rules decide any further rounds\. From then on, keep that draft unchanged, settled decisions included: run any further round the completion rule below still needs for it, then present it to the user, even when the task already authorizes carrying it out, with each verified finding these rules would otherwise have you put in the plan and its correction listed as unapplied\. Ask the user about each finding that overturns a user decision or needs a product or scope choice, including a split when the blockers fall in separate parts of the change and the evidence leaves that choice open, and apply its correction only on the user's answer\. Approving the plan approves the other listed corrections; they stay part of this plan's work rather than scoped-out work to file\./,
+    /list in the brief the standing obligations your instructions already carry, such as claims, skills and the post-pr audit\. Until five review rounds of this plan, counted across revisions, have each left a verified blocking finding, resolve the verified blocking findings in the plan and let your applicable review rules decide any further rounds\. From then on, keep that draft unchanged, settled decisions included: finish the review under the return and completion rules below, then present it to the user, even when the task already authorizes carrying it out, with each verified finding these rules would otherwise have you put in the plan and its correction listed as unapplied\. Ask the user about each finding that overturns a user decision or needs a product or scope choice, including a split when the blockers fall in separate parts of the change and the evidence leaves that choice open, and apply its correction only on the user's answer\. Approving the plan approves the other listed corrections; they stay part of this plan's work rather than scoped-out work to file\./,
   );
 
   assert.match(
@@ -410,7 +409,12 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     rule,
-    /add --sit-out <runtime> to the route for each runtime whose reviewers ran in the previous round and reported no blocking findings while another runtime's reviewers reported some, and for each runtime with a current report: a completed report made after the draft's last edit, from a route it was given, with matching runtime and model/,
+    /request --sit-out <runtime> on either of two grounds\. The runtime has a matching completed report on the current draft from a route it was given since the last edit\. Or all its reviewers returned matching completed reports without blockers in the immediately preceding round while another runtime reported blockers\. Only the second ground accepts a report on an earlier draft\./,
+  );
+
+  assert.match(
+    rule,
+    /After a single-runtime round with verified blockers, request both runtimes without --sit-out and let routing determine availability\. If that round freezes the draft, make this return request once\. Present the frozen draft with its unapplied corrections when the return round meets the completion rule, even if one runtime reviewed and found blockers again\./,
   );
 
   assert.match(
@@ -420,7 +424,7 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     rule,
-    /every route of your latest routing has a matching completed report for the draft being reviewed, each runtime that routing reports as sitting out has a current report, and every earlier failure in the latest round was a confirmed usage refusal on a route superseded by that routing/,
+    /every route of your latest routing has a matching completed report for the exact draft you will present or carry out, each runtime that routing reports as sitting out qualifies on one of the two grounds above, and every earlier failure in the latest round was a confirmed usage refusal on a route superseded by that routing/,
   );
 
   assert.match(
@@ -436,7 +440,6 @@ test('only a supporting session receives familiar instructions and the exact use
   await native.close();
   const connect = client.a.connect.bind(client.a);
 
-  // a Claude session launches its familiar with Bash
   client.a.connect = async (options) => {
     const session = await connect(options);
     session.familiar = familiar;
