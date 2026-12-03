@@ -86,6 +86,8 @@ export async function startActivity(
   };
 
   conversation.activity = activity;
+  // memory was clean for this begin, so no earlier run's notes are pending
+  delete conversation.notesRun;
 
   return {
     activity,

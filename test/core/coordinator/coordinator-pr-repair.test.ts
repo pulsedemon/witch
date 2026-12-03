@@ -153,7 +153,7 @@ test('a conflict kept through an uncomputed read, or on an unclaimed pull reques
   await until('repair after the claim', () => s.repairs().length === 1);
 });
 
-test('a repair waits for the running and queued user turns, and a prompt sent during it queues', async (t) => {
+test('a repair waits for the running and queued user turns, and a prompt sent during it steers into it', async (t) => {
   const s = await setup(t);
   const gate = new TurnGate();
   s.x.a.gate = gate;
@@ -180,13 +180,14 @@ test('a repair waits for the running and queued user turns, and a prompt sent du
   s.observe(s.read({ commit: head(2) }));
   await within(second.entered, 5000, 'second repair');
   await s.c.send('sent during the repair');
-  assert.deepEqual(s.c.snapshot.queue, ['sent during the repair']);
-  assert.deepEqual(s.x.a.steers, []);
+  assert.deepEqual(s.c.snapshot.queue, []);
+  assert.deepEqual(s.x.a.steers, ['sent during the repair']);
   second.open();
   s.x.a.gate = undefined;
+  await s.idle();
 
-  await until('queued prompt ran', () =>
-    s.x.a.inputs.some(({ prompt }) => prompt === 'sent during the repair'),
+  assert.ok(
+    !s.x.a.inputs.some(({ prompt }) => prompt === 'sent during the repair'),
   );
 });
 
@@ -219,6 +220,7 @@ test('a failed repair keeps the queue for the composer and its head attempted', 
   s.x.a.failNext = true;
   s.observe(s.read());
   await within(gate.entered, 5000, 'repair');
+  s.x.a.refuseSteer = true;
   await s.c.send('queued behind the repair');
   gate.open();
   s.x.a.gate = undefined;
@@ -791,5 +793,178 @@ test('a check repair waits for the running and queued user turns', async (t) => 
       prompt.startsWith(checkPrefix) ? 'repair' : prompt,
     ),
     ['long user turn', 'queued user turn', 'repair'],
+  );
+});
+
+test('a prompt sent during a check repair steers into it, and only a steered repair announces its completion', async (t) => {
+  const s = await setup(t);
+  await s.c.send('user turn');
+  await s.idle();
+  const earlier = s.c.snapshot.completedTurn;
+  assert.ok(earlier);
+  s.observe(failing(s));
+  await until('unsteered repair', () => checkRepairs(s).length === 1);
+  await s.idle();
+  assert.equal(s.c.snapshot.completedTurn, earlier);
+  const gate = new TurnGate();
+  s.x.a.gate = gate;
+  s.observe(failing(s, { commit: head(2) }));
+  await within(gate.entered, 5000, 'check repair');
+  await s.c.send('steered into the repair');
+  assert.deepEqual(s.x.a.steers, ['steered into the repair']);
+  assert.deepEqual(s.c.snapshot.queue, []);
+  assert.equal(s.c.snapshot.completedTurn, undefined);
+  gate.open();
+  s.x.a.gate = undefined;
+  await s.idle();
+  const completed = s.c.snapshot.completedTurn;
+  assert.ok(completed && completed !== earlier);
+  assert.equal((await s.record()).lastTurn?.id, earlier);
+
+  assert.ok(
+    !s.x.a.inputs.some(({ prompt }) => prompt === 'steered into the repair'),
+  );
+});
+
+test('a steer the agent takes after the check repair completes still announces it', async (t) => {
+  const s = await setup(t);
+  const gate = new TurnGate();
+  s.x.a.gate = gate;
+  s.observe(failing(s));
+  await within(gate.entered, 5000, 'check repair');
+  const { session } = s.x.a.sessions.at(-1)!;
+  const steer = session.steer.bind(session);
+  const accepted = Promise.withResolvers<void>();
+
+  // a Codex turn/steer reply can arrive after the turn-completed notification
+  vi.spyOn(session, 'steer').mockImplementation(async (...args) => {
+    const taken = await steer(...args);
+    await accepted.promise;
+
+    return taken;
+  });
+
+  const sending = s.c.send('accepted late');
+  await until('steer sent', () => s.x.a.steers.includes('accepted late'));
+  gate.open();
+  s.x.a.gate = undefined;
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  accepted.resolve();
+  await sending;
+  await s.idle();
+  assert.ok(s.c.snapshot.completedTurn);
+});
+
+test('a stop after a steer into a check repair leaves no earlier completion to announce', async (t) => {
+  const s = await setup(t);
+  await s.c.send('user turn');
+  await s.idle();
+  assert.ok(s.c.snapshot.completedTurn);
+  const gate = new TurnGate();
+  s.x.a.gate = gate;
+  s.observe(failing(s));
+  await within(gate.entered, 5000, 'check repair');
+  await s.c.send('steered into the repair');
+  await s.c.interrupt();
+  await s.idle();
+  s.x.a.gate = undefined;
+  assert.equal(s.c.snapshot.completedTurn, undefined);
+});
+
+test('a steer a stopped check repair never read runs next', async (t) => {
+  const s = await setup(t);
+  const gate = new TurnGate();
+  s.x.a.gate = gate;
+  s.x.a.unreadOnInterrupt = true;
+  s.observe(failing(s));
+  await within(gate.entered, 5000, 'check repair');
+  await s.c.send('unread steer');
+  await s.c.interrupt();
+  s.x.a.gate = undefined;
+
+  await until('unread steer ran', () =>
+    s.x.a.inputs.some(({ prompt }) => prompt === 'unread steer'),
+  );
+});
+
+test('during a check repair, spells, `!` commands and the prompts behind them wait for the turn after it', async (t) => {
+  const s = await setup(t);
+  const gate = new TurnGate();
+  s.x.a.gate = gate;
+  s.observe(failing(s));
+  await within(gate.entered, 5000, 'check repair');
+  s.x.a.replied = true;
+  await s.c.send('/review now');
+  await s.c.send('behind the spell');
+  await s.c.send('!echo hi');
+
+  assert.deepEqual(s.c.snapshot.queue, [
+    '/review now',
+    'behind the spell',
+    '!echo hi',
+  ]);
+
+  assert.deepEqual(s.x.a.steers, []);
+  assert.deepEqual(s.x.a.shells, []);
+  s.x.a.replied = false;
+  gate.open();
+  s.x.a.gate = undefined;
+
+  await until(
+    'queue ran',
+    () => !s.c.snapshot.queue.length && s.c.snapshot.phase === 'idle',
+  );
+
+  assert.deepEqual(
+    s.x.a.inputs.slice(1).map(({ prompt }) => prompt),
+    ['/review now', 'behind the spell', '!echo hi'],
+  );
+});
+
+test('a peer joining during a check repair reaches it as a policy steer', async (t) => {
+  const s = await setup(t);
+  const gate = new TurnGate();
+  s.x.a.gate = gate;
+  s.observe(failing(s));
+  await within(gate.entered, 5000, 'check repair');
+  await s.f.start('B');
+  await s.x.query();
+  await until('required policy', () => s.x.a.contextSteers.length === 1);
+  assert.match(s.x.a.contextSteers[0]!, /--claim/);
+  gate.open();
+  s.x.a.gate = undefined;
+  await s.idle();
+});
+
+test('a prompt queued during a check repair stays queued when a compaction ends after the repair replied', async (t) => {
+  const s = await setup(t);
+  const gate = new TurnGate();
+  s.x.a.gate = gate;
+  s.observe(failing(s));
+  await within(gate.entered, 5000, 'check repair');
+  s.x.a.refuseSteer = true;
+  await s.c.send('refused while preparing');
+  s.x.a.refuseSteer = false;
+  s.x.a.replied = true;
+  const native = s.x.a.sessions.at(-1)!;
+
+  native.session.compactDuringTurn = async () => ({
+    status: 'completed',
+    text: '',
+  });
+
+  // a finished compaction wakes delivery, which steers queued prompts into a replied user turn
+  const compact = s.c.compact();
+  native.options.onEvent({ type: 'compacted' });
+  assert.equal(await within(compact, 5000, 'busy compact'), true);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(s.x.a.steers, []);
+  assert.deepEqual(s.c.snapshot.queue, ['refused while preparing']);
+  s.x.a.replied = false;
+  gate.open();
+  s.x.a.gate = undefined;
+
+  await until('queued prompt ran', () =>
+    s.x.a.inputs.some(({ prompt }) => prompt === 'refused while preparing'),
   );
 });

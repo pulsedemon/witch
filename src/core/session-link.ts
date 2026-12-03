@@ -62,6 +62,9 @@ interface LinkHost {
   /** a run Claude Code started with no turn open ended, reported before `nativeRunning` goes false. */
   runEnded(run: 'completed' | 'unfinished'): void;
 
+  /** a session no longer live, such as one closing, started a native run that can still write `conversation`'s memory. */
+  unlistedRunStarted(conversation: ConversationRecord): void;
+
   publish(update: Partial<Snapshot>): void;
 
   display(update: DisplayUpdate): void;
@@ -526,6 +529,7 @@ export class SessionLink {
       if (this.live(agent)) host.background(event, conversation.cwd);
     } else if (event.type === 'running') {
       if (this.live(agent)) host.publish({ nativeRunning: event.running });
+      else if (event.running) host.unlistedRunStarted(conversation);
     } else if (event.type === 'compacting') {
       if (this.live(agent))
         host.publish({ nativeCompacting: event.compacting });
