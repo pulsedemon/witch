@@ -322,8 +322,10 @@ export class StateStore {
     tokens: readonly AnswerTokens[],
   ): Promise<void> {
     // each line starts with a newline, so a line a crash cut short can't swallow the next one
-    const lines = tokens.map(
-      (model) => `\n${JSON.stringify({ ...answer, ...model })}`,
+    const lines = Buffer.from(
+      tokens
+        .map((model) => `\n${JSON.stringify({ ...answer, ...model })}`)
+        .join(''),
     );
 
     const file = await open(
@@ -333,8 +335,11 @@ export class StateStore {
     );
 
     try {
-      // one write call, which other instances' appends never split
-      await file.write(Buffer.from(lines.join('')));
+      // one write call, which other instances' appends never split; a short one is a failure, not a retry
+      const { bytesWritten } = await file.write(lines);
+
+      if (bytesWritten < lines.length)
+        throw new Error(`wrote ${bytesWritten} of ${lines.length} bytes`);
     } finally {
       await file.close();
     }

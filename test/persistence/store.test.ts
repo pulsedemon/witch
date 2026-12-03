@@ -869,3 +869,44 @@ test('a peer answer usage append after a line a crash cut short keeps its own li
     tokens.map((model) => ({ ...answer, ...model })),
   );
 });
+
+test('a peer answer usage append that writes part of its records fails', async () => {
+  const store = await StateStore.open(await scratch('witch-answer-usage-'));
+  const real = files.open;
+
+  vi.spyOn(files, 'open').mockImplementation(async (...args) => {
+    const handle = await real(...args);
+    const write = handle.write.bind(handle);
+
+    // a short write, as a full disk can leave one
+    handle.write = (async (data: Buffer) =>
+      write(data.subarray(0, 10))) as typeof handle.write;
+
+    return handle;
+  });
+
+  syncBuiltinESMExports();
+
+  try {
+    await assert.rejects(
+      store.addAnswerUsage(
+        { at: '2026-12-03T15:00:00.000Z', conversation: 'c', runtime: 'codex' },
+        [
+          {
+            model: 'gpt-x',
+            requests: 1,
+            uncached: 2,
+            write: 3,
+            read: 4,
+            output: 5,
+            thinking: 1,
+          },
+        ],
+      ),
+      /wrote 10 of \d+ bytes/,
+    );
+  } finally {
+    vi.restoreAllMocks();
+    syncBuiltinESMExports();
+  }
+});
