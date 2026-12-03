@@ -6,6 +6,7 @@ import { test, vi } from 'vitest';
 import { identifyProcess } from '../../../src/persistence/process.js';
 import { setup } from '../../fixtures/move-repair.js';
 import { within } from '../../fixtures/within.js';
+import { seenExited } from '../../fixtures/processes.js';
 
 for (const race of ['source', 'parent', 'destination'])
   test(`a ${race} that changes while repair stops a leftover process keeps the conversation where it was`, async () => {
@@ -126,6 +127,8 @@ test('a left process that refuses to stop blocks repair only after the others st
 
   try {
     const exited = once(usage, 'exit');
+    // the stop's own lookup, not just the exit, so Witch has counted it stopped before the step
+    const seen = seenExited(usage.pid!, exited);
 
     await f.save('stuck', 'w/main', {
       process: await identifyProcess(stubborn.pid!),
@@ -148,7 +151,7 @@ test('a left process that refuses to stop blocks repair only after the others st
     });
 
     const repairing = f.repair('c/main');
-    await within(exited, 10_000, 'the usage process stopping');
+    await within(seen, 10_000, 'the usage process stopping');
     await within(signalled.promise, 10_000, 'the stubborn process signalled');
     // the usage process stopped in real time; only the stubborn one's 5 s wait is skipped
     vi.advanceTimersByTime(5000);
