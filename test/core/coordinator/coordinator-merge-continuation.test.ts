@@ -299,3 +299,39 @@ test('a merge that became ready behind a question runs once the question is decl
   await s.c.respond('question', { decision: 'decline' });
   await until('merge turn', () => s.turns().length === 1);
 });
+
+test('a stop on the automatic flag keeps a merge turn from starting until the next prompt', async (t) => {
+  const s = await merging(t, [other]);
+  let stopped = false;
+
+  s.c.subscribe(() => {
+    if (s.c.snapshot.automatic && !stopped) {
+      stopped = true;
+      void s.c.interrupt();
+    }
+  });
+
+  await s.deliver();
+  await until('the stop', () => stopped);
+  await s.idle();
+  assert.equal(s.turns().length, 0);
+  assert.deepEqual((await s.record()).mergeTurns ?? [], []);
+  await s.c.send('next prompt');
+  await until('merge turn', () => s.turns().length === 1);
+});
+
+test("a closing-issue read that fails after a conversation switch leaves the new conversation's transcript alone", async (t) => {
+  const pending = Promise.withResolvers<string[]>();
+  const s = await merging(t, [other], () => pending.promise);
+  await s.deliver();
+  await until('closing-issue read', () => s.reads.length === 1);
+  await s.c.newConversation('a');
+  pending.reject(new Error('gh is unavailable'));
+  await pending.promise.catch(() => {});
+  await s.c.send('work');
+  await s.idle();
+
+  assert.ok(
+    !s.notices().some((text) => text.startsWith("Witch didn't continue")),
+  );
+});
