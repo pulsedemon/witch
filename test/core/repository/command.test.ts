@@ -443,6 +443,72 @@ test('a stopped command waits out a slow listing of its group', async () => {
   }
 });
 
+/** makes the full group listing fail as a `ps` killed at its timeout would, after `during` runs. */
+function failListing(during: () => Promise<void> = async () => {}) {
+  let listings = 0;
+
+  vi.mocked(ps).mockImplementation(async (format, pids, options) => {
+    if (format !== 'pgid=,stat=' || pids)
+      return actual.ps(format, pids, options);
+
+    listings++;
+    await during();
+
+    throw Object.assign(new Error(`Command failed: /bin/ps -A -o ${format}`), {
+      killed: true,
+      signal: 'SIGKILL',
+    });
+  });
+
+  return () => listings;
+}
+
+test('a stopped command whose group listing fails returns once its killed member is reaped', async () => {
+  const command = await left(unreaped());
+
+  // the member's parent exits during the listing, so the kernel reaps the member before the listing fails
+  const listings = failListing(async () => {
+    process.kill(command.pid('outside')!, 'SIGKILL');
+
+    await until(
+      'the member to be reaped',
+      async () => !(await actual.ps('pid=', [command.pid('member')!])).length,
+    );
+  });
+
+  try {
+    command.abort();
+
+    await assert.rejects(within(command.run, 15_000, 'the stopped command'), {
+      name: 'AbortError',
+    });
+
+    assert.equal(listings(), 1);
+  } finally {
+    vi.mocked(ps).mockImplementation(actual.ps);
+    await command.close();
+  }
+});
+
+test('a stopped command whose group listing fails keeps the failure while its killed member is unreaped', async () => {
+  const command = await left(unreaped());
+  const listings = failListing();
+
+  try {
+    command.abort();
+
+    await assert.rejects(within(command.run, 15_000, 'the stopped command'), {
+      message: /^Command failed: \/bin\/ps -A -o pgid=,stat=/,
+    });
+
+    assert.equal(listings(), 1);
+    assert.equal(await running(command.pid('outside')!), true);
+  } finally {
+    vi.mocked(ps).mockImplementation(actual.ps);
+    await command.close();
+  }
+});
+
 test("a stopped command fails at the caller's stop deadline while its group listing hangs", async () => {
   const command = await left(unreaped());
   // settles in cleanup, so the released command's group watch ends with the test

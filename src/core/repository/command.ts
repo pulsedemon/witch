@@ -164,16 +164,27 @@ async function cancellable(
           stopSignal === 'SIGKILL' ? Date.now() + 3000 : Infinity;
 
         // the watch can forget the group during any of these waits
-        const members = async () =>
-          group !== undefined &&
-          // bounds a hung listing; a slow one under load must not fail the stop
-          (await ps('pgid=,stat=', undefined, { timeout: 10_000 })).some(
-            (line) => {
-              const [id, state] = line.trim().split(/\s+/);
+        const members = async () => {
+          if (group === undefined) return false;
 
-              return Number(id) === group && !state?.startsWith('Z');
-            },
-          );
+          // bounds a hung listing; a slow one under load must not fail the stop
+          const listing = await ps('pgid=,stat=', undefined, {
+            timeout: 10_000,
+          }).catch((error: unknown) => {
+            // a group a signal finds empty has stopped, whatever the listing did
+            probe();
+
+            if (group === undefined) return [];
+
+            throw error;
+          });
+
+          return listing.some((line) => {
+            const [id, state] = line.trim().split(/\s+/);
+
+            return Number(id) === group && !state?.startsWith('Z');
+          });
+        };
 
         while (await members()) {
           if (Date.now() >= deadline)
