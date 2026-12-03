@@ -72,7 +72,7 @@ test('a successful run Claude Code starts on its own announces its completion un
   await f.run();
   await f.emit(result('Done.'), state('idle'));
 
-  // the next run's start read waits for this run's save to return the phase to idle
+  // the next run reads its start only once this run's save has returned the phase to idle
   await f.eventually(
     'completion after the save',
     () =>
@@ -116,7 +116,7 @@ test('a successful run Claude Code starts on its own announces its completion un
   assert.equal(f.coordinator.snapshot.completedRun, undefined);
 });
 
-test("a prompt's turn clears an announced completion before Claude runs", async (context) => {
+test("a prompt's turn clears an announced completion as it is admitted, before its setup", async (context) => {
   const f = await idleClaude(context);
   await f.run();
   await f.emit(result('Done.'), state('idle'));
@@ -128,10 +128,23 @@ test("a prompt's turn clears an announced completion before Claude runs", async 
       f.coordinator.snapshot.phase === 'idle',
   );
 
+  const scopePaths = f.memory.scopePaths.bind(f.memory);
+  const opened = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+
+  vi.spyOn(f.memory, 'scopePaths').mockImplementationOnce(async (...args) => {
+    opened.resolve();
+    await release.promise;
+
+    return scopePaths(...args);
+  });
+
   const next = f.coordinator.send('Next');
-  await f.delivered(2, /Next/);
-  assert.equal(f.coordinator.snapshot.nativeRunning, false);
+  context.onTestFinished(() => release.resolve());
+  await f.reached(() => opened.promise);
   assert.equal(f.coordinator.snapshot.completedRun, undefined);
+  release.resolve();
+  await f.delivered(2, /Next/);
   const uuid = ((await f.inputs())[1] as { uuid: string }).uuid;
 
   await f.emit(

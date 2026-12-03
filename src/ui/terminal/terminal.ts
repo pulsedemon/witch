@@ -67,6 +67,7 @@ function runSettled(snapshot: Snapshot): boolean {
   return (
     snapshot.phase === 'idle' &&
     !snapshot.nativeRunning &&
+    !snapshot.automatic &&
     !taskActivity(snapshot).running &&
     settled(snapshot)
   );

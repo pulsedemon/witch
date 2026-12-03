@@ -59,7 +59,7 @@ interface LinkHost {
 
   exhausted(session: AgentSession, limit?: ExhaustedLimit): void;
 
-  /** a run Claude Code started with no turn open ended, reported before `nativeRunning` goes false; true when the user asked to stop it. */
+  /** a run Claude Code started with no turn open ended, reported before `nativeRunning` goes false; true when a stop reached it. */
   runEnded(run: 'completed' | 'unfinished'): boolean;
 
   /** a Witch turn other than a peer answer is admitted, including its setup before any activity opens. */

@@ -227,7 +227,7 @@ export class TurnRunner {
     kind: Exclude<TurnKind, 'handoff'>,
     options: TurnOptions,
   ): Promise<TurnResult | undefined> {
-    if (kind !== 'answer') this.openTurns++;
+    if (kind !== 'answer') this.admit();
 
     try {
       const scope = await this.memory.scopePaths(this.host.conversation().cwd);
@@ -269,7 +269,7 @@ export class TurnRunner {
 
       if (options.queued && this.host.deliveryHeld()) return;
 
-      return await this.perform(prompt, kind, options, scope);
+      return await this.performTurn(prompt, kind, options, scope);
     } catch (error) {
       this.host.report(error);
     } finally {
@@ -282,6 +282,12 @@ export class TurnRunner {
     return this.openTurns > 0;
   }
 
+  /** an admitted turn owns the next completion, so a self-started run's earlier one can't announce after it. */
+  private admit(): void {
+    this.openTurns++;
+    this.host.publish({ completedRun: undefined });
+  }
+
   async perform(
     prompt: string,
     kind: TurnKind,
@@ -290,7 +296,7 @@ export class TurnRunner {
   ): Promise<TurnResult> {
     if (kind === 'answer') return this.performTurn(prompt, kind, options, read);
 
-    this.openTurns++;
+    this.admit();
 
     try {
       return await this.performTurn(prompt, kind, options, read);
@@ -321,8 +327,6 @@ export class TurnRunner {
     const automatic = purposes[kind] !== 'user';
 
     if (kind === 'turn') this.host.publish({ completedTurn: undefined });
-
-    if (!answer) this.host.publish({ completedRun: undefined });
 
     const { activity, scope } = await this.host.beginActivity(
       kind === 'handoff' ? 'handoff' : 'turn',

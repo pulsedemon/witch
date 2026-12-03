@@ -1374,7 +1374,7 @@ export class Coordinator {
 
   /**
    * commits a no-turn run's notes as a completed turn's when it succeeded with nothing else holding the conversation;
-   * otherwise recovery keeps them. returns whether the user stopped the run.
+   * otherwise recovery keeps them. returns whether a stop, by Escape or a pause, reached the run.
    */
   private runEnded(outcome: 'completed' | 'unfinished'): boolean {
     const run = this.noTurnRun;

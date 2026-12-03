@@ -516,6 +516,7 @@ for (const [hold, release] of [
     { subagents: [{ ...familiar, status: 'completed' }] },
   ],
   [{ backgroundCommands: [brew] }, { backgroundCommands: [] }],
+  [{ automatic: true }, { automatic: false }],
 ] satisfies [Partial<Snapshot>, Partial<Snapshot>][])
   test(`a self-started run's completion waits out ${JSON.stringify(hold)} and then notifies once`, async (t) => {
     const { coordinator, notices, stop } = fixture();
