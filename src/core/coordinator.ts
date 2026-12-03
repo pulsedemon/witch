@@ -1379,8 +1379,9 @@ export class Coordinator {
       return;
 
     this.noTurnRunClean = workspace.isClean().catch((error: unknown) => {
-      // the run's notes then wait for settlement, which recovers them
-      this.report(error);
+      // a notice, unlike a report, leaves the run's settlement to recover its notes; a switch drops it
+      if (this.workspace === workspace)
+        this.notice(errorMessage(error), { warning: true });
 
       return false;
     });

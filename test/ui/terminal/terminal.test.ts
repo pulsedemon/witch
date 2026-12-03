@@ -799,7 +799,7 @@ test('a scheduled run completion rides a peer answer, but other work during its 
   f.coordinator.publish({ completedRun: 'again' });
   await next();
   assert.equal(f.attempts.length, 2);
-  // a memory restore or compaction takes the phase without answering
+  // other work takes the phase without answering
   f.coordinator.publish({ phase: 'running' });
   await f.finish(1);
   f.coordinator.publish({ phase: 'idle' });
@@ -887,4 +887,8 @@ test('a scheduling failure reports once without retrying output while bells and 
   assert.equal(f.output.filter((x) => x === '\u0007').length, 4);
   f.coordinator.publish({ phase: 'idle', requests: [], error: undefined });
   assert.equal(f.output.at(-1), '\u001b]2;Witch | idle | First task\u001b\\');
+  // the failed save no longer holds a run's bell
+  f.coordinator.publish({ completedRun: 'ran' });
+  await next();
+  assert.equal(f.output.filter((x) => x === '\u0007').length, 5);
 });

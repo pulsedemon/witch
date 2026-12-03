@@ -254,7 +254,7 @@ test('a run the user asked to stop keeps its notes for recovery', async (context
   assert.equal(await f.dirty(), true);
 });
 
-test("a failed worktree read at a self-started run's start is reported, and its notes wait for settlement", async (context) => {
+test("a failed worktree read at a self-started run's start is noted, and its notes still reach recovery", async (context) => {
   const f = await idleClaude(context);
 
   vi.spyOn(f.workspace, 'isDirty').mockRejectedValueOnce(
@@ -262,12 +262,37 @@ test("a failed worktree read at a self-started run's start is reported, and its 
   );
 
   await assert.rejects(f.run(), /read failed/);
-  assert.equal(f.coordinator.snapshot.error, 'read failed');
+  await writeFile(join(f.notes, 'unread.md'), 'saved while the read failed\n');
   await f.emit(result('Done.'), state('idle'));
 
   await f.eventually(
-    'idle after the run',
-    () => f.coordinator.snapshot.phase === 'idle',
+    'recovery for the notes',
+    () => f.coordinator.snapshot.phase === 'recovery',
+  );
+
+  assert.ok(
+    f.coordinator.snapshot.items.some(
+      ({ kind, text }) => kind === 'notice' && text === 'read failed',
+    ),
+  );
+
+  assert.equal(f.coordinator.snapshot.error, undefined);
+});
+
+test('a failed worktree read that settles after a conversation switch leaves no notice in the new one', async (context) => {
+  const f = await idleClaude(context);
+  const read = Promise.withResolvers<boolean>();
+  const reads = vi.spyOn(f.workspace, 'isDirty');
+  const before = reads.mock.calls.length;
+  reads.mockReturnValueOnce(read.promise);
+  await f.emit(state('running'));
+  await f.eventually('start read', () => reads.mock.calls.length > before);
+  await f.coordinator.newConversation();
+  read.reject(new Error('read failed'));
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.ok(
+    !f.coordinator.snapshot.items.some(({ text }) => text === 'read failed'),
   );
 });
 
