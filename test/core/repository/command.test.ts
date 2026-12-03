@@ -8,6 +8,7 @@ import { NativeStop, NativeStopTimeout } from '../../../src/agents/shutdown.js';
 import { runCommand } from '../../../src/core/repository/command.js';
 import { ps } from '../../../src/persistence/process.js';
 import type * as Process from '../../../src/persistence/process.js';
+import { quote } from '../../../src/shell.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { until, within } from '../../fixtures/within.js';
 
@@ -199,7 +200,17 @@ const outside = (before = '') =>
  */
 async function left(
   script: string,
-  { timeout = 10_000, exits = true, lost = 0 } = {},
+  {
+    timeout = 10_000,
+    exits = true,
+    lost = 0,
+    killSignal,
+  }: {
+    timeout?: number;
+    exits?: boolean;
+    lost?: number;
+    killSignal?: NodeJS.Signals;
+  } = {},
 ) {
   const cwd = await scratch('witch-command-');
   const kill = process.kill.bind(process);
@@ -234,6 +245,7 @@ async function left(
     cwd,
     timeout,
     signal: controller.signal,
+    ...(killSignal ? { killSignal } : {}),
   });
 
   // a failed wait below must not leave the rejection unhandled
@@ -539,6 +551,36 @@ test('a stopped command keeps killing a group that outlives the first kill', asy
         .slice(0, 2),
       ['SIGKILL lost', 'SIGKILL ok'],
     );
+  } finally {
+    await command.close();
+  }
+});
+
+test('a command stopped with SIGTERM signals its group only with SIGTERM and waits for a member finishing its work', async () => {
+  const member = `process.on('SIGTERM', () => setTimeout(() => { require('node:fs').writeFileSync('member.done', ''); process.exit(0); }, 300)); require('node:fs').writeFileSync('member.pid', String(process.pid)); setInterval(() => {}, 1000);`;
+
+  const command = await left(
+    `${quote(process.execPath)} -e ${quote(member)} & until [ -s member.pid ]; do sleep 0.05; done`,
+    { killSignal: 'SIGTERM' },
+  );
+
+  try {
+    command.abort();
+
+    await assert.rejects(within(command.run, 15_000, 'the stopped command'), {
+      name: 'AbortError',
+    });
+
+    assert.equal(await running(command.pid('member')!), false);
+    assert.equal(readFileSync(join(command.cwd, 'member.done'), 'utf8'), '');
+
+    const signals = command
+      .signals()
+      .filter((signal) => !signal.startsWith('0 '));
+
+    assert.ok(signals.every((signal) => signal.startsWith('SIGTERM ')));
+    // the first is the stop itself; the rest are the watch's re-sends while the member still ran
+    assert.ok(signals.filter((signal) => signal === 'SIGTERM ok').length > 1);
   } finally {
     await command.close();
   }

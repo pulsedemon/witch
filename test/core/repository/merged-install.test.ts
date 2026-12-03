@@ -54,7 +54,11 @@ test('the install pulls, installs and builds when clean on the base, and stays p
       ['install', '--frozen-lockfile'],
       { cwd: install, timeout: 300_000 },
     ],
-    ['pnpm', ['build'], { cwd: install, timeout: 300_000 }],
+    [
+      'pnpm',
+      ['build'],
+      { cwd: install, timeout: 300_000, killSignal: 'SIGTERM' },
+    ],
   ]);
 
   const kept = `Witch's checkout at ${install} isn't clean on main, so it wasn't rebuilt.`;
@@ -78,7 +82,11 @@ test('the install pulls, installs and builds when clean on the base, and stays p
       ['install', '--frozen-lockfile'],
       { cwd: install, timeout: 300_000 },
     ],
-    ['pnpm', ['build'], { cwd: install, timeout: 300_000 }],
+    [
+      'pnpm',
+      ['build'],
+      { cwd: install, timeout: 300_000, killSignal: 'SIGTERM' },
+    ],
   ]);
 });
 

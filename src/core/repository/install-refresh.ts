@@ -138,6 +138,9 @@ export async function refreshInstall(
           cwd: root,
           timeout: 300_000,
           ...(signal ? { signal } : {}),
+          // SIGKILL between the build's two dist renames would leave no dist; it defers SIGTERM until both land.
+          // a build that ignored SIGTERM would hold the stop until it exits.
+          killSignal: 'SIGTERM',
         });
 
         progress.built = true;
