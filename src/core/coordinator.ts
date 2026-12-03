@@ -160,6 +160,7 @@ export class Coordinator {
   readonly merges = new MergeContinuation({
     record: () => this.record,
     coordination: () => this.coordination,
+    ready: () => this.delivery.automaticReady() && !this.snapshot.queue.length,
     queued: () => !!this.snapshot.queue.length,
     notice: (text) => {
       if (!this.closed && this.record) this.notice(text);

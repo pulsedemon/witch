@@ -16,6 +16,9 @@ interface MergeHost {
 
   coordination(): SessionCoordination | undefined;
 
+  /** idle for an automatic turn, with nothing queued. */
+  ready(): boolean;
+
   queued(): boolean;
 
   notice(text: string): void;
@@ -106,6 +109,7 @@ export class MergeContinuation {
     if (!read) return;
 
     const { id, project, pullRequest } = event;
+    const record = this.host.record();
     this.reading.add(id);
 
     void read(pullRequest.url)
@@ -117,6 +121,9 @@ export class MergeContinuation {
           );
         },
         (error: unknown) => {
+          // a conversation opened since then reads the merge itself
+          if (this.host.record() !== record) return;
+
           this.declined.add(id);
 
           this.host.notice(
@@ -135,7 +142,8 @@ export class MergeContinuation {
     const record = this.host.record();
     const event = this.candidate();
 
-    if (!record || !event) return false;
+    // a listener of the automatic flag's publish can stop work or queue a prompt
+    if (!record || !event || !this.host.ready()) return false;
 
     (record.mergeTurns ??= []).push(event.id);
     await this.host.run(event);
