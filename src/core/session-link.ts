@@ -59,8 +59,11 @@ interface LinkHost {
 
   exhausted(session: AgentSession, limit?: ExhaustedLimit): void;
 
-  /** a run Claude Code started with no turn open ended, reported before `nativeRunning` goes false; true when a stop reached it. */
-  runEnded(run: 'completed' | 'unfinished'): boolean;
+  /** a run Claude Code started with no turn open ended, reported before `nativeRunning` goes false. */
+  runEnded(run: 'completed' | 'unfinished'): void;
+
+  /** whether a stop, by Escape or a pause, reached the current or last native run. */
+  runStopped(): boolean;
 
   /** a Witch turn other than a peer answer is admitted, including its setup before any activity opens. */
   turnOpen(): boolean;
@@ -314,9 +317,9 @@ export class SessionLink {
               !event.background &&
               !this.host.turnOpen();
 
-            const stopped = this.host.runEnded(event.run);
+            this.host.runEnded(event.run);
 
-            if (eligible && !stopped)
+            if (eligible && !this.host.runStopped())
               this.host.publish({ completedRun: randomUUID() });
           }
 
@@ -538,7 +541,12 @@ export class SessionLink {
     } else if (event.type === 'command') {
       if (this.live(agent)) host.background(event, conversation.cwd);
     } else if (event.type === 'running') {
-      if (this.live(agent)) host.publish({ nativeRunning: event.running });
+      if (this.live(agent))
+        host.publish({
+          nativeRunning: event.running,
+          // a later run owns the next completion
+          ...(event.running && { completedRun: undefined }),
+        });
     } else if (event.type === 'compacting') {
       if (this.live(agent))
         host.publish({ nativeCompacting: event.compacting });

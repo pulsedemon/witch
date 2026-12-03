@@ -99,9 +99,9 @@ export class Coordinator {
   private readonly pendingStops = new Set<Promise<void>>();
   /** counts native run starts, so a run's save can tell another one began. */
   private nativeStarts = 0;
-  /** a native run that started with no turn open while idle, and whether the worktree was clean at its start. */
-  private noTurnRun?: { clean: Promise<boolean> };
-  /** the native start a stop reached, kept apart from `noTurnRun`, which a run starting during a save never gets. */
+  /** set while a native run that started with no turn open while idle runs: whether the worktree was clean at its start. */
+  private noTurnRunClean?: Promise<boolean>;
+  /** the native start a stop reached, kept apart from `noTurnRunClean`, which a run starting during a save never gets. */
   private stoppedStart?: number;
   /** a no-turn run's save, set before it takes the phase and cleared once it settles, so a waiting memory request can tell its admission from other work. */
   private runSave?: { operation: number; halts: number };
@@ -261,6 +261,7 @@ export class Coordinator {
           this.delivery.drainAfter();
         },
         runEnded: (run) => this.runEnded(run),
+        runStopped: () => this.stoppedStart === this.nativeStarts,
         turnOpen: () => this.turns.turnOpen,
         publish: (update) => this.publish(update),
         display: (update) => this.display(update),
@@ -1367,7 +1368,7 @@ export class Coordinator {
   /** reads whether the worktree is clean as a native run starts with no turn open, so its end can own every change. */
   private runStarted(): void {
     this.nativeStarts++;
-    this.noTurnRun = undefined;
+    this.noTurnRunClean = undefined;
     const workspace = this.workspace;
 
     if (
@@ -1379,27 +1380,21 @@ export class Coordinator {
     )
       return;
 
-    this.noTurnRun = {
-      clean: (async () =>
-        (await workspace.exists()) && !(await workspace.isDirty()))().catch(
-        () => false,
-      ),
-    };
+    this.noTurnRunClean = (async () =>
+      (await workspace.exists()) && !(await workspace.isDirty()))().catch(
+      () => false,
+    );
   }
 
-  /**
-   * commits a no-turn run's notes as a completed turn's when it succeeded with nothing else holding the conversation;
-   * otherwise recovery keeps them. returns whether a stop, by Escape or a pause, reached the run.
-   */
-  private runEnded(outcome: 'completed' | 'unfinished'): boolean {
-    const run = this.noTurnRun;
-    this.noTurnRun = undefined;
-
-    if (this.stoppedStart === this.nativeStarts) return true;
+  /** commits a no-turn run's notes as a completed turn's when it succeeded with nothing else holding the conversation; otherwise recovery keeps them. */
+  private runEnded(outcome: 'completed' | 'unfinished'): void {
+    const clean = this.noTurnRunClean;
+    this.noTurnRunClean = undefined;
 
     if (
       outcome !== 'completed' ||
-      !run ||
+      !clean ||
+      this.stoppedStart === this.nativeStarts ||
       this.snapshot.phase !== 'idle' ||
       this.task ||
       this.pendingStops.size ||
@@ -1413,7 +1408,7 @@ export class Coordinator {
       this.compaction.pending ||
       this.runtimes.backgroundPending
     )
-      return false;
+      return;
 
     const agent = this.current().agent;
     const starts = this.nativeStarts;
@@ -1431,7 +1426,7 @@ export class Coordinator {
       'running',
       async () => {
         // a dirty start leaves the notes to this operation's settlement, which enters recovery
-        if (!(await run.clean)) return;
+        if (!(await clean)) return;
 
         await this.files!.flush();
 
@@ -1457,8 +1452,6 @@ export class Coordinator {
         // wakes a memory request waiting for this save
         this.publish({});
       });
-
-    return false;
   }
 
   private publish(update: Partial<Snapshot>): void {
@@ -1466,13 +1459,7 @@ export class Coordinator {
       update.nativeRunning === true && !this.snapshot.nativeRunning;
 
     this.runtimes.observe(update);
-
-    const merged = {
-      ...this.snapshot,
-      ...update,
-      // a later run owns the next completion
-      ...(started && { completedRun: undefined }),
-    };
+    const merged = { ...this.snapshot, ...update };
 
     const next = {
       ...merged,
@@ -1500,7 +1487,7 @@ export class Coordinator {
 
     if ('nativeRunning' in update && !update.nativeRunning) {
       // a run that ended without reporting, such as on process exit, leaves nothing for the next one
-      this.noTurnRun = undefined;
+      this.noTurnRunClean = undefined;
       this.pauses.confirm();
 
       if (this.runtimes.backgroundPending) this.delivery.drainAfter();
