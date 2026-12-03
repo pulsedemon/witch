@@ -790,8 +790,7 @@ export class Coordinator {
   private stopCurrent(options: AgentStopOptions = {}): Promise<void> {
     this.stops++;
 
-    if (this.snapshot.nativeRunning && !this.snapshot.answering)
-      this.stoppedStart = this.nativeStarts;
+    if (!this.snapshot.answering) this.stoppedStart = this.nativeStarts;
 
     const stopped = Promise.withResolvers<void>();
     this.pendingStops.add(stopped.promise);
@@ -871,7 +870,11 @@ export class Coordinator {
       else this.userRow(text);
     }
 
-    if (response.decision === 'cancel') await this.interrupt();
+    if (response.decision !== 'cancel') return;
+
+    // a peer answer can't ask, so a cancel stops the main session's run
+    this.stoppedStart = this.nativeStarts;
+    await this.interrupt();
   }
 
   async recoverMemory(decision: 'accept' | 'discard' | 'keep'): Promise<void> {
@@ -1381,10 +1384,7 @@ export class Coordinator {
     )
       return;
 
-    this.noTurnRunClean = (async () =>
-      (await workspace.exists()) && !(await workspace.isDirty()))().catch(
-      () => false,
-    );
+    this.noTurnRunClean = workspace.isClean().catch(() => false);
   }
 
   /** commits a no-turn run's notes as a completed turn's when it succeeded with nothing else holding the conversation; otherwise recovery keeps them. */

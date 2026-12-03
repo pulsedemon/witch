@@ -376,6 +376,11 @@ export class Workspace {
     return (await this.status()).dirty;
   }
 
+  /** whether the worktree exists and holds no changes. */
+  async isClean(): Promise<boolean> {
+    return (await this.exists()) && !(await this.isDirty());
+  }
+
   /** whether the worktree holds changes, the commit HEAD names, and HEAD's commits ahead of and behind `main`, from one process. the counts are absent when git can't give them, such as on a detached HEAD. */
   async status(): Promise<{
     dirty: boolean;

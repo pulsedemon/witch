@@ -714,6 +714,24 @@ test('an answer turn keeps a pending run completion, and a run ending during it 
     return !!current && current !== earlier;
   });
 
+  // a cancelled approval stops the main session's run even while the answer holds Escape
+  options.onEvent({ type: 'running', running: true });
+
+  options.onEvent({
+    type: 'request',
+    request: { id: 'edit', kind: 'approval', title: 'Edit', detail: '' },
+  });
+
+  await b.coordinator.respond('edit', { decision: 'cancel' });
+  options.onEvent({ type: 'request-resolved', id: 'edit' });
+  options.onEvent({ type: 'running', running: false, run: 'completed' });
+
+  await until(
+    'cancelled run idle',
+    () => !b.coordinator.snapshot.nativeRunning,
+  );
+
+  assert.equal(b.coordinator.snapshot.completedRun, undefined);
   gate.open();
   await stopping;
   await until('answered', () => answerTurns(b).length === 1 && settled(b));
