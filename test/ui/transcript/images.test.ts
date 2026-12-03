@@ -148,13 +148,13 @@ test('a GIF is sent converted to PNG through staging, links a click file there t
   );
 
   assert.equal(existsSync(converted), false);
-  // a click converts the data again, through staging too
   const opened = row!.indexOf(']8;;') + 4;
   const link = row!.slice(opened, row!.indexOf('\u0007', opened));
   await graphics.save(link);
   assert.equal(calls.length, 2);
   assert.equal(dirname(dirname(calls[1]!.args[3]!)), staging);
-  assert.ok(existsSync(fileURLToPath(link)));
+  assert.equal(dirname(calls[1]!.args[5]!), dirname(calls[1]!.args[3]!));
+  assert.deepEqual(readFileSync(fileURLToPath(link)), sent);
   writes.length = 0;
   assert.deepEqual(graphics.rows('/missing/shot.png', '/', 80), []);
   await loaded(graphics);

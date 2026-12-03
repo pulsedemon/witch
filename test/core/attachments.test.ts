@@ -289,6 +289,7 @@ for (const [name, data, sides, fit] of [
     ]);
 
     assert.equal(convert!.args.at(-3), probe!.args.at(-1));
+    assert.equal(dirname(convert!.args.at(-1)!), dirname(probe!.args.at(-1)!));
     assert.ok(probe!.input.equals(data));
     assert.equal(dirname(dirname(probe!.args.at(-1)!)), staging);
     assert.equal(existsSync(dirname(probe!.args.at(-1)!)), false);
