@@ -589,7 +589,15 @@ export async function runControl(
   const arbitrated = process.env.WITCH_CONTROL_PROTOCOL === '2';
 
   const send = (action: Parameters<typeof callControl>[1]) =>
-    callControl(call.binding, action, undefined, undefined, arbitrated);
+    callControl(
+      call.binding,
+      action,
+      undefined,
+      undefined,
+      arbitrated,
+      undefined,
+      true,
+    );
 
   if (waiting) {
     process.once('SIGINT', stop);

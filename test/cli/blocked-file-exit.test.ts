@@ -24,6 +24,10 @@ import type {
   ControlRequest,
 } from '../../src/persistence/control.js';
 import { quote } from '../../src/shell.js';
+import {
+  cliDeadlineHook,
+  shortControlWindow,
+} from '../fixtures/cli-deadline.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
 import { until, within } from '../fixtures/within.js';
@@ -43,7 +47,15 @@ const distinct = [
 
 const refused: ControlOutcome = { kind: 'error', message: 'refused' };
 
-type Mode = 'read' | 'release' | 'close' | 'inbox' | 'replies' | 'none';
+type Mode =
+  | 'read'
+  | 'release'
+  | 'close'
+  | 'inbox'
+  | 'replies'
+  | 'publish'
+  | 'answer'
+  | 'none';
 
 interface Launch {
   mode: Mode;
@@ -395,6 +407,57 @@ for (const mailbox of ['inbox', 'replies'] as const)
         left,
         directory,
       );
+  });
+
+for (const [mode, step, part] of [
+  ['publish', 'request write', '/inbox/'],
+  ['answer', 'reply read', '/replies/'],
+] as const)
+  test(`a version 2 control command whose ${step} never settles reports the deadline failure at its last limit and exits`, async () => {
+    // no host, so nothing answers before the last limit
+    const binding: ControlBinding = {
+      directory: await scratch('witch-blocked-mailbox-'),
+      conversation: 'conversation',
+      activation: randomUUID(),
+    };
+
+    for (const directory of ['inbox', 'replies'])
+      await mkdir(join(binding.directory, directory));
+
+    const run = await launch(
+      `${bound(binding, await compiledCli())} ${releaseCall()}`,
+      {
+        mode,
+        env: {
+          WITCH_CONTROL_PROTOCOL: '2',
+          WITCH_TEST_IMPORT: `--import ${pathToFileURL(fixture('blocked-exit.mjs')).href} --import ${cliDeadlineHook('control-window')}`,
+        },
+      },
+    );
+
+    assert.equal(run.status, 1, run.stderr);
+    assert.equal(run.stdout, '');
+
+    assert.equal(
+      run.stderr,
+      'Coordination result unknown. Query peers before doing work. The host did not reply before the deadline.\n',
+    );
+
+    assert.ok(
+      run.entries.some((entry) => String(entry.stalled).includes(part)),
+      'the hold engaged',
+    );
+
+    assert.deepEqual(run.events, []);
+    // the request deadline plus the further window, then the exit's settle window
+    assert.ok(run.elapsed >= 2 * shortControlWindow, `took ${run.elapsed} ms`);
+
+    assert.ok(
+      run.elapsed < 2 * shortControlWindow + 5000,
+      `took ${run.elapsed} ms`,
+    );
+
+    assertInherited(run);
   });
 
 test('a blocked file close with no other file request pending exits the same way', async (t) => {
