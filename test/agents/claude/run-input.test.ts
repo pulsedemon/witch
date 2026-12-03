@@ -421,6 +421,77 @@ test('a result naming only run input leaves a turn opened after idle to its own 
   }
 });
 
+test('a result naming both run input and the turn answers each', async () => {
+  const f = await running();
+
+  try {
+    const steered = await f.push('Steered.');
+    await f.emit(lifecycle(steered.uuid, 'queued'), state('idle'));
+    const turn = f.session.send('Witch turn.');
+    let uuid = '';
+
+    await until('turn input', async () => {
+      uuid =
+        (await f.inputs()).find(
+          (input) => input.message.content === 'Witch turn.',
+        )?.uuid ?? '';
+
+      return !!uuid;
+    });
+
+    await f.emit(
+      state('running'),
+      lifecycle(steered.uuid, 'started'),
+      lifecycle(uuid, 'started'),
+      result('Both.', [steered.uuid, uuid]),
+      state('idle'),
+    );
+
+    assert.deepEqual(await within(steered.outcome, 2000, 'steered'), {
+      outcome: 'answered',
+      status: 'completed',
+    });
+
+    assert.deepEqual(await within(turn, 2000, 'turn'), {
+      status: 'completed',
+      text: 'Both.',
+    });
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('a closed session refuses run input', async () => {
+  const f = await running();
+  await f.session.close();
+  assert.equal(f.session.steerRun!('After close.'), undefined);
+});
+
+test('a throwing exhausted listener still leaves the rejected input answered', async () => {
+  const f = await running();
+
+  f.listen((event) => {
+    if (event.type === 'exhausted') throw new Error('listener failed');
+  });
+
+  try {
+    const { outcome, uuid } = await f.push('Keep going.');
+
+    // the throw ends the session, so the frames' barrier never arrives
+    void f
+      .emit(lifecycle(uuid, 'started'), rejection, failed([uuid]))
+      .catch(() => {});
+
+    assert.deepEqual(await within(outcome, 2000, 'rejected'), {
+      outcome: 'answered',
+      status: 'failed',
+      exhausted: true,
+    });
+  } finally {
+    await f.session.close();
+  }
+});
+
 test('started input a result leaves off its capped list resolves unconfirmed at idle', async () => {
   const f = await running();
 
@@ -561,7 +632,10 @@ test('a rejection that names no input confirms exhaustion while input is unresol
 test('the settled listener fires once the last workflow ends after idle', async () => {
   const f = await running();
   let settledCount = 0;
-  const stop = f.session.onBackgroundSettled!(() => settledCount++);
+
+  const stop = f.session.onBackgroundSettled!(() => {
+    settledCount++;
+  });
 
   const workflow = (id: string) => ({
     type: 'system',
@@ -790,7 +864,10 @@ test('a listener added after the last workflow ended hears nothing until another
 
   try {
     await f.emit(workflow('earlier'), done('earlier'));
-    f.session.onBackgroundSettled!(() => calls++);
+
+    f.session.onBackgroundSettled!(() => {
+      calls++;
+    });
 
     // Claude Code follows a task notification with a registry update
     await f.emit({
@@ -804,6 +881,72 @@ test('a listener added after the last workflow ended hears nothing until another
     assert.equal(calls, 0);
     await f.emit(done('later'));
     assert.equal(calls, 1);
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('a task subagent holds settlement, and a listener its ending events add waits for the next', async () => {
+  const f = await running();
+  let settledCount = 0;
+  let late = 0;
+  let adding = true;
+
+  f.session.onBackgroundSettled!(() => {
+    settledCount++;
+  });
+
+  f.listen((event) => {
+    if (event.type !== 'subagent' || event.subagent.status === 'running')
+      return;
+
+    if (adding)
+      f.session.onBackgroundSettled!(() => {
+        late++;
+      });
+
+    adding = false;
+  });
+
+  const agent = (id: string) => ({
+    type: 'system',
+    subtype: 'task_started',
+    task_id: id,
+    description: id,
+    task_type: 'local_agent',
+    subagent_type: 'general-purpose',
+  });
+
+  const listed = (...ids: string[]) => ({
+    type: 'system',
+    subtype: 'background_tasks_changed',
+    tasks: ids.map((id) => ({
+      task_id: id,
+      task_type: 'local_agent',
+      description: id,
+    })),
+  });
+
+  try {
+    await f.emit(agent('first'));
+    assert.equal(settledCount, 0);
+
+    await f.emit({
+      type: 'system',
+      subtype: 'task_notification',
+      task_id: 'first',
+      status: 'completed',
+      output_file: '',
+      summary: 'done',
+    });
+
+    assert.deepEqual([settledCount, late], [1, 0]);
+    adding = true;
+    await f.emit(agent('second'), listed('second'));
+    assert.deepEqual([settledCount, late], [1, 0]);
+    // a registry removal can end a task subagent with no notification
+    await f.emit(listed());
+    assert.deepEqual([settledCount, late], [2, 1]);
   } finally {
     await f.session.close();
   }

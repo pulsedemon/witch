@@ -688,7 +688,7 @@ class ClaudeSession implements AgentSession {
     );
   }
 
-  onBackgroundSettled(listener: () => void): () => void {
+  onBackgroundSettled(listener: () => undefined): () => void {
     return this.projection.onSettled(listener);
   }
 
@@ -1266,11 +1266,17 @@ class ClaudeSession implements AgentSession {
         if (success) this.noTurnRun.succeeded = true;
         else this.noTurnRun.failed = true;
 
-      const exhausted = !success && this.confirmBackgroundExhaustion();
-      this.runInputs.resulted(uuids, success ? undefined : { exhausted });
+      const limit = success ? undefined : this.backgroundExhaustion();
+
+      this.runInputs.resulted(
+        uuids,
+        success ? undefined : { exhausted: !!limit },
+      );
+
+      if (limit) this.options.onEvent({ type: 'exhausted', limit });
 
       if (success) this.rateLimit.clear();
-      else if (exhausted && turn) void this.recoverBackgroundInput(turn);
+      else if (limit && turn) void this.recoverBackgroundInput(turn);
 
       return;
     }
@@ -1295,7 +1301,8 @@ class ClaudeSession implements AgentSession {
     if (!this.sessionLifecycle) this.finishIdle(this.turn);
   }
 
-  private confirmBackgroundExhaustion(): boolean {
+  /** marks the background run exhausted when its usage rejection counts; the caller reports the returned limit. */
+  private backgroundExhaustion() {
     const run = this.backgroundRun;
 
     // the user's own prompt in a run with no turn open gets the detection an ordinary user turn gets
@@ -1305,16 +1312,13 @@ class ClaudeSession implements AgentSession {
       run.exhausted ||
       this.closed
     )
-      return false;
+      return undefined;
 
     const limit = this.rateLimit.rejection(run.identity, this.info.model);
 
-    if (!limit) return false;
+    if (limit) run.exhausted = true;
 
-    run.exhausted = true;
-    this.options.onEvent({ type: 'exhausted', limit });
-
-    return true;
+    return limit;
   }
 
   private async recoverBackgroundInput(turn: Turn): Promise<void> {
@@ -1375,8 +1379,9 @@ class ClaudeSession implements AgentSession {
   /** ends the turn a stopped CLI leaves, once its stderr is complete. */
   private async end(error: string): Promise<void> {
     const closed = this.closed;
+    const limit = closed ? undefined : this.backgroundExhaustion();
 
-    if (!closed) this.confirmBackgroundExhaustion();
+    if (limit) this.options.onEvent({ type: 'exhausted', limit });
 
     this.stopUntil ??= stopDeadline();
     void this.markClosed().catch(() => {});

@@ -14,7 +14,10 @@ export class InputQueue<T> implements AsyncIterable<T> {
     this.waiting.resolve();
   }
 
-  /** removes and returns the inputs matching `match` that the consumer hasn't taken. */
+  /**
+   * removes and returns the inputs matching `match` that the consumer hasn't taken; `match` must not call into the
+   * queue.
+   */
   withdraw(match: (item: T) => boolean): T[] {
     const kept: typeof this.items = [];
     const withdrawn: typeof this.items = [];

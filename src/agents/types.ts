@@ -461,13 +461,13 @@ export interface AgentSession {
   /**
    * pushes input into a run the native agent started on its own, with no turn open; undefined refuses. the promise
    * resolves once: `answered` when a result names the input; `unconfirmed` when the agent started it and no result
-   * named it by that cycle's idle, or the session's stream ended after the agent took it; and `taken-back` when the
-   * agent cancelled, discarded or refused it before starting it and no result named it by the idle, or Witch withdrew
-   * it before the agent took it. a stream ending before that idle leaves such an input `unconfirmed`. an input the
-   * agent has only queued stays unresolved across an idle. while any input without `contextOnly` is unresolved and no
-   * turn is open, a usage rejection in the run confirms exhaustion whatever the previous turn was, and the confirmation
-   * withdraws inputs the agent hasn't taken; the failed result that confirms the rejection answers each input it names
-   * with `exhausted`.
+   * named it by that cycle's idle, or the session's stream ended after the SDK took it from Witch's queue; and
+   * `taken-back` when the agent cancelled, discarded or refused it before starting it and no result named it by the
+   * idle, or Witch withdrew it before the SDK took it. a stream ending before that idle leaves such an input
+   * `unconfirmed`. an input the agent has only queued stays unresolved across an idle. while any input without
+   * `contextOnly` is unresolved and no turn is open, a usage rejection in the run confirms exhaustion whatever the
+   * previous turn was, and the confirmation withdraws inputs the agent hasn't taken; the failed result that confirms
+   * the rejection answers each input it names with `exhausted`.
    */
   steerRun?(
     prompt: string,
@@ -475,10 +475,11 @@ export interface AgentSession {
   ): Promise<RunInputOutcome> | undefined;
 
   /**
-   * calls `listener` whenever the native workflows and task subagents holding the session have all ended. listeners
-   * run synchronously in the session's reader, so, as with `onEvent`, a throw ends the session.
+   * calls `listener` whenever the native workflows and task subagents holding the session, those whose start the agent
+   * reported, have all ended. listeners run synchronously in the session's reader, so, as with `onEvent`, a throw
+   * ends the session; the `undefined` return type keeps out async listeners, whose rejection nothing would handle.
    */
-  onBackgroundSettled?(listener: () => void): () => void;
+  onBackgroundSettled?(listener: () => undefined): () => void;
 
   /** whether the selection can apply without interrupting native execution or discarding background work. */
   canSelectModel(model: string, contextWindow?: ContextWindowChoice): boolean;

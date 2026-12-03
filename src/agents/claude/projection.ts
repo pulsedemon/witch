@@ -28,7 +28,7 @@ export class ClaudeProjection {
   private readonly produced = new Map<string, string[]>();
   /** the frame whose text each message's row shows. a fallback's replacement can keep the refused message's id, and withdrawing the refused frames must leave its text. */
   private readonly textFrames = new Map<string, string>();
-  private readonly settledListeners = new Set<() => void>();
+  private readonly settledListeners = new Set<() => undefined>();
   private held = false;
 
   constructor(
@@ -58,19 +58,21 @@ export class ClaudeProjection {
   }
 
   /** calls `listener` whenever the workflows and task subagents holding the session have all ended. */
-  onSettled(listener: () => void): () => void {
+  onSettled(listener: () => undefined): () => void {
     this.settledListeners.add(listener);
 
     return () => this.settledListeners.delete(listener);
   }
 
-  /** reports a task that may have ended to the session, and to settled listeners once nothing holds it. */
-  private settled(): void {
+  /**
+   * reports a task that may have ended to the session, and once nothing holds it to the settled `listeners`, taken
+   * before the frame's events so a listener those events add waits for the next settlement.
+   */
+  private settled(listeners: (() => undefined)[]): void {
     if (this.held && !this.holding) {
       this.held = false;
 
-      // a listener can re-register itself, which a live set would visit again
-      for (const listener of [...this.settledListeners]) listener();
+      for (const listener of listeners) listener();
     }
 
     this.settledHolder();
@@ -133,6 +135,7 @@ export class ClaudeProjection {
       this.held = true;
       this.startedHolder();
     } else if (message.subtype === 'background_tasks_changed') {
+      const listeners = [...this.settledListeners];
       const listed = new Set(message.tasks.map(({ task_id }) => task_id));
 
       // registry removal or a full output queue can omit the task notification.
@@ -147,16 +150,17 @@ export class ClaudeProjection {
       }
 
       this.listed = listed;
-      this.settled();
+      this.settled(listeners);
     } else if (message.subtype === 'task_notification') {
       if (this.late(message)) return;
 
+      const listeners = [...this.settledListeners];
       this.workflows.delete(message.task_id);
       const subagent = this.subagents.get(message.task_id);
 
       if (subagent) this.subagent({ ...subagent, status: message.status });
 
-      this.settled();
+      this.settled(listeners);
     } else if (message.subtype === 'model_refusal_fallback')
       this.retract(message.retracted_message_uuids ?? []);
   }
