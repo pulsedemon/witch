@@ -1,6 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { realpath, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { errorMessage } from '../../errors.js';
 import { gone } from '../../persistence/json.js';
@@ -45,6 +44,10 @@ interface ReviewHost {
       >
     | undefined;
   reviewers: Pick<Reviewers, 'run'>;
+
+  /** where the brief, target copies and reports go; app startup passes one outside agent scratch. */
+  staging: string;
+
   agents: readonly { id: string; label: string }[];
 
   /** read at each notice, since a refresh can replace the catalog mid-review. */
@@ -261,7 +264,7 @@ async function runReview(
   };
 
   const directory = await interruptibleDirectory(
-    join(tmpdir(), 'review-'),
+    join(host.staging, 'review-'),
     signal,
   );
 
@@ -452,7 +455,7 @@ async function runReview(
           known: reported,
         });
 
-        // exclusive, so a link planted in agent-writable scratch is never followed
+        // exclusive, so a link already at the path is never followed
         await bounded(() => writeFile(briefFile, text, { flag: 'wx', signal }));
         await verifyDirectories();
 

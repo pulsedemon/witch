@@ -207,6 +207,11 @@ async function check(
   await submit(first);
   await wait('initial native input', () => input(first));
   const native = (await record()).process!;
+  // a saved review notice names its reports, so the replacement keeps this pid's staging
+  const staged = join(store.root, 'staging', String(child.pid), 'report.md');
+
+  if (action === 'restart') await writeFile(staged, 'report');
+
   const start = performance.now();
 
   if (action === 'escape') child.stdin.write('\x1b');
@@ -253,6 +258,8 @@ async function check(
 
       return !!current.process && !sameProcess(current.process, native);
     });
+
+    assert.equal(await readFile(staged, 'utf8'), 'report');
 
     // the next prompt carries this prefix, so the probe needs no clearing keystroke.
     await wait('replacement composer accepts input', async () => {
@@ -316,6 +323,8 @@ async function check(
     await submit('/exit');
     await (action === 'restart' ? closed : within(closed, 5000, 'final exit'));
     assert.equal(child.exitCode, 0, stderr);
+
+    if (action === 'restart') await assert.rejects(readFile(staged));
   }
 }
 

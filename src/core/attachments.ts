@@ -1,7 +1,6 @@
 import { execFile } from 'node:child_process';
 import { accessSync, constants, readFileSync, statSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { resolveFile, unescapePath } from '../paths.js';
 import { shellCommand } from './prompts.js';
@@ -79,6 +78,24 @@ export class Attachments {
   private next = 1;
   private conversions = new AbortController();
 
+  constructor(private readonly staging: string) {}
+
+  /** the markers for a paste that lists image files, spaced from a word before them; undefined leaves the paste as text. */
+  paste(text: string, before: string): string | undefined {
+    const paths = imagePaste(text);
+
+    if (!paths) return;
+
+    try {
+      const markers = paths.map((path) => this.attach(path));
+
+      return `${/\S$/.test(before) ? ' ' : ''}${markers.join(' ')}`;
+    } catch {
+      // a file removed since it was checked
+      return;
+    }
+  }
+
   /** takes the bytes now, since a dragged screenshot thumbnail's file can be gone before the prompt is sent. */
   attach(path: string): string {
     const id = this.next++;
@@ -102,7 +119,7 @@ export class Attachments {
         let saving = saved.get(store.directory);
 
         if (!saving) {
-          saving = encode(data, this.conversions.signal).then(
+          saving = encode(data, this.staging, this.conversions.signal).then(
             ({ bytes, extension }) => store.saveImage(bytes, extension),
           );
 
@@ -125,6 +142,7 @@ export class Attachments {
 /** a PNG within Claude's limits goes as it is; anything else is converted to a JPEG of at most 2,000 px a side. */
 async function encode(
   data: Buffer,
+  staging: string,
   signal: AbortSignal,
 ): Promise<{ bytes: Buffer; extension: 'png' | 'jpg' }> {
   if (
@@ -138,20 +156,21 @@ async function encode(
     return { bytes: data, extension: 'png' };
 
   return {
-    bytes: await convertImage(data, 'jpeg', signal, largestSide),
+    bytes: await convertImage(data, 'jpeg', staging, signal, largestSide),
     extension: 'jpg',
   };
 }
 
-/** converts with macOS `sips`, shrinking an image with a side over `fit` to fit it. */
+/** converts with macOS `sips` in a directory under `staging`, shrinking an image with a side over `fit` to fit it. */
 export async function convertImage(
   data: Buffer,
   format: 'png' | 'jpeg',
+  staging: string,
   signal: AbortSignal,
   fit?: number,
 ): Promise<Buffer> {
   signal.throwIfAborted();
-  const directory = await mkdtemp(join(tmpdir(), 'witch-image-'));
+  const directory = await mkdtemp(join(staging, 'witch-image-'));
 
   try {
     const input = join(directory, 'input');

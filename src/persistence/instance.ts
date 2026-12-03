@@ -5,9 +5,13 @@ import { openLocked } from './lock.js';
 
 /**
  * this process's directory under `parent`, named after its pid and removed when it exits. those a killed process
- * left, named after one that's gone or after an earlier process with this pid, go first.
+ * left, named after one that's gone or after an earlier process with this pid, go first; `keep` retains this pid's,
+ * which a `/restart` replacement inherits through `execve`.
  */
-export async function instanceDirectory(parent: string): Promise<string> {
+export async function instanceDirectory(
+  parent: string,
+  { keep = false }: { keep?: boolean } = {},
+): Promise<string> {
   mkdirSync(parent, { recursive: true });
 
   // serialize the sweep with creation so pid reuse cannot replace a directory during removal.
@@ -20,7 +24,7 @@ export async function instanceDirectory(parent: string): Promise<string> {
     for (const name of readdirSync(parent))
       if (
         /^\d+$/.test(name) &&
-        (Number(name) === process.pid || !processRunning(Number(name)))
+        (Number(name) === process.pid ? !keep : !processRunning(Number(name)))
       )
         removeDirectory(join(parent, name));
 

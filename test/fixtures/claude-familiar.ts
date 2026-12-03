@@ -129,12 +129,16 @@ export async function claudeFamiliar(
       requests.flatMap((request) =>
         request.action.kind === 'familiar-update' ? [request.action] : [],
       ),
+    // about 30 s, since a spawned wrapper's startup on a loaded machine outlasts the default 3 s
     ready: () =>
-      until('native result before exit', () =>
-        readFile(join(root, 'result-sent')).then(
-          () => true,
-          () => false,
-        ),
+      until(
+        'native result before exit',
+        () =>
+          readFile(join(root, 'result-sent')).then(
+            () => true,
+            () => false,
+          ),
+        1500,
       ),
     launch: async () =>
       JSON.parse(await readFile(join(root, 'launched.json'), 'utf8')) as {

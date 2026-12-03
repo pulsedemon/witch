@@ -126,6 +126,16 @@ export async function runWitch(
     resume,
   });
 
+  // outside scratch, which agents can write: a symlink planted there would redirect Witch's own writes
+  const changes = new WorkTreeChanges(
+    await instanceDirectory(join(store.root, 'changes')),
+  );
+
+  // outside scratch for the same reason; kept across `/restart`, since a saved review notice names its reports
+  const staging = await instanceDirectory(join(store.root, 'staging'), {
+    keep: scratchResume !== undefined,
+  });
+
   process.env.TMPDIR = scratch.directory;
   const memory = new Memory(memoryRepository(store.root));
 
@@ -142,11 +152,6 @@ export async function runWitch(
 
   const registrations = await installedAgents();
 
-  // outside scratch, which agents can write: a symlink planted there would redirect Witch's own writes
-  const changes = new WorkTreeChanges(
-    await instanceDirectory(join(store.root, 'changes')),
-  );
-
   const coordinator = new Coordinator(
     store,
     memory,
@@ -155,6 +160,7 @@ export async function runWitch(
     undefined,
     coordination,
     changes,
+    staging,
   );
 
   /** a desktop action that failed; nothing in the conversation depends on it. */
@@ -170,7 +176,7 @@ export async function runWitch(
 
   coordination.ownFamiliars = (action) => coordinator.reviewers.report(action);
   // straight to the terminal, since the link screen would read image data as printed text
-  const graphics = new Graphics((data) => process.stdout.write(data));
+  const graphics = new Graphics((data) => process.stdout.write(data), staging);
 
   /** frees the images while the alternate screen that holds them is still active. */
   const unmount = () => {
@@ -350,7 +356,7 @@ export async function runWitch(
   if (restarting) {
     // the replacement takes over this pid's snapshot directory, so no snapshot operation here may still be running
     await changes.settled();
-    // execve fires no exit event; the replacement resets job reports and resumes scratch
+    // execve fires no exit event; the replacement resets job reports and resumes scratch and staging
     restore();
     const id = coordinator.snapshot.conversation?.id ?? handedOver;
     // the replacement keeps this pid, so `-w` would never end the hold; any other exit ends it

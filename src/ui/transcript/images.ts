@@ -59,9 +59,15 @@ export class Graphics {
   private queue = Promise.resolve();
   private controller = new AbortController();
   /** holds the files a click opens for `data:` images, which have none of their own. */
-  private readonly directory = join(tmpdir(), `witch-images-${randomUUID()}`);
+  private readonly directory: string;
 
-  constructor(private readonly write: (data: string) => void) {}
+  /** `staging` holds conversions and click files; app startup passes one outside agent scratch, and omitting it means `tmpdir()`. */
+  constructor(
+    private readonly write: (data: string) => void,
+    private readonly staging = tmpdir(),
+  ) {
+    this.directory = join(staging, `witch-images-${randomUUID()}`);
+  }
 
   /** counts the images loaded, so it changes whenever more rows can be drawn or a path's rows change. */
   get version(): number {
@@ -166,7 +172,7 @@ export class Graphics {
 
     for (const [key, image] of this.entries)
       if (key.startsWith('data:') && isLoaded(image) && image.link === link) {
-        const loaded = await decode(key, signal);
+        const loaded = await decode(key, this.staging, signal);
 
         if (!loaded || loaded === 'unchanged') return;
 
@@ -185,9 +191,12 @@ export class Graphics {
       // cleared before the file is read, so a view during the read queues a check of what the file holds after it
       if (shown) shown.checkQueued = false;
 
-      const loaded = await decode(key, signal, shown?.stamp).catch(
-        () => undefined,
-      );
+      const loaded = await decode(
+        key,
+        this.staging,
+        signal,
+        shown?.stamp,
+      ).catch(() => undefined);
 
       // a release since it began has restored the terminal, so the load writes and records nothing
       if (!signal.aborted) {
@@ -240,7 +249,12 @@ const entryKey = (source: string, cwd: string) =>
  * the PNG data for a path or `data:` URL, its size and its file's stamp; none when it isn't an image, and
  * `'unchanged'` when its file still reads `stamp`.
  */
-async function decode(key: string, signal: AbortSignal, stamp?: string) {
+async function decode(
+  key: string,
+  staging: string,
+  signal: AbortSignal,
+  stamp?: string,
+) {
   let data: Buffer;
   let read: string | undefined;
 
@@ -262,7 +276,7 @@ async function decode(key: string, signal: AbortSignal, stamp?: string) {
 
   // the terminal decodes only PNG, and draws nothing for one cut short, which the conversion refuses
   if (!startsLikePng(data) || !data.subarray(-pngEnd.length).equals(pngEnd))
-    data = await convertImage(data, 'png', signal);
+    data = await convertImage(data, 'png', staging, signal);
 
   // a truncated conversion throws here, failing its load
   const size = { width: data.readUInt32BE(16), height: data.readUInt32BE(20) };

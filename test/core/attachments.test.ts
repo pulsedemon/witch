@@ -144,7 +144,7 @@ test('attached images are numbered from 1 and keep the bytes pasted, though the 
   const [first, second] = [png(2, 2), png(3, 3)];
   await writeFile(join(directory, 'first.png'), first);
   await writeFile(join(directory, 'second.png'), second);
-  const attachments = new Attachments();
+  const attachments = new Attachments(directory);
   assert.equal(attachments.attach(join(directory, 'first.png')), '[Image #1]');
   assert.equal(attachments.attach(join(directory, 'second.png')), '[Image #2]');
   await rm(directory, { recursive: true });
@@ -156,10 +156,10 @@ test('attached images are numbered from 1 and keep the bytes pasted, though the 
   ]);
 });
 
-test('a prompt resolves the registered markers it names in order, each once, and leaves unregistered and broken ones as text', async () => {
+test('a prompt resolves the registered markers it names in order, each once, and skips unregistered and broken ones', async () => {
   const directory = await scratch('witch-attach-');
   await writeFile(join(directory, 'shot.png'), png(1, 1));
-  const attachments = new Attachments();
+  const attachments = new Attachments(directory);
 
   for (let index = 0; index < 3; index++)
     attachments.attach(join(directory, 'shot.png'));
@@ -178,7 +178,7 @@ test('a small PNG is saved byte for byte without sips, once per conversation, an
   const [first, second] = [png(4, 4), png(5, 5)];
   await writeFile(join(directory, 'first.png'), first);
   await writeFile(join(directory, 'second.png'), second);
-  const attachments = new Attachments();
+  const attachments = new Attachments(directory);
   attachments.attach(join(directory, 'first.png'));
   attachments.attach(join(directory, 'second.png'));
   const one = await conversationStore(t, 'one');
@@ -213,7 +213,7 @@ test('an image whose conversion failed is converted again on its next delivery',
   const calls = sips(t, [64, 64], { failures: 1 });
   const directory = await scratch('witch-attach-');
   await writeFile(join(directory, 'photo.jpg'), 'jpeg bytes');
-  const attachments = new Attachments();
+  const attachments = new Attachments(directory);
   attachments.attach(join(directory, 'photo.jpg'));
   const store = await conversationStore(t);
   await assert.rejects(attachments.prepare([1], store), /sips failed/);
@@ -226,7 +226,7 @@ test('an image whose conversion failed is converted again on its next delivery',
 test('cancel stops a running conversion, and the next delivery converts again', async (t) => {
   const directory = await scratch('witch-attach-');
   await writeFile(join(directory, 'photo.jpg'), 'jpeg bytes');
-  const attachments = new Attachments();
+  const attachments = new Attachments(directory);
   attachments.attach(join(directory, 'photo.jpg'));
   const store = await conversationStore(t);
   const started = hangingSips(t);
@@ -251,7 +251,7 @@ for (const [name, data, sides, fit] of [
   ['a PNG wider than 2,000 px', png(3000, 1), [3000, 1], ['-Z', '2000']],
   ['a PNG whose base64 is over 5 MB', png(2000, 2000), [2000, 2000], []],
 ] as const)
-  test(`${name} is converted to a JPEG, fitted to 2,000 px only when a side is over it, through a directory removed after`, async (t) => {
+  test(`${name} is converted to a JPEG, fitted to 2,000 px only when a side is over it, through a staging directory removed after`, async (t) => {
     const isPng = data.subarray(0, 8).equals(pngSignature);
     assert.equal(isPng, name !== 'a JPEG');
 
@@ -267,7 +267,8 @@ for (const [name, data, sides, fit] of [
     const calls = sips(t, [...sides]);
     const directory = await scratch('witch-attach-');
     await writeFile(join(directory, 'image'), data);
-    const attachments = new Attachments();
+    const staging = await scratch('witch-staging-');
+    const attachments = new Attachments(staging);
     attachments.attach(join(directory, 'image'));
     const [saved] = await attachments.prepare([1], await conversationStore(t));
     const [probe, convert] = calls;
@@ -288,7 +289,9 @@ for (const [name, data, sides, fit] of [
     ]);
 
     assert.equal(convert!.args.at(-3), probe!.args.at(-1));
+    assert.equal(dirname(convert!.args.at(-1)!), dirname(probe!.args.at(-1)!));
     assert.ok(probe!.input.equals(data));
+    assert.equal(dirname(dirname(probe!.args.at(-1)!)), staging);
     assert.equal(existsSync(dirname(probe!.args.at(-1)!)), false);
     assert.ok(saved!.endsWith('.jpg'));
     assert.equal(await readFile(saved!, 'utf8'), 'converted jpeg');
@@ -311,7 +314,7 @@ test.runIf(process.platform === 'darwin')(
       [64, 64],
     );
 
-    const attachments = new Attachments();
+    const attachments = new Attachments(directory);
     attachments.attach(join(directory, 'wide.png'));
     attachments.attach(join(directory, 'small.jpg'));
     const saved = await attachments.prepare([1, 2], await conversationStore(t));

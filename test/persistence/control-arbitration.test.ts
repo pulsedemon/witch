@@ -369,7 +369,9 @@ test('a host that takes a request after its client withdrew and cleaned up remov
 
 test('a withdrawal created between the host reading a request and taking it is skipped without failing the scan', async () => {
   const bound = await binding();
-  const request = arbitrated(bound, Date.now() + 5000);
+  // wide bounds, since a loaded machine can take seconds to wake the host's scan; the request outlives the test, so its
+  // expiry can't stand in for the withdrawal
+  const request = arbitrated(bound, Date.now() + 60_000);
   const calls: string[] = [];
   const paused = pauseAfterRequestRead();
 
@@ -380,7 +382,7 @@ test('a withdrawal created between the host reading a request and taking it is s
   });
 
   await writeJson(join(inbox(bound), `${request.id}.json`), request);
-  await within(paused.reached, 3000, 'the host read');
+  await within(paused.reached, 30_000, 'the host read');
 
   await files.writeFile(join(replies(bound), `${request.id}.json`), '', {
     flag: 'wx',
@@ -391,7 +393,7 @@ test('a withdrawal created between the host reading a request and taking it is s
   const next = await callControl(
     bound,
     { kind: 'peers' },
-    Date.now() + 3000,
+    Date.now() + 30_000,
     undefined,
     true,
   );

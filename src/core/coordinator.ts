@@ -1,3 +1,4 @@
+import { tmpdir } from 'node:os';
 import { settleMemory } from './memory-settlement.js';
 import { RuntimeSwitch } from './runtime-switch.js';
 import { SessionLink, type LinkJobs } from './session-link.js';
@@ -6,7 +7,7 @@ import { PromptDelivery } from './prompt-delivery.js';
 import { FeedbackController } from './review/feedback-controller.js';
 import { PullRequestRepair } from './repository/pr-repair.js';
 import { Compaction } from './compaction.js';
-import { Attachments, imagePaste, unnumbered } from './attachments.js';
+import { Attachments, unnumbered } from './attachments.js';
 import { initialSnapshot, type Snapshot } from './snapshot.js';
 import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
@@ -126,7 +127,7 @@ export class Coordinator {
   private readonly link: SessionLink;
   private readonly turns: TurnRunner;
   private readonly delivery: PromptDelivery;
-  private readonly attachments = new Attachments();
+  private readonly attachments: Attachments;
   readonly accountUsage: AccountUsage;
   /** the familiars Witch launches itself, which the familiar mailbox consults before the live session. */
   readonly reviewers = new Reviewers((event) => this.background(event));
@@ -246,7 +247,11 @@ export class Coordinator {
     private readonly editFile = editInVSCode,
     readonly coordination?: SessionCoordination,
     changes?: WorkTreeChanges,
+    /** where `/review` and image conversion stage files; app startup passes one outside agent scratch, and omitting it means `tmpdir()`. */
+    private readonly staging = tmpdir(),
   ) {
+    this.attachments = new Attachments(staging);
+
     this.catalog = new ModelCatalog(agents, (error) =>
       this.notice(errorMessage(error), { save: false }),
     );
@@ -543,21 +548,8 @@ export class Coordinator {
     return this.delivery.holdPromptDelivery(compacting);
   }
 
-  /** the markers for a paste that lists image files, spaced from a word before them; undefined leaves the paste as text. */
-  paste = (text: string, before: string): string | undefined => {
-    const paths = imagePaste(text);
-
-    if (!paths) return;
-
-    try {
-      const markers = paths.map((path) => this.attachments.attach(path));
-
-      return `${/\S$/.test(before) ? ' ' : ''}${markers.join(' ')}`;
-    } catch {
-      // a file removed since it was checked
-      return;
-    }
-  };
+  paste = (text: string, before: string): string | undefined =>
+    this.attachments.paste(text, before);
 
   private get replied(): boolean {
     return this.snapshot.phase === 'running' && !!this.link.session?.replied;
@@ -977,6 +969,7 @@ export class Coordinator {
       conversation,
       coordination: this.coordination,
       reviewers: this.reviewers,
+      staging: this.staging,
       agents: this.snapshot.agents,
       models: () => this.snapshot.models,
       signal: abort.signal,

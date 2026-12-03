@@ -139,6 +139,19 @@ test("an instance directory goes when its process exits, read-only contents incl
   );
 });
 
+test('keep retains the directory a /restart replacement inherits with its pid, and still clears those of processes that are gone', async () => {
+  const parent = await scratch('witch-instance-');
+  const exited = spawn('/usr/bin/true');
+  await once(exited, 'exit');
+  await mkdir(join(parent, String(exited.pid)));
+  await mkdir(join(parent, String(process.pid)));
+  await writeFile(join(parent, String(process.pid), 'report.md'), 'report');
+  const directory = await instanceDirectory(parent, { keep: true });
+  assert.equal(directory, join(parent, String(process.pid)));
+  assert.equal(await readFile(join(directory, 'report.md'), 'utf8'), 'report');
+  assert.deepEqual(await readdir(parent), [String(process.pid)]);
+});
+
 test('a queued startup replaces its stale PID directory and keeps its files through another startup', async () => {
   const parent = await scratch('witch-instance-queue-');
 

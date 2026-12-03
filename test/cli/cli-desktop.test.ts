@@ -488,6 +488,14 @@ test('the CLI opens the pressed link or image, copies selected text and runs que
     );
 
     assert.deepEqual(await readFile(fileURLToPath(saved)), toolImage);
+
+    assert.ok(
+      fileURLToPath(saved).startsWith(
+        join(store.root, 'staging', String(child.pid), 'witch-images-'),
+      ),
+      saved,
+    );
+
     // an idle Ctrl+C asks for a second press before exiting
     write('\u0003\u0003');
     const [code, signal] = await within(closed, 5000, 'CLI exit');
