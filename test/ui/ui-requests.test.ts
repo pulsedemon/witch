@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { test } from 'vitest';
+import { beforeEach, test, vi } from 'vitest';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createElement } from 'react';
 import { App } from '../../src/ui/App.js';
@@ -13,6 +13,20 @@ import {
   openCommand,
 } from '../fixtures/ui.js';
 import { until } from '../fixtures/within.js';
+
+// the App's timers keep real pace, so only the 500 ms in which a new request ignores keys is stepped
+beforeEach(() => {
+  vi.useFakeTimers({
+    toFake: ['setTimeout', 'clearTimeout'],
+    shouldAdvanceTime: true,
+  });
+});
+
+/** passes the 500 ms in which a new request ignores keys, then gives React the real time it takes to commit the change. */
+async function ready() {
+  await vi.advanceTimersByTimeAsync(500);
+  await delay(50);
+}
 
 const fileApproval = (id: string, title: string): UserRequest => ({
   ...approval,
@@ -53,7 +67,7 @@ test('a short question keeps its selected option visible and submits that option
 
   try {
     await until('first visible option', () => ui.text().includes('› 1. first'));
-    await delay(550);
+    await ready();
     ui.stdin.write(DOWN);
 
     await until('second visible option', () =>
@@ -97,7 +111,7 @@ for (const height of [8, 12]) {
         ui.text().includes('What is your name?'),
       );
 
-      await delay(550);
+      await ready();
       ui.stdin.write('Ada' + ENTER);
       await until('typed answer', () => calls.length > 0);
 
@@ -138,7 +152,7 @@ test('a question preserves manual scrolling across resize and follows a changed 
 
   try {
     await until('question options', () => firstOption() === '1. option 1');
-    await delay(550);
+    await ready();
     ui.stdin.write('\u001b[6~');
     await until('next page', () => firstOption() === '29. option 29');
 
@@ -182,7 +196,7 @@ for (const [width, allow, decline] of [
 
     try {
       await until('allow selection', () => ui.text() === allow);
-      await delay(550);
+      await ready();
       ui.stdin.write(DOWN);
       await until('decline selection', () => ui.text() === decline);
       ui.stdin.write(ENTER);
@@ -244,7 +258,7 @@ test('approval diffs scroll and expand without responding', async () => {
     );
 
     assert.doesNotMatch(ui.text(), /proposal_45/);
-    await delay(600);
+    await ready();
     ui.stdin.write(DOWN + ENTER);
     await until('decline', () => calls.length > 0);
 
@@ -297,7 +311,7 @@ test('modified approval letters do not answer', async () => {
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(600);
+    await ready();
     ui.stdin.write('\u001b[121;5u\u001b[110;3u\u001b[121;9u');
     await delay(60);
     assert.deepEqual(calls, []);
@@ -320,7 +334,7 @@ for (const [name, keys, decision] of [
     const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
     try {
-      await delay(600);
+      await ready();
       ui.stdin.write(keys);
       await until('the response', () => calls.length > 0);
       assert.deepEqual(calls, [['respond', 'r1', { decision }]]);
@@ -349,7 +363,7 @@ test('two questions answered in one read each get their own option', async () =>
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(600);
+    await ready();
     ui.stdin.write(`1${ENTER}${DOWN}${ENTER}`);
     await until('the response', () => calls.length > 0);
 
@@ -505,7 +519,7 @@ test('Escape declines a question and the turn continues', async () => {
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(600);
+    await ready();
     ui.stdin.write('\u001b');
     await until('the decline', () => calls.length > 0);
     assert.deepEqual(calls, [['respond', 'q', { decision: 'decline' }]]);
@@ -604,7 +618,7 @@ test('a request preserves the page it covers and keeps arrows for selection', as
     await until('request', () => ui.text().includes('d1\n'));
     ui.stdin.write(wheelDown.repeat(5));
     await until('request scrolled', () => requestTop() === 'd3');
-    await delay(600);
+    await ready();
     ui.stdin.write(DOWN);
     await until('decline selected', () => ui.text().includes('› Decline'));
     assert.equal(requestTop(), 'd3');
