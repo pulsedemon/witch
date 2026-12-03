@@ -225,6 +225,13 @@ export class DeadlineExpired extends Error {
   }
 }
 
+/** a ledger transaction failed after its write landed, so its change applied. */
+export class LedgerWritten extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+  }
+}
+
 export function checkDeadline(deadline: number): number {
   const remaining = deadline - Date.now();
 
@@ -1326,6 +1333,7 @@ export class CoordinationStore {
     change: (ledger: Ledger) => T,
   ): Promise<T> {
     const lock = await this.lock(deadline);
+    let written = false;
 
     try {
       const stored = await this.read();
@@ -1336,15 +1344,20 @@ export class CoordinationStore {
       checkDeadline(deadline);
       const result = change(ledger);
 
-      if (JSON.stringify(ledger) !== before)
+      if (JSON.stringify(ledger) !== before) {
         await writeJson(join(this.directory, 'claims.json'), {
           version: 2,
           ...ledger,
         });
 
+        written = true;
+      }
+
       return result;
     } finally {
-      await lock.close();
+      await lock.close().catch((error: unknown) => {
+        throw written ? new LedgerWritten(error) : error;
+      });
     }
   }
 

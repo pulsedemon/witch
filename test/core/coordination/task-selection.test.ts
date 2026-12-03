@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { CoordinationStore } from '../../../src/persistence/coordination.js';
@@ -859,22 +860,34 @@ test('a lost recommendation reply reconciles after a delayed ledger read to one 
     queued = await second.select();
 
   const recommend = CoordinationStore.prototype.recommend;
-  let committed = false;
 
-  vi.spyOn(CoordinationStore.prototype, 'recommend').mockImplementation(
-    async function (
-      this: CoordinationStore,
-      ...args: Parameters<typeof recommend>
-    ) {
-      const claim = await recommend.apply(this, args);
+  const store = CoordinationStore.prototype as unknown as {
+    lock(deadline: number): Promise<FileHandle>;
+  };
 
-      if (!committed) {
-        committed = true;
+  const lock = store.lock;
+  let failing = true;
 
-        throw new Error('Reply unavailable after commit');
-      }
+  // the recommendation's own transaction takes the next lock synchronously, so only its release fails
+  vi.spyOn(CoordinationStore.prototype, 'recommend').mockImplementationOnce(
+    function (this: CoordinationStore, ...args: Parameters<typeof recommend>) {
+      vi.spyOn(store, 'lock').mockImplementationOnce(async function (
+        this: CoordinationStore,
+        deadline: number,
+      ) {
+        const handle = await lock.call(this, deadline);
 
-      return claim;
+        return Object.assign(Object.create(handle), {
+          close: async () => {
+            await handle.close();
+            failing = false;
+
+            throw new Error('Reply unavailable after commit');
+          },
+        });
+      });
+
+      return recommend.apply(this, args);
     },
   );
 
@@ -891,7 +904,8 @@ test('a lost recommendation reply reconciles after a delayed ledger read to one 
 
   if (failed.kind !== 'error') assert.fail(JSON.stringify(failed));
 
-  assert.match(failed.message, /^Reply unavailable after commit\b/);
+  assert.equal(failing, false);
+  assert.equal(failed.message, 'Reply unavailable after commit');
   const state = CoordinationStore.prototype.state;
 
   vi.spyOn(CoordinationStore.prototype, 'state').mockImplementationOnce(

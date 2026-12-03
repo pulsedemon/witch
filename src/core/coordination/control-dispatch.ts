@@ -5,6 +5,7 @@ import { recordTaskAssignment } from './github-assignment.js';
 import {
   ClaimConflict,
   DeadlineExpired,
+  LedgerWritten,
   transactionBudget,
   type CoordinationStore,
   type Ledger,
@@ -108,16 +109,22 @@ const classified = new Set<string>([
   'select-next',
 ]);
 
-/** marks the request applied once its own registry call resolves, before `host.change` updates its views. */
+/** marks the request applied once its own registry call resolves or fails after writing, before `host.change` updates its views. */
 function applying<T>(
   state: RequestState,
   work: (check: Verify) => Promise<T>,
 ): (check: Verify) => Promise<T> {
   return async (check) => {
-    const result = await work(check);
-    state.applied = true;
+    try {
+      const result = await work(check);
+      state.applied = true;
 
-    return result;
+      return result;
+    } catch (error) {
+      if (error instanceof LedgerWritten) state.applied = true;
+
+      throw error;
+    }
   };
 }
 
