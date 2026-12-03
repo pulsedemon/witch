@@ -36,7 +36,11 @@ import { scratch } from '../../fixtures/scratch.js';
 configureGitEnvironment();
 const plans = (checkout: string) => join(checkout, 'docs/superpowers/plans');
 
-for (const [name, wrap] of Object.entries({ gh: withGh, git: withGit })) {
+for (const [name, wrap] of Object.entries({
+  gh: withGh,
+  git: <T>(root: string, script: string, body: () => Promise<T>) =>
+    withGit(root, ['status'], script, body),
+})) {
   for (const fails of [false, true]) {
     test(`${name} restores an absent PATH after its body ${fails ? 'rejects' : 'returns'}`, async (t) => {
       const root = await scratch('witch-wrapper-path-');
@@ -822,6 +826,7 @@ test('a cleanup that fails before deleting the branch says which merge it was fo
       if (mode === 'lookup')
         await withGit(
           root,
+          ['rev-parse'],
           `if (args.join(' ') === 'rev-parse --absolute-git-dir') {
   process.stderr.write('injected lock lookup failure');
   process.exit(23);
@@ -872,6 +877,7 @@ test('a cleanup failure after branch deletion reports the completed work', async
     try {
       await withGit(
         root,
+        ['rev-parse', 'for-each-ref'],
         `if (${JSON.stringify(mode)} === 'plans' ? args.join(' ') === 'rev-parse --show-toplevel' : args[0] === 'for-each-ref' && args.includes('--merged')) {
   process.stderr.write('injected ${mode} failure');
   process.exit(23);
@@ -1259,6 +1265,7 @@ test('an ssh command lookup that fails for a reason other than being unset stops
   // git exits 1 for an unset key; any other failure must stop cleanup
   await withGit(
     root,
+    ['config'],
     `if (args.join(' ') === 'config core.sshCommand') {
   process.stderr.write('injected config failure');
   process.exit(3);

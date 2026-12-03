@@ -126,6 +126,7 @@ test('a base moved immediately before its advance keeps the competing commit', a
 
   await withGit(
     root,
+    ['update-ref'],
     `if (args[0] === 'update-ref' && args.includes('refs/heads/main') && !existsSync(${JSON.stringify(marker)})) {
   writeFileSync(${JSON.stringify(marker)}, '');
   if (run(['update-ref', 'refs/heads/main', ${JSON.stringify(moved)}], 'ignore').status) process.exit(1);
@@ -198,6 +199,7 @@ test('a cleanup resumes after switching to the advanced base without a completed
 
   await withGit(
     root,
+    ['switch', 'status'],
     `if (args[0] === 'switch') {
   const result = run(args, 'ignore');
   writeFileSync(${JSON.stringify(marker)}, '');

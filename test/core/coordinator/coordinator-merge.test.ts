@@ -544,6 +544,7 @@ test('a partial cleanup failure reaches the coordinator without a success notice
 
     await withGit(
       root,
+      ['for-each-ref'],
       `if (args[0] === 'for-each-ref' && args.includes('--merged')) {
   process.stderr.write('injected sibling listing failure');
   process.exit(23);
