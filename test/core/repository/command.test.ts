@@ -557,7 +557,8 @@ test('a stopped command keeps killing a group that outlives the first kill', asy
 });
 
 test('a command stopped with SIGTERM signals its group only with SIGTERM and waits for a member finishing its work', async () => {
-  const member = `process.on('SIGTERM', () => setTimeout(() => { require('node:fs').writeFileSync('member.done', ''); process.exit(0); }, 300)); require('node:fs').writeFileSync('member.pid', String(process.pid)); setInterval(() => {}, 1000);`;
+  // the member's 3.5 s outlasts the 3 s a SIGKILL stop gives its group
+  const member = `process.on('SIGTERM', () => setTimeout(() => { require('node:fs').writeFileSync('member.done', ''); process.exit(0); }, 3500)); require('node:fs').writeFileSync('member.pid', String(process.pid)); setInterval(() => {}, 1000);`;
 
   const command = await left(
     `${quote(process.execPath)} -e ${quote(member)} & until [ -s member.pid ]; do sleep 0.05; done`,

@@ -159,7 +159,9 @@ async function cancellable(
       });
 
       if (stopped) {
-        const deadline = Date.now() + 3000;
+        // a catchable stop lets members finish what they deferred, so it waits for them; a stop deadline still releases the caller
+        const deadline =
+          stopSignal === 'SIGKILL' ? Date.now() + 3000 : Infinity;
 
         // the watch can forget the group during any of these waits
         const members = async () =>
