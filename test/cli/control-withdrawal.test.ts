@@ -146,7 +146,6 @@ test('an interrupt during a withdrawn status poll still cancels the ticket after
   const gate = Promise.withResolvers<void>();
   const blocked = Promise.withResolvers<void>();
   const seen: string[] = [];
-  onTestFinished(() => gate.resolve());
 
   await host(bound, async (request) => {
     seen.push(request.action.kind);
@@ -162,6 +161,8 @@ test('an interrupt during a withdrawn status poll still cancels the ticket after
     return { kind: 'released' };
   });
 
+  // finish hooks run in reverse order, so this releases the handler before the host's close waits on it
+  onTestFinished(() => gate.resolve());
   const inbox = join(bound.directory, 'inbox');
   const requests = async () => (await files.readdir(inbox)).length;
   const running = runControl(command(bound, '--select-next', randomUUID()));

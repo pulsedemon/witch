@@ -584,13 +584,14 @@ test('a prompt submitted after an earlier error stays owned while a run holds it
 test('a run that ends while a memory edit is open still announces its completion', async (context) => {
   const opened = Promise.withResolvers<void>();
   const closed = Promise.withResolvers<void>();
-  context.onTestFinished(() => closed.resolve());
 
   const f = await idleClaude(context, async () => {
     opened.resolve();
     await closed.promise;
   });
 
+  // registered after the fixture's close, so it runs first and lets that close finish
+  context.onTestFinished(() => closed.resolve());
   const editing = f.coordinator.editMemory();
   await f.reached(() => opened.promise);
   await f.emit(state('running'), result('Done.'), state('idle'));
