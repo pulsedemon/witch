@@ -582,6 +582,22 @@ export function App({
     return true;
   };
 
+  /** puts a prompt Claude took back unread ahead of the draft, under the same safe-merge rule as the queue. */
+  const giveBack = () => {
+    const snapshot = coordinator.snapshot;
+    const text = snapshot.takenBack;
+
+    if (
+      text === undefined ||
+      (snapshot.phase !== 'error' &&
+        !queueMerges({ ...snapshot, queue: [text] }, draftToAppend()))
+    )
+      return;
+
+    coordinator.giveBack(merged(text));
+    prepend(text);
+  };
+
   const changeComposer = (value: string, cursor: number) => {
     const previous = bufferRef.current;
     const next = { value, cursor };
@@ -671,6 +687,15 @@ export function App({
     state.commandsPending,
     state.pendingCompaction,
     draftEmpty,
+  ]);
+
+  // a typed Witch command holds it back until an edit makes the merge safe
+  useEffect(giveBack, [
+    state.takenBack,
+    state.phase,
+    state.commandsPending,
+    state.pendingCompaction,
+    draft,
   ]);
 
   const recoveryReady = useKeysReady(state.phase === 'recovery');

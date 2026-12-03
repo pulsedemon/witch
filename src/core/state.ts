@@ -95,6 +95,8 @@ export const conversationRecordSchema = conversationSchema.extend({
   queue: z.array(z.string()).optional(),
   // the composer's text, which comes back with the conversation
   draft: z.string().optional(),
+  // a prompt Claude took back unread, kept apart from the draft until the composer takes it
+  takenBack: z.string().optional(),
   process: processIdentity.optional(),
   usageProcess: processIdentity.optional(),
   answerProcess: processIdentity.optional(),

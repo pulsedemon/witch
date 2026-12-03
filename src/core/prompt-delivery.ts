@@ -343,6 +343,33 @@ export class PromptDelivery {
     this.host.persist(this.host.save());
   }
 
+  /** keeps a prompt Claude took back unread for the composer, saved apart from the draft so typing can't overwrite it. */
+  takeBack(text: string): void {
+    const record = this.host.current();
+    record.takenBack = text;
+    this.host.publish({ takenBack: text });
+
+    if (this.host.files()?.closed === false)
+      this.host.persist(this.host.save());
+  }
+
+  /** hands the taken-back prompt to the composer once, saving the composer's resulting text in the same save. */
+  giveBack(draft: string): void {
+    const record = this.host.record();
+
+    if (record?.takenBack === undefined) return;
+
+    delete record.takenBack;
+
+    if (draft) record.draft = draft;
+    else delete record.draft;
+
+    this.host.publish({ takenBack: undefined });
+
+    if (this.host.files()?.closed === false)
+      this.host.persist(this.host.save());
+  }
+
   holdPromptDelivery(compacting?: () => boolean): () => void {
     const hold = { compacting };
     this.deliveryHolds.add(hold);

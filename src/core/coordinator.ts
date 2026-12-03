@@ -511,6 +511,7 @@ export class Coordinator {
         conversation: this.record,
         queue,
         draft: this.record.draft && unnumbered(this.record.draft),
+        takenBack: this.record.takenBack && unnumbered(this.record.takenBack),
         items,
         models: [],
         native: undefined,
@@ -543,6 +544,10 @@ export class Coordinator {
   draft(id: string, text: string): void {
     this.delivery.draft(id, text);
   }
+
+  takeBack = (text: string): void => this.delivery.takeBack(text);
+
+  giveBack = (draft: string): void => this.delivery.giveBack(draft);
 
   holdPromptDelivery(compacting?: () => boolean): () => void {
     return this.delivery.holdPromptDelivery(compacting);

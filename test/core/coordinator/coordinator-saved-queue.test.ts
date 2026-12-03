@@ -442,3 +442,38 @@ test('restored image markers lose their numbers outside ! commands', async () =>
     await reopened.close();
   }
 });
+
+test('a taken-back prompt is kept apart from the draft through a send, typing and a reopen, and handed to the composer once in the save of its merged draft', async () => {
+  const f = await unitFixture();
+  const id = f.coordinator.snapshot.conversation!.id;
+  f.coordinator.takeBack('look [Image #1]');
+  await f.coordinator.send('other', { composer: true });
+  assert.deepEqual(turns(f.a), [['other', undefined]]);
+  f.coordinator.draft(id, 'typed');
+
+  await until('the slot saved beside the draft', async () => {
+    const { takenBack, draft } = await readRecord(f.root, id);
+
+    return takenBack === 'look [Image #1]' && draft === 'typed';
+  });
+
+  await f.coordinator.close();
+  const reopened = await f.reopen();
+  const saves = captureSaves();
+
+  try {
+    assert.equal(reopened.snapshot.takenBack, 'look [Image]');
+    assert.equal(reopened.snapshot.draft, 'typed');
+    reopened.giveBack('look [Image]\ntyped');
+    reopened.giveBack('again');
+    assert.equal(reopened.snapshot.takenBack, undefined);
+
+    assert.deepEqual(
+      saves.records.map(({ takenBack, draft }) => [takenBack, draft]),
+      [[undefined, 'look [Image]\ntyped']],
+    );
+  } finally {
+    saves.restore();
+    await reopened.close();
+  }
+});

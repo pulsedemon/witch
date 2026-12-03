@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createElement } from 'react';
 import { App } from '../../src/ui/App.js';
 import { TurnGate } from '../fixtures/agent.js';
-import { fixture, turns } from '../fixtures/coordinator.js';
+import { fixture, readRecord, turns } from '../fixtures/coordinator.js';
 import { png } from '../fixtures/png.js';
 import {
   show,
@@ -884,5 +884,44 @@ test('an error hands the queue back even while delivery owned it', async () => {
     assert.deepEqual(calls, [['unqueue', 'held']]);
   } finally {
     ui.unmount();
+  }
+});
+
+test('a taken-back prompt waits while the draft is a Witch command, then goes ahead of the edited draft once', async () => {
+  const { coordinator, root } = await fixture();
+  const ui = show(createElement(App, { coordinator, onExit: () => {} }));
+
+  try {
+    await delay(70);
+    ui.stdin.write('/compact');
+    await until('the typed command', () => ui.text().includes('┃ /compact'));
+    coordinator.takeBack('taken');
+    await delay(100);
+    assert.equal(coordinator.snapshot.takenBack, 'taken');
+    assert.equal(ui.text().includes('┃ taken'), false);
+    ui.stdin.write('\u007f');
+
+    await until('the taken-back prompt ahead of the draft', () => {
+      const text = ui.text();
+
+      return (
+        text.includes('┃ taken') &&
+        text.indexOf('┃ taken') < text.indexOf('┃ /compac')
+      );
+    });
+
+    ui.stdin.write('x');
+    await until('the next keystroke', () => ui.text().includes('┃ takenx'));
+    assert.equal(ui.text().split('taken').length, 2);
+    const id = coordinator.snapshot.conversation!.id;
+
+    await until('the merged draft saved', async () => {
+      const { takenBack, draft } = await readRecord(root, id);
+
+      return takenBack === undefined && draft === 'takenx\n/compac';
+    });
+  } finally {
+    ui.unmount();
+    await coordinator.close();
   }
 });
