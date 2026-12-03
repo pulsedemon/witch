@@ -8,7 +8,7 @@ import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
 import timers from 'node:timers/promises';
-import { vi } from 'vitest';
+import { onTestFinished, vi } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { controlPrefix } from '../../src/cli/cli-control.js';
@@ -26,7 +26,7 @@ import { seededMemory } from './seeded-memory.js';
 import { EmptyMemory } from './empty-memory.js';
 import { ephemeralFiles } from './ephemeral-files.js';
 import type { RegisterCleanup } from './cleanup.js';
-import { settled, until } from './within.js';
+import { eventually, settled } from './within.js';
 
 const execute = promisify(execFile);
 export const git = (...args: string[]) => execute('git', args);
@@ -318,39 +318,37 @@ export async function driveTransfer<T>(
   const now = Date.now;
   let restoreClock: (() => void) | undefined;
   let polled = false;
+  // a timed-out test still reaches the finally that restores the patched timers
+  const finished = new AbortController();
+  onTestFinished(() => finished.abort());
 
   try {
     const result = run();
     const done = settled(result);
 
-    await until(
-      'transfer result',
-      async () => {
-        if (done()) return true;
+    await eventually(finished.signal, 'transfer result', async () => {
+      if (done()) return true;
 
-        if (!polls.size) return false;
+      if (!polls.size) return false;
 
-        // the first poll reads the still-pending request before any jump to its expiry
-        const expiry = restoreClock || !polled ? undefined : await expires?.();
-        polled = true;
+      // the first poll reads the still-pending request before any jump to its expiry
+      const expiry = restoreClock || !polled ? undefined : await expires?.();
+      polled = true;
 
-        if (expiry !== undefined) {
-          const offset = Math.max(0, expiry - now());
+      if (expiry !== undefined) {
+        const offset = Math.max(0, expiry - now());
 
-          const clock = vi
-            .spyOn(Date, 'now')
-            .mockImplementation(() => now() + offset);
+        const clock = vi
+          .spyOn(Date, 'now')
+          .mockImplementation(() => now() + offset);
 
-          restoreClock = () => clock.mockRestore();
-        }
+        restoreClock = () => clock.mockRestore();
+      }
 
-        resumePolls();
+      resumePolls();
 
-        return false;
-      },
-      // bounded by the test timeout, since run can include a slow close under load
-      Infinity,
-    );
+      return false;
+    });
 
     return await result;
   } finally {
