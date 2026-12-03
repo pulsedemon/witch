@@ -28,7 +28,8 @@ export class ClaudeProjection {
   private readonly produced = new Map<string, string[]>();
   /** the frame whose text each message's row shows. a fallback's replacement can keep the refused message's id, and withdrawing the refused frames must leave its text. */
   private readonly textFrames = new Map<string, string>();
-  private readonly settledListeners = new Set<() => undefined>();
+  /** one entry per registration, so a function registered again is a new listener. */
+  private readonly settledListeners = new Set<{ listener: () => undefined }>();
   private held = false;
 
   constructor(
@@ -59,21 +60,22 @@ export class ClaudeProjection {
 
   /** calls `listener` whenever the workflows and task subagents holding the session have all ended. */
   onSettled(listener: () => undefined): () => void {
-    this.settledListeners.add(listener);
+    const entry = { listener };
+    this.settledListeners.add(entry);
 
-    return () => this.settledListeners.delete(listener);
+    return () => this.settledListeners.delete(entry);
   }
 
   /**
    * reports a task that may have ended to the session, and once nothing holds it to the settled `listeners` still
    * registered, taken before the frame's events so a listener those events add waits for the next settlement.
    */
-  private settled(listeners: (() => undefined)[]): void {
+  private settled(listeners: { listener: () => undefined }[]): void {
     if (this.held && !this.holding) {
       this.held = false;
 
-      for (const listener of listeners)
-        if (this.settledListeners.has(listener)) listener();
+      for (const entry of listeners)
+        if (this.settledListeners.has(entry)) entry.listener();
     }
 
     this.settledHolder();

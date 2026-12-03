@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'vitest';
-import type { AgentEvent } from '../../../src/agents/types.js';
+import type { AgentEvent, AgentSession } from '../../../src/agents/types.js';
+import type { SessionLink } from '../../../src/core/session-link.js';
 import { RunInputs } from '../../../src/agents/claude/run-inputs.js';
 import { fixture, frameWriter } from '../../fixtures/claude-adapter.js';
 import { settled, until, within } from '../../fixtures/within.js';
@@ -45,11 +46,23 @@ async function assertNoInterrupt(
   assert.equal(existsSync(join(f.cwd, 'interrupts.log')), false);
 }
 
-/** a session whose first turn has ended and that Claude Code then started running on its own. */
-async function running() {
+/**
+ * a session whose first turn has ended and that Claude Code then started running on its own. `automatic` ends an
+ * automatic turn first, so only the user's run input can make a usage rejection count.
+ */
+async function running({ automatic = false } = {}) {
   const f = await background();
   await f.emit(state('idle'));
   await within(f.turn, 2000, 'first turn');
+
+  if (automatic) {
+    const turn = f.session.send('Review feedback.', { purpose: 'pr-review' });
+    await until('automatic input', async () => (await f.inputs()).length === 2);
+    const uuid = (await f.inputs())[1]!.uuid!;
+    await f.emit(result('Reviewed.', [uuid]), state('idle'));
+    await within(turn, 2000, 'automatic turn');
+  }
+
   await f.emit(state('running'));
 
   /** pushes `text` into the run and returns its outcome and the uuid the CLI received it under. */
@@ -500,21 +513,9 @@ test('a throwing exhausted listener still leaves the rejected input answered', a
 });
 
 test('a native exit after a rejection confirms exhaustion for unresolved input after an automatic turn', async () => {
-  const f = await background();
+  const f = await running({ automatic: true });
 
   try {
-    await f.emit(state('idle'));
-    await within(f.turn, 2000, 'first turn');
-
-    const automatic = f.session.send('Review feedback.', {
-      purpose: 'pr-review',
-    });
-
-    await until('automatic input', async () => (await f.inputs()).length === 2);
-    const uuid = (await f.inputs())[1]!.uuid!;
-    await f.emit(result('Reviewed.', [uuid]), state('idle'));
-    await within(automatic, 2000, 'automatic turn');
-    await f.emit(state('running'));
     assert.ok(f.session.steerRun!('Keep going.'));
     await f.emit(rejection);
     f.child.kill();
@@ -639,7 +640,7 @@ test('a run that ran out of usage takes no more input', async () => {
 });
 
 test('a rejection that names no input confirms exhaustion while input is unresolved and leaves it to a later result', async () => {
-  const f = await running();
+  const f = await running({ automatic: true });
 
   try {
     const answered = await f.push('Answered later.');
@@ -1044,6 +1045,108 @@ test('a settled listener its own frame removes is not called', async () => {
     );
 
     assert.equal(calls, 0);
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('a function registered again during its settlement waits for the next one', async () => {
+  const f = await running();
+  let calls = 0;
+
+  const listener = (): undefined => {
+    calls++;
+  };
+
+  const stop = f.session.onBackgroundSettled!(listener);
+  let again = true;
+
+  f.listen((event) => {
+    if (
+      !again ||
+      event.type !== 'subagent' ||
+      event.subagent.status === 'running'
+    )
+      return;
+
+    again = false;
+    stop();
+    f.session.onBackgroundSettled!(listener);
+  });
+
+  const agent = (id: string) => [
+    {
+      type: 'system',
+      subtype: 'task_started',
+      task_id: id,
+      description: id,
+      task_type: 'local_agent',
+      subagent_type: 'general-purpose',
+    },
+    {
+      type: 'system',
+      subtype: 'task_notification',
+      task_id: id,
+      status: 'completed',
+      output_file: '',
+      summary: 'done',
+    },
+  ];
+
+  try {
+    await f.emit(...agent('first'));
+    assert.equal(calls, 0);
+    await f.emit(...agent('second'));
+    assert.equal(calls, 1);
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('settle and compaction listeners must return nothing', () => {
+  // an async listener's rejection would go unhandled
+  const settle = (session: AgentSession) =>
+    // @ts-expect-error async listeners are refused
+    session.onBackgroundSettled!(async () => {});
+
+  const compacted = (link: SessionLink) =>
+    // @ts-expect-error async listeners are refused
+    link.onCompacted(async () => {});
+
+  assert.deepEqual([typeof settle, typeof compacted], ['function', 'function']);
+});
+
+test('a successful result never takes back input', async () => {
+  const inputs = new RunInputs(() => ['queued']);
+  const queued = settled(inputs.add('queued'));
+  // @ts-expect-error a successful result can't confirm exhaustion
+  inputs.resulted([], { success: true, exhausted: true });
+  await Promise.resolve();
+  assert.equal(queued(), false);
+});
+
+test("a throwing exhausted listener at native exit joins the session's exit notice", async () => {
+  const f = await running({ automatic: true });
+
+  f.listen((event) => {
+    if (event.type === 'exhausted') throw new Error('listener failed');
+  });
+
+  try {
+    assert.ok(f.session.steerRun!('Keep going.'));
+    await f.emit(rejection);
+    f.child.kill();
+
+    await until('native closure', () =>
+      f.events.some((event) => event.type === 'closed'),
+    );
+
+    assert.ok(
+      f.events.some(
+        (event) =>
+          event.type === 'notice' && event.text.includes('listener failed'),
+      ),
+    );
   } finally {
     await f.session.close();
   }

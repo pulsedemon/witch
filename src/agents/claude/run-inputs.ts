@@ -45,8 +45,9 @@ export class RunInputs {
   /** `exhausted` says a failed result confirmed a usage rejection. returns whether it named unresolved run input. */
   resulted(
     uuids: readonly (string | undefined)[],
-    { success, exhausted }: { success: boolean; exhausted?: boolean },
+    result: { success: true } | { success: false; exhausted?: boolean },
   ): boolean {
+    const exhausted = !result.success && result.exhausted;
     let named = false;
 
     for (const uuid of uuids)
@@ -55,7 +56,7 @@ export class RunInputs {
 
         this.resolve(
           uuid,
-          success
+          result.success
             ? { outcome: 'answered', status: 'completed' }
             : {
                 outcome: 'answered',

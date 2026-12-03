@@ -685,10 +685,9 @@ class ClaudeSession implements AgentSession {
       return undefined;
 
     // Claude Code holds a message shaped like a slash command until the run ends; marked, it joins as text
-    return this.runInputs.add(
-      this.push(prompt, prompt.trim().startsWith('/')),
-      contextOnly,
-    );
+    const uuid = this.push(prompt, prompt.trim().startsWith('/'));
+
+    return this.runInputs.add(uuid, contextOnly);
   }
 
   onBackgroundSettled(listener: () => undefined): () => void {
@@ -1378,7 +1377,12 @@ class ClaudeSession implements AgentSession {
     const closed = this.closed;
     const limit = closed ? undefined : this.backgroundExhaustion();
 
-    if (limit) this.options.onEvent({ type: 'exhausted', limit });
+    // like a throw in the read loop, a listener's failure ends the session with the rest of the error
+    try {
+      if (limit) this.options.onEvent({ type: 'exhausted', limit });
+    } catch (failure) {
+      error = `${error}: ${errorMessage(failure)}`;
+    }
 
     this.stopUntil ??= stopDeadline();
     void this.markClosed().catch(() => {});
