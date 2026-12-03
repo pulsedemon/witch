@@ -1172,7 +1172,7 @@ test('a reroute shows the model in use, and choosing the thread model again retu
       infos.push({
         model: event.info.model,
         effort: event.info.nativeEffort,
-        effortModel: event.effortModel,
+        effortModel: event.info.effortModel,
       });
   });
 

@@ -214,7 +214,10 @@ export async function runCodexFamiliar(
     if (event.type === 'tool') forwardMarkers(event);
 
     if (event.type === 'info') {
-      reported = { effort: event.info.nativeEffort, model: event.effortModel };
+      reported = {
+        effort: event.info.nativeEffort,
+        model: event.info.effortModel,
+      };
 
       progress = withEffort(
         { ...progress, model: event.info.model || undefined },

@@ -20,7 +20,8 @@ export interface Account {
 
 export interface Status {
   model?: string;
-  effort?: string;
+  /** `null` omits the segment, for a shown model whose effort is unconfirmed; `undefined` shows the default. */
+  effort?: string | null;
   usage: Usage;
   /** absent while the sidebar shows every runtime's account reading. */
   account?: AccountReading;
@@ -216,7 +217,11 @@ export function statusLines(
   const { usage, repository } = status;
   const context = Math.floor(usage.context ?? 0);
   const model = plain(status.model || '?').toUpperCase();
-  const effort = plain(status.effort || 'default').toUpperCase();
+
+  const effort =
+    status.effort === null
+      ? []
+      : [plain(status.effort || 'default').toUpperCase()];
 
   const capacity =
     usage.contextWindow === undefined
@@ -234,7 +239,7 @@ export function statusLines(
 
     return piped([
       white(model),
-      effort,
+      ...effort,
       // a conversation can open after the clock was last read
       duration(Math.max(0, now - (status.openedAt ?? now))),
       ...(limits ? [limits] : []),
@@ -276,7 +281,7 @@ export function statusLines(
       ...wrapLines('Details: /delegation', width, true),
     ] as [string, string, ...string[]];
 
-    if (fallback.length < maxRows) fallback.unshift(piped([model, effort]));
+    if (fallback.length < maxRows) fallback.unshift(piped([model, ...effort]));
 
     return fallback;
   }

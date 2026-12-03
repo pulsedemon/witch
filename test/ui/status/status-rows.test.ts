@@ -218,6 +218,51 @@ test('what no agent or repository reported yet takes the script defaults, and Gi
   ]);
 });
 
+test('an unconfirmed effort leaves the effort segment out of the full row and the funding fallback', () => {
+  const status = { model: 'GPT-X', effort: null, usage: {}, cwd: '/work' };
+  assert.equal(stripAnsi(statusLines(status, now)[0]), 'GPT-X | 0M');
+
+  const funded = {
+    ...status,
+    account: {
+      // limits lengthen the full row past the fallback, which then has room for the model row
+      limits: [
+        {
+          window: '5H',
+          percent: 23,
+          resetsAt: seconds + 7200,
+          observedAt: now,
+        },
+        {
+          window: '7D',
+          percent: 41,
+          resetsAt: seconds + 86_400,
+          observedAt: now,
+        },
+      ],
+      funding: {
+        kind: 'extra-usage' as const,
+        enabled: false,
+        used: 651,
+        limit: 10000,
+        currency: 'USD',
+        decimalPlaces: 2,
+        observedAt: now,
+      },
+    },
+  };
+
+  assert.deepEqual(
+    statusLines(funded, now, 22, 4).map((line) => stripAnsi(line)),
+    [
+      'GPT-X',
+      'extra off: USD 6.51',
+      'spent / USD 100.00 cap',
+      'Details: /delegation',
+    ],
+  );
+});
+
 test('a directory name with a line break stays on the second status row', () => {
   const lines = statusLines({ usage: {}, cwd: '/work/dry\nline' }, now).map(
     (line) => stripAnsi(line),
