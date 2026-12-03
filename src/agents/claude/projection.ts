@@ -30,6 +30,8 @@ export class ClaudeProjection {
   private readonly textFrames = new Map<string, string>();
   /** one entry per registration, so a function registered again is a new listener. */
   private readonly settledListeners = new Set<{ listener: () => undefined }>();
+  /** the listeners registered when the last holder ended, taken before its event so one that event adds waits. */
+  private releasing: { listener: () => undefined }[] | undefined;
   private held = false;
 
   constructor(
@@ -66,12 +68,12 @@ export class ClaudeProjection {
     return () => this.settledListeners.delete(entry);
   }
 
-  /**
-   * reports a task that may have ended to the session, and once nothing holds it to the settled `listeners` still
-   * registered, taken before the frame's events so a listener those events add waits for the next settlement.
-   */
-  private settled(listeners: { listener: () => undefined }[]): void {
-    if (this.held && !this.holding) {
+  /** reports a task that may have ended to the session, and a settlement to the listeners still registered. */
+  private settled(): void {
+    const listeners = this.releasing;
+    this.releasing = undefined;
+
+    if (listeners) {
       this.held = false;
 
       for (const entry of listeners)
@@ -79,6 +81,11 @@ export class ClaudeProjection {
     }
 
     this.settledHolder();
+  }
+
+  private released(): void {
+    if (this.held && !this.holding)
+      this.releasing ??= [...this.settledListeners];
   }
 
   get holding(): boolean {
@@ -138,7 +145,6 @@ export class ClaudeProjection {
       this.held = true;
       this.startedHolder();
     } else if (message.subtype === 'background_tasks_changed') {
-      const listeners = [...this.settledListeners];
       const listed = new Set(message.tasks.map(({ task_id }) => task_id));
 
       // registry removal or a full output queue can omit the task notification.
@@ -146,6 +152,7 @@ export class ClaudeProjection {
         if (listed.has(id)) continue;
 
         this.workflows.delete(id);
+        this.released();
         const subagent = this.subagents.get(id);
 
         if (subagent?.status === 'running')
@@ -153,17 +160,17 @@ export class ClaudeProjection {
       }
 
       this.listed = listed;
-      this.settled(listeners);
+      this.settled();
     } else if (message.subtype === 'task_notification') {
       if (this.late(message)) return;
 
-      const listeners = [...this.settledListeners];
       this.workflows.delete(message.task_id);
+      this.released();
       const subagent = this.subagents.get(message.task_id);
 
       if (subagent) this.subagent({ ...subagent, status: message.status });
 
-      this.settled(listeners);
+      this.settled();
     } else if (message.subtype === 'model_refusal_fallback')
       this.retract(message.retracted_message_uuids ?? []);
   }
@@ -329,6 +336,7 @@ export class ClaudeProjection {
     if (subagent.status === 'running') this.running.add(subagent.id);
     else this.running.delete(subagent.id);
 
+    this.released();
     // a copy, so a caller can't change the row the running index follows
     this.options.onEvent({ type: 'subagent', subagent: { ...subagent } });
   }

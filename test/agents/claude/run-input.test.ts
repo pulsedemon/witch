@@ -1163,7 +1163,7 @@ test("a throwing exhausted listener at native exit joins the session's exit noti
         (event) =>
           event.type === 'notice' &&
           // the exit's own error leads, then the listener's
-          /.+: listener failed/.test(event.text),
+          /terminated by signal SIGTERM.*: listener failed/.test(event.text),
       ),
     );
   } finally {
@@ -1201,6 +1201,8 @@ test('a caller changing a published subagent row leaves settlement intact', asyn
         ],
       },
     );
+
+    assert.equal(calls, 0);
 
     await f.emit({
       type: 'system',
@@ -1268,6 +1270,113 @@ test("run input's success clears an earlier rejection for a turn opened after id
     const outcome = await within(turn, 2000, 'turn');
     assert.equal(outcome.status, 'failed');
     assert.equal(outcome.exhausted, undefined);
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('one result can answer two run inputs', async () => {
+  const f = await running();
+
+  try {
+    const first = await f.push('First.');
+    const second = await f.push('Second.', { contextOnly: true });
+
+    await f.emit(
+      lifecycle(first.uuid, 'started'),
+      lifecycle(second.uuid, 'started'),
+      result('Both.', [first.uuid, second.uuid]),
+    );
+
+    for (const { outcome } of [first, second])
+      assert.deepEqual(await within(outcome, 2000, 'outcome'), {
+        outcome: 'answered',
+        status: 'completed',
+      });
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('a throwing settled listener ends the session', async () => {
+  const f = await running();
+
+  f.session.onBackgroundSettled!(() => {
+    throw new Error('settle failed');
+  });
+
+  try {
+    // the throw ends the session, so the frames' barrier never arrives
+    void f
+      .emit(
+        {
+          type: 'system',
+          subtype: 'task_started',
+          task_id: 'workflow',
+          description: 'workflow',
+          task_type: 'local_workflow',
+        },
+        {
+          type: 'system',
+          subtype: 'task_notification',
+          task_id: 'workflow',
+          status: 'completed',
+          output_file: '',
+          summary: 'done',
+        },
+      )
+      .catch(() => {});
+
+    await until('session closed', () => f.session.closed);
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('a listener added while another holder still runs hears the settlement that frame ends', async () => {
+  const f = await running();
+  let calls = 0;
+  let adding = true;
+
+  f.listen((event) => {
+    if (
+      !adding ||
+      event.type !== 'subagent' ||
+      event.subagent.status === 'running'
+    )
+      return;
+
+    adding = false;
+
+    f.session.onBackgroundSettled!(() => {
+      calls++;
+    });
+  });
+
+  const agent = (id: string) => ({
+    type: 'system',
+    subtype: 'task_started',
+    task_id: id,
+    description: id,
+    task_type: 'local_agent',
+    subagent_type: 'general-purpose',
+  });
+
+  const listed = (...ids: string[]) => ({
+    type: 'system',
+    subtype: 'background_tasks_changed',
+    tasks: ids.map((id) => ({
+      task_id: id,
+      task_type: 'local_agent',
+      description: id,
+    })),
+  });
+
+  try {
+    await f.emit(agent('first'), agent('second'), listed('first', 'second'));
+    // one frame ends both: the listener the first ending adds still sees the second running
+    await f.emit(listed());
+    assert.equal(calls, 1);
   } finally {
     await f.session.close();
   }

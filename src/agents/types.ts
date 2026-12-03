@@ -480,9 +480,9 @@ export interface AgentSession {
    * `taken-back` when the agent cancelled, discarded or refused it before starting it and no result named it by the
    * idle, or Witch withdrew it before the SDK took it. a stream ending before that idle leaves such an input
    * `unconfirmed`. an input the agent has only queued stays unresolved across an idle. while any input without
-   * `contextOnly` is unresolved and no turn is open, a usage rejection in the run confirms exhaustion whatever the
-   * previous turn was, and the confirmation withdraws inputs the agent hasn't taken; the failed result that confirms
-   * the rejection answers each input it names with `exhausted`.
+   * `contextOnly` is unresolved and no turn is open, a usage rejection in the run that a failed result or the agent's
+   * exit then confirms counts as exhaustion whatever the previous turn was, and the confirmation withdraws inputs the
+   * agent hasn't taken; the failed result that confirms the rejection answers each input it names with `exhausted`.
    */
   steerRun?(
     prompt: string,
@@ -491,7 +491,8 @@ export interface AgentSession {
 
   /**
    * calls `listener` whenever the native workflows and task subagents holding the session, those whose start the agent
-   * reported, have all ended. listeners run synchronously in the session's reader, so, as with `onEvent`, a throw
+   * reported, have all ended. a listener registered while one still held it hears that settlement; one registered by
+   * the last one's ending event waits for the next. listeners run synchronously in the session's reader, so, as with `onEvent`, a throw
    * ends the session; the `undefined` return type keeps out async listeners, whose rejection nothing would handle.
    */
   onBackgroundSettled?(listener: () => undefined): () => void;
