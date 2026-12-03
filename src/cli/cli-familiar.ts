@@ -384,12 +384,15 @@ export async function runClaudeFamiliar(
 
       let timer: NodeJS.Timeout | undefined;
       let cutoff: number;
+      // mailbox cleanup after a validated reply can run past the cutoff, so the reply's validation time decides
+      let validatedAt: number;
 
       try {
         for (;;) {
           // the mailbox request carries a wall-clock deadline for the host; the wrapper's own cutoff is elapsed time
           const deadline = Date.now() + controlWindow;
           cutoff = performance.now() + controlWindow;
+          validatedAt = Infinity;
 
           // a stalled mailbox operation never reaches callControl's own deadline checks
           const expired = new Promise<never>((_, reject) => {
@@ -399,7 +402,14 @@ export async function runClaudeFamiliar(
           const call = callFamiliar(
             binding,
             { kind: 'familiar-process', run, wrapper: process.pid, child: pid },
-            { deadline, signal: exchange.signal },
+            {
+              deadline,
+              signal: exchange.signal,
+              validated: () => {
+                validatedAt = performance.now();
+                clearTimeout(timer);
+              },
+            },
           );
 
           const outcome = await Promise.race([call, abandoned, expired]);
@@ -413,7 +423,7 @@ export async function runClaudeFamiliar(
             throw new Error(`Unexpected familiar reply: ${outcome.kind}`);
 
           // a late pending reply must not open another window
-          if (performance.now() >= cutoff) throw late();
+          if (validatedAt >= cutoff) throw late();
 
           await Promise.race([delay(100), abandoned]);
 
@@ -439,8 +449,8 @@ export async function runClaudeFamiliar(
 
       if (stopped || escalation || !running(child!)) return false;
 
-      // an acceptance and the deadline can land in the same turn, and the race may pick the acceptance
-      if (performance.now() >= cutoff) {
+      // a reply validated after the cutoff can cancel a timer that hasn't run yet
+      if (validatedAt >= cutoff) {
         task.failed(
           "Witch accepted the familiar's process report after its deadline.",
         );

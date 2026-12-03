@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
-import { readFile, stat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { readFile, stat, writeFile } from 'node:fs/promises';
+import { basename, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'vitest';
 import type { FamiliarAction } from '../../src/agents/familiar-report.js';
 import type { ControlOutcome } from '../../src/persistence/control.js';
 import { controlWindow } from '../../src/persistence/control-window.js';
 import { claudeFamiliar } from '../fixtures/claude-familiar.js';
+import { scratch } from '../fixtures/scratch.js';
 import { eventually, until, within } from '../fixtures/within.js';
 
 type Process = Extract<FamiliarAction, { kind: 'familiar-process' }>;
@@ -117,6 +119,96 @@ test(
     }
   },
 );
+
+/** a wrapper preload that holds each process report's inbox removal past the wrapper's 1 s cleanup bound, logging when each hold started. */
+async function stalledReportCleanup() {
+  const root = await scratch('witch-stalled-cleanup-');
+  const log = join(root, 'stalls.jsonl');
+  const hook = join(root, 'stalled-cleanup.mjs');
+
+  await writeFile(
+    hook,
+    `import { appendFileSync, promises, readFileSync } from 'node:fs';
+const rm = promises.rm;
+promises.rm = async (path, ...rest) => {
+  let report = false;
+  try {
+    report = JSON.parse(readFileSync(path, 'utf8')).action?.kind === 'familiar-process';
+  } catch {}
+  if (report) {
+    appendFileSync(${JSON.stringify(log)}, JSON.stringify({ path, started: Date.now() }) + '\\n');
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+  }
+  return rm(path, ...rest);
+};
+`,
+  );
+
+  const stalls = async () =>
+    (await readFile(log, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { path: string; started: number });
+
+  return { preload: ['--import', hook], stalls };
+}
+
+for (const first of ['familiar-updated', 'familiar-pending'] as const)
+  test(
+    `a process report whose ${first === 'familiar-updated' ? 'acceptance' : 'pending reply'} is validated just before the cutoff counts though its mailbox cleanup runs past it`,
+    { timeout: controlWindow + 30_000 },
+    async () => {
+      const { preload, stalls } = await stalledReportCleanup();
+      let polls = 0;
+
+      const f = await claudeFamiliar(
+        'success',
+        async (request) => {
+          const { action } = request as { action: FamiliarAction };
+
+          if (action.kind === 'familiar-register')
+            return { kind: 'familiar-registered', processReport: true };
+
+          if (action.kind !== 'familiar-process')
+            return { kind: 'familiar-updated' };
+
+          if (++polls > 1) return { kind: 'familiar-updated' };
+
+          // leaves the wrapper half a second to validate the reply, less than its cleanup bound
+          await delay(Math.max(0, request.deadline - 500 - Date.now()));
+
+          return { kind: first };
+        },
+        undefined,
+        [],
+        { preload },
+      );
+
+      try {
+        assert.equal(await f.closed, 0, f.output().stderr);
+        assert.equal(f.updates().at(-1)?.progress.status, 'completed');
+        assert.ok(await promptSent(f.root));
+
+        // the hold starts in cleanup, after validation, so it shows the reply was validated in time
+        const report = f.requests.find(
+          ({ action }) => action.kind === 'familiar-process',
+        )!;
+
+        const stall = (await stalls()).find(
+          ({ path }) => basename(path) === `${report.id}.json`,
+        );
+
+        assert.ok(stall, 'the first poll held its cleanup');
+
+        assert.ok(
+          stall.started < report.deadline,
+          'validated before the cutoff',
+        );
+      } finally {
+        await f.close();
+      }
+    },
+  );
 
 test(
   'a poll Witch leaves unanswered after a pending reply fails the familiar within its window, stops the native child and never sends the prompt',

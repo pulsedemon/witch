@@ -19,10 +19,12 @@ import { openLocked } from '../../../src/persistence/lock.js';
 import { ConversationStore } from '../../../src/persistence/store.js';
 import { identifyProcess } from '../../../src/persistence/process.js';
 import {
+  driveTransfer,
   git,
   legacyLock,
   measureControl,
   pauseDiscovery,
+  transferExpiry,
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
 import { record } from '../../fixtures/store.js';
@@ -116,7 +118,10 @@ for (const name of ['B', 'C']) {
       name === 'B' ? [{ claim: held, status: 'unknown' }] : [],
     );
 
-    const duplicate = await a.claim(reference);
+    const duplicate = await driveTransfer(
+      () => a.claim(reference),
+      () => transferExpiry(registry),
+    );
 
     if (duplicate.kind !== 'conflict') assert.fail(JSON.stringify(duplicate));
 
