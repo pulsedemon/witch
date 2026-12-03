@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { test, vi } from 'vitest';
 import type { SDKSystemMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentEvent } from '../../../src/agents/types.js';
@@ -325,6 +324,19 @@ test('without session state an accepted follow-up with no task needs consumption
 });
 
 test('a workflow can hold a normal turn beyond the shutdown budget', async () => {
+  // the adapter's timers keep real pace until the hold is stepped past the budget
+  vi.useFakeTimers({
+    toFake: [
+      'setTimeout',
+      'clearTimeout',
+      'setInterval',
+      'clearInterval',
+      'performance',
+      'Date',
+    ],
+    shouldAdvanceTime: true,
+  });
+
   const f = await background(false);
 
   try {
@@ -339,7 +351,7 @@ test('a workflow can hold a normal turn beyond the shutdown budget', async () =>
       result('Held answer.', [f.initial]),
     );
 
-    await delay(8100);
+    await vi.advanceTimersByTimeAsync(8100);
     assert.equal(f.completions(), 0);
     assert.equal(f.session.closed, false);
 
