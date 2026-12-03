@@ -59,8 +59,11 @@ interface LinkHost {
 
   exhausted(session: AgentSession, limit?: ExhaustedLimit): void;
 
-  /** a run Claude Code started with no turn open ended, reported before `nativeRunning` goes false; true when the user stopped it. */
+  /** a run Claude Code started with no turn open ended, reported before `nativeRunning` goes false; true when the user asked to stop it. */
   runEnded(run: 'completed' | 'unfinished'): boolean;
+
+  /** a Witch turn other than a peer answer is admitted, including its setup before any activity opens. */
+  turnOpen(): boolean;
 
   publish(update: Partial<Snapshot>): void;
 
@@ -305,15 +308,15 @@ export class SessionLink {
             !files.closed &&
             this.host.record() === conversation
           ) {
-            // a peer answer runs on its own connection; any other open activity is a Witch turn this run raced
-            const announced =
+            // a Witch turn this run raced owns the next completion; a peer answer or memory edit doesn't
+            const eligible =
               event.run === 'completed' &&
               !event.background &&
-              (!conversation.activity || !!this.host.snapshot().answering);
+              !this.host.turnOpen();
 
             const stopped = this.host.runEnded(event.run);
 
-            if (announced && !stopped)
+            if (eligible && !stopped)
               this.host.publish({ completedRun: randomUUID() });
           }
 

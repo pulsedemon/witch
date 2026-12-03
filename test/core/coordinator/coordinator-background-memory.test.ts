@@ -144,23 +144,19 @@ test("a prompt's turn clears an announced completion before Claude runs", async 
   await next;
 });
 
-test("a run that ends after a prompt's turn opens, before Claude's does, announces no completion", async (context) => {
+test("a run that ends while a prompt's turn sets up, before its activity opens, announces no completion", async (context) => {
   const f = await idleClaude(context);
-
-  const { turns } = f.coordinator as unknown as {
-    turns: { connectForTurn: (...args: unknown[]) => Promise<unknown> };
-  };
-
-  const connect = turns.connectForTurn.bind(turns);
+  const scopePaths = f.memory.scopePaths.bind(f.memory);
   const opened = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   context.onTestFinished(() => release.resolve());
 
-  vi.spyOn(turns, 'connectForTurn').mockImplementation(async (...args) => {
+  // the turn's first setup read, which comes before its activity opens
+  vi.spyOn(f.memory, 'scopePaths').mockImplementationOnce(async (...args) => {
     opened.resolve();
     await release.promise;
 
-    return connect(...args);
+    return scopePaths(...args);
   });
 
   const next = f.coordinator.send('Next');
@@ -583,6 +579,31 @@ test('a prompt submitted after an earlier error stays owned while a run holds it
   assert.equal((await f.inputs()).length, 1);
   await f.emit(state('idle'));
   await f.delivered(2, /After the error/);
+});
+
+test('a run that ends while a memory edit is open still announces its completion', async (context) => {
+  const opened = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<void>();
+  context.onTestFinished(() => closed.resolve());
+
+  const f = await idleClaude(context, async () => {
+    opened.resolve();
+    await closed.promise;
+  });
+
+  const editing = f.coordinator.editMemory();
+  await f.reached(() => opened.promise);
+  await f.emit(state('running'), result('Done.'), state('idle'));
+
+  await f.eventually(
+    'run idle',
+    () => f.coordinator.snapshot.nativeRunning === false,
+  );
+
+  assert.ok(f.coordinator.snapshot.completedRun);
+  closed.resolve();
+  await f.reached(() => editing);
+  assert.ok(f.coordinator.snapshot.completedRun);
 });
 
 test('a memory edit requested while Claude Code runs on its own opens after that run saves its notes', async (context) => {

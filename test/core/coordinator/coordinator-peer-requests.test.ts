@@ -676,3 +676,41 @@ test('a prompt sent during an answer turn runs as its own turn after it', async 
   assert.deepEqual(b.coordinator.snapshot.queue, ['after failure']);
   assert.ok(!prompts(b).includes('after failure'));
 });
+
+test('an answer turn keeps a pending run completion, and a run ending during it still announces one', async (t) => {
+  const { a, b, claim } = await owners(t.onTestFinished);
+  await b.coordinator.send('first');
+  await until('first turn', () => settled(b));
+  const { options } = b.a.sessions.at(-1)!;
+
+  const run = () => {
+    options.onEvent({ type: 'running', running: true });
+    options.onEvent({ type: 'running', running: false, run: 'completed' });
+  };
+
+  run();
+
+  await until(
+    'completion after the save',
+    () => !!b.coordinator.snapshot.completedRun && settled(b),
+  );
+
+  const earlier = b.coordinator.snapshot.completedRun;
+  const gate = new TurnGate();
+  b.a.gate = gate;
+  await ask(a, claim, 'During a run?');
+  await refreshed(b);
+  await gate.entered;
+  assert.equal(b.coordinator.snapshot.answering, true);
+  assert.equal(b.coordinator.snapshot.completedRun, earlier);
+  run();
+
+  await until('completion during the answer', () => {
+    const current = b.coordinator.snapshot.completedRun;
+
+    return !!current && current !== earlier;
+  });
+
+  gate.open();
+  await until('answered', () => answerTurns(b).length === 1 && settled(b));
+});

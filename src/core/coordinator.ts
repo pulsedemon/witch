@@ -249,6 +249,7 @@ export class Coordinator {
           this.delivery.drainAfter();
         },
         runEnded: (run) => this.runEnded(run),
+        turnOpen: () => this.turns.turnOpen,
         publish: (update) => this.publish(update),
         display: (update) => this.display(update),
         notice: (text, options) => this.notice(text, options),
