@@ -582,6 +582,47 @@ for (const reason of [
   });
 }
 
+for (const control of ['missing', 'unresolvable'] as const) {
+  test(`Codex refuses an answer before its process starts with a ${control} control directory`, async (t) => {
+    const launches: (number | undefined)[] = [];
+
+    const { session, cwd, child } = await codex(
+      (event) => {
+        if (event.type === 'request')
+          session.respond(event.request.id, { decision: 'accept' });
+      },
+      {
+        // the binding names a directory whose parent, the control directory, doesn't exist
+        familiarBinding:
+          control === 'unresolvable'
+            ? {
+                ...(await owner()),
+                directory: join(
+                  await scratch('witch-gone-'),
+                  'gone',
+                  'familiars',
+                ),
+              }
+            : undefined,
+        onAnswerProcess: async (pid) => {
+          launches.push(pid);
+        },
+      },
+    );
+
+    t.onTestFinished(() => session.close());
+
+    await assert.rejects(
+      answer(session, cwd),
+      control === 'missing' ? /requires the control directory/ : /ENOENT/,
+    );
+
+    assert.deepEqual(launches, []);
+    assert.equal(child.exitCode, null);
+    assert.equal((await session.send('normal afterward')).status, 'completed');
+  });
+}
+
 for (const runtime of ['codex', 'claude'] as const) {
   test(`${runtime} declines interactive answer requests without prompting the owner`, async (t) => {
     const events: AgentEvent[] = [];
