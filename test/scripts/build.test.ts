@@ -22,6 +22,8 @@ const compiled = dirname(await compiledCli());
 const buildTimeout = { timeout: 180_000 };
 /** for cases that stop at Babel: one emitted file stands in for the full compile, so staging still has contents to clean up */
 const stubCompile = `if (process.argv[1]?.endsWith('/typescript/bin/tsc')) { const { writeFileSync } = await import('node:fs'); writeFileSync(process.argv[process.argv.indexOf('--outDir') + 1] + '/cli.js', ''); process.exit(0); }`;
+/** holds the staging-to-output rename, the second of the two, until a SIGTERM arrives; markers go to `BUILD_HOLD_MARKS` */
+const holdSecondRename = `if (process.argv[1]?.endsWith('/scripts/build.mjs')) { const fsp = (await import('node:fs/promises')).default; const { writeFileSync } = await import('node:fs'); const marks = process.env.BUILD_HOLD_MARKS; const rename = fsp.rename; fsp.rename = async (from, to) => { if (!from.endsWith('.retired') && !to.endsWith('.retired')) { const alive = setInterval(() => {}, 1000); const term = new Promise((resolve) => process.once('SIGTERM', resolve)); writeFileSync(marks + '/held', ''); await term; clearInterval(alive); writeFileSync(marks + '/terminated', ''); } return rename(from, to); }; (await import('node:module')).syncBuiltinESMExports(); }`;
 
 function build(output: string, beforeBabel?: string) {
   const args = [script, output];
@@ -106,8 +108,6 @@ test(
     const marks = await scratch('witch-build-marks-');
     const held = join(marks, 'held');
     const terminated = join(marks, 'terminated');
-    // holds the staging-to-output rename, the second of the two, until a SIGTERM arrives
-    const hold = `if (process.argv[1]?.endsWith('/scripts/build.mjs')) { const fsp = (await import('node:fs/promises')).default; const { writeFileSync } = await import('node:fs'); const rename = fsp.rename; fsp.rename = async (from, to) => { if (!from.endsWith('.retired') && !to.endsWith('.retired')) { const alive = setInterval(() => {}, 1000); const term = new Promise((resolve) => process.once('SIGTERM', resolve)); writeFileSync(${JSON.stringify(held)}, ''); await term; clearInterval(alive); writeFileSync(${JSON.stringify(terminated)}, ''); } return rename(from, to); }; (await import('node:module')).syncBuiltinESMExports(); }`;
     const controller = new AbortController();
 
     const run = runCommand(process.execPath, [script, output], {
@@ -117,7 +117,8 @@ test(
       killSignal: 'SIGTERM',
       env: {
         ...process.env,
-        NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=data:text/javascript,${encodeURIComponent(hold)}`,
+        BUILD_HOLD_MARKS: marks,
+        NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=data:text/javascript,${encodeURIComponent(holdSecondRename)}`,
       },
     });
 
