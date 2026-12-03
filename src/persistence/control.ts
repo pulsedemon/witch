@@ -205,6 +205,7 @@ const removalWindow = 1000;
 /**
  * with a `signal`, abandoning the request stops every further step except cleanup, and its deadline is checked between them.
  * an `arbitrated` request goes to the task mailbox's host as version 2: at its deadline the client either withdraws it, throwing `ControlWithdrawn`, or finds the host has it and waits `controlWindow` more.
+ * `validated` runs once, synchronously, when the reply this returns has passed validation and before the mailbox cleanup that precedes the return.
  */
 export async function callControl(
   binding: ControlBinding,
@@ -212,6 +213,7 @@ export async function callControl(
   deadline = Date.now() + controlWindow,
   signal?: AbortSignal,
   arbitrated = false,
+  validated?: () => void,
 ): Promise<ControlResult> {
   const proceed = signal
     ? () => {
@@ -307,6 +309,8 @@ export async function callControl(
 
           if (result.id !== request.id)
             throw new Error('Reply id does not match.');
+
+          if (result.kind !== 'not-handled') validated?.();
 
           await clean();
 
