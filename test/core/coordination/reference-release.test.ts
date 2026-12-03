@@ -129,7 +129,7 @@ test('selective release rejects a suggestion without canceling its reservation',
 });
 
 for (const activity of ['familiar', 'brew'] as const)
-  test(`selective release waits for a running ${activity}`, async (t) => {
+  test(`a running ${activity} blocks only releases that end the claim`, async (t) => {
     const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
     const a = await f.start();
 
@@ -152,7 +152,7 @@ for (const activity of ['familiar', 'brew'] as const)
           type: 'subagent',
           subagent: {
             id: 'worker',
-            name: 'Side worker',
+            name: 'Main worker',
             kind: 'review',
             status,
           },
@@ -160,31 +160,40 @@ for (const activity of ['familiar', 'brew'] as const)
       else
         emit({
           type: 'command',
-          command: { id: 'brew', description: 'Side command', status },
+          command: { id: 'brew', description: 'Main command', status },
         });
     };
 
+    const release = async (references: string[]) =>
+      callControl(await a.binding(), {
+        kind: 'release-references',
+        claim: claimed.claim.id,
+        references,
+      });
+
     event('running');
-    const before = await f.registry.claims();
-
-    const action = {
-      kind: 'release-references' as const,
-      claim: claimed.claim.id,
-      references: ['task:side'],
-    };
-
-    const refused = await callControl(await a.binding(), action);
-    assert.equal(refused.kind, 'error');
-
-    if (refused.kind === 'error')
-      assert.match(refused.message, /Stop the running familiars and brews/);
-
-    assert.deepEqual(await f.registry.claims(), before);
-    event('completed');
-    const released = await callControl(await a.binding(), action);
-    assert.equal(released.kind, 'references-released');
+    assert.equal((await release(['task:side'])).kind, 'references-released');
 
     assert.deepEqual((await a.query()).ownClaim?.references, [
       `task:${claimed.claim.owner.project}:main`,
     ]);
+
+    const before = await f.registry.claims();
+
+    for (const refused of [
+      await release(['task:main']),
+      await callControl(await a.binding(), {
+        kind: 'release',
+        claim: claimed.claim.id,
+      }),
+    ]) {
+      if (refused.kind !== 'error') assert.fail(JSON.stringify(refused));
+
+      assert.match(refused.message, /Stop the running familiars and brews/);
+    }
+
+    assert.deepEqual(await f.registry.claims(), before);
+    event('completed');
+    assert.equal((await release(['task:main'])).kind, 'references-released');
+    assert.equal((await a.query()).ownClaim, undefined);
   });
