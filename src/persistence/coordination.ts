@@ -244,6 +244,17 @@ export function remaining(deadline: number | undefined): number | undefined {
   return deadline === undefined ? undefined : checkDeadline(deadline);
 }
 
+/** a probe killed at its timeout rejects as a failed command. `killed` alone also marks one that exited by itself as the timeout fired. */
+export function killedProbe(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    'killed' in error &&
+    error.killed === true &&
+    'signal' in error &&
+    error.signal === 'SIGKILL'
+  );
+}
+
 /** `work`'s result, or DeadlineExpired once the deadline passes first, so a request that is never answered can't hold its caller. */
 export async function beforeDeadline<T>(
   work: Promise<T>,
@@ -1252,20 +1263,12 @@ export class CoordinationStore {
       probe.status === 'rejected' ? [probe.reason as unknown] : [],
     );
 
-    // `killed` alone also marks a probe that exited by itself as its timeout fired
-    const killed = (error: unknown) =>
-      error instanceof Error &&
-      'killed' in error &&
-      error.killed === true &&
-      'signal' in error &&
-      error.signal === 'SIGKILL';
-
-    // a probe killed at its timeout rejects as a failed command; alone, that failure is the deadline's
-    if (deadline !== undefined && failed.length && failed.every(killed))
+    // killed probes alone fail on the deadline's account
+    if (deadline !== undefined && failed.length && failed.every(killedProbe))
       checkDeadline(deadline);
 
     if (failed.length)
-      throw failed.find((error) => !killed(error)) ?? failed[0];
+      throw failed.find((error) => !killedProbe(error)) ?? failed[0];
 
     const [processes, opened, active] = await Promise.all(probes);
     const now = Date.now();

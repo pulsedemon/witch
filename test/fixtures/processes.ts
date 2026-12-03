@@ -47,3 +47,53 @@ export function seenExited(pid: number, exited: Promise<unknown>) {
 
   return seen.promise;
 }
+
+/** stops the `nth` child process `matches` accepts as soon as it starts, so a test can hold a probe past its timeout. */
+export function pauseProbe(matches: (child: ChildProcess) => boolean, nth = 1) {
+  const started = Promise.withResolvers<ChildProcess>();
+  const closed = Promise.withResolvers<void>();
+  let probe: ChildProcess | undefined;
+  let listening = true;
+  let ended = false;
+
+  const observe = (message: unknown) => {
+    const { process: child, options } = message as {
+      process: ChildProcess;
+      options: { file: string; args: string[] };
+    };
+
+    if (!listening || probe || !matches(child) || --nth !== 0) return;
+
+    probe = child;
+    // stop inside the child so a fast probe cannot exit before the parent handles spawn.
+    options.file = '/bin/sh';
+    options.args = ['/bin/sh', '-c', 'kill -STOP $$'];
+    child.once('spawn', () => started.resolve(child));
+    child.once('error', started.reject);
+
+    child.once('close', () => {
+      ended = true;
+      closed.resolve();
+    });
+  };
+
+  subscribe('tracing:child_process.spawn:start', observe);
+
+  return {
+    started: started.promise,
+    get ended() {
+      return ended;
+    },
+    async close() {
+      listening = false;
+      unsubscribe('tracing:child_process.spawn:start', observe);
+
+      if (!probe) return;
+
+      if (probe.exitCode === null && probe.signalCode === null)
+        probe.kill('SIGKILL');
+
+      await closed.promise;
+    },
+  };
+}
