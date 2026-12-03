@@ -518,6 +518,7 @@ test('a native exit after a rejection confirms exhaustion for unresolved input a
   try {
     assert.ok(f.session.steerRun!('Keep going.'));
     await f.emit(rejection);
+    assert.equal(f.events.filter((e) => e.type === 'exhausted').length, 0);
     f.child.kill();
 
     await until('native closure', () =>
@@ -1003,7 +1004,11 @@ test('an exhausted result naming no input takes back what the agent has not take
 test('input acknowledged only as completed is unconfirmed at idle', async () => {
   const inputs = new RunInputs(() => []);
   const completed = inputs.add('completed');
+  const isSettled = settled(completed);
   inputs.acknowledge('completed', 'completed', false);
+  await Promise.resolve();
+  // a result can still name it until idle
+  assert.equal(isSettled(), false);
   inputs.idle();
 
   assert.deepEqual(await within(completed, 1000, 'completed'), {
@@ -1144,9 +1149,54 @@ test("a throwing exhausted listener at native exit joins the session's exit noti
     assert.ok(
       f.events.some(
         (event) =>
-          event.type === 'notice' && event.text.includes('listener failed'),
+          event.type === 'notice' &&
+          // the exit's own error leads, then the listener's
+          /.+: listener failed/.test(event.text),
       ),
     );
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('a caller changing a published subagent row leaves settlement intact', async () => {
+  const f = await running();
+  let calls = 0;
+
+  f.session.onBackgroundSettled!(() => {
+    calls++;
+  });
+
+  f.listen((event) => {
+    if (event.type === 'subagent') event.subagent.status = 'completed';
+  });
+
+  try {
+    await f.emit(
+      {
+        type: 'system',
+        subtype: 'task_started',
+        task_id: 'agent',
+        description: 'agent',
+        task_type: 'local_agent',
+        subagent_type: 'general-purpose',
+      },
+      {
+        type: 'system',
+        subtype: 'background_tasks_changed',
+        tasks: [
+          { task_id: 'agent', task_type: 'local_agent', description: 'agent' },
+        ],
+      },
+    );
+
+    await f.emit({
+      type: 'system',
+      subtype: 'background_tasks_changed',
+      tasks: [],
+    });
+
+    assert.equal(calls, 1);
   } finally {
     await f.session.close();
   }
