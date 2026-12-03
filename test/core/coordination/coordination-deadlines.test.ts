@@ -19,6 +19,7 @@ import { tryOpenLocked } from '../../../src/persistence/lock.js';
 import { identifyProcess, ps } from '../../../src/persistence/process.js';
 import { StateStore } from '../../../src/persistence/store.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
+import { pauseProbe } from '../../fixtures/processes.js';
 import type { RegisterCleanup } from '../../fixtures/cleanup.js';
 import {
   git,
@@ -32,55 +33,6 @@ import { within } from '../../fixtures/within.js';
 const identity = (await identifyProcess(process.pid))!;
 const input = { reference: 'task:chosen', summary: 'Chosen task' };
 const requestTimeout = 1500;
-
-function pauseProbe(matches: (child: ChildProcess) => boolean, nth = 1) {
-  const started = Promise.withResolvers<ChildProcess>();
-  const closed = Promise.withResolvers<void>();
-  let probe: ChildProcess | undefined;
-  let listening = true;
-  let ended = false;
-
-  const observe = (message: unknown) => {
-    const { process: child, options } = message as {
-      process: ChildProcess;
-      options: { file: string; args: string[] };
-    };
-
-    if (!listening || probe || !matches(child) || --nth !== 0) return;
-
-    probe = child;
-    // stop inside the child so a fast probe cannot exit before the parent handles spawn.
-    options.file = '/bin/sh';
-    options.args = ['/bin/sh', '-c', 'kill -STOP $$'];
-    child.once('spawn', () => started.resolve(child));
-    child.once('error', started.reject);
-
-    child.once('close', () => {
-      ended = true;
-      closed.resolve();
-    });
-  };
-
-  subscribe('tracing:child_process.spawn:start', observe);
-
-  return {
-    started: started.promise,
-    get ended() {
-      return ended;
-    },
-    async close() {
-      listening = false;
-      unsubscribe('tracing:child_process.spawn:start', observe);
-
-      if (!probe) return;
-
-      if (probe.exitCode === null && probe.signalCode === null)
-        probe.kill('SIGKILL');
-
-      await closed.promise;
-    },
-  };
-}
 
 async function foreignProcess(cleanup: RegisterCleanup, cwd: string) {
   const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {

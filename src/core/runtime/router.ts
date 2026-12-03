@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { errorMessage } from '../../errors.js';
+import { DeadlineExpired } from '../../persistence/coordination.js';
 import type { DelegationStore } from '../../persistence/delegation.js';
 import type { ControlOutcome } from '../../persistence/control.js';
 import type { RouteAction } from '../coordination/coordination-state.js';
@@ -58,6 +59,19 @@ export function router(
 
     let demand: Demand | undefined;
     let readingDemand = true;
+    let timedOut = false;
+
+    // a read that expires near the timer would otherwise report the timeout twice
+    const timeOut = () => {
+      if (timedOut) return;
+
+      timedOut = true;
+
+      coordinator.notice(
+        `Routing workload unavailable: the read timed out after ${refreshWait} ms.`,
+        { warning: true },
+      );
+    };
 
     await Promise.race([
       Promise.all([
@@ -68,7 +82,10 @@ export function router(
               demand = value;
             },
             (error: unknown) => {
-              if (active())
+              if (!active()) return;
+
+              if (error instanceof DeadlineExpired) timeOut();
+              else
                 coordinator.notice(
                   `Routing workload unavailable: ${errorMessage(error)}`,
                   { warning: true },
@@ -84,11 +101,7 @@ export function router(
 
     if (!active()) return cancelled;
 
-    if (readingDemand)
-      coordinator.notice(
-        `Routing workload unavailable: the read timed out after ${refreshWait} ms.`,
-        { warning: true },
-      );
+    if (readingDemand) timeOut();
 
     const decision = route({
       ...action,

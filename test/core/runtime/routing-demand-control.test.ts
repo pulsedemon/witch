@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { test, vi } from 'vitest';
 import type { Work, Policy } from '../../../src/core/runtime/routing.js';
 import { defaultPolicy } from '../../../src/core/runtime/routing.js';
 import { router } from '../../../src/core/runtime/router.js';
 import type { Coordinator } from '../../../src/core/coordinator.js';
 import { callControl } from '../../../src/persistence/control.js';
-import { CoordinationStore } from '../../../src/persistence/coordination.js';
+import {
+  CoordinationStore,
+  DeadlineExpired,
+} from '../../../src/persistence/coordination.js';
 import {
   coordinationFixture,
   unitCoordinationFixture,
@@ -15,6 +19,7 @@ import {
   type RegisterCleanup,
 } from '../../fixtures/cleanup.js';
 import { TurnGate } from '../../fixtures/agent.js';
+import { pauseProbe } from '../../fixtures/processes.js';
 import { until, within } from '../../fixtures/within.js';
 
 async function setup(
@@ -422,6 +427,77 @@ test('failed and slow workload reads retain diagnostics and protection through t
     ).length,
     1,
   );
+});
+
+const timedOut =
+  'Routing workload unavailable: the read timed out after 3000 ms.';
+
+const workloadWarnings = (f: Awaited<ReturnType<typeof setup>>) =>
+  f.session.coordinator.snapshot.items
+    .filter(
+      ({ text, warning }) =>
+        warning && text.startsWith('Routing workload unavailable'),
+    )
+    .map(({ text }) => text);
+
+test('a workload probe killed at its deadline reports the routing timeout', async (t) => {
+  const f = await setup(t.onTestFinished);
+  const routing = new AsyncLocalStorage<true>();
+  let read: Promise<unknown> | undefined;
+
+  f.session.coordination.router = router(
+    f.session.coordinator,
+    { read: async () => f.policy },
+    (deadline) =>
+      (read = routing.run(true, () =>
+        f.session.coordination.routingDemand(deadline),
+      )),
+  );
+
+  // every fixture session shares this process's pid, so discovery skips ps and its lock probe stands in.
+  // background coordination reads spawn the same probe, so only the routing read's is paused
+  const paused = pauseProbe(
+    (child) =>
+      routing.getStore() === true && child.spawnfile === '/usr/bin/perl',
+  );
+
+  try {
+    await f.route();
+    const child = await within(paused.started, 5000, 'lock probe started');
+    await assert.rejects(read!, DeadlineExpired);
+    assert.equal(child.signalCode, 'SIGKILL');
+  } finally {
+    await paused.close();
+  }
+
+  assert.deepEqual(workloadWarnings(f), [timedOut]);
+});
+
+test('a workload read that expires reports the routing timeout once, before or after the timer', async (t) => {
+  const f = await setup(t.onTestFinished);
+
+  f.session.coordination.router = router(
+    f.session.coordinator,
+    { read: async () => f.policy },
+    async () => {
+      throw new DeadlineExpired();
+    },
+  );
+
+  await f.route();
+  assert.deepEqual(workloadWarnings(f), [timedOut]);
+  const demand = Promise.withResolvers<never>();
+
+  f.session.coordination.router = router(
+    f.session.coordinator,
+    { read: async () => f.policy },
+    () => demand.promise,
+  );
+
+  await f.route();
+  demand.reject(new DeadlineExpired());
+  await demand.promise.catch(() => {});
+  assert.deepEqual(workloadWarnings(f), [timedOut, timedOut]);
 });
 
 test('a workload failure after timeout stays out of another conversation', async (t) => {
