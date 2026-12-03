@@ -208,8 +208,6 @@ class ClaudeSession implements AgentSession {
   private readonly runInputs = new RunInputs((uuid) =>
     this.input.withdraw((message) => message.uuid === uuid),
   );
-  private readonly settledListeners = new Set<() => void>();
-  private backgroundHeld = false;
   private nativeRunning = false;
   private compaction?: ClaudeCompaction;
   private readonly context: ClaudeContext;
@@ -353,18 +351,10 @@ class ClaudeSession implements AgentSession {
       options,
       () => this.turn?.messages,
       () => {
-        this.backgroundHeld = true;
-
         if (this.turn?.held && this.turn.answer !== undefined)
           this.release(this.turn);
       },
       () => {
-        if (this.backgroundHeld && !this.projection.holding) {
-          this.backgroundHeld = false;
-
-          for (const listener of this.settledListeners) listener();
-        }
-
         if (this.turn && !this.sessionLifecycle) this.finishIdle(this.turn);
       },
     );
@@ -693,13 +683,15 @@ class ClaudeSession implements AgentSession {
     )
       return undefined;
 
-    return this.runInputs.add(this.push(prompt), contextOnly);
+    // Claude Code holds a message shaped like a slash command until the run ends; marked, it joins as text
+    return this.runInputs.add(
+      this.push(prompt, prompt.trim().startsWith('/')),
+      contextOnly,
+    );
   }
 
   onBackgroundSettled(listener: () => void): () => void {
-    this.settledListeners.add(listener);
-
-    return () => this.settledListeners.delete(listener);
+    return this.projection.onSettled(listener);
   }
 
   get replied(): boolean {

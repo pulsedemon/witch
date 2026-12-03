@@ -83,6 +83,23 @@ test('input pushed into a run Claude Code started on its own is answered by the 
   }
 });
 
+test('a prompt shaped like a slash command joins the run as text', async () => {
+  const f = await running();
+
+  try {
+    await f.push('/clear the cache first');
+
+    assert.equal(
+      (await f.inputs()).find(
+        (input) => input.message.content === '/clear the cache first',
+      )?.client_composed,
+      true,
+    );
+  } finally {
+    await f.session.close();
+  }
+});
+
 test('input is refused outside a run Claude Code started on its own', async () => {
   const f = await background();
 

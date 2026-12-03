@@ -26,6 +26,8 @@ export class ClaudeProjection {
   private readonly produced = new Map<string, string[]>();
   /** the frame whose text each message's row shows. a fallback's replacement can keep the refused message's id, and withdrawing the refused frames must leave its text. */
   private readonly textFrames = new Map<string, string>();
+  private readonly settledListeners = new Set<() => void>();
+  private held = false;
 
   constructor(
     private readonly options: Pick<
@@ -51,6 +53,24 @@ export class ClaudeProjection {
 
   pendingCast(id: string, name: string): void {
     this.pendingCasts.set(id, name);
+  }
+
+  /** calls `listener` whenever the workflows and task subagents holding the session have all ended. */
+  onSettled(listener: () => void): () => void {
+    this.settledListeners.add(listener);
+
+    return () => this.settledListeners.delete(listener);
+  }
+
+  /** reports a task that may have ended to the session, and to settled listeners once nothing holds it. */
+  private settled(): void {
+    if (this.held && !this.holding) {
+      this.held = false;
+
+      for (const listener of this.settledListeners) listener();
+    }
+
+    this.settledHolder();
   }
 
   get holding(): boolean {
@@ -110,6 +130,7 @@ export class ClaudeProjection {
         });
       }
 
+      this.held = true;
       this.startedHolder();
     } else if (message.subtype === 'background_tasks_changed') {
       const listed = new Set(message.tasks.map(({ task_id }) => task_id));
@@ -126,7 +147,7 @@ export class ClaudeProjection {
       }
 
       this.listed = listed;
-      this.settledHolder();
+      this.settled();
     } else if (message.subtype === 'task_notification') {
       if (this.late(message)) return;
 
@@ -135,7 +156,7 @@ export class ClaudeProjection {
 
       if (subagent) this.subagent({ ...subagent, status: message.status });
 
-      this.settledHolder();
+      this.settled();
     } else if (message.subtype === 'model_refusal_fallback')
       this.retract(message.retracted_message_uuids ?? []);
   }
