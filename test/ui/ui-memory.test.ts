@@ -25,6 +25,10 @@ import { seededMemory } from '../fixtures/seeded-memory.js';
 import { show, forgedLink, fake, ENTER, openCommand } from '../fixtures/ui.js';
 import { until } from '../fixtures/within.js';
 
+// ink-testing-library's stdout has no rows, so each render would spawn tput to read the terminal height
+process.env.COLUMNS = '100';
+process.env.LINES = '24';
+
 /** a stored conversation whose memory worktree is ready for notes, before it opens. */
 async function conversation() {
   const root = await scratch('witch-ui-memory-');
