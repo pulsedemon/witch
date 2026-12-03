@@ -122,7 +122,7 @@ export async function runWitch(
 
   // the pid keeps another live instance's mark from matching
   const jobs = new JobWatch({
-    directory: instanceDirectory(join(store.root, 'jobs')),
+    directory: await instanceDirectory(join(store.root, 'jobs')),
     resume,
   });
 
@@ -144,7 +144,7 @@ export async function runWitch(
 
   // outside scratch, which agents can write: a symlink planted there would redirect Witch's own writes
   const changes = new WorkTreeChanges(
-    instanceDirectory(join(store.root, 'changes')),
+    await instanceDirectory(join(store.root, 'changes')),
   );
 
   const coordinator = new Coordinator(
