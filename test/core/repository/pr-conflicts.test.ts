@@ -53,6 +53,7 @@ function fixture(
       observe: (repository: Repository | undefined) =>
         observed.push(repository),
     },
+    merges: { observe: () => {} },
     subscribe: (listener: () => void) => {
       listeners.add(listener);
 
