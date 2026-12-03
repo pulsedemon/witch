@@ -15,7 +15,7 @@ import {
 import { getEventListeners } from 'node:events';
 import { promises as files } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { basename, join, relative } from 'node:path';
+import { basename, join, relative, sep } from 'node:path';
 import { test, vi } from 'vitest';
 import { NativeStop, NativeStopTimeout } from '../../../src/agents/shutdown.js';
 import type { ControlOutcome } from '../../../src/persistence/control.js';
@@ -148,10 +148,10 @@ test('reviewers read the brief and targets Witch wrote, and get report paths out
   for (const { reportFile, command } of h.rounds.flatMap(
     ({ reviewers }) => reviewers,
   )) {
-    assert.ok(relative(tmp, reportFile).startsWith('..'), reportFile);
+    assert.ok(relative(tmp, reportFile).startsWith(`..${sep}`), reportFile);
     assert.ok(command.includes(`--report-file ${quote(reportFile)}`), command);
     const brief = /< '([^']+)'$/.exec(command)![1]!;
-    assert.ok(relative(tmp, brief).startsWith('..'), brief);
+    assert.ok(relative(tmp, brief).startsWith(`..${sep}`), brief);
   }
 });
 
