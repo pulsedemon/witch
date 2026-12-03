@@ -998,11 +998,11 @@ class ClaudeSession implements AgentSession {
     } finally {
       // closed before stopped commands report, so their listeners can't start a turn
       const closing = this.markClosed();
+      this.runInputs.ended();
       const verifications = this.commands.stop();
       await closing.catch(() => {});
       await verifications;
       this.requests.cancel();
-      this.runInputs.ended();
 
       if (this.connected) this.options.onEvent({ type: 'closed' });
     }
