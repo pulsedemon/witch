@@ -614,7 +614,7 @@ test('a merge that lands with the checkout on the base is cleaned up through the
 
       const selector = args[2] === '--json' ? undefined : args[2];
 
-      // gh reads the checked-out branch's pull request, and lists only open ones by name
+      // the pull request answers by URL, for the checked-out branch, and by name only while open
       if (
         selector === 'https://x.test/7' ||
         (selector === undefined &&
