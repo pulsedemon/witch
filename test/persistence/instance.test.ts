@@ -152,21 +152,24 @@ test('a queued startup replaces its stale PID directory and keeps its files thro
     },
   );
 
-  const closed = once(child, 'close');
   const own = join(parent, String(child.pid));
 
   try {
     const options = { signal: AbortSignal.timeout(30_000) };
     assert.equal((await once(child, 'message', options))[0], 'starting');
     assert.deepEqual(await readdir(own), ['old']);
-    const ready = once(child, 'message', options);
-    await lock.close();
-    assert.equal((await ready)[0], 'ready');
+
+    const [[ready]] = await Promise.all([
+      once(child, 'message', options),
+      lock.close(),
+    ]);
+
+    assert.equal(ready, 'ready');
     await instanceDirectory(parent);
     assert.deepEqual(await readdir(own), ['new']);
     assert.equal(await readFile(join(own, 'new'), 'utf8'), 'current owner');
     child.send('finish');
-    assert.deepEqual(await closed, [0, null]);
+    assert.deepEqual(await once(child, 'close', options), [0, null]);
   } finally {
     child.kill();
     await lock.close();
