@@ -407,14 +407,19 @@ test('active claims survive reconnect and restart but normal close makes them av
 
   if (first.kind !== 'claimed') assert.fail(JSON.stringify(first));
 
-  const attempt = () => driveTransfer(b.claim);
-  assert.equal((await attempt()).kind, 'conflict');
+  assert.equal((await driveTransfer(b.claim)).kind, 'conflict');
   await a.coordinator.selectModel({ agent: 'b', id: 'b-model' });
   assert.notEqual((await a.binding()).activation, binding.activation);
   assert.deepEqual(await f.registry.claims(), [first.claim]);
   await a.coordinator.close({ restart: true });
   assert.deepEqual(await f.registry.claims(), [first.claim]);
-  assert.equal((await attempt()).kind, 'conflict');
+
+  // no live owner refuses while A restarts, so the request runs to its expiry
+  assert.equal(
+    (await driveTransfer(b.claim, () => transferExpiry(f.registry))).kind,
+    'conflict',
+  );
+
   const reopened = await f.start('A', { conversation: binding.conversation });
   assert.equal((await reopened.query()).ownClaim?.id, first.claim.id);
   await reopened.coordinator.close();
