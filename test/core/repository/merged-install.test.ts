@@ -251,9 +251,11 @@ test('an install stays locked through revision reporting and releases on success
   const previousPath = process.env.PATH;
 
   for (const failing of [false, true]) {
+    // only the revision read starts node; every other command goes straight to git
     await write(
       join(bin, 'git'),
       `#!/bin/sh
+[ "$*" = 'rev-parse --short HEAD' ] || exec ${quote(realGit)} "$@"
 exec ${[
         process.execPath,
         '--import',
