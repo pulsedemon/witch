@@ -18,9 +18,8 @@ import type {
   AgentStopOptions,
   UserResponse,
 } from '../agents/types.js';
-import { noticeText } from '../memory/memory.js';
+import { noticeText, type Memory, type MemoryScope } from '../memory/memory.js';
 import { indexNote } from '../memory/names.js';
-import type { Memory, MemoryScope } from '../memory/memory.js';
 import type { Workspace } from '../memory/workspace.js';
 import type {
   ConversationStore,
@@ -282,6 +281,7 @@ export class Coordinator {
         save: () => this.save(),
         persist: (operation) => this.persist(operation),
         retain: (id, context) => this.turns.retain(id, context),
+        addAnswerUsage: (...usage) => this.store.addAnswerUsage(...usage),
       },
       this.catalog,
       this.accountUsage,

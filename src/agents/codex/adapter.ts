@@ -3,6 +3,7 @@ import {
   answerConfiguration,
   answerOptions,
   checkNoMcpTools,
+  AnswerUsage,
 } from './answer.js';
 import { object, readConfig, withoutMcp } from './config.js';
 import { readModels } from './models.js';
@@ -197,6 +198,7 @@ export class CodexAdapter implements AgentAdapter {
 
 class CodexSession implements AgentSession {
   private readonly answers: AnswerTurn;
+  readonly answerUsage?: AnswerUsage;
   info: SessionInfo;
   usage: Usage = {};
   closed = false;
@@ -251,6 +253,7 @@ class CodexSession implements AgentSession {
     private readonly contextCatalog: typeof readContextCatalog,
   ) {
     this.answers = new AnswerTurn(options, connect);
+    this.answerUsage = options.answer ? new AnswerUsage() : undefined;
 
     this.info = {
       id: options.resume ?? '',
@@ -1140,6 +1143,7 @@ class CodexSession implements AgentSession {
 
       case 'thread/tokenUsage/updated': {
         const { tokenUsage: usage } = tokenUsage.parse(data);
+        this.answerUsage?.receive(data, this.info, this.turn?.id);
 
         const restored =
           typeof data.turnId === 'string' && data.turnId !== this.turn?.id;

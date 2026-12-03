@@ -6,7 +6,11 @@ import { test, vi } from 'vitest';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { claudeResult } from '../../src/agents/claude/turn.js';
 import { AnswerTurn } from '../../src/agents/answer-turn.js';
-import type { AgentEvent, AgentSession } from '../../src/agents/types.js';
+import type {
+  AgentEvent,
+  AgentSession,
+  AnswerTokens,
+} from '../../src/agents/types.js';
 import { writeJson } from '../../src/persistence/json.js';
 import {
   peerAnswerOutputSchema,
@@ -167,6 +171,7 @@ for (const history of [false, true]) {
   test(`Codex answers in a separate restricted ${history ? 'fork' : 'fresh thread'} and preserves its owner`, async (t) => {
     const events: AgentEvent[] = [];
     const processes: (number | undefined)[] = [];
+    const spent: AnswerTokens[][] = [];
     const binding = await owner();
 
     const { session, cwd, child } = await codex(
@@ -185,6 +190,9 @@ for (const history of [false, true]) {
             });
 
           processes.push(pid);
+        },
+        onAnswerUsage: async (tokens) => {
+          spent.push(tokens);
         },
       },
     );
@@ -212,6 +220,20 @@ for (const history of [false, true]) {
     assert.notEqual(processes[0], child.pid);
     assert.equal(processes.length, 2);
     assert.equal(processes[1], undefined);
+
+    assert.deepEqual(spent, [
+      [
+        {
+          model: before.model,
+          requests: 1,
+          uncached: 250,
+          write: 0,
+          read: 1000,
+          output: 50,
+          thinking: 20,
+        },
+      ],
+    ]);
 
     assert.ok(
       !events.some((event) =>
@@ -273,6 +295,7 @@ for (const history of [false, true]) {
     const f = await claude();
     const events: AgentEvent[] = [];
     const processes: (number | undefined)[] = [];
+    const spent: AnswerTokens[][] = [];
 
     const session = await f.connect({
       onEvent: (event) => {
@@ -289,6 +312,9 @@ for (const history of [false, true]) {
 
         processes.push(pid);
       },
+      onAnswerUsage: async (tokens) => {
+        spent.push(tokens);
+      },
     });
 
     t.onTestFinished(() => session.close());
@@ -298,6 +324,22 @@ for (const history of [false, true]) {
     const before = { ...session.info };
     events.length = 0;
     await answer(session, f.cwd);
+
+    // the fixture's two answer messages each report one input and one output token
+    assert.deepEqual(spent, [
+      [
+        {
+          model: 'claude-a',
+          requests: 2,
+          uncached: 2,
+          write: 0,
+          read: 0,
+          output: 2,
+          thinking: 0,
+        },
+      ],
+    ]);
+
     assert.deepEqual(session.info, before);
     assert.equal(f.children[0]!.exitCode, null);
     assert.equal(processes[0], f.children[1]!.pid);

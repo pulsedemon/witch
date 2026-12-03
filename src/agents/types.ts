@@ -367,6 +367,17 @@ export interface AnswerInput {
   requestFile: string;
 }
 
+/** one model's spend in `scripts/token-usage.ts` columns: uncached input, cache writes and cache reads are disjoint, and output includes thinking. */
+export interface AnswerTokens {
+  model: string;
+  requests: number;
+  uncached: number;
+  write: number;
+  read: number;
+  output: number;
+  thinking: number;
+}
+
 export type TurnPurpose =
   'user' | 'peer-answer' | 'pr-review' | 'pr-repair' | 'pr-merge';
 
@@ -388,6 +399,9 @@ export interface AgentSession {
   };
   readonly info: SessionInfo;
   readonly usage: Usage;
+  /** a peer answer session's own requests, as the native reported them so far; inherited history is never included. */
+  answerUsage?: { tokens(): AnswerTokens[] };
+
   /** reads the account again, joining a read already in flight; the result arrives as a `usage` event. */
   readAccountUsage?(): Promise<void>;
 
@@ -522,6 +536,9 @@ export interface SessionOptions {
   onProcess(pid: number | undefined): Promise<void>;
 
   onAnswerProcess?(pid: number | undefined): Promise<void>;
+
+  /** a peer answer's spend once its session closes, whatever its outcome; never awaited by the answer. */
+  onAnswerUsage?(tokens: AnswerTokens[]): Promise<void>;
 
   /** the end report follows successful registration and closure of the separate usage process. */
   onUsageProcess?(pid: number | undefined): Promise<void>;

@@ -24,6 +24,7 @@ import type {
   DisplayItem,
   DisplayUpdate,
 } from '../core/state.js';
+import type { AnswerTokens } from '../agents/types.js';
 import { mapper, newestMoveTime, readLedger } from './directories.js';
 import { within } from '../paths.js';
 import { gone, replaceFile, unlessGone, writeJson } from './json.js';
@@ -313,6 +314,35 @@ export class StateStore {
     this.adding = added.catch(() => {});
 
     return added;
+  }
+
+  /** appends one peer answer's spend for `scripts/token-usage.ts`, one line per model. */
+  async addAnswerUsage(
+    answer: { at: string; conversation: string; runtime: string },
+    tokens: readonly AnswerTokens[],
+  ): Promise<void> {
+    // each line starts with a newline, so a line a crash cut short can't swallow the next one
+    const lines = Buffer.from(
+      tokens
+        .map((model) => `\n${JSON.stringify({ ...answer, ...model })}`)
+        .join(''),
+    );
+
+    const file = await open(
+      join(this.root, 'peer-answer-usage.jsonl'),
+      'a',
+      0o600,
+    );
+
+    try {
+      // one write call, which other instances' appends never split; a short one is a failure, not a retry
+      const { bytesWritten } = await file.write(lines);
+
+      if (bytesWritten < lines.length)
+        throw new Error(`wrote ${bytesWritten} of ${lines.length} bytes`);
+    } finally {
+      await file.close();
+    }
   }
 
   /**
