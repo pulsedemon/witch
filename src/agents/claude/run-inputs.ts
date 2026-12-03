@@ -73,7 +73,8 @@ export class RunInputs {
 
   /**
    * settles input no result named by the cycle's idle: started input is unconfirmed, since a result's uuid list is
-   * capped and a hook can drop a started prompt; input cancelled before it started was never read; queued input waits.
+   * capped and a hook can drop a started prompt; input cancelled before it started was never read, short of a failed
+   * result leaving off one a failing turn took in, which the same cap or hook allows; queued input waits.
    */
   idle(): void {
     for (const [uuid, { started, cancelled }] of this.inputs)

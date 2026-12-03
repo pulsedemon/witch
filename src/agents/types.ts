@@ -389,11 +389,12 @@ export interface SendOptions {
   images?: readonly string[];
 }
 
-export type RunInputOutcome =
+export type RunInputOutcome = Readonly<
   | { outcome: 'answered'; status: 'completed' }
   | { outcome: 'answered'; status: 'failed'; exhausted?: true }
   | { outcome: 'unconfirmed' }
-  | { outcome: 'taken-back' };
+  | { outcome: 'taken-back' }
+>;
 
 export interface AgentSession {
   familiar?: {

@@ -52,18 +52,30 @@ async function assertNoInterrupt(
  */
 async function running({ automatic = false } = {}) {
   const f = await background();
-  await f.emit(state('idle'));
-  await within(f.turn, 2000, 'first turn');
 
-  if (automatic) {
-    const turn = f.session.send('Review feedback.', { purpose: 'pr-review' });
-    await until('automatic input', async () => (await f.inputs()).length === 2);
-    const uuid = (await f.inputs())[1]!.uuid!;
-    await f.emit(result('Reviewed.', [uuid]), state('idle'));
-    await within(turn, 2000, 'automatic turn');
+  try {
+    await f.emit(state('idle'));
+    await within(f.turn, 2000, 'first turn');
+
+    if (automatic) {
+      const turn = f.session.send('Review feedback.', { purpose: 'pr-review' });
+
+      await until(
+        'automatic input',
+        async () => (await f.inputs()).length === 2,
+      );
+
+      const uuid = (await f.inputs())[1]!.uuid!;
+      await f.emit(result('Reviewed.', [uuid]), state('idle'));
+      await within(turn, 2000, 'automatic turn');
+    }
+
+    await f.emit(state('running'));
+  } catch (error) {
+    await f.session.close();
+
+    throw error;
   }
-
-  await f.emit(state('running'));
 
   /** pushes `text` into the run and returns its outcome and the uuid the CLI received it under. */
   const push = async (text: string, options?: { contextOnly?: true }) => {
@@ -1197,6 +1209,65 @@ test('a caller changing a published subagent row leaves settlement intact', asyn
     });
 
     assert.equal(calls, 1);
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('input steered while a workflow runs is answered', async () => {
+  const f = await running();
+
+  try {
+    await f.emit({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'workflow',
+      description: 'workflow',
+      task_type: 'local_workflow',
+    });
+
+    const { outcome, uuid } = await f.push('Also this.');
+    await f.emit(lifecycle(uuid, 'started'), result('Done.', [uuid]));
+
+    assert.deepEqual(await within(outcome, 2000, 'outcome'), {
+      outcome: 'answered',
+      status: 'completed',
+    });
+  } finally {
+    await f.session.close();
+  }
+});
+
+test("run input's success clears an earlier rejection for a turn opened after idle", async () => {
+  const f = await running();
+
+  try {
+    const steered = await f.push('Steered.');
+    await f.emit(lifecycle(steered.uuid, 'queued'), rejection, state('idle'));
+    const turn = f.session.send('Witch turn.');
+    let uuid = '';
+
+    await until('turn input', async () => {
+      uuid =
+        (await f.inputs()).find(
+          (input) => input.message.content === 'Witch turn.',
+        )?.uuid ?? '';
+
+      return !!uuid;
+    });
+
+    await f.emit(
+      state('running'),
+      lifecycle(steered.uuid, 'started'),
+      lifecycle(uuid, 'started'),
+      result('Steer reply.', [steered.uuid]),
+      failed([uuid]),
+      state('idle'),
+    );
+
+    const outcome = await within(turn, 2000, 'turn');
+    assert.equal(outcome.status, 'failed');
+    assert.equal(outcome.exhausted, undefined);
   } finally {
     await f.session.close();
   }

@@ -1280,15 +1280,12 @@ class ClaudeSession implements AgentSession {
       return;
     }
 
-    const steered = this.runInputs.resulted(uuids, { success });
+    // the reply to run input a turn opened after idle took in isn't the turn's answer, but its success still counts
+    const runOnly = this.runInputs.resulted(uuids, { success }) && !correlated;
 
-    // the reply to run input a turn opened after idle took in isn't the turn's answer
-    if (
-      (steered && !correlated) ||
-      !this.turn.initialInput ||
-      this.turn.compaction
-    )
-      return;
+    if (runOnly && success) this.rateLimit.clear();
+
+    if (runOnly || !this.turn.initialInput || this.turn.compaction) return;
 
     if (correlated) this.backgroundRun = undefined;
 
