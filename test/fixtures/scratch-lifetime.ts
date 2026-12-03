@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { constants, existsSync, writeSync } from 'node:fs';
+import { constants, existsSync, rmSync, writeSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -51,10 +51,18 @@ try {
           });
 
     const directory =
-      space?.directory ?? instanceDirectory(join(parent, 'scratch'));
+      space?.directory ?? join(parent, 'scratch', String(process.pid));
+
+    if (!space) {
+      await mkdir(directory, { recursive: true });
+
+      process.once('exit', () =>
+        rmSync(directory, { recursive: true, force: true }),
+      );
+    }
 
     const jobs = new JobWatch({
-      directory: instanceDirectory(join(parent, 'jobs')),
+      directory: await instanceDirectory(join(parent, 'jobs')),
       interval: 60_000,
     });
 

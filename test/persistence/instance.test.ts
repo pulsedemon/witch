@@ -22,6 +22,10 @@ test("an instance directory goes when its process exits, read-only contents incl
   await writeFile(join(parent, '100001', 'marker'), 'kept');
 
   const script = `
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { spawnSync } from 'node:child_process';
+    import assert from 'node:assert/strict';
     import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
     import { join } from 'node:path';
     import { instanceDirectory } from ${JSON.stringify(instance)};
@@ -32,7 +36,28 @@ test("an instance directory goes when its process exits, read-only contents incl
       if (pid === 100001) throw Object.assign(new Error('denied'), { code: 'EPERM' });
       return kill(pid, signal);
     };
-    const directory = instanceDirectory(${JSON.stringify(parent)});
+    const parent = ${JSON.stringify(parent)};
+    const own = join(parent, String(process.pid));
+    const stale = join(parent, ${JSON.stringify(String(exited.pid))});
+    const probe = (mode) => spawnSync('/usr/bin/perl', ['-MFcntl=:flock', '-e',
+      'open(my $d, "<", $ARGV[0]) or die $!; exit 0 if flock($d, ($ARGV[1] eq "shared" ? LOCK_SH : LOCK_EX) | LOCK_NB); exit($!{EWOULDBLOCK} ? 1 : 2)',
+      parent, mode]).status;
+
+    const observed = [];
+    for (const [method, target] of [['readdirSync', parent], ['rmSync', stale], ['mkdirSync', own]]) {
+      const original = fs[method];
+      fs[method] = function(path, ...args) {
+        if (path === target) {
+          assert.equal(probe('shared'), 1, method + ' requires the exclusive parent lock');
+          observed.push(method);
+        }
+        return original.call(this, path, ...args);
+      };
+    }
+    syncBuiltinESMExports();
+    const directory = await instanceDirectory(parent);
+    assert.deepEqual(observed, ['readdirSync', 'rmSync', 'mkdirSync']);
+    assert.equal(probe('exclusive'), 0, 'startup released the parent lock');
     if (existsSync(join(directory, 'stale'))) throw new Error('stale');
     mkdirSync(join(directory, 'locked'));
     writeFileSync(join(directory, 'locked', 'file'), 'x');

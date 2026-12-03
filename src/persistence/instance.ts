@@ -1,26 +1,37 @@
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { constants, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { openLocked } from './lock.js';
 
 /**
  * this process's directory under `parent`, named after its pid and removed when it exits. those a killed process
  * left, named after one that's gone or after an earlier process with this pid, go first.
  */
-export function instanceDirectory(parent: string): string {
+export async function instanceDirectory(parent: string): Promise<string> {
   mkdirSync(parent, { recursive: true });
 
-  for (const name of readdirSync(parent))
-    if (
-      /^\d+$/.test(name) &&
-      (Number(name) === process.pid || !processRunning(Number(name)))
-    )
-      removeDirectory(join(parent, name));
+  // serialize the sweep with creation so pid reuse cannot replace a directory during removal.
+  const lock = await openLocked(
+    parent,
+    constants.O_RDONLY | constants.O_DIRECTORY,
+  );
 
-  const directory = join(parent, String(process.pid));
-  mkdirSync(directory, { recursive: true });
-  process.once('exit', () => removeDirectory(directory));
+  try {
+    for (const name of readdirSync(parent))
+      if (
+        /^\d+$/.test(name) &&
+        (Number(name) === process.pid || !processRunning(Number(name)))
+      )
+        removeDirectory(join(parent, name));
 
-  return directory;
+    const directory = join(parent, String(process.pid));
+    mkdirSync(directory, { recursive: true });
+    process.once('exit', () => removeDirectory(directory));
+
+    return directory;
+  } finally {
+    await lock.close();
+  }
 }
 
 /** only ESRCH means gone: EPERM is another user's live process. */
