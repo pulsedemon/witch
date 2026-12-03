@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { chmod } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import { cleanUpMerge } from '../../../src/core/repository/merged.js';
 import type { MergeCleanup } from '../../../src/core/repository/merged.js';
 import { quote } from '../../../src/shell.js';
@@ -79,22 +80,34 @@ test('a retained head pushed during the deletion wait keeps its local branch and
   const later = await git(origin, 'rev-parse', 'later');
   const count = join(root, 'fetch-count');
   const plan = join(plans(checkout), 'x.md');
+  await write(count, '0');
   await write(plan, '`git switch -c feat/x`.\n');
-  const mergedAt = new Date().toISOString();
+  const now = Date.now();
+  const mergedAt = new Date(now).toISOString();
+
+  // the third fetch runs in a child process, after the first deletion poll starts
+  const clock = vi
+    .spyOn(Date, 'now')
+    .mockImplementation(() =>
+      Number(readFileSync(count, 'utf8')) < 3 ? now : now + 16_000,
+    );
 
   const result = await withGit(
     root,
     `if (args.includes('fetch')) {
       const file = ${JSON.stringify(count)};
-      const count = existsSync(file) ? Number(readFileSync(file, 'utf8')) + 1 : 1;
+      const count = Number(readFileSync(file, 'utf8')) + 1;
+      if (count === 3) {
+        const { status } = run(['--git-dir', ${JSON.stringify(origin)}, 'update-ref', 'refs/heads/feat/x', ${JSON.stringify(later)}], 'pipe');
+        if (status !== 0) process.exit(status ?? 1);
+      }
       writeFileSync(file, String(count));
-      if (count === 3) run(['--git-dir', ${JSON.stringify(origin)}, 'update-ref', 'refs/heads/feat/x', ${JSON.stringify(later)}], 'pipe');
     }`,
     () =>
       withGh(root, answering('true\nmain\nfalse\n'), () =>
         cleanUpMerge(checkout, { ...pullRequest(tip), url, mergedAt }, idle),
       ),
-  );
+  ).finally(() => clock.mockRestore());
 
   assert.deepEqual(result, {
     text: "#7 merged, but feat/x's remote branch has changed since, so it stays.",

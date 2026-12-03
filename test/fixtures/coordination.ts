@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
 import { promises as files } from 'node:fs';
-import { cp, readFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
@@ -127,7 +127,8 @@ export async function coordinationFixture(
 
   if (unit) ephemeralFiles(root);
 
-  await cp(await (repositories ??= template()), root, { recursive: true });
+  const source = await (repositories ??= template());
+  await execute('/bin/cp', ['-R', `${source}/.`, root]);
 
   // C's copied origin still names the template's `other`
   await git(
