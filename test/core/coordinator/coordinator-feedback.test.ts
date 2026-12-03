@@ -4,6 +4,7 @@ import { execFile } from 'node:child_process';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { test, vi } from 'vitest';
+import type { TestContext } from 'vitest';
 import * as github from '../../../src/core/review/github-reviews.js';
 import type { GitHubReviews } from '../../../src/core/review/github-reviews.js';
 import { callControl } from '../../../src/persistence/control.js';
@@ -11,14 +12,21 @@ import { RepositoryWatch } from '../../../src/core/repository/repository.js';
 import { watchFeedback } from '../../../src/core/review/feedback-watch.js';
 import { answerInstruction } from '../../../src/core/coordination/peer-requests.js';
 import { TurnGate } from '../../fixtures/agent.js';
-import { git } from '../../fixtures/coordination.js';
+import { fixedProjectScopes, git } from '../../fixtures/coordination.js';
 import {
   autoReply,
   record,
   reply,
-  setup,
+  setup as setupFeedback,
 } from '../../fixtures/feedback-reviews.js';
 import { until, within } from '../../fixtures/within.js';
+
+async function setup(t: TestContext) {
+  const feedback = await setupFeedback(t);
+  fixedProjectScopes(feedback.f, 'A', 'B');
+
+  return feedback;
+}
 
 test('delayed feedback runs once, verifies the reply and pushed commit, and preserves ordinary-turn metadata', async (t) => {
   const x = await setup(t);
@@ -62,7 +70,7 @@ test('delayed feedback runs once, verifies the reply and pushed commit, and pres
 });
 
 test("a review turn's ownership check reuses the project its turn read", async (t) => {
-  const x = await setup(t);
+  const x = await setupFeedback(t);
   const owns = vi.spyOn(x.a.coordination.reviews, 'owns');
   autoReply(x.f, x.a, x.source);
   await x.observe();
@@ -387,7 +395,7 @@ for (const state of ['CLOSED', 'MERGED'] as const) {
 
 for (const kind of ['branch', 'claim', 'project']) {
   test(`confirmed ${kind} loss interrupts a running review and retains its uncertain receipt`, async (t) => {
-    const x = await setup(t);
+    const x = kind === 'project' ? await setupFeedback(t) : await setup(t);
     const gate = new TurnGate();
     x.a.a.gate = gate;
     await x.observe();
@@ -587,7 +595,7 @@ for (const kind of ['thread', 'reply']) {
 }
 
 test('the CLI watcher wiring carries a real repository observation through a review turn to persisted receipts', async (t) => {
-  const x = await setup(t);
+  const x = await setupFeedback(t);
   const execute = promisify(execFile);
 
   const repository = new RepositoryWatch(

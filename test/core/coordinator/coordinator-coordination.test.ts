@@ -18,8 +18,12 @@ import { Coordinator } from '../../../src/core/coordinator.js';
 import { Workspace } from '../../../src/memory/workspace.js';
 import { callControl } from '../../../src/persistence/control.js';
 import { holdConnect, TurnGate } from '../../fixtures/agent.js';
-import { frameWriter } from '../../fixtures/claude-adapter.js';
 import {
+  frameWriter,
+  stubClaudeSideQueries,
+} from '../../fixtures/claude-adapter.js';
+import {
+  driveTransfer,
   coordinationFixture,
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
@@ -535,17 +539,18 @@ test('clear preserves the same exclusive claim while the native runtime reconnec
   const release = Promise.withResolvers<void>();
   owner.a.beforeConnect = holdConnect(entered, release);
   const clearing = owner.coordinator.clear();
+  const attempt = () => driveTransfer(() => peer.claim('task:clear'));
 
   try {
     await within(entered.promise, 3000, 'the clear reconnect');
-    assert.equal((await peer.claim('task:clear')).kind, 'conflict');
+    assert.equal((await attempt()).kind, 'conflict');
     assert.deepEqual((await owner.query()).ownClaim, before);
   } finally {
     release.resolve();
     await clearing;
   }
 
-  assert.equal((await peer.claim('task:clear')).kind, 'conflict');
+  assert.equal((await attempt()).kind, 'conflict');
   assert.deepEqual((await owner.query()).ownClaim, before);
 });
 
@@ -742,7 +747,6 @@ for (const name of ['claude', 'codex'] as const) {
 
       let child: ChildProcessWithoutNullStreams | undefined;
 
-      // the session spawns first; later children read models or usage
       const launch = (signal?: AbortSignal) => {
         const spawned = spawn(
           process.execPath,
@@ -762,6 +766,8 @@ for (const name of ['claude', 'codex'] as const) {
               (_, __, signal) => launch(signal),
               unreportedContextCatalog,
             );
+
+      if (adapter instanceof ClaudeAdapter) stubClaudeSideQueries(adapter);
 
       const { coordinator, claim } = await start('A', {}, [
         { adapter, executable },
@@ -1019,6 +1025,8 @@ for (const name of ['claude', 'codex'] as const) {
                 }),
               unreportedContextCatalog,
             );
+
+      if (adapter instanceof ClaudeAdapter) stubClaudeSideQueries(adapter);
 
       const agents = [{ adapter, executable: name }];
       const a = coordinated ? await start('A', {}, agents) : undefined;

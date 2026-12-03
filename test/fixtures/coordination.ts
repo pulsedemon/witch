@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
 import { promises as files } from 'node:fs';
@@ -6,15 +7,18 @@ import { readFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
+import timers from 'node:timers/promises';
 import { vi } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { controlPrefix } from '../../src/cli/cli-control.js';
 import { Coordinator } from '../../src/core/coordinator.js';
 import { SessionCoordination } from '../../src/core/coordination/coordination.js';
+import type { TransferField } from '../../src/core/coordination/coordination-state.js';
+import type { MemoryScope } from '../../src/memory/memory.js';
 import { CoordinationStore } from '../../src/persistence/coordination.js';
 import { callControl } from '../../src/persistence/control.js';
-import { openLocked } from '../../src/persistence/lock.js';
+import * as locks from '../../src/persistence/lock.js';
 import { StateStore } from '../../src/persistence/store.js';
 import { FixtureAgent } from './agent.js';
 import { scratch } from './scratch.js';
@@ -22,6 +26,7 @@ import { seededMemory } from './seeded-memory.js';
 import { EmptyMemory } from './empty-memory.js';
 import { ephemeralFiles } from './ephemeral-files.js';
 import type { RegisterCleanup } from './cleanup.js';
+import { settled, until } from './within.js';
 
 const execute = promisify(execFile);
 export const git = (...args: string[]) => execute('git', args);
@@ -91,7 +96,7 @@ export async function measureControl<T>(
 
 /** holds an existing conversation's `lock` without `coordinated`, as a Witch from before registration locks does. */
 export function legacyLock(store: StateStore, id: string): Promise<FileHandle> {
-  return openLocked(
+  return locks.openLocked(
     join(store.root, 'conversations', id, 'lock'),
     constants.O_RDWR | constants.O_NONBLOCK,
   );
@@ -116,12 +121,21 @@ async function template(): Promise<string> {
   return root;
 }
 
+interface FixtureOptions {
+  cliEntry?: string;
+  nativeProcesses?: boolean;
+}
+
 export async function coordinationFixture(
   register: RegisterCleanup,
   assign: Parameters<typeof SessionCoordination.open>[4] = async () => ({
     assigned: [],
   }),
-  unit = false,
+  {
+    unit = false,
+    cliEntry = entry,
+    nativeProcesses = true,
+  }: FixtureOptions & { unit?: boolean } = {},
 ) {
   const root = await scratch('witch-coordination-');
 
@@ -165,12 +179,13 @@ export async function coordinationFixture(
       store,
       memory,
       directory,
-      (binding, arbitrated) => controlPrefix(binding, entry, arbitrated),
+      (binding, arbitrated) => controlPrefix(binding, cliEntry, arbitrated),
       assign,
     );
 
     const a = new FixtureAgent('a');
     const b = new FixtureAgent('b');
+    a.reportProcess = b.reportProcess = nativeProcesses;
     a.skills = [{ name: 'review', description: 'Review changes' }];
 
     const coordinator = new Coordinator(
@@ -240,12 +255,118 @@ export async function coordinationFixture(
   };
 }
 
-/** unit cases keep repository lookup, state files and locks; persistence integration requires the real fixture. */
+/** unit cases keep repository lookup, state files and locks with empty memory. */
 export function unitCoordinationFixture(
   register: Parameters<typeof coordinationFixture>[0],
   assign?: Parameters<typeof coordinationFixture>[1],
+  options?: FixtureOptions,
 ) {
-  return coordinationFixture(register, assign, true);
+  return coordinationFixture(register, assign, { ...options, unit: true });
+}
+
+/** reuses the first real scope of each checkout whose identity the test holds fixed. */
+export function fixedProjectScopes(
+  {
+    root,
+    memory,
+  }: Pick<Awaited<ReturnType<typeof coordinationFixture>>, 'root' | 'memory'>,
+  ...checkouts: string[]
+): void {
+  const paths = new Map<string, MemoryScope | undefined>(
+    checkouts.map((name) => [join(root, name), undefined]),
+  );
+
+  const read = memory.scopePaths.bind(memory);
+
+  vi.spyOn(memory, 'scopePaths').mockImplementation(
+    async (directory, signal) => {
+      signal?.throwIfAborted();
+      const known = paths.get(directory);
+
+      if (known) return known;
+
+      const scope = await read(directory, signal);
+
+      if (paths.has(directory)) paths.set(directory, scope);
+
+      return scope;
+    },
+  );
+}
+
+/** advances just the in-process transfer polls, and after one poll at real time, optionally to the request's recorded expiry. */
+export async function driveTransfer<T>(
+  run: () => Promise<T>,
+  expires?: () => Promise<number | undefined>,
+): Promise<T> {
+  const delay = timers.setTimeout;
+  const polls = new Set<() => void>();
+
+  const resumePolls = () => {
+    for (const resume of polls) resume();
+
+    polls.clear();
+  };
+
+  const sleep = vi.spyOn(timers, 'setTimeout').mockImplementation((...args) => {
+    if (args.length !== 1 || args[0] !== 250) return delay(...args);
+
+    return new Promise<void>((resume) => polls.add(resume));
+  });
+
+  syncBuiltinESMExports();
+  const now = Date.now;
+  let restoreClock: (() => void) | undefined;
+  let polled = false;
+
+  try {
+    const result = run();
+    const done = settled(result);
+
+    await until(
+      'transfer result',
+      async () => {
+        if (done()) return true;
+
+        if (!polls.size) return false;
+
+        // the first poll reads the still-pending request before any jump to its expiry
+        const expiry = restoreClock || !polled ? undefined : await expires?.();
+        polled = true;
+
+        if (expiry !== undefined) {
+          const offset = Math.max(0, expiry - now());
+
+          const clock = vi
+            .spyOn(Date, 'now')
+            .mockImplementation(() => now() + offset);
+
+          restoreClock = () => clock.mockRestore();
+        }
+
+        resumePolls();
+
+        return false;
+      },
+      // bounded by the test timeout, since run can include a slow close under load
+      Infinity,
+    );
+
+    return await result;
+  } finally {
+    restoreClock?.();
+    sleep.mockRestore();
+    syncBuiltinESMExports();
+    resumePolls();
+  }
+}
+
+export async function transferExpiry(
+  registry: CoordinationStore,
+  field: TransferField = 'automaticTransfer',
+): Promise<number | undefined> {
+  return (await registry.claims()).find((claim) => claim[field])?.[field]
+    ?.expires;
 }
 
 /** holds the ledger lock as another session's write would, and returns its release. */
@@ -259,6 +380,67 @@ export async function holdLedger(
   const lock = await store.lock(Date.now() + 10_000);
 
   return () => lock.close();
+}
+
+/** advances each wait only after its real lock attempt finds the ledger held; `budget` caps each attempt's deadline, since the jump would hide an oversized one. */
+export async function holdLedgerUntilDeadline(
+  registry: CoordinationStore,
+  budget?: number,
+): Promise<() => Promise<void>> {
+  const release = await holdLedger(registry);
+
+  const store = CoordinationStore.prototype as unknown as {
+    lock(this: CoordinationStore, deadline: number): Promise<FileHandle>;
+  };
+
+  const lock = store.lock;
+  const attempt = new AsyncLocalStorage<{ deadline: number; blocked?: true }>();
+  const now = Date.now;
+
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => {
+    const wait = attempt.getStore();
+
+    return wait?.blocked ? Math.max(now(), wait.deadline) : now();
+  });
+
+  const locking = vi.spyOn(store, 'lock').mockImplementation(function (
+    this: CoordinationStore,
+    deadline: number,
+  ) {
+    if (this['directory'] !== registry['directory'])
+      return lock.call(this, deadline);
+
+    if (budget !== undefined)
+      assert.ok(
+        deadline - now() <= budget,
+        `ledger wait of ${deadline - now()} ms exceeds ${budget} ms`,
+      );
+
+    return attempt.run({ deadline }, () => lock.call(this, deadline));
+  });
+
+  const open = locks.tryOpenLocked;
+
+  const opening = vi
+    .spyOn(locks, 'tryOpenLocked')
+    .mockImplementation(async (...args) => {
+      const handle = await open(...args);
+      const wait = attempt.getStore();
+
+      if (!handle && wait) wait.blocked = true;
+
+      return handle;
+    });
+
+  return async () => {
+    try {
+      await release();
+    } finally {
+      opening.mockRestore();
+      locking.mockRestore();
+      clock.mockRestore();
+    }
+  };
 }
 
 /** holds the ledger lock while 1.5 s pass for every wait that starts under it. the first wait with budget left after that gets the lock. */

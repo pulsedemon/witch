@@ -21,7 +21,7 @@ import { orderedCleanup } from '../../fixtures/cleanup.js';
 import {
   unitCoordinationFixture,
   git,
-  holdLedger,
+  holdLedgerUntilDeadline,
 } from '../../fixtures/coordination.js';
 import { record } from '../../fixtures/store.js';
 import { countProbes } from '../../fixtures/probes.js';
@@ -644,7 +644,7 @@ test("a peers request still answers when a tick's later read has its probe kille
 test("a ledger lock held past a tick's read leaves coordination available", async (t) => {
   const f = await idle(orderedCleanup(t.onTestFinished));
   const { coordination } = f.a;
-  const release = await holdLedger(f.registry);
+  const release = await holdLedgerUntilDeadline(f.registry);
 
   try {
     await f.registry.publish(otherPresence(f.own));
@@ -669,7 +669,7 @@ test('a tick whose ledger read runs out of time still shows the peer its discove
   const cleanup = orderedCleanup(t.onTestFinished);
   const f = await idle(cleanup);
   const { coordination } = f.a;
-  const release = await holdLedger(f.registry);
+  const release = await holdLedgerUntilDeadline(f.registry);
 
   try {
     const peer = await livePeer(cleanup, f);
@@ -685,7 +685,7 @@ test('a tick that showed peers without a ledger read reads the ledger on the nex
   const cleanup = orderedCleanup(t.onTestFinished);
   const f = await idle(cleanup);
   const { coordination } = f.a;
-  const release = await holdLedger(f.registry);
+  const release = await holdLedgerUntilDeadline(f.registry);
 
   try {
     await livePeer(cleanup, f);

@@ -131,6 +131,7 @@ export class FixtureAgent implements AgentAdapter {
   skills: Skill[] = [];
   failSkills = false;
   readonly sessions: { options: SessionOptions; session: AgentSession }[] = [];
+  reportProcess = true;
   readonly selections: [string, string | null | undefined][] = [];
   readonly responses: [string, UserResponse][] = [];
   readonly stops: {
@@ -234,10 +235,17 @@ export class FixtureAgent implements AgentAdapter {
     };
 
     options.onEvent({ type: 'info', info });
+
     // a bounded stand-in for the native process, never the test runner's pid
-    const sleeper = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
-    sleeper.unref();
-    await options.onProcess(sleeper.pid);
+    const sleeper = this.reportProcess
+      ? spawn('/bin/sleep', ['30'], { stdio: 'ignore' })
+      : undefined;
+
+    if (sleeper) {
+      sleeper.unref();
+      await options.onProcess(sleeper.pid);
+    }
+
     let closed = false;
     let turn: PromiseWithResolvers<TurnResult> | undefined;
     // apart from `turn`, so steering is refused while a command runs, as the real agents refuse it
@@ -433,8 +441,10 @@ export class FixtureAgent implements AgentAdapter {
         try {
           if (this.failClose) throw new Error('Close failed');
         } finally {
-          sleeper.kill();
-          await options.onProcess(undefined);
+          if (sleeper) {
+            sleeper.kill();
+            await options.onProcess(undefined);
+          }
         }
       },
       send: async (
