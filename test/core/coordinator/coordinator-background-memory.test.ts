@@ -305,6 +305,8 @@ test('a run the user asked to stop keeps its notes for recovery', async (context
   await f.coordinator.interrupt();
   await f.emit(result('Saved.'), state('idle'));
   assert.equal(f.coordinator.snapshot.phase, 'idle');
+  assert.equal(f.coordinator.snapshot.nativeRunning, false);
+  assert.equal(f.coordinator.snapshot.completedRun, undefined);
   assert.equal(await f.published(), before);
   assert.equal(await f.dirty(), true);
 });

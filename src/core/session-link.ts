@@ -59,8 +59,8 @@ interface LinkHost {
 
   exhausted(session: AgentSession, limit?: ExhaustedLimit): void;
 
-  /** a run Claude Code started with no turn open ended, reported before `nativeRunning` goes false. */
-  runEnded(run: 'completed' | 'unfinished'): void;
+  /** a run Claude Code started with no turn open ended, reported before `nativeRunning` goes false; true when the user stopped it. */
+  runEnded(run: 'completed' | 'unfinished'): boolean;
 
   publish(update: Partial<Snapshot>): void;
 
@@ -311,9 +311,10 @@ export class SessionLink {
               !event.background &&
               (!conversation.activity || !!this.host.snapshot().answering);
 
-            this.host.runEnded(event.run);
+            const stopped = this.host.runEnded(event.run);
 
-            if (announced) this.host.publish({ completedRun: randomUUID() });
+            if (announced && !stopped)
+              this.host.publish({ completedRun: randomUUID() });
           }
 
           if (

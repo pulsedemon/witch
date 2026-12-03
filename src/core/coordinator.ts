@@ -1370,15 +1370,19 @@ export class Coordinator {
     };
   }
 
-  /** commits a no-turn run's notes as a completed turn's when it succeeded with nothing else holding the conversation; otherwise recovery keeps them. */
-  private runEnded(outcome: 'completed' | 'unfinished'): void {
+  /**
+   * commits a no-turn run's notes as a completed turn's when it succeeded with nothing else holding the conversation;
+   * otherwise recovery keeps them. returns whether the user stopped the run.
+   */
+  private runEnded(outcome: 'completed' | 'unfinished'): boolean {
     const run = this.noTurnRun;
     this.noTurnRun = undefined;
+
+    if (run?.stopped) return true;
 
     if (
       outcome !== 'completed' ||
       !run ||
-      run.stopped ||
       this.snapshot.phase !== 'idle' ||
       this.task ||
       this.pendingStops.size ||
@@ -1392,7 +1396,7 @@ export class Coordinator {
       this.compaction.pending ||
       this.runtimes.backgroundPending
     )
-      return;
+      return false;
 
     const agent = this.current().agent;
     const starts = this.nativeStarts;
@@ -1436,6 +1440,8 @@ export class Coordinator {
         // wakes a memory request waiting for this save
         this.publish({});
       });
+
+    return false;
   }
 
   private publish(update: Partial<Snapshot>): void {
