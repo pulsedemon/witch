@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdir, rename } from 'node:fs/promises';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import { identifyProcess } from '../../../src/persistence/process.js';
 import { setup } from '../../fixtures/move-repair.js';
 import { within } from '../../fixtures/within.js';
@@ -133,10 +133,14 @@ test('a left process that refuses to stop blocks repair only after the others st
     });
 
     await rename(f.at('w'), f.at('c'));
-    const report = await f.repair('c/main');
+    vi.useFakeTimers({ toFake: ['performance'], shouldAdvanceTime: true });
+    const repairing = f.repair('c/main');
+    await within(exited, 10_000, 'the usage process stopping');
+    // the usage process stopped in real time; only the stubborn one's 5 s wait is skipped
+    vi.advanceTimersByTime(5000);
+    const report = await repairing;
     assert.match(report.blocked[0]!.reason, /has not stopped/);
     assert.equal((await f.saved('stuck')).raw.cwd, f.at('w/main'));
-    await within(exited, 1000, 'the usage process stopping');
   } finally {
     stubborn.kill('SIGKILL');
     usage.kill('SIGKILL');

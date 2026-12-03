@@ -187,14 +187,16 @@ test('a left process that refuses to stop still lets the others stop, then fails
     };
 
     const exited = once(usage, 'exit');
+    vi.useFakeTimers({ toFake: ['performance'], shouldAdvanceTime: true });
+    const stopping = stopLeftProcesses(identities);
+    await within(exited, 10_000, 'the usage process stopping');
+    // the usage process stopped in real time; only the stubborn one's 5 s wait is skipped
+    vi.advanceTimersByTime(5000);
 
     await assert.rejects(
-      within(stopLeftProcesses(identities), 8000, 'the bounded stop'),
+      within(stopping, 3000, 'the bounded stop'),
       /has not stopped/,
     );
-
-    clock.mockRestore();
-    await within(exited, 1000, 'the usage process stopping');
   } finally {
     clock.mockRestore();
     stubborn.kill('SIGKILL');
