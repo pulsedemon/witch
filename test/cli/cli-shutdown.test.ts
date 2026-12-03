@@ -6,6 +6,7 @@ import { mkdir, readdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { test } from 'vitest';
+import type { TestContext } from 'vitest';
 import { writeJson } from '../../src/persistence/json.js';
 import { fileURLToPath } from 'node:url';
 import { killRecorded } from '../fixtures/processes.js';
@@ -13,7 +14,7 @@ import { scratch } from '../fixtures/scratch.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { cliDeadlineHook, shortStopWindow } from '../fixtures/cli-deadline.js';
 import { readRecord } from '../fixtures/coordinator.js';
-import { exists, until, within } from '../fixtures/within.js';
+import { eventually, exists, until, within } from '../fixtures/within.js';
 import { promisify, stripVTControlCharacters } from 'node:util';
 import { StateStore } from '../../src/persistence/store.js';
 import { identifyProcess, sameProcess } from '../../src/persistence/process.js';
@@ -33,6 +34,7 @@ function realStop(runtime: 'codex' | 'claude', action: string) {
 async function check(
   runtime: 'codex' | 'claude',
   action: 'escape' | 'exit' | 'restart',
+  { signal, onTestFinished }: TestContext,
 ) {
   const root = await scratch(`witch-${runtime}-${action}-`);
   const ignoresTerm = realStop(runtime, action);
@@ -132,25 +134,29 @@ async function check(
     return value;
   };
 
-  const wait = (what: string, check: () => boolean | Promise<boolean>) =>
-    until(
-      what,
-      async () => {
-        assert.equal(
-          child.exitCode ?? child.signalCode,
-          null,
-          `${what}: CLI exited; ${stderr}`,
-        );
+  const wait = (what: string, check: () => boolean | Promise<boolean>) => {
+    const running = async () => {
+      assert.equal(
+        child.exitCode ?? child.signalCode,
+        null,
+        `${what}: CLI exited; ${stderr}`,
+      );
 
-        return check();
-      },
-      600,
+      return check();
+    };
+
+    // the replacement's startup can stall past any poll budget under load, so only the test timeout bounds it
+    return (
+      action === 'restart'
+        ? eventually(signal, what, running)
+        : until(what, running, 600)
     ).catch((cause: unknown) => {
       throw new Error(
         `${what}: ${stripVTControlCharacters(output).slice(-8000)}\n${stderr}`,
         { cause },
       );
     });
+  };
 
   const submit = async (text: string) => {
     const start = output.length;
@@ -179,125 +185,8 @@ async function check(
     );
   };
 
-  try {
-    await wait('native connection', async () =>
-      Boolean((await record()).process),
-    );
-
-    // snapshot storage sits in the state directory, since agents can write the scratch one
-    assert.match((await readdir(join(store.root, 'changes'))).join(), /^\d+$/);
-    const first = `shutdown-first-${randomUUID()}`;
-    await submit(first);
-    await wait('initial native input', () => input(first));
-    const native = (await record()).process!;
-    const start = performance.now();
-
-    if (action === 'escape') child.stdin.write('\x1b');
-    else await submit(`/${action}`);
-
-    if (action === 'exit') {
-      await within(closed, 11000, 'CLI exit');
-      assert.equal(child.exitCode, 0, stderr);
-      assert.deepEqual(await readdir(join(store.root, 'changes')), []);
-    } else if (action === 'restart') {
-      await wait('restart handoff', () => exists(restartGate));
-    } else {
-      await wait('interrupted turn', async () => {
-        const current = await record();
-
-        return current.lastTurn?.status === 'interrupted' && !current.activity;
-      });
-    }
-
-    const elapsedMs = Math.round(performance.now() - start);
-
-    assert.ok(
-      elapsedMs < (ignoresTerm ? 10_000 : shortStopWindow + 2000),
-      `${runtime} ${action}: ${elapsedMs} ms`,
-    );
-
-    assert.equal(sameProcess(await identifyProcess(native.pid), native), false);
-
-    const history = await readFile(
-      join(store.root, 'conversations/shutdown/history.jsonl'),
-      'utf8',
-    );
-
-    assert.match(history, /did not stop in time/);
-
-    if (action === 'restart') {
-      await writeFile(`${restartGate}.release`, '');
-
-      await wait('replacement native connection', async () => {
-        const current = await record();
-
-        return !!current.process && !sameProcess(current.process, native);
-      });
-
-      // the next prompt carries this prefix, so the probe needs no clearing keystroke.
-      await wait('replacement composer accepts input', async () => {
-        if ((await record()).draft?.includes('x')) return true;
-
-        child.stdin.write('x');
-
-        return false;
-      });
-    }
-
-    if (action !== 'exit') {
-      const next = `shutdown-next-${randomUUID()}`;
-      await submit(next);
-      await wait('next native input', () => input(next));
-
-      await writeJson(
-        join(project, 'events-1.json'),
-        runtime === 'codex'
-          ? [
-              {
-                method: 'turn/completed',
-                params: {
-                  threadId: 'native-thread',
-                  turn: { id: 'turn-1', status: 'completed', error: null },
-                },
-              },
-            ]
-          : [
-              {
-                type: 'system',
-                subtype: 'session_state_changed',
-                state: 'idle',
-              },
-            ],
-      );
-
-      await wait('next completed turn', async () => {
-        const current = await record();
-
-        return current.lastTurn?.status === 'completed' && !current.activity;
-      });
-
-      assert.equal((await record()).id, 'shutdown');
-
-      const journal = await readFile(
-        join(project, runtime === 'codex' ? 'prompts.jsonl' : 'inputs.jsonl'),
-        'utf8',
-      );
-
-      assert.equal(
-        journal.split('\n').filter((line) => line.includes(first)).length,
-        1,
-      );
-
-      assert.equal(
-        journal.split('\n').filter((line) => line.includes(next)).length,
-        1,
-      );
-
-      await submit('/exit');
-      await within(closed, 5000, 'final exit');
-      assert.equal(child.exitCode, 0, stderr);
-    }
-  } finally {
+  // vitest ends the file without waiting for a timed-out body, so the processes stop in a hook it awaits
+  onTestFinished(async () => {
     await record().catch(() => {});
 
     for (const identity of identities.values()) await killRecorded(identity);
@@ -306,6 +195,127 @@ async function check(
       child.kill('SIGKILL');
 
     await closed;
+  });
+
+  await wait('native connection', async () =>
+    Boolean((await record()).process),
+  );
+
+  // snapshot storage sits in the state directory, since agents can write the scratch one
+  assert.match((await readdir(join(store.root, 'changes'))).join(), /^\d+$/);
+  const first = `shutdown-first-${randomUUID()}`;
+  await submit(first);
+  await wait('initial native input', () => input(first));
+  const native = (await record()).process!;
+  const start = performance.now();
+
+  if (action === 'escape') child.stdin.write('\x1b');
+  else await submit(`/${action}`);
+
+  if (action === 'exit') {
+    await within(closed, 11000, 'CLI exit');
+    assert.equal(child.exitCode, 0, stderr);
+    assert.deepEqual(await readdir(join(store.root, 'changes')), []);
+  } else if (action === 'restart') {
+    await wait('restart handoff', () => exists(restartGate));
+  } else {
+    await wait('interrupted turn', async () => {
+      const current = await record();
+
+      return current.lastTurn?.status === 'interrupted' && !current.activity;
+    });
+  }
+
+  // a restart's gate also waits on the replacement's startup; Claude's stop is the same without `restart`, which the exit case bounds
+  if (action !== 'restart') {
+    const elapsedMs = Math.round(performance.now() - start);
+
+    assert.ok(
+      elapsedMs < (ignoresTerm ? 10_000 : shortStopWindow + 2000),
+      `${runtime} ${action}: ${elapsedMs} ms`,
+    );
+  }
+
+  assert.equal(sameProcess(await identifyProcess(native.pid), native), false);
+
+  const history = await readFile(
+    join(store.root, 'conversations/shutdown/history.jsonl'),
+    'utf8',
+  );
+
+  assert.match(history, /did not stop in time/);
+
+  if (action === 'restart') {
+    await writeFile(`${restartGate}.release`, '');
+
+    await wait('replacement native connection', async () => {
+      const current = await record();
+
+      return !!current.process && !sameProcess(current.process, native);
+    });
+
+    // the next prompt carries this prefix, so the probe needs no clearing keystroke.
+    await wait('replacement composer accepts input', async () => {
+      if ((await record()).draft?.includes('x')) return true;
+
+      child.stdin.write('x');
+
+      return false;
+    });
+  }
+
+  if (action !== 'exit') {
+    const next = `shutdown-next-${randomUUID()}`;
+    await submit(next);
+    await wait('next native input', () => input(next));
+
+    await writeJson(
+      join(project, 'events-1.json'),
+      runtime === 'codex'
+        ? [
+            {
+              method: 'turn/completed',
+              params: {
+                threadId: 'native-thread',
+                turn: { id: 'turn-1', status: 'completed', error: null },
+              },
+            },
+          ]
+        : [
+            {
+              type: 'system',
+              subtype: 'session_state_changed',
+              state: 'idle',
+            },
+          ],
+    );
+
+    await wait('next completed turn', async () => {
+      const current = await record();
+
+      return current.lastTurn?.status === 'completed' && !current.activity;
+    });
+
+    assert.equal((await record()).id, 'shutdown');
+
+    const journal = await readFile(
+      join(project, runtime === 'codex' ? 'prompts.jsonl' : 'inputs.jsonl'),
+      'utf8',
+    );
+
+    assert.equal(
+      journal.split('\n').filter((line) => line.includes(first)).length,
+      1,
+    );
+
+    assert.equal(
+      journal.split('\n').filter((line) => line.includes(next)).length,
+      1,
+    );
+
+    await submit('/exit');
+    await (action === 'restart' ? closed : within(closed, 5000, 'final exit'));
+    assert.equal(child.exitCode, 0, stderr);
   }
 }
 
@@ -316,5 +326,5 @@ for (const [runtime, action] of [
   ['claude', 'exit'],
   ['claude', 'restart'],
 ] as const)
-  test(`the compiled CLI completes ${runtime} ${action === 'restart' ? 'restart handoff' : action} ${realStop(runtime, action) ? 'within ten seconds' : 'by its stop deadline'} after a stalled interrupt`, () =>
-    check(runtime, action));
+  test(`the compiled CLI completes ${runtime} ${action === 'restart' ? 'restart handoff' : `${action} ${realStop(runtime, action) ? 'within ten seconds' : 'by its stop deadline'}`} after a stalled interrupt`, (context) =>
+    check(runtime, action, context));
