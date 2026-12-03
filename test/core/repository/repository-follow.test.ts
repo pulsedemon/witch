@@ -121,10 +121,7 @@ function harness(
     if (watch.snapshot) published.push(watch.snapshot);
   });
 
-  const step = async () => {
-    vi.advanceTimersByTime(5000);
-    await delay(20);
-  };
+  const step = () => vi.advanceTimersByTimeAsync(5000);
 
   return {
     watch,
