@@ -46,6 +46,9 @@ export default defineConfig({
     testTimeout: timeout,
     hookTimeout: timeout,
     setupFiles: ['./test/fixtures/vitest-setup.ts'],
-    globalSetup: ['./test/fixtures/cli-build.ts'],
+    globalSetup: [
+      './test/fixtures/suite-gate.ts',
+      './test/fixtures/cli-build.ts',
+    ],
   },
 });

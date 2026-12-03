@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync } from 'node:fs';
+import { constants, existsSync } from 'node:fs';
 import {
   copyFile,
   mkdir,
@@ -15,8 +15,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { test } from 'vitest';
 import stripAnsi from 'strip-ansi';
+import { openLocked } from '../../src/persistence/lock.js';
 import { scratch } from '../fixtures/scratch.js';
-import { until, within } from '../fixtures/within.js';
+import { eventually, until, within } from '../fixtures/within.js';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const suiteFiles = ['test/first.test.ts', 'test/second.test.ts'];
@@ -43,8 +44,10 @@ async function fixture(sharedTmp?: string) {
     'babel.config.js',
     'vitest.config.ts',
     'src/persistence/instance.ts',
+    'src/persistence/lock.ts',
     'test/fixtures/vitest-setup.ts',
     'test/fixtures/cli-build.ts',
+    'test/fixtures/suite-gate.ts',
     'test/fixtures/scratch.ts',
     'test/fixtures/cleanup.ts',
   ]) {
@@ -61,8 +64,9 @@ async function fixture(sharedTmp?: string) {
 
   const markers = join(root, 'markers');
   await writeFile(markers, '');
+  const gate = join(root, 'suite-gate.lock');
 
-  async function start(args: string[]) {
+  async function start(args: string[], env: NodeJS.ProcessEnv = {}) {
     await writeFile(markers, '');
 
     const child = spawn('pnpm', args, {
@@ -73,6 +77,10 @@ async function fixture(sharedTmp?: string) {
         FORCE_COLOR: '1',
         TMPDIR: tmp,
         MARKERS: markers,
+        // its own gate, so a nested suite-sized run never queues behind the outer run or another checkout's
+        WITCH_TEST_SUITE_GATE: gate,
+        WITCH_TEST_SUITE_GATE_HELD: undefined,
+        ...env,
       },
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -91,6 +99,7 @@ async function fixture(sharedTmp?: string) {
 
     return {
       closed,
+      group: child.pid!,
       output: () => stripAnsi(output),
       async stop() {
         if (child.exitCode === null && child.signalCode === null)
@@ -105,6 +114,7 @@ async function fixture(sharedTmp?: string) {
     root,
     tmp,
     markers,
+    gate,
     start,
     async run() {
       const running = await start(['test']);
@@ -430,6 +440,114 @@ test('the following case sees restored globals', () => {
         ],
       );
     });
+
+// two files over a one-worker pool make a suite-sized run
+const suiteSized = ['exec', 'vitest', 'run', '--maxWorkers=1'];
+const waiting = 'Waiting for another suite-sized test run';
+
+type Running = Awaited<
+  ReturnType<Awaited<ReturnType<typeof fixture>>['start']>
+>;
+
+async function finished(running: Running, markers: string) {
+  const [code] = await running.closed;
+  assert.equal(code, 0, running.output());
+
+  assert.deepEqual(
+    (await readFile(markers, 'utf8')).split('\n').filter(Boolean).sort(),
+    suiteFiles.flatMap((file) => [`${file}:start`, `${file}:end`]).sort(),
+  );
+}
+
+test('a suite-sized run waits while another holds the gate and runs once the holder dies', async ({
+  signal,
+}) => {
+  const holder = await fixture();
+  const queued = await fixture();
+
+  await writeFile(
+    join(holder.root, suiteFiles[0]!),
+    `import { appendFileSync, existsSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
+import { test } from 'vitest';
+test('holds the gate', async () => {
+  appendFileSync(process.env.MARKERS, 'holding\\n');
+  while (!existsSync('release')) await delay(20);
+});
+`,
+  );
+
+  const holding = await holder.start(suiteSized);
+  let waiter: Running | undefined;
+
+  try {
+    await eventually(signal, 'the holder running its tests', async () =>
+      (await readFile(holder.markers, 'utf8')).includes('holding'),
+    );
+
+    waiter = await queued.start(suiteSized, {
+      WITCH_TEST_SUITE_GATE: holder.gate,
+    });
+
+    const started = waiter;
+
+    await eventually(signal, 'the waiting line', () =>
+      started.output().includes(waiting),
+    );
+
+    assert.equal(await readFile(queued.markers, 'utf8'), '');
+    await holding.stop();
+    await finished(waiter, queued.markers);
+  } finally {
+    await writeFile(join(holder.root, 'release'), 'release');
+    await holding.stop();
+    await waiter?.stop();
+  }
+});
+
+for (const [kind, maxWorkers, env] of [
+  ['a run within its worker pool', '--maxWorkers=2', {}],
+  [
+    'a suite-sized run inside a gated run',
+    '--maxWorkers=1',
+    { WITCH_TEST_SUITE_GATE_HELD: '1' },
+  ],
+] as const)
+  test(`${kind} doesn't wait for a held gate`, async () => {
+    const f = await fixture();
+    const lock = await openLocked(f.gate, constants.O_RDWR | constants.O_CREAT);
+    const running = await f.start(['exec', 'vitest', 'run', maxWorkers], env);
+
+    try {
+      await finished(running, f.markers);
+      assert.equal(running.output().includes(waiting), false);
+    } finally {
+      await running.stop();
+      await lock.close();
+    }
+  });
+
+test('Ctrl-C ends a run waiting for the gate before its tests start', async ({
+  signal,
+}) => {
+  const f = await fixture();
+  const lock = await openLocked(f.gate, constants.O_RDWR | constants.O_CREAT);
+  const running = await f.start(suiteSized);
+
+  try {
+    await eventually(signal, 'the waiting line', () =>
+      running.output().includes(waiting),
+    );
+
+    process.kill(-running.group, 'SIGINT');
+    const [code, interrupted] = await running.closed;
+    assert.ok(code !== 0 || interrupted !== null, running.output());
+    assert.equal(await readFile(f.markers, 'utf8'), '');
+  } finally {
+    await running.stop();
+    await lock.close();
+  }
+});
 
 test('a child-only fixture edit reruns the selected watch suite', async () => {
   const f = await fixture();
