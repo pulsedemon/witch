@@ -111,9 +111,10 @@ test('an image loads in the background, then is sent once as its PNG data, shown
   assert.deepEqual(writes, ['\u001b_Ga=p,U=1,i=1,p=1,c=10,r=3,q=2\u001b\\']);
 });
 
-test('a GIF is sent converted to PNG, an unreadable path shows and sends nothing, and release frees each image sent', async (t) => {
+test('a GIF is sent converted to PNG through staging, links a click file there, an unreadable path shows and sends nothing, and release frees each image sent', async (t) => {
   const writes: string[] = [];
-  const graphics = new Graphics((data) => writes.push(data));
+  const staging = await scratch('witch-staging-');
+  const graphics = new Graphics((data) => writes.push(data), staging);
 
   const calls = sips(t, (output) => {
     writeFileSync(output, png(1, 1));
@@ -130,9 +131,11 @@ test('a GIF is sent converted to PNG, an unreadable path shows and sends nothing
   assert.deepEqual(args.slice(0, 3), ['-s', 'format', 'png']);
   assert.equal(args[4], '--out');
   const converted = dirname(args[3]!);
+  assert.equal(dirname(converted), staging);
   assert.equal(dirname(args[5]!), converted);
   assert.deepEqual(input, Buffer.from(gif.split(',')[1]!, 'base64'));
-  assert.equal(graphics.rows(gif, '/', 80).length, 1);
+  const [row] = graphics.rows(gif, '/', 80);
+  assert.ok(row!.includes(`\u001b]8;;${pathToFileURL(staging).href}/`), row);
   const sent = Buffer.from(payload(writes), 'base64');
 
   assert.deepEqual(

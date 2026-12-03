@@ -4,6 +4,7 @@ import {
   chmod,
   link,
   mkdir,
+  readdir,
   readFile,
   rename,
   rm,
@@ -14,8 +15,7 @@ import {
 import { getEventListeners } from 'node:events';
 import { promises as files } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { join } from 'node:path';
-import { relative } from 'node:path';
+import { basename, join, relative } from 'node:path';
 import { test, vi } from 'vitest';
 import { NativeStop, NativeStopTimeout } from '../../../src/agents/shutdown.js';
 import type { ControlOutcome } from '../../../src/persistence/control.js';
@@ -109,6 +109,43 @@ test('a single-harness change brings the quiet harness back', async (t) => {
     h.notice('Review finished')!,
     /^Review finished: settled: round 4 found no blockers in a full pass · 1 non-blocking findings sent · 0 mechanical failures remain/,
   );
+});
+
+test('reviewers read the brief and targets Witch wrote, and report outside TMPDIR, after a writer replaces each entry in it', async (t) => {
+  const h = await harness(t);
+  const tmp = process.env.TMPDIR!;
+  assert.match(basename(tmp), /^witch-review-tmp-/);
+  const run = h.coordinator.reviewers.run.bind(h.coordinator.reviewers);
+  const targets: string[] = [];
+
+  // what an agent can do to its TMPDIR between Witch's writes and a reviewer's first open
+  h.coordinator.reviewers.run = async (input) => {
+    for (const name of await readdir(tmp)) {
+      await rename(join(tmp, name), join(tmp, `${name}.moved`));
+      await mkdir(join(tmp, name));
+    }
+
+    return run(input);
+  };
+
+  h.state.during = async () => {
+    const snapshots = JSON.parse(
+      /^Target snapshots: (.+)$/m.exec(h.rounds.at(-1)!.brief)![1]!,
+    ) as Record<string, string>;
+
+    targets.push(await readFile(snapshots['plan.md']!, 'utf8'));
+  };
+
+  assert.equal(await h.coordinator.review('plan.md'), true);
+  assert.ok(targets.length);
+  assert.ok(targets.every((text) => text === `${target.join('\n')}\n`));
+
+  for (const { reportFile, command } of h.rounds.flatMap(
+    ({ reviewers }) => reviewers,
+  )) {
+    assert.ok(relative(tmp, reportFile).startsWith('..'), reportFile);
+    assert.ok(!command.includes(tmp), command);
+  }
 });
 
 test("each round's reviewers use the familiar prefix current when it starts", async (t) => {

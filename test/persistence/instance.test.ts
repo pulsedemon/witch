@@ -5,6 +5,7 @@ import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
 import { fileURLToPath } from 'node:url';
+import { instanceDirectory } from '../../src/persistence/instance.js';
 import { scratch } from '../fixtures/scratch.js';
 
 const instance = fileURLToPath(
@@ -74,4 +75,17 @@ test("an instance directory goes when its process exits, read-only contents incl
     await readFile(join(parent, '100001', 'marker'), 'utf8'),
     'kept',
   );
+});
+
+test('keep retains the directory a /restart replacement inherits with its pid, and still clears those of processes that are gone', async () => {
+  const parent = await scratch('witch-instance-');
+  const exited = spawn('/usr/bin/true');
+  await once(exited, 'exit');
+  await mkdir(join(parent, String(exited.pid)));
+  await mkdir(join(parent, String(process.pid)));
+  await writeFile(join(parent, String(process.pid), 'report.md'), 'report');
+  const directory = instanceDirectory(parent, { keep: true });
+  assert.equal(directory, join(parent, String(process.pid)));
+  assert.equal(await readFile(join(directory, 'report.md'), 'utf8'), 'report');
+  assert.deepEqual(await readdir(parent), [String(process.pid)]);
 });

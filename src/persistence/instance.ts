@@ -4,15 +4,19 @@ import { join } from 'node:path';
 
 /**
  * this process's directory under `parent`, named after its pid and removed when it exits. those a killed process
- * left, named after one that's gone or after an earlier process with this pid, go first.
+ * left, named after one that's gone or after an earlier process with this pid, go first; `keep` retains this pid's,
+ * which a `/restart` replacement inherits through `execve`.
  */
-export function instanceDirectory(parent: string): string {
+export function instanceDirectory(
+  parent: string,
+  { keep = false }: { keep?: boolean } = {},
+): string {
   mkdirSync(parent, { recursive: true });
 
   for (const name of readdirSync(parent))
     if (
       /^\d+$/.test(name) &&
-      (Number(name) === process.pid || !processRunning(Number(name)))
+      (Number(name) === process.pid ? !keep : !processRunning(Number(name)))
     )
       removeDirectory(join(parent, name));
 

@@ -187,6 +187,9 @@ export async function coordinationFixture(
     const b = new FixtureAgent('b');
     a.reportProcess = b.reportProcess = nativeProcesses;
     a.skills = [{ name: 'review', description: 'Review changes' }];
+    // apart from the TMPDIR agents write, as `Witch.tsx` keeps it
+    const staging = join(root, `staging-${clients.length}`);
+    await files.mkdir(staging);
 
     const coordinator = new Coordinator(
       store,
@@ -195,6 +198,8 @@ export async function coordinationFixture(
       undefined,
       undefined,
       coordination,
+      undefined,
+      staging,
     );
 
     clients.push(coordinator);

@@ -147,6 +147,11 @@ export async function runWitch(
     instanceDirectory(join(store.root, 'changes')),
   );
 
+  // outside scratch for the same reason; kept across `/restart`, since a saved review notice names its reports
+  const staging = instanceDirectory(join(store.root, 'staging'), {
+    keep: scratchResume !== undefined,
+  });
+
   const coordinator = new Coordinator(
     store,
     memory,
@@ -155,6 +160,7 @@ export async function runWitch(
     undefined,
     coordination,
     changes,
+    staging,
   );
 
   /** a desktop action that failed; nothing in the conversation depends on it. */
@@ -170,7 +176,7 @@ export async function runWitch(
 
   coordination.ownFamiliars = (action) => coordinator.reviewers.report(action);
   // straight to the terminal, since the link screen would read image data as printed text
-  const graphics = new Graphics((data) => process.stdout.write(data));
+  const graphics = new Graphics((data) => process.stdout.write(data), staging);
 
   /** frees the images while the alternate screen that holds them is still active. */
   const unmount = () => {
