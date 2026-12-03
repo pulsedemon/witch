@@ -309,9 +309,15 @@ export type AgentEvent =
   | { type: 'command'; command: BackgroundCommand }
   /**
    * the native agent reports whether it runs, which Claude Code also does on its own between turns. `run` ends a run
-   * that started with no turn open: `completed` when it gave a result and every result succeeded.
+   * that started with no turn open: `completed` when it gave a result and every result succeeded. `background` marks
+   * a run that ended while a native background command it started still ran, whose report starts another run.
    */
-  | { type: 'running'; running: boolean; run?: 'completed' | 'unfinished' }
+  | {
+      type: 'running';
+      running: boolean;
+      run?: 'completed' | 'unfinished';
+      background?: true;
+    }
   /** the agent itself, not a familiar, reported reasoning just now; its content never travels. */
   | { type: 'reasoned' }
   /** confirmed exhaustion in a native continuation outside the dispatched turn. */

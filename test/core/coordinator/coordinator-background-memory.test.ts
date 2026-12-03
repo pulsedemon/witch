@@ -247,6 +247,32 @@ test('a run Claude Code starts on its own commits and publishes its notes when i
   assert.equal(f.coordinator.snapshot.recovery, undefined);
 });
 
+test('a successful run Claude Code starts on its own announces its completion until another run starts', async (context) => {
+  const f = await idleClaude(context);
+  assert.equal(f.coordinator.snapshot.completedRun, undefined);
+  await f.run();
+  await f.emit(result('Done.'), state('idle'));
+
+  // the next run's start read waits for this run's save to return the phase to idle
+  await f.eventually(
+    'completion after the save',
+    () =>
+      !!f.coordinator.snapshot.completedRun &&
+      f.coordinator.snapshot.phase === 'idle',
+  );
+
+  await f.run();
+  assert.equal(f.coordinator.snapshot.completedRun, undefined);
+  await f.emit(failed, state('idle'));
+
+  await f.eventually(
+    'failed run idle',
+    () => f.coordinator.snapshot.nativeRunning === false,
+  );
+
+  assert.equal(f.coordinator.snapshot.completedRun, undefined);
+});
+
 test("a later successful run leaves a failed run's notes for recovery", async (context) => {
   const f = await idleClaude(context);
   const before = await f.published();

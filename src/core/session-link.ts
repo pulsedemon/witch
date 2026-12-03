@@ -124,7 +124,7 @@ export class SessionLink {
 
     clearConversationContext(conversation, info);
     forget();
-    this.host.publish({ completedTurn: undefined });
+    this.host.publish({ completedTurn: undefined, completedRun: undefined });
     await this.host.save();
 
     this.host.display({
@@ -304,8 +304,17 @@ export class SessionLink {
             this.connected &&
             !files.closed &&
             this.host.record() === conversation
-          )
+          ) {
+            // a peer answer runs on its own connection; any other open activity is a Witch turn this run raced
+            const announced =
+              event.run === 'completed' &&
+              !event.background &&
+              (!conversation.activity || !!this.host.snapshot().answering);
+
             this.host.runEnded(event.run);
+
+            if (announced) this.host.publish({ completedRun: randomUUID() });
+          }
 
           if (
             (event.type === 'subagent' ||

@@ -481,6 +481,7 @@ export class Coordinator {
         usage: {},
         openedAt: Date.now(),
         completedTurn: undefined,
+        completedRun: undefined,
       });
 
       if (failure !== undefined) this.report(failure);
@@ -1442,7 +1443,13 @@ export class Coordinator {
       update.nativeRunning === true && !this.snapshot.nativeRunning;
 
     this.runtimes.observe(update);
-    const merged = { ...this.snapshot, ...update };
+
+    const merged = {
+      ...this.snapshot,
+      ...update,
+      // a later run owns the next completion
+      ...(started && { completedRun: undefined }),
+    };
 
     const next = {
       ...merged,

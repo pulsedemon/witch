@@ -1178,6 +1178,7 @@ class ClaudeSession implements AgentSession {
       running,
       ...(run && {
         run: run.succeeded && !run.failed ? 'completed' : 'unfinished',
+        ...(this.commands.backgroundRunning() && { background: true }),
       }),
     });
 

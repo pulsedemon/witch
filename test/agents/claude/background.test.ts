@@ -174,6 +174,56 @@ test('a run Claude Code starts on its own reports how it ended at its idle', asy
   }
 });
 
+test('a run that ends while its brew runs says so, and one after the brew reports does not', async () => {
+  const f = await background();
+
+  const ends = () =>
+    f.events.flatMap((e) =>
+      e.type === 'running' && e.run ? [[e.run, e.background]] : [],
+    );
+
+  try {
+    await f.emit(state('idle'));
+    await within(f.turn, 2000, 'first turn');
+
+    await f.emit(
+      state('running'),
+      {
+        type: 'system',
+        subtype: 'task_started',
+        task_id: 'brew',
+        task_type: 'local_bash',
+        description: 'Brew',
+        tool_use_id: 'brew-tool',
+        is_backgrounded: true,
+      },
+      result('Started the brew.'),
+      state('idle'),
+    );
+
+    await f.emit(
+      {
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'brew',
+        status: 'completed',
+        output_file: '',
+        summary: 'Background command "Brew" completed (exit code 0)',
+      },
+      state('running'),
+      result('The brew finished.'),
+      state('idle'),
+    );
+
+    assert.deepEqual(ends(), [
+      ['completed', true],
+      ['completed', undefined],
+    ]);
+  } finally {
+    await f.session.close();
+  }
+});
+
 test("a prompt sent while Claude Code runs on its own settles on its own result, not the run's", async () => {
   const f = await background();
 

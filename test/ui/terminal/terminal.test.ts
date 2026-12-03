@@ -6,7 +6,7 @@ import { NotificationSchedule } from '../../../src/persistence/notifications.js'
 import { scratch } from '../../fixtures/scratch.js';
 import type { UserRequest } from '../../../src/agents/types.js';
 import type { CoordinationSnapshot } from '../../../src/core/coordination/coordination-state.js';
-import type { Snapshot } from '../../../src/core/snapshot.js';
+import type { Snapshot, TimedSubagent } from '../../../src/core/snapshot.js';
 import { watchTerminal } from '../../../src/ui/terminal/terminal.js';
 import { unitFixture as coordinatorFixture } from '../../fixtures/coordinator.js';
 import { record } from '../../fixtures/store.js';
@@ -451,7 +451,7 @@ for (const condition of [
   test(`${condition} cancels a deferred completion without later replay`, async (t) => {
     const { coordinator, notices, stop } = fixture();
     t.onTestFinished(stop);
-    coordinator.publish({ completedTurn: 'finished' });
+    coordinator.publish({ completedTurn: 'finished', completedRun: 'ran' });
 
     if (condition === 'recovery')
       coordinator.publish({
@@ -472,6 +472,7 @@ for (const condition of [
       coordinator.publish({
         conversation: { ...record('second', '/project'), title: 'Second task' },
         completedTurn: undefined,
+        completedRun: undefined,
       });
     else stop();
 
@@ -494,6 +495,40 @@ for (const condition of [
       notices().filter((body) => body.startsWith('Turn complete:')),
       [],
     );
+  });
+
+const familiar: TimedSubagent = {
+  id: 'reviewer',
+  name: 'reviewer',
+  kind: 'familiar',
+  status: 'running',
+  startedAt: 0,
+  rows: { start: 'reviewer-start' },
+};
+
+const brew = { id: 'serve', description: 'Serve', status: 'running' } as const;
+
+for (const [hold, release] of [
+  [{ nativeRunning: true }, { nativeRunning: false }],
+  [{ phase: 'running' }, { phase: 'idle' }],
+  [
+    { subagents: [familiar] },
+    { subagents: [{ ...familiar, status: 'completed' }] },
+  ],
+  [{ backgroundCommands: [brew] }, { backgroundCommands: [] }],
+] satisfies [Partial<Snapshot>, Partial<Snapshot>][])
+  test(`a self-started run's completion waits out ${JSON.stringify(hold)} and then notifies once`, async (t) => {
+    const { coordinator, notices, stop } = fixture();
+    t.onTestFinished(stop);
+    coordinator.publish({ ...hold, completedRun: 'ran' });
+    await next();
+    assert.deepEqual(notices(), []);
+    coordinator.publish(release);
+    await next();
+    assert.deepEqual(notices(), ['Turn complete: First task']);
+    coordinator.publish({ usage: { context: 2 } });
+    await next();
+    assert.deepEqual(notices(), ['Turn complete: First task']);
   });
 
 test('real compaction emits no ordinary completion notification and the following turn still does', async () => {
@@ -723,6 +758,66 @@ for (const invalid of [
     await f.finish(0);
     assert.deepEqual(f.notices(), []);
   });
+
+test('a scheduled run completion rides a peer answer, but other work during its delay consumes it', async (t) => {
+  const f = await scheduled();
+  t.onTestFinished(f.stop);
+  f.coordinator.publish({ completedRun: 'ran' });
+  await next();
+  assert.equal(f.attempts.length, 1);
+  f.coordinator.publish({ phase: 'running', answering: true });
+  await f.finish(0);
+  assert.deepEqual(f.notices(), ['Turn complete: First task']);
+  f.coordinator.publish({ phase: 'idle', answering: false });
+  f.coordinator.publish({ completedRun: 'again' });
+  await next();
+  assert.equal(f.attempts.length, 2);
+  // a memory restore or compaction takes the phase without answering
+  f.coordinator.publish({ phase: 'running' });
+  await f.finish(1);
+  f.coordinator.publish({ phase: 'idle' });
+  await next();
+  assert.equal(f.attempts.length, 2);
+  assert.deepEqual(f.notices(), ['Turn complete: First task']);
+});
+
+test("a run completion joins a turn's unwritten alert and keeps it valid after the turn's own lapses", async (t) => {
+  const f = await scheduled();
+  t.onTestFinished(f.stop);
+  f.coordinator.publish({ completedTurn: 'done' });
+  await next();
+  f.coordinator.publish({ completedRun: 'ran' });
+  await next();
+  assert.equal(f.attempts.length, 1);
+  assert.equal(f.output.filter((x) => x === '\u0007').length, 2);
+  f.coordinator.publish({ completedTurn: undefined });
+  await f.finish(0);
+  assert.deepEqual(f.notices(), ['Turn complete: First task']);
+  assert.equal(f.attempts.length, 1);
+});
+
+test('a run completion after a written alert waits for its slot and then gets its own', async (t) => {
+  const f = await scheduled();
+  t.onTestFinished(f.stop);
+  f.coordinator.publish({ completedTurn: 'done' });
+  await next();
+  const first = f.attempts[0]!;
+  first.write(first.message()!);
+  f.coordinator.publish({ completedRun: 'ran' });
+  await next();
+  assert.equal(f.attempts.length, 1);
+  assert.equal(f.output.filter((x) => x === '\u0007').length, 1);
+  first.result.resolve(undefined);
+  await next();
+  await next();
+  assert.equal(f.attempts.length, 2);
+  await f.finish(1);
+
+  assert.deepEqual(f.notices(), [
+    'Turn complete: First task',
+    'Turn complete: First task',
+  ]);
+});
 
 test('a scheduling failure reports once without retrying output while bells and titles continue', async (t) => {
   vi.useFakeTimers({

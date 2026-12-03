@@ -377,6 +377,14 @@ export class ClaudeCommands {
     );
   }
 
+  /** a command whose exit notification arrived has ended here, even while its familiar's receipt is still verified. */
+  backgroundRunning(): boolean {
+    for (const entry of this.entries.values())
+      if (entry.background && entry.status === 'running') return true;
+
+    return false;
+  }
+
   respond(id: string, response: UserResponse): boolean {
     return respondFamiliar(this.entries.values(), id, response);
   }

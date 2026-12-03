@@ -295,6 +295,8 @@ export class TurnRunner {
 
     if (kind === 'turn') this.host.publish({ completedTurn: undefined });
 
+    if (!answer) this.host.publish({ completedRun: undefined });
+
     const { activity, scope } = await this.host.beginActivity(
       kind === 'handoff' ? 'handoff' : 'turn',
       read,
