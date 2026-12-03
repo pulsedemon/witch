@@ -369,8 +369,9 @@ test('a host that takes a request after its client withdrew and cleaned up remov
 
 test('a withdrawal created between the host reading a request and taking it is skipped without failing the scan', async () => {
   const bound = await binding();
-  // wide bounds, since a loaded machine can take seconds to wake the host's scan
-  const request = arbitrated(bound, Date.now() + 30_000);
+  // wide bounds, since a loaded machine can take seconds to wake the host's scan; the request outlives the test, so its
+  // expiry can't stand in for the withdrawal
+  const request = arbitrated(bound, Date.now() + 60_000);
   const calls: string[] = [];
   const paused = pauseAfterRequestRead();
 

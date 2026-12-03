@@ -110,7 +110,7 @@ export async function fixture(
     environment: {},
   };
 
-  // apart from the TMPDIR tests run in, so a staging path shows which directory the coordinator forwarded
+  // a directory of its own, so a staging path shows which directory the coordinator forwarded
   const staging = join(root, 'staging');
   await mkdir(staging);
 

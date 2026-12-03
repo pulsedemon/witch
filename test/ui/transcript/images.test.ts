@@ -6,7 +6,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { homedir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { TestContext } from 'vitest';
 import { test, vi } from 'vitest';
 import { Graphics } from '../../../src/ui/transcript/images.js';
@@ -111,7 +111,7 @@ test('an image loads in the background, then is sent once as its PNG data, shown
   assert.deepEqual(writes, ['\u001b_Ga=p,U=1,i=1,p=1,c=10,r=3,q=2\u001b\\']);
 });
 
-test('a GIF is sent converted to PNG through staging, links a click file there, an unreadable path shows and sends nothing, and release frees each image sent', async (t) => {
+test('a GIF is sent converted to PNG through staging, links a click file there that a click converts into through staging, an unreadable path shows and sends nothing, and release frees each image sent', async (t) => {
   const writes: string[] = [];
   const staging = await scratch('witch-staging-');
   const graphics = new Graphics((data) => writes.push(data), staging);
@@ -148,6 +148,13 @@ test('a GIF is sent converted to PNG through staging, links a click file there, 
   );
 
   assert.equal(existsSync(converted), false);
+  // a click converts the data again, through staging too
+  const opened = row!.indexOf(']8;;') + 4;
+  const link = row!.slice(opened, row!.indexOf('\u0007', opened));
+  await graphics.save(link);
+  assert.equal(calls.length, 2);
+  assert.equal(dirname(dirname(calls[1]!.args[3]!)), staging);
+  assert.ok(existsSync(fileURLToPath(link)));
   writes.length = 0;
   assert.deepEqual(graphics.rows('/missing/shot.png', '/', 80), []);
   await loaded(graphics);

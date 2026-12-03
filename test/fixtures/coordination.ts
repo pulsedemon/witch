@@ -174,7 +174,7 @@ export async function coordinationFixture(
     agents?: ConstructorParameters<typeof Coordinator>[2],
   ) => {
     const directory = join(root, `control-${clients.length}`);
-    // apart from the TMPDIR agents write, as `Witch.tsx` keeps it; made first, so a failure leaves nothing open
+    // a directory of its own, as `Witch.tsx` gives one; made first, so a failure leaves nothing open
     const staging = join(root, `staging-${clients.length}`);
     await files.mkdir(staging);
 

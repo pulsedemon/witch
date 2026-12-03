@@ -635,6 +635,7 @@ test('a pasted image converts under the coordinator staging, and an interrupt th
     await within(sending, 2000, 'the stopped turn');
     assert.deepEqual(f.a.inputs, []);
     assert.notEqual(f.coordinator.snapshot.phase, 'error');
+    assert.equal(f.coordinator.snapshot.error, undefined);
 
     assert.ok(
       !f.coordinator.snapshot.items.some(({ text }) =>

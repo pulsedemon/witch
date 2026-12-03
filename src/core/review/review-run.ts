@@ -45,7 +45,7 @@ interface ReviewHost {
     | undefined;
   reviewers: Pick<Reviewers, 'run'>;
 
-  /** where the brief, target copies and reports go, outside the scratch agents can write. */
+  /** where the brief, target copies and reports go; app startup passes one outside agent scratch. */
   staging: string;
 
   agents: readonly { id: string; label: string }[];
