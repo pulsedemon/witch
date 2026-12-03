@@ -18,7 +18,7 @@ import type {
 } from '../../src/persistence/control.js';
 import { writeJson } from '../../src/persistence/json.js';
 import { binding, envelope } from '../fixtures/control-host.js';
-import { until, within } from '../fixtures/within.js';
+import { eventually, until, within } from '../fixtures/within.js';
 
 vi.mock('../../src/persistence/control-window.js', () => ({
   controlWindow: 400,
@@ -207,10 +207,19 @@ test('a taken request whose deadline passes right after the host reads the clock
   assert.deepEqual(failures, []);
 });
 
-test('a version 2 request found past its deadline gets the not-handled reply and no dispatch', async () => {
+test('a version 2 request found past its deadline gets the not-handled reply and no dispatch', async ({
+  signal,
+}) => {
   const bound = await binding();
-  const request = arbitrated(bound, Date.now() - 100);
+  const now = Date.now();
+  // past its deadline and inside its reply retention however long a loaded host takes to reach it
+  vi.spyOn(Date, 'now').mockReturnValue(now);
+  const request = arbitrated(bound, now - 100);
   let calls = 0;
+  // the host's first scan finds it, without depending on a watcher event just after the watch starts
+  await files.mkdir(inbox(bound));
+  await files.mkdir(replies(bound));
+  await writeJson(join(inbox(bound), `${request.id}.json`), request);
 
   const { failures } = await host(bound, async () => {
     calls++;
@@ -218,10 +227,9 @@ test('a version 2 request found past its deadline gets the not-handled reply and
     return released;
   });
 
-  await writeJson(join(inbox(bound), `${request.id}.json`), request);
   const reply = join(replies(bound), `${request.id}.json`);
 
-  await until('the reply', async () =>
+  await eventually(signal, 'the reply', async () =>
     (await files.readFile(reply, 'utf8').catch(() => '')).endsWith('\n'),
   );
 
