@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { promises as files } from 'node:fs';
+import { constants, promises as files } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { onTestFinished, test, vi } from 'vitest';
@@ -501,5 +501,114 @@ test('a stalled removal after a validated reply still returns that reply', async
     true,
   );
 
+  assert.equal(result.kind, 'released');
+});
+
+/** a bounded call to a version 2 host: the control command's call. */
+const bounded = (bound: ControlBinding, deadline: number) =>
+  callControl(
+    bound,
+    { kind: 'peers' },
+    deadline,
+    undefined,
+    true,
+    undefined,
+    true,
+  );
+
+/** resolves when the client tries to create its withdrawal marker, and holds that create forever when `hold` is set; the host's take makes the same create before `deadline`. */
+function watchWithdrawal(
+  bound: ControlBinding,
+  deadline: number,
+  hold = false,
+) {
+  const open = files.open;
+  const attempted = Promise.withResolvers<void>();
+
+  vi.spyOn(files, 'open').mockImplementation(
+    (...args: Parameters<typeof files.open>) => {
+      const [path, flags] = args;
+
+      if (
+        String(path).startsWith(replies(bound)) &&
+        typeof flags === 'number' &&
+        flags & constants.O_EXCL &&
+        Date.now() >= deadline
+      ) {
+        attempted.resolve();
+
+        if (hold) return new Promise<never>(() => {});
+      }
+
+      return open(...args);
+    },
+  );
+
+  return attempted.promise;
+}
+
+test('a bounded call whose withdrawal never settles reports an unknown result at the end of its further window', async () => {
+  const bound = await binding();
+  await files.mkdir(inbox(bound));
+  await files.mkdir(replies(bound));
+  const deadline = Date.now() + 300;
+  const attempted = watchWithdrawal(bound, deadline, true);
+
+  await assert.rejects(
+    within(bounded(bound, deadline), 5000, 'the bounded call'),
+    (error: unknown) => {
+      assert.ok(error instanceof ControlTimeoutError);
+      assert.ok(!(error instanceof ControlWithdrawn));
+
+      assert.equal(
+        error.message,
+        'Coordination result unknown. Query peers before doing work. The host did not reply before the deadline.',
+      );
+
+      return true;
+    },
+  );
+
+  await attempted;
+  assert.ok(Date.now() >= deadline + window);
+});
+
+test('a bounded call that has entered withdrawal still returns a reply the host sends in its further window', async () => {
+  const bound = await binding();
+  const finish = Promise.withResolvers<void>();
+  onTestFinished(() => finish.resolve());
+  const deadline = Date.now() + 300;
+  const attempted = watchWithdrawal(bound, deadline);
+
+  await host(bound, async () => {
+    await finish.promise;
+
+    return released;
+  });
+
+  const calling = bounded(bound, deadline);
+  await within(attempted, 3000, 'the withdrawal');
+  const read = files.readFile;
+
+  // slow reads past the deadline, each well inside the further window
+  vi.spyOn(files, 'readFile').mockImplementation(
+    async (...args: Parameters<typeof files.readFile>) => {
+      await delay(window / 4);
+
+      return read(...args);
+    },
+  );
+
+  finish.resolve();
+  assert.equal((await calling).kind, 'released');
+});
+
+test('a bounded call keeps a reply validated before its last limit while the removals stall past it', async () => {
+  const bound = await binding();
+  await host(bound, async () => released);
+  vi.spyOn(files, 'rm').mockImplementation(() => new Promise<void>(() => {}));
+  const deadline = Date.now() + 200;
+  const result = await bounded(bound, deadline);
+  assert.ok(Date.now() >= deadline + window, 'the removals ran past the limit');
   assert.equal(result.kind, 'released');
 });

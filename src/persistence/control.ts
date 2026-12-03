@@ -206,6 +206,7 @@ const removalWindow = 1000;
  * with a `signal`, abandoning the request stops every further step except cleanup, and its deadline is checked between them.
  * an `arbitrated` request goes to the task mailbox's host as version 2: at its deadline the client either withdraws it, throwing `ControlWithdrawn`, or finds the host has it and waits `controlWindow` more.
  * `validated` runs once, synchronously, when the reply this returns has passed validation and before the mailbox cleanup that precedes the return.
+ * `bounded` fails a mailbox file request that hasn't settled by the exchange's last limit, which an await alone never reaches when the request blocks in libuv's threadpool.
  */
 export async function callControl(
   binding: ControlBinding,
@@ -214,6 +215,7 @@ export async function callControl(
   signal?: AbortSignal,
   arbitrated = false,
   validated?: () => void,
+  bounded = false,
 ): Promise<ControlResult> {
   const proceed = signal
     ? () => {
@@ -237,8 +239,38 @@ export async function callControl(
 
   const inbox = join(binding.directory, 'inbox', `${request.id}.json`);
   const reply = join(binding.directory, 'replies', `${request.id}.json`);
+  const last = deadline + (arbitrated ? controlWindow : 0);
+  let lapsed = false;
 
-  await writeJson(inbox, request, proceed).catch((error: unknown) => {
+  /** a lost request may still finish its own file operations; nothing after it runs. */
+  const bound = <T>(step: Promise<T>): Promise<T> => {
+    if (!bounded) return step;
+
+    step.catch(() => {});
+    let timer: NodeJS.Timeout | undefined;
+
+    const cutoff = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => {
+          lapsed = true;
+
+          reject(
+            new ControlTimeoutError(
+              'The host did not reply before the deadline.',
+            ),
+          );
+        },
+        Math.max(0, last - Date.now()),
+      );
+    });
+
+    return Promise.race([step, cutoff]).finally(() => clearTimeout(timer));
+  };
+
+  await bound(writeJson(inbox, request, proceed)).catch((error: unknown) => {
+    // the write may have landed, so its outcome is as unknown as a lost reply's
+    if (lapsed) throw unknown(error);
+
     if (signal?.aborted || error instanceof ControlTimeoutError) throw error;
 
     throw new Error(`Coordination host unavailable: ${errorMessage(error)}`, {
@@ -263,20 +295,22 @@ export async function callControl(
   /** returns only when the host already holds the request. */
   const withdraw = async (): Promise<void> => {
     try {
-      await (
-        await openWithoutSymlinks(
+      const marker = await bound(
+        openWithoutSymlinks(
           reply,
           constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
           0o600,
-        )
-      ).close();
+        ),
+      );
+
+      await bound(marker.close());
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'EEXIST') return;
 
       throw error;
     }
 
-    const present = await files.lstat(inbox).then(
+    const present = await bound(files.lstat(inbox)).then(
       () => true,
       (error: unknown) => {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
@@ -301,7 +335,7 @@ export async function callControl(
     for (;;) {
       while (Date.now() < limit) {
         proceed?.();
-        const text = await read(reply, arbitrated);
+        const text = await bound(read(reply, arbitrated));
         proceed?.();
 
         if (text?.endsWith('\n')) {
@@ -323,7 +357,7 @@ export async function callControl(
           touched = performance.now();
 
           try {
-            await files.lutimes(inbox, new Date(), new Date());
+            await bound(files.lutimes(inbox, new Date(), new Date()));
           } catch (error) {
             if (
               (error as NodeJS.ErrnoException).code !== 'ENOENT' ||
@@ -352,14 +386,18 @@ export async function callControl(
   } catch (error) {
     if (error instanceof ControlWithdrawn) throw error;
 
-    const Failure =
-      error instanceof ControlTimeoutError ? ControlTimeoutError : Error;
-
-    throw new Failure(
-      `Coordination result unknown. Query peers before doing work. ${errorMessage(error)}`,
-      { cause: error },
-    );
+    throw unknown(error);
   }
+}
+
+function unknown(error: unknown) {
+  const Failure =
+    error instanceof ControlTimeoutError ? ControlTimeoutError : Error;
+
+  return new Failure(
+    `Coordination result unknown. Query peers before doing work. ${errorMessage(error)}`,
+    { cause: error },
+  );
 }
 
 /** reads its inbox on a change, at an answered request's deadline, `interval` after a failed read, and every `interval` while unwatched. */

@@ -1,7 +1,7 @@
 // preloads the CLI with a file request held in libuv's threadpool, chosen by `WITCH_TEST_BLOCKED_EXIT`; reads no stdio getter
 import { appendFileSync } from 'node:fs';
 import files, { open, readFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 
 // importing node:process would read the stdio getters, which make piped stdio nonblocking
 const { process, URL } = globalThis;
@@ -94,4 +94,22 @@ else if (mode === 'release') {
 
     return readFile(fifo).then(() => rm(path, ...rest));
   };
+} else if (mode === 'publish' || mode === 'answer') {
+  // a request's write or its reply's read; the CLI's `json.ts` imports `open` by name, which only a sync reaches
+  const part = mode === 'publish' ? '/inbox/' : '/replies/';
+  const hold = files.readFile;
+
+  for (const name of ['open', 'readFile']) {
+    const original = files[name];
+
+    files[name] = (path, ...rest) => {
+      if (!String(path).includes(part)) return original(path, ...rest);
+
+      record({ stalled: String(path) });
+
+      return hold(fifo).then(() => original(path, ...rest));
+    };
+  }
+
+  syncBuiltinESMExports();
 }

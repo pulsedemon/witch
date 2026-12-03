@@ -1,4 +1,3 @@
-import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import { extname } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -79,11 +78,9 @@ if (deadline) {
       const source = String(loaded.source);
       const patched = source.replace(match, replacement);
 
-      assert.notEqual(
-        patched,
-        source,
-        `${deadline} deadline missing in ${file}`,
-      );
+      // not node:assert, whose import makes a piped stderr nonblocking before the CLI records its inherited flags
+      if (patched === source)
+        throw new Error(`${deadline} deadline missing in ${file}`);
 
       return { ...loaded, source: patched };
     },
