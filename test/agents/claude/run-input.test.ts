@@ -1,0 +1,403 @@
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'vitest';
+import type { AgentEvent, RunInputOutcome } from '../../../src/agents/types.js';
+import { fixture, frameWriter } from '../../fixtures/claude-adapter.js';
+import { settled, until, within } from '../../fixtures/within.js';
+import {
+  background,
+  lifecycle,
+  result,
+  state,
+} from '../../fixtures/claude-background.js';
+
+const failed = (uuids: string[] = []) => ({
+  ...result('Failed.'),
+  subtype: 'error_during_execution',
+  is_error: true,
+  errors: ['Failed.'],
+  user_message_uuids: uuids,
+});
+
+const rejection = {
+  type: 'rate_limit_event',
+  rate_limit_info: {
+    status: 'rejected',
+    rateLimitType: 'seven_day',
+    resetsAt: Date.now() / 1000 + 3600,
+  },
+};
+
+/** a session whose first turn has ended and that Claude Code then started running on its own. */
+async function running() {
+  const f = await background();
+  await f.emit(state('idle'));
+  await within(f.turn, 2000, 'first turn');
+  await f.emit(state('running'));
+
+  /** pushes `text` into the run and returns its outcome and the uuid the CLI received it under. */
+  const push = async (text: string, options?: { contextOnly?: true }) => {
+    const outcome = f.session.steerRun!(text, options);
+    assert.ok(outcome, `${text} refused`);
+    let uuid = '';
+
+    await until('run input', async () => {
+      uuid =
+        (await f.inputs()).find((input) => input.message.content === text)
+          ?.uuid ?? '';
+
+      return !!uuid;
+    });
+
+    return { outcome, uuid };
+  };
+
+  const ends = () =>
+    f.events.flatMap((e) => (e.type === 'running' && e.run ? [e.run] : []));
+
+  return { ...f, push, ends };
+}
+
+test('input pushed into a run Claude Code started on its own is answered by the result naming it', async () => {
+  const f = await running();
+
+  try {
+    const { outcome, uuid } = await f.push('Also check the README.');
+
+    await f.emit(
+      lifecycle(uuid, 'queued'),
+      lifecycle(uuid, 'started'),
+      result('Checked.', [uuid]),
+      state('idle'),
+    );
+
+    assert.deepEqual(await within(outcome, 2000, 'outcome'), {
+      outcome: 'answered',
+      status: 'completed',
+    });
+
+    assert.deepEqual(f.ends(), ['completed']);
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('input is refused outside a run Claude Code started on its own', async () => {
+  const f = await background();
+
+  try {
+    // the first turn is still open
+    assert.equal(f.session.steerRun!('during the turn'), undefined);
+    await f.emit(state('idle'));
+    await within(f.turn, 2000, 'first turn');
+    assert.equal(f.session.steerRun!('while idle'), undefined);
+  } finally {
+    await f.session.close();
+  }
+
+  const unreported = await background(false);
+
+  try {
+    await unreported.emit(result('Done.', [unreported.initial]));
+    await within(unreported.turn, 2000, 'first turn');
+
+    assert.equal(
+      unreported.session.steerRun!('without session state'),
+      undefined,
+    );
+  } finally {
+    await unreported.session.close();
+  }
+
+  const events: AgentEvent[] = [];
+  const unacknowledged = await fixture((e) => events.push(e), 'compaction');
+
+  const emit = frameWriter(
+    unacknowledged.cwd,
+    (name) =>
+      events.some((e) => e.type === 'skills' && e.skills[0]?.name === name),
+    unacknowledged.child,
+  );
+
+  try {
+    await emit(state('idle'), state('running'));
+
+    assert.equal(
+      unacknowledged.session.steerRun!('without acknowledgements'),
+      undefined,
+    );
+  } finally {
+    await unacknowledged.session.close();
+  }
+});
+
+test('turn steering still refuses input while Claude Code runs on its own', async () => {
+  const f = await running();
+
+  try {
+    assert.equal(await f.session.steer('not into the run'), false);
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('a failed result answers the input as failed and ends the run unfinished', async () => {
+  const f = await running();
+
+  try {
+    const { outcome, uuid } = await f.push('Run the tests.');
+    await f.emit(lifecycle(uuid, 'started'), failed([uuid]), state('idle'));
+
+    assert.deepEqual(await within(outcome, 2000, 'outcome'), {
+      outcome: 'answered',
+      status: 'failed',
+    });
+
+    assert.deepEqual(f.ends(), ['unfinished']);
+  } finally {
+    await f.session.close();
+  }
+});
+
+for (const acknowledgement of ['cancelled', 'discarded', 'refused'])
+  test(`input Claude Code ${acknowledgement} is taken back`, async () => {
+    const f = await running();
+
+    try {
+      const { outcome, uuid } = await f.push('Never mind.');
+      await f.emit(lifecycle(uuid, 'queued'), lifecycle(uuid, acknowledgement));
+
+      assert.deepEqual(await within(outcome, 2000, 'outcome'), {
+        outcome: 'taken-back',
+      });
+    } finally {
+      await f.session.close();
+    }
+  });
+
+test('a close takes back input Claude Code has not taken and leaves input it took unconfirmed', async () => {
+  const f = await running();
+
+  try {
+    const { outcome } = await f.push('Taken.');
+    const kept = f.session.steerRun!('Not taken.')!;
+    // the queue hands input over asynchronously, so a close in the same step withdraws it first
+    const closed = f.session.close();
+
+    assert.deepEqual(await within(kept, 2000, 'withdrawn'), {
+      outcome: 'taken-back',
+    });
+
+    await closed;
+
+    assert.deepEqual(await within(outcome, 2000, 'taken'), {
+      outcome: 'unconfirmed',
+    });
+
+    assert.equal(
+      (await f.inputs()).some(
+        (input) => input.message.content === 'Not taken.',
+      ),
+      false,
+    );
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('an error ending the cycle leaves started input unconfirmed and queued input waiting', async () => {
+  const f = await running();
+
+  try {
+    const started = await f.push('Started.');
+    const queued = await f.push('Queued.', { contextOnly: true });
+    const queuedSettled = settled(queued.outcome);
+
+    await f.emit(
+      lifecycle(started.uuid, 'started'),
+      lifecycle(queued.uuid, 'queued'),
+      failed(),
+      state('idle'),
+    );
+
+    assert.deepEqual(await within(started.outcome, 2000, 'started'), {
+      outcome: 'unconfirmed',
+    });
+
+    assert.equal(queuedSettled(), false);
+
+    await f.emit(
+      state('running'),
+      lifecycle(queued.uuid, 'started'),
+      result('Read it.', [queued.uuid]),
+      state('idle'),
+    );
+
+    assert.deepEqual(await within(queued.outcome, 2000, 'queued'), {
+      outcome: 'answered',
+      status: 'completed',
+    });
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('input acknowledged complete but missing from a capped result resolves at idle', async () => {
+  const f = await running();
+
+  try {
+    const named = await f.push('Named.');
+    const omitted = await f.push('Omitted.', { contextOnly: true });
+    const omittedSettled = settled(omitted.outcome);
+
+    await f.emit(
+      lifecycle(named.uuid, 'started'),
+      lifecycle(omitted.uuid, 'started'),
+      lifecycle(omitted.uuid, 'completed'),
+      result('Both done.', [named.uuid]),
+    );
+
+    assert.equal(omittedSettled(), false);
+    await f.emit(state('idle'));
+
+    assert.deepEqual(await within(omitted.outcome, 2000, 'omitted'), {
+      outcome: 'answered',
+      status: 'completed',
+    });
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('a usage rejection naming the input after an automatic turn confirms exhaustion without stopping the session', async () => {
+  const f = await background();
+
+  try {
+    await f.emit(state('idle'));
+    await within(f.turn, 2000, 'first turn');
+
+    const automatic = f.session.send('Review feedback.', {
+      purpose: 'pr-review',
+    });
+
+    await until('automatic input', async () => (await f.inputs()).length === 2);
+    const uuid = (await f.inputs())[1]!.uuid!;
+    await f.emit(result('Reviewed.', [uuid]), state('idle'));
+    await within(automatic, 2000, 'automatic turn');
+    await f.emit(state('running'));
+    const outcome = f.session.steerRun!('Keep going.')!;
+    let steered = '';
+
+    await until('run input', async () => {
+      steered =
+        (await f.inputs()).find(
+          (input) => input.message.content === 'Keep going.',
+        )?.uuid ?? '';
+
+      return !!steered;
+    });
+
+    let late: Promise<RunInputOutcome> | undefined;
+    const push = f.events.push.bind(f.events);
+
+    // input pushed as the rejection is confirmed hasn't reached Claude Code, so the confirmation withdraws it
+    f.events.push = (...events: AgentEvent[]) => {
+      if (events.some((e) => e.type === 'exhausted'))
+        late = f.session.steerRun!('Pushed late.');
+
+      return push(...events);
+    };
+
+    await f.emit(lifecycle(steered, 'started'), rejection, failed([steered]));
+
+    assert.deepEqual(await within(outcome, 2000, 'outcome'), {
+      outcome: 'answered',
+      status: 'failed',
+      exhausted: true,
+    });
+
+    assert.equal(f.events.filter((e) => e.type === 'exhausted').length, 1);
+    assert.ok(late);
+
+    assert.deepEqual(await within(late, 2000, 'late'), {
+      outcome: 'taken-back',
+    });
+
+    assert.equal(f.session.closed, false);
+    assert.equal(existsSync(join(f.cwd, 'interrupts.log')), false);
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('a rejection that names no input confirms exhaustion while input is unresolved and leaves it to a later result', async () => {
+  const f = await running();
+
+  try {
+    const answered = await f.push('Answered later.');
+    const answeredSettled = settled(answered.outcome);
+    await f.emit(lifecycle(answered.uuid, 'queued'), rejection, failed());
+    assert.equal(f.events.filter((e) => e.type === 'exhausted').length, 1);
+    assert.equal(answeredSettled(), false);
+
+    await f.emit(
+      state('idle'),
+      state('running'),
+      lifecycle(answered.uuid, 'started'),
+      result('Answered.', [answered.uuid]),
+    );
+
+    assert.deepEqual(await within(answered.outcome, 2000, 'answered'), {
+      outcome: 'answered',
+      status: 'completed',
+    });
+
+    assert.equal(f.session.closed, false);
+    assert.equal(existsSync(join(f.cwd, 'interrupts.log')), false);
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('the settled listener fires once the last workflow ends after idle', async () => {
+  const f = await running();
+  let settledCount = 0;
+  const stop = f.session.onBackgroundSettled!(() => settledCount++);
+
+  const workflow = (id: string) => ({
+    type: 'system',
+    subtype: 'task_started',
+    task_id: id,
+    description: id,
+    task_type: 'local_workflow',
+  });
+
+  const done = (id: string) => ({
+    type: 'system',
+    subtype: 'task_notification',
+    task_id: id,
+    status: 'completed',
+    output_file: '',
+    summary: `${id} completed`,
+  });
+
+  try {
+    await f.emit(
+      workflow('first'),
+      workflow('second'),
+      result('Started.'),
+      state('idle'),
+    );
+
+    await f.emit(done('first'));
+    assert.equal(settledCount, 0);
+    await f.emit(done('second'));
+    assert.equal(settledCount, 1);
+    stop();
+    await f.emit(state('running'), workflow('third'), done('third'));
+    assert.equal(settledCount, 1);
+  } finally {
+    await f.session.close();
+  }
+});
