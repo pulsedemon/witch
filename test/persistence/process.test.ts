@@ -188,8 +188,22 @@ test('a left process that refuses to stop still lets the others stop, then fails
 
     const exited = once(usage, 'exit');
     vi.useFakeTimers({ toFake: ['performance'], shouldAdvanceTime: true });
+    const signalled = Promise.withResolvers<void>();
+    const signal = process.kill.bind(process);
+
+    // the stubborn process's wait starts in the turn after its SIGTERM
+    vi.spyOn(process, 'kill').mockImplementation((pid, sent) => {
+      const delivered = signal(pid, sent);
+
+      if (pid === stubborn.pid && sent === 'SIGTERM')
+        setImmediate(signalled.resolve);
+
+      return delivered;
+    });
+
     const stopping = stopLeftProcesses(identities);
     await within(exited, 10_000, 'the usage process stopping');
+    await within(signalled.promise, 10_000, 'the stubborn process signalled');
     // the usage process stopped in real time; only the stubborn one's 5 s wait is skipped
     vi.advanceTimersByTime(5000);
 
