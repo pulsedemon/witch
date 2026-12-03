@@ -18,13 +18,15 @@ const script = fileURLToPath(
 const repository = dirname(dirname(script));
 const compiled = dirname(await compiledCli());
 const buildTimeout = { timeout: 180_000 };
+/** for cases that stop at Babel: one emitted file stands in for the full compile, so staging still has contents to clean up */
+const stubCompile = `if (process.argv[1]?.endsWith('/typescript/bin/tsc')) { const { writeFileSync } = await import('node:fs'); writeFileSync(process.argv[process.argv.indexOf('--outDir') + 1] + '/cli.js', ''); process.exit(0); }`;
 
 function build(output: string, beforeBabel?: string) {
   const args = [script, output];
 
   if (!beforeBabel) return execute(process.execPath, args);
 
-  const preload = `if (process.argv[1]?.endsWith('/@babel/cli/bin/babel.js')) { ${beforeBabel} }`;
+  const preload = `${stubCompile} if (process.argv[1]?.endsWith('/@babel/cli/bin/babel.js')) { ${beforeBabel} }`;
 
   return execute(process.execPath, args, {
     env: {
