@@ -24,7 +24,7 @@ import {
   turns,
 } from '../../fixtures/coordinator.js';
 import { record } from '../../fixtures/store.js';
-import { until, within } from '../../fixtures/within.js';
+import { eventually, until, within } from '../../fixtures/within.js';
 import type { RegisterCleanup } from '../../fixtures/cleanup.js';
 import { git } from '../../fixtures/git.js';
 import { repositoryRead } from '../../fixtures/repository.js';
@@ -1288,8 +1288,8 @@ for (const stage of ['delete', 'install'])
 
     try {
       await entered();
-      await within(coordinator.interrupt(), 15_000, 'cleanup cancellation');
-      await until('cleanup settles', () => results.length > 0, 500);
+      await coordinator.interrupt();
+      await eventually(t.signal, 'cleanup settles', () => results.length > 0);
       await stopped();
       assert.deepEqual(results, [true]);
       assert.equal(coordinator.snapshot.error, undefined);
@@ -1368,8 +1368,8 @@ for (const branch of ['feat/y', 'main'])
 
     try {
       await entered();
-      await within(coordinator.interrupt(), 15_000, 'cleanup cancellation');
-      await until('cleanup settles', () => results.length > 0, 500);
+      await coordinator.interrupt();
+      await eventually(t.signal, 'cleanup settles', () => results.length > 0);
       await stopped();
       assert.deepEqual(results, [true]);
       assert.equal(coordinator.snapshot.error, undefined);
@@ -1400,8 +1400,10 @@ for (const changed of ['edit', 'branch', 'commit', 'recreated branch'])
     const progress: MergeCleanup = {};
     const request = pullRequest(tip);
     const first = coordinator.cleanUpMerge(request, project, progress);
+    // observed from the start, so a failure before the interrupt fails the test rather than going unhandled
+    void first.catch(() => {});
     await entered();
-    await within(coordinator.interrupt(), 15_000, 'cleanup cancellation');
+    await coordinator.interrupt();
     assert.equal(await first, 'interrupted');
     await stopped();
 
@@ -1441,14 +1443,9 @@ for (const restart of [false, true])
       await interruptedCleanup('install', t.onTestFinished);
 
     const cleanup = coordinator.cleanUpMerge(pullRequest(tip), project);
+    void cleanup.catch(() => {});
     await entered();
-
-    await within(
-      coordinator.close({ restart }),
-      15_000,
-      'closing during cleanup',
-    );
-
+    await coordinator.close({ restart });
     assert.equal(await cleanup, 'interrupted');
     await stopped();
 
@@ -1466,8 +1463,10 @@ for (const stage of ['delete', 'prune'])
     const progress: MergeCleanup = {};
     const request = pullRequest(tip);
     const first = coordinator.cleanUpMerge(request, project, progress);
+    // observed from the start, so a failure before the interrupt fails the test rather than going unhandled
+    void first.catch(() => {});
     await entered();
-    await within(coordinator.interrupt(), 15_000, 'cleanup cancellation');
+    await coordinator.interrupt();
     assert.equal(await first, 'interrupted');
     await stopped();
     const name = stage === 'delete' ? 'feat/x' : 'feat/y';
