@@ -112,6 +112,8 @@ export interface LedgerView {
 
 export interface RequestState {
   deadline?: number;
+  /** a ledger call the control action made for itself resolved; housekeeping writes leave it unset. */
+  applied?: boolean;
   ledger?: LedgerView;
   discovery?: { revision: number; promise: Promise<Discovery> };
 }
