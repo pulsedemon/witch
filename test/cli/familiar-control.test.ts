@@ -414,7 +414,7 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     rule,
-    /After a single-runtime round with verified blockers, request both runtimes without --sit-out and let routing determine availability\. If that round freezes the draft, make this return request once\. Present the frozen draft with its unapplied corrections when the return round meets the completion rule, even if one runtime reviewed and found blockers again\./,
+    /A single-runtime round with verified blockers triggers a return round unless it is already the frozen draft's return round\. Request both runtimes without --sit-out for the return round and let routing determine availability\. If the single-runtime round freezes the draft, make this return request once\. Present the frozen draft with its unapplied corrections when the return round meets the completion rule, even if one runtime reviewed and found blockers again\. Repeat the same --sit-out when routing again after a usage refusal\./,
   );
 
   assert.match(
