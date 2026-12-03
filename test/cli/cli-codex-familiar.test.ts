@@ -46,7 +46,7 @@ async function fixture(
     openStdin?: boolean;
     pauseIntervals?: boolean;
     preload?: string[];
-    startupDeadline?: 'stalled' | number;
+    startupDeadline?: 'stalled';
     response?: UserResponse;
     waitForResponse?: boolean;
     reject?: boolean;
@@ -98,24 +98,19 @@ globalThis.setInterval = (_callback, milliseconds) => interval(() => {}, millise
       ? "process.stdin.readableEncoding === 'utf8'"
       : "existsSync('startup-stalled')";
 
-    const schedule =
-      options.startupDeadline === 'stalled'
-        ? `const gate = setInterval(() => {
-    if (!(${stalled})) return;
-    clearInterval(gate);
-    callback(...rest);
-    writeFileSync('startup-deadline-fired', '');
-  }, 20);
-  return gate;`
-        : `return timeout(callback, ${options.startupDeadline}, ...rest);`;
-
     await writeFile(
       hook,
       `import { existsSync, writeFileSync } from 'node:fs';
 const timeout = globalThis.setTimeout;
 globalThis.setTimeout = (callback, milliseconds, ...rest) => {
   if (milliseconds !== ${startupDeadlineMs}) return timeout(callback, milliseconds, ...rest);
-  ${schedule}
+  const gate = setInterval(() => {
+    if (!(${stalled})) return;
+    clearInterval(gate);
+    callback(...rest);
+    writeFileSync('startup-deadline-fired', '');
+  }, 20);
+  return gate;
 };
 `,
     );
@@ -953,10 +948,9 @@ test('a Codex familiar survives an exhausted progress timeout and delivers its p
   let approvalResolved = false;
 
   const f = await fixture(
-    // its turn outlasts the startup deadline, which must not end it
     {
       mode: 'gated-completion',
-      startupDeadline: 8000,
+      startupDeadline: 'stalled',
       preload: ['--import', cliDeadlineHook('progress-report')],
     },
     async (request) => {
@@ -981,10 +975,13 @@ test('a Codex familiar survives an exhausted progress timeout and delivers its p
   });
 
   await eventually(signal, 'stalled progress after approval', () => entered);
+  // a startup deadline still armed mid-turn would fire on this marker and end the turn
+  await writeFile(join(f.root, 'startup-stalled'), '');
   const launch = await f.launch();
   const native = await identifyProcess(launch.pid);
   assert.ok(native);
   await delay(shortControlWindow + 2000);
+  assert.equal(await exists(join(f.root, 'startup-deadline-fired')), false);
   assert.equal(f.child.exitCode, null);
   assert.deepEqual(await identifyProcess(launch.pid), native);
   await writeFile(join(f.root, 'release'), 'yes');

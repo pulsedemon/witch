@@ -42,19 +42,25 @@ export async function recoverMemory(
     else if (decision === 'discard') await workspace.discardMine();
     else throw new Error('Keep your memory changes or discard them.');
   } else {
-    const origin = conversation.activity;
+    const run = conversation.activity ? undefined : conversation.notesRun;
+    const origin = conversation.activity ?? run;
 
     const actor =
-      origin?.kind === 'memory-edit' ? 'manual' : (origin?.agent ?? 'manual');
+      conversation.activity?.kind === 'memory-edit'
+        ? 'manual'
+        : (origin?.agent ?? 'manual');
 
     if (decision === 'accept')
       await workspace.commit(
         `chore(memory): recover ${actor} changes\n\n${memoryAttribution(origin ? conversation.id : 'manual', origin?.id ?? 'manual')}`,
+        // a native start clears the run, and its writes then stay pending to recover as manual
+        () => !run || conversation.notesRun === run,
       );
     else if (decision === 'discard') await workspace.discardPending();
     else throw new Error('Accept these memory changes or discard them.');
 
     delete conversation.activity;
+    delete conversation.notesRun;
   }
 
   if (decision === 'discard')

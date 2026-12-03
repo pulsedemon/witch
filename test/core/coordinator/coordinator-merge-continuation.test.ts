@@ -192,20 +192,21 @@ test('a merge turn waits for the running and queued user turns', async (t) => {
   );
 });
 
-test('a prompt sent during a merge turn queues for a turn of its own', async (t) => {
+test('a prompt sent during a merge turn steers into it', async (t) => {
   const s = await merging(t, [other]);
   const gate = new TurnGate();
   s.x.a.gate = gate;
   await s.deliver();
   await within(gate.entered, 5000, 'merge turn');
   await s.c.send('sent during the merge turn');
-  assert.deepEqual(s.c.snapshot.queue, ['sent during the merge turn']);
-  assert.deepEqual(s.x.a.steers, []);
+  assert.deepEqual(s.c.snapshot.queue, []);
+  assert.deepEqual(s.x.a.steers, ['sent during the merge turn']);
   gate.open();
   s.x.a.gate = undefined;
+  await s.idle();
 
-  await until('queued prompt ran', () =>
-    s.x.a.inputs.some(({ prompt }) => prompt === 'sent during the merge turn'),
+  assert.ok(
+    !s.x.a.inputs.some(({ prompt }) => prompt === 'sent during the merge turn'),
   );
 
   assert.equal(s.turns().length, 1);

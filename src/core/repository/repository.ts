@@ -280,6 +280,8 @@ export class RepositoryWatch {
   private departures = 0;
   /** branches left with no pull request read, or with one that merged or closed. */
   private readonly names = new Map<string, Queued>();
+  /** when a status read first showed each branch checked out, which a merge found by name mustn't predate. */
+  private readonly seen = new Map<string, number>();
   /** when each URL last left `followed` for good, so a read begun before that can't bring it back. */
   private readonly departed = new Map<string, number>();
   /** the last answer of a project read, which everything followed belongs to. */
@@ -732,7 +734,12 @@ export class RepositoryWatch {
       this.names.clear();
       this.left.clear();
       this.departed.clear();
+      this.seen.clear();
       this.kept = undefined;
+
+      // status can show the branch before a round notices the change, so its sighting starts now
+      if (this.branch && this.branch !== 'HEAD')
+        this.seen.set(this.branch, Date.now());
     }
 
     this.current = { project };
@@ -781,6 +788,9 @@ export class RepositoryWatch {
     const left = this.branch;
     this.branch = branch;
 
+    if (branch !== 'HEAD' && !this.seen.has(branch))
+      this.seen.set(branch, Date.now());
+
     if (!this.recalled && !this.recalling) void this.recall();
 
     if (left === undefined || left === branch) return;
@@ -810,6 +820,17 @@ export class RepositoryWatch {
 
     // a branch whose pull request closed or merged can have a newer one
     if (kept?.value.state !== 'OPEN') this.queue(left);
+  }
+
+  /** `mergedAt` has whole seconds, so the sighting is compared at that precision. */
+  private mergedSince(branch: string, { mergedAt }: PullRequest): boolean {
+    const seen = this.seen.get(branch);
+
+    return (
+      seen !== undefined &&
+      mergedAt !== undefined &&
+      Date.parse(mergedAt) >= Math.floor(seen / 1000) * 1000
+    );
   }
 
   /** queues a read by name, unless `gh` would take the name for a flag, which Git's own commands refuse to create. */
@@ -848,7 +869,8 @@ export class RepositoryWatch {
       this.publish(this.snapshot);
     }
 
-    if (!name || name === this.branch) return;
+    // a departure already queued it with a read that may be running
+    if (!name || name === this.branch || this.names.has(name)) return;
 
     this.queue(name);
     this.readFollowed();
@@ -872,9 +894,10 @@ export class RepositoryWatch {
   }
 
   /**
-   * reads the pull requests that were due at `now`: a queued branch by name, which follows an open one, and a followed
-   * one by URL. the project is read before and after, and a round that saw it change accepts nothing. a failure stays
-   * with the name or pull request whose read it was, so a round changes only those it read.
+   * reads the pull requests that were due at `now`: a queued branch by name, which follows an open one or one merged since
+   * the branch was first seen checked out, and a followed one by URL. the project is read before and after, and a round
+   * that saw it change accepts nothing. a failure stays with the name or pull request whose read it was, so a round
+   * changes only those it read.
    */
   private async round(now: number): Promise<void> {
     const accepted: (() => void)[] = [];
@@ -903,14 +926,17 @@ export class RepositoryWatch {
         try {
           const value = await this.view(name);
 
-          const open =
-            value.state === 'OPEN' &&
+          const found =
             value.branch === name &&
             this.branch !== name &&
-            (await this.withChecks(value, (error) => {
-              if (!unavailable(error))
-                failures.push(`${name}: ${reason(error)}`);
-            }));
+            (value.state === 'OPEN'
+              ? await this.withChecks(value, (error) => {
+                  if (!unavailable(error))
+                    failures.push(`${name}: ${reason(error)}`);
+                })
+              : value.state === 'MERGED' &&
+                this.mergedSince(name, value) &&
+                value);
 
           accepted.push(() => {
             if (!current()) return;
@@ -918,11 +944,11 @@ export class RepositoryWatch {
             this.names.delete(name);
 
             if (
-              open &&
+              found &&
               this.branch !== name &&
-              started > (this.departed.get(open.url) ?? -Infinity)
+              started > (this.departed.get(found.url) ?? -Infinity)
             )
-              this.follow(reading(open, started, failures));
+              this.follow(reading(found, started, failures));
           });
         } catch (error) {
           if (missing(error))

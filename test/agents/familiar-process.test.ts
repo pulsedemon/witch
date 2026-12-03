@@ -376,6 +376,15 @@ test('a native child that outlasts the cleanup deadline gets a notice and leaves
   onTestFinished,
 }) => {
   patientCleanup(onTestFinished, false);
+  vi.useFakeTimers({ toFake: ['performance'], shouldAdvanceTime: true });
+
+  // the child ignores the SIGTERM, so the clock moves straight to the deadline after it is sent
+  vi.mocked(terminateBefore).mockImplementation((recorded, deadline) => {
+    const exited = actual.terminateBefore(recorded, deadline);
+    vi.advanceTimersByTime(deadline - performance.now());
+
+    return exited;
+  });
 
   await using w = await wrapper(
     "process.on('SIGTERM', () => {}); console.log('ready'); setInterval(() => {}, 1000);",
@@ -599,7 +608,8 @@ for (const exitCode of [0, null] as const)
         async () => !(await runs(w.child)),
       );
     } finally {
-      await session.close();
+      // the unanswered list read would hold a default close for its whole cooperative budget
+      await session.close({ deadline: performance.now() + 3500 });
     }
   });
 

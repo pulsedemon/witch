@@ -150,10 +150,17 @@ interface TurnHost {
   operate(operation: () => Promise<void>): Promise<void>;
 }
 
+/** a Codex steer's reply can land after its turn completes, and another steer can start while one settles. */
+async function settleSteers(turn: TurnRunner['steerable']): Promise<void> {
+  const pending = turn?.pending ?? [];
+
+  for (let index = 0; index < pending.length; index++) await pending[index];
+}
+
 /** runs the open conversation's turns and compactions, and holds the Witch context they have yet to deliver. */
 export class TurnRunner {
-  /** a repair or merge turn takes no steering, so prompts sent during it queue. */
-  unsteerable = false;
+  /** the repair, review-feedback or merge turn in flight, which takes the user's ordinary prompts; each pending steer settles to whether the agent took it. */
+  steerable?: { pending: Promise<boolean>[]; taken: boolean };
   /** the turn in flight replies to a `!` command, so the prompts queued behind it wait for a later turn. */
   answeringCommand = false;
   private readonly pendingContext = new Map<string, string[]>();
@@ -176,7 +183,7 @@ export class TurnRunner {
     this.host.publish({ reviewing: true });
 
     try {
-      await this.host.operate(async () => {
+      await this.steerableTurn(async () => {
         result = await this.run(reviewInstruction(batch), 'review', {
           review: batch,
           delivered: () => (delivered = true),
@@ -196,35 +203,56 @@ export class TurnRunner {
     refused: (error: string) => void,
   ): Promise<TurnResult | undefined> {
     let result: TurnResult | undefined;
-    this.unsteerable = true;
 
-    try {
-      await this.host.operate(async () => {
-        result = await this.run(repairInstruction(repair), 'repair', {
-          repair,
-          refused,
-        });
+    await this.steerableTurn(async () => {
+      result = await this.run(repairInstruction(repair), 'repair', {
+        repair,
+        refused,
       });
-    } finally {
-      this.unsteerable = false;
-    }
+    });
 
     return result;
   }
 
   async continueAfterMerge(merge: MergeEvent): Promise<TurnResult | undefined> {
     let result: TurnResult | undefined;
-    this.unsteerable = true;
 
-    try {
-      await this.host.operate(async () => {
-        result = await this.run(mergeInstruction(merge), 'merge', { merge });
-      });
-    } finally {
-      this.unsteerable = false;
-    }
+    await this.steerableTurn(async () => {
+      result = await this.run(mergeInstruction(merge), 'merge', { merge });
+    });
 
     return result;
+  }
+
+  /** a steer into the steerable turn in flight; the first one taken clears an earlier turn's completion, as a user turn's start does. */
+  steered(steer: Promise<boolean>): void {
+    const turn = this.steerable;
+
+    if (!turn) return;
+
+    turn.pending.push(
+      steer.then(
+        (taken) => {
+          if (taken && !turn.taken) {
+            turn.taken = true;
+            this.host.publish({ completedTurn: undefined });
+          }
+
+          return taken;
+        },
+        () => false,
+      ),
+    );
+  }
+
+  private async steerableTurn(run: () => Promise<void>): Promise<void> {
+    this.steerable = { pending: [], taken: false };
+
+    try {
+      await this.host.operate(run);
+    } finally {
+      this.steerable = undefined;
+    }
   }
 
   async answerPeers(): Promise<boolean> {
@@ -346,6 +374,7 @@ export class TurnRunner {
     const conversation = this.host.conversation();
     const answer = kind === 'answer';
     const automatic = purposes[kind] !== 'user';
+    const steerable = this.steerable;
 
     if (kind === 'turn') this.host.publish({ completedTurn: undefined });
 
@@ -566,7 +595,7 @@ export class TurnRunner {
 
             watch = watchClaimPolicy(
               this.coordination,
-              kind === 'turn' ? coordination?.snapshot : undefined,
+              kind === 'turn' || steerable ? coordination?.snapshot : undefined,
               (text) =>
                 !this.host.cancelled() && this.link.session === session
                   ? session.steer(text, { contextOnly: true })
@@ -592,6 +621,7 @@ export class TurnRunner {
 
       // first, so the prompts the turn left unread go ahead of those a refused steer gives back
       await steering;
+      await settleSteers(steerable);
       await this.compaction.busy;
 
       // unread input settles as unsent, so an automatic instruction never reaches the user queue; the drain reruns a
@@ -657,6 +687,9 @@ export class TurnRunner {
 
       if (kind === 'turn' && conversation.lastTurn?.status === 'completed')
         this.host.publish({ completedTurn: conversation.lastTurn.id });
+      // lastTurn stays the last user turn's, which a handoff reads
+      else if (steerable?.taken && result.status === 'completed')
+        this.host.publish({ completedTurn: activity.id });
 
       return result;
     } finally {

@@ -68,6 +68,9 @@ interface LinkHost {
   /** a Witch turn other than a peer answer is admitted, including its setup before any activity opens. */
   turnOpen(): boolean;
 
+  /** a session no longer live, such as one closing, started a native run that can still write `conversation`'s memory. */
+  unlistedRunStarted(conversation: ConversationRecord): void;
+
   publish(update: Partial<Snapshot>): void;
 
   display(update: DisplayUpdate): void;
@@ -549,6 +552,7 @@ export class SessionLink {
           // a later run owns the next completion
           ...(event.running && { completedRun: undefined }),
         });
+      else if (event.running) host.unlistedRunStarted(conversation);
     } else if (event.type === 'compacting') {
       if (this.live(agent))
         host.publish({ nativeCompacting: event.compacting });

@@ -139,32 +139,24 @@ test('feedback arriving during work waits behind queued user prompts', async (t)
   );
 });
 
-test('a user prompt during a review queues without steering it', async (t) => {
+test('a user prompt during a review steers into it', async (t) => {
   const x = await setup(t);
   const gate = new TurnGate();
   x.a.a.gate = gate;
   autoReply(x.f, x.a, x.source);
   await x.observe();
   await within(gate.entered, 5000, 'review dispatch');
-  const user = x.c.send('next user task');
-  await until('queued prompt', () => x.c.snapshot.queue.length === 1);
-  assert.deepEqual(x.a.a.steers, []);
+  await x.c.send('next user task');
+  assert.deepEqual(x.a.a.steers, ['next user task']);
+  assert.deepEqual(x.c.snapshot.queue, []);
   assert.equal(x.c.snapshot.reviewing, true);
   gate.open();
-  await user;
-
-  await until(
-    'next user turn',
-    () =>
-      x.a.a.inputs.at(-1)?.prompt === 'next user task' &&
-      x.c.snapshot.phase === 'idle',
-  );
-
   await x.handled();
+  await until('idle', () => x.c.snapshot.phase === 'idle');
 
   assert.deepEqual(
     x.a.a.inputs.map(({ prompt, author }) => author ?? prompt),
-    ['witch', 'next user task'],
+    ['witch'],
   );
 });
 
@@ -994,4 +986,58 @@ test('an unrelated user prompt does not retry dispositions explicitly blocked fo
         status === 'blocked' && reason === 'Needs new authorization.',
     ),
   );
+});
+
+test('a user prompt retries findings a failed step blocked', async (t) => {
+  const x = await setup(t);
+  const session = x.a.a.sessions.at(-1)!.session;
+  const send = session.send;
+  let turns = 0;
+
+  vi.spyOn(session, 'send').mockImplementation(async (...args) => {
+    if (args[1]?.purpose === 'pr-review' && turns++ === 0) {
+      const batch = (await record(x.f, x.a)).copilotReviews![0]!.batch!;
+
+      await writeFile(
+        batch.result,
+        JSON.stringify({
+          batch: batch.id,
+          items: batch.items.map((item) => ({
+            ...item,
+            disposition: 'blocked',
+            reason: 'The reply post failed.',
+            retry: true,
+          })),
+        }),
+      );
+    } else if (args[1]?.purpose === 'pr-review')
+      await reply(x.f, x.a, x.source);
+
+    return send(...args);
+  });
+
+  await x.observe();
+
+  await until(
+    'blocked dispositions',
+    async () =>
+      !x.c.snapshot.reviewing &&
+      (await record(x.f, x.a)).copilotReviews![0]!.items.every(
+        ({ status }) => status === 'blocked',
+      ),
+  );
+
+  assert.ok(
+    x.c.snapshot.items.some(
+      ({ text }) =>
+        text.startsWith('Watching reviews on #') &&
+        text.includes(
+          'Send a prompt to retry the findings a failed step blocked.',
+        ),
+    ),
+  );
+
+  await x.c.send('an unrelated question');
+  await x.handled();
+  assert.equal(x.reviews().length, 2);
 });

@@ -5,14 +5,7 @@ import { test, vi } from 'vitest';
 import { main } from '../../../src/memory/names.js';
 import { Workspace } from '../../../src/memory/workspace.js';
 import { lifecycle, result, state } from '../../fixtures/claude-background.js';
-import { idleClaude } from '../../fixtures/coordinator-background.js';
-
-const failed = {
-  ...result('Failed.'),
-  subtype: 'error_during_execution',
-  is_error: true,
-  errors: ['Failed.'],
-};
+import { failed, idleClaude } from '../../fixtures/idle-claude.js';
 
 test('a run Claude Code starts on its own commits and publishes its notes when it ends successfully', async (context) => {
   const f = await idleClaude(context);

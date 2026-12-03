@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { vi, type TestContext } from 'vitest';
 import { Coordinator } from '../../src/core/coordinator.js';
 import { main } from '../../src/memory/names.js';
 import type { Workspace } from '../../src/memory/workspace.js';
 import { StateStore } from '../../src/persistence/store.js';
-import { state } from './claude-background.js';
+import { result, state } from './claude-background.js';
 import {
   frameWriter,
   jsonLines,
@@ -16,6 +16,13 @@ import {
 import { seededMemory } from './seeded-memory.js';
 import { scratch } from './scratch.js';
 import { eventually as polled } from './within.js';
+
+export const failed = {
+  ...result('Failed.'),
+  subtype: 'error_during_execution',
+  is_error: true,
+  errors: ['Failed.'],
+};
 
 /**
  * an idle conversation on the scripted Claude, after a first turn that wrote no notes. a timed-out test's body keeps
@@ -176,6 +183,30 @@ export async function idleClaude(
       assert.match(received[count - 1]!.message.content, prompt);
     });
 
+  /** closes this coordinator and opens the conversation again on a new one, as a restart does. */
+  const reopen = async () => {
+    await close();
+
+    // a new scripted Claude would replay the frames the closed one already read
+    for (const file of await readdir(source.cwd))
+      if (/^events-\d+\.json$/.test(file)) await rm(join(source.cwd, file));
+
+    const reopened = new Coordinator(store, memory, [
+      { adapter: source.adapter, executable: '/fake/claude' },
+    ]);
+
+    onTestFinished(() => reopened.close());
+    await reopened.initialize(project, { continue: true });
+
+    return reopened;
+  };
+
+  /** the message of the commit an accepted recovery put on `main`. */
+  const recovered = async () =>
+    (
+      await memory.git(memory.root, ['log', '-1', '--format=%B', main])
+    ).trimEnd();
+
   return {
     coordinator,
     memory,
@@ -192,5 +223,7 @@ export async function idleClaude(
     child,
     children: source.children,
     close,
+    reopen,
+    recovered,
   };
 }

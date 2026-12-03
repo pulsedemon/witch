@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
 import { act, createElement, createRef, type ReactElement } from 'react';
 import { render } from 'ink-testing-library';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Input, type InputHandle } from '../../src/ui/input/Input.js';
 import { Request } from '../../src/ui/Request.js';
 import { render as renderTerminal, Box } from 'ink';
 import { PassThrough, Writable } from 'node:stream';
 import type { UserRequest, UserResponse } from '../../src/agents/types.js';
+
+// ink-testing-library's stdout has no rows, so each render would spawn tput to read the terminal height
+process.env.COLUMNS = '100';
+process.env.LINES = '24';
 
 // act returns once React has committed and run effects, so a key never races a handler still attaching
 (
@@ -43,18 +47,27 @@ const unmount = (ui: { unmount: () => void }) =>
     ui.unmount();
   });
 
-/** passes the 500 ms in which a new request ignores keys */
-const ready = () => act(() => delay(600));
-
-const mountRequest = (
+/** mounts a request past the 500 ms in which it ignores keys. */
+async function mountRequest(
   request: UserRequest,
   respond: (response: UserResponse) => void,
   width = 100,
   height = 25,
-) =>
-  mount(
-    createElement(Request, { width, height, cwd: '/work', request, respond }),
-  );
+) {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+  try {
+    const ui = await mount(
+      createElement(Request, { width, height, cwd: '/work', request, respond }),
+    );
+
+    await act(() => vi.advanceTimersByTimeAsync(500));
+
+    return ui;
+  } finally {
+    vi.useRealTimers();
+  }
+}
 
 for (const width of [1, 2]) {
   test(`shell input remains visible and editable at width ${width}`, async () => {
@@ -455,7 +468,6 @@ test('native secret questions mask the display and preserve commas in a single a
   );
 
   try {
-    await ready();
     await press(ui.stdin, '\u001b[200~red, green\u001b[201~');
     assert.ok(!ui.frames.some((frame) => frame.includes('red, green')));
     assert.ok(ui.lastFrame()?.includes('•••'));
@@ -489,7 +501,6 @@ test("a question's answer fills the request's width", async () => {
   );
 
   try {
-    await ready();
     await press(ui.stdin, 'q'.repeat(41));
     assert.match(ui.lastFrame() ?? '', /(?<!q)q{40}(?!q)/);
   } finally {
@@ -556,8 +567,6 @@ test('MCP form submissions validate required fields, types and constraints befor
     );
 
     try {
-      await ready();
-
       if (text) await press(ui.stdin, `\u001b[200~${text}\u001b[201~`);
 
       await press(ui.stdin, '\r');
@@ -605,7 +614,6 @@ for (const [width, height] of [
     );
 
     try {
-      await ready();
       const invalid = JSON.stringify({ [property]: 123 });
       await press(ui.stdin, `\u001b[200~${invalid}\u001b[201~`);
       await press(ui.stdin, '\r');
@@ -639,7 +647,6 @@ test('an MCP form whose schema cannot be compiled says so instead of blaming the
   );
 
   try {
-    await ready();
     await press(ui.stdin, '\r');
     assert.deepEqual(sent, []);
     const frame = ui.lastFrame() ?? '';
@@ -670,7 +677,6 @@ test('an MCP form whose schema names draft-07 validates the answer', async () =>
   );
 
   try {
-    await ready();
     await press(ui.stdin, '\r');
     assert.deepEqual(sent, []);
     assert.match(ui.lastFrame() ?? '', /required property 'name'/);
@@ -706,7 +712,6 @@ test('a validation error quoting a schema property name cannot carry a link of i
   );
 
   try {
-    await ready();
     await press(ui.stdin, '\r');
 
     // the body shows the schema as JSON, where the URL is visible text and links as such
@@ -738,7 +743,6 @@ test('browser elicitation confirms without JSON form content', async () => {
   );
 
   try {
-    await ready();
     await press(ui.stdin, '\r');
     assert.deepEqual(sent, [{ decision: 'accept', content: undefined }]);
   } finally {
