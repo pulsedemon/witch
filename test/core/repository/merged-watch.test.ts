@@ -11,7 +11,7 @@ import type { Repository } from '../../../src/core/repository/repository.js';
 import type { PullRequest } from '../../../src/core/repository/pull-requests.js';
 import type { RegisterCleanup } from '../../fixtures/cleanup.js';
 import { git } from '../../fixtures/git.js';
-import { branches, idle, merge, merged } from '../../fixtures/merged.js';
+import { branches, freshMerged, idle, merge } from '../../fixtures/merged.js';
 import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
 import { repositoryRead, view } from '../../fixtures/repository.js';
 import { until } from '../../fixtures/within.js';
@@ -594,7 +594,7 @@ test('each merged pull request keeps its own wait, retry and progress', async (t
 
 test('a merge that lands with the checkout on the base is cleaned up through the watch', async (t) => {
   vi.useFakeTimers({ toFake: ['Date'] });
-  const { checkout, other, tip } = await merged();
+  const { checkout, other, tip } = await freshMerged();
   let state = 'OPEN';
 
   const answer = () =>

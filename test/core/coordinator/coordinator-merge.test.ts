@@ -15,6 +15,7 @@ import type { Repository } from '../../../src/core/repository/repository.js';
 import { openLocked } from '../../../src/persistence/lock.js';
 import { identifyProcess, ps } from '../../../src/persistence/process.js';
 import type { ConversationStore } from '../../../src/persistence/store.js';
+import { quote } from '../../../src/shell.js';
 import { FixtureAgent, TurnGate } from '../../fixtures/agent.js';
 import {
   activity,
@@ -879,54 +880,102 @@ async function interruptedCleanup(
 
   const bin = join(root, 'bin');
   const ready = join(root, 'ready.json');
-  const log = join(root, 'commands.jsonl');
+  const log = join(root, 'commands.argv');
+  const hook = join(bin, 'intercept.cjs');
   await mkdir(bin);
 
-  for (const tool of ['git', 'pnpm'])
-    await writeFile(
-      join(bin, tool),
-      `#!${process.execPath}
-const { spawn, spawnSync } = require('node:child_process');
-const { appendFileSync, existsSync, readFileSync, writeFileSync } = require('node:fs');
-const args = process.argv.slice(2);
-const tool = ${JSON.stringify(tool)};
-const stage = ${JSON.stringify(stage)};
-appendFileSync(${JSON.stringify(log)}, JSON.stringify([tool, ...args]) + '\\n');
-const gate = () => {
-  process.on('SIGTERM', () => {});
-  const child = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)", ${JSON.stringify(ready)}], {stdio:'ignore'});
-  writeFileSync(${JSON.stringify(ready)}, JSON.stringify([process.pid, child.pid]));
-  setInterval(() => {}, 1000);
-};
-const first = !existsSync(${JSON.stringify(ready)});
-const reconciling = ${JSON.stringify(slowReconcile)} && tool === 'git' && !first &&
-  (stage === 'install' ? args[0] === 'rev-parse' && args[1] === 'HEAD' :
-    (args.includes('--no-optional-locks') && args.includes('status')) ||
-    (stage === 'delete' && args[0] === 'rev-parse' && args.includes('--verify')));
-if (stage === 'advanced' && tool === 'git' && args.includes('fetch')) {
-  const file = ${JSON.stringify(join(root, 'fetch-count'))};
-  const n = existsSync(file) ? Number(readFileSync(file, 'utf8')) + 1 : 1;
-  writeFileSync(file, String(n));
-  if (n === 3 && spawnSync(${JSON.stringify(realGit)}, ['-C', ${JSON.stringify(later)}, 'push', 'origin', 'main'], {stdio:'inherit'}).status !== 0)
-    process.exit(1);
+  await writeFile(
+    hook,
+    `const { spawn } = require('node:child_process');
+const { writeFileSync } = require('node:fs');
+const action = process.argv[2];
+if (action === 'reconcile') {
+  setTimeout(() => process.exit(1), 10_000);
+  return;
 }
-if (first && stage === 'fetch' && tool === 'git' && args.includes('fetch')) gate();
-else if (reconciling) setTimeout(() => process.exit(1), 10_000);
-else {
-  const status = tool === 'git' ? spawnSync(${JSON.stringify(realGit)}, args, {stdio:'inherit'}).status ?? 1 : 0;
-  const hold = tool === 'pnpm' ? args[0] === (stage === 'advanced' ? 'install' : stage) :
-    (stage === 'switch' && args[0] === 'switch') ||
-    (stage === 'delete' && args[0] === 'update-ref' && args[1] === '-d') ||
-    (stage === 'config' && args[0] === 'config' && args[1] === '--remove-section') ||
-    (stage === 'pull' && args[0] === 'merge') ||
-    (stage === 'report' && args[0] === 'rev-parse' && args[1] === '--short') ||
-    (stage === 'prune' && args[0] === 'branch' && args[1] === '-d');
-  if (status === 0 && first && hold) gate();
-  else process.exit(status);
-}
+process.on('SIGTERM', () => {});
+// publish readiness only after both processes can ignore SIGTERM
+if (action === 'child')
+  writeFileSync(${JSON.stringify(ready)}, JSON.stringify([process.ppid, process.pid]));
+else
+  spawn(process.execPath, [__filename, 'child'], { stdio: 'ignore' });
+setInterval(() => {}, 1000);
 `,
-      { mode: 0o755 },
-    );
+  );
+
+  const script = `#!/bin/sh
+tool=\${0##*/}
+stage=${quote(stage)}
+ready=${quote(ready)}
+real_git=${quote(realGit)}
+
+# count the NUL-separated fields so empty arguments are preserved
+printf '%s\\000' "$(( $# + 1 ))" "$tool" "$@" >> ${quote(log)} || exit
+
+intercept() {
+  exec ${quote(process.execPath)} ${quote(hook)} "$@"
+}
+
+has_arg() {
+  needle=$1
+  shift
+  for arg do
+    [ "$arg" != "$needle" ] || return 0
+  done
+  return 1
+}
+
+reconciling() {
+  if [ "$stage" = install ]; then
+    [ "$1" = rev-parse ] && [ "$2" = HEAD ]
+  else
+    { has_arg --no-optional-locks "$@" && has_arg status "$@"; } ||
+      { [ "$stage" = delete ] && [ "$1" = rev-parse ] && has_arg --verify "$@"; }
+  fi
+}
+
+hold_after() {
+  case "$stage:$1" in
+    switch:switch|pull:merge) return 0 ;;
+    delete:update-ref|prune:branch) [ "$2" = -d ] ;;
+    config:config) [ "$2" = --remove-section ] ;;
+    report:rev-parse) [ "$2" = --short ] ;;
+    *) return 1 ;;
+  esac
+}
+
+if [ "$tool" = pnpm ]; then
+  if [ ! -e "$ready" ] && [ "$1" = ${quote(stage === 'advanced' ? 'install' : stage)} ]; then
+    intercept hold
+  fi
+  exit 0
+fi
+
+if [ "$stage" = advanced ] && has_arg fetch "$@"; then
+  counter=${quote(join(root, 'fetch-count'))}
+  fetches=0
+  if [ -e "$counter" ]; then read -r fetches < "$counter"; fi
+  fetches=$((fetches + 1))
+  printf '%s\\n' "$fetches" > "$counter" || exit
+  if [ "$fetches" -eq 3 ]; then
+    "$real_git" -C ${quote(later)} push origin main || exit 1
+  fi
+fi
+
+if [ -e "$ready" ]; then
+  if ${slowReconcile} && reconciling "$@"; then intercept reconcile; fi
+elif [ "$stage" = fetch ] && has_arg fetch "$@"; then
+  intercept hold
+elif hold_after "$@"; then
+  "$real_git" "$@" || exit $?
+  intercept hold
+fi
+
+exec "$real_git" "$@"
+`;
+
+  for (const tool of ['git', 'pnpm'])
+    await writeFile(join(bin, tool), script, { mode: 0o755 });
 
   process.env.PATH = `${bin}:${previousPath}`;
   let pids: number[] = [];
@@ -982,11 +1031,24 @@ else {
         ),
         [],
       ),
-    commands: async () =>
-      (await readFile(log, 'utf8'))
-        .trim()
-        .split('\n')
-        .map((line) => JSON.parse(line) as string[]),
+    commands: async () => {
+      const fields = (await readFile(log, 'utf8')).split('\0');
+      assert.equal(fields.pop(), '');
+      const calls: string[][] = [];
+
+      for (let i = 0; i < fields.length;) {
+        const size = Number(fields[i++]);
+
+        assert.ok(
+          Number.isSafeInteger(size) && size > 0 && i + size <= fields.length,
+        );
+
+        calls.push(fields.slice(i, i + size));
+        i += size;
+      }
+
+      return calls;
+    },
   };
 }
 
