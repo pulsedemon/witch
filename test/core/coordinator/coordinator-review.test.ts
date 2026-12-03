@@ -111,7 +111,7 @@ test('a single-harness change brings the quiet harness back', async (t) => {
   );
 });
 
-test('reviewers read the brief and targets Witch wrote, and report outside TMPDIR, after a writer replaces each entry in it', async (t) => {
+test('reviewers read the brief and targets Witch wrote, and get report paths outside TMPDIR, after a writer replaces each entry in it', async (t) => {
   const h = await harness(t);
   const tmp = process.env.TMPDIR!;
   assert.match(basename(tmp), /^witch-review-tmp-/);

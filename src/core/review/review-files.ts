@@ -292,7 +292,7 @@ export async function withTargetSnapshots<T>(
         const copy = path;
 
         await interruptibleRead(
-          // exclusive, so a link planted in agent-writable scratch is never followed
+          // exclusive, so a link already at the path is never followed
           () => writeFile(copy, text, { mode: 0o600, flag: 'wx', signal }),
           signal,
         );

@@ -156,7 +156,7 @@ test('attached images are numbered from 1 and keep the bytes pasted, though the 
   ]);
 });
 
-test('a prompt resolves the registered markers it names in order, each once, and leaves unregistered and broken ones as text', async () => {
+test('a prompt resolves the registered markers it names in order, each once, and skips unregistered and broken ones', async () => {
   const directory = await scratch('witch-attach-');
   await writeFile(join(directory, 'shot.png'), png(1, 1));
   const attachments = new Attachments(directory);

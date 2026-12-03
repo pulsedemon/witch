@@ -455,7 +455,7 @@ async function runReview(
           known: reported,
         });
 
-        // exclusive, so a link planted in agent-writable scratch is never followed
+        // exclusive, so a link already at the path is never followed
         await bounded(() => writeFile(briefFile, text, { flag: 'wx', signal }));
         await verifyDirectories();
 
