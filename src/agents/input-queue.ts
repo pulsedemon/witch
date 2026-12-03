@@ -16,18 +16,20 @@ export class InputQueue<T> implements AsyncIterable<T> {
 
   /** removes and returns the inputs matching `match` that the consumer hasn't taken. */
   withdraw(match: (item: T) => boolean): T[] {
-    const withdrawn: T[] = [];
+    const kept: typeof this.items = [];
+    const withdrawn: typeof this.items = [];
 
-    this.items = this.items.filter(({ value, consumed }) => {
-      if (!match(value)) return true;
+    // `match` runs over every input before any is removed, so a throw leaves the queue and its flush untouched
+    for (const item of this.items)
+      (match(item.value) ? withdrawn : kept).push(item);
 
+    this.items = kept;
+
+    return withdrawn.map(({ value, consumed }) => {
       consumed();
-      withdrawn.push(value);
 
-      return false;
+      return value;
     });
-
-    return withdrawn;
   }
 
   /** waits for consumer processing of all inputs queued before this call. */

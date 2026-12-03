@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import { setImmediate } from 'node:timers/promises';
 import { InputQueue } from '../../src/agents/input-queue.js';
-import { within } from '../fixtures/within.js';
+import { settled, within } from '../fixtures/within.js';
 
 test('flush waits for queued inputs to finish consumer processing', async () => {
   const queue = new InputQueue<number>();
@@ -134,4 +134,32 @@ test('withdrawing the newest input leaves flush waiting for earlier input', asyn
     queue.close();
     await reader;
   }
+});
+
+test('a withdrawal whose match throws leaves the queue and its flush as they were', async () => {
+  const queue = new InputQueue<number>();
+  queue.push(1);
+  const flushed = settled(queue.flush());
+  queue.push(2);
+
+  assert.throws(() =>
+    queue.withdraw((value) => {
+      if (value === 2) throw new Error('match failed');
+
+      return true;
+    }),
+  );
+
+  await setImmediate();
+  assert.equal(flushed(), false);
+  const consumed: number[] = [];
+
+  const reader = (async () => {
+    for await (const value of queue) consumed.push(value);
+  })();
+
+  await within(queue.flush(), 1000, 'flush');
+  queue.close();
+  await reader;
+  assert.deepEqual(consumed, [1, 2]);
 });

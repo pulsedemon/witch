@@ -64,7 +64,7 @@ export class ClaudeProjection {
 
   /** reports a task that may have ended to the session, and to settled listeners once nothing holds it. */
   private settled(): void {
-    if (this.held && this.settledListeners.size && !this.holding) {
+    if (this.held && !this.holding) {
       this.held = false;
 
       // a listener can re-register itself, which a live set would visit again

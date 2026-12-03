@@ -520,11 +520,24 @@ test('a rejection while a turn is open neither confirms exhaustion for the input
     await f.emit(rejection, failed());
     assert.equal(f.events.filter((e) => e.type === 'exhausted').length, 0);
     assert.equal(isSettled(), false);
+    // the turn's own steer goes on the same stdin after any interrupt Witch sent
+    assert.equal(await f.session.steer('Marker.'), true);
+    let marker = '';
 
-    // turn recovery would have ended the turn on the rejection
+    await until('marker input', async () => {
+      marker =
+        (await f.inputs()).find((input) => input.message.content === 'Marker.')
+          ?.uuid ?? '';
+
+      return !!marker;
+    });
+
+    assert.equal(existsSync(join(f.cwd, 'interrupts.log')), false);
+
     await f.emit(
       lifecycle(nextUuid, 'started'),
-      result('Next done.', [nextUuid]),
+      lifecycle(marker, 'started'),
+      result('Next done.', [nextUuid, marker]),
       state('idle'),
     );
 
@@ -648,4 +661,41 @@ test("a confirmed rejection takes back input Claude Code hasn't taken and leaves
   assert.deepEqual(withdrawn, [['queued', 'taken']]);
   await Promise.resolve();
   assert.equal(isSettled(), false);
+});
+
+test('a listener added after the last workflow ended hears nothing until another one ends', async () => {
+  const f = await running();
+  let calls = 0;
+
+  const workflow = {
+    type: 'system',
+    subtype: 'task_started',
+    task_id: 'earlier',
+    description: 'earlier',
+    task_type: 'local_workflow',
+  };
+
+  try {
+    await f.emit(workflow, {
+      type: 'system',
+      subtype: 'task_notification',
+      task_id: 'earlier',
+      status: 'completed',
+      output_file: '',
+      summary: 'done',
+    });
+
+    f.session.onBackgroundSettled!(() => calls++);
+
+    // Claude Code follows a task notification with a registry update
+    await f.emit({
+      type: 'system',
+      subtype: 'background_tasks_changed',
+      tasks: [],
+    });
+
+    assert.equal(calls, 0);
+  } finally {
+    await f.session.close();
+  }
 });
