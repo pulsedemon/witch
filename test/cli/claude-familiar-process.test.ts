@@ -6,7 +6,7 @@ import type { FamiliarAction } from '../../src/agents/familiar-report.js';
 import type { ControlOutcome } from '../../src/persistence/control.js';
 import { controlWindow } from '../../src/persistence/control-window.js';
 import { claudeFamiliar } from '../fixtures/claude-familiar.js';
-import { until, within } from '../fixtures/within.js';
+import { eventually, until, within } from '../fixtures/within.js';
 
 type Process = Extract<FamiliarAction, { kind: 'familiar-process' }>;
 
@@ -34,6 +34,16 @@ const reports = (requests: { action: { kind: string } }[]) =>
 
 const nativePid = async (root: string) =>
   Number(await readFile(join(root, 'started'), 'utf8'));
+
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+
+    return true;
+  } catch {
+    return false;
+  }
+};
 
 const promptSent = (root: string) =>
   stat(join(root, 'launched.json')).then(
@@ -102,6 +112,48 @@ test(
       assert.equal(await f.closed, 0);
       assert.equal(f.updates().at(-1)?.progress.status, 'completed');
       assert.ok(await promptSent(f.root));
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+test(
+  'a poll Witch leaves unanswered after a pending reply fails the familiar within its window, stops the native child and never sends the prompt',
+  {
+    timeout: controlWindow + 30_000,
+  },
+  async ({ signal }) => {
+    let polls = 0;
+    let stoppedAfter: number | undefined;
+
+    const f = await claudeFamiliar(
+      'success',
+      offering(async ({ child }) => {
+        if (++polls === 1) return { kind: 'familiar-pending' };
+
+        // the host answers one request at a time, so this reply waits only until the wrapper has given up
+        const silent = performance.now();
+
+        await eventually(
+          signal,
+          'the native child stopped',
+          () => !alive(child),
+        );
+
+        stoppedAfter = performance.now() - silent;
+
+        return { kind: 'familiar-pending' };
+      }),
+    );
+
+    try {
+      assert.equal(await f.closed, 1);
+      assert.ok(stoppedAfter! < controlWindow + 10_000);
+      const terminal = f.updates().at(-1);
+      assert.equal(terminal?.progress.status, 'failed');
+      assert.match(terminal.progress.report ?? '', /did not accept it within/);
+      assert.equal(await promptSent(f.root), false);
     } finally {
       await f.close();
     }
