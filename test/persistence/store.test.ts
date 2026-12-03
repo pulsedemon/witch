@@ -838,3 +838,34 @@ test('a save writes the record as it was when called', async () => {
   assert.equal(reopened.record.title, 'saved');
   await reopened.close();
 });
+
+test('a peer answer usage append after a line a crash cut short keeps its own lines', async () => {
+  const store = await StateStore.open(await scratch('witch-answer-usage-'));
+  const ledger = join(store.root, 'peer-answer-usage.jsonl');
+  await writeFile(ledger, '{"at":"2026-12-03T14');
+
+  const answer = {
+    at: '2026-12-03T15:00:00.000Z',
+    conversation: 'c',
+    runtime: 'claude',
+  };
+
+  const tokens = ['claude-o', 'claude-s'].map((model) => ({
+    model,
+    requests: 1,
+    uncached: 2,
+    write: 3,
+    read: 4,
+    output: 5,
+    thinking: 1,
+  }));
+
+  await store.addAnswerUsage(answer, tokens);
+  const [cut, ...lines] = (await readFile(ledger, 'utf8')).split('\n');
+  assert.equal(cut, '{"at":"2026-12-03T14');
+
+  assert.deepEqual(
+    lines.map((line) => JSON.parse(line) as unknown),
+    tokens.map((model) => ({ ...answer, ...model })),
+  );
+});

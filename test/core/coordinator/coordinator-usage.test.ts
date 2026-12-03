@@ -144,7 +144,7 @@ test("a peer answer's spend goes to the state ledger, a failed append only shows
     await report([tokens, { ...tokens, model: 'a-other' }]);
     const ledger = join(store.root, 'peer-answer-usage.jsonl');
     const lines = (await readFile(ledger, 'utf8')).split('\n');
-    assert.equal(lines.pop(), '');
+    assert.equal(lines.shift(), '');
 
     const records = lines.map(
       (line) => JSON.parse(line) as Record<string, unknown>,

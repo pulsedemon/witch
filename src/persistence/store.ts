@@ -321,8 +321,9 @@ export class StateStore {
     answer: { at: string; conversation: string; runtime: string },
     tokens: readonly AnswerTokens[],
   ): Promise<void> {
+    // each line starts with a newline, so a line a crash cut short can't swallow the next one
     const lines = tokens.map(
-      (model) => `${JSON.stringify({ ...answer, ...model })}\n`,
+      (model) => `\n${JSON.stringify({ ...answer, ...model })}`,
     );
 
     const file = await open(

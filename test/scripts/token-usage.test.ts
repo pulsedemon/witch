@@ -382,15 +382,16 @@ async function answerTables(state?: string): Promise<string> {
 
   await writeFile(
     join(directory, 'peer-answer-usage.jsonl'),
+    // each record starts with a newline, as Witch appends them; the cut-short one has no end
     [
       answer(inside(10), 'claude', 'claude-o', 40),
       answer(before, 'claude', 'claude-o', 1000),
-      // an append a crash cut short, then the next answer's
       '{"at":"2026-11-20T11',
       answer(inside(11), 'codex', 'gpt-x', 60),
       answer(inside(12), 'claude', 'claude-o', 60),
-      '',
-    ].join('\n'),
+    ]
+      .map((line) => `\n${line}`)
+      .join(''),
   );
 
   const { stdout } = await execute(
