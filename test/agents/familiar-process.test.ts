@@ -687,21 +687,25 @@ test('a Claude familiar under a Codex session has its native child stopped once 
 });
 
 test('a wrapper that exited without being reaped counts as gone', async () => {
-  // `exec` leaves sleep as the parent, which never reaps the exited child
+  // `exec` leaves sleep as the parent, which never reaps the child. it exits only after the exec, since dash reaps a child that exits sooner
   const parent = spawn(
     '/bin/sh',
-    ['-c', 'sh -c "exit 0" & echo $!; exec sleep 30'],
-    { stdio: ['ignore', 'pipe', 'ignore'] },
+    ['-c', 'exec 3<&0; sh -c "read _ <&3" & echo $!; exec sleep 30'],
+    { stdio: ['pipe', 'pipe', 'ignore'] },
   );
 
   try {
     const [line] = (await once(parent.stdout, 'data')) as [Buffer];
     const pid = Number(String(line).trim());
 
-    await until(
-      'the unreaped wrapper',
-      async () => /^Z/.test((await ps('stat=', [pid]))[0]?.trim() ?? ''),
-      10,
+    await until('the shell replaced by sleep', async () =>
+      /sleep$/.test((await ps('comm=', [parent.pid!]))[0]?.trim() ?? ''),
+    );
+
+    parent.stdin.end('\n');
+
+    await until('the unreaped wrapper', async () =>
+      /^Z/.test((await ps('stat=', [pid]))[0]?.trim() ?? ''),
     );
 
     await using o = await orphan();
