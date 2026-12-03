@@ -174,6 +174,9 @@ export async function coordinationFixture(
     agents?: ConstructorParameters<typeof Coordinator>[2],
   ) => {
     const directory = join(root, `control-${clients.length}`);
+    // apart from the TMPDIR agents write, as `Witch.tsx` keeps it; made first, so a failure leaves nothing open
+    const staging = join(root, `staging-${clients.length}`);
+    await files.mkdir(staging);
 
     const coordination = await SessionCoordination.open(
       store,
@@ -187,9 +190,6 @@ export async function coordinationFixture(
     const b = new FixtureAgent('b');
     a.reportProcess = b.reportProcess = nativeProcesses;
     a.skills = [{ name: 'review', description: 'Review changes' }];
-    // apart from the TMPDIR agents write, as `Witch.tsx` keeps it
-    const staging = join(root, `staging-${clients.length}`);
-    await files.mkdir(staging);
 
     const coordinator = new Coordinator(
       store,

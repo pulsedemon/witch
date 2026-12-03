@@ -356,7 +356,7 @@ export async function runWitch(
   if (restarting) {
     // the replacement takes over this pid's snapshot directory, so no snapshot operation here may still be running
     await changes.settled();
-    // execve fires no exit event; the replacement resets job reports and resumes scratch
+    // execve fires no exit event; the replacement resets job reports and resumes scratch and staging
     restore();
     const id = coordinator.snapshot.conversation?.id ?? handedOver;
     // the replacement keeps this pid, so `-w` would never end the hold; any other exit ends it

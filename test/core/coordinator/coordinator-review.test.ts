@@ -117,12 +117,15 @@ test('reviewers read the brief and targets Witch wrote, and get report paths out
   assert.match(basename(tmp), /^witch-review-tmp-/);
   const run = h.coordinator.reviewers.run.bind(h.coordinator.reviewers);
   const targets: string[] = [];
+  await mkdir(join(tmp, 'planted'));
+  let replaced = 0;
 
   // what an agent can do to its TMPDIR between Witch's writes and a reviewer's first open
   h.coordinator.reviewers.run = async (input) => {
     for (const name of await readdir(tmp)) {
       await rename(join(tmp, name), join(tmp, `${name}.moved`));
       await mkdir(join(tmp, name));
+      replaced++;
     }
 
     return run(input);
@@ -137,6 +140,7 @@ test('reviewers read the brief and targets Witch wrote, and get report paths out
   };
 
   assert.equal(await h.coordinator.review('plan.md'), true);
+  assert.ok(replaced);
   assert.ok(targets.length);
   assert.ok(targets.every((text) => text === `${target.join('\n')}\n`));
 
