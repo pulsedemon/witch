@@ -3,8 +3,7 @@ import { registerHooks } from 'node:module';
 import { extname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-// the progress timeout still follows the Codex case's 8 s startup timer
-export const shortControlWindow = 9000;
+export const shortControlWindow = 4000;
 const reviewCheckWindow = 1500;
 
 const familiarUpdate = {
