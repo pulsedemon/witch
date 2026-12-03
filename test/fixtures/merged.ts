@@ -240,20 +240,34 @@ export async function withGh<T>(
   }
 }
 
-/** runs `body` with a node `git` first on PATH that runs `script` before passing the command on. */
+/**
+ * runs `body` with a `git` first on PATH that runs node `script` before passing on a command
+ * with an argument in `words`, and execs the real git for the rest, since node starts are slow.
+ */
 export async function withGit<T>(
   root: string,
+  words: [string, ...string[]],
   script: string,
   body: () => Promise<T>,
 ): Promise<T> {
   const realGit = (await execute('/usr/bin/which', ['git'])).stdout.trim();
   const previousPath = process.env.PATH;
   const bin = join(root, 'bin');
+  const node = join(bin, 'git.cjs');
 
   await write(
     join(bin, 'git'),
-    `#!${process.execPath}
-const { spawnSync } = require('node:child_process');
+    `#!/bin/sh
+for arg do
+  case $arg in ${words.map(quote).join('|')}) exec ${quote(process.execPath)} ${quote(node)} "$@" ;; esac
+done
+exec ${quote(realGit)} "$@"
+`,
+  );
+
+  await write(
+    node,
+    `const { spawnSync } = require('node:child_process');
 const { existsSync, readFileSync, writeFileSync } = require('node:fs');
 const args = process.argv.slice(2);
 const run = (args, stdio = 'inherit') => spawnSync(${JSON.stringify(realGit)}, args, { stdio });

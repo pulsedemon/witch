@@ -108,6 +108,7 @@ child.stdin.end();
 
   await withGit(
     root,
+    ['fetch'],
     `
 if (process.cwd() === ${JSON.stringify(checkout)} && args.includes('fetch') && !existsSync(${JSON.stringify(once)})) {
   writeFileSync(${JSON.stringify(once)}, '');
@@ -206,6 +207,7 @@ for (const [phase, format, diagnostic] of [
 
     await withGit(
       root,
+      ['update-ref', 'fetch'],
       `
 if (args[0] === 'update-ref' && args[1] === '-d') {
   writeFileSync(${JSON.stringify(deleted)}, args[2] + '\\n', { flag: 'a' });
@@ -269,6 +271,7 @@ require('node:fs').appendFileSync(${JSON.stringify(commands)}, JSON.stringify(pr
 
   await withGit(
     root,
+    ['fetch'],
     `
 if (process.cwd() === ${JSON.stringify(launcher)} && args.includes('fetch') && !existsSync(${JSON.stringify(once)})) {
   writeFileSync(${JSON.stringify(once)}, '');
@@ -322,6 +325,7 @@ for (const [name, code, stderr] of [
 
     await withGit(
       root,
+      ['fetch'],
       `
 if (args.includes('fetch')) {
   process.stderr.write(${JSON.stringify(stderr)});

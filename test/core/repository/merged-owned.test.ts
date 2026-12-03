@@ -264,6 +264,7 @@ test('a base made symbolic just before its advance is overwritten without moving
 
   const result = await withGit(
     root,
+    ['update-ref'],
     `if (args[0] === 'update-ref' && args.includes('refs/heads/main') && !existsSync(${JSON.stringify(marker)})) {
   writeFileSync(${JSON.stringify(marker)}, '');
   if (run(['symbolic-ref', 'refs/heads/main', 'refs/heads/owned'], 'ignore').status) process.exit(1);

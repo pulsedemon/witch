@@ -94,6 +94,7 @@ test('a retained head pushed during the deletion wait keeps its local branch and
 
   const result = await withGit(
     root,
+    ['fetch'],
     `if (args.includes('fetch')) {
       const file = ${JSON.stringify(count)};
       const count = Number(readFileSync(file, 'utf8')) + 1;
@@ -495,6 +496,7 @@ test('a retained tip changed immediately before deletion is preserved with its c
 
   const result = await withGit(
     root,
+    ['update-ref'],
     `
 if (args[0] === 'update-ref' && args[1] === '-d' && args[2] === 'refs/heads/feat/old') {
   run(['update-ref', 'refs/heads/feat/old', ${JSON.stringify(changed)}]);
@@ -529,6 +531,7 @@ test('a worktree that starts holding a retained candidate after enumeration keep
 
   await withGit(
     root,
+    ['for-each-ref'],
     `
 if (args[0] === 'for-each-ref' && args.includes('--merged') && args.at(-1) === 'refs/heads') {
   const scans = ${JSON.stringify(scans)};
@@ -573,6 +576,7 @@ for (const failure of ['policy', 'fetch', 'disabled'])
       failure === 'fetch'
         ? await withGit(
             root,
+            ['fetch'],
             `
 if (args.at(-2) === 'fetch' && args.at(-1) === 'origin') {
   process.stderr.write('optional refresh failed');
@@ -612,6 +616,7 @@ test('cleanup without retained candidates needs no policy lookup or extra fetch'
 
   const result = await withGit(
     root,
+    ['fetch'],
     `
 if (args.at(-2) === 'fetch' && args.at(-1) === 'origin') {
   writeFileSync(${JSON.stringify(called)}, 'fetch');
@@ -715,6 +720,7 @@ test('a config read failure after retained deletion reports the deleted ref and 
 
   const result = await withGit(
     root,
+    ['config'],
     `
 if (args[0] === 'config' && args[1] === '--get-regexp' && args[2].includes('feat/old')) {
   process.stderr.write('config unreadable');
@@ -778,6 +784,7 @@ for (const during of ['gone deletion', 'retained config removal'])
 
     const result = await withGit(
       root,
+      ['branch', 'config'],
       `
 const target = ${JSON.stringify(policyFailure)}
   ? args[0] === 'branch' && args[1] === '-d' && args.at(-1) === 'feat/gone'
@@ -843,6 +850,7 @@ test('a worktree acquired during the upstream-tip read keeps its branch and conf
 
   await withGit(
     root,
+    ['rev-parse'],
     `
 if (args[0] === 'rev-parse' && args[1] === '--verify' && args[2] === 'refs/remotes/origin/feat/old' && !existsSync(${JSON.stringify(holder)})) {
   const added = run(['worktree', 'add', ${JSON.stringify(holder)}, 'feat/old'], 'pipe');
