@@ -1,0 +1,44 @@
+import { constants } from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
+import { userInfo } from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
+import type { TestProject } from 'vitest/node';
+import { tryOpenLocked } from '../../src/persistence/lock.js';
+
+/** set while this process holds the gate, so runs its tests start don't wait on their parent. */
+const holding = 'WITCH_TEST_SUITE_GATE_HELD';
+// never closed: the kernel releases it at exit, after Vitest joins its workers, while global teardown runs before that
+let gate: FileHandle | undefined;
+
+/**
+ * queues one-shot runs that select more files than the worker pool, across every checkout of this user, so
+ * overlapping suites don't oversubscribe the machine. `WITCH_TEST_SUITE_GATE` names another lock file.
+ */
+export default async function setup(project: TestProject) {
+  if (
+    project.config.watch ||
+    process.env[holding] ||
+    project.vitest.state.getPaths().length <= project.config.maxWorkers
+  )
+    return;
+
+  // TMPDIR differs per Witch session, so the default can't come from it
+  const file =
+    process.env.WITCH_TEST_SUITE_GATE ??
+    `/tmp/witch-test-suite-${userInfo().uid}.lock`;
+
+  for (let waiting = false; ; waiting = true) {
+    gate = await tryOpenLocked(file, constants.O_RDWR | constants.O_CREAT, {
+      mode: 0o600,
+    });
+
+    if (gate) break;
+
+    if (!waiting)
+      process.stderr.write('Waiting for another suite-sized test run\n');
+
+    await delay(1000);
+  }
+
+  process.env[holding] = '1';
+}
