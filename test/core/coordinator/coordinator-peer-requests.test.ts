@@ -677,7 +677,7 @@ test('a prompt sent during an answer turn runs as its own turn after it', async 
   assert.ok(!prompts(b).includes('after failure'));
 });
 
-test('an answer turn keeps a pending run completion, and a run ending during it still announces one', async (t) => {
+test('an answer turn keeps a pending run completion, and a run ending during it announces one unless a stop came first', async (t) => {
   const { a, b, claim } = await owners(t.onTestFinished);
   await b.coordinator.send('first');
   await until('first turn', () => settled(b));
@@ -703,10 +703,7 @@ test('an answer turn keeps a pending run completion, and a run ending during it 
   await gate.entered;
   assert.equal(b.coordinator.snapshot.answering, true);
   assert.equal(b.coordinator.snapshot.completedRun, earlier);
-  options.onEvent({ type: 'running', running: true });
-  // Escape stops the answer, so the main session's run still announces
-  const stopping = b.coordinator.interrupt();
-  options.onEvent({ type: 'running', running: false, run: 'completed' });
+  run();
 
   await until('completion during the answer', () => {
     const current = b.coordinator.snapshot.completedRun;
@@ -714,23 +711,11 @@ test('an answer turn keeps a pending run completion, and a run ending during it 
     return !!current && current !== earlier;
   });
 
-  // a cancelled approval stops the main session's run even while the answer holds Escape
+  // which process a stop reaches isn't known, so even one the answer takes counts against the run
   options.onEvent({ type: 'running', running: true });
-
-  options.onEvent({
-    type: 'request',
-    request: { id: 'edit', kind: 'approval', title: 'Edit', detail: '' },
-  });
-
-  await b.coordinator.respond('edit', { decision: 'cancel' });
-  options.onEvent({ type: 'request-resolved', id: 'edit' });
+  const stopping = b.coordinator.interrupt();
   options.onEvent({ type: 'running', running: false, run: 'completed' });
-
-  await until(
-    'cancelled run idle',
-    () => !b.coordinator.snapshot.nativeRunning,
-  );
-
+  await until('stopped run idle', () => !b.coordinator.snapshot.nativeRunning);
   assert.equal(b.coordinator.snapshot.completedRun, undefined);
   gate.open();
   await stopping;

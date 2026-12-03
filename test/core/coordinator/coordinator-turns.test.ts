@@ -1184,6 +1184,9 @@ test("a switch continuation clears a self-started run's pending completion until
     const switching = coordinator.selectModel({ agent: 'b', id: 'b-model' });
     await within(gate.entered, 2000, 'the continuation');
     assert.equal(coordinator.snapshot.completedRun, undefined);
+    // the continuation stays open, so a run ending under it can't announce
+    run(b);
+    assert.equal(coordinator.snapshot.completedRun, undefined);
     gate.open();
     await switching;
 

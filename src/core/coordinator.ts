@@ -101,7 +101,7 @@ export class Coordinator {
   private nativeStarts = 0;
   /** set while a native run that started with no turn open while idle runs: whether the worktree was clean at its start. */
   private noTurnRunClean?: Promise<boolean>;
-  /** the native start a stop reached, outside a peer answer that takes the stop, kept apart from `noTurnRunClean`, which a run starting during a save never gets. */
+  /** the native start current at the last stop, even one a peer answer took, since which process a stop reaches isn't known here; kept apart from `noTurnRunClean`, which a run starting during a save never gets. */
   private stoppedStart?: number;
   /** a no-turn run's save, set before it takes the phase and cleared once it settles, so a waiting memory request can tell its admission from other work. */
   private runSave?: { operation: number; halts: number };
@@ -789,9 +789,7 @@ export class Coordinator {
   /** register the wait before stopping publishes state, so a new choice waits for the native reply too. */
   private stopCurrent(options: AgentStopOptions = {}): Promise<void> {
     this.stops++;
-
-    if (!this.snapshot.answering) this.stoppedStart = this.nativeStarts;
-
+    this.stoppedStart = this.nativeStarts;
     const stopped = Promise.withResolvers<void>();
     this.pendingStops.add(stopped.promise);
     void this.stop(options).then(stopped.resolve, stopped.reject);
@@ -870,11 +868,7 @@ export class Coordinator {
       else this.userRow(text);
     }
 
-    if (response.decision !== 'cancel') return;
-
-    // a peer answer can't ask, so a cancel stops the main session's run
-    this.stoppedStart = this.nativeStarts;
-    await this.interrupt();
+    if (response.decision === 'cancel') await this.interrupt();
   }
 
   async recoverMemory(decision: 'accept' | 'discard' | 'keep'): Promise<void> {
