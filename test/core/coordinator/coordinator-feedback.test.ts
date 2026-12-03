@@ -139,32 +139,24 @@ test('feedback arriving during work waits behind queued user prompts', async (t)
   );
 });
 
-test('a user prompt during a review queues without steering it', async (t) => {
+test('a user prompt during a review steers into it', async (t) => {
   const x = await setup(t);
   const gate = new TurnGate();
   x.a.a.gate = gate;
   autoReply(x.f, x.a, x.source);
   await x.observe();
   await within(gate.entered, 5000, 'review dispatch');
-  const user = x.c.send('next user task');
-  await until('queued prompt', () => x.c.snapshot.queue.length === 1);
-  assert.deepEqual(x.a.a.steers, []);
+  await x.c.send('next user task');
+  assert.deepEqual(x.a.a.steers, ['next user task']);
+  assert.deepEqual(x.c.snapshot.queue, []);
   assert.equal(x.c.snapshot.reviewing, true);
   gate.open();
-  await user;
-
-  await until(
-    'next user turn',
-    () =>
-      x.a.a.inputs.at(-1)?.prompt === 'next user task' &&
-      x.c.snapshot.phase === 'idle',
-  );
-
   await x.handled();
+  await until('idle', () => x.c.snapshot.phase === 'idle');
 
   assert.deepEqual(
     x.a.a.inputs.map(({ prompt, author }) => author ?? prompt),
-    ['witch', 'next user task'],
+    ['witch'],
   );
 });
 

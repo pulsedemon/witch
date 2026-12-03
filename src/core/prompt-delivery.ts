@@ -257,7 +257,7 @@ export class PromptDelivery {
           !waitsBehind(
             this.host.snapshot().queue,
             this.host.snapshot().skills,
-          ) && (await this.steer(prompt));
+          ) && (await this.steer(prompt, { direct: true }));
 
         this.arriving = without(this.arriving, [arriving]);
 
@@ -367,14 +367,20 @@ export class PromptDelivery {
     );
   }
 
-  private async steer(prompt: string): Promise<boolean> {
+  /** `direct` marks a prompt the user just sent, rather than one leaving the queue. */
+  private async steer(
+    prompt: string,
+    { direct = false }: { direct?: boolean } = {},
+  ): Promise<boolean> {
     if (this.runtimes.backgroundPending) return false;
 
     const session = this.link.session;
-
-    if (!session || !this.steerable()) return false;
-
+    const turn = this.turns.steerable;
     const command = shellCommand(prompt);
+    const skill = skillCall(prompt, this.host.snapshot().skills);
+    const ordinary = direct && command === undefined && !skill;
+
+    if (!session || !this.steerable(ordinary)) return false;
 
     if (command !== undefined) {
       if (!this.host.replied()) return false;
@@ -385,7 +391,6 @@ export class PromptDelivery {
       return session.steer(`${prompt}\n\n${ranCommand}`, { command });
     }
 
-    const skill = skillCall(prompt, this.host.snapshot().skills);
     const ids = this.attachments.resolve(prompt);
     let images: string[] | undefined;
 
@@ -395,29 +400,37 @@ export class PromptDelivery {
         .prepare(ids, this.host.files()!)
         .catch(() => undefined);
 
-      // the turn can settle meanwhile and let a review start, which must not take the user's prompt
-      if (!images || !this.steerable() || this.link.session !== session)
+      // the turn can settle meanwhile and let a Witch-started turn begin, which must not take a prompt sent before it
+      if (
+        !images ||
+        !this.steerable(ordinary) ||
+        this.turns.steerable !== turn ||
+        this.link.session !== session
+      )
         return false;
     }
 
-    if (
-      !(await (skill
-        ? session.steer(prompt.trimStart(), { skill, images })
-        : session.steer(prompt, { images })))
-    )
-      return false;
+    const steering = skill
+      ? session.steer(prompt.trimStart(), { skill, images })
+      : session.steer(prompt, { images });
+
+    this.turns.steered(steering);
+
+    if (!(await steering)) return false;
 
     this.host.userRow(prompt, images);
 
     return true;
   }
 
-  private steerable(): boolean {
+  private steerable(ordinary = false): boolean {
+    const { phase, answering, queue } = this.host.snapshot();
+
     return (
-      this.host.snapshot().phase === 'running' &&
-      !this.host.snapshot().answering &&
-      !this.host.snapshot().reviewing &&
-      !this.turns.unsteerable &&
+      phase === 'running' &&
+      !answering &&
+      // a repair, review-feedback or merge turn takes only an ordinary prompt the user sends with nothing queued, so queued input keeps its order
+      (!this.turns.steerable || (ordinary && !queue.length)) &&
       !this.runtimes.continuing &&
       !this.runtimes.backgroundPending &&
       !this.host.cancelled() &&
