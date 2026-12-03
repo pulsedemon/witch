@@ -301,14 +301,16 @@ export function watchTerminal(
     } else if (!pendingRun) {
       const owner = conversationId;
 
-      // once scheduled it cancels as a turn's does, riding through a peer answer
+      // once scheduled it rides through a peer answer, but other work cancels it
       const current = () => {
         const latest = coordinator.snapshot;
 
         return (
           latest.conversation?.id === owner &&
           latest.completedRun === run &&
-          settled(latest)
+          settled(latest) &&
+          !latest.automatic &&
+          !taskActivity(latest).running
         );
       };
 

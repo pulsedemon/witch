@@ -317,9 +317,11 @@ export class SessionLink {
               !event.background &&
               !this.host.turnOpen();
 
+            // the save runEnded starts publishes, and a stop asked there comes after this run
+            const stopped = this.host.stopAsked();
             this.host.runEnded(event.run);
 
-            if (eligible && !this.host.stopAsked())
+            if (eligible && !stopped)
               this.host.publish({ completedRun: randomUUID() });
           }
 

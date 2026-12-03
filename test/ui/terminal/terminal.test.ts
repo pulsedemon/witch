@@ -772,6 +772,8 @@ for (const invalid of [
 
 for (const invalid of [
   { nativeRunning: true, completedRun: undefined },
+  { automatic: true },
+  { backgroundCommands: [brew] },
   { queue: ['next'] },
   { conversation: record('other', '/elsewhere') },
 ] satisfies Partial<Snapshot>[])
@@ -799,7 +801,6 @@ test('a scheduled run completion rides a peer answer, but other work during its 
   f.coordinator.publish({ completedRun: 'again' });
   await next();
   assert.equal(f.attempts.length, 2);
-  // other work takes the phase without answering
   f.coordinator.publish({ phase: 'running' });
   await f.finish(1);
   f.coordinator.publish({ phase: 'idle' });

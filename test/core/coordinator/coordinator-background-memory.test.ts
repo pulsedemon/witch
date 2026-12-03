@@ -279,21 +279,48 @@ test("a failed worktree read at a self-started run's start is noted, and its not
   assert.equal(f.coordinator.snapshot.error, undefined);
 });
 
-test('a failed worktree read that settles after a conversation switch leaves no notice in the new one', async (context) => {
-  const f = await idleClaude(context);
-  const read = Promise.withResolvers<boolean>();
-  const reads = vi.spyOn(f.workspace, 'isDirty');
-  const before = reads.mock.calls.length;
-  reads.mockReturnValueOnce(read.promise);
-  await f.emit(state('running'));
-  await f.eventually('start read', () => reads.mock.calls.length > before);
-  await f.coordinator.newConversation();
-  read.reject(new Error('read failed'));
-  await new Promise((resolve) => setImmediate(resolve));
+for (const ending of ['switch', 'close'] as const)
+  test(`a failed worktree read that settles after a ${ending} leaves no notice or error`, async (context) => {
+    const f = await idleClaude(context);
+    const read = Promise.withResolvers<boolean>();
+    const reads = vi.spyOn(f.workspace, 'isDirty');
+    const before = reads.mock.calls.length;
+    reads.mockReturnValueOnce(read.promise);
+    await f.emit(state('running'));
+    await f.eventually('start read', () => reads.mock.calls.length > before);
 
-  assert.ok(
-    !f.coordinator.snapshot.items.some(({ text }) => text === 'read failed'),
-  );
+    if (ending === 'switch') await f.coordinator.newConversation();
+    else await f.close();
+
+    read.reject(new Error('read failed'));
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.ok(
+      !f.coordinator.snapshot.items.some(({ text }) => text === 'read failed'),
+    );
+
+    assert.equal(f.coordinator.snapshot.error, undefined);
+  });
+
+test("a stop asked as a finished run's save starts leaves its completion", async (context) => {
+  const f = await idleClaude(context);
+  await f.run();
+  let asked = false;
+  let stopping: Promise<void> | undefined;
+
+  const unsubscribe = f.coordinator.subscribe(() => {
+    if (asked || f.coordinator.snapshot.phase !== 'running') return;
+
+    // interrupt publishes as it starts, which calls this listener again
+    asked = true;
+    stopping = f.coordinator.interrupt();
+  });
+
+  await f.emit(result('Done.'), state('idle'));
+  unsubscribe();
+  assert.ok(stopping);
+  await stopping;
+  assert.ok(f.coordinator.snapshot.completedRun);
 });
 
 test('a run that ends before its start read reports still saves its notes', async (context) => {
