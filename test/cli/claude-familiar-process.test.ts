@@ -5,12 +5,17 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'vitest';
 import type { FamiliarAction } from '../../src/agents/familiar-report.js';
 import type { ControlOutcome } from '../../src/persistence/control.js';
-import { controlWindow } from '../../src/persistence/control-window.js';
 import { claudeFamiliar } from '../fixtures/claude-familiar.js';
+import {
+  cliDeadlineHook,
+  shortControlWindow,
+} from '../fixtures/cli-deadline.js';
 import { scratch } from '../fixtures/scratch.js';
 import { eventually, until, within } from '../fixtures/within.js';
 
 type Process = Extract<FamiliarAction, { kind: 'familiar-process' }>;
+
+const shortWindow = ['--import', cliDeadlineHook('control-window')];
 
 /** a host that offers process reports and answers each one with `answer`. */
 const offering =
@@ -94,7 +99,7 @@ test('a Claude wrapper reports its own and its native child’s pids and sends t
 test(
   'a process report Witch keeps answering pending for longer than one control window still sends the prompt once accepted',
   {
-    timeout: controlWindow + 30_000,
+    timeout: shortControlWindow + 30_000,
   },
   async () => {
     let first: number | undefined;
@@ -104,10 +109,13 @@ test(
       offering(() => {
         first ??= performance.now();
 
-        return performance.now() - first < controlWindow + 1000
+        return performance.now() - first < shortControlWindow + 1000
           ? { kind: 'familiar-pending' }
           : { kind: 'familiar-updated' };
       }),
+      undefined,
+      [],
+      { preload: shortWindow },
     );
 
     try {
@@ -156,7 +164,7 @@ promises.rm = async (path, ...rest) => {
 for (const first of ['familiar-updated', 'familiar-pending'] as const)
   test(
     `a process report whose ${first === 'familiar-updated' ? 'acceptance' : 'pending reply'} is validated just before the cutoff counts though its mailbox cleanup runs past it`,
-    { timeout: controlWindow + 30_000 },
+    { timeout: shortControlWindow + 30_000 },
     async () => {
       const { preload, stalls } = await stalledReportCleanup();
       let polls = 0;
@@ -181,7 +189,7 @@ for (const first of ['familiar-updated', 'familiar-pending'] as const)
         },
         undefined,
         [],
-        { preload },
+        { preload: [...preload, ...shortWindow] },
       );
 
       try {
@@ -213,7 +221,7 @@ for (const first of ['familiar-updated', 'familiar-pending'] as const)
 test(
   'a poll Witch leaves unanswered after a pending reply fails the familiar within its window, stops the native child and never sends the prompt',
   {
-    timeout: controlWindow + 30_000,
+    timeout: shortControlWindow + 30_000,
   },
   async ({ signal }) => {
     let polls = 0;
@@ -237,11 +245,14 @@ test(
 
         return { kind: 'familiar-pending' };
       }),
+      undefined,
+      [],
+      { preload: shortWindow },
     );
 
     try {
       assert.equal(await f.closed, 1);
-      assert.ok(stoppedAfter! < controlWindow + 10_000);
+      assert.ok(stoppedAfter! < shortControlWindow + 10_000);
       const terminal = f.updates().at(-1);
       assert.equal(terminal?.progress.status, 'failed');
       assert.match(terminal.progress.report ?? '', /did not accept it within/);

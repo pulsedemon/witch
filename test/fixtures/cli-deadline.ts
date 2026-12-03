@@ -21,6 +21,11 @@ const patches = {
     ...familiarUpdate,
     replacement: `deadline = Date.now() + (action.kind === 'familiar-update' && action.progress.status !== 'running' ? ${shortControlWindow} : controlWindow)`,
   },
+  'control-window': {
+    file: 'persistence/control-window',
+    match: /controlWindow = 30_?000/,
+    replacement: `controlWindow = ${shortControlWindow}`,
+  },
   'selection-request': {
     file: 'persistence/control',
     match: /deadline\s*=\s*Date\.now\(\)\s*\+\s*controlWindow/,
