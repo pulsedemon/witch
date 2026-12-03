@@ -517,6 +517,19 @@ test('a claim that cannot stop the recorded process still kills the recorded she
     });
 
     await files.close();
+    vi.useFakeTimers({ toFake: ['performance'], shouldAdvanceTime: true });
+    const signal = process.kill.bind(process);
+
+    // the agent ignores its SIGTERM, so the clock moves past the 5 s wait once the wait has started
+    vi.spyOn(process, 'kill').mockImplementation((pid, sent) => {
+      const delivered = signal(pid, sent);
+
+      if (pid === agent.pid && sent === 'SIGTERM')
+        setImmediate(() => vi.advanceTimersByTime(5000));
+
+      return delivered;
+    });
+
     await assert.rejects(store.claim('orphan'), /has not stopped/);
     assert.equal(shell.signalCode, 'SIGKILL');
     const agentExited = once(agent, 'exit');

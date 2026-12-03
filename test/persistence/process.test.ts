@@ -18,6 +18,7 @@ import {
 } from '../../src/persistence/process.js';
 import { countProbes } from '../fixtures/probes.js';
 import { within } from '../fixtures/within.js';
+import { seenExited } from '../fixtures/processes.js';
 
 test('process arguments preserve boundaries and omit exited processes', async (t) => {
   const args = [
@@ -187,14 +188,32 @@ test('a left process that refuses to stop still lets the others stop, then fails
     };
 
     const exited = once(usage, 'exit');
+    // the stop's own lookup, not just the exit, so Witch has counted it stopped before the step
+    const seen = seenExited(usage.pid!, exited);
+    vi.useFakeTimers({ toFake: ['performance'], shouldAdvanceTime: true });
+    const signalled = Promise.withResolvers<void>();
+    const signal = process.kill.bind(process);
+
+    // the stubborn process's wait starts in the turn after its SIGTERM
+    vi.spyOn(process, 'kill').mockImplementation((pid, sent) => {
+      const delivered = signal(pid, sent);
+
+      if (pid === stubborn.pid && sent === 'SIGTERM')
+        setImmediate(signalled.resolve);
+
+      return delivered;
+    });
+
+    const stopping = stopLeftProcesses(identities);
+    await within(seen, 10_000, 'the usage process stopping');
+    await within(signalled.promise, 10_000, 'the stubborn process signalled');
+    // the usage process stopped in real time; only the stubborn one's 5 s wait is skipped
+    vi.advanceTimersByTime(5000);
 
     await assert.rejects(
-      within(stopLeftProcesses(identities), 8000, 'the bounded stop'),
+      within(stopping, 3000, 'the bounded stop'),
       /has not stopped/,
     );
-
-    clock.mockRestore();
-    await within(exited, 1000, 'the usage process stopping');
   } finally {
     clock.mockRestore();
     stubborn.kill('SIGKILL');

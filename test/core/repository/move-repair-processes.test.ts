@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdir, rename } from 'node:fs/promises';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import { identifyProcess } from '../../../src/persistence/process.js';
 import { setup } from '../../fixtures/move-repair.js';
 import { within } from '../../fixtures/within.js';
+import { seenExited } from '../../fixtures/processes.js';
 
 for (const race of ['source', 'parent', 'destination'])
   test(`a ${race} that changes while repair stops a leftover process keeps the conversation where it was`, async () => {
@@ -126,6 +127,8 @@ test('a left process that refuses to stop blocks repair only after the others st
 
   try {
     const exited = once(usage, 'exit');
+    // the stop's own lookup, not just the exit, so Witch has counted it stopped before the step
+    const seen = seenExited(usage.pid!, exited);
 
     await f.save('stuck', 'w/main', {
       process: await identifyProcess(stubborn.pid!),
@@ -133,10 +136,28 @@ test('a left process that refuses to stop blocks repair only after the others st
     });
 
     await rename(f.at('w'), f.at('c'));
-    const report = await f.repair('c/main');
+    vi.useFakeTimers({ toFake: ['performance'], shouldAdvanceTime: true });
+    const signalled = Promise.withResolvers<void>();
+    const signal = process.kill.bind(process);
+
+    // the stubborn process's wait starts in the turn after its SIGTERM
+    vi.spyOn(process, 'kill').mockImplementation((pid, sent) => {
+      const delivered = signal(pid, sent);
+
+      if (pid === stubborn.pid && sent === 'SIGTERM')
+        setImmediate(signalled.resolve);
+
+      return delivered;
+    });
+
+    const repairing = f.repair('c/main');
+    await within(seen, 10_000, 'the usage process stopping');
+    await within(signalled.promise, 10_000, 'the stubborn process signalled');
+    // the usage process stopped in real time; only the stubborn one's 5 s wait is skipped
+    vi.advanceTimersByTime(5000);
+    const report = await repairing;
     assert.match(report.blocked[0]!.reason, /has not stopped/);
     assert.equal((await f.saved('stuck')).raw.cwd, f.at('w/main'));
-    await within(exited, 1000, 'the usage process stopping');
   } finally {
     stubborn.kill('SIGKILL');
     usage.kill('SIGKILL');
