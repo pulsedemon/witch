@@ -284,15 +284,15 @@ syncBuiltinESMExports();
         argv: string[];
         mark: string;
       },
-    ready: () =>
-      until(
-        'Codex turn and initial report',
-        async () =>
-          (await readFile(join(root, 'prompt.json')).then(
-            () => true,
-            () => false,
-          )) && updates().length > 0,
-      ),
+    /** with the test's `signal`, only the test timeout bounds the wait. */
+    ready: (signal?: AbortSignal) => {
+      const what = 'Codex turn and initial report';
+
+      const started = async () =>
+        (await exists(join(root, 'prompt.json'))) && updates().length > 0;
+
+      return signal ? eventually(signal, what, started) : until(what, started);
+    },
     close: async () => {
       if (child.exitCode === null && child.signalCode === null)
         child.kill('SIGTERM');
@@ -735,7 +735,9 @@ test('a Codex familiar reports the effort Codex confirms for its thread, not the
         .updates()
         .some(
           (progress) =>
-            progress.status === 'running' && progress.effort === 'low',
+            progress.status === 'running' &&
+            progress.model === 'model-a' &&
+            progress.effort === 'low',
         ),
     );
 
@@ -810,19 +812,11 @@ test('a Codex familiar shows its effort only beside the model it was reported fo
     });
   };
 
-  await eventually(signal, 'the confirmed pair', () =>
-    f
-      .updates()
-      .some(
-        (progress) => progress.model === 'model-a' && progress.effort === 'low',
-      ),
-  );
-
-  // the fixture's own reroute to another model, before any settings
+  // the fixture's own reroute to another model, before any settings; it can replace the thread's pair before that is sent
   await eventually(
     signal,
     'the rerouted model',
-    () => pair()[0] === 'observed-codex',
+    () => f.updates().at(-1)?.model === 'observed-codex',
   );
 
   assert.equal(pair()[1], undefined);
@@ -856,7 +850,10 @@ test('a Codex familiar shows its effort only beside the model it was reported fo
   }
 });
 
-test("a native child's model and effort stay out of its wrapper's progress", async () => {
+test("a native child's model and effort stay out of its wrapper's progress", async ({
+  signal,
+  onTestFinished,
+}) => {
   const frames = [
     spawned('child-thread', 'child-model', 'xhigh'),
     turnStarted('child-thread', 'child-turn'),
@@ -864,100 +861,95 @@ test("a native child's model and effort stay out of its wrapper's progress", asy
   ];
 
   const f = await fixture({ prompt: 'scripted frames', frames });
+  onTestFinished(f.close);
 
-  try {
-    await until('the confirmed pair', () =>
-      f
-        .updates()
-        .some(
-          (progress) =>
-            progress.model === 'model-a' && progress.effort === 'low',
-        ),
-    );
+  await eventually(signal, 'the running turn', () =>
+    f.updates().some((progress) => progress.model === 'observed-codex'),
+  );
 
-    for (const index of [...frames.keys(), frames.length])
-      await writeFile(join(f.root, `go${index}`), 'yes');
+  for (const index of [...frames.keys(), frames.length])
+    await writeFile(join(f.root, `go${index}`), 'yes');
 
-    assert.equal(await within(f.closed, 8000, 'the familiar'), 0);
+  assert.equal(await within(f.closed, 8000, 'the familiar'), 0);
 
-    for (const progress of f.updates()) {
-      assert.notEqual(progress.model, 'child-model');
-      assert.notEqual(progress.effort, 'xhigh');
-      assert.notEqual(progress.effort, 'medium');
-    }
-  } finally {
-    await f.close();
+  for (const progress of f.updates()) {
+    assert.notEqual(progress.model, 'child-model');
+    assert.notEqual(progress.effort, 'xhigh');
+    assert.notEqual(progress.effort, 'medium');
   }
 });
 
-test('a follow-up Codex turn keeps the rerouted model without its effort until a model observation changes it', async () => {
+test('a follow-up Codex turn keeps the rerouted model without its effort until a model observation changes it', async ({
+  signal,
+  onTestFinished,
+}) => {
   const f = await fixture({
     mode: 'question-scripted',
     waitForResponse: true,
     frames: [reroute('native-thread', 'turn-1', 'model-a', 'rr-2')],
   });
 
-  try {
-    await until('the rerouted model', () =>
-      f.updates().some((progress) => progress.model === 'rr-2'),
-    );
+  onTestFinished(f.close);
 
-    await until('the forwarded question', () =>
-      f.requests.some((request) => request.action.kind === 'familiar-request'),
-    );
+  await eventually(signal, 'the rerouted model', () =>
+    f.updates().some((progress) => progress.model === 'rr-2'),
+  );
 
-    f.answer({ decision: 'accept', answers: { '0': ['preview'] } });
+  await until('the forwarded question', () =>
+    f.requests.some((request) => request.action.kind === 'familiar-request'),
+  );
 
-    await until('the follow-up turn tool', () =>
-      f.updates().some((progress) => progress.tools === 1),
-    );
+  f.answer({ decision: 'accept', answers: { '0': ['preview'] } });
 
-    const running = f.updates().filter((progress) => progress.tools === 1);
-    assert.notEqual(running.length, 0);
+  await until('the follow-up turn tool', () =>
+    f.updates().some((progress) => progress.tools === 1),
+  );
 
-    for (const progress of running) {
-      assert.equal(progress.model, 'rr-2');
-      assert.equal('effort' in progress, false);
-    }
+  const running = f.updates().filter((progress) => progress.tools === 1);
+  assert.notEqual(running.length, 0);
 
-    assert.equal(await within(f.closed, 8000, 'answered task'), 0);
-  } finally {
-    await f.close();
+  for (const progress of running) {
+    assert.equal(progress.model, 'rr-2');
+    assert.equal('effort' in progress, false);
   }
+
+  assert.equal(await within(f.closed, 8000, 'answered task'), 0);
 });
 
-test('a silent Codex task stops on interruption or loss of its reporting connection', async () => {
+test('a silent Codex task stops on interruption or loss of its reporting connection', async ({
+  signal,
+  onTestFinished,
+}) => {
   for (const cause of ['signal', 'connection'] as const) {
     const f = await fixture({ prompt: 'hold' });
+    onTestFinished(f.close);
+    await f.ready(signal);
+    const launch = await f.launch();
 
-    try {
-      await f.ready();
-      const launch = await f.launch();
+    if (cause === 'signal') f.child.kill('SIGTERM');
+    else f.rejectUpdates();
 
-      if (cause === 'signal') f.child.kill('SIGTERM');
-      else f.rejectUpdates();
+    assert.equal(
+      await within(f.closed, 7000, 'silent task cleanup'),
+      cause === 'signal' ? 130 : 1,
+    );
 
-      assert.equal(
-        await within(f.closed, 7000, 'silent task cleanup'),
-        cause === 'signal' ? 130 : 1,
-      );
+    assert.equal(await identifyProcess(launch.pid), undefined);
+    const report = await readFile(f.report, 'utf8');
 
-      assert.equal(await identifyProcess(launch.pid), undefined);
-      const report = await readFile(f.report, 'utf8');
-
-      if (cause === 'signal') {
-        assert.equal(f.updates().at(-1)!.status, 'stopped');
-        assert.equal(report, 'Codex familiar stopped.');
-      } else assert.match(report, /Native connection closed/);
-    } finally {
-      await f.close();
-    }
+    if (cause === 'signal') {
+      assert.equal(f.updates().at(-1)!.status, 'stopped');
+      assert.equal(report, 'Codex familiar stopped.');
+    } else assert.match(report, /Native connection closed/);
   }
 });
 
-test('a Codex familiar survives an exhausted progress timeout and delivers its pending final report', async () => {
+test('a Codex familiar survives an exhausted progress timeout and delivers its pending final report', async ({
+  signal,
+  onTestFinished,
+}) => {
   const gate = Promise.withResolvers<void>();
-  const entered = Promise.withResolvers<void>();
+  let entered = false;
   let approvalResolved = false;
 
   const f = await fixture(
@@ -976,39 +968,39 @@ test('a Codex familiar survives an exhausted progress timeout and delivers its p
         request.action.kind === 'familiar-update' &&
         request.action.progress.status === 'running'
       ) {
-        entered.resolve();
+        entered = true;
         await gate.promise;
       }
     },
   );
 
-  try {
-    await within(entered.promise, 5000, 'stalled progress after approval');
-    const launch = await f.launch();
-    const native = await identifyProcess(launch.pid);
-    assert.ok(native);
-    await delay(shortControlWindow + 2000);
-    assert.equal(f.child.exitCode, null);
-    assert.deepEqual(await identifyProcess(launch.pid), native);
-    await writeFile(join(f.root, 'release'), 'yes');
-    const expected = 'Completed implementation.\n'.repeat(5000);
-
-    await until(
-      'final report saved during the outage',
-      async () => (await readFile(f.report, 'utf8')) === expected,
-    );
-
-    gate.resolve();
-    assert.equal(await within(f.closed, 5000, 'recovered completion'), 0);
-    assert.equal(await readFile(f.report, 'utf8'), expected);
-    assert.equal(f.updates().at(-1)!.status, 'completed');
-    assert.equal(f.updates().at(-1)!.report, expected);
-    assert.equal(await identifyProcess(launch.pid), undefined);
-  } finally {
+  onTestFinished(async () => {
     gate.resolve();
     await writeFile(join(f.root, 'release'), 'yes');
     await f.close();
-  }
+  });
+
+  await eventually(signal, 'stalled progress after approval', () => entered);
+  const launch = await f.launch();
+  const native = await identifyProcess(launch.pid);
+  assert.ok(native);
+  await delay(shortControlWindow + 2000);
+  assert.equal(f.child.exitCode, null);
+  assert.deepEqual(await identifyProcess(launch.pid), native);
+  await writeFile(join(f.root, 'release'), 'yes');
+  const expected = 'Completed implementation.\n'.repeat(5000);
+
+  await until(
+    'final report saved during the outage',
+    async () => (await readFile(f.report, 'utf8')) === expected,
+  );
+
+  gate.resolve();
+  assert.equal(await within(f.closed, 5000, 'recovered completion'), 0);
+  assert.equal(await readFile(f.report, 'utf8'), expected);
+  assert.equal(f.updates().at(-1)!.status, 'completed');
+  assert.equal(f.updates().at(-1)!.report, expected);
+  assert.equal(await identifyProcess(launch.pid), undefined);
 });
 
 test('a nonzero native exit after a result prevents successful terminal reporting', async () => {
