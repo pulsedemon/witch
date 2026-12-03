@@ -9,13 +9,33 @@ import { parseStatus } from '../../../src/core/repository/repository.js';
 import { presenceStatus } from '../../../src/core/coordination/coordination-state.js';
 import { CoordinationStore } from '../../../src/persistence/coordination.js';
 import { callControl } from '../../../src/persistence/control.js';
-import { unitCoordinationFixture } from '../../fixtures/coordination.js';
+import {
+  fixedProjectScopes,
+  unitCoordinationFixture,
+} from '../../fixtures/coordination.js';
 import { watching } from '../../fixtures/control-host.js';
 import { record } from '../../fixtures/store.js';
 import { selectionTurn } from '../../fixtures/task-selection.js';
 import { until, within } from '../../fixtures/within.js';
 import { countProbes } from '../../fixtures/probes.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
+import type { RegisterCleanup } from '../../fixtures/cleanup.js';
+
+async function presenceFixture(cleanup: RegisterCleanup) {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+
+  const fixture = await unitCoordinationFixture(cleanup, undefined, {
+    nativeProcesses: false,
+  });
+
+  cleanup(() => {
+    vi.useRealTimers();
+  });
+
+  fixedProjectScopes(fixture, 'A', 'B');
+
+  return fixture;
+}
 
 test('discovery batches conversation ownership and keeps only open peers', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
@@ -278,7 +298,11 @@ test('pre-claim cleanup failure still refuses new ownership', async (t) => {
 
     if (result.kind !== 'error') assert.fail(JSON.stringify(result));
 
-    assert.equal(result.message, 'Injected selection cleanup failure');
+    assert.equal(
+      result.message,
+      'Injected selection cleanup failure. Nothing was applied, so the command can be run again once its cause is fixed.',
+    );
+
     assert.deepEqual(await registry.claims(), []);
     assert.equal(assignments, 0);
   } finally {
@@ -290,7 +314,7 @@ test('pre-claim cleanup failure still refuses new ownership', async (t) => {
 for (const failures of [1, 2]) {
   test(`presence publication recovers after ${failures} failed ${failures === 1 ? 'write' : 'writes'} without another state update`, async (t) => {
     const cleanup = orderedCleanup(t.onTestFinished);
-    const { start, registry } = await unitCoordinationFixture(cleanup);
+    const { start, registry } = await presenceFixture(cleanup);
 
     const a = await start(),
       b = await start('B');
@@ -334,6 +358,12 @@ for (const failures of [1, 2]) {
       });
 
       await within(failed.promise, 3000, 'presence write failure');
+
+      for (let attempt = 0; attempt < failures; attempt++) {
+        await vi.advanceTimersByTimeAsync(2000);
+        await a.coordination['presence']['retrying'];
+      }
+
       await within(recovered.promise, 7000, 'automatic presence recovery');
       assert.equal(a.coordination.snapshot.error, undefined);
       assert.equal(attempts, failures + 1);
@@ -354,7 +384,8 @@ for (const failures of [1, 2]) {
         .at(-1)!
         .options.onEvent({ type: 'usage', usage: { context: 42 } });
 
-      await delay(2100);
+      await vi.advanceTimersByTimeAsync(2000);
+      await delay(150);
       assert.equal(attempts, failures + 1);
       assert.deepEqual(await registry.presences(), before);
     } finally {
@@ -467,7 +498,7 @@ test('a successful familiar mailbox read leaves a failing task mailbox read show
 
 test('a slow presence retry preserves newer state without accumulating retries', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
-  const { start, registry } = await unitCoordinationFixture(cleanup);
+  const { start, registry } = await presenceFixture(cleanup);
 
   const a = await start(),
     b = await start('B');
@@ -528,8 +559,14 @@ test('a slow presence retry preserves newer state without accumulating retries',
       request: { id: 'first', kind: 'approval', title: 'First', detail: '' },
     });
 
+    await until(
+      'presence write failure',
+      () => !!a.coordination.snapshot.error,
+    );
+
+    await vi.advanceTimersByTimeAsync(2000);
     await within(entered.promise, 5000, 'presence retry');
-    await delay(4100);
+    await vi.advanceTimersByTimeAsync(4000);
     assert.deepEqual(requests, [1, 1]);
 
     const query = await within(
@@ -545,10 +582,15 @@ test('a slow presence retry preserves newer state without accumulating retries',
       request: { id: 'second', kind: 'approval', title: 'Second', detail: '' },
     });
 
-    await delay(150);
+    await until(
+      'the newer presence write to queue',
+      () => !a.coordination['presence']['scheduled'],
+    );
+
     release.resolve();
     await within(latest.promise, 3000, 'newer presence write');
-    await delay(2100);
+    await vi.advanceTimersByTimeAsync(2000);
+    await a.coordination['presence'].idle();
 
     const peer = (await b.query()).peers.find(
       ({ presence }) => presence.id === bound.conversation,
@@ -584,7 +626,7 @@ test('a slow presence retry preserves newer state without accumulating retries',
 for (const action of ['switch', 'close'] as const) {
   test(`a presence retry cannot republish an activation after ${action}`, async (t) => {
     const cleanup = orderedCleanup(t.onTestFinished);
-    const { start, registry } = await unitCoordinationFixture(cleanup);
+    const { start, registry } = await presenceFixture(cleanup);
     const a = await start();
     const bound = await a.binding();
 
@@ -629,6 +671,12 @@ for (const action of ['switch', 'close'] as const) {
         request: { id: 'q', kind: 'approval', title: 'Wait', detail: '' },
       });
 
+      await until(
+        'presence write failure',
+        () => !!a.coordination.snapshot.error,
+      );
+
+      await vi.advanceTimersByTimeAsync(2000);
       await within(entered.promise, 5000, 'presence retry');
       let finished = false;
 
@@ -646,7 +694,8 @@ for (const action of ['switch', 'close'] as const) {
       await within(transitioning, 5000, 'activation retirement');
       const retiredAttempts = attempts;
       const next = action === 'switch' ? await a.binding() : undefined;
-      await delay(2100);
+      await vi.advanceTimersByTimeAsync(2000);
+      await a.coordination['presence'].idle();
       assert.equal(attempts, retiredAttempts);
 
       assert.equal(
@@ -834,4 +883,20 @@ test('task counts, pentacle and release follow running work', async (t) => {
   emit({ type: 'running', running: false });
   await a.coordinator.releaseTask();
   assert.deepEqual(await registry.claims(), []);
+});
+
+test('a failed /task release shows its own message without the agent rerun guidance', async (t) => {
+  const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
+  const a = await f.start();
+  assert.equal((await a.claim('task:held', 'Held')).kind, 'claimed');
+
+  vi.spyOn(CoordinationStore.prototype, 'release').mockRejectedValueOnce(
+    new Error('Release failed'),
+  );
+
+  await assert.rejects(a.coordinator.releaseTask(), {
+    message: 'Release failed',
+  });
+
+  assert.equal((await f.registry.claims()).length, 1);
 });

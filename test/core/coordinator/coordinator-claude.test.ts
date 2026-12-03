@@ -12,6 +12,7 @@ import {
   frameWriter,
   jsonLines,
   launcher,
+  stubClaudeSideQueries,
 } from '../../fixtures/claude-adapter.js';
 import {
   holdSettlement,
@@ -24,6 +25,7 @@ import { until, within } from '../../fixtures/within.js';
 async function claudeCoordinator(mode: string) {
   const launched = await launcher(mode);
   const { adapter, cwd } = launched;
+  stubClaudeSideQueries(adapter);
   const store = await StateStore.open(join(cwd, 'state'));
   const memory = await seededMemory(join(cwd, 'state', 'memory.git'));
 

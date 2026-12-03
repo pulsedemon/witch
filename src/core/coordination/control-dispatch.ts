@@ -1,9 +1,11 @@
 import { isFamiliarAction } from '../../agents/familiar-report.js';
+import { errorMessage } from '../../errors.js';
 import type { assignGitHubTask } from './github-assignment.js';
 import { recordTaskAssignment } from './github-assignment.js';
 import {
   ClaimConflict,
   DeadlineExpired,
+  LedgerWritten,
   transactionBudget,
   type CoordinationStore,
   type Ledger,
@@ -20,6 +22,7 @@ import {
   checkTaskRelease,
   conversationSummarySchema,
   sessionList,
+  taskReference,
   unregisteredList,
   type ClaimOwner,
   type CoordinationAction,
@@ -98,6 +101,34 @@ function selectionScope(
   return scope;
 }
 
+/** agent actions whose own ledger writes all go through `applying`, so an error before one resolves left nothing applied. */
+const classified = new Set<string>([
+  'claim',
+  'release',
+  'release-references',
+  'recommend',
+  'select-next',
+]);
+
+/** marks the request applied once its own registry call resolves or fails after writing, before `host.change` updates its views. */
+function applying<T>(
+  state: RequestState,
+  work: (check: Verify) => Promise<T>,
+): (check: Verify) => Promise<T> {
+  return async (check) => {
+    try {
+      const result = await work(check);
+      state.applied = true;
+
+      return result;
+    } catch (error) {
+      if (error instanceof LedgerWritten) state.applied = true;
+
+      throw error;
+    }
+  };
+}
+
 /** runs inside SessionCoordination.serialize; every ledger write goes through host.change. */
 export async function dispatchControl(
   host: DispatchHost,
@@ -105,6 +136,18 @@ export async function dispatchControl(
   human: boolean,
   state: RequestState = {},
 ): Promise<ControlOutcome> {
+  const unapplied = (error: unknown) => {
+    if (human || !classified.has(request.action.kind) || state.applied)
+      return error;
+
+    const message = errorMessage(error).replace(/(?<![.!?])$/, '.');
+
+    return new Error(
+      `${message} Nothing was applied, so the command can be run again once its cause is fixed.`,
+      { cause: error },
+    );
+  };
+
   let active;
 
   try {
@@ -114,7 +157,7 @@ export async function dispatchControl(
     if (error instanceof DeadlineExpired && request.version === 2)
       throw new NotHandled();
 
-    throw error;
+    throw unapplied(error);
   }
 
   state.deadline = request.deadline;
@@ -222,7 +265,7 @@ export async function dispatchControl(
         ? new ClaimConflict(error.claim)
         : error;
 
-    if (!(conflict instanceof ClaimConflict)) throw error;
+    if (!(conflict instanceof ClaimConflict)) throw unapplied(error);
 
     const owner = await record(host, conflict.claim.owner.conversation);
 
@@ -272,7 +315,7 @@ async function releaseOutcome(
 
   return await host.change(
     state,
-    async (verify): Promise<ControlOutcome> => {
+    applying(state, async (verify): Promise<ControlOutcome> => {
       if (action.kind === 'release-references')
         return {
           kind: 'references-released',
@@ -293,9 +336,24 @@ async function releaseOutcome(
       );
 
       return { kind: 'released' };
-    },
-    async () => {
+    }),
+    async (ledger) => {
       host.admit(request);
+
+      // running familiars and brews keep an owner while the claim keeps a reference
+      if (action.kind === 'release-references') {
+        const released = action.references.map((value) =>
+          taskReference(value, owner.project),
+        );
+
+        if (
+          ledger.claims
+            .find((entry) => entry.id === action.claim)
+            ?.references.some((value) => !released.includes(value))
+        )
+          return;
+      }
+
       checkTaskRelease(host.state(), human);
     },
   );
@@ -386,7 +444,7 @@ async function claimOutcome(
       request: (expires) =>
         host.change(
           state,
-          (check) =>
+          applying(state, (check) =>
             host.registry.requestTransfer(
               owner,
               target,
@@ -394,15 +452,16 @@ async function claimOutcome(
               request.deadline,
               check,
             ),
+          ),
           verify,
         ),
       title: async (id) => (await record(host, id))?.title,
       admit: () => host.admit(),
       read: (deadline) => host.readLedger({ deadline }),
-      withdraw: (id) => {
+      withdraw: async (id) => {
         state.ledger = undefined;
 
-        return host.change(state, (check) =>
+        const left = await host.change(state, (check) =>
           host.registry.withdrawTransfer(
             activation,
             id,
@@ -411,6 +470,11 @@ async function claimOutcome(
             target.field,
           ),
         );
+
+        // the withdrawn request leaves the ledger as it was
+        state.applied = false;
+
+        return left;
       },
     });
 
@@ -427,7 +491,7 @@ async function claimOutcome(
   try {
     claim = await host.change(
       state,
-      (check) =>
+      applying(state, (check) =>
         host.registry.claim(
           owner,
           action.input,
@@ -435,6 +499,7 @@ async function claimOutcome(
           request.deadline,
           check,
         ),
+      ),
       verify,
     );
   } catch (error) {
@@ -483,7 +548,7 @@ async function selectionOutcome(
       kind: 'claimed',
       claim: await host.change(
         state,
-        (check) =>
+        applying(state, (check) =>
           host.registry.recommend(
             scope,
             action.selection,
@@ -492,6 +557,7 @@ async function selectionOutcome(
             request.deadline,
             check,
           ),
+        ),
         verify,
       ),
     };
@@ -514,7 +580,7 @@ async function selectionOutcome(
 
   const selection = await host.change(
     state,
-    (check) =>
+    applying(state, (check) =>
       action.kind === 'select-next'
         ? host.registry.beginSelection(scope, request.deadline, check)
         : host.registry.selection(
@@ -523,6 +589,7 @@ async function selectionOutcome(
             request.deadline,
             check,
           ),
+    ),
     verify,
   );
 

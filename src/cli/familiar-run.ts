@@ -111,15 +111,26 @@ export class FamiliarReports {
 export async function callFamiliar(
   binding: ControlBinding,
   action: FamiliarAction,
-  options: { deadline?: number; signal?: AbortSignal } = {},
+  options: {
+    deadline?: number;
+    signal?: AbortSignal;
+    validated?: () => void;
+  } = {},
 ): Promise<Exclude<ControlResult, { kind: 'error' }>> {
-  const { deadline = Date.now() + controlWindow, signal } = options;
+  const { deadline = Date.now() + controlWindow, signal, validated } = options;
 
   for (;;) {
     let outcome: ControlResult;
 
     try {
-      outcome = await callControl(binding, action, deadline, signal);
+      outcome = await callControl(
+        binding,
+        action,
+        deadline,
+        signal,
+        false,
+        validated,
+      );
     } catch (error) {
       signal?.throwIfAborted();
 

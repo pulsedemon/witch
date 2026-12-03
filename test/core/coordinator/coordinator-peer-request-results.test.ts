@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
 import { access, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,10 +19,11 @@ import { callControl } from '../../../src/persistence/control.js';
 import { NotificationSchedule } from '../../../src/persistence/notifications.js';
 import { watchTerminal } from '../../../src/ui/terminal/terminal.js';
 import { TurnGate } from '../../fixtures/agent.js';
+import { stubClaudeSideQueries } from '../../fixtures/claude-adapter.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import type { RegisterCleanup } from '../../fixtures/cleanup.js';
 import {
-  holdLedger,
+  holdLedgerUntilDeadline,
   pauseDiscovery,
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
@@ -172,6 +172,9 @@ test('control requests stay scoped while an automatic answer is in flight', asyn
   assert.equal((await stored(f, request)).answer?.message, 'Mid-turn');
   const before = await f.registry.claims();
 
+  const refusal =
+    'Answer the current peer requests without asking or pausing other sessions, changing claims or changing previews.';
+
   for (const action of [
     { kind: 'ask', claim: other.id, message: 'Back to you?' },
     { kind: 'claim', input: { reference: 'task:other', summary: 'Other' } },
@@ -185,13 +188,17 @@ test('control requests stay scoped while an automatic answer is in flight', asyn
     { kind: 'resume', pause: randomUUID() },
   ] as const) {
     const result = await callControl(binding, action);
-    assert.equal(result.kind, 'error', JSON.stringify(result));
 
-    if (result.kind === 'error')
-      assert.equal(
-        result.message,
-        'Answer the current peer requests without asking or pausing other sessions, changing claims or changing previews.',
-      );
+    assert.deepEqual(result, {
+      kind: 'error',
+      message:
+        action.kind === 'claim' ||
+        action.kind === 'release' ||
+        action.kind === 'release-references'
+          ? `${refusal} Nothing was applied, so the command can be run again once its cause is fixed.`
+          : refusal,
+      id: result.id,
+    });
 
     assert.deepEqual(await f.registry.claims(), before);
   }
@@ -386,7 +393,7 @@ test('an answer whose write runs out of time waiting for the ledger is recorded 
 
   vi.spyOn(b.coordination, 'answerPeers').mockImplementationOnce(
     async (answers) => {
-      release = await holdLedger(f.registry);
+      release = await holdLedgerUntilDeadline(f.registry, 1000);
 
       return write(answers);
     },
@@ -509,7 +516,7 @@ test('a queued answer still held by a busy ledger at close is recorded by the ne
 
   vi.spyOn(b.coordination, 'answerPeers').mockImplementationOnce(
     async (answers) => {
-      release = await holdLedger(f.registry);
+      release = await holdLedgerUntilDeadline(f.registry, 1000);
 
       return write(answers);
     },
@@ -766,18 +773,10 @@ async function nativeOwner(
               signal: options.signal,
             });
 
-          if (!options.args.includes('--no-session-persistence'))
-            return launch(options.signal);
-
-          const directory = join(cwd, 'usage');
-          mkdirSync(directory, { recursive: true });
-
-          return spawn(process.execPath, [executable, 'background'], {
-            cwd: directory,
-            stdio: 'pipe',
-            signal: options.signal,
-          });
+          return launch(options.signal);
         });
+
+  if (adapter instanceof ClaudeAdapter) stubClaudeSideQueries(adapter);
 
   const owner = await f.start('B', {}, [{ adapter, executable }]);
   const accepted = new Set<string>();

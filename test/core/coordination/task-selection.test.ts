@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { CoordinationStore } from '../../../src/persistence/coordination.js';
@@ -12,10 +13,12 @@ import {
 } from '../../../src/persistence/store.js';
 import {
   unitCoordinationFixture,
+  driveTransfer,
   git,
-  holdLedger,
   holdLedgerPast,
+  holdLedgerUntilDeadline,
   pauseDiscovery,
+  transferExpiry,
 } from '../../fixtures/coordination.js';
 import { record } from '../../fixtures/store.js';
 import { selectionTurn } from '../../fixtures/task-selection.js';
@@ -57,6 +60,7 @@ for (const failed of [false, true]) {
 
 test('failed head cleanup retries while idle and old cleanup cannot cancel a later turn', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   const f = await unitCoordinationFixture(cleanup);
 
   const a = await f.start(),
@@ -94,11 +98,9 @@ test('failed head cleanup retries while idle and old cleanup cannot cancel a lat
     /Temporary selection cleanup failure/,
   );
 
-  await until(
-    'automatic cleanup while the owner stays idle',
-    async () => (await f.registry.state()).selections.length === 1,
-  );
-
+  await vi.advanceTimersByTimeAsync(2000);
+  await a.coordination['maintaining'];
+  assert.equal((await f.registry.state()).selections.length, 1);
   assert.equal(rejected, true);
 
   const next = await callControl(second.binding, {
@@ -359,7 +361,11 @@ test('replacing a conversation releases every active alias and preserves another
   assert.equal(held.kind, 'claimed');
 
   assert.equal(
-    (await b.claim('https://github.com/acme/queue/issues/19')).kind,
+    (
+      await driveTransfer(() =>
+        b.claim('https://github.com/acme/queue/issues/19'),
+      )
+    ).kind,
     'conflict',
   );
 
@@ -401,13 +407,14 @@ test('active claims survive reconnect and restart but normal close makes them av
 
   if (first.kind !== 'claimed') assert.fail(JSON.stringify(first));
 
-  assert.equal((await b.claim()).kind, 'conflict');
+  const attempt = () => driveTransfer(b.claim);
+  assert.equal((await attempt()).kind, 'conflict');
   await a.coordinator.selectModel({ agent: 'b', id: 'b-model' });
   assert.notEqual((await a.binding()).activation, binding.activation);
   assert.deepEqual(await f.registry.claims(), [first.claim]);
   await a.coordinator.close({ restart: true });
   assert.deepEqual(await f.registry.claims(), [first.claim]);
-  assert.equal((await b.claim()).kind, 'conflict');
+  assert.equal((await attempt()).kind, 'conflict');
   const reopened = await f.start('A', { conversation: binding.conversation });
   assert.equal((await reopened.query()).ownClaim?.id, first.claim.id);
   await reopened.coordinator.close();
@@ -455,7 +462,12 @@ test('adopting a legacy claim preserves its aliases through restart without bind
   const b = await f.start('B');
   await a.coordinator.close({ restart: true });
   assert.equal(await f.store.isOpen(id), false);
-  const refused = await b.claim('https://github.com/acme/queue/issues/19');
+
+  const refused = await driveTransfer(
+    () => b.claim('https://github.com/acme/queue/issues/19'),
+    () => transferExpiry(f.registry),
+  );
+
   assert.equal(refused.kind, 'conflict');
   assert.deepEqual(await f.registry.claims(), [adopted]);
   const resumed = await f.start('A', { conversation: id });
@@ -859,22 +871,34 @@ test('a lost recommendation reply reconciles after a delayed ledger read to one 
     queued = await second.select();
 
   const recommend = CoordinationStore.prototype.recommend;
-  let committed = false;
 
-  vi.spyOn(CoordinationStore.prototype, 'recommend').mockImplementation(
-    async function (
-      this: CoordinationStore,
-      ...args: Parameters<typeof recommend>
-    ) {
-      const claim = await recommend.apply(this, args);
+  const store = CoordinationStore.prototype as unknown as {
+    lock(deadline: number): Promise<FileHandle>;
+  };
 
-      if (!committed) {
-        committed = true;
+  const lock = store.lock;
+  let failing = true;
 
-        throw new Error('Reply unavailable after commit');
-      }
+  // the recommendation's own transaction takes the next lock synchronously, so only its release fails
+  vi.spyOn(CoordinationStore.prototype, 'recommend').mockImplementationOnce(
+    function (this: CoordinationStore, ...args: Parameters<typeof recommend>) {
+      vi.spyOn(store, 'lock').mockImplementationOnce(async function (
+        this: CoordinationStore,
+        deadline: number,
+      ) {
+        const handle = await lock.call(this, deadline);
 
-      return claim;
+        return Object.assign(Object.create(handle), {
+          close: async () => {
+            await handle.close();
+            failing = false;
+
+            throw new Error('Reply unavailable after commit');
+          },
+        });
+      });
+
+      return recommend.apply(this, args);
     },
   );
 
@@ -891,6 +915,7 @@ test('a lost recommendation reply reconciles after a delayed ledger read to one 
 
   if (failed.kind !== 'error') assert.fail(JSON.stringify(failed));
 
+  assert.equal(failing, false);
   assert.equal(failed.message, 'Reply unavailable after commit');
   const state = CoordinationStore.prototype.state;
 
@@ -933,6 +958,7 @@ test('a lost recommendation reply reconciles after a delayed ledger read to one 
 for (const active of [false, true])
   test(`failed ${active ? 'active claim' : 'suggestion'} cleanup retries without removing a later recommendation`, async (t) => {
     const cleanup = orderedCleanup(t.onTestFinished);
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     const f = await unitCoordinationFixture(cleanup);
     const a = await f.start();
 
@@ -979,12 +1005,9 @@ for (const active of [false, true])
 
     assert.deepEqual(await f.registry.claims(), [previous]);
     failing = false;
-
-    await until(
-      'departed suggestion cleanup retried',
-      async () => !(await f.registry.claims()).length,
-    );
-
+    await vi.advanceTimersByTimeAsync(2000);
+    await a.coordination['maintaining'];
+    assert.deepEqual(await f.registry.claims(), []);
     await a.coordinator.selectConversation(first.binding.conversation);
 
     const later = await selectionTurn(cleanup, a),
@@ -1004,7 +1027,7 @@ test('a turn whose cleanup runs out of time ends without an error and is cleaned
   const a = await f.start();
   const turn = await selectionTurn(cleanup, a);
   await turn.select();
-  const release = await holdLedger(f.registry);
+  const release = await holdLedgerUntilDeadline(f.registry);
 
   try {
     await turn.finish();
@@ -1026,4 +1049,42 @@ test('a turn whose cleanup runs out of time ends without an error and is cleaned
   await a.coordination['maintaining'];
   assert.deepEqual((await f.registry.state()).selections, []);
   assert.equal(a.coordination['failures'].has('selection'), false);
+});
+
+test('select-next says nothing was applied only before its ticket is committed', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const f = await unitCoordinationFixture(cleanup);
+  const a = await f.start();
+  const turn = await selectionTurn(cleanup, a);
+
+  const stale = await callControl(turn.binding, {
+    kind: 'select-next',
+    turn: randomUUID(),
+  });
+
+  assert.deepEqual(stale, {
+    kind: 'error',
+    message:
+      'This selection turn is no longer current. Nothing was applied, so the command can be run again once its cause is fixed.',
+    id: stale.id,
+  });
+
+  assert.deepEqual((await f.registry.state()).selections, []);
+
+  vi.spyOn(a.coordination['control'], 'requestSnapshot').mockRejectedValueOnce(
+    new Error('Snapshot failed'),
+  );
+
+  const failed = await callControl(turn.binding, {
+    kind: 'select-next',
+    turn: turn.turn,
+  });
+
+  assert.deepEqual(failed, {
+    kind: 'error',
+    message: 'Snapshot failed',
+    id: failed.id,
+  });
+
+  assert.equal((await f.registry.state()).selections.length, 1);
 });

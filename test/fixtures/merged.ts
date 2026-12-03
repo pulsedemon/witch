@@ -11,24 +11,44 @@ export const write = async (path: string, text: string) => {
   await writeFile(path, text);
 };
 
-/** `checkout` is on `feat/x`; with `worktree`, it's a linked worktree of `launcher`, a clone that holds `main`. */
-export async function merged(
+let template: ReturnType<typeof freshMerged> | undefined;
+
+export async function merged(...overrides: Parameters<typeof freshMerged>) {
+  if (overrides.length) return freshMerged(...overrides);
+
+  const { root: source, tip } = await (template ??= freshMerged());
+  const copy = await mergedPaths();
+  await execute('/bin/cp', ['-R', `${source}/.`, copy.root]);
+
+  await Promise.all(
+    [copy.checkout, copy.other].map((checkout) =>
+      git(checkout, 'remote', 'set-url', 'origin', copy.origin),
+    ),
+  );
+
+  return { ...copy, tip };
+}
+
+async function mergedPaths() {
+  const root = await scratch('witch-merged-');
+
+  return {
+    root,
+    origin: join(root, 'origin.git'),
+    launcher: join(root, 'launcher'),
+    checkout: join(root, 'checkout'),
+    other: join(root, 'other'),
+  };
+}
+
+/** puts `checkout` on `feat/x`, linked to `launcher` on `main` when `worktree` is true. */
+export async function freshMerged(
   files: Record<string, string> = {},
   ignore: string[] = [],
   worktree = false,
-): Promise<{
-  root: string;
-  origin: string;
-  launcher: string;
-  checkout: string;
-  other: string;
-  tip: string;
-}> {
-  const root = await scratch('witch-merged-');
-  const origin = join(root, 'origin.git');
-  const launcher = join(root, 'launcher');
-  const checkout = join(root, 'checkout');
-  const other = join(root, 'other');
+) {
+  const paths = await mergedPaths();
+  const { root, origin, launcher, checkout, other } = paths;
   const main = worktree ? launcher : checkout;
   await git(root, 'init', '--bare', origin);
   await git(root, 'clone', origin, main);
@@ -56,11 +76,7 @@ export async function merged(
   await git(root, 'clone', origin, other);
 
   return {
-    root,
-    origin,
-    launcher,
-    checkout,
-    other,
+    ...paths,
     tip: await git(checkout, 'rev-parse', 'HEAD'),
   };
 }

@@ -16,6 +16,9 @@ import type { Snapshot } from '../../../src/core/snapshot.js';
 import { FixtureAgent, TurnGate } from '../../fixtures/agent.js';
 import {
   coordinationFixture,
+  driveTransfer,
+  fixedProjectScopes,
+  transferExpiry,
   unitCoordinationFixture,
   pauseDiscovery,
 } from '../../fixtures/coordination.js';
@@ -28,7 +31,8 @@ async function transfer(
 ) {
   const cleanup = orderedCleanup(t.onTestFinished);
   const ticks = pauseDiscovery(vi.spyOn);
-  const f = await createFixture(cleanup);
+  const f = await createFixture(cleanup, undefined, { nativeProcesses: false });
+  fixedProjectScopes(f, 'A', 'B');
 
   const a = await f.start(),
     b = await f.start('B');
@@ -62,7 +66,11 @@ test('an idle owner hands over its task without a model turn, and its next conte
   assert.equal(a.coordinator.snapshot.phase, 'idle');
   const [before] = await registry.claims();
   const turns = a.a.inputs.length;
-  await Promise.all([b.coordination.takeTask('task:shared'), answer()]);
+
+  await driveTransfer(() =>
+    Promise.all([b.coordination.takeTask('task:shared'), answer()]),
+  );
+
   const taker = b.coordinator.snapshot.conversation!.id;
   const owned = b.coordination.snapshot.ownClaim!;
 
@@ -87,30 +95,73 @@ test('an idle owner hands over its task without a model turn, and its next conte
 
   assert.deepEqual(
     release.kind === 'error' && release.message,
-    'Only the owning conversation can release this task.',
+    'Only the owning conversation can release this task. Nothing was applied, so the command can be run again once its cause is fixed.',
   );
 
-  const [conflict] = await Promise.all([
-    a.claim('task:shared', 'Shared work'),
-    answer('automaticTransfer', 1),
-  ]);
+  const [conflict] = await driveTransfer(() =>
+    Promise.all([
+      a.claim('task:shared', 'Shared work'),
+      answer('automaticTransfer', 1),
+    ]),
+  );
 
   assert.equal(conflict.kind, 'conflict');
 });
+
+for (const lost of [false, true])
+  test(`a claim whose transfer target is released meanwhile ${lost ? 'reports an unknown result when its withdrawal fails' : 'says nothing was applied'}`, async (t) => {
+    const { b, requested, registry } = await transfer(t);
+    const [owned] = await registry.claims();
+
+    if (lost)
+      vi.spyOn(
+        CoordinationStore.prototype,
+        'withdrawTransfer',
+      ).mockRejectedValue(new Error('Withdrawal failed'));
+
+    const result = await driveTransfer(async () => {
+      const claiming = b.claim('task:shared', 'B task');
+      await requested('automaticTransfer');
+
+      await registry.release(
+        owned!.owner,
+        owned!.id,
+        Date.now() + 5000,
+        async () => {},
+      );
+
+      return claiming;
+    });
+
+    assert.deepEqual(result, {
+      kind: 'error',
+      message: lost
+        ? 'Coordination result unknown. Query peers before doing work.'
+        : 'task:shared was released. Claim it again. Nothing was applied, so the command can be run again once its cause is fixed.',
+      id: result.id,
+    });
+
+    assert.deepEqual(await registry.claims(), []);
+  });
 
 test('a running turn, a native run, a running brew and memory recovery each refuse with their next action', async (t) => {
   const { a, b, answer, registry } = await transfer(t, coordinationFixture);
   const before = await registry.claims();
 
   const refuses = async (reason: RegExp) => {
-    const taking = b.coordination.takeTask('task:shared');
-    await answer();
+    await driveTransfer(async () => {
+      const taking = assert.rejects(
+        b.coordination.takeTask('task:shared'),
+        (error: Error) => {
+          assert.match(error.message, /still holds task:shared\. /);
+          assert.match(error.message, reason);
 
-    await assert.rejects(taking, (error: Error) => {
-      assert.match(error.message, /still holds task:shared\. /);
-      assert.match(error.message, reason);
+          return true;
+        },
+      );
 
-      return true;
+      await answer();
+      await taking;
     });
 
     assert.deepEqual(await registry.claims(), before);
@@ -154,9 +205,13 @@ test('an owner that never reads the ledger times out and leaves no request', asy
   const { b, registry } = await transfer(t);
   const before = await registry.claims();
 
-  await assert.rejects(
-    b.coordination.takeTask('task:shared', 3000),
-    /did not answer\. Restart Witch in that conversation or close it, then run \/task take again\./,
+  await driveTransfer(
+    () =>
+      assert.rejects(
+        b.coordination.takeTask('task:shared', 3000),
+        /did not answer\. Restart Witch in that conversation or close it, then run \/task take again\./,
+      ),
+    () => transferExpiry(registry, 'transfer'),
   );
 
   assert.deepEqual(await registry.claims(), before);
@@ -294,21 +349,31 @@ test('a failed handover stops showing once its request is gone', async (t) => {
     new Error('claims.json could not be written'),
   );
 
-  // watched from the start, since the request times out during the waits below
-  const unanswered = assert.rejects(
-    b.coordination.takeTask('task:shared', 3000),
-    /did not answer/,
+  let failed = false;
+
+  await driveTransfer(
+    async () => {
+      const unanswered = assert.rejects(
+        b.coordination.takeTask('task:shared', 8000),
+        /did not answer/,
+      );
+
+      await requested();
+
+      await until('the failure', () => {
+        tick();
+
+        return a.coordination.snapshot.error !== undefined;
+      });
+
+      failed = true;
+      await unanswered;
+    },
+    () =>
+      failed
+        ? transferExpiry(registry, 'transfer')
+        : Promise.resolve(undefined),
   );
-
-  await requested();
-
-  await until('the failure', () => {
-    tick();
-
-    return a.coordination.snapshot.error !== undefined;
-  });
-
-  await unanswered;
 
   await until('the cleared failure', () => {
     tick();
@@ -320,7 +385,7 @@ test('a failed handover stops showing once its request is gone', async (t) => {
 });
 
 test('a handover cut short by the owner quiescing is not shown as a failure', async (t) => {
-  const { a, b, tick, requested } = await transfer(t);
+  const { a, b, tick, requested, registry } = await transfer(t);
   const local = a.coordination['registry'];
   let cut = false;
 
@@ -332,18 +397,33 @@ test('a handover cut short by the owner quiescing is not shown as a failure', as
     throw new Error('claims.json could not be written');
   });
 
-  const taking = b.coordination.takeTask('task:shared', 3000);
-  await requested();
+  let quiesced = false;
 
-  await until('the cut handover', () => {
-    tick();
+  await driveTransfer(
+    async () => {
+      const taking = assert.rejects(
+        b.coordination.takeTask('task:shared', 8000),
+        /did not answer/,
+      );
 
-    return cut;
-  });
+      await requested();
 
-  await a.coordination.quiesce();
-  assert.equal(a.coordination.snapshot.error, undefined);
-  await assert.rejects(taking, /did not answer/);
+      await until('the cut handover', () => {
+        tick();
+
+        return cut;
+      });
+
+      await a.coordination.quiesce();
+      assert.equal(a.coordination.snapshot.error, undefined);
+      quiesced = true;
+      await taking;
+    },
+    () =>
+      quiesced
+        ? transferExpiry(registry, 'transfer')
+        : Promise.resolve(undefined),
+  );
 });
 
 test('a successful withdrawal clears a failed ledger poll', async (t) => {
@@ -376,9 +456,16 @@ test('a successful withdrawal clears a failed ledger poll', async (t) => {
     });
 
   try {
-    await assert.rejects(
-      b.coordination.takeTask('task:shared', 3000),
-      /did not answer/,
+    await driveTransfer(
+      () =>
+        assert.rejects(
+          b.coordination.takeTask('task:shared', 8000),
+          /did not answer/,
+        ),
+      () =>
+        failed
+          ? transferExpiry(registry, 'transfer')
+          : Promise.resolve(undefined),
     );
 
     assert.equal(failed, true);
@@ -394,21 +481,36 @@ test('a requester that switches conversations stops waiting and withdraws its re
   const { b, requested, registry } = await transfer(t);
   const before = await registry.claims();
   const started = Date.now();
-  const taking = b.coordination.takeTask('task:shared');
-  await requested();
-  const switching = b.coordinator.newConversation();
-  await assert.rejects(taking, /no longer current/);
-  await switching;
+
+  await driveTransfer(async () => {
+    const taking = assert.rejects(
+      b.coordination.takeTask('task:shared'),
+      /no longer current/,
+    );
+
+    await requested();
+    const switching = b.coordinator.newConversation();
+    await taking;
+    await switching;
+  });
+
   assert.ok(Date.now() - started < 5000, 'the wait ended with the switch');
   assert.deepEqual(await registry.claims(), before);
 });
 
 test('an owner that closes while a request is pending reports the release', async (t) => {
   const { a, b, requested } = await transfer(t);
-  const taking = b.coordination.takeTask('task:shared');
-  await requested();
-  await a.coordinator.close();
-  await assert.rejects(taking, /task:shared was released\. Claim it again\./);
+
+  await driveTransfer(async () => {
+    const taking = assert.rejects(
+      b.coordination.takeTask('task:shared'),
+      /task:shared was released\. Claim it again\./,
+    );
+
+    await requested();
+    await a.coordinator.close();
+    await taking;
+  });
 });
 
 test('an agent control request cannot take a task', async (t) => {
@@ -431,10 +533,12 @@ test('an agent control request cannot take a task', async (t) => {
 test('a conflict reply names /task take with the reference the agent used', async (t) => {
   const { b, answer } = await transfer(t);
 
-  const [conflict] = await Promise.all([
-    b.claim('task:Shared', 'Other work'),
-    answer('automaticTransfer'),
-  ]);
+  const [conflict] = await driveTransfer(() =>
+    Promise.all([
+      b.claim('task:Shared', 'Other work'),
+      answer('automaticTransfer'),
+    ]),
+  );
 
   assert.equal(conflict.kind, 'conflict');
 
@@ -452,8 +556,10 @@ async function automatic(
   const cleanup = orderedCleanup(t.onTestFinished);
   const ticks = pauseDiscovery(vi.spyOn);
   const f = await createFixture(cleanup);
+  fixedProjectScopes(f, 'A', 'B');
   const nativeOwner = new FixtureAgent(ids[0]!);
   const nativeRequester = new FixtureAgent(ids[1]!);
+  nativeOwner.reportProcess = nativeRequester.reportProcess = false;
 
   const owner = await f.start('A', {}, [
     { adapter: nativeOwner, executable: nativeOwner.id },
@@ -510,10 +616,12 @@ async function automatic(
   };
 
   const attempt = async () => {
-    const [result] = await Promise.all([
-      requester.claim('task:shared', 'Different requester summary'),
-      answer(),
-    ]);
+    const [result] = await driveTransfer(() =>
+      Promise.all([
+        requester.claim('task:shared', 'Different requester summary'),
+        answer(),
+      ]),
+    );
 
     return result;
   };
@@ -942,13 +1050,17 @@ for (const alias of ['task:ALIAS', 'https://github.com/acme/queue/pull/7'])
 test('an automatic request times out without granting ownership or leaving a request', async (t) => {
   const f = await automatic(t);
 
-  const result = await callControl(
-    await f.requester.binding(),
-    {
-      kind: 'claim',
-      input: { reference: 'task:shared', summary: 'Other work' },
-    },
-    Date.now() + 3000,
+  const result = await driveTransfer(
+    async () =>
+      callControl(
+        await f.requester.binding(),
+        {
+          kind: 'claim',
+          input: { reference: 'task:shared', summary: 'Other work' },
+        },
+        Date.now() + 3000,
+      ),
+    () => transferExpiry(f.registry),
   );
 
   assert.equal(result.kind, 'conflict');
@@ -1039,10 +1151,17 @@ test('unconfirmed automatic withdrawal reports an unknown result instead of a co
     new Error('Read unavailable'),
   );
 
-  const result = await callControl(
-    await f.requester.binding(),
-    { kind: 'claim', input: { reference: 'task:shared', summary: 'Other' } },
-    Date.now() + 3000,
+  const result = await driveTransfer(
+    async () =>
+      callControl(
+        await f.requester.binding(),
+        {
+          kind: 'claim',
+          input: { reference: 'task:shared', summary: 'Other' },
+        },
+        Date.now() + 3000,
+      ),
+    () => transferExpiry(f.registry),
   );
 
   assert.equal(result.kind, 'error');
@@ -1074,7 +1193,9 @@ test('a handover leaves the owner without the claim while its ledger reads run o
     });
 
   try {
-    await Promise.all([b.coordination.takeTask('task:shared'), answer()]);
+    await driveTransfer(() =>
+      Promise.all([b.coordination.takeTask('task:shared'), answer()]),
+    );
 
     assert.equal(
       (await registry.claims())[0]!.owner.conversation,

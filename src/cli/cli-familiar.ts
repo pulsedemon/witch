@@ -365,11 +365,8 @@ export async function runClaudeFamiliar(
       child!.once('close', (code, signal) => resolve({ code, signal }));
     });
 
-    /** whether Witch accepted this wrapper's and its child's pids in time for the prompt to go out. */
+    /** whether Witch accepted this wrapper's and its child's pids in time for the prompt to go out. each poll gets its own window. */
     const reportProcesses = async (pid: number): Promise<boolean> => {
-      // the mailbox request carries a wall-clock deadline for the host; the wrapper's own cutoff is elapsed time
-      const deadline = Date.now() + controlWindow;
-      const cutoff = performance.now() + controlWindow;
       const exchange = new AbortController();
       const abandon = () => exchange.abort();
       child!.once('exit', abandon);
@@ -382,30 +379,41 @@ export async function runClaudeFamiliar(
         }),
       );
 
-      // a stalled mailbox operation never reaches callControl's own deadline checks
-      let timer: NodeJS.Timeout | undefined;
+      const late = () =>
+        new Error(`Witch did not accept it within ${elapsed(controlWindow)}.`);
 
-      const expired = new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () =>
-            reject(
-              new Error(
-                `Witch did not accept it within ${elapsed(controlWindow)}.`,
-              ),
-            ),
-          controlWindow,
-        );
-      });
+      let timer: NodeJS.Timeout | undefined;
+      let cutoff: number;
+      // mailbox cleanup after a validated reply can run past the cutoff, so the reply's validation time decides
+      let validatedAt: number;
 
       try {
         for (;;) {
+          // the mailbox request carries a wall-clock deadline for the host; the wrapper's own cutoff is elapsed time
+          const deadline = Date.now() + controlWindow;
+          cutoff = performance.now() + controlWindow;
+          validatedAt = Infinity;
+
+          // a stalled mailbox operation never reaches callControl's own deadline checks
+          const expired = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(late()), controlWindow);
+          });
+
           const call = callFamiliar(
             binding,
             { kind: 'familiar-process', run, wrapper: process.pid, child: pid },
-            { deadline, signal: exchange.signal },
+            {
+              deadline,
+              signal: exchange.signal,
+              validated: () => {
+                validatedAt = performance.now();
+                clearTimeout(timer);
+              },
+            },
           );
 
           const outcome = await Promise.race([call, abandoned, expired]);
+          clearTimeout(timer);
 
           if (!outcome) return false;
 
@@ -414,7 +422,10 @@ export async function runClaudeFamiliar(
           if (outcome.kind !== 'familiar-pending')
             throw new Error(`Unexpected familiar reply: ${outcome.kind}`);
 
-          await Promise.race([delay(100), abandoned, expired]);
+          // a late pending reply must not open another window
+          if (validatedAt >= cutoff) throw late();
+
+          await Promise.race([delay(100), abandoned]);
 
           if (exchange.signal.aborted) return false;
         }
@@ -438,8 +449,8 @@ export async function runClaudeFamiliar(
 
       if (stopped || escalation || !running(child!)) return false;
 
-      // an acceptance and the deadline can land in the same turn, and the race may pick the acceptance
-      if (performance.now() >= cutoff) {
+      // a reply validated after the cutoff can cancel a timer that hasn't run yet
+      if (validatedAt >= cutoff) {
         task.failed(
           "Witch accepted the familiar's process report after its deadline.",
         );

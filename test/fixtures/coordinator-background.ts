@@ -2,13 +2,17 @@ import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { vi, type TestContext } from 'vitest';
-import type { AgentEvent } from '../../src/agents/types.js';
 import { Coordinator } from '../../src/core/coordinator.js';
 import { main } from '../../src/memory/names.js';
 import type { Workspace } from '../../src/memory/workspace.js';
 import { StateStore } from '../../src/persistence/store.js';
 import { state } from './claude-background.js';
-import { frameWriter, jsonLines, launcher } from './claude-adapter.js';
+import {
+  frameWriter,
+  jsonLines,
+  launcher,
+  stubClaudeSideQueries,
+} from './claude-adapter.js';
 import { seededMemory } from './seeded-memory.js';
 import { scratch } from './scratch.js';
 import { eventually as polled } from './within.js';
@@ -49,15 +53,22 @@ export async function idleClaude(
   const store = await StateStore.open(join(root, 'state'));
   const memory = await seededMemory(join(root, 'memory.git'));
   const source = await launcher('background');
-  const events: AgentEvent[] = [];
+  stubClaudeSideQueries(source.adapter);
+  const skills = new Set<string>();
+  const waiting = new Map<string, (received: boolean) => void>();
   const connect = source.adapter.connect.bind(source.adapter);
 
   vi.spyOn(source.adapter, 'connect').mockImplementation((options) =>
     connect({
       ...options,
       onEvent: (event) => {
-        events.push(event);
         options.onEvent(event);
+
+        if (event.type === 'skills' && event.skills[0]) {
+          const { name } = event.skills[0];
+          skills.add(name);
+          waiting.get(name)?.(true);
+        }
       },
     }),
   );
@@ -81,14 +92,7 @@ export async function idleClaude(
   await coordinator.initialize(project);
   await coordinator.selectModel({ agent: 'claude', id: 'claude-fable-5-2' });
   const initial = coordinator.send('Start the brew');
-
-  await eventually('initial native result', () =>
-    events.some(
-      (event) =>
-        event.type === 'skills' && event.skills[0]?.name === 'result-1',
-    ),
-  );
-
+  await eventually('initial native result', () => skills.has('result-1'));
   // setup or the first turn can replace a Claude that exited, so the exit check and diagnostics watch the latest one
   const child = source.children.at(-1)!;
 
@@ -97,18 +101,25 @@ export async function idleClaude(
     (name) => {
       signal.throwIfAborted();
 
-      if (
-        events.some(
-          (event) => event.type === 'skills' && event.skills[0]?.name === name,
-        )
-      )
-        return true;
+      if (skills.has(name)) return true;
 
-      // the wait fails with frameWriter's diagnostics once the child has exited without the adapter reporting its barrier
-      if (child.exitCode !== null || child.signalCode !== null)
-        throw new Error('the scripted Claude exited before its barrier');
+      const failure = () =>
+        new Error('the scripted Claude exited before its barrier');
 
-      return false;
+      if (child.exitCode !== null || child.signalCode !== null) throw failure();
+
+      const received = Promise.withResolvers<boolean>();
+      const closed = () => received.reject(failure());
+      const aborted = () => received.reject(signal.reason);
+      waiting.set(name, received.resolve);
+      child.once('close', closed);
+      signal.addEventListener('abort', aborted, { once: true });
+
+      return received.promise.finally(() => {
+        waiting.delete(name);
+        child.off('close', closed);
+        signal.removeEventListener('abort', aborted);
+      });
     },
     child,
     Infinity,

@@ -14,6 +14,7 @@ import {
 import { FixtureAgent, TurnGate } from '../../fixtures/agent.js';
 import { models, reading } from '../../fixtures/coordinator-exhaustion.js';
 import {
+  driveTransfer,
   git,
   pauseDiscovery,
   unitCoordinationFixture,
@@ -216,7 +217,8 @@ test('switch revokes old authority before native close and releases the departed
     );
 
     assert.equal(await ledger(), before);
-    assert.notEqual((await b.claim()).kind, 'claimed');
+    const contender = await driveTransfer(b.claim);
+    assert.notEqual(contender.kind, 'claimed');
   } finally {
     finish.resolve();
     await switching;

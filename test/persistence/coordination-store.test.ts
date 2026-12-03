@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { constants } from 'node:fs';
 import { access, chmod, readFile, readdir, writeFile } from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test, vi } from 'vitest';
@@ -20,6 +21,7 @@ import {
   ClaimConflict,
   CoordinationStore,
   DeadlineExpired,
+  LedgerWritten,
 } from '../../src/persistence/coordination.js';
 import type { QueuedWrite } from '../../src/persistence/coordination.js';
 import { StateStore } from '../../src/persistence/store.js';
@@ -49,6 +51,40 @@ const release = (
   givenOwner: ClaimOwner,
   id: string,
 ) => store.release(givenOwner, id, Date.now() + 5000, verify);
+
+for (const writes of [true, false])
+  test(`a lock release failure ${writes ? 'after a ledger write reports that the write landed' : 'with nothing written keeps its own error'}`, async () => {
+    const store = await CoordinationStore.open(
+      await StateStore.open(await scratch('witch-lock-release-')),
+    );
+
+    const locking = store as unknown as {
+      lock(deadline: number): Promise<FileHandle>;
+    };
+
+    const lock = locking.lock.bind(store);
+
+    vi.spyOn(locking, 'lock').mockImplementationOnce(async (deadline) => {
+      const handle = await lock(deadline);
+
+      return Object.assign(Object.create(handle), {
+        close: async () => {
+          await handle.close();
+
+          throw new Error('Close failed');
+        },
+      });
+    });
+
+    await assert.rejects(
+      writes ? claim(store) : release(store, owner, randomUUID()),
+      (error: Error) =>
+        error.message === 'Close failed' &&
+        error instanceof LedgerWritten === writes,
+    );
+
+    assert.equal((await store.claims()).length, writes ? 1 : 0);
+  });
 
 test('reference release normalizes and deduplicates selections while preserving the continuing claim and assignments', async () => {
   const store = await CoordinationStore.open(

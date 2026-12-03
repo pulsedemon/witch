@@ -3,16 +3,68 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { assignGitHubTask } from '../../../src/core/coordination/github-assignment.js';
+import * as command from '../../../src/core/repository/command.js';
 import { callControl } from '../../../src/persistence/control.js';
 import { CoordinationStore } from '../../../src/persistence/coordination.js';
-import { unitCoordinationFixture } from '../../fixtures/coordination.js';
+import {
+  fixedProjectScopes,
+  unitCoordinationFixture,
+} from '../../fixtures/coordination.js';
 import { selectionTurn } from '../../fixtures/task-selection.js';
 import { until, within } from '../../fixtures/within.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import type { RegisterCleanup } from '../../fixtures/cleanup.js';
 
-async function fixture(register: RegisterCleanup, assign = assignGitHubTask) {
-  const f = await unitCoordinationFixture(register, assign);
+async function fixture(register: RegisterCleanup) {
+  const f = await unitCoordinationFixture(register, assignGitHubTask, {
+    nativeProcesses: false,
+  });
+
+  fixedProjectScopes(f, 'A', 'B');
+  const calls: { args: string[] }[] = [];
+  let policy: { failed?: string; ignored?: string } = {};
+  const run = command.runCommand;
+
+  vi.spyOn(command, 'runCommand').mockImplementation(async (...args) => {
+    const [name, request] = args;
+
+    if (name !== 'gh') return run(...args);
+
+    calls.push({ args: request });
+    const endpoint = request[3];
+
+    if (policy.failed && policy.failed === endpoint)
+      throw new Error('assignment permission denied');
+
+    return {
+      stdout:
+        endpoint === 'user'
+          ? 'task-user\n'
+          : JSON.stringify(
+              policy.ignored === endpoint
+                ? ['existing-owner']
+                : ['existing-owner', 'task-user'],
+            ),
+    };
+  });
+
+  return {
+    ...f,
+    configure: (value: typeof policy) => {
+      policy = value;
+    },
+    calls: () => calls.slice(),
+  };
+}
+
+async function processFixture(
+  register: RegisterCleanup,
+  assign = assignGitHubTask,
+) {
+  const f = await unitCoordinationFixture(register, assign, {
+    nativeProcesses: false,
+  });
+
   const bin = join(f.root, 'bin');
   const policy = join(f.root, 'github-policy.json');
   const calls = join(f.root, 'github-calls.jsonl');
@@ -30,13 +82,10 @@ const policy = JSON.parse(fs.readFileSync(${JSON.stringify(policy)}, 'utf8'));
 fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ args, pid: process.pid }) + '\\n');
 const endpoint = args[3];
 function reply() {
-  if (policy.failed === endpoint) {
-    process.stderr.write('assignment permission denied\\n');
-    process.exitCode = 1;
-  } else if (endpoint === 'user') {
+  if (endpoint === 'user') {
     process.stdout.write('task-user\\n');
   } else {
-    process.stdout.write(JSON.stringify(policy.ignored === endpoint ? ['existing-owner'] : ['existing-owner', 'task-user']));
+    process.stdout.write(JSON.stringify(['existing-owner', 'task-user']));
   }
 }
 if (policy.hold === endpoint) {
@@ -60,7 +109,8 @@ if (policy.hold === endpoint) {
 
   return {
     ...f,
-    configure: (value: object) => writeFile(policy, JSON.stringify(value)),
+    configure: (value: { hold: string }) =>
+      writeFile(policy, JSON.stringify(value)),
     release: () => writeFile(release, ''),
     async calls(): Promise<{ args: string[]; pid: number }[]> {
       const text = (await readFile(calls, 'utf8')).trim();
@@ -87,7 +137,7 @@ const pullReference = 'github:acme/widget#77';
 
 test('a successful claim assigns its distinct GitHub references, and a conflicting claim never reaches GitHub', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
-  const f = await fixture(cleanup);
+  const f = await processFixture(cleanup);
 
   const a = await f.start(),
     b = await f.start('B');
@@ -137,7 +187,7 @@ test('a recommendation assigns only when promoted to an active claim', async (t)
   const turn = await selectionTurn(cleanup, a);
   const selection = await turn.select();
   const suggested = await turn.recommend(selection.ticket.id);
-  assert.deepEqual(await f.calls(), []);
+  assert.deepEqual(f.calls(), []);
   const promoted = await a.claim('https://github.com/acme/queue/issues/17');
 
   if (promoted.kind !== 'claimed') assert.fail(JSON.stringify(promoted));
@@ -147,7 +197,7 @@ test('a recommendation assigns only when promoted to an active claim', async (t)
   assert.equal(promoted.warning, undefined);
 
   assert.deepEqual(
-    (await f.calls()).map((call) => call.args[3]),
+    f.calls().map((call) => call.args[3]),
     ['user', 'repos/acme/queue/issues/17/assignees'],
   );
 
@@ -185,7 +235,7 @@ for (const scenario of [
     const f = await fixture(cleanup);
     const a = await f.start();
     const binding = await a.binding();
-    await f.configure(scenario.policy);
+    f.configure(scenario.policy);
     const claimed = await callControl(binding, { kind: 'claim', input });
 
     if (claimed.kind !== 'claimed') assert.fail(JSON.stringify(claimed));
@@ -196,14 +246,14 @@ for (const scenario of [
     const snapshot = await a.query();
     assert.equal(snapshot.ownClaim?.id, claimed.claim.id);
     assert.equal(snapshot.error, undefined);
-    const calls = await f.calls();
+    const calls = f.calls();
 
     assert.deepEqual(
       calls.map((call) => call.args[3]),
       scenario.policy.failed === 'user' ? ['user'] : ['user', issue, pull],
     );
 
-    await f.configure({});
+    f.configure({});
     const retried = await callControl(binding, { kind: 'claim', input });
 
     if (retried.kind !== 'claimed') assert.fail(JSON.stringify(retried));
@@ -212,7 +262,10 @@ for (const scenario of [
     assert.equal(retried.warning, undefined);
 
     assert.deepEqual(
-      (await f.calls()).slice(calls.length).map((call) => call.args[3]),
+      f
+        .calls()
+        .slice(calls.length)
+        .map((call) => call.args[3]),
       scenario.retry,
     );
 
@@ -230,7 +283,7 @@ test('a refreshed claim calls GitHub only for references it has not confirmed', 
   if (claimed.kind !== 'claimed') assert.fail(JSON.stringify(claimed));
 
   assert.deepEqual(claimed.claim.assigned, [issueReference, pullReference]);
-  const calls = await f.calls();
+  const calls = f.calls();
   assert.equal(calls.length, 3);
 
   const refreshed = await callControl(binding, {
@@ -243,7 +296,7 @@ test('a refreshed claim calls GitHub only for references it has not confirmed', 
   assert.equal(refreshed.claim.id, claimed.claim.id);
   assert.equal(refreshed.claim.summary, 'Refreshed summary');
   assert.equal(refreshed.warning, undefined);
-  assert.deepEqual(await f.calls(), calls);
+  assert.deepEqual(f.calls(), calls);
   assert.deepEqual(await f.registry.claims(), [refreshed.claim]);
 
   const extended = await callControl(binding, {
@@ -260,7 +313,10 @@ test('a refreshed claim calls GitHub only for references it has not confirmed', 
   assert.equal(extended.warning, undefined);
 
   assert.deepEqual(
-    (await f.calls()).slice(calls.length).map((call) => call.args[3]),
+    f
+      .calls()
+      .slice(calls.length)
+      .map((call) => call.args[3]),
     ['user', 'repos/acme/widget/issues/88/assignees'],
   );
 
@@ -294,7 +350,7 @@ test('a confirmed assignment the ledger cannot record warns and keeps the claim,
 
   assert.equal(claimed.claim.assigned, undefined);
   assert.deepEqual(await f.registry.claims(), [claimed.claim]);
-  const calls = await f.calls();
+  const calls = f.calls();
   assert.equal(calls.length, 3);
   const retried = await callControl(binding, { kind: 'claim', input });
 
@@ -303,7 +359,10 @@ test('a confirmed assignment the ledger cannot record warns and keeps the claim,
   assert.equal(retried.warning, undefined);
 
   assert.deepEqual(
-    (await f.calls()).slice(calls.length).map((call) => call.args[3]),
+    f
+      .calls()
+      .slice(calls.length)
+      .map((call) => call.args[3]),
     ['user', issue, pull],
   );
 
@@ -318,7 +377,7 @@ for (const [name, endpoint, expected] of [
   test(`${name} timeout returns a warning with ownership intact`, async (t) => {
     const cleanup = orderedCleanup(t.onTestFinished);
 
-    const f = await fixture(cleanup, (references, cwd, deadline) =>
+    const f = await processFixture(cleanup, (references, cwd, deadline) =>
       assignGitHubTask(references, cwd, Math.min(deadline, Date.now() + 2000)),
     );
 
@@ -367,7 +426,7 @@ for (const [name, endpoint, expected] of [
 
 test('a pending GitHub assignment leaves the shared ledger available and drains before close releases its claim', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
-  const f = await fixture(cleanup);
+  const f = await processFixture(cleanup);
 
   const a = await f.start(),
     b = await f.start('B');
@@ -413,7 +472,7 @@ test('a pending GitHub assignment leaves the shared ledger available and drains 
 
 test('an expired assignment starts no command and a stalled GitHub command is reaped at its deadline', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
-  const f = await fixture(cleanup);
+  const f = await processFixture(cleanup);
 
   assert.deepEqual(
     await assignGitHubTask([issueReference], f.root, Date.now() - 1),

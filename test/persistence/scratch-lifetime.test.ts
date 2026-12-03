@@ -65,11 +65,16 @@ async function runFixture(parent: string, mode = 'restart', ...args: string[]) {
     );
 }
 
+/** `bounded` caps the holder's startup and exit at 5 s each; without it the test timeout does. */
 async function holdFixture(
   t: TestContext,
   parent: string,
   mode: 'hold' | 'hold-unowned' | 'restart-gap' = 'hold',
+  bounded = true,
 ) {
+  const wait = <T>(promise: Promise<T>, what: string) =>
+    bounded ? within(promise, 5000, what) : promise;
+
   const child = spawn(
     process.execPath,
     ['--import', loader, fixture, mode, parent, bootA],
@@ -92,11 +97,17 @@ async function holdFixture(
 
   t.onTestFinished(close);
 
-  const [directory] = (await within(
+  // the holder's 30 s watchdog closes it, so a holder that never locks fails here instead of leaving the wait pending
+  const locked = Promise.race([
     once(output, 'line'),
-    5000,
-    'scratch lock',
-  )) as [string];
+    ended.then(([code, signal]) => {
+      throw new Error(
+        `scratch holder exited (${code ?? signal}) before locking`,
+      );
+    }),
+  ]);
+
+  const [directory] = (await wait(locked, 'scratch lock')) as [string];
 
   return {
     directory,
@@ -104,7 +115,7 @@ async function holdFixture(
     async release() {
       try {
         child.stdin.end('release');
-        const [code] = await within(ended, 5000, 'scratch holder exit');
+        const [code] = await wait(ended, 'scratch holder exit');
         assert.equal(code, 0);
       } finally {
         await close();
@@ -127,7 +138,14 @@ test('fresh scratch waits for a competing sweep and records its owner', async (t
         const directory = String(args[0]);
 
         if (dirname(directory) === parent) {
-          holder = await holdFixture(t, directory, 'hold-unowned');
+          holder = await holdFixture(t, directory, 'hold-unowned', false).catch(
+            (error: unknown) => {
+              created.reject(error);
+
+              throw error;
+            },
+          );
+
           created.resolve(directory);
         }
 
@@ -138,7 +156,8 @@ test('fresh scratch waits for a competing sweep and records its owner', async (t
     syncBuiltinESMExports();
     opening = ScratchSpace.open(parent, firstBoot);
     const isSettled = settled(opening);
-    const directory = await within(created.promise, 5000, 'competing sweep');
+    // starting the holder's node child is what a loaded machine stretches, so only the test timeout bounds it
+    const directory = await created.promise;
     await delay(150);
 
     if (isSettled()) await opening;
