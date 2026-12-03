@@ -935,3 +935,36 @@ test('a peer joining during a check repair reaches it as a policy steer', async 
   s.x.a.gate = undefined;
   await s.idle();
 });
+
+test('a prompt queued during a check repair stays queued when a compaction ends after the repair replied', async (t) => {
+  const s = await setup(t);
+  const gate = new TurnGate();
+  s.x.a.gate = gate;
+  s.observe(failing(s));
+  await within(gate.entered, 5000, 'check repair');
+  s.x.a.refuseSteer = true;
+  await s.c.send('refused while preparing');
+  s.x.a.refuseSteer = false;
+  s.x.a.replied = true;
+  const native = s.x.a.sessions.at(-1)!;
+
+  native.session.compactDuringTurn = async () => ({
+    status: 'completed',
+    text: '',
+  });
+
+  // a finished compaction wakes delivery, which steers queued prompts into a replied user turn
+  const compact = s.c.compact();
+  native.options.onEvent({ type: 'compacted' });
+  assert.equal(await within(compact, 5000, 'busy compact'), true);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(s.x.a.steers, []);
+  assert.deepEqual(s.c.snapshot.queue, ['refused while preparing']);
+  s.x.a.replied = false;
+  gate.open();
+  s.x.a.gate = undefined;
+
+  await until('queued prompt ran', () =>
+    s.x.a.inputs.some(({ prompt }) => prompt === 'refused while preparing'),
+  );
+});
