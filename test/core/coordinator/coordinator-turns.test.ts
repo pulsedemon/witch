@@ -1150,6 +1150,52 @@ test('a failed handoff continuation leaves what was queued during the switch for
   }
 });
 
+test("a switch continuation clears a self-started run's pending completion until it ends", async () => {
+  const { coordinator, a, b } = await unitFixture();
+  const gate = new TurnGate();
+
+  const run = (agent: FixtureAgent) => {
+    const { options } = agent.sessions.at(-1)!;
+    options.onEvent({ type: 'running', running: true });
+    options.onEvent({ type: 'running', running: false, run: 'completed' });
+  };
+
+  try {
+    a.interruptNext = true;
+    await coordinator.send('Start');
+    run(a);
+
+    await until(
+      'completion after the save',
+      () =>
+        !!coordinator.snapshot.completedRun &&
+        coordinator.snapshot.phase === 'idle',
+    );
+
+    b.gate = gate;
+    const switching = coordinator.selectModel({ agent: 'b', id: 'b-model' });
+    await within(gate.entered, 2000, 'the continuation');
+    assert.equal(coordinator.snapshot.completedRun, undefined);
+    gate.open();
+    await switching;
+
+    await until(
+      'idle after the switch',
+      () => coordinator.snapshot.phase === 'idle',
+    );
+
+    run(b);
+
+    await until(
+      'a later completion',
+      () => !!coordinator.snapshot.completedRun,
+    );
+  } finally {
+    gate.open();
+    await coordinator.close();
+  }
+});
+
 test('a prompt sent just before a switch stays queued for its conversation, so the switch is refused', async () => {
   const { coordinator, a } = await unitFixture();
 

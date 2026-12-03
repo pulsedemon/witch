@@ -290,16 +290,13 @@ export class TurnRunner {
 
   async perform(
     prompt: string,
-    kind: TurnKind,
-    options?: TurnOptions,
-    read?: MemoryScope,
+    kind: Exclude<TurnKind, 'answer'>,
+    options: TurnOptions,
   ): Promise<TurnResult> {
-    if (kind === 'answer') return this.performTurn(prompt, kind, options, read);
-
     this.admit();
 
     try {
-      return await this.performTurn(prompt, kind, options, read);
+      return await this.performTurn(prompt, kind, options);
     } finally {
       this.openTurns--;
     }
