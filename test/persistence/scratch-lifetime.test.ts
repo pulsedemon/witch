@@ -97,9 +97,17 @@ async function holdFixture(
 
   t.onTestFinished(close);
 
-  const [directory] = (await wait(once(output, 'line'), 'scratch lock')) as [
-    string,
-  ];
+  // the holder's 30 s watchdog closes it, so a holder that never locks fails here instead of leaving the wait pending
+  const locked = Promise.race([
+    once(output, 'line'),
+    ended.then(([code, signal]) => {
+      throw new Error(
+        `scratch holder exited (${code ?? signal}) before locking`,
+      );
+    }),
+  ]);
+
+  const [directory] = (await wait(locked, 'scratch lock')) as [string];
 
   return {
     directory,
@@ -130,7 +138,14 @@ test('fresh scratch waits for a competing sweep and records its owner', async (t
         const directory = String(args[0]);
 
         if (dirname(directory) === parent) {
-          holder = await holdFixture(t, directory, 'hold-unowned', false);
+          holder = await holdFixture(t, directory, 'hold-unowned', false).catch(
+            (error: unknown) => {
+              created.reject(error);
+
+              throw error;
+            },
+          );
+
           created.resolve(directory);
         }
 
