@@ -22,6 +22,7 @@ import {
   checkTaskRelease,
   conversationSummarySchema,
   sessionList,
+  taskReference,
   unregisteredList,
   type ClaimOwner,
   type CoordinationAction,
@@ -336,8 +337,23 @@ async function releaseOutcome(
 
       return { kind: 'released' };
     }),
-    async () => {
+    async (ledger) => {
       host.admit(request);
+
+      // running familiars and brews keep an owner while the claim keeps a reference
+      if (action.kind === 'release-references') {
+        const released = action.references.map((value) =>
+          taskReference(value, owner.project),
+        );
+
+        if (
+          ledger.claims
+            .find((entry) => entry.id === action.claim)
+            ?.references.some((value) => !released.includes(value))
+        )
+          return;
+      }
+
       checkTaskRelease(host.state(), human);
     },
   );
