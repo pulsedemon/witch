@@ -9,7 +9,7 @@
     "machine": "synthetic remote-control hostname and installation identity"
   },
   "codex": {
-    "version": "0.162.1",
+    "version": "0.172.0",
     "model": "gpt-6.1-sol",
     "scenarios": {
       "basic": {
@@ -25,7 +25,19 @@
               "-c",
               "approvals_reviewer=\"user\"",
               "-c",
-              "sandbox_mode=\"read-only\""
+              "sandbox_mode=\"read-only\"",
+              "-c",
+              "features.apps=false",
+              "-c",
+              "features.plugins=false",
+              "-c",
+              "features.skill_mcp_dependency_install=false",
+              "-c",
+              "features.hooks=false",
+              "-c",
+              "notify=[]",
+              "-c",
+              "mcp_servers={}"
             ]
           },
           {
@@ -38,19 +50,54 @@
               "-c",
               "approvals_reviewer=\"user\"",
               "-c",
-              "sandbox_mode=\"read-only\""
+              "sandbox_mode=\"read-only\"",
+              "-c",
+              "features.apps=false",
+              "-c",
+              "features.plugins=false",
+              "-c",
+              "features.skill_mcp_dependency_install=false",
+              "-c",
+              "features.hooks=false",
+              "-c",
+              "notify=[]",
+              "-c",
+              "mcp_servers={}"
             ]
           }
-        ]
+        ],
+        "capturedOn": "2026-12-03"
       },
       "control": {
         "files": ["control-0.jsonl"],
         "launches": [
           {
             "command": "codex",
-            "args": ["app-server", "--stdio"]
+            "args": [
+              "app-server",
+              "--stdio",
+              "-c",
+              "approval_policy=\"on-request\"",
+              "-c",
+              "approvals_reviewer=\"user\"",
+              "-c",
+              "sandbox_mode=\"read-only\"",
+              "-c",
+              "features.apps=false",
+              "-c",
+              "features.plugins=false",
+              "-c",
+              "features.skill_mcp_dependency_install=false",
+              "-c",
+              "features.hooks=false",
+              "-c",
+              "notify=[]",
+              "-c",
+              "mcp_servers={}"
+            ]
           }
-        ]
+        ],
+        "capturedOn": "2026-12-03"
       },
       "background": {
         "files": ["background-0.jsonl"],
@@ -81,7 +128,7 @@
             ]
           }
         ],
-        "capturedOn": "2026-11-23"
+        "capturedOn": "2026-12-03"
       },
       "spell": {
         "files": ["spell-0.jsonl"],
@@ -96,10 +143,23 @@
               "-c",
               "approvals_reviewer=\"user\"",
               "-c",
-              "sandbox_mode=\"read-only\""
+              "sandbox_mode=\"read-only\"",
+              "-c",
+              "features.apps=false",
+              "-c",
+              "features.plugins=false",
+              "-c",
+              "features.skill_mcp_dependency_install=false",
+              "-c",
+              "features.hooks=false",
+              "-c",
+              "notify=[]",
+              "-c",
+              "mcp_servers={}"
             ]
           }
-        ]
+        ],
+        "capturedOn": "2026-12-03"
       }
     }
   },

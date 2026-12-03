@@ -315,14 +315,11 @@ class CodexSession implements AgentSession {
 
   async initialize(): Promise<void> {
     await initializeRpc(this.rpc);
+    const { cwd, effort, memoryDirectories, model } = this.options;
 
     const answer =
       this.options.answer &&
-      (await answerConfiguration(
-        this.rpc,
-        this.options.cwd,
-        this.options.answer,
-      ));
+      (await answerConfiguration(this.rpc, cwd, this.options.answer));
 
     const isolated = !answer && this.options.withoutMcp;
 
@@ -331,16 +328,13 @@ class CodexSession implements AgentSession {
       : undefined;
 
     const base = {
-      cwd: this.options.cwd,
+      cwd,
       // an omitted selection restores the thread's saved workspace roots
-      runtimeWorkspaceRoots: [
-        ...new Set([this.options.cwd, ...this.options.memoryDirectories]),
-      ],
+      runtimeWorkspaceRoots: [...new Set([cwd, ...memoryDirectories])],
       // in the thread's config, so app-server's own children stay unmarked
       config: {
         ...answer?.config,
-        ...(isolated &&
-          withoutMcp(await readConfig(this.rpc, this.options.cwd))),
+        ...(isolated && withoutMcp(await readConfig(this.rpc, cwd))),
         ...review?.config,
         ...Object.fromEntries(
           Object.entries(this.options.mark?.environment ?? {}).map(
@@ -362,10 +356,12 @@ class CodexSession implements AgentSession {
       ...review,
       ...(answer && this.options.resume ? { excludeTurns: true } : {}),
       ...base,
-      model: this.options.model,
+      model,
       config: {
         ...base.config,
-        ...this.automaticCompaction?.configuration(this.options.model),
+        ...this.automaticCompaction?.configuration(model),
+        ...(!this.options.resume &&
+          effort && { model_reasoning_effort: effort }),
       },
       ...(this.options.resume ? { threadId: this.options.resume } : {}),
     };
