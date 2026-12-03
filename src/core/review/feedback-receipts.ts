@@ -492,10 +492,9 @@ export async function reconcileReviews(
               ...links
                 .filter((link) => !optional(link))
                 .map(({ id, version }) => [id, version] as const),
-              ...entry.threads.map(
-                (id) =>
-                  [id, links.find((link) => link.id === id)?.version] as const,
-              ),
+              ...entry.threads
+                .filter((id) => !links.some((link) => link.id === id))
+                .map((id) => [id, undefined] as const),
             ]
           : [...threads.map(({ id }) => id), ...entry.threads].map(
               (id) => [id, admitted.get(id)] as const,

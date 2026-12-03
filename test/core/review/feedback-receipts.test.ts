@@ -1169,6 +1169,10 @@ test.each([
   { case: 'its thread needs authorization', retry: false },
   { case: 'its thread failed a step', retry: true },
   { case: 'only an exempt resolved link needs authorization', retry: true },
+  {
+    case: 'only an exempt resolved link it lists needs authorization',
+    retry: true,
+  },
   { case: 'a thread entry claiming covered follows it', retry: true },
 ])(
   'a covered summary gets retry $retry when $case',
@@ -1190,8 +1194,10 @@ test.each([
             ]
           : [f.covered, f.blocked(true)];
 
-    if (name === 'only an exempt resolved link needs authorization')
-      f.held('thread-2');
+    if (name.startsWith('only an exempt resolved link')) f.held('thread-2');
+
+    if (name === 'only an exempt resolved link it lists needs authorization')
+      f.covered.threads.push('thread-2');
 
     // the thread's earlier receipt is stale once its own entry settles
     if (name === 'a thread entry claiming covered follows it')
