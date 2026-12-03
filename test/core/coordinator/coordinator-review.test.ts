@@ -145,13 +145,29 @@ test('reviewers read the brief and targets Witch wrote, and get report paths out
   assert.ok(targets.length);
   assert.ok(targets.every((text) => text === `${target.join('\n')}\n`));
 
-  for (const { reportFile, command } of h.rounds.flatMap(
-    ({ reviewers }) => reviewers,
-  )) {
-    assert.ok(relative(tmp, reportFile).startsWith(`..${sep}`), reportFile);
-    assert.ok(command.includes(`--report-file ${quote(reportFile)}`), command);
-    const brief = /< '([^']+)'$/.exec(command)![1]!;
-    assert.ok(relative(tmp, brief).startsWith(`..${sep}`), brief);
+  for (const { reviewers } of h.rounds) {
+    // the harness reads the first reviewer's brief, so every reviewer must name that file
+    const briefs = reviewers.map(
+      ({ command }) => /< '([^']+)'$/.exec(command)![1]!,
+    );
+
+    assert.ok(briefs.length > 1);
+
+    assert.ok(
+      briefs.every((brief) => brief === briefs[0]),
+      briefs.join('\n'),
+    );
+
+    assert.ok(relative(tmp, briefs[0]!).startsWith(`..${sep}`), briefs[0]);
+
+    for (const { reportFile, command } of reviewers) {
+      assert.ok(relative(tmp, reportFile).startsWith(`..${sep}`), reportFile);
+
+      assert.ok(
+        command.includes(`--report-file ${quote(reportFile)}`),
+        command,
+      );
+    }
   }
 });
 
