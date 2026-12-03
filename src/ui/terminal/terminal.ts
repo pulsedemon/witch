@@ -75,8 +75,12 @@ function runSettled(snapshot: Snapshot): boolean {
 
 interface DesktopAlert {
   reason: () => string | undefined;
+  /** the latest run completion that joined it; an earlier one can't hold once a later run cleared its completion. */
+  joined?: () => string | undefined;
   timer?: ReturnType<typeof setTimeout>;
 }
+
+const valid = (alert: DesktopAlert) => alert.reason() ?? alert.joined?.();
 
 /** cancellation writes nothing, so a failed stdout cannot force a second shutdown. */
 export function watchTerminal(
@@ -124,9 +128,7 @@ export function watchTerminal(
     if (disabled) return;
 
     if (desktop) {
-      const earlier = desktop.reason;
-
-      if (join) desktop.reason = () => earlier() ?? reason();
+      if (join) desktop.joined = reason;
 
       return;
     }
@@ -140,7 +142,7 @@ export function watchTerminal(
           () => {
             if (stopped || desktop !== alert) return undefined;
 
-            const current = alert.reason();
+            const current = valid(alert);
 
             return current === undefined ? undefined : message(current);
           },
@@ -207,7 +209,7 @@ export function watchTerminal(
       return;
     }
 
-    if (desktop && desktop.reason() === undefined) cancelDesktop();
+    if (desktop && valid(desktop) === undefined) cancelDesktop();
 
     const conversation = snapshot.conversation;
 
@@ -301,7 +303,7 @@ export function watchTerminal(
     } else if (!pendingRun) {
       const owner = conversationId;
 
-      // once scheduled it rides through a peer answer, but other work cancels it
+      // once scheduled it cancels as a turn's does, riding through a peer answer, and when a familiar or brew starts
       const current = () => {
         const latest = coordinator.snapshot;
 
@@ -309,7 +311,6 @@ export function watchTerminal(
           latest.conversation?.id === owner &&
           latest.completedRun === run &&
           settled(latest) &&
-          !latest.automatic &&
           !taskActivity(latest).running
         );
       };

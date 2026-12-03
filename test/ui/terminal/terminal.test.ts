@@ -772,7 +772,6 @@ for (const invalid of [
 
 for (const invalid of [
   { nativeRunning: true, completedRun: undefined },
-  { automatic: true },
   { backgroundCommands: [brew] },
   { queue: ['next'] },
   { conversation: record('other', '/elsewhere') },
@@ -794,10 +793,12 @@ test('a scheduled run completion rides a peer answer, but other work during its 
   f.coordinator.publish({ completedRun: 'ran' });
   await next();
   assert.equal(f.attempts.length, 1);
+  // a peer answer runs as automatic work, published before the answer itself
+  f.coordinator.publish({ automatic: true });
   f.coordinator.publish({ phase: 'running', answering: true });
   await f.finish(0);
   assert.deepEqual(f.notices(), ['Turn complete: First task']);
-  f.coordinator.publish({ phase: 'idle', answering: false });
+  f.coordinator.publish({ phase: 'idle', answering: false, automatic: false });
   f.coordinator.publish({ completedRun: 'again' });
   await next();
   assert.equal(f.attempts.length, 2);
