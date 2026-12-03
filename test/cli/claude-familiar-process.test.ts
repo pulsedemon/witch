@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { test } from 'vitest';
 import type { FamiliarAction } from '../../src/agents/familiar-report.js';
 import type { ControlOutcome } from '../../src/persistence/control.js';
+import { controlWindow } from '../../src/persistence/control-window.js';
 import { claudeFamiliar } from '../fixtures/claude-familiar.js';
 import { until, within } from '../fixtures/within.js';
 
@@ -77,6 +78,35 @@ test('a Claude wrapper reports its own and its native child’s pids and sends t
     await f.close();
   }
 });
+
+test(
+  'a process report Witch keeps answering pending for longer than one control window still sends the prompt once accepted',
+  {
+    timeout: controlWindow + 30_000,
+  },
+  async () => {
+    let first: number | undefined;
+
+    const f = await claudeFamiliar(
+      'success',
+      offering(() => {
+        first ??= performance.now();
+
+        return performance.now() - first < controlWindow + 1000
+          ? { kind: 'familiar-pending' }
+          : { kind: 'familiar-updated' };
+      }),
+    );
+
+    try {
+      assert.equal(await f.closed, 0);
+      assert.equal(f.updates().at(-1)?.progress.status, 'completed');
+      assert.ok(await promptSent(f.root));
+    } finally {
+      await f.close();
+    }
+  },
+);
 
 test('a refused process report fails the familiar, stops its native child and never sends the prompt', async () => {
   const f = await claudeFamiliar(
