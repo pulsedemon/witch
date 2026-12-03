@@ -409,7 +409,7 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     rule,
-    /request --sit-out <runtime> on either of two grounds\. The runtime has a matching completed report on the current draft from a route it was given since the last edit\. Or all its reviewers returned matching completed reports without blockers in the immediately preceding round while another runtime reported blockers\. Only the second ground accepts a report on an earlier draft\./,
+    /except for a required return round, add --sit-out <runtime> for every runtime that meets either of the following grounds and for no others\. The runtime has a matching completed report on the current draft from a route it was given since the last edit\. Or all its reviewers returned matching completed reports without blockers in the immediately preceding round while another runtime reported blockers\. Only the second ground accepts a report on an earlier draft\./,
   );
 
   assert.match(
@@ -424,7 +424,7 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     rule,
-    /every route of your latest routing has a matching completed report for the exact draft you will present or carry out, each runtime that routing reports as sitting out qualifies on one of the two grounds above, and every earlier failure in the latest round was a confirmed usage refusal on a route superseded by that routing/,
+    /The review is complete when no required return round remains, every route of your latest routing has a matching completed report for the exact draft you will present or carry out, each runtime that routing reports as sitting out qualifies on one of the two grounds above, and every earlier failure in the latest round was a confirmed usage refusal on a route superseded by that routing/,
   );
 
   assert.match(
