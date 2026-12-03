@@ -32,7 +32,7 @@ export class InputQueue<T> implements AsyncIterable<T> {
     });
   }
 
-  /** waits for consumer processing of all inputs queued before this call. */
+  /** waits until each input queued before this call has been processed by the consumer or withdrawn. */
   flush(): Promise<void> {
     return this.flushed;
   }

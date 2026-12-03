@@ -15,6 +15,8 @@ import type { Cast, SessionOptions, Subagent } from '../types.js';
 export class ClaudeProjection {
   private currentMessage = '';
   private readonly subagents = new Map<string, Subagent>();
+  /** the subagents still running, kept beside the rows so a settlement needn't scan every finished one. */
+  private readonly running = new Set<string>();
   private readonly pendingCasts = new Map<string, string>();
   private readonly workflows = new Set<string>();
   /** the task ids the last live set listed. a foreground familiar is never listed, so only a task listed before can end by leaving it. */
@@ -75,10 +77,7 @@ export class ClaudeProjection {
   }
 
   get holding(): boolean {
-    return (
-      this.workflows.size > 0 ||
-      [...this.subagents.values()].some(({ status }) => status === 'running')
-    );
+    return this.workflows.size > 0 || this.running.size > 0;
   }
 
   receive(message: SDKMessage): void {
@@ -319,6 +318,10 @@ export class ClaudeProjection {
 
   private subagent(subagent: Subagent): void {
     this.subagents.set(subagent.id, subagent);
+
+    if (subagent.status === 'running') this.running.add(subagent.id);
+    else this.running.delete(subagent.id);
+
     this.options.onEvent({ type: 'subagent', subagent });
   }
 

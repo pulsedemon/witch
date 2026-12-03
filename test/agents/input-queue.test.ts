@@ -139,8 +139,8 @@ test('withdrawing the newest input leaves flush waiting for earlier input', asyn
 test('a withdrawal whose match throws leaves the queue and its flush as they were', async () => {
   const queue = new InputQueue<number>();
   queue.push(1);
-  const flushed = settled(queue.flush());
   queue.push(2);
+  const flushed = settled(queue.flush());
 
   assert.throws(() =>
     queue.withdraw((value) => {
@@ -150,16 +150,31 @@ test('a withdrawal whose match throws leaves the queue and its flush as they wer
     }),
   );
 
-  await setImmediate();
-  assert.equal(flushed(), false);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
   const consumed: number[] = [];
 
   const reader = (async () => {
-    for await (const value of queue) consumed.push(value);
+    for await (const value of queue) {
+      consumed.push(value);
+
+      if (value !== 2) continue;
+
+      entered.resolve();
+      await release.promise;
+    }
   })();
 
-  await within(queue.flush(), 1000, 'flush');
-  queue.close();
-  await reader;
-  assert.deepEqual(consumed, [1, 2]);
+  try {
+    await entered.promise;
+    await setImmediate();
+    assert.deepEqual(consumed, [1, 2]);
+    assert.equal(flushed(), false, 'flush waits for the second input');
+    release.resolve();
+    await within(queue.flush(), 1000, 'flush');
+  } finally {
+    release.resolve();
+    queue.close();
+    await reader;
+  }
 });

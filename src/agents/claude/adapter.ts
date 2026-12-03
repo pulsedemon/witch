@@ -176,7 +176,7 @@ class ClaudeSession implements AgentSession {
   info: SessionInfo;
   usage: Usage = {};
   closed = false;
-  private readonly input = new InputQueue<SDKUserMessage>();
+  private readonly input = new InputQueue<SDKUserMessage & { uuid: string }>();
   private readonly query: Query;
   private readonly usageReader: ClaudeUsage;
   private readonly reading: Promise<void>;
@@ -206,9 +206,7 @@ class ClaudeSession implements AgentSession {
   /** a native run that started with no turn open, until it idles or a turn opens. */
   private noTurnRun?: { succeeded: boolean; failed: boolean };
   private readonly runInputs = new RunInputs((uuids) =>
-    this.input
-      .withdraw(({ uuid }) => uuid !== undefined && uuids.has(uuid))
-      .map(({ uuid }) => uuid!),
+    this.input.withdraw(({ uuid }) => uuids.has(uuid)).map(({ uuid }) => uuid),
   );
   private nativeRunning = false;
   private compaction?: ClaudeCompaction;

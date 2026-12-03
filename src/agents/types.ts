@@ -465,8 +465,8 @@ export interface AgentSession {
    * cancelled, discarded or refused it before starting it, or Witch withdrew it before the agent took it. an input the
    * agent has only queued stays unresolved across an idle. while any input without `contextOnly` is unresolved and no
    * turn is open, a usage rejection in the run confirms exhaustion whatever the previous turn was, and the
-   * confirmation withdraws inputs the agent hasn't taken; a rejection's result that names an input answers it with
-   * `exhausted`.
+   * confirmation withdraws inputs the agent hasn't taken; the failed result that confirms the rejection answers each
+   * input it names with `exhausted`.
    */
   steerRun?(
     prompt: string,

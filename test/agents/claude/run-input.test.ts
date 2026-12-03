@@ -667,24 +667,25 @@ test('a listener added after the last workflow ended hears nothing until another
   const f = await running();
   let calls = 0;
 
-  const workflow = {
+  const workflow = (id: string) => ({
     type: 'system',
     subtype: 'task_started',
-    task_id: 'earlier',
-    description: 'earlier',
+    task_id: id,
+    description: id,
     task_type: 'local_workflow',
-  };
+  });
+
+  const done = (id: string) => ({
+    type: 'system',
+    subtype: 'task_notification',
+    task_id: id,
+    status: 'completed',
+    output_file: '',
+    summary: 'done',
+  });
 
   try {
-    await f.emit(workflow, {
-      type: 'system',
-      subtype: 'task_notification',
-      task_id: 'earlier',
-      status: 'completed',
-      output_file: '',
-      summary: 'done',
-    });
-
+    await f.emit(workflow('earlier'), done('earlier'));
     f.session.onBackgroundSettled!(() => calls++);
 
     // Claude Code follows a task notification with a registry update
@@ -695,6 +696,10 @@ test('a listener added after the last workflow ended hears nothing until another
     });
 
     assert.equal(calls, 0);
+    await f.emit(workflow('later'));
+    assert.equal(calls, 0);
+    await f.emit(done('later'));
+    assert.equal(calls, 1);
   } finally {
     await f.session.close();
   }
