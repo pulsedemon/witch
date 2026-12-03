@@ -336,6 +336,19 @@ function idleStatus(phase: Phase, background: boolean): string {
 
 /** named tasks belong to a project; GitHub issue and pr routes share one number. */
 export function taskReference(reference: string, project: string): string {
+  const found = claimReference(reference, project);
+
+  if (found === undefined)
+    throw new Error('Use a full GitHub issue or pr URL, or task:<name>.');
+
+  return found;
+}
+
+/** `taskReference`'s form of `reference`, or nothing for one a claim can't hold, such as a pull request on another GitHub host. */
+export function claimReference(
+  reference: string,
+  project: string,
+): string | undefined {
   const value = reference.trim();
 
   if (value.startsWith('task:')) {
@@ -366,7 +379,7 @@ export function taskReference(reference: string, project: string): string {
     }
   }
 
-  throw new Error('Use a full GitHub issue or pr URL, or task:<name>.');
+  return undefined;
 }
 
 export function referenceLabel(reference: string, project: string): string {

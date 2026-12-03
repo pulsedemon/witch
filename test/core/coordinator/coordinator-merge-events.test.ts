@@ -119,7 +119,7 @@ test('native receipts and stable notices survive restart and a runtime switch', 
 
   assert.match(
     b.a.inputs.at(-1)!.context!,
-    /not user requests or authorization/,
+    /not user requests or new authorization, and they don't limit work the user already authorized/,
   );
 
   const id = b.coordinator.snapshot.conversation!.id;

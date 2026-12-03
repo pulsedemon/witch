@@ -1,0 +1,337 @@
+import assert from 'node:assert/strict';
+import { test, type TestContext } from 'vitest';
+import { watchConflicts } from '../../../src/core/repository/pr-repair.js';
+import type { Repository } from '../../../src/core/repository/repository.js';
+import { callControl } from '../../../src/persistence/control.js';
+import { TurnGate } from '../../fixtures/agent.js';
+import { until, within } from '../../fixtures/within.js';
+import { repositoryRead } from '../../fixtures/repository.js';
+import { head, setup } from '../../fixtures/pr-repair.js';
+
+const prefix = 'Witch started this turn because your claimed pull request';
+const closed = 'https://github.com/o/r/issues/8';
+const other = 'https://github.com/o/r/issues/9';
+
+/** a session claiming pull request #7 with `aliases`, whose closing-issue reads answer `closes` and are counted. */
+async function merging(
+  t: TestContext,
+  aliases: string[],
+  closes: () => Promise<string[]> = async () => [closed],
+) {
+  const s = await setup(t);
+  const reads: string[] = [];
+
+  s.c.merges.setRead((url) => {
+    reads.push(url);
+
+    return closes();
+  });
+
+  const claim = async (references: string[]) => {
+    const result = await callControl(await s.x.binding(), {
+      kind: 'claim',
+      input: {
+        reference: s.pullRequest().url,
+        summary: 'merge task',
+        aliases: references,
+      },
+    });
+
+    assert.equal(result.kind, 'claimed', JSON.stringify(result));
+  };
+
+  if (aliases.length) await claim(aliases);
+
+  const { project } = await s.c.memory.scopePaths(s.cwd);
+
+  /** the checkout's read once its pull request merged, which publishes the merge to this session. */
+  const merged = (url = s.pullRequest().url): Repository =>
+    repositoryRead({
+      commit: head(1),
+      pullRequest: {
+        ...s.pullRequest({
+          url,
+          state: 'MERGED',
+          mergedAt: '2026-12-03T00:00:00Z',
+        }),
+        mergeable: undefined,
+        checks: undefined,
+      },
+      pullRequestProject: project,
+    });
+
+  const deliver = async (url?: string) => {
+    s.x.coordination.updateRepository(merged(url));
+
+    await until('merge delivered', () =>
+      s.x.coordination.events
+        .mergeEvents(s.c.snapshot.conversation!.id)
+        .some(
+          ({ pullRequest }) => pullRequest.url === (url ?? s.pullRequest().url),
+        ),
+    );
+  };
+
+  const turns = () =>
+    s.x.a.inputs.filter(({ prompt }) => prompt.startsWith(prefix));
+
+  return { ...s, reads, claim, deliver, turns };
+}
+
+test('a merge of a claimed pull request starts one turn while the claim holds other work', async (t) => {
+  const s = await merging(t, [closed, other]);
+  await s.deliver();
+  await until('merge turn', () => s.turns().length === 1);
+  await s.idle();
+  const [turn] = s.turns();
+  assert.equal(turn!.author, 'witch');
+
+  assert.match(
+    turn!.prompt,
+    /pull request https:\/\/github\.com\/o\/r\/pull\/7 merged feat\/x into main/,
+  );
+
+  assert.match(turn!.prompt, /Don't merge pull requests/);
+
+  assert.match(
+    turn!.context!,
+    /they don't limit work the user already authorized/,
+  );
+
+  assert.doesNotMatch(turn!.context!, /authorization to change your task/);
+
+  assert.ok(
+    s.c.snapshot.items.some(
+      ({ text }) => text === 'Continuing after #7 merged.',
+    ),
+  );
+
+  const [event] = s.x.coordination.events.mergeEvents(
+    s.c.snapshot.conversation!.id,
+  );
+
+  assert.deepEqual((await s.record()).mergeTurns, [event!.id]);
+  await s.deliver();
+  await s.c.send('more work');
+  await s.idle();
+  assert.equal(s.turns().length, 1, 'a repeated delivery');
+  assert.deepEqual(s.reads, [s.pullRequest().url]);
+});
+
+test('a merge leaving only the issues it closes starts no turn and is read once, until the claim gains other work', async (t) => {
+  const s = await merging(t, [closed]);
+  await s.deliver();
+  await until('closing-issue read', () => s.reads.length === 1);
+  await s.c.send('work');
+  await s.idle();
+  assert.equal(s.turns().length, 0);
+  assert.equal(s.reads.length, 1);
+  await s.claim([other]);
+  await until('merge turn', () => s.turns().length === 1);
+  assert.equal(s.reads.length, 1);
+});
+
+test('a merge of an unclaimed pull request, or one on another GitHub host, starts no turn', async (t) => {
+  const s = await merging(t, []);
+
+  const released = await callControl(await s.x.binding(), {
+    kind: 'release',
+    claim: s.x.coordination.snapshot.ownClaim!.id,
+  });
+
+  assert.equal(released.kind, 'released');
+  await s.x.claim(other, 'other work');
+  await s.deliver();
+  await s.deliver('https://github.example/o/r/pull/7');
+  await s.c.send('work');
+  await s.idle();
+  assert.equal(s.turns().length, 0);
+  assert.deepEqual(s.reads, []);
+});
+
+test('a repair ignores a failed pull request on another GitHub host', async (t) => {
+  const s = await merging(t, []);
+  const url = 'https://github.example/o/r/pull/7';
+
+  s.observe(
+    s.read({
+      url,
+      mergeable: 'MERGEABLE',
+      checks: 'failing',
+      failed: [{ name: 'verify' }],
+    }),
+  );
+
+  assert.equal(s.c.repair.ready(), false);
+  await s.c.send('work');
+  await s.idle();
+  assert.equal(s.repairs().length, 0);
+});
+
+test('a merge turn waits for the running and queued user turns', async (t) => {
+  const s = await merging(t, [other]);
+  const gate = new TurnGate();
+  s.x.a.gate = gate;
+  const first = s.c.send('long user turn');
+  await within(gate.entered, 5000, 'user turn');
+  // a refused steer leaves the prompt queued for a turn of its own
+  s.x.a.refuseSteer = true;
+  await s.c.send('queued user turn');
+  await s.deliver();
+  gate.open();
+  s.x.a.gate = undefined;
+  await first;
+  s.x.a.refuseSteer = false;
+  await until('merge turn', () => s.turns().length === 1);
+
+  assert.deepEqual(
+    s.x.a.inputs.map(({ prompt }) =>
+      prompt.startsWith(prefix) ? 'merge' : prompt,
+    ),
+    ['long user turn', 'queued user turn', 'merge'],
+  );
+});
+
+test('a prompt sent during a merge turn queues for a turn of its own', async (t) => {
+  const s = await merging(t, [other]);
+  const gate = new TurnGate();
+  s.x.a.gate = gate;
+  await s.deliver();
+  await within(gate.entered, 5000, 'merge turn');
+  await s.c.send('sent during the merge turn');
+  assert.deepEqual(s.c.snapshot.queue, ['sent during the merge turn']);
+  assert.deepEqual(s.x.a.steers, []);
+  gate.open();
+  s.x.a.gate = undefined;
+
+  await until('queued prompt ran', () =>
+    s.x.a.inputs.some(({ prompt }) => prompt === 'sent during the merge turn'),
+  );
+
+  assert.equal(s.turns().length, 1);
+});
+
+test('a stop holds a ready merge turn until the next prompt', async (t) => {
+  const s = await merging(t, [other]);
+  const gate = new TurnGate();
+  s.x.a.gate = gate;
+  const running = s.c.send('stopped user turn');
+  await within(gate.entered, 5000, 'user turn');
+  await s.deliver();
+  await until('closing-issue read', () => s.reads.length === 1);
+  await s.c.interrupt();
+  gate.open();
+  s.x.a.gate = undefined;
+  await running;
+  await s.idle();
+  assert.equal(s.c.merges.ready(), true);
+  assert.equal(s.turns().length, 0);
+  await s.c.send('next prompt');
+  await until('merge turn', () => s.turns().length === 1);
+});
+
+test('a failed closing-issue read declines the merge with a notice until the next prompt', async (t) => {
+  let fail = true;
+
+  const s = await merging(t, [other], async () => {
+    if (fail) throw new Error('gh is unavailable');
+
+    return [];
+  });
+
+  await s.deliver();
+
+  await until('decline notice', () =>
+    s
+      .notices()
+      .includes(
+        "Witch didn't continue the work after #7 merged, since it couldn't read the issues #7 closes: gh is unavailable",
+      ),
+  );
+
+  await s.idle();
+  assert.equal(s.reads.length, 1);
+  assert.equal(s.turns().length, 0);
+  fail = false;
+  await s.c.send('retry');
+  await until('merge turn', () => s.turns().length === 1);
+  assert.equal(s.reads.length, 2);
+});
+
+test('a merge that became ready behind a question runs once the question is declined', async (t) => {
+  const s = await merging(t, [other]);
+  await s.c.send('open the session');
+  await s.idle();
+
+  s.x.a.sessions.at(-1)!.options.onEvent({
+    type: 'request',
+    request: {
+      id: 'question',
+      kind: 'question',
+      title: 'Choose target',
+      detail: '',
+      questions: [{ id: 'target', title: 'Which target?', options: ['A'] }],
+      replyAsPrompt: true,
+    },
+  });
+
+  const listeners = new Set<() => void>();
+
+  const stop = watchConflicts(
+    {
+      snapshot: undefined,
+      subscribe: (listener) => {
+        listeners.add(listener);
+
+        return () => listeners.delete(listener);
+      },
+      refreshPullRequest: () => {},
+      pullRequestReadAt: 0,
+      readPullRequest: async () => {},
+    },
+    s.c,
+  );
+
+  t.onTestFinished(stop);
+  await s.deliver();
+  await until('merge ready', () => s.c.merges.ready());
+  assert.equal(s.turns().length, 0);
+  await s.c.respond('question', { decision: 'decline' });
+  await until('merge turn', () => s.turns().length === 1);
+});
+
+test('a stop on the automatic flag keeps a merge turn from starting until the next prompt', async (t) => {
+  const s = await merging(t, [other]);
+  let stopped = false;
+
+  s.c.subscribe(() => {
+    if (s.c.snapshot.automatic && !stopped) {
+      stopped = true;
+      void s.c.interrupt();
+    }
+  });
+
+  await s.deliver();
+  await until('the stop', () => stopped);
+  await s.idle();
+  assert.equal(s.turns().length, 0);
+  assert.deepEqual((await s.record()).mergeTurns ?? [], []);
+  await s.c.send('next prompt');
+  await until('merge turn', () => s.turns().length === 1);
+});
+
+test("a closing-issue read that fails after a conversation switch leaves the new conversation's transcript alone", async (t) => {
+  const pending = Promise.withResolvers<string[]>();
+  const s = await merging(t, [other], () => pending.promise);
+  await s.deliver();
+  await until('closing-issue read', () => s.reads.length === 1);
+  await s.c.newConversation('a');
+  pending.reject(new Error('gh is unavailable'));
+  await pending.promise.catch(() => {});
+  await s.c.send('work');
+  await s.idle();
+
+  assert.ok(
+    !s.notices().some((text) => text.startsWith("Witch didn't continue")),
+  );
+});

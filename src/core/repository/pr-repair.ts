@@ -1,6 +1,6 @@
 import { errorMessage } from '../../errors.js';
 import type { TurnResult } from '../../agents/types.js';
-import { taskReference } from '../coordination/coordination-state.js';
+import { claimReference } from '../coordination/coordination-state.js';
 import type { SessionCoordination } from '../coordination/coordination.js';
 import type { Coordinator } from '../coordinator.js';
 import type { Conflict, Repository, RepositoryWatch } from './repository.js';
@@ -133,14 +133,18 @@ export class PullRequestRepair {
 
     const claim = coordination.snapshot.ownClaim;
 
+    const reference = claimReference(
+      current.url,
+      coordination.reviews.owner.project,
+    );
+
     if (
       current.state !== 'OPEN' ||
       repository.branch !== current.branch ||
       !claim ||
       claim.suggestion ||
-      !claim.references.includes(
-        taskReference(current.url, coordination.reviews.owner.project),
-      )
+      reference === undefined ||
+      !claim.references.includes(reference)
     )
       return;
 
@@ -338,7 +342,13 @@ export function watchConflicts(
   >,
   coordinator: Pick<
     Coordinator,
-    'snapshot' | 'subscribe' | 'notice' | 'conflict' | 'coordination' | 'repair'
+    | 'snapshot'
+    | 'subscribe'
+    | 'notice'
+    | 'conflict'
+    | 'coordination'
+    | 'repair'
+    | 'merges'
   >,
 ): () => void {
   let conflict: Conflict | undefined;
@@ -359,6 +369,8 @@ export function watchConflicts(
 
     coordinator.conflict = conflict;
     coordinator.repair.observe(status);
+    // a merge held behind a question or other work has no poll of its own to wake it once that clears
+    coordinator.merges.observe();
     const { conversation, items } = coordinator.snapshot;
 
     if (!conversation) return;

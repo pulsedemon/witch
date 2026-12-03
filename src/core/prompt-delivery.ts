@@ -5,6 +5,7 @@ import type { Compaction } from './compaction.js';
 import type { SessionCoordination } from './coordination/coordination.js';
 import type { ConversationPauses } from './coordination/conversation-pauses.js';
 import type { FeedbackController } from './review/feedback-controller.js';
+import type { MergeContinuation } from './repository/merge-continuation.js';
 import type { PullRequestRepair } from './repository/pr-repair.js';
 import { shellCommand, skillCall, ranCommand } from './prompts.js';
 import {
@@ -89,6 +90,7 @@ export class PromptDelivery {
     private readonly pauses: ConversationPauses,
     private readonly feedback: FeedbackController,
     private readonly repair: PullRequestRepair,
+    private readonly merges: MergeContinuation,
     private readonly coordination?: SessionCoordination,
   ) {}
 
@@ -235,6 +237,7 @@ export class PromptDelivery {
     this.relinquished = false;
     this.feedback.resume();
     this.repair.resume();
+    this.merges.resume();
     // counted before the pause releases, so the automatic work its release wakes can't run ahead of this prompt
     this.admissions++;
     this.pauses.resumeForPrompt();
@@ -414,7 +417,7 @@ export class PromptDelivery {
       this.host.snapshot().phase === 'running' &&
       !this.host.snapshot().answering &&
       !this.host.snapshot().reviewing &&
-      !this.turns.repairing &&
+      !this.turns.unsteerable &&
       !this.runtimes.continuing &&
       !this.runtimes.backgroundPending &&
       !this.host.cancelled() &&
@@ -450,7 +453,10 @@ export class PromptDelivery {
       !this.runtimes.backgroundPending &&
       !(
         this.automaticReady() &&
-        (this.answerReady() || this.repair.ready() || this.feedback.ready())
+        (this.answerReady() ||
+          this.repair.ready() ||
+          this.feedback.ready() ||
+          this.merges.ready())
       )
     )
       return;
@@ -475,8 +481,8 @@ export class PromptDelivery {
 
     const draining = (this.draining = Promise.withResolvers<void>());
     this.runtimes.beginStep();
-    // an admission that didn't run isn't retried in this drain until its candidate changes. repairs need no entry:
-    // one that doesn't run either recorded its key or found its candidate changed
+    // an admission that didn't run isn't retried in this drain until its candidate changes. repairs and merges need no
+    // entry: one that doesn't run either recorded its key or found its candidate changed
     const tried = new Set<string>();
 
     try {
@@ -522,7 +528,9 @@ export class PromptDelivery {
           else if (!tried.has('feedback') && this.feedback.ready()) {
             tried.add('feedback');
             ran = await this.runAutomatic(() => this.feedback.run());
-          } else return;
+          } else if (this.merges.ready())
+            ran = await this.runAutomatic(() => this.merges.run());
+          else return;
 
           if (ran) {
             if (this.host.halted()) return;
@@ -594,8 +602,12 @@ export class PromptDelivery {
       this.draining = undefined;
       draining.resolve();
 
-      // a repair that became ready while this drain ran had its wake dropped
-      if (this.repair.ready() || this.runtimes.backgroundPending)
+      // a repair or merge that became ready while this drain ran had its wake dropped
+      if (
+        this.repair.ready() ||
+        this.merges.ready() ||
+        this.runtimes.backgroundPending
+      )
         this.drainAfter();
     }
   }

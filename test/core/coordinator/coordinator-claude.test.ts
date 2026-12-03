@@ -36,6 +36,23 @@ async function claudeCoordinator(mode: string) {
   return { ...launched, coordinator, memory };
 }
 
+/** `send` can return before the prompt launches, while the interrupted native run still reports running. */
+async function finishedTurn(
+  coordinator: Coordinator,
+  send: () => Promise<void>,
+) {
+  const before = coordinator.snapshot.completedTurn;
+  await send();
+
+  await until(
+    'the turn to finish',
+    () =>
+      coordinator.snapshot.completedTurn !== undefined &&
+      coordinator.snapshot.completedTurn !== before &&
+      coordinator.snapshot.phase === 'idle',
+  );
+}
+
 test('a prompt Claude Code never read before an interrupt runs next, ahead of the steer behind it', async () => {
   const { coordinator, cwd, children } =
     await claudeCoordinator('hold-initial');
@@ -378,7 +395,11 @@ test('an unread shell result survives reconnect as context without rerunning its
     assert.equal(args.length, 1);
     assert.equal(await content(cwd), original);
     assert.equal(await readFile(join(cwd, 'executions'), 'utf8'), 'once\n');
-    await coordinator.send('What did the command print?');
+
+    await finishedTurn(coordinator, () =>
+      coordinator.send('What did the command print?'),
+    );
+
     assert.equal(args.length, 2);
     assert.ok(args[1]!.includes(`--resume=${native}`));
     const received = (await content(cwd)) as string;
@@ -411,7 +432,7 @@ test('an unread shell result survives reconnect as context without rerunning its
       3,
     );
 
-    await coordinator.send('again');
+    await finishedTurn(coordinator, () => coordinator.send('again'));
     assert.equal(((await content(cwd)) as string).includes(record), false);
     assert.equal(await readFile(join(cwd, 'executions'), 'utf8'), 'once\n');
   } finally {

@@ -42,6 +42,7 @@ import {
   sessionWorking,
   witchWorking,
 } from './coordination/coordination-state.js';
+import { MergeContinuation } from './repository/merge-continuation.js';
 import { runMergeCleanup } from './repository/merged.js';
 import type { CleanupResult, MergeCleanup } from './repository/merged.js';
 import { PentacleActivity } from './pentacle-activity.js';
@@ -157,6 +158,17 @@ export class Coordinator {
     changed: () => this.delivery.drainAfter(),
     run: (repair, refused) => this.turns.repairPullRequest(repair, refused),
     interrupt: () => this.stopCurrent(),
+  });
+  readonly merges = new MergeContinuation({
+    record: () => this.record,
+    coordination: () => this.coordination,
+    ready: () => this.delivery.automaticReady() && !this.snapshot.queue.length,
+    queued: () => !!this.snapshot.queue.length,
+    notice: (text) => {
+      if (!this.closed && this.record) this.notice(text);
+    },
+    changed: () => this.delivery.drainAfter(),
+    run: (merge) => this.turns.continueAfterMerge(merge),
   });
   private readonly runtimes = new RuntimeSwitch({
     conversation: () => this.current(),
@@ -329,6 +341,7 @@ export class Coordinator {
       this.pauses,
       this.feedback,
       this.repair,
+      this.merges,
       coordination,
     );
 
@@ -348,6 +361,7 @@ export class Coordinator {
       this.pauses.apply();
       this.feedback.checkBinding();
       this.repair.checkBinding();
+      this.merges.observe();
 
       if (!this.snapshot.queue.length) this.delivery.drainAfter();
     });
@@ -467,6 +481,7 @@ export class Coordinator {
       this.delivery.automaticHeld = false;
       this.feedback.activate();
       this.repair.resume();
+      this.merges.resume();
       this.workspace = workspace;
 
       if (!this.record.handoff?.activated) delete this.record.handoff;
