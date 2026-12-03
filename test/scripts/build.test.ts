@@ -6,8 +6,10 @@ import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { test } from 'vitest';
+import { runCommand } from '../../src/core/repository/command.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
+import { eventually, exists } from '../fixtures/within.js';
 
 const execute = promisify(execFile);
 
@@ -20,6 +22,8 @@ const compiled = dirname(await compiledCli());
 const buildTimeout = { timeout: 180_000 };
 /** for cases that stop at Babel: one emitted file stands in for the full compile, so staging still has contents to clean up */
 const stubCompile = `if (process.argv[1]?.endsWith('/typescript/bin/tsc')) { const { writeFileSync } = await import('node:fs'); writeFileSync(process.argv[process.argv.indexOf('--outDir') + 1] + '/cli.js', ''); process.exit(0); }`;
+/** holds the staging-to-output rename, the second of the two, until a SIGTERM arrives; markers go to `BUILD_HOLD_MARKS` */
+const holdSecondRename = `if (process.argv[1]?.endsWith('/scripts/build.mjs')) { const fsp = (await import('node:fs/promises')).default; const { writeFileSync } = await import('node:fs'); const marks = process.env.BUILD_HOLD_MARKS; const rename = fsp.rename; fsp.rename = async (from, to) => { if (!from.endsWith('.retired') && !to.endsWith('.retired')) { const alive = setInterval(() => {}, 1000); const term = new Promise((resolve) => process.once('SIGTERM', resolve)); writeFileSync(marks + '/held', ''); await term; clearInterval(alive); writeFileSync(marks + '/terminated', ''); } return rename(from, to); }; (await import('node:module')).syncBuiltinESMExports(); }`;
 
 function build(output: string, beforeBabel?: string) {
   const args = [script, output];
@@ -82,6 +86,58 @@ test(
     );
 
     assert.deepEqual(await snapshot(output), before);
+
+    const { stdout } = await execute(process.execPath, [
+      join(output, 'cli.js'),
+      '--help',
+    ]);
+
+    assert.match(stdout, /^Usage: witch\b/);
+  },
+);
+
+test(
+  'a build stopped with SIGTERM between its two renames still publishes the complete new build',
+  buildTimeout,
+  async ({ signal }) => {
+    const { root, output } = await previousBuild();
+    const expected = await snapshot(output);
+    await writeFile(join(output, 'stale.js'), '// removed source file\n');
+    await symlink(join(repository, 'node_modules'), join(root, 'node_modules'));
+    await symlink(join(repository, 'package.json'), join(root, 'package.json'));
+    const marks = await scratch('witch-build-marks-');
+    const held = join(marks, 'held');
+    const terminated = join(marks, 'terminated');
+    const controller = new AbortController();
+
+    const run = runCommand(process.execPath, [script, output], {
+      cwd: repository,
+      timeout: buildTimeout.timeout,
+      signal: controller.signal,
+      killSignal: 'SIGTERM',
+      env: {
+        ...process.env,
+        BUILD_HOLD_MARKS: marks,
+        NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=data:text/javascript,${encodeURIComponent(holdSecondRename)}`,
+      },
+    });
+
+    run.catch(() => {});
+
+    await eventually(signal, 'the build to reach its second rename', () =>
+      exists(held),
+    );
+
+    controller.abort();
+    await assert.rejects(run, { name: 'AbortError' });
+    assert.equal(await exists(terminated), true);
+    assert.deepEqual(await snapshot(output), expected);
+
+    assert.deepEqual((await readdir(root)).sort(), [
+      'dist',
+      'node_modules',
+      'package.json',
+    ]);
 
     const { stdout } = await execute(process.execPath, [
       join(output, 'cli.js'),

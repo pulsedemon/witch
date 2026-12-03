@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
-import type { ExecFileException, ExecFileOptions } from 'node:child_process';
+import type { ExecFileException } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
@@ -17,7 +17,7 @@ const execute = promisify(execFile);
 export async function runCommand(
   command: string,
   args: string[],
-  options: Parameters<Run>[2] & Pick<ExecFileOptions, 'env' | 'killSignal'>,
+  options: Parameters<Run>[2],
 ): ReturnType<Run> {
   if (options.signal)
     return cancellable(command, args, options.signal, options);
@@ -74,14 +74,16 @@ async function cancellable(
     child.stderr.destroy();
   };
 
+  const stopSignal = options.killSignal ?? 'SIGKILL';
+
   const interrupt = () => {
     stopped = true;
-    signalOwned('SIGKILL');
+    signalOwned(stopSignal);
     release();
   };
 
-  /** kills again while stopped, since a member can fork during the kill. */
-  const probe = () => signalOwned(stopped ? 'SIGKILL' : 0);
+  /** signals again while stopped, since a member can fork during the stop. */
+  const probe = () => signalOwned(stopped ? stopSignal : 0);
 
   for (const name of ['stdout', 'stderr'] as const) {
     let size = 0;
@@ -157,7 +159,9 @@ async function cancellable(
       });
 
       if (stopped) {
-        const deadline = Date.now() + 3000;
+        // a catchable stop lets members finish what they deferred, so it waits for them; a stop deadline still releases the caller
+        const deadline =
+          stopSignal === 'SIGKILL' ? Date.now() + 3000 : Infinity;
 
         // the watch can forget the group during any of these waits
         const members = async () =>

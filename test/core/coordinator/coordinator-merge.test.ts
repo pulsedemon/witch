@@ -897,8 +897,8 @@ if (action === 'reconcile') {
   setTimeout(() => process.exit(1), 10_000);
   return;
 }
-process.on('SIGTERM', () => {});
-// publish readiness only after both processes can ignore SIGTERM
+// readiness follows ignoring SIGTERM, except in the build stand-in, since the refresh stops a build with SIGTERM alone
+${stage === 'build' ? '' : "process.on('SIGTERM', () => {});"}
 if (action === 'child')
   writeFileSync(${JSON.stringify(ready)}, JSON.stringify([process.ppid, process.pid]));
 else
