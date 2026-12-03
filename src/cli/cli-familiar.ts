@@ -25,7 +25,11 @@ import {
 import type { PlanReview } from './plan-review.js';
 import { interruptibleRead } from '../core/review/review-files.js';
 import { controlWindow } from '../persistence/control-window.js';
-import type { ControlBinding } from '../persistence/control.js';
+import {
+  ControlTimeoutError,
+  ControlWithdrawn,
+  type ControlBinding,
+} from '../persistence/control.js';
 import { elapsed } from '../ui/status/elapsed.js';
 
 /**
@@ -432,8 +436,13 @@ export async function runClaudeFamiliar(
       } catch (error) {
         if (exchange.signal.aborted) return false;
 
+        // under load the mailbox deadline can beat the window timer; both mean the window lapsed
+        const lapsed =
+          error instanceof ControlTimeoutError &&
+          !(error instanceof ControlWithdrawn);
+
         task.failed(
-          `Witch did not accept the familiar's process report: ${errorMessage(error)}`,
+          `Witch did not accept the familiar's process report: ${errorMessage(lapsed ? late() : error)}`,
         );
 
         terminate('SIGTERM');
