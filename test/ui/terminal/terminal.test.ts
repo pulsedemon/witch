@@ -421,6 +421,16 @@ test('completion baselines existing turns and notifies once with the current cla
   assert.ok(!body.includes('\ufffd'));
 });
 
+test("completion baselines an existing self-started run's completion", async (t) => {
+  const { coordinator, notices, stop } = fixture({ completedRun: 'old' });
+  t.onTestFinished(stop);
+  await next();
+  assert.deepEqual(notices(), []);
+  coordinator.publish({ completedRun: 'new' });
+  await next();
+  assert.deepEqual(notices(), ['Turn complete: First task']);
+});
+
 test('the idle gap before a queued turn cannot announce its predecessor', async (t) => {
   const { coordinator, notices, stop } = fixture({ phase: 'running' });
   t.onTestFinished(stop);
@@ -517,6 +527,7 @@ for (const [hold, release] of [
   ],
   [{ backgroundCommands: [brew] }, { backgroundCommands: [] }],
   [{ automatic: true }, { automatic: false }],
+  [{ queue: ['next'] }, { queue: [] }],
 ] satisfies [Partial<Snapshot>, Partial<Snapshot>][])
   test(`a self-started run's completion waits out ${JSON.stringify(hold)} and then notifies once`, async (t) => {
     const { coordinator, notices, stop } = fixture();

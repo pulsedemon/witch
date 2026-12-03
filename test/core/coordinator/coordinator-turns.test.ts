@@ -4,6 +4,7 @@ import { describe, test } from 'vitest';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Coordinator } from '../../../src/core/coordinator.js';
 import type { DisplayItem } from '../../../src/core/state.js';
+import type { Snapshot } from '../../../src/core/snapshot.js';
 import {
   ConversationStore,
   StateStore,
@@ -1173,6 +1174,13 @@ test("a switch continuation clears a self-started run's pending completion until
     );
 
     b.gate = gate;
+
+    // the source summary clears the first completion itself, so one arriving before the destination connects shows the continuation clears its own
+    b.beforeConnect = async () =>
+      (
+        coordinator as unknown as { publish(update: Partial<Snapshot>): void }
+      ).publish({ completedRun: 'before the continuation' });
+
     const switching = coordinator.selectModel({ agent: 'b', id: 'b-model' });
     await within(gate.entered, 2000, 'the continuation');
     assert.equal(coordinator.snapshot.completedRun, undefined);

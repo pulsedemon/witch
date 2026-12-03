@@ -106,7 +106,20 @@ test('a successful run Claude Code starts on its own announces its completion un
 
   assert.equal(f.coordinator.snapshot.completedRun, undefined);
   await f.run();
-  await f.emit(failed, state('idle'));
+
+  // the brew ends first, so only the failure keeps this run from announcing
+  await f.emit(
+    {
+      type: 'system',
+      subtype: 'task_notification',
+      task_id: 'brew',
+      status: 'completed',
+      output_file: '',
+      summary: 'Background command "Brew" completed (exit code 0)',
+    },
+    failed,
+    state('idle'),
+  );
 
   await f.eventually(
     'failed run idle',
