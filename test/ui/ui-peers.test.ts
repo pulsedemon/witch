@@ -284,7 +284,16 @@ test('the narrow peers page stays live and read-only during work and describes r
 
 test('a real peer updates its summary and keeps its reservation across an origin change until closing', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
+  const ticks = pauseDiscovery(vi.spyOn);
   const { root, start, registry } = await unitCoordinationFixture(cleanup);
+
+  /** runs every session's discovery tick on each poll instead of waiting for its 2 s interval. */
+  const discovered = (what: string, predicate: () => boolean) =>
+    until(what, () => {
+      for (const tick of ticks) tick();
+
+      return predicate();
+    });
 
   const a = await start(),
     b = await start('B');
@@ -300,12 +309,19 @@ test('a real peer updates its summary and keeps its reservation across an origin
   );
 
   try {
-    await until('real sidebar', () => ui.text().includes('Owner task'));
+    await discovered('real sidebar', () => ui.text().includes('Owner task'));
     assert.ok(!sidebar(ui.text()).join('\n').includes(' | C'));
     enter(ui, '/peers');
-    await until('open page', () => ui.text().includes('Repository sessions'));
+
+    await discovered('open page', () =>
+      ui.text().includes('Repository sessions'),
+    );
+
     await a.claim('task:original', 'Updated live task');
-    await until('live summary', () => ui.text().includes('Updated live task'));
+
+    await discovered('live summary', () =>
+      ui.text().includes('Updated live task'),
+    );
 
     await git(
       '-C',
@@ -318,7 +334,7 @@ test('a real peer updates its summary and keeps its reservation across an origin
 
     assert.equal((await a.claim('task:different')).kind, 'error');
 
-    await until(
+    await discovered(
       'outside owner',
       () =>
         ui.text().includes('owner outside project') &&
@@ -328,13 +344,13 @@ test('a real peer updates its summary and keeps its reservation across an origin
     assert.equal((await b.query()).reservations[0]!.claim.id, owned.id);
     ui.resize(100);
 
-    await until(
+    await discovered(
       'narrow same claim',
       () => !ui.text().includes('SESSIONS') && ui.text().includes(owned.id),
     );
 
     await a.coordinator.close();
-    await until('claim removed live', () => !ui.text().includes(owned.id));
+    await discovered('claim removed live', () => !ui.text().includes(owned.id));
     assert.ok(!ui.text().includes('Updated live task'));
     assert.equal((await b.claim('task:original')).kind, 'claimed');
   } finally {

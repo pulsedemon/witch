@@ -43,9 +43,20 @@ jobs:
           mkdir "$RUNNER_TEMP/cores"
           sudo sysctl --write "kernel.core_pattern=$RUNNER_TEMP/cores/%p.%E"
       - run: pnpm install --frozen-lockfile
+      # vitest starts the files that took longest last time first, so the slowest ones don't run alone at the end
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: node_modules/.vite/vitest
+          key: vitest-durations-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}
+          restore-keys: vitest-durations-${{ runner.os }}-${{ runner.arch }}-
       - run: |
           ulimit -c unlimited
           pnpm check
+      - if: github.event_name == 'push'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: node_modules/.vite/vitest
+          key: vitest-durations-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}
       - name: Report crashed processes
         if: ${{ !cancelled() }}
         run: |
