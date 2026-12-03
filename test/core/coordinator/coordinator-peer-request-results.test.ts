@@ -187,10 +187,13 @@ test('control requests stay scoped while an automatic answer is in flight', asyn
     const result = await callControl(binding, action);
     assert.equal(result.kind, 'error', JSON.stringify(result));
 
+    // claim and release refusals also say nothing was applied
     if (result.kind === 'error')
-      assert.equal(
+      assert.ok(
+        result.message.startsWith(
+          'Answer the current peer requests without asking or pausing other sessions, changing claims or changing previews.',
+        ),
         result.message,
-        'Answer the current peer requests without asking or pausing other sessions, changing claims or changing previews.',
       );
 
     assert.deepEqual(await f.registry.claims(), before);

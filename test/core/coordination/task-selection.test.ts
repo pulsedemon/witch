@@ -891,7 +891,7 @@ test('a lost recommendation reply reconciles after a delayed ledger read to one 
 
   if (failed.kind !== 'error') assert.fail(JSON.stringify(failed));
 
-  assert.equal(failed.message, 'Reply unavailable after commit');
+  assert.match(failed.message, /^Reply unavailable after commit\b/);
   const state = CoordinationStore.prototype.state;
 
   vi.spyOn(CoordinationStore.prototype, 'state').mockImplementationOnce(
@@ -1026,4 +1026,42 @@ test('a turn whose cleanup runs out of time ends without an error and is cleaned
   await a.coordination['maintaining'];
   assert.deepEqual((await f.registry.state()).selections, []);
   assert.equal(a.coordination['failures'].has('selection'), false);
+});
+
+test('select-next says nothing was applied only before its ticket is committed', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const f = await unitCoordinationFixture(cleanup);
+  const a = await f.start();
+  const turn = await selectionTurn(cleanup, a);
+
+  const stale = await callControl(turn.binding, {
+    kind: 'select-next',
+    turn: randomUUID(),
+  });
+
+  assert.deepEqual(stale, {
+    kind: 'error',
+    message:
+      'This selection turn is no longer current. Nothing was applied, so the command can be run again once its cause is fixed.',
+    id: stale.id,
+  });
+
+  assert.deepEqual((await f.registry.state()).selections, []);
+
+  vi.spyOn(a.coordination['control'], 'requestSnapshot').mockRejectedValueOnce(
+    new Error('Snapshot failed'),
+  );
+
+  const failed = await callControl(turn.binding, {
+    kind: 'select-next',
+    turn: turn.turn,
+  });
+
+  assert.deepEqual(failed, {
+    kind: 'error',
+    message: 'Snapshot failed',
+    id: failed.id,
+  });
+
+  assert.equal((await f.registry.state()).selections.length, 1);
 });

@@ -87,7 +87,7 @@ test('an idle owner hands over its task without a model turn, and its next conte
 
   assert.deepEqual(
     release.kind === 'error' && release.message,
-    'Only the owning conversation can release this task.',
+    'Only the owning conversation can release this task. Nothing was applied, so the command can be run again once its cause is fixed.',
   );
 
   const [conflict] = await Promise.all([
@@ -97,6 +97,40 @@ test('an idle owner hands over its task without a model turn, and its next conte
 
   assert.equal(conflict.kind, 'conflict');
 });
+
+for (const lost of [false, true])
+  test(`a claim whose transfer target is released meanwhile ${lost ? 'reports an unknown result when its withdrawal fails' : 'says nothing was applied'}`, async (t) => {
+    const { b, requested, registry } = await transfer(t);
+    const [owned] = await registry.claims();
+
+    if (lost)
+      vi.spyOn(
+        CoordinationStore.prototype,
+        'withdrawTransfer',
+      ).mockRejectedValue(new Error('Withdrawal failed'));
+
+    const claiming = b.claim('task:shared', 'B task');
+    await requested('automaticTransfer');
+
+    await registry.release(
+      owned!.owner,
+      owned!.id,
+      Date.now() + 5000,
+      async () => {},
+    );
+
+    const result = await claiming;
+
+    assert.deepEqual(result, {
+      kind: 'error',
+      message: lost
+        ? 'Coordination result unknown. Query peers before doing work.'
+        : 'task:shared was released. Claim it again. Nothing was applied, so the command can be run again once its cause is fixed.',
+      id: result.id,
+    });
+
+    assert.deepEqual(await registry.claims(), []);
+  });
 
 test('a running turn, a native run, a running brew and memory recovery each refuse with their next action', async (t) => {
   const { a, b, answer, registry } = await transfer(t, coordinationFixture);
