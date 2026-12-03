@@ -98,8 +98,10 @@ export class Coordinator {
   private readonly pendingStops = new Set<Promise<void>>();
   /** counts native run starts, so a run's save can tell another one began. */
   private nativeStarts = 0;
-  /** a native run that started with no turn open while idle: whether the worktree was clean at its start, and whether a stop was asked since. */
-  private noTurnRun?: { clean: Promise<boolean>; stopped: boolean };
+  /** a native run that started with no turn open while idle, and whether the worktree was clean at its start. */
+  private noTurnRun?: { clean: Promise<boolean> };
+  /** the native start a stop reached, kept apart from `noTurnRun`, which a run starting during a save never gets. */
+  private stoppedStart?: number;
   /** a no-turn run's save, set before it takes the phase and cleared once it settles, so a waiting memory request can tell its admission from other work. */
   private runSave?: { operation: number; halts: number };
   /** the native start count when a no-turn run's save last began, so a waiting memory request can tell the latest run ended without reaching its save. */
@@ -771,7 +773,7 @@ export class Coordinator {
   private stopCurrent(options: AgentStopOptions = {}): Promise<void> {
     this.stops++;
 
-    if (this.noTurnRun) this.noTurnRun.stopped = true;
+    if (this.snapshot.nativeRunning) this.stoppedStart = this.nativeStarts;
 
     const stopped = Promise.withResolvers<void>();
     this.pendingStops.add(stopped.promise);
@@ -1366,7 +1368,6 @@ export class Coordinator {
         (await workspace.exists()) && !(await workspace.isDirty()))().catch(
         () => false,
       ),
-      stopped: false,
     };
   }
 
@@ -1378,7 +1379,7 @@ export class Coordinator {
     const run = this.noTurnRun;
     this.noTurnRun = undefined;
 
-    if (run?.stopped) return true;
+    if (this.stoppedStart === this.nativeStarts) return true;
 
     if (
       outcome !== 'completed' ||

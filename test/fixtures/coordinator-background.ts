@@ -1,0 +1,185 @@
+import assert from 'node:assert/strict';
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { vi, type TestContext } from 'vitest';
+import type { AgentEvent } from '../../src/agents/types.js';
+import { Coordinator } from '../../src/core/coordinator.js';
+import { main } from '../../src/memory/names.js';
+import type { Workspace } from '../../src/memory/workspace.js';
+import { StateStore } from '../../src/persistence/store.js';
+import { state } from './claude-background.js';
+import { frameWriter, jsonLines, launcher } from './claude-adapter.js';
+import { seededMemory } from './seeded-memory.js';
+import { scratch } from './scratch.js';
+import { eventually as polled } from './within.js';
+
+/**
+ * an idle conversation on the scripted Claude, after a first turn that wrote no notes. a timed-out test's body keeps
+ * running, so the waits, emits and gate awaits returned here start nothing once its own test aborts and stop waiting
+ * when it does, though a frame write already underway can finish. the body's other awaits don't.
+ */
+export async function idleClaude(
+  { signal, onTestFinished }: TestContext,
+  editFile?: (file: string) => Promise<void>,
+) {
+  /** runs `start` unless the test has aborted, and rejects once it aborts, even if the work settles afterwards. */
+  const reached = async (start: () => Promise<unknown>): Promise<void> => {
+    signal.throwIfAborted();
+    const work = start();
+    const aborted = Promise.withResolvers<never>();
+    const abort = () => aborted.reject(signal.reason);
+    signal.addEventListener('abort', abort);
+
+    try {
+      await Promise.race([work, aborted.promise]);
+    } finally {
+      signal.removeEventListener('abort', abort);
+      signal.throwIfAborted();
+    }
+  };
+
+  const eventually = (
+    what: string,
+    predicate: () => boolean | Promise<boolean>,
+  ) => reached(() => polled(signal, what, predicate));
+
+  const root = await scratch('witch-background-memory-');
+  const project = join(root, 'project');
+  await mkdir(project);
+  const store = await StateStore.open(join(root, 'state'));
+  const memory = await seededMemory(join(root, 'memory.git'));
+  const source = await launcher('background');
+  const events: AgentEvent[] = [];
+  const connect = source.adapter.connect.bind(source.adapter);
+
+  vi.spyOn(source.adapter, 'connect').mockImplementation((options) =>
+    connect({
+      ...options,
+      onEvent: (event) => {
+        events.push(event);
+        options.onEvent(event);
+      },
+    }),
+  );
+
+  signal.throwIfAborted();
+
+  const coordinator = new Coordinator(
+    store,
+    memory,
+    [{ adapter: source.adapter, executable: '/fake/claude' }],
+    undefined,
+    editFile,
+  );
+
+  let closing: Promise<void> | undefined;
+  // a second close returns before the first finishes, so the test and its hook share one
+  const close = () => (closing ??= coordinator.close());
+  // a timed-out body may never resume to run its own cleanup. vitest runs finish hooks in reverse order, so a gate
+  // a test registers afterwards releases before this close waits on it
+  onTestFinished(close);
+  await coordinator.initialize(project);
+  await coordinator.selectModel({ agent: 'claude', id: 'claude-fable-5-2' });
+  const initial = coordinator.send('Start the brew');
+
+  await eventually('initial native result', () =>
+    events.some(
+      (event) =>
+        event.type === 'skills' && event.skills[0]?.name === 'result-1',
+    ),
+  );
+
+  // setup or the first turn can replace a Claude that exited, so the exit check and diagnostics watch the latest one
+  const child = source.children.at(-1)!;
+
+  const barrier = frameWriter(
+    source.cwd,
+    (name) => {
+      signal.throwIfAborted();
+
+      if (
+        events.some(
+          (event) => event.type === 'skills' && event.skills[0]?.name === name,
+        )
+      )
+        return true;
+
+      // the wait fails with frameWriter's diagnostics once the child has exited without the adapter reporting its barrier
+      if (child.exitCode !== null || child.signalCode !== null)
+        throw new Error('the scripted Claude exited before its barrier');
+
+      return false;
+    },
+    child,
+    Infinity,
+  );
+
+  const emit = (...frames: object[]) => reached(() => barrier(...frames));
+  await emit(state('idle'));
+  await initial;
+
+  // a run that starts while the first turn still settles is left for recovery
+  await eventually(
+    'idle after the first turn',
+    () => coordinator.snapshot.phase === 'idle',
+  );
+
+  const [, notes] = await coordinator.memoryDirectories();
+  // the coordinator replaces its workspace only on opening a conversation, so its spies stay with this test
+  const { workspace } = coordinator as unknown as { workspace: Workspace };
+  const reads = vi.spyOn(workspace, 'isDirty');
+
+  /** starts a run with no turn open and waits for the coordinator's read of the worktree at its start. */
+  const run = async () => {
+    const read = reads.mock.calls.length;
+    await emit(state('running'));
+
+    await eventually('start read', () => {
+      // vitest records an incomplete entry when the call starts
+      const settled = reads.mock.settledResults[read];
+
+      // the coordinator turns a failed read into a dirty start, so the wait reports the failure itself
+      if (settled?.type === 'rejected') throw settled.value;
+
+      return settled?.type === 'fulfilled';
+    });
+  };
+
+  const published = () => memory.resolve(main);
+
+  const dirty = async () =>
+    (await memory.git(notes!, ['status', '--porcelain'])).trim() !== '';
+
+  const inputs = () => jsonLines(join(source.cwd, 'inputs.jsonl'));
+
+  /** waits until the scripted Claude sessions have recorded `count` inputs between them, then checks there are exactly `count` and the last matches `prompt`. */
+  const delivered = (count: number, prompt: RegExp) =>
+    reached(async () => {
+      await eventually(
+        `input ${count}`,
+        async () => (await inputs()).length >= count,
+      );
+
+      const received = (await inputs()) as { message: { content: string } }[];
+      assert.equal(received.length, count);
+      assert.match(received[count - 1]!.message.content, prompt);
+    });
+
+  return {
+    coordinator,
+    memory,
+    emit,
+    eventually,
+    reached,
+    run,
+    workspace,
+    notes: notes!,
+    published,
+    dirty,
+    inputs,
+    delivered,
+    child,
+    children: source.children,
+    close,
+  };
+}

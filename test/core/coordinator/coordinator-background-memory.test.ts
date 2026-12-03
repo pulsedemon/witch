@@ -1,21 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test, vi, type TestContext } from 'vitest';
-import type { AgentEvent } from '../../../src/agents/types.js';
-import { Coordinator } from '../../../src/core/coordinator.js';
+import { test, vi } from 'vitest';
 import { main } from '../../../src/memory/names.js';
 import { Workspace } from '../../../src/memory/workspace.js';
-import { StateStore } from '../../../src/persistence/store.js';
 import { lifecycle, result, state } from '../../fixtures/claude-background.js';
-import {
-  frameWriter,
-  jsonLines,
-  launcher,
-} from '../../fixtures/claude-adapter.js';
-import { seededMemory } from '../../fixtures/seeded-memory.js';
-import { scratch } from '../../fixtures/scratch.js';
-import { eventually as polled } from '../../fixtures/within.js';
+import { idleClaude } from '../../fixtures/coordinator-background.js';
 
 const failed = {
   ...result('Failed.'),
@@ -23,177 +13,6 @@ const failed = {
   is_error: true,
   errors: ['Failed.'],
 };
-
-/**
- * an idle conversation on the scripted Claude, after a first turn that wrote no notes. a timed-out test's body keeps
- * running, so the waits, emits and gate awaits returned here start nothing once its own test aborts and stop waiting
- * when it does, though a frame write already underway can finish. the body's other awaits don't.
- */
-async function idleClaude(
-  { signal, onTestFinished }: TestContext,
-  editFile?: (file: string) => Promise<void>,
-) {
-  /** runs `start` unless the test has aborted, and rejects once it aborts, even if the work settles afterwards. */
-  const reached = async (start: () => Promise<unknown>): Promise<void> => {
-    signal.throwIfAborted();
-    const work = start();
-    const aborted = Promise.withResolvers<never>();
-    const abort = () => aborted.reject(signal.reason);
-    signal.addEventListener('abort', abort);
-
-    try {
-      await Promise.race([work, aborted.promise]);
-    } finally {
-      signal.removeEventListener('abort', abort);
-      signal.throwIfAborted();
-    }
-  };
-
-  const eventually = (
-    what: string,
-    predicate: () => boolean | Promise<boolean>,
-  ) => reached(() => polled(signal, what, predicate));
-
-  const root = await scratch('witch-background-memory-');
-  const project = join(root, 'project');
-  await mkdir(project);
-  const store = await StateStore.open(join(root, 'state'));
-  const memory = await seededMemory(join(root, 'memory.git'));
-  const source = await launcher('background');
-  const events: AgentEvent[] = [];
-  const connect = source.adapter.connect.bind(source.adapter);
-
-  vi.spyOn(source.adapter, 'connect').mockImplementation((options) =>
-    connect({
-      ...options,
-      onEvent: (event) => {
-        events.push(event);
-        options.onEvent(event);
-      },
-    }),
-  );
-
-  signal.throwIfAborted();
-
-  const coordinator = new Coordinator(
-    store,
-    memory,
-    [{ adapter: source.adapter, executable: '/fake/claude' }],
-    undefined,
-    editFile,
-  );
-
-  let closing: Promise<void> | undefined;
-  // a second close returns before the first finishes, so the test and its hook share one
-  const close = () => (closing ??= coordinator.close());
-  // a timed-out body may never resume to run its own cleanup. vitest runs finish hooks in reverse order, so a gate
-  // a test registers afterwards releases before this close waits on it
-  onTestFinished(close);
-  await coordinator.initialize(project);
-  await coordinator.selectModel({ agent: 'claude', id: 'claude-fable-5-2' });
-  const initial = coordinator.send('Start the brew');
-
-  await eventually('initial native result', () =>
-    events.some(
-      (event) =>
-        event.type === 'skills' && event.skills[0]?.name === 'result-1',
-    ),
-  );
-
-  // setup or the first turn can replace a Claude that exited, so the exit check and diagnostics watch the latest one
-  const child = source.children.at(-1)!;
-
-  const barrier = frameWriter(
-    source.cwd,
-    (name) => {
-      signal.throwIfAborted();
-
-      if (
-        events.some(
-          (event) => event.type === 'skills' && event.skills[0]?.name === name,
-        )
-      )
-        return true;
-
-      // the wait fails with frameWriter's diagnostics once the child has exited without the adapter reporting its barrier
-      if (child.exitCode !== null || child.signalCode !== null)
-        throw new Error('the scripted Claude exited before its barrier');
-
-      return false;
-    },
-    child,
-    Infinity,
-  );
-
-  const emit = (...frames: object[]) => reached(() => barrier(...frames));
-  await emit(state('idle'));
-  await initial;
-
-  // a run that starts while the first turn still settles is left for recovery
-  await eventually(
-    'idle after the first turn',
-    () => coordinator.snapshot.phase === 'idle',
-  );
-
-  const [, notes] = await coordinator.memoryDirectories();
-  // the coordinator replaces its workspace only on opening a conversation, so its spies stay with this test
-  const { workspace } = coordinator as unknown as { workspace: Workspace };
-  const reads = vi.spyOn(workspace, 'isDirty');
-
-  /** starts a run with no turn open and waits for the coordinator's read of the worktree at its start. */
-  const run = async () => {
-    const read = reads.mock.calls.length;
-    await emit(state('running'));
-
-    await eventually('start read', () => {
-      // vitest records an incomplete entry when the call starts
-      const settled = reads.mock.settledResults[read];
-
-      // the coordinator turns a failed read into a dirty start, so the wait reports the failure itself
-      if (settled?.type === 'rejected') throw settled.value;
-
-      return settled?.type === 'fulfilled';
-    });
-  };
-
-  const published = () => memory.resolve(main);
-
-  const dirty = async () =>
-    (await memory.git(notes!, ['status', '--porcelain'])).trim() !== '';
-
-  const inputs = () => jsonLines(join(source.cwd, 'inputs.jsonl'));
-
-  /** waits until the scripted Claude sessions have recorded `count` inputs between them, then checks there are exactly `count` and the last matches `prompt`. */
-  const delivered = (count: number, prompt: RegExp) =>
-    reached(async () => {
-      await eventually(
-        `input ${count}`,
-        async () => (await inputs()).length >= count,
-      );
-
-      const received = (await inputs()) as { message: { content: string } }[];
-      assert.equal(received.length, count);
-      assert.match(received[count - 1]!.message.content, prompt);
-    });
-
-  return {
-    coordinator,
-    memory,
-    emit,
-    eventually,
-    reached,
-    run,
-    workspace,
-    notes: notes!,
-    published,
-    dirty,
-    inputs,
-    delivered,
-    child,
-    children: source.children,
-    close,
-  };
-}
 
 test('a run Claude Code starts on its own commits and publishes its notes when it ends successfully', async (context) => {
   const f = await idleClaude(context);
@@ -247,7 +66,7 @@ test('a run Claude Code starts on its own commits and publishes its notes when i
   assert.equal(f.coordinator.snapshot.recovery, undefined);
 });
 
-test('a successful run Claude Code starts on its own announces its completion until another run starts', async (context) => {
+test('a successful run Claude Code starts on its own announces its completion until another run starts, unless its brew still runs', async (context) => {
   const f = await idleClaude(context);
   assert.equal(f.coordinator.snapshot.completedRun, undefined);
   await f.run();
@@ -263,6 +82,30 @@ test('a successful run Claude Code starts on its own announces its completion un
 
   await f.run();
   assert.equal(f.coordinator.snapshot.completedRun, undefined);
+
+  await f.emit(
+    {
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'brew',
+      task_type: 'local_bash',
+      description: 'Brew',
+      tool_use_id: 'brew-tool',
+      is_backgrounded: true,
+    },
+    result('Started the brew.'),
+    state('idle'),
+  );
+
+  await f.eventually(
+    'brew run saved',
+    () =>
+      f.coordinator.snapshot.nativeRunning === false &&
+      f.coordinator.snapshot.phase === 'idle',
+  );
+
+  assert.equal(f.coordinator.snapshot.completedRun, undefined);
+  await f.run();
   await f.emit(failed, state('idle'));
 
   await f.eventually(
@@ -271,6 +114,77 @@ test('a successful run Claude Code starts on its own announces its completion un
   );
 
   assert.equal(f.coordinator.snapshot.completedRun, undefined);
+});
+
+test("a prompt's turn clears an announced completion before Claude runs", async (context) => {
+  const f = await idleClaude(context);
+  await f.run();
+  await f.emit(result('Done.'), state('idle'));
+
+  await f.eventually(
+    'completion after the save',
+    () =>
+      !!f.coordinator.snapshot.completedRun &&
+      f.coordinator.snapshot.phase === 'idle',
+  );
+
+  const next = f.coordinator.send('Next');
+  await f.delivered(2, /Next/);
+  assert.equal(f.coordinator.snapshot.nativeRunning, false);
+  assert.equal(f.coordinator.snapshot.completedRun, undefined);
+  const uuid = ((await f.inputs())[1] as { uuid: string }).uuid;
+
+  await f.emit(
+    state('running'),
+    lifecycle(uuid, 'started'),
+    result('Next answer.', [uuid]),
+    state('idle'),
+  );
+
+  await next;
+});
+
+test("a run that ends after a prompt's turn opens, before Claude's does, announces no completion", async (context) => {
+  const f = await idleClaude(context);
+
+  const { turns } = f.coordinator as unknown as {
+    turns: { connectForTurn: (...args: unknown[]) => Promise<unknown> };
+  };
+
+  const connect = turns.connectForTurn.bind(turns);
+  const opened = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  context.onTestFinished(() => release.resolve());
+
+  vi.spyOn(turns, 'connectForTurn').mockImplementation(async (...args) => {
+    opened.resolve();
+    await release.promise;
+
+    return connect(...args);
+  });
+
+  const next = f.coordinator.send('Next');
+  await f.reached(() => opened.promise);
+  await f.emit(state('running'), result('Done.'), state('idle'));
+
+  await f.eventually(
+    'run idle',
+    () => f.coordinator.snapshot.nativeRunning === false,
+  );
+
+  assert.equal(f.coordinator.snapshot.completedRun, undefined);
+  release.resolve();
+  await f.delivered(2, /Next/);
+  const uuid = ((await f.inputs())[1] as { uuid: string }).uuid;
+
+  await f.emit(
+    state('running'),
+    lifecycle(uuid, 'started'),
+    result('Next answer.', [uuid]),
+    state('idle'),
+  );
+
+  await next;
 });
 
 test("a later successful run leaves a failed run's notes for recovery", async (context) => {
@@ -355,6 +269,39 @@ test('a run that ends before its start read reports still saves its notes', asyn
     ).trim(),
     'chore(memory): save claude notes',
   );
+});
+
+test('a run stopped while it started during a save announces no completion', async (context) => {
+  const f = await idleClaude(context);
+  const status = Workspace.prototype.status;
+  const settling = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  context.onTestFinished(() => release.resolve());
+  let reads = 0;
+  await f.run();
+  await writeFile(join(f.notes, 'brew.md'), 'saved before another run\n');
+
+  vi.spyOn(f.workspace, 'status').mockImplementation(async function (
+    this: Workspace,
+  ) {
+    if (++reads === 2) {
+      settling.resolve();
+      await release.promise;
+    }
+
+    return status.call(this);
+  });
+
+  await f.emit(result('Saved.'), state('idle'));
+  await f.reached(() => settling.promise);
+  await f.emit(state('running'));
+  const stopped = f.coordinator.interrupt();
+  release.resolve();
+  await f.reached(() => stopped);
+  await f.emit(result('Done.'), state('idle'));
+  await f.eventually('settled', () => f.coordinator.snapshot.phase === 'idle');
+  assert.equal(f.coordinator.snapshot.nativeRunning, false);
+  assert.equal(f.coordinator.snapshot.completedRun, undefined);
 });
 
 test('a run that starts while a save settles keeps the commit off main', async (context) => {
