@@ -278,7 +278,11 @@ test('pre-claim cleanup failure still refuses new ownership', async (t) => {
 
     if (result.kind !== 'error') assert.fail(JSON.stringify(result));
 
-    assert.equal(result.message, 'Injected selection cleanup failure');
+    assert.equal(
+      result.message,
+      'Injected selection cleanup failure. Nothing was applied, so the command can be run again once its cause is fixed.',
+    );
+
     assert.deepEqual(await registry.claims(), []);
     assert.equal(assignments, 0);
   } finally {
@@ -834,4 +838,20 @@ test('task counts, pentacle and release follow running work', async (t) => {
   emit({ type: 'running', running: false });
   await a.coordinator.releaseTask();
   assert.deepEqual(await registry.claims(), []);
+});
+
+test('a failed /task release shows its own message without the agent rerun guidance', async (t) => {
+  const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
+  const a = await f.start();
+  assert.equal((await a.claim('task:held', 'Held')).kind, 'claimed');
+
+  vi.spyOn(CoordinationStore.prototype, 'release').mockRejectedValueOnce(
+    new Error('Release failed'),
+  );
+
+  await assert.rejects(a.coordinator.releaseTask(), {
+    message: 'Release failed',
+  });
+
+  assert.equal((await f.registry.claims()).length, 1);
 });

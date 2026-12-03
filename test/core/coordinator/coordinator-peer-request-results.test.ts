@@ -172,6 +172,9 @@ test('control requests stay scoped while an automatic answer is in flight', asyn
   assert.equal((await stored(f, request)).answer?.message, 'Mid-turn');
   const before = await f.registry.claims();
 
+  const refusal =
+    'Answer the current peer requests without asking or pausing other sessions, changing claims or changing previews.';
+
   for (const action of [
     { kind: 'ask', claim: other.id, message: 'Back to you?' },
     { kind: 'claim', input: { reference: 'task:other', summary: 'Other' } },
@@ -185,13 +188,17 @@ test('control requests stay scoped while an automatic answer is in flight', asyn
     { kind: 'resume', pause: randomUUID() },
   ] as const) {
     const result = await callControl(binding, action);
-    assert.equal(result.kind, 'error', JSON.stringify(result));
 
-    if (result.kind === 'error')
-      assert.equal(
-        result.message,
-        'Answer the current peer requests without asking or pausing other sessions, changing claims or changing previews.',
-      );
+    assert.deepEqual(result, {
+      kind: 'error',
+      message:
+        action.kind === 'claim' ||
+        action.kind === 'release' ||
+        action.kind === 'release-references'
+          ? `${refusal} Nothing was applied, so the command can be run again once its cause is fixed.`
+          : refusal,
+      id: result.id,
+    });
 
     assert.deepEqual(await f.registry.claims(), before);
   }
