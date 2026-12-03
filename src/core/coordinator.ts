@@ -33,6 +33,7 @@ import { launchRecord, recoverConversations } from './startup-recovery.js';
 import { editInVSCode } from './editor.js';
 import { editNote, memoryView, recoverMemory } from './memory-actions.js';
 import type { MemoryView } from './memory-actions.js';
+import { NoTurnRuns } from './no-turn-runs.js';
 import { listFiles } from './files.js';
 import { questionReply } from './prompts.js';
 import type { WorkTreeChanges } from './repository/work-tree-changes.js';
@@ -99,8 +100,15 @@ export class Coordinator {
   private readonly pendingStops = new Set<Promise<void>>();
   /** counts native run starts, so a run's save can tell another one began. */
   private nativeStarts = 0;
-  /** a native run that started with no turn open while idle: whether the worktree was clean at its start, and whether a stop was asked since. */
-  private noTurnRun?: { clean: Promise<boolean>; stopped: boolean };
+  private readonly runs = new NoTurnRuns({
+    record: () => this.record,
+    workspace: () => this.workspace,
+    idle: () => this.snapshot.phase === 'idle' && !this.task,
+    busy: () => !!this.task,
+    save: () => {
+      if (!this.files?.closed) this.persist(this.save());
+    },
+  });
   /** a no-turn run's save, set before it takes the phase and cleared once it settles, so a waiting memory request can tell its admission from other work. */
   private runSave?: { operation: number; halts: number };
   /** the native start count when a no-turn run's save last began, so a waiting memory request can tell the latest run ended without reaching its save. */
@@ -259,6 +267,7 @@ export class Coordinator {
           this.delivery.drainAfter();
         },
         runEnded: (run) => this.runEnded(run),
+        unlistedRunStarted: (conversation) => this.runs.forget(conversation),
         publish: (update) => this.publish(update),
         display: (update) => this.display(update),
         notice: (text, options) => this.notice(text, options),
@@ -785,7 +794,7 @@ export class Coordinator {
   private stopCurrent(options: AgentStopOptions = {}): Promise<void> {
     this.stops++;
 
-    if (this.noTurnRun) this.noTurnRun.stopped = true;
+    if (this.runs.current) this.runs.current.stopped = true;
 
     const stopped = Promise.withResolvers<void>();
     this.pendingStops.add(stopped.promise);
@@ -1197,6 +1206,8 @@ export class Coordinator {
   private async settle(report?: string, run?: number): Promise<void> {
     if (this.closed) return;
 
+    const conversation = this.current();
+    const { notesRun } = conversation;
     await this.files!.flush();
 
     const { recovery, failure } = await settleMemory(
@@ -1204,7 +1215,12 @@ export class Coordinator {
       () => run === undefined || run === this.nativeStarts,
     );
 
-    if (recovery?.kind !== 'pending') delete this.current().activity;
+    if (recovery?.kind !== 'pending') {
+      delete conversation.activity;
+
+      // a run that ended during this settlement keeps its record for the next one
+      if (conversation.notesRun === notesRun) delete conversation.notesRun;
+    }
 
     await this.save();
     const error = [report, failure].filter(Boolean).join('\n\n');
@@ -1360,34 +1376,9 @@ export class Coordinator {
     }
   }
 
-  /** reads whether the worktree is clean as a native run starts with no turn open, so its end can own every change. */
-  private runStarted(): void {
-    this.nativeStarts++;
-    this.noTurnRun = undefined;
-    const workspace = this.workspace;
-
-    if (
-      this.snapshot.phase !== 'idle' ||
-      this.task ||
-      !this.record ||
-      this.record.activity ||
-      !workspace
-    )
-      return;
-
-    this.noTurnRun = {
-      clean: (async () =>
-        (await workspace.exists()) && !(await workspace.isDirty()))().catch(
-        () => false,
-      ),
-      stopped: false,
-    };
-  }
-
   /** commits a no-turn run's notes as a completed turn's when it succeeded with nothing else holding the conversation; otherwise recovery keeps them. */
   private runEnded(outcome: 'completed' | 'unfinished'): void {
-    const run = this.noTurnRun;
-    this.noTurnRun = undefined;
+    const run = this.runs.ended();
 
     if (
       outcome !== 'completed' ||
@@ -1409,6 +1400,7 @@ export class Coordinator {
       return;
 
     const agent = this.current().agent;
+    const id = this.current().notesRun?.id ?? randomUUID();
     const starts = this.nativeStarts;
 
     const save = {
@@ -1432,7 +1424,7 @@ export class Coordinator {
           this.workspace!,
           this.current(),
           agent,
-          randomUUID(),
+          id,
           () =>
             !this.cancelled &&
             this.runtimes.acceptMemory(agent) &&
@@ -1481,11 +1473,14 @@ export class Coordinator {
     this.jobs?.setActive(sessionWorking(this.snapshot));
     this.coordination?.update(this.snapshot);
 
-    if (started) this.runStarted();
+    if (started) {
+      this.nativeStarts++;
+      this.runs.started();
+    }
 
     if ('nativeRunning' in update && !update.nativeRunning) {
-      // a run that ended without reporting, such as on process exit, leaves nothing for the next one
-      this.noTurnRun = undefined;
+      // takes a run that ended without reporting, such as on process exit, so the next one starts fresh
+      this.runs.ended();
       this.pauses.confirm();
 
       if (this.runtimes.backgroundPending) this.delivery.drainAfter();

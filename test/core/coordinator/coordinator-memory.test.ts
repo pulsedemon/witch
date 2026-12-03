@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { readFile, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, test } from 'vitest';
+import { describe, test, vi } from 'vitest';
 import { Coordinator } from '../../../src/core/coordinator.js';
 import { editorEnvironment } from '../../../src/core/editor.js';
 import { main } from '../../../src/memory/names.js';
+import { Workspace } from '../../../src/memory/workspace.js';
 import { holdConnect, TurnGate } from '../../fixtures/agent.js';
 import { fixture, readRecord, turns } from '../../fixtures/coordinator.js';
 import { until, within } from '../../fixtures/within.js';
@@ -108,6 +109,43 @@ test('unfinished memory holds a prompt until recovery, which preserves the origi
     assert.equal(a.inputs[1]!.prompt, 'unrelated task');
   } finally {
     await coordinator.close();
+  }
+});
+
+test("a run a closing session starts clears the record naming an earlier run's notes", async () => {
+  const f = await fixture();
+
+  try {
+    await f.coordinator.send('Prepare workspace');
+    const id = f.coordinator.snapshot.conversation!.id;
+    const { options, session } = f.a.sessions.at(-1)!;
+    const reads = vi.spyOn(Workspace.prototype, 'isDirty');
+    options.onEvent({ type: 'running', running: true });
+
+    await until('start read', () =>
+      reads.mock.settledResults.some(({ type }) => type === 'fulfilled'),
+    );
+
+    await writeFile(join(f.workspace().root, await f.note()), 'Run notes.');
+    options.onEvent({ type: 'running', running: false, run: 'unfinished' });
+
+    await until(
+      'the run recorded',
+      async () => !!(await readRecord(f.root, id)).notesRun,
+    );
+
+    const close = session.close.bind(session);
+
+    vi.spyOn(session, 'close').mockImplementation(async (stop) => {
+      options.onEvent({ type: 'running', running: true });
+
+      return close(stop);
+    });
+
+    await f.coordinator.close();
+    assert.equal((await readRecord(f.root, id)).notesRun, undefined);
+  } finally {
+    await f.coordinator.close();
   }
 });
 
