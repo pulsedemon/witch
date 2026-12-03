@@ -16,6 +16,7 @@ import { callControl } from '../../../src/persistence/control.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import {
+  fixedProjectScopes,
   unitCoordinationFixture,
   legacyLock,
   pauseDiscovery,
@@ -102,7 +103,12 @@ async function holdsAutomatic(from: Client, client: Client, name: string) {
 async function arrange(t: TestContext) {
   const cleanup = orderedCleanup(t.onTestFinished);
   const ticks = pauseDiscovery(vi.spyOn);
-  const f = await unitCoordinationFixture(cleanup);
+
+  const f = await unitCoordinationFixture(cleanup, undefined, {
+    nativeProcesses: false,
+  });
+
+  fixedProjectScopes(f, 'A', 'B', 'C', 'D', 'I');
 
   return { cleanup, ticks, f };
 }
@@ -352,6 +358,7 @@ test('a failed resume write retries on the tick while the prompt is delivered on
 });
 
 test('a recipient confirms only after its stopped turn settles, and retries a failed stop', async (t) => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   const { f, cleanup } = await arrange(t);
   await f.checkout('I');
   const i = await f.start('I');
@@ -373,7 +380,8 @@ test('a recipient confirms only after its stopped turn settles, and retries a fa
   );
 
   a.a.failInterrupt = false;
-  await until('stop retried', () => interrupts(a) === 2, 250);
+  await vi.advanceTimersByTimeAsync(2000);
+  assert.equal(interrupts(a), 2);
   await settlement.entered;
   await refreshed(a);
   assert.equal((await statuses(f, issued))[id(a)], 'pending');
@@ -421,6 +429,7 @@ test('an answer asked for while Claude Code runs on its own waits for that run t
 });
 
 test('a resume cancels a scheduled stop retry, which never interrupts the next turn', async (t) => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   const { f } = await arrange(t);
   await f.checkout('I');
   const i = await f.start('I');
@@ -432,15 +441,29 @@ test('a resume cancels a scheduled stop retry, which never interrupts the next t
   await gate.entered;
   await pause(i);
   await refreshed(a);
-  await until('stop failed', () => interrupts(a) === 1);
+
+  await until('stop failed', () =>
+    a.coordinator.snapshot.items.some(({ text }) =>
+      text.startsWith('Witch could not stop this conversation for its pause'),
+    ),
+  );
+
   a.a.failInterrupt = false;
+  const next = new TurnGate();
+  a.a.gate = next;
   // the user's prompt resumes before the retry fires, and runs once the stopped turn ends
   const resuming = a.coordinator.send('carry on');
   gate.open();
-  await Promise.all([working, resuming]);
-  await until('next turn', () => prompts(a).includes('carry on'));
-  await delay(2500);
-  assert.equal(interrupts(a), 1);
+
+  try {
+    await next.entered;
+    assert.deepEqual(prompts(a), ['working', 'carry on']);
+    await vi.advanceTimersByTimeAsync(2500);
+    assert.equal(interrupts(a), 1);
+  } finally {
+    next.open();
+    await Promise.all([working, resuming]);
+  }
 });
 
 test('--to pauses only the named sessions, in any project', async (t) => {

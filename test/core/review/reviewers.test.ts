@@ -31,13 +31,19 @@ import type { Reviewer } from '../../../src/core/review/reviewers.js';
 import { callControl } from '../../../src/persistence/control.js';
 import { quote } from '../../../src/shell.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
+import { compiledCli } from '../../fixtures/compiled-cli.js';
 import { unitCoordinationFixture } from '../../fixtures/coordination.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { until, within } from '../../fixtures/within.js';
 
 /** a coordinator whose familiar mailbox asks its reviewers first, with `claude` and `codex` fixtures as its native executables. */
 async function setup(register: Parameters<typeof orderedCleanup>[0]) {
-  const { start } = await unitCoordinationFixture(orderedCleanup(register));
+  const { start } = await unitCoordinationFixture(
+    orderedCleanup(register),
+    undefined,
+    { cliEntry: await compiledCli(), nativeProcesses: false },
+  );
+
   const session = await start();
   const { coordinator, coordination, a } = session;
   coordination.ownFamiliars = (action) => coordinator.reviewers.report(action);
@@ -210,6 +216,7 @@ test('an unexpected name falls through to the live session', async (t) => {
 test('a familiar request fails the reviewer', async (t) => {
   const { coordinator, root, reviewer } = await setup(t.onTestFinished);
   const asking = await reviewer('review-a1-1-codex-0', 'codex');
+  await writeFile(join(asking.directory, 'release'), '');
 
   const [result] = await within(
     coordinator.reviewers.run({

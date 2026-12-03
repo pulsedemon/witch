@@ -5,6 +5,7 @@ import { mkdirSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { vi } from 'vitest';
 import { writeJson } from '../../src/persistence/json.js';
 import { ClaudeAdapter } from '../../src/agents/claude/adapter.js';
 import type { AgentEvent, SessionOptions } from '../../src/agents/types.js';
@@ -12,6 +13,14 @@ import { scratch } from './scratch.js';
 import { until } from './within.js';
 
 const claude = fileURLToPath(new URL('./claude.mjs', import.meta.url));
+
+export function stubClaudeSideQueries(adapter: ClaudeAdapter): void {
+  vi.spyOn(adapter, 'latest').mockResolvedValue({});
+
+  vi.spyOn(adapter, 'accountUsage').mockImplementation((_, previous) =>
+    Promise.resolve(previous),
+  );
+}
 
 export async function launcher(
   mode?: string,
@@ -140,7 +149,7 @@ export const content = async (cwd: string) =>
 
 export function frameWriter(
   cwd: string,
-  received: (name: string) => boolean,
+  received: (name: string) => boolean | Promise<boolean>,
   child: ChildProcessWithoutNullStreams,
   attempts?: number,
 ) {
