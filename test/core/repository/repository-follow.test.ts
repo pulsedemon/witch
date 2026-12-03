@@ -8,10 +8,15 @@ import { view } from '../../fixtures/repository.js';
 
 const url7 = 'https://x.test/7';
 
-/** `gh pr view` output for pull request #7 from `feat/x`, or `number` from `branch`. */
+/** `gh pr view` output for pull request #7 from `feat/x`, or `number` from `branch`, merged at `mergedAt` when merged. */
 const pr = (
   state: string,
-  fields: { number?: number; branch?: string; url?: string } = {},
+  fields: {
+    number?: number;
+    branch?: string;
+    url?: string;
+    mergedAt?: string;
+  } = {},
 ) => {
   const number = fields.number ?? 7;
 
@@ -21,7 +26,9 @@ const pr = (
     headRefName: fields.branch ?? 'feat/x',
     state,
     statusCheckRollup: [],
-    ...(state === 'MERGED' ? { mergedAt: '2026-11-16T00:00:00Z' } : {}),
+    ...(state === 'MERGED'
+      ? { mergedAt: fields.mergedAt ?? '2026-11-16T00:00:00Z' }
+      : {}),
   });
 };
 
@@ -298,7 +305,7 @@ for (const meanwhile of ['nothing', 'another unfollowed'] as const)
     await settle();
     state.branch = 'main';
     await step();
-    // gh by name lists only open pull requests
+    // the read by name finds nothing, so only the held read can follow it
     assert.deepEqual(named(), ['feat/x']);
 
     if (meanwhile === 'another unfollowed') watch.unfollow('https://x.test/9');
@@ -898,8 +905,12 @@ test('a name read discarded on return does not publish its late checks failure',
   );
 });
 
-test('a read by name follows only an open pull request of that branch, and a failed read of the branch checked out before startup reads nothing', async (t) => {
-  for (const answer of [pr('OPEN', { branch: 'feat/other' }), pr('MERGED')]) {
+test('a read by name follows an open pull request of that branch, or one merged since the branch was first seen checked out, and reads nothing by name with no branch checked out before startup', async (t) => {
+  for (const [answer, expected] of [
+    [pr('OPEN', { branch: 'feat/other' }), undefined],
+    [pr('MERGED', { mergedAt: '1969-12-31T23:59:59Z' }), undefined],
+    [pr('MERGED'), ['#7 MERGED']],
+  ] as const) {
     const { state, step, wait, named, followed } = harness(
       t.onTestFinished,
       (selector, branch) =>
@@ -909,9 +920,10 @@ test('a read by name follows only an open pull request of that branch, and a fai
     await settle();
     state.branch = 'main';
     await step();
+    // a merged one followed is never read again by URL
     await wait(90_000);
     assert.deepEqual(named(), ['feat/x']);
-    assert.equal(followed(), undefined);
+    assert.deepEqual(followed(), expected);
   }
 
   const { named } = harness(
@@ -923,6 +935,138 @@ test('a read by name follows only an open pull request of that branch, and a fai
 
   await settle();
   assert.deepEqual(named(), []);
+});
+
+test('a merge reported in the whole second the branch was first seen in is followed', async (t) => {
+  const { state, step, followed } = harness(
+    t.onTestFinished,
+    (selector, branch) =>
+      selector === 'feat/x'
+        ? pr('MERGED', { mergedAt: '1970-01-01T00:00:00Z' })
+        : none(selector || branch),
+  );
+
+  vi.setSystemTime(500);
+  await settle();
+  state.branch = 'main';
+  await step();
+  assert.deepEqual(followed(), ['#7 MERGED']);
+});
+
+test('a merge between leaving a branch, returning and leaving again is followed', async (t) => {
+  let merged = false;
+
+  const { state, step, followed } = harness(
+    t.onTestFinished,
+    (selector, branch) =>
+      selector === 'feat/x' && merged
+        ? pr('MERGED', { mergedAt: '1970-01-01T00:00:07Z' })
+        : none(selector || branch),
+  );
+
+  await settle();
+  state.branch = 'main';
+  await step();
+  merged = true;
+  state.branch = 'feat/x';
+  await step();
+  state.branch = 'main';
+  await step();
+  assert.deepEqual(followed(), ['#7 MERGED']);
+});
+
+test("a merged pull request of the branch checked out before startup isn't followed", async (t) => {
+  const { named, followed } = harness(
+    t.onTestFinished,
+    (selector, branch) =>
+      selector === 'feat/x' ? pr('MERGED') : none(selector || branch),
+    { branch: 'main', previous: 'refs/heads/feat/x' },
+  );
+
+  await settle();
+  assert.deepEqual(named(), ['feat/x']);
+  assert.equal(followed(), undefined);
+});
+
+test('a project change restarts when the checked-out branch counts as first seen', async (t) => {
+  for (const [mergedAt, expected] of [
+    ['1970-01-01T00:00:30Z', undefined],
+    ['1970-01-01T00:02:00Z', ['#7 MERGED']],
+  ] as const) {
+    let project = 'a';
+
+    const { state, step, wait, followed } = harness(
+      t.onTestFinished,
+      (selector, branch) =>
+        selector === 'feat/x'
+          ? pr('MERGED', { mergedAt })
+          : none(selector || branch),
+      { project: async () => project },
+    );
+
+    await settle();
+    project = 'b';
+    // the branch's own read every 90 seconds sees the change
+    await wait(90_000);
+    state.branch = 'main';
+    await step();
+    assert.deepEqual(followed(), expected, mergedAt);
+  }
+});
+
+test('a branch seen under another project counts as first seen on its next visit', async (t) => {
+  let project = 'a';
+
+  const { state, step, wait, followed } = harness(
+    t.onTestFinished,
+    (selector, branch) =>
+      selector === 'feat/x' && project === 'b'
+        ? pr('MERGED', { mergedAt: '1970-01-01T00:00:30Z' })
+        : none(selector || branch),
+    { project: async () => project },
+  );
+
+  await settle();
+  state.branch = 'main';
+  await step();
+  project = 'b';
+  await wait(90_000);
+  state.branch = 'feat/x';
+  await step();
+  state.branch = 'main';
+  await step();
+  assert.equal(followed(), undefined);
+});
+
+test("a late answer for the branch checked out before startup doesn't discard a running read of its departure", async (t) => {
+  const byName = Promise.withResolvers<string>();
+  let asked = 0;
+
+  const { state, step, named, followed } = harness(
+    t.onTestFinished,
+    (selector, branch) =>
+      selector === 'feat/x' ? byName.promise : none(selector || branch),
+    {
+      previous: () => {
+        if (++asked <= 2)
+          throw Object.assign(new Error('spawn git EMFILE'), {
+            code: 'EMFILE',
+          });
+
+        return 'refs/heads/feat/x';
+      },
+    },
+  );
+
+  await settle();
+  state.branch = 'main';
+  await step();
+  assert.deepEqual(named(), ['feat/x']);
+  await step();
+  assert.equal(asked, 3);
+  byName.resolve(pr('MERGED'));
+  await settle();
+  assert.deepEqual(followed(), ['#7 MERGED']);
 });
 
 test('a followed read that fails unexpectedly says which pull request, and the next good read clears it', async (t) => {
