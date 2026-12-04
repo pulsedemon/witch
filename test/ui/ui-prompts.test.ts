@@ -1249,7 +1249,18 @@ test('a take-back published for the next conversation before the composer checks
 });
 
 test('a returned queue comes back once a command the initial prompt starts ends before the next render', async () => {
-  const { app, calls } = fake({ queue: ['held'] });
+  const { app, coordinator, calls } = fake({ queue: ['held'] });
+  const take = coordinator.unqueue;
+  // the command's hold has to be released when the composer takes the queue
+  const held: boolean[] = [];
+
+  Object.assign(coordinator, {
+    unqueue: (id: string, draft: string) => {
+      held.push(coordinator.snapshot.commandsPending);
+
+      return take(id, draft);
+    },
+  });
 
   const ui = show(
     createElement(App, {
@@ -1265,6 +1276,7 @@ test('a returned queue comes back once a command the initial prompt starts ends 
     );
 
     assert.deepEqual(calls, [['compact'], ['unqueue', 'held']]);
+    assert.deepEqual(held, [false]);
   } finally {
     ui.unmount();
   }
