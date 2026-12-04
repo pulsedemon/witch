@@ -864,6 +864,10 @@ test('an idle queue delivery still owns stays queued, and comes back to the comp
     coordinator.publish({ queueOwned: false });
     await until('the queue taken back', () => calls.length > 0);
     assert.deepEqual(calls, [['unqueue', 'held']]);
+
+    await until('the queue in the composer', () =>
+      ui.text().includes('┃ held'),
+    );
   } finally {
     ui.unmount();
   }
@@ -882,6 +886,10 @@ test('an error hands the queue back even while delivery owned it', async () => {
   try {
     await until('the queue taken back', () => calls.length > 0);
     assert.deepEqual(calls, [['unqueue', 'held']]);
+
+    await until('the queue in the composer', () =>
+      ui.text().includes('┃ held'),
+    );
   } finally {
     ui.unmount();
   }
@@ -896,7 +904,7 @@ test('a taken-back prompt waits while the draft is a Witch command, goes ahead o
     ui.stdin.write('/compact');
     await until('the typed command', () => ui.text().includes('┃ /compact'));
     coordinator.takeBack('taken');
-    // a render after the slot filled runs the composer's check against it
+    // the composer's check of the filled slot has run once a later render commits
     ui.stdin.write(' x');
 
     await until('the next keystrokes', () =>
@@ -934,19 +942,73 @@ test('a taken-back prompt waits while the draft is a Witch command, goes ahead o
   }
 });
 
-test('an error hands a taken-back prompt back even ahead of a typed Witch command', async () => {
+const foo = [{ name: 'foo', description: 'Foo' }];
+
+for (const { hold, held, release, returned } of [
+  {
+    hold: 'a typed Witch command until an error',
+    held: { draft: '/compact' },
+    release: { phase: 'error' as const, error: 'Restart Witch' },
+    returned: 'held\n/compact y',
+  },
+  {
+    hold: 'a command batch until it releases',
+    held: { commandsPending: true },
+    release: { commandsPending: false },
+    returned: 'held\ny',
+  },
+  {
+    hold: 'compaction until it clears',
+    held: { pendingCompaction: true },
+    release: { pendingCompaction: false },
+    returned: 'held\ny',
+  },
+])
+  test(`a taken-back prompt waits behind ${hold}, then goes ahead of the draft`, async () => {
+    const { app, coordinator, calls } = fake({ ...held, takenBack: 'held' });
+    const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+
+    try {
+      await until('the composer', () => ui.text().includes('┃'));
+      // the composer's first check has run once a later render commits
+      ui.stdin.write(held.draft ? ' y' : 'y');
+
+      await until('the keystrokes', () =>
+        ui.text().includes(held.draft ? '┃ /compact y' : '┃ y'),
+      );
+
+      assert.deepEqual(calls, []);
+      coordinator.publish(release);
+
+      await until('the prompt in the composer', () =>
+        ui.text().includes('┃ held'),
+      );
+
+      assert.deepEqual(calls, [['giveBack', returned]]);
+    } finally {
+      ui.unmount();
+    }
+  });
+
+test('a taken-back prompt waits when going ahead would make a safe draft run a Witch command', async () => {
   const { app, calls } = fake({
-    phase: 'error',
-    error: 'Restart Witch',
-    draft: '/compact',
-    takenBack: 'held',
+    draft: '/foo /compact',
+    skills: foo,
+    takenBack: 'look',
   });
 
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await until('the prompt handed back', () => calls.length > 0);
-    assert.deepEqual(calls, [['giveBack', 'held\n/compact']]);
+    await until('the draft', () => ui.text().includes('┃ /foo /compact'));
+    ui.stdin.write(' y');
+
+    await until('the keystrokes', () =>
+      ui.text().includes('┃ /foo /compact y'),
+    );
+
+    assert.deepEqual(calls, []);
+    assert.equal(ui.text().includes('┃ look'), false);
   } finally {
     ui.unmount();
   }
@@ -963,16 +1025,19 @@ for (const slot of ['queue', 'takenBack'] as const)
 
     try {
       await until('the draft', () => ui.text().includes('┃ /foo /compact'));
-      // a render after the first one runs the composer's check against the draft
+      // the composer's first check has run once a later render commits
       ui.stdin.write(' y');
 
-      await until('the next keystrokes', () =>
+      await until('the keystrokes', () =>
         ui.text().includes('┃ /foo /compact y'),
       );
 
       assert.deepEqual(calls, []);
-      coordinator.publish({ skills: [{ name: 'foo', description: 'Foo' }] });
-      await until('the prompt handed back', () => calls.length > 0);
+      coordinator.publish({ skills: foo });
+
+      await until('the prompt in the composer', () =>
+        ui.text().includes('┃ look `'),
+      );
 
       assert.deepEqual(calls, [
         [slot === 'queue' ? 'unqueue' : 'giveBack', 'look `\n/foo /compact y'],
