@@ -41,7 +41,7 @@ const assistant = z.object({
   }),
 });
 
-// RateLimit reads the SDK's own shape; the status is what decides a rejection
+// RateLimit uses the native status to identify a rejection.
 const rateLimitEvent = z.object({
   rate_limit_info: z.object({ status: z.string() }).passthrough(),
 });
@@ -167,7 +167,8 @@ export class ClaudeTask {
     private readonly marker?: string,
   ) {}
 
-  message(value: unknown): void {
+  /** returns true when the task accepts its own initialization frame. */
+  message(value: unknown): true | undefined {
     try {
       const message = frame.parse(value);
 
@@ -224,6 +225,8 @@ export class ClaudeTask {
         this.identity = identity;
 
         if (changed) this.emit(this.progress());
+
+        return true;
       } else if (
         message.type === 'system' &&
         message.subtype === 'model_refusal_fallback'
@@ -414,6 +417,10 @@ export class ClaudeTask {
 
   get hasFailure(): boolean {
     return this.failure !== undefined;
+  }
+
+  get failureReason(): string | undefined {
+    return this.failure;
   }
 
   failed(message: string): void {

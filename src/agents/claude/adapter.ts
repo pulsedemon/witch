@@ -30,6 +30,8 @@ import {
   uncertainInput,
   unknownInput,
   recordResult,
+  acknowledgeInput,
+  resolveTurn,
   idleResult,
   claudeResult,
   recoverInput,
@@ -472,22 +474,30 @@ class ClaudeSession implements AgentSession {
 
   async send(prompt: string, options: SendOptions = {}): Promise<TurnResult> {
     const { skill, context, purpose = 'user', answer, images = [] } = options;
+    const reports = options.familiarReports;
+
+    const unread = reports?.length
+      ? { familiarReportDelivery: 'unread' as const }
+      : {};
 
     if (purpose === 'peer-answer' && !this.options.answer) {
-      return this.answers.run(
+      const result = await this.answers.run(
         { closed: this.closed, running: !!this.turn, label: 'Claude' },
         this.info,
         prompt,
         context,
         answer,
       );
+
+      return { ...result, ...unread };
     }
 
     const blocks = readImages(images);
 
-    if (!Array.isArray(blocks)) return blocks;
+    if (!Array.isArray(blocks)) return { ...blocks, ...unread };
 
     const turn = this.beginTurn();
+    turn.initialReportDelivery = unread.familiarReportDelivery;
     this.backgroundEligible = purpose === 'user';
     const stopped = this.process?.killed || this.child?.exited;
 
@@ -519,11 +529,14 @@ class ClaudeSession implements AgentSession {
         : `${context}\n\n${purpose === 'user' ? 'User' : 'Witch'} request:\n${prompt}`;
 
     const uuid = this.push(
-      content(records, input, blocks, skill, options.familiarReports),
+      content(records, input, blocks, skill, reports),
       !skill && prompt.trim().startsWith('/'),
     );
 
     turn.initialInput = uuid;
+
+    if (reports?.length) turn.initialReportDelivery = 'unconfirmed';
+
     turn.idle = false;
     turn.started.resolve(true);
     turn.inputs.set(uuid, { pending: true });
@@ -1064,26 +1077,10 @@ class ClaudeSession implements AgentSession {
     const turn = this.turn;
 
     // Claude Code acknowledges a launch's first prompt before init advertises the capability
-    if (turn) {
-      const input = turn.inputs.get(uuid);
+    if (turn && acknowledgeInput(turn, uuid, state)) {
+      if (state === 'started') this.backgroundRun = undefined;
 
-      if (input && state !== 'queued') {
-        if (state === 'started') this.backgroundRun = undefined;
-
-        if (state === 'started' && input.pending) turn.result = undefined;
-
-        input.pending = false;
-
-        if (
-          state !== 'started' &&
-          state !== 'completed' &&
-          !turn.interrupted &&
-          !input.contextOnly
-        )
-          turn.inputError ??= `Claude ${state} a prompt`;
-
-        this.finishIdle(turn);
-      }
+      this.finishIdle(turn);
     }
   }
 
@@ -1491,8 +1488,6 @@ class ClaudeSession implements AgentSession {
     if (!turn.interrupted && result.status === 'completed')
       this.rateLimit.clear();
 
-    turn.finished.resolve(
-      turn.interrupted ? { ...result, status: 'interrupted' } : result,
-    );
+    resolveTurn(turn, result);
   }
 }

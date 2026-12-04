@@ -2,6 +2,7 @@ import type { Query } from '@anthropic-ai/claude-agent-sdk';
 import type { z } from 'zod';
 import type { ReportDelivery, RunInputOutcome } from '../types.js';
 import type { commandLifecycle, Turn } from './turn.js';
+import { reportDisposition } from './turn.js';
 
 /** input pushed into a run Claude Code started with no turn open, each resolved once. */
 export class RunInputs {
@@ -157,16 +158,9 @@ class ReportInputs {
 
     if (!receipt || state === 'queued') return;
 
-    if (state === 'started' || state === 'completed') {
-      this.resolve(uuid, 'consumed');
+    const outcome = reportDisposition(state);
 
-      return;
-    }
-
-    // Claude can cancel a report it consumed and omit its uuid from a failing result.
-    const outcome = state === 'cancelled' ? 'unconfirmed' : 'unread';
-
-    if (idle) this.resolve(uuid, outcome);
+    if (idle || outcome === 'consumed') this.resolve(uuid, outcome);
     else receipt.atIdle = outcome;
   }
 

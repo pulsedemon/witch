@@ -322,6 +322,8 @@ export class ClaudeUsage {
       helper.query?.close();
       helper.abort.abort();
       const stopped = Promise.all([helper.reading, helper.child?.closed]);
+      const pid = helper.process?.pid;
+      const label = `Claude usage helper${pid === undefined ? '' : ` (PID ${pid})`}`;
 
       // keep the saved process identity until close, even after the stop deadline expires.
       const released = stopped.then(async () => {
@@ -334,7 +336,17 @@ export class ClaudeUsage {
             return;
           }
 
-          await this.options.onUsageProcess?.(undefined);
+          try {
+            await this.options.onUsageProcess?.(undefined);
+          } catch (error) {
+            this.options.onEvent({
+              type: 'notice',
+              text: `Could not clear the saved identity for ${label}. ${errorMessage(error)}`,
+              transient: true,
+            });
+
+            throw error;
+          }
         } finally {
           if (this.helper === helper) this.helper = undefined;
         }
@@ -354,11 +366,9 @@ export class ClaudeUsage {
           await beforeDeadline(stopped, deadline);
         }
       } catch (error) {
-        const pid = helper.process?.pid;
-
         this.options.onEvent({
           type: 'notice',
-          text: `Could not stop Claude usage helper${pid === undefined ? '' : ` (PID ${pid})`}. ${errorMessage(error)}`,
+          text: `Could not stop ${label}. ${errorMessage(error)}`,
           transient: true,
         });
 

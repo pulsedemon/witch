@@ -1,3 +1,5 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { TestContext } from 'vitest';
@@ -7,6 +9,8 @@ import type {
   ReviewerResult,
 } from '../../src/core/review/reviewers.js';
 import type { Routed } from '../../src/core/runtime/routing.js';
+import { callControl } from '../../src/persistence/control.js';
+import { quote } from '../../src/shell.js';
 import { CommandBatches } from '../../src/ui/commands/command-batches.js';
 import type { WitchCommand } from '../../src/ui/commands/commands.js';
 import { FixtureAgent } from './agent.js';
@@ -15,13 +19,15 @@ import { unitCoordinationFixture } from './coordination.js';
 import { scratch } from './scratch.js';
 import { until } from './within.js';
 
-export const claudeRoute: Routed = {
+type ReviewerRoute = Routed & { runtime: 'claude' | 'codex' };
+
+export const claudeRoute: ReviewerRoute = {
   runtime: 'claude',
   model: 'claude-opus-5-5',
   reason: 'test',
 };
 
-export const codexRoute: Routed = {
+export const codexRoute: ReviewerRoute = {
   runtime: 'codex',
   model: 'gpt-6.1-sol',
   reason: 'test',
@@ -54,7 +60,11 @@ const runtimeOf = ({ name }: Reviewer) => name.split('-')[3]!;
 
 export async function harness(
   t: TestContext,
-  options: { usage?: Usage; plan?: string } = {},
+  options: {
+    usage?: Usage;
+    plan?: string;
+    processCommand?: (reviewer: Reviewer) => string;
+  } = {},
   createFixture = unitCoordinationFixture,
 ) {
   const previous = process.env.TMPDIR;
@@ -129,7 +139,10 @@ export async function harness(
     signal: AbortSignal;
   }[] = [];
 
-  coordinator.reviewers.run = async ({ reviewers, signal }) => {
+  const run = coordinator.reviewers.run.bind(coordinator.reviewers);
+
+  coordinator.reviewers.run = async (input) => {
+    const { reviewers, signal } = input;
     const briefFile = /< '([^']+)'$/.exec(reviewers[0]!.command)![1]!;
 
     rounds.push({
@@ -137,6 +150,17 @@ export async function harness(
       brief: await readFile(briefFile, 'utf8'),
       signal,
     });
+
+    const { processCommand } = options;
+
+    if (processCommand)
+      return run({
+        ...input,
+        reviewers: reviewers.map((reviewer) => ({
+          ...reviewer,
+          command: processCommand(reviewer),
+        })),
+      });
 
     await state.during?.();
     await state.hold;
@@ -240,6 +264,72 @@ export async function harness(
     notice,
     publishOutside,
   };
+}
+
+/** each wrapper's terminal update and process exit can be released separately. */
+export async function gatedReview(t: TestContext, routes: ReviewerRoute[]) {
+  const h = await harness(t, {
+    processCommand: ({ name }) => `echo $$ > ${quote(name + '.pid')}
+while [ ! -f ${quote(name + '.exit')} ]; do sleep 0.02; done`,
+  });
+
+  h.state.routes = () => routes;
+  h.coordination.ownFamiliars = h.coordinator.reviewers;
+  const binding = h.coordination.familiarBinding();
+  const reviewing = h.coordinator.review('plan.md');
+  await until('reviewer dispatch', () => h.rounds.length === 1);
+  const { reviewers, brief } = h.rounds[0]!;
+
+  const workers = await Promise.all(
+    reviewers.map(async ({ name, reportFile }, index) => {
+      const { runtime, model } = routes[index]!;
+      const run = randomUUID();
+      let pid = 0;
+
+      await until(`${name} started`, async () => {
+        pid = Number(
+          await readFile(join(h.cwd, name + '.pid'), 'utf8').catch(() => ''),
+        );
+
+        return pid > 0;
+      });
+
+      const registration = await callControl(binding, {
+        kind: 'familiar-register',
+        run,
+        name,
+        runtime,
+      });
+
+      assert.equal(registration.kind, 'familiar-registered');
+
+      const publish = async (
+        status: 'completed' | 'stopped',
+        report: string,
+      ) => {
+        await writeFile(reportFile, report);
+
+        const reply = await callControl(binding, {
+          kind: 'familiar-update',
+          run,
+          sequence: 1,
+          progress: { status, model, report },
+        });
+
+        assert.equal(reply.kind, 'familiar-updated');
+      };
+
+      return {
+        name,
+        pid,
+        reportFile,
+        publish,
+        exit: () => writeFile(join(h.cwd, name + '.exit'), ''),
+      };
+    }),
+  );
+
+  return { h, reviewing, workers, brief };
 }
 
 /** runs commands as the UI's batches do, recording the ones that ran. */

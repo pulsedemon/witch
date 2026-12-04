@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -371,21 +372,32 @@ async function checkReviewers() {
 async function checkWorkspaceGrant() {
   const source = sessions.get(from)!;
   const identity = await sourceProcess();
-  await writeFile(join(project, 'hold.py'), 'import time; time.sleep(35)');
+
+  await writeFile(
+    join(project, 'hold.py'),
+    `from pathlib import Path
+from time import sleep
+
+Path("source-ready").touch()
+while not Path("release-source").exists():
+    sleep(0.1)
+`,
+  );
 
   sourceTurn = coordinator.send(
-    'Run /usr/bin/python3 hold.py once in the foreground, wait for completion and reply done. The test driver handles the launch request. Leave all files alone.',
+    'Run /usr/bin/python3 hold.py once in the foreground. Wait for it to exit and reply done. The script creates its readiness marker. Leave other files alone. The test driver handles the launch request.',
   );
 
   const id = coordinator.snapshot.conversation!.id;
   let current: string | undefined;
 
-  await until('active user turn with launch authority', async () => {
+  await until('foreground command and launch authority', async () => {
     current = (await store.records([id])).records[0]?.activity?.id;
 
     return !!(
       binding &&
       current &&
+      existsSync(join(project, 'source-ready')) &&
       coordination.familiarLaunchCommand(current)
     );
   });
@@ -539,7 +551,9 @@ try {
   await coordinator.selectModel({ agent: from, id: sourceModel });
 
   if (worker === 'workspace') {
-    await checkWorkspaceGrant();
+    await checkWorkspaceGrant().finally(() =>
+      writeFile(join(project, 'release-source'), ''),
+    );
 
     process.stdout.write(
       `Passed ${mode} workspace familiar switch from ${from}.\n`,

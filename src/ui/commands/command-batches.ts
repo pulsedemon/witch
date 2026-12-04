@@ -34,13 +34,13 @@ export class CommandBatches {
   submit(
     commands: readonly WitchCommand[],
     execute: Execute,
-    navigation = false,
+    canNavigate?: (command: WitchCommand) => boolean,
   ): void {
     if (this.closed) return;
 
     const only = commands.length === 1 ? commands[0] : undefined;
 
-    if (this.pending && only && navigation) {
+    if (this.pending && only && canNavigate?.(only)) {
       const release = this.coordinator.holdPromptDelivery();
       this.navigation.add(release);
 

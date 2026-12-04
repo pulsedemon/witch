@@ -348,32 +348,34 @@ export function useCommandViews({
     return true;
   };
 
-  const submit = (input: readonly WitchCommand[]) => {
-    const single = input.length === 1 ? input[0] : undefined;
+  const canNavigate = ({ name, argument }: WitchCommand): boolean => {
+    if (name !== 'model') return name === 'jobs';
+
     const state = coordinator.snapshot;
-    let navigation = single?.name === 'jobs';
 
-    if (single?.name === 'model' && state.conversation) {
-      const id = single.argument.split(/\s+/)[0];
+    if (!state.conversation) return false;
 
-      if (!id) navigation = true;
-      else
-        try {
-          navigation =
-            modelTarget(
-              id,
-              state.conversation.agent,
-              state.agents.map((agent) => agent.id),
-              state,
-            ).agent !== state.conversation.agent;
-        } catch {
-          // normal command execution reports an invalid choice in batch order.
-          navigation = false;
-        }
+    const id = argument.split(/\s+/)[0];
+
+    if (!id) return true;
+
+    try {
+      return (
+        modelTarget(
+          id,
+          state.conversation.agent,
+          state.agents.map((agent) => agent.id),
+          state,
+        ).agent !== state.conversation.agent
+      );
+    } catch {
+      // normal command execution reports an invalid choice in batch order.
+      return false;
     }
-
-    batches.submit(input, executeCommand, navigation);
   };
+
+  const submit = (input: readonly WitchCommand[]) =>
+    batches.submit(input, executeCommand, canNavigate);
 
   const command = (name: CommandName) => submit([{ name, argument: '' }]);
 

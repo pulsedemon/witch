@@ -782,7 +782,7 @@ test('a failure the mechanical correction introduces gets its own correction', a
   assert.match(h.notice('Review finished')!, /0 mechanical failures remain/);
 });
 
-test('Escape while reviewers run aborts them with the native stop deadline', async (t) => {
+test('Escape before any reviewer registers aborts the wrappers with the native stop deadline', async (t) => {
   const h = await harness(t);
   const held = Promise.withResolvers<void>();
   h.state.hold = held.promise;
@@ -1377,16 +1377,63 @@ test('a second model choice interrupts an active continuation while a retained f
     });
 
     await within(
-      Promise.allSettled([first, second]),
+      Promise.all([first, second]),
       5000,
       'second switch during continuation',
     );
 
     assert.equal(h.coordinator.snapshot.conversation?.agent, 'claude');
+    assert.match(h.codex.inputs[0]!.prompt, /Do not restart the review loop/);
+    assert.equal(h.claude.inputs[0]!.prompt, h.codex.inputs[0]!.prompt);
   } finally {
     gate.open();
     held.resolve();
     await reviewing;
+  }
+});
+
+test('review and user-task handoffs carry only the attachments of the interrupted request', async (t) => {
+  const h = await harness(t);
+
+  const image = async (name: string) => {
+    const path = join(h.cwd, name + '.png');
+    await writeFile(path, png(2, 2));
+
+    return h.coordinator.paste(path, '')!;
+  };
+
+  await h.coordinator.send(`Identify the first image ${await image('first')}`);
+  const previous = h.claude.inputs[0]!.images;
+  assert.equal(previous?.length, 1);
+  const held = Promise.withResolvers<void>();
+  h.state.hold = held.promise;
+  const reviewing = h.coordinator.review('plan.md');
+  const gate = new TurnGate();
+  let task: Promise<void> | undefined;
+
+  try {
+    await until('review dispatched', () => h.rounds.length === 1);
+    await h.coordinator.selectModel({ agent: 'codex', id: 'codex-model' });
+    assert.equal(await reviewing, false);
+    const [review] = h.codex.inputs;
+    assert.match(review!.prompt, /file review loop stopped/);
+    assert.equal(review!.images, undefined);
+    h.codex.gate = gate;
+    const request = `Identify the next image ${await image('next')}`;
+    task = h.coordinator.send(request);
+    await within(gate.entered, 5000, 'the new user task');
+    const current = h.codex.inputs.at(-1)!.images;
+    assert.equal(current?.length, 1);
+    assert.notDeepEqual(current, previous);
+    await h.coordinator.selectModel({ agent: 'claude', id: 'claude-model' });
+    const resumed = h.claude.inputs.at(-1)!;
+    assert.match(resumed.prompt, /^Continue the task/);
+    assert.ok(resumed.context?.includes(request));
+    assert.deepEqual(resumed.images, current);
+  } finally {
+    gate.open();
+    held.resolve();
+    await Promise.all([reviewing, task]);
   }
 });
 

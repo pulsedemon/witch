@@ -15,6 +15,7 @@ import {
 } from './coordination/coordination-policy.js';
 import type { CoordinationSnapshot } from './coordination/coordination-state.js';
 import type { FeedbackController } from './review/feedback-controller.js';
+import type { RetainedReview } from './review/review-run.js';
 import {
   reviewInstruction,
   type ReviewBatch,
@@ -70,7 +71,7 @@ interface TurnOptions {
   queued?: boolean;
   requests?: readonly PeerRequest[];
   /** a turn Witch composed, such as a /review correction, adds no user row and doesn't title the conversation. */
-  silent?: boolean;
+  silent?: 'correction' | 'reports';
   review?: ReviewBatch;
   repair?: Repair;
   /** a repair refused before native input, with the ownership check's error when it threw. */
@@ -82,6 +83,15 @@ interface TurnOptions {
 
 interface FamiliarReport {
   text: string;
+  review?: RetainedReview;
+  name: string;
+}
+
+interface ReportInbox {
+  conversation: string;
+  pending: FamiliarReport[];
+  notices: string[];
+  inFlight: number;
 }
 
 function turnNotice(
@@ -169,42 +179,142 @@ export class TurnRunner {
   /** the turn in flight replies to a `!` command, so the prompts queued behind it wait for a later turn. */
   answeringCommand = false;
   private readonly pendingContext = new Map<string, string[]>();
-  private readonly familiarReports = new Map<string, FamiliarReport[]>();
+  private readonly familiarReports = new Map<string, ReportInbox>();
+  private reportPause = new AbortController();
   private openTurns = 0;
 
+  get reportSignal(): AbortSignal {
+    return this.reportPause.signal;
+  }
+
+  holdReports(held: boolean): void {
+    if (held) this.reportPause.abort();
+    else if (this.reportPause.signal.aborted)
+      this.reportPause = new AbortController();
+  }
+
   get pendingFamiliarReports(): readonly FamiliarReport[] {
-    return this.familiarReports.get(this.host.conversation().id) ?? [];
+    return this.familiarReports.get(this.host.conversation().id)?.pending ?? [];
   }
 
-  retainFamiliarReport(text: string): void {
-    const id = this.host.conversation().id;
-    const reports = this.familiarReports.get(id) ?? [];
-    reports.push({ text });
-    this.familiarReports.set(id, reports);
+  beginReport(id: string): ReportInbox {
+    let inbox = this.familiarReports.get(id);
+
+    if (!inbox) {
+      inbox = { conversation: id, pending: [], notices: [], inFlight: 0 };
+      this.familiarReports.set(id, inbox);
+    }
+
+    inbox.inFlight++;
+
+    return inbox;
   }
 
-  private takeFamiliarReports(id: string): FamiliarReport[] | undefined {
-    const reports = this.familiarReports.get(id);
-    this.familiarReports.delete(id);
+  endReport(inbox: ReportInbox): void {
+    inbox.inFlight--;
+    this.releaseReportInbox(inbox);
+  }
 
-    return reports;
+  private releaseReportInbox(inbox: ReportInbox): void {
+    if (
+      !inbox.inFlight &&
+      !inbox.pending.length &&
+      !inbox.notices.length &&
+      this.familiarReports.get(inbox.conversation) === inbox
+    )
+      this.familiarReports.delete(inbox.conversation);
+  }
+
+  reportNotice(inbox: ReportInbox, notice: string): void {
+    // clear detaches the inbox, including receipts still waiting on the native session.
+    if (this.familiarReports.get(inbox.conversation) !== inbox) return;
+
+    if (
+      this.host.conversation().id === inbox.conversation &&
+      !this.host.files().closed
+    )
+      this.host.notice(notice);
+    else inbox.notices.push(notice);
+  }
+
+  showReportNotices(id: string): void {
+    const inbox = this.familiarReports.get(id);
+
+    if (inbox?.notices.length) {
+      for (const notice of inbox.notices.splice(0)) this.host.notice(notice);
+
+      this.releaseReportInbox(inbox);
+    }
+  }
+
+  async freshReports(
+    inbox: ReportInbox,
+    reports: readonly FamiliarReport[],
+    signal: AbortSignal,
+  ): Promise<FamiliarReport[]> {
+    const checked = new Map<
+      RetainedReview['checkTargets'],
+      string | undefined
+    >();
+
+    const fresh: FamiliarReport[] = [];
+
+    for (const report of reports) {
+      const review = report.review;
+
+      if (review && !signal.aborted) {
+        if (!checked.has(review.checkTargets))
+          checked.set(review.checkTargets, await review.checkTargets(signal));
+
+        const problem = checked.get(review.checkTargets);
+
+        if (problem) {
+          this.reportNotice(
+            inbox,
+            `Review stopped: ${report.name} ${problem} · report ${review.reportFile}`,
+          );
+
+          continue;
+        }
+      }
+
+      fresh.push(report);
+    }
+
+    return fresh;
+  }
+
+  private async prepareFamiliarReports(
+    inbox: ReportInbox,
+    signal: AbortSignal,
+  ): Promise<number> {
+    // arrivals during verification stay behind the batch this send checked.
+    const candidates = [...inbox.pending];
+    const fresh = await this.freshReports(inbox, candidates, signal);
+    inbox.pending.splice(0, candidates.length, ...fresh);
+    this.releaseReportInbox(inbox);
+
+    return fresh.length;
   }
 
   private settleFamiliarReports(
-    id: string,
-    reports: FamiliarReport[],
-    { familiarReportDelivery, inputUnsent, inputUnread }: TurnResult,
+    inbox: ReportInbox,
+    sent: FamiliarReport[],
+    result: TurnResult,
   ): void {
     const delivery =
-      familiarReportDelivery ??
-      (inputUnsent || inputUnread ? 'unread' : undefined);
+      result.familiarReportDelivery ??
+      (result.inputUnsent || result.inputUnread
+        ? 'unread'
+        : result.status === 'completed'
+          ? 'consumed'
+          : 'unconfirmed');
 
-    if (delivery === 'unread') {
-      const pending = this.familiarReports.get(id) ?? [];
-      this.familiarReports.set(id, [...reports, ...pending]);
-    } else if (delivery === 'unconfirmed')
-      this.host.notice(
-        `Could not confirm delivery of the completed familiar reports.\n${reports.map(({ text }) => text).join('\n\n')}`,
+    if (delivery === 'unread') inbox.pending.unshift(...sent);
+    else if (delivery === 'unconfirmed')
+      this.reportNotice(
+        inbox,
+        `Could not confirm delivery of the completed familiar reports.\n${sent.map(({ text }) => text).join('\n\n')}`,
       );
   }
 
@@ -223,7 +333,7 @@ export class TurnRunner {
     halted: () => boolean,
   ): Promise<boolean> {
     const conversation = this.host.conversation();
-    const done = await this.run(prompt, 'turn', { silent: true });
+    const done = await this.run(prompt, 'turn', { silent: 'correction' });
 
     if (
       done?.status !== 'completed' ||
@@ -615,6 +725,7 @@ export class TurnRunner {
       let generation = this.link.generation;
       let sentContext: readonly string[] | undefined;
       let sentReports: FamiliarReport[] | undefined;
+      let inbox: ReportInbox | undefined;
 
       try {
         const ran =
@@ -626,14 +737,33 @@ export class TurnRunner {
 
           // a listener can stop the turn as its row publishes; the review's batch then stays retryable.
           // a command that ran is already delivered, so a hold taken meanwhile doesn't stop its reply
-          const held =
+          const held = () =>
             queued && command === undefined && this.host.deliveryHeld();
 
-          if (over() || held)
+          inbox = this.familiarReports.get(conversation.id);
+          const checking = this.reportSignal;
+
+          const checked =
+            kind === 'turn' &&
+            inbox?.pending.length &&
+            !checking.aborted &&
+            !over() &&
+            !held()
+              ? await this.prepareFamiliarReports(inbox, checking)
+              : undefined;
+
+          const ready = checking.aborted ? 0 : (checked ?? 0);
+
+          if (silent === 'reports' && !ready)
+            return { status: 'interrupted', text: '', inputUnsent: true };
+
+          if (over() || held())
             result = {
               status: 'interrupted',
               text: '',
-              ...((review || held) && { inputUnsent: true }),
+              ...((review || held() || checked !== undefined) && {
+                inputUnsent: true,
+              }),
             };
           else {
             if (!automatic) this.pendingContext.delete(conversation.id);
@@ -655,8 +785,10 @@ export class TurnRunner {
               (policy) => watch?.delivered(policy),
             );
 
-            if (kind === 'turn')
-              sentReports = this.takeFamiliarReports(conversation.id);
+            if (ready && inbox) {
+              inbox.inFlight++;
+              sentReports = inbox.pending.splice(0, ready);
+            }
 
             const sending = session.send(input.prompt, {
               skill: skillCall(prompt, this.host.snapshot().skills),
@@ -698,8 +830,13 @@ export class TurnRunner {
         result = { status: 'failed', text: '', error: errorMessage(error) };
       }
 
-      if (sentReports)
-        this.settleFamiliarReports(conversation.id, sentReports, result);
+      if (sentReports && inbox) {
+        try {
+          this.settleFamiliarReports(inbox, sentReports, result);
+        } finally {
+          this.endReport(inbox);
+        }
+      }
 
       // first, so the prompts the turn left unread go ahead of those a refused steer gives back
       await steering;

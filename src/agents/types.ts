@@ -351,7 +351,7 @@ export interface TurnResult {
   inputUnsent?: boolean;
   /** the input passed to send() was written, but the agent reports it never read it. */
   inputUnread?: true;
-  /** receipt for reports delivered separately from the turn input. */
+  /** required when send() carries familiar reports, including on interruption or failure. */
   familiarReportDelivery?: ReportDelivery;
   /** the adapter confirmed native usage exhaustion. */
   exhausted?: true;

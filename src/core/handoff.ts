@@ -137,16 +137,18 @@ export async function handoff(
       (workers
         ? workers.continuation !== 'idle' && workers.resume()
         : unfinished)
-    )
+    ) {
+      const review = workers?.continuation === 'review';
+
       await host.send(
-        workers?.continuation === 'review'
+        review
           ? 'The file review loop stopped at the runtime switch. Handle any verified reviewer reports supplied with this handoff. Pending reviewers will report separately. Do not restart the review loop or apply corrections automatically.'
           : 'Continue the task described by the handoff context. Check the working files before relying on statements about their state.',
         'turn',
-        // the context carries the unfinished request as text, so its images go with the continuation
-        conversation.lastTurn?.images,
+        // only the interrupted task owns the last ordinary turn's images.
+        review ? undefined : conversation.lastTurn?.images,
       );
-    else if (!finalSummary) delete conversation.handoff;
+    } else if (!finalSummary) delete conversation.handoff;
 
     await host.save();
   } catch (error) {

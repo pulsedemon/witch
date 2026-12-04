@@ -2,7 +2,12 @@ import assert from 'node:assert/strict';
 import { access, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
-import { close, fixture } from '../../fixtures/codex-adapter.js';
+import type { AgentEvent, AgentSession } from '../../../src/agents/types.js';
+import {
+  close,
+  controlledFixture,
+  fixture,
+} from '../../fixtures/codex-adapter.js';
 import { appears, within } from '../../fixtures/within.js';
 
 async function inserted(cwd: string) {
@@ -100,13 +105,24 @@ for (const mode of ['context-error', 'context-exit', 'context-refused']) {
 }
 
 for (const action of ['interrupt', 'close'] as const) {
-  test(`Codex ${action} during insertion never submits a turn`, async () => {
-    const { session, cwd } = await fixture(undefined, { mode: 'context-held' });
+  test(`Codex ${action} during insertion leaves the report unread and its retry uses the existing thread history`, async () => {
+    let active: AgentSession;
+
+    const onEvent = (event: AgentEvent) => {
+      if (event.type === 'request')
+        active.respond(event.request.id, { decision: 'accept' });
+    };
+
+    const { session, cwd, adapter } = await fixture(onEvent, {
+      mode: 'context-held',
+    });
+
+    active = session;
 
     try {
       const sending = session.send('request 17', {
         context: 'context 29',
-        ...(action === 'interrupt' && { familiarReports: ['report 41'] }),
+        familiarReports: ['report 41'],
       });
 
       await inserted(cwd);
@@ -117,14 +133,44 @@ for (const action of ['interrupt', 'close'] as const) {
         status: 'interrupted',
         text: '',
         inputUnsent: true,
-        ...(action === 'interrupt' && { familiarReportDelivery: 'consumed' }),
+        familiarReportDelivery: 'unread',
       });
 
       await within(stopping, 5000, 'completed cancellation');
       await assert.rejects(access(join(cwd, 'prompt.json')));
+      assert.equal(session.info.hasHistory, true);
+
+      if (action === 'close')
+        active = await adapter.connect({
+          cwd,
+          executable: 'codex',
+          resume: session.info.id,
+          memoryDirectories: [],
+          onEvent,
+          onProcess: async () => {},
+        });
+
+      await writeFile(join(cwd, 'release'), 'yes');
+
+      const retry = await active.send('next request', {
+        context: 'new context',
+        familiarReports: ['report 41', 'new report'],
+      });
+
+      assert.equal(retry.status, 'completed');
+      assert.equal(retry.familiarReportDelivery, 'consumed');
+
+      const injection = JSON.parse(
+        await readFile(join(cwd, 'context.json'), 'utf8'),
+      );
+
+      assert.deepEqual(injection.items[0].content, [
+        { type: 'input_text', text: 'new context' },
+        { type: 'input_text', text: 'new report' },
+      ]);
     } finally {
       await writeFile(join(cwd, 'release-context'), 'yes');
-      await close(session, cwd);
+      await close(active, cwd);
     }
   });
 }
@@ -135,11 +181,34 @@ test('a failed turn-start response does not prove the input was unwritten', asyn
   });
 
   try {
-    const result = await session.send('request 17', { context: 'context 29' });
+    const result = await session.send('request 17', {
+      context: 'context 29',
+      familiarReports: ['report'],
+    });
+
     assert.equal(result.status, 'failed');
     assert.equal(result.inputUnsent, undefined);
+    assert.equal(result.familiarReportDelivery, 'unconfirmed');
     const start = JSON.parse(await readFile(join(cwd, 'prompt.json'), 'utf8'));
     assert.equal(start.params.input[0].text, 'request 17');
+  } finally {
+    await close(session, cwd);
+  }
+});
+
+test('Codex returns an unread report when turn start is explicitly refused after insertion', async () => {
+  const { session, cwd, emit } = await controlledFixture();
+
+  try {
+    await writeFile(join(cwd, 'hold-start'), '');
+    const sending = session.send('request', { familiarReports: ['report'] });
+    const file = join(cwd, 'prompt.json');
+    await appears(file);
+    const { id } = JSON.parse(await readFile(file, 'utf8'));
+    await emit({ id, error: { code: -32602, message: 'Invalid parameters' } });
+    const result = await sending;
+    assert.equal(result.status, 'failed');
+    assert.equal(result.familiarReportDelivery, 'unread');
   } finally {
     await close(session, cwd);
   }

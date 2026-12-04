@@ -15,6 +15,8 @@ import type { Memory } from '../../src/memory/memory.js';
 import { initialSnapshot, type Snapshot } from '../../src/core/snapshot.js';
 import { unreadRows } from '../../src/core/state.js';
 import type { ConversationRecord, DisplayItem } from '../../src/core/state.js';
+import { StateStore } from '../../src/persistence/store.js';
+import { scratch } from '../fixtures/scratch.js';
 import { record } from '../fixtures/store.js';
 
 const items: DisplayItem[] = [
@@ -119,16 +121,20 @@ test('shutdown context supplied after an empty summary continues the unfinished 
   assert.equal(events.filter((event) => event === 'send turn').length, 1);
 });
 
-test('fallback keeps a completed worker visible while its report still awaits separate delivery', async () => {
+test('fallback keeps a completed worker visible while its report still awaits separate delivery', async (t) => {
   const { host, conversation } = stubHost({ status: 'completed', text: '' });
   let snapshot = host.snapshot();
   host.snapshot = () => snapshot;
+  const store = await StateStore.open(await scratch('witch-handoff-rows-'));
+  const history = await store.create(conversation);
+  t.onTestFinished(() => history.close());
+  const writes: Promise<void>[] = [];
 
   const output = new ConversationOutput({
     snapshot: host.snapshot,
     record: host.conversation,
     publish: (update) => (snapshot = { ...snapshot, ...update }),
-    persist: () => {},
+    persist: (row) => writes.push(history.append(row)),
     exhausted: () => {},
     backgroundChanged: () => {},
   });
@@ -168,6 +174,15 @@ test('fallback keeps a completed worker visible while its report still awaits se
     workers: { resume: () => true, continuation: 'task' },
   });
 
+  await Promise.all(writes);
+  await history.close();
+  const reopened = await store.claim(conversation.id);
+  t.onTestFinished(() => reopened.close());
+  const rows = await reopened.items();
+  const fallback = transcriptContext(rows);
+  assert.equal(rows.at(-1)?.text, report);
+  assert.match(fallback, /Familiar completed/);
+  assert.ok(!fallback.includes(report));
   const summary = conversation.handoff?.summary;
   assert.ok(summary);
   assert.match(summary, /Tool: Edit src\/store.ts\nfull output/);

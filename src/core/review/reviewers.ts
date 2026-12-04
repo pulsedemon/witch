@@ -61,12 +61,6 @@ export class Reviewers {
     private readonly track?: (group: number) => void,
   ) {}
 
-  get running(): boolean {
-    return [...this.runs.values()].some(
-      ({ run }) => run.subagent.status === 'running',
-    );
-  }
-
   /** whether a familiar entry belongs to a Witch-launched reviewer, so native session shutdown leaves it alone. */
   owns(id: string): boolean {
     return this.runs.get(id.slice(id.indexOf('/') + 1))?.run.subagent.id === id;
@@ -132,12 +126,22 @@ export class Reviewers {
     return run.run.report(action);
   }
 
-  retain(conversation: string): void {
+  /** only newly retained registrations belong to the active review, including terminal reviewers awaiting exit. */
+  retain(conversation: string): boolean {
     for (const expected of this.expected.values())
       if (!expected.run) expected.retired = true;
 
-    for (const owned of this.runs.values())
-      if (owned.origin.conversation === conversation) owned.retained = true;
+    let admitted = false;
+
+    for (const owned of this.runs.values()) {
+      if (owned.origin.conversation !== conversation || owned.retained)
+        continue;
+
+      owned.retained = true;
+      admitted = true;
+    }
+
+    return admitted;
   }
 
   forget(): void {

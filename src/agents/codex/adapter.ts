@@ -24,12 +24,16 @@ import { spawn } from 'node:child_process';
 import { nativeLaunch } from '../native-launch.js';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { z } from 'zod';
-import { initializeRpc, JsonRpc, RpcResponseError } from './json-rpc.js';
-import type { RpcMessage } from './json-rpc.js';
-import { steerTurn, turnInput, type SteeringInput } from './input.js';
+import { initializeRpc, JsonRpc, type RpcMessage } from './json-rpc.js';
+import {
+  ReportHistory,
+  reportErrorDelivery,
+  steerTurn,
+  turnInput,
+  type SteeringInput,
+} from './input.js';
 import { TurnText } from '../turn-text.js';
-import { CodexCommands } from './commands.js';
-import type { Notification } from './commands.js';
+import { CodexCommands, type Notification } from './commands.js';
 import { CodexAccount, probeAccountUsage, rateLimits } from './limits.js';
 import type { FamiliarAction, FamiliarOutcome } from '../familiar-report.js';
 import { CodexFamiliars } from './familiars.js';
@@ -118,6 +122,7 @@ const launch: Launch = (executable, cwd, signal) =>
 export class CodexAdapter implements AgentAdapter {
   readonly id = 'codex';
   readonly label = 'Codex';
+  private readonly reportHistory = new ReportHistory();
 
   constructor(
     private readonly start: Launch = launch,
@@ -166,6 +171,7 @@ export class CodexAdapter implements AgentAdapter {
       options,
       (answer) => this.connect(answer),
       this.contextCatalog,
+      this.reportHistory,
     );
 
     try {
@@ -238,6 +244,7 @@ class CodexSession implements AgentSession {
     private readonly options: SessionOptions,
     connect: (options: SessionOptions) => Promise<AgentSession>,
     private readonly contextCatalog: typeof readContextCatalog,
+    private readonly reportHistory: ReportHistory,
   ) {
     this.answers = new AnswerTurn(options, connect);
     this.answerUsage = options.answer ? new AnswerUsage() : undefined;
@@ -496,9 +503,14 @@ class CodexSession implements AgentSession {
 
   async send(prompt: string, options: SendOptions = {}): Promise<TurnResult> {
     const { skill, context, purpose = 'user', answer, images = [] } = options;
+    const reports = options.familiarReports ?? [];
+
+    const receipt: Pick<TurnResult, 'familiarReportDelivery'> = reports.length
+      ? { familiarReportDelivery: 'unread' }
+      : {};
 
     if (purpose === 'peer-answer' && !this.options.answer) {
-      return this.answers.run(
+      const result = await this.answers.run(
         {
           closed: this.closed || this.closing,
           running: !!this.turn,
@@ -509,38 +521,24 @@ class CodexSession implements AgentSession {
         context,
         answer,
       );
+
+      return { ...result, ...receipt };
     }
 
     const path =
       skill && this.spellIndex.find(({ name }) => name === skill.name)?.path;
 
     const turn = this.beginTurn();
-    const receipt: Pick<TurnResult, 'familiarReportDelivery'> = {};
+    const thread = this.info.id;
     let submitted = false;
+    const review = this.options.reviewControlDirectory;
 
     try {
-      if (!(await this.configureCompaction(turn)))
-        return { ...(await turn.finished.promise), inputUnsent: true };
-
-      const reports = options.familiarReports ?? [];
-      const items = [...(context === undefined ? [] : [context]), ...reports];
-
-      if (items.length) {
-        if (reports.length) receipt.familiarReportDelivery = 'unconfirmed';
-
-        await this.rpc.request('thread/inject_items', {
-          threadId: this.info.id,
-          items: [
-            {
-              type: 'message',
-              role: 'user',
-              content: items.map((text) => ({ type: 'input_text', text })),
-            },
-          ],
-        });
-
-        if (reports.length) receipt.familiarReportDelivery = 'consumed';
-      }
+      if (
+        (await this.configureCompaction(turn)) &&
+        (await this.reportHistory.inject(this.rpc, thread, options, receipt))
+      )
+        this.recordHistory();
 
       if (this.turn !== turn || turn.interrupted) {
         if (this.turn === turn) this.finish('interrupted');
@@ -553,12 +551,13 @@ class CodexSession implements AgentSession {
       }
 
       submitted = true;
-      const review = this.options.reviewControlDirectory;
+
+      if (reports.length) receipt.familiarReportDelivery = 'unconfirmed';
 
       await this.rpc.request(
         'turn/start',
         {
-          threadId: this.info.id,
+          threadId: thread,
           input: turnInput(
             prompt,
             images,
@@ -578,30 +577,25 @@ class CodexSession implements AgentSession {
 
             turn.id = id;
             turn.started.resolve(id);
+            this.reportHistory.consumed(thread, reports, receipt);
           },
           ...(review && { deadline: reviewDispatchDeadline }),
         },
       );
 
-      this.setInfo({ ...this.info, hasHistory: true });
+      this.recordHistory();
     } catch (error) {
-      if (
-        receipt.familiarReportDelivery === 'unconfirmed' &&
-        error instanceof RpcResponseError &&
-        error.refused
-      )
-        receipt.familiarReportDelivery = 'unread';
+      if (receipt.familiarReportDelivery === 'unconfirmed')
+        receipt.familiarReportDelivery = reportErrorDelivery(error);
 
       if (this.turn === turn) this.finish('failed', errorMessage(error));
-      else if (this.options.reviewControlDirectory) throw error;
+      else if (review) throw error;
     }
 
     const result = await turn.finished.promise;
+    const reviewed = review && reviewTurnResult(turn, result);
 
-    const reviewed =
-      this.options.reviewControlDirectory && reviewTurnResult(turn, result);
-
-    if (reviewed) return reviewed;
+    if (reviewed) return { ...reviewed, ...receipt };
 
     return { ...result, ...(!submitted && { inputUnsent: true }), ...receipt };
   }
@@ -681,7 +675,7 @@ class CodexSession implements AgentSession {
         command,
       });
 
-      this.setInfo({ ...this.info, hasHistory: true });
+      this.recordHistory();
     } catch (error) {
       if (this.turn === turn) this.finish('failed', errorMessage(error));
     }
@@ -854,6 +848,10 @@ class CodexSession implements AgentSession {
   private setInfo(info: SessionInfo): void {
     this.info = { ...info, effortModel: this.native.model };
     this.options.onEvent({ type: 'info', info: this.info });
+  }
+
+  private recordHistory(): void {
+    if (!this.info.hasHistory) this.setInfo({ ...this.info, hasHistory: true });
   }
 
   private updateInfo(response: unknown): void {

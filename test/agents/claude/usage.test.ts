@@ -290,54 +290,81 @@ test('closing Claude uses the same stop budget for a usage helper that ignores S
   await within(f.session.close(), 1000, 'repeated close');
 });
 
-test('a usage helper that misses its stop deadline stays registered until close', async (t) => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
-  const f = await controlled(t.onTestFinished);
-  await initial(f);
-  const helper = await poll(f);
-  await helper.reply();
-  const { child } = helper;
-  const pid = child.pid!;
-  const { promise, resolve } = Promise.withResolvers<() => void>();
-  const emit = child.emit;
+for (const fails of [false, true]) {
+  test(`a usage helper that misses its stop deadline stays registered until close and its identity clear ${fails ? 'fails visibly' : 'succeeds'}`, async (t) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    let failClear = fails;
 
-  // withhold the close observation after the fixture process exits.
-  vi.spyOn(child, 'emit').mockImplementation(
-    (event: string | symbol, ...args) => {
-      if (event !== 'close')
-        return Reflect.apply(emit, child, [event, ...args]);
+    const f = await controlled(t.onTestFinished, {
+      onUsageProcess: async (pid) => {
+        if (pid === undefined && failClear) {
+          failClear = false;
 
-      resolve(() => Reflect.apply(emit, child, [event, ...args]));
+          throw new Error('fixture persistence EIO');
+        }
+      },
+    });
 
-      return false;
-    },
-  );
+    await initial(f);
+    const helper = await poll(f);
+    await helper.reply();
+    const { child } = helper;
+    const pid = child.pid!;
+    const { promise, resolve } = Promise.withResolvers<() => void>();
+    const emit = child.emit;
 
-  child.kill('SIGTERM');
-  const observeClose = await promise;
+    // withhold the close observation after the fixture process exits.
+    vi.spyOn(child, 'emit').mockImplementation(
+      (event: string | symbol, ...args) => {
+        if (event !== 'close')
+          return Reflect.apply(emit, child, [event, ...args]);
 
-  try {
-    await f.main.barrier();
-    await vi.advanceTimersByTimeAsync(8000);
-    const expected = `Could not stop Claude usage helper (PID ${pid}). Native agent shutdown timed out`;
+        resolve(() => Reflect.apply(emit, child, [event, ...args]));
 
-    assert.equal(
-      f.events.filter(
-        (event) => event.type === 'notice' && event.text === expected,
-      ).length,
-      1,
+        return false;
+      },
     );
 
-    await vi.advanceTimersByTimeAsync(60_000);
-    assert.deepEqual(f.identities, [pid]);
-  } finally {
-    observeClose();
-  }
+    child.kill('SIGTERM');
+    const observeClose = await promise;
 
-  await until('usage helper identity cleared', () => f.identities.length === 2);
-  const replacement = await poll(f, 1);
-  assert.deepEqual(f.identities, [pid, undefined, replacement.child.pid]);
-});
+    try {
+      await f.main.barrier();
+      await vi.advanceTimersByTimeAsync(8000);
+      const expected = `Could not stop Claude usage helper (PID ${pid}). Native agent shutdown timed out`;
+
+      assert.equal(
+        f.events.filter(
+          (event) => event.type === 'notice' && event.text === expected,
+        ).length,
+        1,
+      );
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      assert.deepEqual(f.identities, [pid]);
+    } finally {
+      observeClose();
+    }
+
+    await until(
+      'usage helper identity clear attempted',
+      () => f.identities.length === 2,
+    );
+
+    const replacement = await poll(f, 1);
+    assert.deepEqual(f.identities, [pid, undefined, replacement.child.pid]);
+
+    const diagnostics = f.events.flatMap((event) =>
+      event.type === 'notice' && event.text.includes('fixture persistence EIO')
+        ? [event.text]
+        : [],
+    );
+
+    assert.equal(diagnostics.length, Number(fails));
+
+    if (fails) assert.ok(diagnostics[0]!.includes(`PID ${pid}`));
+  });
+}
 
 for (const state of ['foreground', 'familiar', 'idle'] as const) {
   test(

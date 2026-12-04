@@ -115,15 +115,20 @@ console.log(result);
     return pending()!;
   };
 
-  async function userTurn() {
-    a.gate = new TurnGate();
-    const sending = coordinator.send('Delegate a workspace file task');
-    await a.gate.entered;
+  async function activeTurn() {
     const { records } = await store.records([bound.conversation]);
     const turn = records[0]?.activity?.id;
     assert.ok(turn);
 
-    return { sending, turn };
+    return turn;
+  }
+
+  async function userTurn() {
+    a.gate = new TurnGate();
+    const sending = coordinator.send('Delegate a workspace file task');
+    await a.gate.entered;
+
+    return { sending, turn: await activeTurn() };
   }
 
   const request = (turn: string, message: string, deadline?: number) =>
@@ -135,6 +140,15 @@ console.log(result);
       true,
     );
 
+  async function launch(turn: string, message: string) {
+    const reply = request(turn, message);
+    await coordinator.respond((await approval()).id, { decision: 'accept' });
+    const result = await reply;
+    assert.equal(result.kind, 'familiar-launched', JSON.stringify(result));
+
+    return result.run;
+  }
+
   return {
     coordinator,
     coordination,
@@ -142,8 +156,10 @@ console.log(result);
     b,
     jobs,
     approval,
+    activeTurn,
     userTurn,
     request,
+    launch,
     bound,
     executable,
     started: () => readdir(directory),
@@ -163,13 +179,24 @@ console.log(result);
   };
 }
 
-test('launch requires a current turn and an affirmative, unexpired decision', async (t) => {
+test('launch requires protocol version 2, a current user turn and an affirmative decision', async (t) => {
   const f = await fixture(t);
   const { coordinator } = f;
   const absent = await f.request(randomUUID(), 'Write absent.txt');
   assert.equal(absent.kind, 'error');
   assert.match(absent.message, /requires the current user turn/);
   const { sending, turn } = await f.userTurn();
+
+  const legacy = await callControl(f.bound, {
+    kind: 'launch-familiar',
+    turn,
+    message: 'Write legacy.txt',
+  });
+
+  assert.equal(legacy.kind, 'error');
+  assert.match(legacy.message, /launches are unavailable/);
+  assert.deepEqual(coordinator.snapshot.requests, []);
+  assert.deepEqual(await f.started(), []);
 
   const stale = await callControl(
     { ...f.bound, activation: randomUUID() },
@@ -203,14 +230,6 @@ test('launch requires a current turn and an affirmative, unexpired decision', as
   const denial = await denying;
   assert.equal(denial.kind, 'error');
   assert.match(denial.message, /declined/i);
-  const expiring = f.request(turn, 'Write expired.txt', Date.now() + 900);
-  const expired = await f.approval();
-  const expiry = await expiring;
-  assert.equal(expiry.kind, 'error');
-  assert.match(expiry.message, /timeout|expired/i);
-  await coordinator.respond(expired.id, { decision: 'accept' });
-  assert.deepEqual(coordinator.snapshot.requests, []);
-  assert.deepEqual(await f.started(), []);
   const ending = f.request(turn, 'Write after-stop.txt');
   const stopped = await f.approval();
   await coordinator.interrupt();
@@ -222,20 +241,62 @@ test('launch requires a current turn and an affirmative, unexpired decision', as
   assert.deepEqual(await f.started(), []);
 });
 
-test('a route refusal reaches the caller before an approval or child process exists', async (t) => {
+test('an unanswered approval expires and a late acceptance starts no worker', async (t) => {
   const f = await fixture(t);
   const { sending, turn } = await f.userTurn();
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const approvalWindow = 900;
+  const deadline = Date.now() + approvalWindow;
+  const expires = new AbortController();
+  const nativeTimeout = AbortSignal.timeout;
+
+  vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) =>
+    ms === approvalWindow ? expires.signal : nativeTimeout(ms),
+  );
+
+  const launching = f.request(turn, 'Write expired.txt', deadline);
+  const approval = await f.approval();
+  vi.setSystemTime(deadline);
+  expires.abort(new DOMException('Approval expired.', 'TimeoutError'));
+  const outcome = await launching;
+  assert.equal(outcome.kind, 'error');
+  assert.match(outcome.message, /expired/);
+  assert.deepEqual(f.coordinator.snapshot.requests, []);
+  await f.coordinator.respond(approval.id, { decision: 'accept' });
+  assert.deepEqual(await f.started(), []);
+  vi.useRealTimers();
+  f.a.gate!.open();
+  await sending;
+});
+
+test('routing errors and routes without a workspace preset are refused before approval or launch', async (t) => {
+  const f = await fixture(t);
+  const { sending, turn } = await f.userTurn();
+
+  const refusal = async () => {
+    const result = await f.request(turn, 'Write output.txt');
+    assert.equal(result.kind, 'error');
+    assert.deepEqual(f.coordinator.snapshot.requests, []);
+    assert.deepEqual(await f.started(), []);
+
+    return result.message;
+  };
 
   f.coordination.router = async () => ({
     kind: 'error',
     message: 'route refused for this worker',
   });
 
-  const result = await f.request(turn, 'Write output.txt');
-  assert.equal(result.kind, 'error');
-  assert.equal(result.message, 'route refused for this worker');
-  assert.deepEqual(f.coordinator.snapshot.requests, []);
-  assert.deepEqual(await f.started(), []);
+  assert.equal(await refusal(), 'route refused for this worker');
+
+  f.coordination.router = async () => ({
+    kind: 'route',
+    routes: [
+      { runtime: 'codex', model: 'codex-fixture', reason: 'test route' },
+    ],
+  });
+
+  assert.match(await refusal(), /no conversation-owned workspace preset/);
   await f.coordinator.interrupt();
   await sending;
 });
@@ -331,10 +392,7 @@ test('a failed stop reports the stream error and leaves the worker tracked until
   const f = await fixture(t);
   const { coordinator, jobs } = f;
   const { sending, turn } = await f.userTurn();
-  const reply = f.request(turn, 'malformed stream');
-  await coordinator.respond((await f.approval()).id, { decision: 'accept' });
-  const launched = await reply;
-  assert.equal(launched.kind, 'familiar-launched');
+  const run = await f.launch(turn, 'malformed stream');
   const [pid] = (await f.started()).map(Number);
   assert.ok(pid);
   const identity = await identifyProcess(pid);
@@ -347,8 +405,7 @@ test('a failed stop reports the stream error and leaves the worker tracked until
   const diagnostic = () =>
     coordinator.snapshot.items.find(
       ({ kind, text }) =>
-        kind === 'notice' &&
-        text.includes(`Workspace task ${launched.run.slice(0, 8)}`),
+        kind === 'notice' && text.includes(`Workspace task ${run.slice(0, 8)}`),
     );
 
   await f.finish();
@@ -493,20 +550,93 @@ test('the request view grants the fixed workspace preset and its report reaches 
   assert.equal(await runs(identity), false);
 });
 
-test('a second completion queued during the first report turn reaches the runtime automatically', async (t) => {
+test.for(['unread', 'unconfirmed'] as const)(
+  'a late %s receipt stays in the conversation that launched the worker',
+  async (outcome, t) => {
+    const f = await fixture(t);
+    const { coordinator } = f;
+    const { sending, turn } = await f.userTurn();
+    const steered = Promise.withResolvers<string>();
+    const reply = Promise.withResolvers<typeof outcome>();
+
+    f.a.sessions[0]!.session.steerReport = (text) => {
+      steered.resolve(text);
+
+      return reply.promise;
+    };
+
+    const run = await f.launch(turn, 'Inspect the fixture.');
+
+    const name = coordinator.snapshot.subagents.find(
+      ({ id }) => id === run,
+    )?.name;
+
+    assert.ok(name);
+    await f.finish();
+    const report = await steered.promise;
+    assert.equal(report, `Familiar report from ${name}:\n${receipt}`);
+    f.a.gate!.open();
+    await sending;
+
+    await within(
+      coordinator.newConversation('b'),
+      10_000,
+      'opening another conversation with an outstanding receipt',
+    ).finally(() => reply.resolve(outcome));
+
+    assert.notEqual(
+      coordinator.snapshot.conversation?.id,
+      f.bound.conversation,
+    );
+
+    await coordinator.send('Separate task');
+
+    assert.deepEqual(
+      f.b.inputs.map(({ familiarReports }) => familiarReports),
+      [undefined],
+    );
+
+    assert.ok(
+      !coordinator.snapshot.items.some(
+        ({ text }) => text.includes(name) || text.includes(receipt),
+      ),
+    );
+
+    await coordinator.selectConversation(f.bound.conversation);
+    await coordinator.send('Continue the original task');
+
+    await until(
+      'reopened conversation settled',
+      () =>
+        f.a.inputs.length > 1 &&
+        coordinator.snapshot.phase === 'idle' &&
+        !coordinator.snapshot.queue.length,
+    );
+
+    assert.deepEqual(
+      f.a.inputs.flatMap(({ familiarReports }) => familiarReports ?? []),
+      outcome === 'unread' ? [report] : [],
+    );
+
+    const warnings = coordinator.snapshot.items.filter(
+      ({ kind, text }) =>
+        kind === 'notice' &&
+        text.includes('Could not confirm delivery') &&
+        text.includes(name) &&
+        text.includes(receipt),
+    );
+
+    assert.equal(warnings.length, outcome === 'unconfirmed' ? 1 : 0);
+  },
+);
+
+test('automatic report turns refuse new launches and drain a second completion', async (t) => {
   const f = await fixture(t);
   const { sending, turn } = await f.userTurn();
   const workers: { pid: string; report: string }[] = [];
 
   for (const report of ['Report: ' + randomUUID(), 'Report: ' + randomUUID()]) {
-    const reply = f.request(turn, report);
-
-    await f.coordinator.respond((await f.approval()).id, {
-      decision: 'accept',
-    });
-
-    const result = await reply;
-    assert.equal(result.kind, 'familiar-launched', JSON.stringify(result));
+    await f.launch(turn, report);
 
     const pid = (await f.started()).find(
       (pid) => !workers.some((worker) => worker.pid === pid),
@@ -524,6 +654,21 @@ test('a second completion queued during the first report turn reaches the runtim
   f.a.gate = gate;
   await f.finish(first.pid);
   await gate.entered;
+  const reportTurn = await f.activeTurn();
+  assert.notEqual(reportTurn, turn);
+  const input = f.a.inputs.at(-1)!;
+  assert.ok(input.familiarReports?.some((text) => text.includes(first.report)));
+
+  assert.doesNotMatch(
+    [input.context, input.prompt].join('\n'),
+    /--launch-familiar/,
+  );
+
+  const refused = await f.request(reportTurn, 'Write unsolicited.txt');
+  assert.equal(refused.kind, 'error');
+  assert.match(refused.message, /requires the current user turn/);
+  assert.deepEqual(f.coordinator.snapshot.requests, []);
+  assert.equal((await f.started()).length, workers.length);
   await f.finish(second.pid);
 
   await until('second completion while native report turn is busy', () =>

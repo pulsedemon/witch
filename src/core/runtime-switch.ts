@@ -99,8 +99,8 @@ type Destination =
 export class RuntimeSwitch {
   /** a model selection is in flight, so a stop closes the session it would leave half changed. */
   selecting = false;
-  /** the destination is running the continuation, which a prompt sent then doesn't steer. */
-  continuing = false;
+  /** a second switch resumes the continuation in flight. user prompts wait behind it. */
+  continuing?: 'review' | 'task';
   /** a switch activated in this drain step, so another exhaustion stops instead of switching back. */
   private hopped = false;
   private pending?: PendingSwitch;
@@ -346,9 +346,8 @@ export class RuntimeSwitch {
       resume: hold.resume,
       continuation: hold.reviewing
         ? 'review'
-        : host.snapshot().phase === 'running'
-          ? 'task'
-          : 'idle',
+        : (this.continuing ??
+          (host.snapshot().phase === 'running' ? 'task' : 'idle')),
     };
 
     this.reviewChoice = selection;
@@ -411,14 +410,16 @@ export class RuntimeSwitch {
           }
 
           // the switch ends once the destination resumes the task; a cancelled one may already be closing
-          if (continuing && !host.cancelled())
-            host.publish({ phase: 'running' });
+          if (continuing && !host.cancelled()) {
+            this.continuing =
+              workers?.continuation === 'review' ? 'review' : 'task';
 
-          this.continuing = continuing;
+            host.publish({ phase: 'running' });
+          }
 
           const result = await host
             .send(prompt, kind, images)
-            .finally(() => (this.continuing = false));
+            .finally(() => (this.continuing = undefined));
 
           // a `/model` summary can exhaust its source too, and returning there needs later evidence
           if (result.status === 'failed' && result.exhausted) {

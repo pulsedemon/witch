@@ -12,7 +12,6 @@ import { ClaudeTask, taskInput } from './task.js';
 export const workspaceTools = ['Read', 'Write'] as const;
 
 const workspaceInit = z.object({
-  model: z.string(),
   cwd: z.string(),
   tools: z.array(z.enum(workspaceTools)).length(workspaceTools.length),
   mcp_servers: z.array(z.never()),
@@ -149,16 +148,20 @@ export async function startWorkspaceFamiliar(
 
         if (
           init?.cwd !== cwd ||
-          init.model !== route.model ||
+          frame.model !== route.model ||
           !workspaceTools.every((tool) => init.tools.includes(tool))
         )
           throw new Error('Claude did not confirm the workspace file preset.');
+      }
 
+      const accepted = task.message(frame);
+
+      if (task.failureReason !== undefined) throw new Error(task.failureReason);
+
+      if (accepted) {
         confirmed = true;
         initialized.resolve();
       }
-
-      task.message(frame);
     } catch (error) {
       fail(error);
     }

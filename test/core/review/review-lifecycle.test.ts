@@ -6,8 +6,15 @@ import { basename } from 'node:path';
 import { test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
 import type { AgentSession } from '../../../src/agents/types.js';
+import { ReviewLifetime } from '../../../src/core/review/review-lifetime.js';
 import { TurnGate } from '../../fixtures/agent.js';
-import { claudeRoute, harness, target } from '../../fixtures/review-harness.js';
+import {
+  claudeRoute,
+  codexRoute,
+  gatedReview,
+  harness,
+  target,
+} from '../../fixtures/review-harness.js';
 import { exists, until, within } from '../../fixtures/within.js';
 
 const fileReviewReport = [
@@ -41,130 +48,188 @@ function observeReportInputs(session: AgentSession) {
   return inputs;
 }
 
-test('switching during file review delivers a completed reviewer before its stopped sibling exits', async (t) => {
-  const h = await harness(t);
-  const survivor = Promise.withResolvers<void>();
-  const sibling = Promise.withResolvers<void>();
-  h.state.hold = survivor.promise;
-  const run = h.coordinator.reviewers.run.bind(h.coordinator.reviewers);
+test('a review switch delivers each verified report while its sibling is still running', async (t) => {
+  const { h, reviewing, workers, brief } = await gatedReview(t, [
+    claudeRoute,
+    codexRoute,
+  ]);
 
-  h.coordinator.reviewers.run = async (input) => {
-    const results = await run(input);
-    input.settled?.(1, results[1]!);
-    await sibling.promise;
-    input.settled?.(0, results[0]!);
+  const sibling = workers[0]!;
+  const survivor = workers[1]!;
+  await h.coordinator.selectModel({ agent: 'codex', id: 'codex-model' });
+  assert.equal(await reviewing, false);
+  assert.equal(h.coordinator.snapshot.conversation?.agent, 'codex');
+  assert.equal(h.codex.inputs.length, 1);
+  assert.equal(h.claude.inputs.length, 0);
+  await survivor.publish('completed', fileReviewReport);
+  await survivor.exit();
 
-    return results;
-  };
+  const reports = () =>
+    h.codex.inputs.flatMap(({ familiarReports }) => familiarReports ?? []);
 
-  h.state.outcome = (_round, reviewer) =>
-    reviewer.runtime === 'claude'
-      ? { code: null, status: 'stopped', diagnostics: 'killed by SIGTERM' }
-      : { report: fileReviewReport };
+  await until(
+    'destination receives the verified report',
+    () => reports().length > 0,
+  );
 
-  const reviewing = h.coordinator.review('plan.md');
+  assert.throws(() => process.kill(survivor.pid, 0), { code: 'ESRCH' });
+  process.kill(sibling.pid, 0);
 
-  try {
-    await until('admitted reviewers', () => h.rounds.length === 1);
+  assert.match(
+    h.codex.inputs.at(-1)!.prompt,
+    /leave corrections and further file review to the user/i,
+  );
 
-    await within(
-      h.coordinator.selectModel({ agent: 'codex', id: 'codex-model' }),
-      5000,
-      'switch before the reviewers exit',
-    );
+  const snapshots = JSON.parse(
+    /^Target snapshots: (.+)$/m.exec(brief)![1]!,
+  ) as Record<string, string>;
 
-    assert.equal(await reviewing, false);
-    assert.equal(h.coordinator.snapshot.conversation?.agent, 'codex');
-    assert.equal(h.codex.inputs.length, 1);
-    assert.equal(h.claude.inputs.length, 0);
-    const inputs = observeReportInputs(h.codex.sessions.at(-1)!.session);
-    survivor.resolve();
-    await until('destination receives report', () => inputs.length > 0);
-    const { brief, reviewers } = h.rounds[0]!;
+  const staged = snapshots['plan.md']!;
+  assert.equal(await readFile(staged, 'utf8'), `${target.join('\n')}\n`);
+  await sibling.publish('stopped', '');
+  process.kill(sibling.pid, 'SIGTERM');
+  const failure = `Review stopped: ${sibling.name} ended stopped: killed by SIGTERM · report ${sibling.reportFile}`;
+  await until('stopped sibling notice', () => h.notices().includes(failure));
+  await until('staged target cleanup', async () => !(await exists(staged)));
 
-    const snapshots = JSON.parse(
-      /^Target snapshots: (.+)$/m.exec(brief)![1]!,
-    ) as Record<string, string>;
+  await until(
+    'report turn settles',
+    () => h.coordinator.snapshot.phase === 'idle',
+  );
 
-    const staged = snapshots['plan.md']!;
-    assert.equal(await readFile(staged, 'utf8'), `${target.join('\n')}\n`);
-    const stopped = reviewers[0]!;
-    const failure = `Review stopped: ${stopped.name} ended stopped: killed by SIGTERM · report ${stopped.reportFile}`;
-    sibling.resolve();
-    await until('stopped sibling notice', () => h.notices().includes(failure));
-    await until('staged target cleanup', async () => !(await exists(staged)));
+  await h.coordinator.send('Continue after review.');
 
-    await until(
-      'report turn settles',
-      () => h.coordinator.snapshot.phase === 'idle',
-    );
+  assert.deepEqual(reports(), [
+    `File review from ${survivor.name}:\n${fileReviewReport}`,
+  ]);
 
-    await h.coordinator.send('Continue after review.');
-
-    assert.deepEqual(
-      inputs.flatMap(({ reports }) => reports),
-      [`File review from ${reviewers[1]!.name}:\n${fileReviewReport}`],
-    );
-
-    assert.equal(h.rounds.length, 1);
-  } finally {
-    survivor.resolve();
-    sibling.resolve();
-    await reviewing;
-  }
+  assert.equal(h.rounds.length, 1);
 });
 
-test('changed targets leave a retained review report available as a historical artifact', async (t) => {
-  const { h, releaseReport } = await holdFileReview(t);
-  const reviewing = h.coordinator.review('plan.md');
+test('Escape after the last terminal update keeps the report through wrapper exit', async (t) => {
+  const { h, reviewing, workers } = await gatedReview(t, [claudeRoute]);
+  const worker = workers[0]!;
+  await worker.publish('completed', fileReviewReport);
+  await h.coordinator.interrupt();
+  assert.equal(await reviewing, false);
+  process.kill(worker.pid, 0);
+  await worker.exit();
 
-  try {
-    await until('review dispatched', () => h.rounds.length === 1);
-    await h.coordinator.selectModel({ agent: 'codex', id: 'codex-model' });
-    const inputs = observeReportInputs(h.codex.sessions.at(-1)!.session);
-    const { name, reportFile } = h.rounds[0]!.reviewers[0]!;
-    await h.setLines({ 4: 'edited after switching' });
-    await writeFile(reportFile, fileReviewReport);
-    releaseReport();
+  await until('report held after escape', () =>
+    h.notices().includes(`File review received from ${worker.name}`),
+  );
 
-    await until('the historical report notice', () =>
-      h
-        .notices()
-        .includes(
-          `Review stopped: ${name} has a report from before the targets changed · report ${reportFile}`,
+  assert.equal(h.claude.inputs.length, 0);
+  await h.coordinator.send('Read the held report.');
+  await h.coordinator.send('Continue.');
+
+  assert.deepEqual(
+    h.claude.inputs.map(({ familiarReports }) => familiarReports),
+    [[`File review from ${worker.name}:\n${fileReviewReport}`], undefined],
+  );
+});
+
+test.for(['automatic turn', 'held report', 'live steer'] as const)(
+  'changed targets leave a historical artifact at dispatch for a %s',
+  async (delivery, t) => {
+    const { h, releaseReport } = await holdFileReview(t);
+    const gate = new TurnGate();
+
+    if (delivery === 'live steer') h.codex.gate = gate;
+
+    const reviewing = h.coordinator.review('plan.md');
+    let switching: Promise<void> | undefined;
+
+    try {
+      await until('review dispatched', () => h.rounds.length === 1);
+
+      switching = h.coordinator.selectModel({
+        agent: 'codex',
+        id: 'codex-model',
+      });
+
+      if (delivery === 'live steer')
+        await within(gate.entered, 5000, 'destination turn');
+      else await switching;
+
+      const session = h.codex.sessions.at(-1)!.session;
+      const steered: string[] = [];
+
+      session.steerReport = async (text) => {
+        steered.push(text);
+
+        return 'consumed';
+      };
+
+      const { name, reportFile } = h.rounds[0]!.reviewers[0]!;
+      await writeFile(reportFile, fileReviewReport);
+
+      if (delivery === 'held report') {
+        await h.coordinator.interrupt();
+        releaseReport();
+
+        await until('report held', () =>
+          h.notices().includes(`File review received from ${name}`),
+        );
+      }
+
+      await h.setLines({ 4: 'LINE 4' });
+      releaseReport();
+      const prompt = 'Continue after the edit.';
+
+      if (delivery === 'held report') await h.coordinator.send(prompt);
+
+      const historical = `Review stopped: ${name} has a report from before the targets changed · report ${reportFile}`;
+      await until('historical notice', () => h.notices().includes(historical));
+      gate.open();
+      await switching;
+
+      await until(
+        'idle after checking the targets',
+        () => h.coordinator.snapshot.phase === 'idle',
+      );
+
+      if (delivery !== 'held report') await h.coordinator.send(prompt);
+
+      assert.equal(await readFile(reportFile, 'utf8'), fileReviewReport);
+      assert.deepEqual(steered, []);
+      assert.equal(h.codex.inputs.length, 2);
+      assert.equal(h.codex.inputs.at(-1)?.prompt, prompt);
+
+      assert.ok(
+        h.codex.inputs.every(
+          ({ context, familiarReports }) =>
+            !context?.includes(fileReviewReport) && !familiarReports,
         ),
-    );
+      );
 
-    assert.equal(await readFile(reportFile, 'utf8'), fileReviewReport);
-    await h.coordinator.send('Continue after the edit.');
-    assert.deepEqual(inputs, []);
-
-    assert.ok(
-      h.codex.inputs.every(
-        ({ context }) => !context?.includes(fileReviewReport),
-      ),
-    );
-  } finally {
-    releaseReport();
-    await reviewing;
-  }
-});
+      assert.equal(h.notices().filter((text) => text === historical).length, 1);
+    } finally {
+      gate.open();
+      releaseReport();
+      await Promise.allSettled([reviewing, switching]);
+    }
+  },
+);
 
 test('a model switch during brief staging stops the review cleanly before launching reviewers', async (t) => {
   const h = await harness(t);
   const writing = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
+  const written = Promise.withResolvers<void>();
+  const tracked = vi.spyOn(ReviewLifetime.prototype, 'track');
   const write = files.writeFile;
 
   const stub = vi
     .spyOn(files, 'writeFile')
     .mockImplementation(async (...args) => {
-      if (basename(String(args[0])) === 'round-1-brief.md') {
-        writing.resolve();
-        await release.promise;
-      }
+      if (basename(String(args[0])) !== 'round-1-brief.md')
+        return write(...args);
 
-      return write(...args);
+      writing.resolve();
+      await release.promise;
+
+      return write(...args).finally(written.resolve);
     });
 
   syncBuiltinESMExports();
@@ -182,13 +247,116 @@ test('a model switch during brief staging stops the review cleanly before launch
     assert.equal(await reviewing, false);
     assert.equal(h.coordinator.snapshot.error, undefined);
     assert.equal(h.coordinator.snapshot.conversation?.agent, 'codex');
+    release.resolve();
+    await Promise.all([written.promise, tracked.mock.calls[0]![0]]);
     assert.deepEqual(h.rounds, []);
   } finally {
     release.resolve();
     await reviewing;
+    tracked.mockRestore();
     stub.mockRestore();
     syncBuiltinESMExports();
   }
+});
+
+test('a retained reviewer cannot preserve an unregistered wrapper from a later review', async (t) => {
+  const { h, reviewing, workers } = await gatedReview(t, [claudeRoute]);
+  const retained = workers[0]!;
+  await h.coordinator.selectModel({ agent: 'codex', id: 'codex-model' });
+  assert.equal(await reviewing, false);
+  await retained.publish('completed', fileReviewReport);
+  const next = h.coordinator.review('plan.md');
+  await until('second review dispatched', () => h.rounds.length === 2);
+  const { signal } = h.rounds[1]!;
+  await h.coordinator.interrupt();
+  assert.equal(await next, false);
+  assert.ok(signal.aborted);
+  process.kill(retained.pid, 0);
+  await retained.exit();
+
+  await until('earlier report collected', () =>
+    h.notices().includes(`File review received from ${retained.name}`),
+  );
+});
+
+test('a second switch from idle waits for the retained report before sending another turn', async (t) => {
+  const { h, releaseReport } = await holdFileReview(t);
+  const reviewing = h.coordinator.review('plan.md');
+
+  try {
+    await until('review dispatched', () => h.rounds.length === 1);
+    await h.coordinator.selectModel({ agent: 'codex', id: 'codex-model' });
+    assert.equal(await reviewing, false);
+    assert.equal(h.coordinator.snapshot.phase, 'idle');
+    await h.coordinator.selectModel({ agent: 'claude', id: 'claude-model' });
+    assert.equal(h.coordinator.snapshot.conversation?.agent, 'claude');
+    assert.equal(h.claude.inputs.length, 0);
+    releaseReport();
+
+    await until(
+      'retained report at the second destination',
+      () => h.claude.inputs.length > 0,
+    );
+
+    const { name } = h.rounds[0]!.reviewers[0]!;
+
+    assert.deepEqual(h.claude.inputs[0]!.familiarReports, [
+      `File review from ${name}:\n${fileReviewReport}`,
+    ]);
+  } finally {
+    releaseReport();
+    await reviewing;
+  }
+});
+
+test('Escape during source settlement keeps the committed model choice and holds its report', async (t) => {
+  const { h, reviewing, workers } = await gatedReview(t, [claudeRoute]);
+  const worker = workers[0]!;
+  const source = h.claude.sessions.at(-1)!.session;
+  const interrupt = source.interrupt.bind(source);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+
+  source.interrupt = async (options) => {
+    entered.resolve();
+    await release.promise;
+
+    return interrupt(options);
+  };
+
+  const choice = { agent: 'codex', id: 'codex-model' };
+  const switching = h.coordinator.selectModel(choice);
+
+  try {
+    await within(entered.promise, 5000, 'source interruption');
+    assert.deepEqual(h.coordinator.snapshot.pendingModel, choice);
+
+    await within(
+      h.coordinator.interrupt(),
+      5000,
+      'Escape during the pending choice',
+    );
+  } finally {
+    release.resolve();
+    await switching;
+  }
+
+  assert.equal(await reviewing, false);
+  assert.equal(h.coordinator.snapshot.conversation?.agent, 'codex');
+  assert.ok(source.closed);
+  await worker.publish('completed', fileReviewReport);
+  await worker.exit();
+
+  await until('report held for user input', () =>
+    h.notices().includes(`File review received from ${worker.name}`),
+  );
+
+  assert.equal(h.codex.inputs.length, 0);
+  await h.coordinator.send('Read the report now.');
+
+  assert.deepEqual(h.codex.inputs[0]!.familiarReports, [
+    `File review from ${worker.name}:\n${fileReviewReport}`,
+  ]);
 });
 
 for (const [outcome, name] of [

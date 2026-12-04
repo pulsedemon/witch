@@ -13,6 +13,7 @@ import { PromptDelivery } from '../../src/core/prompt-delivery.js';
 import type { MergeContinuation } from '../../src/core/repository/merge-continuation.js';
 import type { PullRequestRepair } from '../../src/core/repository/pr-repair.js';
 import type { FeedbackController } from '../../src/core/review/feedback-controller.js';
+import type { RetainedReview } from '../../src/core/review/review-run.js';
 import type { RuntimeSwitch } from '../../src/core/runtime-switch.js';
 import type { AccountUsage } from '../../src/core/runtime/usage.js';
 import type { SessionLink } from '../../src/core/session-link.js';
@@ -26,8 +27,9 @@ import { TurnRunner } from '../../src/core/turn-runner.js';
 import type { Memory } from '../../src/memory/memory.js';
 import type { Workspace } from '../../src/memory/workspace.js';
 import type { ConversationStore } from '../../src/persistence/store.js';
+import { claudeRoute, harness } from '../fixtures/review-harness.js';
 import { record } from '../fixtures/store.js';
-import { within } from '../fixtures/within.js';
+import { until, within } from '../fixtures/within.js';
 
 const report = 'The example uses @fixture-reference.';
 const attributed = `File review from reader:\n${report}`;
@@ -199,14 +201,16 @@ function fixture(
     inputs,
     notices,
     snapshot: host.snapshot,
-    report: () =>
-      delivery.familiarReport(
-        conversation,
-        'reader',
-        report,
-        new AbortController().signal,
-        'File review',
-      ),
+    report: (
+      checkTargets: RetainedReview['checkTargets'] = () =>
+        Promise.resolve(undefined),
+      name = 'reader',
+      signal = new AbortController().signal,
+    ) =>
+      delivery.familiarReport(conversation, name, report, signal, {
+        checkTargets,
+        reportFile: `${name}.md`,
+      }),
     pause: () => {
       delivery.automaticHeld = cancelled = true;
     },
@@ -251,6 +255,8 @@ test('a failed report turn holds the user queue and retries the unread report wi
 
 test.each([
   { result: { ...interrupted, inputUnread: true }, retry: true, warn: false },
+  { result: failed, retry: false, warn: true },
+  { result: interrupted, retry: false, warn: true },
   {
     result: {
       ...failed,
@@ -281,7 +287,9 @@ test.each([
       return Promise.resolve(outcome);
     });
 
-    f.turns.retainFamiliarReport(attributed);
+    f.delivery.automaticHeld = true;
+    await f.report();
+    f.delivery.automaticHeld = false;
     await f.turns.perform('First request.', 'turn', {});
     await f.turns.perform('Next request.', 'turn', {});
 
@@ -301,40 +309,58 @@ test.each([
   },
 );
 
+async function pendingSteer(
+  checkTargets?: RetainedReview['checkTargets'],
+  signal?: AbortSignal,
+) {
+  const started = Promise.withResolvers<void>();
+  const finished = Promise.withResolvers<TurnResult>();
+  const steered = Promise.withResolvers<string>();
+  const receipt = Promise.withResolvers<ReportDelivery>();
+  let first = true;
+
+  const f = fixture(
+    () => {
+      if (!first) return Promise.resolve(completed);
+
+      first = false;
+      started.resolve();
+
+      return finished.promise;
+    },
+    (text) => {
+      steered.resolve(text);
+
+      return receipt.promise;
+    },
+  );
+
+  const active = f.delivery.send('Review the changes.');
+  await within(started.promise, 2000, 'the active user turn');
+  const reportDelivery = f.report(checkTargets, 'reader', signal);
+
+  assert.equal(
+    await within(steered.promise, 2000, 'the report steer'),
+    attributed,
+  );
+
+  return { f, finished, receipt, reportDelivery, active };
+}
+
 test.each(['unread', 'unconfirmed', 'consumed'] as const)(
   'a live report receipt of %s settles after the user pauses delivery',
   async (outcome) => {
-    const started = Promise.withResolvers<void>();
-    const finished = Promise.withResolvers<TurnResult>();
-    const steered = Promise.withResolvers<string>();
-    const receipt = Promise.withResolvers<ReportDelivery>();
-    let first = true;
+    let checks = 0;
 
-    const f = fixture(
-      () => {
-        if (!first) return Promise.resolve(completed);
+    const { f, finished, receipt, reportDelivery, active } = await pendingSteer(
+      async () => {
+        checks++;
 
-        first = false;
-        started.resolve();
-
-        return finished.promise;
-      },
-      (text) => {
-        steered.resolve(text);
-
-        return receipt.promise;
+        return undefined;
       },
     );
 
-    const active = f.delivery.send('Review the changes.');
-    await within(started.promise, 2000, 'the active user turn');
-    const reportDelivery = f.report();
-
-    assert.equal(
-      await within(steered.promise, 2000, 'the report steer'),
-      attributed,
-    );
-
+    assert.equal(checks, 1);
     f.pause();
     finished.resolve(interrupted);
     await active;
@@ -344,6 +370,7 @@ test.each(['unread', 'unconfirmed', 'consumed'] as const)(
     assert.equal(f.delivery.drained, undefined);
     await f.delivery.send('Continue.');
     await f.delivery.send('Summarize.');
+    assert.equal(checks, outcome === 'unread' ? 2 : 1);
 
     assert.deepEqual(
       f.inputs.map(({ prompt, options }) => [prompt, options?.familiarReports]),
@@ -362,5 +389,163 @@ test.each(['unread', 'unconfirmed', 'consumed'] as const)(
           ]
         : [],
     );
+  },
+);
+
+test.each(['unread', 'unconfirmed'] as const)(
+  'clear discards a late %s receipt and keeps the next report for the same conversation',
+  async (outcome) => {
+    const source = new AbortController();
+
+    const { f, finished, receipt, reportDelivery, active } = await pendingSteer(
+      undefined,
+      source.signal,
+    );
+
+    finished.resolve(completed);
+    await active;
+    source.abort();
+    f.turns.forget('conversation');
+    f.delivery.automaticHeld = true;
+    await f.report(undefined, 'new reader');
+    receipt.resolve(outcome);
+    await reportDelivery;
+    await f.delivery.send('After clear.');
+
+    assert.deepEqual(f.inputs.at(-1)?.options?.familiarReports, [
+      `File review from new reader:\n${report}`,
+    ]);
+
+    assert.deepEqual(
+      f.notices.filter((text) => text.includes('reader')),
+      ['File review received from new reader'],
+    );
+  },
+);
+
+test('Escape during verification keeps the unsent user request with its unread report', async () => {
+  const f = fixture(async () => completed);
+  const checking = Promise.withResolvers<void>();
+  let attempts = 0;
+  f.delivery.automaticHeld = true;
+
+  await f.report(async (signal) => {
+    if (++attempts === 1) {
+      checking.resolve();
+
+      await new Promise<void>((resolve) =>
+        signal.addEventListener('abort', () => resolve(), { once: true }),
+      );
+    }
+
+    return undefined;
+  });
+
+  const dispatch = f.delivery.send('Carry this request.');
+  await within(checking.promise, 2000, 'dispatch checking the targets');
+  f.pause();
+  await dispatch;
+  assert.equal(f.inputs.length, 0);
+  assert.deepEqual(f.snapshot().queue, ['Carry this request.']);
+  await f.delivery.send('Resume now.');
+  assert.equal(attempts, 2);
+
+  assert.deepEqual(
+    f.inputs.map(({ prompt, options }) => [prompt, options?.familiarReports]),
+    [['Carry this request.\nResume now.', [attributed]]],
+  );
+});
+
+test('a batched retry checks shared targets once and keeps changed reports out of native input', async () => {
+  const f = fixture(async () => ({
+    ...failed,
+    familiarReportDelivery: 'unread',
+  }));
+
+  let checks = 0;
+
+  const check = async () =>
+    ++checks === 1 ? undefined : 'has a report from before the targets changed';
+
+  f.delivery.automaticHeld = true;
+  await f.report(check, 'first');
+  await f.report(check, 'second');
+  assert.equal(checks, 0);
+  await f.delivery.send('Read the reports.');
+  assert.equal(checks, 1);
+  await f.delivery.send('Retry after the edit.');
+  assert.equal(checks, 2);
+
+  assert.deepEqual(
+    f.inputs.map(({ options }) => options?.familiarReports),
+    [
+      [
+        `File review from first:\n${report}`,
+        `File review from second:\n${report}`,
+      ],
+      undefined,
+    ],
+  );
+
+  assert.deepEqual(
+    f.notices.filter((text) => text.startsWith('Review stopped:')),
+    [
+      'Review stopped: first has a report from before the targets changed · report first.md',
+      'Review stopped: second has a report from before the targets changed · report second.md',
+    ],
+  );
+});
+
+test.for(['send', 'clear'] as const)(
+  'a paused report survives an internal /review until %s',
+  async (action, t) => {
+    const h = await harness(t);
+    const held = Promise.withResolvers<void>();
+    const originalReport = 'First review.\n```json\n{"findings":[]}\n```';
+    h.state.routes = () => [claudeRoute];
+    h.state.hold = held.promise;
+
+    h.state.outcome = (round) =>
+      round === 2
+        ? { findings: [{ line: 1, blocking: false }] }
+        : { report: originalReport };
+
+    const reviewing = h.coordinator.review('plan.md');
+
+    try {
+      await until('first review dispatched', () => h.rounds.length === 1);
+      await h.coordinator.selectModel({ agent: 'codex', id: 'codex-model' });
+      await h.coordinator.interrupt();
+      await reviewing;
+      held.resolve();
+      const reviewer = h.rounds[0]!.reviewers[0]!;
+
+      await until('report held', () =>
+        h.notices().includes(`File review received from ${reviewer.name}`),
+      );
+
+      await h.coordinator.review('plan.md');
+
+      assert.ok(
+        h.codex.inputs.some(({ prompt }) => prompt.includes('Witch review')),
+      );
+
+      assert.ok(
+        h.codex.inputs.every(({ familiarReports }) => !familiarReports),
+      );
+
+      if (action === 'clear') await h.coordinator.clear();
+
+      await h.coordinator.send('Next user prompt.');
+      const expected = `File review from ${reviewer.name}:\n${originalReport}`;
+
+      assert.deepEqual(
+        h.codex.inputs.at(-1)?.familiarReports,
+        action === 'send' ? [expected] : undefined,
+      );
+    } finally {
+      held.resolve();
+      await reviewing;
+    }
   },
 );

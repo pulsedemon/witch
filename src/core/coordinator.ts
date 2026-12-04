@@ -765,7 +765,7 @@ export class Coordinator {
       )
         return this.runtimes.reviewHandoff(selection, {
           stop: () => this.stopCurrent(),
-          reviewing: this.fileReviews.carrying,
+          reviewing: this.fileReviews.active,
           settling: this.task,
           release: this.holdPromptDelivery(),
           ready: () => this.released(selection),
@@ -836,10 +836,12 @@ export class Coordinator {
     this.delivery.automaticHeld = true;
     this.delivery.relinquish();
 
-    if (!this.closed && this.runtimes.reviewSwitchPending)
-      return Promise.resolve();
+    if (!this.closed) {
+      if (this.runtimes.reviewSwitchPending) return Promise.resolve();
 
-    if (!this.closed && this.reviewers.running) this.fileReviews.preserve();
+      if (this.fileReviews.active && this.reviewers.retain(this.current().id))
+        this.fileReviews.preserve();
+    }
 
     return this.stopCurrent(options);
   }
@@ -1031,14 +1033,8 @@ export class Coordinator {
       models: () => this.snapshot.models,
       notice: this.notice,
       display: (update) => this.output.display(update),
-      retainedReport: (name, report, signal) =>
-        this.delivery.familiarReport(
-          conversation,
-          name,
-          report,
-          signal,
-          'File review',
-        ),
+      retainedReport: (...report) =>
+        this.delivery.familiarReport(conversation, ...report),
       retain: (text) => this.turns.retain(conversation.id, [text]),
       turn: (prompt) =>
         this.turns.reviewCorrection(prompt, () => this.halted()),
