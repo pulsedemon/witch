@@ -482,8 +482,12 @@ test('a taken-back prompt is kept apart from the draft through a send, typing an
     assert.equal(reopened.snapshot.takenBack, undefined);
 
     assert.deepEqual(
-      saves.records.map(({ takenBack, draft }) => [takenBack, draft]),
-      [[undefined, 'look [Image]\ntyped']],
+      saves.records.map(({ takenBack, draft, queue }) => [
+        takenBack,
+        draft,
+        queue,
+      ]),
+      [[undefined, 'look [Image]\ntyped', undefined]],
     );
   } finally {
     saves.restore();
