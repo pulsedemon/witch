@@ -1,5 +1,6 @@
 import {
   answerUsage,
+  codedFailures,
   dispatchReply,
   exitFamiliar,
   scriptedQuestion,
@@ -282,12 +283,6 @@ const shellItem = (method, command, fields) =>
     },
   });
 
-const limitTurns = {
-  'usage-limit': ['failed', 'usageLimitExceeded'],
-  'rate-limit': ['failed', 'rateLimitExceeded'],
-  'interrupted usage-limit': ['interrupted', 'usageLimitExceeded'],
-};
-
 const finishShell = (status) =>
   notify('turn/completed', {
     threadId: 'native-thread',
@@ -425,7 +420,6 @@ const context = {
   window,
   join,
   send,
-  limitTurns,
   spawn,
   writeFileSync,
   file,
@@ -1193,8 +1187,8 @@ for await (const line of lines) {
     if (familiar === 'plan-review') {
       const mode = readFileSync(file('review-mode'), 'utf8');
 
-      if (Object.hasOwn(limitTurns, mode)) {
-        const [status, codexErrorInfo] = limitTurns[mode];
+      if (Object.hasOwn(codedFailures, mode)) {
+        const [status, codexErrorInfo] = codedFailures[mode];
         finish(status, { message: 'Review unavailable', codexErrorInfo });
       } else if (mode === 'question') {
         notify('item/completed', {

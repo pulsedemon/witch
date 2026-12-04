@@ -341,6 +341,7 @@ export interface TurnResult {
   /** Codex only: a completed answer and its observed model from the dispatched review turn. */
   reviewAnswer?: { text: string; model?: string };
   error?: string;
+  nativeErrorCode?: string;
   /** steered prompts the agent will never read, reported on interruption or a failed turn. */
   unread?: string[];
   /** already executed command records to include as context with the next prompt, never to enqueue. */

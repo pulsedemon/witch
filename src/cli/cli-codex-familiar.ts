@@ -286,6 +286,7 @@ export async function runCodexFamiliar(
   let answerModel: string | undefined;
   let status: FamiliarProgress['status'] = 'failed';
   let exhausted = false;
+  let nativeErrorCode: string | undefined;
   let registered = false;
   const save = () => saveReport(file!, report);
   const suspension = watchSuspension();
@@ -430,6 +431,7 @@ export async function runCodexFamiliar(
       report = [report, result.text, result.error].filter(Boolean).join('\n\n');
       status = result.status === 'interrupted' ? 'stopped' : result.status;
       exhausted = !!result.exhausted;
+      nativeErrorCode = result.nativeErrorCode;
 
       if (readOnlyReview) {
         answer = result.reviewAnswer?.text ?? '';
@@ -505,6 +507,9 @@ export async function runCodexFamiliar(
 
     report = [
       report,
+      status === 'failed' &&
+        nativeErrorCode &&
+        `Codex error code: ${nativeErrorCode}`,
       failure,
       stopped && 'Codex familiar stopped.',
       suspension(),

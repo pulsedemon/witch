@@ -1105,13 +1105,19 @@ test('interrupting a reviewer with a draft answer leaves a stopped receipt', asy
 });
 
 test('a usage refusal supplies exhaustion evidence and a rate limit does not', async (t) => {
-  for (const [fault, exhausted] of [
-    ['usage-limit', {}],
-    ['rate-limit', undefined],
+  for (const [fault, code, exhausted] of [
+    ['usage-limit', 'usageLimitExceeded', {}],
+    ['rate-limit', 'rateLimitExceeded', undefined],
   ] as const) {
     const { outcome } = await launch(t, 'codex', fault);
     const result = await outcome(1);
     assert.equal(result.status, 'failed');
+
+    assert.equal(
+      result.reason,
+      `Review unavailable\n\nCodex error code: ${code}`,
+    );
+
     assert.deepEqual(result.exhausted, exhausted);
   }
 });
