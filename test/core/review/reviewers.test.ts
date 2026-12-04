@@ -33,6 +33,7 @@ import { quote } from '../../../src/shell.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { compiledCli } from '../../fixtures/compiled-cli.js';
 import { unitCoordinationFixture } from '../../fixtures/coordination.js';
+import { unitFixture } from '../../fixtures/coordinator.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { until, within } from '../../fixtures/within.js';
 
@@ -131,6 +132,38 @@ function alive(pid: number): boolean {
     return false;
   }
 }
+
+test('the coordinator tracks each reviewer by its own process group', async () => {
+  const { coordinator, project, tracked } = await unitFixture();
+
+  const reviewers = ['first', 'second'].map((name) => ({
+    name,
+    command: `ps -o pgid= -p $$ > ${name}.report`,
+    reportFile: join(project, `${name}.report`),
+  }));
+
+  try {
+    const start = tracked.length;
+
+    const results = await coordinator.reviewers.run({
+      cwd: project,
+      reviewers,
+      signal: new AbortController().signal,
+    });
+
+    assert.deepEqual(
+      results.map(({ code }) => code),
+      [0, 0],
+    );
+
+    assert.deepEqual(
+      tracked.slice(start),
+      results.map(({ report }) => Number(report)),
+    );
+  } finally {
+    await coordinator.close();
+  }
+});
 
 test('a Witch-launched reviewer registers, reports and exits', async (t) => {
   const { coordinator, coordination, root, reviewer } = await setup(
