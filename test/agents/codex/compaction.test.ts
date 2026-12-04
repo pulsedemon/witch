@@ -143,6 +143,7 @@ test('Codex compaction that runs out of usage reports exhaustion', async () => {
       status: 'failed',
       text: '',
       error: error.message,
+      nativeErrorCode: error.codexErrorInfo,
       exhausted: true,
     });
   } finally {

@@ -647,9 +647,20 @@ function failed(context) {
   finish('failed', { message: 'native failure' });
 }
 
-function usageLimit(context, request, prompt) {
-  const { limitTurns, finish } = context;
-  const [status, codexErrorInfo] = limitTurns[prompt];
+export const codedFailures = {
+  policy: ['failed', 'cyberPolicy'],
+  disconnect: [
+    'failed',
+    { responseStreamDisconnected: { httpStatusCode: 502 } },
+  ],
+  'usage-limit': ['failed', 'usageLimitExceeded'],
+  'rate-limit': ['failed', 'rateLimitExceeded'],
+  'interrupted usage-limit': ['interrupted', 'usageLimitExceeded'],
+};
+
+function codedFailure(context, request, prompt) {
+  const { finish } = context;
+  const [status, codexErrorInfo] = codedFailures[prompt];
 
   finish(status, {
     message: 'limit reached',
@@ -1072,9 +1083,11 @@ export const turns = {
   'null-turn': nullTurn,
   'in-progress': inProgress,
   failed,
-  'usage-limit': usageLimit,
-  'rate-limit': usageLimit,
-  'interrupted usage-limit': usageLimit,
+  policy: codedFailure,
+  disconnect: codedFailure,
+  'usage-limit': codedFailure,
+  'rate-limit': codedFailure,
+  'interrupted usage-limit': codedFailure,
   reroute,
   'turn text': turnText,
   error,

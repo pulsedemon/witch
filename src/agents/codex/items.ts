@@ -7,8 +7,24 @@ import {
   toolTitle,
 } from '../tool-title.js';
 import type { CommandPrefixes, ToolTitle } from '../tool-title.js';
-import type { AgentEvent, FileDiff } from '../types.js';
+import type { AgentEvent, FileDiff, TurnResult } from '../types.js';
 import { checkReviewTurn } from './review-turn.js';
+
+export function turnErrorCodes(
+  info: unknown,
+): Pick<TurnResult, 'nativeErrorCode' | 'exhausted'> {
+  if (typeof info === 'string')
+    return {
+      ...(info && { nativeErrorCode: info }),
+      ...(info === 'usageLimitExceeded' && { exhausted: true }),
+    };
+
+  if (!info || typeof info !== 'object' || Array.isArray(info)) return {};
+
+  const keys = Object.keys(info);
+
+  return keys.length === 1 && keys[0] ? { nativeErrorCode: keys[0] } : {};
+}
 
 export function fileDiffs(changes: z.infer<typeof fileChanges>): FileDiff[] {
   return changes.map(({ path, kind, diff }) =>

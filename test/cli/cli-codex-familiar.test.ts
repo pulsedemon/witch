@@ -1016,22 +1016,69 @@ test('a nonzero native exit after a result prevents successful terminal reportin
   }
 });
 
-for (const [prompt, exhausted] of [
-  ['usage-limit', {}],
-  ['rate-limit', undefined],
+for (const [prompt, message, code, exhausted] of [
+  ['policy', 'limit reached', 'cyberPolicy', undefined],
+  ['rate-limit', 'limit reached', 'rateLimitExceeded', undefined],
+  ['usage-limit', 'limit reached', 'usageLimitExceeded', {}],
+  ['disconnect', 'limit reached', 'responseStreamDisconnected', undefined],
+  ['failed', 'native failure', undefined, undefined],
 ] as const)
-  test(`a Codex familiar whose turn fails on a ${prompt} reports ${exhausted ? 'the usage refusal' : 'no usage refusal'}`, async () => {
+  test(`a failed Codex familiar reports its native diagnostic for ${prompt}`, async ({
+    onTestFinished,
+  }) => {
     const f = await fixture({ prompt });
-
-    try {
-      assert.equal(await within(f.closed, 8000, 'failed turn'), 1);
-      const last = f.updates().at(-1)!;
-      assert.equal(last.status, 'failed');
-      assert.deepEqual(last.exhausted, exhausted);
-    } finally {
-      await f.close();
-    }
+    onTestFinished(f.close);
+    assert.equal(await within(f.closed, 8000, 'failed turn'), 1);
+    const last = f.updates().at(-1)!;
+    const expected = code ? `${message}\n\nCodex error code: ${code}` : message;
+    assert.equal(await readFile(f.report, 'utf8'), expected);
+    assert.equal(last.report, expected);
+    assert.equal(last.status, 'failed');
+    assert.deepEqual(last.exhausted, exhausted);
   });
+
+test('a stop during a coded failure checkpoint keeps the stopped report', async ({
+  onTestFinished,
+}) => {
+  const root = await scratch('stop-checkpoint-');
+  const hook = join(root, 'stop.mjs');
+
+  await writeFile(
+    hook,
+    `import fs from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+const open = fs.open;
+fs.open = async (...args) => {
+  const file = await open(...args);
+  if (String(args[0]).endsWith('/report.txt')) {
+    const write = file.write.bind(file);
+    file.write = (...args) => {
+      file.write = write;
+      process.emit('SIGTERM', 'SIGTERM');
+      return write(...args);
+    };
+  }
+  return file;
+};
+syncBuiltinESMExports();`,
+  );
+
+  const f = await fixture({
+    prompt: 'usage-limit',
+    preload: ['--import', hook],
+  });
+
+  onTestFinished(f.close);
+  assert.equal(await within(f.closed, 8000, 'stopped turn'), 130);
+  const last = f.updates().at(-1)!;
+  assert.equal(last.status, 'stopped');
+  assert.equal(last.exhausted, undefined);
+
+  assert.equal(
+    await readFile(f.report, 'utf8'),
+    'limit reached\n\nCodex familiar stopped.',
+  );
+});
 
 test('a Codex familiar posts a failed MCP server as a notice and keeps app-server logs off its stderr', async () => {
   const f = await fixture({ mode: 'mcp-failed' });

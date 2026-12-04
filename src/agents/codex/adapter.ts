@@ -38,6 +38,7 @@ import {
   fileDiffs,
   itemTool,
   readTurnStart,
+  turnErrorCodes,
   turnId,
   untooled,
 } from './items.js';
@@ -1214,8 +1215,7 @@ class CodexSession implements AgentSession {
             status as TurnResult['status'],
             typeof error?.message === 'string' ? error.message : undefined,
             completed,
-            // rateLimitExceeded and sessionBudgetExceeded are separate members and don't count
-            error?.codexErrorInfo === 'usageLimitExceeded',
+            error?.codexErrorInfo,
           );
         else
           this.finish(
@@ -1433,7 +1433,7 @@ class CodexSession implements AgentSession {
     status: TurnResult['status'],
     error?: string,
     completedTurnId = this.turn?.id,
-    exhausted = false,
+    errorInfo?: unknown,
   ): void {
     const turn = this.turn;
 
@@ -1483,7 +1483,7 @@ class CodexSession implements AgentSession {
         ? { final: turn.messages.final }
         : {}),
       ...(error ? { error } : {}),
-      ...(exhausted && status === 'failed' ? { exhausted } : {}),
+      ...(status === 'failed' && turnErrorCodes(errorInfo)),
     });
   }
 
