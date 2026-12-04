@@ -11,7 +11,7 @@ export const pullRequestSchema = z.object({
   base: z.string(),
   /** an empty rollup starts as none; the watch keeps it pending while checks are expected. */
   checks: z.enum(['passing', 'failing', 'pending', 'none']).optional(),
-  /** the checks that make it failing, with their details pages. */
+  /** failed checks eligible for automatic repair, with their details pages. */
   failed: z
     .array(z.object({ name: z.string(), url: z.string().optional() }))
     .optional(),
@@ -130,16 +130,16 @@ export function parsePullRequest(json: string): PullRequest {
       }
 
       staleChecks.push(check.name);
-
-      if (!check.conclusion) {
-        // wait for the outcome before consuming this check's one repair attempt.
-        missingConclusion = true;
-
-        continue;
-      }
     }
 
-    if (!['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(check.conclusion ?? ''))
+    if (!check.conclusion) {
+      // wait for the outcome before consuming this check's one repair attempt.
+      missingConclusion = true;
+
+      continue;
+    }
+
+    if (!['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(check.conclusion))
       fail(check.name, check.detailsUrl);
   }
 

@@ -412,12 +412,12 @@ test('a crowded footer keeps the stale check name visible beside its result and 
     }),
   };
 
-  const render = async (rows: number) => {
-    const lines = statusLines(status, now, 78, rows);
-    const ui = show(createElement(StatusLine, { lines }), 80);
+  const render = async (rows: number, width = 80) => {
+    const lines = statusLines(status, now, width - 2, rows);
+    const ui = show(createElement(StatusLine, { lines }), width);
 
     try {
-      await until('PR rendered', () => ui.text().includes('PR#7'));
+      await until('PR rendered', () => ui.text().trim().length > 0);
 
       return ui.text().trim();
     } finally {
@@ -427,10 +427,12 @@ test('a crowded footer keeps the stale check name visible beside its result and 
 
   const wrapped = await render(4);
   assert.match(wrapped, /PR#7 ✗ stale status:/);
+  assert.match(wrapped, /CTX 12%/);
   assert.ok(wrapped.replace(/\s/g, '').includes(name), wrapped);
   const limited = await render(2);
   assert.equal(limited.split('\n').length, 2);
   assert.match(limited, /PR#7 ✗ stale status: verify-x+…$/);
+  assert.match(await render(2, 22), /stale: verify-x+…$/);
   status.repository.pullRequest = pullRequest({ checks: 'failing' });
   const clean = await render(2);
   assert.match(clean, /PR#7 ✗/);

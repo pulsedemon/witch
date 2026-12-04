@@ -46,7 +46,7 @@ import { movedNotices, TransferResponder } from './task-transfer.js';
 import type { Discovery } from './discovery.js';
 import { assignGitHubTask } from './github-assignment.js';
 import { ReviewOwnership } from '../repository/review-ownership.js';
-import { visiblePullRequest } from '../repository/repository.js';
+import { pullRequestWithChecks } from '../repository/repository.js';
 import type { Repository } from '../repository/repository.js';
 import { ConversationEvents } from './conversation-events.js';
 import {
@@ -602,7 +602,7 @@ export class SessionCoordination {
   }
 
   observedPullRequest(project: string) {
-    return visiblePullRequest(this.repository, project);
+    return pullRequestWithChecks(this.repository, project);
   }
 
   updateRepository(repository: Repository | undefined): void {

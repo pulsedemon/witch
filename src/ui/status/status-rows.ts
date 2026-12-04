@@ -9,7 +9,7 @@ import type {
 } from '../../agents/types.js';
 import { current, fundingText, untilReset } from '../../core/runtime/usage.js';
 import {
-  visiblePullRequest,
+  pullRequestWithChecks,
   type Repository,
 } from '../../core/repository/repository.js';
 import type { PullRequest } from '../../core/repository/pull-requests.js';
@@ -201,13 +201,6 @@ function pullRequest(
         ]
       : []),
     ...(conflict ? [colors.red('CONFLICT')] : []),
-    ...(request?.staleChecks?.length
-      ? [
-          colors.yellow(
-            `stale status: ${request.staleChecks.map(oneLine).join(', ')}`,
-          ),
-        ]
-      : []),
   ].join(' ');
 }
 
@@ -254,8 +247,22 @@ export function statusLines(
   const full = first(true);
   const compact = stringWidth(full) > width ? first(false) : full;
   const funded = hasFunding(status);
-  const selected = visiblePullRequest(repository);
-  const request = pullRequest(selected, repository?.conflict);
+  const selected = pullRequestWithChecks(repository);
+  const pr = pullRequest(selected, repository?.conflict);
+
+  const names =
+    selected?.state === 'OPEN' && selected.staleChecks?.map(oneLine).join(', ');
+
+  let request = pr;
+
+  if (pr && names) {
+    const label = 'stale status: ';
+
+    request =
+      stringWidth(pr) + label.length + 2 >= width
+        ? `${colors.yellow(`stale: ${names}`)} ${pr}`
+        : `${pr} ${colors.yellow(label + names)}`;
+  }
 
   const checkout = [
     `${white('CTX')} ${context}%${capacity} ${bar(context)}`,
@@ -294,13 +301,8 @@ export function statusLines(
     return fallback;
   }
 
-  if (
-    request &&
-    selected?.state === 'OPEN' &&
-    selected.staleChecks?.length &&
-    stringWidth(details) >= width
-  ) {
-    // a long check name still needs to start on the PR row when no further rows fit.
+  if (request && names && stringWidth(details) >= width) {
+    // hard-wrap long names so the first row can show a prefix.
     const rows = wrapAnsi(white(request), width, {
       hard: true,
       wordWrap: false,

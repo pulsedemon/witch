@@ -29,7 +29,7 @@ import {
 } from '../../fixtures/coordination.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { until, within } from '../../fixtures/within.js';
-import { repositoryRead } from '../../fixtures/repository.js';
+import { pullRequest, repositoryRead } from '../../fixtures/repository.js';
 import type { Client } from '../../fixtures/coordinator-peer-requests.js';
 import {
   answerTurns,
@@ -107,6 +107,14 @@ test('answer turns keep pending context, handoffs, merges and answers, and the c
   session.send = send;
   const usage = session.contextUsage;
   session.contextUsage = async () => 90;
+
+  b.coordination.updateRepository(
+    repositoryRead({
+      pullRequest: pullRequest({ staleChecks: ['verify'] }),
+      pullRequestProject: project,
+    }),
+  );
+
   await ask(a, claim, 'Answer now?');
   await refreshed(b);
 
@@ -119,6 +127,7 @@ test('answer turns keep pending context, handoffs, merges and answers, and the c
   session.contextUsage = usage;
 
   const paragraphs = [
+    'Avoid waiting on gh pr checks --watch',
     'Pending task context from',
     'These commands already ran before an interrupt',
     'Witch observed these project merges',

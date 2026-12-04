@@ -717,7 +717,7 @@ test('a timestamp alone leaves the repair available for a later failure on the s
   const s = await setup(t);
   const pr = s.pullRequest();
 
-  const observe = (conclusion: string) =>
+  const observe = (conclusion: string, status = 'IN_PROGRESS') =>
     s.observe(
       s.read(
         parsePullRequest(
@@ -731,7 +731,7 @@ test('a timestamp alone leaves the repair available for a later failure on the s
                 __typename: 'CheckRun',
                 name: 'verify',
                 detailsUrl: job(1),
-                status: 'IN_PROGRESS',
+                status,
                 completedAt: '2026-12-03T20:43:15Z',
                 conclusion,
               },
@@ -745,7 +745,11 @@ test('a timestamp alone leaves the repair available for a later failure on the s
   assert.equal(s.c.repair.ready(), false);
   await s.c.send('check the run');
   assert.deepEqual((await s.record()).checkRepairs ?? [], []);
-  observe('FAILURE');
+  observe('', 'COMPLETED');
+  assert.equal(s.c.repair.ready(), false);
+  await s.c.send('check the completed run');
+  assert.deepEqual((await s.record()).checkRepairs ?? [], []);
+  observe('FAILURE', 'COMPLETED');
 
   await until(
     'repair after the failure arrived',
@@ -812,6 +816,7 @@ test('ordinary turns warn about the visible stale check only for its observed pr
 
   const advisory = await read(withoutOwn);
   assert.ok(advisory?.includes(followed.url) && advisory.includes('"build"'));
+  assert.match(advisory, /Avoid waiting on gh pr checks --watch/);
 
   assert.equal(
     await read({ ...withoutOwn, followedProject: 'previous' }),
