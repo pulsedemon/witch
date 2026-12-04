@@ -544,9 +544,7 @@ export class Coordinator {
     return this.delivery.unqueue(draft);
   }
 
-  draft(id: string, text: string): void {
-    this.delivery.draft(id, text);
-  }
+  draft = (id: string, text: string): void => this.delivery.draft(id, text);
 
   takeBack = (text: string): void => this.delivery.takeBack(text);
 
