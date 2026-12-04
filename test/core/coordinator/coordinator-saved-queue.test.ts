@@ -537,6 +537,8 @@ test('opening another conversation leaves a taken-back prompt with its own', asy
     await f.coordinator.newConversation();
     assert.notEqual(f.coordinator.snapshot.conversation!.id, id);
     assert.equal(f.coordinator.snapshot.takenBack, undefined);
+    await f.coordinator.selectConversation(id);
+    assert.equal(f.coordinator.snapshot.takenBack, 'taken');
   } finally {
     await f.coordinator.close();
   }
