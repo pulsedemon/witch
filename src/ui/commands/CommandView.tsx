@@ -356,14 +356,20 @@ export function useCommandViews({
     if (single?.name === 'model' && state.conversation) {
       const id = single.argument.split(/\s+/)[0];
 
-      navigation =
-        !id ||
-        modelTarget(
-          id,
-          state.conversation.agent,
-          state.agents.map((agent) => agent.id),
-          state,
-        ).agent !== state.conversation.agent;
+      if (!id) navigation = true;
+      else
+        try {
+          navigation =
+            modelTarget(
+              id,
+              state.conversation.agent,
+              state.agents.map((agent) => agent.id),
+              state,
+            ).agent !== state.conversation.agent;
+        } catch {
+          // normal command execution reports an invalid choice in batch order.
+          navigation = false;
+        }
     }
 
     batches.submit(input, executeCommand, navigation);

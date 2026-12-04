@@ -481,6 +481,41 @@ for (const [typed, call] of [
     }
   });
 
+test('an empty model ID reports a command error and the composer accepts the next choice', async () => {
+  const { app, calls } = fake({});
+  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+
+  try {
+    await delay(60);
+
+    for (const input of ['/model b:', '/model b:m high']) {
+      ui.stdin.write(input);
+      await delay(30);
+      ui.stdin.write(ENTER);
+
+      await until('model command handled', () =>
+        calls.some(
+          ([kind]) => kind === (input.endsWith(':') ? 'report' : 'selectModel'),
+        ),
+      );
+    }
+
+    assert.ok(
+      calls.some(
+        (call) =>
+          call[0] === 'report' && call[1] === 'Error: Choose a model ID.',
+      ),
+    );
+
+    assert.deepEqual(calls.at(-1), [
+      'selectModel',
+      { agent: 'b', id: 'm', effort: 'high' },
+    ]);
+  } finally {
+    ui.unmount();
+  }
+});
+
 test('/model with an ID only another runtime lists selects that runtime', async () => {
   const { app, calls } = fake({
     models: [{ agent: 'b', id: 'x', label: 'X', efforts: [] }],
