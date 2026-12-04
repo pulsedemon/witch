@@ -357,7 +357,7 @@ for (const prior of [false, true])
         ]);
 
         assert.equal(coordinator.snapshot.recovery, undefined);
-        coordinator.unqueue('');
+        coordinator.unqueue(coordinator.snapshot.conversation!.id, '');
         await coordinator.send('Resume manually');
         assert.equal(a.inputs.at(-1)!.session, source);
       } finally {

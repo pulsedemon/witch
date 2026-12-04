@@ -188,16 +188,18 @@ export function fake(snapshot: Partial<Snapshot>, files: string[] = []) {
     },
     clear: record('clear'),
     draft: (id: string, text: string) => drafts.push([id, text]),
-    unqueue: (draft: string) => {
+    unqueue: (_id: string, draft: string) => {
       calls.push(['unqueue', draft]);
       const { queue } = coordinator.snapshot;
       coordinator.publish({ queue: [] });
 
       return [...queue];
     },
-    giveBack: (draft: string) => {
+    giveBack: (_id: string, draft: string) => {
       calls.push(['giveBack', draft]);
       coordinator.publish({ takenBack: undefined });
+
+      return true;
     },
     interrupt: record('interrupt'),
     respond: record('respond'),

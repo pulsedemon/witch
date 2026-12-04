@@ -576,7 +576,10 @@ export function App({
       return false;
 
     const text = snapshot.queue.join('\n');
-    coordinator.unqueue(merged(text));
+
+    if (!coordinator.unqueue(state.conversation?.id ?? '', merged(text)).length)
+      return false;
+
     prepend(text);
 
     return true;
@@ -594,8 +597,8 @@ export function App({
     )
       return;
 
-    coordinator.giveBack(merged(text));
-    prepend(text);
+    if (coordinator.giveBack(state.conversation?.id ?? '', merged(text)))
+      prepend(text);
   };
 
   const changeComposer = (value: string, cursor: number) => {

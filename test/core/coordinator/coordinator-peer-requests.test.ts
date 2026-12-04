@@ -473,8 +473,12 @@ test('a restored queue holds answer turns until the composer takes it, which wak
   });
 
   await holds(f, restarted, await ask(a, claim, 'After a restart?'), seen);
+
   // no refresh follows, so only taking the queue can start the answer
-  restarted.coordinator.unqueue('held');
+  restarted.coordinator.unqueue(
+    restarted.coordinator.snapshot.conversation!.id,
+    'held',
+  );
 
   await until(
     'answer after the queue is taken',

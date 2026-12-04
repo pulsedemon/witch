@@ -357,7 +357,7 @@ test('handing the queue to the composer saves the merged draft in the same save'
     const { sending } = await queueBehind(f, gate, ['p1']);
     f.coordinator.draft(id, 'x');
     const from = saves.records.length;
-    assert.deepEqual(f.coordinator.unqueue('p1\nx'), ['p1']);
+    assert.deepEqual(f.coordinator.unqueue(id, 'p1\nx'), ['p1']);
     const after = saves.records.slice(from);
     assert.ok(after.length > 0);
 
@@ -475,8 +475,8 @@ test('a taken-back prompt is kept apart from the draft through a send, typing an
   try {
     assert.equal(reopened.snapshot.takenBack, 'look [Image]');
     assert.equal(reopened.snapshot.draft, 'typed');
-    reopened.giveBack('look [Image]\ntyped');
-    reopened.giveBack('again');
+    assert.equal(reopened.giveBack(id, 'look [Image]\ntyped'), true);
+    assert.equal(reopened.giveBack(id, 'again'), false);
     assert.equal(reopened.snapshot.takenBack, undefined);
 
     assert.deepEqual(
@@ -487,4 +487,35 @@ test('a taken-back prompt is kept apart from the draft through a send, typing an
     saves.restore();
     await reopened.close();
   }
+});
+
+test("a handoff to another conversation's composer, or once the conversation's files close, takes nothing and leaves the slot and queue saved", async () => {
+  const f = await unitFixture();
+  const gate = new TurnGate();
+  const id = f.coordinator.snapshot.conversation!.id;
+
+  try {
+    await queueBehind(f, gate, ['p1']);
+    f.coordinator.takeBack('taken');
+    assert.equal(f.coordinator.giveBack('other', 'taken'), false);
+    assert.deepEqual(f.coordinator.unqueue('other', 'p1'), []);
+    assert.equal(f.coordinator.snapshot.takenBack, 'taken');
+    assert.deepEqual(f.coordinator.snapshot.queue, ['p1']);
+
+    await until('the slot and queue saved', async () => {
+      const { takenBack, queue } = await readRecord(f.root, id);
+
+      return takenBack === 'taken' && queue?.join() === 'p1';
+    });
+  } finally {
+    // closing interrupts the held turn before its queue can run
+    await f.coordinator.close();
+    gate.open();
+  }
+
+  assert.deepEqual(f.coordinator.snapshot.queue, ['p1']);
+  assert.equal(f.coordinator.giveBack(id, 'taken'), false);
+  assert.deepEqual(f.coordinator.unqueue(id, 'p1'), []);
+  const { takenBack, draft } = await readRecord(f.root, id);
+  assert.deepEqual([takenBack, draft], ['taken', undefined]);
 });

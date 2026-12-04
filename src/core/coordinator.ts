@@ -540,15 +540,16 @@ export class Coordinator {
     return this.delivery.send(prompt, options);
   }
 
-  unqueue(draft: string): string[] {
-    return this.delivery.unqueue(draft);
+  unqueue(id: string, draft: string): string[] {
+    return this.delivery.unqueue(id, draft);
   }
 
   draft = (id: string, text: string): void => this.delivery.draft(id, text);
 
   takeBack = (text: string): void => this.delivery.takeBack(text);
 
-  giveBack = (draft: string): void => this.delivery.giveBack(draft);
+  giveBack = (id: string, draft: string): boolean =>
+    this.delivery.giveBack(id, draft);
 
   holdPromptDelivery(compacting?: () => boolean): () => void {
     return this.delivery.holdPromptDelivery(compacting);

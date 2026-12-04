@@ -944,6 +944,10 @@ test('a taken-back prompt waits while the draft is a Witch command, goes ahead o
 
 const foo = [{ name: 'foo', description: 'Foo' }];
 
+/** whether `text` shows the `first` row above the `second`. */
+const ahead = (text: string, first: string, second: string) =>
+  text.includes(first) && text.indexOf(first) < text.indexOf(second);
+
 for (const { hold, held, release, returned } of [
   {
     hold: 'a typed Witch command until an error',
@@ -980,8 +984,8 @@ for (const { hold, held, release, returned } of [
       assert.deepEqual(calls, []);
       coordinator.publish(release);
 
-      await until('the prompt in the composer', () =>
-        ui.text().includes('┃ held'),
+      await until('the prompt ahead of the draft', () =>
+        ahead(ui.text(), '┃ held', held.draft ? '┃ /compact y' : '┃ y'),
       );
 
       assert.deepEqual(calls, [['giveBack', returned]]);
@@ -1035,13 +1039,44 @@ for (const slot of ['queue', 'takenBack'] as const)
       assert.deepEqual(calls, []);
       coordinator.publish({ skills: foo });
 
-      await until('the prompt in the composer', () =>
-        ui.text().includes('┃ look `'),
+      await until('the prompt ahead of the draft', () =>
+        ahead(ui.text(), '┃ look `', '┃ /foo /compact y'),
       );
 
       assert.deepEqual(calls, [
         [slot === 'queue' ? 'unqueue' : 'giveBack', 'look `\n/foo /compact y'],
       ]);
+    } finally {
+      ui.unmount();
+    }
+  });
+
+for (const slot of ['queue', 'takenBack'] as const)
+  test(`a ${slot === 'queue' ? 'queued' : 'taken-back'} prompt the coordinator refuses to hand over stays out of the composer`, async () => {
+    const { app, coordinator, calls } = fake(
+      slot === 'queue' ? { queue: ['held'] } : { takenBack: 'held' },
+    );
+
+    Object.assign(coordinator, {
+      unqueue: (_id: string, draft: string) => {
+        calls.push(['unqueue', draft]);
+
+        return [];
+      },
+      giveBack: (_id: string, draft: string) => {
+        calls.push(['giveBack', draft]);
+
+        return false;
+      },
+    });
+
+    const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+
+    try {
+      await until('the refused handoff', () => calls.length > 0);
+      ui.stdin.write('y');
+      await until('the keystroke', () => ui.text().includes('┃ y'));
+      assert.equal(ui.text().includes('┃ held'), false);
     } finally {
       ui.unmount();
     }
