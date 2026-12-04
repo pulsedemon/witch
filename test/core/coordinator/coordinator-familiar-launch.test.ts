@@ -1,19 +1,29 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
+import {
+  mkdir,
+  readFile,
+  readdir,
+  realpath,
+  writeFile,
+} from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
-import { test, type TestContext } from 'vitest';
+import stringWidth from 'string-width';
+import { test, vi, type TestContext } from 'vitest';
+import * as shutdown from '../../../src/agents/shutdown.js';
+import { FamiliarLaunches } from '../../../src/core/familiar-launches.js';
 import { JobWatch } from '../../../src/core/jobs/jobs.js';
 import { callControl } from '../../../src/persistence/control.js';
 import { identifyProcess, runs } from '../../../src/persistence/process.js';
 import { App } from '../../../src/ui/App.js';
+import { sidebarWidth } from '../../../src/ui/status/sidebar-layout.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { unitCoordinationFixture } from '../../fixtures/coordination.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { show } from '../../fixtures/ui.js';
+import { DOWN, show } from '../../fixtures/ui.js';
 import { appears, until, within } from '../../fixtures/within.js';
 
 const receipt = 'Finished the workspace task.';
@@ -29,6 +39,7 @@ async function fixture(t: TestContext, enabled = true, workspace = 'A') {
   await writeFile(
     executable,
     String.raw`#!${process.execPath}
+import { writeFileSync } from 'node:fs';
 import { access, rename, writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { join } from 'node:path';
@@ -42,15 +53,20 @@ await writeFile(witness, JSON.stringify({
 }));
 await rename(witness, join(${JSON.stringify(inputs)}, String(process.pid)));
 const session_id = 'workspace-session';
-console.log(JSON.stringify({type: 'system', subtype: 'init', session_id, model: 'claude-sonnet',
-  cwd: process.cwd(), tools: message.content === 'invalid preset' ? ['Read'] : ['Read', 'Write'], mcp_servers: [], permissionMode: 'dontAsk',
-}));
 const result = JSON.stringify({type: 'result', subtype: 'success', session_id,
   is_error: false, permission_denials: [], result: message.content.startsWith('Report:') ? message.content : ${JSON.stringify(receipt)},
 });
-process.on('SIGTERM', () => process.stdout.write(result + '\n', () => process.exit(0)));
+process.on('exit', code => writeFileSync(join(${JSON.stringify(inputs)}, process.pid + '.exit'), String(code)));
+process.on('SIGTERM', () => process.stdout.write(result + '\n', () => process.exit(143)));
+console.log(JSON.stringify({type: 'system', subtype: 'init', session_id, model: 'claude-sonnet',
+  cwd: process.cwd(), tools: message.content === 'invalid preset' ? ['Read'] : ['Read', 'Write'], mcp_servers: [], permissionMode: 'dontAsk',
+}));
 const released = path => access(path).then(() => true, () => false);
 while (!(await released(${JSON.stringify(release)})) && !(await released(${JSON.stringify(release)} + '.' + process.pid))) await delay(20);
+if (message.content === 'malformed stream') {
+  console.log('invalid JSON');
+  await delay(60000);
+}
 console.log(result);
 `,
     { mode: 0o700 },
@@ -59,12 +75,17 @@ console.log(result);
   const jobs = new JobWatch({ directory: root, interval: 50 });
   const cleanup = orderedCleanup(t.onTestFinished);
 
-  const { start, store } = await unitCoordinationFixture(cleanup, undefined, {
+  const {
+    start,
+    store,
+    root: workspaces,
+  } = await unitCoordinationFixture(cleanup, undefined, {
     jobs,
     workspaceFamiliarExecutable: enabled ? executable : undefined,
   });
 
   cleanup(() => jobs.close());
+  await mkdir(join(workspaces, workspace), { recursive: true });
   const { coordinator, coordination, binding, a, b } = await start(workspace);
 
   coordination.router = async (request) => {
@@ -124,7 +145,9 @@ console.log(result);
     userTurn,
     request,
     bound,
+    executable,
     started: () => readdir(directory),
+    exitCode: (pid: number) => readFile(join(inputs, `${pid}.exit`), 'utf8'),
     inputs: async (pid: number) => {
       const path = join(inputs, String(pid));
       await appears(path);
@@ -217,6 +240,63 @@ test('a route refusal reaches the caller before an approval or child process exi
   await sending;
 });
 
+test('a workspace inside private state is refused before approval or launch', async (t) => {
+  const f = await fixture(t, true, 'state/project');
+  const { sending, turn } = await f.userTurn();
+  const result = await f.request(turn, 'Inspect the fixture.');
+  assert.equal(result.kind, 'error');
+  assert.match(result.message, /inside its private state/);
+  assert.deepEqual(f.coordinator.snapshot.requests, []);
+  assert.deepEqual(await f.started(), []);
+  await f.coordinator.interrupt();
+  await sending;
+});
+
+test('the launch grant protects the running installation and rejects unsupported exclusions', async () => {
+  const installation = await realpath(
+    fileURLToPath(new URL('../../../', import.meta.url)),
+  );
+
+  const workspace = await scratch('witch-workspace-paths-');
+  const privatePath = join(workspace, 'private state ');
+  await mkdir(privatePath);
+  const details: string[] = [];
+
+  const launches = new FamiliarLaunches(
+    process.execPath,
+    (event) => {
+      if (event.type === 'request') {
+        details.push(event.request.detail);
+        launches.respond(event.request.id, 'decline');
+      }
+    },
+    () => assert.fail('a refused grant started a worker'),
+    (error) => assert.fail(String(error)),
+  );
+
+  const authority = {
+    deadline: Date.now() + 10_000,
+    privateDirectories: [privatePath],
+    route: { model: 'claude-sonnet' },
+    signal: new AbortController().signal,
+    verify() {},
+  };
+
+  const request = (cwd: string) =>
+    launches.request(cwd, 'Inspect the fixture.', authority, async () => {});
+
+  await assert.rejects(request(installation), /inside.*installation/);
+
+  await assert.rejects(
+    request(workspace),
+    /cannot enforce the workspace file preset/,
+  );
+
+  assert.equal(details.length, 0);
+  await assert.rejects(request(dirname(installation)), /declined/);
+  assert.ok(details[0]?.split('\n').includes(`Excluded: ${installation}`));
+});
+
 test('a child that cannot confirm the grant fails startup and exits before the control reply', async (t) => {
   const f = await fixture(t);
   const { sending, turn } = await f.userTurn();
@@ -230,6 +310,58 @@ test('a child that cannot confirm the grant fails startup and exits before the c
   assert.equal(await identifyProcess(pids[0]!), undefined);
   await f.coordinator.interrupt();
   await sending;
+});
+
+test('the launch refusal includes the native spawn diagnostic', async (t) => {
+  const f = await fixture(t);
+  await writeFile(f.executable, '#!/no-such-fixture-interpreter\n');
+  const { sending, turn } = await f.userTurn();
+  const reply = f.request(turn, 'Inspect the fixture.');
+  await f.coordinator.respond((await f.approval()).id, { decision: 'accept' });
+  const result = await reply;
+  assert.equal(result.kind, 'error');
+  assert.ok(result.message.includes(f.executable));
+  assert.match(result.message, /ENOENT/);
+  assert.deepEqual(await f.started(), []);
+  await f.coordinator.interrupt();
+  await sending;
+});
+
+test('a failed stop reports the stream error and leaves the worker tracked until exit', async (t) => {
+  const f = await fixture(t);
+  const { coordinator, jobs } = f;
+  const { sending, turn } = await f.userTurn();
+  const reply = f.request(turn, 'malformed stream');
+  await coordinator.respond((await f.approval()).id, { decision: 'accept' });
+  const launched = await reply;
+  assert.equal(launched.kind, 'familiar-launched');
+  const [pid] = (await f.started()).map(Number);
+  assert.ok(pid);
+  const identity = await identifyProcess(pid);
+  assert.ok(identity);
+
+  vi.spyOn(shutdown, 'terminateChild').mockRejectedValueOnce(
+    new shutdown.NativeStopTimeout(),
+  );
+
+  const diagnostic = () =>
+    coordinator.snapshot.items.find(
+      ({ kind, text }) =>
+        kind === 'notice' &&
+        text.includes(`Workspace task ${launched.run.slice(0, 8)}`),
+    );
+
+  await f.finish();
+  await until('worker stop diagnostic', () => !!diagnostic());
+  const warning = diagnostic()!;
+  assert.equal(warning.warning, true);
+  assert.match(warning.text, /JSON/);
+  assert.match(warning.text, /Native agent shutdown timed out/);
+  assert.ok((await jobs.list()).some(({ group }) => group === pid));
+  assert.equal(await runs(identity), true);
+  await coordinator.close();
+  await sending;
+  assert.equal(await runs(identity), false);
 });
 
 test('the default coordinator offers no authority to launch a workspace familiar', async (t) => {
@@ -251,7 +383,18 @@ test('the request view grants the fixed workspace preset and its report reaches 
   const { sending, turn } = await f.userTurn();
   const source = f.a.sessions[0]!.session;
   const { id, cwd } = coordinator.snapshot.conversation!;
-  const ui = show(createElement(App, { coordinator, onExit() {} }), 140, 36);
+
+  const columns = Math.max(
+    140,
+    sidebarWidth + stringWidth(`Workspace: ${cwd}`) + 2,
+  );
+
+  const ui = show(
+    createElement(App, { coordinator, onExit() {} }),
+    columns,
+    36,
+  );
+
   t.onTestFinished(() => ui.unmount());
 
   const message =
@@ -273,7 +416,15 @@ test('the request view grants the fixed workspace preset and its report reaches 
   );
 
   assert.deepEqual(await f.started(), []);
-  await delay(550);
+
+  await until('approval accepts navigation', () => {
+    if (ui.text().includes('› Cancel turn')) return true;
+
+    ui.stdin.write(DOWN);
+
+    return false;
+  });
+
   ui.stdin.write('y');
   const launched = await launching;
   assert.equal(launched.kind, 'familiar-launched');
@@ -292,11 +443,14 @@ test('the request view grants the fixed workspace preset and its report reaches 
   assert.equal(option('--allowedTools'), 'Read,Write');
   assert.equal(option('--permission-mode'), 'dontAsk');
 
-  const exclusions = JSON.parse(option('--settings')!).permissions
-    .workingDirectoriesExclude;
+  assert.deepEqual(JSON.parse(option('--settings')!).permissions, {
+    blockReadsOutsideWorkingDirectories: true,
+    blockWritesOutsideWorkingDirectories: true,
+    blockFileToolReadsOutsideWorkingDirectories: true,
+    workingDirectoriesAsGiven: [cwd],
+    workingDirectoriesExclude: [join(cwd, 'state'), f.bound.directory],
+  });
 
-  assert.ok(exclusions.includes(f.bound.directory));
-  assert.ok(exclusions.includes(join(cwd, 'state')));
   assert.ok(input.args.includes('--restricted'));
   assert.ok(input.args.includes('--strict-mcp-config'));
   await coordinator.selectModel({ agent: 'b', id: 'b-model' });
@@ -316,17 +470,23 @@ test('the request view grants the fixed workspace preset and its report reaches 
   await f.finish();
 
   await until('report in the destination', () =>
-    f.b.inputs.some(({ context }) => context?.includes(receipt)),
+    f.b.inputs.some(({ familiarReports }) =>
+      familiarReports?.some((text) => text.includes(receipt)),
+    ),
   );
 
-  const delivered = f.b.inputs.flatMap(({ context }) => [
-    ...(context ?? '').matchAll(/Finished the workspace task\./g),
-  ]);
+  const delivered = f.b.inputs.flatMap(({ familiarReports }) =>
+    (familiarReports ?? []).flatMap((text) => [
+      ...text.matchAll(/Finished the workspace task\./g),
+    ]),
+  );
 
   assert.equal(delivered.length, 1);
 
   assert.equal(
-    f.a.inputs.some(({ context }) => context?.includes(receipt)),
+    f.a.inputs.some(({ familiarReports }) =>
+      familiarReports?.some((text) => text.includes(receipt)),
+    ),
     false,
   );
 
@@ -374,14 +534,17 @@ test('a second completion queued during the first report turn reaches the runtim
 
   await until('both automatic deliveries', () =>
     workers.every((worker) =>
-      f.a.inputs.some((input) => input.context?.includes(worker.report)),
+      f.a.inputs.some((input) =>
+        input.familiarReports?.some((text) => text.includes(worker.report)),
+      ),
     ),
   );
 
   for (const worker of workers)
     assert.equal(
-      f.a.inputs.filter((input) => input.context?.includes(worker.report))
-        .length,
+      f.a.inputs.filter((input) =>
+        input.familiarReports?.some((text) => text.includes(worker.report)),
+      ).length,
       1,
     );
 });
@@ -430,11 +593,14 @@ test('jobs stop a granted worker after switching and conversation close reaps th
     );
 
   await until('stopped worker report', () => stops().length === 1);
+  assert.equal(await f.exitCode(first.pid), '143');
   assert.equal(await runs(first), false);
   assert.equal(await runs(second), true);
 
   assert.equal(
-    f.b.inputs.some(({ context }) => context?.includes(receipt)),
+    f.b.inputs.some(({ familiarReports }) =>
+      familiarReports?.some((text) => text.includes(receipt)),
+    ),
     false,
   );
 

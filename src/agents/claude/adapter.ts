@@ -470,10 +470,9 @@ class ClaudeSession implements AgentSession {
     if (this.options.automaticCompaction) await this.context.configure();
   }
 
-  async send(
-    prompt: string,
-    { skill, context, purpose = 'user', answer, images = [] }: SendOptions = {},
-  ): Promise<TurnResult> {
+  async send(prompt: string, options: SendOptions = {}): Promise<TurnResult> {
+    const { skill, context, purpose = 'user', answer, images = [] } = options;
+
     if (purpose === 'peer-answer' && !this.options.answer) {
       return this.answers.run(
         { closed: this.closed, running: !!this.turn, label: 'Claude' },
@@ -520,7 +519,7 @@ class ClaudeSession implements AgentSession {
         : `${context}\n\n${purpose === 'user' ? 'User' : 'Witch'} request:\n${prompt}`;
 
     const uuid = this.push(
-      content(records, input, blocks, skill),
+      content(records, input, blocks, skill, options.familiarReports),
       !skill && prompt.trim().startsWith('/'),
     );
 
@@ -602,10 +601,9 @@ class ClaudeSession implements AgentSession {
 
   steerReport(text: string) {
     return this.runInputs.reports.send(
-      text,
-      this.turn,
-      this.messageLifecycle && !this.closed && !this.compacting,
-      (prompt) => this.push(prompt),
+      this.sessionLifecycle && this.messageLifecycle ? this.turn : undefined,
+      !this.closed && !this.compacting,
+      () => this.push(text, true),
     );
   }
 

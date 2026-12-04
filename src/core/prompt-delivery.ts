@@ -529,15 +529,7 @@ export class PromptDelivery {
       consumed = outcome === 'consumed';
     }
 
-    if (!consumed) {
-      const worker = this.host
-        .snapshot()
-        .subagents.findLast(
-          (item) => item.name === name && item.report === report,
-        );
-
-      this.turns.retainFamiliarReport(text, worker?.rows.end);
-    }
+    if (!consumed) this.turns.retainFamiliarReport(text);
 
     this.host.notice(`${label} received from ${name}`);
 
@@ -667,11 +659,9 @@ export class PromptDelivery {
             ran = await this.runAutomatic(() => this.merges.run());
           else return;
 
-          if (ran) {
-            if (this.host.halted()) return;
+          if (this.host.halted()) return;
 
-            tried.clear();
-          }
+          if (ran) tried.clear();
 
           continue;
         }

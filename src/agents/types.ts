@@ -351,6 +351,8 @@ export interface TurnResult {
   inputUnsent?: boolean;
   /** the input passed to send() was written, but the agent reports it never read it. */
   inputUnread?: true;
+  /** receipt for reports delivered separately from the turn input. */
+  familiarReportDelivery?: ReportDelivery;
   /** the adapter confirmed native usage exhaustion. */
   exhausted?: true;
   /** set with `exhausted` when the adapter knows which limit ran out. */
@@ -386,6 +388,7 @@ export type TurnPurpose =
 export interface SendOptions {
   skill?: SkillCall;
   context?: string;
+  familiarReports?: readonly string[];
   purpose?: TurnPurpose;
   answer?: AnswerInput;
   images?: readonly string[];
@@ -475,7 +478,10 @@ export interface AgentSession {
     },
   ): Promise<boolean>;
 
-  /** resolves after the runtime confirms consumption, or returns the report for later delivery if it was never sent. */
+  /**
+   * steers a report as literal text. `consumed` means the runtime acknowledged it.
+   * `unconfirmed` leaves delivery uncertain. only `unread` allows delivery on a later turn.
+   */
   steerReport?(text: string): Promise<ReportDelivery>;
 
   /**

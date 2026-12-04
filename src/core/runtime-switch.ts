@@ -47,8 +47,6 @@ export interface SwitchHost {
 
   retainReviewers(): void;
 
-  pendingReports(): readonly { row?: string }[];
-
   send(
     prompt: string,
     kind: 'turn' | 'handoff',

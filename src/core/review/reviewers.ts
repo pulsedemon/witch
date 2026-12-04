@@ -15,10 +15,11 @@ import {
   stopDeadline,
 } from '../../agents/shutdown.js';
 import { errorMessage } from '../../errors.js';
+import type { ControlBinding } from '../../persistence/control.js';
 import { interruptibleRead } from './review-files.js';
 import type { AgentEvent, TaskStatus } from '../../agents/types.js';
 
-type Origin = { conversation: string; activation: string };
+type Origin = Pick<ControlBinding, 'conversation' | 'activation'>;
 
 export interface Reviewer {
   name: string;
@@ -50,7 +51,7 @@ export class Reviewers {
   >();
   private readonly runs = new Map<
     string,
-    { run: FamiliarRun; origin?: Origin; retained?: boolean }
+    { run: FamiliarRun; origin: Origin; retained?: boolean }
   >();
 
   constructor(
@@ -67,11 +68,12 @@ export class Reviewers {
   }
 
   /** whether a familiar entry belongs to a Witch-launched reviewer, so native session shutdown leaves it alone. */
-  readonly owns = (id: string): boolean =>
-    [...this.runs.values()].some(({ run }) => run.subagent.id === id);
+  owns(id: string): boolean {
+    return this.runs.get(id.slice(id.indexOf('/') + 1))?.run.subagent.id === id;
+  }
 
   /** the reply to a familiar action this registry owns, or undefined for one the live session should handle. */
-  report(action: FamiliarAction, origin?: Origin): FamiliarOutcome | undefined {
+  report(action: FamiliarAction, origin: Origin): FamiliarOutcome | undefined {
     if (action.kind === 'familiar-register') {
       const expected = this.expected.get(action.name);
 
@@ -85,19 +87,22 @@ export class Reviewers {
           'A Witch-launched file reviewer cannot register as a plan reviewer.',
         );
 
+      const registered = this.runs.get(action.run);
+
       if (
         expected.run === action.run &&
-        this.runs.get(action.run)?.origin?.activation === origin?.activation
+        registered?.origin.conversation === origin.conversation &&
+        registered.origin.activation === origin.activation
       )
         return { kind: 'familiar-registered', readOnlyReview: true };
 
-      if (expected.run || this.runs.has(action.run))
+      if (expected.run || registered)
         throw new Error('This reviewer has already registered.');
 
       expected.run = action.run;
 
       this.runs.set(action.run, {
-        origin: origin && {
+        origin: {
           conversation: origin.conversation,
           activation: origin.activation,
         },
@@ -119,9 +124,8 @@ export class Reviewers {
       );
 
     if (
-      run.origin &&
-      (origin?.conversation !== run.origin.conversation ||
-        origin.activation !== run.origin.activation)
+      origin.conversation !== run.origin.conversation ||
+      origin.activation !== run.origin.activation
     )
       throw new Error('This reviewer belongs to another activation.');
 
@@ -133,7 +137,7 @@ export class Reviewers {
       if (!expected.run) expected.retired = true;
 
     for (const owned of this.runs.values())
-      if (owned.origin?.conversation === conversation) owned.retained = true;
+      if (owned.origin.conversation === conversation) owned.retained = true;
   }
 
   forget(): void {
@@ -149,7 +153,7 @@ export class Reviewers {
 
     if (
       owned?.retained &&
-      owned.origin?.conversation === origin.conversation &&
+      owned.origin.conversation === origin.conversation &&
       owned.origin.activation === origin.activation
     )
       return owned.run.report(action);
@@ -275,7 +279,7 @@ export class Reviewers {
           const run = finish(name);
           let unread: string | undefined;
 
-          // Escape releases a stalled report read, since a stopped run's reports go unused
+          // a retained reviewer still needs this read after Escape stops the loop
           const report = await interruptibleRead(
             () => readFile(reportFile, 'utf8'),
             signal,

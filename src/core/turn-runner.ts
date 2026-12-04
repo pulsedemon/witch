@@ -80,6 +80,10 @@ interface TurnOptions {
   images?: readonly string[];
 }
 
+interface FamiliarReport {
+  text: string;
+}
+
 function turnNotice(
   prompt: string,
   {
@@ -165,21 +169,43 @@ export class TurnRunner {
   /** the turn in flight replies to a `!` command, so the prompts queued behind it wait for a later turn. */
   answeringCommand = false;
   private readonly pendingContext = new Map<string, string[]>();
-  private readonly familiarReports = new Map<
-    string,
-    { context: string; row?: string }[]
-  >();
+  private readonly familiarReports = new Map<string, FamiliarReport[]>();
   private openTurns = 0;
 
-  get pendingFamiliarReports(): readonly { context: string; row?: string }[] {
+  get pendingFamiliarReports(): readonly FamiliarReport[] {
     return this.familiarReports.get(this.host.conversation().id) ?? [];
   }
 
-  retainFamiliarReport(context: string, row?: string): void {
+  retainFamiliarReport(text: string): void {
     const id = this.host.conversation().id;
     const reports = this.familiarReports.get(id) ?? [];
-    reports.push({ context, row });
+    reports.push({ text });
     this.familiarReports.set(id, reports);
+  }
+
+  private takeFamiliarReports(id: string): FamiliarReport[] | undefined {
+    const reports = this.familiarReports.get(id);
+    this.familiarReports.delete(id);
+
+    return reports;
+  }
+
+  private settleFamiliarReports(
+    id: string,
+    reports: FamiliarReport[],
+    { familiarReportDelivery, inputUnsent, inputUnread }: TurnResult,
+  ): void {
+    const delivery =
+      familiarReportDelivery ??
+      (inputUnsent || inputUnread ? 'unread' : undefined);
+
+    if (delivery === 'unread') {
+      const pending = this.familiarReports.get(id) ?? [];
+      this.familiarReports.set(id, [...reports, ...pending]);
+    } else if (delivery === 'unconfirmed')
+      this.host.notice(
+        `Could not confirm delivery of the completed familiar reports.\n${reports.map(({ text }) => text).join('\n\n')}`,
+      );
   }
 
   constructor(
@@ -477,18 +503,9 @@ export class TurnRunner {
 
       const coordination = await this.coordination?.context(scope.project);
 
-      const reports =
-        kind === 'turn'
-          ? [...(this.familiarReports.get(conversation.id) ?? [])]
-          : [];
-
-      const otherContext = automatic
+      const pendingContext = automatic
         ? undefined
         : this.pendingContext.get(conversation.id);
-
-      const pendingContext = reports.length
-        ? [...(otherContext ?? []), ...reports.map((report) => report.context)]
-        : otherContext;
 
       // a resend inside the turn carries its own read of the claim policy and omits the parts that describe output above its prompt
       const context = async (resent?: { coordination: typeof coordination }) =>
@@ -597,6 +614,7 @@ export class TurnRunner {
       let steering: Promise<void> | undefined;
       let generation = this.link.generation;
       let sentContext: readonly string[] | undefined;
+      let sentReports: FamiliarReport[] | undefined;
 
       try {
         const ran =
@@ -620,11 +638,6 @@ export class TurnRunner {
           else {
             if (!automatic) this.pendingContext.delete(conversation.id);
 
-            if (reports.length)
-              this.familiarReports
-                .get(conversation.id)
-                ?.splice(0, reports.length);
-
             sentContext = pendingContext;
             generation = this.link.generation;
             let watch: ClaimPolicyWatch | undefined = undefined;
@@ -642,9 +655,15 @@ export class TurnRunner {
               (policy) => watch?.delivered(policy),
             );
 
+            if (kind === 'turn')
+              sentReports = this.takeFamiliarReports(conversation.id);
+
             const sending = session.send(input.prompt, {
               skill: skillCall(prompt, this.host.snapshot().skills),
               context: input.context,
+              ...(sentReports && {
+                familiarReports: sentReports.map(({ text }) => text),
+              }),
               purpose: purposes[kind],
               answer: batch && {
                 outputSchema: peerAnswerOutputSchema,
@@ -679,6 +698,9 @@ export class TurnRunner {
         result = { status: 'failed', text: '', error: errorMessage(error) };
       }
 
+      if (sentReports)
+        this.settleFamiliarReports(conversation.id, sentReports, result);
+
       // first, so the prompts the turn left unread go ahead of those a refused steer gives back
       await steering;
       await settleSteers(steerable);
@@ -707,18 +729,7 @@ export class TurnRunner {
       for (const row of unreadRows(this.host.snapshot().items, shown, result))
         this.host.display({ ...row, text: '', images: [], unread: true });
 
-      if (result.inputUnsent || result.inputUnread) {
-        if (sentContext && reports.length) {
-          const pending = this.familiarReports.get(conversation.id) ?? [];
-          this.familiarReports.set(conversation.id, [...reports, ...pending]);
-        }
-
-        if (result.inputUnsent)
-          this.retain(
-            conversation.id,
-            reports.length ? otherContext : sentContext,
-          );
-      }
+      if (result.inputUnsent) this.retain(conversation.id, sentContext);
 
       this.retain(conversation.id, result.unreadContext);
       await this.finishActivity(activity, this.compaction.failure ?? result);

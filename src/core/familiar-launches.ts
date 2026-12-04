@@ -1,8 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import { errorMessage } from '../errors.js';
 import { within } from '../paths.js';
 import {
   startWorkspaceFamiliar,
+  validateWorkspacePaths,
   workspaceTools,
 } from '../agents/claude/workspace-familiar.js';
 import type { FamiliarProgress } from '../agents/familiar-report.js';
@@ -22,6 +25,11 @@ type LaunchEvent = Extract<
   AgentEvent,
   { type: 'request' | 'request-resolved' | 'subagent' }
 >;
+
+function withinWorkspace(path: string, root: string): boolean {
+  // claude folds case and normalizes Unicode when comparing file-tool paths
+  return within(path.normalize().toLowerCase(), root.normalize().toLowerCase());
+}
 
 export class FamiliarLaunches {
   private readonly pending = new Map<string, (decision: Decision) => void>();
@@ -82,25 +90,39 @@ export class FamiliarLaunches {
     if (directory.path !== cwd)
       throw new Error('The familiar workspace moved.');
 
-    const protectedPaths = await interruptibleRead(
-      () =>
-        Promise.all(
-          [...authority.privateDirectories, this.executable].map((path) =>
-            realpath(path),
-          ),
-        ),
-      signal,
-    );
+    const [installation, dependencies, node, executable, ...privatePaths] =
+      await interruptibleRead(
+        () =>
+          Promise.all([
+            realpath(fileURLToPath(new URL('../..', import.meta.url))),
+            realpath(
+              fileURLToPath(new URL('../../node_modules', import.meta.url)),
+            ),
+            realpath(process.execPath),
+            realpath(this.executable),
+            ...authority.privateDirectories.map((path) => realpath(path)),
+          ]),
+        signal,
+      );
 
-    if (protectedPaths.some((path) => within(cwd, path)))
+    const protectedPaths = [
+      ...privatePaths,
+      installation,
+      ...[dependencies, node, executable].filter(
+        (path) => !withinWorkspace(path, installation),
+      ),
+    ];
+
+    if (protectedPaths.some((path) => withinWorkspace(cwd, path)))
       throw new Error(
-        'Witch cannot grant workspace access inside its private state or control directory.',
+        'Witch cannot grant workspace access inside its private state, control directory, or installation.',
       );
 
     const excluded = [
-      ...new Set(protectedPaths.filter((path) => within(path, cwd))),
+      ...new Set(protectedPaths.filter((path) => withinWorkspace(path, cwd))),
     ];
 
+    validateWorkspacePaths(cwd, excluded);
     const id = randomUUID();
     const choice = Promise.withResolvers<Decision>();
     authority.verify();
@@ -153,14 +175,20 @@ export class FamiliarLaunches {
         },
       });
 
-    const worker = startWorkspaceFamiliar(
-      this.executable,
+    const stopFailed = (failure: unknown, stopError: unknown) =>
+      this.failed(
+        `Could not stop ${name} after it failed (${errorMessage(failure)}). ${errorMessage(stopError)}`,
+      );
+
+    const worker = await startWorkspaceFamiliar(
+      executable,
       cwd,
       message,
       authority.verify,
       progress,
       authority.route,
       excluded,
+      stopFailed,
     );
 
     const cancelReport = new AbortController();
@@ -189,7 +217,12 @@ export class FamiliarLaunches {
     try {
       await beforeDeadline(worker.ready, authority.deadline);
     } catch (error) {
-      await worker.stop();
+      await worker.stop().catch((stopError: unknown) => {
+        stopFailed(error, stopError);
+
+        throw error;
+      });
+
       await done;
 
       throw error;

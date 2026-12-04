@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { resolve } from 'node:path';
 import { z } from 'zod';
 import { errorMessage } from '../../errors.js';
 import type { FamiliarProgress } from '../familiar-report.js';
@@ -17,7 +19,24 @@ const workspaceInit = z.object({
   permissionMode: z.literal('dontAsk'),
 });
 
-export function startWorkspaceFamiliar(
+/** claude silently drops paths that its workspace settings parser cannot represent. */
+export function validateWorkspacePaths(
+  cwd: string,
+  excluded: readonly string[],
+) {
+  for (const path of [cwd, ...excluded]) {
+    if (
+      path !== resolve(path) ||
+      path !== path.trim() ||
+      /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(path)
+    )
+      throw new Error(
+        `Claude cannot enforce the workspace file preset for ${JSON.stringify(path)}.`,
+      );
+  }
+}
+
+export async function startWorkspaceFamiliar(
   executable: string,
   cwd: string,
   message: string,
@@ -25,6 +44,7 @@ export function startWorkspaceFamiliar(
   progress: (progress: FamiliarProgress) => void,
   route: { model: string; effort?: string },
   excluded: readonly string[],
+  stopFailed: (failure: unknown, stopError: unknown) => void,
 ) {
   const tools = workspaceTools.join(',');
 
@@ -65,6 +85,8 @@ export function startWorkspaceFamiliar(
       permissions: {
         blockReadsOutsideWorkingDirectories: true,
         blockWritesOutsideWorkingDirectories: true,
+        // both file fences then use launch directories alone, even when native settings add directories
+        blockFileToolReadsOutsideWorkingDirectories: true,
         workingDirectoriesAsGiven: [cwd],
         workingDirectoriesExclude: excluded,
       },
@@ -78,14 +100,20 @@ export function startWorkspaceFamiliar(
   });
 
   if (child.pid === undefined) {
-    child.once('error', () => {});
+    const [error] = await once(child, 'error');
 
-    throw new Error('Could not start Claude.');
+    throw new Error(
+      `Could not start Claude at ${executable}. ${errorMessage(error)}`,
+      {
+        cause: error,
+      },
+    );
   }
 
   const exit = watchChild(child);
   const initialized = Promise.withResolvers<void>();
   const task = new ClaudeTask(cwd, progress);
+  let confirmed = false;
   let failed = false;
   let stopSignal: NodeJS.Signals | undefined;
 
@@ -99,13 +127,16 @@ export function startWorkspaceFamiliar(
     if (failed || stopSignal) return;
 
     failed = true;
-    initialized.reject(error);
     task.failed(errorMessage(error));
-    void stop().catch(() => {});
+
+    if (confirmed)
+      void stop().catch((stopError: unknown) => stopFailed(error, stopError));
+    else initialized.reject(error);
   };
 
   child.on('error', fail);
   child.stdin.on('error', fail);
+  child.stdout.on('error', fail);
 
   readLines(child.stdout, (line) => {
     if (failed || !line.trim()) return;
@@ -123,6 +154,7 @@ export function startWorkspaceFamiliar(
         )
           throw new Error('Claude did not confirm the workspace file preset.');
 
+        confirmed = true;
         initialized.resolve();
       }
 

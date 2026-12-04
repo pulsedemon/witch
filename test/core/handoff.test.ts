@@ -1,13 +1,18 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
-import type { AgentSession, TurnResult } from '../../src/agents/types.js';
+import type {
+  AgentSession,
+  Subagent,
+  TurnResult,
+} from '../../src/agents/types.js';
+import { ConversationOutput } from '../../src/core/conversation-output.js';
 import {
   handoff,
   interruptedFamiliarContext,
   transcriptContext,
 } from '../../src/core/handoff.js';
 import type { Memory } from '../../src/memory/memory.js';
-import { initialSnapshot } from '../../src/core/snapshot.js';
+import { initialSnapshot, type Snapshot } from '../../src/core/snapshot.js';
 import { unreadRows } from '../../src/core/state.js';
 import type { ConversationRecord, DisplayItem } from '../../src/core/state.js';
 import { record } from '../fixtures/store.js';
@@ -48,8 +53,7 @@ function stubHost(summary: TurnResult, activity = false) {
 
   const host = {
     conversation: () => conversation,
-    pendingReports: (): readonly { row?: string }[] => [],
-    snapshot: () => ({ ...initialSnapshot([]), items }),
+    snapshot: (): Snapshot => ({ ...initialSnapshot([]), items }),
     memory: () => ({}) as Memory,
     coordination: () => undefined,
     cancelled: () => false,
@@ -115,9 +119,41 @@ test('shutdown context supplied after an empty summary continues the unfinished 
   assert.equal(events.filter((event) => event === 'send turn').length, 1);
 });
 
-test('fallback keeps a pending worker visible without replaying its separately delivered report', async () => {
+test('fallback keeps a completed worker visible while its report still awaits separate delivery', async () => {
   const { host, conversation } = stubHost({ status: 'completed', text: '' });
-  host.pendingReports = () => [{ row: 't1' }];
+  let snapshot = host.snapshot();
+  host.snapshot = () => snapshot;
+
+  const output = new ConversationOutput({
+    snapshot: host.snapshot,
+    record: host.conversation,
+    publish: (update) => (snapshot = { ...snapshot, ...update }),
+    persist: () => {},
+    exhausted: () => {},
+    backgroundChanged: () => {},
+  });
+
+  const worker: Subagent = {
+    id: 'claude-familiar/run-17',
+    run: 'run-17',
+    name: 'reader',
+    kind: '',
+    status: 'running',
+  };
+
+  const report = 'Report awaiting exit verification.';
+  const connect = host.connect;
+  output.launchEvent({ type: 'subagent', subagent: worker });
+
+  host.connect = () => {
+    output.launchEvent({
+      type: 'subagent',
+      subagent: { ...worker, status: 'completed', report },
+    });
+
+    return connect();
+  };
+
   let instruction: string | undefined;
   const send = host.send;
 
@@ -134,8 +170,10 @@ test('fallback keeps a pending worker visible without replaying its separately d
 
   const summary = conversation.handoff?.summary;
   assert.ok(summary);
-  assert.match(summary, /Tool: Edit src\/store.ts/);
-  assert.doesNotMatch(summary, /full output/);
+  assert.match(summary, /Tool: Edit src\/store.ts\nfull output/);
+  assert.match(summary, /Tool: Familiar completed {2}reader/);
+  assert.ok(!summary.includes(report));
+  assert.equal(snapshot.items.at(-1)?.text, report);
   assert.match(instruction!, /Continue the task/);
   assert.doesNotMatch(instruction!, /review loop/);
 });

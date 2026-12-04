@@ -1353,57 +1353,6 @@ test("a first review keeps handoff's summary", async (t) => {
   assert.match(summary.context!, /Witch ran \/review plan\.md: settled/);
 });
 
-test('switching during file review retains a valid report independently of a stopped sibling', async (t) => {
-  const h = await harness(t);
-  const held = Promise.withResolvers<void>();
-  h.state.hold = held.promise;
-
-  h.state.outcome = (_round, reviewer) =>
-    reviewer.runtime === 'claude'
-      ? { code: null, status: 'stopped' }
-      : {
-          findings: [
-            { line: 4, blocking: false, summary: 'surviving review evidence' },
-          ],
-        };
-
-  const reviewing = h.coordinator.review('plan.md');
-
-  try {
-    await until('admitted reviewers', () => h.rounds.length === 1);
-
-    await within(
-      h.coordinator.selectModel({ agent: 'codex', id: 'codex-model' }),
-      5000,
-      'switch before the reviewers exit',
-    );
-
-    assert.equal(await reviewing, false);
-    assert.equal(h.coordinator.snapshot.conversation?.agent, 'codex');
-    assert.equal(h.codex.inputs.length, 1);
-    assert.equal(h.claude.inputs.length, 0);
-    held.resolve();
-
-    await until('destination receives report', () =>
-      h.codex.inputs.some(({ context }) =>
-        context?.includes('surviving review evidence'),
-      ),
-    );
-
-    assert.equal(h.rounds.length, 1);
-
-    assert.equal(
-      h.codex.inputs.filter(({ context }) =>
-        context?.includes('surviving review evidence'),
-      ).length,
-      1,
-    );
-  } finally {
-    held.resolve();
-    await reviewing;
-  }
-});
-
 test('a second model choice interrupts an active continuation while a retained file review is running', async (t) => {
   const h = await harness(t);
   const held = Promise.withResolvers<void>();

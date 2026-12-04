@@ -37,6 +37,8 @@ import { unitFixture } from '../../fixtures/coordinator.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { until, within } from '../../fixtures/within.js';
 
+const origin = { conversation: 'fixture', activation: randomUUID() };
+
 /** a coordinator whose familiar mailbox asks its reviewers first, with `claude` and `codex` fixtures as its native executables. */
 async function setup(register: Parameters<typeof orderedCleanup>[0]) {
   const { start } = await unitCoordinationFixture(
@@ -393,33 +395,32 @@ test('late updates never reopen a finished reviewer', () => {
 
   assert.throws(
     () =>
-      reviewers.report({
-        kind: 'familiar-register',
-        run,
-        name: 'r',
-        runtime: 'claude',
-        planReview: true,
-      }),
+      reviewers.report(
+        {
+          kind: 'familiar-register',
+          run,
+          name: 'r',
+          runtime: 'claude',
+          planReview: true,
+        },
+        origin,
+      ),
     /cannot register as a plan reviewer/,
   );
 
   assert.deepEqual(
-    reviewers.report({
-      kind: 'familiar-register',
-      run,
-      name: 'r',
-      runtime: 'claude',
-    }),
+    reviewers.report(
+      { kind: 'familiar-register', run, name: 'r', runtime: 'claude' },
+      origin,
+    ),
     { kind: 'familiar-registered', readOnlyReview: true },
   );
 
   const update = (sequence: number, status: 'running' | 'completed') =>
-    reviewers.report({
-      kind: 'familiar-update',
-      run,
-      sequence,
-      progress: { status },
-    });
+    reviewers.report(
+      { kind: 'familiar-update', run, sequence, progress: { status } },
+      origin,
+    );
 
   assert.deepEqual(update(1, 'completed'), { kind: 'familiar-updated' });
   assert.deepEqual(update(0, 'running'), { kind: 'familiar-updated' });
@@ -430,7 +431,7 @@ test('late updates never reopen a finished reviewer', () => {
   return running;
 });
 
-test('a repeated registration is acknowledged again but published once, and another run cannot take its name', () => {
+test('a repeated registration from the same binding is acknowledged again and published once', async () => {
   const events: string[] = [];
 
   const reviewers = new Reviewers(({ subagent }) =>
@@ -447,13 +448,11 @@ test('a repeated registration is acknowledged again but published once, and anot
 
   const run = randomUUID();
 
-  const register = (id: string) =>
-    reviewers.report({
-      kind: 'familiar-register',
-      run: id,
-      name: 'r',
-      runtime: 'claude',
-    });
+  const register = (id: string, binding = origin) =>
+    reviewers.report(
+      { kind: 'familiar-register', run: id, name: 'r', runtime: 'claude' },
+      binding,
+    );
 
   assert.deepEqual(register(run), {
     kind: 'familiar-registered',
@@ -467,12 +466,19 @@ test('a repeated registration is acknowledged again but published once, and anot
 
   const other = randomUUID();
   assert.throws(() => register(other), /already registered/);
+
+  assert.throws(
+    () => register(run, { ...origin, conversation: 'another conversation' }),
+    /already registered/,
+  );
+
   assert.deepEqual(events, [`${run} running`]);
   assert.ok(reviewers.owns(`claude-familiar/${run}`));
+  assert.ok(!reviewers.owns(`codex-familiar/${run}`));
   assert.ok(!reviewers.owns(`claude-familiar/${other}`));
   controller.abort();
-
-  return running;
+  await running;
+  assert.ok(!reviewers.owns(`claude-familiar/${run}`));
 });
 
 test("a command's stderr and a report read error come back as its diagnostics", async () => {
@@ -634,12 +640,15 @@ test('a reviewer that outlives the stop deadline ends the run at the deadline', 
       signal: controller.signal,
     });
 
-    reviewers.report({
-      kind: 'familiar-register',
-      run: randomUUID(),
-      name: 'r',
-      runtime: 'claude',
-    });
+    reviewers.report(
+      {
+        kind: 'familiar-register',
+        run: randomUUID(),
+        name: 'r',
+        runtime: 'claude',
+      },
+      origin,
+    );
 
     controller.abort(new NativeStop({ deadline: performance.now() + 1500 }));
 

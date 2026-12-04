@@ -8,6 +8,7 @@ import { test } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
+import { eventually, exists, within } from '../fixtures/within.js';
 import { Preview } from '../../src/core/preview.js';
 import { ControlHost } from '../../src/persistence/control.js';
 import {
@@ -395,6 +396,133 @@ test('headless controls preserve quoted paths, JSON, errors and conflicts withou
     assert.deepEqual(failures, []);
   } finally {
     await host.close();
+  }
+});
+
+test('the bound launch command sends its task in a v2 request and prints the run ID', async () => {
+  const root = await scratch('witch-cli-launch-');
+
+  const binding = {
+    directory: join(root, "owner's control files"),
+    conversation: 'launch-fixture',
+    activation: randomUUID(),
+  };
+
+  const turn = randomUUID();
+  const id = randomUUID();
+  const message = "Read the fixture's note.\nReturn its summary.";
+  const received: unknown[] = [];
+
+  const host = await ControlHost.open(
+    binding.directory,
+    async ({ action, version, conversation, activation }) => {
+      received.push({ action, version, conversation, activation });
+
+      return { kind: 'familiar-launched', run: id };
+    },
+    (error) => {
+      throw error;
+    },
+    undefined,
+    true,
+  );
+
+  try {
+    const command = `${controlPrefix(binding, sourceCli, true)} --launch-familiar ${turn}`;
+    const malformed = await run(command);
+    assert.equal(malformed.code, 1);
+    assert.match(malformed.stderr, /--launch-familiar requires --message/);
+    assert.deepEqual(received, []);
+    const launched = await run(`${command} --message ${quote(message)}`);
+    assert.equal(launched.code, 0, launched.stderr);
+    assert.ok(launched.stdout.includes(id));
+
+    assert.deepEqual(received, [
+      {
+        action: { kind: 'launch-familiar', turn, message },
+        version: 2,
+        conversation: binding.conversation,
+        activation: binding.activation,
+      },
+    ]);
+  } finally {
+    await host.close();
+  }
+});
+
+test('startup advertises the workspace launch only when opted in', async (t) => {
+  const root = await scratch('witch-cli-launch-setting-');
+  const codex = join(root, 'codex');
+  const fixture = join(repository, 'test/fixtures/codex.mjs');
+
+  await writeFile(
+    codex,
+    `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fixture)} brews "$@"\n`,
+    { mode: 0o700 },
+  );
+
+  const cli = await compiledCli();
+
+  for (const enabled of [false, true]) {
+    const project = join(root, enabled ? 'enabled' : 'unset');
+    await mkdir(project);
+
+    const child = spawn(
+      process.execPath,
+      [
+        '--import',
+        join(repository, 'test/fixtures/cli-terminal.mjs'),
+        cli,
+        '--state-dir',
+        join(project, 'state'),
+        'hold',
+      ],
+      {
+        cwd: project,
+        env: {
+          PATH: process.env.PATH,
+          HOME: root,
+          TMPDIR: root,
+          TERM: 'xterm-256color',
+          WITCH_CODEX_EXECUTABLE: codex,
+          WITCH_CLAUDE_EXECUTABLE: '',
+          WITCH_EXPERIMENTAL_FAMILIAR_LAUNCH: enabled ? '1' : undefined,
+        },
+        stdio: 'pipe',
+      },
+    );
+
+    const closed = once(child, 'close');
+    child.stdout.resume();
+    let stderr = '';
+
+    child.stderr.setEncoding('utf8').on('data', (text) => {
+      stderr += text;
+    });
+
+    t.onTestFinished(async () => {
+      if (child.exitCode === null && child.signalCode === null)
+        child.kill('SIGKILL');
+
+      await closed;
+    });
+
+    const context = join(project, 'context.json');
+
+    await eventually(t.signal, 'initial turn', () => {
+      assert.equal(child.exitCode, null, stderr);
+
+      return exists(join(project, 'prompt.json'));
+    });
+
+    assert.equal(
+      (await readFile(context, 'utf8')).includes('--launch-familiar'),
+      enabled,
+    );
+
+    child.kill('SIGTERM');
+    const [code] = await within(closed, 15_000, 'CLI shutdown');
+    assert.equal(code, 0, stderr);
   }
 });
 

@@ -1,8 +1,7 @@
 import type { Query } from '@anthropic-ai/claude-agent-sdk';
 import type { z } from 'zod';
-import type { Turn } from './turn.js';
 import type { ReportDelivery, RunInputOutcome } from '../types.js';
-import type { commandLifecycle } from './turn.js';
+import type { commandLifecycle, Turn } from './turn.js';
 
 /** input pushed into a run Claude Code started with no turn open, each resolved once. */
 export class RunInputs {
@@ -121,13 +120,16 @@ export class RunInputs {
 class ReportInputs {
   private readonly pending = new Map<
     string,
-    { resolve: (outcome: ReportDelivery) => void; cancelled?: true }
+    {
+      resolve: (outcome: ReportDelivery) => void;
+      atIdle?: 'unread' | 'unconfirmed';
+    }
   >();
+
   send(
-    text: string,
     turn: Turn | undefined,
     available: boolean,
-    push: (text: string) => string,
+    push: () => string,
   ): Promise<ReportDelivery> {
     if (
       !available ||
@@ -138,10 +140,12 @@ class ReportInputs {
     )
       return Promise.resolve('unread');
 
-    const uuid = push(text);
+    const uuid = push();
     turn.inputs.set(uuid, { pending: true, contextOnly: true });
+    const { promise, resolve } = Promise.withResolvers<ReportDelivery>();
+    this.pending.set(uuid, { resolve });
 
-    return new Promise((resolve) => this.pending.set(uuid, { resolve }));
+    return promise;
   }
 
   acknowledge(
@@ -153,15 +157,22 @@ class ReportInputs {
 
     if (!receipt || state === 'queued') return;
 
-    if (state === 'started' || state === 'completed')
+    if (state === 'started' || state === 'completed') {
       this.resolve(uuid, 'consumed');
-    else if (idle) this.resolve(uuid, 'unread');
-    else receipt.cancelled = true;
+
+      return;
+    }
+
+    // Claude can cancel a report it consumed and omit its uuid from a failing result.
+    const outcome = state === 'cancelled' ? 'unconfirmed' : 'unread';
+
+    if (idle) this.resolve(uuid, outcome);
+    else receipt.atIdle = outcome;
   }
 
   idle(): void {
-    for (const [uuid, receipt] of this.pending)
-      if (receipt.cancelled) this.resolve(uuid, 'unread');
+    for (const [uuid, { atIdle }] of this.pending)
+      if (atIdle) this.resolve(uuid, atIdle);
   }
 
   async interrupt(query: Query) {

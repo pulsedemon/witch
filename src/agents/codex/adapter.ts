@@ -26,6 +26,7 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { z } from 'zod';
 import { initializeRpc, JsonRpc, RpcResponseError } from './json-rpc.js';
 import type { RpcMessage } from './json-rpc.js';
+import { steerTurn, turnInput, type SteeringInput } from './input.js';
 import { TurnText } from '../turn-text.js';
 import { CodexCommands } from './commands.js';
 import type { Notification } from './commands.js';
@@ -493,10 +494,9 @@ class CodexSession implements AgentSession {
     return turn;
   }
 
-  async send(
-    prompt: string,
-    { skill, context, purpose = 'user', answer, images = [] }: SendOptions = {},
-  ): Promise<TurnResult> {
+  async send(prompt: string, options: SendOptions = {}): Promise<TurnResult> {
+    const { skill, context, purpose = 'user', answer, images = [] } = options;
+
     if (purpose === 'peer-answer' && !this.options.answer) {
       return this.answers.run(
         {
@@ -515,28 +515,41 @@ class CodexSession implements AgentSession {
       skill && this.spellIndex.find(({ name }) => name === skill.name)?.path;
 
     const turn = this.beginTurn();
+    const receipt: Pick<TurnResult, 'familiarReportDelivery'> = {};
     let submitted = false;
 
     try {
       if (!(await this.configureCompaction(turn)))
         return { ...(await turn.finished.promise), inputUnsent: true };
 
-      if (context !== undefined)
+      const reports = options.familiarReports ?? [];
+      const items = [...(context === undefined ? [] : [context]), ...reports];
+
+      if (items.length) {
+        if (reports.length) receipt.familiarReportDelivery = 'unconfirmed';
+
         await this.rpc.request('thread/inject_items', {
           threadId: this.info.id,
           items: [
             {
               type: 'message',
               role: 'user',
-              content: [{ type: 'input_text', text: context }],
+              content: items.map((text) => ({ type: 'input_text', text })),
             },
           ],
         });
 
+        if (reports.length) receipt.familiarReportDelivery = 'consumed';
+      }
+
       if (this.turn !== turn || turn.interrupted) {
         if (this.turn === turn) this.finish('interrupted');
 
-        return { ...(await turn.finished.promise), inputUnsent: true };
+        return {
+          ...(await turn.finished.promise),
+          inputUnsent: true,
+          ...receipt,
+        };
       }
 
       submitted = true;
@@ -546,14 +559,11 @@ class CodexSession implements AgentSession {
         'turn/start',
         {
           threadId: this.info.id,
-          // the TUI sends a selected skill as an item, which Codex resolves by path
-          input: [
-            { type: 'text', text: prompt, text_elements: [] },
-            ...(skill && path
-              ? [{ type: 'skill', name: skill.name, path }]
-              : []),
-            ...images.map((file) => ({ type: 'localImage', path: file })),
-          ],
+          input: turnInput(
+            prompt,
+            images,
+            skill && path ? { name: skill.name, path } : undefined,
+          ),
           effort: this.info.effort,
           ...(this.options.answer
             ? { outputSchema: this.options.answer.outputSchema }
@@ -575,6 +585,13 @@ class CodexSession implements AgentSession {
 
       this.setInfo({ ...this.info, hasHistory: true });
     } catch (error) {
+      if (
+        receipt.familiarReportDelivery === 'unconfirmed' &&
+        error instanceof RpcResponseError &&
+        error.refused
+      )
+        receipt.familiarReportDelivery = 'unread';
+
       if (this.turn === turn) this.finish('failed', errorMessage(error));
       else if (this.options.reviewControlDirectory) throw error;
     }
@@ -586,7 +603,7 @@ class CodexSession implements AgentSession {
 
     if (reviewed) return reviewed;
 
-    return submitted ? result : { ...result, inputUnsent: true };
+    return { ...result, ...(!submitted && { inputUnsent: true }), ...receipt };
   }
 
   async contextUsage(): Promise<number | undefined> {
@@ -672,8 +689,8 @@ class CodexSession implements AgentSession {
     return turn.finished.promise;
   }
 
-  steerReport(text: string) {
-    return this.steerInput(text);
+  steerReport(text: string): Promise<ReportDelivery> {
+    return this.steerInput({ text, report: true });
   }
 
   async steer(
@@ -682,14 +699,12 @@ class CodexSession implements AgentSession {
   ): Promise<boolean> {
     return (
       !options.skill &&
-      (await this.steerInput(prompt, options.images)) === 'consumed'
+      (await this.steerInput({ text: prompt, images: options.images })) ===
+        'consumed'
     );
   }
 
-  private async steerInput(
-    text: string,
-    images: readonly string[] = [],
-  ): Promise<ReportDelivery> {
+  private async steerInput(input: SteeringInput): Promise<ReportDelivery> {
     const turn = this.turn;
 
     if (
@@ -697,30 +712,16 @@ class CodexSession implements AgentSession {
       this.closing ||
       !turn ||
       turn.command !== undefined ||
-      turn.compaction
+      turn.compaction ||
+      (input.report && turn.interrupted)
     )
       return 'unread';
 
-    const id = await turn.started.promise;
+    const id = input.report ? turn.id : await turn.started.promise;
 
     if (!id || this.turn !== turn) return 'unread';
 
-    try {
-      await this.rpc.request('turn/steer', {
-        threadId: this.info.id,
-        expectedTurnId: id,
-        input: [
-          { type: 'text', text, text_elements: [] },
-          ...images.map((path) => ({ type: 'localImage', path })),
-        ],
-      });
-
-      return 'consumed';
-    } catch (error) {
-      return error instanceof RpcResponseError && error.refused
-        ? 'unread'
-        : 'unconfirmed';
-    }
+    return steerTurn(this.rpc, this.info.id, id, input);
   }
 
   interrupt(options: AgentStopOptions = {}): Promise<void> {

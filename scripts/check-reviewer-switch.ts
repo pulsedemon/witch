@@ -104,8 +104,15 @@ for (const { adapter, executable } of agents) {
     session.send = async (prompt, options) => {
       const result = await send(prompt, options);
 
-      if (result.status === 'completed')
-        received.push({ session, text: options?.context ?? '' });
+      if (result.status === 'completed' && options?.context)
+        received.push({ session, text: options.context });
+
+      if (
+        result.familiarReportDelivery === 'consumed' ||
+        (!result.familiarReportDelivery && result.status === 'completed')
+      )
+        for (const text of options?.familiarReports ?? [])
+          received.push({ session, text });
 
       return result;
     };

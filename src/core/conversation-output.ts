@@ -31,7 +31,8 @@ export class ConversationOutput {
       { type: 'request' | 'request-resolved' | 'subagent' }
     >,
   ): void => {
-    if (event.type === 'subagent') this.background(event);
+    if (event.type === 'subagent')
+      this.background(event, this.cwd(), event.subagent.run);
     else
       this.host.publish({
         requests:
@@ -44,6 +45,7 @@ export class ConversationOutput {
   readonly background = (
     event: Extract<AgentEvent, { type: 'subagent' | 'command' }>,
     cwd = this.cwd(),
+    reportRun?: string,
   ): void => {
     if (event.type === 'subagent') {
       const { status, exhausted, runtime } = event.subagent;
@@ -58,7 +60,12 @@ export class ConversationOutput {
 
     this.host.publish(update.state);
 
-    for (const row of update.rows) this.display(row);
+    const reportRow =
+      reportRun &&
+      update.state.subagents?.find(({ run }) => run === reportRun)?.rows.end;
+
+    for (const row of update.rows)
+      this.display(row.id === reportRow ? { ...row, reportRun } : row);
 
     this.host.backgroundChanged();
   };

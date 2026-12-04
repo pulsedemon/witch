@@ -22,7 +22,12 @@ test('Codex inserts complete context before the exact user request', async () =>
     const prompt = '  review target 17\nonly the selected files  ';
     const context = `context 29\n${'é'.repeat(5000)}\ncontext 41`;
     await writeFile(join(cwd, 'release'), 'yes');
-    const sending = session.send(prompt, { context });
+
+    const sending = session.send(prompt, {
+      context,
+      familiarReports: ['worker report'],
+    });
+
     await inserted(cwd);
     await assert.rejects(access(join(cwd, 'prompt.json')));
     await writeFile(join(cwd, 'release-context'), 'yes');
@@ -31,6 +36,7 @@ test('Codex inserts complete context before the exact user request', async () =>
       status: 'completed',
       text: 'Finished.',
       final: 'Finished.',
+      familiarReportDelivery: 'consumed',
     });
 
     const injection = JSON.parse(
@@ -43,7 +49,10 @@ test('Codex inserts complete context before the exact user request', async () =>
         {
           type: 'message',
           role: 'user',
-          content: [{ type: 'input_text', text: context }],
+          content: [
+            { type: 'input_text', text: context },
+            { type: 'input_text', text: 'worker report' },
+          ],
         },
       ],
     });
@@ -61,19 +70,28 @@ test('Codex inserts complete context before the exact user request', async () =>
   }
 });
 
-for (const mode of ['context-error', 'context-exit']) {
+for (const mode of ['context-error', 'context-exit', 'context-refused']) {
   test(`Codex reports unwritten input when insertion fails (${mode})`, async () => {
     const { session, cwd } = await fixture(undefined, { mode });
 
     try {
       const result = await within(
-        session.send('request 17', { context: 'context 29' }),
+        session.send('request 17', {
+          context: 'context 29',
+          familiarReports: ['receipt'],
+        }),
         5000,
         'failed context insertion',
       );
 
       assert.equal(result.status, 'failed');
       assert.equal(result.inputUnsent, true);
+
+      assert.equal(
+        result.familiarReportDelivery,
+        mode === 'context-refused' ? 'unread' : 'unconfirmed',
+      );
+
       await assert.rejects(access(join(cwd, 'prompt.json')));
     } finally {
       await close(session, cwd);
@@ -86,7 +104,11 @@ for (const action of ['interrupt', 'close'] as const) {
     const { session, cwd } = await fixture(undefined, { mode: 'context-held' });
 
     try {
-      const sending = session.send('request 17', { context: 'context 29' });
+      const sending = session.send('request 17', {
+        context: 'context 29',
+        ...(action === 'interrupt' && { familiarReports: ['report 41'] }),
+      });
+
       await inserted(cwd);
       const stopping = session[action]();
       await writeFile(join(cwd, 'release-context'), 'yes');
@@ -95,6 +117,7 @@ for (const action of ['interrupt', 'close'] as const) {
         status: 'interrupted',
         text: '',
         inputUnsent: true,
+        ...(action === 'interrupt' && { familiarReportDelivery: 'consumed' }),
       });
 
       await within(stopping, 5000, 'completed cancellation');

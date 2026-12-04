@@ -1,4 +1,3 @@
-import { modelReady } from './runtime/model-choice.js';
 import { randomUUID } from 'node:crypto';
 import { errorMessage } from '../errors.js';
 import { FamiliarCleanup } from '../agents/familiar-process.js';
@@ -17,6 +16,7 @@ import { stoppedActivity } from './background-activity.js';
 import { interruptedFamiliarContext } from './handoff.js';
 import type { Coordinator } from './coordinator.js';
 import type { SessionCoordination } from './coordination/coordination.js';
+import { sessionWorking } from './coordination/coordination-state.js';
 import type { JobWatch } from './jobs/jobs.js';
 import {
   modelEffort,
@@ -192,11 +192,23 @@ export class SessionLink {
   }
 
   modelReady(selection: ModelSelection): boolean {
-    return modelReady(
-      this.host.snapshot(),
-      this.session,
-      selection,
-      this.ownsFamiliar,
+    const state = this.host.snapshot();
+    const session = this.session;
+
+    if (selection.agent !== state.conversation?.agent)
+      return (
+        (!session || session.closed || !session.backgroundActive) &&
+        !sessionWorking({
+          ...state,
+          subagents: state.subagents.filter(({ id }) => !this.ownsFamiliar(id)),
+        })
+      );
+
+    return (
+      !state.sourceReserved &&
+      (!session ||
+        session.closed ||
+        session.canSelectModel(selection.id, selection.contextWindow))
     );
   }
 

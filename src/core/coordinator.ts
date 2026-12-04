@@ -143,9 +143,8 @@ export class Coordinator {
     },
   });
   readonly notice = this.output.notice;
-  readonly reviewers = new Reviewers(
-    (event) => this.output.background(event),
-    (group) => this.jobs?.track(group),
+  readonly reviewers = new Reviewers(this.output.launchEvent, (group) =>
+    this.jobs?.track(group),
   );
   private readonly familiarLaunches?: FamiliarLaunches;
   private readonly pauses = new ConversationPauses({
@@ -209,7 +208,6 @@ export class Coordinator {
     cancelled: () => this.cancelled,
     closed: () => this.closed,
     session: () => this.link.session,
-    pendingReports: () => this.turns.pendingFamiliarReports,
     retainReviewers: () => this.reviewers.retain(this.current().id),
     subscribe: this.subscribe,
     send: (prompt, kind, images) =>

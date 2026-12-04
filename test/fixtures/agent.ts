@@ -101,6 +101,7 @@ export class FixtureAgent implements AgentAdapter {
     session: string;
     prompt: string;
     context?: string;
+    familiarReports?: readonly string[];
     skill?: SkillCall;
     author?: 'witch';
     answer?: AnswerInput;
@@ -449,7 +450,14 @@ export class FixtureAgent implements AgentAdapter {
       },
       send: async (
         prompt,
-        { skill, context, purpose = 'user', answer, images = [] } = {},
+        {
+          skill,
+          context,
+          familiarReports,
+          purpose = 'user',
+          answer,
+          images = [],
+        } = {},
       ): Promise<TurnResult> => {
         if (closed) throw new Error('Session closed');
 
@@ -457,6 +465,7 @@ export class FixtureAgent implements AgentAdapter {
           session: info.id,
           prompt,
           ...(context === undefined ? {} : { context }),
+          ...(familiarReports && { familiarReports }),
           ...(skill ? { skill } : {}),
           ...(purpose === 'user' ? {} : { author: 'witch' as const }),
           ...(answer ? { answer } : {}),

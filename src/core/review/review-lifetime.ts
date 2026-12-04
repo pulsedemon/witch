@@ -1,9 +1,13 @@
-/** a model switch stops review rounds while the current batch finishes reading its staged inputs. */
+/** preservation stops the review loop and lets already launched reviewers finish with their staged inputs. */
 export class ReviewLifetime {
   private readonly workers = new AbortController();
   private readonly loop = new AbortController();
   private batch?: Promise<unknown>;
-  retained = false;
+  private isRetained = false;
+
+  get retained(): boolean {
+    return this.isRetained;
+  }
 
   get signal(): AbortSignal {
     return this.loop.signal;
@@ -24,7 +28,7 @@ export class ReviewLifetime {
   preserve(): Promise<unknown> | undefined {
     if (!this.batch || this.signal.aborted) return;
 
-    this.retained = true;
+    this.isRetained = true;
     this.loop.abort();
 
     return this.batch;

@@ -209,31 +209,41 @@ async function reviewTargets(
   return files;
 }
 
-function reviewerFailure(
+function reviewerFindings(
   result: ReviewerResult,
   route: Routed,
-  findings: Finding[] | { invalid: string },
-): string | undefined {
+  cwd: string,
+  files: readonly string[],
+): Review | { failure: string } {
+  let reason: string;
+
   if (result.status !== 'completed') {
     const lastLine = result.report.trim().split('\n').at(-1);
 
-    return [
+    reason = [
       result.status ? `ended ${result.status}` : 'ended without registering',
       !lastLine?.startsWith('```') && lastLine?.slice(0, 500),
     ]
       .filter(Boolean)
       .join(' · ');
+  } else if (result.code !== 0) reason = `exited with code ${result.code}`;
+  else if (result.model !== route.model)
+    reason = `ran on ${result.model ?? 'an unreported model'}, not ${route.model}`;
+  else {
+    const findings = parseFindings(result.report, cwd, files);
+
+    if (!('invalid' in findings)) return { runtime: route.runtime, findings };
+
+    reason = `did not report findings: ${findings.invalid}`;
   }
 
-  if (result.code !== 0) return `exited with code ${result.code}`;
+  return {
+    failure: result.diagnostics ? `${reason}: ${result.diagnostics}` : reason,
+  };
+}
 
-  if (result.model !== route.model)
-    return `ran on ${result.model ?? 'an unreported model'}, not ${route.model}`;
-
-  if ('invalid' in findings)
-    return `did not report findings: ${findings.invalid}`;
-
-  return undefined;
+function reviewerProblem({ name, reportFile }: Reviewer, reason: string) {
+  return `${name} ${reason} · report ${reportFile}`;
 }
 
 /** runs review rounds until they settle or stop. undefined when routing is unavailable or no targets are accepted. */
@@ -242,7 +252,7 @@ async function runReview(
   host: ReviewHost,
 ): Promise<ReviewOutcome | undefined> {
   const { conversation, coordination, lifetime } = host;
-  const { signal } = lifetime;
+  const { signal, workerSignal } = lifetime;
   const { cwd: requestedDirectory } = conversation;
   const router = coordination?.router;
 
@@ -271,8 +281,8 @@ async function runReview(
 
   // Escape releases a stalled filesystem operation. Git stays outside, since it
   // stops on the signal and reports a process group that failed to stop
-  const bounded = <T>(read: () => Promise<T>) =>
-    interruptibleRead(read, signal);
+  const bounded = <T>(read: () => Promise<T>, readSignal = signal) =>
+    interruptibleRead(read, readSignal);
 
   const directoryAtStart = await bounded(() =>
     reviewDirectory(requestedDirectory),
@@ -323,24 +333,25 @@ async function runReview(
 
   const run = randomBytes(4).toString('hex');
 
-  const verifyDirectories = async () => {
+  const verifyDirectories = async (readSignal = signal) => {
     await bounded(async () => {
       await directoryAtStart.verify();
 
       if (root !== cwd) await checkout.verify();
-    });
+    }, readSignal);
 
-    signal.throwIfAborted();
+    readSignal.throwIfAborted();
   };
 
-  const read = async () => {
-    await verifyDirectories();
+  const read = async (readSignal = signal) => {
+    await verifyDirectories(readSignal);
 
-    const snapshot = await bounded(() =>
-      snapshotTargets(cwd, files, roots, signal, control),
+    const snapshot = await bounded(
+      () => snapshotTargets(cwd, files, roots, readSignal, control),
+      readSignal,
     );
 
-    await verifyDirectories();
+    await verifyDirectories(readSignal);
 
     return snapshot;
   };
@@ -502,7 +513,7 @@ async function runReview(
     const reporting: Promise<void>[] = [];
 
     const deliverFinished = () => {
-      if (!lifetime.retained || lifetime.workerSignal.aborted) return;
+      if (!lifetime.retained || workerSignal.aborted) return;
 
       for (const [index, result] of finished) {
         if (reportedReviewers.has(index)) continue;
@@ -511,30 +522,35 @@ async function runReview(
 
         reporting.push(
           (async () => {
-            if (lifetime.workerSignal.aborted) return;
+            if (workerSignal.aborted) return;
 
-            const { name, route } = reviewers[index]!;
+            const reviewer = reviewers[index]!;
+            const review = reviewerFindings(result, reviewer.route, cwd, files);
 
-            const reason = reviewerFailure(
-              result,
-              route,
-              parseFindings(result.report, cwd, files),
-            );
-
-            if (reason) host.notice(`Review stopped: ${name} ${reason}`);
-            else
-              await interruptibleRead(
-                () =>
-                  host.retainedReport(
-                    name,
-                    result.report,
-                    lifetime.workerSignal,
-                  ),
-                lifetime.workerSignal,
+            const stop = (reason: string) =>
+              host.notice(
+                `Review stopped: ${reviewerProblem(reviewer, reason)}`,
               );
+
+            if ('failure' in review) return stop(review.failure);
+
+            const current = await read(workerSignal).catch((error: unknown) => {
+              if (!workerSignal.aborted)
+                stop(`could not verify the targets: ${errorMessage(error)}`);
+            });
+
+            if (!current || workerSignal.aborted) return;
+
+            if (!same(current.texts, texts))
+              return stop('has a report from before the targets changed');
+
+            await interruptibleRead(
+              () =>
+                host.retainedReport(reviewer.name, result.report, workerSignal),
+              workerSignal,
+            );
           })().catch((error: unknown) => {
-            if (!lifetime.workerSignal.aborted)
-              host.notice(errorMessage(error));
+            if (!workerSignal.aborted) host.notice(errorMessage(error));
           }),
         );
       }
@@ -560,19 +576,24 @@ async function runReview(
         return host.reviewers.run({
           cwd,
           reviewers,
-          signal: lifetime.workerSignal,
+          signal: workerSignal,
           settled: (index, result) => {
             finished.set(index, result);
             deliverFinished();
           },
         });
       },
-      lifetime.workerSignal,
+      workerSignal,
     );
 
     const delivered = lifetime.track(
       batch
         .finally(() => signal.removeEventListener('abort', deliverFinished))
+        .catch((error: unknown) => {
+          if (lifetime.retained && isReviewAbort(error, signal)) return [];
+
+          throw error;
+        })
         .then(async (results) => {
           for (const [index, result] of results.entries())
             finished.set(index, result);
@@ -590,7 +611,7 @@ async function runReview(
 
         if (!lifetime.retained)
           await delivered.catch((failure: unknown) => {
-            if (!isReviewAbort(failure, lifetime.workerSignal)) throw failure;
+            if (!isReviewAbort(failure, workerSignal)) throw failure;
           });
 
         return undefined;
@@ -603,15 +624,12 @@ async function runReview(
     const failed: string[] = [];
 
     for (const [index, result] of results.entries()) {
-      const { route, name, reportFile } = reviewers[index]!;
-      const findings = parseFindings(result.report, cwd, files);
-      const reason = reviewerFailure(result, route, findings);
+      const reviewer = reviewers[index]!;
+      const review = reviewerFindings(result, reviewer.route, cwd, files);
 
-      if (reason || 'invalid' in findings)
-        failed.push(
-          `${name} ${reason}${result.diagnostics ? `: ${result.diagnostics}` : ''} · report ${reportFile}`,
-        );
-      else reviews.push({ runtime: route.runtime, findings });
+      if ('failure' in review)
+        failed.push(reviewerProblem(reviewer, review.failure));
+      else reviews.push(review);
     }
 
     if (failed.length) return stopped(failed.join('; '));

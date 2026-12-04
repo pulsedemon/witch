@@ -14,10 +14,22 @@ import {
   DOWN,
   CTRL_P,
   approval,
+  drag,
   openCommand,
   commands,
 } from '../fixtures/ui.js';
+import { CMD_C, mounted } from '../fixtures/ui-transcript.js';
 import { until, within } from '../fixtures/within.js';
+
+async function submitCommand(ui: ReturnType<typeof show>, command: string) {
+  await until('the composer', () =>
+    ui.text().includes('Ask the agent, or type /help'),
+  );
+
+  ui.stdin.write(command);
+  await until(`${command} in the composer`, () => ui.text().includes(command));
+  ui.stdin.write(ENTER);
+}
 
 test('Escape during model refresh keeps chat usable', async () => {
   const { coordinator, a, b } = await coordinatorFixture();
@@ -482,29 +494,28 @@ for (const [typed, call] of [
   });
 
 test('an empty model ID reports a command error and the composer accepts the next choice', async () => {
-  const { app, calls } = fake({});
+  const { app, calls, coordinator } = fake({});
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await submitCommand(ui, '/model b:');
 
-    for (const input of ['/model b:', '/model b:m high']) {
-      ui.stdin.write(input);
-      await delay(30);
-      ui.stdin.write(ENTER);
+    await until(
+      'the invalid model command to finish',
+      () =>
+        !coordinator.snapshot.commandsPending &&
+        calls.some(([kind]) => kind === 'report'),
+    );
 
-      await until('model command handled', () =>
-        calls.some(
-          ([kind]) => kind === (input.endsWith(':') ? 'report' : 'selectModel'),
-        ),
-      );
-    }
+    assert.deepEqual(
+      calls.find(([kind]) => kind === 'report'),
+      ['report', 'Error: Choose a model ID.'],
+    );
 
-    assert.ok(
-      calls.some(
-        (call) =>
-          call[0] === 'report' && call[1] === 'Error: Choose a model ID.',
-      ),
+    await submitCommand(ui, '/model b:m high');
+
+    await until('the next model to be selected', () =>
+      calls.some(([kind]) => kind === 'selectModel'),
     );
 
     assert.deepEqual(calls.at(-1), [
@@ -1246,6 +1257,43 @@ test('a note history that finishes after Escape opens no picker', async () => {
   }
 });
 
+test('a typed cross-runtime model choice reaches the coordinator during a file review', async () => {
+  const { app, calls, coordinator } = fake({});
+  const finished = Promise.withResolvers<boolean>();
+
+  Object.assign(coordinator, {
+    review(argument: string) {
+      coordinator.publish({ phase: 'running', activityStartedAt: Date.now() });
+      calls.push(['review', argument]);
+
+      return finished.promise;
+    },
+  });
+
+  const ui = show(createElement(App, { coordinator: app, onExit() {} }));
+
+  try {
+    await submitCommand(ui, '/review main.ts');
+
+    await until('review to start', () =>
+      calls.some(([kind]) => kind === 'review'),
+    );
+
+    await submitCommand(ui, '/model b:b-model high');
+    await until('model selected during review', () => calls.length > 1);
+
+    assert.deepEqual(calls, [
+      ['review', 'main.ts'],
+      ['selectModel', { agent: 'b', id: 'b-model', effort: 'high' }],
+    ]);
+
+    assert.ok(coordinator.snapshot.commandsPending);
+  } finally {
+    finished.resolve(true);
+    ui.unmount();
+  }
+});
+
 test('/jobs can stop a worker before the current model command finishes', async () => {
   const { app, coordinator } = fake({});
   const entered = Promise.withResolvers<void>();
@@ -1280,13 +1328,9 @@ test('/jobs can stop a worker before the current model command finishes', async 
   );
 
   try {
-    await delay(60);
-    ui.stdin.write('/model b:b-model');
-    await delay(30);
-    ui.stdin.write(ENTER);
+    await submitCommand(ui, '/model b:b-model');
     await within(entered.promise, 3000, 'active model command');
-    await commands(ui);
-    ui.stdin.write(`jobs${ENTER}`);
+    ui.stdin.write(`${CTRL_P}jobs${ENTER}`);
     await until('live job', () => ui.text().includes('private-review'));
     ui.stdin.write(ENTER);
     await until('job stopped during model command', () => stopped.length > 0);
@@ -1310,6 +1354,57 @@ test('opening Models from a focused approval preserves the unanswered request', 
     ui.stdin.write('\u001b');
     await until('approval restored', () => ui.text().includes('Decline'));
     assert.ok(!calls.some(([name]) => name === 'respond'));
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('recovery owns clipboard selection while an MCP request is pending', async () => {
+  const request = {
+    id: 'mcp',
+    kind: 'elicitation' as const,
+    title: 'MCP input',
+    detail: 'MCP payload value',
+    schema: { type: 'object', properties: { value: { type: 'string' } } },
+    survivesTurn: true,
+  };
+
+  const { app, calls, coordinator } = fake({ requests: [request] });
+  const { ui, copied } = mounted(app);
+
+  const copy = async (text: string) => {
+    await until(`${text} to appear`, () => ui.text().includes(text));
+    const lines = ui.text().split('\n');
+    const row = lines.findIndex((line) => line.includes(text));
+    assert.ok(row >= 0);
+    const column = lines[row]!.indexOf(text);
+    const count = copied.length;
+    drag(ui, [column, row], [column + text.length - 1, row]);
+    ui.stdin.write(CMD_C);
+    await until('clipboard copy', () => copied.length > count);
+  };
+
+  try {
+    await until('pending MCP request', () =>
+      ui.text().includes(request.detail),
+    );
+
+    coordinator.publish({
+      phase: 'recovery',
+      recovery: {
+        kind: 'pending',
+        root: '/work',
+        paths: [],
+        diff: '+memory recovery line',
+      },
+    });
+
+    await copy('+memory recovery line');
+    assert.ok(!ui.text().includes(request.detail));
+    coordinator.publish({ phase: 'idle', recovery: undefined });
+    await copy(request.detail);
+    assert.deepEqual(copied, ['+memory recovery line', 'MCP payload value']);
+    assert.deepEqual(calls, []);
   } finally {
     ui.unmount();
   }

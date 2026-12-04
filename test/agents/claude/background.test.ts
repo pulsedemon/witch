@@ -1366,11 +1366,12 @@ test('successful native results do not rejoin the accumulated turn text', async 
   }
 });
 
-test('a file review receipt waits for native consumption and returns cancelled input only after idle', async () => {
+test('a file review receipt waits for native consumption and returns discarded input only after idle', async () => {
   const f = await background();
 
   try {
-    const first = f.session.steerReport!('first report');
+    const text = 'First report.';
+    const first = f.session.steerReport!(text);
     const read = settled(first);
 
     await until(
@@ -1378,12 +1379,16 @@ test('a file review receipt waits for native consumption and returns cancelled i
       async () => (await f.inputs()).length === 2,
     );
 
-    const uuid = (await f.inputs())[1]!.uuid!;
+    const input = (await f.inputs())[1]!;
+    assert.equal(input.message.content, text);
+    assert.equal(input.client_composed, true);
+    const uuid = input.uuid!;
     await f.emit(lifecycle(uuid, 'queued'));
     assert.equal(read(), false);
     await f.emit(lifecycle(uuid, 'started'));
     assert.equal(await first, 'consumed');
     const second = f.session.steerReport!('second report');
+    const discarded = settled(second);
 
     await until(
       'second report written',
@@ -1392,12 +1397,66 @@ test('a file review receipt waits for native consumption and returns cancelled i
 
     const next = (await f.inputs())[2]!.uuid!;
     await f.emit(lifecycle(next, 'discarded'));
-    await f.emit(result('Finished.', [f.initial, uuid]), state('idle'));
+    assert.equal(discarded(), false);
+    await f.emit(result('Finished.', [f.initial, uuid]));
+    assert.equal(discarded(), false);
+    await f.emit(state('idle'));
     assert.equal(await second, 'unread');
   } finally {
     await f.session.close();
   }
 });
+
+test('Claude leaves a report for the next turn when session state is missing', async () => {
+  const f = await background(false);
+
+  try {
+    const receipt = f.session.steerReport!('held report');
+    const later = await f.steer('ordinary input');
+    const inputs = await f.inputs();
+
+    assert.deepEqual(
+      inputs.map(({ uuid }) => uuid),
+      [f.initial, later],
+    );
+
+    assert.equal(await within(receipt, 2000, 'report receipt'), 'unread');
+    await f.emit(result('Finished.', [f.initial, later]));
+    await f.turn;
+  } finally {
+    await f.session.close();
+  }
+});
+
+for (const namesReport of [true, false]) {
+  const outcome = namesReport ? 'consumed' : 'unconfirmed';
+
+  test(`a cancelled Claude report is ${outcome} when a failed result ${namesReport ? 'names' : 'omits'} it`, async () => {
+    const f = await background();
+
+    try {
+      const receipt = f.session.steerReport!('cancelled report');
+      const finished = settled(receipt);
+      await until('report input', async () => (await f.inputs()).length === 2);
+      const uuid = (await f.inputs())[1]!.uuid!;
+      await f.emit(lifecycle(uuid, 'cancelled'));
+      assert.equal(finished(), false);
+
+      await f.emit({
+        ...result('Failed.', namesReport ? [f.initial, uuid] : [f.initial]),
+        subtype: 'error_during_execution',
+        is_error: true,
+        errors: ['Fixture failure.'],
+      });
+
+      assert.equal(finished(), namesReport);
+      await f.emit(state('idle'));
+      assert.equal(await within(receipt, 2000, 'report receipt'), outcome);
+    } finally {
+      await f.session.close();
+    }
+  });
+}
 
 test('closing Claude leaves a file review the SDK took without a receipt unconfirmed', async () => {
   const f = await background();

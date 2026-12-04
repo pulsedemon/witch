@@ -40,6 +40,7 @@ export function content(
   text: string,
   images: readonly ImageBlock[],
   skill?: SkillCall,
+  reports: readonly string[] = [],
 ): Content {
   const texts = [...records, ...(text ? [text] : [])];
 
@@ -47,10 +48,22 @@ export function content(
     ? [`/${skill.name}${skill.args ? ` ${skill.args}` : ''}`]
     : [];
 
-  if (!images.length && texts.length + command.length <= 1)
+  if (!reports.length && !images.length && texts.length + command.length <= 1)
     return texts[0] ?? command[0] ?? text;
 
-  return [...texts.map(textBlock), ...images, ...command.map(textBlock)];
+  return [
+    ...reports.map((data) => ({
+      type: 'document' as const,
+      source: {
+        type: 'text' as const,
+        media_type: 'text/plain' as const,
+        data,
+      },
+    })),
+    ...texts.map(textBlock),
+    ...images,
+    ...command.map(textBlock),
+  ];
 }
 
 function textBlock(text: string) {

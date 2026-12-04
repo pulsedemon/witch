@@ -12,7 +12,6 @@ type HandoffHost = Pick<
   SwitchHost,
   | 'conversation'
   | 'snapshot'
-  | 'pendingReports'
   | 'memory'
   | 'coordination'
   | 'cancelled'
@@ -113,10 +112,7 @@ export async function handoff(
       const { items } = host.snapshot();
 
       conversation.handoff.summary = [
-        transcriptContext(
-          items.slice(contextStart(items)),
-          new Set(host.pendingReports().map((report) => report.row)),
-        ),
+        transcriptContext(items.slice(contextStart(items))),
         conversation.handoff.summary,
       ]
         .filter(Boolean)
@@ -209,10 +205,7 @@ export function interruptedFamiliarContext(
 }
 
 /** handoff context rebuilt from the transcript when the source can't summarize. unread prompts are left out, since the queue sends them again. */
-export function transcriptContext(
-  items: readonly DisplayItem[],
-  pendingReportRows?: ReadonlySet<string | undefined>,
-): string {
+export function transcriptContext(items: readonly DisplayItem[]): string {
   const rows = items
     .toReversed()
     .filter(
@@ -239,7 +232,7 @@ export function transcriptContext(
               item.done === false ? ' (unfinished)' : '',
               ': ',
               [item.title, item.path].filter(Boolean).join(' '),
-              ...(item.done && item.text && !pendingReportRows?.has(item.id)
+              ...(item.done && item.text && !item.reportRun
                 ? ['\n', item.text]
                 : []),
             ];
