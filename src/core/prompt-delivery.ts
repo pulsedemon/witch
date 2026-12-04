@@ -351,7 +351,7 @@ export class PromptDelivery {
     this.host.persist(this.host.save());
   }
 
-  /** keeps a prompt Claude took back unread for the composer, saved apart from the draft so typing can't overwrite it. */
+  /** keeps a prompt Claude took back unread for the composer, saved apart from the draft so typing can't overwrite it; once the conversation's files close it is kept only in memory. */
   takeBack(text: string): void {
     const record = this.host.current();
     record.takenBack = text;
@@ -361,7 +361,7 @@ export class PromptDelivery {
       this.host.persist(this.host.save());
   }
 
-  /** hands the taken-back prompt to conversation `id`'s composer once, saving the composer's resulting text in the same save; refused as `composing` is, so the slot stays saved. */
+  /** hands the taken-back prompt to conversation `id`'s composer, clearing the slot in the save of the composer's resulting text; refused as `composing` is, which leaves the slot for the composer that next opens the conversation. */
   giveBack(id: string, draft: string): boolean {
     const record = this.composing(id);
 

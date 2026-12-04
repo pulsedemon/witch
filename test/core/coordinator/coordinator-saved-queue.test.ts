@@ -516,6 +516,7 @@ test("a handoff to another conversation's composer, or once the conversation's f
   assert.deepEqual(f.coordinator.snapshot.queue, ['p1']);
   assert.equal(f.coordinator.giveBack(id, 'taken'), false);
   assert.deepEqual(f.coordinator.unqueue(id, 'p1'), []);
-  const { takenBack, draft } = await readRecord(f.root, id);
-  assert.deepEqual([takenBack, draft], ['taken', undefined]);
+  assert.deepEqual(f.coordinator.snapshot.queue, ['p1']);
+  const { takenBack, draft, queue } = await readRecord(f.root, id);
+  assert.deepEqual([takenBack, draft, queue], ['taken', undefined, ['p1']]);
 });

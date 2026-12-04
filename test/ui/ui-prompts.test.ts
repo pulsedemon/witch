@@ -944,7 +944,6 @@ test('a taken-back prompt waits while the draft is a Witch command, goes ahead o
 
 const foo = [{ name: 'foo', description: 'Foo' }];
 
-/** whether `text` shows the `first` row above the `second`. */
 const ahead = (text: string, first: string, second: string) =>
   text.includes(first) && text.indexOf(first) < text.indexOf(second);
 
@@ -1081,3 +1080,62 @@ for (const slot of ['queue', 'takenBack'] as const)
       ui.unmount();
     }
   });
+
+test("a queue a stale ↑ can't take goes to the composer of the conversation that owns it", async () => {
+  const { app, coordinator, calls } = fake({});
+  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+
+  try {
+    await until('the composer', () => ui.text().includes('┃ Ask the agent'));
+
+    coordinator.publish({
+      conversation: { ...coordinator.snapshot.conversation!, id: 'd' },
+      queue: ['held'],
+    });
+
+    // read before the switch renders, as keys in one read are
+    ui.stdin.write(UP);
+
+    await until('the queue in the composer', () =>
+      ui.text().includes('┃ held'),
+    );
+
+    assert.deepEqual(calls, [['unqueue', 'held']]);
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('a taken-back prompt one conversation refused goes to the composer of the next one holding it', async () => {
+  const { app, coordinator, calls } = fake({ takenBack: 'held' });
+  const give = coordinator.giveBack;
+  let closing = true;
+
+  Object.assign(coordinator, {
+    giveBack: (id: string, draft: string) => !closing && give(id, draft),
+  });
+
+  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+
+  try {
+    await until('the composer', () => ui.text().includes('┃ Ask the agent'));
+    // the composer's first check has run once a later render commits
+    ui.stdin.write('y');
+    await until('the keystroke', () => ui.text().includes('┃ y'));
+    closing = false;
+
+    coordinator.publish({
+      conversation: { ...coordinator.snapshot.conversation!, id: 'd' },
+      // the same draft, so only the conversation changes
+      draft: 'y',
+    });
+
+    await until('the prompt in the composer', () =>
+      ahead(ui.text(), '┃ held', '┃ y'),
+    );
+
+    assert.deepEqual(calls, [['giveBack', 'held\ny']]);
+  } finally {
+    ui.unmount();
+  }
+});

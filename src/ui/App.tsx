@@ -587,13 +587,12 @@ export function App({
 
   /** puts a prompt Claude took back unread ahead of the draft, under the same safe-merge rule as the queue. */
   const giveBack = () => {
-    const snapshot = coordinator.snapshot;
-    const text = snapshot.takenBack;
+    const text = state.takenBack;
 
     if (
       text === undefined ||
-      (snapshot.phase !== 'error' &&
-        !queueMerges({ ...snapshot, queue: [text] }, draftToAppend()))
+      (state.phase !== 'error' &&
+        !queueMerges({ ...state, queue: [text] }, draftToAppend()))
     )
       return;
 
@@ -695,6 +694,7 @@ export function App({
 
   // a merge that would run a Witch command waits for an edit or a skill change that makes it safe, or for an error
   useEffect(giveBack, [
+    state.conversation?.id,
     state.takenBack,
     state.phase,
     state.commandsPending,
