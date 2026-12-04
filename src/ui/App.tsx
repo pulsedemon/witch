@@ -555,15 +555,16 @@ export function App({
     '';
 
   const draftEmpty = draft.length === 0;
+  /** the conversation the composer shows, whose draft and returned prompts it writes. */
+  const shownConversation = state.conversation?.id ?? '';
 
   /** puts text back ahead of the draft, with the cursor after the text while the composer shows; it ends browsing, so the draft is the one typed before it. */
   const prepend = (text: string) => {
-    const id = state.conversation?.id ?? '';
     const value = merged(text);
     reset();
 
     if (composer.current) composer.current.set({ value, cursor: text.length });
-    else setDraft(id, value);
+    else setDraft(shownConversation, value);
   };
 
   /** puts the queue back ahead of the draft, as Claude Code's ↑ does. */
@@ -577,7 +578,7 @@ export function App({
 
     const text = snapshot.queue.join('\n');
 
-    if (!coordinator.unqueue(state.conversation?.id ?? '', merged(text)).length)
+    if (!coordinator.unqueue(shownConversation, merged(text)).length)
       return false;
 
     prepend(text);
@@ -587,23 +588,24 @@ export function App({
 
   /** puts a prompt Claude took back unread ahead of the draft, under the same safe-merge rule as the queue. */
   const giveBack = () => {
-    const text = state.takenBack;
+    // holds a command takes in this commit's earlier effects are live only; another conversation's slot is refused
+    const snapshot = coordinator.snapshot;
+    const text = snapshot.takenBack;
 
     if (
       text === undefined ||
-      (state.phase !== 'error' &&
-        !queueMerges({ ...state, queue: [text] }, draftToAppend()))
+      (snapshot.phase !== 'error' &&
+        !queueMerges({ ...snapshot, queue: [text] }, draftToAppend()))
     )
       return;
 
-    if (coordinator.giveBack(state.conversation?.id ?? '', merged(text)))
-      prepend(text);
+    if (coordinator.giveBack(shownConversation, merged(text))) prepend(text);
   };
 
   const changeComposer = (value: string, cursor: number) => {
     const previous = bufferRef.current;
     const next = { value, cursor };
-    setDraft(state.conversation?.id ?? '', value);
+    setDraft(shownConversation, value);
     setBuffer(next);
     completion.changed(previous, next);
   };
@@ -692,17 +694,8 @@ export function App({
     draftEmpty,
   ]);
 
-  // a merge that would run a Witch command waits for an edit or a skill change that makes it safe, or for an error
-  useEffect(giveBack, [
-    state.conversation?.id,
-    state.takenBack,
-    state.phase,
-    state.commandsPending,
-    state.pendingCompaction,
-    state.skills,
-    draft,
-  ]);
-
+  // rechecked on every snapshot, since a hold can start and end between renders, and on every edit
+  useEffect(giveBack, [state, draft]);
   const recoveryReady = useKeysReady(state.phase === 'recovery');
 
   useEffect(() => {

@@ -361,7 +361,7 @@ export class PromptDelivery {
       this.host.persist(this.host.save());
   }
 
-  /** hands the taken-back prompt to conversation `id`'s composer, clearing the slot in the save of the composer's resulting text; refused as `composing` is, which leaves the slot for the composer that next opens the conversation. */
+  /** hands the taken-back prompt to conversation `id`'s composer, clearing the slot in the save of the composer's resulting text; refused as `composing` is, which leaves the slot unchanged. */
   giveBack(id: string, draft: string): boolean {
     const record = this.composing(id);
 

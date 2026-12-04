@@ -1112,7 +1112,13 @@ test('a taken-back prompt one conversation refused goes to the composer of the n
   let closing = true;
 
   Object.assign(coordinator, {
-    giveBack: (id: string, draft: string) => !closing && give(id, draft),
+    giveBack: (id: string, draft: string) => {
+      if (!closing) return give(id, draft);
+
+      calls.push(['refused', draft]);
+
+      return false;
+    },
   });
 
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
@@ -1134,8 +1140,48 @@ test('a taken-back prompt one conversation refused goes to the composer of the n
       ahead(ui.text(), '┃ held', '┃ y'),
     );
 
-    assert.deepEqual(calls, [['giveBack', 'held\ny']]);
+    assert.deepEqual(calls[0], ['refused', 'held']);
+    assert.deepEqual(calls.at(-1), ['giveBack', 'held\ny']);
   } finally {
+    ui.unmount();
+  }
+});
+
+test('a taken-back prompt waits for a command the initial prompt starts in the same render', async () => {
+  const { app, coordinator, calls } = fake({ takenBack: 'held' });
+  const compacted = Promise.withResolvers<boolean>();
+
+  Object.assign(coordinator, {
+    compact: () => {
+      calls.push(['compact']);
+
+      return compacted.promise;
+    },
+  });
+
+  const ui = show(
+    createElement(App, {
+      coordinator: app,
+      onExit: () => {},
+      initialPrompt: '/compact',
+    }),
+  );
+
+  try {
+    await until('the command', () => calls.length > 0);
+    // the composer's check has run against the held commit once a later render commits
+    ui.stdin.write('y');
+    await until('the keystroke', () => ui.text().includes('┃ y'));
+    assert.deepEqual(calls, [['compact']]);
+    compacted.resolve(true);
+
+    await until('the prompt handed back', () =>
+      ahead(ui.text(), '┃ held', '┃ y'),
+    );
+
+    assert.deepEqual(calls, [['compact'], ['giveBack', 'held\ny']]);
+  } finally {
+    compacted.resolve(true);
     ui.unmount();
   }
 });
