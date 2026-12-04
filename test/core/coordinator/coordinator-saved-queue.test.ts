@@ -527,3 +527,17 @@ test("a handoff to another conversation's composer, or once the conversation's f
   const { takenBack, draft, queue } = await readRecord(f.root, id);
   assert.deepEqual([takenBack, draft, queue], ['taken', undefined, ['p1']]);
 });
+
+test('opening another conversation leaves a taken-back prompt with its own', async () => {
+  const f = await unitFixture();
+
+  try {
+    const id = f.coordinator.snapshot.conversation!.id;
+    f.coordinator.takeBack('taken');
+    await f.coordinator.newConversation();
+    assert.notEqual(f.coordinator.snapshot.conversation!.id, id);
+    assert.equal(f.coordinator.snapshot.takenBack, undefined);
+  } finally {
+    await f.coordinator.close();
+  }
+});
