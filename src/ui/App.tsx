@@ -676,7 +676,8 @@ export function App({
       prepend(prompt);
   }, [state.phase]);
 
-  // a queued turn that never reached the agent comes back to edit, or to copy once nothing will run it
+  // a queued turn that never reached the agent comes back to edit, or to copy once nothing will run it. rechecked on
+  // every snapshot, since a hold can start and end between renders
   useEffect(() => {
     if (
       (state.phase === 'error' ||
@@ -684,15 +685,7 @@ export function App({
       state.queue.length
     )
       unqueue();
-  }, [
-    state.phase,
-    state.queue,
-    state.queueOwned,
-    state.commandsPending,
-    state.pendingCompaction,
-    state.skills,
-    draftEmpty,
-  ]);
+  }, [state, draftEmpty]);
 
   // rechecked on every snapshot, since a hold can start and end between renders, and on every edit
   useEffect(giveBack, [state, draft]);

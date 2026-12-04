@@ -1057,13 +1057,13 @@ for (const slot of ['queue', 'takenBack'] as const)
     );
 
     Object.assign(coordinator, {
-      unqueue: (_id: string, draft: string) => {
-        calls.push(['unqueue', draft]);
+      unqueue: () => {
+        calls.push(['unqueue']);
 
         return [];
       },
-      giveBack: (_id: string, draft: string) => {
-        calls.push(['giveBack', draft]);
+      giveBack: () => {
+        calls.push(['giveBack']);
 
         return false;
       },
@@ -1243,6 +1243,28 @@ test('a take-back published for the next conversation before the composer checks
     );
 
     assert.deepEqual(calls, [['giveBack', 'held']]);
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('a returned queue comes back once a command the initial prompt starts ends before the next render', async () => {
+  const { app, calls } = fake({ queue: ['held'] });
+
+  const ui = show(
+    createElement(App, {
+      coordinator: app,
+      onExit: () => {},
+      initialPrompt: '/compact',
+    }),
+  );
+
+  try {
+    await until('the queue in the composer', () =>
+      ui.text().includes('┃ held'),
+    );
+
+    assert.deepEqual(calls, [['compact'], ['unqueue', 'held']]);
   } finally {
     ui.unmount();
   }
