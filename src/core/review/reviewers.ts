@@ -49,6 +49,7 @@ export class Reviewers {
     private readonly publish: (
       event: Extract<AgentEvent, { type: 'subagent' }>,
     ) => void,
+    private readonly track?: (group: number) => void,
   ) {}
 
   /** whether a familiar entry belongs to a Witch-launched reviewer, so native session shutdown leaves it alone. */
@@ -148,7 +149,10 @@ export class Reviewers {
             stdio: ['ignore', 'ignore', 'pipe'],
           });
 
-          if (child.pid) live.add(child.pid);
+          if (child.pid) {
+            live.add(child.pid);
+            this.track?.(child.pid);
+          }
 
           child.stderr.setEncoding('utf8');
 
