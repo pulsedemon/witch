@@ -13,7 +13,7 @@ import {
   type ModelSelection,
 } from './runtime/models.js';
 import { comparable, resolve } from './runtime/routing.js';
-import { agentLabel, type Snapshot } from './snapshot.js';
+import { agentLabel, waitWhile, type Snapshot } from './snapshot.js';
 import type { ConversationRecord } from './state.js';
 import {
   creditCapacity,
@@ -30,6 +30,8 @@ export interface SwitchHost {
   conversation(): ConversationRecord;
 
   snapshot(): Snapshot;
+
+  subscribe(listener: () => void): () => void;
 
   memory(): Memory;
 
@@ -293,6 +295,19 @@ export class RuntimeSwitch {
         send: async (prompt, kind, images) => {
           const continuing = kind === 'turn';
 
+          if (continuing && host.snapshot().sourceReserved) {
+            await waitWhile(
+              host.subscribe,
+              () =>
+                !!host.snapshot().sourceReserved &&
+                !host.closed() &&
+                !host.cancelled(),
+            );
+
+            if (host.closed() || host.cancelled())
+              return { status: 'interrupted', text: '' };
+          }
+
           // the switch ends once the destination resumes the task; a cancelled one may already be closing
           if (continuing && !host.cancelled())
             host.publish({ phase: 'running' });
@@ -333,7 +348,7 @@ export class RuntimeSwitch {
       },
       selection,
       {
-        summarize: notice === undefined,
+        summarize: notice === undefined && !host.snapshot().sourceReserved,
         continueTask,
         ready: continueTask
           ? () => !!this.pending && !this.deferBackground(this.pending)

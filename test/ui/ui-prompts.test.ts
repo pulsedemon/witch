@@ -33,6 +33,35 @@ async function image(directory: string) {
 const delivered = (images: readonly string[] = []) =>
   Promise.all(images.map((path) => readFile(path)));
 
+test('Escape returns a quiet reserved queue to the live composer', async () => {
+  const { coordinator, a } = await fixture();
+  const release = coordinator.reserveSource();
+  const ui = show(createElement(App, { coordinator, onExit: () => {} }));
+
+  try {
+    await coordinator.send('reserved draft');
+
+    await until('reserved queue visible', () =>
+      ui.text().includes('❯ reserved draft'),
+    );
+
+    ui.stdin.write('\u001b');
+
+    await until(
+      'returned to the composer',
+      () =>
+        !coordinator.snapshot.queue.length &&
+        ui.text().includes('┃ reserved draft'),
+    );
+
+    release();
+    assert.equal(a.inputs.length, 0);
+  } finally {
+    ui.unmount();
+    await coordinator.close();
+  }
+});
+
 test('Enter during a turn sends the draft and empties the composer', async () => {
   const { app, calls } = fake({ phase: 'running' });
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));

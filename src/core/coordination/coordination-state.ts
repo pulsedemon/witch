@@ -231,13 +231,27 @@ export function taskActivity(
   return { familiars, brews, running: familiars > 0 || brews > 0 };
 }
 
+export function checkTaskTake(snapshot: Snapshot | undefined): void {
+  if (
+    snapshot?.phase !== 'idle' ||
+    snapshot.sourceReserved ||
+    snapshot.recovery
+  )
+    throw new Error(
+      'Wait for idle and resolve memory recovery before taking a task.',
+    );
+}
+
 export function checkTaskRelease(
   snapshot: Snapshot | undefined,
   human: boolean,
 ): void {
   if (
     human &&
-    (snapshot?.phase !== 'idle' || snapshot.nativeRunning || snapshot.recovery)
+    (snapshot?.phase !== 'idle' ||
+      snapshot.nativeRunning ||
+      snapshot.sourceReserved ||
+      snapshot.recovery)
   )
     throw new Error(
       'Wait for idle and resolve memory recovery before releasing the task.',

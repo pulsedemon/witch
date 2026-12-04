@@ -73,6 +73,9 @@ export function watchMerges(
 
     if (phase !== 'idle') return `the conversation's phase is ${phase}`;
 
+    if (coordinator.snapshot.sourceReserved)
+      return 'the source still owns a steered prompt';
+
     if (queue.length) return 'a prompt is queued';
 
     if (status && changed(status))

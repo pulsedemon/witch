@@ -59,6 +59,37 @@ async function transfer(
   };
 }
 
+test('a source reservation retains its claim and refuses a new one until release', async (t) => {
+  const { a, b, answer, registry } = await transfer(t);
+  const release = a.coordinator.reserveSource();
+  const [owned] = await registry.claims();
+  await assert.rejects(a.coordinator.releaseTask(), /Wait for idle/);
+  await assert.rejects(a.coordinator.takeTask('task:other'), /Wait for idle/);
+
+  await assert.rejects(
+    driveTransfer(() =>
+      Promise.all([b.coordination.takeTask('task:shared'), answer()]),
+    ),
+    /steered prompt/,
+  );
+
+  assert.equal(
+    (await registry.claims())[0]?.owner.conversation,
+    owned!.owner.conversation,
+  );
+
+  release();
+
+  await driveTransfer(() =>
+    Promise.all([b.coordination.takeTask('task:shared'), answer()]),
+  );
+
+  assert.equal(
+    (await registry.claims())[0]?.owner.conversation,
+    b.coordinator.snapshot.conversation!.id,
+  );
+});
+
 test('an idle owner hands over its task without a model turn, and its next context names the move', async (t) => {
   const { a, b, answer, registry } = await transfer(t);
   a.a.failNext = true;
@@ -638,6 +669,25 @@ async function automatic(
     attempt,
   };
 }
+
+test('an exhausted owner keeps its claim while its source is reserved', async (t) => {
+  const f = await automatic(t, ['claude', 'codex']);
+  const release = f.owner.coordinator.reserveSource();
+  const refused = await f.attempt();
+
+  if (refused.kind !== 'conflict') assert.fail(JSON.stringify(refused));
+
+  assert.deepEqual((await f.registry.claims())[0]?.owner, f.original.owner);
+  release();
+  const moved = await f.attempt();
+
+  if (moved.kind !== 'claimed') assert.fail(JSON.stringify(moved));
+
+  assert.equal(
+    moved.claim.owner.conversation,
+    f.requester.coordinator.snapshot.conversation!.id,
+  );
+});
 
 for (const ids of [
   ['claude', 'codex'],

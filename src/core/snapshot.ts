@@ -60,6 +60,8 @@ export interface Snapshot {
   completedRun?: string;
   /** the native agent reports it runs, as Claude Code does on its own when a brew ends. */
   nativeRunning?: boolean;
+  /** a self-started run still owns input or its memory worktree, even across native idle. */
+  sourceReserved?: true;
   /** the live native session is compacting within its current turn. */
   nativeCompacting?: boolean;
   /** when an agent last reported reasoning from its live session, in epoch milliseconds; a switch of runtime keeps it. */
@@ -108,4 +110,21 @@ export function initialSnapshot(agents: Snapshot['agents']): Snapshot {
     latest: {},
     agents,
   };
+}
+
+/** waits until a coordinator update clears the hold, including cancellation. */
+export function waitWhile(
+  subscribe: (listener: () => void) => () => void,
+  held: () => boolean,
+): Promise<void> {
+  if (!held()) return Promise.resolve();
+
+  return new Promise((resolve) => {
+    const unsubscribe = subscribe(() => {
+      if (held()) return;
+
+      unsubscribe();
+      resolve();
+    });
+  });
 }

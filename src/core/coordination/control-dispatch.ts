@@ -22,6 +22,7 @@ import type { StateStore } from '../../persistence/store.js';
 import type { Activation, LedgerView, RequestState } from './coordination.js';
 import {
   checkTaskRelease,
+  checkTaskTake,
   conversationSummarySchema,
   sessionList,
   taskReference,
@@ -456,6 +457,8 @@ function admissionCheck(
       throw new Error(
         'The project changed. Query peers before claiming again.',
       );
+
+    if (action.kind === 'take') checkTaskTake(host.state());
 
     if (scope && selectionScope(host, active) !== scope)
       throw new Error('This selection turn is no longer current.');

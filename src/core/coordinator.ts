@@ -1,5 +1,5 @@
 import { tmpdir } from 'node:os';
-import { settleMemory } from './memory-settlement.js';
+import { publishOnClose, settleMemory } from './memory-settlement.js';
 import { RuntimeSwitch } from './runtime-switch.js';
 import { SessionLink, type LinkJobs } from './session-link.js';
 import { TurnRunner } from './turn-runner.js';
@@ -8,7 +8,7 @@ import { FeedbackController } from './review/feedback-controller.js';
 import { PullRequestRepair } from './repository/pr-repair.js';
 import { Compaction } from './compaction.js';
 import { Attachments, unnumbered } from './attachments.js';
-import { initialSnapshot, type Snapshot } from './snapshot.js';
+import { initialSnapshot, waitWhile, type Snapshot } from './snapshot.js';
 import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import type { AgentRegistration } from '../agents/registry.js';
@@ -55,6 +55,7 @@ import {
 } from './activity.js';
 import { runReviewCommand } from './review/review-run.js';
 import { Reviewers } from './review/reviewers.js';
+import { modelReady } from './runtime/model-choice.js';
 import { ModelCatalog, type ModelSelection } from './runtime/models.js';
 import { AccountUsage } from './runtime/usage.js';
 import type { Conflict } from './repository/repository.js';
@@ -90,6 +91,11 @@ export class Coordinator {
   private files?: ConversationStore;
   private workspace?: Workspace;
   private listeners = new Set<() => void>();
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+
+    return () => this.listeners.delete(listener);
+  };
   private task?: Promise<unknown>;
   private cancelled = false;
   /** memory recovery must keep a failed turn's queue held for the composer. */
@@ -103,8 +109,11 @@ export class Coordinator {
   private readonly runs = new NoTurnRuns({
     record: () => this.record,
     workspace: () => this.workspace,
-    idle: () => this.snapshot.phase === 'idle' && !this.task,
-    busy: () => !!this.task,
+    idle: () =>
+      this.snapshot.phase === 'idle' &&
+      !this.task &&
+      !this.snapshot.sourceReserved,
+    busy: () => !!this.task || !!this.snapshot.sourceReserved,
     save: () => {
       if (!this.files?.closed) this.persist(this.save());
     },
@@ -138,7 +147,8 @@ export class Coordinator {
     conversation: () => this.record?.id,
     coordination: () => this.coordination,
     closed: () => this.closed,
-    nativeRunning: () => this.snapshot.nativeRunning,
+    sourceBusy: () =>
+      this.snapshot.nativeRunning || this.snapshot.sourceReserved,
     task: () => this.task,
     draining: () => this.delivery.drained,
     holdDelivery: () => this.holdPromptDelivery(),
@@ -194,6 +204,7 @@ export class Coordinator {
     cancelled: () => this.cancelled,
     closed: () => this.closed,
     session: () => this.link.session,
+    subscribe: this.subscribe,
     send: (prompt, kind, images) =>
       this.turns.perform(prompt, kind, { images }),
     connect: (choice, ready = () => true) =>
@@ -217,6 +228,7 @@ export class Coordinator {
       halted: this.halted(),
       replied: this.replied,
       parent: this.task,
+      reserved: this.snapshot.sourceReserved,
       draining: this.delivery.drained,
       session: this.link.session,
     }),
@@ -236,6 +248,7 @@ export class Coordinator {
     failed: () => this.fail(true),
     notice: (text) => this.notice(text),
     report: (error) => this.report(error),
+    subscribe: this.subscribe,
     exhaustion: () => this.runtimes.backgroundSettled,
   });
   private opening = false;
@@ -386,11 +399,6 @@ export class Coordinator {
 
       if (!this.snapshot.queue.length) this.delivery.drainAfter();
     });
-  }
-  subscribe(listener: () => void): () => void {
-    this.listeners.add(listener);
-
-    return () => this.listeners.delete(listener);
   }
   async initialize(directory: string, options: Launch = {}): Promise<void> {
     this.task = this.load(directory, options);
@@ -546,6 +554,29 @@ export class Coordinator {
 
   draft = (id: string, text: string): void => this.delivery.draft(id, text);
 
+  reserveSource(): () => void {
+    if (
+      this.snapshot.sourceReserved ||
+      this.task ||
+      this.closed ||
+      this.snapshot.phase !== 'idle'
+    )
+      throw new Refusal('The source is busy');
+
+    this.publish({ sourceReserved: true });
+    let released = false;
+
+    return () => {
+      if (released) return;
+
+      released = true;
+      this.publish({ sourceReserved: undefined });
+      this.pauses.confirm();
+      this.delivery.replayDeferred();
+      this.delivery.drainAfter();
+    };
+  }
+
   takeBack = (text: string): void => this.delivery.takeBack(text);
 
   giveBack = (id: string, draft: string): boolean =>
@@ -626,7 +657,11 @@ export class Coordinator {
 
   /** returns false when canceled; a running operation keeps its catalog because reinitialization needs idle. */
   async refreshModels(): Promise<boolean> {
-    if (this.task && this.snapshot.models.length) return true;
+    if (
+      (this.task || this.snapshot.sourceReserved) &&
+      this.snapshot.models.length
+    )
+      return true;
 
     if (!(await this.released())) return false;
 
@@ -663,6 +698,7 @@ export class Coordinator {
     if (
       selection.agent !== this.current().agent ||
       this.snapshot.phase !== 'running' ||
+      this.snapshot.sourceReserved ||
       this.pendingStops.size > 0 ||
       !this.link.session?.takesModel
     ) {
@@ -693,7 +729,8 @@ export class Coordinator {
 
   /** a later stop cancels the choice; a choice made after a stop waits for its settlement. */
   private async released(pending?: ModelSelection): Promise<boolean> {
-    const ready = () => !pending || this.modelReady(pending);
+    const ready = () =>
+      !pending || modelReady(this.snapshot, this.link.session, pending);
 
     if (
       !this.task &&
@@ -704,33 +741,22 @@ export class Coordinator {
 
     const { task, operations, stops } = this;
     const settling = [task, this.delivery.drained, ...this.pendingStops];
-    let failed = false;
 
     const current = () =>
       this.operations === operations &&
       this.stops === stops &&
       !this.closed &&
-      !this.halted() &&
-      !failed;
+      !this.halted();
 
     if (pending) this.publish({ pendingModel: pending });
 
     try {
       const results = await Promise.allSettled(settling);
-      failed = results.some(({ status }) => status === 'rejected');
+
+      if (results.some(({ status }) => status === 'rejected')) return false;
 
       if (current() && !ready())
-        await new Promise<void>((resolve) => {
-          const check = () => {
-            if (current() && !ready()) return;
-
-            unsubscribe();
-            resolve();
-          };
-
-          const unsubscribe = this.subscribe(check);
-          check();
-        });
+        await waitWhile(this.subscribe, () => current() && !ready());
 
       return current();
     } finally {
@@ -738,57 +764,15 @@ export class Coordinator {
     }
   }
 
-  private modelReady(selection: ModelSelection): boolean {
-    const session = this.link.session;
-
-    if (selection.agent !== this.current().agent)
-      return (
-        (!session || session.closed || !session.backgroundActive) &&
-        !sessionWorking(this.snapshot)
-      );
-
-    return (
-      !session ||
-      session.closed ||
-      session.canSelectModel(selection.id, selection.contextWindow)
-    );
-  }
-
-  /** a session started here starts on the choice, so a stored model that fails to connect can be replaced; if it fails to connect or refuses the choice, it closes and the stored model stays. */
-  private async changeModel(selection: ModelSelection): Promise<void> {
-    const conversation = this.current();
-    const kept = conversation.sessions[selection.agent];
-    const starting = !this.link.live(selection.agent);
-
-    try {
-      const session = await this.link.connect(
-        selection.agent,
-        undefined,
-        selection,
-      );
-
+  private changeModel(selection: ModelSelection): Promise<void> {
+    return this.link.changeModel(selection, async (session) => {
       const selected = await this.runtimes.applyModel(session, selection);
 
       if (this.cancelled || session.closed)
         throw new Refusal('Model change canceled');
 
-      conversation.sessions[selection.agent] = selected;
-      await this.save();
-      this.publish({ conversation, native: session.info });
-    } catch (error) {
-      if (!starting) throw error;
-
-      if (kept) conversation.sessions[selection.agent] = kept;
-      else delete conversation.sessions[selection.agent];
-
-      await this.link
-        .disconnect({ keepActivation: true, keepQuestions: true })
-        .catch((closing: unknown) => this.notice(errorMessage(closing)));
-
-      await this.save();
-
-      throw error;
-    }
+      return selected;
+    });
   }
 
   interrupt(options: AgentStopOptions = {}): Promise<void> {
@@ -1040,6 +1024,7 @@ export class Coordinator {
   async close(options: { restart?: boolean } = {}): Promise<void> {
     if (this.closed) return;
 
+    const reserved = this.snapshot.sourceReserved;
     this.closed = true;
     this.pauses.close();
     this.feedback.close();
@@ -1056,19 +1041,17 @@ export class Coordinator {
         await Promise.all([interrupting, quiescing]);
       } catch (error) {
         failure = error;
+
         // Codex's close() interrupts again and would rethrow, so the session ends here
-        await this.link.disconnect({ stop }).catch(() => {});
+        if (!reserved) await this.link.disconnect({ stop }).catch(() => {});
       }
 
       await this.task?.catch(() => {});
       await this.delivery.drained;
 
-      // settle() returns early once closed, so an accepted recovery is published here
-      const status =
-        (await this.workspace?.exists()) && (await this.workspace!.status());
+      if (reserved) await this.link.disconnect({ stop });
 
-      if (status && !status.dirty && status.ahead !== 0)
-        await this.workspace!.publish();
+      await publishOnClose(this.workspace);
     } catch (error) {
       failure ??= error;
     } finally {
@@ -1106,7 +1089,13 @@ export class Coordinator {
     return this.compaction.start();
   }
 
+  private requireFreeSource(): void {
+    if (this.snapshot.sourceReserved)
+      throw new Refusal('Wait for the reserved source to finish');
+  }
+
   private async beginActivity(kind: Activity['kind'], scope?: MemoryScope) {
+    this.requireFreeSource();
     const workspace = this.workspace!;
 
     const begun = await startActivity(
@@ -1214,6 +1203,12 @@ export class Coordinator {
   private async settle(report?: string, run?: number): Promise<void> {
     if (this.closed) return;
 
+    if (this.snapshot.sourceReserved) {
+      this.publish({ phase: 'idle' });
+
+      return;
+    }
+
     const conversation = this.current();
     const { notesRun } = conversation;
     await this.files!.flush();
@@ -1252,7 +1247,8 @@ export class Coordinator {
     operation: () => Promise<void>,
   ): Promise<void> {
     const running = () =>
-      this.snapshot.phase === 'idle' && !!this.snapshot.nativeRunning;
+      this.snapshot.phase === 'idle' &&
+      (!!this.snapshot.nativeRunning || !!this.snapshot.sourceReserved);
 
     if (this.snapshot.pendingMemory)
       throw new Refusal('Another memory edit or restore is already waiting');
@@ -1334,6 +1330,8 @@ export class Coordinator {
     expected: 'idle' | 'recovery' = 'idle',
     run?: number,
   ): Promise<void> {
+    if (phase !== 'switching') this.requireFreeSource();
+
     if (this.snapshot.phase !== expected) {
       if (this.snapshot.phase === 'recovery')
         throw new Error('Resolve pending memory before running another task');
@@ -1390,6 +1388,7 @@ export class Coordinator {
 
     if (
       outcome !== 'completed' ||
+      this.snapshot.sourceReserved ||
       !run ||
       this.stoppedStart === this.nativeStarts ||
       this.snapshot.phase !== 'idle' ||
