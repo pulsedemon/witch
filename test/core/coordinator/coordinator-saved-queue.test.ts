@@ -447,6 +447,12 @@ test('a taken-back prompt is kept apart from the draft through a send, typing an
   const f = await unitFixture();
   const id = f.coordinator.snapshot.conversation!.id;
   f.coordinator.takeBack('look [Image #1]');
+
+  await until(
+    'the slot saved',
+    async () => (await readRecord(f.root, id)).takenBack === 'look [Image #1]',
+  );
+
   await f.coordinator.send('other', { composer: true });
   assert.deepEqual(turns(f.a), [['other', undefined]]);
   f.coordinator.draft(id, 'typed');

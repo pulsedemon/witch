@@ -887,19 +887,25 @@ test('an error hands the queue back even while delivery owned it', async () => {
   }
 });
 
-test('a taken-back prompt waits while the draft is a Witch command, then goes ahead of the edited draft once', async () => {
+test('a taken-back prompt waits while the draft is a Witch command, goes ahead of the draft once an edit makes it safe, and a later one reaches a safe draft at once', async () => {
   const { coordinator, root } = await fixture();
   const ui = show(createElement(App, { coordinator, onExit: () => {} }));
 
   try {
-    await delay(70);
+    await until('the composer', () => ui.text().includes('┃ Ask the agent'));
     ui.stdin.write('/compact');
     await until('the typed command', () => ui.text().includes('┃ /compact'));
     coordinator.takeBack('taken');
-    await delay(100);
+    // a render after the slot filled runs the composer's check against it
+    ui.stdin.write(' x');
+
+    await until('the next keystrokes', () =>
+      ui.text().includes('┃ /compact x'),
+    );
+
     assert.equal(coordinator.snapshot.takenBack, 'taken');
     assert.equal(ui.text().includes('┃ taken'), false);
-    ui.stdin.write('\u007f');
+    ui.stdin.write('\u007f\u007f\u007f');
 
     await until('the taken-back prompt ahead of the draft', () => {
       const text = ui.text();
@@ -910,18 +916,68 @@ test('a taken-back prompt waits while the draft is a Witch command, then goes ah
       );
     });
 
-    ui.stdin.write('x');
-    await until('the next keystroke', () => ui.text().includes('┃ takenx'));
-    assert.equal(ui.text().split('taken').length, 2);
     const id = coordinator.snapshot.conversation!.id;
 
     await until('the merged draft saved', async () => {
       const { takenBack, draft } = await readRecord(root, id);
 
-      return takenBack === undefined && draft === 'takenx\n/compac';
+      return takenBack === undefined && draft === 'taken\n/compac';
     });
+
+    coordinator.takeBack('again');
+    await until('the later prompt', () => ui.text().includes('┃ again'));
+    assert.equal(ui.text().split('taken').length, 2);
+    assert.equal(coordinator.snapshot.takenBack, undefined);
   } finally {
     ui.unmount();
     await coordinator.close();
   }
 });
+
+test('an error hands a taken-back prompt back even ahead of a typed Witch command', async () => {
+  const { app, calls } = fake({
+    phase: 'error',
+    error: 'Restart Witch',
+    draft: '/compact',
+    takenBack: 'held',
+  });
+
+  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+
+  try {
+    await until('the prompt handed back', () => calls.length > 0);
+    assert.deepEqual(calls, [['giveBack', 'held\n/compact']]);
+  } finally {
+    ui.unmount();
+  }
+});
+
+for (const slot of ['queue', 'takenBack'] as const)
+  test(`a ${slot === 'queue' ? 'queued' : 'taken-back'} prompt held behind a typed Witch command comes back once a skill makes the merge safe`, async () => {
+    const { app, coordinator, calls } = fake({
+      draft: '/foo /compact',
+      ...(slot === 'queue' ? { queue: ['look `'] } : { takenBack: 'look `' }),
+    });
+
+    const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+
+    try {
+      await until('the draft', () => ui.text().includes('┃ /foo /compact'));
+      // a render after the first one runs the composer's check against the draft
+      ui.stdin.write(' y');
+
+      await until('the next keystrokes', () =>
+        ui.text().includes('┃ /foo /compact y'),
+      );
+
+      assert.deepEqual(calls, []);
+      coordinator.publish({ skills: [{ name: 'foo', description: 'Foo' }] });
+      await until('the prompt handed back', () => calls.length > 0);
+
+      assert.deepEqual(calls, [
+        [slot === 'queue' ? 'unqueue' : 'giveBack', 'look `\n/foo /compact y'],
+      ]);
+    } finally {
+      ui.unmount();
+    }
+  });

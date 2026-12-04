@@ -686,15 +686,17 @@ export function App({
     state.queueOwned,
     state.commandsPending,
     state.pendingCompaction,
+    state.skills,
     draftEmpty,
   ]);
 
-  // a typed Witch command holds it back until an edit makes the merge safe
+  // a merge that would run a Witch command waits for an edit or a skill change that makes it safe, or for an error
   useEffect(giveBack, [
     state.takenBack,
     state.phase,
     state.commandsPending,
     state.pendingCompaction,
+    state.skills,
     draft,
   ]);
 

@@ -195,6 +195,10 @@ export function fake(snapshot: Partial<Snapshot>, files: string[] = []) {
 
       return [...queue];
     },
+    giveBack: (draft: string) => {
+      calls.push(['giveBack', draft]);
+      coordinator.publish({ takenBack: undefined });
+    },
     interrupt: record('interrupt'),
     respond: record('respond'),
     recoverMemory: record('recoverMemory'),
