@@ -830,6 +830,38 @@ test('ordinary turns warn about the visible stale check only for its observed pr
     await read({ ...withoutOwn, followedProject: 'previous' }),
     undefined,
   );
+
+  const session = x.a.sessions.at(-1)!.session;
+  let restore: (() => Promise<string | undefined>) | undefined;
+
+  session.restoreCompactionContext = (reader) => {
+    restore = reader;
+
+    return () => {
+      restore = undefined;
+    };
+  };
+
+  const gate = new TurnGate();
+  x.a.gate = gate;
+  const sending = x.coordinator.send('continue');
+
+  try {
+    await within(gate.entered, 5000, 'active turn');
+    x.coordination.updateRepository(repositoryRead(withoutOwn));
+    assert.ok(restore);
+    const restored = await restore();
+    assert.ok(restored?.includes(followed.url) && restored.includes('"build"'));
+    x.coordination.updateRepository(undefined);
+
+    assert.doesNotMatch(
+      (await restore()) ?? '',
+      /Avoid waiting on gh pr checks --watch/,
+    );
+  } finally {
+    gate.open();
+    await sending;
+  }
 });
 
 test('failed checks on the claimed pull request start one repair turn per head and check, and pending or passing checks start none', async (t) => {

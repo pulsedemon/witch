@@ -452,13 +452,17 @@ test('a crowded footer keeps the stale check name visible beside its result and 
   });
 
   assert.match(await render(2, 22), /✓ stale: verify/);
+  assert.match(await render(2, 17), /✓ stale: verify$/);
+  assert.match(await render(2, 12), /✓ !verify/);
 
   status.repository = repositoryRead({
     pullRequestAbsent: true,
-    followed: [pullRequest({ staleChecks: ['  検証\njob', 'lint'] })],
+    branch: 'main',
+    followed: [pullRequest({ staleChecks: ['  ᄀ가\njob', 'lint'] })],
   });
 
-  assert.match(await render(4), /stale status: 検証 job, lint/);
+  assert.match(await render(4), /stale status: ᄀ가 job, lint/);
+  assert.match(await render(2, 26), /stale: ᄀ가/);
 
   status.repository = repositoryRead({
     pullRequest: pullRequest({ checks: 'failing' }),

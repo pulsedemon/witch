@@ -11,7 +11,7 @@ export const pullRequestSchema = z.object({
   base: z.string(),
   /** an empty rollup starts as none; the watch keeps it pending while checks are expected. */
   checks: z.enum(['passing', 'failing', 'pending', 'none']).optional(),
-  /** failed checks eligible for automatic repair, with their details pages. */
+  /** failed checks eligible for automatic repair. */
   failed: z
     .array(z.object({ name: z.string(), url: z.string().optional() }))
     .optional(),

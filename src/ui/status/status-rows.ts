@@ -39,6 +39,7 @@ export interface Status {
 }
 
 const white = colors.whiteBright;
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 
 export const tokenCount = new Intl.NumberFormat('en', {
   notation: 'compact',
@@ -205,13 +206,22 @@ function pullRequest(
   if (!names) return identity;
 
   const prefix = identity + ' ' + colors.yellow('stale status: ');
+  const compact = mark + ' ' + colors.yellow('stale: ');
+  const first = graphemes.segment(names).containing(0)!.segment;
+  const nameWidth = Math.min(stringWidth(names), stringWidth(first) + 1);
 
-  // reserve a wide glyph and a clipping ellipsis before putting the PR link first.
-  if (stringWidth(prefix) + 3 <= width) return prefix + colors.yellow(names);
+  const label =
+    [prefix, compact, mark + ' !', '!'].find(
+      (text) => stringWidth(text) + nameWidth <= width,
+    ) ?? '';
 
-  return [mark, colors.yellow('stale: ' + names), link, conflictMark]
-    .filter(Boolean)
-    .join(' ');
+  const result = label + colors.yellow(names);
+
+  if (label === prefix) return result;
+
+  const withLink = [result, link, conflictMark].filter(Boolean).join(' ');
+
+  return stringWidth(withLink) <= width ? withLink : result;
 }
 
 /** limited footers keep the live balance and spending denial ahead of other account details. */
