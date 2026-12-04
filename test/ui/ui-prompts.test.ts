@@ -3,7 +3,7 @@ import { test } from 'vitest';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createElement } from 'react';
+import { createElement, useLayoutEffect } from 'react';
 import { App } from '../../src/ui/App.js';
 import { TurnGate } from '../fixtures/agent.js';
 import { fixture, readRecord, turns } from '../fixtures/coordinator.js';
@@ -1215,6 +1215,34 @@ test('a taken-back prompt comes back once a command the initial prompt starts en
 
     assert.deepEqual(calls, [['compact'], ['giveBack', 'held']]);
     assert.deepEqual(held, [false]);
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('a take-back published for the next conversation before the composer checks stays with that conversation', async () => {
+  const { app, coordinator, calls } = fake({});
+
+  // a parent's layout effect runs before the composer's own effects, as a switch published mid-commit would
+  function Switching() {
+    useLayoutEffect(() => {
+      coordinator.publish({
+        conversation: { ...coordinator.snapshot.conversation!, id: 'd' },
+        takenBack: 'held',
+      });
+    }, []);
+
+    return createElement(App, { coordinator: app, onExit: () => {} });
+  }
+
+  const ui = show(createElement(Switching));
+
+  try {
+    await until('the prompt in the composer', () =>
+      ui.text().includes('┃ held'),
+    );
+
+    assert.deepEqual(calls, [['giveBack', 'held']]);
   } finally {
     ui.unmount();
   }
