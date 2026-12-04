@@ -26,6 +26,8 @@ export interface Snapshot {
   queue: readonly string[];
   /** the opened conversation's saved composer text. */
   draft?: string;
+  /** a prompt Claude took back unread, which the composer takes ahead of the draft once merging it is safe, or at once on an error so it can be copied. */
+  takenBack?: string;
   commandsPending: boolean;
   pendingCompaction: boolean;
   /** the queue waits for delivery to send it without the user acting, so the composer leaves it queued. */

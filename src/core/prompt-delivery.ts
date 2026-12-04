@@ -309,14 +309,24 @@ export class PromptDelivery {
     }
   }
 
-  /** hands the queue to the composer, saving the composer's resulting text in the same save. */
-  unqueue(draft: string): string[] {
+  /** the record conversation `id`'s composer may write: none for another conversation's composer, or once its files close. */
+  private composing(id: string): ConversationRecord | undefined {
+    const record = this.host.record();
+
+    return record?.id === id && this.host.files()?.closed === false
+      ? record
+      : undefined;
+  }
+
+  /** hands the queue to conversation `id`'s composer, saving the composer's resulting text in the same save; refused as `composing` is. */
+  unqueue(id: string, draft: string): string[] {
+    const record = this.composing(id);
     const queue = [...this.host.snapshot().queue];
 
-    if (!queue.length) return queue;
+    if (!record || !queue.length) return [];
 
-    if (draft) this.host.record()!.draft = draft;
-    else delete this.host.record()!.draft;
+    if (draft) record.draft = draft;
+    else delete record.draft;
 
     this.relinquished = false;
     this.host.publish({ queue: [] });
@@ -331,16 +341,41 @@ export class PromptDelivery {
 
   /** saves the composer's text with its conversation; a write for another conversation, or after it closed, is dropped. */
   draft(id: string, text: string): void {
-    const record = this.host.record();
+    const record = this.composing(id);
 
-    if (record?.id !== id || this.host.files()?.closed !== false) return;
-
-    if ((record.draft ?? '') === text) return;
+    if (!record || (record.draft ?? '') === text) return;
 
     if (text) record.draft = text;
     else delete record.draft;
 
     this.host.persist(this.host.save());
+  }
+
+  /** keeps a prompt Claude took back unread for the composer, saved apart from the draft so typing can't overwrite it; once the conversation's files close it is kept only in memory. */
+  takeBack(text: string): void {
+    const record = this.host.current();
+    record.takenBack = text;
+    this.host.publish({ takenBack: text });
+
+    if (this.host.files()?.closed === false)
+      this.host.persist(this.host.save());
+  }
+
+  /** hands the taken-back prompt to conversation `id`'s composer, clearing the slot in the save of the composer's resulting text; refused as `composing` is, which leaves the slot unchanged. */
+  giveBack(id: string, draft: string): boolean {
+    const record = this.composing(id);
+
+    if (record?.takenBack === undefined) return false;
+
+    delete record.takenBack;
+
+    if (draft) record.draft = draft;
+    else delete record.draft;
+
+    this.host.publish({ takenBack: undefined });
+    this.host.persist(this.host.save());
+
+    return true;
   }
 
   holdPromptDelivery(compacting?: () => boolean): () => void {

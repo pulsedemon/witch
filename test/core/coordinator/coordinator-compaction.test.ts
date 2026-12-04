@@ -271,7 +271,12 @@ for (const outcome of [
         );
 
       f.a.gate = undefined;
-      assert.deepEqual(f.coordinator.unqueue(''), ['distinct queued input']);
+
+      assert.deepEqual(
+        f.coordinator.unqueue(f.coordinator.snapshot.conversation!.id, ''),
+        ['distinct queued input'],
+      );
+
       await f.coordinator.send('distinct queued input');
       assert.equal(f.a.inputs.length, 3);
 

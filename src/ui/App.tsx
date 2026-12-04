@@ -555,15 +555,16 @@ export function App({
     '';
 
   const draftEmpty = draft.length === 0;
+  /** the conversation the composer shows, whose draft and returned prompts it writes. */
+  const shownConversation = state.conversation?.id ?? '';
 
   /** puts text back ahead of the draft, with the cursor after the text while the composer shows; it ends browsing, so the draft is the one typed before it. */
   const prepend = (text: string) => {
-    const id = state.conversation?.id ?? '';
     const value = merged(text);
     reset();
 
     if (composer.current) composer.current.set({ value, cursor: text.length });
-    else setDraft(id, value);
+    else setDraft(shownConversation, value);
   };
 
   /** puts the queue back ahead of the draft, as Claude Code's ↑ does. */
@@ -576,16 +577,35 @@ export function App({
       return false;
 
     const text = snapshot.queue.join('\n');
-    coordinator.unqueue(merged(text));
+
+    if (!coordinator.unqueue(shownConversation, merged(text)).length)
+      return false;
+
     prepend(text);
 
     return true;
   };
 
+  /** puts a prompt Claude took back unread ahead of the draft, under the same safe-merge rule as the queue. */
+  const giveBack = () => {
+    // holds a command takes in this commit's earlier effects are live only; another conversation's slot is refused
+    const snapshot = coordinator.snapshot;
+    const text = snapshot.takenBack;
+
+    if (
+      text === undefined ||
+      (snapshot.phase !== 'error' &&
+        !queueMerges({ ...snapshot, queue: [text] }, draftToAppend()))
+    )
+      return;
+
+    if (coordinator.giveBack(shownConversation, merged(text))) prepend(text);
+  };
+
   const changeComposer = (value: string, cursor: number) => {
     const previous = bufferRef.current;
     const next = { value, cursor };
-    setDraft(state.conversation?.id ?? '', value);
+    setDraft(shownConversation, value);
     setBuffer(next);
     completion.changed(previous, next);
   };
@@ -656,7 +676,8 @@ export function App({
       prepend(prompt);
   }, [state.phase]);
 
-  // a queued turn that never reached the agent comes back to edit, or to copy once nothing will run it
+  // a queued turn that never reached the agent comes back to edit, or to copy once nothing will run it. rechecked on
+  // every snapshot, since a hold can start and end between renders
   useEffect(() => {
     if (
       (state.phase === 'error' ||
@@ -664,15 +685,10 @@ export function App({
       state.queue.length
     )
       unqueue();
-  }, [
-    state.phase,
-    state.queue,
-    state.queueOwned,
-    state.commandsPending,
-    state.pendingCompaction,
-    draftEmpty,
-  ]);
+  }, [state, draftEmpty]);
 
+  // rechecked on every snapshot, since a hold can start and end between renders, and on every edit
+  useEffect(giveBack, [state, draft]);
   const recoveryReady = useKeysReady(state.phase === 'recovery');
 
   useEffect(() => {

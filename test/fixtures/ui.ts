@@ -188,12 +188,23 @@ export function fake(snapshot: Partial<Snapshot>, files: string[] = []) {
     },
     clear: record('clear'),
     draft: (id: string, text: string) => drafts.push([id, text]),
-    unqueue: (draft: string) => {
+    // refused for another conversation's composer, as the coordinator refuses it
+    unqueue: (id: string, draft: string) => {
+      if (id !== coordinator.snapshot.conversation?.id) return [];
+
       calls.push(['unqueue', draft]);
       const { queue } = coordinator.snapshot;
       coordinator.publish({ queue: [] });
 
       return [...queue];
+    },
+    giveBack: (id: string, draft: string) => {
+      if (id !== coordinator.snapshot.conversation?.id) return false;
+
+      calls.push(['giveBack', draft]);
+      coordinator.publish({ takenBack: undefined });
+
+      return true;
     },
     interrupt: record('interrupt'),
     respond: record('respond'),

@@ -3,10 +3,10 @@ import { test } from 'vitest';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createElement } from 'react';
+import { createElement, useLayoutEffect } from 'react';
 import { App } from '../../src/ui/App.js';
 import { TurnGate } from '../fixtures/agent.js';
-import { fixture, turns } from '../fixtures/coordinator.js';
+import { fixture, readRecord, turns } from '../fixtures/coordinator.js';
 import { png } from '../fixtures/png.js';
 import {
   show,
@@ -864,6 +864,10 @@ test('an idle queue delivery still owns stays queued, and comes back to the comp
     coordinator.publish({ queueOwned: false });
     await until('the queue taken back', () => calls.length > 0);
     assert.deepEqual(calls, [['unqueue', 'held']]);
+
+    await until('the queue in the composer', () =>
+      ui.text().includes('┃ held'),
+    );
   } finally {
     ui.unmount();
   }
@@ -882,6 +886,397 @@ test('an error hands the queue back even while delivery owned it', async () => {
   try {
     await until('the queue taken back', () => calls.length > 0);
     assert.deepEqual(calls, [['unqueue', 'held']]);
+
+    await until('the queue in the composer', () =>
+      ui.text().includes('┃ held'),
+    );
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('a taken-back prompt waits while the draft is a Witch command, goes ahead of the draft once an edit makes it safe, and a later one reaches a safe draft at once', async () => {
+  const { coordinator, root } = await fixture();
+  const ui = show(createElement(App, { coordinator, onExit: () => {} }));
+
+  try {
+    await until('the composer', () => ui.text().includes('┃ Ask the agent'));
+    ui.stdin.write('/compact');
+    await until('the typed command', () => ui.text().includes('┃ /compact'));
+    coordinator.takeBack('taken');
+    // the composer's check of the filled slot has run once a later render commits
+    ui.stdin.write(' x');
+
+    await until('the next keystrokes', () =>
+      ui.text().includes('┃ /compact x'),
+    );
+
+    assert.equal(coordinator.snapshot.takenBack, 'taken');
+    assert.equal(ui.text().includes('┃ taken'), false);
+    ui.stdin.write('\u007f\u007f\u007f');
+
+    await until('the taken-back prompt ahead of the draft', () => {
+      const text = ui.text();
+
+      return (
+        text.includes('┃ taken') &&
+        text.indexOf('┃ taken') < text.indexOf('┃ /compac')
+      );
+    });
+
+    const id = coordinator.snapshot.conversation!.id;
+
+    await until('the merged draft saved', async () => {
+      const { takenBack, draft } = await readRecord(root, id);
+
+      return takenBack === undefined && draft === 'taken\n/compac';
+    });
+
+    coordinator.takeBack('again');
+    await until('the later prompt', () => ui.text().includes('┃ again'));
+    assert.equal(ui.text().split('taken').length, 2);
+    assert.equal(coordinator.snapshot.takenBack, undefined);
+  } finally {
+    ui.unmount();
+    await coordinator.close();
+  }
+});
+
+const foo = [{ name: 'foo', description: 'Foo' }];
+
+const ahead = (text: string, first: string, second: string) =>
+  text.includes(first) && text.indexOf(first) < text.indexOf(second);
+
+for (const { hold, held, release, returned } of [
+  {
+    hold: 'a typed Witch command until an error',
+    held: { draft: '/compact' },
+    release: { phase: 'error' as const, error: 'Restart Witch' },
+    returned: 'held\n/compact y',
+  },
+  {
+    hold: 'a command batch until it releases',
+    held: { commandsPending: true },
+    release: { commandsPending: false },
+    returned: 'held\ny',
+  },
+  {
+    hold: 'compaction until it clears',
+    held: { pendingCompaction: true },
+    release: { pendingCompaction: false },
+    returned: 'held\ny',
+  },
+])
+  test(`a taken-back prompt waits behind ${hold}, then goes ahead of the draft`, async () => {
+    const { app, coordinator, calls } = fake({ ...held, takenBack: 'held' });
+    const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+
+    try {
+      await until('the composer', () => ui.text().includes('┃'));
+      // the composer's first check has run once a later render commits
+      ui.stdin.write(held.draft ? ' y' : 'y');
+
+      await until('the keystrokes', () =>
+        ui.text().includes(held.draft ? '┃ /compact y' : '┃ y'),
+      );
+
+      assert.deepEqual(calls, []);
+      coordinator.publish(release);
+
+      await until('the prompt ahead of the draft', () =>
+        ahead(ui.text(), '┃ held', held.draft ? '┃ /compact y' : '┃ y'),
+      );
+
+      assert.deepEqual(calls, [['giveBack', returned]]);
+    } finally {
+      ui.unmount();
+    }
+  });
+
+test('a taken-back prompt waits when going ahead would make a safe draft run a Witch command', async () => {
+  const { app, calls } = fake({
+    draft: '/foo /compact',
+    skills: foo,
+    takenBack: 'look',
+  });
+
+  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+
+  try {
+    await until('the draft', () => ui.text().includes('┃ /foo /compact'));
+    ui.stdin.write(' y');
+
+    await until('the keystrokes', () =>
+      ui.text().includes('┃ /foo /compact y'),
+    );
+
+    assert.deepEqual(calls, []);
+    assert.equal(ui.text().includes('┃ look'), false);
+  } finally {
+    ui.unmount();
+  }
+});
+
+for (const slot of ['queue', 'takenBack'] as const)
+  test(`a ${slot === 'queue' ? 'queued' : 'taken-back'} prompt held behind a typed Witch command comes back once a skill makes the merge safe`, async () => {
+    const { app, coordinator, calls } = fake({
+      draft: '/foo /compact',
+      ...(slot === 'queue' ? { queue: ['look `'] } : { takenBack: 'look `' }),
+    });
+
+    const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+
+    try {
+      await until('the draft', () => ui.text().includes('┃ /foo /compact'));
+      // the composer's first check has run once a later render commits
+      ui.stdin.write(' y');
+
+      await until('the keystrokes', () =>
+        ui.text().includes('┃ /foo /compact y'),
+      );
+
+      assert.deepEqual(calls, []);
+      coordinator.publish({ skills: foo });
+
+      await until('the prompt ahead of the draft', () =>
+        ahead(ui.text(), '┃ look `', '┃ /foo /compact y'),
+      );
+
+      assert.deepEqual(calls, [
+        [slot === 'queue' ? 'unqueue' : 'giveBack', 'look `\n/foo /compact y'],
+      ]);
+    } finally {
+      ui.unmount();
+    }
+  });
+
+for (const slot of ['queue', 'takenBack'] as const)
+  test(`a ${slot === 'queue' ? 'queued' : 'taken-back'} prompt the coordinator refuses to hand over stays out of the composer`, async () => {
+    const { app, coordinator, calls } = fake(
+      slot === 'queue' ? { queue: ['held'] } : { takenBack: 'held' },
+    );
+
+    Object.assign(coordinator, {
+      unqueue: () => {
+        calls.push(['unqueue']);
+
+        return [];
+      },
+      giveBack: () => {
+        calls.push(['giveBack']);
+
+        return false;
+      },
+    });
+
+    const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+
+    try {
+      await until('the refused handoff', () => calls.length > 0);
+      ui.stdin.write('y');
+      await until('the keystroke', () => ui.text().includes('┃ y'));
+      assert.equal(ui.text().includes('┃ held'), false);
+    } finally {
+      ui.unmount();
+    }
+  });
+
+test("a queue a stale ↑ can't take goes to the composer of the conversation that owns it", async () => {
+  const { app, coordinator, calls } = fake({});
+  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+
+  try {
+    await until('the composer', () => ui.text().includes('┃ Ask the agent'));
+
+    coordinator.publish({
+      conversation: { ...coordinator.snapshot.conversation!, id: 'd' },
+      queue: ['held'],
+    });
+
+    // read before the switch renders, as keys in one read are
+    ui.stdin.write(UP);
+
+    await until('the queue in the composer', () =>
+      ui.text().includes('┃ held'),
+    );
+
+    assert.deepEqual(calls, [['unqueue', 'held']]);
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('a taken-back prompt one conversation refused goes to the composer of the next one holding it', async () => {
+  const { app, coordinator, calls } = fake({ takenBack: 'held' });
+  const give = coordinator.giveBack;
+  let closing = true;
+
+  Object.assign(coordinator, {
+    giveBack: (id: string, draft: string) => {
+      if (!closing) return give(id, draft);
+
+      calls.push(['refused', draft]);
+
+      return false;
+    },
+  });
+
+  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+
+  try {
+    await until('the composer', () => ui.text().includes('┃ Ask the agent'));
+    // the composer's first check has run once a later render commits
+    ui.stdin.write('y');
+    await until('the keystroke', () => ui.text().includes('┃ y'));
+    closing = false;
+
+    coordinator.publish({
+      conversation: { ...coordinator.snapshot.conversation!, id: 'd' },
+      // the same draft, so only the conversation changes
+      draft: 'y',
+    });
+
+    await until('the prompt in the composer', () =>
+      ahead(ui.text(), '┃ held', '┃ y'),
+    );
+
+    assert.deepEqual(calls[0], ['refused', 'held']);
+    assert.deepEqual(calls.at(-1), ['giveBack', 'held\ny']);
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('a taken-back prompt waits for a command the initial prompt starts in the same render', async () => {
+  const { app, coordinator, calls } = fake({ takenBack: 'held' });
+  const compacted = Promise.withResolvers<boolean>();
+
+  Object.assign(coordinator, {
+    compact: () => {
+      calls.push(['compact']);
+
+      return compacted.promise;
+    },
+  });
+
+  const ui = show(
+    createElement(App, {
+      coordinator: app,
+      onExit: () => {},
+      initialPrompt: '/compact',
+    }),
+  );
+
+  try {
+    await until('the command', () => calls.length > 0);
+    // the composer's check has run against the held commit once a later render commits
+    ui.stdin.write('y');
+    await until('the keystroke', () => ui.text().includes('┃ y'));
+    assert.deepEqual(calls, [['compact']]);
+    compacted.resolve(true);
+
+    await until('the prompt handed back', () =>
+      ahead(ui.text(), '┃ held', '┃ y'),
+    );
+
+    assert.deepEqual(calls, [['compact'], ['giveBack', 'held\ny']]);
+  } finally {
+    compacted.resolve(true);
+    ui.unmount();
+  }
+});
+
+test('a taken-back prompt comes back once a command the initial prompt starts ends before the next render', async () => {
+  const { app, coordinator, calls } = fake({ takenBack: 'held' });
+  const give = coordinator.giveBack;
+  // the command's hold has to be released when the composer takes the prompt
+  const held: boolean[] = [];
+
+  Object.assign(coordinator, {
+    giveBack: (id: string, draft: string) => {
+      held.push(coordinator.snapshot.commandsPending);
+
+      return give(id, draft);
+    },
+  });
+
+  const ui = show(
+    createElement(App, {
+      coordinator: app,
+      onExit: () => {},
+      initialPrompt: '/compact',
+    }),
+  );
+
+  try {
+    await until('the prompt in the composer', () =>
+      ui.text().includes('┃ held'),
+    );
+
+    assert.deepEqual(calls, [['compact'], ['giveBack', 'held']]);
+    assert.deepEqual(held, [false]);
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('a take-back published for the next conversation before the composer checks stays with that conversation', async () => {
+  const { app, coordinator, calls } = fake({});
+
+  // a parent's layout effect runs before the composer's own effects, as a switch published mid-commit would
+  function Switching() {
+    useLayoutEffect(() => {
+      coordinator.publish({
+        conversation: { ...coordinator.snapshot.conversation!, id: 'd' },
+        takenBack: 'held',
+      });
+    }, []);
+
+    return createElement(App, { coordinator: app, onExit: () => {} });
+  }
+
+  const ui = show(createElement(Switching));
+
+  try {
+    await until('the prompt in the composer', () =>
+      ui.text().includes('┃ held'),
+    );
+
+    assert.deepEqual(calls, [['giveBack', 'held']]);
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('a returned queue comes back once a command the initial prompt starts ends before the next render', async () => {
+  const { app, coordinator, calls } = fake({ queue: ['held'] });
+  const take = coordinator.unqueue;
+  // the command's hold has to be released when the composer takes the queue
+  const held: boolean[] = [];
+
+  Object.assign(coordinator, {
+    unqueue: (id: string, draft: string) => {
+      held.push(coordinator.snapshot.commandsPending);
+
+      return take(id, draft);
+    },
+  });
+
+  const ui = show(
+    createElement(App, {
+      coordinator: app,
+      onExit: () => {},
+      initialPrompt: '/compact',
+    }),
+  );
+
+  try {
+    await until('the queue in the composer', () =>
+      ui.text().includes('┃ held'),
+    );
+
+    assert.deepEqual(calls, [['compact'], ['unqueue', 'held']]);
+    assert.deepEqual(held, [false]);
   } finally {
     ui.unmount();
   }

@@ -357,7 +357,7 @@ test('handing the queue to the composer saves the merged draft in the same save'
     const { sending } = await queueBehind(f, gate, ['p1']);
     f.coordinator.draft(id, 'x');
     const from = saves.records.length;
-    assert.deepEqual(f.coordinator.unqueue('p1\nx'), ['p1']);
+    assert.deepEqual(f.coordinator.unqueue(id, 'p1\nx'), ['p1']);
     const after = saves.records.slice(from);
     assert.ok(after.length > 0);
 
@@ -440,5 +440,112 @@ test('restored image markers lose their numbers outside ! commands', async () =>
     assert.equal(reopened.snapshot.draft, 'and [Image]');
   } finally {
     await reopened.close();
+  }
+});
+
+test('a taken-back prompt is kept apart from the draft through a send, typing and a reopen, and handed to the composer once in the save of its merged draft', async () => {
+  const f = await unitFixture();
+  const id = f.coordinator.snapshot.conversation!.id;
+
+  try {
+    f.coordinator.draft(id, 'before');
+    f.coordinator.takeBack('look [Image #1]');
+
+    await until('the slot saved beside the earlier draft', async () => {
+      const { takenBack, draft } = await readRecord(f.root, id);
+
+      return takenBack === 'look [Image #1]' && draft === 'before';
+    });
+
+    await f.coordinator.send('other', { composer: true });
+    assert.deepEqual(turns(f.a), [['other', undefined]]);
+    f.coordinator.draft(id, 'typed');
+
+    await until('the slot saved beside the draft', async () => {
+      const { takenBack, draft } = await readRecord(f.root, id);
+
+      return takenBack === 'look [Image #1]' && draft === 'typed';
+    });
+  } finally {
+    await f.coordinator.close();
+  }
+
+  const reopened = await f.reopen();
+  const saves = captureSaves();
+
+  try {
+    assert.equal(reopened.snapshot.takenBack, 'look [Image]');
+    assert.equal(reopened.snapshot.draft, 'typed');
+    assert.deepEqual(reopened.snapshot.queue, []);
+    assert.equal(reopened.giveBack(id, 'look [Image]\ntyped'), true);
+    assert.equal(reopened.giveBack(id, 'again'), false);
+    assert.equal(reopened.snapshot.takenBack, undefined);
+
+    assert.deepEqual(
+      saves.records.map(({ takenBack, draft, queue }) => [
+        takenBack,
+        draft,
+        queue,
+      ]),
+      [[undefined, 'look [Image]\ntyped', undefined]],
+    );
+  } finally {
+    saves.restore();
+    await reopened.close();
+  }
+});
+
+test("a handoff to another conversation's composer, or once the conversation's files close, takes nothing and leaves the slot and queue saved", async () => {
+  const f = await unitFixture();
+  const gate = new TurnGate();
+  const id = f.coordinator.snapshot.conversation!.id;
+
+  try {
+    await queueBehind(f, gate, ['p1']);
+    f.coordinator.takeBack('taken');
+    assert.equal(f.coordinator.giveBack('other', 'taken'), false);
+    assert.deepEqual(f.coordinator.unqueue('other', 'p1'), []);
+    assert.equal(f.coordinator.snapshot.takenBack, 'taken');
+    assert.deepEqual(f.coordinator.snapshot.queue, ['p1']);
+
+    await until('the slot and queue saved', async () => {
+      const { takenBack, queue } = await readRecord(f.root, id);
+
+      return takenBack === 'taken' && queue?.join() === 'p1';
+    });
+  } finally {
+    // closing interrupts the held turn before its queue can run
+    await f.coordinator.close();
+    gate.open();
+  }
+
+  assert.deepEqual(f.coordinator.snapshot.queue, ['p1']);
+  assert.equal(f.coordinator.giveBack(id, 'taken'), false);
+  assert.equal(f.coordinator.snapshot.takenBack, 'taken');
+  assert.deepEqual(f.coordinator.unqueue(id, 'p1'), []);
+  assert.deepEqual(f.coordinator.snapshot.queue, ['p1']);
+  // one taken back as the conversation closes stays in memory without a write the closed store would refuse
+  f.coordinator.takeBack('late');
+  // a refused write reports after its promise settles
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(f.coordinator.snapshot.error, undefined);
+  assert.equal(f.coordinator.snapshot.takenBack, 'late');
+  const { takenBack, draft, queue } = await readRecord(f.root, id);
+  assert.deepEqual([takenBack, draft, queue], ['taken', undefined, ['p1']]);
+});
+
+test('opening another conversation leaves a taken-back prompt with its own', async () => {
+  const f = await unitFixture();
+
+  try {
+    const id = f.coordinator.snapshot.conversation!.id;
+    f.coordinator.takeBack('taken');
+    await f.coordinator.newConversation();
+    assert.notEqual(f.coordinator.snapshot.conversation!.id, id);
+    assert.equal(f.coordinator.snapshot.takenBack, undefined);
+    await f.coordinator.selectConversation(id);
+    assert.equal(f.coordinator.snapshot.takenBack, 'taken');
+  } finally {
+    await f.coordinator.close();
   }
 });

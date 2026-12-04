@@ -316,7 +316,12 @@ for (const decision of ['accept', 'discard'] as const) {
       ]);
 
       assert.deepEqual(turns(a), [['remember-port', undefined]]);
-      const queued = coordinator.unqueue('');
+
+      const queued = coordinator.unqueue(
+        coordinator.snapshot.conversation!.id,
+        '',
+      );
+
       assert.deepEqual(queued, ['/review', 'queued followup']);
       await coordinator.send(queued.join('\n'));
 
