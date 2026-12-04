@@ -815,7 +815,8 @@ test('ordinary turns warn about the visible stale check only for its observed pr
   };
 
   const advisory = await read(withoutOwn);
-  assert.ok(advisory?.includes(followed.url) && advisory.includes('"build"'));
+  assert.ok(advisory);
+  assert.ok(advisory.includes(followed.url) && advisory.includes('"build"'));
   assert.match(advisory, /Avoid waiting on gh pr checks --watch/);
 
   assert.equal(
