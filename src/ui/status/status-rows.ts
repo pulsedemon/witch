@@ -9,7 +9,7 @@ import type {
 } from '../../agents/types.js';
 import { current, fundingText, untilReset } from '../../core/runtime/usage.js';
 import {
-  pullRequestWithChecks,
+  pullRequestForStatus,
   type Repository,
 } from '../../core/repository/repository.js';
 import type { PullRequest } from '../../core/repository/pull-requests.js';
@@ -247,7 +247,7 @@ export function statusLines(
   const full = first(true);
   const compact = stringWidth(full) > width ? first(false) : full;
   const funded = hasFunding(status);
-  const selected = pullRequestWithChecks(repository);
+  const selected = pullRequestForStatus(repository);
   const pr = pullRequest(selected, repository?.conflict);
 
   const names =
@@ -259,7 +259,8 @@ export function statusLines(
     const label = 'stale status: ';
 
     request =
-      stringWidth(pr) + label.length + 2 >= width
+      // leave room for a wide glyph and a clipping ellipsis after the separating space.
+      stringWidth(pr) + label.length + 4 > width
         ? `${colors.yellow(`stale: ${names}`)} ${pr}`
         : `${pr} ${colors.yellow(label + names)}`;
   }
@@ -369,7 +370,9 @@ function fitFooter(
 }
 
 function minimumStatusRows(status: Status, now: number, width: number) {
-  return hasFunding(status) ? statusLines(status, now, width, 2).length : 2;
+  return hasFunding(status)
+    ? statusLines({ ...status, repository: undefined }, now, width, 2).length
+    : 2;
 }
 
 /**

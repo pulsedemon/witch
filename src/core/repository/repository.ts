@@ -51,7 +51,7 @@ export interface Conflict {
 }
 
 /** a cached conflict or an inconclusive branch read keeps the followed PR out of view. */
-export function pullRequestWithChecks(
+export function pullRequestForStatus(
   repository?: Repository,
   project?: string,
 ): PullRequest | undefined {

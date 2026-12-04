@@ -491,6 +491,16 @@ test('a stale status preserves the recorded outcome and names only finished chec
   assert.deepEqual(unknown.staleChecks, ['verify']);
   assert.equal(unknown.failed, undefined);
 
+  const awaitingConclusion = read({
+    ...finished,
+    status: 'COMPLETED',
+    conclusion: null,
+  });
+
+  assert.equal(awaitingConclusion.checks, 'failing');
+  assert.equal(awaitingConclusion.failed, undefined);
+  assert.equal(awaitingConclusion.staleChecks, undefined);
+
   assert.equal(
     read({ ...success, status: 'COMPLETED' }).staleChecks,
     undefined,

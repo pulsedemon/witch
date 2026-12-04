@@ -713,51 +713,54 @@ const failing = (
 const checkRepairs = (s: Awaited<ReturnType<typeof setup>>) =>
   s.x.a.inputs.filter(({ prompt }) => prompt.startsWith(checkPrefix));
 
-test('a timestamp alone leaves the repair available for a later failure on the same head', async (t) => {
-  const s = await setup(t);
-  const pr = s.pullRequest();
+test.for(['IN_PROGRESS', 'COMPLETED'])(
+  'a timestamp alone leaves the repair available for a later %s failure on the same head',
+  async (status, t) => {
+    const s = await setup(t);
+    const pr = s.pullRequest();
 
-  const observe = (conclusion: string, status = 'IN_PROGRESS') =>
-    s.observe(
-      s.read(
-        parsePullRequest(
-          view({
-            state: 'OPEN',
-            number: pr.number,
-            url: pr.url,
-            headRefOid: pr.commit,
-            statusCheckRollup: [
-              {
-                __typename: 'CheckRun',
-                name: 'verify',
-                detailsUrl: job(1),
-                status,
-                completedAt: '2026-12-03T20:43:15Z',
-                conclusion,
-              },
-            ],
-          }),
+    const observe = (conclusion: string, status = 'IN_PROGRESS') =>
+      s.observe(
+        s.read(
+          parsePullRequest(
+            view({
+              state: 'OPEN',
+              number: pr.number,
+              url: pr.url,
+              headRefOid: pr.commit,
+              statusCheckRollup: [
+                {
+                  __typename: 'CheckRun',
+                  name: 'verify',
+                  detailsUrl: job(1),
+                  status,
+                  completedAt: '2026-12-03T20:43:15Z',
+                  conclusion,
+                },
+              ],
+            }),
+          ),
         ),
-      ),
+      );
+
+    observe('');
+    assert.equal(s.c.repair.ready(), false);
+    await s.c.send('check the run');
+    assert.deepEqual((await s.record()).checkRepairs ?? [], []);
+    observe('', status);
+    assert.equal(s.c.repair.ready(), false);
+    await s.c.send('check the completed run');
+    assert.deepEqual((await s.record()).checkRepairs ?? [], []);
+    observe('FAILURE', status);
+
+    await until(
+      'repair after the failure arrived',
+      () => checkRepairs(s).length === 1,
     );
 
-  observe('');
-  assert.equal(s.c.repair.ready(), false);
-  await s.c.send('check the run');
-  assert.deepEqual((await s.record()).checkRepairs ?? [], []);
-  observe('', 'COMPLETED');
-  assert.equal(s.c.repair.ready(), false);
-  await s.c.send('check the completed run');
-  assert.deepEqual((await s.record()).checkRepairs ?? [], []);
-  observe('FAILURE', 'COMPLETED');
-
-  await until(
-    'repair after the failure arrived',
-    () => checkRepairs(s).length === 1,
-  );
-
-  assert.ok(checkRepairs(s)[0]!.prompt.includes(`verify (${job(1)})`));
-});
+    assert.ok(checkRepairs(s)[0]!.prompt.includes(`verify (${job(1)})`));
+  },
+);
 
 test('ordinary turns warn about the visible stale check only for its observed project', async (t) => {
   const f = await unitCoordinationFixture(t.onTestFinished);
@@ -788,11 +791,15 @@ test('ordinary turns warn about the visible stale check only for its observed pr
 
   const left = { followed: [followed], followedProject: project };
 
-  assert.ok(
-    (
-      await read({ ...left, pullRequest: own, pullRequestProject: project })
-    )?.includes(own.url),
-  );
+  const current = await read({
+    ...left,
+    pullRequest: own,
+    pullRequestProject: project,
+  });
+
+  assert.ok(current);
+  assert.ok(current.includes(own.url) && current.includes('"verify"'));
+  assert.match(current, /Inspect individual checks/);
 
   assert.equal(
     await read({

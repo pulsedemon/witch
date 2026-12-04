@@ -433,6 +433,13 @@ test('a crowded footer keeps the stale check name visible beside its result and 
   assert.equal(limited.split('\n').length, 2);
   assert.match(limited, /PR#7 ✗ stale status: verify-x+…$/);
   assert.match(await render(2, 22), /stale: verify-x+…$/);
+
+  status.repository.pullRequest = pullRequest({
+    checks: 'failing',
+    staleChecks: ['検証'.repeat(20)],
+  });
+
+  assert.match(await render(2, 25), /stale: 検証.*…$/);
   status.repository.pullRequest = pullRequest({ checks: 'failing' });
   const clean = await render(2);
   assert.match(clean, /PR#7 ✗/);
