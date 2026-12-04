@@ -415,6 +415,25 @@ test('a recipient that Claude Code runs on its own confirms once that run ends',
   );
 });
 
+test('a quiet source with reserved input confirms a peer pause only after release', async (t) => {
+  const { f } = await arrange(t);
+  await f.checkout('I');
+  const i = await f.start('I');
+  const a = await f.start('A');
+  const release = a.coordinator.reserveSource();
+  const issued = await pause(i);
+  await refreshed(a);
+  await until('recipient interrupted', () => interrupts(a) > 0);
+  await refreshed(a);
+  assert.equal((await statuses(f, issued))[id(a)], 'pending');
+  release();
+
+  await until(
+    'recipient paused',
+    async () => (await statuses(f, issued))[id(a)] === 'paused',
+  );
+});
+
 test('an answer asked for while Claude Code runs on its own waits for that run to end', async (t) => {
   const { f } = await arrange(t);
   await f.checkout('I');

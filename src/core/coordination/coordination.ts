@@ -23,6 +23,7 @@ import { identifyProcess, sameProcess } from '../../persistence/process.js';
 import type { StateStore } from '../../persistence/store.js';
 import {
   checkTaskRelease,
+  checkTaskTake,
   emptySnapshot,
   type CoordinationAction,
   type CoordinationSnapshot,
@@ -886,11 +887,7 @@ export class SessionCoordination {
 
   async takeTask(reference: string, timeout = 10_000): Promise<void> {
     const active = this.admit();
-
-    if (this.state?.phase !== 'idle' || this.state.recovery)
-      throw new Error(
-        'Wait for idle and resolve memory recovery before taking a task.',
-      );
+    checkTaskTake(this.state);
 
     await this.serialize(() =>
       this.dispatchUser(

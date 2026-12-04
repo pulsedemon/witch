@@ -136,7 +136,12 @@ export class PromptDelivery {
 
     if (this.runtimes.backgroundPending) return true;
 
-    return (!!snapshot.nativeRunning || !!this.deferred) && !this.host.halted();
+    return (
+      (!!snapshot.nativeRunning ||
+        !!snapshot.sourceReserved ||
+        !!this.deferred) &&
+      !this.host.halted()
+    );
   }
 
   /** halts raised so far, so work waiting across one can tell it was halted. */
@@ -202,9 +207,9 @@ export class PromptDelivery {
   }
 
   private holdsForNativeRun(): boolean {
-    const { phase, nativeRunning } = this.host.snapshot();
+    const { phase, nativeRunning, sourceReserved } = this.host.snapshot();
 
-    return phase === 'idle' && !!nativeRunning;
+    return phase === 'idle' && (!!nativeRunning || !!sourceReserved);
   }
 
   /** publishes, since the composer reads the queue's ownership from the snapshot. */
@@ -232,6 +237,7 @@ export class PromptDelivery {
     // a halt raised while this prompt is admitted came after it, even when the run that held it ends meanwhile
     const halts = this.halts;
     const reports = this.reports;
+    const reserved = this.host.snapshot().sourceReserved;
     const held = this.holdsForNativeRun();
     this.automaticHeld = false;
     this.relinquished = false;
@@ -254,10 +260,12 @@ export class PromptDelivery {
     const admitted = this.admitting
       .then(async () => {
         const steered =
+          !reserved &&
           !waitsBehind(
             this.host.snapshot().queue,
             this.host.snapshot().skills,
-          ) && (await this.steer(prompt, { direct: true }));
+          ) &&
+          (await this.steer(prompt, { direct: true }));
 
         this.arriving = without(this.arriving, [arriving]);
 
@@ -459,10 +467,11 @@ export class PromptDelivery {
   }
 
   private steerable(ordinary = false): boolean {
-    const { phase, answering, queue } = this.host.snapshot();
+    const { phase, answering, queue, sourceReserved } = this.host.snapshot();
 
     return (
       phase === 'running' &&
+      !sourceReserved &&
       !answering &&
       // a repair, review-feedback or merge turn takes only an ordinary prompt the user sends with nothing queued, so queued input keeps its order
       (!this.turns.steerable || (ordinary && !queue.length)) &&

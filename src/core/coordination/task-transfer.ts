@@ -51,6 +51,9 @@ export function transferRefusal(
   if (state?.phase !== 'idle')
     return `It is ${state?.phase ?? 'starting'}. Wait for it to go idle or stop its turn there, then run /task take again.`;
 
+  if (state.sourceReserved)
+    return 'It still owns a steered prompt. Wait for it to finish, then run /task take again.';
+
   if (state.nativeRunning)
     return 'It is running on its own. Wait for it to go idle, then run /task take again.';
 

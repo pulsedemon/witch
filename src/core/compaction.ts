@@ -1,3 +1,4 @@
+import { waitWhile } from './snapshot.js';
 import { errorMessage } from '../errors.js';
 import type { AgentSession, TurnResult } from '../agents/types.js';
 import type { Phase } from './state.js';
@@ -15,10 +16,13 @@ interface Owner {
     closed: boolean;
     halted: boolean;
     replied: boolean;
+    reserved?: boolean;
     parent?: Promise<unknown>;
     draining?: Promise<void>;
     session?: AgentSession;
   };
+
+  subscribe(listener: () => void): () => void;
 
   idle(): Promise<boolean>;
 
@@ -149,7 +153,11 @@ export class Compaction {
     const state = this.owner.state();
 
     if (this.running) success = await this.running;
-    else if (!request.cancelled && state.phase === 'running') {
+    else if (
+      !request.cancelled &&
+      !state.reserved &&
+      state.phase === 'running'
+    ) {
       const native = state.session?.compactDuringTurn?.();
 
       if (native) {
@@ -181,6 +189,16 @@ export class Compaction {
     await draining;
     const pendingExhaustion = this.owner.exhaustion();
     await pendingExhaustion;
+
+    if (this.owner.state().reserved)
+      await waitWhile(
+        this.owner.subscribe,
+        () =>
+          !request.cancelled &&
+          !this.owner.state().closed &&
+          !!this.owner.state().reserved,
+      );
+
     const next = this.owner.state();
 
     if (

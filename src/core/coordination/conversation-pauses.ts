@@ -9,7 +9,7 @@ interface PauseHost {
 
   closed(): boolean;
 
-  nativeRunning(): boolean | undefined;
+  sourceBusy(): boolean | undefined;
 
   task(): Promise<unknown> | undefined;
 
@@ -173,7 +173,7 @@ export class ConversationPauses {
   confirm(): void {
     const paused = this.paused;
 
-    if (!paused || paused.stopping || this.host.nativeRunning()) return;
+    if (!paused || paused.stopping || this.host.sourceBusy()) return;
 
     const pauses =
       this.host.coordination()?.events.pauses(paused.conversation) ?? [];

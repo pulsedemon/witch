@@ -394,6 +394,39 @@ export class SessionLink {
     }
   }
 
+  /** a session started here starts on the choice, so a stored model that fails to connect can be replaced; if it fails to connect or refuses the choice, it closes and the stored model stays. */
+  async changeModel(
+    selection: ModelSelection,
+    apply: (
+      session: AgentSession,
+    ) => Promise<ConversationRecord['sessions'][string]>,
+  ): Promise<void> {
+    const conversation = this.host.conversation();
+    const kept = conversation.sessions[selection.agent];
+    const starting = !this.live(selection.agent);
+
+    try {
+      const session = await this.connect(selection.agent, undefined, selection);
+      conversation.sessions[selection.agent] = await apply(session);
+      await this.host.save();
+      this.host.publish({ conversation, native: session.info });
+    } catch (error) {
+      if (!starting) throw error;
+
+      if (kept) conversation.sessions[selection.agent] = kept;
+      else delete conversation.sessions[selection.agent];
+
+      await this.disconnect({
+        keepActivation: true,
+        keepQuestions: true,
+      }).catch((closing: unknown) => this.host.notice(errorMessage(closing)));
+
+      await this.host.save();
+
+      throw error;
+    }
+  }
+
   async disconnect({
     keepActivation,
     keepQuestions,

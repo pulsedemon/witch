@@ -47,3 +47,12 @@ export async function settleMemory(
 
   return { recovery, failure };
 }
+
+/** closing skips operation settlement, so publish any accepted recovery after the native writer stops. */
+export async function publishOnClose(workspace?: Workspace): Promise<void> {
+  if (!workspace || !(await workspace.exists())) return;
+
+  const status = await workspace.status();
+
+  if (!status.dirty && status.ahead !== 0) await workspace.publish();
+}
