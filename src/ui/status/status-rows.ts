@@ -176,6 +176,8 @@ function git(repository: Repository): string {
 function pullRequest(
   request: PullRequest | undefined,
   conflict: Repository['conflict'],
+  names: string | undefined,
+  width: number,
 ): string | undefined {
   const shown = request ?? conflict?.pullRequest;
 
@@ -187,21 +189,29 @@ function pullRequest(
 
   if (shown.state === 'CLOSED') return `${link} CLOSED`;
 
-  return [
-    link,
-    ...(request
-      ? [
-          request.checks === 'passing'
-            ? colors.green('✓')
-            : request.checks === 'failing'
-              ? colors.red('✗')
-              : request.checks === 'none'
-                ? colors.dim('NO CHECKS')
-                : colors.yellow('…'),
-        ]
-      : []),
-    ...(conflict ? [colors.red('CONFLICT')] : []),
-  ].join(' ');
+  const mark = !request
+    ? ''
+    : request.checks === 'passing'
+      ? colors.green('✓')
+      : request.checks === 'failing'
+        ? colors.red('✗')
+        : request.checks === 'none'
+          ? colors.dim('NO CHECKS')
+          : colors.yellow('…');
+
+  const conflictMark = conflict ? colors.red('CONFLICT') : '';
+  const identity = [link, mark, conflictMark].filter(Boolean).join(' ');
+
+  if (!names) return identity;
+
+  const prefix = identity + ' ' + colors.yellow('stale status: ');
+
+  // reserve a wide glyph and a clipping ellipsis before putting the PR link first.
+  if (stringWidth(prefix) + 3 <= width) return prefix + colors.yellow(names);
+
+  return [mark, colors.yellow('stale: ' + names), link, conflictMark]
+    .filter(Boolean)
+    .join(' ');
 }
 
 /** limited footers keep the live balance and spending denial ahead of other account details. */
@@ -248,22 +258,13 @@ export function statusLines(
   const compact = stringWidth(full) > width ? first(false) : full;
   const funded = hasFunding(status);
   const selected = pullRequestForStatus(repository);
-  const pr = pullRequest(selected, repository?.conflict);
 
   const names =
-    selected?.state === 'OPEN' && selected.staleChecks?.map(oneLine).join(', ');
+    selected?.state === 'OPEN'
+      ? selected.staleChecks?.map((name) => oneLine(name).trim()).join(', ')
+      : undefined;
 
-  let request = pr;
-
-  if (pr && names) {
-    const label = 'stale status: ';
-
-    request =
-      // leave room for a wide glyph and a clipping ellipsis after the separating space.
-      stringWidth(pr) + label.length + 4 > width
-        ? `${colors.yellow(`stale: ${names}`)} ${pr}`
-        : `${pr} ${colors.yellow(label + names)}`;
-  }
+  const request = pullRequest(selected, repository?.conflict, names, width);
 
   const checkout = [
     `${white('CTX')} ${context}%${capacity} ${bar(context)}`,

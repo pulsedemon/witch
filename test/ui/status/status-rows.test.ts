@@ -440,10 +440,66 @@ test('a crowded footer keeps the stale check name visible beside its result and 
   });
 
   assert.match(await render(2, 25), /stale: 検証.*…$/);
-  status.repository.pullRequest = pullRequest({ checks: 'failing' });
+
+  const conflict = pullRequest({
+    mergeable: 'CONFLICTING',
+    staleChecks: ['verify'],
+  });
+
+  status.repository = repositoryRead({
+    pullRequest: conflict,
+    conflict: { pullRequest: conflict },
+  });
+
+  assert.match(await render(2, 22), /✓ stale: verify/);
+
+  status.repository = repositoryRead({
+    pullRequestAbsent: true,
+    followed: [pullRequest({ staleChecks: ['  検証\njob', 'lint'] })],
+  });
+
+  assert.match(await render(4), /stale status: 検証 job, lint/);
+
+  status.repository = repositoryRead({
+    pullRequest: pullRequest({ checks: 'failing' }),
+  });
+
   const clean = await render(2);
   assert.match(clean, /PR#7 ✗/);
   assert.doesNotMatch(clean, /stale status/);
+});
+
+test('wrapped funding and errors leave the remaining footer row for a stale check', () => {
+  const { lines, errors } = statusFooter(
+    {
+      cwd: '/work',
+      model: 'a long model name',
+      usage: {},
+      account: {
+        limits: [],
+        funding: {
+          kind: 'extra-usage',
+          enabled: true,
+          used: 651,
+          limit: 10000,
+          currency: 'USD',
+          decimalPlaces: 2,
+          observedAt: now,
+        },
+      },
+      repository: repositoryRead({
+        pullRequest: pullRequest({
+          staleChecks: ['verify-' + 'x'.repeat(100)],
+        }),
+      }),
+    },
+    now,
+    { width: 30, height: 16, bodyRows: 10, error: 'offline' },
+  );
+
+  assert.deepEqual(errors, ['offline']);
+  assert.equal(lines.length, 4);
+  assert.match(stripAnsi(lines.at(-1)!), /verify-x.*…$/);
 });
 
 test('a followed pull request shows only once the branch is read as having none of its own', () => {

@@ -133,7 +133,6 @@ export function parsePullRequest(json: string): PullRequest {
     }
 
     if (!check.conclusion) {
-      // a finish time alone supplies no failure for automatic repair.
       missingConclusion = true;
 
       continue;
