@@ -515,6 +515,7 @@ test("a handoff to another conversation's composer, or once the conversation's f
 
   assert.deepEqual(f.coordinator.snapshot.queue, ['p1']);
   assert.equal(f.coordinator.giveBack(id, 'taken'), false);
+  assert.equal(f.coordinator.snapshot.takenBack, 'taken');
   assert.deepEqual(f.coordinator.unqueue(id, 'p1'), []);
   assert.deepEqual(f.coordinator.snapshot.queue, ['p1']);
   // one taken back as the conversation closes stays in memory without a write the closed store would refuse
@@ -522,6 +523,7 @@ test("a handoff to another conversation's composer, or once the conversation's f
   // a refused write reports after its promise settles
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(f.coordinator.snapshot.error, undefined);
+  assert.equal(f.coordinator.snapshot.takenBack, 'late');
   const { takenBack, draft, queue } = await readRecord(f.root, id);
   assert.deepEqual([takenBack, draft, queue], ['taken', undefined, ['p1']]);
 });

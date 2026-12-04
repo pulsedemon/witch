@@ -1185,3 +1185,25 @@ test('a taken-back prompt waits for a command the initial prompt starts in the s
     ui.unmount();
   }
 });
+
+test('a taken-back prompt comes back once a command the initial prompt starts ends before the next render', async () => {
+  const { app, calls } = fake({ takenBack: 'held' });
+
+  const ui = show(
+    createElement(App, {
+      coordinator: app,
+      onExit: () => {},
+      initialPrompt: '/compact',
+    }),
+  );
+
+  try {
+    await until('the prompt in the composer', () =>
+      ui.text().includes('┃ held'),
+    );
+
+    assert.deepEqual(calls, [['compact'], ['giveBack', 'held']]);
+  } finally {
+    ui.unmount();
+  }
+});
