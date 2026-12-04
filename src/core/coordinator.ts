@@ -130,7 +130,10 @@ export class Coordinator {
   private readonly attachments: Attachments;
   readonly accountUsage: AccountUsage;
   /** the familiars Witch launches itself, which the familiar mailbox consults before the live session. */
-  readonly reviewers = new Reviewers((event) => this.background(event));
+  readonly reviewers = new Reviewers(
+    (event) => this.background(event),
+    (group) => this.jobs?.track(group),
+  );
   private readonly pauses = new ConversationPauses({
     conversation: () => this.record?.id,
     coordination: () => this.coordination,
