@@ -48,8 +48,7 @@ import {
   withoutModelPins,
 } from './side.js';
 import type { ClaudeLaunch } from './side.js';
-import { ClaudeCommands } from './commands.js';
-import type { ClaudeTaskControl } from './commands.js';
+import { ClaudeCommands, type ClaudeTaskControl } from './commands.js';
 import { sessionUsage, type UsageSource } from './usage.js';
 import { errorMessage } from '../../errors.js';
 import { watchChild, withTail, type ChildExit } from '../stderr.js';
@@ -203,6 +202,8 @@ class ClaudeSession implements AgentSession {
   private readonly runInputs = new RunInputs((uuids) =>
     this.input.withdraw(({ uuid }) => uuids.has(uuid)).map(({ uuid }) => uuid),
   );
+  private readonly interruptReceipt = () =>
+    this.runInputs.reports.interrupt(this.query);
   private nativeRunning = false;
   private compaction?: ClaudeCompaction;
   private readonly context: ClaudeContext;
@@ -826,7 +827,7 @@ class ClaudeSession implements AgentSession {
     let receipt;
 
     try {
-      receipt = await this.query.interrupt();
+      receipt = await this.interruptReceipt();
     } catch (error) {
       // the SDK rejects once closed, and when the CLI dies with the interrupt pending
       if (!this.closed && !this.child?.exited) throw error;
@@ -1318,7 +1319,7 @@ class ClaudeSession implements AgentSession {
 
   private async recoverBackgroundInput(turn: Turn): Promise<void> {
     turn.exhausting = true;
-    const result = await recoverInput(turn, this.input, this.query);
+    const result = await recoverInput(turn, this.input, this.interruptReceipt);
 
     if (this.turn === turn) {
       this.closed = true;
@@ -1429,7 +1430,6 @@ class ClaudeSession implements AgentSession {
       });
     }
 
-    // a turn reports the error through its result
     if (!turn && this.connected && !closed)
       this.options.onEvent({ type: 'notice', text });
   }

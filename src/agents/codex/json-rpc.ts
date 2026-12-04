@@ -17,6 +17,20 @@ const envelope = z.object({
 
 export type RpcMessage = z.infer<typeof envelope>;
 
+export class RpcResponseError extends Error {
+  constructor(
+    message: string,
+    readonly code?: number,
+  ) {
+    super(message);
+  }
+
+  /** invalid request, unknown method, invalid parameters and overload reject submission before delivery. */
+  get refused(): boolean {
+    return [-32600, -32601, -32602, -32001].some((code) => code === this.code);
+  }
+}
+
 interface PendingRequest {
   result: ReturnType<typeof Promise.withResolvers<unknown>>;
   accept?: (result: unknown) => void;
@@ -193,7 +207,9 @@ export class JsonRpc {
         clearTimeout(request.timer);
 
         if (message.error)
-          request.result.reject(new Error(message.error.message));
+          request.result.reject(
+            new RpcResponseError(message.error.message, message.error.code),
+          );
         else settle(request, message.result);
       }
     } catch (error) {

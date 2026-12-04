@@ -1,3 +1,4 @@
+import type { Query } from '@anthropic-ai/claude-agent-sdk';
 import type { z } from 'zod';
 import type { Turn } from './turn.js';
 import type { ReportDelivery, RunInputOutcome } from '../types.js';
@@ -161,6 +162,15 @@ class ReportInputs {
   idle(): void {
     for (const [uuid, receipt] of this.pending)
       if (receipt.cancelled) this.resolve(uuid, 'unread');
+  }
+
+  async interrupt(query: Query) {
+    const receipt = await query.interrupt();
+
+    for (const uuid of receipt?.still_queued ?? [])
+      this.resolve(uuid, 'unread');
+
+    return receipt;
   }
 
   resulted(uuids: readonly (string | undefined)[]): void {

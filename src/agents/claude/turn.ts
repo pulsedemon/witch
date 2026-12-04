@@ -122,11 +122,11 @@ export function unwrittenInput(
 export async function recoverInput(
   turn: Turn,
   input: InputQueue<SDKUserMessage>,
-  query: Query,
+  interrupt: Query['interrupt'],
 ): Promise<TurnResult> {
   try {
     await input.flush();
-    const receipt = await query.interrupt();
+    const receipt = await interrupt();
     const unread = unreadInput(turn, receipt?.still_queued ?? []);
     const inputUnread = unread.inputUnread;
 

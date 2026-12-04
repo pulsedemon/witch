@@ -1409,7 +1409,6 @@ for await (const line of lines) {
     finish('completed');
   }
 
-  // Codex refuses a turn that has ended, which a prompt of `refused` stands in for
   if (request.method === 'turn/steer') {
     if (familiar === 'question-during') {
       record('question-answer.json', request);
@@ -1420,6 +1419,9 @@ for await (const line of lines) {
     }
 
     record('steer.json', request);
+
+    if (request.params.input[0].text === 'exit without steer reply')
+      process.exit(0);
 
     if (request.params.input[0].text !== 'refused')
       reply({ turnId: request.params.expectedTurnId });

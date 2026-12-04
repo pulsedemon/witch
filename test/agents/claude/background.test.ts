@@ -1416,3 +1416,25 @@ test('closing Claude leaves a file review the SDK took without a receipt unconfi
     await f.session.close();
   }
 });
+
+test('Escape returns only reports named in the interrupt receipt as unread', async () => {
+  const f = await background();
+
+  try {
+    const held = f.session.steerReport!('held report');
+    const unknown = f.session.steerReport!('unconfirmed report');
+
+    await until(
+      'both reports reach Claude',
+      async () => (await f.inputs()).length === 3,
+    );
+
+    const uuid = (await f.inputs())[1]!.uuid!;
+    await writeFile(join(f.cwd, 'receipt.json'), JSON.stringify([uuid]));
+    await f.session.interrupt();
+    assert.equal(await held, 'unread');
+    assert.equal(await unknown, 'unconfirmed');
+  } finally {
+    await f.session.close();
+  }
+});

@@ -24,7 +24,7 @@ import { spawn } from 'node:child_process';
 import { nativeLaunch } from '../native-launch.js';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { z } from 'zod';
-import { initializeRpc, JsonRpc } from './json-rpc.js';
+import { initializeRpc, JsonRpc, RpcResponseError } from './json-rpc.js';
 import type { RpcMessage } from './json-rpc.js';
 import { TurnText } from '../turn-text.js';
 import { CodexCommands } from './commands.js';
@@ -716,8 +716,10 @@ class CodexSession implements AgentSession {
       });
 
       return 'consumed';
-    } catch {
-      return 'unconfirmed';
+    } catch (error) {
+      return error instanceof RpcResponseError && error.refused
+        ? 'unread'
+        : 'unconfirmed';
     }
   }
 
