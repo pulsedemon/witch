@@ -11,7 +11,7 @@ export const pullRequestSchema = z.object({
   base: z.string(),
   /** an empty rollup starts as none; the watch keeps it pending while checks are expected. */
   checks: z.enum(['passing', 'failing', 'pending', 'none']).optional(),
-  /** the checks that make it failing, with their details pages. */
+  /** failed checks eligible for automatic repair. */
   failed: z
     .array(z.object({ name: z.string(), url: z.string().optional() }))
     .optional(),
@@ -21,7 +21,9 @@ export const pullRequestSchema = z.object({
   mergedAt: z.string().optional(),
 });
 
-export type PullRequest = z.infer<typeof pullRequestSchema>;
+export type PullRequest = z.infer<typeof pullRequestSchema> & {
+  staleChecks?: string[];
+};
 
 /** the fields `gh pr view` and GitHub's GraphQL API name a pull request with. */
 export const gitHubPullRequestFields = z.object({
@@ -76,6 +78,7 @@ const pullRequestView = gitHubPullRequestFields.extend({
           detailsUrl: z.string().nullish(),
           status: z.string(),
           conclusion: z.string().nullish(),
+          completedAt: z.string().nullish(),
         }),
         z.object({
           __typename: z.literal('StatusContext'),
@@ -97,42 +100,59 @@ export function parsePullRequest(json: string): PullRequest {
   if (state !== 'OPEN')
     return mergedAt ? { ...pullRequest, mergedAt } : pullRequest;
 
-  // GitHub's rollup holds each check's latest run, so a rerun in progress hides its earlier failure
   const checks = statusCheckRollup ?? [];
+  const failed: NonNullable<PullRequest['failed']> = [];
+  const staleChecks: string[] = [];
+  let missingConclusion = false;
+  let pending = false;
 
-  const named = (name: string, url: string | null | undefined) => [
-    { name, ...(url ? { url } : {}) },
-  ];
+  const fail = (name: string, url: string | null | undefined) =>
+    failed.push({ name, ...(url ? { url } : {}) });
 
-  const failed = checks.flatMap((entry) =>
-    entry.__typename === 'CheckRun'
-      ? entry.status === 'COMPLETED' &&
-        !['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(entry.conclusion ?? '')
-        ? named(entry.name, entry.detailsUrl)
-        : []
-      : ['FAILURE', 'ERROR'].includes(entry.state)
-        ? named(entry.context, entry.targetUrl)
-        : [],
-  );
+  for (const check of checks) {
+    if (check.__typename === 'StatusContext') {
+      if (['FAILURE', 'ERROR'].includes(check.state))
+        fail(check.context, check.targetUrl);
+      else if (['PENDING', 'EXPECTED'].includes(check.state)) pending = true;
 
-  const failing = failed.length > 0;
+      continue;
+    }
 
-  const pending = checks.some((check) =>
-    check.__typename === 'CheckRun'
-      ? check.status !== 'COMPLETED'
-      : ['PENDING', 'EXPECTED'].includes(check.state),
-  );
+    if (check.status !== 'COMPLETED') {
+      // gh serializes an unset completion time as Go's zero time.
+      if (
+        !check.conclusion &&
+        (!check.completedAt || check.completedAt === '0001-01-01T00:00:00Z')
+      ) {
+        pending = true;
+
+        continue;
+      }
+
+      staleChecks.push(check.name);
+    }
+
+    if (!check.conclusion) {
+      missingConclusion = true;
+
+      continue;
+    }
+
+    if (!['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(check.conclusion))
+      fail(check.name, check.detailsUrl);
+  }
 
   return {
     ...pullRequest,
     checks: !checks.length
       ? 'none'
-      : failing
+      : failed.length || missingConclusion
         ? 'failing'
         : pending
           ? 'pending'
           : 'passing',
-    ...(failing ? { failed } : {}),
+    ...(failed.length ? { failed } : {}),
+    ...(staleChecks.length ? { staleChecks } : {}),
     mergeable,
   };
 }

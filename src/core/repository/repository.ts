@@ -50,6 +50,26 @@ export interface Conflict {
   baseTip?: string;
 }
 
+/** a cached conflict or an inconclusive branch read keeps the followed PR out of view. */
+export function pullRequestForStatus(
+  repository?: Repository,
+  project?: string,
+): PullRequest | undefined {
+  if (!repository) return;
+
+  if (repository.pullRequest)
+    return project === undefined || repository.pullRequestProject === project
+      ? repository.pullRequest
+      : undefined;
+
+  if (
+    repository.pullRequestAbsent &&
+    !repository.conflict &&
+    (project === undefined || repository.followedProject === project)
+  )
+    return repository.followed?.[0];
+}
+
 /**
  * avoid optional locks that contend with the user's Git commands. fsmonitor stays off: a repository's
  * configured command would run, and the builtin daemon's cookie files would wake the watch on every read.

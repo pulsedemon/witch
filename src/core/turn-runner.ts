@@ -470,6 +470,7 @@ export class TurnRunner {
           conflict: repair && !repair.failed ? undefined : this.host.conflict(),
           usage: this.usage.context(this.host.snapshot().agents),
           reviewWatch: this.feedback.context(),
+          pullRequest: this.coordination?.observedPullRequest(scope.project),
         });
 
       let input = await context();

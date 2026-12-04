@@ -1,5 +1,6 @@
 import { basename } from 'node:path';
 import stringWidth from 'string-width';
+import wrapAnsi from 'wrap-ansi';
 import type {
   AccountReading,
   Funding,
@@ -7,7 +8,11 @@ import type {
   Usage,
 } from '../../agents/types.js';
 import { current, fundingText, untilReset } from '../../core/runtime/usage.js';
-import type { Repository } from '../../core/repository/repository.js';
+import {
+  pullRequestForStatus,
+  type Repository,
+} from '../../core/repository/repository.js';
+import type { PullRequest } from '../../core/repository/pull-requests.js';
 import { hyperlink, linkify, oneLine, plain } from '../links.js';
 import { colors, piped } from '../theme.js';
 import { wrapLines } from '../wrap.js';
@@ -34,6 +39,7 @@ export interface Status {
 }
 
 const white = colors.whiteBright;
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 
 export const tokenCount = new Intl.NumberFormat('en', {
   notation: 'compact',
@@ -167,19 +173,13 @@ function git(repository: Repository): string {
   ].join(' ');
 }
 
-/**
- * a conflict outlasts a failed read of its pull request, which shows it without checks. a branch read as having no
- * pull request shows the one followed for the branch the checkout left most recently.
- */
-function pullRequest({
-  pullRequest: own,
-  pullRequestAbsent,
-  conflict,
-  followed,
-}: Repository): string | undefined {
-  const request =
-    own ?? (pullRequestAbsent && !conflict ? followed?.[0] : undefined);
-
+/** a conflict outlasts a failed read of its pull request, which shows it without checks. */
+function pullRequest(
+  request: PullRequest | undefined,
+  conflict: Repository['conflict'],
+  names: string | undefined,
+  width: number,
+): string | undefined {
   const shown = request ?? conflict?.pullRequest;
 
   if (!shown) return;
@@ -190,21 +190,38 @@ function pullRequest({
 
   if (shown.state === 'CLOSED') return `${link} CLOSED`;
 
-  return [
-    link,
-    ...(request
-      ? [
-          request.checks === 'passing'
-            ? colors.green('✓')
-            : request.checks === 'failing'
-              ? colors.red('✗')
-              : request.checks === 'none'
-                ? colors.dim('NO CHECKS')
-                : colors.yellow('…'),
-        ]
-      : []),
-    ...(conflict ? [colors.red('CONFLICT')] : []),
-  ].join(' ');
+  const mark = !request
+    ? ''
+    : request.checks === 'passing'
+      ? colors.green('✓')
+      : request.checks === 'failing'
+        ? colors.red('✗')
+        : request.checks === 'none'
+          ? colors.dim('NO CHECKS')
+          : colors.yellow('…');
+
+  const conflictMark = conflict ? colors.red('CONFLICT') : '';
+  const identity = [link, mark, conflictMark].filter(Boolean).join(' ');
+
+  if (!names) return identity;
+
+  const prefix = identity + ' ' + colors.yellow('stale status: ');
+  const compact = mark + ' ' + colors.yellow('stale: ');
+  const first = graphemes.segment(names).containing(0)!.segment;
+  const nameWidth = Math.min(stringWidth(names), stringWidth(first) + 1);
+
+  const label =
+    [prefix, compact, mark + ' !', '!'].find(
+      (text) => stringWidth(text) + nameWidth <= width,
+    ) ?? '';
+
+  const result = label + colors.yellow(names);
+
+  if (label === prefix) return result;
+
+  const withLink = [result, link, conflictMark].filter(Boolean).join(' ');
+
+  return stringWidth(withLink) <= width ? withLink : result;
 }
 
 /** limited footers keep the live balance and spending denial ahead of other account details. */
@@ -250,17 +267,27 @@ export function statusLines(
   const full = first(true);
   const compact = stringWidth(full) > width ? first(false) : full;
   const funded = hasFunding(status);
-  const request = repository && pullRequest(repository);
+  const selected = pullRequestForStatus(repository);
+
+  const names =
+    selected?.state === 'OPEN'
+      ? selected.staleChecks?.map((name) => oneLine(name).trim()).join(', ')
+      : undefined;
+
+  const request = pullRequest(selected, repository?.conflict, names, width);
+
+  const checkout = [
+    `${white('CTX')} ${context}%${capacity} ${bar(context)}`,
+    white(hyperlink(oneLine(basename(status.cwd)), status.cwd, status.cwd)),
+    ...(repository ? [white(git(repository))] : []),
+  ];
+
+  const edits = `${usage.lines?.added ?? 0}+/${usage.lines?.removed ?? 0}-`;
+  const details = piped([...checkout, ...(request ? [white(request)] : [])]);
 
   const lines: [string, string, ...string[]] = [
     compact,
-    piped([
-      `${white('CTX')} ${context}%${capacity} ${bar(context)}`,
-      white(hyperlink(oneLine(basename(status.cwd)), status.cwd, status.cwd)),
-      ...(repository ? [white(git(repository))] : []),
-      ...(request ? [white(request)] : []),
-      `${usage.lines?.added ?? 0}+/${usage.lines?.removed ?? 0}-`,
-    ]),
+    piped([details, edits]),
   ];
 
   if (funded) lines.splice(0, 1, ...wrapLines(compact, width, true));
@@ -284,6 +311,23 @@ export function statusLines(
     if (fallback.length < maxRows) fallback.unshift(piped([model, ...effort]));
 
     return fallback;
+  }
+
+  if (request && names && stringWidth(details) >= width) {
+    // hard-wrap long names so the first row can show a prefix.
+    const rows = wrapAnsi(white(request), width, {
+      hard: true,
+      wordWrap: false,
+    }).split('\n');
+
+    const visible = rows.slice(0, Math.max(1, maxRows - lines.length + 1));
+    const last = visible.length - 1;
+
+    if (visible.length < rows.length) visible[last] += '…';
+    else if (stringWidth(visible[last]!) < width - 1)
+      visible[last] = piped([visible[last]!, ...checkout, edits]);
+
+    lines.splice(-1, 1, ...visible);
   }
 
   return lines;
@@ -337,7 +381,9 @@ function fitFooter(
 }
 
 function minimumStatusRows(status: Status, now: number, width: number) {
-  return hasFunding(status) ? statusLines(status, now, width, 2).length : 2;
+  return hasFunding(status)
+    ? statusLines({ ...status, repository: undefined }, now, width, 2).length
+    : 2;
 }
 
 /**

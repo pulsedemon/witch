@@ -8,13 +8,18 @@ import { watchConflicts } from '../../../src/core/repository/pr-repair.js';
 import { conversationRecordSchema } from '../../../src/core/state.js';
 import type { Repository } from '../../../src/core/repository/repository.js';
 import type { PullRequest } from '../../../src/core/repository/pull-requests.js';
+import { parsePullRequest } from '../../../src/core/repository/pull-requests.js';
 import { callControl } from '../../../src/persistence/control.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { reviewSource } from '../../fixtures/github-reviews.js';
 import { unitFixture } from '../../fixtures/coordinator.js';
-import { git } from '../../fixtures/coordination.js';
+import { git, unitCoordinationFixture } from '../../fixtures/coordination.js';
 import { until, within } from '../../fixtures/within.js';
-import { pullRequest as openPullRequest } from '../../fixtures/repository.js';
+import {
+  pullRequest as openPullRequest,
+  repositoryRead,
+  view,
+} from '../../fixtures/repository.js';
 import { head, repairPrefix, setup } from '../../fixtures/pr-repair.js';
 
 test("every turn carries the branch's pull request conflict until it clears", async () => {
@@ -707,6 +712,157 @@ const failing = (
 
 const checkRepairs = (s: Awaited<ReturnType<typeof setup>>) =>
   s.x.a.inputs.filter(({ prompt }) => prompt.startsWith(checkPrefix));
+
+test.for(['IN_PROGRESS', 'COMPLETED'])(
+  'a timestamp alone leaves the repair available for a later %s failure on the same head',
+  async (status, t) => {
+    const s = await setup(t);
+    const pr = s.pullRequest();
+
+    const observe = (conclusion: string, status = 'IN_PROGRESS') =>
+      s.observe(
+        s.read(
+          parsePullRequest(
+            view({
+              state: 'OPEN',
+              number: pr.number,
+              url: pr.url,
+              headRefOid: pr.commit,
+              statusCheckRollup: [
+                {
+                  __typename: 'CheckRun',
+                  name: 'verify',
+                  detailsUrl: job(1),
+                  status,
+                  completedAt: '2026-12-03T20:43:15Z',
+                  conclusion,
+                },
+              ],
+            }),
+          ),
+        ),
+      );
+
+    observe('');
+    assert.equal(s.c.repair.ready(), false);
+    await s.c.send('check the run');
+    assert.deepEqual((await s.record()).checkRepairs ?? [], []);
+    observe('', status);
+    assert.equal(s.c.repair.ready(), false);
+    await s.c.send('check the completed run');
+    assert.deepEqual((await s.record()).checkRepairs ?? [], []);
+    observe('FAILURE', status);
+
+    await until(
+      'repair after the failure arrived',
+      () => checkRepairs(s).length === 1,
+    );
+
+    assert.ok(checkRepairs(s)[0]!.prompt.includes(`verify (${job(1)})`));
+  },
+);
+
+test('ordinary turns warn about the visible stale check only for its observed project', async (t) => {
+  const f = await unitCoordinationFixture(t.onTestFinished);
+  const x = await f.start('A');
+
+  const project = (
+    await f.memory.scopePaths(x.coordinator.snapshot.conversation!.cwd)
+  ).project;
+
+  const own = openPullRequest({ staleChecks: ['verify'] });
+
+  const followed = openPullRequest({
+    url: 'https://github.com/o/r/pull/8',
+    number: 8,
+    branch: 'feat/y',
+    staleChecks: ['build'],
+  });
+
+  const read = async (fields: Partial<Repository>) => {
+    x.coordination.updateRepository(repositoryRead(fields));
+    await x.coordinator.send('check status');
+
+    return x.a.inputs
+      .at(-1)!
+      .context?.split('\n')
+      .find((line) => line.includes('gh pr checks --watch'));
+  };
+
+  const left = { followed: [followed], followedProject: project };
+
+  const current = await read({
+    ...left,
+    pullRequest: own,
+    pullRequestProject: project,
+  });
+
+  assert.ok(current);
+  assert.ok(current.includes(own.url) && current.includes('"verify"'));
+  assert.match(current, /Inspect individual checks/);
+
+  assert.equal(
+    await read({
+      ...left,
+      pullRequest: openPullRequest(),
+      pullRequestProject: project,
+    }),
+    undefined,
+  );
+
+  assert.equal(
+    await read({ ...left, pullRequest: own, pullRequestProject: 'previous' }),
+    undefined,
+  );
+
+  const withoutOwn = {
+    ...left,
+    pullRequestAbsent: true as const,
+    branch: 'main',
+  };
+
+  const advisory = await read(withoutOwn);
+  assert.ok(advisory);
+  assert.ok(advisory.includes(followed.url) && advisory.includes('"build"'));
+  assert.match(advisory, /Avoid waiting on gh pr checks --watch/);
+
+  assert.equal(
+    await read({ ...withoutOwn, followedProject: 'previous' }),
+    undefined,
+  );
+
+  const session = x.a.sessions.at(-1)!.session;
+  let restore: (() => Promise<string | undefined>) | undefined;
+
+  session.restoreCompactionContext = (reader) => {
+    restore = reader;
+
+    return () => {
+      restore = undefined;
+    };
+  };
+
+  const gate = new TurnGate();
+  x.a.gate = gate;
+  const sending = x.coordinator.send('continue');
+
+  try {
+    await within(gate.entered, 5000, 'active turn');
+    x.coordination.updateRepository(repositoryRead(withoutOwn));
+    assert.ok(restore);
+    const restored = await restore();
+    assert.ok(restored?.includes(followed.url) && restored.includes('"build"'));
+    x.coordination.updateRepository(undefined);
+
+    assert.doesNotMatch(
+      (await restore()) ?? '',
+      /Avoid waiting on gh pr checks --watch/,
+    );
+  } finally {
+    gate.open();
+    await sending;
+  }
+});
 
 test('failed checks on the claimed pull request start one repair turn per head and check, and pending or passing checks start none', async (t) => {
   const s = await setup(t);

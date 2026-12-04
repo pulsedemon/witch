@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
+import { createElement } from 'react';
 import stripAnsi from 'strip-ansi';
 import stringWidth from 'string-width';
 import type { Limit } from '../../../src/agents/types.js';
@@ -7,7 +8,10 @@ import {
   statusFooter,
   statusLines,
 } from '../../../src/ui/status/status-rows.js';
-import { repositoryRead } from '../../fixtures/repository.js';
+import { StatusLine } from '../../../src/ui/status/StatusLine.js';
+import { pullRequest, repositoryRead } from '../../fixtures/repository.js';
+import { show } from '../../fixtures/ui.js';
+import { until } from '../../fixtures/within.js';
 
 const now = Date.parse('2026-10-13T12:00:00Z');
 
@@ -394,6 +398,112 @@ test('a merged pull request says so in magenta, a closed one plainly, checks get
       '| PR#3 CONFLICT |',
     ),
   );
+});
+
+test('a crowded footer keeps the stale check name visible beside its result and wraps within its row budget', async () => {
+  const name = 'verify-' + 'x'.repeat(80);
+
+  const status = {
+    cwd: '/work/witch',
+    usage: { context: 12, contextWindow: 200_000 },
+    repository: repositoryRead({
+      branch: 'fix/stale-check-status',
+      pullRequest: pullRequest({ checks: 'failing', staleChecks: [name] }),
+    }),
+  };
+
+  const render = async (rows: number, width = 80) => {
+    const lines = statusLines(status, now, width - 2, rows);
+    const ui = show(createElement(StatusLine, { lines }), width);
+
+    try {
+      await until('PR rendered', () => ui.text().trim().length > 0);
+
+      return ui.text().trim();
+    } finally {
+      ui.unmount();
+    }
+  };
+
+  const wrapped = await render(4);
+  assert.match(wrapped, /PR#7 ✗ stale status:/);
+  assert.match(wrapped, /CTX 12%/);
+  assert.ok(wrapped.replace(/\s/g, '').includes(name), wrapped);
+  const limited = await render(2);
+  assert.equal(limited.split('\n').length, 2);
+  assert.match(limited, /PR#7 ✗ stale status: verify-x+…$/);
+  assert.match(await render(2, 22), /stale: verify-x+…$/);
+
+  status.repository.pullRequest = pullRequest({
+    checks: 'failing',
+    staleChecks: ['検証'.repeat(20)],
+  });
+
+  assert.match(await render(2, 25), /stale: 検証.*…$/);
+
+  const conflict = pullRequest({
+    mergeable: 'CONFLICTING',
+    staleChecks: ['verify'],
+  });
+
+  status.repository = repositoryRead({
+    pullRequest: conflict,
+    conflict: { pullRequest: conflict },
+  });
+
+  assert.match(await render(2, 22), /✓ stale: verify/);
+  assert.match(await render(2, 17), /✓ stale: verify$/);
+  assert.match(await render(2, 12), /✓ !verify/);
+
+  status.repository = repositoryRead({
+    pullRequestAbsent: true,
+    branch: 'main',
+    followed: [pullRequest({ staleChecks: ['  ᄀ가\njob', 'lint'] })],
+  });
+
+  assert.match(await render(4), /stale status: ᄀ가 job, lint/);
+  assert.match(await render(2, 26), /stale: ᄀ가/);
+
+  status.repository = repositoryRead({
+    pullRequest: pullRequest({ checks: 'failing' }),
+  });
+
+  const clean = await render(2);
+  assert.match(clean, /PR#7 ✗/);
+  assert.doesNotMatch(clean, /stale status/);
+});
+
+test('wrapped funding and errors leave the remaining footer row for a stale check', () => {
+  const { lines, errors } = statusFooter(
+    {
+      cwd: '/work',
+      model: 'a long model name',
+      usage: {},
+      account: {
+        limits: [],
+        funding: {
+          kind: 'extra-usage',
+          enabled: true,
+          used: 651,
+          limit: 10000,
+          currency: 'USD',
+          decimalPlaces: 2,
+          observedAt: now,
+        },
+      },
+      repository: repositoryRead({
+        pullRequest: pullRequest({
+          staleChecks: ['verify-' + 'x'.repeat(100)],
+        }),
+      }),
+    },
+    now,
+    { width: 30, height: 16, bodyRows: 10, error: 'offline' },
+  );
+
+  assert.deepEqual(errors, ['offline']);
+  assert.equal(lines.length, 4);
+  assert.match(stripAnsi(lines.at(-1)!), /verify-x.*…$/);
 });
 
 test('a followed pull request shows only once the branch is read as having none of its own', () => {
