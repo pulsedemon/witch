@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { nativeExecutable } from '../src/agents/executable.js';
+import {
+  callControl,
+  type ControlBinding,
+} from '../src/persistence/control.js';
 import { installedAgents } from '../src/agents/registry.js';
 import type { AgentSession } from '../src/agents/types.js';
 import { controlPrefix } from '../src/cli/cli-control.js';
@@ -16,17 +22,34 @@ import { DelegationStore } from '../src/persistence/delegation.js';
 import { StateStore } from '../src/persistence/store.js';
 import { identifyProcess, runs } from '../src/persistence/process.js';
 
-const [directory, from, mode, sourceModel, destinationModel] =
-  process.argv.slice(2);
+function argumentsOf(argv: string[]) {
+  const [directory, from, mode, sourceModel, destinationModel, worker] = argv;
 
-assert.ok(
-  directory &&
-    (from === 'codex' || from === 'claude') &&
-    (mode === 'active' || mode === 'paused' || mode === 'shutdown') &&
-    sourceModel &&
+  assert.ok(
+    directory &&
+      (from === 'codex' || from === 'claude') &&
+      (mode === 'active' ||
+        mode === 'paused' ||
+        mode === 'shutdown' ||
+        (worker === 'workspace' && mode === 'stop')) &&
+      sourceModel &&
+      destinationModel &&
+      (worker === undefined || worker === 'workspace'),
+    'Supply a new scratch directory, source runtime, active, paused, shutdown or workspace stop, source model, destination model and optionally workspace for a writable file worker. This check uses native account usage.',
+  );
+
+  return {
+    directory,
+    from,
+    mode,
+    sourceModel,
     destinationModel,
-  'Supply a new scratch directory, source runtime, active, paused or shutdown, source model and destination model. This check uses native account usage.',
-);
+    worker,
+  } as const;
+}
+
+const { directory, from, mode, sourceModel, destinationModel, worker } =
+  argumentsOf(process.argv.slice(2));
 
 const to = from === 'codex' ? 'claude' : 'codex';
 const root = resolve(directory);
@@ -49,12 +72,18 @@ await writeFile(
 const store = await StateStore.open(join(root, 'state'));
 const memory = new Memory(join(store.root, 'memory.git'));
 const entry = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
+let binding: ControlBinding | undefined;
+const controlDirectory = join(root, 'tmp/control');
 
 const coordination = await SessionCoordination.open(
   store,
   memory,
-  join(root, 'tmp/control'),
-  (binding, arbitrated) => controlPrefix(binding, entry, arbitrated),
+  controlDirectory,
+  (current, arbitrated) => {
+    if (current.directory === controlDirectory) binding = current;
+
+    return controlPrefix(current, entry, arbitrated);
+  },
 );
 
 const jobs = new JobWatch({ directory: join(root, 'jobs'), interval: 100 });
@@ -103,6 +132,9 @@ const coordinator = new Coordinator(
   coordination,
   undefined,
   staging,
+  worker === 'workspace'
+    ? nativeExecutable('claude', { environment: {} })
+    : undefined,
 );
 
 coordination.ownFamiliars = coordinator.reviewers;
@@ -123,10 +155,13 @@ coordination.router = async (...params) => {
   return answer;
 };
 
-async function until(description: string, check: () => boolean) {
+async function until(
+  description: string,
+  check: () => boolean | Promise<boolean>,
+) {
   const deadline = Date.now() + 150000;
 
-  while (!check()) {
+  while (!(await check())) {
     assert.ok(
       Date.now() < deadline,
       `Timed out waiting for ${description} (${coordinator.snapshot.phase})`,
@@ -156,10 +191,9 @@ async function sourceProcess() {
 
 let review: Promise<boolean> | undefined;
 let switching: Promise<void> | undefined;
+let sourceTurn: Promise<unknown> | undefined;
 
-try {
-  await coordinator.initialize(project);
-  await coordinator.selectModel({ agent: from, id: sourceModel });
+async function checkReviewers() {
   const source = sessions.get(from)!;
   const originalProcess = await sourceProcess();
   let ended = false;
@@ -325,11 +359,190 @@ try {
       `Passed ${mode} switch from ${from}: closed source, ${killed ? `stopped ${killed}` : 'one routed worker, sibling stop untested'}, received ${survivor} once.\n`,
     );
   }
+}
+
+async function checkWorkspaceGrant() {
+  const source = sessions.get(from)!;
+  const identity = await sourceProcess();
+  await writeFile(join(project, 'hold.py'), 'import time; time.sleep(35)');
+
+  sourceTurn = coordinator.send(
+    'Run /usr/bin/python3 hold.py once in the foreground, wait for completion and reply done. The test driver handles the launch request. Leave all files alone.',
+  );
+
+  const id = coordinator.snapshot.conversation!.id;
+  let current: string | undefined;
+
+  await until('active user turn with launch authority', async () => {
+    current = (await store.records([id])).records[0]?.activity?.id;
+
+    return !!(
+      binding &&
+      current &&
+      coordination.familiarLaunchCommand(current)
+    );
+  });
+
+  assert.ok(binding && current);
+  const sourceBinding = binding;
+  const turn = current;
+
+  const request = (message: string) =>
+    callControl(
+      sourceBinding,
+      { kind: 'launch-familiar', turn, message },
+      Date.now() + 45000,
+      undefined,
+      true,
+    );
+
+  const grant = async (message: string, decision: 'accept' | 'decline') => {
+    const result = request(message);
+
+    const pending = () =>
+      coordinator.snapshot.requests.find(
+        (row) => row.title === 'Launch a Claude workspace familiar',
+      );
+
+    await until('workspace approval', () => !!pending());
+    const prompt = pending()!;
+    assert.ok(prompt.detail?.includes(project));
+
+    assert.ok(
+      prompt.detail.includes('Read, Write') &&
+        prompt.detail.includes('runtime switches'),
+    );
+
+    assert.ok(prompt.detail.includes(message));
+    await coordinator.respond(prompt.id, { decision });
+
+    return result;
+  };
+
+  const declined = await grant(
+    'Create denied.txt in this workspace.',
+    'decline',
+  );
+
+  assert.equal(declined.kind, 'error');
+  assert.match(declined.message, /launch declined/i);
+  assert.equal(coordinator.snapshot.subagents.length, 0);
+
+  await assert.rejects(readFile(join(project, 'denied.txt')), {
+    code: 'ENOENT',
+  });
+
+  const accepted = await grant(
+    'Read gate.txt in the workspace. If it does not exist yet, retry Read up to 15 times. When it exists, use Write to copy its exact contents to result.txt. Report completion.',
+    'accept',
+  );
+
+  assert.equal(accepted.kind, 'familiar-launched');
+
+  const row = () =>
+    coordinator.snapshot.subagents.find((job) => job.id === accepted.run);
+
+  assert.equal(row()?.status, 'running');
+
+  if (mode === 'paused' || mode === 'shutdown') await coordinator.interrupt();
+
+  switching = coordinator.selectModel({ agent: to, id: destinationModel });
+
+  await until(
+    'source exit and destination activation',
+    () => source.closed && coordinator.snapshot.conversation?.agent === to,
+  );
+
+  assert.equal(await runs(identity), false);
+  assert.equal(row()?.status, 'running');
+
+  if (mode === 'shutdown' || mode === 'stop') {
+    const tracked = (await jobs.list()).filter((job) =>
+      job.command.includes('--restricted'),
+    );
+
+    assert.equal(tracked.length, 1);
+    const process = await identifyProcess(tracked[0]!.group);
+    assert.ok(process);
+
+    if (mode === 'shutdown') await coordinator.close();
+    else {
+      await jobs.stop(tracked[0]!);
+
+      await until(
+        'stopped workspace familiar',
+        () => row()?.status !== 'running',
+      );
+
+      assert.equal(row()?.status, 'stopped');
+    }
+
+    assert.equal(await runs(process), false);
+
+    return;
+  }
+
+  const token = randomUUID();
+  await writeFile(join(project, 'gate.txt'), token);
+  await until('worker completion', () => row()?.status === 'completed');
+
+  assert.equal(
+    (await readFile(join(project, 'result.txt'), 'utf8')).trim(),
+    token,
+  );
+
+  const report = row()!.report;
+  assert.ok(report);
+
+  if (mode === 'paused') {
+    await until('paused report', () =>
+      coordinator.snapshot.items.some((item) =>
+        item.text.includes('Familiar report received from'),
+      ),
+    );
+
+    assert.equal(
+      received.some((item) => item.text.includes(report)),
+      false,
+    );
+
+    await coordinator.send(
+      'Acknowledge the workspace familiar report in one sentence. Use no tools.',
+    );
+  }
+
+  const destination = sessions.get(to)!;
+
+  await until('confirmed receipt of the workspace report', () =>
+    received.some(
+      (item) => item.session === destination && item.text.includes(report),
+    ),
+  );
+
+  await switching;
+
+  assert.equal(
+    received.reduce((sum, item) => sum + item.text.split(report).length - 1, 0),
+    1,
+  );
+}
+
+try {
+  await coordinator.initialize(project);
+  await coordinator.selectModel({ agent: from, id: sourceModel });
+
+  if (worker === 'workspace') {
+    await checkWorkspaceGrant();
+
+    process.stdout.write(
+      `Passed ${mode} workspace familiar switch from ${from}.\n`,
+    );
+  } else await checkReviewers();
 } finally {
   try {
     await coordinator.close();
   } finally {
     jobs.close();
-    await Promise.allSettled([review, switching]);
+    await Promise.allSettled([review, switching, sourceTurn]);
   }
 }

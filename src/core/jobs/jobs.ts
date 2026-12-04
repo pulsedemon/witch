@@ -235,6 +235,10 @@ export class JobWatch {
   private groups: ReadonlyMap<number, number> = new Map();
   /** the groups handed to `track` or reported by shells that no read has yet found empty. */
   private readonly handed = new Set<number>();
+  private readonly stopListeners = new Map<
+    number,
+    (signal: NodeJS.Signals) => void
+  >();
   private generation = 0;
   /** ordinary owned processes and their groups, including peers in temporarily withheld groups. */
   private members: Map<string, number>;
@@ -341,9 +345,21 @@ export class JobWatch {
   }
 
   /** tracks a group Witch started itself from the next read, even once its leader has exited. */
-  track(group: number): void {
+  track(
+    group: number,
+    onStop?: (signal: NodeJS.Signals) => void,
+  ): (() => void) | void {
     this.handed.add(group);
     this.paused = false;
+
+    if (!onStop) return;
+
+    this.stopListeners.set(group, onStop);
+
+    return () => {
+      if (this.stopListeners.get(group) === onStop)
+        this.stopListeners.delete(group);
+    };
   }
 
   /** whether a turn, familiar or brew is running, any of which can start a job. */
@@ -412,6 +428,8 @@ export class JobWatch {
 
         throw error;
       }
+
+      this.stopListeners.get(job.group)?.(signal);
 
       for (const end = Date.now() + wait; Date.now() < end;) {
         await delay(100);

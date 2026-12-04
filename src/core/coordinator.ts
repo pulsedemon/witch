@@ -14,11 +14,7 @@ import { realpath } from 'node:fs/promises';
 import type { AgentRegistration } from '../agents/registry.js';
 import { aborted, errorMessage, failureOf } from '../errors.js';
 import { NativeStop, stopDeadline } from '../agents/shutdown.js';
-import type {
-  AgentEvent,
-  AgentStopOptions,
-  UserResponse,
-} from '../agents/types.js';
+import type { AgentStopOptions, UserResponse } from '../agents/types.js';
 import { noticeText, type Memory, type MemoryScope } from '../memory/memory.js';
 import { indexNote } from '../memory/names.js';
 import type { Workspace } from '../memory/workspace.js';
@@ -27,7 +23,7 @@ import type {
   ListedConversation,
   StateStore,
 } from '../persistence/store.js';
-import { updateBackgroundActivity } from './background-activity.js';
+import { ConversationOutput } from './conversation-output.js';
 import { startupMoves } from './repository/move-repair.js';
 import { launchRecord, recoverConversations } from './startup-recovery.js';
 import { editInVSCode } from './editor.js';
@@ -55,6 +51,7 @@ import {
 } from './activity.js';
 import { FileReviews } from './review/review-run.js';
 import { Reviewers } from './review/reviewers.js';
+import { FamiliarLaunches } from './familiar-launches.js';
 import { ModelCatalog, type ModelSelection } from './runtime/models.js';
 import { AccountUsage } from './runtime/usage.js';
 import type { Conflict } from './repository/repository.js';
@@ -62,11 +59,9 @@ import type { PullRequest } from './repository/pull-requests.js';
 import { watchEventNotices } from './coordination/conversation-events.js';
 import { ConversationPauses } from './coordination/conversation-pauses.js';
 import {
-  applyDisplayUpdate,
   createConversation,
   type Conversation,
   type ConversationRecord,
-  type DisplayUpdate,
   type Phase,
 } from './state.js';
 
@@ -137,11 +132,22 @@ export class Coordinator {
   private readonly delivery: PromptDelivery;
   private readonly attachments: Attachments;
   readonly accountUsage: AccountUsage;
-  /** the familiars Witch launches itself, which the familiar mailbox consults before the live session. */
+  private readonly output = new ConversationOutput({
+    snapshot: () => this.snapshot,
+    record: () => this.record,
+    publish: (update) => this.publish(update),
+    persist: (update) => this.persist(this.files!.append(update)),
+    exhausted: (...args) => this.accountUsage.exhausted(...args),
+    backgroundChanged: () => {
+      if (this.runtimes.backgroundPending) this.delivery.drainAfter();
+    },
+  });
+  readonly notice = this.output.notice;
   readonly reviewers = new Reviewers(
-    (event) => this.background(event),
+    (event) => this.output.background(event),
     (group) => this.jobs?.track(group),
   );
+  private readonly familiarLaunches?: FamiliarLaunches;
   private readonly pauses = new ConversationPauses({
     conversation: () => this.record?.id,
     coordination: () => this.coordination,
@@ -203,6 +209,7 @@ export class Coordinator {
     cancelled: () => this.cancelled,
     closed: () => this.closed,
     session: () => this.link.session,
+    pendingReports: () => this.turns.pendingFamiliarReports,
     retainReviewers: () => this.reviewers.retain(this.current().id),
     subscribe: this.subscribe,
     send: (prompt, kind, images) =>
@@ -212,7 +219,7 @@ export class Coordinator {
     disconnect: () => this.link.disconnect({ keepQuestions: true }),
     save: () => this.save(),
     publish: (update) => this.publish(update),
-    notice: (text) => this.notice(text),
+    notice: this.notice,
     operate: (operation) => this.operate('switching', operation),
     failed: (failed) => this.fail(failed),
     prepareBackground: () => this.operate('switching', async () => {}),
@@ -246,7 +253,7 @@ export class Coordinator {
       this.delivery.drainAfter();
     },
     failed: () => this.fail(true),
-    notice: (text) => this.notice(text),
+    notice: this.notice,
     report: (error) => this.report(error),
     subscribe: this.subscribe,
     exhaustion: () => this.runtimes.backgroundSettled,
@@ -265,8 +272,49 @@ export class Coordinator {
     changes?: WorkTreeChanges,
     /** where `/review` and image conversion stage files; app startup passes one outside agent scratch, and omitting it means `tmpdir()`. */
     private readonly staging = tmpdir(),
+    workspaceFamiliarExecutable?: string,
   ) {
     this.attachments = new Attachments(staging);
+
+    if (coordination && workspaceFamiliarExecutable) {
+      const launches = new FamiliarLaunches(
+        workspaceFamiliarExecutable,
+        (event) => {
+          if (this.files?.closed === false) this.output.launchEvent(event);
+        },
+        (group, stopped) => this.jobs?.track(group, stopped),
+        (error) => this.notice(errorMessage(error), { warning: true }),
+      );
+
+      this.familiarLaunches = launches;
+
+      coordination.familiarLaunch.launch = (
+        conversation,
+        message,
+        authority,
+      ) => {
+        const record = this.current();
+
+        if (record !== conversation || this.closed)
+          throw new Error(
+            'The familiar launch conversation is no longer open.',
+          );
+
+        return launches.request(
+          record.cwd,
+          message,
+          authority,
+          (name, report, signal) =>
+            this.delivery.familiarReport(
+              record,
+              name,
+              report,
+              signal,
+              'Familiar report',
+            ),
+        );
+      };
+    }
 
     this.catalog = new ModelCatalog(agents, (error) =>
       this.notice(errorMessage(error), { save: false }),
@@ -296,9 +344,9 @@ export class Coordinator {
         turnOpen: () => this.turns.turnOpen,
         unlistedRunStarted: (conversation) => this.runs.forget(conversation),
         publish: (update) => this.publish(update),
-        display: (update) => this.display(update),
+        display: (update) => this.output.display(update),
         notice: (text, options) => this.notice(text, options),
-        background: (event, cwd) => this.background(event, cwd),
+        background: (event, cwd) => this.output.background(event, cwd),
         save: () => this.save(),
         persist: (operation) => this.persist(operation),
         retain: (id, context) => this.turns.retain(id, context),
@@ -306,7 +354,8 @@ export class Coordinator {
       },
       this.catalog,
       this.accountUsage,
-      this.reviewers,
+      (id) =>
+        this.reviewers.owns(id) || this.familiarLaunches?.owns(id) === true,
       coordination,
       jobs,
       changes,
@@ -323,8 +372,8 @@ export class Coordinator {
         deliveryHeld: () =>
           this.delivery.deliveryHeld || this.runtimes.backgroundPending,
         publish: (update) => this.publish(update),
-        display: (update) => this.display(update),
-        notice: (text) => this.notice(text),
+        display: (update) => this.output.display(update),
+        notice: this.notice,
         report: (error) => this.report(error),
         save: () => this.save(),
         persist: (operation) => this.persist(operation),
@@ -363,8 +412,8 @@ export class Coordinator {
         publish: (update) => this.publish(update),
         persist: (operation) => this.persist(operation),
         save: () => this.save(),
-        userRow: (text, images) => this.userRow(text, images),
-        notice: (text) => this.notice(text),
+        userRow: (text, images) => this.output.userRow(text, images),
+        notice: this.notice,
         report: (error) => this.report(error),
         operate: (operation) => this.operate('running', operation),
       },
@@ -388,7 +437,7 @@ export class Coordinator {
       coordination,
       () => this.snapshot,
       (notice) => {
-        if (!this.closed) this.display(notice);
+        if (!this.closed) this.output.display(notice);
       },
     );
 
@@ -486,6 +535,8 @@ export class Coordinator {
         items = await files.items();
 
         if ('id' in target) await workspace.repairWorktree();
+
+        await this.familiarLaunches?.close(stopDeadline());
       } catch (error) {
         await files.close().catch(() => {});
 
@@ -630,11 +681,10 @@ export class Coordinator {
       await this.refuseQueued();
       const conversation = this.current();
       await this.fileReviews.close(new NativeStop({}));
-
-      await this.link.clear(
-        await this.memory.scopePaths(conversation.cwd),
-        () => this.turns.forget(conversation.id),
-      );
+      await this.familiarLaunches?.close(stopDeadline());
+      const scope = await this.memory.scopePaths(conversation.cwd);
+      this.reviewers.forget();
+      await this.link.clear(scope, () => this.turns.forget(conversation.id));
     });
   }
 
@@ -710,11 +760,14 @@ export class Coordinator {
       this.catalog.installed(selection.agent);
 
       if (
-        this.link.onlyReviewersWorking() &&
-        (this.fileReviews.preserve() || this.delivery.pausedReview)
+        this.link.onlyOwnedFamiliarsWorking() &&
+        (this.fileReviews.preserve() ||
+          this.delivery.pausedReport ||
+          this.familiarLaunches?.running)
       )
         return this.runtimes.reviewHandoff(selection, {
           stop: () => this.stopCurrent(),
+          reviewing: this.fileReviews.carrying,
           settling: this.task,
           release: this.holdPromptDelivery(),
           ready: () => this.released(selection),
@@ -860,6 +913,12 @@ export class Coordinator {
 
     if (!request) return;
 
+    if (this.familiarLaunches?.respond(id, response.decision)) {
+      if (response.decision === 'cancel') await this.interrupt();
+
+      return;
+    }
+
     const { questions, replyAsPrompt } = request;
 
     if (replyAsPrompt)
@@ -873,7 +932,7 @@ export class Coordinator {
       const text = questionReply(questions, response);
 
       if (replyAsPrompt) await this.send(text);
-      else this.userRow(text);
+      else this.output.userRow(text);
     }
 
     if (response.decision === 'cancel') await this.interrupt();
@@ -951,7 +1010,7 @@ export class Coordinator {
           conversation: this.current(),
           install,
           signal: abort.signal,
-          notice: (text) => this.notice(text),
+          notice: this.notice,
         });
       } finally {
         this.cleanupCancellation = undefined;
@@ -972,10 +1031,16 @@ export class Coordinator {
       staging: this.staging,
       agents: this.snapshot.agents,
       models: () => this.snapshot.models,
-      notice: (text) => this.notice(text),
-      display: (update) => this.display(update),
+      notice: this.notice,
+      display: (update) => this.output.display(update),
       retainedReport: (name, report, signal) =>
-        this.delivery.reviewReport(conversation, name, report, signal),
+        this.delivery.familiarReport(
+          conversation,
+          name,
+          report,
+          signal,
+          'File review',
+        ),
       retain: (text) => this.turns.retain(conversation.id, [text]),
       turn: (prompt) =>
         this.turns.reviewCorrection(prompt, () => this.halted()),
@@ -1038,6 +1103,7 @@ export class Coordinator {
           interrupting,
           quiescing,
           this.fileReviews.close(new NativeStop(stop)),
+          this.familiarLaunches?.close(stop.deadline),
         ]);
       } catch (error) {
         failure = error;
@@ -1111,71 +1177,6 @@ export class Coordinator {
     await this.save();
 
     return begun;
-  }
-
-  private background(
-    event: Extract<AgentEvent, { type: 'subagent' | 'command' }>,
-    cwd = this.current().cwd,
-  ): void {
-    if (event.type === 'subagent') {
-      const { status, exhausted, runtime } = event.subagent;
-
-      if (status === 'failed' && exhausted && runtime)
-        this.accountUsage.exhausted(runtime, cwd, exhausted);
-    }
-
-    const update = updateBackgroundActivity(this.snapshot, event, cwd);
-
-    if (!update) return;
-
-    this.publish(update.state);
-
-    for (const row of update.rows) this.display(row);
-
-    if (this.runtimes.backgroundPending) this.delivery.drainAfter();
-  }
-
-  private display(update: DisplayUpdate, save = true): void {
-    if (update.cast && this.snapshot.items.some(({ id }) => id === update.id))
-      return;
-
-    const stamped = { ...update, at: new Date().toISOString() };
-    this.publish({ items: applyDisplayUpdate(this.snapshot.items, stamped) });
-
-    if (save) this.persist(this.files!.append(stamped));
-  }
-
-  private userRow(text: string, images?: string[]): void {
-    const { cwd } = this.current();
-
-    this.display({
-      id: randomUUID(),
-      kind: 'user',
-      text,
-      cwd,
-      ...(images && { images }),
-    });
-  }
-
-  /** transient notices must not make an unused conversation resumable. */
-  notice(
-    text: string,
-    {
-      cwd = this.record?.cwd ?? process.cwd(),
-      save = true,
-      warning,
-    }: { cwd?: string; save?: boolean; warning?: true } = {},
-  ): void {
-    this.display(
-      {
-        id: randomUUID(),
-        kind: 'notice',
-        text,
-        cwd,
-        ...(warning && { warning }),
-      },
-      save,
-    );
   }
 
   private save(): Promise<void> {

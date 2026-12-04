@@ -29,7 +29,7 @@ import {
   type SelectionScope,
 } from './coordination-state.js';
 import type { Reviewers } from '../review/reviewers.js';
-import { dispatchFamiliar } from './familiar-dispatch.js';
+import { dispatchFamiliar, FamiliarAdmission } from './familiar-dispatch.js';
 import type { router } from '../runtime/router.js';
 import type { Snapshot } from '../snapshot.js';
 import {
@@ -172,6 +172,11 @@ export class SessionCoordination {
   /** answers `--route` outside the serialized claim queue, so background claim work doesn't delay it. */
   router?: ReturnType<typeof router>;
   ownFamiliars?: Pick<Reviewers, 'report' | 'update'>;
+  readonly familiarLaunch = new FamiliarAdmission(
+    (request) => this.admit(request),
+    () => this.live?.(),
+    () => [this.store.root, this.directory],
+  );
   private timer?: ReturnType<typeof setInterval>;
   private operations: Promise<void> = Promise.resolve();
   private refreshing?: {
@@ -350,7 +355,10 @@ export class SessionCoordination {
       (error) => coordination.fail('control', error),
       () => coordination.recover('control'),
       true,
-      (request) => request.version === 2 && request.action.kind === 'peers',
+      (request) =>
+        request.version === 2 &&
+        (request.action.kind === 'peers' ||
+          request.action.kind === 'launch-familiar'),
     );
 
     try {
@@ -404,6 +412,11 @@ export class SessionCoordination {
       control: this.prefix(this.admit().binding, true),
       familiar: this.prefix(this.familiarBinding(), false),
     };
+  }
+
+  familiarLaunchCommand(turn: string): string | undefined {
+    if (this.turn?.turn === turn && this.familiarLaunch.accepting)
+      return `${this.commandPrefixes().control} --launch-familiar ${turn} --message`;
   }
 
   async activate(
@@ -499,6 +512,7 @@ export class SessionCoordination {
 
     if (active) active.accepting = false;
 
+    this.familiarLaunch.revoke();
     await this.operations;
     await this.host.drain();
     await this.familiarHost.drain();
@@ -559,6 +573,7 @@ export class SessionCoordination {
 
   update(snapshot: Snapshot): void {
     this.state = snapshot;
+    this.familiarLaunch.observe(snapshot);
 
     if (snapshot.phase === 'closing') {
       this.ending = true;
@@ -685,8 +700,9 @@ export class SessionCoordination {
     this.writes.queue({ conversation, kind: 'resume', pauses });
   }
 
-  beginTurn(turn: string): void {
+  beginTurn(turn: string, familiarLaunch = false): void {
     const active = this.admit();
+    this.familiarLaunch.begin(familiarLaunch);
 
     this.turn = {
       owner: activationOwner(active),
@@ -708,6 +724,7 @@ export class SessionCoordination {
 
   private revokeTurn(turn?: string): void {
     if (this.turn && (turn === undefined || this.turn.turn === turn)) {
+      this.familiarLaunch.revoke();
       this.cancellations.set(this.turn.turn, this.turn);
       this.turn = undefined;
     }
@@ -1120,6 +1137,14 @@ export class SessionCoordination {
       });
 
     const action = request.action;
+
+    if (action.kind === 'launch-familiar')
+      return this.familiarLaunch.request(
+        request,
+        action,
+        this.turn?.turn,
+        this.router,
+      );
 
     if (
       action.kind === 'preview' ||

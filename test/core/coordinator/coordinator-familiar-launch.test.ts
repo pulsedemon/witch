@@ -1,0 +1,444 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { createElement } from 'react';
+import { test, type TestContext } from 'vitest';
+import { JobWatch } from '../../../src/core/jobs/jobs.js';
+import { callControl } from '../../../src/persistence/control.js';
+import { identifyProcess, runs } from '../../../src/persistence/process.js';
+import { App } from '../../../src/ui/App.js';
+import { TurnGate } from '../../fixtures/agent.js';
+import { orderedCleanup } from '../../fixtures/cleanup.js';
+import { unitCoordinationFixture } from '../../fixtures/coordination.js';
+import { scratch } from '../../fixtures/scratch.js';
+import { show } from '../../fixtures/ui.js';
+import { appears, until, within } from '../../fixtures/within.js';
+
+const receipt = 'Finished the workspace task.';
+
+async function fixture(t: TestContext, enabled = true, workspace = 'A') {
+  const root = await scratch('witch-launch-grant-');
+  const directory = join(root, 'started');
+  const inputs = join(root, 'inputs');
+  const executable = join(root, 'claude.mjs');
+  const release = join(root, 'finish');
+  await Promise.all([mkdir(directory), mkdir(inputs)]);
+
+  await writeFile(
+    executable,
+    String.raw`#!${process.execPath}
+import { access, rename, writeFile } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
+import { join } from 'node:path';
+await writeFile(join(${JSON.stringify(directory)}, String(process.pid)), '');
+let input = '';
+for await (const chunk of process.stdin) input += chunk;
+const { message } = JSON.parse(input.split('\n')[0]);
+const witness = join(${JSON.stringify(inputs)}, String(process.pid) + '.pending');
+await writeFile(witness, JSON.stringify({
+  cwd: process.cwd(), args: process.argv.slice(2), prompt: message.content,
+}));
+await rename(witness, join(${JSON.stringify(inputs)}, String(process.pid)));
+const session_id = 'workspace-session';
+console.log(JSON.stringify({type: 'system', subtype: 'init', session_id, model: 'claude-sonnet',
+  cwd: process.cwd(), tools: message.content === 'invalid preset' ? ['Read'] : ['Read', 'Write'], mcp_servers: [], permissionMode: 'dontAsk',
+}));
+const result = JSON.stringify({type: 'result', subtype: 'success', session_id,
+  is_error: false, permission_denials: [], result: message.content.startsWith('Report:') ? message.content : ${JSON.stringify(receipt)},
+});
+process.on('SIGTERM', () => process.stdout.write(result + '\n', () => process.exit(0)));
+const released = path => access(path).then(() => true, () => false);
+while (!(await released(${JSON.stringify(release)})) && !(await released(${JSON.stringify(release)} + '.' + process.pid))) await delay(20);
+console.log(result);
+`,
+    { mode: 0o700 },
+  );
+
+  const jobs = new JobWatch({ directory: root, interval: 50 });
+  const cleanup = orderedCleanup(t.onTestFinished);
+
+  const { start, store } = await unitCoordinationFixture(cleanup, undefined, {
+    jobs,
+    workspaceFamiliarExecutable: enabled ? executable : undefined,
+  });
+
+  cleanup(() => jobs.close());
+  const { coordinator, coordination, binding, a, b } = await start(workspace);
+
+  coordination.router = async (request) => {
+    assert.equal(request.work, 'implementation');
+    assert.deepEqual(request.named, { runtime: 'claude', model: 'sonnet' });
+
+    return {
+      kind: 'route',
+      routes: [
+        {
+          runtime: 'claude',
+          model: 'claude-sonnet',
+          effort: 'medium',
+          reason: 'test preset',
+        },
+      ],
+    };
+  };
+
+  const bound = await binding();
+  const state = () => coordinator.snapshot;
+  const pending = () => state().requests[0];
+
+  const approval = async () => {
+    await until('familiar launch approval', () => !!pending());
+
+    return pending()!;
+  };
+
+  async function userTurn() {
+    a.gate = new TurnGate();
+    const sending = coordinator.send('Delegate a workspace file task');
+    await a.gate.entered;
+    const { records } = await store.records([bound.conversation]);
+    const turn = records[0]?.activity?.id;
+    assert.ok(turn);
+
+    return { sending, turn };
+  }
+
+  const request = (turn: string, message: string, deadline?: number) =>
+    callControl(
+      bound,
+      { kind: 'launch-familiar', turn, message },
+      deadline,
+      undefined,
+      true,
+    );
+
+  return {
+    coordinator,
+    coordination,
+    a,
+    b,
+    jobs,
+    approval,
+    userTurn,
+    request,
+    bound,
+    started: () => readdir(directory),
+    inputs: async (pid: number) => {
+      const path = join(inputs, String(pid));
+      await appears(path);
+
+      return JSON.parse(await readFile(path, 'utf8')) as {
+        cwd: string;
+        args: string[];
+        prompt: string;
+      };
+    },
+    finish: (pid?: string) =>
+      writeFile(pid ? release + '.' + pid : release, ''),
+  };
+}
+
+test('launch requires a current turn and an affirmative, unexpired decision', async (t) => {
+  const f = await fixture(t);
+  const { coordinator } = f;
+  const absent = await f.request(randomUUID(), 'Write absent.txt');
+  assert.equal(absent.kind, 'error');
+  assert.match(absent.message, /requires the current user turn/);
+  const { sending, turn } = await f.userTurn();
+
+  const stale = await callControl(
+    { ...f.bound, activation: randomUUID() },
+    { kind: 'launch-familiar', turn, message: 'Write stale.txt' },
+    undefined,
+    undefined,
+    true,
+  );
+
+  assert.equal(stale.kind, 'error');
+  assert.match(stale.message, /activation is no longer current/);
+  const wrongTurn = await f.request(randomUUID(), 'Write wrong-turn.txt');
+  assert.equal(wrongTurn.kind, 'error');
+  assert.match(wrongTurn.message, /requires the current user turn/);
+
+  const suppliedConfig = {
+    kind: 'launch-familiar' as const,
+    turn,
+    message: 'Write configured.txt',
+    args: ['--dangerously-skip-permissions'],
+  };
+
+  await assert.rejects(
+    callControl(f.bound, suppliedConfig),
+    /Unrecognized key/,
+  );
+
+  const denying = f.request(turn, 'Write declined.txt');
+  const denied = await f.approval();
+  await coordinator.respond(denied.id, { decision: 'decline' });
+  const denial = await denying;
+  assert.equal(denial.kind, 'error');
+  assert.match(denial.message, /declined/i);
+  const expiring = f.request(turn, 'Write expired.txt', Date.now() + 900);
+  const expired = await f.approval();
+  const expiry = await expiring;
+  assert.equal(expiry.kind, 'error');
+  assert.match(expiry.message, /timeout|expired/i);
+  await coordinator.respond(expired.id, { decision: 'accept' });
+  assert.deepEqual(coordinator.snapshot.requests, []);
+  assert.deepEqual(await f.started(), []);
+  const ending = f.request(turn, 'Write after-stop.txt');
+  const stopped = await f.approval();
+  await coordinator.interrupt();
+  await sending;
+  const outcome = await ending;
+  assert.equal(outcome.kind, 'error');
+  assert.match(outcome.message, /no longer belongs to the current turn/);
+  await coordinator.respond(stopped.id, { decision: 'accept' });
+  assert.deepEqual(await f.started(), []);
+});
+
+test('a route refusal reaches the caller before an approval or child process exists', async (t) => {
+  const f = await fixture(t);
+  const { sending, turn } = await f.userTurn();
+
+  f.coordination.router = async () => ({
+    kind: 'error',
+    message: 'route refused for this worker',
+  });
+
+  const result = await f.request(turn, 'Write output.txt');
+  assert.equal(result.kind, 'error');
+  assert.equal(result.message, 'route refused for this worker');
+  assert.deepEqual(f.coordinator.snapshot.requests, []);
+  assert.deepEqual(await f.started(), []);
+  await f.coordinator.interrupt();
+  await sending;
+});
+
+test('a child that cannot confirm the grant fails startup and exits before the control reply', async (t) => {
+  const f = await fixture(t);
+  const { sending, turn } = await f.userTurn();
+  const reply = f.request(turn, 'invalid preset');
+  await f.coordinator.respond((await f.approval()).id, { decision: 'accept' });
+  const result = await reply;
+  assert.equal(result.kind, 'error');
+  assert.match(result.message, /did not confirm/);
+  const pids = (await f.started()).map(Number);
+  assert.equal(pids.length, 1);
+  assert.equal(await identifyProcess(pids[0]!), undefined);
+  await f.coordinator.interrupt();
+  await sending;
+});
+
+test('the default coordinator offers no authority to launch a workspace familiar', async (t) => {
+  const f = await fixture(t, false);
+  const { sending, turn } = await f.userTurn();
+  const outcome = await f.request(turn, 'Write unavailable.txt');
+  assert.equal(outcome.kind, 'error');
+  assert.match(outcome.message, /launches are unavailable/);
+  assert.doesNotMatch(f.a.inputs[0]!.context!, /--launch-familiar/);
+  assert.deepEqual(f.coordinator.snapshot.requests, []);
+  assert.deepEqual(await f.started(), []);
+  f.a.gate!.open();
+  await sending;
+});
+
+test('the request view grants the fixed workspace preset and its report reaches the destination once', async (t) => {
+  const f = await fixture(t, true, '.');
+  const { coordinator } = f;
+  const { sending, turn } = await f.userTurn();
+  const source = f.a.sessions[0]!.session;
+  const { id, cwd } = coordinator.snapshot.conversation!;
+  const ui = show(createElement(App, { coordinator, onExit() {} }), 140, 36);
+  t.onTestFinished(() => ui.unmount());
+
+  const message =
+    'Write inside the workspace. Keep the literal string $(not a host command).';
+
+  const launching = f.request(turn, message);
+  await f.approval();
+
+  await until('rendered grant', () =>
+    ui.text().includes('Launch a Claude workspace familiar'),
+  );
+
+  assert.ok(ui.text().includes(cwd));
+  assert.match(ui.text(), /Native tools: Read, Write/);
+
+  assert.match(
+    ui.text(),
+    /Lifetime: Until the task finishes or this conversation closes/,
+  );
+
+  assert.deepEqual(await f.started(), []);
+  await delay(550);
+  ui.stdin.write('y');
+  const launched = await launching;
+  assert.equal(launched.kind, 'familiar-launched');
+  await until('native startup', async () => (await f.started()).length === 1);
+  const [pid] = (await f.started()).map(Number);
+  assert.ok(pid);
+  const identity = await identifyProcess(pid);
+  assert.ok(identity);
+  const input = await f.inputs(pid);
+  assert.equal(input.prompt, message);
+  assert.equal(input.cwd, cwd);
+  const option = (flag: string) => input.args[input.args.indexOf(flag) + 1];
+  assert.equal(option('--model'), 'claude-sonnet');
+  assert.equal(option('--effort'), 'medium');
+  assert.equal(option('--tools'), 'Read,Write');
+  assert.equal(option('--allowedTools'), 'Read,Write');
+  assert.equal(option('--permission-mode'), 'dontAsk');
+
+  const exclusions = JSON.parse(option('--settings')!).permissions
+    .workingDirectoriesExclude;
+
+  assert.ok(exclusions.includes(f.bound.directory));
+  assert.ok(exclusions.includes(join(cwd, 'state')));
+  assert.ok(input.args.includes('--restricted'));
+  assert.ok(input.args.includes('--strict-mcp-config'));
+  await coordinator.selectModel({ agent: 'b', id: 'b-model' });
+  await sending;
+  assert.equal(source.closed, true);
+  assert.equal(coordinator.snapshot.conversation?.id, id);
+  assert.deepEqual(coordinator.snapshot.requests, []);
+  assert.equal(await runs(identity), true);
+
+  assert.equal(
+    coordinator.snapshot.subagents.find(({ id }) => id === launched.run)
+      ?.status,
+    'running',
+  );
+
+  assert.ok((await f.jobs.list()).some(({ group }) => group === pid));
+  await f.finish();
+
+  await until('report in the destination', () =>
+    f.b.inputs.some(({ context }) => context?.includes(receipt)),
+  );
+
+  const delivered = f.b.inputs.flatMap(({ context }) => [
+    ...(context ?? '').matchAll(/Finished the workspace task\./g),
+  ]);
+
+  assert.equal(delivered.length, 1);
+
+  assert.equal(
+    f.a.inputs.some(({ context }) => context?.includes(receipt)),
+    false,
+  );
+
+  assert.equal(await runs(identity), false);
+});
+
+test('a second completion queued during the first report turn reaches the runtime automatically', async (t) => {
+  const f = await fixture(t);
+  const { sending, turn } = await f.userTurn();
+  const workers: { pid: string; report: string }[] = [];
+
+  for (const report of ['Report: ' + randomUUID(), 'Report: ' + randomUUID()]) {
+    const reply = f.request(turn, report);
+
+    await f.coordinator.respond((await f.approval()).id, {
+      decision: 'accept',
+    });
+
+    const result = await reply;
+    assert.equal(result.kind, 'familiar-launched', JSON.stringify(result));
+
+    const pid = (await f.started()).find(
+      (pid) => !workers.some((worker) => worker.pid === pid),
+    );
+
+    assert.ok(pid);
+    workers.push({ pid, report });
+  }
+
+  f.a.gate!.open();
+  await sending;
+  const first = workers[0]!;
+  const second = workers[1]!;
+  const gate = new TurnGate();
+  f.a.gate = gate;
+  await f.finish(first.pid);
+  await gate.entered;
+  await f.finish(second.pid);
+
+  await until('second completion while native report turn is busy', () =>
+    f.coordinator.snapshot.items.some((item) => item.text === second.report),
+  );
+
+  gate.open();
+
+  await until('both automatic deliveries', () =>
+    workers.every((worker) =>
+      f.a.inputs.some((input) => input.context?.includes(worker.report)),
+    ),
+  );
+
+  for (const worker of workers)
+    assert.equal(
+      f.a.inputs.filter((input) => input.context?.includes(worker.report))
+        .length,
+      1,
+    );
+});
+
+test('jobs stop a granted worker after switching and conversation close reaps the remaining worker', async (t) => {
+  const f = await fixture(t);
+  const { coordinator, jobs } = f;
+  const { sending, turn } = await within(f.userTurn(), 10_000, 'source turn');
+
+  for (const message of ['First workspace task', 'Second workspace task']) {
+    const launching = f.request(turn, message);
+    await coordinator.respond((await f.approval()).id, { decision: 'accept' });
+    const launched = await within(launching, 10_000, 'familiar launch reply');
+    assert.equal(launched.kind, 'familiar-launched');
+  }
+
+  await until(
+    'both processes started',
+    async () => (await f.started()).length === 2,
+  );
+
+  const groups = (await f.started()).map(Number);
+
+  const identities = await Promise.all(
+    groups.map((pid) => identifyProcess(pid)),
+  );
+
+  const [first, second] = identities;
+  assert.ok(first && second);
+
+  await within(
+    coordinator.selectModel({ agent: 'b', id: 'b-model' }),
+    10_000,
+    'destination activation',
+  );
+
+  await sending;
+  const job = (await jobs.list()).find(({ group }) => group === first.pid);
+  assert.ok(job);
+  await jobs.stop(job);
+
+  const stops = () =>
+    coordinator.snapshot.items.filter(
+      (item) =>
+        item.kind === 'tool' && item.title?.startsWith('Familiar stopped'),
+    );
+
+  await until('stopped worker report', () => stops().length === 1);
+  assert.equal(await runs(first), false);
+  assert.equal(await runs(second), true);
+
+  assert.equal(
+    f.b.inputs.some(({ context }) => context?.includes(receipt)),
+    false,
+  );
+
+  await within(coordinator.close(), 10_000, 'conversation shutdown');
+  assert.equal(await runs(second), false);
+  assert.equal(stops().length, 2);
+});

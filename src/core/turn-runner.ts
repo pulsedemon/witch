@@ -165,18 +165,21 @@ export class TurnRunner {
   /** the turn in flight replies to a `!` command, so the prompts queued behind it wait for a later turn. */
   answeringCommand = false;
   private readonly pendingContext = new Map<string, string[]>();
-  private readonly reviewReports = new Map<string, string[]>();
+  private readonly familiarReports = new Map<
+    string,
+    { context: string; row?: string }[]
+  >();
   private openTurns = 0;
 
-  hasReviewReports(): boolean {
-    return !!this.reviewReports.get(this.host.conversation().id)?.length;
+  get pendingFamiliarReports(): readonly { context: string; row?: string }[] {
+    return this.familiarReports.get(this.host.conversation().id) ?? [];
   }
 
-  retainReviewReport(text: string): void {
+  retainFamiliarReport(context: string, row?: string): void {
     const id = this.host.conversation().id;
-    const reports = this.reviewReports.get(id) ?? [];
-    reports.push(text);
-    this.reviewReports.set(id, reports);
+    const reports = this.familiarReports.get(id) ?? [];
+    reports.push({ context, row });
+    this.familiarReports.set(id, reports);
   }
 
   constructor(
@@ -442,8 +445,13 @@ export class TurnRunner {
 
     const open = session;
     const over = () => this.host.cancelled() || open.closed;
+    const command = kind === 'turn' ? shellCommand(prompt) : undefined;
 
-    if (!answer) this.coordination?.beginTurn(activity.id);
+    if (!answer)
+      this.coordination?.beginTurn(
+        activity.id,
+        queued && command === undefined,
+      );
 
     let batch: PeerAnswerBatch | undefined;
 
@@ -459,7 +467,6 @@ export class TurnRunner {
           ),
       });
 
-      const command = kind === 'turn' ? shellCommand(prompt) : undefined;
       this.answeringCommand = command !== undefined;
       const handoff = conversation.handoff;
 
@@ -472,7 +479,7 @@ export class TurnRunner {
 
       const reports =
         kind === 'turn'
-          ? [...(this.reviewReports.get(conversation.id) ?? [])]
+          ? [...(this.familiarReports.get(conversation.id) ?? [])]
           : [];
 
       const otherContext = automatic
@@ -480,7 +487,7 @@ export class TurnRunner {
         : this.pendingContext.get(conversation.id);
 
       const pendingContext = reports.length
-        ? [...(otherContext ?? []), ...reports]
+        ? [...(otherContext ?? []), ...reports.map((report) => report.context)]
         : otherContext;
 
       // a resend inside the turn carries its own read of the claim policy and omits the parts that describe output above its prompt
@@ -504,6 +511,9 @@ export class TurnRunner {
                   runtime: session.info.agent,
                 }
               : undefined,
+          familiarLaunchCommand: this.coordination?.familiarLaunchCommand(
+            activity.id,
+          ),
           merges: this.coordination?.events.mergeEvents(conversation.id),
           requests: batch,
           answers:
@@ -552,7 +562,7 @@ export class TurnRunner {
       // aborted an earlier controller, so a cancelled turn starts none
       const images = options.images
         ? [...options.images]
-        : kind === 'turn' && !silent && command === undefined && !over()
+        : queued && command === undefined && !over()
           ? await this.host.prepareImages(prompt).catch((error: unknown) => {
               if (over()) return [];
 
@@ -611,7 +621,7 @@ export class TurnRunner {
             if (!automatic) this.pendingContext.delete(conversation.id);
 
             if (reports.length)
-              this.reviewReports
+              this.familiarReports
                 .get(conversation.id)
                 ?.splice(0, reports.length);
 
@@ -699,8 +709,8 @@ export class TurnRunner {
 
       if (result.inputUnsent || result.inputUnread) {
         if (sentContext && reports.length) {
-          const pending = this.reviewReports.get(conversation.id) ?? [];
-          this.reviewReports.set(conversation.id, [...reports, ...pending]);
+          const pending = this.familiarReports.get(conversation.id) ?? [];
+          this.familiarReports.set(conversation.id, [...reports, ...pending]);
         }
 
         if (result.inputUnsent)
@@ -898,6 +908,6 @@ export class TurnRunner {
 
   forget(id: string): void {
     this.pendingContext.delete(id);
-    this.reviewReports.delete(id);
+    this.familiarReports.delete(id);
   }
 }

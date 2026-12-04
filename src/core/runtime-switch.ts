@@ -6,7 +6,7 @@ import type {
 import type { Memory } from '../memory/memory.js';
 import type { SessionCoordination } from './coordination/coordination.js';
 import { taskActivity } from './coordination/coordination-state.js';
-import { handoff } from './handoff.js';
+import { handoff, type WorkerContinuation } from './handoff.js';
 import {
   modelEffort,
   modelName,
@@ -46,6 +46,8 @@ export interface SwitchHost {
   session(): AgentSession | undefined;
 
   retainReviewers(): void;
+
+  pendingReports(): readonly { row?: string }[];
 
   send(
     prompt: string,
@@ -337,9 +339,20 @@ export class RuntimeSwitch {
       ready(): Promise<boolean>;
 
       resume(): boolean;
+      reviewing: boolean;
     },
   ): Promise<void> {
     const host = this.host;
+
+    const continuation: WorkerContinuation = {
+      resume: hold.resume,
+      continuation: hold.reviewing
+        ? 'review'
+        : host.snapshot().phase === 'running'
+          ? 'task'
+          : 'idle',
+    };
+
     this.reviewChoice = selection;
     host.publish({ pendingModel: selection });
 
@@ -357,7 +370,7 @@ export class RuntimeSwitch {
       if (host.closed() || !(await hold.ready())) return;
 
       await host.operate(() =>
-        this.handoff(selection, undefined, undefined, hold.resume),
+        this.handoff(selection, undefined, undefined, continuation),
       );
     } finally {
       this.selectedReviewChoice(selection);
@@ -370,7 +383,7 @@ export class RuntimeSwitch {
     selection: ModelSelection,
     notice?: string,
     continueTask?: true,
-    resumeReview?: () => boolean,
+    workers?: WorkerContinuation,
   ): Promise<void> {
     if (notice === undefined) {
       this.clearPending();
@@ -422,7 +435,7 @@ export class RuntimeSwitch {
         select: (session, choice) => this.applyModel(session, choice),
         // a failed summary must not hold prompts sent during the handoff from the destination
         activated: () => {
-          if (resumeReview) this.selectedReviewChoice(selection);
+          if (workers) this.selectedReviewChoice(selection);
 
           host.failed(false);
 
@@ -442,10 +455,8 @@ export class RuntimeSwitch {
       selection,
       {
         summarize:
-          !resumeReview &&
-          notice === undefined &&
-          !host.snapshot().sourceReserved,
-        resumeReview,
+          !workers && notice === undefined && !host.snapshot().sourceReserved,
+        workers,
         continueTask,
         ready: continueTask
           ? () => !!this.pending && !this.deferBackground(this.pending)

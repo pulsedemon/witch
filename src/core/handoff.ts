@@ -12,6 +12,7 @@ type HandoffHost = Pick<
   SwitchHost,
   | 'conversation'
   | 'snapshot'
+  | 'pendingReports'
   | 'memory'
   | 'coordination'
   | 'cancelled'
@@ -32,11 +33,16 @@ type HandoffHost = Pick<
   activated?(): void;
 };
 
+export interface WorkerContinuation {
+  resume(): boolean;
+  continuation: 'review' | 'task' | 'idle';
+}
+
 interface HandoffOptions {
   /** false skips asking the source, which usage exhaustion leaves unable to answer. */
   summarize?: boolean;
   continueTask?: true;
-  resumeReview?: () => boolean;
+  workers?: WorkerContinuation;
   /** rechecks background idleness immediately before the source disconnects. */
   ready?(): boolean;
 }
@@ -44,7 +50,7 @@ interface HandoffOptions {
 export async function handoff(
   host: HandoffHost,
   selection: ModelSelection,
-  { summarize = true, continueTask, ready, resumeReview }: HandoffOptions = {},
+  { summarize = true, continueTask, ready, workers }: HandoffOptions = {},
 ): Promise<void> {
   const { agent } = selection;
   const conversation = host.conversation();
@@ -107,7 +113,10 @@ export async function handoff(
       const { items } = host.snapshot();
 
       conversation.handoff.summary = [
-        transcriptContext(items.slice(contextStart(items))),
+        transcriptContext(
+          items.slice(contextStart(items)),
+          new Set(host.pendingReports().map((report) => report.row)),
+        ),
         conversation.handoff.summary,
       ]
         .filter(Boolean)
@@ -127,9 +136,14 @@ export async function handoff(
     host.activated?.();
     const finalSummary = conversation.handoff.summary;
 
-    if (finalSummary && (resumeReview ? resumeReview() : unfinished))
+    if (
+      finalSummary &&
+      (workers
+        ? workers.continuation !== 'idle' && workers.resume()
+        : unfinished)
+    )
       await host.send(
-        resumeReview
+        workers?.continuation === 'review'
           ? 'The file review loop stopped at the runtime switch. Handle any verified reviewer reports supplied with this handoff. Pending reviewers will report separately. Do not restart the review loop or apply corrections automatically.'
           : 'Continue the task described by the handoff context. Check the working files before relying on statements about their state.',
         'turn',
@@ -195,7 +209,10 @@ export function interruptedFamiliarContext(
 }
 
 /** handoff context rebuilt from the transcript when the source can't summarize. unread prompts are left out, since the queue sends them again. */
-export function transcriptContext(items: readonly DisplayItem[]): string {
+export function transcriptContext(
+  items: readonly DisplayItem[],
+  pendingReportRows?: ReadonlySet<string | undefined>,
+): string {
   const rows = items
     .toReversed()
     .filter(
@@ -222,7 +239,9 @@ export function transcriptContext(items: readonly DisplayItem[]): string {
               item.done === false ? ' (unfinished)' : '',
               ': ',
               [item.title, item.path].filter(Boolean).join(' '),
-              ...(item.done && item.text ? ['\n', item.text] : []),
+              ...(item.done && item.text && !pendingReportRows?.has(item.id)
+                ? ['\n', item.text]
+                : []),
             ];
 
     const truncated =

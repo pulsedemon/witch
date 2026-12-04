@@ -1,13 +1,144 @@
 import { isFamiliarAction } from '../../agents/familiar-report.js';
 import type { AgentSession } from '../../agents/types.js';
-import type { ControlRequest } from '../../persistence/control.js';
+import type {
+  ControlOutcome,
+  ControlRequest,
+} from '../../persistence/control.js';
+import { controlWindow } from '../../persistence/control-window.js';
 import {
   beforeDeadline,
   checkDeadline,
 } from '../../persistence/coordination.js';
-import { reviewDirectory } from '../review/review-files.js';
+import { interruptibleRead, reviewDirectory } from '../review/review-files.js';
 import type { Reviewers } from '../review/reviewers.js';
+import type { LaunchAuthority } from '../familiar-launches.js';
+import type { router } from '../runtime/router.js';
+import type { Snapshot } from '../snapshot.js';
+import type { Conversation } from '../state.js';
 import type { Activation } from './coordination.js';
+import type { CoordinationAction } from './coordination-state.js';
+
+export class FamiliarAdmission {
+  launch?: (
+    conversation: Conversation,
+    message: string,
+    authority: LaunchAuthority,
+  ) => Promise<string>;
+
+  private authority?: AbortController;
+
+  constructor(
+    private readonly admit: (request: ControlRequest) => Activation,
+    private readonly live: () => AgentSession | undefined,
+    private readonly privateDirectories: () => string[],
+  ) {}
+
+  get accepting(): boolean {
+    return this.authority !== undefined;
+  }
+
+  begin(allowed: boolean): void {
+    this.revoke();
+
+    if (allowed && this.launch) this.authority = new AbortController();
+  }
+
+  revoke(): void {
+    const authority = this.authority;
+    this.authority = undefined;
+
+    authority?.abort(
+      new Error('This familiar launch no longer belongs to the current turn.'),
+    );
+  }
+
+  observe(snapshot: Snapshot): void {
+    if (
+      snapshot.phase !== 'running' ||
+      snapshot.pendingModel ||
+      snapshot.sourceReserved ||
+      snapshot.error ||
+      snapshot.answering ||
+      this.live()?.closed
+    )
+      this.revoke();
+  }
+
+  async request(
+    request: ControlRequest,
+    action: Extract<CoordinationAction, { kind: 'launch-familiar' }>,
+    turn: string | undefined,
+    route: ReturnType<typeof router> | undefined,
+  ): Promise<ControlOutcome> {
+    const { conversation } = this.admit(request);
+    const launch = this.launch;
+
+    if (request.version !== 2 || !launch)
+      throw new Error('Conversation-owned familiar launches are unavailable.');
+
+    const authority = this.authority;
+    const session = this.live();
+    const deadline = Math.min(request.deadline, Date.now() + controlWindow);
+
+    if (!authority || !session || action.turn !== turn)
+      throw new Error('A familiar launch requires the current user turn.');
+
+    const signal = AbortSignal.any([
+      authority.signal,
+      AbortSignal.timeout(checkDeadline(deadline)),
+    ]);
+
+    const verify = () => {
+      this.admit(request);
+      checkDeadline(deadline);
+      signal.throwIfAborted();
+
+      if (this.live() !== session || session.closed)
+        throw new Error('A familiar launch requires the current user turn.');
+    };
+
+    verify();
+
+    if (!route) throw new Error('This Witch cannot route work.');
+
+    const decision = await interruptibleRead(
+      () =>
+        route(
+          {
+            kind: 'route',
+            work: 'implementation',
+            named: { runtime: 'claude', model: 'sonnet' },
+          },
+          signal,
+        ),
+      signal,
+    );
+
+    if (decision.kind === 'error') return decision;
+
+    if (
+      decision.kind !== 'route' ||
+      decision.routes.length !== 1 ||
+      decision.routes[0]?.runtime !== 'claude'
+    )
+      throw new Error(
+        'The routed worker has no conversation-owned workspace preset.',
+      );
+
+    verify();
+
+    return {
+      kind: 'familiar-launched',
+      run: await launch(conversation, action.message, {
+        deadline,
+        signal,
+        verify,
+        route: decision.routes[0],
+        privateDirectories: this.privateDirectories(),
+      }),
+    };
+  }
+}
 
 export async function dispatchFamiliar(
   request: ControlRequest,

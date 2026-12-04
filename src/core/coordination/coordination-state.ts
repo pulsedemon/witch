@@ -115,6 +115,11 @@ export const coordinationActionSchema = z.discriminatedUnion('kind', [
   }),
   z.object({ kind: z.literal('resume'), pause: z.string().uuid() }),
   z.object({ kind: z.literal('pause-status'), pause: z.string().uuid() }),
+  z.strictObject({
+    kind: z.literal('launch-familiar'),
+    turn: z.string().uuid(),
+    message: z.string().trim().min(1),
+  }),
   z.object({
     kind: z.literal('route'),
     work,

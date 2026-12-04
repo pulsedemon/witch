@@ -485,22 +485,23 @@ export class PromptDelivery {
     );
   }
 
-  get pausedReview(): boolean {
-    return this.automaticHeld && this.turns.hasReviewReports();
+  get pausedReport(): boolean {
+    return this.automaticHeld && this.turns.pendingFamiliarReports.length > 0;
   }
 
-  async reviewReport(
+  async familiarReport(
     record: ConversationRecord,
     name: string,
     report: string,
     signal: AbortSignal,
+    label: 'File review' | 'Familiar report',
   ): Promise<void> {
     const current = () =>
       !signal.aborted && !this.host.closed() && this.host.record() === record;
 
     if (!current()) return;
 
-    const text = `File review from ${name}:\n${report}`;
+    const text = `${label} from ${name}:\n${report}`;
     const session = this.link.session;
     let consumed = false;
 
@@ -519,7 +520,7 @@ export class PromptDelivery {
 
       if (outcome === 'unconfirmed') {
         this.host.notice(
-          `Could not confirm delivery of the file review from ${name}.\n${report}`,
+          `Could not confirm delivery of the ${label.toLowerCase()} from ${name}.\n${report}`,
         );
 
         return;
@@ -528,9 +529,17 @@ export class PromptDelivery {
       consumed = outcome === 'consumed';
     }
 
-    if (!consumed) this.turns.retainReviewReport(text);
+    if (!consumed) {
+      const worker = this.host
+        .snapshot()
+        .subagents.findLast(
+          (item) => item.name === name && item.report === report,
+        );
 
-    this.host.notice(`File review received from ${name}`);
+      this.turns.retainFamiliarReport(text, worker?.rows.end);
+    }
+
+    this.host.notice(`${label} received from ${name}`);
 
     if (!consumed) this.drainAfter();
   }
@@ -562,7 +571,7 @@ export class PromptDelivery {
       !this.runtimes.backgroundPending &&
       !(
         this.automaticReady() &&
-        (this.turns.hasReviewReports() ||
+        (this.turns.pendingFamiliarReports.length > 0 ||
           this.answerReady() ||
           this.repair.ready() ||
           this.feedback.ready() ||
@@ -594,6 +603,9 @@ export class PromptDelivery {
     // an admission that didn't run isn't retried in this drain until its candidate changes. repairs and merges need no
     // entry: one that doesn't run either recorded its key or found its candidate changed
     const tried = new Set<string>();
+
+    let attemptedReport:
+      TurnRunner['pendingFamiliarReports'][number] | undefined;
 
     try {
       while (this.host.snapshot().phase === 'idle') {
@@ -629,19 +641,20 @@ export class PromptDelivery {
 
           const answers = `answer ${this.answerable().join(' ')}`;
           let ran: boolean;
+          const nextReport = this.turns.pendingFamiliarReports[0];
 
-          if (this.turns.hasReviewReports() && !tried.has('file reports')) {
-            tried.add('file reports');
+          if (nextReport && attemptedReport !== nextReport) {
+            attemptedReport = nextReport;
 
             await this.host.operate(async () => {
               await this.turns.run(
-                'Review the completed file reviewer reports in the conversation context.',
+                'Read the completed familiar reports in the conversation context and use them to continue the current task.',
                 'turn',
                 { silent: true },
               );
             });
 
-            ran = !this.turns.hasReviewReports();
+            ran = this.turns.pendingFamiliarReports[0] !== nextReport;
           } else if (this.answerReady() && !tried.has(answers)) {
             tried.add(answers);
             ran = await this.runAutomatic(() => this.turns.answerPeers());

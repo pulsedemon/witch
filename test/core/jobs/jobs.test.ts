@@ -728,10 +728,16 @@ test('stop sends SIGTERM before SIGKILL', async () => {
   });
 
   try {
+    const signals: NodeJS.Signals[] = [];
+    jobs.track(group, (signal) => signals.push(signal));
     // a signal before the trap is set would kill the shell outright
     await until('the trap', () => existsSync(join(cwd, 'ready')));
     const [job] = await jobs.list();
-    await jobs.stop(job!);
+    assert.ok(job);
+    await jobs.stop({ ...job, generation: job.generation + 1 });
+    assert.deepEqual(signals, []);
+    await jobs.stop(job);
+    assert.deepEqual(signals, ['SIGTERM']);
     assert.ok(existsSync(join(cwd, 'term')));
   } finally {
     try {

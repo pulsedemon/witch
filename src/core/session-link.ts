@@ -23,7 +23,6 @@ import {
   type ModelCatalog,
   type ModelSelection,
 } from './runtime/models.js';
-import type { Reviewers } from './review/reviewers.js';
 import type { Snapshot } from './snapshot.js';
 import { castRow } from './spells.js';
 import {
@@ -111,7 +110,7 @@ export class SessionLink {
     private readonly host: LinkHost,
     private readonly catalog: ModelCatalog,
     private readonly usage: AccountUsage,
-    private readonly reviewers: Reviewers,
+    private readonly ownsFamiliar: (id: string) => boolean,
     private readonly coordination?: SessionCoordination,
     private readonly jobs?: LinkJobs,
     private readonly changes?: WorkTreeChanges,
@@ -125,7 +124,6 @@ export class SessionLink {
   }
 
   async clear(scope: MemoryScope, forget: () => void): Promise<void> {
-    this.reviewers.forget();
     const conversation = this.host.conversation();
     const info = this.live(conversation.agent)?.info;
     const failures: unknown[] = [];
@@ -181,14 +179,14 @@ export class SessionLink {
     this.host.publish({ conversation, native: session.info });
   }
 
-  onlyReviewersWorking(): boolean {
+  onlyOwnedFamiliarsWorking(): boolean {
     const state = this.host.snapshot();
 
     return (
       !this.session?.backgroundActive &&
       !state.backgroundCommands.length &&
       state.subagents.every(
-        (item) => item.status !== 'running' || this.reviewers.owns(item.id),
+        (item) => item.status !== 'running' || this.ownsFamiliar(item.id),
       )
     );
   }
@@ -198,7 +196,7 @@ export class SessionLink {
       this.host.snapshot(),
       this.session,
       selection,
-      this.reviewers.owns,
+      this.ownsFamiliar,
     );
   }
 
@@ -476,7 +474,7 @@ export class SessionLink {
     );
 
     this.connected = undefined;
-    const keep = (id: string) => this.reviewers.owns(id) || reviews.has(id);
+    const keep = (id: string) => this.ownsFamiliar(id) || reviews.has(id);
     const ended = this.ended(keep);
     const snapshot = this.host.snapshot();
 
@@ -506,7 +504,7 @@ export class SessionLink {
       this.host.publish({
         subagents: this.host
           .snapshot()
-          .subagents.filter(({ id }) => this.reviewers.owns(id)),
+          .subagents.filter(({ id }) => this.ownsFamiliar(id)),
         ...(!keepQuestions && { requests: [] }),
       });
 
@@ -541,7 +539,7 @@ export class SessionLink {
   }
 
   private ended(
-    keep = this.reviewers.owns,
+    keep = this.ownsFamiliar,
   ): Pick<Snapshot, 'native' | 'nativeRunning' | 'nativeCompacting' | 'usage'> {
     const events = stoppedActivity(this.host.snapshot(), keep);
     const record = this.host.record();

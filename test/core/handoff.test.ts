@@ -48,6 +48,7 @@ function stubHost(summary: TurnResult, activity = false) {
 
   const host = {
     conversation: () => conversation,
+    pendingReports: (): readonly { row?: string }[] => [],
     snapshot: () => ({ ...initialSnapshot([]), items }),
     memory: () => ({}) as Memory,
     coordination: () => undefined,
@@ -112,6 +113,31 @@ test('shutdown context supplied after an empty summary continues the unfinished 
   assert.equal(received, context);
   assert.equal(conversation.handoff?.summary, context);
   assert.equal(events.filter((event) => event === 'send turn').length, 1);
+});
+
+test('fallback keeps a pending worker visible without replaying its separately delivered report', async () => {
+  const { host, conversation } = stubHost({ status: 'completed', text: '' });
+  host.pendingReports = () => [{ row: 't1' }];
+  let instruction: string | undefined;
+  const send = host.send;
+
+  host.send = (prompt, kind) => {
+    if (kind === 'turn') instruction = prompt;
+
+    return send(prompt, kind);
+  };
+
+  await handoff(host, selection, {
+    summarize: false,
+    workers: { resume: () => true, continuation: 'task' },
+  });
+
+  const summary = conversation.handoff?.summary;
+  assert.ok(summary);
+  assert.match(summary, /Tool: Edit src\/store.ts/);
+  assert.doesNotMatch(summary, /full output/);
+  assert.match(instruction!, /Continue the task/);
+  assert.doesNotMatch(instruction!, /review loop/);
 });
 
 test('an empty final summary sends no continuation and leaves no handoff', async () => {

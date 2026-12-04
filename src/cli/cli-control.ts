@@ -54,6 +54,7 @@ const actionOptions = [
   'resume',
   'pause-status',
   'route',
+  'launch-familiar',
 ] as const;
 
 function bindingOf(values: {
@@ -226,6 +227,13 @@ function controlAction(
     case 'pause-status':
       return { kind: 'pause-status', pause: values['pause-status'] };
 
+    case 'launch-familiar':
+      return {
+        kind: 'launch-familiar',
+        turn: values['launch-familiar'],
+        message: values.message,
+      };
+
     case 'route':
       return {
         kind: 'route',
@@ -383,12 +391,16 @@ export function parseCommand(args = process.argv.slice(2)) {
     throw new Error('--selection requires --recommend.');
 
   const asking = values.ask !== undefined || values.answer !== undefined;
+  const launching = values['launch-familiar'] !== undefined;
 
   if (asking && values.message === undefined)
     throw new Error('--ask and --answer require --message.');
 
-  if (!asking && values.message !== undefined)
-    throw new Error('--message requires --ask or --answer.');
+  if (launching && values.message === undefined)
+    throw new Error('--launch-familiar requires --message.');
+
+  if (!asking && !launching && values.message !== undefined)
+    throw new Error('--message requires --ask, --answer or --launch-familiar.');
 
   const binding = bindingOf(values);
   const name = actions[0]!;
@@ -457,6 +469,9 @@ function describe(outcome: ControlOutcome): string {
 
     case 'familiar-response':
       return outcome.kind;
+
+    case 'familiar-launched':
+      return `Launched Claude workspace familiar ${outcome.run}. Witch delivers its report in this conversation.`;
 
     case 'claimed':
       return `${outcome.claim.suggestion ? 'Suggested' : 'Claimed'}: ${oneLine(outcome.claim.summary)}\nClaim id: ${outcome.claim.id}${outcome.warning ? `\nWarning: ${outcome.warning}` : ''}`;

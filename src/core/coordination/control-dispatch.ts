@@ -238,6 +238,7 @@ export async function dispatchControl(
 
     if (
       isFamiliarAction(action) ||
+      action.kind === 'launch-familiar' ||
       action.kind === 'route' ||
       action.kind === 'preview' ||
       action.kind === 'preview-status' ||

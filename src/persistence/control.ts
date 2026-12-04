@@ -80,6 +80,7 @@ const routedSchema = z.object({
 
 const controlOutcomeSchema = z.discriminatedUnion('kind', [
   familiarOutcomeSchema,
+  z.object({ kind: z.literal('familiar-launched'), run: idSchema }),
   z.object({
     kind: z.literal('preview'),
     preview: previewStatusSchema.optional(),
