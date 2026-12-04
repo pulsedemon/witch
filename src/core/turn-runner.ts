@@ -1,3 +1,4 @@
+import { settleMemory } from './memory-settlement.js';
 import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import { aborted, errorMessage } from '../errors.js';
@@ -164,7 +165,19 @@ export class TurnRunner {
   /** the turn in flight replies to a `!` command, so the prompts queued behind it wait for a later turn. */
   answeringCommand = false;
   private readonly pendingContext = new Map<string, string[]>();
+  private readonly reviewReports = new Map<string, string[]>();
   private openTurns = 0;
+
+  hasReviewReports(): boolean {
+    return !!this.reviewReports.get(this.host.conversation().id)?.length;
+  }
+
+  retainReviewReport(text: string): void {
+    const id = this.host.conversation().id;
+    const reports = this.reviewReports.get(id) ?? [];
+    reports.push(text);
+    this.reviewReports.set(id, reports);
+  }
 
   constructor(
     private readonly host: TurnHost,
@@ -175,6 +188,28 @@ export class TurnRunner {
     private readonly feedback: FeedbackController,
     private readonly coordination?: SessionCoordination,
   ) {}
+
+  async reviewCorrection(
+    prompt: string,
+    halted: () => boolean,
+  ): Promise<boolean> {
+    const conversation = this.host.conversation();
+    const done = await this.run(prompt, 'turn', { silent: true });
+
+    if (
+      done?.status !== 'completed' ||
+      this.host.cancelled() ||
+      halted() ||
+      conversation.activity
+    )
+      return false;
+
+    const { recovery, failure } = await settleMemory(this.host.workspace());
+
+    if (failure) this.host.notice(`Memory publication failed: ${failure}`);
+
+    return !recovery && !failure;
+  }
 
   /** a turn that never delivered its input returns its batch unsent, so the batch waits for a later attempt. */
   async handleFeedback(batch: ReviewBatch): Promise<TurnResult | undefined> {
@@ -435,9 +470,18 @@ export class TurnRunner {
 
       const coordination = await this.coordination?.context(scope.project);
 
-      const pendingContext = automatic
+      const reports =
+        kind === 'turn'
+          ? [...(this.reviewReports.get(conversation.id) ?? [])]
+          : [];
+
+      const otherContext = automatic
         ? undefined
         : this.pendingContext.get(conversation.id);
+
+      const pendingContext = reports.length
+        ? [...(otherContext ?? []), ...reports]
+        : otherContext;
 
       // a resend inside the turn carries its own read of the claim policy and omits the parts that describe output above its prompt
       const context = async (resent?: { coordination: typeof coordination }) =>
@@ -566,6 +610,11 @@ export class TurnRunner {
           else {
             if (!automatic) this.pendingContext.delete(conversation.id);
 
+            if (reports.length)
+              this.reviewReports
+                .get(conversation.id)
+                ?.splice(0, reports.length);
+
             sentContext = pendingContext;
             generation = this.link.generation;
             let watch: ClaimPolicyWatch | undefined = undefined;
@@ -648,7 +697,18 @@ export class TurnRunner {
       for (const row of unreadRows(this.host.snapshot().items, shown, result))
         this.host.display({ ...row, text: '', images: [], unread: true });
 
-      if (result.inputUnsent) this.retain(conversation.id, sentContext);
+      if (result.inputUnsent || result.inputUnread) {
+        if (sentContext && reports.length) {
+          const pending = this.reviewReports.get(conversation.id) ?? [];
+          this.reviewReports.set(conversation.id, [...reports, ...pending]);
+        }
+
+        if (result.inputUnsent)
+          this.retain(
+            conversation.id,
+            reports.length ? otherContext : sentContext,
+          );
+      }
 
       this.retain(conversation.id, result.unreadContext);
       await this.finishActivity(activity, this.compaction.failure ?? result);
@@ -838,5 +898,6 @@ export class TurnRunner {
 
   forget(id: string): void {
     this.pendingContext.delete(id);
+    this.reviewReports.delete(id);
   }
 }

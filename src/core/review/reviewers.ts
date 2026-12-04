@@ -18,6 +18,8 @@ import { errorMessage } from '../../errors.js';
 import { interruptibleRead } from './review-files.js';
 import type { AgentEvent, TaskStatus } from '../../agents/types.js';
 
+type Origin = { conversation: string; activation: string };
+
 export interface Reviewer {
   name: string;
   /** the familiar wrapper's shell command, which reads its brief on stdin. */
@@ -42,8 +44,14 @@ export interface ReviewerResult {
  */
 export class Reviewers {
   /** reviewer names awaiting or holding a registration, with the run that registered. */
-  private readonly expected = new Map<string, { run?: string }>();
-  private readonly runs = new Map<string, FamiliarRun>();
+  private readonly expected = new Map<
+    string,
+    { run?: string; retired?: true }
+  >();
+  private readonly runs = new Map<
+    string,
+    { run: FamiliarRun; origin?: Origin; retained?: boolean }
+  >();
 
   constructor(
     private readonly publish: (
@@ -52,36 +60,51 @@ export class Reviewers {
     private readonly track?: (group: number) => void,
   ) {}
 
+  get running(): boolean {
+    return [...this.runs.values()].some(
+      ({ run }) => run.subagent.status === 'running',
+    );
+  }
+
   /** whether a familiar entry belongs to a Witch-launched reviewer, so native session shutdown leaves it alone. */
   readonly owns = (id: string): boolean =>
-    [...this.runs.values()].some(({ subagent }) => subagent.id === id);
+    [...this.runs.values()].some(({ run }) => run.subagent.id === id);
 
   /** the reply to a familiar action this registry owns, or undefined for one the live session should handle. */
-  report(action: FamiliarAction): FamiliarOutcome | undefined {
+  report(action: FamiliarAction, origin?: Origin): FamiliarOutcome | undefined {
     if (action.kind === 'familiar-register') {
       const expected = this.expected.get(action.name);
 
       if (!expected) return;
+
+      if (expected.retired)
+        throw new Error('This review is no longer admitting workers.');
 
       if (action.planReview)
         throw new Error(
           'A Witch-launched file reviewer cannot register as a plan reviewer.',
         );
 
-      if (expected.run === action.run)
+      if (
+        expected.run === action.run &&
+        this.runs.get(action.run)?.origin?.activation === origin?.activation
+      )
         return { kind: 'familiar-registered', readOnlyReview: true };
 
-      if (expected.run)
+      if (expected.run || this.runs.has(action.run))
         throw new Error('This reviewer has already registered.');
 
       expected.run = action.run;
 
-      this.runs.set(
-        action.run,
-        new FamiliarRun(action, (event) => {
+      this.runs.set(action.run, {
+        origin: origin && {
+          conversation: origin.conversation,
+          activation: origin.activation,
+        },
+        run: new FamiliarRun(action, (event) => {
           if (event.type === 'subagent') this.publish(event);
         }),
-      );
+      });
 
       return { kind: 'familiar-registered', readOnlyReview: true };
     }
@@ -95,7 +118,41 @@ export class Reviewers {
         'A reviewer Witch launched runs read-only and cannot ask for anything.',
       );
 
-    return run.report(action);
+    if (
+      run.origin &&
+      (origin?.conversation !== run.origin.conversation ||
+        origin.activation !== run.origin.activation)
+    )
+      throw new Error('This reviewer belongs to another activation.');
+
+    return run.run.report(action);
+  }
+
+  retain(conversation: string): void {
+    for (const expected of this.expected.values())
+      if (!expected.run) expected.retired = true;
+
+    for (const owned of this.runs.values())
+      if (owned.origin?.conversation === conversation) owned.retained = true;
+  }
+
+  forget(): void {
+    for (const owned of this.runs.values()) owned.retained = false;
+  }
+
+  /** only the original binding may finish an already admitted review after a runtime switch. */
+  update(
+    action: Extract<FamiliarAction, { kind: 'familiar-update' }>,
+    origin: Origin,
+  ): FamiliarOutcome | undefined {
+    const owned = this.runs.get(action.run);
+
+    if (
+      owned?.retained &&
+      owned.origin?.conversation === origin.conversation &&
+      owned.origin.activation === origin.activation
+    )
+      return owned.run.report(action);
   }
 
   /** runs each reviewer's command in its own process group and resolves once every group is gone. */
@@ -103,10 +160,12 @@ export class Reviewers {
     cwd,
     reviewers,
     signal,
+    settled,
   }: {
     cwd: string;
     reviewers: readonly Reviewer[];
     signal: AbortSignal;
+    settled?(index: number, result: ReviewerResult): void;
   }): Promise<ReviewerResult[]> {
     if (signal.aborted)
       return reviewers.map(() => ({ code: null, report: '' }));
@@ -114,7 +173,7 @@ export class Reviewers {
     for (const { name } of reviewers) this.expected.set(name, {});
 
     const live = new Set<number>();
-    const failures: unknown[] = [];
+    const failures = new Map<number, unknown>();
     const diagnostics = reviewers.map(() => '');
     const drained: Promise<void>[] = [];
     // a signal name, kept apart from the stream's text
@@ -122,7 +181,7 @@ export class Reviewers {
     let stopping: Promise<void> | undefined;
 
     /** kills what an exited wrapper left in its group, such as a native CLI whose wrapper was killed outright. */
-    const cleanUp = async (group: number) => {
+    const cleanUp = async (group: number, index: number) => {
       // after an abort the stop owns escalation, since a shell that forked its command exits on SIGTERM while the
       // command still has its grace period
       if (stopping) return;
@@ -136,7 +195,7 @@ export class Reviewers {
         if (stopping) return;
 
         live.delete(group);
-        failures.push(error);
+        failures.set(index, error);
       }
     };
 
@@ -172,7 +231,7 @@ export class Reviewers {
           child.once('exit', (code, ended) => {
             killed[index] = ended;
             // a failure here would mark the reviewers still running as failed, so the run throws it once all have exited
-            void cleanUp(child.pid!).then(() => resolve(code));
+            void cleanUp(child.pid!, index).then(() => resolve(code));
           });
         }),
     );
@@ -197,28 +256,22 @@ export class Reviewers {
 
     /** ends a reviewer that never reported its own end, so a failed or stopped run leaves none running. */
     const finish = (name: string) => {
-      const run = this.runs.get(this.expected.get(name)?.run ?? '');
+      const run = this.runs.get(this.expected.get(name)?.run ?? '')?.run;
       run?.end(signal.aborted ? 'stopped' : 'failed');
 
       return run;
     };
 
     try {
-      const codes = await Promise.race([Promise.all(exits), missed.promise]);
-
-      // a stop or the deadline ends this wait for output still in the pipe after the exit, since a descendant outside
-      // the group can keep stderr open
-      await beforeDeadline(
-        Promise.race([Promise.all(drained), aborted.promise]),
-        stopDeadline(),
-      ).catch(() => {});
-
-      if (stopping) await stopping;
-
-      if (failures.length) throw failures[0];
-
-      return await Promise.all(
+      const collecting = Promise.all(
         reviewers.map(async ({ name, reportFile }, index) => {
+          const code = await exits[index]!;
+
+          await beforeDeadline(
+            Promise.race([drained[index]!, aborted.promise]),
+            stopDeadline(),
+          ).catch(() => {});
+
           const run = finish(name);
           let unread: string | undefined;
 
@@ -240,8 +293,8 @@ export class Reviewers {
             .filter(Boolean)
             .join('\n');
 
-          return {
-            code: codes[index]!,
+          const result: ReviewerResult = {
+            code,
             ...(diagnosis ? { diagnostics: diagnosis } : {}),
             ...(run
               ? {
@@ -251,8 +304,20 @@ export class Reviewers {
               : {}),
             report,
           };
+
+          if (!failures.has(index)) settled?.(index, result);
+
+          return result;
         }),
       );
+
+      const results = await Promise.race([collecting, missed.promise]);
+
+      if (stopping) await stopping;
+
+      if (failures.size) throw failures.values().next().value;
+
+      return results;
     } finally {
       signal.removeEventListener('abort', abort);
 

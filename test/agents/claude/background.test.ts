@@ -1365,3 +1365,54 @@ test('successful native results do not rejoin the accumulated turn text', async 
     await f.session.close();
   }
 });
+
+test('a file review receipt waits for native consumption and returns cancelled input only after idle', async () => {
+  const f = await background();
+
+  try {
+    const first = f.session.steerReport!('first report');
+    const read = settled(first);
+
+    await until(
+      'first report written',
+      async () => (await f.inputs()).length === 2,
+    );
+
+    const uuid = (await f.inputs())[1]!.uuid!;
+    await f.emit(lifecycle(uuid, 'queued'));
+    assert.equal(read(), false);
+    await f.emit(lifecycle(uuid, 'started'));
+    assert.equal(await first, 'consumed');
+    const second = f.session.steerReport!('second report');
+
+    await until(
+      'second report written',
+      async () => (await f.inputs()).length === 3,
+    );
+
+    const next = (await f.inputs())[2]!.uuid!;
+    await f.emit(lifecycle(next, 'discarded'));
+    await f.emit(result('Finished.', [f.initial, uuid]), state('idle'));
+    assert.equal(await second, 'unread');
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('closing Claude leaves a file review the SDK took without a receipt unconfirmed', async () => {
+  const f = await background();
+
+  try {
+    const receipt = f.session.steerReport!('pending review');
+
+    await until(
+      'SDK took the report',
+      async () => (await f.inputs()).length === 2,
+    );
+
+    await f.session.close();
+    assert.equal(await receipt, 'unconfirmed');
+  } finally {
+    await f.session.close();
+  }
+});

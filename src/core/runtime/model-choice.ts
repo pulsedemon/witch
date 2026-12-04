@@ -7,11 +7,15 @@ export function modelReady(
   snapshot: Snapshot,
   session: AgentSession | undefined,
   selection: ModelSelection,
+  ownedReviewer: (id: string) => boolean,
 ): boolean {
   if (selection.agent !== snapshot.conversation?.agent)
     return (
       (!session || session.closed || !session.backgroundActive) &&
-      !sessionWorking(snapshot)
+      !sessionWorking({
+        ...snapshot,
+        subagents: snapshot.subagents.filter(({ id }) => !ownedReviewer(id)),
+      })
     );
 
   return (

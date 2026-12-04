@@ -174,7 +174,7 @@ export async function runWitch(
     coordination.routingDemand(deadline),
   );
 
-  coordination.ownFamiliars = (action) => coordinator.reviewers.report(action);
+  coordination.ownFamiliars = coordinator.reviewers;
   // straight to the terminal, since the link screen would read image data as printed text
   const graphics = new Graphics((data) => process.stdout.write(data), staging);
 

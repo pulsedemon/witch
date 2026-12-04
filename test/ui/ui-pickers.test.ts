@@ -13,6 +13,7 @@ import {
   SHIFT_ENTER,
   DOWN,
   CTRL_P,
+  approval,
   openCommand,
   commands,
 } from '../fixtures/ui.js';
@@ -1205,6 +1206,75 @@ test('a note history that finishes after Escape opens no picker', async () => {
     history.resolve([{ revision: 'past1234', subject: 'old entry' }]);
     await delay(120);
     assert.doesNotMatch(ui.text(), /Restore a memory version/);
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('/jobs can stop a worker before the current model command finishes', async () => {
+  const { app, coordinator } = fake({});
+  const entered = Promise.withResolvers<void>();
+  const finished = Promise.withResolvers<void>();
+
+  coordinator.selectModel = async () => {
+    entered.resolve();
+    await finished.promise;
+  };
+
+  const stopped: number[] = [];
+
+  const job = {
+    group: 61,
+    generation: 12,
+    command: 'private-review',
+    cpu: 0,
+    startedAt: Date.now(),
+  };
+
+  const ui = show(
+    createElement(App, {
+      coordinator: app,
+      onExit() {},
+      jobs: {
+        list: async () => [job],
+        stop: async ({ generation }) => {
+          stopped.push(generation);
+        },
+      },
+    }),
+  );
+
+  try {
+    await delay(60);
+    ui.stdin.write('/model b:b-model');
+    await delay(30);
+    ui.stdin.write(ENTER);
+    await within(entered.promise, 3000, 'active model command');
+    await commands(ui);
+    ui.stdin.write(`jobs${ENTER}`);
+    await until('live job', () => ui.text().includes('private-review'));
+    ui.stdin.write(ENTER);
+    await until('job stopped during model command', () => stopped.length > 0);
+    assert.deepEqual(stopped, [12]);
+    assert.ok(coordinator.snapshot.commandsPending);
+  } finally {
+    finished.resolve();
+    ui.unmount();
+  }
+});
+
+test('opening Models from a focused approval preserves the unanswered request', async () => {
+  const { app, calls } = fake({ requests: [approval] });
+  const ui = show(createElement(App, { coordinator: app, onExit() {} }));
+
+  try {
+    await until('approval', () => ui.text().includes('Decline'));
+    await commands(ui);
+    ui.stdin.write(`model${ENTER}`);
+    await until('Models picker', () => ui.text().includes('Models ·'));
+    ui.stdin.write('\u001b');
+    await until('approval restored', () => ui.text().includes('Decline'));
+    assert.ok(!calls.some(([name]) => name === 'respond'));
   } finally {
     ui.unmount();
   }

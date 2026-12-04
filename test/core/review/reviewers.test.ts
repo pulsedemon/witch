@@ -47,7 +47,7 @@ async function setup(register: Parameters<typeof orderedCleanup>[0]) {
 
   const session = await start();
   const { coordinator, coordination, a } = session;
-  coordination.ownFamiliars = (action) => coordinator.reviewers.report(action);
+  coordination.ownFamiliars = coordinator.reviewers;
   const root = await scratch('witch-reviewers-');
   const bin = join(root, 'bin');
   await mkdir(bin);
@@ -1234,5 +1234,73 @@ test('a cleanup deadline that fires during a stop leaves the group to the stop',
     await within(run.running, 3000, 'the stopped run');
   } finally {
     await run.close();
+  }
+});
+
+test('an admitted file reviewer finishes on its original binding after a model switch', async (t) => {
+  const { coordinator, coordination, root, reviewer } = await setup(
+    t.onTestFinished,
+  );
+
+  const one = await reviewer(
+    'surviving-file-review',
+    'claude',
+    'claude-effort-gated',
+  );
+
+  await writeFile(join(one.directory, 'review-reply.txt'), 'surviving report');
+  const abort = new AbortController();
+
+  const running = coordinator.reviewers.run({
+    cwd: root,
+    reviewers: [one],
+    signal: abort.signal,
+  });
+
+  try {
+    await nativePid(one.directory);
+    const source = coordinator.snapshot.native!.id;
+    const original = coordination.familiarBinding();
+
+    await within(
+      coordinator.selectModel({ agent: 'b', id: 'b-model' }),
+      10000,
+      'model switch',
+    );
+
+    assert.equal(coordinator.snapshot.conversation?.agent, 'b');
+    assert.notEqual(coordinator.snapshot.native?.id, source);
+    const binding = coordination.familiarBinding();
+    assert.notEqual(binding.activation, original.activation);
+
+    const run = coordinator.snapshot.subagents.find(
+      (row) => row.name === one.name,
+    )!.run!;
+
+    const rejected = await callControl(binding, {
+      kind: 'familiar-update',
+      run,
+      sequence: 100,
+      progress: { status: 'failed' },
+    });
+
+    assert.equal(rejected.kind, 'error');
+
+    const retired = await callControl(original, {
+      kind: 'familiar-register',
+      name: 'another-reviewer',
+      run: randomUUID(),
+      runtime: 'claude',
+    });
+
+    assert.equal(retired.kind, 'error');
+    await writeFile(join(one.directory, 'release'), '');
+    const [result] = await within(running, 10000, 'reviewer report');
+    assert.equal(result!.code, 0);
+    assert.equal(result!.status, 'completed');
+    assert.equal(result!.report, 'surviving report');
+  } finally {
+    abort.abort();
+    await running;
   }
 });

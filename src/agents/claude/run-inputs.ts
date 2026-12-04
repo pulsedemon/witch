@@ -1,9 +1,11 @@
 import type { z } from 'zod';
-import type { RunInputOutcome } from '../types.js';
+import type { Turn } from './turn.js';
+import type { ReportDelivery, RunInputOutcome } from '../types.js';
 import type { commandLifecycle } from './turn.js';
 
 /** input pushed into a run Claude Code started with no turn open, each resolved once. */
 export class RunInputs {
+  readonly reports = new ReportInputs();
   private readonly inputs = new Map<
     string,
     {
@@ -37,6 +39,7 @@ export class RunInputs {
     state: z.infer<typeof commandLifecycle>['state'],
     idle: boolean,
   ): void {
+    this.reports.acknowledge(uuid, state, idle);
     const input = this.inputs.get(uuid);
 
     if (!input || state === 'queued') return;
@@ -53,6 +56,7 @@ export class RunInputs {
     uuids: readonly (string | undefined)[],
     result: { success: true } | { success: false; exhausted?: boolean },
   ): boolean {
+    this.reports.resulted(uuids);
     const exhausted = !result.success && result.exhausted;
     let named = false;
 
@@ -83,6 +87,8 @@ export class RunInputs {
    * result leaving off one a failing turn took in, which the same cap or hook allows; queued input waits.
    */
   idle(): void {
+    this.reports.idle();
+
     for (const [uuid, { started, cancelled }] of this.inputs)
       if (started) this.resolve(uuid, { outcome: 'unconfirmed' });
       else if (cancelled) this.resolve(uuid, { outcome: 'taken-back' });
@@ -90,12 +96,16 @@ export class RunInputs {
 
   /** takes back input Claude Code hasn't taken from the queue; it may already act on the rest. */
   takeBack(): void {
+    this.reports.withdraw(this.withdraw);
+
     for (const uuid of this.withdraw(new Set(this.inputs.keys())))
       this.resolve(uuid, { outcome: 'taken-back' });
   }
 
   /** once the stream has ended no result can name what Claude Code already took. */
   ended(): void {
+    this.reports.ended();
+
     for (const uuid of this.inputs.keys())
       this.resolve(uuid, { outcome: 'unconfirmed' });
   }
@@ -103,5 +113,72 @@ export class RunInputs {
   private resolve(uuid: string, outcome: RunInputOutcome): void {
     this.inputs.get(uuid)?.resolve(outcome);
     this.inputs.delete(uuid);
+  }
+}
+
+/** a report is consumed at its first positive acknowledgement, even if the turn later fails. */
+class ReportInputs {
+  private readonly pending = new Map<
+    string,
+    { resolve: (outcome: ReportDelivery) => void; cancelled?: true }
+  >();
+  send(
+    text: string,
+    turn: Turn | undefined,
+    available: boolean,
+    push: (text: string) => string,
+  ): Promise<ReportDelivery> {
+    if (
+      !available ||
+      !turn?.initialInput ||
+      turn.interrupted ||
+      turn.held ||
+      turn.compaction
+    )
+      return Promise.resolve('unread');
+
+    const uuid = push(text);
+    turn.inputs.set(uuid, { pending: true, contextOnly: true });
+
+    return new Promise((resolve) => this.pending.set(uuid, { resolve }));
+  }
+
+  acknowledge(
+    uuid: string,
+    state: z.infer<typeof commandLifecycle>['state'],
+    idle: boolean,
+  ): void {
+    const receipt = this.pending.get(uuid);
+
+    if (!receipt || state === 'queued') return;
+
+    if (state === 'started' || state === 'completed')
+      this.resolve(uuid, 'consumed');
+    else if (idle) this.resolve(uuid, 'unread');
+    else receipt.cancelled = true;
+  }
+
+  idle(): void {
+    for (const [uuid, receipt] of this.pending)
+      if (receipt.cancelled) this.resolve(uuid, 'unread');
+  }
+
+  resulted(uuids: readonly (string | undefined)[]): void {
+    for (const uuid of uuids) if (uuid) this.resolve(uuid, 'consumed');
+  }
+
+  withdraw(remove: (uuids: ReadonlySet<string>) => string[]): void {
+    if (this.pending.size)
+      for (const uuid of remove(new Set(this.pending.keys())))
+        this.resolve(uuid, 'unread');
+  }
+
+  ended(): void {
+    for (const uuid of this.pending.keys()) this.resolve(uuid, 'unconfirmed');
+  }
+
+  private resolve(uuid: string, outcome: ReportDelivery): void {
+    this.pending.get(uuid)?.resolve(outcome);
+    this.pending.delete(uuid);
   }
 }

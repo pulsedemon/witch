@@ -5,7 +5,6 @@ import type { AgentSession } from '../../agents/types.js';
 import { errorMessage } from '../../errors.js';
 import type { Memory } from '../../memory/memory.js';
 import {
-  beforeDeadline,
   CoordinationStore,
   checkDeadline,
   DeadlineExpired,
@@ -30,7 +29,7 @@ import {
   type SelectionScope,
 } from './coordination-state.js';
 import type { Reviewers } from '../review/reviewers.js';
-import { reviewDirectory } from '../review/review-files.js';
+import { dispatchFamiliar } from './familiar-dispatch.js';
 import type { router } from '../runtime/router.js';
 import type { Snapshot } from '../snapshot.js';
 import {
@@ -172,7 +171,7 @@ export class SessionCoordination {
   private live?: () => AgentSession | undefined;
   /** answers `--route` outside the serialized claim queue, so background claim work doesn't delay it. */
   router?: ReturnType<typeof router>;
-  ownFamiliars?: Reviewers['report'];
+  ownFamiliars?: Pick<Reviewers, 'report' | 'update'>;
   private timer?: ReturnType<typeof setInterval>;
   private operations: Promise<void> = Promise.resolve();
   private refreshing?: {
@@ -357,40 +356,17 @@ export class SessionCoordination {
     try {
       coordination.familiarHost = await ControlHost.open(
         join(directory, 'familiars'),
-        async (request) => {
-          const active = coordination.admit(request);
-          const { action } = request;
-
-          if (!isFamiliarAction(action))
-            throw new Error('Use the task control mailbox for this action.');
-
-          const owned = coordination.ownFamiliars?.(action);
-
-          if (owned) return owned;
-
-          const familiar = coordination.live?.()?.familiar;
-
-          if (!familiar)
-            throw new Error('This runtime cannot report delegated familiars.');
-
-          if (action.kind === 'familiar-register' && action.planReview) {
-            // the mailbox answers one request at a time, so a stalled lookup would hold every later one
-            const { path, identity } = await beforeDeadline(
-              reviewDirectory(active.conversation.cwd),
-              request.deadline,
-            );
-
-            coordination.admit(request);
-
-            return familiar.report(action, request.deadline, {
-              cwd: path,
-              identity,
-              scratch: dirname(coordination.host.directory),
-            });
-          }
-
-          return familiar.report(action, request.deadline);
-        },
+        (request) =>
+          dispatchFamiliar(
+            request,
+            coordination.ending || coordination.closed
+              ? undefined
+              : coordination.state?.conversation?.id,
+            coordination.ownFamiliars,
+            () => coordination.admit(request),
+            () => coordination.live?.(),
+            dirname(coordination.host.directory),
+          ),
         (error) => coordination.fail('familiar-control', error),
         () => coordination.recover('familiar-control'),
       );

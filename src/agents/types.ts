@@ -333,6 +333,8 @@ export type AgentEvent =
       protocolError?: true;
     };
 
+export type ReportDelivery = 'consumed' | 'unread' | 'unconfirmed';
+
 export interface TurnResult {
   status: 'completed' | 'interrupted' | 'failed';
   text: string;
@@ -472,6 +474,9 @@ export interface AgentSession {
       images?: readonly string[];
     },
   ): Promise<boolean>;
+
+  /** resolves after the runtime confirms consumption, or returns the report for later delivery if it was never sent. */
+  steerReport?(text: string): Promise<ReportDelivery>;
 
   /**
    * pushes input into a run the native agent started on its own, with no turn open; undefined refuses. the promise

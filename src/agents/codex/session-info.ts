@@ -81,3 +81,10 @@ export function sessionInfo(value: unknown, current: SessionInfo): SessionInfo {
     permissionProfile: data.activePermissionProfile?.id,
   };
 }
+
+export const tokenUsage = z.object({
+  tokenUsage: z.object({
+    last: z.object({ totalTokens: z.number() }),
+    modelContextWindow: z.number().nullable(),
+  }),
+});

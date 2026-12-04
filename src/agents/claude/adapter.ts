@@ -50,7 +50,7 @@ import {
 import type { ClaudeLaunch } from './side.js';
 import { ClaudeCommands } from './commands.js';
 import type { ClaudeTaskControl } from './commands.js';
-import type { UsageSource } from './usage.js';
+import { sessionUsage, type UsageSource } from './usage.js';
 import { errorMessage } from '../../errors.js';
 import { watchChild, withTail, type ChildExit } from '../stderr.js';
 import {
@@ -97,13 +97,6 @@ const launch: ClaudeLaunch = (options) =>
 /** Claude Code's default 30 s skill-sync wait plus its rescan; a longer `CLAUDE_CODE_SYNC_SKILLS_INSTALL_TIMEOUT_MS` is cut short. */
 const reloadDeadlineMs = 60_000;
 const effortLevel = z.enum(['low', 'medium', 'high', 'xhigh', 'max']);
-
-const sessionUsage = z.object({
-  session: z.object({
-    total_lines_added: z.number(),
-    total_lines_removed: z.number(),
-  }),
-});
 
 export class ClaudeAdapter implements AgentAdapter {
   readonly id = 'claude';
@@ -604,6 +597,15 @@ class ClaudeSession implements AgentSession {
       throw new Error('This agent is already running');
 
     return this.userShell.run(command);
+  }
+
+  steerReport(text: string) {
+    return this.runInputs.reports.send(
+      text,
+      this.turn,
+      this.messageLifecycle && !this.closed && !this.compacting,
+      (prompt) => this.push(prompt),
+    );
   }
 
   async steer(

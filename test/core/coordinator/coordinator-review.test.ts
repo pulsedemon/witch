@@ -1352,3 +1352,130 @@ test("a first review keeps handoff's summary", async (t) => {
   assert.ok(summary, 'the handoff summary turn ran');
   assert.match(summary.context!, /Witch ran \/review plan\.md: settled/);
 });
+
+test('switching during file review retains a valid report independently of a stopped sibling', async (t) => {
+  const h = await harness(t);
+  const held = Promise.withResolvers<void>();
+  h.state.hold = held.promise;
+
+  h.state.outcome = (_round, reviewer) =>
+    reviewer.runtime === 'claude'
+      ? { code: null, status: 'stopped' }
+      : {
+          findings: [
+            { line: 4, blocking: false, summary: 'surviving review evidence' },
+          ],
+        };
+
+  const reviewing = h.coordinator.review('plan.md');
+
+  try {
+    await until('admitted reviewers', () => h.rounds.length === 1);
+
+    await within(
+      h.coordinator.selectModel({ agent: 'codex', id: 'codex-model' }),
+      5000,
+      'switch before the reviewers exit',
+    );
+
+    assert.equal(await reviewing, false);
+    assert.equal(h.coordinator.snapshot.conversation?.agent, 'codex');
+    assert.equal(h.codex.inputs.length, 1);
+    assert.equal(h.claude.inputs.length, 0);
+    held.resolve();
+
+    await until('destination receives report', () =>
+      h.codex.inputs.some(({ context }) =>
+        context?.includes('surviving review evidence'),
+      ),
+    );
+
+    assert.equal(h.rounds.length, 1);
+
+    assert.equal(
+      h.codex.inputs.filter(({ context }) =>
+        context?.includes('surviving review evidence'),
+      ).length,
+      1,
+    );
+  } finally {
+    held.resolve();
+    await reviewing;
+  }
+});
+
+test('a second model choice interrupts an active continuation while a retained file review is running', async (t) => {
+  const h = await harness(t);
+  const held = Promise.withResolvers<void>();
+  h.state.hold = held.promise;
+  const reviewing = h.coordinator.review('plan.md');
+  const gate = new TurnGate();
+  h.codex.gate = gate;
+
+  try {
+    await until('review dispatched', () => h.rounds.length === 1);
+
+    const first = h.coordinator.selectModel({
+      agent: 'codex',
+      id: 'codex-model',
+    });
+
+    await within(gate.entered, 5000, 'destination continuing');
+
+    const second = h.coordinator.selectModel({
+      agent: 'claude',
+      id: 'claude-model',
+    });
+
+    await within(
+      Promise.allSettled([first, second]),
+      5000,
+      'second switch during continuation',
+    );
+
+    assert.equal(h.coordinator.snapshot.conversation?.agent, 'claude');
+  } finally {
+    gate.open();
+    held.resolve();
+    await reviewing;
+  }
+});
+
+test('shutdown finishes when a retained file report has an outstanding native receipt', async (t) => {
+  const h = await harness(t);
+  const held = Promise.withResolvers<void>();
+  h.state.hold = held.promise;
+  const pending = Promise.withResolvers<void>();
+  const gate = new TurnGate();
+  h.codex.gate = gate;
+
+  h.codex.onSend = async () => {
+    h.codex.sessions.at(-1)!.session.steerReport = () => {
+      pending.resolve();
+
+      return new Promise(() => {});
+    };
+  };
+
+  const reviewing = h.coordinator.review('plan.md');
+  let switching: Promise<void> | undefined;
+
+  try {
+    await until('review dispatched', () => h.rounds.length === 1);
+
+    switching = h.coordinator.selectModel({
+      agent: 'codex',
+      id: 'codex-model',
+    });
+
+    await within(gate.entered, 5000, 'destination continuing');
+    held.resolve();
+    await within(pending.promise, 5000, 'report waiting on the native runtime');
+    await within(h.coordinator.close(), 5000, 'close with outstanding receipt');
+    assert.ok(h.codex.sessions.at(-1)!.session.closed);
+  } finally {
+    gate.open();
+    held.resolve();
+    await Promise.allSettled([reviewing, switching]);
+  }
+});

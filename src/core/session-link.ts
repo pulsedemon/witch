@@ -1,3 +1,4 @@
+import { modelReady } from './runtime/model-choice.js';
 import { randomUUID } from 'node:crypto';
 import { errorMessage } from '../errors.js';
 import { FamiliarCleanup } from '../agents/familiar-process.js';
@@ -124,6 +125,7 @@ export class SessionLink {
   }
 
   async clear(scope: MemoryScope, forget: () => void): Promise<void> {
+    this.reviewers.forget();
     const conversation = this.host.conversation();
     const info = this.live(conversation.agent)?.info;
     const failures: unknown[] = [];
@@ -177,6 +179,27 @@ export class SessionLink {
 
     await this.host.save();
     this.host.publish({ conversation, native: session.info });
+  }
+
+  onlyReviewersWorking(): boolean {
+    const state = this.host.snapshot();
+
+    return (
+      !this.session?.backgroundActive &&
+      !state.backgroundCommands.length &&
+      state.subagents.every(
+        (item) => item.status !== 'running' || this.reviewers.owns(item.id),
+      )
+    );
+  }
+
+  modelReady(selection: ModelSelection): boolean {
+    return modelReady(
+      this.host.snapshot(),
+      this.session,
+      selection,
+      this.reviewers.owns,
+    );
   }
 
   get session(): AgentSession | undefined {

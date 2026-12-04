@@ -227,6 +227,7 @@ export async function harness(
     coordinator,
     coordination,
     claude,
+    codex,
     cwd,
     lines,
     setLines,

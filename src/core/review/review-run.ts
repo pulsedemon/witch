@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { realpath, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
+import { ReviewLifetime } from './review-lifetime.js';
 import { errorMessage } from '../../errors.js';
 import { gone } from '../../persistence/json.js';
 import type { SessionCoordination } from '../coordination/coordination.js';
@@ -53,13 +54,19 @@ interface ReviewHost {
   /** read at each notice, since a refresh can replace the catalog mid-review. */
   models(): readonly ModelChoice[];
 
-  signal: AbortSignal;
+  lifetime: ReviewLifetime;
   notice(text: string): void;
 
   display(update: DisplayUpdate): void;
 
   /** keeps context for the agent's next turn. */
   retain(text: string): void;
+
+  retainedReport(
+    name: string,
+    report: string,
+    signal: AbortSignal,
+  ): Promise<void>;
 
   /** runs a silent correction turn; false when it or its memory publication didn't settle. */
   turn(prompt: string): Promise<boolean>;
@@ -69,6 +76,50 @@ interface ReviewHost {
 
   /** whether the operation settled without an error and left Witch idle. */
   idle(): boolean;
+}
+
+export class FileReviews {
+  private current?: ReviewLifetime;
+  private retained = new Set<ReviewLifetime>();
+
+  constructor(private readonly failed: (error: unknown) => void) {}
+
+  get active(): boolean {
+    return !!this.current;
+  }
+
+  preserve(): boolean {
+    const review = this.current;
+    const batch = review?.preserve();
+
+    if (!review || !batch) return this.carrying;
+
+    this.retained.add(review);
+    void batch.catch(this.failed).finally(() => this.retained.delete(review));
+
+    return true;
+  }
+
+  get carrying(): boolean {
+    return this.retained.size > 0;
+  }
+
+  stop(reason: Error): Promise<void> | undefined {
+    if (!this.current?.retained) return this.current?.stop(reason);
+  }
+
+  async close(reason: Error): Promise<void> {
+    await Promise.all([...this.retained].map((review) => review.stop(reason)));
+  }
+
+  run(argument: string, host: Omit<ReviewHost, 'lifetime'>): Promise<boolean> {
+    const lifetime = new ReviewLifetime();
+    this.current ??= lifetime;
+
+    return runReviewCommand(argument, { ...host, lifetime }).finally(() => {
+      if (this.current === lifetime) this.current = undefined;
+    });
+  }
 }
 
 interface ReviewOutcome {
@@ -91,7 +142,7 @@ function isReviewAbort(error: unknown, signal: AbortSignal): boolean {
 }
 
 /** `/review`'s rounds as one operation; true once they settle or stop at a regression and the operation settles cleanly. */
-export async function runReviewCommand(
+async function runReviewCommand(
   argument: string,
   host: ReviewHost,
 ): Promise<boolean> {
@@ -99,13 +150,14 @@ export async function runReviewCommand(
 
   await host.operate(async () => {
     outcome = await runReview(argument, host).catch((error: unknown) => {
-      if (!isReviewAbort(error, host.signal)) throw error;
+      if (!isReviewAbort(error, host.lifetime.signal)) throw error;
 
       return undefined;
     });
   });
 
-  if (!outcome?.ok || host.signal.aborted || !host.idle()) return false;
+  if (!outcome?.ok || host.lifetime.signal.aborted || !host.idle())
+    return false;
 
   const { stop, nonBlocking, remaining, directory } = outcome;
 
@@ -189,7 +241,8 @@ async function runReview(
   argument: string,
   host: ReviewHost,
 ): Promise<ReviewOutcome | undefined> {
-  const { conversation, coordination, signal } = host;
+  const { conversation, coordination, lifetime } = host;
+  const { signal } = lifetime;
   const { cwd: requestedDirectory } = conversation;
   const router = coordination?.router;
 
@@ -444,7 +497,52 @@ async function runReview(
       };
     });
 
-    const results = await withTargetSnapshots(
+    const finished = new Map<number, ReviewerResult>();
+    const reportedReviewers = new Set<number>();
+    const reporting: Promise<void>[] = [];
+
+    const deliverFinished = () => {
+      if (!lifetime.retained || lifetime.workerSignal.aborted) return;
+
+      for (const [index, result] of finished) {
+        if (reportedReviewers.has(index)) continue;
+
+        reportedReviewers.add(index);
+
+        reporting.push(
+          (async () => {
+            if (lifetime.workerSignal.aborted) return;
+
+            const { name, route } = reviewers[index]!;
+
+            const reason = reviewerFailure(
+              result,
+              route,
+              parseFindings(result.report, cwd, files),
+            );
+
+            if (reason) host.notice(`Review stopped: ${name} ${reason}`);
+            else
+              await interruptibleRead(
+                () =>
+                  host.retainedReport(
+                    name,
+                    result.report,
+                    lifetime.workerSignal,
+                  ),
+                lifetime.workerSignal,
+              );
+          })().catch((error: unknown) => {
+            if (!lifetime.workerSignal.aborted)
+              host.notice(errorMessage(error));
+          }),
+        );
+      }
+    };
+
+    signal.addEventListener('abort', deliverFinished, { once: true });
+
+    const batch = withTargetSnapshots(
       directory,
       texts,
       async (snapshots) => {
@@ -459,14 +557,45 @@ async function runReview(
         await bounded(() => writeFile(briefFile, text, { flag: 'wx', signal }));
         await verifyDirectories();
 
-        return host.reviewers.run({ cwd, reviewers, signal });
+        return host.reviewers.run({
+          cwd,
+          reviewers,
+          signal: lifetime.workerSignal,
+          settled: (index, result) => {
+            finished.set(index, result);
+            deliverFinished();
+          },
+        });
       },
-      signal,
-    ).catch((error: unknown) => {
-      if (isReviewAbort(error, signal)) return undefined;
+      lifetime.workerSignal,
+    );
 
-      throw error;
-    });
+    const delivered = lifetime.track(
+      batch
+        .finally(() => signal.removeEventListener('abort', deliverFinished))
+        .then(async (results) => {
+          for (const [index, result] of results.entries())
+            finished.set(index, result);
+
+          deliverFinished();
+          await Promise.all(reporting);
+
+          return results;
+        }),
+    );
+
+    const results = await interruptibleRead(() => delivered, signal).catch(
+      async (error: unknown) => {
+        if (!isReviewAbort(error, signal)) throw error;
+
+        if (!lifetime.retained)
+          await delivered.catch((failure: unknown) => {
+            if (!isReviewAbort(failure, lifetime.workerSignal)) throw failure;
+          });
+
+        return undefined;
+      },
+    );
 
     if (!results || signal.aborted) return stopped(incomplete);
 

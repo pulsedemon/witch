@@ -21,6 +21,13 @@ import type {
 
 export type UsageSource = 'main' | 'usage';
 
+export const sessionUsage = z.object({
+  session: z.object({
+    total_lines_added: z.number(),
+    total_lines_removed: z.number(),
+  }),
+});
+
 const limitWindow = z
   .object({
     utilization: z.number().nullable(),

@@ -18,6 +18,7 @@ import {
   requireReadOnlySession,
   reviewPermissionSettings,
   sessionInfo,
+  tokenUsage,
 } from './session-info.js';
 import { spawn } from 'node:child_process';
 import { nativeLaunch } from '../native-launch.js';
@@ -68,6 +69,7 @@ import {
 import { castIndex, readSpells, skillsOf } from './spells.js';
 import type {
   AgentAdapter,
+  ReportDelivery,
   AccountReading,
   AgentSession,
   ContextWindowChoice,
@@ -87,13 +89,6 @@ import type {
 const stringValue = z.string();
 const nullishString = stringValue.nullish();
 const turnDiff = z.object({ turnId: stringValue, diff: stringValue });
-
-const tokenUsage = z.object({
-  tokenUsage: z.object({
-    last: z.object({ totalTokens: z.number() }),
-    modelContextWindow: z.number().nullable(),
-  }),
-});
 
 const messageQuestions = z.array(
   z.object({
@@ -118,15 +113,6 @@ const launch: Launch = (executable, cwd, signal) =>
   nativeLaunch(executable, (command) =>
     spawn(command, ['app-server', '--stdio'], { cwd, stdio: 'pipe', signal }),
   );
-
-function waitForStop(
-  stopped: Promise<void>,
-  options: AgentStopOptions & { deadline: number },
-): Promise<void> {
-  return options.restart
-    ? stopped
-    : beforeDeadline(stopped, options.deadline - terminationReserveMs);
-}
 
 export class CodexAdapter implements AgentAdapter {
   readonly id = 'codex';
@@ -686,39 +672,52 @@ class CodexSession implements AgentSession {
     return turn.finished.promise;
   }
 
-  /** Codex keeps a steered prompt in the thread even when the turn is then interrupted. */
+  steerReport(text: string) {
+    return this.steerInput(text);
+  }
+
   async steer(
     prompt: string,
-    { skill, images = [] }: Parameters<AgentSession['steer']>[1] = {},
+    options: Parameters<AgentSession['steer']>[1] = {},
   ): Promise<boolean> {
-    // a prompt steered into a shell command's turn would never be answered, and Codex expands a skill only at a turn's start
+    return (
+      !options.skill &&
+      (await this.steerInput(prompt, options.images)) === 'consumed'
+    );
+  }
+
+  private async steerInput(
+    text: string,
+    images: readonly string[] = [],
+  ): Promise<ReportDelivery> {
+    const turn = this.turn;
+
     if (
       this.closed ||
       this.closing ||
-      this.turn?.command !== undefined ||
-      this.turn?.compaction ||
-      skill
+      !turn ||
+      turn.command !== undefined ||
+      turn.compaction
     )
-      return false;
+      return 'unread';
 
-    const id = await this.turn?.started.promise;
+    const id = await turn.started.promise;
 
-    if (!id) return false;
+    if (!id || this.turn !== turn) return 'unread';
 
     try {
       await this.rpc.request('turn/steer', {
         threadId: this.info.id,
         expectedTurnId: id,
         input: [
-          { type: 'text', text: prompt, text_elements: [] },
-          ...images.map((file) => ({ type: 'localImage', path: file })),
+          { type: 'text', text, text_elements: [] },
+          ...images.map((path) => ({ type: 'localImage', path })),
         ],
       });
 
-      return true;
+      return 'consumed';
     } catch {
-      // any refusal leaves the prompt to the next turn, the expected one being a turn that has just ended
-      return false;
+      return 'unconfirmed';
     }
   }
 
@@ -766,7 +765,9 @@ class CodexSession implements AgentSession {
     })();
 
     try {
-      await waitForStop(stopped, options);
+      if (options.restart) await stopped;
+      else
+        await beforeDeadline(stopped, options.deadline - terminationReserveMs);
     } catch (error) {
       if (!(error instanceof NativeStopTimeout)) throw error;
 

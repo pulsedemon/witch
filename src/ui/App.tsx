@@ -313,8 +313,13 @@ export function App({
       ? diffExpansionHint(toolFocus.fullDiffs.has(selectedTool.id))
       : undefined;
 
-  const request = state.requests[0];
   const recovering = state.phase === 'recovery';
+
+  const request =
+    recovering || (view.kind === 'picker' && view.coversRequest)
+      ? undefined
+      : state.requests[0];
+
   const chat = view.kind === 'chat' && !request && !recovering;
   const toolHint = toolFocus.focused ? toolHintLines(bodyWidth, diffHint) : [];
 
@@ -767,7 +772,11 @@ export function App({
 
     if (selection.key(input, key)) return;
 
-    if (request) return;
+    if (request) {
+      if (key.ctrl && input === 'p') run(commandViews.showCommands(true));
+
+      return;
+    }
 
     const modified = key.ctrl || key.meta || key.super;
 
@@ -866,7 +875,6 @@ export function App({
         copy={copySelection}
         current={() =>
           currentConversation() &&
-          !coordinator.snapshot.requests.length &&
           coordinator.snapshot.phase === 'recovery' &&
           coordinator.snapshot.recovery === recovery
         }
@@ -885,8 +893,10 @@ export function App({
         copy={copySelection}
         current={() =>
           currentConversation() &&
-          !coordinator.snapshot.requests.length &&
-          coordinator.snapshot.phase !== 'recovery'
+          coordinator.snapshot.phase !== 'recovery' &&
+          (!coordinator.snapshot.requests.length ||
+            (viewRef.current.kind === 'picker' &&
+              !!viewRef.current.coversRequest))
         }
         width={bodyWidth}
         height={bodyHeight}

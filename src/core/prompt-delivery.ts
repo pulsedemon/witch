@@ -52,6 +52,8 @@ interface DeliveryHost {
 
   userRow(text: string, images?: string[]): void;
 
+  notice(text: string): void;
+
   report(error: unknown): void;
 
   operate(operation: () => Promise<void>): Promise<void>;
@@ -483,6 +485,56 @@ export class PromptDelivery {
     );
   }
 
+  get pausedReview(): boolean {
+    return this.automaticHeld && this.turns.hasReviewReports();
+  }
+
+  async reviewReport(
+    record: ConversationRecord,
+    name: string,
+    report: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const current = () =>
+      !signal.aborted && !this.host.closed() && this.host.record() === record;
+
+    if (!current()) return;
+
+    const text = `File review from ${name}:\n${report}`;
+    const session = this.link.session;
+    let consumed = false;
+
+    if (
+      session?.steerReport &&
+      !this.runtimes.reviewSwitchPending &&
+      !this.automaticHeld &&
+      !this.host.cancelled() &&
+      this.turns.turnOpen &&
+      this.host.snapshot().phase === 'running' &&
+      (this.runtimes.continuing || !this.host.snapshot().pendingModel)
+    ) {
+      const outcome = await session.steerReport(text);
+
+      if (!current()) return;
+
+      if (outcome === 'unconfirmed') {
+        this.host.notice(
+          `Could not confirm delivery of the file review from ${name}.\n${report}`,
+        );
+
+        return;
+      }
+
+      consumed = outcome === 'consumed';
+    }
+
+    if (!consumed) this.turns.retainReviewReport(text);
+
+    this.host.notice(`File review received from ${name}`);
+
+    if (!consumed) this.drainAfter();
+  }
+
   drainAfter(releasedHold = false): void {
     if (this.host.closed()) return;
 
@@ -510,7 +562,8 @@ export class PromptDelivery {
       !this.runtimes.backgroundPending &&
       !(
         this.automaticReady() &&
-        (this.answerReady() ||
+        (this.turns.hasReviewReports() ||
+          this.answerReady() ||
           this.repair.ready() ||
           this.feedback.ready() ||
           this.merges.ready())
@@ -577,7 +630,19 @@ export class PromptDelivery {
           const answers = `answer ${this.answerable().join(' ')}`;
           let ran: boolean;
 
-          if (this.answerReady() && !tried.has(answers)) {
+          if (this.turns.hasReviewReports() && !tried.has('file reports')) {
+            tried.add('file reports');
+
+            await this.host.operate(async () => {
+              await this.turns.run(
+                'Review the completed file reviewer reports in the conversation context.',
+                'turn',
+                { silent: true },
+              );
+            });
+
+            ran = !this.turns.hasReviewReports();
+          } else if (this.answerReady() && !tried.has(answers)) {
             tried.add(answers);
             ran = await this.runAutomatic(() => this.turns.answerPeers());
           } else if (this.repair.ready())
