@@ -1187,7 +1187,18 @@ test('a taken-back prompt waits for a command the initial prompt starts in the s
 });
 
 test('a taken-back prompt comes back once a command the initial prompt starts ends before the next render', async () => {
-  const { app, calls } = fake({ takenBack: 'held' });
+  const { app, coordinator, calls } = fake({ takenBack: 'held' });
+  const give = coordinator.giveBack;
+  // the command's hold has to be released when the composer takes the prompt
+  const held: boolean[] = [];
+
+  Object.assign(coordinator, {
+    giveBack: (id: string, draft: string) => {
+      held.push(coordinator.snapshot.commandsPending);
+
+      return give(id, draft);
+    },
+  });
 
   const ui = show(
     createElement(App, {
@@ -1203,6 +1214,7 @@ test('a taken-back prompt comes back once a command the initial prompt starts en
     );
 
     assert.deepEqual(calls, [['compact'], ['giveBack', 'held']]);
+    assert.deepEqual(held, [false]);
   } finally {
     ui.unmount();
   }

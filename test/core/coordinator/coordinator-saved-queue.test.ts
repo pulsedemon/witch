@@ -476,6 +476,7 @@ test('a taken-back prompt is kept apart from the draft through a send, typing an
   try {
     assert.equal(reopened.snapshot.takenBack, 'look [Image]');
     assert.equal(reopened.snapshot.draft, 'typed');
+    assert.deepEqual(reopened.snapshot.queue, []);
     assert.equal(reopened.giveBack(id, 'look [Image]\ntyped'), true);
     assert.equal(reopened.giveBack(id, 'again'), false);
     assert.equal(reopened.snapshot.takenBack, undefined);
