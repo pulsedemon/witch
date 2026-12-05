@@ -1219,6 +1219,7 @@ class ClaudeSession implements AgentSession {
       running,
       ...(running &&
         this.turn?.initialInput &&
+        this.turn.commandRecords.get(this.turn.initialInput)?.writeAttempted &&
         !this.backgroundRun && { turnOwned: true }),
       ...(run && {
         run: run.succeeded && !run.failed ? 'completed' : 'unfinished',

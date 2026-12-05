@@ -99,18 +99,20 @@ export class SessionLink {
   private compactions = 0;
   private independentWrites = 0;
 
-  /** a later independent writer invalidates attribution even if it is idle by commit time. */
+  /** tracks independent writes through staging; later worktree edits cannot change the captured tree. */
   memoryOwner(): () => boolean {
     const starts = this.independentWrites;
 
     const idle =
       !this.host.snapshot().nativeRunning &&
       !this.host.snapshot().sourceReserved &&
+      !this.host.snapshot().backgroundCommands.length &&
       !this.connected?.backgroundActive;
 
     return () =>
       idle &&
       starts === this.independentWrites &&
+      !this.host.snapshot().backgroundCommands.length &&
       !this.connected?.backgroundActive;
   }
   private readonly answerUsage = new Set<Promise<void>>();
@@ -283,13 +285,19 @@ export class SessionLink {
     await this.coordination?.activate(conversation, scope.project);
 
     // after disconnect the source can no longer race the last check before the destination gets its memory grant
-    if (pendingMemory && (await workspace.isDirty())) {
-      pendingMemory();
+    if (
+      selection &&
+      agent !== conversation.agent &&
+      (await workspace.isDirty())
+    ) {
+      pendingMemory?.();
 
       return;
     }
 
     if (await workspace.alignSettledRefusal()) await workspace.prepare(scope);
+
+    if (ready && this.host.cancelled()) return;
 
     const connection = (this.connection = {});
     this.aborter = new AbortController();

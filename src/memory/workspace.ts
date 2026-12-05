@@ -343,10 +343,14 @@ export class Workspace {
   }
 
   /** restores the worktree of an existing branch. */
-  async repairWorktree(): Promise<void> {
+  async repairWorktree(): Promise<boolean> {
     await this.removeReplay();
 
-    if (await this.branchExists()) await this.ensureWorktree();
+    if (!(await this.branchExists())) return false;
+
+    await this.ensureWorktree();
+
+    return true;
   }
 
   /** reads the worktree's `.git` file instead of spawning git, since every turn checks twice. */
@@ -458,7 +462,7 @@ export class Workspace {
     const base = await this.refusalBase();
 
     if (base) {
-      if ((await this.publishRefusal(base)) !== 'published')
+      if ((await this.publish(base)) !== 'published')
         throw new Error(
           'Resolve conflicting memory before running another task',
         );
@@ -824,7 +828,7 @@ export class Workspace {
     return `refs/witch/refusals/${this.id}`;
   }
 
-  /** the last local commit whose changes were settled independently of the writable checkout. */
+  /** the parent of the first unsettled snapshot, advanced with each keep, discard or publication. */
   async refusalBase(): Promise<string | undefined> {
     const ref = await this.memory.run(
       this.root,
@@ -851,11 +855,7 @@ export class Workspace {
     return true;
   }
 
-  /** publish a fixed snapshot without rebasing or resetting files a later native run may already be editing. */
-  async publishRefusal(base: string): Promise<'published' | MemoryConflict> {
-    return (await this.settleRefusal(base)) ?? 'published';
-  }
-
+  /** settle commits in order so a decision about one conflict never consumes later accepted edits. */
   private async settleRefusal(
     base: string,
     decision?: 'keep' | 'discard',
@@ -864,63 +864,99 @@ export class Workspace {
 
     if (head === base) return;
 
-    for (let attempt = 0; attempt < 50; attempt++) {
-      const latest = await this.latest();
-      let next = latest;
+    const commits = (
+      await this.git([
+        'rev-list',
+        '--reverse',
+        '--first-parent',
+        `${base}..${head}`,
+      ])
+    )
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
 
-      if (decision !== 'discard' && !(await this.isAncestor(head, latest))) {
-        if (latest === base) next = head;
-        else {
-          const replay = await this.replayRefusal(base, head, latest, decision);
+    // an interrupted alignment can already have moved HEAD back to an ancestor of the receipt
+    if (!commits.length) {
+      if (!(await this.isAncestor(head, await this.latest())))
+        throw new Error('Refusal history changed before settlement');
 
-          if (typeof replay !== 'string') return replay;
+      await this.git(['update-ref', this.refusalRef, head, base]);
 
-          next = replay;
-        }
-      }
-
-      // advancing both refs together keeps a retry from replaying an already accepted or discarded edit
-      const result = await this.memory.run(
-        this.root,
-        ['update-ref', '--stdin'],
-        {
-          input: `update ${main} ${next} ${latest}\nupdate ${this.refusalRef} ${head} ${base}\n`,
-          codes: [0, 1, 128],
-        },
-      );
-
-      if (result.code === 0) return;
-
-      if ((await this.latest()) === latest)
-        throw new Error(
-          result.stderr.trim() || 'Could not settle the refusal snapshot',
-        );
+      return;
     }
 
-    throw new Error('Memory publishing kept losing to other conversations');
-  }
-
-  private async replayRefusal(
-    base: string,
-    head: string,
-    latest: string,
-    decision?: 'keep',
-  ): Promise<string | MemoryConflict> {
-    if (decision === 'keep') return this.keptCommit(latest, base);
-
     const directory = join(dirname(this.root), 'refusal-replay');
-    await this.removeReplay();
-    const copy = new Workspace(this.memory, directory, this.id);
-    await this.git(['worktree', 'add', '--detach', '--quiet', directory, head]);
+    let replay: Workspace | undefined;
 
     try {
-      const conflict = await copy.rebase(latest, base);
+      for (const snapshot of commits) {
+        for (let attempt = 1; ; attempt++) {
+          const latest = await this.latest();
+          let next = latest;
 
-      if (conflict) return conflict;
+          if (
+            decision !== 'discard' &&
+            !(await this.isAncestor(snapshot, latest))
+          ) {
+            if (latest === base) next = snapshot;
+            else if (decision === 'keep')
+              next = await this.keptCommit(latest, base, snapshot);
+            else {
+              if (replay)
+                await replay.git(['reset', '--hard', '--quiet', snapshot]);
+              else {
+                await this.removeReplay();
 
-      return await copy.revision();
+                await this.git([
+                  'worktree',
+                  'add',
+                  '--force',
+                  '--detach',
+                  '--quiet',
+                  directory,
+                  snapshot,
+                ]);
+
+                replay = new Workspace(this.memory, directory, this.id);
+              }
+
+              const conflict = await replay.rebase(latest, base);
+
+              if (conflict) return conflict;
+
+              next = await replay.revision();
+            }
+          }
+
+          // both refs move together, so a retry resumes at the first unhandled commit
+          const result = await this.memory.run(
+            this.root,
+            ['update-ref', '--stdin'],
+            {
+              input: `update ${main} ${next} ${latest}\nupdate ${this.refusalRef} ${snapshot} ${base}\n`,
+              codes: [0, 1, 128],
+            },
+          );
+
+          if (result.code === 0) break;
+
+          if ((await this.latest()) === latest)
+            throw new Error(
+              result.stderr.trim() || 'Could not settle the refusal snapshot',
+            );
+
+          if (attempt === 50)
+            throw new Error(
+              'Memory publishing kept losing to other conversations',
+            );
+        }
+
+        decision = undefined;
+        base = snapshot;
+      }
     } finally {
-      await this.git(['worktree', 'remove', '--force', directory]);
+      if (replay) await this.removeReplay();
     }
   }
 
@@ -958,7 +994,7 @@ export class Workspace {
   ): Promise<'published' | MemoryConflict> {
     const base = knownBase === undefined ? await this.refusalBase() : knownBase;
 
-    if (base) return this.publishRefusal(base);
+    if (base) return (await this.settleRefusal(base)) ?? 'published';
 
     // git resolves main itself, sparing the usual case a process to read it first
     if (await this.isAncestor('HEAD', main)) return 'published';
@@ -1213,17 +1249,18 @@ export class Workspace {
   private async keptCommit(
     latest: string,
     capturedBase?: string,
+    head = 'HEAD',
   ): Promise<string> {
     const { tree, paths, relocated } = await this.mergeTree(
       '-X',
       'ours',
       ...(capturedBase ? [`--merge-base=${capturedBase}`] : []),
-      'HEAD',
+      head,
       latest,
     );
 
     const base =
-      capturedBase ?? (await this.git(['merge-base', 'HEAD', latest])).trim();
+      capturedBase ?? (await this.git(['merge-base', head, latest])).trim();
 
     const index = resolve(
       this.root,
@@ -1245,7 +1282,7 @@ export class Workspace {
         if (
           !relocated.has(path) &&
           (await this.has(base, path)) &&
-          !(await this.has('HEAD', path))
+          !(await this.has(head, path))
         )
           await this.git(['update-index', '--force-remove', '--', path], {
             env,
@@ -1257,7 +1294,7 @@ export class Workspace {
             '--literal-pathspecs',
             'reset',
             '--quiet',
-            'HEAD',
+            head,
             '--',
             renamed,
             original,
@@ -1270,7 +1307,7 @@ export class Workspace {
       const messages = await this.git([
         'log',
         '--format=%B',
-        `${capturedBase ?? latest}..HEAD`,
+        `${capturedBase ?? latest}..${head}`,
         '--',
       ]);
 

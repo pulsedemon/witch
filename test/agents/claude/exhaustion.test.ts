@@ -509,3 +509,16 @@ test('an uncorrelated result leaves a later refusal with uncertain memory owners
   assert.equal(outcome.exhausted, true);
   assert.equal(outcome.mixedMemory, true);
 });
+
+test('a correlated refusal without native session state cannot establish memory ownership', async () => {
+  const f = await background(false);
+
+  try {
+    await f.emit(limit(), { ...failed, user_message_uuids: [f.initial] });
+    const outcome = await within(f.turn, 2000, 'refusal without session state');
+    assert.equal(outcome.exhausted, true);
+    assert.equal(outcome.mixedMemory, true);
+  } finally {
+    await f.session.close();
+  }
+});

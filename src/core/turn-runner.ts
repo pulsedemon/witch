@@ -655,24 +655,6 @@ export class TurnRunner {
 
       this.retain(conversation.id, result.unreadContext);
 
-      await this.finishActivity(
-        activity,
-        this.compaction.failure ?? result,
-        this.compaction.failure ? undefined : ownsWrites,
-      );
-
-      if (result.status === 'completed' && !answer) {
-        if (generation === this.link.generation) {
-          const reference = conversation.sessions[activity.agent]!;
-          reference.deliveredRevision = activity.baseRevision;
-          reference.deliveredInstructionsRevision = input.instructionsRevision;
-          recordDelivery(reference, input);
-        }
-
-        if (!automatic && pendingHandoff === conversation.handoff)
-          delete conversation.handoff;
-      }
-
       if (kind === 'turn') {
         const { items } = this.host.snapshot();
         // the turn's own row and the steers accepted after it; an unread row's images were cleared above
@@ -690,6 +672,24 @@ export class TurnRunner {
           status: result.status,
           ...(sent.length ? { images: sent } : {}),
         };
+      }
+
+      await this.finishActivity(
+        activity,
+        this.compaction.failure ?? result,
+        this.compaction.failure ? undefined : ownsWrites,
+      );
+
+      if (result.status === 'completed' && !answer) {
+        if (generation === this.link.generation) {
+          const reference = conversation.sessions[activity.agent]!;
+          reference.deliveredRevision = activity.baseRevision;
+          reference.deliveredInstructionsRevision = input.instructionsRevision;
+          recordDelivery(reference, input);
+        }
+
+        if (!automatic && pendingHandoff === conversation.handoff)
+          delete conversation.handoff;
       }
 
       await this.host.save();

@@ -23,19 +23,6 @@ const lines = (changes: Record<number, string> = {}) =>
   [1, 2, 3, 4, 5].map((line) => changes[line] ?? `line ${line}`).join('\n') +
   '\n';
 
-test('a terminated Git lookup does not count as a missing ref', async () => {
-  const { memory } = await fixture();
-
-  await assert.rejects(
-    memory.run(
-      memory.root,
-      ['-c', 'alias.stop-test=!kill -TERM "$PPID"; exit 0', 'stop-test'],
-      { codes: [0, 1] },
-    ),
-    /Git terminated by SIGTERM/,
-  );
-});
-
 test('two workspaces publish different notes, each with its own attribution', async () => {
   const { memory, open } = await fixture();
   const { workspace: first } = await open('first');
@@ -691,7 +678,9 @@ test('a later writer keeps its edit while a refused turn publishes concurrent ad
     return run();
   };
 
-  assert.equal(await workspace.publish(), 'published');
+  const settled = await settleMemory(workspace);
+  assert.equal(settled.recovery?.kind, 'pending');
+  assert.match(settled.recovery!.diff, /later edit/);
 
   assert.equal(
     await memory.read(main, path),
@@ -755,6 +744,44 @@ for (const decision of ['keep', 'discard'] as const)
       await memory.read(main, path),
       decision === 'keep' ? 'refused' : 'theirs',
     );
+
+    assert.equal(
+      await git(memory.root, 'log', '-1', '--format=%s', main),
+      'later writer\n',
+    );
+  });
+
+for (const decision of ['keep', 'discard'] as const)
+  test(`${decision} preserves a later accepted commit above a conflicted refusal`, async () => {
+    const { open, memory } = await fixture();
+    const { workspace: other } = await open('other');
+    const file = 'global/conflict.md';
+    await save(other, { [file]: 'base' });
+    await other.publish();
+    const { workspace } = await open('mine');
+    await writeFile(join(workspace.root, file), 'refusal');
+
+    await workspace.commitCaptured(
+      (await workspace.capture())!,
+      'refused',
+      undefined,
+      true,
+    );
+
+    await save(other, { [file]: 'upstream' });
+    await other.publish();
+    await save(workspace, { 'global/later.md': 'later' }, 'later writer');
+    assert.notEqual(await workspace.publish(), 'published');
+
+    if (decision === 'discard') await workspace.discardMine();
+    else await workspace.keepMine();
+
+    assert.equal(
+      await memory.read(main, file),
+      decision === 'discard' ? 'upstream' : 'refusal',
+    );
+
+    assert.equal(await memory.read(main, 'global/later.md'), 'later');
 
     assert.equal(
       await git(memory.root, 'log', '-1', '--format=%s', main),

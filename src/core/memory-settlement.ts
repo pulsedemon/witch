@@ -20,9 +20,8 @@ export async function settleMemory(
       try {
         const result = await workspace.publish(base ?? null);
 
-        if (base) dirty = await workspace.isDirty();
-
         if (result !== 'published') conflict = result;
+        else if (base) dirty = await workspace.isDirty();
       } catch (error) {
         failure = errorMessage(error);
       }

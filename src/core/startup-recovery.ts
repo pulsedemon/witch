@@ -64,8 +64,7 @@ export async function recoverConversations(
       const workspace = memory.workspace(files.directory, record.id);
       let pending = false;
 
-      if (await workspace.branchExists()) {
-        await workspace.ensureWorktree();
+      if (await workspace.repairWorktree()) {
         pending = await workspace.isDirty();
 
         if (pending) reason = 'unfinished memory changes';
