@@ -49,7 +49,7 @@ export async function recoverConversations(
       (!record.process &&
         !record.activity &&
         !record.pendingNotes &&
-        !record.notesRun?.refusalTree &&
+        record.notesRun?.refusalTree === undefined &&
         !ahead.has(record.id))
     )
       continue;

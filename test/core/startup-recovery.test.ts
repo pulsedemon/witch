@@ -87,6 +87,39 @@ test('a terminated branch lookup preserves the pending activity during startup',
   );
 });
 
+test('startup reports dirty notes with an empty refusal tree and accept attributes them to manual recovery', async () => {
+  const f = await fixture();
+  await f.coordinator.close();
+  const owner = await stranded(f, {});
+  owner.files.record.notesRun = { id: 'refused', agent: 'a', refusalTree: '' };
+  await owner.files.save(owner.files.record);
+  await owner.files.close();
+  const note = 'global/left.md';
+  await writeFile(join(owner.memory.root, note), 'pending note');
+  assert.deepEqual(await f.memory.unpublished(), []);
+
+  assert.match(
+    (await recoverConversations(f.store, f.memory, undefined)) ?? '',
+    /unfinished memory changes/,
+  );
+
+  const session = await f.reopen();
+
+  try {
+    assert.equal(session.snapshot.conversation!.id, owner.id);
+    assert.equal(session.snapshot.phase, 'recovery');
+    await session.recoverMemory('accept');
+    assert.equal(await f.memory.read('main', note), 'pending note');
+
+    assert.match(
+      await f.memory.git(f.memory.root, ['log', '-1', '--format=%B', 'main']),
+      /conversation: manual\nturn: manual/,
+    );
+  } finally {
+    await session.close();
+  }
+});
+
 test('startup retains pending edits and aligns the checkout after refusal publication', async () => {
   const f = await fixture();
   await f.coordinator.close();
