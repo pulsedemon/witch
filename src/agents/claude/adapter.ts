@@ -36,12 +36,14 @@ import {
   recordResult,
   acknowledgeInput,
   resolveTurn,
+  NativeRun,
   idleResult,
   claudeResult,
   recoverInput,
   unreadInput,
   unwrittenInput,
   resultInputs,
+  correlateResult,
   type Turn,
 } from './turn.js';
 import { accountReading, ClaudeUsage } from './usage.js';
@@ -210,7 +212,7 @@ class ClaudeSession implements AgentSession {
   );
   private readonly interruptReceipt = () =>
     this.runInputs.reports.interrupt(this.query);
-  private nativeRunning = false;
+  private readonly native = new NativeRun();
   private compaction?: ClaudeCompaction;
   private readonly context: ClaudeContext;
   readonly restoreCompactionContext?: AgentSession['restoreCompactionContext'];
@@ -219,7 +221,6 @@ class ClaudeSession implements AgentSession {
   private readonly projection: ClaudeProjection;
   private connected = false;
   private messageLifecycle = false;
-  private sessionLifecycle = false;
   private reportedMissingLifecycle = false;
   private readonly mcp: ClaudeMcp;
 
@@ -358,7 +359,7 @@ class ClaudeSession implements AgentSession {
           this.release(this.turn);
       },
       () => {
-        if (this.turn && !this.sessionLifecycle) this.finishIdle(this.turn);
+        if (this.turn && !this.native.lifecycle) this.finishIdle(this.turn);
       },
     );
 
@@ -415,6 +416,10 @@ class ClaudeSession implements AgentSession {
   /** the SDK keeps this cache current from the CLI's `commands_changed` pushes, so reading it sends nothing. */
   async skills(): Promise<Skill[]> {
     return skillsOf(await this.query.supportedCommands(), this.bundled);
+  }
+
+  get commandActive(): boolean {
+    return this.commands.backgroundRunning(false);
   }
 
   get backgroundActive(): boolean {
@@ -602,7 +607,7 @@ class ClaudeSession implements AgentSession {
     if (this.closed) throw new Error('The Claude session is closed');
     if (this.turn) throw new Error('This agent is already running');
 
-    if (!this.nativeRunning) this.backgroundRun = undefined;
+    if (!this.native.running) this.backgroundRun = undefined;
 
     this.noTurnRun = undefined;
     const turn = createTurn();
@@ -623,7 +628,7 @@ class ClaudeSession implements AgentSession {
 
   steerReport(text: string) {
     return this.runInputs.reports.send(
-      this.sessionLifecycle && this.messageLifecycle ? this.turn : undefined,
+      this.native.lifecycle && this.messageLifecycle ? this.turn : undefined,
       !this.closed && !this.compacting,
       () =>
         this.push(
@@ -702,7 +707,7 @@ class ClaudeSession implements AgentSession {
     if (
       this.closed ||
       this.turn ||
-      !this.nativeRunning ||
+      !this.native.running ||
       !this.messageLifecycle ||
       // a run that confirmed exhaustion takes no more input, since its next rejection would go unconfirmed
       this.backgroundRun?.exhausted ||
@@ -758,7 +763,7 @@ class ClaudeSession implements AgentSession {
       ran.status !== 'completed' ||
       turn.idle ||
       this.projection.holding ||
-      !this.sessionLifecycle
+      !this.native.lifecycle
     )
       this.release(turn);
   }
@@ -1033,6 +1038,7 @@ class ClaudeSession implements AgentSession {
     this.answerUsage?.receive(message);
     this.commands.receive(message);
     this.projection.started(message);
+    this.native.receive(this.turn, message);
 
     if (this.compaction?.receive(message, this.info.id)) {
       this.completeCompaction();
@@ -1078,11 +1084,10 @@ class ClaudeSession implements AgentSession {
 
     if (this.compaction?.lifecycle(uuid, state)) this.completeCompaction();
 
-    this.runInputs.acknowledge(uuid, state, !this.nativeRunning);
+    this.runInputs.acknowledge(uuid, state, !this.native.running);
     const turn = this.turn;
 
-    // Claude Code acknowledges a launch's first prompt before init advertises the capability
-    if (turn && acknowledgeInput(turn, uuid, state)) {
+    if (turn && acknowledgeInput(turn, uuid, state, this.native)) {
       if (state === 'started') this.backgroundRun = undefined;
 
       this.finishIdle(turn);
@@ -1091,6 +1096,7 @@ class ClaudeSession implements AgentSession {
 
   private initialized(message: SDKSystemMessage): void {
     this.reloadAbort.abort();
+    this.native.initialized(this.turn, message);
 
     this.messageLifecycle =
       message.capabilities?.includes('msg_lifecycle_v1') ?? false;
@@ -1193,13 +1199,14 @@ class ClaudeSession implements AgentSession {
   }
 
   private sessionState(message: SDKSessionStateChangedMessage): void {
-    this.sessionLifecycle = true;
     const running = message.state !== 'idle';
 
     const run =
-      !running && this.nativeRunning && !this.turn ? this.noTurnRun : undefined;
+      !running && this.native.running && !this.turn
+        ? this.noTurnRun
+        : undefined;
 
-    if (running && !this.nativeRunning && !this.turn) {
+    if (running && !this.native.running && !this.turn) {
       this.backgroundRun = {
         eligible: this.backgroundEligible,
         exhausted: false,
@@ -1211,20 +1218,17 @@ class ClaudeSession implements AgentSession {
 
     if (run) this.noTurnRun = undefined;
 
-    if (!running && this.nativeRunning) this.runInputs.idle();
+    if (!running && this.native.running) this.runInputs.idle();
 
-    this.nativeRunning = running;
-
-    this.options.onEvent({
-      type: 'running',
-      running,
-      ...(run && {
-        run: run.succeeded && !run.failed ? 'completed' : 'unfinished',
-        ...((this.commands.backgroundRunning() || this.projection.holding) && {
-          background: true,
-        }),
-      }),
-    });
+    this.options.onEvent(
+      this.native.state(
+        message,
+        this.info.id,
+        this.backgroundRun ? undefined : this.turn,
+        run,
+        !!run && (this.commands.backgroundRunning() || this.projection.holding),
+      ),
+    );
 
     const turn = this.turn;
 
@@ -1262,10 +1266,7 @@ class ClaudeSession implements AgentSession {
     const uuids = resultInputs(message);
     // the exhausted event's listener can open a turn the rejection doesn't belong to
     const turn = this.turn;
-
-    const correlated = uuids.some(
-      (uuid) => uuid !== undefined && this.turn?.inputs.has(uuid),
-    );
+    const correlated = correlateResult(turn, uuids);
 
     if (!this.turn || (this.backgroundRun && !correlated)) {
       if (this.noTurnRun)
@@ -1294,7 +1295,8 @@ class ClaudeSession implements AgentSession {
 
     recordResult(this.turn, result, uuids, this.messageLifecycle);
 
-    if (!this.sessionLifecycle) this.finishIdle(this.turn);
+    if (!this.native.lifecycle) this.finishIdle(this.turn);
+    else if (correlated) this.native.nextBatch(this.turn, message.session_id);
   }
 
   /** marks the background run exhausted when its usage rejection counts; the caller reports the returned limit. */
@@ -1437,7 +1439,7 @@ class ClaudeSession implements AgentSession {
   private finishIdle(turn: Turn): void {
     if (
       this.turn === turn &&
-      (turn.idle || (!this.sessionLifecycle && !this.projection.holding)) &&
+      (turn.idle || (!this.native.lifecycle && !this.projection.holding)) &&
       (turn.result || turn.inputError !== undefined) &&
       !turn.held &&
       !turn.exhausting &&
@@ -1445,7 +1447,7 @@ class ClaudeSession implements AgentSession {
       (!this.messageLifecycle ||
         ![...turn.inputs.values()].some(({ pending }) => pending))
     ) {
-      if (!this.sessionLifecycle && !this.reportedMissingLifecycle) {
+      if (!this.native.lifecycle && !this.reportedMissingLifecycle) {
         this.reportedMissingLifecycle = true;
 
         this.options.onEvent({
@@ -1468,10 +1470,9 @@ class ClaudeSession implements AgentSession {
 
     if (this.turn.compaction) this.turn.result = this.compaction!.result;
 
-    if (!this.sessionLifecycle) this.finishIdle(this.turn);
+    if (!this.native.lifecycle) this.finishIdle(this.turn);
   }
 
-  /** an interrupt decides how the turn ends, whatever result came before or after it. */
   private finish(turn: Turn, result: TurnResult): void {
     turn.started.resolve(false);
 
@@ -1493,6 +1494,6 @@ class ClaudeSession implements AgentSession {
     if (!turn.interrupted && result.status === 'completed')
       this.rateLimit.clear();
 
-    resolveTurn(turn, result);
+    resolveTurn(turn, result, this.native.lifecycle);
   }
 }

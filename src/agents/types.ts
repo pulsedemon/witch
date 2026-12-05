@@ -318,6 +318,10 @@ export type AgentEvent =
   | {
       type: 'running';
       running: boolean;
+      /** a Witch input received its start acknowledgement before the native run. */
+      turnOwned?: true;
+      /** checks whether this start's first native init established ownership. */
+      pendingTurnOwnership?: () => boolean;
       run?: 'completed' | 'unfinished';
       background?: true;
     }
@@ -356,6 +360,8 @@ export interface TurnResult {
   familiarReportDelivery?: ReportDelivery;
   /** the adapter confirmed native usage exhaustion. */
   exhausted?: true;
+  /** the runtime could not establish sole ownership of this input’s notes. */
+  mixedMemory?: true;
   /** set with `exhausted` when the adapter knows which limit ran out. */
   limit?: ExhaustedLimit;
 }
@@ -427,6 +433,8 @@ export interface AgentSession {
   readonly takesModel: boolean;
   /** native work that a disconnect would discard, including commands not yet shown as brews. */
   readonly backgroundActive: boolean;
+  /** native command with access to memory, including a shell whose familiar has already reported. */
+  readonly commandActive?: boolean;
   /** an adapter may ignore `refresh`. */
   models(refresh?: boolean): Promise<Model[]>;
 

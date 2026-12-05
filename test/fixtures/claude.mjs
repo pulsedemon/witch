@@ -150,13 +150,17 @@ const state = (state) => {
 const task = (subtype, fields) =>
   send({ type: 'system', subtype, ...fields, uuid: randomUUID(), session_id });
 
-if (mode === 'compaction' || mode === 'background' || mode === 'mcp') {
+if (['compaction', 'background', 'hold-initial', 'mcp'].includes(mode)) {
   const read = (index) =>
     once(`events-${index}.json`, () => {
       for (const frame of JSON.parse(
         readFileSync(join(process.cwd(), `events-${index}.json`), 'utf8'),
       )) {
-        if (mode === 'background' && frame.type === 'result') result(frame);
+        if (
+          (mode === 'background' || mode === 'hold-initial') &&
+          frame.type === 'result'
+        )
+          result(frame);
         else send({ uuid: randomUUID(), session_id, ...frame });
 
         if (

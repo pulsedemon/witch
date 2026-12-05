@@ -589,6 +589,9 @@ export class TurnRunner {
 
     if (kind === 'turn') this.host.publish({ completedTurn: undefined });
 
+    const ownsWrites =
+      queued && kind === 'turn' ? this.link.memoryOwner() : undefined;
+
     const { activity, scope } = await this.host.beginActivity(
       kind === 'handoff' ? 'handoff' : 'turn',
       read,
@@ -894,19 +897,6 @@ export class TurnRunner {
       if (result.inputUnsent) this.retain(conversation.id, sentContext);
 
       this.retain(conversation.id, result.unreadContext);
-      await this.finishActivity(activity, this.compaction.failure ?? result);
-
-      if (result.status === 'completed' && !answer) {
-        if (generation === this.link.generation) {
-          const reference = conversation.sessions[activity.agent]!;
-          reference.deliveredRevision = activity.baseRevision;
-          reference.deliveredInstructionsRevision = input.instructionsRevision;
-          recordDelivery(reference, input);
-        }
-
-        if (!automatic && pendingHandoff === conversation.handoff)
-          delete conversation.handoff;
-      }
 
       if (kind === 'turn') {
         const { items } = this.host.snapshot();
@@ -925,6 +915,24 @@ export class TurnRunner {
           status: result.status,
           ...(sent.length ? { images: sent } : {}),
         };
+      }
+
+      await this.finishActivity(
+        activity,
+        this.compaction.failure ?? result,
+        this.compaction.failure ? undefined : ownsWrites,
+      );
+
+      if (result.status === 'completed' && !answer) {
+        if (generation === this.link.generation) {
+          const reference = conversation.sessions[activity.agent]!;
+          reference.deliveredRevision = activity.baseRevision;
+          reference.deliveredInstructionsRevision = input.instructionsRevision;
+          recordDelivery(reference, input);
+        }
+
+        if (!automatic && pendingHandoff === conversation.handoff)
+          delete conversation.handoff;
       }
 
       await this.host.save();
@@ -1042,6 +1050,7 @@ export class TurnRunner {
   private async finishActivity(
     activity: Activity,
     result: TurnResult,
+    ownsWrites?: () => boolean,
   ): Promise<void> {
     const conversation = this.host.conversation();
     const completed = result.status === 'completed';
@@ -1059,6 +1068,13 @@ export class TurnRunner {
       activity,
       completed,
       () => this.host.acceptMemory(activity.agent),
+      result.status === 'failed' && result.exhausted && ownsWrites
+        ? {
+            ownsWrites: () =>
+              !result.mixedMemory && !result.inputUnread && ownsWrites(),
+            persist: () => this.host.save(),
+          }
+        : undefined,
     );
 
     if (completed) this.usage.others(activity.agent, conversation.cwd);

@@ -10,6 +10,7 @@ import {
 import { join, resolve } from 'node:path';
 import { test } from 'vitest';
 import { Memory } from '../../src/memory/memory.js';
+import { settleMemory } from '../../src/core/memory-settlement.js';
 import { main } from '../../src/memory/names.js';
 import type { Workspace } from '../../src/memory/workspace.js';
 import { passThrough } from '../fixtures/git.js';
@@ -432,33 +433,42 @@ test('keep mine carries no markers through a rename on either side', async () =>
   }
 });
 
-test('a publish that loses the race to update main retries onto the new main', async () => {
-  const { memory, open, hook } = await fixture();
-  const { workspace: first } = await open('first');
-  const { workspace: second } = await open('second');
-  await save(first, { 'global/first.md': 'First.' });
-  await save(second, { 'global/second.md': 'Second.' });
-  let armed = true;
+for (const refusal of [false, true])
+  test(`a ${refusal ? 'refusal' : 'regular'} publication retries when another writer updates main`, async () => {
+    const { memory, open, hook } = await fixture();
+    const { workspace: first } = await open('first');
+    const { workspace: second } = await open('second');
+    await writeFile(join(first.root, 'global/first.md'), 'First.');
 
-  hook.current = async (command, run, options) => {
-    const result = await run();
+    await first.commitCaptured(
+      (await first.capture())!,
+      'first',
+      undefined,
+      refusal,
+    );
 
-    if (
-      armed &&
-      options.cwd === first.root &&
-      command.join(' ') === `rev-parse ${main}`
-    ) {
-      armed = false;
-      await second.publish();
-    }
+    await save(second, { 'global/second.md': 'Second.' });
+    let armed = true;
 
-    return result;
-  };
+    hook.current = async (command, run, options) => {
+      const result = await run();
 
-  assert.equal(await first.publish(), 'published');
-  assert.equal(await memory.read(main, 'global/first.md'), 'First.');
-  assert.equal(await memory.read(main, 'global/second.md'), 'Second.');
-});
+      if (
+        armed &&
+        options.cwd === first.root &&
+        command.join(' ') === `rev-parse ${main}`
+      ) {
+        armed = false;
+        await second.publish();
+      }
+
+      return result;
+    };
+
+    assert.equal(await first.publish(), 'published');
+    assert.equal(await memory.read(main, 'global/first.md'), 'First.');
+    assert.equal(await memory.read(main, 'global/second.md'), 'Second.');
+  });
 
 test('keep mine merges against the main it read even when main moves', async () => {
   const { memory, open, hook } = await fixture();
@@ -636,4 +646,309 @@ test('keep mine keeps their renamed copy of a note I deleted', async () => {
   await mine.keepMine();
   await mine.publish();
   assert.equal(await memory.read(main, 'global/renamed.md'), lines());
+});
+
+test('a later writer keeps its edit while a refused turn publishes concurrent additions', async () => {
+  const { memory, open, hook, begin, project } = await fixture();
+  const { workspace: other } = await open('other');
+  const path = 'global/later.md';
+  await save(other, { [path]: lines() });
+  await other.publish();
+  const { workspace } = await open('source');
+  const file = join(workspace.root, path);
+  await writeFile(file, lines({ 1: 'line 1\noriginal' }));
+
+  await workspace.commitCaptured(
+    (await workspace.capture())!,
+    'refused turn',
+    undefined,
+    true,
+  );
+
+  await save(other, { [path]: lines({ 1: 'line 1\nconcurrent' }) });
+  await other.publish();
+  const later = lines({ 1: 'line 1\noriginal', 5: 'later edit' });
+
+  hook.current = async (args, run) => {
+    if (args[0] === 'merge-file' && args.includes('--union')) {
+      hook.current = passThrough;
+      await writeFile(file, later);
+    }
+
+    return run();
+  };
+
+  const settled = await settleMemory(workspace);
+  assert.equal(settled.recovery?.kind, 'pending');
+  assert.match(settled.recovery!.diff, /later edit/);
+
+  assert.equal(
+    await memory.read(main, path),
+    lines({ 1: 'line 1\nconcurrent\noriginal' }),
+  );
+
+  assert.equal(await readFile(file, 'utf8'), later);
+  await workspace.commit('later writer');
+  assert.equal(await workspace.publish(), 'published');
+  await begin(workspace, project);
+
+  assert.equal(
+    await readFile(file, 'utf8'),
+    lines({ 1: 'line 1\nconcurrent\noriginal', 5: 'later edit' }),
+  );
+
+  assert.equal(
+    await git(memory.root, 'log', '-2', '--format=%s', main),
+    'later writer\nrefused turn\n',
+  );
+});
+
+for (const decision of ['keep', 'discard'] as const)
+  test(`${decision} resolves only the refused snapshot when another writer has pending notes`, async () => {
+    const { memory, open } = await fixture();
+    const { workspace: other } = await open('other');
+    const path = 'global/conflict.md';
+    await save(other, { [path]: 'base' });
+    await other.publish();
+    const { workspace } = await open('source');
+    await writeFile(join(workspace.root, path), 'refused');
+
+    await workspace.commitCaptured(
+      (await workspace.capture())!,
+      'refused turn',
+      undefined,
+      true,
+    );
+
+    await save(other, { [path]: 'theirs' });
+    await other.publish();
+    assert.notEqual(await workspace.publish(), 'published');
+    const later = 'global/follow-up.md';
+    await writeFile(join(workspace.root, later), 'later');
+    assert.equal((await settleMemory(workspace)).recovery?.kind, 'conflict');
+
+    if (decision === 'keep') await workspace.keepMine();
+    else await workspace.discardMine();
+
+    assert.equal(
+      await memory.read(main, path),
+      decision === 'keep' ? 'refused' : 'theirs',
+    );
+
+    assert.equal(await readFile(join(workspace.root, later), 'utf8'), 'later');
+    await workspace.commit('later writer');
+    assert.equal(await workspace.publish(), 'published');
+    assert.equal(await memory.read(main, later), 'later');
+
+    assert.equal(
+      await memory.read(main, path),
+      decision === 'keep' ? 'refused' : 'theirs',
+    );
+
+    assert.equal(
+      await git(memory.root, 'log', '-1', '--format=%s', main),
+      'later writer\n',
+    );
+  });
+
+for (const decision of ['keep', 'discard'] as const)
+  test(`${decision} preserves a later accepted commit above a conflicted refusal`, async () => {
+    const { open, memory } = await fixture();
+    const { workspace: other } = await open('other');
+    const file = 'global/conflict.md';
+    await save(other, { [file]: 'base' });
+    await other.publish();
+    const { workspace } = await open('mine');
+    await writeFile(join(workspace.root, file), 'refusal');
+
+    await workspace.commitCaptured(
+      (await workspace.capture())!,
+      'refused',
+      undefined,
+      true,
+    );
+
+    await save(other, { [file]: 'upstream' });
+    await other.publish();
+    await save(workspace, { 'global/later.md': 'later' }, 'later writer');
+    assert.notEqual(await workspace.publish(), 'published');
+
+    if (decision === 'discard') await workspace.discardMine();
+    else await workspace.keepMine();
+
+    assert.equal(
+      await memory.read(main, file),
+      decision === 'discard' ? 'upstream' : 'refusal',
+    );
+
+    assert.equal(await memory.read(main, 'global/later.md'), 'later');
+
+    assert.equal(
+      await git(memory.root, 'log', '-1', '--format=%s', main),
+      'later writer\n',
+    );
+  });
+
+test('a refusal retry resumes after the last atomic publication', async () => {
+  const { memory, hook, open } = await fixture();
+  const { workspace: mine } = await open('mine');
+  const { workspace: other } = await open('other');
+  await writeFile(join(mine.root, 'global/one.md'), 'one');
+
+  await mine.commitCaptured(
+    (await mine.capture())!,
+    'first refusal',
+    undefined,
+    true,
+  );
+
+  const first = await mine.revision();
+  await save(mine, { 'global/two.md': 'two' }, 'later edit');
+  await save(other, { 'global/three.md': 'three' });
+  await other.publish();
+  const challenger = await open('challenger');
+  await save(challenger.workspace, { 'global/four.md': 'four' });
+  let attempts = 0;
+
+  hook.current = async (args, run, options) => {
+    if (args.join(' ') !== 'update-ref --stdin' || options.cwd !== mine.root)
+      return run();
+
+    if (++attempts === 1) await challenger.workspace.publish();
+
+    const result = await run();
+
+    if (result.code === 0) {
+      hook.current = passThrough;
+
+      throw new Error('stopped after updating refs');
+    }
+
+    return result;
+  };
+
+  await assert.rejects(mine.publish(), /stopped after updating refs/);
+  assert.equal(attempts, 2);
+  assert.equal(await mine.refusalBase(), first);
+  assert.equal(await memory.read(main, 'global/one.md'), 'one');
+  await assert.rejects(memory.read(main, 'global/two.md'));
+  assert.equal(await mine.publish(), 'published');
+
+  for (const name of ['one', 'two', 'three', 'four'])
+    assert.equal(await memory.read(main, `global/${name}.md`), name);
+
+  assert.equal(
+    await git(memory.root, 'log', '-2', '--format=%s', main),
+    'later edit\nfirst refusal\n',
+  );
+});
+
+test('alignment resumes if the checkout reached main before the refusal ref was cleared', async () => {
+  const { open, begin, project, hook, memory } = await fixture();
+  const { workspace } = await open('mine');
+  const other = await open('other');
+  await writeFile(join(workspace.root, 'global/ours.md'), 'ours');
+
+  await workspace.commitCaptured(
+    (await workspace.capture())!,
+    'ours',
+    undefined,
+    true,
+  );
+
+  await save(other.workspace, { 'global/theirs.md': 'theirs' });
+  await other.workspace.publish();
+  await workspace.publish();
+
+  hook.current = async (args, run) => {
+    if (args[0] === 'update-ref' && args[1] === '-d') {
+      hook.current = passThrough;
+
+      throw new Error('stopped during alignment');
+    }
+
+    return run();
+  };
+
+  await assert.rejects(
+    workspace.alignSettledRefusal(),
+    /stopped during alignment/,
+  );
+
+  assert.equal(await workspace.revision(), await memory.resolve(main));
+  assert.ok(await workspace.refusalBase());
+  await begin(workspace, project);
+  assert.equal(await workspace.refusalBase(), undefined);
+  assert.equal(await memory.read(main, 'global/ours.md'), 'ours');
+  assert.equal(await memory.read(main, 'global/theirs.md'), 'theirs');
+});
+
+test('a decision on the first refused commit leaves a separate conflict for the next one', async () => {
+  const { memory, open } = await fixture();
+  const { workspace: other } = await open('other');
+
+  const first = 'global/first.md',
+    second = 'global/second.md';
+
+  await save(other, { [first]: 'first base', [second]: 'second base' });
+  await other.publish();
+  const { workspace } = await open('mine');
+  await writeFile(join(workspace.root, first), 'refused first');
+
+  await workspace.commitCaptured(
+    (await workspace.capture())!,
+    'first refusal',
+    undefined,
+    true,
+  );
+
+  await save(workspace, { [second]: 'accepted second' }, 'later acceptance');
+  await save(other, { [first]: 'first upstream', [second]: 'second upstream' });
+  await other.publish();
+  const one = await workspace.publish();
+  assert.ok(one !== 'published');
+  assert.deepEqual(one.paths, [first]);
+  await workspace.discardMine();
+  const two = await workspace.publish();
+  assert.ok(two !== 'published');
+  assert.deepEqual(two.paths, [second]);
+  await workspace.keepMine();
+  assert.equal(await memory.read(main, first), 'first upstream');
+  assert.equal(await memory.read(main, second), 'accepted second');
+});
+
+test('a failed dirty check after publication cannot classify the checkout as clean', async () => {
+  const { memory, open, hook } = await fixture();
+  const { workspace } = await open('mine');
+  await writeFile(join(workspace.root, 'global/refused.md'), 'accepted');
+
+  await workspace.commitCaptured(
+    (await workspace.capture())!,
+    'refusal',
+    undefined,
+    true,
+  );
+
+  let updated = false;
+
+  hook.current = async (args, run) => {
+    if (updated && args.includes('status')) {
+      hook.current = passThrough;
+
+      throw new Error('status unavailable');
+    }
+
+    const result = await run();
+
+    if (args.join(' ') === 'update-ref --stdin') {
+      updated = true;
+      await writeFile(join(workspace.root, 'global/late.md'), 'late');
+    }
+
+    return result;
+  };
+
+  await assert.rejects(settleMemory(workspace), /status unavailable/);
+  assert.equal(await memory.read(main, 'global/refused.md'), 'accepted');
+  assert.match((await settleMemory(workspace)).recovery!.diff, /late/);
 });

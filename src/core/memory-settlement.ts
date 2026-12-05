@@ -2,7 +2,7 @@ import { errorMessage } from '../errors.js';
 import type { MemoryConflict, Workspace } from '../memory/workspace.js';
 import type { Recovery } from './snapshot.js';
 
-/** publish clean memory while `publish` allows it, and retain unfinished writes or conflicting accepted history for recovery. */
+/** publish eligible commits and offer recovery for conflicts or remaining edits. a captured refusal can publish while later edits are pending. */
 export async function settleMemory(
   workspace: Workspace,
   publish = () => true,
@@ -14,36 +14,40 @@ export async function settleMemory(
   if (await workspace.exists()) {
     const status = await workspace.status();
     dirty = status.dirty;
+    const base = status.ahead !== 0 ? await workspace.refusalBase() : undefined;
 
-    // main already holds a clean worktree's commits
-    if (!dirty && status.ahead !== 0 && publish())
+    if ((base || !dirty) && status.ahead !== 0 && publish()) {
       try {
-        const result = await workspace.publish();
+        const result = await workspace.publish(base ?? null);
 
         if (result !== 'published') conflict = result;
       } catch (error) {
         failure = errorMessage(error);
       }
 
+      if (base && !conflict) dirty = await workspace.isDirty();
+    }
+
     // accept or keep mine would publish the markers a stuck rebase leaves
     if (await workspace.rebaseStopped())
       throw new Error('memory is stuck in a rebase that could not be aborted.');
   }
 
-  const recovery: Recovery | undefined = dirty
-    ? {
-        kind: 'pending',
-        paths: [],
-        diff: await workspace.diff(),
-        root: workspace.root,
-      }
-    : conflict
+  const recovery: Recovery | undefined =
+    dirty && !conflict
       ? {
-          kind: 'conflict',
-          ...conflict,
+          kind: 'pending',
+          paths: [],
+          diff: await workspace.diff(),
           root: workspace.root,
         }
-      : undefined;
+      : conflict
+        ? {
+            kind: 'conflict',
+            ...conflict,
+            root: workspace.root,
+          }
+        : undefined;
 
   return { recovery, failure };
 }

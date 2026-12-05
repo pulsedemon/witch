@@ -364,9 +364,10 @@ export class ClaudeCommands {
   }
 
   /** a command whose exit notification arrived has ended here, even while its familiar's receipt is still verified. */
-  backgroundRunning(): boolean {
+  backgroundRunning(onlyBackground = true): boolean {
     for (const entry of this.entries.values())
-      if (entry.background && entry.status === 'running') return true;
+      if ((!onlyBackground || entry.background) && entry.status === 'running')
+        return true;
 
     return false;
   }

@@ -413,6 +413,7 @@ export class PromptDelivery {
   get deliveryHeld(): boolean {
     return (
       this.deliveryHolds.size > 0 ||
+      this.runtimes.awaitingRecovery ||
       this.compaction.pending ||
       this.restoredQueue
     );

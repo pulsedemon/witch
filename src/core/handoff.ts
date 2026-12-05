@@ -18,11 +18,16 @@ type HandoffHost = Pick<
   | 'closed'
   | 'session'
   | 'send'
-  | 'connect'
   | 'disconnect'
   | 'save'
   | 'publish'
 > & {
+  connect(
+    selection: ModelSelection,
+    ready: (() => boolean) | undefined,
+    prepared: () => PreparedSummary,
+  ): Promise<AgentSession | undefined>;
+
   select(
     session: AgentSession,
     selection: ModelSelection,
@@ -37,7 +42,13 @@ export interface WorkerContinuation {
   continuation: 'review' | 'task' | 'idle';
 }
 
+export interface PreparedSummary {
+  summary: string;
+  fallback: boolean;
+}
+
 interface HandoffOptions {
+  prepared?: PreparedSummary;
   /** false skips asking the source, which usage exhaustion leaves unable to answer. */
   summarize?: boolean;
   continueTask?: true;
@@ -49,7 +60,13 @@ interface HandoffOptions {
 export async function handoff(
   host: HandoffHost,
   selection: ModelSelection,
-  { summarize = true, continueTask, ready, workers }: HandoffOptions = {},
+  {
+    summarize = true,
+    continueTask,
+    ready,
+    workers,
+    prepared,
+  }: HandoffOptions = {},
 ): Promise<void> {
   const { agent } = selection;
   const conversation = host.conversation();
@@ -66,12 +83,15 @@ export async function handoff(
   let overwritten = false;
 
   try {
-    let summary = '';
-    let fallback = false;
+    let summary = prepared?.summary ?? '';
+    let fallback = prepared?.fallback ?? false;
     const { items } = host.snapshot();
     const context = items.slice(contextStart(items));
 
-    if (context.some((item) => item.kind === 'user' && !item.unread)) {
+    if (
+      !prepared &&
+      context.some((item) => item.kind === 'user' && !item.unread)
+    ) {
       const result = summarize
         ? await host.send(
             'Produce a concise handoff summary: objective, constraints, verified decisions, changed files, completed checks, and remaining work. Only summarize. Do not run tools or change files.',
@@ -91,12 +111,16 @@ export async function handoff(
 
     replaced = conversation.handoff;
     overwritten = true;
-    conversation.handoff = { from, to: agent, summary, activated: false };
+    const pending = { from, to: agent, summary, activated: false };
+    conversation.handoff = pending;
     await host.save();
 
     if (host.cancelled()) throw new Error('Handoff was interrupted');
 
-    const session = await host.connect(selection, ready);
+    const session = await host.connect(selection, ready, () => ({
+      summary: pending.summary,
+      fallback,
+    }));
 
     if (!session) {
       if (replaced) conversation.handoff = replaced;

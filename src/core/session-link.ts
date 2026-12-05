@@ -97,6 +97,40 @@ export class SessionLink {
   private connection?: object;
   private aborter?: AbortController;
   private compactions = 0;
+  private independentWrites = 0;
+  private pendingTurnOwnership?: () => boolean;
+
+  /** tracks independent writes through staging; later worktree edits cannot change the captured tree. */
+  memoryOwner(): () => boolean {
+    const starts = this.independentWrites;
+
+    const noBackgroundWriter = () => {
+      const { backgroundCommands, subagents } = this.host.snapshot();
+
+      return (
+        !backgroundCommands.length &&
+        !subagents.some((agent) => agent.status === 'running') &&
+        !this.connected?.backgroundActive &&
+        !this.connected?.commandActive
+      );
+    };
+
+    const { nativeRunning, sourceReserved } = this.host.snapshot();
+    const exclusive = !nativeRunning && !sourceReserved && noBackgroundWriter();
+
+    return () =>
+      exclusive &&
+      starts === this.independentWrites &&
+      this.pendingTurnOwnership?.() !== false &&
+      noBackgroundWriter();
+  }
+
+  private settleRunOwnership(): void {
+    if (this.pendingTurnOwnership?.() === false) this.independentWrites++;
+
+    this.pendingTurnOwnership = undefined;
+  }
+
   private readonly answerUsage = new Set<Promise<void>>();
   private readonly compactedListeners = new Set<() => undefined>();
   /** the project memory the live session may write; native permissions are fixed at connect. */
@@ -252,12 +286,14 @@ export class SessionLink {
     scope: MemoryScope | undefined,
     selection: ModelSelection | undefined,
     ready: () => boolean,
+    pendingMemory?: () => void,
   ): Promise<AgentSession | undefined>;
   async connect(
     agent = this.host.conversation().agent,
     scope?: MemoryScope,
     selection?: ModelSelection,
     ready?: () => boolean,
+    pendingMemory?: () => void,
   ): Promise<AgentSession | undefined> {
     const live = this.live(agent);
 
@@ -295,8 +331,32 @@ export class SessionLink {
       quiesced: !!restoreAdmission,
     });
 
-    const connection = (this.connection = {});
     await this.coordination?.activate(conversation, scope.project);
+
+    // after disconnect the source can no longer race the last check before the destination gets its memory grant
+    if (
+      selection &&
+      agent !== conversation.agent &&
+      (await workspace.isDirty())
+    ) {
+      if (!this.host.cancelled()) pendingMemory?.();
+
+      return;
+    }
+
+    if (
+      conversation.notesRun?.refusalTree !== undefined &&
+      (await workspace.refusalBase())
+    ) {
+      delete conversation.notesRun;
+      await files.save(conversation);
+    }
+
+    if (await workspace.alignSettledRefusal()) await workspace.prepare(scope);
+
+    if (ready && this.host.cancelled()) return;
+
+    const connection = (this.connection = {});
     this.aborter = new AbortController();
 
     try {
@@ -381,7 +441,15 @@ export class SessionLink {
             return;
 
           if (!files.closed)
-            this.receive(conversation, agent, event, tools, commands, files);
+            this.receive(
+              conversation,
+              agent,
+              event,
+              tools,
+              commands,
+              files,
+              this.connection === connection,
+            );
         },
         ...processReports(conversation, files, (pid) => this.jobs?.track(pid)),
         onAnswerUsage: (tokens) =>
@@ -553,6 +621,7 @@ export class SessionLink {
   private ended(
     keep = this.ownsFamiliar,
   ): Pick<Snapshot, 'native' | 'nativeRunning' | 'nativeCompacting' | 'usage'> {
+    this.settleRunOwnership();
     const events = stoppedActivity(this.host.snapshot(), keep);
     const record = this.host.record();
     const handoff = record?.handoff;
@@ -587,6 +656,7 @@ export class SessionLink {
     tools: Map<string, string>,
     commands: Set<string>,
     files: ConversationStore,
+    currentConnection: boolean,
   ): void {
     const host = this.host;
 
@@ -632,6 +702,8 @@ export class SessionLink {
 
       if (this.live(agent)) host.publish({ usage: event.usage });
     } else if (event.type === 'subagent') {
+      if (event.subagent.status === 'running') this.independentWrites++;
+
       // a closing session can still end its listed rows, and fail a plan review whose start arrived while it wasn't live
       const finishing =
         event.subagent.status !== 'running' &&
@@ -647,9 +719,26 @@ export class SessionLink {
       if (this.live(agent) || finishing)
         host.background(event, conversation.cwd);
     } else if (event.type === 'command') {
+      if (event.command.status === 'running') this.independentWrites++;
+
       if (this.live(agent)) host.background(event, conversation.cwd);
     } else if (event.type === 'running') {
-      if (this.live(agent))
+      const live = this.live(agent);
+
+      if (
+        event.running &&
+        !event.turnOwned &&
+        (!live || !host.snapshot().nativeRunning)
+      ) {
+        if (live && currentConnection && event.pendingTurnOwnership) {
+          this.settleRunOwnership();
+          this.pendingTurnOwnership = event.pendingTurnOwnership;
+        } else this.independentWrites++;
+      }
+
+      if (!event.running && currentConnection) this.settleRunOwnership();
+
+      if (live)
         host.publish({
           nativeRunning: event.running,
           // a later run owns the next completion

@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import { fileURLToPath } from 'node:url';
+import type {
+  SDKMessage,
+  SDKUserMessage,
+} from '@anthropic-ai/claude-agent-sdk';
 import type { AgentEvent } from '../../src/agents/types.js';
 import { fixture, frameWriter, jsonLines } from './claude-adapter.js';
 import { until } from './within.js';
@@ -27,6 +31,26 @@ export const result = (text: string, uuids?: string[]) => ({
   result: text,
   ...(uuids ? { user_message_uuids: uuids } : {}),
 });
+
+export async function runInit(
+  session_id: string,
+  user_message_uuids?: string[],
+  run = 0,
+) {
+  const trace = (await jsonLines(
+    fileURLToPath(new URL('./native/claude/basic-0.jsonl', import.meta.url)),
+  )) as { message: SDKMessage }[];
+
+  const init = trace
+    .map(({ message }) => message)
+    .filter(
+      (message) => message.type === 'system' && message.subtype === 'init',
+    )[run];
+
+  assert.ok(init);
+
+  return { ...init, session_id, user_message_uuids };
+}
 
 export async function background(sessionState = true) {
   const events: AgentEvent[] = [];

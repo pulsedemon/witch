@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
@@ -14,6 +15,7 @@ import {
   background,
   lifecycle,
   result,
+  runInit,
   state,
 } from '../../fixtures/claude-background.js';
 
@@ -479,6 +481,141 @@ test('background recovery preserves an earlier correlated failure', async () => 
     assert.equal(outcome.status, 'failed');
     assert.equal(outcome.error, 'Provider rejected initial input.');
     assert.equal(outcome.text, 'Follow-up handled.');
+  } finally {
+    await f.session.close();
+  }
+});
+
+for (const evidence of [
+  'prior acknowledgement',
+  'matching init',
+  'missing init',
+  'second init',
+  'another session',
+  'mixed initial batch',
+  'init before acknowledgement',
+  'tool output before init',
+] as const)
+  test(`ownership of the refused steer with ${evidence}`, async () => {
+    const f = await background();
+
+    try {
+      const uuid = await f.steer('continue the turn');
+      await f.emit(idle, lifecycle(uuid, 'queued'));
+
+      assert.deepEqual(
+        f.events.flatMap((event) =>
+          event.type === 'running' && event.running ? [event.turnOwned] : [],
+        ),
+        [true],
+      );
+
+      const beforeSteer = f.events.length;
+      const ack = lifecycle(uuid, 'started');
+      const early = evidence === 'prior acknowledgement';
+      const init = await runInit(f.session.info.id, [uuid], 1);
+      await f.emit(...(early ? [ack, state('running')] : [state('running')]));
+
+      const start = f.events
+        .slice(beforeSteer)
+        .find((event) => event.type === 'running' && event.running);
+
+      assert.ok(start?.type === 'running');
+      assert.equal(start.turnOwned, early ? true : undefined);
+      assert.equal(start.pendingTurnOwnership?.(), early ? undefined : false);
+
+      if (evidence === 'init before acknowledgement') await f.emit(init);
+
+      if (!early) await f.emit(ack);
+
+      if (evidence === 'matching init') await f.emit(init);
+
+      if (evidence === 'second init')
+        await f.emit({ ...init, user_message_uuids: undefined }, init);
+
+      if (evidence === 'another session')
+        await f.emit({ ...init, session_id: randomUUID() });
+
+      if (evidence === 'mixed initial batch')
+        await f.emit({ ...init, user_message_uuids: [randomUUID(), uuid] });
+
+      if (evidence === 'tool output before init')
+        await f.emit(
+          {
+            type: 'user',
+            parent_tool_use_id: null,
+            message: {
+              role: 'user',
+              content: [
+                {
+                  type: 'tool_result',
+                  tool_use_id: 'deferred-call',
+                  content: 'Earlier tool output.',
+                },
+              ],
+            },
+          },
+          init,
+        );
+
+      await f.emit(
+        limit(),
+        {
+          ...failed,
+          user_message_uuids: [uuid],
+        },
+        idle,
+      );
+
+      const outcome = await within(f.turn, 2000, 'the refused steer');
+      assert.equal(outcome.exhausted, true);
+
+      assert.equal(
+        start.pendingTurnOwnership?.(),
+        early ? undefined : evidence === 'matching init',
+      );
+    } finally {
+      await f.session.close();
+    }
+  });
+
+test('a refusal naming a Witch input and another input has mixed memory', async () => {
+  const f = await background();
+
+  try {
+    await f.emit(
+      limit(),
+      { ...failed, user_message_uuids: [f.initial, randomUUID()] },
+      idle,
+    );
+
+    const outcome = await within(f.turn, 2000, 'the refused mixed result');
+    assert.equal(outcome.exhausted, true);
+    assert.equal(outcome.mixedMemory, true);
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('an uncorrelated result leaves a later refusal with uncertain memory ownership', async () => {
+  const outcome = await lastResult([
+    { ...failed, user_message_uuids: [] },
+    limit(),
+    ...failure,
+  ]);
+
+  assert.equal(outcome.exhausted, true);
+  assert.equal(outcome.mixedMemory, true);
+});
+
+test('a correlated refusal without native session state cannot establish memory ownership', async () => {
+  const f = await background(false);
+
+  try {
+    await f.emit(limit(), { ...failed, user_message_uuids: [f.initial] });
+    const outcome = await within(f.turn, 2000, 'refusal without session state');
+    assert.equal(outcome.exhausted, true);
+    assert.equal(outcome.mixedMemory, true);
   } finally {
     await f.session.close();
   }

@@ -126,13 +126,20 @@ export const conversationRecordSchema = conversationSchema.extend({
     .object({
       id: z.string(),
       agent: z.string(),
-      kind: z.enum(['turn', 'handoff', 'memory-edit']),
+      kind: z.enum(['turn', 'handoff', 'memory-edit', 'refusal']),
       baseRevision: z.string(),
       startedAt: z.string(),
     })
     .optional(),
-  // the run Claude Code started on its own, from memory Witch read as clean, whose notes are the only pending changes
-  notesRun: z.object({ id: z.string(), agent: z.string() }).optional(),
+  pendingNotes: z.literal(true).optional(),
+  // candidate attribution for pending notes; a refused turn must still match its staged tree after restart
+  notesRun: z
+    .object({
+      id: z.string(),
+      agent: z.string(),
+      refusalTree: z.string().optional(),
+    })
+    .optional(),
 });
 
 export const displayUpdateSchema = z.object({

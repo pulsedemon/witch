@@ -117,6 +117,7 @@ function fixture(
 
   const link = {
     session,
+    memoryOwner: () => () => true,
     live: () => session,
     connect: () => Promise.resolve(session),
     onCompacted: () => noop,

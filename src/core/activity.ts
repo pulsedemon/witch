@@ -114,7 +114,14 @@ export async function adoptMoved(
   return repointNotice(notices, adopted.repointed, adopted.notice);
 }
 
-/** commits the notes `agent` wrote in one turn or native run, which `accept` can still refuse. */
+function notesMessage(
+  conversation: ConversationRecord,
+  agent: string,
+  run: string,
+): string {
+  return `chore(memory): save ${agent} notes\n\n${memoryAttribution(conversation.id, run)}`;
+}
+
 export function commitNotes(
   workspace: Workspace,
   conversation: ConversationRecord,
@@ -122,20 +129,53 @@ export function commitNotes(
   run: string,
   accept = () => true,
 ): Promise<void> {
-  return workspace.commit(
-    `chore(memory): save ${agent} notes\n\n${memoryAttribution(conversation.id, run)}`,
-    accept,
-  );
+  return workspace.commit(notesMessage(conversation, agent, run), accept);
 }
 
-/** commits a completed activity's notes; an unfinished one stays recorded while it left notes uncommitted. */
+/** keeps ordinary failures pending and saves a confirmed refusal only with a verified writer. */
 export async function endActivity(
   workspace: Workspace,
   conversation: ConversationRecord,
   activity: Activity,
   completed: boolean,
   accept = () => true,
+  refusal?: {
+    ownsWrites(): boolean;
+
+    persist(): Promise<void>;
+  },
 ): Promise<void> {
+  if (refusal) {
+    // a later native start clears notesRun, including while an explicit accept is capturing its tree
+    activity.kind = 'refusal';
+    await refusal.persist();
+    const notes = await workspace.capture(refusal.ownsWrites);
+
+    if (!notes) return;
+
+    if (refusal.ownsWrites()) {
+      conversation.notesRun = {
+        agent: activity.agent,
+        id: activity.id,
+        refusalTree: notes.tree,
+      };
+
+      await refusal.persist();
+    }
+
+    await workspace.commitCaptured(
+      notes,
+      notesMessage(conversation, activity.agent, activity.id),
+      accept,
+      true,
+    );
+
+    if (!refusal.ownsWrites() || !(await workspace.isDirty()))
+      delete conversation.notesRun;
+
+    return;
+  }
+
   if (completed)
     await commitNotes(
       workspace,

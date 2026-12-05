@@ -3,6 +3,7 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import type { AccountReading } from '../../../src/agents/types.js';
+import { recoverConversations } from '../../../src/core/startup-recovery.js';
 import { sessionStatus } from '../../../src/core/coordination/coordination-state.js';
 import type { Coordinator } from '../../../src/core/coordinator.js';
 import { callControl } from '../../../src/persistence/control.js';
@@ -694,17 +695,98 @@ test('a /model summary that runs out of usage also requires a later reading befo
   }
 });
 
-test('with memory pending, the switch runs once recovery settles, and a prompt sent during it reaches the destination', async () => {
-  const { coordinator, claude, codex } = await exhaustion();
+async function conflictingRefusal(prepare?: Parameters<typeof exhaustion>[0]) {
+  const f = await exhaustion(prepare);
+  const other = f.memory.workspace(await scratch('witch-conflict-'), 'other');
+  await other.ensureWorktree();
+  const scope = await other.scope(f.coordinator.snapshot.conversation!.cwd);
+  const file = join(other.root, scope.project, 'notes.md');
+  await writeFile(file, 'base');
+  await other.commit('base');
+  await other.publish();
+  f.claude.exhaust = (prompt) => prompt === 'remember:mine';
+
+  f.claude.onSend = async (prompt) => {
+    if (prompt !== 'remember:mine') return;
+
+    await writeFile(file, 'theirs');
+    await other.commit('theirs');
+    await other.publish();
+  };
+
+  return f;
+}
+
+for (const alternate of [false, true]) {
+  test(`a refused turn saves notes exactly once for the ${alternate ? 'destination' : 'resumed source'}`, async () => {
+    const { coordinator, memory, claude, codex, store } = await exhaustion(
+      (claude) => {
+        claude.accountRead = reading(alternate ? 20 : 100);
+      },
+    );
+
+    try {
+      await coordinator.selectModel({ agent: 'codex', id: 'gpt-6.1-astra' });
+      const { id, cwd } = coordinator.snapshot.conversation!;
+
+      const record = async () =>
+        (await store.records()).records.find((entry) => entry.id === id)!;
+
+      let activity: string | undefined;
+
+      codex.onSend = async (prompt) => {
+        if (prompt === 'remember-port')
+          activity = (await record()).activity!.id;
+      };
+
+      codex.exhaust = (prompt) => prompt === 'remember-port';
+      await coordinator.send('remember-port');
+      assert.equal(coordinator.snapshot.phase, 'idle');
+
+      if (!alternate) {
+        assert.equal((await record()).lastTurn!.status, 'failed');
+        await coordinator.send('Continue');
+      }
+
+      assert.match(
+        (alternate ? claude : codex).inputs.at(-1)!.context!,
+        /Use port 4567/,
+      );
+
+      const scope = await memory.scopePaths(cwd);
+      const path = `${scope.project}/MEMORY.md`;
+      assert.equal(await memory.read('main', path), 'Use port 4567.');
+      assert.equal((await memory.history('main', path)).length, 1);
+
+      const body = await memory.git(memory.root, [
+        'log',
+        '-1',
+        '--format=%B',
+        'main',
+        '--',
+        path,
+      ]);
+
+      assert.equal(
+        body.trim(),
+        `chore(memory): save codex notes\n\nconversation: ${id}\nturn: ${activity}`,
+      );
+    } finally {
+      await coordinator.close();
+    }
+  });
+}
+
+test('with conflicting memory, the switch runs once recovery settles, and a prompt sent during it reaches the destination', async () => {
+  const { coordinator, claude, codex } = await conflictingRefusal();
   const gate = new TurnGate();
 
   try {
-    claude.exhaust = (prompt) => prompt.includes('remember-port');
-    await coordinator.send('remember-port');
-    assert.equal(coordinator.snapshot.phase, 'recovery');
+    await coordinator.send('remember:mine');
+    assert.equal(coordinator.snapshot.recovery?.kind, 'conflict');
     assert.equal(codex.sessions.length, 0);
     codex.gate = gate;
-    const recovering = coordinator.recoverMemory('accept');
+    const recovering = coordinator.recoverMemory('discard');
     await within(gate.entered, 2000, 'the continuation');
     await coordinator.send('During');
     assert.deepEqual(coordinator.snapshot.queue, ['During']);
@@ -729,15 +811,16 @@ test('with memory pending, the switch runs once recovery settles, and a prompt s
 });
 
 test('a blocker after recovery returns the queue without delivering to the source', async () => {
-  const { coordinator, claude, codex } = await exhaustion((_, codex) => {
-    codex.accountRead = reading(100);
-  });
+  const { coordinator, claude, codex } = await conflictingRefusal(
+    (_, codex) => {
+      codex.accountRead = reading(100);
+    },
+  );
 
   try {
-    claude.exhaust = (prompt) => prompt.includes('remember-port');
-    await coordinator.send('remember-port');
+    await coordinator.send('remember:mine');
     await coordinator.send('Queued');
-    await coordinator.recoverMemory('accept');
+    await coordinator.recoverMemory('discard');
 
     assert.ok(
       notices(coordinator).includes(
@@ -755,21 +838,20 @@ test('a blocker after recovery returns the queue without delivering to the sourc
 });
 
 test('a recovery that fails and stays in recovery does not switch, and the next one that settles does', async () => {
-  const { coordinator, claude, codex } = await exhaustion();
+  const { coordinator, codex } = await conflictingRefusal();
 
   try {
-    claude.exhaust = (prompt) => prompt.includes('remember-port');
-    await coordinator.send('remember-port');
+    await coordinator.send('remember:mine');
 
     await assert.rejects(
-      coordinator.recoverMemory('keep'),
-      /Accept these memory changes/,
+      coordinator.recoverMemory('accept'),
+      /Keep your memory changes/,
     );
 
-    assert.equal(coordinator.snapshot.phase, 'recovery');
+    assert.equal(coordinator.snapshot.recovery?.kind, 'conflict');
     assert.equal(coordinator.snapshot.conversation!.agent, 'claude');
     assert.equal(codex.sessions.length, 0);
-    await coordinator.recoverMemory('accept');
+    await coordinator.recoverMemory('discard');
     assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
 
     assert.deepEqual(
@@ -782,11 +864,10 @@ test('a recovery that fails and stays in recovery does not switch, and the next 
 });
 
 test('Escape while recovery applies stops the switch it was holding', async () => {
-  const { coordinator, claude, codex, hook } = await exhaustion();
+  const { coordinator, codex, hook } = await conflictingRefusal();
 
   try {
-    claude.exhaust = (prompt) => prompt.includes('remember-port');
-    await coordinator.send('remember-port');
+    await coordinator.send('remember:mine');
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
 
@@ -798,11 +879,13 @@ test('Escape while recovery applies stops the switch it was holding', async () =
       return run();
     };
 
-    const recovering = coordinator.recoverMemory('accept');
+    const recovering = coordinator.recoverMemory('discard');
     await within(entered.promise, 2000, 'the recovery');
     await coordinator.interrupt();
     release.resolve();
     await recovering;
+    assert.equal(coordinator.snapshot.phase, 'idle');
+    assert.equal(coordinator.snapshot.recovery, undefined);
     assert.equal(coordinator.snapshot.conversation!.agent, 'claude');
     assert.equal(codex.sessions.length, 0);
   } finally {
@@ -998,13 +1081,12 @@ test('the destination running out during the continuation stops at one hop, and 
 });
 
 test('the destination running out during a continuation started by recovery stops at one hop', async () => {
-  const { coordinator, claude, codex } = await exhaustion();
+  const { coordinator, claude, codex } = await conflictingRefusal();
 
   try {
-    claude.exhaust = (prompt) => prompt.includes('remember-port');
     codex.exhaust = (prompt) => prompt.includes('Continue the task');
-    await coordinator.send('remember-port');
-    await coordinator.recoverMemory('accept');
+    await coordinator.send('remember:mine');
+    await coordinator.recoverMemory('keep');
 
     assert.ok(
       notices(coordinator).includes(
@@ -1072,3 +1154,312 @@ test('an exhausted review-feedback turn does not switch', async (t) => {
   assert.equal(coordinator.snapshot.conversation!.agent, 'a');
   assert.equal(b.sessions.length, 0);
 });
+
+test('a later native writer leaves mixed refusal notes manual after reopening', async () => {
+  const { coordinator, claude, memory, hook, reopen, store } =
+    await exhaustion();
+
+  const { onEvent, memoryDirectories } = claude.sessions.at(-1)!.options;
+  let restarted: Coordinator | undefined;
+
+  try {
+    claude.exhaust = (prompt) => prompt === 'remember-port';
+
+    hook.current = async (args, run) => {
+      const result = await run();
+
+      if (args[0] === 'add') {
+        hook.current = passThrough;
+        onEvent({ type: 'running', running: true });
+
+        await writeFile(
+          join(memoryDirectories[1]!, 'later.md'),
+          'a separate writer',
+        );
+
+        onEvent({ type: 'running', running: false });
+      }
+
+      return result;
+    };
+
+    await coordinator.send('remember-port');
+    assert.equal(coordinator.snapshot.recovery?.kind, 'pending');
+    await coordinator.close();
+
+    assert.match(
+      (await recoverConversations(store, memory, undefined))!,
+      /unfinished memory changes/,
+    );
+
+    restarted = await reopen();
+    assert.match(restarted.snapshot.recovery!.diff, /a separate writer/);
+
+    const path = (await memory.scopePaths(restarted.snapshot.conversation!.cwd))
+      .project;
+
+    assert.match(restarted.snapshot.recovery!.diff, /Use port 4567/);
+    assert.equal((await memory.history('main', `${path}/MEMORY.md`)).length, 0);
+    await restarted.recoverMemory('accept');
+
+    assert.equal(
+      await memory.read('main', `${path}/MEMORY.md`),
+      'Use port 4567.',
+    );
+
+    assert.equal(
+      await memory.read('main', `${path}/later.md`),
+      'a separate writer',
+    );
+
+    const body = await memory.git(memory.root, [
+      'log',
+      '-1',
+      '--format=%B',
+      'main',
+    ]);
+
+    assert.match(
+      body,
+      /recover manual changes\n\nconversation: manual\nturn: manual/,
+    );
+  } finally {
+    await (restarted ?? coordinator).close();
+  }
+});
+
+test('a handoff continuation keeps its refused notes pending', async () => {
+  const { coordinator, claude, codex } = await exhaustion();
+
+  try {
+    claude.exhaust = (prompt) => prompt === 'First';
+
+    codex.onSend = async (prompt) => {
+      if (prompt !== continuation) return;
+
+      await writeFile(
+        join(codex.sessions.at(-1)!.options.memoryDirectories[1]!, 'later.md'),
+        'continuation only',
+      );
+    };
+
+    codex.exhaust = (prompt) => prompt === continuation;
+    await coordinator.send('First');
+    assert.equal(coordinator.snapshot.recovery?.kind, 'pending');
+    assert.match(coordinator.snapshot.recovery!.diff, /continuation only/);
+  } finally {
+    await coordinator.close();
+  }
+});
+
+for (const laterWriter of [
+  'none',
+  'live',
+  'stale record',
+  'different parent',
+  'missing activity',
+] as const)
+  test(`accepting a vetoed refusal attributes it to ${laterWriter === 'none' ? 'the original turn' : `manual (${laterWriter})`}`, async () => {
+    const { coordinator, claude, memory, hook, reopen, store } =
+      await exhaustion();
+
+    const { onEvent, memoryDirectories } = claude.sessions.at(-1)!.options;
+    let current = coordinator;
+
+    try {
+      const { id, cwd } = coordinator.snapshot.conversation!;
+      const path = (await memory.scopePaths(cwd)).project;
+      let original: string | undefined;
+
+      claude.onSend = async () => {
+        original = (await store.records()).records.find(
+          (record) => record.id === id,
+        )!.activity!.id;
+      };
+
+      claude.exhaust = (prompt) => prompt === 'remember-port';
+
+      hook.current = async (args, run) => {
+        const result = await run();
+
+        if (args[0] === 'add') {
+          hook.current = passThrough;
+          await coordinator.interrupt();
+        }
+
+        return result;
+      };
+
+      await coordinator.send('remember-port');
+      assert.equal(coordinator.snapshot.recovery?.kind, 'pending');
+
+      if (
+        laterWriter === 'different parent' ||
+        laterWriter === 'missing activity'
+      ) {
+        await coordinator.close();
+        const saved = await store.claim(id);
+
+        if (laterWriter === 'missing activity') {
+          delete saved.record.activity;
+          await saved.save(saved.record);
+        } else {
+          const workspace = memory.workspace(saved.directory, id);
+
+          await memory
+            .git(workspace.root, [
+              'commit-tree',
+              'HEAD^{tree}',
+              '-p',
+              'HEAD',
+              '-m',
+              'new parent',
+            ])
+            .then(async (next) =>
+              workspace.memory.git(workspace.root, [
+                'reset',
+                '--soft',
+                next.trim(),
+              ]),
+            );
+        }
+
+        await saved.close();
+        current = await reopen();
+      } else if (laterWriter === 'stale record') {
+        await coordinator.close();
+
+        // the writer changed the worktree before its attribution invalidation reached disk
+        await writeFile(
+          join(memoryDirectories[1]!, 'later.md'),
+          'unrecorded writer',
+        );
+
+        current = await reopen();
+      } else if (laterWriter === 'live') {
+        onEvent({ type: 'running', running: true });
+
+        await writeFile(
+          join(memoryDirectories[1]!, 'later.md'),
+          'a separate writer',
+        );
+
+        onEvent({ type: 'running', running: false });
+      }
+
+      if (laterWriter === 'none') {
+        await coordinator.close();
+        current = await reopen();
+      }
+
+      await current.recoverMemory('accept');
+
+      assert.equal(
+        await memory.read('main', `${path}/MEMORY.md`),
+        'Use port 4567.',
+      );
+
+      if (laterWriter === 'live' || laterWriter === 'stale record')
+        assert.equal(
+          await memory.read('main', `${path}/later.md`),
+          laterWriter === 'live' ? 'a separate writer' : 'unrecorded writer',
+        );
+
+      assert.equal(current.snapshot.phase, 'idle');
+
+      const body = await memory.git(memory.root, [
+        'log',
+        '-1',
+        '--format=%B',
+        'main',
+      ]);
+
+      if (laterWriter !== 'none')
+        assert.match(
+          body,
+          /recover manual changes\n\nconversation: manual\nturn: manual/,
+        );
+      else
+        assert.equal(
+          body.trim(),
+          `chore(memory): recover claude changes\n\nconversation: ${id}\nturn: ${original}`,
+        );
+    } finally {
+      await current.close();
+    }
+  });
+
+for (const moment of [
+  'captured tree',
+  'source disconnect',
+  'clean refusal disconnect',
+] as const)
+  test(`a write during ${moment} resumes once after recovery`, async () => {
+    const { coordinator, claude, codex, memory, hook } = await exhaustion();
+    const { onEvent, memoryDirectories } = claude.sessions.at(-1)!.options;
+
+    const later = async () => {
+      onEvent({ type: 'running', running: true });
+      await writeFile(join(memoryDirectories[1]!, 'later.md'), 'late writer');
+      onEvent({ type: 'running', running: false });
+    };
+
+    try {
+      claude.exhaust = () => true;
+
+      if (moment === 'captured tree') {
+        hook.current = async (args, run) => {
+          const result = await run();
+
+          if (args[0] === 'write-tree') {
+            hook.current = passThrough;
+            await later();
+          }
+
+          return result;
+        };
+      } else {
+        const session = claude.sessions.at(-1)!.session;
+        const close = session.close.bind(session);
+
+        vi.spyOn(session, 'close').mockImplementationOnce(async (opts) => {
+          await later();
+          await close(opts);
+        });
+      }
+
+      await coordinator.send(
+        moment === 'clean refusal disconnect' ? 'no edits' : 'remember-port',
+      );
+
+      assert.equal(coordinator.snapshot.conversation!.agent, 'claude');
+      assert.equal(coordinator.snapshot.recovery?.kind, 'pending');
+      assert.match(coordinator.snapshot.recovery!.diff, /late writer/);
+      assert.doesNotMatch(coordinator.snapshot.recovery!.diff, /Use port 4567/);
+      assert.equal(codex.inputs.length, 0);
+      await coordinator.recoverMemory('accept');
+
+      assert.deepEqual(
+        codex.inputs.map((input) => input.prompt),
+        [continuation],
+      );
+
+      if (moment === 'clean refusal disconnect') return;
+
+      assert.match(codex.inputs[0]!.context!, /Use port 4567/);
+
+      const log = await memory.git(memory.root, [
+        'log',
+        '-2',
+        '--format=%s',
+        'main',
+      ]);
+
+      assert.equal(
+        log.trim(),
+        'chore(memory): recover manual changes\nchore(memory): save claude notes',
+      );
+    } finally {
+      await coordinator.close();
+    }
+  });

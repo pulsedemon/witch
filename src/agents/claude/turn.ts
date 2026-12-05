@@ -1,13 +1,21 @@
 import { z } from 'zod';
 import type {
   Query,
+  SDKMessage,
   SDKResultMessage,
+  SDKSessionStateChangedMessage,
+  SDKSystemMessage,
   SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk';
 import { errorMessage } from '../../errors.js';
 import type { InputQueue } from '../input-queue.js';
 import { TurnText } from '../turn-text.js';
-import type { ExhaustedLimit, ReportDelivery, TurnResult } from '../types.js';
+import type {
+  AgentEvent,
+  ExhaustedLimit,
+  ReportDelivery,
+  TurnResult,
+} from '../types.js';
 
 export interface Turn {
   started: ReturnType<typeof Promise.withResolvers<boolean>>;
@@ -31,6 +39,158 @@ export interface Turn {
   answer?: string;
   compaction?: true;
   exhausting?: boolean;
+  mixedMemory?: true;
+}
+
+interface ProvisionalRun {
+  turn: Turn;
+  session: string;
+  inputs: Map<string, boolean>;
+  owned: boolean;
+}
+
+function provisionalRun(turn: Turn, session: string): ProvisionalRun {
+  const inputs = new Map<string, boolean>();
+
+  for (const [uuid, { pending }] of turn.inputs)
+    if (pending) inputs.set(uuid, false);
+
+  return { turn, session, inputs, owned: false };
+}
+
+/** a run init lists its initial batch before Claude can fold any queued input into the run. */
+function confirmRunStart(
+  start: ProvisionalRun,
+  init: SDKSystemMessage,
+): boolean {
+  const uuids = 'user_message_uuids' in init && init.user_message_uuids;
+
+  start.owned =
+    init.session_id === start.session &&
+    Array.isArray(uuids) &&
+    uuids.length === 1 &&
+    typeof uuids[0] === 'string' &&
+    start.inputs.get(uuids[0]) === true;
+
+  return start.owned;
+}
+
+export class NativeRun {
+  running = false;
+  lifecycle = false;
+  private acknowledgedBeforeRunning?: Turn;
+  private frame?: 'init' | 'result';
+  private start?: ProvisionalRun;
+
+  state(
+    message: SDKSessionStateChangedMessage,
+    session: string,
+    turn: Turn | undefined,
+    ended: { succeeded: boolean; failed: boolean } | undefined,
+    background: boolean,
+  ): Extract<AgentEvent, { type: 'running' }> {
+    const starting = message.state === 'running' && !this.running;
+    this.running = message.state !== 'idle';
+    this.lifecycle = true;
+
+    if (!this.running) {
+      this.acknowledgedBeforeRunning = undefined;
+      this.start = undefined;
+      this.frame = undefined;
+    }
+
+    const owned = turn && this.acknowledgedBeforeRunning === turn;
+
+    const event: Extract<AgentEvent, { type: 'running' }> = {
+      type: 'running',
+      running: this.running,
+      ...(owned && { turnOwned: true }),
+      ...(ended && {
+        run: ended.succeeded && !ended.failed ? 'completed' : 'unfinished',
+        ...(background && { background: true }),
+      }),
+    };
+
+    if (
+      starting &&
+      turn &&
+      !owned &&
+      !turn.interrupted &&
+      message.session_id === session
+    ) {
+      const start = provisionalRun(turn, session);
+
+      if (start.inputs.size) {
+        this.start = start;
+        event.pendingTurnOwnership = () => start.owned;
+      }
+    }
+
+    return event;
+  }
+
+  acknowledge(
+    turn: Turn,
+    uuid: string,
+    state: z.infer<typeof commandLifecycle>['state'],
+  ): void {
+    if (state === 'started' && !this.running)
+      this.acknowledgedBeforeRunning = turn;
+
+    const start = this.start;
+
+    if (start?.turn !== turn) return;
+
+    if (state !== 'started') start.inputs.delete(uuid);
+    else if (
+      start.inputs.has(uuid) ||
+      (this.frame === 'result' && turn.inputs.get(uuid)?.pending)
+    )
+      start.inputs.set(uuid, true);
+  }
+
+  initialized(turn: Turn | undefined, message: SDKSystemMessage): void {
+    if (!this.running) return;
+
+    const start = this.start;
+    this.start = undefined;
+
+    const owned =
+      turn &&
+      !turn.interrupted &&
+      start?.turn === turn &&
+      confirmRunStart(start, message);
+
+    // Claude can open another batch without reporting idle between batches.
+    if (this.frame && turn && !owned) turn.mixedMemory = true;
+
+    this.frame = 'init';
+  }
+
+  receive(turn: Turn | undefined, message: SDKMessage): void {
+    if (!this.running) return;
+
+    if (message.type === 'result') {
+      if (this.frame === 'result' && turn) turn.mixedMemory = true;
+
+      this.start = undefined;
+      this.frame = 'result';
+    } else if (
+      this.start &&
+      (message.type === 'assistant' ||
+        (message.type === 'stream_event' &&
+          message.event.type === 'message_start') ||
+        (message.type === 'user' &&
+          Array.isArray(message.message.content) &&
+          message.message.content.some(({ type }) => type === 'tool_result')))
+    )
+      this.start = undefined;
+  }
+
+  nextBatch(turn: Turn, session: string): void {
+    if (this.running && !turn.interrupted)
+      this.start = provisionalRun(turn, session);
+  }
 }
 
 export function createTurn(): Turn {
@@ -158,6 +318,22 @@ export function resultInputs(
   return message.user_message_uuids ?? [message.user_message_uuid];
 }
 
+/** an unrelated result can belong to a writer sharing the open turn’s memory checkout. */
+export function correlateResult(
+  turn: Turn | undefined,
+  uuids: (string | undefined)[],
+): boolean {
+  if (!turn) return false;
+
+  const matched = uuids.filter(
+    (uuid) => uuid !== undefined && turn.inputs.has(uuid),
+  ).length;
+
+  if (!matched || matched !== uuids.length) turn.mixedMemory = true;
+
+  return matched > 0;
+}
+
 export function recordResult(
   turn: Turn,
   result: TurnResult,
@@ -227,15 +403,18 @@ export function reportDisposition(
   return state === 'cancelled' ? 'unconfirmed' : 'unread';
 }
 
+/** the launch can acknowledge its first input before init advertises acknowledgements. */
 export function acknowledgeInput(
   turn: Turn,
   uuid: string,
   state: z.infer<typeof commandLifecycle>['state'],
+  run: NativeRun,
 ): boolean {
   const input = turn.inputs.get(uuid);
 
   if (!input || state === 'queued') return false;
 
+  run.acknowledge(turn, uuid, state);
   const delivery = reportDisposition(state);
 
   if (
@@ -255,12 +434,19 @@ export function acknowledgeInput(
   return true;
 }
 
-export function resolveTurn(turn: Turn, result: TurnResult): void {
+/** an interrupt decides the outcome while the report receipt and memory ownership describe the native result. */
+export function resolveTurn(
+  turn: Turn,
+  result: TurnResult,
+  sessionLifecycle: boolean,
+): void {
   const delivery = turn.initialReportDelivery;
 
   turn.finished.resolve({
     ...result,
     ...(turn.interrupted && { status: 'interrupted' }),
+    ...(result.exhausted &&
+      (turn.mixedMemory || !sessionLifecycle) && { mixedMemory: true }),
     ...(delivery && {
       familiarReportDelivery:
         delivery === 'unconfirmed' && (result.inputUnsent || result.inputUnread)

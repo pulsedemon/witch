@@ -28,7 +28,6 @@ import { startupMoves } from './repository/move-repair.js';
 import { launchRecord, recoverConversations } from './startup-recovery.js';
 import { editInVSCode } from './editor.js';
 import { editNote, memoryView, recoverMemory } from './memory-actions.js';
-import type { MemoryView } from './memory-actions.js';
 import { NoTurnRuns } from './no-turn-runs.js';
 import { listFiles } from './files.js';
 import { questionReply } from './prompts.js';
@@ -144,6 +143,9 @@ export class Coordinator {
     },
   });
   readonly notice = this.output.notice;
+  private readonly noticeWhileOpen = (text: string) => {
+    if (!this.closed && this.record) this.notice(text);
+  };
   readonly reviewers = new Reviewers(this.output.launchEvent, (group) =>
     this.jobs?.track(group),
   );
@@ -170,9 +172,7 @@ export class Coordinator {
       !this.delivery.answerReady() &&
       !this.repair.ready(),
     save: () => this.save(),
-    notice: (text) => {
-      if (!this.closed && this.record) this.notice(text);
-    },
+    notice: this.noticeWhileOpen,
     changed: () => this.delivery.drainAfter(),
     run: (batch) => this.turns.handleFeedback(batch),
     interrupt: () => this.stopCurrent(),
@@ -182,9 +182,7 @@ export class Coordinator {
     coordination: () => this.coordination,
     ready: () => this.delivery.automaticReady() && !this.snapshot.queue.length,
     queued: () => !!this.snapshot.queue.length,
-    notice: (text) => {
-      if (!this.closed && this.record) this.notice(text);
-    },
+    notice: this.noticeWhileOpen,
     changed: () => this.delivery.drainAfter(),
     run: (repair, refused) => this.turns.repairPullRequest(repair, refused),
     interrupt: () => this.stopCurrent(),
@@ -195,9 +193,7 @@ export class Coordinator {
     ready: () => this.delivery.automaticReady() && !this.snapshot.queue.length,
     queued: () => !!this.snapshot.queue.length,
     canRelease: () => !taskActivity(this.snapshot).running,
-    notice: (text) => {
-      if (!this.closed && this.record) this.notice(text);
-    },
+    notice: this.noticeWhileOpen,
     changed: () => this.delivery.drainAfter(),
     run: (merge) => this.turns.continueAfterMerge(merge),
   });
@@ -214,14 +210,15 @@ export class Coordinator {
     subscribe: this.subscribe,
     send: (prompt, kind, images) =>
       this.turns.perform(prompt, kind, { images }),
-    connect: (choice, ready = () => true) =>
-      this.link.connect(choice.agent, undefined, choice, ready),
+    connect: (choice, ready = () => true, pendingMemory) =>
+      this.link.connect(choice.agent, undefined, choice, ready, pendingMemory),
     disconnect: () => this.link.disconnect({ keepQuestions: true }),
     save: () => this.save(),
     publish: (update) => this.publish(update),
     notice: this.notice,
     operate: (operation) => this.operate('switching', operation),
     failed: (failed) => this.fail(failed),
+    resumeSelection: (selection) => this.selectModel(selection),
     prepareBackground: () => this.operate('switching', async () => {}),
     changed: () => this.delivery.drainAfter(),
     compactionOnly: (): boolean =>
@@ -955,7 +952,7 @@ export class Coordinator {
     );
   }
 
-  async memoryView(): Promise<MemoryView> {
+  async memoryView() {
     return memoryView(this.memory, this.workspace!, this.current().cwd);
   }
 
@@ -1217,6 +1214,8 @@ export class Coordinator {
       this.workspace!,
       () => run === undefined || run === this.nativeStarts,
     );
+
+    conversation.pendingNotes = recovery?.kind === 'pending' || undefined;
 
     if (recovery?.kind !== 'pending') {
       delete conversation.activity;
