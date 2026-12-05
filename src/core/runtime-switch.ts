@@ -532,7 +532,23 @@ export class RuntimeSwitch {
 
   /** runs a switch the memory decision held once `recovering` succeeds and leaves the conversation idle. */
   async recovered(recovering: Promise<void>): Promise<void> {
-    await recovering;
+    const manual = this.manualRecovery;
+    const request = this.pending;
+
+    try {
+      await recovering;
+    } catch (error) {
+      if (this.host.snapshot().phase === 'idle') {
+        if (request?.recovering && this.pending === request)
+          this.clearPending();
+
+        if (this.manualRecovery === manual) this.manualRecovery = undefined;
+
+        this.host.changed();
+      }
+
+      throw error;
+    }
 
     if (
       this.host.snapshot().phase !== 'idle' ||
@@ -541,12 +557,13 @@ export class RuntimeSwitch {
     )
       return;
 
-    const manual = this.manualRecovery;
-
     // reviewHandoff retains its original continuation and prompt hold while memory settles
     if (manual && this.reviewChoice === manual.selection) return;
 
-    if (manual?.conversation === this.host.conversation()) {
+    if (
+      manual?.conversation === this.host.conversation() &&
+      this.manualRecovery === manual
+    ) {
       try {
         await this.host.resumeSelection(manual.selection);
       } finally {
@@ -558,9 +575,7 @@ export class RuntimeSwitch {
       return;
     }
 
-    const request = this.pending;
-
-    if (!request?.recovering) return;
+    if (!request?.recovering || this.pending !== request) return;
 
     this.hopped = false;
     request.recovering = false;

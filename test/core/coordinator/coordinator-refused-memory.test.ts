@@ -444,50 +444,87 @@ test('a snapshot failure retains the refused turn as the unfinished task', async
   }
 });
 
-for (const mode of ['manual', 'foreground', 'background'] as const)
+type HandoffMode = 'manual' | 'foreground' | 'background';
+
+async function reachHandoffRecovery(
+  { coordinator, claude }: Awaited<ReturnType<typeof exhaustion>>,
+  mode: HandoffMode,
+) {
+  await coordinator.send('first');
+  const { session, options } = claude.sessions.at(-1)!;
+  const close = session.close.bind(session);
+
+  claude.onSend = async (prompt) => {
+    if (prompt.includes('handoff summary') || prompt === 'refused job')
+      options.onEvent({
+        type: 'subagent',
+        subagent: {
+          id: 'source-reader',
+          run: 'reader-run',
+          kind: 'task',
+          name: 'reader',
+          status: 'running',
+        },
+      });
+  };
+
+  vi.spyOn(session, 'close').mockImplementationOnce(async (stop) => {
+    await writeFile(join(options.memoryDirectories[1]!, 'late.md'), 'late');
+    await close(stop);
+  });
+
+  if (mode === 'manual')
+    await coordinator.selectModel({ agent: 'codex', id: 'gpt-6.1-astra' });
+  else if (mode === 'foreground') {
+    claude.exhaust = (prompt) => prompt === 'refused job';
+    await coordinator.send('refused job');
+  } else {
+    options.onEvent({ type: 'running', running: true });
+    options.onEvent({ type: 'exhausted' });
+    options.onEvent({ type: 'running', running: false });
+  }
+
+  await until(
+    'late memory recovery',
+    () => coordinator.snapshot.phase === 'recovery',
+  );
+}
+
+for (const mode of ['manual', 'foreground', 'background'] as const) {
+  test(`a ${mode} handoff releases new input when a failed recovery settles idle`, async (t) => {
+    const f = await exhaustion();
+    const { coordinator, claude, codex, hook } = f;
+    t.onTestFinished(() => coordinator.close());
+    await reachHandoffRecovery(f, mode);
+    const failure = new Error('Git cleanup failed after removing the note');
+
+    hook.current = async (args, run) => {
+      if (args[0] !== 'clean') return run();
+
+      hook.current = passThrough;
+      await run();
+
+      throw failure;
+    };
+
+    await assert.rejects(
+      coordinator.recoverMemory('discard'),
+      (error) => error === failure,
+    );
+
+    assert.equal(coordinator.snapshot.phase, 'idle');
+    assert.equal(coordinator.snapshot.recovery, undefined);
+    await coordinator.send('next prompt');
+    assert.equal(claude.inputs.at(-1)?.prompt, 'next prompt');
+    assert.equal(codex.inputs.length, 0);
+  });
+
   test(`a ${mode} handoff held by a source-disconnect write resumes its destination`, async () => {
-    const { coordinator, claude, codex } = await exhaustion();
+    const f = await exhaustion();
+    const { coordinator, claude, codex } = f;
 
     try {
-      await coordinator.send('first');
-      const { session, options } = claude.sessions.at(-1)!;
-      const close = session.close.bind(session);
-
-      claude.onSend = async (prompt) => {
-        if (prompt.includes('handoff summary') || prompt === 'refused job')
-          options.onEvent({
-            type: 'subagent',
-            subagent: {
-              id: 'source-reader',
-              run: 'reader-run',
-              kind: 'task',
-              name: 'reader',
-              status: 'running',
-            },
-          });
-      };
-
-      vi.spyOn(session, 'close').mockImplementationOnce(async (stop) => {
-        await writeFile(join(options.memoryDirectories[1]!, 'late.md'), 'late');
-        await close(stop);
-      });
-
-      if (mode === 'manual')
-        await coordinator.selectModel({ agent: 'codex', id: 'gpt-6.1-astra' });
-      else if (mode === 'foreground') {
-        claude.exhaust = (prompt) => prompt === 'refused job';
-        await coordinator.send('refused job');
-      } else {
-        options.onEvent({ type: 'running', running: true });
-        options.onEvent({ type: 'exhausted' });
-        options.onEvent({ type: 'running', running: false });
-      }
-
-      await until(
-        'late memory recovery',
-        () => coordinator.snapshot.phase === 'recovery',
-      );
-
+      await reachHandoffRecovery(f, mode);
       assert.equal(coordinator.snapshot.conversation!.agent, 'claude');
       assert.equal(codex.inputs.length, 0);
       await coordinator.send('Queued during recovery');
@@ -535,6 +572,7 @@ for (const mode of ['manual', 'foreground', 'background'] as const)
       await coordinator.close();
     }
   });
+}
 
 for (const dirty of [true, false])
   test(`Escape during the post-disconnect memory read cancels destination launch (dirty: ${dirty})`, async () => {
