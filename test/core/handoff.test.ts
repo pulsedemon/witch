@@ -1,15 +1,22 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
-import type { AgentSession, TurnResult } from '../../src/agents/types.js';
+import type {
+  AgentSession,
+  Subagent,
+  TurnResult,
+} from '../../src/agents/types.js';
+import { ConversationOutput } from '../../src/core/conversation-output.js';
 import {
   handoff,
   interruptedFamiliarContext,
   transcriptContext,
 } from '../../src/core/handoff.js';
 import type { Memory } from '../../src/memory/memory.js';
-import { initialSnapshot } from '../../src/core/snapshot.js';
+import { initialSnapshot, type Snapshot } from '../../src/core/snapshot.js';
 import { unreadRows } from '../../src/core/state.js';
 import type { ConversationRecord, DisplayItem } from '../../src/core/state.js';
+import { StateStore } from '../../src/persistence/store.js';
+import { scratch } from '../fixtures/scratch.js';
 import { record } from '../fixtures/store.js';
 
 const items: DisplayItem[] = [
@@ -48,7 +55,7 @@ function stubHost(summary: TurnResult, activity = false) {
 
   const host = {
     conversation: () => conversation,
-    snapshot: () => ({ ...initialSnapshot([]), items }),
+    snapshot: (): Snapshot => ({ ...initialSnapshot([]), items }),
     memory: () => ({}) as Memory,
     coordination: () => undefined,
     cancelled: () => false,
@@ -112,6 +119,78 @@ test('shutdown context supplied after an empty summary continues the unfinished 
   assert.equal(received, context);
   assert.equal(conversation.handoff?.summary, context);
   assert.equal(events.filter((event) => event === 'send turn').length, 1);
+});
+
+test('fallback keeps a completed worker visible while its report still awaits separate delivery', async (t) => {
+  const { host, conversation } = stubHost({ status: 'completed', text: '' });
+  let snapshot = host.snapshot();
+  host.snapshot = () => snapshot;
+  const store = await StateStore.open(await scratch('witch-handoff-rows-'));
+  const history = await store.create(conversation);
+  t.onTestFinished(() => history.close());
+  const writes: Promise<void>[] = [];
+
+  const output = new ConversationOutput({
+    snapshot: host.snapshot,
+    record: host.conversation,
+    publish: (update) => (snapshot = { ...snapshot, ...update }),
+    persist: (row) => writes.push(history.append(row)),
+    exhausted: () => {},
+    backgroundChanged: () => {},
+  });
+
+  const worker: Subagent = {
+    id: 'claude-familiar/run-17',
+    run: 'run-17',
+    name: 'reader',
+    kind: '',
+    status: 'running',
+  };
+
+  const report = 'Report awaiting exit verification.';
+  const connect = host.connect;
+  output.launchEvent({ type: 'subagent', subagent: worker });
+
+  host.connect = () => {
+    output.launchEvent({
+      type: 'subagent',
+      subagent: { ...worker, status: 'completed', report },
+    });
+
+    return connect();
+  };
+
+  let instruction: string | undefined;
+  const send = host.send;
+
+  host.send = (prompt, kind) => {
+    if (kind === 'turn') instruction = prompt;
+
+    return send(prompt, kind);
+  };
+
+  await handoff(host, selection, {
+    summarize: false,
+    workers: { resume: () => true, continuation: 'task' },
+  });
+
+  await Promise.all(writes);
+  await history.close();
+  const reopened = await store.claim(conversation.id);
+  t.onTestFinished(() => reopened.close());
+  const rows = await reopened.items();
+  const fallback = transcriptContext(rows);
+  assert.equal(rows.at(-1)?.text, report);
+  assert.match(fallback, /Familiar completed/);
+  assert.ok(!fallback.includes(report));
+  const summary = conversation.handoff?.summary;
+  assert.ok(summary);
+  assert.match(summary, /Tool: Edit src\/store.ts\nfull output/);
+  assert.match(summary, /Tool: Familiar completed {2}reader/);
+  assert.ok(!summary.includes(report));
+  assert.equal(snapshot.items.at(-1)?.text, report);
+  assert.match(instruction!, /Continue the task/);
+  assert.doesNotMatch(instruction!, /review loop/);
 });
 
 test('an empty final summary sends no continuation and leaves no handoff', async () => {
@@ -264,6 +343,33 @@ test('transcript context keeps the newest rows, tool titles and paths with their
   assert.match(capped, /Earlier rows are omitted\./);
   assert.ok(capped.endsWith(long.at(-1)!.text));
   assert.ok(!capped.includes(`User: 0 x`));
+});
+
+test('fallback context omits every row body marked for separate report delivery', () => {
+  const context = transcriptContext([
+    { id: 'request', kind: 'user', cwd: '/w', text: 'Read the reports.' },
+    {
+      id: 'tool',
+      kind: 'tool',
+      cwd: '/w',
+      done: true,
+      title: 'Worker finished',
+      reportRun: '',
+      text: 'First report body.',
+    },
+    {
+      id: 'assistant',
+      kind: 'assistant',
+      cwd: '/w',
+      title: 'Assistant',
+      reportRun: 'worker',
+      text: 'Second report body.',
+    },
+  ]);
+
+  assert.match(context, /Read the reports/);
+  assert.match(context, /Worker finished/);
+  assert.doesNotMatch(context, /report body/);
 });
 
 test('an unread prompt marks only its own newest row, so an earlier identical request stays', () => {

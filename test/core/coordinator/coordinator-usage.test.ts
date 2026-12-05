@@ -45,6 +45,36 @@ test('usage process registration preserves the main identity and ignores reports
   }
 });
 
+test('an old usage helper closing leaves its replacement registered', async () => {
+  const { coordinator, a, b, root } = await unitFixture();
+  const old = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+  const replacement = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+
+  try {
+    const id = coordinator.snapshot.conversation!.id;
+    const first = a.sessions[0]!.options.onUsageProcess!;
+    await first(old.pid);
+    await coordinator.selectModel({ agent: 'b', id: 'b-model' });
+    const next = b.sessions[0]!.options.onUsageProcess!;
+    await next(replacement.pid);
+    await first(undefined);
+
+    assert.deepEqual(
+      (await readRecord(root, id)).usageProcess,
+      await identifyProcess(replacement.pid!),
+    );
+
+    await next(undefined);
+    assert.equal((await readRecord(root, id)).usageProcess, undefined);
+  } finally {
+    const exits = [once(old, 'close'), once(replacement, 'close')];
+    old.kill();
+    replacement.kill();
+    await Promise.all(exits);
+    await coordinator.close();
+  }
+});
+
 test('connect reads the other runtime, and each turn carries the account usage without resending the fixed instructions', async () => {
   const weekly = [{ window: '7D', percent: 40, observedAt: Date.now() }];
 

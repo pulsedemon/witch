@@ -272,21 +272,42 @@ test('background exhaustion recovers receipt-proven waiting input without treati
     await f.emit(idle);
     await f.turn;
     await f.emit(state('running'));
-    const next = f.session.send('waiting request');
+
+    const next = f.session.send('waiting request', {
+      familiarReports: ['initial report'],
+    });
 
     await until(
       'waiting request sent',
       async () => (await f.inputs()).length === 2,
     );
 
-    await f.steer('waiting follow-up');
+    const followup = await f.steer('waiting follow-up');
+    const held = f.session.steerReport!('receipt-listed report');
+    const unknown = f.session.steerReport!('other report');
+
+    await until(
+      'both reports sent',
+      async () => (await f.inputs()).length === 5,
+    );
+
+    const inputs = await f.inputs();
+
+    await writeFile(
+      join(f.cwd, 'receipt.json'),
+      JSON.stringify([inputs[1]!.uuid, followup, inputs[3]!.uuid]),
+    );
+
     await f.emit(limit(), { ...failed, user_message_uuids: [] });
     const outcome = await within(next, 3000, 'waiting input recovery');
     assert.equal(outcome.status, 'failed');
     assert.equal(outcome.exhausted, true);
     assert.equal(outcome.inputUnread, true);
+    assert.equal(outcome.familiarReportDelivery, 'unread');
     assert.deepEqual(outcome.unread, ['waiting follow-up']);
     assert.equal(f.session.closed, true);
+    assert.equal(await held, 'unread');
+    assert.equal(await unknown, 'unconfirmed');
 
     assert.equal(
       f.events.filter((event) => event.type === 'exhausted').length,

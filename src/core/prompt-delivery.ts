@@ -1,10 +1,11 @@
-import type { TurnResult } from '../agents/types.js';
+import type { ReportDelivery, TurnResult } from '../agents/types.js';
 import type { ConversationStore } from '../persistence/store.js';
 import type { Attachments } from './attachments.js';
 import type { Compaction } from './compaction.js';
 import type { SessionCoordination } from './coordination/coordination.js';
 import type { ConversationPauses } from './coordination/conversation-pauses.js';
 import type { FeedbackController } from './review/feedback-controller.js';
+import type { RetainedReview } from './review/review-run.js';
 import type { MergeContinuation } from './repository/merge-continuation.js';
 import type { PullRequestRepair } from './repository/pr-repair.js';
 import { shellCommand, skillCall, ranCommand } from './prompts.js';
@@ -68,8 +69,6 @@ export class PromptDelivery {
   private readonly deliveryHolds = new Set<{ compacting?: () => boolean }>();
   private admissions = 0;
   private admitting: Promise<unknown> = Promise.resolve();
-  /** a stop holds automatic turns until the user's next send or another conversation. */
-  automaticHeld = false;
   /** a wake a native run outside a turn deferred. `submission` is the halt count when the user submitted into it: that submission runs past an earlier halt, as `send` would, and a later halt leaves it for the composer. */
   private deferred?: { submission?: number };
   private halts = 0;
@@ -96,6 +95,15 @@ export class PromptDelivery {
 
   get admitted(): Promise<unknown> {
     return this.admitting;
+  }
+
+  /** a stop holds automatic work and interrupts target checks until the next user prompt. a conversation switch restores the selected inbox’s hold. */
+  get automaticHeld(): boolean {
+    return this.turns.reportSignal.aborted;
+  }
+
+  set automaticHeld(held: boolean) {
+    this.turns.holdReports(held);
   }
 
   get drained(): Promise<void> | undefined {
@@ -483,8 +491,94 @@ export class PromptDelivery {
     );
   }
 
+  get pausedReport(): boolean {
+    return this.automaticHeld && this.turns.pendingFamiliarReports.length > 0;
+  }
+
+  async familiarReport(
+    record: ConversationRecord,
+    name: string,
+    report: string,
+    signal: AbortSignal,
+    source: 'Familiar report' | RetainedReview,
+  ): Promise<void> {
+    if (signal.aborted || this.host.closed() || this.host.record() !== record)
+      return;
+
+    const review = source === 'Familiar report' ? undefined : source;
+    const label = review ? 'File review' : 'Familiar report';
+    const text = `${label} from ${name}:\n${report}`;
+    const entry = { text, name, review };
+    const inbox = this.turns.beginReport(record.id);
+
+    try {
+      const session = this.link.session;
+      const activity = record.activity;
+
+      const eligible = () =>
+        !this.host.closed() &&
+        !this.host.opening() &&
+        !signal.aborted &&
+        this.host.record() === record &&
+        this.link.session === session &&
+        record.activity === activity &&
+        !this.runtimes.reviewSwitchPending &&
+        !this.automaticHeld &&
+        !this.host.cancelled() &&
+        this.turns.turnOpen &&
+        this.host.snapshot().phase === 'running' &&
+        (this.runtimes.continuing || !this.host.snapshot().pendingModel);
+
+      let consumed = false;
+
+      if (session?.steerReport && eligible()) {
+        const checking = AbortSignal.any([signal, this.turns.reportSignal]);
+
+        if (
+          review &&
+          !(await this.turns.freshReports(inbox, [entry], checking)).length
+        )
+          return;
+
+        if (!checking.aborted && eligible()) {
+          let outcome: ReportDelivery;
+
+          try {
+            outcome = await session.steerReport(text);
+          } catch {
+            outcome = 'unconfirmed';
+          }
+
+          if (outcome === 'unconfirmed') {
+            this.turns.reportNotice(
+              inbox,
+              `Could not confirm delivery of the ${label.toLowerCase()} from ${name}.\n${report}`,
+            );
+
+            return;
+          }
+
+          consumed = outcome === 'consumed';
+        }
+      }
+
+      if (!consumed) inbox.pending.push(entry);
+
+      this.turns.reportNotice(inbox, `${label} received from ${name}`);
+
+      if (!consumed && this.host.record()?.id === record.id) this.drainAfter();
+    } finally {
+      this.turns.endReport(inbox);
+    }
+  }
+
   drainAfter(releasedHold = false): void {
     if (this.host.closed()) return;
+
+    const record = this.host.record();
+
+    if (record && !this.host.opening() && this.host.files()?.closed === false)
+      this.turns.showReportNotices(record.id);
 
     if (this.runtimes.backgroundPending) {
       if (!this.backgroundSwitchReady()) return;
@@ -510,7 +604,8 @@ export class PromptDelivery {
       !this.runtimes.backgroundPending &&
       !(
         this.automaticReady() &&
-        (this.answerReady() ||
+        (this.turns.pendingFamiliarReports.length > 0 ||
+          this.answerReady() ||
           this.repair.ready() ||
           this.feedback.ready() ||
           this.merges.ready())
@@ -541,6 +636,9 @@ export class PromptDelivery {
     // an admission that didn't run isn't retried in this drain until its candidate changes. repairs and merges need no
     // entry: one that doesn't run either recorded its key or found its candidate changed
     const tried = new Set<string>();
+
+    let attemptedReport:
+      TurnRunner['pendingFamiliarReports'][number] | undefined;
 
     try {
       while (this.host.snapshot().phase === 'idle') {
@@ -576,8 +674,21 @@ export class PromptDelivery {
 
           const answers = `answer ${this.answerable().join(' ')}`;
           let ran: boolean;
+          const nextReport = this.turns.pendingFamiliarReports[0];
 
-          if (this.answerReady() && !tried.has(answers)) {
+          if (nextReport && attemptedReport !== nextReport) {
+            attemptedReport = nextReport;
+
+            await this.host.operate(async () => {
+              await this.turns.run(
+                'Present any completed file review findings to the user. Leave corrections and further file review to the user. Use completed workspace familiar reports to continue the current task.',
+                'turn',
+                { silent: 'reports' },
+              );
+            });
+
+            ran = this.turns.pendingFamiliarReports[0] !== nextReport;
+          } else if (this.answerReady() && !tried.has(answers)) {
             tried.add(answers);
             ran = await this.runAutomatic(() => this.turns.answerPeers());
           } else if (this.repair.ready())
@@ -589,11 +700,9 @@ export class PromptDelivery {
             ran = await this.runAutomatic(() => this.merges.run());
           else return;
 
-          if (ran) {
-            if (this.host.halted()) return;
+          if (this.host.halted()) return;
 
-            tried.clear();
-          }
+          if (ran) tried.clear();
 
           continue;
         }

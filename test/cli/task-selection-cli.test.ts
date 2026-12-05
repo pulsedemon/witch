@@ -516,7 +516,7 @@ test('peer request commands pair --message with --ask or --answer', () => {
 
   for (const extra of [['--peers'], ['--peer-request', request]])
     assert.throws(() => action([...extra, '--message', 'x']), {
-      message: '--message requires --ask or --answer.',
+      message: '--message requires --ask, --answer or --launch-familiar.',
     });
 
   for (const message of ['', '   '])

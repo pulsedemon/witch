@@ -4,7 +4,7 @@ import type { Key } from 'ink';
 import { dirname, join } from 'node:path';
 import type { Coordinator } from '../../core/coordinator.js';
 import type { JobWatch } from '../../core/jobs/jobs.js';
-import { modelKey } from '../../core/runtime/models.js';
+import { modelKey, modelTarget } from '../../core/runtime/models.js';
 import { agentLabel } from '../../core/snapshot.js';
 import type { CoordinationSnapshot } from '../../core/coordination/coordination-state.js';
 import { errorMessage } from '../../errors.js';
@@ -194,7 +194,8 @@ export function useCommandViews({
     chooseModel(
       {
         coordinator,
-        picker,
+        picker: (title, choices, choose, options) =>
+          picker(title, choices, choose, { ...options, coversRequest: true }),
         toChat: (handoff) => {
           setView({ kind: 'chat' });
 
@@ -287,7 +288,7 @@ export function useCommandViews({
             exact: model.id,
           })),
           (id) => selectModel(id, undefined, active),
-          { custom: true, current },
+          { custom: true, current, coversRequest: true },
         );
       }
 
@@ -347,8 +348,36 @@ export function useCommandViews({
     return true;
   };
 
-  const command = (name: CommandName) =>
-    batches.submit([{ name, argument: '' }], executeCommand);
+  const canNavigate = ({ name, argument }: WitchCommand): boolean => {
+    if (name !== 'model') return name === 'jobs';
+
+    const state = coordinator.snapshot;
+
+    if (!state.conversation) return false;
+
+    const id = argument.split(/\s+/)[0];
+
+    if (!id) return true;
+
+    try {
+      return (
+        modelTarget(
+          id,
+          state.conversation.agent,
+          state.agents.map((agent) => agent.id),
+          state,
+        ).agent !== state.conversation.agent
+      );
+    } catch {
+      // normal command execution reports an invalid choice in batch order.
+      return false;
+    }
+  };
+
+  const submit = (input: readonly WitchCommand[]) =>
+    batches.submit(input, executeCommand, canNavigate);
+
+  const command = (name: CommandName) => submit([{ name, argument: '' }]);
 
   const handleKey = (input: string, key: Key): boolean => {
     const modified = key.ctrl || key.meta || key.super;
@@ -400,19 +429,21 @@ export function useCommandViews({
     dismissPicker,
     handleKey,
     /** renders the picker before the rest of Ctrl+P's read, so the keys after it reach the picker. */
-    showCommands: () =>
+    showCommands: (modelsOnly = false) =>
       flushSync(() =>
         picker(
           'Commands',
-          commands.map(({ id, label, aliases = [] }) => ({
-            id,
-            label: `${[id, ...aliases].map((name) => `/${name}`).join(', ')}  ${label}`,
-          })),
+          commands
+            .filter(({ id }) => !modelsOnly || id === 'model')
+            .map(({ id, label, aliases = [] }) => ({
+              id,
+              label: `${[id, ...aliases].map((name) => `/${name}`).join(', ')}  ${label}`,
+            })),
           (id) => command(id as CommandName),
+          { coversRequest: modelsOnly },
         ),
       ),
-    submit: (commands: readonly WitchCommand[]) =>
-      batches.submit(commands, executeCommand),
+    submit,
   };
 }
 

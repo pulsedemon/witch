@@ -11,7 +11,7 @@ export type Picker = (
   choices: readonly Choice[],
   choose: (id: string) => void | boolean | Promise<void | boolean>,
   /** `current` names the choice in effect, which the picker starts on and marks. */
-  options?: { custom?: boolean; current?: string },
+  options?: { custom?: boolean; current?: string; coversRequest?: boolean },
 ) => Promise<boolean>;
 
 export type View =
@@ -22,6 +22,7 @@ export type View =
       title: string;
       choices: Choice[];
       choose(id: string): void;
+      coversRequest?: boolean;
       custom?: boolean;
       current?: string;
     }

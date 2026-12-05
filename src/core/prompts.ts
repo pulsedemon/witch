@@ -89,6 +89,7 @@ export async function nativePrompt({
   pendingContext,
   command,
   familiarCommand,
+  familiarLaunchCommand,
   merges = [],
   requests,
   answers = [],
@@ -113,6 +114,7 @@ export async function nativePrompt({
     /** the session's own runtime, which decides the tool that launches a familiar. */
     runtime: string;
   };
+  familiarLaunchCommand?: string;
   merges?: readonly MergeEvent[];
   /** an answer turn's requests. */
   requests?: PeerAnswerBatch;
@@ -209,6 +211,11 @@ export async function nativePrompt({
         ]
       : []),
     ...(coordination && !requests ? [coordination.context] : []),
+    ...(familiarLaunchCommand
+      ? [
+          `To delegate an authorized workspace file task, run ${familiarLaunchCommand} '<task brief>'. Witch asks the user once before launching its own Claude familiar and delivers the report in this conversation. A refusal ends that launch.`,
+        ]
+      : []),
     ...(usage ? [usage] : []),
     ...(!requests &&
     pullRequest?.state === 'OPEN' &&

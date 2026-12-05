@@ -124,6 +124,8 @@ async function template(): Promise<string> {
 interface FixtureOptions {
   cliEntry?: string;
   nativeProcesses?: boolean;
+  jobs?: ConstructorParameters<typeof Coordinator>[3];
+  workspaceFamiliarExecutable?: string;
 }
 
 export async function coordinationFixture(
@@ -135,6 +137,8 @@ export async function coordinationFixture(
     unit = false,
     cliEntry = entry,
     nativeProcesses = true,
+    jobs,
+    workspaceFamiliarExecutable,
   }: FixtureOptions & { unit?: boolean } = {},
 ) {
   const root = await scratch('witch-coordination-');
@@ -198,11 +202,12 @@ export async function coordinationFixture(
       store,
       memory,
       agents ?? [a, b].map((adapter) => ({ adapter, executable: adapter.id })),
-      undefined,
+      jobs,
       undefined,
       coordination,
       undefined,
       staging,
+      workspaceFamiliarExecutable,
     );
 
     clients.push(coordinator);

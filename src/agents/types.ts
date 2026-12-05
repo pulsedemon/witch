@@ -335,6 +335,8 @@ export type AgentEvent =
       protocolError?: true;
     };
 
+export type ReportDelivery = 'consumed' | 'unread' | 'unconfirmed';
+
 export interface TurnResult {
   status: 'completed' | 'interrupted' | 'failed';
   text: string;
@@ -352,6 +354,8 @@ export interface TurnResult {
   inputUnsent?: boolean;
   /** the input passed to send() was written, but the agent reports it never read it. */
   inputUnread?: true;
+  /** required when send() carries familiar reports, including on interruption or failure. */
+  familiarReportDelivery?: ReportDelivery;
   /** the adapter confirmed native usage exhaustion. */
   exhausted?: true;
   /** the runtime could not establish sole ownership of this input’s notes. */
@@ -389,6 +393,9 @@ export type TurnPurpose =
 export interface SendOptions {
   skill?: SkillCall;
   context?: string;
+  /** read once after native setup. false cancels dispatch when a stop or an empty report-only batch overtakes it. */
+  familiarReports?:
+    readonly string[] | (() => Promise<readonly string[] | false>);
   purpose?: TurnPurpose;
   answer?: AnswerInput;
   images?: readonly string[];
@@ -477,6 +484,12 @@ export interface AgentSession {
       images?: readonly string[];
     },
   ): Promise<boolean>;
+
+  /**
+   * steers a report as literal text. `consumed` means the runtime acknowledged it.
+   * `unconfirmed` leaves delivery uncertain. only `unread` allows delivery on a later turn.
+   */
+  steerReport?(text: string): Promise<ReportDelivery>;
 
   /**
    * pushes input into a run the native agent started on its own, with no turn open; undefined refuses. the promise

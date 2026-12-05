@@ -6,6 +6,8 @@ import {
   exhaustion,
   continuation,
 } from '../../fixtures/coordinator-exhaustion.js';
+import { harness } from '../../fixtures/review-harness.js';
+import { coordinationFixture } from '../../fixtures/coordination.js';
 import { passThrough } from '../../fixtures/git.js';
 import { until } from '../../fixtures/within.js';
 
@@ -177,5 +179,43 @@ test('Escape during the post-disconnect memory read cancels destination launch',
     assert.equal(coordinator.snapshot.phase, 'idle');
   } finally {
     await coordinator.close();
+  }
+});
+
+test('a file-review handoff keeps its continuation through a late memory decision', async (t) => {
+  const h = await harness(t, undefined, coordinationFixture);
+  const held = Promise.withResolvers<void>();
+  h.state.hold = held.promise;
+  const reviewing = h.coordinator.review('plan.md');
+
+  try {
+    await until('review dispatched', () => h.rounds.length === 1);
+    const { session, options } = h.claude.sessions.at(-1)!;
+    const close = session.close.bind(session);
+
+    vi.spyOn(session, 'close').mockImplementationOnce(async (stop) => {
+      await writeFile(join(options.memoryDirectories[1]!, 'late.md'), 'late');
+      await close(stop);
+    });
+
+    const switching = h.coordinator.selectModel({
+      agent: 'codex',
+      id: 'codex-model',
+    });
+
+    await until(
+      'held review switch',
+      () => h.coordinator.snapshot.phase === 'recovery',
+    );
+
+    assert.equal(h.codex.inputs.length, 0);
+    await h.coordinator.recoverMemory('accept');
+    await switching;
+    assert.equal(h.coordinator.snapshot.conversation?.agent, 'codex');
+    assert.equal(h.codex.inputs.length, 1);
+    assert.match(h.codex.inputs[0]!.prompt, /Do not restart the review loop/);
+  } finally {
+    held.resolve();
+    await reviewing;
   }
 });

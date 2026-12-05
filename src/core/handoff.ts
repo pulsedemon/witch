@@ -32,10 +32,16 @@ type HandoffHost = Pick<
   activated?(): void;
 };
 
+export interface WorkerContinuation {
+  resume(): boolean;
+  continuation: 'review' | 'task' | 'idle';
+}
+
 interface HandoffOptions {
   /** false skips asking the source, which usage exhaustion leaves unable to answer. */
   summarize?: boolean;
   continueTask?: true;
+  workers?: WorkerContinuation;
   /** rechecks background idleness immediately before the source disconnects. */
   ready?(): boolean;
 }
@@ -43,7 +49,7 @@ interface HandoffOptions {
 export async function handoff(
   host: HandoffHost,
   selection: ModelSelection,
-  { summarize = true, continueTask, ready }: HandoffOptions = {},
+  { summarize = true, continueTask, ready, workers }: HandoffOptions = {},
 ): Promise<void> {
   const { agent } = selection;
   const conversation = host.conversation();
@@ -126,14 +132,23 @@ export async function handoff(
     host.activated?.();
     const finalSummary = conversation.handoff.summary;
 
-    if (finalSummary && unfinished)
+    if (
+      finalSummary &&
+      (workers
+        ? workers.continuation !== 'idle' && workers.resume()
+        : unfinished)
+    ) {
+      const review = workers?.continuation === 'review';
+
       await host.send(
-        'Continue the task described by the handoff context. Check the working files before relying on statements about their state.',
+        review
+          ? 'The file review loop stopped at the runtime switch. Handle any verified reviewer reports supplied with this handoff. Pending reviewers will report separately. Do not restart the review loop or apply corrections automatically.'
+          : 'Continue the task described by the handoff context. Check the working files before relying on statements about their state.',
         'turn',
-        // the context carries the unfinished request as text, so its images go with the continuation
-        conversation.lastTurn?.images,
+        // only the interrupted task owns the last ordinary turn's images.
+        review ? undefined : conversation.lastTurn?.images,
       );
-    else if (!finalSummary) delete conversation.handoff;
+    } else if (!finalSummary) delete conversation.handoff;
 
     await host.save();
   } catch (error) {
@@ -208,18 +223,19 @@ export function transcriptContext(items: readonly DisplayItem[]): string {
 
   const keep = (index: number, available: number) => {
     const item = rows[index]!;
+    const body = item.reportRun === undefined ? item.text : '';
 
     const parts =
       item.kind === 'user'
-        ? ['User: ', item.text]
+        ? ['User: ', body]
         : item.kind === 'assistant'
-          ? [item.title ?? 'Assistant', ': ', item.text]
+          ? [item.title ?? 'Assistant', ': ', body]
           : [
               'Tool',
               item.done === false ? ' (unfinished)' : '',
               ': ',
               [item.title, item.path].filter(Boolean).join(' '),
-              ...(item.done && item.text ? ['\n', item.text] : []),
+              ...(item.done && body ? ['\n', body] : []),
             ];
 
     const truncated =

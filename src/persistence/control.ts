@@ -80,6 +80,7 @@ const routedSchema = z.object({
 
 const controlOutcomeSchema = z.discriminatedUnion('kind', [
   familiarOutcomeSchema,
+  z.object({ kind: z.literal('familiar-launched'), run: idSchema }),
   z.object({
     kind: z.literal('preview'),
     preview: previewStatusSchema.optional(),
@@ -408,8 +409,8 @@ export class ControlHost {
   private reading?: Promise<void>;
   /** requests whose handlers are running, by id. */
   private readonly handling = new Map<string, Promise<void>>();
-  /** a request outside `concurrent` is being handled, so the others wait untaken. */
-  private serial = false;
+  /** each serial group takes one reply descriptor at a time. */
+  private readonly busy = new Set<false | string>();
   /** a change arrived during the read in progress. */
   private stale = false;
   /** a failed read waits for its retry, so a burst of events doesn't repeat the failure. */
@@ -424,7 +425,7 @@ export class ControlHost {
     private readonly failed: (error: unknown) => void,
     private readonly recovered?: () => void,
     private readonly arbitrated = false,
-    private readonly concurrent?: (request: ControlRequest) => boolean,
+    private readonly concurrent?: (request: ControlRequest) => boolean | string,
   ) {
     try {
       this.watcher = watch(
@@ -452,8 +453,8 @@ export class ControlHost {
     recovered?: () => void,
     /** accepts version 2 requests, which it takes before running them; only the task mailbox's host does. */
     arbitrated = false,
-    /** requests answered while another request's handler runs; every other request is taken and handled one at a time. */
-    concurrent?: (request: ControlRequest) => boolean,
+    /** true admits immediately; a string serializes requests in that group separately from the default queue. */
+    concurrent?: (request: ControlRequest) => boolean | string,
   ): Promise<ControlHost> {
     for (const name of ['inbox', 'replies'])
       await files.mkdir(join(directory, name), {
@@ -653,7 +654,8 @@ export class ControlHost {
       if (!answered) {
         const concurrent = this.concurrent?.(request) ?? false;
 
-        if (concurrent || !this.serial) this.start(id, request, concurrent);
+        if (concurrent === true || !this.busy.has(concurrent))
+          this.start(id, request, concurrent);
 
         continue;
       }
@@ -671,8 +673,12 @@ export class ControlHost {
   }
 
   /** a failed handler backs off like a failed read; either way the inbox is read again once it settles. */
-  private start(id: string, request: ControlRequest, concurrent: boolean) {
-    if (!concurrent) this.serial = true;
+  private start(
+    id: string,
+    request: ControlRequest,
+    concurrent: boolean | string,
+  ) {
+    if (concurrent !== true) this.busy.add(concurrent);
 
     const handling = this.respond(id, request)
       .catch((error: unknown) => {
@@ -684,7 +690,7 @@ export class ControlHost {
       .finally(() => {
         this.handling.delete(id);
 
-        if (!concurrent) this.serial = false;
+        if (concurrent !== true) this.busy.delete(concurrent);
 
         this.poll();
       });

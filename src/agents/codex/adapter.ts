@@ -18,21 +18,30 @@ import {
   requireReadOnlySession,
   reviewPermissionSettings,
   sessionInfo,
+  tokenUsage,
 } from './session-info.js';
 import { spawn } from 'node:child_process';
 import { nativeLaunch } from '../native-launch.js';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { z } from 'zod';
-import { initializeRpc, JsonRpc } from './json-rpc.js';
-import type { RpcMessage } from './json-rpc.js';
+import { initializeRpc, JsonRpc, type RpcMessage } from './json-rpc.js';
+import {
+  injectContext,
+  reportContext,
+  reportErrorDelivery,
+  steerTurn,
+  turnInput,
+  type SteeringInput,
+} from './input.js';
 import { TurnText } from '../turn-text.js';
-import { CodexCommands } from './commands.js';
-import type { Notification } from './commands.js';
+import { CodexCommands, type Notification } from './commands.js';
 import { CodexAccount, probeAccountUsage, rateLimits } from './limits.js';
+import { pendingReportReceipt } from '../familiar-report.js';
 import type { FamiliarAction, FamiliarOutcome } from '../familiar-report.js';
 import { CodexFamiliars } from './familiars.js';
 import {
   fileChangeIdentity,
+  messageQuestions,
   fileChangeKey,
   fileChanges,
   fileDiffs,
@@ -69,6 +78,7 @@ import {
 import { castIndex, readSpells, skillsOf } from './spells.js';
 import type {
   AgentAdapter,
+  ReportDelivery,
   AccountReading,
   AgentSession,
   ContextWindowChoice,
@@ -89,20 +99,6 @@ const stringValue = z.string();
 const nullishString = stringValue.nullish();
 const turnDiff = z.object({ turnId: stringValue, diff: stringValue });
 
-const tokenUsage = z.object({
-  tokenUsage: z.object({
-    last: z.object({ totalTokens: z.number() }),
-    modelContextWindow: z.number().nullable(),
-  }),
-});
-
-const messageQuestions = z.array(
-  z.object({
-    title: z.string(),
-    options: z.array(z.string()).nullish(),
-  }),
-);
-
 const mcpStartup = z.object({
   name: stringValue,
   status: stringValue,
@@ -119,15 +115,6 @@ const launch: Launch = (executable, cwd, signal) =>
   nativeLaunch(executable, (command) =>
     spawn(command, ['app-server', '--stdio'], { cwd, stdio: 'pipe', signal }),
   );
-
-function waitForStop(
-  stopped: Promise<void>,
-  options: AgentStopOptions & { deadline: number },
-): Promise<void> {
-  return options.restart
-    ? stopped
-    : beforeDeadline(stopped, options.deadline - terminationReserveMs);
-}
 
 export class CodexAdapter implements AgentAdapter {
   readonly id = 'codex';
@@ -508,12 +495,13 @@ class CodexSession implements AgentSession {
     return turn;
   }
 
-  async send(
-    prompt: string,
-    { skill, context, purpose = 'user', answer, images = [] }: SendOptions = {},
-  ): Promise<TurnResult> {
+  async send(prompt: string, options: SendOptions = {}): Promise<TurnResult> {
+    const { skill, context, purpose = 'user', answer, images = [] } = options;
+    const pendingReports = options.familiarReports;
+    const receipt = pendingReportReceipt(pendingReports);
+
     if (purpose === 'peer-answer' && !this.options.answer) {
-      return this.answers.run(
+      const result = await this.answers.run(
         {
           closed: this.closed || this.closing,
           running: !!this.turn,
@@ -524,51 +512,54 @@ class CodexSession implements AgentSession {
         context,
         answer,
       );
+
+      return { ...result, ...receipt };
     }
 
     const path =
       skill && this.spellIndex.find(({ name }) => name === skill.name)?.path;
 
     const turn = this.beginTurn();
+    const thread = this.info.id;
     let submitted = false;
+    const review = this.options.reviewControlDirectory;
 
     try {
-      if (!(await this.configureCompaction(turn)))
-        return { ...(await turn.finished.promise), inputUnsent: true };
+      if ((await this.configureCompaction(turn)) && context !== undefined) {
+        await injectContext(this.rpc, thread, context);
+        this.recordHistory();
+      }
 
-      if (context !== undefined)
-        await this.rpc.request('thread/inject_items', {
-          threadId: this.info.id,
-          items: [
-            {
-              type: 'message',
-              role: 'user',
-              content: [{ type: 'input_text', text: context }],
-            },
-          ],
-        });
+      const reports =
+        typeof pendingReports === 'function'
+          ? await pendingReports()
+          : (pendingReports ?? []);
 
-      if (this.turn !== turn || turn.interrupted) {
+      if (reports === false || this.turn !== turn || turn.interrupted) {
         if (this.turn === turn) this.finish('interrupted');
 
-        return { ...(await turn.finished.promise), inputUnsent: true };
+        return {
+          ...(await turn.finished.promise),
+          inputUnsent: true,
+          ...receipt,
+        };
       }
 
       submitted = true;
-      const review = this.options.reviewControlDirectory;
+
+      if (reports.length) receipt.familiarReportDelivery = 'unconfirmed';
+      else delete receipt.familiarReportDelivery;
 
       await this.rpc.request(
         'turn/start',
         {
-          threadId: this.info.id,
-          // the TUI sends a selected skill as an item, which Codex resolves by path
-          input: [
-            { type: 'text', text: prompt, text_elements: [] },
-            ...(skill && path
-              ? [{ type: 'skill', name: skill.name, path }]
-              : []),
-            ...images.map((file) => ({ type: 'localImage', path: file })),
-          ],
+          threadId: thread,
+          additionalContext: reportContext(reports),
+          input: turnInput(
+            prompt,
+            images,
+            skill && path ? { name: skill.name, path } : undefined,
+          ),
           effort: this.info.effort,
           ...(this.options.answer
             ? { outputSchema: this.options.answer.outputSchema }
@@ -583,25 +574,28 @@ class CodexSession implements AgentSession {
 
             turn.id = id;
             turn.started.resolve(id);
+
+            if (reports.length) receipt.familiarReportDelivery = 'consumed';
           },
           ...(review && { deadline: reviewDispatchDeadline }),
         },
       );
 
-      this.setInfo({ ...this.info, hasHistory: true });
+      this.recordHistory();
     } catch (error) {
+      if (receipt.familiarReportDelivery === 'unconfirmed')
+        receipt.familiarReportDelivery = reportErrorDelivery(error);
+
       if (this.turn === turn) this.finish('failed', errorMessage(error));
-      else if (this.options.reviewControlDirectory) throw error;
+      else if (review) throw error;
     }
 
     const result = await turn.finished.promise;
+    const reviewed = review && reviewTurnResult(turn, result);
 
-    const reviewed =
-      this.options.reviewControlDirectory && reviewTurnResult(turn, result);
+    if (reviewed) return { ...reviewed, ...receipt };
 
-    if (reviewed) return reviewed;
-
-    return submitted ? result : { ...result, inputUnsent: true };
+    return { ...result, ...(!submitted && { inputUnsent: true }), ...receipt };
   }
 
   async contextUsage(): Promise<number | undefined> {
@@ -679,7 +673,7 @@ class CodexSession implements AgentSession {
         command,
       });
 
-      this.setInfo({ ...this.info, hasHistory: true });
+      this.recordHistory();
     } catch (error) {
       if (this.turn === turn) this.finish('failed', errorMessage(error));
     }
@@ -687,40 +681,39 @@ class CodexSession implements AgentSession {
     return turn.finished.promise;
   }
 
-  /** Codex keeps a steered prompt in the thread even when the turn is then interrupted. */
+  steerReport(text: string): Promise<ReportDelivery> {
+    return this.steerInput({ text, report: true });
+  }
+
   async steer(
     prompt: string,
-    { skill, images = [] }: Parameters<AgentSession['steer']>[1] = {},
+    options: Parameters<AgentSession['steer']>[1] = {},
   ): Promise<boolean> {
-    // a prompt steered into a shell command's turn would never be answered, and Codex expands a skill only at a turn's start
+    return (
+      !options.skill &&
+      (await this.steerInput({ text: prompt, images: options.images })) ===
+        'consumed'
+    );
+  }
+
+  private async steerInput(input: SteeringInput): Promise<ReportDelivery> {
+    const turn = this.turn;
+
     if (
       this.closed ||
       this.closing ||
-      this.turn?.command !== undefined ||
-      this.turn?.compaction ||
-      skill
+      !turn ||
+      turn.command !== undefined ||
+      turn.compaction ||
+      (input.report && turn.interrupted)
     )
-      return false;
+      return 'unread';
 
-    const id = await this.turn?.started.promise;
+    const id = input.report ? turn.id : await turn.started.promise;
 
-    if (!id) return false;
+    if (!id || this.turn !== turn) return 'unread';
 
-    try {
-      await this.rpc.request('turn/steer', {
-        threadId: this.info.id,
-        expectedTurnId: id,
-        input: [
-          { type: 'text', text: prompt, text_elements: [] },
-          ...images.map((file) => ({ type: 'localImage', path: file })),
-        ],
-      });
-
-      return true;
-    } catch {
-      // any refusal leaves the prompt to the next turn, the expected one being a turn that has just ended
-      return false;
-    }
+    return steerTurn(this.rpc, this.info.id, id, input, this.options.onEvent);
   }
 
   interrupt(options: AgentStopOptions = {}): Promise<void> {
@@ -767,7 +760,9 @@ class CodexSession implements AgentSession {
     })();
 
     try {
-      await waitForStop(stopped, options);
+      if (options.restart) await stopped;
+      else
+        await beforeDeadline(stopped, options.deadline - terminationReserveMs);
     } catch (error) {
       if (!(error instanceof NativeStopTimeout)) throw error;
 
@@ -851,6 +846,10 @@ class CodexSession implements AgentSession {
   private setInfo(info: SessionInfo): void {
     this.info = { ...info, effortModel: this.native.model };
     this.options.onEvent({ type: 'info', info: this.info });
+  }
+
+  private recordHistory(): void {
+    if (!this.info.hasHistory) this.setInfo({ ...this.info, hasHistory: true });
   }
 
   private updateInfo(response: unknown): void {

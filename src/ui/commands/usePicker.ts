@@ -60,7 +60,7 @@ export function usePicker({
     title,
     entries,
     choose,
-    { custom = false, current } = {},
+    { custom = false, current, coversRequest } = {},
   ) => {
     if (disposed.current) return Promise.resolve(false);
 
@@ -83,6 +83,7 @@ export function usePicker({
       choices: [...entries],
       custom,
       current,
+      coversRequest,
       choose: (id) => {
         if (pickerWait.current !== waiting) return;
 

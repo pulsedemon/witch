@@ -216,16 +216,24 @@ export function processReports(
   files: ConversationStore,
   track: (pid: number) => void,
 ) {
-  const identify =
-    (key: (typeof nativeProcessKeys)[number] | 'shell') =>
-    async (pid?: number) => {
+  const identify = (key: (typeof nativeProcessKeys)[number] | 'shell') => {
+    let registered: ProcessIdentity | undefined;
+
+    return async (pid?: number) => {
       const id = pid === undefined ? undefined : await identifyProcess(pid);
 
-      if (files.closed) return;
+      if (
+        files.closed ||
+        (pid === undefined && conversation[key] !== registered)
+      )
+        return;
 
-      conversation[key] = id;
+      conversation[key] = registered = id;
       await files.save(conversation);
     };
+  };
+
+  const shell = identify('shell');
 
   return {
     onProcess: identify('process'),
@@ -235,7 +243,7 @@ export function processReports(
     onShell: async (pid?: number) => {
       if (pid !== undefined) track(pid);
 
-      await identify('shell')(pid);
+      await shell(pid);
     },
   };
 }

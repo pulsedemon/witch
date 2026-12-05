@@ -37,6 +37,8 @@ import { unitFixture } from '../../fixtures/coordinator.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { until, within } from '../../fixtures/within.js';
 
+const origin = { conversation: 'fixture', activation: randomUUID() };
+
 /** a coordinator whose familiar mailbox asks its reviewers first, with `claude` and `codex` fixtures as its native executables. */
 async function setup(register: Parameters<typeof orderedCleanup>[0]) {
   const { start } = await unitCoordinationFixture(
@@ -47,7 +49,7 @@ async function setup(register: Parameters<typeof orderedCleanup>[0]) {
 
   const session = await start();
   const { coordinator, coordination, a } = session;
-  coordination.ownFamiliars = (action) => coordinator.reviewers.report(action);
+  coordination.ownFamiliars = coordinator.reviewers;
   const root = await scratch('witch-reviewers-');
   const bin = join(root, 'bin');
   await mkdir(bin);
@@ -393,33 +395,32 @@ test('late updates never reopen a finished reviewer', () => {
 
   assert.throws(
     () =>
-      reviewers.report({
-        kind: 'familiar-register',
-        run,
-        name: 'r',
-        runtime: 'claude',
-        planReview: true,
-      }),
+      reviewers.report(
+        {
+          kind: 'familiar-register',
+          run,
+          name: 'r',
+          runtime: 'claude',
+          planReview: true,
+        },
+        origin,
+      ),
     /cannot register as a plan reviewer/,
   );
 
   assert.deepEqual(
-    reviewers.report({
-      kind: 'familiar-register',
-      run,
-      name: 'r',
-      runtime: 'claude',
-    }),
+    reviewers.report(
+      { kind: 'familiar-register', run, name: 'r', runtime: 'claude' },
+      origin,
+    ),
     { kind: 'familiar-registered', readOnlyReview: true },
   );
 
   const update = (sequence: number, status: 'running' | 'completed') =>
-    reviewers.report({
-      kind: 'familiar-update',
-      run,
-      sequence,
-      progress: { status },
-    });
+    reviewers.report(
+      { kind: 'familiar-update', run, sequence, progress: { status } },
+      origin,
+    );
 
   assert.deepEqual(update(1, 'completed'), { kind: 'familiar-updated' });
   assert.deepEqual(update(0, 'running'), { kind: 'familiar-updated' });
@@ -430,7 +431,7 @@ test('late updates never reopen a finished reviewer', () => {
   return running;
 });
 
-test('a repeated registration is acknowledged again but published once, and another run cannot take its name', () => {
+test('a repeated registration from the same binding is acknowledged again and published once', async () => {
   const events: string[] = [];
 
   const reviewers = new Reviewers(({ subagent }) =>
@@ -447,13 +448,11 @@ test('a repeated registration is acknowledged again but published once, and anot
 
   const run = randomUUID();
 
-  const register = (id: string) =>
-    reviewers.report({
-      kind: 'familiar-register',
-      run: id,
-      name: 'r',
-      runtime: 'claude',
-    });
+  const register = (id: string, binding = origin) =>
+    reviewers.report(
+      { kind: 'familiar-register', run: id, name: 'r', runtime: 'claude' },
+      binding,
+    );
 
   assert.deepEqual(register(run), {
     kind: 'familiar-registered',
@@ -467,12 +466,19 @@ test('a repeated registration is acknowledged again but published once, and anot
 
   const other = randomUUID();
   assert.throws(() => register(other), /already registered/);
+
+  assert.throws(
+    () => register(run, { ...origin, conversation: 'another conversation' }),
+    /already registered/,
+  );
+
   assert.deepEqual(events, [`${run} running`]);
   assert.ok(reviewers.owns(`claude-familiar/${run}`));
+  assert.ok(!reviewers.owns(`codex-familiar/${run}`));
   assert.ok(!reviewers.owns(`claude-familiar/${other}`));
   controller.abort();
-
-  return running;
+  await running;
+  assert.ok(!reviewers.owns(`claude-familiar/${run}`));
 });
 
 test("a command's stderr and a report read error come back as its diagnostics", async () => {
@@ -634,12 +640,15 @@ test('a reviewer that outlives the stop deadline ends the run at the deadline', 
       signal: controller.signal,
     });
 
-    reviewers.report({
-      kind: 'familiar-register',
-      run: randomUUID(),
-      name: 'r',
-      runtime: 'claude',
-    });
+    reviewers.report(
+      {
+        kind: 'familiar-register',
+        run: randomUUID(),
+        name: 'r',
+        runtime: 'claude',
+      },
+      origin,
+    );
 
     controller.abort(new NativeStop({ deadline: performance.now() + 1500 }));
 
@@ -741,6 +750,46 @@ test('an abort after the commands exit ends cleanup at its own deadline and stop
     assert.equal(sent.length, probes);
   } finally {
     spy.mockRestore();
+  }
+});
+
+test('retaining a registered reviewer stops its unregistered sibling', async () => {
+  const groups: number[] = [];
+
+  const reviewers = new Reviewers(
+    () => {},
+    (group) => groups.push(group),
+  );
+
+  const controller = new AbortController();
+
+  const running = reviewers.run({
+    cwd: '/',
+    reviewers: ['admitted', 'unregistered'].map((name) => ({
+      name,
+      command: 'exec sleep 60',
+      reportFile: '/dev/null',
+    })),
+    signal: controller.signal,
+  });
+
+  try {
+    reviewers.report(
+      {
+        kind: 'familiar-register',
+        run: randomUUID(),
+        name: 'admitted',
+        runtime: 'claude',
+      },
+      origin,
+    );
+
+    assert.equal(reviewers.retain(origin.conversation), true);
+    await until('unregistered sibling exits', () => !alive(groups[1]!));
+    assert.ok(alive(groups[0]!));
+  } finally {
+    controller.abort();
+    await running;
   }
 });
 
@@ -1234,5 +1283,73 @@ test('a cleanup deadline that fires during a stop leaves the group to the stop',
     await within(run.running, 3000, 'the stopped run');
   } finally {
     await run.close();
+  }
+});
+
+test('an admitted file reviewer finishes on its original binding after a model switch', async (t) => {
+  const { coordinator, coordination, root, reviewer } = await setup(
+    t.onTestFinished,
+  );
+
+  const one = await reviewer(
+    'surviving-file-review',
+    'claude',
+    'claude-effort-gated',
+  );
+
+  await writeFile(join(one.directory, 'review-reply.txt'), 'surviving report');
+  const abort = new AbortController();
+
+  const running = coordinator.reviewers.run({
+    cwd: root,
+    reviewers: [one],
+    signal: abort.signal,
+  });
+
+  try {
+    await nativePid(one.directory);
+    const source = coordinator.snapshot.native!.id;
+    const original = coordination.familiarBinding();
+
+    await within(
+      coordinator.selectModel({ agent: 'b', id: 'b-model' }),
+      10000,
+      'model switch',
+    );
+
+    assert.equal(coordinator.snapshot.conversation?.agent, 'b');
+    assert.notEqual(coordinator.snapshot.native?.id, source);
+    const binding = coordination.familiarBinding();
+    assert.notEqual(binding.activation, original.activation);
+
+    const run = coordinator.snapshot.subagents.find(
+      (row) => row.name === one.name,
+    )!.run!;
+
+    const rejected = await callControl(binding, {
+      kind: 'familiar-update',
+      run,
+      sequence: 100,
+      progress: { status: 'failed' },
+    });
+
+    assert.equal(rejected.kind, 'error');
+
+    const retired = await callControl(original, {
+      kind: 'familiar-register',
+      name: 'another-reviewer',
+      run: randomUUID(),
+      runtime: 'claude',
+    });
+
+    assert.equal(retired.kind, 'error');
+    await writeFile(join(one.directory, 'release'), '');
+    const [result] = await within(running, 10000, 'reviewer report');
+    assert.equal(result!.code, 0);
+    assert.equal(result!.status, 'completed');
+    assert.equal(result!.report, 'surviving report');
+  } finally {
+    abort.abort();
+    await running;
   }
 });
