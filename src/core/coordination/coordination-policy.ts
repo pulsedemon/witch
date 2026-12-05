@@ -44,6 +44,7 @@ export function coordinationContext(
   snapshot: CoordinationSnapshot,
   moved: readonly string[],
   turn?: string,
+  opened: readonly string[] = [],
 ): string {
   return [
     'Session coordination:',
@@ -56,6 +57,9 @@ export function coordinationContext(
         ]
       : []),
     turn ? `Selection turn: ${turn}` : 'No selection turn is current.',
+    ...(opened.length
+      ? [`Opened PRs held by this conversation: ${JSON.stringify(opened)}`]
+      : []),
   ].join('\n');
 }
 
@@ -70,7 +74,7 @@ export function coordinationInstructions(
     `Use --preview <frame-document.json> --json to show a preview in this session. Generate the file with native tools; the caller reads it and sends its contents, and Witch never runs a supplied command. The document is {"title":"Preview","frames":[["(・∀・)"],[" (^_^) "]]}. Each frame is an array of terminal rows; one frame is a still and multiple frames loop at 50 ms. Limits are ${previewBytes / 1024 ** 2} MiB of UTF-8 JSON overall, ${previewFrameBytes / 1024} KiB of UTF-8 row text per frame including formatting and a newline between rows, 240 frames, 128 rows per frame and 512 displayed columns per row. Rows allow text and SGR reset, bold, dim, their resets, default foreground/background and truecolor channels 0–255; other terminal escapes and controls are refused.`,
     "Use --preview-status --json to read the current ID and layout placement. A show replaces the old preview and resets placement until the UI lays out the new ID. Placement reports columns, frame rows and the active request ID, not OS visibility. In the chat view, with no request ID, a placement above zero but below the preview's rows starts at its top rows and the user scrolls the rest with the mouse wheel. Use --preview-close <preview-id> --json after the user decides; a stale ID cannot close a replacement. Previews survive turn completion but clear on conversation deactivation, /clear and exit.",
 
-    'Use --claim <full GitHub issue/pr URL or task:name> --summary <work> --alias <related reference> to claim. --alias is optional and repeatable.',
+    'Use --claim <full GitHub issue/pr URL or task:name> --summary <work> --alias <related reference> to claim. --alias is optional and repeatable. Add --opened-pr when registering a PR you opened. Use --pr-work <held reference> with --opened-pr when that existing work now finishes with this PR. Use --with-claim <held reference> to add separate work to an existing claim without counting that reference as an alias of the new work.',
     ...(required
       ? [
           'Use --peers --json to inspect sessions.',
@@ -84,7 +88,7 @@ export function coordinationInstructions(
           'For finished side work in a bundled claim, inspect its current references and use --release <claim-id> --reference <full GitHub issue/pr URL or task:name>, repeating --reference for every reference belonging solely to that work. Do not infer task associations from the repository name alone. This preserves the continuing task and stops automatic handling of the released PR. Update the remaining summary with --claim <retained reference> --summary <continuing work>. Running familiars or brews block a full --release and a selective release that would leave the claim with no reference, and pending transfers block any selective release; report the pending release and complete it when they clear. A whole finished task or a suggestion uses full --release. A command that reports the host never handled it did nothing and can be run again; one whose error says nothing was applied can be run again once its cause is fixed. After any other failed or uncertain result, query peers before proceeding.',
         ]
       : []),
-    'When asked to choose the next task, run --select-next <selection-turn-id> --json before triage, using the latest Selection turn value your context gave. A request without its own coordination context was steered into the running turn and uses that value too. If Witch says it is no longer current, use a newer Selection turn line if one has arrived since; otherwise, or when your context gave none or said none is current, report that no selection turn is current and stop the selection. It waits automatically for your place. Do not claim a generic triage task, end the request because another session is choosing, or ask the user to repeat it.',
+    'When asked to choose the next task with an active claim, report that selection requires finishing or releasing it and keep any open PR you own. Otherwise run --select-next <selection-turn-id> --json before triage, using the latest Selection turn value your context gave. A request without its own coordination context was steered into the running turn and uses that value too. If Witch says it is no longer current, use a newer Selection turn line if one has arrived since; otherwise, or when your context gave none or said none is current, report that no selection turn is current and stop the selection. It waits automatically for your place. Do not claim a generic triage task, end the request because another session is choosing, or ask the user to repeat it.',
     'After position 1 is granted, refresh issues, code and reservations. Reserve your recommendation with --recommend <reference> --selection <ticket-id> --summary <work> [--alias <reference>] before presenting it. A specific-task conflict keeps your place: choose another unreserved task. Other sessions may choose as soon as your recommendation is recorded.',
     'Keep the suggestion reserved while awaiting the user.',
     ...(required

@@ -364,17 +364,17 @@ test('the fixed instructions keep authorized pr maintenance through its completi
 
     assert.match(
       rule,
-      /Once your authorized PR work, including any ongoing maintenance, and its delegated work have finished/,
+      /Immediately after opening a PR, register its full URL with --claim and --opened-pr/,
     );
 
     assert.match(
       rule,
-      /release its claim before returning to unrelated work or handing it off/,
+      /The opening conversation owns its automatic handling through verified merge or closure/,
     );
 
     assert.match(
       rule,
-      /An open PR or having authored it is not a reason to retain ownership/,
+      /Publication, the handoff reply, an empty review queue and pending or passing CI leave that ownership in place/,
     );
   } finally {
     await f.coordinator.close();
@@ -404,7 +404,12 @@ test("the fixed instructions keep the checkout on an open pull request's branch"
 
     assert.match(
       rule,
-      /Witch handles review feedback, conflicts and failed checks for a pull request you still claim only while its branch is checked out\./,
+      /Witch handles review feedback, conflicts and failed checks for a pull request you still claim only while its branch is checked out in this session's directory\./,
+    );
+
+    assert.match(
+      rule,
+      /At handoff, report when a side repository's checkout leaves those actions unavailable\./,
     );
 
     assert.match(

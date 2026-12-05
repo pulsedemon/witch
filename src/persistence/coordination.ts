@@ -849,18 +849,24 @@ export class CoordinationStore {
     process: ProcessIdentity,
     deadline: number,
     verify: Verify,
+    prepare?: (claim: TaskClaim) => Promise<void>,
   ): Promise<TaskClaim> {
     const normalized = claimInput(owner, input);
 
-    return this.mutate(deadline, verify, (ledger) => {
-      const claim = reserve(ledger, owner, normalized, process);
+    return this.mutate(
+      deadline,
+      verify,
+      (ledger) => {
+        const claim = reserve(ledger, owner, normalized, process);
 
-      ledger.selections = ledger.selections.filter(
-        (ticket) => ticket.owner.conversation !== owner.conversation,
-      );
+        ledger.selections = ledger.selections.filter(
+          (ticket) => ticket.owner.conversation !== owner.conversation,
+        );
 
-      return claim;
-    });
+        return claim;
+      },
+      prepare,
+    );
   }
 
   async recordAssignment(
@@ -886,17 +892,27 @@ export class CoordinationStore {
     id: string,
     deadline: number,
     verify: Verify,
+    prepare?: (claim: TaskClaim) => Promise<void>,
   ): Promise<void> {
-    await this.mutate(deadline, verify, (ledger) => {
-      const index = ledger.claims.findIndex((claim) => claim.id === id);
+    await this.mutate(
+      deadline,
+      verify,
+      (ledger) => {
+        const index = ledger.claims.findIndex((claim) => claim.id === id);
 
-      if (index < 0) return;
+        if (index < 0) return;
 
-      if (!sameOwner(ledger.claims[index]!.owner, owner))
-        throw new Error('Only the owning conversation can release this task.');
+        if (!sameOwner(ledger.claims[index]!.owner, owner))
+          throw new Error(
+            'Only the owning conversation can release this task.',
+          );
 
-      ledger.claims.splice(index, 1);
-    });
+        return ledger.claims.splice(index, 1)[0];
+      },
+      async (claim) => {
+        if (claim) await prepare?.(claim);
+      },
+    );
   }
 
   async releaseReferences(
@@ -905,6 +921,7 @@ export class CoordinationStore {
     references: readonly string[],
     deadline: number,
     verify: Verify,
+    prepare?: (references: string[]) => Promise<void>,
   ): Promise<{ references: string[]; claim?: TaskClaim }> {
     const released = [
       ...new Set(
@@ -912,45 +929,52 @@ export class CoordinationStore {
       ),
     ];
 
-    return this.mutate(deadline, verify, (ledger) => {
-      const index = ledger.claims.findIndex((claim) => claim.id === id);
-      const claim = ledger.claims[index];
+    return this.mutate(
+      deadline,
+      verify,
+      (ledger) => {
+        const index = ledger.claims.findIndex((claim) => claim.id === id);
+        const claim = ledger.claims[index];
 
-      if (!claim)
-        throw new Error(
-          'This claim no longer exists. Query peers before continuing.',
+        if (!claim)
+          throw new Error(
+            'This claim no longer exists. Query peers before continuing.',
+          );
+
+        if (!sameOwner(claim.owner, owner))
+          throw new Error(
+            'Only the owning conversation can release this task.',
+          );
+
+        if (claim.suggestion)
+          throw new Error('Release the whole suggested task with --release.');
+
+        if (claim.transfer || claim.automaticTransfer)
+          throw new Error(
+            'Wait for the pending task transfer before releasing references.',
+          );
+
+        if (
+          !released.length ||
+          released.some((value) => !claim.references.includes(value))
+        )
+          throw new Error(
+            'Every released reference must belong to this claim. Query peers before continuing.',
+          );
+
+        claim.references = claim.references.filter(
+          (value) => !released.includes(value),
         );
 
-      if (!sameOwner(claim.owner, owner))
-        throw new Error('Only the owning conversation can release this task.');
+        if (!claim.references.length) ledger.claims.splice(index, 1);
 
-      if (claim.suggestion)
-        throw new Error('Release the whole suggested task with --release.');
-
-      if (claim.transfer || claim.automaticTransfer)
-        throw new Error(
-          'Wait for the pending task transfer before releasing references.',
-        );
-
-      if (
-        !released.length ||
-        released.some((value) => !claim.references.includes(value))
-      )
-        throw new Error(
-          'Every released reference must belong to this claim. Query peers before continuing.',
-        );
-
-      claim.references = claim.references.filter(
-        (value) => !released.includes(value),
-      );
-
-      if (!claim.references.length) ledger.claims.splice(index, 1);
-
-      return {
-        references: released,
-        ...(claim.references.length ? { claim } : {}),
-      };
-    });
+        return {
+          references: released,
+          ...(claim.references.length ? { claim } : {}),
+        };
+      },
+      prepare && ((result) => prepare(result.references)),
+    );
   }
 
   async requestTransfer(
@@ -1034,57 +1058,66 @@ export class CoordinationStore {
     id: string,
     deadline: number,
     verify: Verify,
-    refusal: () => string | undefined,
+    refusal: (claim: TaskClaim) => string | undefined,
     field: TransferField = 'transfer',
+    prepare?: () => Promise<void>,
   ): Promise<TaskClaim | undefined> {
-    return this.mutate(deadline, verify, (ledger) => {
-      const claim = ledger.claims.find((claim) => claim.id === id);
-      const transfer = claim?.[field];
+    return this.mutate(
+      deadline,
+      verify,
+      (ledger) => {
+        const claim = ledger.claims.find((claim) => claim.id === id);
+        const transfer = claim?.[field];
 
-      if (
-        !claim ||
-        !transfer ||
-        transfer.refusal ||
-        !sameOwner(claim.owner, owner)
-      )
-        return undefined;
+        if (
+          !claim ||
+          !transfer ||
+          transfer.refusal ||
+          !sameOwner(claim.owner, owner)
+        )
+          return undefined;
 
-      const { to } = transfer;
+        const { to } = transfer;
 
-      const reason =
-        field === 'automaticTransfer' && claim.suggestion
-          ? 'The task is only a suggestion.'
-          : ledger.claims.some(
-                (entry) =>
-                  entry.owner.conversation === to.conversation &&
-                  !entry.suggestion,
-              )
-            ? 'The requesting conversation holds another task. Release it there, then run /task take again.'
-            : refusal();
+        const reason =
+          field === 'automaticTransfer' && claim.suggestion
+            ? 'The task is only a suggestion.'
+            : ledger.claims.some(
+                  (entry) =>
+                    entry.owner.conversation === to.conversation &&
+                    !entry.suggestion,
+                )
+              ? 'The requesting conversation holds another task. Release it there, then run /task take again.'
+              : refusal(claim);
 
-      if (reason) {
-        transfer.refusal = reason;
+        if (reason) {
+          transfer.refusal = reason;
+
+          return claim;
+        }
+
+        ledger.claims = ledger.claims.filter(
+          (entry) => entry.owner.conversation !== to.conversation,
+        );
+
+        ledger.selections = ledger.selections.filter(
+          (ticket) => ticket.owner.conversation !== to.conversation,
+        );
+
+        claim.owner = to;
+        claim.process = transfer.process;
+        claim.movedFrom = owner;
+        delete claim.transfer;
+        delete claim.automaticTransfer;
+        delete claim.suggestion;
 
         return claim;
-      }
-
-      ledger.claims = ledger.claims.filter(
-        (entry) => entry.owner.conversation !== to.conversation,
-      );
-
-      ledger.selections = ledger.selections.filter(
-        (ticket) => ticket.owner.conversation !== to.conversation,
-      );
-
-      claim.owner = to;
-      claim.process = transfer.process;
-      claim.movedFrom = owner;
-      delete claim.transfer;
-      delete claim.automaticTransfer;
-      delete claim.suggestion;
-
-      return claim;
-    });
+      },
+      prepare &&
+        (async (claim) => {
+          if (claim && !sameOwner(claim.owner, owner)) await prepare();
+        }),
+    );
   }
 
   /** returns the claim as left, so a requester sees a hand-over that landed first. */
@@ -1343,6 +1376,7 @@ export class CoordinationStore {
     deadline: number,
     verify: Verify,
     change: (ledger: Ledger) => T,
+    prepare?: (result: T) => Promise<void>,
   ): Promise<T> {
     const lock = await this.lock(deadline);
     let written = false;
@@ -1355,6 +1389,11 @@ export class CoordinationStore {
       await verify(ledger);
       checkDeadline(deadline);
       const result = change(ledger);
+
+      if (prepare) {
+        await prepare(result);
+        checkDeadline(deadline);
+      }
 
       if (JSON.stringify(ledger) !== before) {
         await writeJson(join(this.directory, 'claims.json'), {

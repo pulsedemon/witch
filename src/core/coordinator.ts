@@ -37,6 +37,7 @@ import type { SessionCoordination } from './coordination/coordination.js';
 import {
   agentActive,
   sessionWorking,
+  taskActivity,
   witchWorking,
 } from './coordination/coordination-state.js';
 import { MergeContinuation } from './repository/merge-continuation.js';
@@ -193,6 +194,7 @@ export class Coordinator {
     coordination: () => this.coordination,
     ready: () => this.delivery.automaticReady() && !this.snapshot.queue.length,
     queued: () => !!this.snapshot.queue.length,
+    canRelease: () => !taskActivity(this.snapshot).running,
     notice: (text) => {
       if (!this.closed && this.record) this.notice(text);
     },
@@ -427,7 +429,7 @@ export class Coordinator {
     );
 
     this.snapshot = initialSnapshot(this.catalog.availability);
-    this.coordination?.attach(() => this.link.session);
+    this.coordination?.attach(() => this.link.session, this.save);
     this.publish({});
 
     watchEventNotices(
@@ -1083,6 +1085,7 @@ export class Coordinator {
     this.closed = true;
     this.pauses.close();
     this.feedback.close();
+    this.merges.close();
     const stop = { ...options, deadline: stopDeadline() };
     this.coordination?.attach(undefined);
     const quiescing = this.coordination?.quiesce();
@@ -1177,9 +1180,7 @@ export class Coordinator {
     return begun;
   }
 
-  private save(): Promise<void> {
-    return this.files!.save(this.current());
-  }
+  private save = (): Promise<void> => this.files!.save(this.current());
 
   private persist(operation: Promise<void>): void {
     void operation.catch((error: unknown) => this.enterError(error));

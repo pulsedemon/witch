@@ -701,7 +701,10 @@ export class RepositoryWatch {
   }
 
   /** `gh`'s answer for the checked-out branch's pull request, or for a branch name or URL. rejects with `gh`'s own error, or a parse error for an answer that isn't a pull request. */
-  private async view(selector?: string): Promise<PullRequest> {
+  private async view(
+    selector?: string,
+    signal?: AbortSignal,
+  ): Promise<PullRequest> {
     const { stdout } = await this.run(
       'gh',
       [
@@ -711,10 +714,14 @@ export class RepositoryWatch {
         '--json',
         'number,state,statusCheckRollup,url,headRefName,headRefOid,baseRefName,mergeable,mergedAt',
       ],
-      { cwd: this.cwd, timeout: 30_000 },
+      { cwd: this.cwd, timeout: 30_000, signal },
     );
 
     return parsePullRequest(stdout);
+  }
+
+  readPullRequestByUrl(url: string, signal: AbortSignal): Promise<PullRequest> {
+    return this.view(url, signal);
   }
 
   /** the URLs of the issues the pull request at `url` closes. */

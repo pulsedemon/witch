@@ -131,6 +131,162 @@ test('a merge leaving only the issues it closes starts no turn and is read once,
   assert.equal(s.reads.length, 1);
 });
 
+test('a sole opened PR waits for its brew and gets one release turn after merge', async (t) => {
+  const s = await merging(t, []);
+  const url = s.pullRequest().url;
+
+  const opened = await callControl(await s.x.binding(), {
+    kind: 'claim',
+    openedPr: true,
+    input: { reference: url, summary: 'opened PR' },
+  });
+
+  if (opened.kind !== 'claimed') assert.fail(JSON.stringify(opened));
+
+  const emit = s.x.a.sessions.at(-1)!.options.onEvent;
+
+  emit({
+    type: 'command',
+    command: { id: 'brew', description: 'verify PR', status: 'running' },
+  });
+
+  s.x.a.onSend = async (prompt) => {
+    if (!prompt.startsWith(prefix)) return;
+
+    assert.match(prompt, /This turn only releases finished work/);
+
+    const outcome = await callControl(await s.x.binding(), {
+      kind: 'release-references',
+      claim: opened.claim.id,
+      references: [url],
+    });
+
+    assert.equal(outcome.kind, 'references-released');
+  };
+
+  await s.deliver();
+  assert.equal(s.turns().length, 0);
+  assert.equal((await s.x.query()).ownClaim?.id, opened.claim.id);
+
+  emit({
+    type: 'command',
+    command: { id: 'brew', description: 'verify PR', status: 'completed' },
+  });
+
+  s.c.merges.observe();
+
+  await until(
+    'the sole opened PR claim was released',
+    async () => !(await s.x.query()).ownClaim,
+  );
+
+  await s.idle();
+  assert.equal(s.turns().length, 1);
+  assert.deepEqual(s.reads, []);
+});
+
+test('a side PR closed outside the watcher releases only its exclusive references after clear', async (t) => {
+  const s = await merging(t, [closed]);
+  const parent = s.pullRequest().url;
+  const url = 'https://github.com/Other/Side/pull/20';
+  const dedicated = 'task:side';
+  const inherited = 'https://github.com/o/r/issues/10';
+  const existing = (await s.x.query()).ownClaim!;
+
+  await s.f.registry.claim(
+    existing.owner,
+    { reference: parent, aliases: [inherited], summary: existing.summary },
+    existing.process!,
+    Date.now() + 5000,
+    async () => {},
+  );
+
+  const side = await callControl(await s.x.binding(), {
+    kind: 'claim',
+    withClaim: parent,
+    input: {
+      reference: dedicated,
+      aliases: [closed, inherited],
+      summary: 'side work',
+    },
+  });
+
+  assert.equal(side.kind, 'claimed');
+
+  const register = async () =>
+    callControl(await s.x.binding(), {
+      kind: 'claim',
+      openedPr: true,
+      prWork: dedicated,
+      input: { reference: url, summary: 'opened side PR' },
+    });
+
+  const opened = await register();
+
+  if (opened.kind !== 'claimed') assert.fail(JSON.stringify(opened));
+
+  const again = await register();
+
+  if (again.kind !== 'claimed') assert.fail(JSON.stringify(again));
+
+  assert.deepEqual(again.claim, opened.claim);
+  await s.x.claim(dedicated, 'updated side summary');
+  await s.c.clear();
+  await s.c.send('Publication handoff');
+
+  assert.match(
+    s.x.a.inputs.at(-1)!.context!,
+    /Opened PRs held by this conversation: \["https:\/\/github.com\/Other\/Side\/pull\/20"\]/,
+  );
+
+  s.x.a.onSend = async (prompt) => {
+    if (!prompt.startsWith(prefix)) return;
+
+    assert.match(prompt, /This turn only releases finished work/);
+
+    const [, instruction] = prompt.split(
+      `selectively release these exact references from claim ${opened.claim.id}: `,
+    );
+
+    assert.ok(instruction);
+    const [serialized] = instruction.split('. Preserve all other references.');
+    assert.ok(serialized);
+    const references: unknown = JSON.parse(serialized);
+    assert.deepEqual(references, [url, dedicated]);
+
+    const outcome = await callControl(await s.x.binding(), {
+      kind: 'release-references',
+      claim: opened.claim.id,
+      references,
+    });
+
+    assert.equal(outcome.kind, 'references-released');
+  };
+
+  s.c.merges.setStatus(async (read) => {
+    assert.equal(read, url);
+
+    return s.pullRequest({ url: url.toLowerCase(), state: 'CLOSED' });
+  });
+
+  s.c.merges.observe();
+
+  await until(
+    'the side references were released',
+    async () => (await s.x.query()).ownClaim?.references.length === 3,
+  );
+
+  await s.idle();
+
+  assert.deepEqual((await s.x.query()).ownClaim?.references, [
+    'github:o/r#7',
+    'github:o/r#8',
+    'github:o/r#10',
+  ]);
+
+  assert.equal(s.turns().length, 1);
+});
+
 test('a merge of an unclaimed pull request, or one on another GitHub host, starts no turn', async (t) => {
   const s = await merging(t, []);
 

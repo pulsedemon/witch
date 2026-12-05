@@ -117,6 +117,43 @@ test('unmatched feedback reports one blocker until a matching claim admits it', 
   assert.equal(x.reviews().length, 1);
 });
 
+test('releasing an opened PR suppresses rebinding through its retained closing issue', async (t) => {
+  const x = await setup(t);
+  const url = x.source.pullRequest.url;
+
+  const claimed = await callControl(await x.a.binding(), {
+    kind: 'claim',
+    openedPr: true,
+    withClaim: x.source.closingIssues[0],
+    input: { reference: url, summary: 'opened PR' },
+  });
+
+  if (claimed.kind !== 'claimed') assert.fail(JSON.stringify(claimed));
+
+  const released = await callControl(await x.a.binding(), {
+    kind: 'release-references',
+    claim: claimed.claim.id,
+    references: [url],
+  });
+
+  assert.equal(released.kind, 'references-released');
+  assert.equal(await x.observe(), false);
+  assert.equal(x.reviews().length, 0);
+  assert.equal((await x.a.query()).ownClaim?.references.length, 1);
+  autoReply(x.f, x.a, x.source);
+
+  const reclaimed = await callControl(await x.a.binding(), {
+    kind: 'claim',
+    withClaim: x.source.closingIssues[0],
+    input: { reference: url, summary: 'explicit PR work' },
+  });
+
+  assert.equal(reclaimed.kind, 'claimed');
+  await x.observe();
+  await x.handled();
+  assert.equal(x.reviews().length, 1);
+});
+
 test('feedback arriving during work waits behind queued user prompts', async (t) => {
   const x = await setup(t);
   autoReply(x.f, x.a, x.source);

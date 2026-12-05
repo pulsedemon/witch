@@ -233,6 +233,10 @@ export async function runWitch(
   const stopConflicts = watchConflicts(repository, coordinator);
   coordinator.merges.setRead((url) => repository.closingIssues(url));
 
+  coordinator.merges.setStatus((url, signal) =>
+    repository.readPullRequestByUrl(url, signal),
+  );
+
   const build =
     buildFile && loadedBuild ? watchBuild(buildFile, loadedBuild) : undefined;
 
