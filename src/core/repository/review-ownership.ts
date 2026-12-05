@@ -27,6 +27,8 @@ interface ReviewOwnershipPort {
 
   current(): ReviewScope;
 
+  released?(reference: string): boolean;
+
   claim(
     owner: ClaimOwner,
     input: ClaimInput,
@@ -176,6 +178,8 @@ export class ReviewOwnership {
 
     if (claim.references.includes(reference)) return { claim };
 
+    if (this.port.released?.(reference)) return;
+
     const alias = closingIssues.find((url) =>
       claim.references.includes(taskReference(url, scope.owner.project)),
     );
@@ -195,6 +199,7 @@ export class ReviewOwnership {
       async (ledger) => {
         if (
           !this.matches(scope, pr) ||
+          this.port.released?.(reference) ||
           !ledger.claims.some(
             (current) =>
               current.id === claim.id &&

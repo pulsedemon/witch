@@ -3,12 +3,35 @@ import type { TurnResult } from '../../agents/types.js';
 import { claimReference } from '../coordination/coordination-state.js';
 import type { SessionCoordination } from '../coordination/coordination.js';
 import type { ConversationRecord } from '../state.js';
-import type { MergeEvent } from './merge-events.js';
+import { mergeEventId, type MergeEvent } from './merge-events.js';
+import type { PullRequest } from './pull-requests.js';
 
-export function mergeInstruction({ pullRequest }: MergeEvent): string {
-  const { url, branch, base, commit } = pullRequest;
+export interface MergeFollowup {
+  id: string;
+  pullRequest: PullRequest;
+  release?: { claim: string; references: string[]; only: boolean };
+}
 
-  return `Witch started this turn because your claimed pull request ${url} merged ${branch} into ${base} at ${commit}. This is not a new user request. First check this turn's peer snapshot and stop if this session no longer claims ${url}. Then confirm the merge with gh pr view. Continue only work the user already authorized that your claim still holds, such as the next step of an approved plan, including that work's own commits, pushes and pull requests. Release the references that belonged solely to the merged work. Don't merge pull requests. Stop and report anything that needs new authorization, within native permissions. When no authorized work remains, report that and stop.`;
+export function mergeInstruction({
+  pullRequest,
+  release,
+}: MergeFollowup): string {
+  const { url, branch, base, commit, state } = pullRequest;
+
+  const event =
+    state === 'CLOSED'
+      ? 'closed'
+      : `merged ${branch} into ${base} at ${commit}`;
+
+  const finish = release
+    ? `When the finished work and its delegated work have ended, selectively release these exact references from claim ${release.claim}: ${JSON.stringify(release.references)}. Preserve all other references.`
+    : 'Release the references that belonged solely to the merged work.';
+
+  const work = release?.only
+    ? 'This turn only releases finished work.'
+    : 'Continue only work the user already authorized that your claim still holds, such as the next step of an approved plan, including that work’s own commits, pushes and pull requests.';
+
+  return `Witch started this turn because your claimed pull request ${url} ${event}. This is not a new user request. First check this turn's peer snapshot and stop if this session no longer claims ${url}. Then confirm the ${state === 'CLOSED' ? 'closure' : 'merge'} with gh pr view. ${work} ${finish} Don't merge pull requests. Stop and report anything that needs new authorization, within native permissions. When no authorized work remains, report that and stop.`;
 }
 
 interface MergeHost {
@@ -21,11 +44,13 @@ interface MergeHost {
 
   queued(): boolean;
 
+  canRelease(): boolean;
+
   notice(text: string): void;
 
   changed(): void;
 
-  run(event: MergeEvent): Promise<TurnResult | undefined>;
+  run(event: MergeFollowup): Promise<TurnResult | undefined>;
 }
 
 /**
@@ -36,6 +61,15 @@ interface MergeHost {
  */
 export class MergeContinuation {
   private read?: (url: string) => Promise<string[]>;
+  private status?: (url: string, signal: AbortSignal) => Promise<PullRequest>;
+  private statusRead?: AbortController;
+  private timer?: ReturnType<typeof setTimeout>;
+  private readonly releaseAttempts = new Set<string>();
+  private pending?: {
+    conversation: string;
+    claim: string;
+    requests: PullRequest[];
+  };
   /** each merge's closing issues, as claim references. */
   private readonly closes = new Map<string, readonly string[]>();
   private readonly reading = new Set<string>();
@@ -47,6 +81,17 @@ export class MergeContinuation {
     this.read = read;
   }
 
+  setStatus(
+    read: (url: string, signal: AbortSignal) => Promise<PullRequest>,
+  ): void {
+    this.status = read;
+  }
+
+  close(): void {
+    clearTimeout(this.timer);
+    this.statusRead?.abort();
+  }
+
   /** each delivered merge of a claimed pull request not yet attempted or declined, with the claim's other references. */
   private claimed() {
     const record = this.host.record();
@@ -55,12 +100,19 @@ export class MergeContinuation {
 
     if (!record || !coordination || !claim || claim.suggestion) return [];
 
+    const opened = new Set(
+      coordination.work
+        .opened(claim)
+        .map((url) => claimReference(url, claim.owner.project)),
+    );
+
     return coordination.events.mergeEvents(record.id).flatMap((event) => {
       const reference = claimReference(event.pullRequest.url, event.project);
 
       return claim.owner.project === event.project &&
         reference !== undefined &&
         claim.references.includes(reference) &&
+        !opened.has(reference) &&
         !record.mergeTurns?.includes(event.id) &&
         !this.declined.has(event.id)
         ? [
@@ -73,12 +125,162 @@ export class MergeContinuation {
     });
   }
 
-  private candidate(): MergeEvent | undefined {
+  private candidate(): MergeFollowup | undefined {
+    const opened = this.openedCandidate();
+
+    if (opened) return opened;
+
     return this.claimed().find(({ event, others }) => {
       const closes = this.closes.get(event.id);
 
       return closes && others.some((value) => !closes.includes(value));
     })?.event;
+  }
+
+  private openedCandidate(): MergeFollowup | undefined {
+    const record = this.host.record();
+    const coordination = this.host.coordination();
+    const claim = coordination?.snapshot.ownClaim;
+
+    if (
+      !record ||
+      !coordination ||
+      !claim ||
+      coordination.snapshot.error ||
+      !this.host.canRelease()
+    )
+      return;
+
+    const observed =
+      this.pending?.conversation === record.id &&
+      this.pending.claim === claim.id
+        ? this.pending.requests
+        : [];
+
+    const events = coordination.events.mergeEvents(record.id);
+    const current = coordination.observedPullRequest(claim.owner.project);
+
+    for (const url of coordination.work.opened(claim)) {
+      const reference = claimReference(url, claim.owner.project);
+
+      const matches = (request: PullRequest) =>
+        claimReference(request.url, claim.owner.project) === reference;
+
+      const pullRequest =
+        (current && matches(current) ? current : undefined) ??
+        observed.find(matches) ??
+        events.find((event) => matches(event.pullRequest))?.pullRequest;
+
+      if (!pullRequest || pullRequest.state === 'OPEN') continue;
+
+      const id = mergeEventId(claim.owner.project, pullRequest);
+
+      const receipt =
+        pullRequest.state === 'MERGED' ? id : `${id}/closed/${claim.id}`;
+
+      if (this.releaseAttempts.has(receipt)) continue;
+
+      const references = coordination.work.finishing(claim, url);
+
+      if (!references?.length) continue;
+
+      return {
+        id: receipt,
+        pullRequest,
+        release: {
+          claim: claim.id,
+          references,
+          only:
+            pullRequest.state === 'CLOSED' ||
+            !!record.mergeTurns?.includes(receipt) ||
+            claim.references.length === references.length,
+        },
+      };
+    }
+  }
+
+  private readStatus(): void {
+    const read = this.status;
+    const record = this.host.record();
+    const coordination = this.host.coordination();
+    const claim = coordination?.snapshot.ownClaim;
+
+    if (
+      !read ||
+      !record ||
+      !coordination ||
+      !claim ||
+      this.statusRead ||
+      this.timer
+    )
+      return;
+
+    const urls = coordination.work.opened(claim);
+
+    if (!urls.length) return;
+
+    const controller = new AbortController();
+    this.statusRead = controller;
+
+    const current = () =>
+      !controller.signal.aborted &&
+      this.host.record() === record &&
+      coordination.snapshot.ownClaim?.id === claim.id;
+
+    void (async () => {
+      const requests: PullRequest[] = [];
+
+      for (const url of urls) {
+        if (!current()) return;
+
+        const reference = claimReference(url, claim.owner.project);
+
+        const held = () =>
+          coordination.work
+            .opened(coordination.snapshot.ownClaim)
+            .includes(url);
+
+        const observed = coordination.observedPullRequest(claim.owner.project);
+
+        if (
+          !held() ||
+          (observed &&
+            claimReference(observed.url, claim.owner.project) === reference)
+        )
+          continue;
+
+        try {
+          const request = await read(url, controller.signal);
+
+          if (
+            current() &&
+            held() &&
+            claimReference(request.url, claim.owner.project) === reference
+          )
+            requests.push(request);
+        } catch (error) {
+          if (current())
+            this.host.notice(`Could not check ${url}: ${errorMessage(error)}`);
+        }
+      }
+
+      if (current())
+        this.pending = { conversation: record.id, claim: claim.id, requests };
+    })().finally(() => {
+      this.statusRead = undefined;
+
+      if (controller.signal.aborted) return;
+
+      this.timer = setTimeout(() => {
+        this.timer = undefined;
+        this.releaseAttempts.clear();
+        this.observe();
+      }, 60_000);
+
+      this.timer.unref();
+
+      if (current() && this.ready()) this.host.changed();
+    });
   }
 
   ready(): boolean {
@@ -88,6 +290,7 @@ export class MergeContinuation {
   /** starts the closing-issue reads, and wakes delivery for a ready merge. */
   observe(): void {
     this.readClosing();
+    this.readStatus();
 
     if (!this.host.queued() && this.ready()) this.host.changed();
   }
@@ -145,7 +348,11 @@ export class MergeContinuation {
     // a listener of the automatic flag's publish can stop work or queue a prompt
     if (!record || !event || !this.host.ready()) return false;
 
-    (record.mergeTurns ??= []).push(event.id);
+    if (event.release) this.releaseAttempts.add(event.id);
+
+    if (!record.mergeTurns?.includes(event.id))
+      (record.mergeTurns ??= []).push(event.id);
+
     await this.host.run(event);
 
     return true;
@@ -154,6 +361,7 @@ export class MergeContinuation {
   /** the user's next prompt or another conversation reads declined merges again; a ready one waits for that prompt's wake. */
   resume(): void {
     this.declined.clear();
+    this.releaseAttempts.clear();
     this.readClosing();
   }
 }

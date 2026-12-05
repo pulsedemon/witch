@@ -40,6 +40,9 @@ Agent control (use the prefix supplied in the current Witch context):
   --preview-close <id> close that preview if it is still current
   --peers             list this project's sessions and reservations
   --claim <ref>       claim an issue/pr URL or task:<name>
+  --opened-pr        record that this conversation opened the claimed pr
+  --pr-work <ref>    associate prior work that finishes with that pr
+  --with-claim <ref> add work to the claim holding ref
   --summary <text>    describe the claimed work
   --alias <ref>       add a related reference to the claim
   --release <id>      release this conversation's exact claim

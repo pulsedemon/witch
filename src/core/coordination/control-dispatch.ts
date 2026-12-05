@@ -19,6 +19,10 @@ import type {
   ControlRequest,
 } from '../../persistence/control.js';
 import type { StateStore } from '../../persistence/store.js';
+import {
+  openedPullRequest,
+  type PullRequestWork,
+} from './pull-request-work.js';
 import type { Activation, LedgerView, RequestState } from './coordination.js';
 import {
   checkTaskRelease,
@@ -63,6 +67,7 @@ export interface DispatchHost {
   readonly store: StateStore;
   readonly process: ProcessIdentity;
   readonly assign: typeof assignGitHubTask;
+  readonly work: PullRequestWork;
   state(): Snapshot | undefined;
 
   turn(): SelectionScope | undefined;
@@ -392,7 +397,7 @@ async function releaseOutcome(
     project: claim?.owner.project ?? active.project,
   };
 
-  return await host.change(
+  const outcome = await host.change(
     state,
     applying(state, async (verify): Promise<ControlOutcome> => {
       if (action.kind === 'release-references')
@@ -404,6 +409,11 @@ async function releaseOutcome(
             action.references,
             request.deadline,
             verify,
+            claim &&
+              (async (references) => {
+                if (await host.work.preventRebinding(claim, references))
+                  state.applied = true;
+              }),
           )),
         };
 
@@ -412,6 +422,10 @@ async function releaseOutcome(
         action.claim,
         request.deadline,
         verify,
+        async (current) => {
+          if (await host.work.preventRebinding(current, current.references))
+            state.applied = true;
+        },
       );
 
       return { kind: 'released' };
@@ -436,6 +450,16 @@ async function releaseOutcome(
       checkTaskRelease(host.state(), human);
     },
   );
+
+  if (claim)
+    await host.work.released(
+      claim,
+      outcome.kind === 'references-released'
+        ? outcome.references
+        : claim.references,
+    );
+
+  return outcome;
 }
 
 function admissionCheck(
@@ -561,13 +585,37 @@ async function claimOutcome(
 
     state.ledger = view;
 
+    if (action.kind === 'take')
+      await host.work.claimed(claim, {
+        ...action.input,
+        summary: claim.summary,
+      });
+
     return { kind: 'claimed' as const, claim };
   };
 
   if (action.kind === 'take')
     return await transfer({ field: 'transfer', ...action.input });
 
+  const opened = action.openedPr
+    ? openedPullRequest(action.input.reference)
+    : undefined;
+
+  if (action.prWork !== undefined && !opened)
+    throw new Error('--pr-work requires --opened-pr.');
+
+  const input = {
+    ...action.input,
+    aliases: [
+      ...(action.input.aliases ?? []),
+      ...[action.prWork, action.withClaim].filter(
+        (reference) => reference !== undefined,
+      ),
+    ],
+  };
+
   let claim;
+  let previousReferences: readonly string[] | undefined;
 
   try {
     claim = await host.change(
@@ -575,16 +623,54 @@ async function claimOutcome(
       applying(state, (check) =>
         host.registry.claim(
           owner,
-          action.input,
+          input,
           host.process,
           request.deadline,
           check,
+          async (current) => {
+            await host.work.claimed(
+              current,
+              action.input,
+              opened,
+              action.prWork,
+              action.withClaim !== undefined,
+              previousReferences,
+            );
+
+            state.applied = true;
+          },
         ),
       ),
-      verify,
+      async (ledger) => {
+        await verify(ledger);
+
+        const existing = ledger.claims.find(
+          (entry) => entry.owner.conversation === owner.conversation,
+        );
+
+        previousReferences = existing?.references;
+
+        if (
+          action.withClaim !== undefined &&
+          !existing?.references.includes(
+            taskReference(action.withClaim, owner.project),
+          )
+        )
+          throw new Error(
+            '--with-claim must name a reference you already hold.',
+          );
+
+        if (action.prWork !== undefined)
+          host.work.prior(existing, action.prWork, owner.project);
+      },
     );
   } catch (error) {
-    if (!(error instanceof ClaimConflict) || error.claim.suggestion)
+    if (
+      !(error instanceof ClaimConflict) ||
+      error.claim.suggestion ||
+      opened ||
+      action.withClaim !== undefined
+    )
       throw error;
 
     return await transfer({
