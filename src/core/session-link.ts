@@ -98,6 +98,7 @@ export class SessionLink {
   private aborter?: AbortController;
   private compactions = 0;
   private independentWrites = 0;
+  private pendingTurnOwnership?: () => boolean;
 
   /** tracks independent writes through staging; later worktree edits cannot change the captured tree. */
   memoryOwner(): () => boolean {
@@ -118,8 +119,18 @@ export class SessionLink {
     const exclusive = !nativeRunning && !sourceReserved && noBackgroundWriter();
 
     return () =>
-      exclusive && starts === this.independentWrites && noBackgroundWriter();
+      exclusive &&
+      starts === this.independentWrites &&
+      this.pendingTurnOwnership?.() !== false &&
+      noBackgroundWriter();
   }
+
+  private settleRunOwnership(): void {
+    if (this.pendingTurnOwnership?.() === false) this.independentWrites++;
+
+    this.pendingTurnOwnership = undefined;
+  }
+
   private readonly answerUsage = new Set<Promise<void>>();
   private readonly compactedListeners = new Set<() => undefined>();
   /** the project memory the live session may write; native permissions are fixed at connect. */
@@ -430,7 +441,15 @@ export class SessionLink {
             return;
 
           if (!files.closed)
-            this.receive(conversation, agent, event, tools, commands, files);
+            this.receive(
+              conversation,
+              agent,
+              event,
+              tools,
+              commands,
+              files,
+              this.connection === connection,
+            );
         },
         ...processReports(conversation, files, (pid) => this.jobs?.track(pid)),
         onAnswerUsage: (tokens) =>
@@ -602,6 +621,7 @@ export class SessionLink {
   private ended(
     keep = this.ownsFamiliar,
   ): Pick<Snapshot, 'native' | 'nativeRunning' | 'nativeCompacting' | 'usage'> {
+    this.settleRunOwnership();
     const events = stoppedActivity(this.host.snapshot(), keep);
     const record = this.host.record();
     const handoff = record?.handoff;
@@ -636,6 +656,7 @@ export class SessionLink {
     tools: Map<string, string>,
     commands: Set<string>,
     files: ConversationStore,
+    currentConnection: boolean,
   ): void {
     const host = this.host;
 
@@ -702,14 +723,22 @@ export class SessionLink {
 
       if (this.live(agent)) host.background(event, conversation.cwd);
     } else if (event.type === 'running') {
+      const live = this.live(agent);
+
       if (
         event.running &&
         !event.turnOwned &&
-        (!this.live(agent) || !host.snapshot().nativeRunning)
-      )
-        this.independentWrites++;
+        (!live || !host.snapshot().nativeRunning)
+      ) {
+        if (live && currentConnection && event.pendingTurnOwnership) {
+          this.settleRunOwnership();
+          this.pendingTurnOwnership = event.pendingTurnOwnership;
+        } else this.independentWrites++;
+      }
 
-      if (this.live(agent))
+      if (!event.running && currentConnection) this.settleRunOwnership();
+
+      if (live)
         host.publish({
           nativeRunning: event.running,
           // a later run owns the next completion

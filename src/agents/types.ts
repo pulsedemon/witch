@@ -320,6 +320,8 @@ export type AgentEvent =
       running: boolean;
       /** a Witch input received its start acknowledgement before the native run. */
       turnOwned?: true;
+      /** checks whether this start's first native init established ownership. */
+      pendingTurnOwnership?: () => boolean;
       run?: 'completed' | 'unfinished';
       background?: true;
     }
