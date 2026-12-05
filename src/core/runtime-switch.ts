@@ -6,7 +6,7 @@ import type {
 import type { Memory } from '../memory/memory.js';
 import type { SessionCoordination } from './coordination/coordination.js';
 import { taskActivity } from './coordination/coordination-state.js';
-import { handoff } from './handoff.js';
+import { handoff, type WorkerContinuation } from './handoff.js';
 import {
   modelEffort,
   modelName,
@@ -44,6 +44,8 @@ export interface SwitchHost {
   closed(): boolean;
 
   session(): AgentSession | undefined;
+
+  retainReviewers(): void;
 
   send(
     prompt: string,
@@ -97,8 +99,8 @@ type Destination =
 export class RuntimeSwitch {
   /** a model selection is in flight, so a stop closes the session it would leave half changed. */
   selecting = false;
-  /** the destination is running the continuation, which a prompt sent then doesn't steer. */
-  continuing = false;
+  /** a second switch resumes the continuation in flight. user prompts wait behind it. */
+  continuing?: 'review' | 'task';
   /** a switch activated in this drain step, so another exhaustion stops instead of switching back. */
   private hopped = false;
   private pending?: PendingSwitch;
@@ -278,13 +280,112 @@ export class RuntimeSwitch {
     };
   }
 
+  /** a later stop cancels a waiting choice; one made after a stop waits for its settlement. */
+  async released(
+    pending: ModelSelection | undefined,
+    task: Promise<unknown> | undefined,
+    stops: ReadonlySet<Promise<void>>,
+    draining: Promise<void> | undefined,
+    ready: () => boolean,
+    unchanged: () => boolean,
+  ): Promise<boolean> {
+    const host = this.host;
+
+    if (!task && !stops.size && (host.snapshot().phase !== 'idle' || ready()))
+      return true;
+
+    const settling = [task, draining, ...stops];
+    const current = () => unchanged() && !host.closed();
+
+    if (pending) host.publish({ pendingModel: pending });
+
+    try {
+      const settled = await Promise.allSettled(settling);
+
+      if (settled.some(({ status }) => status === 'rejected')) return false;
+
+      if (current() && !ready())
+        await waitWhile(host.subscribe, () => current() && !ready());
+
+      return current();
+    } finally {
+      if (pending) host.publish({ pendingModel: undefined });
+    }
+  }
+
+  private reviewChoice?: ModelSelection;
+
+  get reviewSwitchPending(): boolean {
+    return !!this.reviewChoice;
+  }
+
+  private selectedReviewChoice(selection: ModelSelection): void {
+    if (this.reviewChoice !== selection) return;
+
+    this.reviewChoice = undefined;
+    this.host.publish({ pendingModel: undefined });
+  }
+
+  async reviewHandoff(
+    selection: ModelSelection,
+    hold: {
+      stop(): Promise<void>;
+
+      settling?: Promise<unknown>;
+      release(): void;
+
+      ready(): Promise<boolean>;
+
+      resume(): boolean;
+      reviewing: boolean;
+    },
+  ): Promise<void> {
+    const host = this.host;
+
+    const continuation: WorkerContinuation = {
+      resume: hold.resume,
+      continuation: hold.reviewing
+        ? 'review'
+        : (this.continuing ??
+          (host.snapshot().phase === 'running' ? 'task' : 'idle')),
+    };
+
+    this.reviewChoice = selection;
+    host.publish({ pendingModel: selection });
+
+    try {
+      await Promise.all([hold.stop(), hold.settling]);
+
+      await waitWhile(
+        host.subscribe,
+        () =>
+          !host.closed() &&
+          (host.snapshot().phase === 'recovery' ||
+            host.snapshot().phase === 'editing'),
+      );
+
+      if (host.closed() || !(await hold.ready())) return;
+
+      await host.operate(() =>
+        this.handoff(selection, undefined, undefined, continuation),
+      );
+    } finally {
+      this.selectedReviewChoice(selection);
+      hold.release();
+    }
+  }
+
   /** an automatic switch passes the notice it posts once activated, and never asks the exhausted source to summarize. */
   handoff(
     selection: ModelSelection,
     notice?: string,
     continueTask?: true,
+    workers?: WorkerContinuation,
   ): Promise<void> {
-    if (notice === undefined) this.clearPending();
+    if (notice === undefined) {
+      this.clearPending();
+      this.host.retainReviewers();
+    }
 
     const host = this.host;
     this.continuation = undefined;
@@ -309,14 +410,16 @@ export class RuntimeSwitch {
           }
 
           // the switch ends once the destination resumes the task; a cancelled one may already be closing
-          if (continuing && !host.cancelled())
-            host.publish({ phase: 'running' });
+          if (continuing && !host.cancelled()) {
+            this.continuing =
+              workers?.continuation === 'review' ? 'review' : 'task';
 
-          this.continuing = continuing;
+            host.publish({ phase: 'running' });
+          }
 
           const result = await host
             .send(prompt, kind, images)
-            .finally(() => (this.continuing = false));
+            .finally(() => (this.continuing = undefined));
 
           // a `/model` summary can exhaust its source too, and returning there needs later evidence
           if (result.status === 'failed' && result.exhausted) {
@@ -331,6 +434,8 @@ export class RuntimeSwitch {
         select: (session, choice) => this.applyModel(session, choice),
         // a failed summary must not hold prompts sent during the handoff from the destination
         activated: () => {
+          if (workers) this.selectedReviewChoice(selection);
+
           host.failed(false);
 
           // the destination never asked the source's questions; a failed switch keeps them
@@ -348,7 +453,9 @@ export class RuntimeSwitch {
       },
       selection,
       {
-        summarize: notice === undefined && !host.snapshot().sourceReserved,
+        summarize:
+          !workers && notice === undefined && !host.snapshot().sourceReserved,
+        workers,
         continueTask,
         ready: continueTask
           ? () => !!this.pending && !this.deferBackground(this.pending)

@@ -1,6 +1,7 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { z } from 'zod';
 import type { Query, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import { errorMessage } from '../../errors.js';
 import { promptlessQuery } from './side.js';
 import type { ClaudeLaunch } from './side.js';
 import { InputQueue } from '../input-queue.js';
@@ -20,6 +21,13 @@ import type {
 } from '../types.js';
 
 export type UsageSource = 'main' | 'usage';
+
+export const sessionUsage = z.object({
+  session: z.object({
+    total_lines_added: z.number(),
+    total_lines_removed: z.number(),
+  }),
+});
 
 const limitWindow = z
   .object({
@@ -180,7 +188,7 @@ export class ClaudeUsage {
   constructor(
     private readonly options: Pick<
       SessionOptions,
-      'cwd' | 'executable' | 'onUsageProcess'
+      'cwd' | 'executable' | 'onEvent' | 'onUsageProcess'
     >,
     private readonly start: ClaudeLaunch,
     private readonly main: Query,
@@ -289,7 +297,7 @@ export class ClaudeUsage {
           try {
             for await (const message of stream) void message;
           } catch {
-            // helper failure does not end the conversation; a later poll starts its replacement.
+            // helper failure leaves the conversation and its last usage snapshot intact.
           } finally {
             helper.ended = true;
             void this.stop(helper).catch(() => {});
@@ -313,10 +321,40 @@ export class ClaudeUsage {
       helper.input.close();
       helper.query?.close();
       helper.abort.abort();
+      const stopped = Promise.all([helper.reading, helper.child?.closed]);
+      const pid = helper.process?.pid;
+      const label = `Claude usage helper${pid === undefined ? '' : ` (PID ${pid})`}`;
+
+      // keep the saved process identity until close, even after the stop deadline expires.
+      const released = stopped.then(async () => {
+        try {
+          if (!helper.registered) return;
+
+          try {
+            await helper.registered;
+          } catch {
+            return;
+          }
+
+          try {
+            await this.options.onUsageProcess?.(undefined);
+          } catch (error) {
+            this.options.onEvent({
+              type: 'notice',
+              text: `Could not clear the saved identity for ${label}. ${errorMessage(error)}`,
+              transient: true,
+            });
+
+            throw error;
+          }
+        } finally {
+          if (this.helper === helper) this.helper = undefined;
+        }
+      });
+
+      void released.catch(() => {});
 
       try {
-        const stopped = Promise.all([helper.reading, helper.child?.closed]);
-
         try {
           await beforeDeadline(stopped, deadline - terminationReserveMs);
         } catch (error) {
@@ -327,19 +365,17 @@ export class ClaudeUsage {
 
           await beforeDeadline(stopped, deadline);
         }
+      } catch (error) {
+        this.options.onEvent({
+          type: 'notice',
+          text: `Could not stop ${label}. ${errorMessage(error)}`,
+          transient: true,
+        });
 
-        if (!helper.registered) return;
-
-        try {
-          await helper.registered;
-        } catch {
-          return;
-        }
-
-        await this.options.onUsageProcess?.(undefined);
-      } finally {
-        if (this.helper === helper) this.helper = undefined;
+        throw error;
       }
+
+      await released;
     })());
   }
 }

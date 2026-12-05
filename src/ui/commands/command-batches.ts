@@ -17,6 +17,7 @@ interface Batch {
 export class CommandBatches {
   private batches: Batch[] = [];
   private running = false;
+  private readonly navigation = new Set<() => void>();
   private closed = false;
 
   constructor(
@@ -27,11 +28,30 @@ export class CommandBatches {
   ) {}
 
   get pending(): boolean {
-    return this.batches.length > 0;
+    return this.batches.length > 0 || this.navigation.size > 0;
   }
 
-  submit(commands: readonly WitchCommand[], execute: Execute): void {
+  submit(
+    commands: readonly WitchCommand[],
+    execute: Execute,
+    canNavigate?: (command: WitchCommand) => boolean,
+  ): void {
     if (this.closed) return;
+
+    const only = commands.length === 1 ? commands[0] : undefined;
+
+    if (this.pending && only && canNavigate?.(only)) {
+      const release = this.coordinator.holdPromptDelivery();
+      this.navigation.add(release);
+
+      void execute(only, () => this.navigation.has(release))
+        .catch((error: unknown) => this.coordinator.report(error))
+        .finally(() => {
+          if (this.navigation.delete(release)) release();
+        });
+
+      return;
+    }
 
     const batch: Batch = {
       commands,
@@ -48,6 +68,9 @@ export class CommandBatches {
   }
 
   cancel(notice = true): void {
+    for (const release of this.navigation) release();
+
+    this.navigation.clear();
     const batches = this.batches;
     this.batches = [];
 

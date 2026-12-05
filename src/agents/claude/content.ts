@@ -1,9 +1,25 @@
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { errorMessage } from '../../errors.js';
 import type { SkillCall, TurnResult } from '../types.js';
 
 type Content = SDKUserMessage['message']['content'];
+
+export function userMessage(
+  session: string,
+  content: Content,
+  composed: boolean,
+) {
+  return {
+    type: 'user' as const,
+    uuid: randomUUID(),
+    session_id: session,
+    message: { role: 'user' as const, content },
+    parent_tool_use_id: null,
+    ...(composed && { client_composed: true as const }),
+  };
+}
 
 // `@anthropic-ai/sdk`, which names this type, isn't a direct dependency
 type ImageBlock = Extract<Exclude<Content, string>[number], { type: 'image' }>;
@@ -40,6 +56,7 @@ export function content(
   text: string,
   images: readonly ImageBlock[],
   skill?: SkillCall,
+  reports: readonly string[] = [],
 ): Content {
   const texts = [...records, ...(text ? [text] : [])];
 
@@ -47,10 +64,22 @@ export function content(
     ? [`/${skill.name}${skill.args ? ` ${skill.args}` : ''}`]
     : [];
 
-  if (!images.length && texts.length + command.length <= 1)
+  if (!reports.length && !images.length && texts.length + command.length <= 1)
     return texts[0] ?? command[0] ?? text;
 
-  return [...texts.map(textBlock), ...images, ...command.map(textBlock)];
+  return [
+    ...reports.map((data) => ({
+      type: 'document' as const,
+      source: {
+        type: 'text' as const,
+        media_type: 'text/plain' as const,
+        data,
+      },
+    })),
+    ...texts.map(textBlock),
+    ...images,
+    ...command.map(textBlock),
+  ];
 }
 
 function textBlock(text: string) {

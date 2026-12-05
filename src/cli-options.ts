@@ -33,6 +33,7 @@ export const cliOptions = {
   named: { type: 'string' },
   tier: { type: 'string' },
   'sit-out': { type: 'string', multiple: true },
+  'launch-familiar': { type: 'string' },
   json: { type: 'boolean' },
   'familiar-claude': { type: 'string' },
   'familiar-codex': { type: 'string' },

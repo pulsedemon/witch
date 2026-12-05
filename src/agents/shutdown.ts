@@ -1,4 +1,5 @@
 import type { ChildProcess } from 'node:child_process';
+import { errorMessage } from '../errors.js';
 import type { AgentStopOptions } from './types.js';
 
 const nativeStopTimeoutMs = 8000;
@@ -19,6 +20,23 @@ export class NativeStopTimeout extends Error {
   constructor() {
     super('Native agent shutdown timed out');
   }
+}
+
+export async function joinStops(stops: Iterable<unknown>): Promise<void> {
+  const results = await Promise.allSettled(stops);
+
+  const failures = [
+    ...new Set(
+      results.flatMap((result) =>
+        result.status === 'rejected' ? [result.reason as unknown] : [],
+      ),
+    ),
+  ];
+
+  if (failures.length === 1) throw failures[0];
+
+  if (failures.length)
+    throw new AggregateError(failures, failures.map(errorMessage).join('\n'));
 }
 
 /** the stop policy an aborted startup carries, so closing what it started honours the caller's deadline. */

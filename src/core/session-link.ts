@@ -16,13 +16,13 @@ import { stoppedActivity } from './background-activity.js';
 import { interruptedFamiliarContext } from './handoff.js';
 import type { Coordinator } from './coordinator.js';
 import type { SessionCoordination } from './coordination/coordination.js';
+import { sessionWorking } from './coordination/coordination-state.js';
 import type { JobWatch } from './jobs/jobs.js';
 import {
   modelEffort,
   type ModelCatalog,
   type ModelSelection,
 } from './runtime/models.js';
-import type { Reviewers } from './review/reviewers.js';
 import type { Snapshot } from './snapshot.js';
 import { castRow } from './spells.js';
 import {
@@ -110,7 +110,7 @@ export class SessionLink {
     private readonly host: LinkHost,
     private readonly catalog: ModelCatalog,
     private readonly usage: AccountUsage,
-    private readonly reviewers: Reviewers,
+    private readonly ownsFamiliar: (id: string) => boolean,
     private readonly coordination?: SessionCoordination,
     private readonly jobs?: LinkJobs,
     private readonly changes?: WorkTreeChanges,
@@ -177,6 +177,39 @@ export class SessionLink {
 
     await this.host.save();
     this.host.publish({ conversation, native: session.info });
+  }
+
+  onlyOwnedFamiliarsWorking(): boolean {
+    const state = this.host.snapshot();
+
+    return (
+      !this.session?.backgroundActive &&
+      !state.backgroundCommands.length &&
+      state.subagents.every(
+        (item) => item.status !== 'running' || this.ownsFamiliar(item.id),
+      )
+    );
+  }
+
+  modelReady(selection: ModelSelection): boolean {
+    const state = this.host.snapshot();
+    const session = this.session;
+
+    if (selection.agent !== state.conversation?.agent)
+      return (
+        (!session || session.closed || !session.backgroundActive) &&
+        !sessionWorking({
+          ...state,
+          subagents: state.subagents.filter(({ id }) => !this.ownsFamiliar(id)),
+        })
+      );
+
+    return (
+      !state.sourceReserved &&
+      (!session ||
+        session.closed ||
+        session.canSelectModel(selection.id, selection.contextWindow))
+    );
   }
 
   get session(): AgentSession | undefined {
@@ -453,7 +486,7 @@ export class SessionLink {
     );
 
     this.connected = undefined;
-    const keep = (id: string) => this.reviewers.owns(id) || reviews.has(id);
+    const keep = (id: string) => this.ownsFamiliar(id) || reviews.has(id);
     const ended = this.ended(keep);
     const snapshot = this.host.snapshot();
 
@@ -483,7 +516,7 @@ export class SessionLink {
       this.host.publish({
         subagents: this.host
           .snapshot()
-          .subagents.filter(({ id }) => this.reviewers.owns(id)),
+          .subagents.filter(({ id }) => this.ownsFamiliar(id)),
         ...(!keepQuestions && { requests: [] }),
       });
 
@@ -518,7 +551,7 @@ export class SessionLink {
   }
 
   private ended(
-    keep = this.reviewers.owns,
+    keep = this.ownsFamiliar,
   ): Pick<Snapshot, 'native' | 'nativeRunning' | 'nativeCompacting' | 'usage'> {
     const events = stoppedActivity(this.host.snapshot(), keep);
     const record = this.host.record();

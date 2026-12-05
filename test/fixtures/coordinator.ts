@@ -103,7 +103,9 @@ export async function fixture(
   const active: boolean[] = [];
 
   const jobs = {
-    track: (group: number) => tracked.push(group),
+    track: (group: number) => {
+      tracked.push(group);
+    },
     setActive: (value: boolean) => {
       if (active.at(-1) !== value) active.push(value);
     },

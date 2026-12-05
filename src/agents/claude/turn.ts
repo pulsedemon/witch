@@ -7,7 +7,7 @@ import type {
 import { errorMessage } from '../../errors.js';
 import type { InputQueue } from '../input-queue.js';
 import { TurnText } from '../turn-text.js';
-import type { ExhaustedLimit, TurnResult } from '../types.js';
+import type { ExhaustedLimit, ReportDelivery, TurnResult } from '../types.js';
 
 export interface Turn {
   started: ReturnType<typeof Promise.withResolvers<boolean>>;
@@ -23,6 +23,7 @@ export interface Turn {
   inputError?: string;
   commandRecords: Map<string, { records: string[]; writeAttempted: boolean }>;
   initialInput?: string;
+  initialReportDelivery?: ReportDelivery;
   /** keep native idle from settling the turn before the steered command's reply is queued. */
   held: boolean;
   /** native idle can precede delivery of input this turn already accepted. */
@@ -122,11 +123,11 @@ export function unwrittenInput(
 export async function recoverInput(
   turn: Turn,
   input: InputQueue<SDKUserMessage>,
-  query: Query,
+  interrupt: Query['interrupt'],
 ): Promise<TurnResult> {
   try {
     await input.flush();
-    const receipt = await query.interrupt();
+    const receipt = await interrupt();
     const unread = unreadInput(turn, receipt?.still_queued ?? []);
     const inputUnread = unread.inputUnread;
 
@@ -163,6 +164,9 @@ export function recordResult(
   uuids: (string | undefined)[],
   messageLifecycle: boolean,
 ): void {
+  if (turn.initialReportDelivery && uuids.includes(turn.initialInput))
+    turn.initialReportDelivery = 'consumed';
+
   if (messageLifecycle)
     for (const uuid of uuids) {
       const input = uuid === undefined ? undefined : turn.inputs.get(uuid);
@@ -213,6 +217,58 @@ export const commandLifecycle = z.object({
     'refused',
   ]),
 });
+
+export function reportDisposition(
+  state: Exclude<z.infer<typeof commandLifecycle>['state'], 'queued'>,
+): ReportDelivery {
+  if (state === 'started' || state === 'completed') return 'consumed';
+
+  // Claude can cancel an input it already consumed.
+  return state === 'cancelled' ? 'unconfirmed' : 'unread';
+}
+
+export function acknowledgeInput(
+  turn: Turn,
+  uuid: string,
+  state: z.infer<typeof commandLifecycle>['state'],
+): boolean {
+  const input = turn.inputs.get(uuid);
+
+  if (!input || state === 'queued') return false;
+
+  const delivery = reportDisposition(state);
+
+  if (
+    uuid === turn.initialInput &&
+    turn.initialReportDelivery &&
+    turn.initialReportDelivery !== 'consumed'
+  )
+    turn.initialReportDelivery = delivery;
+
+  if (state === 'started' && input.pending) turn.result = undefined;
+
+  input.pending = false;
+
+  if (delivery !== 'consumed' && !turn.interrupted && !input.contextOnly)
+    turn.inputError ??= `Claude ${state} a prompt`;
+
+  return true;
+}
+
+export function resolveTurn(turn: Turn, result: TurnResult): void {
+  const delivery = turn.initialReportDelivery;
+
+  turn.finished.resolve({
+    ...result,
+    ...(turn.interrupted && { status: 'interrupted' }),
+    ...(delivery && {
+      familiarReportDelivery:
+        delivery === 'unconfirmed' && (result.inputUnsent || result.inputUnread)
+          ? 'unread'
+          : delivery,
+    }),
+  });
+}
 
 export const unknownInput =
   'Claude ran out of usage; queued input consumption could not be verified. Resume explicitly.';

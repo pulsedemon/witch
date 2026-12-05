@@ -708,7 +708,7 @@ test('a job whose processes exited is gone before they are reaped', async () => 
   }
 });
 
-test('stop sends SIGTERM before SIGKILL', async () => {
+test('stop ignores a stale generation and reports a graceful SIGTERM', async () => {
   const cwd = await scratch('witch-jobs-');
 
   const shell = spawn(
@@ -725,13 +725,20 @@ test('stop sends SIGTERM before SIGKILL', async () => {
       shell.exitCode === null && shell.signalCode === null
         ? commandRows(group, `${group} a`)
         : [agentRow],
+    describe: leaders,
   });
 
   try {
+    const signals: NodeJS.Signals[] = [];
+    jobs.track(group, (signal) => signals.push(signal));
     // a signal before the trap is set would kill the shell outright
     await until('the trap', () => existsSync(join(cwd, 'ready')));
     const [job] = await jobs.list();
-    await jobs.stop(job!);
+    assert.ok(job);
+    await jobs.stop({ ...job, generation: job.generation + 1 });
+    assert.deepEqual(signals, []);
+    await jobs.stop(job);
+    assert.deepEqual(signals, ['SIGTERM']);
     assert.ok(existsSync(join(cwd, 'term')));
   } finally {
     try {
@@ -744,7 +751,7 @@ test('stop sends SIGTERM before SIGKILL', async () => {
   }
 });
 
-test('stop rejects while reads still show a job it signalled', async () => {
+test('stop reports SIGTERM then SIGKILL and rejects while reads still show the job', async () => {
   // the echo comes after the trap, so SIGTERM can't arrive first
   const sleep = spawn(
     '/bin/sh',
@@ -762,17 +769,22 @@ test('stop rejects while reads still show a job it signalled', async () => {
     interval: 60_000,
     grace: 100,
     processes: async () => commandRows(group, `${group} a`),
+    describe: leaders,
   });
 
   try {
+    const signals: NodeJS.Signals[] = [];
+    jobs.track(group, (signal) => signals.push(signal));
     const [job] = await jobs.list();
+    assert.ok(job);
 
-    await assert.rejects(jobs.stop(job!), {
+    await assert.rejects(jobs.stop(job), {
       message: `Job ${group} has not stopped.`,
     });
 
+    assert.deepEqual(signals, ['SIGTERM', 'SIGKILL']);
     // SIGKILL ended the group, so the next signal fails
-    await assert.rejects(jobs.stop(job!), { code: 'ESRCH' });
+    await assert.rejects(jobs.stop(job), { code: 'ESRCH' });
   } finally {
     sleep.kill('SIGKILL');
     jobs.close();

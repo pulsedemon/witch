@@ -1365,3 +1365,94 @@ test('successful native results do not rejoin the accumulated turn text', async 
     await f.session.close();
   }
 });
+
+test('Claude leaves a report for the next turn when session state is missing', async () => {
+  const f = await background(false);
+
+  try {
+    const receipt = f.session.steerReport!('held report');
+    const later = await f.steer('ordinary input');
+    const inputs = await f.inputs();
+
+    assert.deepEqual(
+      inputs.map(({ uuid }) => uuid),
+      [f.initial, later],
+    );
+
+    assert.equal(await within(receipt, 2000, 'report receipt'), 'unread');
+    await f.emit(result('Finished.', [f.initial, later]));
+    await f.turn;
+  } finally {
+    await f.session.close();
+  }
+});
+
+for (const namesReport of [true, false]) {
+  const outcome = namesReport ? 'consumed' : 'unconfirmed';
+
+  test(`a cancelled Claude report is ${outcome} when a failed result ${namesReport ? 'names' : 'omits'} it`, async () => {
+    const f = await background();
+
+    try {
+      const receipt = f.session.steerReport!('cancelled report');
+      const finished = settled(receipt);
+      await until('report input', async () => (await f.inputs()).length === 2);
+      const uuid = (await f.inputs())[1]!.uuid!;
+      await f.emit(lifecycle(uuid, 'cancelled'));
+      assert.equal(finished(), false);
+
+      await f.emit({
+        ...result('Failed.', namesReport ? [f.initial, uuid] : [f.initial]),
+        subtype: 'error_during_execution',
+        is_error: true,
+        errors: ['Fixture failure.'],
+      });
+
+      assert.equal(finished(), namesReport);
+      await f.emit(state('idle'));
+      assert.equal(await within(receipt, 2000, 'report receipt'), outcome);
+    } finally {
+      await f.session.close();
+    }
+  });
+}
+
+test('closing Claude leaves a file review the SDK took without a receipt unconfirmed', async () => {
+  const f = await background();
+
+  try {
+    const receipt = f.session.steerReport!('pending review');
+
+    await until(
+      'SDK took the report',
+      async () => (await f.inputs()).length === 2,
+    );
+
+    await f.session.close();
+    assert.equal(await receipt, 'unconfirmed');
+  } finally {
+    await f.session.close();
+  }
+});
+
+test('Escape returns only reports named in the interrupt receipt as unread', async () => {
+  const f = await background();
+
+  try {
+    const held = f.session.steerReport!('held report');
+    const unknown = f.session.steerReport!('unconfirmed report');
+
+    await until(
+      'both reports reach Claude',
+      async () => (await f.inputs()).length === 3,
+    );
+
+    const uuid = (await f.inputs())[1]!.uuid!;
+    await writeFile(join(f.cwd, 'receipt.json'), JSON.stringify([uuid]));
+    await f.session.interrupt();
+    assert.equal(await held, 'unread');
+    assert.equal(await unknown, 'unconfirmed');
+  } finally {
+    await f.session.close();
+  }
+});

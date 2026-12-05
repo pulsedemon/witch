@@ -446,6 +446,9 @@ for await (const line of lines) {
 
   const reply = (result) => send({ id: request.id, result });
 
+  const reject = (code, message) =>
+    send({ id: request.id, error: { code, message } });
+
   if (request.method === 'turn/start' && existsSync(file('hold-start'))) {
     record('prompt.json', request);
 
@@ -478,11 +481,8 @@ for await (const line of lines) {
   if (request.method === 'thread/inject_items') {
     record('context.json', request.params);
 
-    if (mode === 'context-error')
-      send({
-        id: request.id,
-        error: { code: -32603, message: 'Context rejected' },
-      });
+    if (mode === 'context-error' || mode === 'context-refused')
+      reject(mode === 'context-refused' ? -32600 : -32603, 'Context rejected');
     else if (mode === 'context-exit') process.exit(1);
     else if (mode === 'context-held')
       void (async () => {
@@ -1403,25 +1403,31 @@ for await (const line of lines) {
     finish('completed');
   }
 
-  // Codex refuses a turn that has ended, which a prompt of `refused` stands in for
   if (request.method === 'turn/steer') {
+    const { expectedTurnId, input } = request.params;
+    const fragments = Object.values(request.params.additionalContext ?? {});
+
+    const text = fragments.length
+      ? fragments.map(({ value }) => value).join('')
+      : input[0].text;
+
     if (familiar === 'question-during') {
       record('question-answer.json', request);
-      reply({ turnId: request.params.expectedTurnId });
+      reply({ turnId: expectedTurnId });
       finishQuestion();
+    } else if (text === 'deferred report') deferReply('steer', 1, request);
+    else {
+      record('steer.json', request);
 
-      continue;
+      if (text === 'exit without steer reply') process.exit(0);
+
+      if (text === 'refused')
+        send({
+          id: request.id,
+          error: { code: -32600, message: 'no active turn to steer' },
+        });
+      else reply({ turnId: expectedTurnId });
     }
-
-    record('steer.json', request);
-
-    if (request.params.input[0].text !== 'refused')
-      reply({ turnId: request.params.expectedTurnId });
-    else
-      send({
-        id: request.id,
-        error: { code: -32600, message: 'no active turn to steer' },
-      });
   }
 
   if (request.method === 'turn/interrupt') {
@@ -1457,21 +1463,13 @@ for await (const line of lines) {
 
     if (lastPrompt === 'complete before interrupt') {
       finish('completed');
-
-      send({
-        id: request.id,
-        error: { code: -32600, message: 'no active turn to interrupt' },
-      });
+      reject(-32600, 'no active turn to interrupt');
 
       continue;
     }
 
     if (lastPrompt === 'refuse interrupt') {
-      send({
-        id: request.id,
-        error: { code: -32600, message: 'no active turn to interrupt' },
-      });
-
+      reject(-32600, 'no active turn to interrupt');
       await held();
       finish('completed');
 

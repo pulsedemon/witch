@@ -140,6 +140,8 @@ export const displayUpdateSchema = z.object({
   diff: z.array(fileDiffShape).optional(),
   // a command the user ran with `!`
   shell: z.boolean().optional(),
+  // omit the report body when rebuilding handoff context from transcript rows
+  reportRun: z.string().optional(),
   // a tool call that failed or was declined
   failed: z.literal(true).optional(),
   // a notice in the warning color, such as a route usage moved

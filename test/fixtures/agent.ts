@@ -101,6 +101,7 @@ export class FixtureAgent implements AgentAdapter {
     session: string;
     prompt: string;
     context?: string;
+    familiarReports?: readonly string[];
     skill?: SkillCall;
     author?: 'witch';
     answer?: AnswerInput;
@@ -449,14 +450,35 @@ export class FixtureAgent implements AgentAdapter {
       },
       send: async (
         prompt,
-        { skill, context, purpose = 'user', answer, images = [] } = {},
+        {
+          skill,
+          context,
+          familiarReports: pendingReports,
+          purpose = 'user',
+          answer,
+          images = [],
+        } = {},
       ): Promise<TurnResult> => {
         if (closed) throw new Error('Session closed');
+
+        const familiarReports =
+          typeof pendingReports === 'function'
+            ? await pendingReports()
+            : pendingReports;
+
+        if (familiarReports === false)
+          return {
+            status: 'interrupted',
+            text: '',
+            inputUnsent: true,
+            familiarReportDelivery: 'unread',
+          };
 
         this.inputs.push({
           session: info.id,
           prompt,
           ...(context === undefined ? {} : { context }),
+          ...(familiarReports?.length && { familiarReports }),
           ...(skill ? { skill } : {}),
           ...(purpose === 'user' ? {} : { author: 'witch' as const }),
           ...(answer ? { answer } : {}),
@@ -544,6 +566,9 @@ export class FixtureAgent implements AgentAdapter {
 
           result = { status: 'completed', text };
         }
+
+        if (familiarReports?.length && result.status === 'completed')
+          result = { ...result, familiarReportDelivery: 'consumed' };
 
         this.gate?.finish(result);
 

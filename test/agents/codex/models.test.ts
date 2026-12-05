@@ -120,7 +120,7 @@ test('canceled discovery joins a catalog child that ignores SIGTERM', async () =
   };
 
   try {
-    const executable = join(f.cwd, 'catalog-child');
+    const executable = join(f.cwd, 'catalog-child.cjs');
     const ready = join(f.cwd, 'catalog-ready');
 
     await writeFile(

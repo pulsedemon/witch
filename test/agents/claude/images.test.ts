@@ -38,12 +38,24 @@ test("a prompt whose image can't be read starts no turn and keeps the command re
     await assert.rejects(access(join(cwd, 'content.json')));
 
     await within(
-      session.send('look', { skill, images: [shot, photo] }),
+      session.send('look', {
+        skill,
+        images: [shot, photo],
+        familiarReports: ['worker report'],
+      }),
       3000,
       'the turn',
     );
 
     assert.deepEqual(await content(cwd), [
+      {
+        type: 'document',
+        source: {
+          type: 'text',
+          media_type: 'text/plain',
+          data: 'worker report',
+        },
+      },
       {
         type: 'text',
         text: '<bash-input>printf alpha</bash-input>\n<bash-stdout>alpha</bash-stdout><bash-stderr></bash-stderr>',

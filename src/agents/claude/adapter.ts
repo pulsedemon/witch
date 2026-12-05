@@ -1,10 +1,14 @@
+import {
+  familiarReportPrompt,
+  pendingReportReceipt,
+} from '../familiar-report.js';
 import { AnswerTurn } from '../answer-turn.js';
 import { AnswerUsage } from './answer-usage.js';
 import { ClaudeRequests } from './permissions.js';
 import { ClaudeMcp } from './mcp.js';
 import { ClaudeProjection } from './projection.js';
 import { RunInputs } from './run-inputs.js';
-import { content, readImages } from './content.js';
+import { content, readImages, userMessage } from './content.js';
 import { spawn } from 'node:child_process';
 import { nativeLaunch } from '../native-launch.js';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -30,6 +34,8 @@ import {
   uncertainInput,
   unknownInput,
   recordResult,
+  acknowledgeInput,
+  resolveTurn,
   idleResult,
   claudeResult,
   recoverInput,
@@ -48,9 +54,8 @@ import {
   withoutModelPins,
 } from './side.js';
 import type { ClaudeLaunch } from './side.js';
-import { ClaudeCommands } from './commands.js';
-import type { ClaudeTaskControl } from './commands.js';
-import type { UsageSource } from './usage.js';
+import { ClaudeCommands, type ClaudeTaskControl } from './commands.js';
+import { sessionUsage, type UsageSource } from './usage.js';
 import { errorMessage } from '../../errors.js';
 import { watchChild, withTail, type ChildExit } from '../stderr.js';
 import {
@@ -97,13 +102,6 @@ const launch: ClaudeLaunch = (options) =>
 /** Claude Code's default 30 s skill-sync wait plus its rescan; a longer `CLAUDE_CODE_SYNC_SKILLS_INSTALL_TIMEOUT_MS` is cut short. */
 const reloadDeadlineMs = 60_000;
 const effortLevel = z.enum(['low', 'medium', 'high', 'xhigh', 'max']);
-
-const sessionUsage = z.object({
-  session: z.object({
-    total_lines_added: z.number(),
-    total_lines_removed: z.number(),
-  }),
-});
 
 export class ClaudeAdapter implements AgentAdapter {
   readonly id = 'claude';
@@ -210,6 +208,8 @@ class ClaudeSession implements AgentSession {
   private readonly runInputs = new RunInputs((uuids) =>
     this.input.withdraw(({ uuid }) => uuids.has(uuid)).map(({ uuid }) => uuid),
   );
+  private readonly interruptReceipt = () =>
+    this.runInputs.reports.interrupt(this.query);
   private nativeRunning = false;
   private compaction?: ClaudeCompaction;
   private readonly context: ClaudeContext;
@@ -476,46 +476,60 @@ class ClaudeSession implements AgentSession {
     if (this.options.automaticCompaction) await this.context.configure();
   }
 
-  async send(
-    prompt: string,
-    { skill, context, purpose = 'user', answer, images = [] }: SendOptions = {},
-  ): Promise<TurnResult> {
+  async send(prompt: string, options: SendOptions = {}): Promise<TurnResult> {
+    const { skill, context, purpose = 'user', answer, images = [] } = options;
+    const pendingReports = options.familiarReports;
+    const unread = pendingReportReceipt(pendingReports);
+
     if (purpose === 'peer-answer' && !this.options.answer) {
-      return this.answers.run(
+      const result = await this.answers.run(
         { closed: this.closed, running: !!this.turn, label: 'Claude' },
         this.info,
         prompt,
         context,
         answer,
       );
+
+      return { ...result, ...unread };
     }
 
     const blocks = readImages(images);
 
-    if (!Array.isArray(blocks)) return blocks;
+    if (!Array.isArray(blocks)) return { ...blocks, ...unread };
 
     const turn = this.beginTurn();
+    turn.initialReportDelivery = unread.familiarReportDelivery;
     this.backgroundEligible = purpose === 'user';
     const stopped = this.process?.killed || this.child?.exited;
+    let reports: readonly string[] | false | undefined;
 
-    if (this.options.automaticCompaction && !stopped) {
-      try {
+    try {
+      if (this.options.automaticCompaction && !stopped)
         await this.context.configure();
-      } catch (error) {
-        this.finish(turn, {
-          status: 'failed',
-          text: '',
-          error: errorMessage(error),
-        });
 
-        return { ...(await turn.finished.promise), inputUnsent: true };
-      }
+      reports =
+        typeof pendingReports === 'function'
+          ? await pendingReports()
+          : pendingReports;
+    } catch (error) {
+      this.finish(turn, {
+        status: 'failed',
+        text: '',
+        error: errorMessage(error),
+      });
 
-      if (turn.interrupted || this.turn !== turn || this.closed) {
-        this.finish(turn, { status: 'interrupted', text: '' });
+      return { ...(await turn.finished.promise), inputUnsent: true };
+    }
 
-        return { ...(await turn.finished.promise), inputUnsent: true };
-      }
+    if (
+      reports === false ||
+      turn.interrupted ||
+      this.turn !== turn ||
+      this.closed
+    ) {
+      this.finish(turn, { status: 'interrupted', text: '' });
+
+      return { ...(await turn.finished.promise), inputUnsent: true };
     }
 
     const records = this.takeUnreadContext();
@@ -526,11 +540,12 @@ class ClaudeSession implements AgentSession {
         : `${context}\n\n${purpose === 'user' ? 'User' : 'Witch'} request:\n${prompt}`;
 
     const uuid = this.push(
-      content(records, input, blocks, skill),
+      content(records, input, blocks, skill, reports),
       !skill && prompt.trim().startsWith('/'),
     );
 
     turn.initialInput = uuid;
+    turn.initialReportDelivery = reports?.length ? 'unconfirmed' : undefined;
     turn.idle = false;
     turn.started.resolve(true);
     turn.inputs.set(uuid, { pending: true });
@@ -604,6 +619,18 @@ class ClaudeSession implements AgentSession {
       throw new Error('This agent is already running');
 
     return this.userShell.run(command);
+  }
+
+  steerReport(text: string) {
+    return this.runInputs.reports.send(
+      this.sessionLifecycle && this.messageLifecycle ? this.turn : undefined,
+      !this.closed && !this.compacting,
+      () =>
+        this.push(
+          content([], familiarReportPrompt, [], undefined, [text]),
+          true,
+        ),
+    );
   }
 
   async steer(
@@ -824,7 +851,7 @@ class ClaudeSession implements AgentSession {
     let receipt;
 
     try {
-      receipt = await this.query.interrupt();
+      receipt = await this.interruptReceipt();
     } catch (error) {
       // the SDK rejects once closed, and when the CLI dies with the interrupt pending
       if (!this.closed && !this.child?.exited) throw error;
@@ -964,18 +991,10 @@ class ClaudeSession implements AgentSession {
     content: SDKUserMessage['message']['content'],
     composed = false,
   ): string {
-    const uuid = randomUUID();
+    const input = userMessage(this.info.id, content, composed);
+    this.input.push(input);
 
-    this.input.push({
-      type: 'user',
-      uuid,
-      session_id: this.info.id,
-      message: { role: 'user', content },
-      parent_tool_use_id: null,
-      ...(composed ? { client_composed: true as const } : {}),
-    });
-
-    return uuid;
+    return input.uuid;
   }
 
   private async read(): Promise<void> {
@@ -1063,26 +1082,10 @@ class ClaudeSession implements AgentSession {
     const turn = this.turn;
 
     // Claude Code acknowledges a launch's first prompt before init advertises the capability
-    if (turn) {
-      const input = turn.inputs.get(uuid);
+    if (turn && acknowledgeInput(turn, uuid, state)) {
+      if (state === 'started') this.backgroundRun = undefined;
 
-      if (input && state !== 'queued') {
-        if (state === 'started') this.backgroundRun = undefined;
-
-        if (state === 'started' && input.pending) turn.result = undefined;
-
-        input.pending = false;
-
-        if (
-          state !== 'started' &&
-          state !== 'completed' &&
-          !turn.interrupted &&
-          !input.contextOnly
-        )
-          turn.inputError ??= `Claude ${state} a prompt`;
-
-        this.finishIdle(turn);
-      }
+      this.finishIdle(turn);
     }
   }
 
@@ -1316,7 +1319,7 @@ class ClaudeSession implements AgentSession {
 
   private async recoverBackgroundInput(turn: Turn): Promise<void> {
     turn.exhausting = true;
-    const result = await recoverInput(turn, this.input, this.query);
+    const result = await recoverInput(turn, this.input, this.interruptReceipt);
 
     if (this.turn === turn) {
       this.closed = true;
@@ -1427,7 +1430,6 @@ class ClaudeSession implements AgentSession {
       });
     }
 
-    // a turn reports the error through its result
     if (!turn && this.connected && !closed)
       this.options.onEvent({ type: 'notice', text });
   }
@@ -1491,8 +1493,6 @@ class ClaudeSession implements AgentSession {
     if (!turn.interrupted && result.status === 'completed')
       this.rateLimit.clear();
 
-    turn.finished.resolve(
-      turn.interrupted ? { ...result, status: 'interrupted' } : result,
-    );
+    resolveTurn(turn, result);
   }
 }

@@ -50,6 +50,14 @@ import {
   TransferUnavailable,
 } from './task-transfer.js';
 
+export function controlConcurrency(request: ControlRequest): boolean | string {
+  if (request.version !== 2) return false;
+
+  if (request.action.kind === 'launch-familiar') return request.action.kind;
+
+  return request.action.kind === 'peers';
+}
+
 export interface DispatchHost {
   readonly registry: CoordinationStore;
   readonly store: StateStore;
@@ -238,6 +246,7 @@ export async function dispatchControl(
 
     if (
       isFamiliarAction(action) ||
+      action.kind === 'launch-familiar' ||
       action.kind === 'route' ||
       action.kind === 'preview' ||
       action.kind === 'preview-status' ||
