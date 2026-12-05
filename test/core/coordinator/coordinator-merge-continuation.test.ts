@@ -243,14 +243,21 @@ test('a side PR closed outside the watcher releases only its exclusive reference
     if (!prompt.startsWith(prefix)) return;
 
     assert.match(prompt, /This turn only releases finished work/);
-    assert.ok(prompt.includes(JSON.stringify([url, dedicated])));
-    assert.ok(!prompt.includes(closed));
-    assert.ok(!prompt.includes(inherited));
+
+    const [, instruction] = prompt.split(
+      `selectively release these exact references from claim ${opened.claim.id}: `,
+    );
+
+    assert.ok(instruction);
+    const [serialized] = instruction.split('. Preserve all other references.');
+    assert.ok(serialized);
+    const references: unknown = JSON.parse(serialized);
+    assert.deepEqual(references, [url, dedicated]);
 
     const outcome = await callControl(await s.x.binding(), {
       kind: 'release-references',
       claim: opened.claim.id,
-      references: [url, dedicated],
+      references,
     });
 
     assert.equal(outcome.kind, 'references-released');
