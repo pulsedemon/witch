@@ -45,7 +45,16 @@ export class PresencePublisher {
   }
 
   /** writes a changed presence once, 100 ms after the first change. */
-  schedule(active: Activation): void {
+  schedule(): void {
+    const active = this.host.active();
+
+    if (
+      this.host.closed() ||
+      !active?.publishing ||
+      this.host.state()?.conversation?.id !== active.conversation.id
+    )
+      return;
+
     const presence = this.record(active);
     const projected = this.projected;
     const keys = Object.keys(presence) as (keyof SessionPresence)[];

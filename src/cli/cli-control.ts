@@ -169,6 +169,9 @@ function controlAction(
     case 'claim':
       return {
         kind: 'claim',
+        openedPr: values['opened-pr'],
+        prWork: values['pr-work'],
+        withClaim: values['with-claim'],
         input: {
           reference: values.claim,
           summary: values.summary,
@@ -312,6 +315,9 @@ export function parseCommand(args = process.argv.slice(2)) {
     ...actionOptions,
     'summary',
     'alias',
+    'opened-pr',
+    'pr-work',
+    'with-claim',
     'reference',
     'selection',
     'message',
@@ -386,6 +392,17 @@ export function parseCommand(args = process.argv.slice(2)) {
 
   if (values.recommend !== undefined && !values.selection)
     throw new Error('--recommend requires --selection.');
+
+  if (
+    (values['opened-pr'] && !values.claim) ||
+    (values['pr-work'] !== undefined && !values['opened-pr'])
+  )
+    throw new Error(
+      '--opened-pr requires --claim, and --pr-work requires --opened-pr.',
+    );
+
+  if (values['with-claim'] !== undefined && !values.claim)
+    throw new Error('--with-claim requires --claim.');
 
   if (values.recommend === undefined && values.selection !== undefined)
     throw new Error('--selection requires --recommend.');

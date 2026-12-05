@@ -32,8 +32,10 @@ import {
   type PeerAnswerBatch,
 } from './coordination/peer-answers.js';
 import { nativePrompt, shellCommand, skillCall } from './prompts.js';
-import { mergeInstruction } from './repository/merge-continuation.js';
-import type { MergeEvent } from './repository/merge-events.js';
+import {
+  mergeInstruction,
+  type MergeFollowup,
+} from './repository/merge-continuation.js';
 import { repairInstruction, type Repair } from './repository/pr-repair.js';
 import type { Conflict } from './repository/repository.js';
 import type { SessionLink } from './session-link.js';
@@ -76,7 +78,7 @@ interface TurnOptions {
   repair?: Repair;
   /** a repair refused before native input, with the ownership check's error when it threw. */
   refused?: (error: string) => void;
-  merge?: MergeEvent;
+  merge?: MergeFollowup;
   /** saved images the turn sends as they are, as a handoff's continuation resends its unfinished turn's. */
   images?: readonly string[];
 }
@@ -116,7 +118,10 @@ function turnNotice(
     return `Repairing the conflict on #${repair.pullRequest.number} with ${repair.pullRequest.base}.`;
   }
 
-  if (merge) return `Continuing after #${merge.pullRequest.number} merged.`;
+  if (merge)
+    return merge.release?.only
+      ? `Releasing finished work for #${merge.pullRequest.number}.`
+      : `Continuing after #${merge.pullRequest.number} merged.`;
 
   return prompt;
 }
@@ -418,7 +423,9 @@ export class TurnRunner {
     return result;
   }
 
-  async continueAfterMerge(merge: MergeEvent): Promise<TurnResult | undefined> {
+  async continueAfterMerge(
+    merge: MergeFollowup,
+  ): Promise<TurnResult | undefined> {
     let result: TurnResult | undefined;
 
     await this.steerableTurn(async () => {

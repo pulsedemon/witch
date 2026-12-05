@@ -14,6 +14,7 @@ import type {
 } from './coordination-state.js';
 import type { Snapshot } from '../snapshot.js';
 import { creditCapacity } from '../runtime/usage.js';
+import type { PullRequestWork } from './pull-request-work.js';
 
 /** keeps the previous owner from continuing work after its claim moves. */
 export function movedNotices(ledger: Ledger, conversation: string): string[] {
@@ -79,6 +80,7 @@ export function transferRefusal(
 
 interface ResponderHost {
   readonly registry: Pick<CoordinationStore, 'handOver'>;
+  readonly work: PullRequestWork;
   serialize<T>(work: () => Promise<T>): Promise<T>;
 
   change<T>(work: (verify: Verify) => Promise<T>, verify?: Verify): Promise<T>;
@@ -133,18 +135,27 @@ export class TransferResponder {
               claim.id,
               Date.now() + transactionBudget,
               verify,
-              () =>
-                transferRefusal(
-                  this.host.state(),
-                  field === 'automaticTransfer',
-                ),
+              (current) =>
+                field === 'automaticTransfer' &&
+                this.host.work.opened(current).length
+                  ? 'It owns an open pull request it opened. Use /task take for an explicit transfer.'
+                  : transferRefusal(
+                      this.host.state(),
+                      field === 'automaticTransfer',
+                    ),
               field,
+              async () => {
+                await this.host.work.preventRebinding(claim, claim.references);
+              },
             ),
           async () => {
             if (this.host.admit() !== active)
               throw new Error('Coordination moved.');
           },
         );
+
+        if (moved?.owner.conversation !== claim.owner.conversation && moved)
+          await this.host.work.released(claim, claim.references);
 
         this.settle(active);
 

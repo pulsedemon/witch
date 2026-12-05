@@ -83,7 +83,7 @@ test('presence counts familiars by runtime and unchanged counts do not publish a
   assert.equal(written[0]!.nativeRunning, false);
   assert.deepEqual(written[0]!.familiarRuntimes, { a: 1, b: 1 });
   state.usage = { context: 42 };
-  publisher.schedule(active);
+  publisher.schedule();
   await vi.advanceTimersByTimeAsync(100);
   await publisher.idle();
   assert.equal(written.length, 1);
@@ -92,14 +92,14 @@ test('presence counts familiars by runtime and unchanged counts do not publish a
     familiar.id === 'native' ? { ...familiar, status: 'completed' } : familiar,
   );
 
-  publisher.schedule(active);
+  publisher.schedule();
   await vi.advanceTimersByTimeAsync(100);
   await publisher.idle();
   assert.equal(written.length, 2);
   assert.equal(written[1]!.familiars, 1);
   assert.deepEqual(written[1]!.familiarRuntimes, { b: 1 });
   state.nativeRunning = true;
-  publisher.schedule(active);
+  publisher.schedule();
   await vi.advanceTimersByTimeAsync(100);
   await publisher.idle();
   assert.equal(written[2]!.phase, 'running');

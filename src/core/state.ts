@@ -62,6 +62,20 @@ export function agentWorking(phase: Phase): boolean {
 }
 
 export const conversationRecordSchema = conversationSchema.extend({
+  taskWork: z
+    .object({
+      claim: z.string(),
+      unassigned: z.array(z.string()).optional(),
+      items: z.record(
+        z.string(),
+        z.object({
+          references: z.array(z.string()),
+          opened: z.string().optional(),
+        }),
+      ),
+    })
+    .optional(),
+  releasedPullRequests: z.array(z.string()).optional(),
   // the review watch's state for every author; the key predates that and renaming it would drop saved receipts
   copilotReviews: z
     .union([

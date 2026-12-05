@@ -36,6 +36,7 @@ import type { SessionCoordination } from './coordination/coordination.js';
 import {
   agentActive,
   sessionWorking,
+  taskActivity,
   witchWorking,
 } from './coordination/coordination-state.js';
 import { MergeContinuation } from './repository/merge-continuation.js';
@@ -142,6 +143,9 @@ export class Coordinator {
     },
   });
   readonly notice = this.output.notice;
+  private readonly noticeWhileOpen = (text: string) => {
+    if (!this.closed && this.record) this.notice(text);
+  };
   readonly reviewers = new Reviewers(this.output.launchEvent, (group) =>
     this.jobs?.track(group),
   );
@@ -168,9 +172,7 @@ export class Coordinator {
       !this.delivery.answerReady() &&
       !this.repair.ready(),
     save: () => this.save(),
-    notice: (text) => {
-      if (!this.closed && this.record) this.notice(text);
-    },
+    notice: this.noticeWhileOpen,
     changed: () => this.delivery.drainAfter(),
     run: (batch) => this.turns.handleFeedback(batch),
     interrupt: () => this.stopCurrent(),
@@ -180,9 +182,7 @@ export class Coordinator {
     coordination: () => this.coordination,
     ready: () => this.delivery.automaticReady() && !this.snapshot.queue.length,
     queued: () => !!this.snapshot.queue.length,
-    notice: (text) => {
-      if (!this.closed && this.record) this.notice(text);
-    },
+    notice: this.noticeWhileOpen,
     changed: () => this.delivery.drainAfter(),
     run: (repair, refused) => this.turns.repairPullRequest(repair, refused),
     interrupt: () => this.stopCurrent(),
@@ -192,9 +192,8 @@ export class Coordinator {
     coordination: () => this.coordination,
     ready: () => this.delivery.automaticReady() && !this.snapshot.queue.length,
     queued: () => !!this.snapshot.queue.length,
-    notice: (text) => {
-      if (!this.closed && this.record) this.notice(text);
-    },
+    canRelease: () => !taskActivity(this.snapshot).running,
+    notice: this.noticeWhileOpen,
     changed: () => this.delivery.drainAfter(),
     run: (merge) => this.turns.continueAfterMerge(merge),
   });
@@ -427,7 +426,7 @@ export class Coordinator {
     );
 
     this.snapshot = initialSnapshot(this.catalog.availability);
-    this.coordination?.attach(() => this.link.session);
+    this.coordination?.attach(() => this.link.session, this.save);
     this.publish({});
 
     watchEventNotices(
@@ -1083,6 +1082,7 @@ export class Coordinator {
     this.closed = true;
     this.pauses.close();
     this.feedback.close();
+    this.merges.close();
     const stop = { ...options, deadline: stopDeadline() };
     this.coordination?.attach(undefined);
     const quiescing = this.coordination?.quiesce();
@@ -1177,9 +1177,7 @@ export class Coordinator {
     return begun;
   }
 
-  private save(): Promise<void> {
-    return this.files!.save(this.current());
-  }
+  private save = (): Promise<void> => this.files!.save(this.current());
 
   private persist(operation: Promise<void>): void {
     void operation.catch((error: unknown) => this.enterError(error));

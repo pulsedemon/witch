@@ -98,7 +98,7 @@ test('the CLI releases completed side work across projects while the original fo
 
   assert.match(
     a.a.inputs[0]!.context!,
-    /An open PR or having authored it is not a reason to retain ownership/,
+    /Keep claims for PRs you inherited while authorized work or automatic handling continues/,
   );
 
   assert.match(a.a.inputs[0]!.context!, /--release <claim-id> --reference/);

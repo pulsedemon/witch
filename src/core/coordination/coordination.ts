@@ -61,11 +61,16 @@ import { QueuedWrites } from './queued-writes.js';
 import { checkAnswering, type PeerRequest } from './peer-requests.js';
 import { Preview } from '../preview.js';
 import type { PeerAnswer } from './peer-answers.js';
-import type { Conversation, ProcessIdentity } from '../state.js';
+import type {
+  Conversation,
+  ConversationRecord,
+  ProcessIdentity,
+} from '../state.js';
 import { collectDemand, type Demand } from '../runtime/demand.js';
+import { PullRequestWork } from './pull-request-work.js';
 
 export interface Activation {
-  conversation: Conversation;
+  conversation: ConversationRecord;
   project: string;
   binding: ControlBinding;
   openedAt: number;
@@ -138,9 +143,19 @@ export class SessionCoordination {
   private readonly presence: PresencePublisher;
   private readonly writes: QueuedWrites;
   private readonly transfers: TransferResponder;
+  private saveWork?: () => Promise<void>;
+  readonly work = new PullRequestWork(
+    () => this.saveWork && this.active?.conversation,
+    async () => {
+      await this.saveWork?.();
+
+      for (const listener of this.listeners) listener();
+    },
+  );
   readonly reviews = new ReviewOwnership({
     observed: () => !!this.active?.accepting && !!this.ledger,
     context: (project) => this.context(project),
+    released: (reference) => this.work.blocked(reference),
     current: () => {
       const active = this.admit();
 
@@ -245,6 +260,7 @@ export class SessionCoordination {
 
     this.transfers = new TransferResponder({
       registry,
+      work: this.work,
       serialize: (work) => this.serialize(work),
       change: (work, verify) => this.change(undefined, work, verify),
       admit: () => this.admit(),
@@ -265,6 +281,7 @@ export class SessionCoordination {
       store,
       process,
       assign,
+      work: this.work,
       state: () => this.state,
       turn: () => this.turn,
       presenceFailure: () => this.failures.get('presence')?.message,
@@ -397,8 +414,13 @@ export class SessionCoordination {
   };
 
   /** the conversation's live session, which receives its familiars' reports; `undefined` once it closes. */
-  attach(live: (() => AgentSession | undefined) | undefined): void {
+  attach(
+    live: (() => AgentSession | undefined) | undefined,
+    saveWork?: () => Promise<void>,
+  ): void {
     this.live = live;
+
+    if (saveWork) this.saveWork = saveWork;
   }
 
   familiarBinding(): ControlBinding {
@@ -579,16 +601,7 @@ export class SessionCoordination {
       if (this.active) this.active.accepting = false;
     }
 
-    const active = this.active;
-
-    if (
-      this.closed ||
-      !active?.publishing ||
-      snapshot.conversation?.id !== active.conversation.id
-    )
-      return;
-
-    this.presence.schedule(active);
+    this.presence.schedule();
   }
 
   observedPullRequest(project: string) {
@@ -604,25 +617,10 @@ export class SessionCoordination {
 
     if (!active?.accepting || !repository) return;
 
-    const { pullRequest, pullRequestProject, followed, followedProject } =
-      repository;
+    if (this.work.opened(this.snapshot.ownClaim).length)
+      for (const listener of this.listeners) listener();
 
-    if (
-      pullRequest?.state === 'MERGED' &&
-      repository.branch === pullRequest.branch &&
-      pullRequestProject !== undefined
-    )
-      this.events.observeMerge(
-        pullRequestProject,
-        active.conversation.id,
-        pullRequest,
-      );
-
-    if (followedProject === undefined) return;
-
-    for (const left of followed ?? [])
-      if (left.state === 'MERGED')
-        this.events.observeMerge(followedProject, active.conversation.id, left);
+    this.events.observeRepository(active.conversation.id, repository);
   }
 
   /** stamps the active conversation's answerable requests for one answer turn; a failure records itself and admits none. */
@@ -844,14 +842,20 @@ export class SessionCoordination {
 
     const snapshot = await this.inspect();
     this.admit();
-    const context = coordinationContext(snapshot, moved, this.turn?.turn);
 
-    const instructions = coordinationInstructions(
+    return {
+      instructions: coordinationInstructions(
+        snapshot,
+        this.commandPrefixes().control,
+      ),
+      context: coordinationContext(
+        snapshot,
+        moved,
+        this.turn?.turn,
+        this.work.opened(snapshot.ownClaim),
+      ),
       snapshot,
-      this.commandPrefixes().control,
-    );
-
-    return { instructions, context, snapshot };
+    };
   }
 
   async releaseTask(): Promise<void> {

@@ -8,6 +8,7 @@ import type { PeerRequest } from './peer-requests.js';
 import { pauseNotices } from './pauses.js';
 import type { Pause } from './pauses.js';
 import type { PullRequest } from '../repository/pull-requests.js';
+import type { Repository } from '../repository/repository.js';
 import type { Snapshot } from '../snapshot.js';
 import type { DisplayUpdate } from '../state.js';
 
@@ -67,6 +68,24 @@ export class ConversationEvents {
     private readonly host: EventHost,
     private readonly publication: MergePublication,
   ) {}
+
+  observeRepository(source: string, repository: Repository): void {
+    const { pullRequest, pullRequestProject, followed, followedProject } =
+      repository;
+
+    if (
+      pullRequest?.state === 'MERGED' &&
+      repository.branch === pullRequest.branch &&
+      pullRequestProject !== undefined
+    )
+      this.observeMerge(pullRequestProject, source, pullRequest);
+
+    if (followedProject === undefined) return;
+
+    for (const left of followed ?? [])
+      if (left.state === 'MERGED')
+        this.observeMerge(followedProject, source, left);
+  }
 
   /** records each merge once per process; each tick retries one not yet recorded. */
   observeMerge(project: string, source: string, pullRequest: PullRequest) {

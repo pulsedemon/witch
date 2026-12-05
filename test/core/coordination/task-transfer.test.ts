@@ -18,12 +18,14 @@ import {
   coordinationFixture,
   driveTransfer,
   fixedProjectScopes,
+  git,
   transferExpiry,
   unitCoordinationFixture,
   pauseDiscovery,
 } from '../../fixtures/coordination.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { until, within } from '../../fixtures/within.js';
+import { pullRequest, repositoryRead } from '../../fixtures/repository.js';
 
 async function transfer(
   t: TestContext,
@@ -641,9 +643,12 @@ async function automatic(
       (await f.registry.claims()).some((claim) => claim[field]),
     );
 
-  const answer = async (field: TransferField = 'automaticTransfer') => {
+  const answer = async (
+    field: TransferField = 'automaticTransfer',
+    index = 0,
+  ) => {
     await requested(field);
-    ticks[0]!();
+    ticks[index]!();
   };
 
   const attempt = async () => {
@@ -669,6 +674,69 @@ async function automatic(
     attempt,
   };
 }
+
+test('an opened PR protects its bundle from automatic transfer and a returning closing issue cannot rebind it', async (t) => {
+  const f = await automatic(t);
+  const url = 'https://github.com/acme/queue/pull/8';
+  const issue = 'https://github.com/acme/queue/issues/7';
+
+  const opened = await callControl(await f.owner.binding(), {
+    kind: 'claim',
+    openedPr: true,
+    withClaim: 'task:shared',
+    input: { reference: url, aliases: [issue], summary: 'opened PR' },
+  });
+
+  if (opened.kind !== 'claimed') assert.fail(JSON.stringify(opened));
+
+  const blocked = await f.attempt();
+  assert.equal(blocked.kind, 'conflict');
+  assert.equal((await f.owner.query()).ownClaim?.id, opened.claim.id);
+
+  await driveTransfer(() =>
+    Promise.all([
+      f.requester.coordination.takeTask('task:shared'),
+      f.answer('transfer'),
+    ]),
+  );
+
+  assert.equal((await f.requester.query()).ownClaim?.id, opened.claim.id);
+
+  const released = await callControl(await f.requester.binding(), {
+    kind: 'release-references',
+    claim: opened.claim.id,
+    references: [url],
+  });
+
+  assert.equal(released.kind, 'references-released');
+
+  await driveTransfer(() =>
+    Promise.all([
+      f.owner.coordination.takeTask('task:shared'),
+      f.answer('transfer', 1),
+    ]),
+  );
+
+  const owner = f.owner.coordinator.snapshot.conversation!;
+  const project = (await f.memory.scopePaths(owner.cwd)).project;
+  await git('-C', owner.cwd, 'symbolic-ref', 'HEAD', 'refs/heads/feat/x');
+  const pr = pullRequest({ url, number: 8 });
+
+  f.owner.coordination.updateRepository(
+    repositoryRead({
+      pullRequest: pr,
+      pullRequestProject: project,
+    }),
+  );
+
+  assert.equal(await f.owner.coordination.reviews.bind(pr, [issue]), undefined);
+
+  assert.ok(
+    !(await f.owner.query()).ownClaim?.references.includes(
+      'github:acme/queue#8',
+    ),
+  );
+});
 
 test('an exhausted owner keeps its claim while its source is reserved', async (t) => {
   const f = await automatic(t, ['claude', 'codex']);
