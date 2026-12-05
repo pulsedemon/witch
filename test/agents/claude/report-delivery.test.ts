@@ -6,7 +6,7 @@ import {
   result,
   state,
 } from '../../fixtures/claude-background.js';
-import { until } from '../../fixtures/within.js';
+import { until, within } from '../../fixtures/within.js';
 
 for (const [disposition, expected] of [
   ['refused', 'unread'],
@@ -71,3 +71,19 @@ for (const [disposition, expected] of [
     }
   });
 }
+
+for (const disposition of ['discarded', 'refused'] as const)
+  test(`a ${disposition} Claude report stays unread when the stream ends before idle`, async () => {
+    const f = await background();
+
+    try {
+      const receipt = f.session.steerReport!('unread report');
+      await until('report input', async () => (await f.inputs()).length === 2);
+      const uuid = (await f.inputs())[1]!.uuid!;
+      await f.emit(lifecycle(uuid, disposition));
+      f.child.kill();
+      assert.equal(await within(receipt, 5000, 'report receipt'), 'unread');
+    } finally {
+      await f.session.close();
+    }
+  });

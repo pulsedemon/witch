@@ -189,7 +189,8 @@ class ReportInputs {
   }
 
   ended(): void {
-    for (const uuid of this.pending.keys()) this.resolve(uuid, 'unconfirmed');
+    for (const [uuid, { atIdle }] of this.pending)
+      this.resolve(uuid, atIdle ?? 'unconfirmed');
   }
 
   private resolve(uuid: string, outcome: ReportDelivery): void {

@@ -294,6 +294,7 @@ function retainedTargetCheck(
         try {
           if (size !== target.size) return changed;
 
+          const before = await file.stat({ bigint: true });
           const hash = createHash('sha256');
           let remaining = size;
 
@@ -315,6 +316,26 @@ function retainedTargetCheck(
           }
 
           if (remaining || hash.digest('hex') !== target.digest) return changed;
+
+          // an editor's atomic replace during the read leaves this descriptor on the old file.
+          const { file: named } = await openReviewFile(
+            target.path,
+            [checkout.path],
+            control,
+          );
+
+          try {
+            const after = await named.stat({ bigint: true });
+
+            if (
+              after.dev !== before.dev ||
+              after.ino !== before.ino ||
+              after.ctimeNs !== before.ctimeNs
+            )
+              return changed;
+          } finally {
+            await named.close();
+          }
         } finally {
           await file.close();
         }

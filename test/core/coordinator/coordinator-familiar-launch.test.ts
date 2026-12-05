@@ -343,8 +343,8 @@ test('the launch grant protects the running installation and rejects unsupported
     verify() {},
   };
 
-  const request = (cwd: string) =>
-    launches.request(cwd, 'Inspect the fixture.', authority, async () => {});
+  const request = (cwd: string, granted = authority) =>
+    launches.request(cwd, 'Inspect the fixture.', granted, async () => {});
 
   await assert.rejects(request(installation), /inside.*installation/);
 
@@ -354,7 +354,13 @@ test('the launch grant protects the running installation and rejects unsupported
   );
 
   assert.equal(details.length, 0);
-  await assert.rejects(request(dirname(installation)), /declined/);
+
+  // the unsupported exclusion would fall inside the installation's parent when scratch is its sibling.
+  await assert.rejects(
+    request(dirname(installation), { ...authority, privateDirectories: [] }),
+    /declined/,
+  );
+
   assert.ok(details[0]?.split('\n').includes(`Excluded: ${installation}`));
 });
 

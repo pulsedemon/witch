@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { promises as files } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, rename, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
-import { basename } from 'node:path';
+import { basename, join } from 'node:path';
 import { test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
 import type { AgentSession } from '../../../src/agents/types.js';
+import { openReviewFile } from '../../../src/core/review/review-files.js';
 import { ReviewLifetime } from '../../../src/core/review/review-lifetime.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import {
@@ -16,6 +17,8 @@ import {
   target,
 } from '../../fixtures/review-harness.js';
 import { exists, until, within } from '../../fixtures/within.js';
+
+vi.mock('../../../src/core/review/review-files.js', { spy: true });
 
 const fileReviewReport = [
   'Fixture file review.',
@@ -129,7 +132,12 @@ test('Escape after the last terminal update keeps the report through wrapper exi
   );
 });
 
-test.for(['automatic turn', 'held report', 'live steer'] as const)(
+test.for([
+  'automatic turn',
+  'held report',
+  'live steer',
+  'replaced target',
+] as const)(
   'changed targets leave a historical artifact at dispatch for a %s',
   async (delivery, t) => {
     const { h, releaseReport } = await holdFileReview(t);
@@ -163,8 +171,9 @@ test.for(['automatic turn', 'held report', 'live steer'] as const)(
 
       const { name, reportFile } = h.rounds[0]!.reviewers[0]!;
       await writeFile(reportFile, fileReviewReport);
+      const held = delivery === 'held report' || delivery === 'replaced target';
 
-      if (delivery === 'held report') {
+      if (held) {
         await h.coordinator.interrupt();
         releaseReport();
 
@@ -173,11 +182,32 @@ test.for(['automatic turn', 'held report', 'live steer'] as const)(
         );
       }
 
-      await h.setLines({ 4: 'LINE 4' });
+      if (delivery === 'replaced target') {
+        const plan = join(h.cwd, 'plan.md');
+        const replacement = join(h.cwd, 'plan.next');
+
+        await writeFile(
+          replacement,
+          (await readFile(plan, 'utf8')).replace('line 4', 'LINE 4'),
+        );
+
+        const { openReviewFile: open } = await vi.importActual<{
+          openReviewFile: typeof openReviewFile;
+        }>('../../../src/core/review/review-files.js');
+
+        // the replace lands after Witch opens the target and before it reads the bytes.
+        vi.mocked(openReviewFile).mockImplementationOnce(async (...args) => {
+          const opened = await open(...args);
+          await rename(replacement, plan);
+
+          return opened;
+        });
+      } else await h.setLines({ 4: 'LINE 4' });
+
       releaseReport();
       const prompt = 'Continue after the edit.';
 
-      if (delivery === 'held report') await h.coordinator.send(prompt);
+      if (held) await h.coordinator.send(prompt);
 
       const historical = `Review stopped: ${name} has a report from before the targets changed · report ${reportFile}`;
       await until('historical notice', () => h.notices().includes(historical));
@@ -189,7 +219,7 @@ test.for(['automatic turn', 'held report', 'live steer'] as const)(
         () => h.coordinator.snapshot.phase === 'idle',
       );
 
-      if (delivery !== 'held report') await h.coordinator.send(prompt);
+      if (!held) await h.coordinator.send(prompt);
 
       assert.equal(await readFile(reportFile, 'utf8'), fileReviewReport);
       assert.deepEqual(steered, []);

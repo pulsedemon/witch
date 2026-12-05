@@ -53,8 +53,6 @@ interface DeliveryHost {
 
   userRow(text: string, images?: string[]): void;
 
-  notice(text: string): void;
-
   report(error: unknown): void;
 
   operate(operation: () => Promise<void>): Promise<void>;
