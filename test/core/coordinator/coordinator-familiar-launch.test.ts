@@ -58,7 +58,7 @@ const result = JSON.stringify({type: 'result', subtype: 'success', session_id,
 });
 process.on('exit', code => writeFileSync(join(${JSON.stringify(inputs)}, process.pid + '.exit'), String(code)));
 process.on('SIGTERM', () => process.stdout.write(result + '\n', () => process.exit(143)));
-console.log(JSON.stringify({type: 'system', subtype: 'init', session_id, model: 'claude-sonnet',
+console.log(JSON.stringify({type: 'system', subtype: 'init', session_id, model: message.content === 'wrong model' ? 'claude-other' : 'claude-sonnet',
   cwd: process.cwd(), tools: message.content === 'invalid preset' ? ['Read'] : ['Read', 'Write'], mcp_servers: [], permissionMode: 'dontAsk',
 }));
 const released = path => access(path).then(() => true, () => false);
@@ -364,20 +364,27 @@ test('the launch grant protects the running installation and rejects unsupported
   assert.ok(details[0]?.split('\n').includes(`Excluded: ${installation}`));
 });
 
-test('a child that cannot confirm the grant fails startup and exits before the control reply', async (t) => {
-  const f = await fixture(t);
-  const { sending, turn } = await f.userTurn();
-  const reply = f.request(turn, 'invalid preset');
-  await f.coordinator.respond((await f.approval()).id, { decision: 'accept' });
-  const result = await reply;
-  assert.equal(result.kind, 'error');
-  assert.match(result.message, /did not confirm/);
-  const pids = (await f.started()).map(Number);
-  assert.equal(pids.length, 1);
-  assert.equal(await identifyProcess(pids[0]!), undefined);
-  await f.coordinator.interrupt();
-  await sending;
-});
+test.for(['invalid preset', 'wrong model'] as const)(
+  'a child with %s exits before the control reply',
+  async (reason, t) => {
+    const f = await fixture(t);
+    const { sending, turn } = await f.userTurn();
+    const reply = f.request(turn, reason);
+
+    await f.coordinator.respond((await f.approval()).id, {
+      decision: 'accept',
+    });
+
+    const result = await reply;
+    assert.equal(result.kind, 'error');
+    assert.match(result.message, /did not confirm/);
+    const pids = (await f.started()).map(Number);
+    assert.equal(pids.length, 1);
+    assert.equal(await identifyProcess(pids[0]!), undefined);
+    await f.coordinator.interrupt();
+    await sending;
+  },
+);
 
 test('the launch refusal includes the native spawn diagnostic', async (t) => {
   const f = await fixture(t);
@@ -446,10 +453,13 @@ test('the request view grants the fixed workspace preset and its report reaches 
   const { sending, turn } = await f.userTurn();
   const source = f.a.sessions[0]!.session;
   const { id, cwd } = coordinator.snapshot.conversation!;
+  const exclusions = [join(cwd, 'state'), f.bound.directory];
 
   const columns = Math.max(
     140,
-    sidebarWidth + stringWidth(`Workspace: ${cwd}`) + 2,
+    ...exclusions.map(
+      (path) => sidebarWidth + stringWidth(`Excluded: ${path}`) + 2,
+    ),
   );
 
   const ui = show(
@@ -470,7 +480,12 @@ test('the request view grants the fixed workspace preset and its report reaches 
     ui.text().includes('Launch a Claude workspace familiar'),
   );
 
-  assert.ok(ui.text().includes(cwd));
+  assert.ok(ui.text().includes(`Workspace: ${cwd}`));
+
+  for (const path of exclusions)
+    assert.ok(ui.text().includes(`Excluded: ${path}`));
+
+  assert.match(ui.text(), /Model: claude-sonnet/);
   assert.match(ui.text(), /Native tools: Read, Write/);
 
   assert.match(
