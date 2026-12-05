@@ -88,6 +88,7 @@ interface FamiliarReport {
 }
 
 interface ReportInbox {
+  heldOnLeave?: boolean;
   conversation: string;
   pending: FamiliarReport[];
   notices: string[];
@@ -191,6 +192,14 @@ export class TurnRunner {
     if (held) this.reportPause.abort();
     else if (this.reportPause.signal.aborted)
       this.reportPause = new AbortController();
+  }
+
+  selectReportInbox(previous: string | undefined, next: string): void {
+    const leaving = previous && this.familiarReports.get(previous);
+
+    if (leaving) leaving.heldOnLeave = this.reportSignal.aborted;
+
+    this.holdReports(this.familiarReports.get(next)?.heldOnLeave === true);
   }
 
   get pendingFamiliarReports(): readonly FamiliarReport[] {

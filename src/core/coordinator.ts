@@ -559,9 +559,9 @@ export class Coordinator {
 
       if (!this.record) items.push(...this.snapshot.items);
 
+      this.turns.selectReportInbox(this.record?.id, files.record.id);
       this.files = files;
       this.record = files.record;
-      this.delivery.automaticHeld = false;
       this.feedback.activate();
       this.repair.resume();
       this.merges.resume();

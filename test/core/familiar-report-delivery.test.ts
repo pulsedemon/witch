@@ -456,6 +456,48 @@ test('Escape during verification keeps the unsent user request with its unread r
   );
 });
 
+test('a report arriving during verification gets checked and delivered in the next batch', async () => {
+  const f = fixture(async () => completed);
+  const checking = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const checks: string[] = [];
+  f.delivery.automaticHeld = true;
+
+  await f.report(async () => {
+    checks.push('first');
+    checking.resolve();
+    await resume.promise;
+
+    return undefined;
+  }, 'first');
+
+  const dispatch = f.delivery.send('Read the reports.');
+
+  try {
+    await within(checking.promise, 2000, 'first target check');
+
+    await f.report(async () => {
+      checks.push('second');
+
+      return undefined;
+    }, 'second');
+  } finally {
+    resume.resolve();
+  }
+
+  await dispatch;
+  await f.delivery.send('Read any later report.');
+  assert.deepEqual(checks, ['first', 'second']);
+
+  assert.deepEqual(
+    f.inputs.flatMap(({ options }) => options?.familiarReports ?? []),
+    [
+      `File review from first:\n${report}`,
+      `File review from second:\n${report}`,
+    ],
+  );
+});
+
 test('a batched retry checks shared targets once and keeps changed reports out of native input', async () => {
   const f = fixture(async () => ({
     ...failed,
@@ -496,7 +538,7 @@ test('a batched retry checks shared targets once and keeps changed reports out o
   );
 });
 
-test.for(['send', 'clear'] as const)(
+test.for(['send', 'clear', 'reopen'] as const)(
   'a paused report survives an internal /review until %s',
   async (action, t) => {
     const h = await harness(t);
@@ -536,12 +578,24 @@ test.for(['send', 'clear'] as const)(
 
       if (action === 'clear') await h.coordinator.clear();
 
+      if (action === 'reopen') {
+        const id = h.coordinator.snapshot.conversation!.id;
+        await h.coordinator.newConversation();
+        await h.coordinator.send('Work in the other conversation.');
+        await h.coordinator.selectConversation(id);
+        await h.coordinator.review('plan.md');
+
+        assert.ok(
+          h.codex.inputs.every(({ familiarReports }) => !familiarReports),
+        );
+      }
+
       await h.coordinator.send('Next user prompt.');
       const expected = `File review from ${reviewer.name}:\n${originalReport}`;
 
       assert.deepEqual(
         h.codex.inputs.at(-1)?.familiarReports,
-        action === 'send' ? [expected] : undefined,
+        action === 'clear' ? undefined : [expected],
       );
     } finally {
       held.resolve();
