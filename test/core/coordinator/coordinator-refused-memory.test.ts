@@ -444,7 +444,7 @@ test('a snapshot failure retains the refused turn as the unfinished task', async
   }
 });
 
-for (const mode of ['manual', 'background'] as const)
+for (const mode of ['manual', 'foreground', 'background'] as const)
   test(`a ${mode} handoff held by a source-disconnect write resumes its destination`, async () => {
     const { coordinator, claude, codex } = await exhaustion();
 
@@ -453,6 +453,20 @@ for (const mode of ['manual', 'background'] as const)
       const { session, options } = claude.sessions.at(-1)!;
       const close = session.close.bind(session);
 
+      claude.onSend = async (prompt) => {
+        if (prompt.includes('handoff summary') || prompt === 'refused job')
+          options.onEvent({
+            type: 'subagent',
+            subagent: {
+              id: 'source-reader',
+              run: 'reader-run',
+              kind: 'task',
+              name: 'reader',
+              status: 'running',
+            },
+          });
+      };
+
       vi.spyOn(session, 'close').mockImplementationOnce(async (stop) => {
         await writeFile(join(options.memoryDirectories[1]!, 'late.md'), 'late');
         await close(stop);
@@ -460,7 +474,10 @@ for (const mode of ['manual', 'background'] as const)
 
       if (mode === 'manual')
         await coordinator.selectModel({ agent: 'codex', id: 'gpt-6.1-astra' });
-      else {
+      else if (mode === 'foreground') {
+        claude.exhaust = (prompt) => prompt === 'refused job';
+        await coordinator.send('refused job');
+      } else {
         options.onEvent({ type: 'running', running: true });
         options.onEvent({ type: 'exhausted' });
         options.onEvent({ type: 'running', running: false });
@@ -503,6 +520,17 @@ for (const mode of ['manual', 'background'] as const)
           ? ['Queued during recovery']
           : [continuation, 'Queued during recovery'],
       );
+
+      if (mode !== 'background') {
+        const context = codex.inputs[0]!.context!;
+        assert.match(context, /Their results are incomplete/);
+        assert.match(context, /id: source-reader \| run: reader-run/);
+
+        assert.match(
+          context,
+          mode === 'manual' ? /finish the migration/ : /refused job/,
+        );
+      }
     } finally {
       await coordinator.close();
     }

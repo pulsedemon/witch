@@ -88,6 +88,7 @@ export interface SwitchHost {
 
 interface PendingSwitch {
   conversation: ConversationRecord;
+  prepared?: PreparedSummary;
   source: AgentSession | undefined;
   background: boolean;
   recovering: boolean;
@@ -435,16 +436,19 @@ export class RuntimeSwitch {
     return handoff(
       {
         ...host,
-        connect: (choice, ready, summary) =>
+        connect: (choice, ready, captureSummary) =>
           host.connect(choice, ready, () => {
+            const prepared = captureSummary();
+
             if (request) {
+              request.prepared = prepared;
               request.source = undefined;
               request.recovering = true;
             } else
               this.manualRecovery = {
                 conversation: host.conversation(),
                 selection: choice,
-                prepared: summary,
+                prepared,
               };
           }),
         send: async (prompt, kind, images) => {
@@ -510,7 +514,7 @@ export class RuntimeSwitch {
         summarize:
           !workers && notice === undefined && !host.snapshot().sourceReserved,
         workers,
-        prepared,
+        prepared: prepared ?? request?.prepared,
         continueTask,
         ready: continueTask
           ? () => !!this.pending && !this.deferBackground(this.pending)

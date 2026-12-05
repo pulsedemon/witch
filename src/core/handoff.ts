@@ -25,7 +25,7 @@ type HandoffHost = Pick<
   connect(
     selection: ModelSelection,
     ready: (() => boolean) | undefined,
-    prepared: PreparedSummary,
+    prepared: () => PreparedSummary,
   ): Promise<AgentSession | undefined>;
 
   select(
@@ -111,12 +111,16 @@ export async function handoff(
 
     replaced = conversation.handoff;
     overwritten = true;
-    conversation.handoff = { from, to: agent, summary, activated: false };
+    const pending = { from, to: agent, summary, activated: false };
+    conversation.handoff = pending;
     await host.save();
 
     if (host.cancelled()) throw new Error('Handoff was interrupted');
 
-    const session = await host.connect(selection, ready, { summary, fallback });
+    const session = await host.connect(selection, ready, () => ({
+      summary: pending.summary,
+      fallback,
+    }));
 
     if (!session) {
       if (replaced) conversation.handoff = replaced;
