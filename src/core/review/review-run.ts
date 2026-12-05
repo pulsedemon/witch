@@ -1,6 +1,9 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import type { BigIntStats } from 'node:fs';
 import { realpath, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
+import { setImmediate as yieldToEvents } from 'node:timers/promises';
+import { joinStops } from '../../agents/shutdown.js';
 import { ReviewLifetime } from './review-lifetime.js';
 import { errorMessage } from '../../errors.js';
 import { gone } from '../../persistence/json.js';
@@ -110,7 +113,7 @@ export class FileReviews {
   }
 
   async close(reason: Error): Promise<void> {
-    await Promise.all([...this.retained].map((review) => review.stop(reason)));
+    await joinStops([...this.retained].map((review) => review.stop(reason)));
   }
 
   run(argument: string, host: Omit<ReviewHost, 'lifetime'>): Promise<boolean> {
@@ -249,7 +252,9 @@ function reviewerProblem({ name, reportFile }: Reviewer, reason: string) {
 
 export interface RetainedReview {
   reportFile: string;
-  checkTargets(signal: AbortSignal): Promise<string | undefined>;
+  checkTargets(
+    signal: AbortSignal,
+  ): Promise<string | undefined | (() => Promise<string | undefined>)>;
 }
 
 type ReviewDirectory = Awaited<ReturnType<typeof reviewDirectory>>;
@@ -263,25 +268,41 @@ async function verifyReviewDirectories(
   if (directory.path !== checkout.path) await checkout.verify();
 }
 
-/** staged copies are removed at reviewer exit. keep one digest per target for later delivery attempts. */
-function retainedTargetCheck(
+/** staged copies are removed when the batch settles. keep one digest per target for later delivery attempts. */
+async function retainedTargetCheck(
   directory: ReviewDirectory,
   checkout: ReviewDirectory,
   control: string,
   texts: Texts,
-): RetainedReview['checkTargets'] {
-  const targets = Object.entries(texts).map(([name, text]) => ({
-    path: resolve(directory.path, name),
-    size: Buffer.byteLength(text),
-    digest: createHash('sha256').update(text).digest('hex'),
-  }));
+  workers: AbortSignal,
+): Promise<RetainedReview['checkTargets']> {
+  const targets: { path: string; size: number; digest: string }[] = [];
+
+  for (const [name, text] of Object.entries(texts)) {
+    const hash = createHash('sha256');
+    let size = 0;
+
+    // keep the UI responsive when a completed report outlives a large review.
+    for (const [chunk] of text.matchAll(/.{1,16384}/gsu)) {
+      await yieldToEvents();
+      workers.throwIfAborted();
+      hash.update(chunk);
+      size += Buffer.byteLength(chunk);
+    }
+
+    targets.push({
+      path: resolve(directory.path, name),
+      size,
+      digest: hash.digest('hex'),
+    });
+  }
 
   return (signal) =>
     interruptibleRead(async () => {
       await verifyReviewDirectories(directory, checkout);
       const buffer = Buffer.allocUnsafe(64 * 1024);
       const changed = 'has a report from before the targets changed';
-      const verified = [];
+      const verified: { path: string; before: BigIntStats }[] = [];
 
       for (const target of targets) {
         signal.throwIfAborted();
@@ -324,26 +345,37 @@ function retainedTargetCheck(
         }
       }
 
-      // a target can be replaced while a later file is being hashed.
-      for (const { path, before } of verified) {
-        signal.throwIfAborted();
-        const { file } = await openReviewFile(path, [checkout.path], control);
+      // recheck names after every review in the outgoing batch has finished hashing.
+      return () =>
+        interruptibleRead(async () => {
+          for (const { path, before } of verified) {
+            signal.throwIfAborted();
 
-        try {
-          const after = await file.stat({ bigint: true });
+            const { file } = await openReviewFile(
+              path,
+              [checkout.path],
+              control,
+            );
 
-          if (
-            after.dev !== before.dev ||
-            after.ino !== before.ino ||
-            after.ctimeNs !== before.ctimeNs
-          )
-            return changed;
-        } finally {
-          await file.close();
-        }
-      }
+            try {
+              const after = await file.stat({ bigint: true });
 
-      await verifyReviewDirectories(directory, checkout);
+              if (
+                after.dev !== before.dev ||
+                after.ino !== before.ino ||
+                after.ctimeNs !== before.ctimeNs
+              )
+                return changed;
+            } finally {
+              await file.close();
+            }
+          }
+
+          await verifyReviewDirectories(directory, checkout);
+        }, signal).catch((error: unknown) => {
+          if (!signal.aborted)
+            return `could not verify the targets: ${errorMessage(error)}`;
+        });
     }, signal).catch((error: unknown) => {
       if (!signal.aborted)
         return `could not verify the targets: ${errorMessage(error)}`;
@@ -356,7 +388,7 @@ async function deliverRetainedReview(
   result: ReviewerResult,
   cwd: string,
   files: readonly string[],
-  targets: () => RetainedReview['checkTargets'],
+  targets: () => Promise<RetainedReview['checkTargets']>,
 ): Promise<void> {
   const signal = host.lifetime.workerSignal;
 
@@ -375,7 +407,7 @@ async function deliverRetainedReview(
 
     const retained = {
       reportFile: reviewer.reportFile,
-      checkTargets: targets(),
+      checkTargets: await targets(),
     };
 
     await interruptibleRead(
@@ -385,6 +417,77 @@ async function deliverRetainedReview(
   } catch (error) {
     if (!signal.aborted) host.notice(errorMessage(error));
   }
+}
+
+async function collectReviewerBatch(
+  host: ReviewHost,
+  cwd: string,
+  files: readonly string[],
+  reviewers: readonly (Reviewer & { route: Routed })[],
+  targets: () => Promise<RetainedReview['checkTargets']>,
+  launch: (
+    settled: (index: number, result: ReviewerResult) => void,
+  ) => Promise<ReviewerResult[]>,
+) {
+  const { lifetime } = host;
+  const { signal, workerSignal } = lifetime;
+  const finished = new Map<number, ReviewerResult>();
+  const reporting: Promise<void>[] = [];
+
+  const deliverFinished = () => {
+    if (!lifetime.retained || workerSignal.aborted) return;
+
+    for (const [index, result] of finished) {
+      reporting.push(
+        deliverRetainedReview(
+          host,
+          reviewers[index]!,
+          result,
+          cwd,
+          files,
+          targets,
+        ),
+      );
+    }
+
+    finished.clear();
+  };
+
+  signal.addEventListener('abort', deliverFinished, { once: true });
+
+  const batch = launch((index, result) => {
+    finished.set(index, result);
+    deliverFinished();
+  });
+
+  const delivered = lifetime.track(
+    batch
+      .finally(() => signal.removeEventListener('abort', deliverFinished))
+      .catch((error: unknown) => {
+        if (lifetime.retained && isReviewAbort(error, signal)) return [];
+
+        throw error;
+      })
+      .then(async (results) => {
+        deliverFinished();
+        await Promise.all(reporting);
+
+        return results;
+      }),
+  );
+
+  return interruptibleRead(() => delivered, signal).catch(
+    async (error: unknown) => {
+      if (!isReviewAbort(error, signal)) throw error;
+
+      if (!lifetime.retained)
+        await delivered.catch((failure: unknown) => {
+          if (!isReviewAbort(failure, workerSignal)) throw failure;
+        });
+
+      return undefined;
+    },
+  );
 }
 
 /** runs review rounds until they settle or stop. undefined when routing is unavailable or no targets are accepted. */
@@ -643,10 +746,7 @@ async function runReview(
       };
     });
 
-    const finished = new Map<number, ReviewerResult>();
-    const reportedReviewers = new Set<number>();
-    const reporting: Promise<void>[] = [];
-    let checkRetained: RetainedReview['checkTargets'] | undefined;
+    let checkRetained: Promise<RetainedReview['checkTargets']> | undefined;
 
     const targets = () =>
       (checkRetained ??= retainedTargetCheck(
@@ -654,89 +754,43 @@ async function runReview(
         checkout,
         control,
         texts,
+        workerSignal,
       ));
 
-    const deliverFinished = () => {
-      if (!lifetime.retained || workerSignal.aborted) return;
+    const results = await collectReviewerBatch(
+      host,
+      cwd,
+      files,
+      reviewers,
+      targets,
+      (settled) =>
+        withTargetSnapshots(
+          directory,
+          texts,
+          async (snapshots) => {
+            const text = brief({
+              snapshots,
+              scope,
+              ...(scope === 'diff' && delta ? { diff: delta.diff } : {}),
+              known: reported,
+            });
 
-      for (const [index, result] of finished) {
-        if (reportedReviewers.has(index)) continue;
+            // exclusive, so a link already at the path is never followed
+            await bounded(() =>
+              writeFile(briefFile, text, { flag: 'wx', signal }),
+            );
 
-        reportedReviewers.add(index);
+            await verifyDirectories();
 
-        reporting.push(
-          deliverRetainedReview(
-            host,
-            reviewers[index]!,
-            result,
-            cwd,
-            files,
-            targets,
-          ),
-        );
-      }
-    };
-
-    signal.addEventListener('abort', deliverFinished, { once: true });
-
-    const batch = withTargetSnapshots(
-      directory,
-      texts,
-      async (snapshots) => {
-        const text = brief({
-          snapshots,
-          scope,
-          ...(scope === 'diff' && delta ? { diff: delta.diff } : {}),
-          known: reported,
-        });
-
-        // exclusive, so a link already at the path is never followed
-        await bounded(() => writeFile(briefFile, text, { flag: 'wx', signal }));
-        await verifyDirectories();
-
-        return host.reviewers.run({
-          cwd,
-          reviewers,
-          signal: workerSignal,
-          settled: (index, result) => {
-            finished.set(index, result);
-            deliverFinished();
+            return host.reviewers.run({
+              cwd,
+              reviewers,
+              signal: workerSignal,
+              settled,
+            });
           },
-        });
-      },
-      workerSignal,
-    );
-
-    const delivered = lifetime.track(
-      batch
-        .finally(() => signal.removeEventListener('abort', deliverFinished))
-        .catch((error: unknown) => {
-          if (lifetime.retained && isReviewAbort(error, signal)) return [];
-
-          throw error;
-        })
-        .then(async (results) => {
-          for (const [index, result] of results.entries())
-            finished.set(index, result);
-
-          deliverFinished();
-          await Promise.all(reporting);
-
-          return results;
-        }),
-    );
-
-    const results = await interruptibleRead(() => delivered, signal).catch(
-      async (error: unknown) => {
-        if (!isReviewAbort(error, signal)) throw error;
-
-        if (!lifetime.retained)
-          await delivered.catch((failure: unknown) => {
-            if (!isReviewAbort(failure, workerSignal)) throw failure;
-          });
-
-        return undefined;
-      },
+          workerSignal,
+        ),
     );
 
     if (!results || signal.aborted) return stopped(incomplete);

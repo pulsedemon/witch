@@ -1,5 +1,7 @@
+import { familiarReportPrompt } from '../familiar-report.js';
 import { randomUUID } from 'node:crypto';
-import type { ReportDelivery } from '../types.js';
+import { errorMessage } from '../../errors.js';
+import type { AgentEvent, ReportDelivery } from '../types.js';
 import { RpcResponseError, type JsonRpc } from './json-rpc.js';
 
 export interface SteeringInput {
@@ -76,8 +78,9 @@ export async function steerTurn(
   threadId: string,
   expectedTurnId: string,
   { text, images = [], report }: SteeringInput,
+  onEvent: (event: AgentEvent) => void,
 ): Promise<ReportDelivery> {
-  // Codex expands tool and plugin mentions in steers. deliver these reports as literal history on the next turn.
+  // Codex expands tool and plugin mentions in steers. defer these reports to the next turn.
   if (report && /[$@]/u.test(text)) return 'unread';
 
   try {
@@ -86,13 +89,23 @@ export async function steerTurn(
       {
         threadId,
         expectedTurnId,
-        input: turnInput(text, images),
+        ...(report && { additionalContext: reportContext([text]) }),
+        input: turnInput(report ? familiarReportPrompt : text, images),
       },
       { deadline: report ? reportDeadline : undefined },
     );
 
     return 'consumed';
   } catch (error) {
-    return reportErrorDelivery(error);
+    const outcome = reportErrorDelivery(error);
+
+    if (report && outcome === 'unconfirmed')
+      onEvent({
+        type: 'notice',
+        text: `Codex did not confirm the report steer: ${errorMessage(error)}`,
+        transient: true,
+      });
+
+    return outcome;
   }
 }

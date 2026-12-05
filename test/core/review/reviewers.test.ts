@@ -753,6 +753,46 @@ test('an abort after the commands exit ends cleanup at its own deadline and stop
   }
 });
 
+test('retaining a registered reviewer stops its unregistered sibling', async () => {
+  const groups: number[] = [];
+
+  const reviewers = new Reviewers(
+    () => {},
+    (group) => groups.push(group),
+  );
+
+  const controller = new AbortController();
+
+  const running = reviewers.run({
+    cwd: '/',
+    reviewers: ['admitted', 'unregistered'].map((name) => ({
+      name,
+      command: 'exec sleep 60',
+      reportFile: '/dev/null',
+    })),
+    signal: controller.signal,
+  });
+
+  try {
+    reviewers.report(
+      {
+        kind: 'familiar-register',
+        run: randomUUID(),
+        name: 'admitted',
+        runtime: 'claude',
+      },
+      origin,
+    );
+
+    assert.equal(reviewers.retain(origin.conversation), true);
+    await until('unregistered sibling exits', () => !alive(groups[1]!));
+    assert.ok(alive(groups[0]!));
+  } finally {
+    controller.abort();
+    await running;
+  }
+});
+
 test('abort stops every reviewer', async (t) => {
   const { coordinator, root, reviewer } = await setup(t.onTestFinished);
   const first = await reviewer('review-a1-1-claude-0', 'claude', 'gated');

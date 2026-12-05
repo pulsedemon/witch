@@ -95,6 +95,44 @@ test('Codex inserts complete context before the exact user request', async () =>
   }
 });
 
+test('an edit during context insertion leaves the stale report out of the native turn', async () => {
+  const { session, cwd } = await fixture(
+    (event) => {
+      if (event.type === 'request')
+        session.respond(event.request.id, { decision: 'accept' });
+    },
+    { mode: 'context-held' },
+  );
+
+  try {
+    let current = true;
+    let checks = 0;
+
+    const sending = session.send('Read current reports.', {
+      context: 'ordinary context',
+      familiarReports: async () => {
+        checks++;
+
+        return current ? ['earlier report'] : [];
+      },
+    });
+
+    await inserted(cwd);
+    assert.equal(checks, 0);
+    current = false;
+    await writeFile(join(cwd, 'release'), 'yes');
+    await writeFile(join(cwd, 'release-context'), 'yes');
+    const result = await sending;
+    assert.equal(result.status, 'completed');
+    assert.equal(result.familiarReportDelivery, undefined);
+    assert.equal(checks, 1);
+    assert.deepEqual(await turnReports(cwd), []);
+  } finally {
+    await writeFile(join(cwd, 'release-context'), 'yes');
+    await close(session, cwd);
+  }
+});
+
 for (const mode of ['context-error', 'context-exit', 'context-refused']) {
   test(`Codex reports unwritten input when insertion fails (${mode})`, async () => {
     const { session, cwd } = await fixture(undefined, { mode });

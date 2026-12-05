@@ -6,7 +6,7 @@ import {
   result,
   state,
 } from '../../fixtures/claude-background.js';
-import { until, within } from '../../fixtures/within.js';
+import { settled, until, within } from '../../fixtures/within.js';
 
 for (const [disposition, expected] of [
   ['refused', 'unread'],
@@ -87,3 +87,56 @@ for (const disposition of ['discarded', 'refused'] as const)
       await f.session.close();
     }
   });
+
+test('a file review receipt waits for native consumption and returns discarded input only after idle', async () => {
+  const f = await background();
+
+  try {
+    const text = 'First report.';
+    const first = f.session.steerReport!(text);
+    const read = settled(first);
+
+    await until(
+      'first report written',
+      async () => (await f.inputs()).length === 2,
+    );
+
+    const input = (await f.inputs())[1]!;
+    assert.ok(Array.isArray(input.message.content));
+
+    assert.deepEqual(input.message.content[0], {
+      type: 'document',
+      source: { type: 'text', media_type: 'text/plain', data: text },
+    });
+
+    assert.ok(
+      input.message.content.every(
+        (block) => block.type !== 'text' || !block.text.includes(text),
+      ),
+    );
+
+    assert.equal(input.client_composed, true);
+    const uuid = input.uuid!;
+    await f.emit(lifecycle(uuid, 'queued'));
+    assert.equal(read(), false);
+    await f.emit(lifecycle(uuid, 'started'));
+    assert.equal(await first, 'consumed');
+    const second = f.session.steerReport!('second report');
+    const discarded = settled(second);
+
+    await until(
+      'second report written',
+      async () => (await f.inputs()).length === 3,
+    );
+
+    const next = (await f.inputs())[2]!.uuid!;
+    await f.emit(lifecycle(next, 'discarded'));
+    assert.equal(discarded(), false);
+    await f.emit(result('Finished.', [f.initial, uuid]));
+    assert.equal(discarded(), false);
+    await f.emit(state('idle'));
+    assert.equal(await second, 'unread');
+  } finally {
+    await f.session.close();
+  }
+});

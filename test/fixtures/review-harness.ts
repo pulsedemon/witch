@@ -137,6 +137,7 @@ export async function harness(
     reviewers: Reviewer[];
     brief: string;
     signal: AbortSignal;
+    collected: Set<number>;
   }[] = [];
 
   const run = coordinator.reviewers.run.bind(coordinator.reviewers);
@@ -144,8 +145,10 @@ export async function harness(
   coordinator.reviewers.run = async (input) => {
     const { reviewers, signal } = input;
     const briefFile = /< '([^']+)'$/.exec(reviewers[0]!.command)![1]!;
+    const collected = new Set<number>();
 
     rounds.push({
+      collected,
       reviewers: [...reviewers],
       brief: await readFile(briefFile, 'utf8'),
       signal,
@@ -156,6 +159,10 @@ export async function harness(
     if (processCommand)
       return run({
         ...input,
+        settled: (index, result) => {
+          input.settled?.(index, result);
+          collected.add(index);
+        },
         reviewers: reviewers.map((reviewer) => ({
           ...reviewer,
           command: processCommand(reviewer),
@@ -165,7 +172,7 @@ export async function harness(
     await state.during?.();
     await state.hold;
 
-    return reviewers.map((reviewer) => {
+    return reviewers.map((reviewer, index) => {
       const outcome = state.outcome(rounds.length, {
         runtime: runtimeOf(reviewer),
       });
@@ -174,7 +181,7 @@ export async function harness(
         reviewer.command,
       )!;
 
-      return {
+      const result = {
         code: outcome.code === undefined ? 0 : outcome.code,
         ...(outcome.status === null
           ? {}
@@ -195,6 +202,10 @@ export async function harness(
             ),
           })}\n\`\`\``,
       };
+
+      input.settled?.(index, result);
+
+      return result;
     });
   };
 

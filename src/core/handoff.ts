@@ -223,20 +223,19 @@ export function transcriptContext(items: readonly DisplayItem[]): string {
 
   const keep = (index: number, available: number) => {
     const item = rows[index]!;
+    const body = item.reportRun === undefined ? item.text : '';
 
     const parts =
       item.kind === 'user'
-        ? ['User: ', item.text]
+        ? ['User: ', body]
         : item.kind === 'assistant'
-          ? [item.title ?? 'Assistant', ': ', item.text]
+          ? [item.title ?? 'Assistant', ': ', body]
           : [
               'Tool',
               item.done === false ? ' (unfinished)' : '',
               ': ',
               [item.title, item.path].filter(Boolean).join(' '),
-              ...(item.done && item.text && !item.reportRun
-                ? ['\n', item.text]
-                : []),
+              ...(item.done && body ? ['\n', body] : []),
             ];
 
     const truncated =

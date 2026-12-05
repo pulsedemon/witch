@@ -52,6 +52,7 @@ import { ConversationEvents } from './conversation-events.js';
 import {
   activationOwner,
   answerPeers,
+  controlConcurrency,
   dispatchControl,
   type DispatchHost,
 } from './control-dispatch.js';
@@ -355,10 +356,7 @@ export class SessionCoordination {
       (error) => coordination.fail('control', error),
       () => coordination.recover('control'),
       true,
-      (request) =>
-        request.version === 2 &&
-        (request.action.kind === 'peers' ||
-          request.action.kind === 'launch-familiar'),
+      controlConcurrency,
     );
 
     try {

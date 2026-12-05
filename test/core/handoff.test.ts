@@ -345,6 +345,33 @@ test('transcript context keeps the newest rows, tool titles and paths with their
   assert.ok(!capped.includes(`User: 0 x`));
 });
 
+test('fallback context omits every row body marked for separate report delivery', () => {
+  const context = transcriptContext([
+    { id: 'request', kind: 'user', cwd: '/w', text: 'Read the reports.' },
+    {
+      id: 'tool',
+      kind: 'tool',
+      cwd: '/w',
+      done: true,
+      title: 'Worker finished',
+      reportRun: '',
+      text: 'First report body.',
+    },
+    {
+      id: 'assistant',
+      kind: 'assistant',
+      cwd: '/w',
+      title: 'Assistant',
+      reportRun: 'worker',
+      text: 'Second report body.',
+    },
+  ]);
+
+  assert.match(context, /Read the reports/);
+  assert.match(context, /Worker finished/);
+  assert.doesNotMatch(context, /report body/);
+});
+
 test('an unread prompt marks only its own newest row, so an earlier identical request stays', () => {
   const items: DisplayItem[] = [
     { id: 'u1', kind: 'user', text: 'run the migration', cwd: '/w' },

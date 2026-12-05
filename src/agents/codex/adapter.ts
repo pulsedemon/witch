@@ -36,10 +36,12 @@ import {
 import { TurnText } from '../turn-text.js';
 import { CodexCommands, type Notification } from './commands.js';
 import { CodexAccount, probeAccountUsage, rateLimits } from './limits.js';
+import { pendingReportReceipt } from '../familiar-report.js';
 import type { FamiliarAction, FamiliarOutcome } from '../familiar-report.js';
 import { CodexFamiliars } from './familiars.js';
 import {
   fileChangeIdentity,
+  messageQuestions,
   fileChangeKey,
   fileChanges,
   fileDiffs,
@@ -95,13 +97,6 @@ import type {
 const stringValue = z.string();
 const nullishString = stringValue.nullish();
 const turnDiff = z.object({ turnId: stringValue, diff: stringValue });
-
-const messageQuestions = z.array(
-  z.object({
-    title: z.string(),
-    options: z.array(z.string()).nullish(),
-  }),
-);
 
 const mcpStartup = z.object({
   name: stringValue,
@@ -501,11 +496,8 @@ class CodexSession implements AgentSession {
 
   async send(prompt: string, options: SendOptions = {}): Promise<TurnResult> {
     const { skill, context, purpose = 'user', answer, images = [] } = options;
-    const reports = options.familiarReports ?? [];
-
-    const receipt: Pick<TurnResult, 'familiarReportDelivery'> = reports.length
-      ? { familiarReportDelivery: 'unread' }
-      : {};
+    const pendingReports = options.familiarReports;
+    const receipt = pendingReportReceipt(pendingReports);
 
     if (purpose === 'peer-answer' && !this.options.answer) {
       const result = await this.answers.run(
@@ -537,7 +529,12 @@ class CodexSession implements AgentSession {
         this.recordHistory();
       }
 
-      if (this.turn !== turn || turn.interrupted) {
+      const reports =
+        typeof pendingReports === 'function'
+          ? await pendingReports()
+          : (pendingReports ?? []);
+
+      if (reports === false || this.turn !== turn || turn.interrupted) {
         if (this.turn === turn) this.finish('interrupted');
 
         return {
@@ -550,6 +547,7 @@ class CodexSession implements AgentSession {
       submitted = true;
 
       if (reports.length) receipt.familiarReportDelivery = 'unconfirmed';
+      else delete receipt.familiarReportDelivery;
 
       await this.rpc.request(
         'turn/start',
@@ -714,7 +712,7 @@ class CodexSession implements AgentSession {
 
     if (!id || this.turn !== turn) return 'unread';
 
-    return steerTurn(this.rpc, this.info.id, id, input);
+    return steerTurn(this.rpc, this.info.id, id, input, this.options.onEvent);
   }
 
   interrupt(options: AgentStopOptions = {}): Promise<void> {

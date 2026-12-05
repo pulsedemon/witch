@@ -1366,47 +1366,6 @@ test('successful native results do not rejoin the accumulated turn text', async 
   }
 });
 
-test('a file review receipt waits for native consumption and returns discarded input only after idle', async () => {
-  const f = await background();
-
-  try {
-    const text = 'First report.';
-    const first = f.session.steerReport!(text);
-    const read = settled(first);
-
-    await until(
-      'first report written',
-      async () => (await f.inputs()).length === 2,
-    );
-
-    const input = (await f.inputs())[1]!;
-    assert.equal(input.message.content, text);
-    assert.equal(input.client_composed, true);
-    const uuid = input.uuid!;
-    await f.emit(lifecycle(uuid, 'queued'));
-    assert.equal(read(), false);
-    await f.emit(lifecycle(uuid, 'started'));
-    assert.equal(await first, 'consumed');
-    const second = f.session.steerReport!('second report');
-    const discarded = settled(second);
-
-    await until(
-      'second report written',
-      async () => (await f.inputs()).length === 3,
-    );
-
-    const next = (await f.inputs())[2]!.uuid!;
-    await f.emit(lifecycle(next, 'discarded'));
-    assert.equal(discarded(), false);
-    await f.emit(result('Finished.', [f.initial, uuid]));
-    assert.equal(discarded(), false);
-    await f.emit(state('idle'));
-    assert.equal(await second, 'unread');
-  } finally {
-    await f.session.close();
-  }
-});
-
 test('Claude leaves a report for the next turn when session state is missing', async () => {
   const f = await background(false);
 

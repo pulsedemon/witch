@@ -10,7 +10,7 @@ import {
 import { appears, exists, settled, within } from '../../fixtures/within.js';
 
 test('a refused Codex report is unread and an ambiguous reply stays unconfirmed', async () => {
-  const { session, cwd, emit, reply } = await controlledFixture();
+  const { session, cwd, emit, reply, events } = await controlledFixture();
 
   try {
     const turn = session.send('hold');
@@ -19,6 +19,16 @@ test('a refused Codex report is unread and an ambiguous reply stays unconfirmed'
     assert.equal(await session.steerReport!('owner@example.test'), 'unread');
     assert.equal(await session.steerReport!('cost $20'), 'unread');
     assert.equal(await session.steerReport!('accepted report'), 'consumed');
+
+    const { params } = JSON.parse(
+      await readFile(join(cwd, 'steer.json'), 'utf8'),
+    );
+
+    assert.deepEqual(Object.values(params.additionalContext), [
+      { kind: 'untrusted', value: 'accepted report' },
+    ]);
+
+    assert.ok(!JSON.stringify(params.input).includes('accepted report'));
     assert.equal(await session.steerReport!('refused'), 'unread');
     const internalError = session.steerReport!('deferred report');
 
@@ -29,6 +39,13 @@ test('a refused Codex report is unread and an ambiguous reply stays unconfirmed'
     );
 
     assert.equal(await internalError, 'unconfirmed');
+
+    assert.ok(
+      events.some(
+        (event) =>
+          event.type === 'notice' && event.text.includes('Internal error'),
+      ),
+    );
 
     assert.equal(
       await session.steerReport!('exit without steer reply'),

@@ -1,9 +1,25 @@
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { errorMessage } from '../../errors.js';
 import type { SkillCall, TurnResult } from '../types.js';
 
 type Content = SDKUserMessage['message']['content'];
+
+export function userMessage(
+  session: string,
+  content: Content,
+  composed: boolean,
+) {
+  return {
+    type: 'user' as const,
+    uuid: randomUUID(),
+    session_id: session,
+    message: { role: 'user' as const, content },
+    parent_tool_use_id: null,
+    ...(composed && { client_composed: true as const }),
+  };
+}
 
 // `@anthropic-ai/sdk`, which names this type, isn't a direct dependency
 type ImageBlock = Extract<Exclude<Content, string>[number], { type: 'image' }>;

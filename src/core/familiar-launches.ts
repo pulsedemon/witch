@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
+import { joinStops } from '../agents/shutdown.js';
 import { errorMessage } from '../errors.js';
 import { within } from '../paths.js';
 import {
@@ -232,13 +233,21 @@ export class FamiliarLaunches {
   }
 
   async close(deadline: number): Promise<void> {
-    const runs = [...this.runs.values()];
+    const runs = [...this.runs];
 
-    for (const run of runs) run.cancelReport.abort();
+    for (const [, run] of runs) run.cancelReport.abort();
 
-    await Promise.all(
-      runs.map(async (run) => {
-        await run.stop(deadline);
+    await joinStops(
+      runs.map(async ([id, run]) => {
+        try {
+          await run.stop(deadline);
+        } catch (error) {
+          throw new Error(
+            `Could not stop workspace familiar ${id}: ${errorMessage(error)}`,
+            { cause: error },
+          );
+        }
+
         await run.done;
       }),
     );

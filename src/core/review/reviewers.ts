@@ -47,7 +47,7 @@ export class Reviewers {
   /** reviewer names awaiting or holding a registration, with the run that registered. */
   private readonly expected = new Map<
     string,
-    { run?: string; retired?: true }
+    { run?: string; retired?: true; stop?: () => void }
   >();
   private readonly runs = new Map<
     string,
@@ -129,7 +129,10 @@ export class Reviewers {
   /** only newly retained registrations belong to the active review, including terminal reviewers awaiting exit. */
   retain(conversation: string): boolean {
     for (const expected of this.expected.values())
-      if (!expected.run) expected.retired = true;
+      if (!expected.run && !expected.retired) {
+        expected.retired = true;
+        expected.stop?.();
+      }
 
     let admitted = false;
 
@@ -208,7 +211,7 @@ export class Reviewers {
     };
 
     const exits = reviewers.map(
-      ({ command }, index) =>
+      ({ command, name }, index) =>
         new Promise<number | null>((resolve) => {
           const child = spawn('/bin/sh', ['-c', command], {
             cwd,
@@ -216,9 +219,25 @@ export class Reviewers {
             stdio: ['ignore', 'ignore', 'pipe'],
           });
 
-          if (child.pid) {
-            live.add(child.pid);
-            this.track?.(child.pid);
+          let retiring: Promise<void> | undefined;
+          const group = child.pid;
+
+          if (group) {
+            live.add(group);
+            const expected = this.expected.get(name)!;
+
+            expected.stop = () => {
+              retiring = stopGroups(live, stopDeadline(), [group]).catch(
+                (error: unknown) => {
+                  failures.set(index, error);
+                  resolve(null);
+                },
+              );
+            };
+
+            if (expected.retired) expected.stop();
+
+            this.track?.(group);
           }
 
           child.stderr.setEncoding('utf8');
@@ -238,8 +257,11 @@ export class Reviewers {
 
           child.once('exit', (code, ended) => {
             killed[index] = ended;
+
             // a failure here would mark the reviewers still running as failed, so the run throws it once all have exited
-            void cleanUp(child.pid!, index).then(() => resolve(code));
+            void (retiring ?? cleanUp(child.pid!, index)).then(() =>
+              resolve(code),
+            );
           });
         }),
     );
@@ -355,20 +377,26 @@ function signalLive(
 }
 
 /** stops the groups the way `terminateChild` stops a native child, rejecting when one outlives the deadline. */
-async function stopGroups(live: Set<number>, deadline: number) {
-  for (const group of live) signalLive(live, group, 'SIGTERM');
+async function stopGroups(
+  live: Set<number>,
+  deadline: number,
+  groups: Iterable<number> = live,
+) {
+  for (const group of groups)
+    if (live.has(group)) signalLive(live, group, 'SIGTERM');
 
   try {
-    await beforeDeadline(gone(live, live, deadline), graceDeadline(deadline));
+    await beforeDeadline(gone(live, groups, deadline), graceDeadline(deadline));
 
     return;
   } catch (error) {
     if (!(error instanceof NativeStopTimeout)) throw error;
   }
 
-  for (const group of live) signalLive(live, group, 'SIGKILL');
+  for (const group of groups)
+    if (live.has(group)) signalLive(live, group, 'SIGKILL');
 
-  await beforeDeadline(gone(live, live, deadline), deadline);
+  await beforeDeadline(gone(live, groups, deadline), deadline);
 }
 
 /** resolves once none of `groups` is left in `live` or an abort's stop takes over the wait, rejecting when one still has a member at the deadline. */

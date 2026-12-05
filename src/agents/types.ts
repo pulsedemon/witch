@@ -388,7 +388,9 @@ export type TurnPurpose =
 export interface SendOptions {
   skill?: SkillCall;
   context?: string;
-  familiarReports?: readonly string[];
+  /** read once after native setup. false cancels dispatch when a stop or an empty report-only batch overtakes it. */
+  familiarReports?:
+    readonly string[] | (() => Promise<readonly string[] | false>);
   purpose?: TurnPurpose;
   answer?: AnswerInput;
   images?: readonly string[];

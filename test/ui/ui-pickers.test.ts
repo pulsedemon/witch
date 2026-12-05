@@ -1294,6 +1294,55 @@ test('a typed cross-runtime model choice reaches the coordinator during a file r
   }
 });
 
+test('Escape releases review and navigation holds before a pending model refresh finishes', async () => {
+  const { app, calls, coordinator } = fake({});
+  const review = Promise.withResolvers<boolean>();
+  const refresh = Promise.withResolvers<boolean>();
+  const begun = Promise.withResolvers<void>();
+
+  Object.assign(coordinator, {
+    review() {
+      coordinator.publish({ phase: 'running' });
+
+      return review.promise;
+    },
+    refreshModels() {
+      begun.resolve();
+
+      return refresh.promise;
+    },
+  });
+
+  const ui = show(createElement(App, { coordinator: app, onExit() {} }));
+
+  try {
+    await submitCommand(ui, '/review main.ts');
+
+    await until(
+      'review running',
+      () => coordinator.snapshot.phase === 'running',
+    );
+
+    await submitCommand(ui, '/model');
+    await within(begun.promise, 3000, 'model refresh');
+    ui.stdin.write('\u001b');
+
+    await until(
+      'both delivery holds released',
+      () => !coordinator.snapshot.commandsPending,
+    );
+
+    assert.ok(calls.some(([kind]) => kind === 'interrupt'));
+    refresh.resolve(true);
+    await delay(60);
+    assert.doesNotMatch(ui.text(), /Models ·/);
+  } finally {
+    refresh.resolve(false);
+    review.resolve(false);
+    ui.unmount();
+  }
+});
+
 test('/jobs can stop a worker before the current model command finishes', async () => {
   const { app, coordinator } = fake({});
   const entered = Promise.withResolvers<void>();

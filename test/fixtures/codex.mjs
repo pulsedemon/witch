@@ -1411,7 +1411,11 @@ for await (const line of lines) {
 
   if (request.method === 'turn/steer') {
     const { expectedTurnId, input } = request.params;
-    const text = input[0].text;
+    const fragments = Object.values(request.params.additionalContext ?? {});
+
+    const text = fragments.length
+      ? fragments.map(({ value }) => value).join('')
+      : input[0].text;
 
     if (familiar === 'question-during') {
       record('question-answer.json', request);

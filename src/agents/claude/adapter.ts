@@ -1,10 +1,14 @@
+import {
+  familiarReportPrompt,
+  pendingReportReceipt,
+} from '../familiar-report.js';
 import { AnswerTurn } from '../answer-turn.js';
 import { AnswerUsage } from './answer-usage.js';
 import { ClaudeRequests } from './permissions.js';
 import { ClaudeMcp } from './mcp.js';
 import { ClaudeProjection } from './projection.js';
 import { RunInputs } from './run-inputs.js';
-import { content, readImages } from './content.js';
+import { content, readImages, userMessage } from './content.js';
 import { spawn } from 'node:child_process';
 import { nativeLaunch } from '../native-launch.js';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -474,11 +478,8 @@ class ClaudeSession implements AgentSession {
 
   async send(prompt: string, options: SendOptions = {}): Promise<TurnResult> {
     const { skill, context, purpose = 'user', answer, images = [] } = options;
-    const reports = options.familiarReports;
-
-    const unread = reports?.length
-      ? { familiarReportDelivery: 'unread' as const }
-      : {};
+    const pendingReports = options.familiarReports;
+    const unread = pendingReportReceipt(pendingReports);
 
     if (purpose === 'peer-answer' && !this.options.answer) {
       const result = await this.answers.run(
@@ -500,25 +501,35 @@ class ClaudeSession implements AgentSession {
     turn.initialReportDelivery = unread.familiarReportDelivery;
     this.backgroundEligible = purpose === 'user';
     const stopped = this.process?.killed || this.child?.exited;
+    let reports: readonly string[] | false | undefined;
 
-    if (this.options.automaticCompaction && !stopped) {
-      try {
+    try {
+      if (this.options.automaticCompaction && !stopped)
         await this.context.configure();
-      } catch (error) {
-        this.finish(turn, {
-          status: 'failed',
-          text: '',
-          error: errorMessage(error),
-        });
 
-        return { ...(await turn.finished.promise), inputUnsent: true };
-      }
+      reports =
+        typeof pendingReports === 'function'
+          ? await pendingReports()
+          : pendingReports;
+    } catch (error) {
+      this.finish(turn, {
+        status: 'failed',
+        text: '',
+        error: errorMessage(error),
+      });
 
-      if (turn.interrupted || this.turn !== turn || this.closed) {
-        this.finish(turn, { status: 'interrupted', text: '' });
+      return { ...(await turn.finished.promise), inputUnsent: true };
+    }
 
-        return { ...(await turn.finished.promise), inputUnsent: true };
-      }
+    if (
+      reports === false ||
+      turn.interrupted ||
+      this.turn !== turn ||
+      this.closed
+    ) {
+      this.finish(turn, { status: 'interrupted', text: '' });
+
+      return { ...(await turn.finished.promise), inputUnsent: true };
     }
 
     const records = this.takeUnreadContext();
@@ -534,9 +545,7 @@ class ClaudeSession implements AgentSession {
     );
 
     turn.initialInput = uuid;
-
-    if (reports?.length) turn.initialReportDelivery = 'unconfirmed';
-
+    turn.initialReportDelivery = reports?.length ? 'unconfirmed' : undefined;
     turn.idle = false;
     turn.started.resolve(true);
     turn.inputs.set(uuid, { pending: true });
@@ -616,7 +625,11 @@ class ClaudeSession implements AgentSession {
     return this.runInputs.reports.send(
       this.sessionLifecycle && this.messageLifecycle ? this.turn : undefined,
       !this.closed && !this.compacting,
-      () => this.push(text, true),
+      () =>
+        this.push(
+          content([], familiarReportPrompt, [], undefined, [text]),
+          true,
+        ),
     );
   }
 
@@ -978,18 +991,10 @@ class ClaudeSession implements AgentSession {
     content: SDKUserMessage['message']['content'],
     composed = false,
   ): string {
-    const uuid = randomUUID();
+    const input = userMessage(this.info.id, content, composed);
+    this.input.push(input);
 
-    this.input.push({
-      type: 'user',
-      uuid,
-      session_id: this.info.id,
-      message: { role: 'user', content },
-      parent_tool_use_id: null,
-      ...(composed ? { client_composed: true as const } : {}),
-    });
-
-    return uuid;
+    return input.uuid;
   }
 
   private async read(): Promise<void> {

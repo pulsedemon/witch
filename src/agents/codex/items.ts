@@ -23,6 +23,13 @@ export function fileDiffs(changes: z.infer<typeof fileChanges>): FileDiff[] {
   );
 }
 
+export const messageQuestions = z.array(
+  z.object({
+    title: z.string(),
+    options: z.array(z.string()).nullish(),
+  }),
+);
+
 const changedFiles = z.array(z.object({ path: z.string() })).catch([]);
 
 export const fileChanges = z.array(

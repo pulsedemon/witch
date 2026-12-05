@@ -79,8 +79,32 @@ function fixture(
       permissionMode: 'default',
     },
     usage: {},
-    send: (prompt: string, options?: SendOptions) => {
-      inputs.push({ prompt, options });
+    send: async (
+      prompt: string,
+      options?: SendOptions,
+    ): Promise<TurnResult> => {
+      const pending = options?.familiarReports;
+
+      const familiarReports =
+        typeof pending === 'function' ? await pending() : pending;
+
+      if (familiarReports === false)
+        return {
+          status: 'interrupted',
+          text: '',
+          inputUnsent: true,
+          familiarReportDelivery: 'unread',
+        };
+
+      inputs.push({
+        prompt,
+        options: {
+          ...options,
+          familiarReports: familiarReports?.length
+            ? familiarReports
+            : undefined,
+        },
+      });
 
       return respond();
     },
@@ -490,11 +514,40 @@ test('a report arriving during verification gets checked and delivered in the ne
   assert.deepEqual(checks, ['first', 'second']);
 
   assert.deepEqual(
-    f.inputs.flatMap(({ options }) => options?.familiarReports ?? []),
+    f.inputs.map(({ options }) => options?.familiarReports).filter(Boolean),
     [
-      `File review from first:\n${report}`,
-      `File review from second:\n${report}`,
+      [`File review from first:\n${report}`],
+      [`File review from second:\n${report}`],
     ],
+  );
+});
+
+test('a later review changing an earlier target drops only the stale report', async () => {
+  const f = fixture(async () => completed);
+  let changed = false;
+  f.delivery.automaticHeld = true;
+
+  await f.report(
+    async () => async () => (changed ? 'has a replaced target' : undefined),
+    'first',
+  );
+
+  await f.report(async () => {
+    changed = true;
+
+    return undefined;
+  }, 'second');
+
+  await f.delivery.send('Read current reports.');
+
+  assert.deepEqual(f.inputs.at(-1)?.options?.familiarReports, [
+    `File review from second:\n${report}`,
+  ]);
+
+  assert.ok(
+    f.notices.includes(
+      'Review stopped: first has a replaced target · report first.md',
+    ),
   );
 });
 

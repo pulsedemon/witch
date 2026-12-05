@@ -263,47 +263,68 @@ export class TurnRunner {
   ): Promise<FamiliarReport[]> {
     const checked = new Map<
       RetainedReview['checkTargets'],
-      string | undefined
+      Awaited<ReturnType<RetainedReview['checkTargets']>>
     >();
 
-    const fresh: FamiliarReport[] = [];
-
-    for (const report of reports) {
-      const review = report.review;
-
-      if (review && !signal.aborted) {
-        if (!checked.has(review.checkTargets))
-          checked.set(review.checkTargets, await review.checkTargets(signal));
-
-        const problem = checked.get(review.checkTargets);
-
-        if (problem) {
-          this.reportNotice(
-            inbox,
-            `Review stopped: ${report.name} ${problem} · report ${review.reportFile}`,
-          );
-
-          continue;
-        }
-      }
-
-      fresh.push(report);
+    for (const { review } of reports) {
+      if (review && !checked.has(review.checkTargets) && !signal.aborted)
+        checked.set(review.checkTargets, await review.checkTargets(signal));
     }
 
-    return fresh;
+    for (const [check, verdict] of checked) {
+      if (typeof verdict === 'function' && !signal.aborted)
+        checked.set(check, await verdict());
+    }
+
+    return reports.filter(({ name, review }) => {
+      if (!review) return true;
+
+      const problem = checked.get(review.checkTargets);
+
+      if (typeof problem !== 'string') return true;
+
+      this.reportNotice(
+        inbox,
+        `Review stopped: ${name} ${problem} · report ${review.reportFile}`,
+      );
+
+      return false;
+    });
   }
 
-  private async prepareFamiliarReports(
+  private reserveFamiliarReports(
     inbox: ReportInbox,
     signal: AbortSignal,
-  ): Promise<number> {
-    // arrivals during verification stay behind the batch this send checked.
-    const candidates = [...inbox.pending];
-    const fresh = await this.freshReports(inbox, candidates, signal);
-    inbox.pending.splice(0, candidates.length, ...fresh);
-    this.releaseReportInbox(inbox);
+    blocked: () => boolean,
+    reportsOnly: boolean,
+  ) {
+    inbox.inFlight++;
+    let batch = inbox.pending.splice(0);
+    let prepared = false;
 
-    return fresh.length;
+    return {
+      prepare: async (): Promise<readonly string[] | false> => {
+        if (signal.aborted || blocked()) return false;
+
+        batch = await this.freshReports(inbox, batch, signal);
+
+        if (signal.aborted || blocked() || (reportsOnly && !batch.length))
+          return false;
+
+        prepared = true;
+
+        return batch.map(({ text }) => text);
+      },
+      settle: (result: TurnResult) => {
+        try {
+          if (!prepared) inbox.pending.unshift(...batch);
+          else if (batch.length)
+            this.settleFamiliarReports(inbox, batch, result);
+        } finally {
+          this.endReport(inbox);
+        }
+      },
+    };
   }
 
   private settleFamiliarReports(
@@ -733,8 +754,7 @@ export class TurnRunner {
       let steering: Promise<void> | undefined;
       let generation = this.link.generation;
       let sentContext: readonly string[] | undefined;
-      let sentReports: FamiliarReport[] | undefined;
-      let inbox: ReportInbox | undefined;
+      let reports: ReturnType<TurnRunner['reserveFamiliarReports']> | undefined;
 
       try {
         const ran =
@@ -749,29 +769,23 @@ export class TurnRunner {
           const held = () =>
             queued && command === undefined && this.host.deliveryHeld();
 
-          inbox = this.familiarReports.get(conversation.id);
+          const inbox = this.familiarReports.get(conversation.id);
           const checking = this.reportSignal;
 
-          const checked =
+          const eligible =
             kind === 'turn' &&
             silent !== 'correction' &&
-            inbox?.pending.length &&
-            !checking.aborted &&
-            !over() &&
-            !held()
-              ? await this.prepareFamiliarReports(inbox, checking)
-              : undefined;
+            !!inbox?.pending.length &&
+            !checking.aborted;
 
-          const ready = checking.aborted ? 0 : (checked ?? 0);
-
-          if (silent === 'reports' && !ready)
+          if (silent === 'reports' && !eligible)
             return { status: 'interrupted', text: '', inputUnsent: true };
 
           if (over() || held())
             result = {
               status: 'interrupted',
               text: '',
-              ...((review || held() || checked !== undefined) && {
+              ...((review || held() || eligible) && {
                 inputUnsent: true,
               }),
             };
@@ -795,17 +809,18 @@ export class TurnRunner {
               (policy) => watch?.delivered(policy),
             );
 
-            if (ready && inbox) {
-              inbox.inFlight++;
-              sentReports = inbox.pending.splice(0, ready);
-            }
+            if (eligible && inbox)
+              reports = this.reserveFamiliarReports(
+                inbox,
+                checking,
+                () => over() || held(),
+                silent === 'reports',
+              );
 
             const sending = session.send(input.prompt, {
               skill: skillCall(prompt, this.host.snapshot().skills),
               context: input.context,
-              ...(sentReports && {
-                familiarReports: sentReports.map(({ text }) => text),
-              }),
+              ...(reports && { familiarReports: reports.prepare }),
               purpose: purposes[kind],
               answer: batch && {
                 outputSchema: peerAnswerOutputSchema,
@@ -840,14 +855,7 @@ export class TurnRunner {
         result = { status: 'failed', text: '', error: errorMessage(error) };
       }
 
-      if (sentReports && inbox) {
-        try {
-          this.settleFamiliarReports(inbox, sentReports, result);
-        } finally {
-          this.endReport(inbox);
-        }
-      }
-
+      reports?.settle(result);
       // first, so the prompts the turn left unread go ahead of those a refused steer gives back
       await steering;
       await settleSteers(steerable);

@@ -13,7 +13,7 @@ import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import type { AgentRegistration } from '../agents/registry.js';
 import { aborted, errorMessage, failureOf } from '../errors.js';
-import { NativeStop, stopDeadline } from '../agents/shutdown.js';
+import { joinStops, NativeStop, stopDeadline } from '../agents/shutdown.js';
 import type { AgentStopOptions, UserResponse } from '../agents/types.js';
 import { noticeText, type Memory, type MemoryScope } from '../memory/memory.js';
 import { indexNote } from '../memory/names.js';
@@ -759,6 +759,7 @@ export class Coordinator {
       if (
         this.link.onlyOwnedFamiliarsWorking() &&
         (this.fileReviews.preserve() ||
+          this.fileReviews.active ||
           this.delivery.pausedReport ||
           this.familiarLaunches?.running)
       )
@@ -1092,17 +1093,21 @@ export class Coordinator {
 
     try {
       try {
-        await Promise.all([
+        const stops = [
           interrupting,
           quiescing,
           this.fileReviews.close(new NativeStop(stop)),
           this.familiarLaunches?.close(stop.deadline),
-        ]);
+        ];
+
+        // a failed interrupt can leave the source turn waiting for its session to close.
+        const disconnectOnFailure = Promise.all(stops).catch(async () => {
+          if (!reserved) await this.link.disconnect({ stop }).catch(() => {});
+        });
+
+        await joinStops([...stops, disconnectOnFailure]);
       } catch (error) {
         failure = error;
-
-        // Codex's close() interrupts again and would rethrow, so the session ends here
-        if (!reserved) await this.link.disconnect({ stop }).catch(() => {});
       }
 
       await this.task?.catch(() => {});

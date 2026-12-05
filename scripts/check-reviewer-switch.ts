@@ -103,7 +103,24 @@ for (const { adapter, executable } of agents) {
     const steerReport = session.steerReport?.bind(session);
 
     session.send = async (prompt, options) => {
-      const result = await send(prompt, options);
+      const pending = options?.familiarReports;
+      let reports = typeof pending === 'function' ? undefined : pending;
+
+      const result = await send(
+        prompt,
+        typeof pending === 'function'
+          ? {
+              ...options,
+              familiarReports: async () => {
+                const batch = await pending();
+
+                if (batch) reports = batch;
+
+                return batch;
+              },
+            }
+          : options,
+      );
 
       if (result.status === 'completed' && options?.context)
         received.push({ session, text: options.context });
@@ -112,8 +129,7 @@ for (const { adapter, executable } of agents) {
         result.familiarReportDelivery === 'consumed' ||
         (!result.familiarReportDelivery && result.status === 'completed')
       )
-        for (const text of options?.familiarReports ?? [])
-          received.push({ session, text });
+        for (const text of reports ?? []) received.push({ session, text });
 
       return result;
     };

@@ -241,6 +241,100 @@ test('launch requires protocol version 2, a current user turn and an affirmative
   assert.deepEqual(await f.started(), []);
 });
 
+test('unanswered workspace launches wait in the mailbox while peer reads continue', async (t) => {
+  const f = await fixture(t);
+  const { sending, turn } = await f.userTurn();
+  const first = f.request(turn, 'First launch.');
+  const approval = await f.approval();
+  const second = f.request(turn, 'Second launch.');
+
+  await until(
+    'both requests posted',
+    async () =>
+      (await readdir(join(f.bound.directory, 'inbox'))).filter((name) =>
+        name.endsWith('.json'),
+      ).length >= 2,
+  );
+
+  const peers = await callControl(
+    f.bound,
+    { kind: 'peers' },
+    undefined,
+    undefined,
+    true,
+  );
+
+  assert.equal(peers.kind, 'peers');
+
+  assert.deepEqual(
+    f.coordinator.snapshot.requests.map((r) => r.id),
+    [approval.id],
+  );
+
+  await f.coordinator.respond(approval.id, { decision: 'decline' });
+  assert.equal((await first).kind, 'error');
+  const next = await f.approval();
+  assert.notEqual(next.id, approval.id);
+  await f.coordinator.respond(next.id, { decision: 'decline' });
+  assert.equal((await second).kind, 'error');
+  f.a.gate!.open();
+  await sending;
+});
+
+test('a pending runtime choice withdraws an unanswered launch approval', async (t) => {
+  const f = await fixture(t);
+  const { sending, turn } = await f.userTurn();
+  const launching = f.request(turn, 'Read the fixture.');
+  const approval = await f.approval();
+  const switching = f.coordinator.selectModel({ agent: 'b', id: 'b-model' });
+
+  try {
+    const refusal = await within(launching, 3000, 'launch revoked');
+    assert.equal(refusal.kind, 'error');
+    assert.match(refusal.message, /no longer belongs/);
+    await f.coordinator.respond(approval.id, { decision: 'accept' });
+    assert.deepEqual(await f.started(), []);
+  } finally {
+    f.a.gate!.open();
+    await Promise.all([sending, switching]);
+  }
+});
+
+test('a running native task holds a model switch even with an admitted workspace worker', async (t) => {
+  const f = await fixture(t);
+  const { sending, turn } = await f.userTurn();
+  await f.launch(turn, 'Read the fixture.');
+  const [pid] = (await f.started()).map(Number);
+  const source = f.a.sessions[0]!;
+  let active = true;
+
+  Object.defineProperty(source.session, 'backgroundActive', {
+    get: () => active,
+  });
+
+  const switching = f.coordinator.selectModel({ agent: 'b', id: 'b-model' });
+
+  try {
+    await until('model pending', () => !!f.coordinator.snapshot.pendingModel);
+    f.a.gate!.open();
+    await sending;
+    assert.equal(source.session.closed, false);
+    assert.equal(f.b.sessions.length, 0);
+    active = false;
+    source.options.onEvent({ type: 'running', running: false });
+    await within(switching, 3000, 'handoff after native work');
+    assert.equal(f.coordinator.snapshot.conversation?.agent, 'b');
+    assert.ok(await identifyProcess(pid!));
+    await f.coordinator.newConversation();
+    assert.equal(await identifyProcess(pid!), undefined);
+  } finally {
+    active = false;
+    f.a.gate!.open();
+    source.options.onEvent({ type: 'running', running: false });
+    await Promise.allSettled([sending, switching]);
+  }
+});
+
 test('an unanswered approval expires and a late acceptance starts no worker', async (t) => {
   const f = await fixture(t);
   const { sending, turn } = await f.userTurn();
@@ -713,6 +807,48 @@ test('automatic report turns refuse new launches and drain a second completion',
       ).length,
       1,
     );
+});
+
+test('restart waits for every worker and reports each stop failure alongside an interrupt failure', async (t) => {
+  const f = await fixture(t);
+  const { sending, turn } = await f.userTurn();
+  const first = await f.launch(turn, 'First worker.');
+  const second = await f.launch(turn, 'Second worker.');
+
+  const workers = await Promise.all(
+    (await f.started()).map((pid) => identifyProcess(Number(pid))),
+  );
+
+  const stop = shutdown.terminateChild;
+
+  vi.spyOn(shutdown, 'terminateChild').mockImplementation(async (...args) => {
+    await stop(...args);
+
+    throw new Error('Fixture stop diagnostic.');
+  });
+
+  f.a.failInterrupt = true;
+
+  await assert.rejects(
+    f.coordinator.close({ restart: true }),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /Interrupt failed/);
+
+      assert.ok(
+        error.message.includes(first) && error.message.includes(second),
+      );
+
+      return true;
+    },
+  );
+
+  await sending;
+
+  for (const worker of workers) {
+    assert.ok(worker);
+    assert.equal(await runs(worker), false);
+  }
 });
 
 test('jobs stop a granted worker after switching and conversation close reaps the remaining worker', async (t) => {
