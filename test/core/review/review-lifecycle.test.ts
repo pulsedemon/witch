@@ -145,7 +145,14 @@ test.for([
 
     if (delivery === 'live steer') h.codex.gate = gate;
 
-    const reviewing = h.coordinator.review('plan.md');
+    const replace = delivery === 'replaced target';
+
+    if (replace) await writeFile(join(h.cwd, 'second.md'), 'Second target.\n');
+
+    const reviewing = h.coordinator.review(
+      replace ? 'plan.md second.md' : 'plan.md',
+    );
+
     let switching: Promise<void> | undefined;
 
     try {
@@ -182,7 +189,7 @@ test.for([
         );
       }
 
-      if (delivery === 'replaced target') {
+      if (replace) {
         const plan = join(h.cwd, 'plan.md');
         const replacement = join(h.cwd, 'plan.next');
 
@@ -195,13 +202,15 @@ test.for([
           openReviewFile: typeof openReviewFile;
         }>('../../../src/core/review/review-files.js');
 
-        // the replace lands after Witch opens the target and before it reads the bytes.
-        vi.mocked(openReviewFile).mockImplementationOnce(async (...args) => {
-          const opened = await open(...args);
-          await rename(replacement, plan);
+        vi.mocked(openReviewFile)
+          .mockImplementationOnce(open)
+          .mockImplementationOnce(async (...args) => {
+            assert.equal(args[0], join(h.cwd, 'second.md'));
+            const opened = await open(...args);
+            await rename(replacement, plan);
 
-          return opened;
-        });
+            return opened;
+          });
       } else await h.setLines({ 4: 'LINE 4' });
 
       releaseReport();

@@ -754,6 +754,7 @@ export class TurnRunner {
 
           const checked =
             kind === 'turn' &&
+            silent !== 'correction' &&
             inbox?.pending.length &&
             !checking.aborted &&
             !over() &&

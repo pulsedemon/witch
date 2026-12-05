@@ -281,6 +281,7 @@ function retainedTargetCheck(
       await verifyReviewDirectories(directory, checkout);
       const buffer = Buffer.allocUnsafe(64 * 1024);
       const changed = 'has a report from before the targets changed';
+      const verified = [];
 
       for (const target of targets) {
         signal.throwIfAborted();
@@ -317,25 +318,26 @@ function retainedTargetCheck(
 
           if (remaining || hash.digest('hex') !== target.digest) return changed;
 
-          // an editor's atomic replace during the read leaves this descriptor on the old file.
-          const { file: named } = await openReviewFile(
-            target.path,
-            [checkout.path],
-            control,
-          );
+          verified.push({ path: target.path, before });
+        } finally {
+          await file.close();
+        }
+      }
 
-          try {
-            const after = await named.stat({ bigint: true });
+      // a target can be replaced while a later file is being hashed.
+      for (const { path, before } of verified) {
+        signal.throwIfAborted();
+        const { file } = await openReviewFile(path, [checkout.path], control);
 
-            if (
-              after.dev !== before.dev ||
-              after.ino !== before.ino ||
-              after.ctimeNs !== before.ctimeNs
-            )
-              return changed;
-          } finally {
-            await named.close();
-          }
+        try {
+          const after = await file.stat({ bigint: true });
+
+          if (
+            after.dev !== before.dev ||
+            after.ino !== before.ino ||
+            after.ctimeNs !== before.ctimeNs
+          )
+            return changed;
         } finally {
           await file.close();
         }

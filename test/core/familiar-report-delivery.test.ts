@@ -583,14 +583,36 @@ test.for(['send', 'clear', 'reopen'] as const)(
         await h.coordinator.newConversation();
         await h.coordinator.send('Work in the other conversation.');
         await h.coordinator.selectConversation(id);
-        await h.coordinator.review('plan.md');
+        const release = h.coordinator.holdPromptDelivery();
+        const nextRound = h.rounds.length + 1;
 
-        assert.ok(
-          h.codex.inputs.every(({ familiarReports }) => !familiarReports),
+        h.state.outcome = (round) =>
+          round === nextRound
+            ? { findings: [{ line: 2, blocking: false }] }
+            : { findings: [] };
+
+        h.state.during = async () => {
+          h.state.during = undefined;
+          await h.coordinator.send('Next user prompt.');
+        };
+
+        try {
+          await h.coordinator.review('plan.md');
+          assert.deepEqual(h.coordinator.snapshot.queue, ['Next user prompt.']);
+
+          assert.ok(
+            h.codex.inputs.every(({ familiarReports }) => !familiarReports),
+          );
+        } finally {
+          release();
+        }
+
+        await until(
+          'queued user prompt delivered',
+          () => h.codex.inputs.at(-1)?.prompt === 'Next user prompt.',
         );
-      }
+      } else await h.coordinator.send('Next user prompt.');
 
-      await h.coordinator.send('Next user prompt.');
       const expected = `File review from ${reviewer.name}:\n${originalReport}`;
 
       assert.deepEqual(
