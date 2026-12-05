@@ -19,8 +19,8 @@ import { mapper, present } from '../persistence/directories.js';
 import type { Ledger } from '../persistence/directories.js';
 
 interface CapturedNotes {
-  tree: string;
-  previous: string;
+  readonly tree: string;
+  readonly previous: string;
 }
 
 export interface MemoryConflict {
@@ -329,8 +329,23 @@ export class Workspace {
     );
   }
 
-  /** restores the worktree of a branch that exists, never creating the branch. */
+  /** a crashed publication can leave its private checkout registered. */
+  private async removeReplay(): Promise<void> {
+    const directory = join(dirname(this.root), 'refusal-replay');
+
+    if (await present(directory))
+      await this.memory.git(this.memory.root, [
+        'worktree',
+        'remove',
+        '--force',
+        directory,
+      ]);
+  }
+
+  /** restores the worktree of an existing branch. */
   async repairWorktree(): Promise<void> {
+    await this.removeReplay();
+
     if (await this.branchExists()) await this.ensureWorktree();
   }
 
@@ -448,9 +463,7 @@ export class Workspace {
           'Resolve conflicting memory before running another task',
         );
 
-      // memory admission is the first point at which the settled snapshot can be replaced in the live checkout
-      await this.git(['reset', '--keep', main]);
-      await this.git(['update-ref', '-d', this.refusalRef]);
+      await this.alignSettledRefusal();
 
       return this.begin(scope, ledger, former);
     }
@@ -822,14 +835,34 @@ export class Workspace {
     return ref.code === 0 ? ref.stdout.toString().trim() : undefined;
   }
 
+  /** synchronize a settled refusal only when no later edits are pending. callers own writer admission. */
+  async alignSettledRefusal(): Promise<boolean> {
+    const base = await this.refusalBase();
+
+    if (!base) return false;
+
+    const { head, dirty } = await this.status();
+
+    if (base !== head || dirty) return false;
+
+    await this.git(['reset', '--keep', main]);
+    await this.git(['update-ref', '-d', this.refusalRef, base]);
+
+    return true;
+  }
+
   /** publish a fixed snapshot without rebasing or resetting files a later native run may already be editing. */
-  async publishRefusal(
+  async publishRefusal(base: string): Promise<'published' | MemoryConflict> {
+    return (await this.settleRefusal(base)) ?? 'published';
+  }
+
+  private async settleRefusal(
     base: string,
     decision?: 'keep' | 'discard',
-  ): Promise<'published' | MemoryConflict> {
+  ): Promise<MemoryConflict | undefined> {
     const head = await this.revision();
 
-    if (head === base) return 'published';
+    if (head === base) return;
 
     for (let attempt = 0; attempt < 50; attempt++) {
       const latest = await this.latest();
@@ -856,10 +889,12 @@ export class Workspace {
         },
       );
 
-      if (result.code === 0) return 'published';
+      if (result.code === 0) return;
 
       if ((await this.latest()) === latest)
-        throw new Error(result.stderr.trim());
+        throw new Error(
+          result.stderr.trim() || 'Could not settle the refusal snapshot',
+        );
     }
 
     throw new Error('Memory publishing kept losing to other conversations');
@@ -871,17 +906,17 @@ export class Workspace {
     latest: string,
     decision?: 'keep',
   ): Promise<string | MemoryConflict> {
-    const directory = join(this.memory.root, `refusal-${randomUUID()}`);
+    if (decision === 'keep') return this.keptCommit(latest, base);
+
+    const directory = join(dirname(this.root), 'refusal-replay');
+    await this.removeReplay();
     const copy = new Workspace(this.memory, directory, this.id);
     await this.git(['worktree', 'add', '--detach', '--quiet', directory, head]);
 
     try {
-      if (decision === 'keep') await copy.keepChanges(latest, base);
-      else {
-        const conflict = await copy.rebase(latest, base);
+      const conflict = await copy.rebase(latest, base);
 
-        if (conflict) return conflict;
-      }
+      if (conflict) return conflict;
 
       return await copy.revision();
     } finally {
@@ -918,8 +953,10 @@ export class Workspace {
     }
   }
 
-  async publish(): Promise<'published' | MemoryConflict> {
-    const base = await this.refusalBase();
+  async publish(
+    knownBase?: string | null,
+  ): Promise<'published' | MemoryConflict> {
+    const base = knownBase === undefined ? await this.refusalBase() : knownBase;
 
     if (base) return this.publishRefusal(base);
 
@@ -965,7 +1002,7 @@ export class Workspace {
 
   /** once staged, later worktree writes cannot change the tree git writes from this index. */
   async capture(ownsWrites = () => true): Promise<CapturedNotes | undefined> {
-    if (!(await this.isDirty())) return;
+    if (!ownsWrites() || !(await this.isDirty())) return;
 
     const files = await this.git(['ls-files', '--cached', '--others', '-z']);
 
@@ -1164,18 +1201,19 @@ export class Workspace {
     const refusal = await this.refusalBase();
 
     if (refusal) {
-      await this.publishRefusal(refusal, 'keep');
+      await this.settleRefusal(refusal, 'keep');
 
       return;
     }
 
-    await this.keepChanges(await this.latest());
+    const commit = await this.keptCommit(await this.latest());
+    await this.git(['reset', '--hard', '--quiet', commit]);
   }
 
-  private async keepChanges(
+  private async keptCommit(
     latest: string,
     capturedBase?: string,
-  ): Promise<void> {
+  ): Promise<string> {
     const { tree, paths, relocated } = await this.mergeTree(
       '-X',
       'ours',
@@ -1199,7 +1237,6 @@ export class Workspace {
     );
 
     const env = { GIT_INDEX_FILE: index };
-    let commit: string;
 
     try {
       await this.git(['read-tree', tree], { env });
@@ -1237,7 +1274,7 @@ export class Workspace {
         '--',
       ]);
 
-      commit = (
+      return (
         await this.git(['commit-tree', written, '-p', latest, '-F', '-'], {
           input: messages,
         })
@@ -1245,15 +1282,13 @@ export class Workspace {
     } finally {
       await rm(index, { force: true });
     }
-
-    await this.git(['reset', '--hard', '--quiet', commit]);
   }
 
   async discardMine(): Promise<void> {
     const base = await this.refusalBase();
 
     if (base) {
-      await this.publishRefusal(base, 'discard');
+      await this.settleRefusal(base, 'discard');
 
       return;
     }

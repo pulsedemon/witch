@@ -18,9 +18,7 @@ export async function settleMemory(
 
     if ((base || !dirty) && status.ahead !== 0 && publish())
       try {
-        const result = base
-          ? await workspace.publishRefusal(base)
-          : await workspace.publish();
+        const result = await workspace.publish(base ?? null);
 
         if (base) dirty = await workspace.isDirty();
 

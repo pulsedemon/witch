@@ -132,7 +132,7 @@ export function commitNotes(
   return workspace.commit(notesMessage(conversation, agent, run), accept);
 }
 
-/** commits a completed activity's notes; an unfinished one stays recorded while it left notes uncommitted. */
+/** keeps ordinary failures pending and saves a confirmed refusal only with a verified writer. */
 export async function endActivity(
   workspace: Workspace,
   conversation: ConversationRecord,

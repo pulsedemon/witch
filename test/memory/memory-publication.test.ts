@@ -10,6 +10,7 @@ import {
 import { join, resolve } from 'node:path';
 import { test } from 'vitest';
 import { Memory } from '../../src/memory/memory.js';
+import { settleMemory } from '../../src/core/memory-settlement.js';
 import { main } from '../../src/memory/names.js';
 import type { Workspace } from '../../src/memory/workspace.js';
 import { passThrough } from '../fixtures/git.js';
@@ -21,6 +22,19 @@ import { unreadable } from '../fixtures/unreadable.js';
 const lines = (changes: Record<number, string> = {}) =>
   [1, 2, 3, 4, 5].map((line) => changes[line] ?? `line ${line}`).join('\n') +
   '\n';
+
+test('a terminated Git lookup does not count as a missing ref', async () => {
+  const { memory } = await fixture();
+
+  await assert.rejects(
+    memory.run(
+      memory.root,
+      ['-c', 'alias.stop-test=!kill -TERM "$PPID"; exit 0', 'stop-test'],
+      { codes: [0, 1] },
+    ),
+    /Git terminated by SIGTERM/,
+  );
+});
 
 test('two workspaces publish different notes, each with its own attribution', async () => {
   const { memory, open } = await fixture();
@@ -432,33 +446,42 @@ test('keep mine carries no markers through a rename on either side', async () =>
   }
 });
 
-test('a publish that loses the race to update main retries onto the new main', async () => {
-  const { memory, open, hook } = await fixture();
-  const { workspace: first } = await open('first');
-  const { workspace: second } = await open('second');
-  await save(first, { 'global/first.md': 'First.' });
-  await save(second, { 'global/second.md': 'Second.' });
-  let armed = true;
+for (const refusal of [false, true])
+  test(`a ${refusal ? 'refusal' : 'regular'} publication retries when another writer updates main`, async () => {
+    const { memory, open, hook } = await fixture();
+    const { workspace: first } = await open('first');
+    const { workspace: second } = await open('second');
+    await writeFile(join(first.root, 'global/first.md'), 'First.');
 
-  hook.current = async (command, run, options) => {
-    const result = await run();
+    await first.commitCaptured(
+      (await first.capture())!,
+      'first',
+      undefined,
+      refusal,
+    );
 
-    if (
-      armed &&
-      options.cwd === first.root &&
-      command.join(' ') === `rev-parse ${main}`
-    ) {
-      armed = false;
-      await second.publish();
-    }
+    await save(second, { 'global/second.md': 'Second.' });
+    let armed = true;
 
-    return result;
-  };
+    hook.current = async (command, run, options) => {
+      const result = await run();
 
-  assert.equal(await first.publish(), 'published');
-  assert.equal(await memory.read(main, 'global/first.md'), 'First.');
-  assert.equal(await memory.read(main, 'global/second.md'), 'Second.');
-});
+      if (
+        armed &&
+        options.cwd === first.root &&
+        command.join(' ') === `rev-parse ${main}`
+      ) {
+        armed = false;
+        await second.publish();
+      }
+
+      return result;
+    };
+
+    assert.equal(await first.publish(), 'published');
+    assert.equal(await memory.read(main, 'global/first.md'), 'First.');
+    assert.equal(await memory.read(main, 'global/second.md'), 'Second.');
+  });
 
 test('keep mine merges against the main it read even when main moves', async () => {
   const { memory, open, hook } = await fixture();
@@ -713,6 +736,7 @@ for (const decision of ['keep', 'discard'] as const)
     assert.notEqual(await workspace.publish(), 'published');
     const later = 'global/follow-up.md';
     await writeFile(join(workspace.root, later), 'later');
+    assert.equal((await settleMemory(workspace)).recovery?.kind, 'conflict');
 
     if (decision === 'keep') await workspace.keepMine();
     else await workspace.discardMine();

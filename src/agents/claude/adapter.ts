@@ -37,6 +37,7 @@ import {
   unwrittenInput,
   resultInputs,
   correlateResult,
+  finishResult,
   type Turn,
 } from './turn.js';
 import { accountReading, ClaudeUsage } from './usage.js';
@@ -1216,7 +1217,9 @@ class ClaudeSession implements AgentSession {
     this.options.onEvent({
       type: 'running',
       running,
-      ...(running && this.turn && !this.backgroundRun && { turnOwned: true }),
+      ...(running &&
+        this.turn?.initialInput &&
+        !this.backgroundRun && { turnOwned: true }),
       ...(run && {
         run: run.succeeded && !run.failed ? 'completed' : 'unfinished',
         ...((this.commands.backgroundRunning() || this.projection.holding) && {
@@ -1490,11 +1493,6 @@ class ClaudeSession implements AgentSession {
     if (!turn.interrupted && result.status === 'completed')
       this.rateLimit.clear();
 
-    if ((turn.mixedMemory || !this.sessionLifecycle) && result.exhausted)
-      result = { ...result, mixedMemory: true };
-
-    turn.finished.resolve(
-      turn.interrupted ? { ...result, status: 'interrupted' } : result,
-    );
+    finishResult(turn, result, this.sessionLifecycle);
   }
 }

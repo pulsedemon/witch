@@ -64,6 +64,10 @@ class EmptyWorkspace extends Workspace {
     this.created = true;
   }
 
+  override async refusalBase(): Promise<undefined> {
+    return undefined;
+  }
+
   override async rebaseStopped(): Promise<boolean> {
     return false;
   }

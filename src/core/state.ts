@@ -117,7 +117,7 @@ export const conversationRecordSchema = conversationSchema.extend({
       startedAt: z.string(),
     })
     .optional(),
-  // the sole writer of pending notes; a refused turn also pins the staged tree for recovery after restart
+  // candidate attribution for pending notes; a refused turn must still match its staged tree after restart
   notesRun: z
     .object({
       id: z.string(),

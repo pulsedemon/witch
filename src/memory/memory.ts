@@ -94,9 +94,11 @@ export const runGit: GitRunner = (args, { cwd, env, input, signal }) =>
       failure = error;
     });
 
-    child.on('close', (code) => {
+    child.on('close', (code, signal) => {
       if (failure) reject(failure);
-      else resolve({ stdout: Buffer.concat(stdout), stderr, code: code ?? 1 });
+      else if (code === null)
+        reject(new Error(`Git terminated by ${signal ?? 'unknown signal'}`));
+      else resolve({ stdout: Buffer.concat(stdout), stderr, code });
     });
 
     child.stdin.end(input);

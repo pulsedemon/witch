@@ -199,6 +199,20 @@ export function recordResult(
       : result;
 }
 
+/** interrupted input takes precedence over a result received before native idle. */
+export function finishResult(
+  turn: Turn,
+  result: TurnResult,
+  sessionLifecycle: boolean,
+): void {
+  if ((turn.mixedMemory || !sessionLifecycle) && result.exhausted)
+    result = { ...result, mixedMemory: true };
+
+  turn.finished.resolve(
+    turn.interrupted ? { ...result, status: 'interrupted' } : result,
+  );
+}
+
 export function idleResult(
   turn: Turn,
   rejected: ExhaustedLimit | undefined,

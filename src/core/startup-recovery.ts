@@ -71,6 +71,7 @@ export async function recoverConversations(
         if (pending) reason = 'unfinished memory changes';
         else if ((await workspace.publish()) !== 'published')
           reason = 'memory conflicts with another conversation';
+        else await workspace.alignSettledRefusal();
       }
 
       if (!pending && files.record.activity) {

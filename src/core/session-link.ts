@@ -105,9 +105,13 @@ export class SessionLink {
 
     const idle =
       !this.host.snapshot().nativeRunning &&
-      !this.host.snapshot().sourceReserved;
+      !this.host.snapshot().sourceReserved &&
+      !this.connected?.backgroundActive;
 
-    return () => idle && starts === this.independentWrites;
+    return () =>
+      idle &&
+      starts === this.independentWrites &&
+      !this.connected?.backgroundActive;
   }
   private readonly answerUsage = new Set<Promise<void>>();
   private readonly compactedListeners = new Set<() => undefined>();
@@ -279,15 +283,13 @@ export class SessionLink {
     await this.coordination?.activate(conversation, scope.project);
 
     // after disconnect the source can no longer race the last check before the destination gets its memory grant
-    if (
-      pendingMemory &&
-      (await workspace.refusalBase()) &&
-      (await workspace.isDirty())
-    ) {
+    if (pendingMemory && (await workspace.isDirty())) {
       pendingMemory();
 
       return;
     }
+
+    if (await workspace.alignSettledRefusal()) await workspace.prepare(scope);
 
     const connection = (this.connection = {});
     this.aborter = new AbortController();

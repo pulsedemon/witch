@@ -55,7 +55,7 @@ export async function recoverMemory(
         return `chore(memory): recover ${actor} changes\n\n${memoryAttribution(origin ? conversation.id : 'manual', origin?.id ?? 'manual')}`;
       };
 
-      if (run?.refusalTree) {
+      if (run?.refusalTree !== undefined) {
         const notes = await workspace.capture(owns);
 
         if (notes) {

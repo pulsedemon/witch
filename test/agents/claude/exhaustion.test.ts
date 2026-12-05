@@ -469,6 +469,7 @@ test('the refused steer owns the same memory activity across native idle', async
   try {
     const uuid = await f.steer('continue the turn');
     await f.emit(idle, lifecycle(uuid, 'queued'));
+    const beforeSteer = f.events.length;
 
     await f.emit(
       state('running'),
@@ -485,18 +486,26 @@ test('the refused steer owns the same memory activity across native idle', async
     assert.equal(outcome.exhausted, true);
     assert.equal(outcome.mixedMemory, undefined);
 
-    assert.ok(
-      f.events.some(
-        (event) => event.type === 'running' && event.running && event.turnOwned,
-      ),
-    );
-
-    assert.ok(
+    assert.deepEqual(
       f.events
-        .filter((event) => event.type === 'running' && event.running)
-        .every((event) => event.type === 'running' && event.turnOwned),
+        .slice(beforeSteer)
+        .flatMap((event) =>
+          event.type === 'running' && event.running ? [event.turnOwned] : [],
+        ),
+      [true],
     );
   } finally {
     await f.session.close();
   }
+});
+
+test('an uncorrelated result leaves a later refusal with uncertain memory ownership', async () => {
+  const outcome = await lastResult([
+    { ...failed, user_message_uuids: [] },
+    limit(),
+    ...failure,
+  ]);
+
+  assert.equal(outcome.exhausted, true);
+  assert.equal(outcome.mixedMemory, true);
 });
