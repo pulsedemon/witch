@@ -117,6 +117,7 @@ export const conversationRecordSchema = conversationSchema.extend({
       startedAt: z.string(),
     })
     .optional(),
+  pendingNotes: z.literal(true).optional(),
   // candidate attribution for pending notes; a refused turn must still match its staged tree after restart
   notesRun: z
     .object({

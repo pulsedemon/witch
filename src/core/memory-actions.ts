@@ -67,8 +67,7 @@ export async function recoverMemory(
           // a stale record after a crash cannot claim another tree or a second commit for the same refusal
           const matches =
             notes.tree === run.refusalTree &&
-            (!conversation.activity ||
-              notes.previous === conversation.activity.baseRevision) &&
+            conversation.activity?.baseRevision === notes.previous &&
             !(await workspace.refusalBase());
 
           await workspace.commitCaptured(

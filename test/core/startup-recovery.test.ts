@@ -91,17 +91,19 @@ test('startup retains pending edits and aligns the checkout after refusal public
   const f = await fixture();
   await f.coordinator.close();
   const owner = await stranded(f, {});
-  await owner.files.close();
   const workspace = owner.memory;
   await writeFile(join(workspace.root, 'global/refused.md'), 'refused');
+  const captured = (await workspace.capture())!;
 
-  await workspace.commitCaptured(
-    (await workspace.capture())!,
-    'refusal',
-    undefined,
-    true,
-  );
+  owner.files.record.notesRun = {
+    id: 'stale',
+    agent: 'a',
+    refusalTree: captured.tree,
+  };
 
+  await owner.files.save(owner.files.record);
+  await owner.files.close();
+  await workspace.commitCaptured(captured, 'refusal', undefined, true);
   const other = await stranded(f, { 'global/independent.md': 'independent' });
   await other.memory.publish();
   await other.files.close();
@@ -123,6 +125,12 @@ test('startup retains pending edits and aligns the checkout after refusal public
 
   assert.equal(await workspace.revision(), await f.memory.resolve('main'));
   assert.equal(await workspace.refusalBase(), undefined);
+
+  assert.equal(
+    (await f.store.records()).records.find((record) => record.id === owner.id)!
+      .notesRun,
+    undefined,
+  );
 
   assert.equal(
     await readFile(join(workspace.root, 'global/independent.md'), 'utf8'),

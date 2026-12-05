@@ -103,23 +103,22 @@ export class SessionLink {
   memoryOwner(): () => boolean {
     const starts = this.independentWrites;
 
-    const idle =
-      !this.host.snapshot().nativeRunning &&
-      !this.host.snapshot().sourceReserved &&
-      !this.host.snapshot().backgroundCommands.length &&
-      !this.host
-        .snapshot()
-        .subagents.some((agent) => agent.status === 'running') &&
-      !this.connected?.backgroundActive;
+    const noBackgroundWriter = () => {
+      const { backgroundCommands, subagents } = this.host.snapshot();
+
+      return (
+        !backgroundCommands.length &&
+        !subagents.some((agent) => agent.status === 'running') &&
+        !this.connected?.backgroundActive &&
+        !this.connected?.commandActive
+      );
+    };
+
+    const { nativeRunning, sourceReserved } = this.host.snapshot();
+    const exclusive = !nativeRunning && !sourceReserved && noBackgroundWriter();
 
     return () =>
-      idle &&
-      starts === this.independentWrites &&
-      !this.host.snapshot().backgroundCommands.length &&
-      !this.host
-        .snapshot()
-        .subagents.some((agent) => agent.status === 'running') &&
-      !this.connected?.backgroundActive;
+      exclusive && starts === this.independentWrites && noBackgroundWriter();
   }
   private readonly answerUsage = new Set<Promise<void>>();
   private readonly compactedListeners = new Set<() => undefined>();
@@ -329,7 +328,7 @@ export class SessionLink {
       agent !== conversation.agent &&
       (await workspace.isDirty())
     ) {
-      pendingMemory?.();
+      if (!this.host.cancelled()) pendingMemory?.();
 
       return;
     }

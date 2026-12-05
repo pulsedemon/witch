@@ -802,6 +802,7 @@ test('a refusal retry resumes after the last atomic publication', async () => {
     true,
   );
 
+  const first = await mine.revision();
   await save(mine, { 'global/two.md': 'two' }, 'later edit');
   await save(other, { 'global/three.md': 'three' });
   await other.publish();
@@ -828,6 +829,7 @@ test('a refusal retry resumes after the last atomic publication', async () => {
 
   await assert.rejects(mine.publish(), /stopped after updating refs/);
   assert.equal(attempts, 2);
+  assert.equal(await mine.refusalBase(), first);
   assert.equal(await memory.read(main, 'global/one.md'), 'one');
   await assert.rejects(memory.read(main, 'global/two.md'));
   assert.equal(await mine.publish(), 'published');
@@ -839,4 +841,114 @@ test('a refusal retry resumes after the last atomic publication', async () => {
     await git(memory.root, 'log', '-2', '--format=%s', main),
     'later edit\nfirst refusal\n',
   );
+});
+
+test('alignment resumes if the checkout reached main before the refusal ref was cleared', async () => {
+  const { open, begin, project, hook, memory } = await fixture();
+  const { workspace } = await open('mine');
+  const other = await open('other');
+  await writeFile(join(workspace.root, 'global/ours.md'), 'ours');
+
+  await workspace.commitCaptured(
+    (await workspace.capture())!,
+    'ours',
+    undefined,
+    true,
+  );
+
+  await save(other.workspace, { 'global/theirs.md': 'theirs' });
+  await other.workspace.publish();
+  await workspace.publish();
+
+  hook.current = async (args, run) => {
+    if (args[0] === 'update-ref' && args[1] === '-d') {
+      hook.current = passThrough;
+
+      throw new Error('stopped during alignment');
+    }
+
+    return run();
+  };
+
+  await assert.rejects(
+    workspace.alignSettledRefusal(),
+    /stopped during alignment/,
+  );
+
+  assert.equal(await workspace.revision(), await memory.resolve(main));
+  assert.ok(await workspace.refusalBase());
+  await begin(workspace, project);
+  assert.equal(await workspace.refusalBase(), undefined);
+  assert.equal(await memory.read(main, 'global/ours.md'), 'ours');
+  assert.equal(await memory.read(main, 'global/theirs.md'), 'theirs');
+});
+
+test('a decision on the first refused commit leaves a separate conflict for the next one', async () => {
+  const { memory, open } = await fixture();
+  const { workspace: other } = await open('other');
+
+  const first = 'global/first.md',
+    second = 'global/second.md';
+
+  await save(other, { [first]: 'first base', [second]: 'second base' });
+  await other.publish();
+  const { workspace } = await open('mine');
+  await writeFile(join(workspace.root, first), 'refused first');
+
+  await workspace.commitCaptured(
+    (await workspace.capture())!,
+    'first refusal',
+    undefined,
+    true,
+  );
+
+  await save(workspace, { [second]: 'accepted second' }, 'later acceptance');
+  await save(other, { [first]: 'first upstream', [second]: 'second upstream' });
+  await other.publish();
+  const one = await workspace.publish();
+  assert.ok(one !== 'published');
+  assert.deepEqual(one.paths, [first]);
+  await workspace.discardMine();
+  const two = await workspace.publish();
+  assert.ok(two !== 'published');
+  assert.deepEqual(two.paths, [second]);
+  await workspace.keepMine();
+  assert.equal(await memory.read(main, first), 'first upstream');
+  assert.equal(await memory.read(main, second), 'accepted second');
+});
+
+test('a failed dirty check after publication cannot classify the checkout as clean', async () => {
+  const { memory, open, hook } = await fixture();
+  const { workspace } = await open('mine');
+  await writeFile(join(workspace.root, 'global/refused.md'), 'accepted');
+
+  await workspace.commitCaptured(
+    (await workspace.capture())!,
+    'refusal',
+    undefined,
+    true,
+  );
+
+  let updated = false;
+
+  hook.current = async (args, run) => {
+    if (updated && args.includes('status')) {
+      hook.current = passThrough;
+
+      throw new Error('status unavailable');
+    }
+
+    const result = await run();
+
+    if (args.join(' ') === 'update-ref --stdin') {
+      updated = true;
+      await writeFile(join(workspace.root, 'global/late.md'), 'late');
+    }
+
+    return result;
+  };
+
+  await assert.rejects(settleMemory(workspace), /status unavailable/);
+  assert.equal(await memory.read(main, 'global/refused.md'), 'accepted');
+  assert.match((await settleMemory(workspace)).recovery!.diff, /late/);
 });

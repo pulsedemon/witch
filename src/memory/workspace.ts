@@ -468,7 +468,7 @@ export class Workspace {
 
     // a worktree at or behind main has nothing to publish
     if (head !== latest && !(await this.isAncestor(head, latest))) {
-      if ((await this.publish()) !== 'published')
+      if ((await this.publish(null)) !== 'published')
         throw new Error(
           'Your memory changes conflict with another conversation. Keep yours or discard them.',
         );
@@ -819,7 +819,7 @@ export class Workspace {
     return `refs/witch/refusals/${this.id}`;
   }
 
-  /** the parent of the first unsettled snapshot, advanced with each keep, discard or publication. */
+  /** local history through this commit is settled; a ref equal to HEAD waits for clean checkout alignment. */
   async refusalBase(): Promise<string | undefined> {
     const ref = await this.memory.run(
       this.root,
@@ -968,23 +968,29 @@ export class Workspace {
 
       try {
         await this.git(['read-tree', tree], { env });
+        const updates: string[] = [];
+        const entries = await this.git(['ls-files', '--stage', '-z'], { env });
 
-        for (const [path, blob] of additions) {
-          const mode = (
-            await this.git([
-              '--literal-pathspecs',
-              'ls-tree',
-              '-z',
-              tree,
-              '--',
-              path,
-            ])
-          ).split(' ', 1)[0]!;
+        for (const entry of entries.split('\0')) {
+          const tab = entry.indexOf('\t');
+          const path = entry.slice(tab + 1);
+          const blob = additions.get(path);
 
-          await this.git(['update-index', '--cacheinfo', mode, blob, path], {
-            env,
-          });
+          if (blob)
+            updates.push(
+              `${entry.slice(0, entry.indexOf(' '))} ${blob}\t${path}\0`,
+            );
         }
+
+        if (updates.length !== additions.size)
+          throw new Error(
+            'Could not locate every conflicting note in the merge tree',
+          );
+
+        await this.git(['update-index', '-z', '--index-info'], {
+          env,
+          input: updates.join(''),
+        });
 
         tree = (await this.git(['write-tree'], { env })).trim();
       } finally {

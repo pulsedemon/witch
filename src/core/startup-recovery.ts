@@ -48,6 +48,7 @@ export async function recoverConversations(
       record.id === skip ||
       (!record.process &&
         !record.activity &&
+        !record.pendingNotes &&
         !record.notesRun?.refusalTree &&
         !ahead.has(record.id))
     )
@@ -87,8 +88,9 @@ export async function recoverConversations(
         }
       }
 
-      if (!pending && files.record.activity) {
+      if (!pending && (files.record.activity || files.record.pendingNotes)) {
         delete files.record.activity;
+        delete files.record.pendingNotes;
         await files.save(files.record);
       }
     } catch (error) {

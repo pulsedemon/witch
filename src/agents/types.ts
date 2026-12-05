@@ -431,6 +431,8 @@ export interface AgentSession {
   readonly takesModel: boolean;
   /** native work that a disconnect would discard, including commands not yet shown as brews. */
   readonly backgroundActive: boolean;
+  /** native command with access to memory, including a shell whose familiar has already reported. */
+  readonly commandActive?: boolean;
   /** an adapter may ignore `refresh`. */
   models(refresh?: boolean): Promise<Model[]>;
 

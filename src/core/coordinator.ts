@@ -28,7 +28,6 @@ import { startupMoves } from './repository/move-repair.js';
 import { launchRecord, recoverConversations } from './startup-recovery.js';
 import { editInVSCode } from './editor.js';
 import { editNote, memoryView, recoverMemory } from './memory-actions.js';
-import type { MemoryView } from './memory-actions.js';
 import { NoTurnRuns } from './no-turn-runs.js';
 import { listFiles } from './files.js';
 import { questionReply } from './prompts.js';
@@ -954,7 +953,7 @@ export class Coordinator {
     );
   }
 
-  async memoryView(): Promise<MemoryView> {
+  async memoryView() {
     return memoryView(this.memory, this.workspace!, this.current().cwd);
   }
 
@@ -1217,6 +1216,8 @@ export class Coordinator {
       this.workspace!,
       () => run === undefined || run === this.nativeStarts,
     );
+
+    conversation.pendingNotes = recovery?.kind === 'pending' || undefined;
 
     if (recovery?.kind !== 'pending') {
       delete conversation.activity;

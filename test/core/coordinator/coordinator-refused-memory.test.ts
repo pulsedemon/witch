@@ -137,50 +137,91 @@ for (const mode of ['manual', 'background'] as const)
 
       assert.equal(coordinator.snapshot.conversation!.agent, 'claude');
       assert.equal(codex.inputs.length, 0);
+      await coordinator.send('Queued during recovery');
       await coordinator.recoverMemory('accept');
 
       await until(
         'resumed switch',
         () =>
           coordinator.snapshot.phase === 'idle' &&
-          coordinator.snapshot.conversation!.agent === 'codex',
+          coordinator.snapshot.conversation!.agent === 'codex' &&
+          codex.inputs.at(-1)?.prompt === 'Queued during recovery',
+      );
+
+      assert.equal(
+        claude.inputs.filter((input) =>
+          input.prompt.includes('handoff summary'),
+        ).length,
+        mode === 'manual' ? 1 : 0,
+      );
+
+      assert.ok(
+        !claude.inputs.some(
+          (input) => input.prompt === 'Queued during recovery',
+        ),
       );
 
       assert.deepEqual(
         codex.inputs.map((input) => input.prompt),
-        mode === 'manual' ? [] : [continuation],
+        mode === 'manual'
+          ? ['Queued during recovery']
+          : [continuation, 'Queued during recovery'],
       );
     } finally {
       await coordinator.close();
     }
   });
 
-test('Escape during the post-disconnect memory read cancels destination launch', async () => {
-  const { coordinator, claude, codex, hook } = await exhaustion();
-  const source = claude.sessions.at(-1)!.session;
+for (const dirty of [true, false])
+  test(`Escape during the post-disconnect memory read cancels destination launch (dirty: ${dirty})`, async () => {
+    const { coordinator, claude, codex, hook } = await exhaustion();
+    const source = claude.sessions.at(-1)!.session;
 
-  try {
-    claude.exhaust = () => true;
-    let stopped = false;
+    try {
+      await coordinator.send('first');
 
-    hook.current = async (args, run) => {
-      if (!stopped && source.closed && args.includes('status')) {
-        stopped = true;
-        await coordinator.interrupt();
+      if (dirty) {
+        const close = source.close.bind(source);
+
+        vi.spyOn(source, 'close').mockImplementationOnce(async (stop) => {
+          await writeFile(
+            join(
+              claude.sessions.at(-1)!.options.memoryDirectories[1]!,
+              'late.md',
+            ),
+            'late',
+          );
+
+          await close(stop);
+        });
       }
 
-      return run();
-    };
+      let stopped = false;
 
-    await coordinator.send('refused');
-    assert.equal(stopped, true);
-    assert.equal(coordinator.snapshot.conversation!.agent, 'claude');
-    assert.equal(codex.sessions.length, 0);
-    assert.equal(coordinator.snapshot.phase, 'idle');
-  } finally {
-    await coordinator.close();
-  }
-});
+      hook.current = async (args, run) => {
+        if (!stopped && source.closed && args.includes('status')) {
+          stopped = true;
+          await coordinator.interrupt();
+        }
+
+        return run();
+      };
+
+      await coordinator.selectModel({ agent: 'codex', id: 'gpt-6.1-astra' });
+
+      if (dirty) {
+        assert.equal(coordinator.snapshot.phase, 'recovery');
+        await coordinator.recoverMemory('accept');
+      }
+
+      assert.equal(stopped, true);
+      assert.equal(coordinator.snapshot.conversation!.agent, 'claude');
+      assert.equal(codex.sessions.length, 0);
+      assert.equal(coordinator.snapshot.phase, 'idle');
+    } finally {
+      await coordinator.close();
+    }
+  });
 
 test('a file-review handoff keeps its continuation through a late memory decision', async (t) => {
   const h = await harness(t, undefined, coordinationFixture);

@@ -1252,7 +1252,13 @@ test('a handoff continuation keeps its refused notes pending', async () => {
   }
 });
 
-for (const laterWriter of ['none', 'live', 'after crash'] as const)
+for (const laterWriter of [
+  'none',
+  'live',
+  'stale record',
+  'different parent',
+  'missing activity',
+] as const)
   test(`accepting a vetoed refusal attributes it to ${laterWriter === 'none' ? 'the original turn' : `manual (${laterWriter})`}`, async () => {
     const { coordinator, claude, memory, hook, reopen, store } =
       await exhaustion();
@@ -1287,7 +1293,40 @@ for (const laterWriter of ['none', 'live', 'after crash'] as const)
       await coordinator.send('remember-port');
       assert.equal(coordinator.snapshot.recovery?.kind, 'pending');
 
-      if (laterWriter === 'after crash') {
+      if (
+        laterWriter === 'different parent' ||
+        laterWriter === 'missing activity'
+      ) {
+        await coordinator.close();
+        const saved = await store.claim(id);
+
+        if (laterWriter === 'missing activity') {
+          delete saved.record.activity;
+          await saved.save(saved.record);
+        } else {
+          const workspace = memory.workspace(saved.directory, id);
+
+          await memory
+            .git(workspace.root, [
+              'commit-tree',
+              'HEAD^{tree}',
+              '-p',
+              'HEAD',
+              '-m',
+              'new parent',
+            ])
+            .then(async (next) =>
+              workspace.memory.git(workspace.root, [
+                'reset',
+                '--soft',
+                next.trim(),
+              ]),
+            );
+        }
+
+        await saved.close();
+        current = await reopen();
+      } else if (laterWriter === 'stale record') {
         await coordinator.close();
 
         // the writer changed the worktree before its attribution invalidation reached disk
@@ -1320,7 +1359,7 @@ for (const laterWriter of ['none', 'live', 'after crash'] as const)
         'Use port 4567.',
       );
 
-      if (laterWriter !== 'none')
+      if (laterWriter === 'live' || laterWriter === 'stale record')
         assert.equal(
           await memory.read('main', `${path}/later.md`),
           laterWriter === 'live' ? 'a separate writer' : 'unrecorded writer',

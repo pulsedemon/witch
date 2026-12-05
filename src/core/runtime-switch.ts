@@ -6,7 +6,11 @@ import type {
 import type { Memory } from '../memory/memory.js';
 import type { SessionCoordination } from './coordination/coordination.js';
 import { taskActivity } from './coordination/coordination-state.js';
-import { handoff, type WorkerContinuation } from './handoff.js';
+import {
+  handoff,
+  type WorkerContinuation,
+  type PreparedSummary,
+} from './handoff.js';
 import {
   modelEffort,
   modelName,
@@ -109,6 +113,7 @@ export class RuntimeSwitch {
   private manualRecovery?: {
     conversation: ConversationRecord;
     selection: ModelSelection;
+    prepared: PreparedSummary;
   };
   private pending?: PendingSwitch;
   private continuation?: TurnResult;
@@ -154,7 +159,11 @@ export class RuntimeSwitch {
   }
 
   get awaitingRecovery(): boolean {
-    return this.pending?.recovering === true;
+    return (
+      this.pending?.recovering === true ||
+      (!!this.manualRecovery &&
+        this.manualRecovery.conversation === this.host.conversation())
+    );
   }
 
   get backgroundBusy(): boolean {
@@ -404,6 +413,14 @@ export class RuntimeSwitch {
     continueTask?: true,
     workers?: WorkerContinuation,
   ): Promise<void> {
+    const manual = this.manualRecovery;
+
+    const prepared =
+      manual?.conversation === this.host.conversation() &&
+      manual.selection === selection
+        ? manual.prepared
+        : undefined;
+
     this.manualRecovery = undefined;
 
     if (notice === undefined) {
@@ -418,7 +435,7 @@ export class RuntimeSwitch {
     return handoff(
       {
         ...host,
-        connect: (choice, ready) =>
+        connect: (choice, ready, summary) =>
           host.connect(choice, ready, () => {
             if (request) {
               request.source = undefined;
@@ -427,6 +444,7 @@ export class RuntimeSwitch {
               this.manualRecovery = {
                 conversation: host.conversation(),
                 selection: choice,
+                prepared: summary,
               };
           }),
         send: async (prompt, kind, images) => {
@@ -492,6 +510,7 @@ export class RuntimeSwitch {
         summarize:
           !workers && notice === undefined && !host.snapshot().sourceReserved,
         workers,
+        prepared,
         continueTask,
         ready: continueTask
           ? () => !!this.pending && !this.deferBackground(this.pending)
@@ -523,10 +542,14 @@ export class RuntimeSwitch {
     // reviewHandoff retains its original continuation and prompt hold while memory settles
     if (manual && this.reviewChoice === manual.selection) return;
 
-    this.manualRecovery = undefined;
-
     if (manual?.conversation === this.host.conversation()) {
-      await this.host.resumeSelection(manual.selection);
+      try {
+        await this.host.resumeSelection(manual.selection);
+      } finally {
+        if (this.manualRecovery === manual) this.manualRecovery = undefined;
+
+        this.host.changed();
+      }
 
       return;
     }

@@ -7,7 +7,12 @@ import type {
 import { errorMessage } from '../../errors.js';
 import type { InputQueue } from '../input-queue.js';
 import { TurnText } from '../turn-text.js';
-import type { ExhaustedLimit, ReportDelivery, TurnResult } from '../types.js';
+import type {
+  AgentEvent,
+  ExhaustedLimit,
+  ReportDelivery,
+  TurnResult,
+} from '../types.js';
 
 export interface Turn {
   started: ReturnType<typeof Promise.withResolvers<boolean>>;
@@ -277,6 +282,23 @@ export function acknowledgeInput(
     turn.inputError ??= `Claude ${state} a prompt`;
 
   return true;
+}
+
+export function runningEvent(
+  running: boolean,
+  owned: boolean,
+  ended: { succeeded: boolean; failed: boolean } | undefined,
+  background: boolean,
+): Extract<AgentEvent, { type: 'running' }> {
+  return {
+    type: 'running',
+    running,
+    ...(running && owned && { turnOwned: true }),
+    ...(ended && {
+      run: ended.succeeded && !ended.failed ? 'completed' : 'unfinished',
+      ...(background && { background: true }),
+    }),
+  };
 }
 
 /** an interrupt decides the outcome while the report receipt and memory ownership describe the native result. */

@@ -36,6 +36,7 @@ import {
   recordResult,
   acknowledgeInput,
   resolveTurn,
+  runningEvent,
   idleResult,
   claudeResult,
   recoverInput,
@@ -416,6 +417,10 @@ class ClaudeSession implements AgentSession {
   /** the SDK keeps this cache current from the CLI's `commands_changed` pushes, so reading it sends nothing. */
   async skills(): Promise<Skill[]> {
     return skillsOf(await this.query.supportedCommands(), this.bundled);
+  }
+
+  get commandActive(): boolean {
+    return this.commands.backgroundRunning(false);
   }
 
   get backgroundActive(): boolean {
@@ -1216,19 +1221,14 @@ class ClaudeSession implements AgentSession {
 
     this.nativeRunning = running;
 
-    this.options.onEvent({
-      type: 'running',
-      running,
-      ...(running &&
-        this.turn?.ownsRun &&
-        !this.backgroundRun && { turnOwned: true }),
-      ...(run && {
-        run: run.succeeded && !run.failed ? 'completed' : 'unfinished',
-        ...((this.commands.backgroundRunning() || this.projection.holding) && {
-          background: true,
-        }),
-      }),
-    });
+    this.options.onEvent(
+      runningEvent(
+        running,
+        !!this.turn?.ownsRun && !this.backgroundRun,
+        run,
+        !!run && (this.commands.backgroundRunning() || this.projection.holding),
+      ),
+    );
 
     const turn = this.turn;
 
