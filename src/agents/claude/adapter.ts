@@ -36,6 +36,7 @@ import {
   unreadInput,
   unwrittenInput,
   resultInputs,
+  correlateResult,
   type Turn,
 } from './turn.js';
 import { accountReading, ClaudeUsage } from './usage.js';
@@ -1215,6 +1216,7 @@ class ClaudeSession implements AgentSession {
     this.options.onEvent({
       type: 'running',
       running,
+      ...(running && this.turn && !this.backgroundRun && { turnOwned: true }),
       ...(run && {
         run: run.succeeded && !run.failed ? 'completed' : 'unfinished',
         ...((this.commands.backgroundRunning() || this.projection.holding) && {
@@ -1259,10 +1261,7 @@ class ClaudeSession implements AgentSession {
     const uuids = resultInputs(message);
     // the exhausted event's listener can open a turn the rejection doesn't belong to
     const turn = this.turn;
-
-    const correlated = uuids.some(
-      (uuid) => uuid !== undefined && this.turn?.inputs.has(uuid),
-    );
+    const correlated = correlateResult(turn, uuids);
 
     if (!this.turn || (this.backgroundRun && !correlated)) {
       if (this.noTurnRun)
@@ -1490,6 +1489,9 @@ class ClaudeSession implements AgentSession {
 
     if (!turn.interrupted && result.status === 'completed')
       this.rateLimit.clear();
+
+    if ((turn.mixedMemory || !this.sessionLifecycle) && result.exhausted)
+      result = { ...result, mixedMemory: true };
 
     turn.finished.resolve(
       turn.interrupted ? { ...result, status: 'interrupted' } : result,

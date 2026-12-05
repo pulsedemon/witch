@@ -318,6 +318,8 @@ export type AgentEvent =
   | {
       type: 'running';
       running: boolean;
+      /** the active Witch input owns this native run, including its accepted steers. */
+      turnOwned?: true;
       run?: 'completed' | 'unfinished';
       background?: true;
     }
@@ -352,6 +354,8 @@ export interface TurnResult {
   inputUnread?: true;
   /** the adapter confirmed native usage exhaustion. */
   exhausted?: true;
+  /** an uncorrelated native result precludes attributing the whole worktree to this input. */
+  mixedMemory?: true;
   /** set with `exhausted` when the adapter knows which limit ran out. */
   limit?: ExhaustedLimit;
 }

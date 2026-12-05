@@ -462,3 +462,41 @@ test('background recovery preserves an earlier correlated failure', async () => 
     await f.session.close();
   }
 });
+
+test('the refused steer owns the same memory activity across native idle', async () => {
+  const f = await background();
+
+  try {
+    const uuid = await f.steer('continue the turn');
+    await f.emit(idle, lifecycle(uuid, 'queued'));
+
+    await f.emit(
+      state('running'),
+      lifecycle(uuid, 'started'),
+      limit(),
+      {
+        ...failed,
+        user_message_uuids: [uuid],
+      },
+      idle,
+    );
+
+    const outcome = await within(f.turn, 2000, 'the refused steer');
+    assert.equal(outcome.exhausted, true);
+    assert.equal(outcome.mixedMemory, undefined);
+
+    assert.ok(
+      f.events.some(
+        (event) => event.type === 'running' && event.running && event.turnOwned,
+      ),
+    );
+
+    assert.ok(
+      f.events
+        .filter((event) => event.type === 'running' && event.running)
+        .every((event) => event.type === 'running' && event.turnOwned),
+    );
+  } finally {
+    await f.session.close();
+  }
+});

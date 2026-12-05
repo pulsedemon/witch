@@ -117,8 +117,14 @@ export const conversationRecordSchema = conversationSchema.extend({
       startedAt: z.string(),
     })
     .optional(),
-  // the run Claude Code started on its own, from memory Witch read as clean, whose notes are the only pending changes
-  notesRun: z.object({ id: z.string(), agent: z.string() }).optional(),
+  // the sole writer of pending notes; a refused turn also pins the staged tree for recovery after restart
+  notesRun: z
+    .object({
+      id: z.string(),
+      agent: z.string(),
+      refusalTree: z.string().optional(),
+    })
+    .optional(),
 });
 
 export const displayUpdateSchema = z.object({

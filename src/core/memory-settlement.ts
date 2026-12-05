@@ -14,11 +14,15 @@ export async function settleMemory(
   if (await workspace.exists()) {
     const status = await workspace.status();
     dirty = status.dirty;
+    const base = status.ahead !== 0 ? await workspace.refusalBase() : undefined;
 
-    // main already holds a clean worktree's commits
-    if (!dirty && status.ahead !== 0 && publish())
+    if ((base || !dirty) && status.ahead !== 0 && publish())
       try {
-        const result = await workspace.publish();
+        const result = base
+          ? await workspace.publishRefusal(base)
+          : await workspace.publish();
+
+        if (base) dirty = await workspace.isDirty();
 
         if (result !== 'published') conflict = result;
       } catch (error) {
@@ -30,20 +34,21 @@ export async function settleMemory(
       throw new Error('memory is stuck in a rebase that could not be aborted.');
   }
 
-  const recovery: Recovery | undefined = dirty
-    ? {
-        kind: 'pending',
-        paths: [],
-        diff: await workspace.diff(),
-        root: workspace.root,
-      }
-    : conflict
+  const recovery: Recovery | undefined =
+    dirty && !conflict
       ? {
-          kind: 'conflict',
-          ...conflict,
+          kind: 'pending',
+          paths: [],
+          diff: await workspace.diff(),
           root: workspace.root,
         }
-      : undefined;
+      : conflict
+        ? {
+            kind: 'conflict',
+            ...conflict,
+            root: workspace.root,
+          }
+        : undefined;
 
   return { recovery, failure };
 }

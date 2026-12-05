@@ -42,21 +42,37 @@ export async function recoverMemory(
     else if (decision === 'discard') await workspace.discardMine();
     else throw new Error('Keep your memory changes or discard them.');
   } else {
-    const run = conversation.activity ? undefined : conversation.notesRun;
-    const origin = conversation.activity ?? run;
+    if (decision === 'accept') {
+      const run = conversation.activity ? undefined : conversation.notesRun;
+      const owns = () => !run || conversation.notesRun === run;
 
-    const actor =
-      conversation.activity?.kind === 'memory-edit'
-        ? 'manual'
-        : (origin?.agent ?? 'manual');
+      const message = (origin?: { agent: string; id: string }) => {
+        const actor =
+          conversation.activity?.kind === 'memory-edit'
+            ? 'manual'
+            : (origin?.agent ?? 'manual');
 
-    if (decision === 'accept')
-      await workspace.commit(
-        `chore(memory): recover ${actor} changes\n\n${memoryAttribution(origin ? conversation.id : 'manual', origin?.id ?? 'manual')}`,
-        // a native start clears the run, and its writes then stay pending to recover as manual
-        () => !run || conversation.notesRun === run,
-      );
-    else if (decision === 'discard') await workspace.discardPending();
+        return `chore(memory): recover ${actor} changes\n\n${memoryAttribution(origin ? conversation.id : 'manual', origin?.id ?? 'manual')}`;
+      };
+
+      if (run?.refusalTree) {
+        const notes = await workspace.capture(owns);
+
+        if (notes) {
+          // a stale record after a crash cannot claim another tree or a second commit for the same refusal
+          const matches =
+            notes.tree === run.refusalTree && !(await workspace.refusalBase());
+
+          await workspace.commitCaptured(
+            notes,
+            message(matches ? run : undefined),
+            undefined,
+            matches,
+          );
+        }
+      } else
+        await workspace.commit(message(conversation.activity ?? run), owns);
+    } else if (decision === 'discard') await workspace.discardPending();
     else throw new Error('Accept these memory changes or discard them.');
 
     delete conversation.activity;

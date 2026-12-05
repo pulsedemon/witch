@@ -54,6 +54,7 @@ export interface SwitchHost {
   connect(
     selection: ModelSelection,
     ready?: () => boolean,
+    pendingMemory?: () => void,
   ): Promise<AgentSession | undefined>;
 
   disconnect(): Promise<void>;
@@ -288,10 +289,22 @@ export class RuntimeSwitch {
 
     const host = this.host;
     this.continuation = undefined;
+    const request = this.pending;
 
     return handoff(
       {
         ...host,
+        connect: (choice, ready) =>
+          host.connect(
+            choice,
+            ready,
+            request && !request.background
+              ? () => {
+                  request.source = undefined;
+                  request.recovering = true;
+                }
+              : undefined,
+          ),
         send: async (prompt, kind, images) => {
           const continuing = kind === 'turn';
 

@@ -637,3 +637,103 @@ test('keep mine keeps their renamed copy of a note I deleted', async () => {
   await mine.publish();
   assert.equal(await memory.read(main, 'global/renamed.md'), lines());
 });
+
+test('a later writer keeps its edit while a refused turn publishes concurrent additions', async () => {
+  const { memory, open, hook, begin, project } = await fixture();
+  const { workspace: other } = await open('other');
+  const path = 'global/later.md';
+  await save(other, { [path]: lines() });
+  await other.publish();
+  const { workspace } = await open('source');
+  const file = join(workspace.root, path);
+  await writeFile(file, lines({ 1: 'line 1\noriginal' }));
+
+  await workspace.commitCaptured(
+    (await workspace.capture())!,
+    'refused turn',
+    undefined,
+    true,
+  );
+
+  await save(other, { [path]: lines({ 1: 'line 1\nconcurrent' }) });
+  await other.publish();
+  const later = lines({ 1: 'line 1\noriginal', 5: 'later edit' });
+
+  hook.current = async (args, run) => {
+    if (args[0] === 'merge-file' && args.includes('--union')) {
+      hook.current = passThrough;
+      await writeFile(file, later);
+    }
+
+    return run();
+  };
+
+  assert.equal(await workspace.publish(), 'published');
+
+  assert.equal(
+    await memory.read(main, path),
+    lines({ 1: 'line 1\nconcurrent\noriginal' }),
+  );
+
+  assert.equal(await readFile(file, 'utf8'), later);
+  await workspace.commit('later writer');
+  assert.equal(await workspace.publish(), 'published');
+  await begin(workspace, project);
+
+  assert.equal(
+    await readFile(file, 'utf8'),
+    lines({ 1: 'line 1\nconcurrent\noriginal', 5: 'later edit' }),
+  );
+
+  assert.equal(
+    await git(memory.root, 'log', '-2', '--format=%s', main),
+    'later writer\nrefused turn\n',
+  );
+});
+
+for (const decision of ['keep', 'discard'] as const)
+  test(`${decision} resolves only the refused snapshot when another writer has pending notes`, async () => {
+    const { memory, open } = await fixture();
+    const { workspace: other } = await open('other');
+    const path = 'global/conflict.md';
+    await save(other, { [path]: 'base' });
+    await other.publish();
+    const { workspace } = await open('source');
+    await writeFile(join(workspace.root, path), 'refused');
+
+    await workspace.commitCaptured(
+      (await workspace.capture())!,
+      'refused turn',
+      undefined,
+      true,
+    );
+
+    await save(other, { [path]: 'theirs' });
+    await other.publish();
+    assert.notEqual(await workspace.publish(), 'published');
+    const later = 'global/follow-up.md';
+    await writeFile(join(workspace.root, later), 'later');
+
+    if (decision === 'keep') await workspace.keepMine();
+    else await workspace.discardMine();
+
+    assert.equal(
+      await memory.read(main, path),
+      decision === 'keep' ? 'refused' : 'theirs',
+    );
+
+    assert.equal(await readFile(join(workspace.root, later), 'utf8'), 'later');
+    await workspace.commit('later writer');
+    assert.equal(await workspace.publish(), 'published');
+    assert.equal(await memory.read(main, later), 'later');
+
+    assert.equal(
+      await memory.read(main, path),
+      decision === 'keep' ? 'refused' : 'theirs',
+    );
+
+    assert.equal(
+      await git(memory.root, 'log', '-1', '--format=%s', main),
+      'later writer\n',
+    );
+  });

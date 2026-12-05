@@ -97,6 +97,18 @@ export class SessionLink {
   private connection?: object;
   private aborter?: AbortController;
   private compactions = 0;
+  private independentWrites = 0;
+
+  /** a later independent writer invalidates attribution even if it is idle by commit time. */
+  memoryOwner(): () => boolean {
+    const starts = this.independentWrites;
+
+    const idle =
+      !this.host.snapshot().nativeRunning &&
+      !this.host.snapshot().sourceReserved;
+
+    return () => idle && starts === this.independentWrites;
+  }
   private readonly answerUsage = new Set<Promise<void>>();
   private readonly compactedListeners = new Set<() => undefined>();
   /** the project memory the live session may write; native permissions are fixed at connect. */
@@ -219,12 +231,14 @@ export class SessionLink {
     scope: MemoryScope | undefined,
     selection: ModelSelection | undefined,
     ready: () => boolean,
+    pendingMemory?: () => void,
   ): Promise<AgentSession | undefined>;
   async connect(
     agent = this.host.conversation().agent,
     scope?: MemoryScope,
     selection?: ModelSelection,
     ready?: () => boolean,
+    pendingMemory?: () => void,
   ): Promise<AgentSession | undefined> {
     const live = this.live(agent);
 
@@ -262,8 +276,20 @@ export class SessionLink {
       quiesced: !!restoreAdmission,
     });
 
-    const connection = (this.connection = {});
     await this.coordination?.activate(conversation, scope.project);
+
+    // after disconnect the source can no longer race the last check before the destination gets its memory grant
+    if (
+      pendingMemory &&
+      (await workspace.refusalBase()) &&
+      (await workspace.isDirty())
+    ) {
+      pendingMemory();
+
+      return;
+    }
+
+    const connection = (this.connection = {});
     this.aborter = new AbortController();
 
     try {
@@ -616,6 +642,8 @@ export class SessionLink {
     } else if (event.type === 'command') {
       if (this.live(agent)) host.background(event, conversation.cwd);
     } else if (event.type === 'running') {
+      if (event.running && !event.turnOwned) this.independentWrites++;
+
       if (this.live(agent))
         host.publish({
           nativeRunning: event.running,

@@ -30,6 +30,7 @@ export interface Turn {
   answer?: string;
   compaction?: true;
   exhausting?: boolean;
+  mixedMemory?: true;
 }
 
 export function createTurn(): Turn {
@@ -155,6 +156,22 @@ export function resultInputs(
   message: SDKResultMessage,
 ): (string | undefined)[] {
   return message.user_message_uuids ?? [message.user_message_uuid];
+}
+
+/** an unrelated result can belong to a writer sharing the open turn’s memory checkout. */
+export function correlateResult(
+  turn: Turn | undefined,
+  uuids: (string | undefined)[],
+): boolean {
+  if (!turn) return false;
+
+  const correlated = uuids.some(
+    (uuid) => uuid !== undefined && turn.inputs.has(uuid),
+  );
+
+  if (!correlated) turn.mixedMemory = true;
+
+  return correlated;
 }
 
 export function recordResult(

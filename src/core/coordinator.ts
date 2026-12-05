@@ -207,8 +207,8 @@ export class Coordinator {
     subscribe: this.subscribe,
     send: (prompt, kind, images) =>
       this.turns.perform(prompt, kind, { images }),
-    connect: (choice, ready = () => true) =>
-      this.link.connect(choice.agent, undefined, choice, ready),
+    connect: (choice, ready = () => true, pendingMemory) =>
+      this.link.connect(choice.agent, undefined, choice, ready, pendingMemory),
     disconnect: () => this.link.disconnect({ keepQuestions: true }),
     save: () => this.save(),
     publish: (update) => this.publish(update),
