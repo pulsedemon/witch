@@ -10,6 +10,23 @@ import {
 } from '../../fixtures/codex-adapter.js';
 import { appears, within } from '../../fixtures/within.js';
 
+async function turnReports(cwd: string): Promise<string[]> {
+  const { params } = JSON.parse(
+    await readFile(join(cwd, 'prompt.json'), 'utf8'),
+  );
+
+  const fragments = Object.entries<{ kind: string; value: string }>(
+    params.additionalContext ?? {},
+  ).sort(([a], [b]) => a.localeCompare(b));
+
+  return fragments.map(([, { kind, value }]) => {
+    assert.equal(kind, 'untrusted');
+    assert.ok(Buffer.byteLength(value) <= 4000);
+
+    return value;
+  });
+}
+
 async function inserted(cwd: string) {
   await appears(join(cwd, 'context.json'), 'native context insertion');
 }
@@ -25,12 +42,13 @@ test('Codex inserts complete context before the exact user request', async () =>
 
   try {
     const prompt = '  review target 17\nonly the selected files  ';
+    const report = `first ${'🌒'.repeat(1300)} last`;
     const context = `context 29\n${'é'.repeat(5000)}\ncontext 41`;
     await writeFile(join(cwd, 'release'), 'yes');
 
     const sending = session.send(prompt, {
       context,
-      familiarReports: ['worker report'],
+      familiarReports: [report, 'second worker report'],
     });
 
     await inserted(cwd);
@@ -54,10 +72,7 @@ test('Codex inserts complete context before the exact user request', async () =>
         {
           type: 'message',
           role: 'user',
-          content: [
-            { type: 'input_text', text: context },
-            { type: 'input_text', text: 'worker report' },
-          ],
+          content: [{ type: 'input_text', text: context }],
         },
       ],
     });
@@ -67,6 +82,11 @@ test('Codex inserts complete context before the exact user request', async () =>
     assert.deepEqual(start.params.input, [
       { type: 'text', text: prompt, text_elements: [] },
     ]);
+
+    assert.equal(
+      (await turnReports(cwd)).join(''),
+      report + 'second worker report',
+    );
 
     assert.equal(await readFile(join(cwd, 'approved.txt'), 'utf8'), 'approved');
   } finally {
@@ -91,12 +111,7 @@ for (const mode of ['context-error', 'context-exit', 'context-refused']) {
 
       assert.equal(result.status, 'failed');
       assert.equal(result.inputUnsent, true);
-
-      assert.equal(
-        result.familiarReportDelivery,
-        mode === 'context-refused' ? 'unread' : 'unconfirmed',
-      );
-
+      assert.equal(result.familiarReportDelivery, 'unread');
       await assert.rejects(access(join(cwd, 'prompt.json')));
     } finally {
       await close(session, cwd);
@@ -105,7 +120,7 @@ for (const mode of ['context-error', 'context-exit', 'context-refused']) {
 }
 
 for (const action of ['interrupt', 'close'] as const) {
-  test(`Codex ${action} during insertion leaves the report unread and its retry uses the existing thread history`, async () => {
+  test(`Codex ${action} during context insertion leaves reports for the next admitted turn`, async () => {
     let active: AgentSession;
 
     const onEvent = (event: AgentEvent) => {
@@ -122,10 +137,19 @@ for (const action of ['interrupt', 'close'] as const) {
     try {
       const sending = session.send('request 17', {
         context: 'context 29',
-        familiarReports: ['report 41'],
+        familiarReports: ['report 41', 'withdrawn review'],
       });
 
       await inserted(cwd);
+
+      const insertedContext = JSON.parse(
+        await readFile(join(cwd, 'context.json'), 'utf8'),
+      );
+
+      assert.deepEqual(insertedContext.items[0].content, [
+        { type: 'input_text', text: 'context 29' },
+      ]);
+
       const stopping = session[action]();
       await writeFile(join(cwd, 'release-context'), 'yes');
 
@@ -166,8 +190,9 @@ for (const action of ['interrupt', 'close'] as const) {
 
       assert.deepEqual(injection.items[0].content, [
         { type: 'input_text', text: 'new context' },
-        { type: 'input_text', text: 'new report' },
       ]);
+
+      assert.deepEqual(await turnReports(cwd), ['report 41', 'new report']);
     } finally {
       await writeFile(join(cwd, 'release-context'), 'yes');
       await close(active, cwd);
@@ -196,7 +221,7 @@ test('a failed turn-start response does not prove the input was unwritten', asyn
   }
 });
 
-test('Codex returns an unread report when turn start is explicitly refused after insertion', async () => {
+test('Codex returns an unread report when turn start is explicitly refused', async () => {
   const { session, cwd, emit } = await controlledFixture();
 
   try {

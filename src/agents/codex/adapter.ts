@@ -26,7 +26,8 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { z } from 'zod';
 import { initializeRpc, JsonRpc, type RpcMessage } from './json-rpc.js';
 import {
-  ReportHistory,
+  injectContext,
+  reportContext,
   reportErrorDelivery,
   steerTurn,
   turnInput,
@@ -122,7 +123,6 @@ const launch: Launch = (executable, cwd, signal) =>
 export class CodexAdapter implements AgentAdapter {
   readonly id = 'codex';
   readonly label = 'Codex';
-  private readonly reportHistory = new ReportHistory();
 
   constructor(
     private readonly start: Launch = launch,
@@ -171,7 +171,6 @@ export class CodexAdapter implements AgentAdapter {
       options,
       (answer) => this.connect(answer),
       this.contextCatalog,
-      this.reportHistory,
     );
 
     try {
@@ -244,7 +243,6 @@ class CodexSession implements AgentSession {
     private readonly options: SessionOptions,
     connect: (options: SessionOptions) => Promise<AgentSession>,
     private readonly contextCatalog: typeof readContextCatalog,
-    private readonly reportHistory: ReportHistory,
   ) {
     this.answers = new AnswerTurn(options, connect);
     this.answerUsage = options.answer ? new AnswerUsage() : undefined;
@@ -534,11 +532,10 @@ class CodexSession implements AgentSession {
     const review = this.options.reviewControlDirectory;
 
     try {
-      if (
-        (await this.configureCompaction(turn)) &&
-        (await this.reportHistory.inject(this.rpc, thread, options, receipt))
-      )
+      if ((await this.configureCompaction(turn)) && context !== undefined) {
+        await injectContext(this.rpc, thread, context);
         this.recordHistory();
+      }
 
       if (this.turn !== turn || turn.interrupted) {
         if (this.turn === turn) this.finish('interrupted');
@@ -558,6 +555,7 @@ class CodexSession implements AgentSession {
         'turn/start',
         {
           threadId: thread,
+          additionalContext: reportContext(reports),
           input: turnInput(
             prompt,
             images,
@@ -577,7 +575,8 @@ class CodexSession implements AgentSession {
 
             turn.id = id;
             turn.started.resolve(id);
-            this.reportHistory.consumed(thread, reports, receipt);
+
+            if (reports.length) receipt.familiarReportDelivery = 'consumed';
           },
           ...(review && { deadline: reviewDispatchDeadline }),
         },
