@@ -31,6 +31,8 @@ export interface Turn {
   compaction?: true;
   exhausting?: boolean;
   mixedMemory?: true;
+  /** a Witch input was acknowledged as started before this native run. */
+  ownsRun?: boolean;
 }
 
 export function createTurn(): Turn {
@@ -252,6 +254,23 @@ export function pendingInput(turn: Turn | undefined): boolean {
   return (
     !!turn?.initialInput && turn.inputs.get(turn.initialInput)?.pending === true
   );
+}
+
+export function acknowledgeTurnInput(
+  turn: Turn,
+  input: { pending: boolean; contextOnly?: true },
+  state: Exclude<z.infer<typeof commandLifecycle>['state'], 'queued'>,
+  running: boolean,
+): void {
+  if (state === 'started') {
+    if (!running) turn.ownsRun = true;
+
+    if (input.pending) turn.result = undefined;
+  } else if (state !== 'completed' && !turn.interrupted && !input.contextOnly) {
+    turn.inputError ??= `Claude ${state} a prompt`;
+  }
+
+  input.pending = false;
 }
 
 export function uncertainInput(turn: Turn | undefined): boolean {

@@ -46,7 +46,10 @@ export async function recoverConversations(
   for (const record of records) {
     if (
       record.id === skip ||
-      (!record.process && !record.activity && !ahead.has(record.id))
+      (!record.process &&
+        !record.activity &&
+        !record.notesRun?.refusalTree &&
+        !ahead.has(record.id))
     )
       continue;
 
@@ -68,9 +71,20 @@ export async function recoverConversations(
         pending = await workspace.isDirty();
 
         if (pending) reason = 'unfinished memory changes';
-        else if ((await workspace.publish()) !== 'published')
-          reason = 'memory conflicts with another conversation';
-        else await workspace.alignSettledRefusal();
+        else {
+          const base = await workspace.refusalBase();
+
+          if ((await workspace.publish(base ?? null)) !== 'published')
+            reason = 'memory conflicts with another conversation';
+          else {
+            if (files.record.notesRun?.refusalTree !== undefined) {
+              delete files.record.notesRun;
+              await files.save(files.record);
+            }
+
+            if (base) await workspace.alignSettledRefusal();
+          }
+        }
       }
 
       if (!pending && files.record.activity) {

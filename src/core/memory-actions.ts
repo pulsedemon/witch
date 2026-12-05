@@ -43,7 +43,12 @@ export async function recoverMemory(
     else throw new Error('Keep your memory changes or discard them.');
   } else {
     if (decision === 'accept') {
-      const run = conversation.activity ? undefined : conversation.notesRun;
+      const activity =
+        conversation.activity?.kind === 'refusal'
+          ? undefined
+          : conversation.activity;
+
+      const run = activity ? undefined : conversation.notesRun;
       const owns = () => !run || conversation.notesRun === run;
 
       const message = (origin?: { agent: string; id: string }) => {
@@ -61,7 +66,10 @@ export async function recoverMemory(
         if (notes) {
           // a stale record after a crash cannot claim another tree or a second commit for the same refusal
           const matches =
-            notes.tree === run.refusalTree && !(await workspace.refusalBase());
+            notes.tree === run.refusalTree &&
+            (!conversation.activity ||
+              notes.previous === conversation.activity.baseRevision) &&
+            !(await workspace.refusalBase());
 
           await workspace.commitCaptured(
             notes,
@@ -70,8 +78,7 @@ export async function recoverMemory(
             matches,
           );
         }
-      } else
-        await workspace.commit(message(conversation.activity ?? run), owns);
+      } else await workspace.commit(message(activity ?? run), owns);
     } else if (decision === 'discard') await workspace.discardPending();
     else throw new Error('Accept these memory changes or discard them.');
 

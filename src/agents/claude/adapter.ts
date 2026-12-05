@@ -37,6 +37,7 @@ import {
   unwrittenInput,
   resultInputs,
   correlateResult,
+  acknowledgeTurnInput,
   finishResult,
   type Turn,
 } from './turn.js';
@@ -1071,18 +1072,7 @@ class ClaudeSession implements AgentSession {
       if (input && state !== 'queued') {
         if (state === 'started') this.backgroundRun = undefined;
 
-        if (state === 'started' && input.pending) turn.result = undefined;
-
-        input.pending = false;
-
-        if (
-          state !== 'started' &&
-          state !== 'completed' &&
-          !turn.interrupted &&
-          !input.contextOnly
-        )
-          turn.inputError ??= `Claude ${state} a prompt`;
-
+        acknowledgeTurnInput(turn, input, state, this.nativeRunning);
         this.finishIdle(turn);
       }
     }
@@ -1218,8 +1208,7 @@ class ClaudeSession implements AgentSession {
       type: 'running',
       running,
       ...(running &&
-        this.turn?.initialInput &&
-        this.turn.commandRecords.get(this.turn.initialInput)?.writeAttempted &&
+        this.turn?.ownsRun &&
         !this.backgroundRun && { turnOwned: true }),
       ...(run && {
         run: run.succeeded && !run.failed ? 'completed' : 'unfinished',
@@ -1233,6 +1222,8 @@ class ClaudeSession implements AgentSession {
 
     if (turn) {
       turn.idle = !running;
+
+      if (!running) turn.ownsRun = false;
 
       if (turn.idle && turn.held && turn.answer !== undefined)
         this.release(turn);

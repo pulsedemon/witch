@@ -112,7 +112,7 @@ export const conversationRecordSchema = conversationSchema.extend({
     .object({
       id: z.string(),
       agent: z.string(),
-      kind: z.enum(['turn', 'handoff', 'memory-edit']),
+      kind: z.enum(['turn', 'handoff', 'memory-edit', 'refusal']),
       baseRevision: z.string(),
       startedAt: z.string(),
     })

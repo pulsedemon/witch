@@ -147,7 +147,7 @@ export async function endActivity(
 ): Promise<void> {
   if (refusal) {
     // a later native start clears notesRun, including while an explicit accept is capturing its tree
-    delete conversation.activity;
+    activity.kind = 'refusal';
     await refusal.persist();
     const notes = await workspace.capture(refusal.ownsWrites);
 

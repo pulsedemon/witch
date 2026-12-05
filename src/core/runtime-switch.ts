@@ -71,6 +71,8 @@ export interface SwitchHost {
   /** sets whether a failed turn holds the queue for the composer. */
   failed(failed: boolean): void;
 
+  resumeSelection(selection: ModelSelection): Promise<void>;
+
   prepareBackground(): Promise<void>;
 
   changed(): void;
@@ -102,6 +104,10 @@ export class RuntimeSwitch {
   continuing = false;
   /** a switch activated in this drain step, so another exhaustion stops instead of switching back. */
   private hopped = false;
+  private manualRecovery?: {
+    conversation: ConversationRecord;
+    selection: ModelSelection;
+  };
   private pending?: PendingSwitch;
   private continuation?: TurnResult;
   private stopping?: PromiseWithResolvers<void>;
@@ -116,6 +122,7 @@ export class RuntimeSwitch {
 
   /** ends the forced usage refresh at once; the probe finishes under its own timeout. */
   stop(): void {
+    this.manualRecovery = undefined;
     this.stopping?.resolve();
     this.clearPending();
   }
@@ -285,6 +292,8 @@ export class RuntimeSwitch {
     notice?: string,
     continueTask?: true,
   ): Promise<void> {
+    this.manualRecovery = undefined;
+
     if (notice === undefined) this.clearPending();
 
     const host = this.host;
@@ -295,16 +304,16 @@ export class RuntimeSwitch {
       {
         ...host,
         connect: (choice, ready) =>
-          host.connect(
-            choice,
-            ready,
-            request && !request.background
-              ? () => {
-                  request.source = undefined;
-                  request.recovering = true;
-                }
-              : undefined,
-          ),
+          host.connect(choice, ready, () => {
+            if (request) {
+              request.source = undefined;
+              request.recovering = true;
+            } else
+              this.manualRecovery = {
+                conversation: host.conversation(),
+                selection: choice,
+              };
+          }),
         send: async (prompt, kind, images) => {
           const continuing = kind === 'turn';
 
@@ -379,26 +388,33 @@ export class RuntimeSwitch {
 
   /** runs a switch the memory decision held once `recovering` succeeds and leaves the conversation idle. */
   async recovered(recovering: Promise<void>): Promise<void> {
-    let succeeded = false;
+    await recovering;
 
-    try {
-      await recovering;
-      succeeded = true;
-    } finally {
-      const request = this.pending;
+    if (
+      this.host.snapshot().phase !== 'idle' ||
+      this.host.cancelled() ||
+      this.host.closed()
+    )
+      return;
 
-      const pending =
-        request?.recovering && this.host.snapshot().phase === 'idle';
+    const manual = this.manualRecovery;
+    this.manualRecovery = undefined;
 
-      // the switch's own operation clears the stop, so one pressed while recovery applied is read here
-      if (pending && succeeded && !this.host.cancelled()) {
-        this.hopped = false;
-        request.recovering = false;
+    if (manual?.conversation === this.host.conversation()) {
+      await this.host.resumeSelection(manual.selection);
 
-        if (request.background) this.host.changed();
-        else await this.run(request);
-      }
+      return;
     }
+
+    const request = this.pending;
+
+    if (!request?.recovering) return;
+
+    this.hopped = false;
+    request.recovering = false;
+
+    if (request.background) this.host.changed();
+    else await this.run(request);
   }
 
   private async attempt(request: PendingSwitch): Promise<boolean> {

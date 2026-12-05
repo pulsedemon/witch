@@ -215,6 +215,7 @@ export class Coordinator {
     notice: (text) => this.notice(text),
     operate: (operation) => this.operate('switching', operation),
     failed: (failed) => this.fail(failed),
+    resumeSelection: (selection) => this.selectModel(selection),
     prepareBackground: () => this.operate('switching', async () => {}),
     changed: () => this.delivery.drainAfter(),
     compactionOnly: (): boolean =>

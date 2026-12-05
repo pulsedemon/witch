@@ -318,7 +318,7 @@ export type AgentEvent =
   | {
       type: 'running';
       running: boolean;
-      /** the run started with a dispatched Witch input and no known independent run. */
+      /** a Witch input received its start acknowledgement before the native run. */
       turnOwned?: true;
       run?: 'completed' | 'unfinished';
       background?: true;

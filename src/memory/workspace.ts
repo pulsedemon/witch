@@ -201,6 +201,7 @@ export function repointText(
 function mergeResult(output: Buffer): {
   tree: string;
   paths: string[];
+  entries: string[];
   relocated: Map<string, string>;
 } {
   const fields = output.toString('utf8').split('\0');
@@ -216,9 +217,14 @@ function mergeResult(output: Buffer): {
     cursor += count + 2;
   }
 
+  const entries = fields.slice(1, separator);
+
   return {
     tree: fields[0]!,
-    paths: fields.slice(1, separator),
+    entries,
+    paths: [
+      ...new Set(entries.map((entry) => entry.slice(entry.indexOf('\t') + 1))),
+    ],
     relocated,
   };
 }
@@ -329,23 +335,8 @@ export class Workspace {
     );
   }
 
-  /** a crashed publication can leave its private checkout registered. */
-  private async removeReplay(): Promise<void> {
-    const directory = join(dirname(this.root), 'refusal-replay');
-
-    if (await present(directory))
-      await this.memory.git(this.memory.root, [
-        'worktree',
-        'remove',
-        '--force',
-        directory,
-      ]);
-  }
-
   /** restores the worktree of an existing branch. */
   async repairWorktree(): Promise<boolean> {
-    await this.removeReplay();
-
     if (!(await this.branchExists())) return false;
 
     await this.ensureWorktree();
@@ -886,90 +877,138 @@ export class Workspace {
       return;
     }
 
-    const directory = join(dirname(this.root), 'refusal-replay');
-    let replay: Workspace | undefined;
+    for (const snapshot of commits) {
+      for (let attempt = 1; ; attempt++) {
+        const latest = await this.latest();
+        let next = latest;
 
-    try {
-      for (const snapshot of commits) {
-        for (let attempt = 1; ; attempt++) {
-          const latest = await this.latest();
-          let next = latest;
+        if (
+          decision !== 'discard' &&
+          !(await this.isAncestor(snapshot, latest))
+        ) {
+          if (latest === base) next = snapshot;
+          else if (decision === 'keep')
+            next = await this.keptCommit(latest, base, snapshot);
+          else {
+            const applied = await this.applySnapshot(base, latest, snapshot);
 
-          if (
-            decision !== 'discard' &&
-            !(await this.isAncestor(snapshot, latest))
-          ) {
-            if (latest === base) next = snapshot;
-            else if (decision === 'keep')
-              next = await this.keptCommit(latest, base, snapshot);
-            else {
-              if (replay)
-                await replay.git(['reset', '--hard', '--quiet', snapshot]);
-              else {
-                await this.removeReplay();
+            if (typeof applied !== 'string') return applied;
 
-                await this.git([
-                  'worktree',
-                  'add',
-                  '--force',
-                  '--detach',
-                  '--quiet',
-                  directory,
-                  snapshot,
-                ]);
-
-                replay = new Workspace(this.memory, directory, this.id);
-              }
-
-              const conflict = await replay.rebase(latest, base);
-
-              if (conflict) return conflict;
-
-              next = await replay.revision();
-            }
+            next = applied;
           }
-
-          // both refs move together, so a retry resumes at the first unhandled commit
-          const result = await this.memory.run(
-            this.root,
-            ['update-ref', '--stdin'],
-            {
-              input: `update ${main} ${next} ${latest}\nupdate ${this.refusalRef} ${snapshot} ${base}\n`,
-              codes: [0, 1, 128],
-            },
-          );
-
-          if (result.code === 0) break;
-
-          if ((await this.latest()) === latest)
-            throw new Error(
-              result.stderr.trim() || 'Could not settle the refusal snapshot',
-            );
-
-          if (attempt === 50)
-            throw new Error(
-              'Memory publishing kept losing to other conversations',
-            );
         }
 
-        decision = undefined;
-        base = snapshot;
+        // both refs move together, so a retry resumes at the first unhandled commit
+        const result = await this.memory.run(
+          this.root,
+          ['update-ref', '--stdin'],
+          {
+            input: `update ${main} ${next} ${latest}\nupdate ${this.refusalRef} ${snapshot} ${base}\n`,
+            codes: [0, 1, 128],
+          },
+        );
+
+        if (result.code === 0) break;
+
+        if ((await this.latest()) === latest)
+          throw new Error(
+            result.stderr.trim() || 'Could not settle the refusal snapshot',
+          );
+
+        if (attempt === 50)
+          throw new Error(
+            'Memory publishing kept losing to other conversations',
+          );
       }
-    } finally {
-      if (replay) await this.removeReplay();
+
+      decision = undefined;
+      base = snapshot;
     }
   }
 
-  private async rebase(
+  /** merge Git objects so publication never checks out unrelated projects' files. */
+  private async applySnapshot(
+    base: string,
     latest: string,
-    base?: string,
-  ): Promise<MemoryConflict | undefined> {
-    // --merge overrides rebase.backend=apply, which would stop where rebaseStopped() doesn't look
-    const onto = base ? ['--onto', latest, base] : [latest];
+    snapshot: string,
+  ): Promise<string | MemoryConflict> {
+    const merged = await this.mergeTree(
+      `--merge-base=${base}`,
+      latest,
+      snapshot,
+    );
 
+    let tree = merged.tree;
+
+    if (merged.conflict) {
+      const additions = await this.additionBlobs(merged.entries);
+
+      if (!additions)
+        return {
+          paths: [
+            ...new Set(
+              merged.paths.map((path) => merged.relocated.get(path) ?? path),
+            ),
+          ],
+          diff: await this.patch(base, snapshot),
+        };
+
+      const env = {
+        GIT_INDEX_FILE: resolve(
+          this.root,
+          (
+            await this.git([
+              'rev-parse',
+              '--git-path',
+              `witch-index-${randomUUID()}`,
+            ])
+          ).trim(),
+        ),
+      };
+
+      try {
+        await this.git(['read-tree', tree], { env });
+
+        for (const [path, blob] of additions) {
+          const mode = (
+            await this.git([
+              '--literal-pathspecs',
+              'ls-tree',
+              '-z',
+              tree,
+              '--',
+              path,
+            ])
+          ).split(' ', 1)[0]!;
+
+          await this.git(['update-index', '--cacheinfo', mode, blob, path], {
+            env,
+          });
+        }
+
+        tree = (await this.git(['write-tree'], { env })).trim();
+      } finally {
+        await rm(env.GIT_INDEX_FILE, { force: true });
+      }
+    }
+
+    if (tree === (await this.git(['rev-parse', `${latest}^{tree}`])).trim())
+      return latest;
+
+    const message = await this.git(['show', '-s', '--format=%B', snapshot]);
+
+    return (
+      await this.git(['commit-tree', tree, '-p', latest, '-F', '-'], {
+        input: message,
+      })
+    ).trim();
+  }
+
+  private async rebase(latest: string): Promise<MemoryConflict | undefined> {
+    // --merge overrides rebase.backend=apply, which would stop where rebaseStopped() doesn't look
     const rebase = await this.memory.run(
       this.root,
-      ['rebase', '--merge', '--quiet', ...onto],
+      ['rebase', '--merge', '--quiet', latest],
       { codes: [0, 1, 128] },
     );
 
@@ -1108,59 +1147,22 @@ export class Workspace {
    */
   private async mergeAdditions(): Promise<boolean> {
     for (;;) {
-      const stages = new Map<string, Map<string, string>>();
-
-      for (const entry of (await this.git(['ls-files', '--unmerged', '-z']))
+      const entries = (await this.git(['ls-files', '--unmerged', '-z']))
         .split('\0')
-        .filter(Boolean)) {
-        const [, mode, blob, stage, path] = /^(\d+) (\S+) (\d)\t(.*)$/s.exec(
-          entry,
-        )!;
+        .filter(Boolean);
 
-        if (mode !== '100644' && mode !== '100755') return false;
+      const additions = await this.additionBlobs(entries);
 
-        stages.set(path!, (stages.get(path!) ?? new Map()).set(stage!, blob!));
-      }
+      if (!additions) return false;
 
-      // a stop without unmerged notes, such as a file/directory conflict, isn't one this can settle
-      if (!stages.size) return false;
+      for (const [path, blob] of additions) {
+        const content = await this.memory.run(this.root, [
+          'cat-file',
+          'blob',
+          blob,
+        ]);
 
-      for (const [path, blobs] of stages) {
-        const [base, ours, theirs] = ['1', '2', '3'].map((s) => blobs.get(s));
-
-        if (!base || !ours || !theirs) return false;
-
-        // a label no note contains marks the conflict hunks unambiguously
-        const label = randomUUID();
-
-        const diff3 = await this.memory.run(
-          this.root,
-          [
-            'merge-file',
-            '--object-id',
-            '-p',
-            '--diff3',
-            ...['-L', label, '-L', label, '-L', label],
-            ours,
-            base,
-            theirs,
-          ],
-          { codes: [...conflictCounts, 255] },
-        );
-
-        // 255 is merge-file refusing a binary note, which goes to recovery
-        if (diff3.code === 255) return false;
-
-        if (!onlyAdditions(diff3.stdout.toString('utf8'), label, diff3.code))
-          return false;
-
-        const union = await this.memory.run(
-          this.root,
-          ['merge-file', '--object-id', '-p', '--union', ours, base, theirs],
-          { codes: conflictCounts },
-        );
-
-        await writeFile(await this.checkedPath(path), union.stdout);
+        await writeFile(await this.checkedPath(path), content.stdout);
         await this.git(['add', '--', path]);
       }
 
@@ -1178,6 +1180,67 @@ export class Workspace {
       if (!(await this.rebaseStopped()))
         throw new Error(resumed.stderr.trim() || 'Memory rebase failed');
     }
+  }
+
+  private async additionBlobs(
+    entries: string[],
+  ): Promise<Map<string, string> | undefined> {
+    const stages = new Map<string, Map<string, string>>();
+
+    for (const entry of entries) {
+      const [, mode, blob, stage, path] = /^(\d+) (\S+) (\d)\t(.*)$/s.exec(
+        entry,
+      )!;
+
+      if (mode !== '100644' && mode !== '100755') return undefined;
+
+      stages.set(path!, (stages.get(path!) ?? new Map()).set(stage!, blob!));
+    }
+
+    // a stop without unmerged notes, such as a file/directory conflict, isn't one this can settle
+    if (!stages.size) return undefined;
+
+    const additions = new Map<string, string>();
+
+    for (const [path, blobs] of stages) {
+      const [base, ours, theirs] = ['1', '2', '3'].map((s) => blobs.get(s));
+
+      if (!base || !ours || !theirs) return undefined;
+
+      // a label no note contains marks the conflict hunks unambiguously
+      const label = randomUUID();
+
+      const diff3 = await this.memory.run(
+        this.root,
+        [
+          'merge-file',
+          '--object-id',
+          '-p',
+          '--diff3',
+          ...['-L', label, '-L', label, '-L', label],
+          ours,
+          base,
+          theirs,
+        ],
+        { codes: [...conflictCounts, 255] },
+      );
+
+      // 255 is merge-file refusing a binary note, which goes to recovery
+      if (diff3.code === 255) return undefined;
+
+      if (!onlyAdditions(diff3.stdout.toString('utf8'), label, diff3.code))
+        return undefined;
+
+      const union = await this.memory.run(
+        this.root,
+        ['merge-file', '--object-id', '--union', ours, base, theirs],
+        { codes: conflictCounts },
+      );
+
+      additions.set(path, union.stdout.toString().trim());
+    }
+
+    return additions;
   }
 
   /** the original branch can undo the commit that stopped replay. */
@@ -1212,18 +1275,11 @@ export class Workspace {
   private async mergeTree(...args: string[]) {
     const merged = await this.memory.run(
       this.root,
-      [
-        'merge-tree',
-        '--write-tree',
-        '--messages',
-        '-z',
-        '--name-only',
-        ...args,
-      ],
+      ['merge-tree', '--write-tree', '--messages', '-z', ...args],
       { codes: [0, 1] },
     );
 
-    return mergeResult(merged.stdout);
+    return { ...mergeResult(merged.stdout), conflict: merged.code !== 0 };
   }
 
   /** `clean -ffdx` also removes repositories an agent created inside memory. */

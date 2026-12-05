@@ -16,15 +16,17 @@ export async function settleMemory(
     dirty = status.dirty;
     const base = status.ahead !== 0 ? await workspace.refusalBase() : undefined;
 
-    if ((base || !dirty) && status.ahead !== 0 && publish())
+    if ((base || !dirty) && status.ahead !== 0 && publish()) {
       try {
         const result = await workspace.publish(base ?? null);
 
         if (result !== 'published') conflict = result;
-        else if (base) dirty = await workspace.isDirty();
       } catch (error) {
         failure = errorMessage(error);
       }
+
+      if (base && !conflict) dirty = await workspace.isDirty();
+    }
 
     // accept or keep mine would publish the markers a stuck rebase leaves
     if (await workspace.rebaseStopped())

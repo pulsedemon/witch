@@ -87,7 +87,7 @@ test('a terminated branch lookup preserves the pending activity during startup',
   );
 });
 
-test('startup removes the interrupted replay before pending recovery and aligns after publication', async () => {
+test('startup retains pending edits and aligns the checkout after refusal publication', async () => {
   const f = await fixture();
   await f.coordinator.close();
   const owner = await stranded(f, {});
@@ -105,27 +105,12 @@ test('startup removes the interrupted replay before pending recovery and aligns 
   const other = await stranded(f, { 'global/independent.md': 'independent' });
   await other.memory.publish();
   await other.files.close();
-  const replay = join(workspace.root, '..', 'refusal-replay');
-
-  await f.memory.git(workspace.root, [
-    'worktree',
-    'add',
-    '--detach',
-    replay,
-    'HEAD',
-  ]);
-
   const pending = join(workspace.root, 'global/pending.md');
   await writeFile(pending, 'pending');
 
   assert.match(
     (await recoverConversations(f.store, f.memory, undefined))!,
     /unfinished memory changes/,
-  );
-
-  assert.doesNotMatch(
-    await f.memory.git(workspace.root, ['worktree', 'list', '--porcelain']),
-    /refusal-replay/,
   );
 
   assert.equal(await readFile(pending, 'utf8'), 'pending');

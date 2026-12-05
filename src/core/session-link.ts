@@ -107,12 +107,18 @@ export class SessionLink {
       !this.host.snapshot().nativeRunning &&
       !this.host.snapshot().sourceReserved &&
       !this.host.snapshot().backgroundCommands.length &&
+      !this.host
+        .snapshot()
+        .subagents.some((agent) => agent.status === 'running') &&
       !this.connected?.backgroundActive;
 
     return () =>
       idle &&
       starts === this.independentWrites &&
       !this.host.snapshot().backgroundCommands.length &&
+      !this.host
+        .snapshot()
+        .subagents.some((agent) => agent.status === 'running') &&
       !this.connected?.backgroundActive;
   }
   private readonly answerUsage = new Set<Promise<void>>();
@@ -293,6 +299,14 @@ export class SessionLink {
       pendingMemory?.();
 
       return;
+    }
+
+    if (
+      conversation.notesRun?.refusalTree !== undefined &&
+      (await workspace.refusalBase())
+    ) {
+      delete conversation.notesRun;
+      await files.save(conversation);
     }
 
     if (await workspace.alignSettledRefusal()) await workspace.prepare(scope);
@@ -635,6 +649,8 @@ export class SessionLink {
 
       if (this.live(agent)) host.publish({ usage: event.usage });
     } else if (event.type === 'subagent') {
+      if (event.subagent.status === 'running') this.independentWrites++;
+
       // a closing session can still end its listed rows, and fail a plan review whose start arrived while it wasn't live
       const finishing =
         event.subagent.status !== 'running' &&
@@ -650,9 +666,16 @@ export class SessionLink {
       if (this.live(agent) || finishing)
         host.background(event, conversation.cwd);
     } else if (event.type === 'command') {
+      if (event.command.status === 'running') this.independentWrites++;
+
       if (this.live(agent)) host.background(event, conversation.cwd);
     } else if (event.type === 'running') {
-      if (event.running && !event.turnOwned) this.independentWrites++;
+      if (
+        event.running &&
+        !event.turnOwned &&
+        (!this.live(agent) || !host.snapshot().nativeRunning)
+      )
+        this.independentWrites++;
 
       if (this.live(agent))
         host.publish({

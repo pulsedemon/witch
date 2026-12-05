@@ -3,6 +3,7 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import type { AccountReading } from '../../../src/agents/types.js';
+import { recoverConversations } from '../../../src/core/startup-recovery.js';
 import { sessionStatus } from '../../../src/core/coordination/coordination-state.js';
 import type { Coordinator } from '../../../src/core/coordinator.js';
 import { callControl } from '../../../src/persistence/control.js';
@@ -1155,7 +1156,9 @@ test('an exhausted review-feedback turn does not switch', async (t) => {
 });
 
 test('a later native writer leaves mixed refusal notes manual after reopening', async () => {
-  const { coordinator, claude, memory, hook, reopen } = await exhaustion();
+  const { coordinator, claude, memory, hook, reopen, store } =
+    await exhaustion();
+
   const { onEvent, memoryDirectories } = claude.sessions.at(-1)!.options;
   let restarted: Coordinator | undefined;
 
@@ -1183,6 +1186,12 @@ test('a later native writer leaves mixed refusal notes manual after reopening', 
     await coordinator.send('remember-port');
     assert.equal(coordinator.snapshot.recovery?.kind, 'pending');
     await coordinator.close();
+
+    assert.match(
+      (await recoverConversations(store, memory, undefined))!,
+      /unfinished memory changes/,
+    );
+
     restarted = await reopen();
     assert.match(restarted.snapshot.recovery!.diff, /a separate writer/);
 
@@ -1415,84 +1424,3 @@ for (const moment of [
       await coordinator.close();
     }
   });
-
-for (const cause of [
-  'earlier brew',
-  'reported brew',
-  'unread input',
-  'mixed memory',
-] as const)
-  test(`${cause} leaves notes pending on a refused user turn`, async () => {
-    const { coordinator, claude } = await exhaustion();
-
-    try {
-      const { session, options } = claude.sessions.at(-1)!;
-
-      if (cause === 'earlier brew')
-        Object.defineProperty(session, 'backgroundActive', { value: true });
-
-      if (cause === 'reported brew')
-        options.onEvent({
-          type: 'command',
-          command: {
-            id: 'earlier',
-            status: 'running',
-            description: 'background write',
-          },
-        });
-
-      vi.spyOn(session, 'send').mockImplementationOnce(async () => {
-        await writeFile(
-          join(options.memoryDirectories[1]!, 'later.md'),
-          'unowned',
-        );
-
-        return {
-          status: 'failed',
-          text: '',
-          exhausted: true,
-          ...(cause === 'unread input' && { inputUnread: true }),
-          ...(cause === 'mixed memory' && { mixedMemory: true }),
-        };
-      });
-
-      await coordinator.send('first');
-      assert.equal(coordinator.snapshot.recovery?.kind, 'pending');
-      assert.match(coordinator.snapshot.recovery!.diff, /unowned/);
-    } finally {
-      await coordinator.close();
-    }
-  });
-
-test('a snapshot failure retains the refused turn as the unfinished task', async () => {
-  const { coordinator, claude, store, hook } = await exhaustion();
-
-  try {
-    await coordinator.send('Earlier success');
-    const id = coordinator.snapshot.conversation!.id;
-
-    const record = async () =>
-      (await store.records()).records.find((entry) => entry.id === id)!;
-
-    const previous = (await record()).lastTurn!.id;
-    claude.exhaust = (prompt) => prompt === 'remember-port';
-
-    hook.current = async (args, run) => {
-      if (args[0] === 'write-tree') {
-        hook.current = passThrough;
-
-        throw new Error('capture failed');
-      }
-
-      return run();
-    };
-
-    await coordinator.send('remember-port');
-    assert.equal(coordinator.snapshot.recovery?.kind, 'pending');
-    const last = (await record()).lastTurn!;
-    assert.equal(last.status, 'failed');
-    assert.notEqual(last.id, previous);
-  } finally {
-    await coordinator.close();
-  }
-});

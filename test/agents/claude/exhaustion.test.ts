@@ -463,41 +463,51 @@ test('background recovery preserves an earlier correlated failure', async () => 
   }
 });
 
-test('the refused steer owns the same memory activity across native idle', async () => {
-  const f = await background();
+for (const confirmed of [true, false])
+  test(`a new native run owns the steer only with prior input acknowledgement (${confirmed})`, async () => {
+    const f = await background();
 
-  try {
-    const uuid = await f.steer('continue the turn');
-    await f.emit(idle, lifecycle(uuid, 'queued'));
-    const beforeSteer = f.events.length;
+    try {
+      const uuid = await f.steer('continue the turn');
+      await f.emit(idle, lifecycle(uuid, 'queued'));
 
-    await f.emit(
-      state('running'),
-      lifecycle(uuid, 'started'),
-      limit(),
-      {
-        ...failed,
-        user_message_uuids: [uuid],
-      },
-      idle,
-    );
-
-    const outcome = await within(f.turn, 2000, 'the refused steer');
-    assert.equal(outcome.exhausted, true);
-    assert.equal(outcome.mixedMemory, undefined);
-
-    assert.deepEqual(
-      f.events
-        .slice(beforeSteer)
-        .flatMap((event) =>
+      assert.deepEqual(
+        f.events.flatMap((event) =>
           event.type === 'running' && event.running ? [event.turnOwned] : [],
         ),
-      [true],
-    );
-  } finally {
-    await f.session.close();
-  }
-});
+        [true],
+      );
+
+      const beforeSteer = f.events.length;
+
+      await f.emit(
+        ...(confirmed
+          ? [lifecycle(uuid, 'started'), state('running')]
+          : [state('running'), lifecycle(uuid, 'started')]),
+        limit(),
+        {
+          ...failed,
+          user_message_uuids: [uuid],
+        },
+        idle,
+      );
+
+      const outcome = await within(f.turn, 2000, 'the refused steer');
+      assert.equal(outcome.exhausted, true);
+      assert.equal(outcome.mixedMemory, undefined);
+
+      assert.deepEqual(
+        f.events
+          .slice(beforeSteer)
+          .flatMap((event) =>
+            event.type === 'running' && event.running ? [event.turnOwned] : [],
+          ),
+        [confirmed ? true : undefined],
+      );
+    } finally {
+      await f.session.close();
+    }
+  });
 
 test('an uncorrelated result leaves a later refusal with uncertain memory ownership', async () => {
   const outcome = await lastResult([

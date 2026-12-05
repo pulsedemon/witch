@@ -788,3 +788,55 @@ for (const decision of ['keep', 'discard'] as const)
       'later writer\n',
     );
   });
+
+test('a refusal retry resumes after the last atomic publication', async () => {
+  const { memory, hook, open } = await fixture();
+  const { workspace: mine } = await open('mine');
+  const { workspace: other } = await open('other');
+  await writeFile(join(mine.root, 'global/one.md'), 'one');
+
+  await mine.commitCaptured(
+    (await mine.capture())!,
+    'first refusal',
+    undefined,
+    true,
+  );
+
+  await save(mine, { 'global/two.md': 'two' }, 'later edit');
+  await save(other, { 'global/three.md': 'three' });
+  await other.publish();
+  const challenger = await open('challenger');
+  await save(challenger.workspace, { 'global/four.md': 'four' });
+  let attempts = 0;
+
+  hook.current = async (args, run, options) => {
+    if (args.join(' ') !== 'update-ref --stdin' || options.cwd !== mine.root)
+      return run();
+
+    if (++attempts === 1) await challenger.workspace.publish();
+
+    const result = await run();
+
+    if (result.code === 0) {
+      hook.current = passThrough;
+
+      throw new Error('stopped after updating refs');
+    }
+
+    return result;
+  };
+
+  await assert.rejects(mine.publish(), /stopped after updating refs/);
+  assert.equal(attempts, 2);
+  assert.equal(await memory.read(main, 'global/one.md'), 'one');
+  await assert.rejects(memory.read(main, 'global/two.md'));
+  assert.equal(await mine.publish(), 'published');
+
+  for (const name of ['one', 'two', 'three', 'four'])
+    assert.equal(await memory.read(main, `global/${name}.md`), name);
+
+  assert.equal(
+    await git(memory.root, 'log', '-2', '--format=%s', main),
+    'later edit\nfirst refusal\n',
+  );
+});
