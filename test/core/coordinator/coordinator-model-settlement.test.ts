@@ -8,11 +8,12 @@ import {
   unitFixture,
   holdSettlement,
   readRecord,
+  savedModelNotices,
 } from '../../fixtures/coordinator.js';
 import { until, within } from '../../fixtures/within.js';
 
 test('a same-runtime model choice made while a finished turn settles waits and applies once', async () => {
-  const { coordinator, a } = await unitFixture();
+  const { coordinator, a, store } = await unitFixture();
   const gate = new TurnGate();
   const { session } = a.sessions.at(-1)!;
   const settlement = holdSettlement(session);
@@ -68,6 +69,13 @@ test('a same-runtime model choice made while a finished turn settles waits and a
     );
 
     await within(sending, 2000, 'the turn');
+    const { id } = coordinator.snapshot.conversation!;
+    await coordinator.close();
+
+    assert.deepEqual(await savedModelNotices(store, id), [
+      'Model choice: a · a-big high, waits for running work',
+      'Model applied: a · a-big high',
+    ]);
   } finally {
     settlement.restore();
     gate.open();
@@ -82,7 +90,7 @@ for (const outcome of [
   'failure',
 ] as const)
   test(`a model choice waiting on a finished turn lapses after ${outcome}`, async () => {
-    const { coordinator, a, root } = await unitFixture();
+    const { coordinator, a, root, store } = await unitFixture();
     const gate = new TurnGate();
     const { session } = a.sessions.at(-1)!;
     const settlement = holdSettlement(session);
@@ -111,9 +119,16 @@ for (const outcome of [
       await within(settlement.entered, 2000, 'the post-turn save');
       assert.equal(coordinator.snapshot.phase, 'running');
       assert.equal(session.replied, false);
+      let refusal: unknown;
 
       const lapsed = assert.rejects(
-        coordinator.selectModel({ agent: 'a', id: 'a-big' }),
+        coordinator
+          .selectModel({ agent: 'a', id: 'a-big' })
+          .catch((error: unknown) => {
+            refusal = error;
+
+            throw error;
+          }),
         { message: 'Model change canceled' },
       );
 
@@ -131,6 +146,17 @@ for (const outcome of [
       } else settlement.fail(new Error('disk full'));
 
       await within(lapsed, 2000, 'the lapsed choice');
+      // the picker reports a rejected choice; the saved row already says why
+      coordinator.report(refusal);
+
+      assert.equal(
+        coordinator.snapshot.items.some(
+          ({ kind, text }) =>
+            kind === 'notice' && text === 'Model change canceled',
+        ),
+        false,
+      );
+
       await within(sending, 2000, 'the turn');
 
       if (release)
@@ -151,6 +177,17 @@ for (const outcome of [
 
       await coordinator.close();
       assert.equal((await readRecord(root, id)).sessions.a!.model, 'a-model');
+
+      assert.deepEqual(await savedModelNotices(store, id), [
+        'Model choice: a · a-big, waits for running work',
+        ...(outcome === 'close'
+          ? []
+          : [
+              outcome === 'failure'
+                ? 'Model choice canceled: the work it waited for failed'
+                : 'Model choice canceled: the work it waited for stopped',
+            ]),
+      ]);
     } finally {
       settlement.restore();
       gate.open();

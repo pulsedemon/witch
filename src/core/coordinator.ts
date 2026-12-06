@@ -12,7 +12,7 @@ import { initialSnapshot, type Snapshot } from './snapshot.js';
 import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import type { AgentRegistration } from '../agents/registry.js';
-import { aborted, errorMessage, failureOf } from '../errors.js';
+import { aborted, errorMessage, failureOf, Refusal } from '../errors.js';
 import { joinStops, NativeStop, stopDeadline } from '../agents/shutdown.js';
 import type { AgentStopOptions, UserResponse } from '../agents/types.js';
 import { noticeText, type Memory, type MemoryScope } from '../memory/memory.js';
@@ -70,11 +70,6 @@ const localActivity = Symbol('local activity');
 interface Launch {
   continue?: boolean;
   conversation?: string;
-}
-
-/** another operation holds the phase, so nothing ran and nothing failed. */
-class Refusal extends Error {
-  reported = false;
 }
 
 export class Coordinator {
@@ -218,6 +213,7 @@ export class Coordinator {
     notice: this.notice,
     operate: (operation) => this.operate('switching', operation),
     failed: (failed) => this.fail(failed),
+    halted: () => this.halted(),
     resumeSelection: (selection) => this.selectModel(selection),
     prepareBackground: () => this.operate('switching', async () => {}),
     changed: () => this.delivery.drainAfter(),
@@ -752,26 +748,30 @@ export class Coordinator {
     )
       throw new Refusal('Stop the current operation first');
 
-    if (selection.agent !== this.current().agent) {
+    if (selection.agent !== this.current().agent)
       this.catalog.installed(selection.agent);
 
-      if (
-        this.link.onlyOwnedFamiliarsWorking() &&
-        (this.fileReviews.preserve() ||
-          this.fileReviews.active ||
-          this.delivery.pausedReport ||
-          this.familiarLaunches?.running)
-      )
-        return this.runtimes.reviewHandoff(selection, {
-          stop: () => this.stopCurrent(),
-          reviewing: this.fileReviews.active,
-          settling: this.task,
-          release: this.holdPromptDelivery(),
-          ready: () => this.released(selection),
-          resume: () =>
-            !this.delivery.automaticHeld && !this.snapshot.queue.length,
-        });
-    }
+    return this.runtimes.choose(selection, () => this.route(selection));
+  }
+
+  private async route(selection: ModelSelection): Promise<void> {
+    if (
+      selection.agent !== this.current().agent &&
+      this.link.onlyOwnedFamiliarsWorking() &&
+      (this.fileReviews.preserve() ||
+        this.fileReviews.active ||
+        this.delivery.pausedReport ||
+        this.familiarLaunches?.running)
+    )
+      return this.runtimes.reviewHandoff(selection, {
+        stop: () => this.stopCurrent(),
+        reviewing: this.fileReviews.active,
+        settling: this.task,
+        release: this.holdPromptDelivery(),
+        ready: () => this.released(selection),
+        resume: () =>
+          !this.delivery.automaticHeld && !this.snapshot.queue.length,
+      });
 
     if (
       selection.agent !== this.current().agent ||

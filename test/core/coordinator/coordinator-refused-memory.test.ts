@@ -18,7 +18,7 @@ import {
   runInit,
   state,
 } from '../../fixtures/claude-background.js';
-import { readRecord } from '../../fixtures/coordinator.js';
+import { readRecord, savedModelNotices } from '../../fixtures/coordinator.js';
 import {
   exhaustion,
   continuation,
@@ -446,6 +446,12 @@ test('a snapshot failure retains the refused turn as the unfinished task', async
 
 type HandoffMode = 'manual' | 'foreground' | 'background';
 
+/** `exhaustion()` chooses Opus before each test. */
+const opusChoice = [
+  'Model choice: claude · Opus 5.5',
+  'Model applied: claude · Opus 5.5',
+];
+
 async function reachHandoffRecovery(
   { coordinator, claude }: Awaited<ReturnType<typeof exhaustion>>,
   mode: HandoffMode,
@@ -517,6 +523,19 @@ for (const mode of ['manual', 'foreground', 'background'] as const) {
     await coordinator.send('next prompt');
     assert.equal(claude.inputs.at(-1)?.prompt, 'next prompt');
     assert.equal(codex.inputs.length, 0);
+    const { id } = coordinator.snapshot.conversation!;
+    await coordinator.close();
+
+    assert.deepEqual(
+      await savedModelNotices(f.store, id),
+      mode === 'manual'
+        ? [
+            ...opusChoice,
+            'Model choice: codex · gpt-6.1-astra',
+            'Model choice canceled: memory recovery failed: Git cleanup failed after removing the note',
+          ]
+        : opusChoice,
+    );
   });
 
   test(`a ${mode} handoff held by a source-disconnect write resumes its destination`, async () => {
@@ -568,6 +587,21 @@ for (const mode of ['manual', 'foreground', 'background'] as const) {
           mode === 'manual' ? /finish the migration/ : /refused job/,
         );
       }
+
+      const { id } = coordinator.snapshot.conversation!;
+      await coordinator.close();
+
+      // the retry after recovery continues the same choice
+      assert.deepEqual(
+        await savedModelNotices(f.store, id),
+        mode === 'manual'
+          ? [
+              ...opusChoice,
+              'Model choice: codex · gpt-6.1-astra',
+              'Model applied: codex · gpt-6.1-astra',
+            ]
+          : opusChoice,
+      );
     } finally {
       await coordinator.close();
     }
@@ -576,7 +610,7 @@ for (const mode of ['manual', 'foreground', 'background'] as const) {
 
 for (const dirty of [true, false])
   test(`Escape during the post-disconnect memory read cancels destination launch (dirty: ${dirty})`, async () => {
-    const { coordinator, claude, codex, hook } = await exhaustion();
+    const { coordinator, claude, codex, hook, store } = await exhaustion();
     const source = claude.sessions.at(-1)!.session;
 
     try {
@@ -620,6 +654,14 @@ for (const dirty of [true, false])
       assert.equal(coordinator.snapshot.conversation!.agent, 'claude');
       assert.equal(codex.sessions.length, 0);
       assert.equal(coordinator.snapshot.phase, 'idle');
+      const { id } = coordinator.snapshot.conversation!;
+      await coordinator.close();
+
+      assert.deepEqual(await savedModelNotices(store, id), [
+        ...opusChoice,
+        'Model choice: codex · gpt-6.1-astra',
+        'Model choice canceled: stopped before it applied',
+      ]);
     } finally {
       await coordinator.close();
     }
