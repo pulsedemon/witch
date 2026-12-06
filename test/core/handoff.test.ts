@@ -547,6 +547,90 @@ test('earlier user rows never displace a report the newest rows keep whole', () 
   assert.ok(steered.length <= 60_200);
 });
 
+test('a newest report too large to fit keeps its start ahead of an earlier paste', () => {
+  const context = transcriptContext([
+    { id: 'paste', kind: 'user', text: `p ${'x'.repeat(70_000)}`, cwd: '/w' },
+    { id: 'request', kind: 'user', text: 'Run the tests.', cwd: '/w' },
+    {
+      id: 'log',
+      kind: 'tool',
+      title: 'Bash',
+      done: true,
+      text: `newest log ${'x'.repeat(65_000)}`,
+      cwd: '/w',
+    },
+  ]);
+
+  inOrder(context, 'User: Run the tests.', 'Tool: Bash\nnewest log x');
+  assert.ok(context.endsWith(' [truncated]'));
+  assert.ok(!context.includes('User: p x'));
+});
+
+test('an earlier message too large to fit leaves room for shorter instructions before it', () => {
+  const context = transcriptContext([
+    { id: 'assign', kind: 'user', text: 'Use a Codex reviewer.', cwd: '/w' },
+    { id: 'paste', kind: 'user', text: `p ${'x'.repeat(70_000)}`, cwd: '/w' },
+    {
+      id: 'log',
+      kind: 'tool',
+      title: 'Bash',
+      done: true,
+      text: `test log ${'x'.repeat(65_000)}`,
+      cwd: '/w',
+    },
+    { id: 'answer', kind: 'user', text: 'Skip the scope check.', cwd: '/w' },
+  ]);
+
+  inOrder(
+    context,
+    'User: Use a Codex reviewer.',
+    'Tool: Bash\ntest log x',
+    'User: Skip the scope check.',
+  );
+
+  assert.ok(!context.includes('User: p x'));
+  assert.ok(context.length <= 60_200);
+});
+
+test('a kept answer brings the agent question it replies to across output too large to fit', () => {
+  const context = transcriptContext([
+    { id: 'assign', kind: 'user', text: 'Use a Codex reviewer.', cwd: '/w' },
+    {
+      id: 'a1',
+      kind: 'assistant',
+      title: 'claude',
+      text: 'Reviewing.',
+      cwd: '/w',
+    },
+    {
+      id: 'question',
+      kind: 'assistant',
+      title: 'claude',
+      text: 'Should I run the scope check?',
+      cwd: '/w',
+    },
+    {
+      id: 'log',
+      kind: 'tool',
+      title: 'Bash',
+      done: true,
+      text: `test log ${'x'.repeat(65_000)}`,
+      cwd: '/w',
+    },
+    { id: 'answer', kind: 'user', text: 'Skip the scope check.', cwd: '/w' },
+  ]);
+
+  inOrder(
+    context,
+    'User: Use a Codex reviewer.',
+    'claude: Should I run the scope check?',
+    'Tool: Bash\ntest log x',
+    'User: Skip the scope check.',
+  );
+
+  assert.ok(!context.includes('Reviewing.'));
+});
+
 test('a refused summary hands off every instruction since the last clear', async () => {
   const { host, conversation } = stubHost(
     { status: 'failed', text: '', error: 'usage limit reached' },

@@ -232,7 +232,7 @@ export function interruptedFamiliarContext(
 
 /**
  * handoff context rebuilt from the transcript when the source can't summarize. unread prompts are left out, since the queue sends them again.
- * earlier user messages outrank older output, since rerunning a tool can't recover an instruction.
+ * earlier user messages and the agent message each replies to outrank older output, since rerunning a tool can't recover them.
  */
 export function transcriptContext(items: readonly DisplayItem[]): string {
   const rows = items
@@ -298,8 +298,31 @@ export function transcriptContext(items: readonly DisplayItem[]): string {
   if (request !== -1) fillTruncating([request]);
 
   const older = others.slice(fill(others));
-  fillTruncating(older.filter((index) => rows[index]!.kind === 'user'));
-  fillTruncating(older.filter((index) => rows[index]!.kind !== 'user'));
+
+  /** the agent's last message before the user row at `index`. */
+  const asked = (index: number) => {
+    for (let earlier = index + 1; earlier < rows.length; earlier++) {
+      const { kind } = rows[earlier]!;
+
+      if (kind === 'user') return;
+
+      if (kind === 'assistant') return earlier;
+    }
+  };
+
+  // a row too large to fit whole is skipped, so it can't crowd out the shorter instructions before it
+  for (const [index, row] of rows.entries()) {
+    if (row.kind !== 'user') continue;
+
+    if (!kept.has(index)) fill([index]);
+
+    const question = asked(index);
+
+    if (kept.has(index) && question !== undefined && !kept.has(question))
+      fill([question]);
+  }
+
+  fillTruncating(older.filter((index) => !kept.has(index)));
 
   const omitted =
     kept.size < rows.length ? ' Some transcript rows are omitted.' : '';
