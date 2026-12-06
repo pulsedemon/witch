@@ -11,13 +11,17 @@ export const pullRequestSchema = z.object({
   base: z.string(),
   /** an empty rollup starts as none; the watch keeps it pending while checks are expected. */
   checks: z.enum(['passing', 'failing', 'pending', 'none']).optional(),
-  /** failed checks eligible for automatic repair. `status` marks a commit status, which a check run can share a name with. */
+  /**
+   * failed checks eligible for automatic repair. `status` marks a commit status, which a check run can share a name with;
+   * `workflow` is a check run's workflow, empty outside GitHub Actions.
+   */
   failed: z
     .array(
       z.object({
         name: z.string(),
         url: z.string().optional(),
         status: z.literal(true).optional(),
+        workflow: z.string().optional(),
       }),
     )
     .optional(),
@@ -85,6 +89,7 @@ const pullRequestView = gitHubPullRequestFields.extend({
           status: z.string(),
           conclusion: z.string().nullish(),
           completedAt: z.string().nullish(),
+          workflowName: z.string().nullish(),
         }),
         z.object({
           __typename: z.literal('StatusContext'),
@@ -112,17 +117,16 @@ export function parsePullRequest(json: string): PullRequest {
   let missingConclusion = false;
   let pending = false;
 
-  const fail = (name: string, url: string | null | undefined, status?: true) =>
-    failed.push({
-      name,
-      ...(url ? { url } : {}),
-      ...(status ? { status } : {}),
-    });
+  const fail = (
+    name: string,
+    url: string | null | undefined,
+    source: { status?: true; workflow?: string },
+  ) => failed.push({ name, ...(url ? { url } : {}), ...source });
 
   for (const check of checks) {
     if (check.__typename === 'StatusContext') {
       if (['FAILURE', 'ERROR'].includes(check.state))
-        fail(check.context, check.targetUrl, true);
+        fail(check.context, check.targetUrl, { status: true });
       else if (['PENDING', 'EXPECTED'].includes(check.state)) pending = true;
 
       continue;
@@ -149,7 +153,13 @@ export function parsePullRequest(json: string): PullRequest {
     }
 
     if (!['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(check.conclusion))
-      fail(check.name, check.detailsUrl);
+      fail(
+        check.name,
+        check.detailsUrl,
+        typeof check.workflowName === 'string'
+          ? { workflow: check.workflowName }
+          : {},
+      );
   }
 
   return {

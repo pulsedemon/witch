@@ -61,17 +61,33 @@ type CheckReceipt = NonNullable<ConversationRecord['checkRepairs']>[number];
 
 const checkReceipt = (
   { url, commit }: Pick<PullRequest, 'url' | 'commit'>,
-  { name, status }: NonNullable<PullRequest['failed']>[number],
+  { name, status, workflow }: NonNullable<PullRequest['failed']>[number],
 ): CheckReceipt => ({
   url,
   commit,
   check: name,
   source: status ? 'status' : 'check',
+  ...(workflow === undefined ? {} : { workflow }),
 });
 
-/** a receipt saved without a source keys as neither, so it never matches a repair's own receipts. */
-const checkKey = ({ url, commit, check, source }: CheckReceipt) =>
-  JSON.stringify(['check', url, commit, check, source ?? null]);
+/** exact identity, for declines and for removing a refused repair's own receipts. */
+const checkKey = ({ url, commit, check, source, workflow }: CheckReceipt) =>
+  JSON.stringify([
+    'check',
+    url,
+    commit,
+    check,
+    source ?? null,
+    workflow ?? null,
+  ]);
+
+/** a field the receipt was saved without matches any value. */
+const covers = (receipt: CheckReceipt, check: CheckReceipt) =>
+  receipt.url === check.url &&
+  receipt.commit === check.commit &&
+  receipt.check === check.check &&
+  (receipt.source ?? check.source) === check.source &&
+  (receipt.workflow ?? check.workflow) === check.workflow;
 
 /** one per failed check, so a check that fails later on the same head gets its own repair. */
 const repairKeys = ({ pullRequest, failed }: Repair) =>
@@ -168,26 +184,19 @@ export class PullRequestRepair {
     if (conflicting && (!this.refresh || repository.commit !== current.commit))
       return;
 
-    const recorded = [
-      ...(record.conflictRepairs ?? []).map(conflictKey),
-      ...(record.checkRepairs ?? []).map(checkKey),
-    ];
+    const recorded = (record.conflictRepairs ?? []).map(conflictKey);
 
     const open = (key: string) =>
       !this.declined.has(key) && !recorded.includes(key);
 
-    // a receipt saved without a source covers both sources of its name
-    const failed = current.failed?.filter(
-      (check) =>
-        open(checkKey(checkReceipt(current, check))) &&
-        !recorded.includes(
-          checkKey({
-            url: current.url,
-            commit: current.commit,
-            check: check.name,
-          }),
-        ),
-    );
+    const failed = current.failed?.filter((check) => {
+      const receipt = checkReceipt(current, check);
+
+      return (
+        !this.declined.has(checkKey(receipt)) &&
+        !record.checkRepairs?.some((saved) => covers(saved, receipt))
+      );
+    });
 
     const repair: Repair | undefined = conflicting
       ? open(conflictKey(conflict.pullRequest))

@@ -87,13 +87,14 @@ export const conversationRecordSchema = conversationSchema.extend({
   conflictRepairs: z
     .array(pullRequestSchema.pick({ url: true, commit: true, base: true }))
     .optional(),
-  // each pull request head and failed check an automatic check repair was started for. one saved without a source
-  // predates it and covers the check run and the commit status of that name
+  // each pull request head and failed check an automatic check repair was started for. one saved without a source or
+  // workflow predates that field and covers every check of its name the missing field would distinguish
   checkRepairs: z
     .array(
       pullRequestSchema.pick({ url: true, commit: true }).extend({
         check: z.string(),
         source: z.enum(['check', 'status']).optional(),
+        workflow: z.string().optional(),
       }),
     )
     .optional(),

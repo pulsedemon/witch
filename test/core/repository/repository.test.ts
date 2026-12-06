@@ -418,7 +418,7 @@ test('a detached head reads as HEAD, and branch.ab and unmerged entries count', 
   );
 });
 
-test('a failing pull request lists its failed runs and statuses with their details pages', () => {
+test('a failing pull request lists its failed runs with their workflows and its failed statuses, with their details pages', () => {
   const read = (rollup: object[]) =>
     parsePullRequest(view({ state: 'OPEN', statusCheckRollup: rollup }));
 
@@ -463,6 +463,23 @@ test('a failing pull request lists its failed runs and statuses with their detai
   );
 
   assert.equal(read([run('lint', 'SUCCESS')]).failed, undefined);
+
+  assert.deepEqual(
+    read([
+      { ...run('build', 'FAILURE'), workflowName: 'CI' },
+      { ...run('build', 'FAILURE'), workflowName: '' },
+      {
+        __typename: 'StatusContext',
+        context: 'build',
+        state: 'FAILURE',
+      },
+    ]).failed,
+    [
+      { name: 'build', workflow: 'CI' },
+      { name: 'build', workflow: '' },
+      { name: 'build', status: true },
+    ],
+  );
 });
 
 test('a stale status preserves the recorded outcome and names only finished checks still marked unfinished', () => {
