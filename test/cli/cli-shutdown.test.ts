@@ -201,6 +201,11 @@ async function check(
     Boolean((await record()).process),
   );
 
+  // keys sent before the app renders the open conversation reach an inactive composer and are dropped
+  await wait('idle status', () =>
+    stripVTControlCharacters(output).includes('IDLE'),
+  );
+
   // snapshot storage sits in the state directory, since agents can write the scratch one
   assert.match((await readdir(join(store.root, 'changes'))).join(), /^\d+$/);
   const first = `shutdown-first-${randomUUID()}`;
