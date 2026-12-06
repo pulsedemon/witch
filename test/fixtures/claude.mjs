@@ -184,6 +184,11 @@ if (['compaction', 'background', 'hold-initial', 'mcp'].includes(mode)) {
     });
 
   read(1);
+
+  if (mode === 'background')
+    once('exit-now', () =>
+      process.stderr.write('fixture stderr text\n', () => process.exit(1)),
+    );
 }
 
 /** the live background tasks, as `background_tasks_changed` lists them. */

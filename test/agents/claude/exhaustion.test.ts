@@ -369,6 +369,31 @@ test('unverified waiting input stays failed without a speculative replay', async
   }
 });
 
+test('an exit with unverified waiting input keeps its end reason and stderr without naming usage', async () => {
+  const f = await background();
+
+  try {
+    await f.emit(idle);
+    await f.turn;
+    await f.emit(state('running'));
+    const next = f.session.send('uncertain request');
+    await until('next input sent', async () => (await f.inputs()).length === 2);
+    await writeFile(join(f.cwd, 'exit-now'), '');
+    const outcome = await within(next, 3000, 'exit with unverified input');
+    assert.equal(outcome.status, 'failed');
+
+    assert.match(
+      outcome.error!,
+      /^Queued input consumption could not be verified/,
+    );
+
+    assert.match(outcome.error!, /exited with code 1: fixture stderr text/);
+    assert.doesNotMatch(outcome.error!, /usage/);
+  } finally {
+    await f.session.close();
+  }
+});
+
 test("an exit after an allowed rate limit in a launch's first turn reports the exit", async () => {
   const events: AgentEvent[] = [];
 

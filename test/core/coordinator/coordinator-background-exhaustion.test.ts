@@ -163,7 +163,9 @@ for (const timing of ['queued', 'waiting', 'late', 'exit'] as const)
           coordinator.snapshot.items.some(
             (item) =>
               item.kind === 'notice' &&
-              item.text.includes('consumption could not be verified'),
+              item.text.startsWith('Claude ran out of usage.') &&
+              item.text.includes('consumption could not be verified') &&
+              item.text.endsWith('terminated by signal SIGTERM'),
           ),
         );
 
