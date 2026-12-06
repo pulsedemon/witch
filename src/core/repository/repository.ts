@@ -1123,9 +1123,15 @@ export class RepositoryWatch {
             // one removed while its read ran stays removed, and one read again since keeps that newer answer
             if (!current || current.started > started) return;
 
+            // a closed one goes, and an answer under another URL, as after a rename, is the same pull request taking its place
+            if (
+              (value.state === 'CLOSED' || value.url !== url) &&
+              this.drop(url)
+            )
+              this.departed.set(url, Date.now());
+
             if (value.state !== 'CLOSED')
               this.follow(reading(value, started, failures));
-            else if (this.drop(url)) this.departed.set(url, Date.now());
           });
         } catch (error) {
           if (unavailable(error)) {

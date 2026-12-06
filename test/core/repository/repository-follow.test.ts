@@ -403,6 +403,63 @@ for (const first of ['branch', 'url'] as const)
     assert.equal(watch.snapshot?.followedFailure, '#7: invalid URL response');
   });
 
+test('a read by URL that answers with another URL, as after a rename, replaces the entry it read', async (t) => {
+  const renamed = 'https://x.test/renamed/7';
+
+  const { watch, state, step, wait, named } = harness(
+    t.onTestFinished,
+    (selector, branch) =>
+      selector === url7 || selector === renamed
+        ? pr('OPEN', { url: renamed })
+        : selector === '' && branch === 'feat/x'
+          ? pr('OPEN')
+          : none(selector || branch),
+  );
+
+  const urls = () => watch.snapshot?.followed?.map(({ url }) => url);
+  await settle();
+  state.branch = 'main';
+  await step();
+  await wait(90_000);
+  assert.deepEqual(named(), [url7]);
+  assert.deepEqual(urls(), [renamed]);
+  await wait(90_000);
+  assert.deepEqual(named(), [url7, renamed]);
+  assert.deepEqual(urls(), [renamed]);
+});
+
+test("a branch read that began before its pull request's URL changed can't bring the old URL back", async (t) => {
+  let reads = 0;
+  const renamed = 'https://x.test/renamed/7';
+  const held = Promise.withResolvers<string>();
+
+  const { watch, state, step, wait, named } = harness(
+    t.onTestFinished,
+    (selector, branch) =>
+      selector === url7
+        ? pr('OPEN', { url: renamed })
+        : selector === '' && branch === 'feat/x'
+          ? ++reads === 1
+            ? pr('OPEN')
+            : held.promise
+          : none(selector || branch),
+  );
+
+  await settle();
+  await wait(90_000);
+  assert.equal(reads, 2);
+  state.branch = 'main';
+  await step();
+  assert.deepEqual(named(), [url7]);
+  held.resolve(pr('OPEN'));
+  await settle();
+
+  assert.deepEqual(
+    watch.snapshot?.followed?.map(({ url }) => url),
+    [renamed],
+  );
+});
+
 test('a held branch read that answers closed after the checkout left is not followed', async (t) => {
   const held = Promise.withResolvers<string>();
 
