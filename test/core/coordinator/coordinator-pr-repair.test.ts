@@ -940,6 +940,17 @@ test('a failed status and a same-named check run on one head each get a repair, 
   s.observe(failing(s, { failed: [status] }));
   await until('status repair', () => checkRepairs(s).length === 1);
   await s.idle();
+
+  assert.ok(
+    checkRepairs(s)[0]!.prompt.includes(`verify (commit status, ${job(1)})`),
+  );
+
+  assert.ok(
+    s
+      .notices()
+      .includes('Repairing failed checks on #7: verify (commit status).'),
+  );
+
   s.observe(failing(s, { failed: [status] }));
   assert.equal(s.c.repair.ready(), false, 'a repeated status failure');
   s.observe(failing(s, { failed: [status, run] }));
@@ -968,8 +979,17 @@ test('failed check runs of one name in different workflows on one head each get 
   s.observe(failing(s, { failed: [ci, release] }));
   await until('Release repair', () => checkRepairs(s).length === 2);
   await s.idle();
-  assert.ok(checkRepairs(s)[1]!.prompt.includes(job(2)));
+
+  assert.ok(
+    checkRepairs(s)[1]!.prompt.includes(`: Release / build (${job(2)}).`),
+  );
+
   assert.ok(!checkRepairs(s)[1]!.prompt.includes(job(1)));
+
+  assert.ok(
+    s.notices().includes('Repairing failed checks on #7: Release / build.'),
+  );
+
   s.observe(failing(s, { failed: [ci, release, app] }));
   await until('app check repair', () => checkRepairs(s).length === 3);
   await s.idle();
