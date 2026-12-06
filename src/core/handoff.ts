@@ -1,4 +1,5 @@
 import type { AgentSession, Subagent } from '../agents/types.js';
+import { errorMessage } from '../errors.js';
 import { familiarIdentity } from './familiars.js';
 import type { ModelSelection } from './runtime/models.js';
 import type { SwitchHost } from './runtime-switch.js';
@@ -21,6 +22,7 @@ type HandoffHost = Pick<
   | 'disconnect'
   | 'save'
   | 'publish'
+  | 'notice'
 > & {
   connect(
     selection: ModelSelection,
@@ -184,7 +186,13 @@ export async function handoff(
         else delete conversation.handoff;
       }
 
-      await host.disconnect().catch(() => {});
+      await host
+        .disconnect()
+        .catch((disconnectError: unknown) =>
+          host.notice(
+            `Closing the session after the failed runtime switch also failed: ${errorMessage(disconnectError)}`,
+          ),
+        );
 
       if (previous) conversation.sessions[agent] = previous;
       else delete conversation.sessions[agent];
