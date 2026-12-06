@@ -85,6 +85,7 @@ function stubHost(summary: TurnResult, activity = false, rows = items) {
       return Promise.resolve();
     },
     publish: () => {},
+    notice: (text: string) => events.push(`notice ${text}`),
     activated: () => events.push('activated'),
   };
 
@@ -284,6 +285,41 @@ test('without summarizing, the source is never asked', async () => {
   assert.ok(!events.includes('send handoff'));
   assert.equal(conversation.handoff?.summary, transcriptContext(items));
   assert.equal(conversation.agent, 'codex');
+});
+
+test('an activation failure keeps its error and restores the source, noting a failed disconnect', async () => {
+  for (const shutdown of [new Error('shutdown timed out'), undefined]) {
+    const { host, conversation, events } = stubHost({
+      status: 'completed',
+      text: 'summary',
+    });
+
+    const activation = new Error('activation refused');
+    const previous = { id: 'old-codex', model: 'gpt-5', hasHistory: true };
+    conversation.sessions.codex = previous;
+    host.select = () => Promise.reject(activation);
+
+    host.disconnect = () =>
+      shutdown ? Promise.reject(shutdown) : Promise.resolve();
+
+    await assert.rejects(
+      handoff(host, selection),
+      (error) => error === activation,
+    );
+
+    assert.equal(conversation.agent, 'claude');
+    assert.equal(conversation.sessions.codex, previous);
+    assert.equal(conversation.handoff, undefined);
+
+    assert.deepEqual(
+      events.filter((event) => event.startsWith('notice')),
+      shutdown
+        ? [
+            'notice Closing the session after the failed runtime switch also failed: shutdown timed out',
+          ]
+        : [],
+    );
+  }
 });
 
 test('a summary that leaves memory pending, or is interrupted, keeps the source', async () => {
