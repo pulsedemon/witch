@@ -940,6 +940,17 @@ test('a failed status and a same-named check run on one head each get a repair, 
   s.observe(failing(s, { failed: [status] }));
   await until('status repair', () => checkRepairs(s).length === 1);
   await s.idle();
+
+  assert.ok(
+    checkRepairs(s)[0]!.prompt.includes(`verify (commit status, ${job(1)})`),
+  );
+
+  assert.ok(
+    s
+      .notices()
+      .includes('Repairing failed checks on #7: verify (commit status).'),
+  );
+
   s.observe(failing(s, { failed: [status] }));
   assert.equal(s.c.repair.ready(), false, 'a repeated status failure');
   s.observe(failing(s, { failed: [status, run] }));
@@ -954,6 +965,90 @@ test('a failed status and a same-named check run on one head each get a repair, 
   assert.deepEqual((await s.record()).checkRepairs, [
     { url, commit: head(1), check: 'verify', source: 'status' },
     { url, commit: head(1), check: 'verify', source: 'check' },
+  ]);
+});
+
+test('failed check runs of one name in different workflows on one head each get a repair, and repeats get none', async (t) => {
+  const s = await setup(t);
+  const ci = { name: 'build', url: job(1), workflow: 'CI' };
+  const release = { name: 'build', url: job(2), workflow: 'Release' };
+  const app = { name: 'build', url: job(3), workflow: '' };
+  s.observe(failing(s, { failed: [ci] }));
+  await until('CI repair', () => checkRepairs(s).length === 1);
+  await s.idle();
+  s.observe(failing(s, { failed: [ci, release] }));
+  await until('Release repair', () => checkRepairs(s).length === 2);
+  await s.idle();
+
+  assert.ok(
+    checkRepairs(s)[1]!.prompt.includes(`: Release / build (${job(2)}).`),
+  );
+
+  assert.ok(!checkRepairs(s)[1]!.prompt.includes(job(1)));
+
+  assert.ok(
+    s.notices().includes('Repairing failed checks on #7: Release / build.'),
+  );
+
+  s.observe(failing(s, { failed: [ci, release, app] }));
+  await until('app check repair', () => checkRepairs(s).length === 3);
+  await s.idle();
+  s.observe(failing(s, { failed: [ci, release, app] }));
+  assert.equal(s.c.repair.ready(), false, 'all three failing again');
+  const { url } = s.pullRequest();
+  const receipt = { url, commit: head(1), check: 'build', source: 'check' };
+
+  assert.deepEqual((await s.record()).checkRepairs, [
+    { ...receipt, workflow: 'CI' },
+    { ...receipt, workflow: 'Release' },
+    { ...receipt, workflow: '' },
+  ]);
+});
+
+test('a check run repair receipt saved without a workflow covers check runs of its name in every workflow on its head', async (t) => {
+  const s = await setup(t);
+  await s.c.send('connect');
+  await s.idle();
+  const id = s.c.snapshot.conversation!.id;
+  await s.c.close({ restart: true });
+  const file = join(s.f.store.root, 'conversations', id, 'state.json');
+  const { url } = s.pullRequest();
+  const saved = { url, commit: head(1), check: 'build', source: 'check' };
+
+  await writeFile(
+    file,
+    JSON.stringify({
+      ...JSON.parse(await readFile(file, 'utf8')),
+      checkRepairs: [saved],
+    }),
+  );
+
+  const reopened = await s.f.start('A', { conversation: id });
+  const c = reopened.coordinator;
+  const ci = { name: 'build', url: job(1), workflow: 'CI' };
+  const release = { name: 'build', url: job(2), workflow: 'Release' };
+  s.observe(failing(s, { failed: [ci, release] }), reopened);
+  assert.equal(c.repair.ready(), false, 'check runs in both workflows');
+
+  s.observe(
+    failing(s, {
+      failed: [ci, release, { name: 'build', url: job(3), status: true }],
+    }),
+    reopened,
+  );
+
+  await until(
+    'status repair',
+    () =>
+      reopened.a.inputs.filter(({ prompt }) => prompt.startsWith(checkPrefix))
+        .length === 1,
+  );
+
+  await s.idle(c);
+
+  assert.deepEqual((await s.record(reopened)).checkRepairs, [
+    saved,
+    { url, commit: head(1), check: 'build', source: 'status' },
   ]);
 });
 

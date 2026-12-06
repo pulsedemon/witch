@@ -39,13 +39,21 @@ export function repairInstruction(repair: Repair): string {
   return `Witch started this turn to repair the merge conflict on your existing task's pull request ${url}: head ${commit} conflicts with ${base}${baseTip ? `, whose tip was ${baseTip}` : ''}. This is not a new user request. First run gh pr view and stop if the pull request is no longer open, its head commit or base branch changed, or GitHub reports it MERGEABLE, or if the local branch isn't at ${commit}. Leave uncommitted changes not made in this turn untouched; if they would block the merge, or the project's rules for checks before publication require a clean checkout, stop and report them before merging. Without switching branches, fetch ${base} and merge it into the pull request branch without rebasing. Resolve each conflict so both sides' changes survive; stop on one that needs a product decision. Run the checks the project requires before publishing, following its pre-publication procedure where it has one and substituting ${base} for main in its fetch, merge and freshness commands; whenever ${base} has advanced again, merge it the same way and refresh the affected checks before pushing. Push without force. Don't merge or edit the pull request, and don't release the task. Stop and report anything that needs new authorization, within native permissions. When the repair can't finish, keep the merge and its resolution in the checkout unpushed and report the specific blocker. Report the merge commit and check results.`;
 }
 
+/** names a failed check as GitHub's checks page does, marking a commit status apart from a same-named check run. */
+export function checkLabel(
+  { name, status, workflow }: NonNullable<PullRequest['failed']>[number],
+  page?: string,
+): string {
+  const detail = [status && 'commit status', page].filter(Boolean).join(', ');
+
+  return `${workflow ? `${workflow} / ` : ''}${name}${detail ? ` (${detail})` : ''}`;
+}
+
 function checkRepairInstruction({
   pullRequest: { url, commit },
   failed = [],
 }: Repair) {
-  const checks = failed
-    .map(({ name, url: page }) => (page ? `${name} (${page})` : name))
-    .join(', ');
+  const checks = failed.map((check) => checkLabel(check, check.url)).join(', ');
 
   return `Witch started this turn to repair the failed checks on your existing task's pull request ${url} at head ${commit}: ${checks}. This is not a new user request. First run gh pr view and stop if the pull request is no longer open, its head commit changed or those checks no longer fail, or if the local branch isn't at ${commit}. Read each failed check's log, for a GitHub Actions job with gh run view --job <job id from its URL> --log-failed, and find the cause. Leave uncommitted changes not made in this turn untouched. Settle each failed check on its own. When the pull request's changes cause the failure, fix it, run the checks the project requires before publishing, following its pre-publication procedure where it has one, and push without force. When the cause is a transient external-service failure, such as a package mirror sync or a runner outage, rerun that check's failed jobs without filing an issue. When another cause is outside the change, fix it here or match it to an existing open or closed issue, filing one with the evidence, impact and a checkable completion condition when none matches, and only once that's settled rerun that check's failed jobs. Don't merge or edit the pull request, and don't release the task. Stop and report anything that needs new authorization, within native permissions. Report each check's cause, the commit, issue or rerun that settles it, and the check results.`;
 }
@@ -61,17 +69,33 @@ type CheckReceipt = NonNullable<ConversationRecord['checkRepairs']>[number];
 
 const checkReceipt = (
   { url, commit }: Pick<PullRequest, 'url' | 'commit'>,
-  { name, status }: NonNullable<PullRequest['failed']>[number],
+  { name, status, workflow }: NonNullable<PullRequest['failed']>[number],
 ): CheckReceipt => ({
   url,
   commit,
   check: name,
   source: status ? 'status' : 'check',
+  ...(workflow === undefined ? {} : { workflow }),
 });
 
-/** a receipt saved without a source keys as neither, so it never matches a repair's own receipts. */
-const checkKey = ({ url, commit, check, source }: CheckReceipt) =>
-  JSON.stringify(['check', url, commit, check, source ?? null]);
+/** exact identity, for declines and for removing a refused repair's own receipts. */
+const checkKey = ({ url, commit, check, source, workflow }: CheckReceipt) =>
+  JSON.stringify([
+    'check',
+    url,
+    commit,
+    check,
+    source ?? null,
+    workflow ?? null,
+  ]);
+
+/** a field the receipt was saved without matches any value. */
+const covers = (receipt: CheckReceipt, check: CheckReceipt) =>
+  receipt.url === check.url &&
+  receipt.commit === check.commit &&
+  receipt.check === check.check &&
+  (receipt.source ?? check.source) === check.source &&
+  (receipt.workflow ?? check.workflow) === check.workflow;
 
 /** one per failed check, so a check that fails later on the same head gets its own repair. */
 const repairKeys = ({ pullRequest, failed }: Repair) =>
@@ -168,26 +192,19 @@ export class PullRequestRepair {
     if (conflicting && (!this.refresh || repository.commit !== current.commit))
       return;
 
-    const recorded = [
-      ...(record.conflictRepairs ?? []).map(conflictKey),
-      ...(record.checkRepairs ?? []).map(checkKey),
-    ];
+    const recorded = (record.conflictRepairs ?? []).map(conflictKey);
 
     const open = (key: string) =>
       !this.declined.has(key) && !recorded.includes(key);
 
-    // a receipt saved without a source covers both sources of its name
-    const failed = current.failed?.filter(
-      (check) =>
-        open(checkKey(checkReceipt(current, check))) &&
-        !recorded.includes(
-          checkKey({
-            url: current.url,
-            commit: current.commit,
-            check: check.name,
-          }),
-        ),
-    );
+    const failed = current.failed?.filter((check) => {
+      const receipt = checkReceipt(current, check);
+
+      return (
+        !this.declined.has(checkKey(receipt)) &&
+        !record.checkRepairs?.some((saved) => covers(saved, receipt))
+      );
+    });
 
     const repair: Repair | undefined = conflicting
       ? open(conflictKey(conflict.pullRequest))

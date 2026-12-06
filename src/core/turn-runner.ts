@@ -36,7 +36,11 @@ import {
   mergeInstruction,
   type MergeFollowup,
 } from './repository/merge-continuation.js';
-import { repairInstruction, type Repair } from './repository/pr-repair.js';
+import {
+  checkLabel,
+  repairInstruction,
+  type Repair,
+} from './repository/pr-repair.js';
 import type { Conflict } from './repository/repository.js';
 import type { SessionLink } from './session-link.js';
 import type { Snapshot } from './snapshot.js';
@@ -113,7 +117,7 @@ function turnNotice(
 
   if (repair) {
     if (repair.failed)
-      return `Repairing failed checks on #${repair.pullRequest.number}: ${repair.failed.map(({ name }) => name).join(', ')}.`;
+      return `Repairing failed checks on #${repair.pullRequest.number}: ${repair.failed.map((check) => checkLabel(check)).join(', ')}.`;
 
     return `Repairing the conflict on #${repair.pullRequest.number} with ${repair.pullRequest.base}.`;
   }
