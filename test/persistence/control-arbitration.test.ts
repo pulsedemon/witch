@@ -349,16 +349,14 @@ test('a host that takes a request after its client withdrew and cleaned up remov
     return released;
   });
 
-  const calling = callControl(
-    bound,
-    { kind: 'peers' },
-    Date.now() + 300,
-    undefined,
-    true,
+  // the call can reject while the test still waits, so its handler is attached first
+  const withdrawn = assert.rejects(
+    callControl(bound, { kind: 'peers' }, Date.now() + 300, undefined, true),
+    ControlWithdrawn,
   );
 
   await within(paused.reached, 3000, 'the host read');
-  await assert.rejects(calling, ControlWithdrawn);
+  await withdrawn;
   paused.resume();
   await opened.drain();
   assert.equal(calls, 0);
@@ -514,12 +512,16 @@ test('a symlink planted at the reply path leaves a version 2 result unknown', as
   await files.mkdir(inbox(bound));
   await files.mkdir(replies(bound));
 
-  const calling = callControl(
-    bound,
-    { kind: 'peers' },
-    Date.now() + 500,
-    undefined,
-    true,
+  // the call can reject while the reply is still being planted, so its handler is attached first
+  const unknown = assert.rejects(
+    callControl(bound, { kind: 'peers' }, Date.now() + 500, undefined, true),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.ok(!(error instanceof ControlWithdrawn));
+      assert.match(error.message, /result unknown/);
+
+      return true;
+    },
   );
 
   let id = '';
@@ -536,14 +538,7 @@ test('a symlink planted at the reply path leaves a version 2 result unknown', as
   const forged = join(bound.directory, 'forged.json');
   await files.writeFile(forged, `${JSON.stringify({ ...released, id })}\n`);
   await files.symlink(forged, join(replies(bound), `${id}.json`));
-
-  await assert.rejects(calling, (error: unknown) => {
-    assert.ok(error instanceof Error);
-    assert.ok(!(error instanceof ControlWithdrawn));
-    assert.match(error.message, /result unknown/);
-
-    return true;
-  });
+  await unknown;
 });
 
 test('a failed inbox removal after a withdrawal leaves the reply in place', async () => {
