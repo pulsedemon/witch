@@ -447,7 +447,18 @@ test('a failing pull request lists its failed runs and statuses with their detai
     [
       { name: 'verify', url: 'https://x.test/job/1' },
       { name: 'deploy' },
-      { name: 'external', url: 'https://ci.test/3' },
+      { name: 'external', url: 'https://ci.test/3', status: true },
+    ],
+  );
+
+  assert.deepEqual(
+    read([
+      { __typename: 'StatusContext', context: 'verify', state: 'FAILURE' },
+      run('verify', 'FAILURE', 'https://x.test/job/1'),
+    ]).failed,
+    [
+      { name: 'verify', status: true },
+      { name: 'verify', url: 'https://x.test/job/1' },
     ],
   );
 

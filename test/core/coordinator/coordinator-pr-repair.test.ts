@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import * as github from '../../../src/core/review/github-reviews.js';
@@ -898,7 +898,12 @@ test('failed checks on the claimed pull request start one repair turn per head a
   assert.ok(s.notices().includes('Repairing failed checks on #7: verify.'));
 
   assert.deepEqual((await s.record()).checkRepairs, [
-    { url: s.pullRequest().url, commit: head(1), check: 'verify' },
+    {
+      url: s.pullRequest().url,
+      commit: head(1),
+      check: 'verify',
+      source: 'check',
+    },
   ]);
 
   assert.equal((await s.record()).conflictRepairs, undefined);
@@ -926,6 +931,99 @@ test('failed checks on the claimed pull request start one repair turn per head a
   s.observe(failing(s, { commit: head(2) }));
   await until('repair of the new head', () => checkRepairs(s).length === 3);
   assert.match(checkRepairs(s)[2]!.prompt, new RegExp(`at head ${head(2)}:`));
+});
+
+test('a failed status and a same-named check run on one head each get a repair, and repeats get none', async (t) => {
+  const s = await setup(t);
+  const status = { name: 'verify', url: job(1), status: true as const };
+  const run = { name: 'verify', url: job(2) };
+  s.observe(failing(s, { failed: [status] }));
+  await until('status repair', () => checkRepairs(s).length === 1);
+  await s.idle();
+  s.observe(failing(s, { failed: [status] }));
+  assert.equal(s.c.repair.ready(), false, 'a repeated status failure');
+  s.observe(failing(s, { failed: [status, run] }));
+  await until('check run repair', () => checkRepairs(s).length === 2);
+  await s.idle();
+  assert.ok(checkRepairs(s)[1]!.prompt.includes(`verify (${job(2)})`));
+  assert.ok(!checkRepairs(s)[1]!.prompt.includes(job(1)));
+  s.observe(failing(s, { failed: [status, run] }));
+  assert.equal(s.c.repair.ready(), false, 'both failing again');
+  const { url } = s.pullRequest();
+
+  assert.deepEqual((await s.record()).checkRepairs, [
+    { url, commit: head(1), check: 'verify', source: 'status' },
+    { url, commit: head(1), check: 'verify', source: 'check' },
+  ]);
+});
+
+test('a check repair receipt saved without a source covers both sources on its head, and a refused repair keeps it', async (t) => {
+  const s = await setup(t);
+  await s.c.send('connect');
+  await s.idle();
+  const id = s.c.snapshot.conversation!.id;
+  await s.c.close({ restart: true });
+  const file = join(s.f.store.root, 'conversations', id, 'state.json');
+  const { url } = s.pullRequest();
+  const legacy = { url, commit: head(1), check: 'verify' };
+
+  await writeFile(
+    file,
+    JSON.stringify({
+      ...JSON.parse(await readFile(file, 'utf8')),
+      checkRepairs: [legacy],
+    }),
+  );
+
+  const reopened = await s.f.start('A', { conversation: id });
+  const c = reopened.coordinator;
+  const status = { name: 'verify', url: job(1), status: true as const };
+  const run = { name: 'verify', url: job(2) };
+  s.observe(failing(s, { failed: [status] }), reopened);
+  assert.equal(c.repair.ready(), false, 'the status on the saved head');
+  s.observe(failing(s, { failed: [status, run] }), reopened);
+  assert.equal(c.repair.ready(), false, 'the check run on the saved head');
+  const next = failing(s, { commit: head(2), failed: [status, run] });
+  await c.send('connect');
+  await s.idle(c);
+
+  vi.spyOn(
+    reopened.a.sessions.at(-1)!.session,
+    'contextUsage',
+  ).mockImplementationOnce(async () => {
+    reopened.coordination.updateRepository({
+      ...next,
+      pullRequest: undefined,
+    });
+
+    return undefined;
+  });
+
+  s.observe(next, reopened);
+
+  await until('declined notice', () =>
+    s.notices(c).some((text) => text.startsWith("Witch didn't repair")),
+  );
+
+  await s.idle(c);
+  assert.deepEqual((await s.record(reopened)).checkRepairs, [legacy]);
+  s.observe(next, reopened);
+  await c.send('next prompt');
+
+  await until(
+    'repair of the new head',
+    () =>
+      reopened.a.inputs.filter(({ prompt }) => prompt.startsWith(checkPrefix))
+        .length === 1,
+  );
+
+  await s.idle(c);
+
+  assert.deepEqual((await s.record(reopened)).checkRepairs, [
+    legacy,
+    { url, commit: head(2), check: 'verify', source: 'status' },
+    { url, commit: head(2), check: 'verify', source: 'check' },
+  ]);
 });
 
 test('a check repair waits for the running and queued user turns', async (t) => {

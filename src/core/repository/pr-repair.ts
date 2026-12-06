@@ -57,17 +57,26 @@ const conflictKey = ({
 }: Pick<PullRequest, 'url' | 'commit' | 'base'>) =>
   JSON.stringify(['conflict', url, commit, base]);
 
-const checkKey = ({
+type CheckReceipt = NonNullable<ConversationRecord['checkRepairs']>[number];
+
+const checkReceipt = (
+  { url, commit }: Pick<PullRequest, 'url' | 'commit'>,
+  { name, status }: NonNullable<PullRequest['failed']>[number],
+): CheckReceipt => ({
   url,
   commit,
-  check,
-}: Pick<PullRequest, 'url' | 'commit'> & { check: string }) =>
-  JSON.stringify(['check', url, commit, check]);
+  check: name,
+  source: status ? 'status' : 'check',
+});
+
+/** a receipt saved without a source keys as neither, so it never matches a repair's own receipts. */
+const checkKey = ({ url, commit, check, source }: CheckReceipt) =>
+  JSON.stringify(['check', url, commit, check, source ?? null]);
 
 /** one per failed check, so a check that fails later on the same head gets its own repair. */
 const repairKeys = ({ pullRequest, failed }: Repair) =>
   failed
-    ? failed.map(({ name }) => checkKey({ ...pullRequest, check: name }))
+    ? failed.map((check) => checkKey(checkReceipt(pullRequest, check)))
     : [conflictKey(pullRequest)];
 
 interface RepairHost {
@@ -167,8 +176,17 @@ export class PullRequestRepair {
     const open = (key: string) =>
       !this.declined.has(key) && !recorded.includes(key);
 
-    const failed = current.failed?.filter(({ name }) =>
-      open(checkKey({ ...current, check: name })),
+    // a receipt saved without a source covers both sources of its name
+    const failed = current.failed?.filter(
+      (check) =>
+        open(checkKey(checkReceipt(current, check))) &&
+        !recorded.includes(
+          checkKey({
+            url: current.url,
+            commit: current.commit,
+            check: check.name,
+          }),
+        ),
     );
 
     const repair: Repair | undefined = conflicting
@@ -247,7 +265,9 @@ export class PullRequestRepair {
 
     if (repair.failed)
       (record.checkRepairs ??= []).push(
-        ...repair.failed.map(({ name }) => ({ url, commit, check: name })),
+        ...repair.failed.map((check) =>
+          checkReceipt(repair.pullRequest, check),
+        ),
       );
     else (record.conflictRepairs ??= []).push({ url, commit, base });
 
