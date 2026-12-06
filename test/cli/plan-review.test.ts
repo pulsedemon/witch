@@ -112,7 +112,8 @@ for (const runtime of ['claude', 'codex'] as const) {
 
       prompt = turn.params.input[0].text;
 
-      await assert.rejects(access(join(checkout, 'skills.json')), {
+      // the lean startup listing comes before thread/start; plan reviews skip the post-connect one
+      await assert.rejects(access(join(checkout, 'skills-after-start.json')), {
         code: 'ENOENT',
       });
     }

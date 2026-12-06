@@ -27,16 +27,40 @@ const skillList = z.object({
 
 type EnabledSpell = z.infer<typeof skillList>['data'][number]['skills'][number];
 
-export async function readSpells(rpc: JsonRpc, cwd: string) {
-  const { data } = skillList.parse(
+async function listSpells(rpc: JsonRpc, cwd: string) {
+  return skillList.parse(
     await rpc.request('skills/list', { cwds: [cwd], forceReload: true }),
-  );
+  ).data;
+}
+
+export async function readSpells(rpc: JsonRpc, cwd: string) {
+  const data = await listSpells(rpc, cwd);
 
   return {
     enabled: data
       .flatMap((entry) => entry.skills)
       .filter((skill) => skill.enabled),
     errors: data.flatMap((entry) => entry.errors),
+  };
+}
+
+/**
+ * thread config that disables every listed spell, Codex's only way to stop a `$name` in a turn's text from casting it.
+ * already-disabled spells stay listed, so the user's own rules hold if this array replaces theirs.
+ */
+export async function withoutSpells(
+  rpc: JsonRpc,
+  cwd: string,
+): Promise<Record<string, unknown>> {
+  const names = new Set(
+    (await listSpells(rpc, cwd)).flatMap((entry) =>
+      entry.skills.map(({ name }) => name),
+    ),
+  );
+
+  return {
+    'skills.bundled.enabled': false,
+    'skills.config': [...names].map((name) => ({ name, enabled: false })),
   };
 }
 

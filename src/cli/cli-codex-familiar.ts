@@ -405,7 +405,7 @@ export async function runCodexFamiliar(
       executable: codex,
       cwd: prepared?.cwd ?? process.cwd(),
       memoryDirectories: [],
-      withoutMcp: lean,
+      lean,
       reviewControlDirectory,
       signal: abort.signal,
       onEvent: receive,
