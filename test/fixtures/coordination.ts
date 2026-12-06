@@ -30,9 +30,8 @@ import { eventually, settled } from './within.js';
 
 const execute = promisify(execFile);
 export const git = (...args: string[]) => execute('git', args);
-// a local origin costs every project read three more git processes to follow its repository. the watch binds a
-// branch's pull request only when its URL is in this repository
-const origin = 'https://github.com/o/r.git';
+// a local origin costs every project read three more git processes to follow its repository
+const origin = 'https://example.com/witch/origin.git';
 const entry = fileURLToPath(new URL('../../src/cli.ts', import.meta.url));
 
 /** keeps mailbox polling live while tests control periodic session discovery. */
@@ -127,8 +126,6 @@ interface FixtureOptions {
   nativeProcesses?: boolean;
   jobs?: ConstructorParameters<typeof Coordinator>[3];
   workspaceFamiliarExecutable?: string;
-  /** A's and B's origin, for pull requests in another repository. */
-  origin?: string;
 }
 
 export async function coordinationFixture(
@@ -142,7 +139,6 @@ export async function coordinationFixture(
     nativeProcesses = true,
     jobs,
     workspaceFamiliarExecutable,
-    origin: otherOrigin,
   }: FixtureOptions & { unit?: boolean } = {},
 ) {
   const root = await scratch('witch-coordination-');
@@ -161,17 +157,6 @@ export async function coordinationFixture(
     'origin',
     join(root, 'other'),
   );
-
-  if (otherOrigin)
-    for (const name of ['A', 'B'])
-      await git(
-        '-C',
-        join(root, name),
-        'remote',
-        'set-url',
-        'origin',
-        otherOrigin,
-      );
 
   const store = await StateStore.open(join(root, 'state'));
   const memoryRoot = join(store.root, 'memory.git');

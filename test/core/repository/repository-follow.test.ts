@@ -5,7 +5,6 @@ import {
   harness,
   none,
   pr,
-  scoped,
   settle,
   timedOut,
   unavailable,
@@ -487,7 +486,7 @@ test('a read by name that a project change overtakes follows nothing', async (t)
     t.onTestFinished,
     (selector, branch) =>
       selector === 'feat/x' ? held.promise : none(selector || branch),
-    { project: async () => scoped(project) },
+    { project: async () => project },
   );
 
   await settle();
@@ -495,7 +494,7 @@ test('a read by name that a project change overtakes follows nothing', async (t)
   await step();
   assert.deepEqual(named(), ['feat/x']);
   project = 'b';
-  held.resolve(pr('OPEN', { repository: 'a' }));
+  held.resolve(pr('OPEN'));
   await settle();
   assert.equal(followed(), undefined);
 });
@@ -598,20 +597,18 @@ test('a branch left with no pull request read, and the branch checked out before
   const { watch, named, followed } = harness(
     t.onTestFinished,
     (selector, branch) =>
-      selector === 'feat/x'
-        ? pr('OPEN', { repository: 'r' })
-        : none(selector || branch),
+      selector === 'feat/x' ? pr('OPEN') : none(selector || branch),
     {
       branch: 'main',
       previous: 'refs/heads/feat/x',
-      project: async () => scoped('r'),
+      project: async () => 'project',
     },
   );
 
   await settle();
   assert.deepEqual(named(), ['feat/x']);
   assert.deepEqual(followed(), ['#7 OPEN']);
-  assert.equal(watch.snapshot?.followedProject, scoped('r'));
+  assert.equal(watch.snapshot?.followedProject, 'project');
 });
 
 test('a name whose read fails is read again 90 seconds later, and one gh answered is not', async (t) => {
@@ -864,9 +861,9 @@ test('a project change restarts when the checked-out branch counts as first seen
       t.onTestFinished,
       (selector, branch) =>
         selector === 'feat/x'
-          ? pr('MERGED', { mergedAt, repository: project })
+          ? pr('MERGED', { mergedAt })
           : none(selector || branch),
-      { project: async () => scoped(project) },
+      { project: async () => project },
     );
 
     await settle();
@@ -886,9 +883,9 @@ test('a branch seen under another project counts as first seen on its next visit
     t.onTestFinished,
     (selector, branch) =>
       selector === 'feat/x' && project === 'b'
-        ? pr('MERGED', { mergedAt: '1970-01-01T00:00:30Z', repository: 'b' })
+        ? pr('MERGED', { mergedAt: '1970-01-01T00:00:30Z' })
         : none(selector || branch),
-    { project: async () => scoped(project) },
+    { project: async () => project },
   );
 
   await settle();
@@ -935,28 +932,13 @@ test("a late answer for the branch checked out before startup doesn't discard a 
 });
 
 test('a followed read that fails unexpectedly says which pull request, and the next good read clears it', async (t) => {
-  const open = () =>
-    view({
-      state: 'OPEN',
-      url: 'https://github.com/o/r/pull/4',
-      // a GitHub pull request with no checks would ask GitHub whether any are coming
-      statusCheckRollup: [
-        {
-          __typename: 'CheckRun',
-          name: 'verify',
-          status: 'COMPLETED',
-          conclusion: 'SUCCESS',
-        },
-      ],
-    });
-
-  let answer = open();
+  let answer = view({ state: 'OPEN', statusCheckRollup: [] });
   let failing = false;
 
   const { watch, state, step, wait, followed } = harness(
     t.onTestFinished,
     (selector, branch) =>
-      selector === 'https://github.com/o/r/pull/4' ||
+      selector === 'https://x.test/4' ||
       (selector === '' && branch === 'feat/x')
         ? answer
         : none(selector || branch),
@@ -964,7 +946,7 @@ test('a followed read that fails unexpectedly says which pull request, and the n
       project: async () => {
         if (failing) throw new Error('project read failed');
 
-        return scoped('r');
+        return 'project';
       },
     },
   );
@@ -976,7 +958,7 @@ test('a followed read that fails unexpectedly says which pull request, and the n
   await wait(90_000);
   assert.match(watch.snapshot?.followedFailure ?? '', /^#4: /);
   assert.deepEqual(followed(), ['#4 OPEN']);
-  answer = open();
+  answer = view({ state: 'OPEN', statusCheckRollup: [] });
   await wait(90_000);
   assert.equal(watch.snapshot?.followedFailure, undefined);
   failing = true;
@@ -992,21 +974,21 @@ test('followed pull requests go when the project changes', async (t) => {
     const { watch, state, published, step, wait, followed } = harness(
       t.onTestFinished,
       (selector, branch) =>
-        selector === 'https://github.com/o/a/pull/7'
+        selector === url7
           ? when === 'during a round'
             ? (held = Promise.withResolvers()).promise
-            : pr('OPEN', { repository: 'a' })
+            : pr('OPEN')
           : selector === '' && branch === 'feat/x'
-            ? pr('OPEN', { repository: 'a' })
+            ? pr('OPEN')
             : none(selector || branch),
-      { project: async () => scoped(project) },
+      { project: async () => project },
     );
 
     await settle();
     state.branch = 'main';
     await step();
     assert.deepEqual(followed(), ['#7 OPEN']);
-    assert.equal(watch.snapshot?.followedProject, scoped('a'));
+    assert.equal(watch.snapshot?.followedProject, 'a');
 
     if (when === 'between rounds') project = 'b';
 
@@ -1014,7 +996,7 @@ test('followed pull requests go when the project changes', async (t) => {
 
     if (held) {
       project = 'b';
-      held.resolve(pr('MERGED', { repository: 'a' }));
+      held.resolve(pr('MERGED'));
       await settle();
     }
 
@@ -1022,8 +1004,7 @@ test('followed pull requests go when the project changes', async (t) => {
 
     assert.ok(
       published.every(
-        ({ followed, followedProject }) =>
-          !followed || followedProject === scoped('a'),
+        ({ followed, followedProject }) => !followed || followedProject === 'a',
       ),
       when,
     );
@@ -1035,10 +1016,8 @@ test('followed pull requests go when the project changes', async (t) => {
     const { state, step, wait, named, followed } = harness(
       t.onTestFinished,
       (selector, branch) =>
-        selector === 'feat/x'
-          ? pr('OPEN', { repository: 'a' })
-          : none(selector || branch),
-      { project: async () => scoped(project) },
+        selector === 'feat/x' ? pr('OPEN') : none(selector || branch),
+      { project: async () => project },
     );
 
     await settle();
@@ -1057,9 +1036,9 @@ test('followed pull requests go when the project changes', async (t) => {
       t.onTestFinished,
       (selector, branch) =>
         selector === '' && branch === 'feat/x'
-          ? pr('MERGED', { repository: 'a' })
+          ? pr('MERGED')
           : none(selector || branch),
-      { project: async () => scoped(project) },
+      { project: async () => project },
     );
 
     await settle();
@@ -1078,9 +1057,9 @@ test('followed pull requests go when the project changes', async (t) => {
       t.onTestFinished,
       (selector, branch) =>
         selector === '' && branch === 'feat/x' && project === 'a'
-          ? pr('OPEN', { repository: 'a' })
+          ? pr('OPEN')
           : none(selector || branch),
-      { project: async () => scoped(project) },
+      { project: async () => project },
     );
 
     await settle();

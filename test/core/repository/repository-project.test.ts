@@ -5,13 +5,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { test } from 'vitest';
 import type { Repository } from '../../../src/core/repository/repository.js';
-import {
-  harness,
-  none,
-  pr,
-  scoped,
-  settle,
-} from '../../fixtures/repository-follow.js';
+import { harness, none, pr, settle } from '../../fixtures/repository-follow.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { until } from '../../fixtures/within.js';
 
@@ -283,12 +277,12 @@ test("a branch's pull request is not kept for its departure when a round's proje
     t.onTestFinished,
     (selector, branch) =>
       selector === '' && branch === 'feat/x'
-        ? pr('OPEN', { repository: 'a' })
+        ? pr('OPEN')
         : none(selector || branch),
     {
       previous: 'refs/heads/feat/old',
       project: () => {
-        if (!gated) return Promise.resolve(scoped('b'));
+        if (!gated) return Promise.resolve('b');
 
         const read = Promise.withResolvers<string>();
         reads.push(read);
@@ -301,12 +295,12 @@ test("a branch's pull request is not kept for its departure when a round's proje
   await settle();
   // the branch's read asked first, then the round for feat/old
   assert.equal(reads.length, 2);
-  reads[0]!.resolve(scoped('a'));
+  reads[0]!.resolve('a');
   await settle();
   // the branch's read asks again once gh has answered
   assert.equal(reads.length, 3);
-  reads[2]!.resolve(scoped('a'));
-  reads[1]!.resolve(scoped('b'));
+  reads[2]!.resolve('a');
+  reads[1]!.resolve('b');
   gated = false;
   await settle();
   state.branch = 'main';

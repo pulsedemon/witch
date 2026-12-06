@@ -46,11 +46,9 @@ export async function setup(t: TestContext) {
       pr.commit === 'b'.repeat(40) && commit === 'b'.repeat(40),
   );
 
-  const f = await unitCoordinationFixture(
-    register,
-    async (references) => ({ assigned: references }),
-    { origin: 'https://github.com/team/project.git' },
-  );
+  const f = await unitCoordinationFixture(register, async (references) => ({
+    assigned: references,
+  }));
 
   const packets = await scratch('witch-review-packets-');
   vi.stubEnv('TMPDIR', packets);

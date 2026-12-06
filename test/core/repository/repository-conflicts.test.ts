@@ -6,7 +6,7 @@ import {
   parseStatus,
 } from '../../../src/core/repository/repository.js';
 import type { Run } from '../../../src/core/repository/repository.js';
-import { githubProject, view } from '../../fixtures/repository.js';
+import { view } from '../../fixtures/repository.js';
 import { until } from '../../fixtures/within.js';
 
 /** a watch on `main` whose pull request reads answer with `answer`, recording each tip lookup's arguments. */
@@ -160,27 +160,26 @@ test('another local branch leaves a conflict out of the snapshot, and a read for
 
   let branch = 'main';
   let answer: object | Error = { mergeable: 'CONFLICTING' };
-  const a = githubProject('o/r');
-  let project = a;
+  let project = 'a';
   let asked = 0;
 
   const { watch } = conflictWatch({
     answer: () => answer,
     branch: () => branch,
     // the second call checks the project hasn't changed while gh ran
-    project: async () => (asked++ % 2 ? project : a),
+    project: async () => (asked++ % 2 ? project : 'a'),
   });
 
   try {
     await delay(20);
     assert.ok(watch.snapshot?.conflict);
-    project = githubProject('o/b');
+    project = 'b';
     answer = { mergeable: 'MERGEABLE' };
     watch.refreshPullRequest();
     vi.advanceTimersByTime(5000);
     await delay(20);
     assert.ok(watch.snapshot?.conflict);
-    project = a;
+    project = 'a';
     answer = new Error('no pull requests found');
     branch = 'feat/y';
     vi.advanceTimersByTime(5000);
@@ -295,37 +294,32 @@ test('a cached pull request keeps its observed project until a fresh scoped read
     now: 0,
   });
 
-  let repository = 'o/a';
+  let project = 'project-a';
 
   const watch = new RepositoryWatch(
     '/work',
     async (command) => ({
       stdout:
-        command === 'gh'
-          ? view({
-              state: 'MERGED',
-              url: `https://github.com/${repository}/pull/4`,
-            })
-          : '# branch.head feat/x\n',
+        command === 'gh' ? view({ state: 'MERGED' }) : '# branch.head feat/x\n',
     }),
-    async () => githubProject(repository),
+    async () => project,
   );
 
   try {
     await until(
       'initial scoped observation',
-      () => watch.snapshot?.pullRequestProject === githubProject('o/a'),
+      () => watch.snapshot?.pullRequestProject === 'project-a',
     );
 
-    repository = 'o/b';
+    project = 'project-b';
     vi.advanceTimersByTime(5000);
     await delay(20);
-    assert.equal(watch.snapshot?.pullRequestProject, githubProject('o/a'));
+    assert.equal(watch.snapshot?.pullRequestProject, 'project-a');
     vi.advanceTimersByTime(85_000);
 
     await until(
       'fresh scoped observation',
-      () => watch.snapshot?.pullRequestProject === githubProject('o/b'),
+      () => watch.snapshot?.pullRequestProject === 'project-b',
     );
 
     assert.equal(watch.snapshot?.pullRequest?.state, 'MERGED');
@@ -335,7 +329,7 @@ test('a cached pull request keeps its observed project until a fresh scoped read
 });
 
 test('a project change during a pull request read invalidates the observation', async () => {
-  let project = githubProject('o/a');
+  let project = 'project-a';
   let scopeReads = 0;
 
   const watch = new RepositoryWatch(
@@ -343,14 +337,9 @@ test('a project change during a pull request read invalidates the observation', 
     async (command) => {
       if (command === 'git') return { stdout: '# branch.head feat/x\n' };
 
-      project = githubProject('o/b');
+      project = 'project-b';
 
-      return {
-        stdout: view({
-          state: 'MERGED',
-          url: 'https://github.com/o/a/pull/4',
-        }),
-      };
+      return { stdout: view({ state: 'MERGED' }) };
     },
     async () => {
       scopeReads++;

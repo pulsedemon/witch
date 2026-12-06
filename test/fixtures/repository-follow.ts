@@ -5,22 +5,15 @@ import { vi } from 'vitest';
 import { RepositoryWatch } from '../../src/core/repository/repository.js';
 import type { Repository } from '../../src/core/repository/repository.js';
 import type { RegisterCleanup } from './cleanup.js';
-import { githubProject, view } from './repository.js';
+import { view } from './repository.js';
 
-/** the project of GitHub repository `o/<name>`, which `pr` puts a pull request in when given `repository`. */
-export const scoped = (name: string) => githubProject(`o/${name}`);
-
-/**
- * `gh pr view` output for pull request #7 from `feat/x`, or `number` from `branch`, merged at `mergedAt` when merged,
- * and in GitHub repository `o/<repository>` when given.
- */
+/** `gh pr view` output for pull request #7 from `feat/x`, or `number` from `branch`, merged at `mergedAt` when merged. */
 export const pr = (
   state: string,
   fields: {
     number?: number;
     branch?: string;
     url?: string;
-    repository?: string;
     mergedAt?: string;
   } = {},
 ) => {
@@ -28,11 +21,7 @@ export const pr = (
 
   return view({
     number,
-    url:
-      fields.url ??
-      (fields.repository === undefined
-        ? `https://x.test/${number}`
-        : `https://github.com/o/${fields.repository}/pull/${number}`),
+    url: fields.url ?? `https://x.test/${number}`,
     headRefName: fields.branch ?? 'feat/x',
     state,
     statusCheckRollup: [],

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test, vi } from 'vitest';
 import { RepositoryWatch } from '../../../src/core/repository/repository.js';
-import { githubProject, view } from '../../fixtures/repository.js';
+import { view } from '../../fixtures/repository.js';
 
 /** a watch on branch `main` whose every `gh` call gets what `gh` returns now. */
 function watching(gh: (args: string[]) => string) {
@@ -166,19 +166,7 @@ test('a project lookup that fails says why on the snapshot and clears once it wo
     async (command) => ({
       stdout:
         command === 'gh'
-          ? view({
-              state: 'OPEN',
-              url: 'https://github.com/o/r/pull/4',
-              // a GitHub pull request with no checks would ask GitHub whether any are coming
-              statusCheckRollup: [
-                {
-                  __typename: 'CheckRun',
-                  name: 'verify',
-                  status: 'COMPLETED',
-                  conclusion: 'SUCCESS',
-                },
-              ],
-            })
+          ? view({ state: 'OPEN', statusCheckRollup: [] })
           : '# branch.head main\n',
     }),
     () => project(),
@@ -197,7 +185,7 @@ test('a project lookup that fails says why on the snapshot and clears once it wo
       failure: 'directories.json: unreadable',
     });
 
-    project = async () => githubProject('o/r');
+    project = async () => 'project-a';
     assert.deepEqual(await read(), { number: 4, failure: undefined });
   } finally {
     watch.close();
