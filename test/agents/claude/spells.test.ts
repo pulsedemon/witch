@@ -294,6 +294,164 @@ test("a listed familiar's Skill call joins its spells, while an ambient worker's
   }
 });
 
+test('a forked native command Witch sends is a running row until its task ends, and its output renders once', async () => {
+  const f = await background();
+
+  const review: SkillCall = {
+    name: 'code-review',
+    args: 'high',
+    builtin: true,
+  };
+
+  const fork = (task: string, description: string, tool?: string) => ({
+    type: 'system',
+    subtype: 'task_started',
+    task_id: task,
+    task_type: 'local_agent',
+    description,
+    subagent_type: 'general-purpose',
+    skip_transcript: true,
+    ambient: true,
+    ...(tool ? { tool_use_id: tool } : {}),
+  });
+
+  const rows = (id: string) =>
+    f.events.flatMap((event) =>
+      event.type === 'tool' && event.id === id
+        ? [{ title: event.title, done: event.done, failed: event.failed }]
+        : [],
+    );
+
+  const texts = () =>
+    f.events.flatMap((event) => (event.type === 'text' ? [event.text] : []));
+
+  try {
+    assert.equal(
+      await f.session.steer('/code-review high', { skill: review }),
+      true,
+    );
+
+    const sent = await f.pushed(2);
+
+    await f.emit(
+      lifecycle(sent, 'started'),
+      // the model's own Skill call forks a worker of the same name first
+      fork('model', '/code-review', 'skill-call'),
+      {
+        type: 'result',
+        result: 'Other.',
+        user_message_uuids: [await f.pushed(1)],
+      },
+      fork('fork', '/code-review'),
+    );
+
+    assert.deepEqual(rows('model'), []);
+
+    assert.deepEqual(rows('fork'), [
+      { title: '/code-review high', done: false, failed: undefined },
+    ]);
+
+    const parent = 'forked-command-code-review';
+
+    await f.emit(
+      {
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'fork',
+        status: 'completed',
+        output_file: '',
+        summary: '/code-review',
+        ambient: true,
+      },
+      assistant(
+        [
+          {
+            type: 'tool_use',
+            id: 'diff',
+            name: 'Bash',
+            input: { command: 'git diff' },
+          },
+        ],
+        parent,
+        'fork',
+      ),
+      assistant([{ type: 'text', text: 'draft findings' }], parent, 'fork'),
+      assistant([{ type: 'text', text: '1 finding' }]),
+      { type: 'result', result: '1 finding', user_message_uuids: [sent] },
+      fork('late', '/code-review'),
+    );
+
+    assert.deepEqual(rows('fork'), [
+      { title: '/code-review high', done: false, failed: undefined },
+      { title: '', done: true, failed: undefined },
+    ]);
+
+    assert.deepEqual(
+      texts().filter((text) => text !== 'Initial reply.'),
+      ['1 finding'],
+    );
+
+    assert.deepEqual(rows('late'), []);
+    assert.ok(!f.events.some((event) => event.type === 'subagent'));
+    const context: SkillCall = { name: 'context', args: '', builtin: true };
+    assert.equal(await f.session.steer('/context', { skill: context }), true);
+    const listed = await f.pushed(3);
+
+    await f.emit(
+      lifecycle(listed, 'started'),
+      { type: 'result', result: 'Context.', user_message_uuids: [listed] },
+      fork('context', '/context'),
+    );
+
+    assert.deepEqual(rows('context'), []);
+
+    assert.equal(
+      await f.session.steer('/code-review', {
+        skill: { name: 'code-review', args: '', builtin: true },
+      }),
+      true,
+    );
+
+    const unnotified = await f.pushed(4);
+
+    // a fork whose notification was lost ends with its input's result
+    await f.emit(
+      lifecycle(unnotified, 'started'),
+      fork('unnotified', '/code-review'),
+      { type: 'result', result: 'Review.', user_message_uuids: [unnotified] },
+    );
+
+    assert.deepEqual(rows('unnotified'), [
+      { title: '/code-review', done: false, failed: undefined },
+      { title: '', done: true, failed: undefined },
+    ]);
+
+    assert.equal(
+      await f.session.steer('/code-review', {
+        skill: { name: 'code-review', args: '', builtin: true },
+      }),
+      true,
+    );
+
+    const interrupted = await f.pushed(5);
+
+    await f.emit(
+      lifecycle(interrupted, 'started'),
+      fork('stopped', '/code-review'),
+    );
+
+    await within(f.session.interrupt(), 2000, 'interrupt receipt');
+    await within(f.turn, 2000, 'interrupted turn');
+
+    assert.deepEqual(rows('stopped'), [
+      { title: '/code-review', done: false, failed: undefined },
+      { title: '', done: true, failed: true },
+    ]);
+  } finally {
+    await f.session.close();
+  }
+});
+
 const named = (skills: Skill[], name: string) =>
   skills.find((skill) => skill.name === name);
 
