@@ -1029,7 +1029,9 @@ test('a read still running skips the next ticks, and a pull request read for a b
   const selectors: string[] = [];
 
   const watch = new RepositoryWatch('/work', (command, args) => {
-    if (args[0] === 'config') return Promise.resolve({ stdout: '' });
+    // no branch has a push remote
+    if (args[0] === 'config' || args[0] === 'for-each-ref')
+      return Promise.resolve({ stdout: '' });
 
     const read = Promise.withResolvers<{ stdout: string }>();
     (command === 'gh' ? gh : git).push(read);

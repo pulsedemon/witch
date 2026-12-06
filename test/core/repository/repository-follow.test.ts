@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test, vi } from 'vitest';
+import type { RegisterCleanup } from '../../fixtures/cleanup.js';
 import { view } from '../../fixtures/repository.js';
 import {
   harness,
@@ -1370,4 +1371,93 @@ test("a read by name that fails doesn't discard the one answered before it in th
   answers = true;
   await wait(90_000);
   assert.deepEqual(followed(), ['#1 OPEN']);
+});
+
+const fork = 'git@github.com:Fork-Owner/witch.git';
+
+/**
+ * the checkout's own branch pushes as `push`, to its fork's `feat/x` or `fix/x` as #8, and upstream's own `feat/x` is
+ * open as #9. gh names the fork and an old, recased URL of upstream by their current names.
+ */
+const forked = (
+  register: RegisterCleanup,
+  push?: { url: string; pushurl?: string; branch?: string },
+) =>
+  harness(
+    register,
+    (selector) =>
+      selector === 'fork-owner:feat/x'
+        ? pr('OPEN', { number: 8 })
+        : selector === 'fork-owner:fix/x'
+          ? pr('OPEN', { number: 8, branch: 'fix/x' })
+          : selector === 'feat/x'
+            ? pr('OPEN', { number: 9 })
+            : none(selector || 'feat/x'),
+    {
+      ...(push && { push }),
+      repositories: {
+        '': 'upstream-owner/witch',
+        [fork]: 'fork-owner/witch',
+        'https://github.com/Upstream-Owner/old-witch.git':
+          'upstream-owner/witch',
+      },
+    },
+  );
+
+/** leaves `feat/x` for main and reads it. */
+const leave = async ({ state, step }: ReturnType<typeof forked>) => {
+  await settle();
+  state.branch = 'main';
+  await step();
+};
+
+test("a branch left that pushes to a fork is read as its owner's login, so upstream's branch of the same name isn't followed", async (t) => {
+  const watch = forked(t.onTestFinished, { url: fork });
+  await leave(watch);
+  assert.deepEqual(watch.named(), ['fork-owner:feat/x']);
+  assert.deepEqual(watch.followed(), ['#8 OPEN']);
+});
+
+test('a branch left that pushes to the base repository under an old, recased URL is read by its bare name', async (t) => {
+  const watch = forked(t.onTestFinished, {
+    url: 'https://github.com/Upstream-Owner/old-witch.git',
+  });
+
+  await leave(watch);
+  assert.deepEqual(watch.named(), ['feat/x']);
+  assert.deepEqual(watch.followed(), ['#9 OPEN']);
+});
+
+test("a branch left whose remote fetches from the base and pushes to a fork is read as the fork owner's", async (t) => {
+  const watch = forked(t.onTestFinished, {
+    url: 'https://github.com/Upstream-Owner/old-witch.git',
+    pushurl: fork,
+  });
+
+  await leave(watch);
+  assert.deepEqual(watch.named(), ['fork-owner:feat/x']);
+  assert.deepEqual(watch.followed(), ['#8 OPEN']);
+});
+
+test('a branch left that pushes under another name is read and found as that name', async (t) => {
+  const watch = forked(t.onTestFinished, { url: fork, branch: 'fix/x' });
+  await leave(watch);
+  assert.deepEqual(watch.named(), ['fork-owner:fix/x']);
+  assert.deepEqual(watch.followed(), ['#8 OPEN']);
+});
+
+test('a branch left that pushes to a local path is read by its bare name without asking gh to name it', async (t) => {
+  const watch = forked(t.onTestFinished, { url: '/Users/me/work/witch' });
+  await leave(watch);
+  assert.deepEqual(watch.named(), ['feat/x']);
+  assert.deepEqual(watch.followed(), ['#9 OPEN']);
+  assert.deepEqual(watch.repositoryReads(), []);
+});
+
+test("a branch left with no push remote is read by its bare name without reading gh's base", async (t) => {
+  const watch = forked(t.onTestFinished);
+  await leave(watch);
+  assert.deepEqual(watch.named(), ['feat/x']);
+  assert.deepEqual(watch.followed(), ['#9 OPEN']);
+  assert.deepEqual(watch.repositoryReads(), []);
 });

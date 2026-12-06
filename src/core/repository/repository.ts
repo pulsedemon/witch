@@ -740,6 +740,68 @@ export class RepositoryWatch {
     return parsePullRequest(stdout);
   }
 
+  /**
+   * the branch `name` pushes to, and the selector that finds its pull request: `owner:branch` when it pushes to a
+   * repository other than gh's base, since gh matches a bare name only against branches in the base repository.
+   * `repository` names a repository as gh does, the base when given no URL.
+   */
+  private async head(
+    name: string,
+    repository: (url?: string) => Promise<string>,
+  ): Promise<{ branch: string; selector: string }> {
+    const git = async (args: string[]) =>
+      (
+        await this.run('git', args, { cwd: this.cwd, timeout: 10_000 })
+      ).stdout.trim();
+
+    const ref = `refs/heads/${name}`;
+
+    // the pattern also matches the branches below it, as `fix` matches `fix/x`
+    const [, remote, push] =
+      (
+        await git([
+          'for-each-ref',
+          '--format=%(refname)%00%(push:remotename)%00%(push)',
+          ref,
+        ])
+      )
+        .split('\n')
+        .map((line) => line.split('\0'))
+        .find(([refname]) => refname === ref) ?? [];
+
+    if (!remote) return { branch: name, selector: name };
+
+    // `@{push}` names the remote branch, which differs from `name` under push.default=upstream
+    const tracking = `refs/remotes/${remote}/`;
+
+    const branch = push?.startsWith(tracking)
+      ? push.slice(tracking.length)
+      : name;
+
+    const url =
+      (await git([
+        'config',
+        '--default',
+        '',
+        '--get',
+        `remote.${remote}.pushurl`,
+      ])) || (await git(['ls-remote', '--get-url', remote]));
+
+    // a local path names no repository gh can read
+    if (!/^(?!file:)[^/:]+:/.test(url)) return { branch, selector: branch };
+
+    // gh's names are canonical, so a renamed repository or a differently cased owner in the URL still matches
+    const pushed = await repository(url);
+
+    return {
+      branch,
+      selector:
+        pushed === (await repository())
+          ? branch
+          : `${pushed.slice(0, pushed.indexOf('/'))}:${branch}`,
+    };
+  }
+
   readPullRequestByUrl(url: string, signal: AbortSignal): Promise<PullRequest> {
     return this.view(url, signal);
   }
@@ -1037,6 +1099,31 @@ export class RepositoryWatch {
       const config = fenced ? await this.configStamp() : '';
       const project = await this.readProject();
       const asked = new Set<string>();
+      const repositories = new Map<string, Promise<string>>();
+
+      const repository = (url = '') => {
+        let read = repositories.get(url);
+
+        if (!read) {
+          read = this.run(
+            'gh',
+            [
+              'repo',
+              'view',
+              ...(url ? [url] : []),
+              '--json',
+              'nameWithOwner',
+              '--jq',
+              '.nameWithOwner',
+            ],
+            { cwd: this.cwd, timeout: 30_000 },
+          ).then(({ stdout }) => stdout.trim());
+
+          repositories.set(url, read);
+        }
+
+        return read;
+      };
 
       for (const [name] of names) {
         const last = this.names.get(name);
@@ -1054,10 +1141,11 @@ export class RepositoryWatch {
         const failures: string[] = [];
 
         try {
-          const value = await this.view(name);
+          const { branch, selector } = await this.head(name, repository);
+          const value = await this.view(selector);
 
           const found =
-            value.branch === name &&
+            value.branch === branch &&
             this.branch !== name &&
             (value.state === 'OPEN'
               ? await this.withChecks(value, (error) => {

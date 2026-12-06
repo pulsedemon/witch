@@ -72,6 +72,8 @@ export function harness(
     project,
     checks = async () => '{}',
     config,
+    push,
+    repositories = {},
   }: {
     branch?: string;
     /** what `@{-1}` answers, or how asking fails. unset, there is no previous branch. */
@@ -80,6 +82,10 @@ export function harness(
     checks?: () => Promise<string>;
     /** a real checkout whose Git config the watch stamps; unset, stamping fails. */
     config?: string;
+    /** `feat/x`'s push remote, `origin`, and the branch it pushes to there when not its own name. unset, it has none. */
+    push?: { url: string; pushurl?: string; branch?: string };
+    /** what `gh repo view` names each URL's repository, '' the base. it fails for one not named. */
+    repositories?: Record<string, string>;
   } = {},
 ) {
   vi.useRealTimers();
@@ -91,6 +97,7 @@ export function harness(
 
   const state = { branch, status: true };
   const reads: string[] = [];
+  const repositoryReads: string[] = [];
   const published: Repository[] = [];
 
   const watch = new RepositoryWatch(
@@ -105,6 +112,28 @@ export function harness(
 
       if (command === 'gh' && args[0] === 'api')
         return { stdout: await checks() };
+
+      if (command === 'gh' && args[0] === 'repo') {
+        const url = args[2] === '--json' ? '' : args[2]!;
+        repositoryReads.push(url);
+        const name = repositories[url];
+
+        if (name === undefined) throw new Error(`no repository at ${url}`);
+
+        return { stdout: `${name}\n` };
+      }
+
+      if (args[0] === 'for-each-ref')
+        return {
+          stdout: push
+            ? `refs/heads/feat/x\0origin\0refs/remotes/origin/${push.branch ?? 'feat/x'}\n`
+            : '',
+        };
+
+      if (args.at(-1) === 'remote.origin.pushurl')
+        return { stdout: `${push?.pushurl ?? ''}\n` };
+
+      if (args[0] === 'ls-remote') return { stdout: `${push?.url}\n` };
 
       if (command === 'gh') {
         const selector = args[2] === '--json' ? '' : args[2]!;
@@ -158,6 +187,8 @@ export function harness(
     },
     /** `gh pr view` reads by name or URL. */
     named: () => reads.filter(Boolean),
+    /** the URLs `gh repo view` read, '' for the base. */
+    repositoryReads: () => repositoryReads,
     followed: () =>
       watch.snapshot?.followed?.map(
         ({ number, state }) => `#${number} ${state}`,
