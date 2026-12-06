@@ -581,8 +581,8 @@ export interface SessionOptions {
   memoryDirectories: string[];
   /** owned conversations use Witch's policy; isolated probes and answers retain native defaults. */
   automaticCompaction?: true;
-  /** Codex only: starts the thread with no MCP server and fails if Codex still exposes one. */
-  withoutMcp?: boolean;
+  /** Codex only: starts the thread with no MCP server and every spell disabled, and fails if it can't list the spells or Codex still exposes a server. */
+  lean?: boolean;
   /** Codex only: require isolated review permissions and keep the control mailbox private. */
   reviewControlDirectory?: string;
   signal?: AbortSignal;

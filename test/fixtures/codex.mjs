@@ -664,6 +664,8 @@ for await (const line of lines) {
   if (request.method === 'skills/list') {
     record('skills.json', request);
 
+    if (threadStarts) record('skills-after-start.json', request);
+
     reply({
       data: [
         {

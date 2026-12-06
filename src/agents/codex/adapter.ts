@@ -75,7 +75,7 @@ import {
   stopOptions,
   terminationReserveMs,
 } from '../shutdown.js';
-import { castIndex, readSpells, skillsOf } from './spells.js';
+import { castIndex, readSpells, skillsOf, withoutSpells } from './spells.js';
 import type {
   AgentAdapter,
   ReportDelivery,
@@ -309,7 +309,7 @@ class CodexSession implements AgentSession {
       this.options.answer &&
       (await answerConfiguration(this.rpc, cwd, this.options.answer));
 
-    const isolated = !answer && this.options.withoutMcp;
+    const isolated = !answer && this.options.lean;
 
     const review = this.options.reviewControlDirectory
       ? reviewPermissionSettings(this.options.reviewControlDirectory)
@@ -322,7 +322,10 @@ class CodexSession implements AgentSession {
       // in the thread's config, so app-server's own children stay unmarked
       config: {
         ...answer?.config,
-        ...(isolated && withoutMcp(await readConfig(this.rpc, cwd))),
+        ...(isolated && {
+          ...withoutMcp(await readConfig(this.rpc, cwd)),
+          ...(await withoutSpells(this.rpc, cwd)),
+        }),
         ...review?.config,
         ...Object.fromEntries(
           Object.entries(this.options.mark?.environment ?? {}).map(

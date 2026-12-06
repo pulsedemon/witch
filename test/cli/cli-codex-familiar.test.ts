@@ -574,6 +574,21 @@ test('a Codex familiar whose spell listing fails still runs its task', async () 
   }
 });
 
+test('a lean Codex familiar whose spell listing fails exits before sending its turn', async () => {
+  const f = await fixture({ mode: 'skills-fail', lean: true });
+
+  try {
+    assert.equal(await within(f.closed, 8000, 'refused start'), 1);
+    assert.match(f.updates().at(-1)!.report!, /skills unavailable/);
+
+    await assert.rejects(readFile(join(f.root, 'prompt.json')), {
+      code: 'ENOENT',
+    });
+  } finally {
+    await f.close();
+  }
+});
+
 test('declining the native approval prevents the requested write', async () => {
   const f = await fixture({ response: { decision: 'decline' } });
 
@@ -1223,7 +1238,7 @@ test('Codex familiar arguments keep configuration but reject a different transpo
   assert.throws(() => parseCommand(['--lean']));
 });
 
-test('a lean Codex familiar hides the spell catalog, disables every MCP source and refuses one Codex still exposes', async () => {
+test('a lean Codex familiar disables every spell and MCP source, hides the spell catalog and refuses an MCP server Codex still exposes', async () => {
   const connect = async (root: string) =>
     (
       JSON.parse(await readFile(join(root, 'connect.json'), 'utf8')) as {
@@ -1267,6 +1282,15 @@ test('a lean Codex familiar hides the spell catalog, disables every MCP source a
     });
 
     assert.equal(config['features.hooks'], undefined);
+    assert.equal(config['skills.bundled.enabled'], false);
+
+    // the fixture lists review twice and off disabled; each name gets one rule
+    assert.deepEqual(config['skills.config'], [
+      { name: 'review', enabled: false },
+      { name: 'off', enabled: false },
+      { name: 'legacy', enabled: false },
+      { name: 'bare', enabled: false },
+    ]);
 
     assert.deepEqual((await isolated.launch()).argv, [
       'app-server',
@@ -1294,7 +1318,10 @@ test('a lean Codex familiar hides the spell catalog, disables every MCP source a
       ordinary.output().stderr,
     );
 
-    assert.equal((await connect(ordinary.root)).mcp_servers, undefined);
+    const config = await connect(ordinary.root);
+    assert.equal(config.mcp_servers, undefined);
+    assert.equal(config['skills.bundled.enabled'], undefined);
+    assert.equal(config['skills.config'], undefined);
   } finally {
     await ordinary.close();
   }

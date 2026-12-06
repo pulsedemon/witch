@@ -74,7 +74,7 @@ Delegated tasks (use the familiar prefix supplied in the current Witch context):
   --familiar-codex <name> --report-file <file> --review-plan <file>
       --review-brief <file> --review-model <model> --review-effort <effort>
                       use the read-only preset; --familiar-claude also accepts this form
-                      --lean starts either familiar without MCP servers or the spell catalog, and on Claude without hooks
+                      --lean starts either familiar without MCP servers or the spell catalog, on Codex with every spell disabled, and on Claude without hooks
 
 Every word that starts with - is read as an option, so quote a prompt that
 contains one, and put -- before a prompt that starts with -.

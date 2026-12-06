@@ -409,7 +409,7 @@ export function reviewerArguments(
       ];
 }
 
-/** the familiar wrapper command for one routed reviewer, read-only and lean: no MCP server or spell catalog, and no hooks on Claude. */
+/** the familiar wrapper command for one routed reviewer, read-only and lean: no MCP server or spell catalog, every spell disabled on Codex, and no hooks on Claude. */
 export function reviewerCommand({
   prefix,
   route,
