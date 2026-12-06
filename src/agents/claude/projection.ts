@@ -2,6 +2,7 @@ import type {
   SDKMessage,
   SDKPartialAssistantMessage,
   SDKAssistantMessage,
+  SDKTaskStartedMessage,
 } from '@anthropic-ai/claude-agent-sdk';
 import { commandLifecycle, resultInputs } from './turn.js';
 import { acknowledged, skillCasts } from './spells.js';
@@ -26,6 +27,8 @@ export class ClaudeProjection {
   /** the task ids the last live set listed. a foreground familiar is never listed, so only a task listed before can end by leaving it. */
   private listed = new Set<string>();
   private readonly runs = new Map<string, string>();
+  /** the run each ended task last had, if it had one. */
+  private readonly ended = new Map<string, string | undefined>();
   /** the message each familiar's report comes from; its later blocks arrive as frames of their own. */
   private readonly reportMessages = new Map<string, string>();
   /** the text and tool events each main-thread frame produced, by the frame's uuid, which is how Claude Code names what a refusal fallback withdraws. */
@@ -143,34 +146,9 @@ export class ClaudeProjection {
   }
 
   private task(message: Extract<SDKMessage, { type: 'system' }>): void {
-    if (
-      // ambient tasks are housekeeping, such as forked-skill workers
-      message.subtype === 'task_started' &&
-      (message.task_type === 'local_agent' ||
-        message.task_type === 'local_workflow') &&
-      !message.ambient &&
-      !this.late(message)
-    ) {
-      if (message.run_id) this.runs.set(message.task_id, message.run_id);
-
-      // a workflow holds off idle as a familiar does, though its agents never reach the stream
-      if (message.task_type === 'local_workflow')
-        this.workflows.add(message.task_id);
-      else {
-        this.subagent({
-          id: message.task_id,
-          parent: message.parent_task_id,
-          name: message.description,
-          kind: message.subagent_type ?? '',
-          runtime: 'claude',
-          status: 'running',
-          run: message.run_id,
-        });
-      }
-
-      this.held = true;
-      this.startedHolder();
-    } else if (
+    if (message.subtype === 'task_started' && this.holds(message))
+      this.hold(message);
+    else if (
       // a model's Skill call names its tool use, so only a command Witch sent forks without one
       message.subtype === 'task_started' &&
       message.task_type === 'local_agent' &&
@@ -181,10 +159,21 @@ export class ClaudeProjection {
     else if (message.subtype === 'background_tasks_changed') {
       const listed = new Set(message.tasks.map(({ task_id }) => task_id));
 
+      // a missed task_started still holds, but a stale set can't revive a run that ended
+      for (const task of message.tasks)
+        if (
+          this.holds(task) &&
+          !this.workflows.has(task.task_id) &&
+          !this.running.has(task.task_id) &&
+          !this.endedRun(task)
+        )
+          this.hold(task);
+
       // registry removal or a full output queue can omit the task notification.
       for (const id of this.listed) {
         if (listed.has(id)) continue;
 
+        this.ended.set(id, this.runs.get(id));
         this.workflows.delete(id);
         this.released();
         const subagent = this.subagents.get(id);
@@ -201,6 +190,11 @@ export class ClaudeProjection {
 
       if (this.late(message)) return;
 
+      this.ended.set(
+        message.task_id,
+        message.run_id ?? this.runs.get(message.task_id),
+      );
+
       this.workflows.delete(message.task_id);
       this.released();
       const subagent = this.subagents.get(message.task_id);
@@ -210,6 +204,61 @@ export class ClaudeProjection {
       this.settled();
     } else if (message.subtype === 'model_refusal_fallback')
       this.retract(message.retracted_message_uuids ?? []);
+  }
+
+  /** ambient tasks are housekeeping, such as forked-skill workers. */
+  private holds(
+    task: Pick<
+      SDKTaskStartedMessage,
+      'task_id' | 'run_id' | 'task_type' | 'ambient'
+    >,
+  ): boolean {
+    return (
+      (task.task_type === 'local_agent' ||
+        task.task_type === 'local_workflow') &&
+      !task.ambient &&
+      !this.late(task)
+    );
+  }
+
+  private hold(
+    task: Pick<
+      SDKTaskStartedMessage,
+      | 'task_id'
+      | 'run_id'
+      | 'task_type'
+      | 'description'
+      | 'subagent_type'
+      | 'parent_task_id'
+    >,
+  ): void {
+    if (task.run_id) this.runs.set(task.task_id, task.run_id);
+
+    // a workflow holds off idle as a familiar does, though its agents never reach the stream
+    if (task.task_type === 'local_workflow') this.workflows.add(task.task_id);
+    else {
+      this.subagent({
+        id: task.task_id,
+        parent: task.parent_task_id,
+        name: task.description,
+        kind: task.subagent_type ?? '',
+        runtime: 'claude',
+        status: 'running',
+        run: task.run_id,
+      });
+    }
+
+    this.held = true;
+    this.startedHolder();
+  }
+
+  /** only a later run id proves a listed task isn't the run that already ended. */
+  private endedRun({ task_id, run_id }: { task_id: string; run_id?: string }) {
+    if (!this.ended.has(task_id)) return false;
+
+    const run = this.ended.get(task_id);
+
+    return !run_id || !run || run_id <= run;
   }
 
   /** the oldest sent command the task's description names opens a row, since Claude Code shows no other sign it runs. */
