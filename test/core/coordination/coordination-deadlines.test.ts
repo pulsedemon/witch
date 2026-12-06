@@ -377,7 +377,16 @@ test('a request cancels a stalled earlier project read and keeps the next projec
   assert.deepEqual(await f.registry.claims(), [later.claim]);
 });
 
-// a merge from another conversation skips the source's own project read, so discovery and the recipients' reads run first
+const merged: PullRequest = {
+  number: 17,
+  url: 'https://github.com/example/project/pull/17',
+  state: 'MERGED',
+  branch: 'feat/merge',
+  base: 'main',
+  commit: 'head-1',
+};
+
+// a merge from this conversation rereads its project first; one from another conversation starts with discovery, then the recipients' reads
 for (const stall of [
   { read: 'source project read', file: 'git', own: true },
   { read: 'discovery probe', file: '/usr/bin/perl', own: false },
@@ -388,16 +397,6 @@ for (const stall of [
     const f = await session(cleanup);
     const source = stall.own ? f.conversation.id : 'merge-source';
     const paused = pauseProbe((child) => child.spawnfile === stall.file);
-
-    const merged: PullRequest = {
-      number: 17,
-      url: 'https://github.com/example/project/pull/17',
-      state: 'MERGED',
-      branch: 'feat/merge',
-      base: 'main',
-      commit: 'head-1',
-    };
-
     f.coordination.events.observeMerge(f.project, source, merged);
     let claimed: ReturnType<typeof f.claim> | undefined;
 
@@ -439,6 +438,39 @@ for (const stall of [
       );
     });
   });
+
+test('a merge publication whose recipient lookup fails before its deadline shows the failure and publishes on a later attempt', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const f = await session(cleanup);
+  const failure = new Error('fatal: not a git repository');
+
+  const reading = vi
+    .spyOn(f.memory, 'scopePaths')
+    .mockRejectedValueOnce(failure);
+
+  try {
+    f.coordination.events.observeMerge(f.project, f.conversation.id, merged);
+
+    await until('the lookup fails', () =>
+      f.coordination['failures'].has('merge-publish'),
+    );
+
+    assert.deepEqual(f.coordination['failures'].get('merge-publish'), {
+      message: failure.message,
+      expired: false,
+    });
+  } finally {
+    reading.mockRestore();
+  }
+
+  await until('the merge is published', async () => {
+    await f.coordination.events.publishMerges();
+
+    return (
+      (await f.registry.mergeEvents(f.project, f.conversation.id)).length === 1
+    );
+  });
+});
 
 test('a turn context whose project read stalls lets a queued claim through', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);

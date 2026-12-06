@@ -41,7 +41,7 @@ import {
   configStamp,
   discover,
   projectDiscovery,
-  projectRecords,
+  conversationsIn,
 } from './discovery.js';
 import { movedNotices, TransferResponder } from './task-transfer.js';
 import type { Discovery } from './discovery.js';
@@ -329,7 +329,7 @@ export class SessionCoordination {
 
           const discovery = await this.discover(++this.revision, deadline);
 
-          return projectRecords(this.memory, discovery, project, deadline);
+          return conversationsIn(this.memory, discovery, project, deadline);
         },
         refresh: () => this.refreshEvents(),
       },
