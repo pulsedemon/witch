@@ -294,7 +294,7 @@ test("a listed familiar's Skill call joins its spells, while an ambient worker's
   }
 });
 
-test('a forked native command Witch sends is a running row until its task ends, its output renders once, and a local command output message renders', async () => {
+test('a forked native command Witch sends is a running row until its task ends, and its output renders once', async () => {
   const f = await background();
 
   const review: SkillCall = {
@@ -348,7 +348,7 @@ test('a forked native command Witch sends is a running row until its task ends, 
     assert.deepEqual(rows('model'), []);
 
     assert.deepEqual(rows('fork'), [
-      { title: '/code-review', done: false, failed: undefined },
+      { title: '/code-review high', done: false, failed: undefined },
     ]);
 
     const parent = 'forked-command-code-review';
@@ -382,7 +382,7 @@ test('a forked native command Witch sends is a running row until its task ends, 
     );
 
     assert.deepEqual(rows('fork'), [
-      { title: '/code-review', done: false, failed: undefined },
+      { title: '/code-review high', done: false, failed: undefined },
       { title: '', done: true, failed: undefined },
     ]);
 
@@ -401,20 +401,9 @@ test('a forked native command Witch sends is a running row until its task ends, 
       lifecycle(listed, 'started'),
       { type: 'result', result: 'Context.', user_message_uuids: [listed] },
       fork('context', '/context'),
-      {
-        type: 'system',
-        subtype: 'local_command_output',
-        content: 'Voice mode on',
-        uuid: 'voice',
-      },
     );
 
     assert.deepEqual(rows('context'), []);
-
-    assert.deepEqual(
-      f.events.filter((event) => event.type === 'text' && event.id === 'voice'),
-      [{ type: 'text', id: 'voice', text: 'Voice mode on', replace: true }],
-    );
 
     assert.equal(
       await f.session.steer('/code-review', {
@@ -423,7 +412,28 @@ test('a forked native command Witch sends is a running row until its task ends, 
       true,
     );
 
-    const interrupted = await f.pushed(4);
+    const unnotified = await f.pushed(4);
+
+    // a fork whose notification was lost ends with its input's result
+    await f.emit(
+      lifecycle(unnotified, 'started'),
+      fork('unnotified', '/code-review'),
+      { type: 'result', result: 'Review.', user_message_uuids: [unnotified] },
+    );
+
+    assert.deepEqual(rows('unnotified'), [
+      { title: '/code-review', done: false, failed: undefined },
+      { title: '', done: true, failed: undefined },
+    ]);
+
+    assert.equal(
+      await f.session.steer('/code-review', {
+        skill: { name: 'code-review', args: '', builtin: true },
+      }),
+      true,
+    );
+
+    const interrupted = await f.pushed(5);
 
     await f.emit(
       lifecycle(interrupted, 'started'),

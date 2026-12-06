@@ -19,7 +19,7 @@ export class ClaudeProjection {
   private readonly running = new Set<string>();
   private readonly pendingCasts = new Map<string, string>();
   /** the commands Witch sent, by input uuid, oldest first. each can open one row for the ambient task it forks. */
-  private readonly dispatches = new Map<string, string>();
+  private readonly dispatches = new Map<string, SkillCall>();
   /** the input that sent each forked command whose row is open, by task id. */
   private readonly forks = new Map<string, string>();
   private readonly workflows = new Set<string>();
@@ -61,23 +61,23 @@ export class ClaudeProjection {
   }
 
   /** a spell is announced once Claude Code starts its input; a built-in command has no cast. */
-  dispatched(input: string, { name, builtin }: SkillCall): void {
-    this.dispatches.set(input, name);
+  dispatched(input: string, skill: SkillCall): void {
+    this.dispatches.set(input, skill);
 
-    if (!builtin) this.pendingCasts.set(input, name);
+    if (!skill.builtin) this.pendingCasts.set(input, skill.name);
   }
 
-  acknowledged(input: string, state: string): void {
+  lifecycle(input: string, state: string): void {
     if (state === 'cancelled' || state === 'discarded' || state === 'refused')
       this.expired([input]);
   }
 
-  /** the inputs can no longer fork a command, and a forked command's row still open for one of them failed. */
-  expired(inputs: readonly (string | undefined)[]): void {
+  /** the inputs can no longer fork a command, and a forked command's row still open for one of them ends as `failed` says. */
+  expired(inputs: readonly (string | undefined)[], failed = true): void {
     for (const input of inputs) if (input) this.dispatches.delete(input);
 
     for (const [id, input] of this.forks)
-      if (inputs.includes(input)) this.forkEnded(id, true);
+      if (inputs.includes(input)) this.forkEnded(id, failed);
   }
 
   /** calls `listener` whenever the workflows and task subagents holding the session have all ended. */
@@ -134,7 +134,12 @@ export class ClaudeProjection {
       this.subagentFrame(message);
     else if (message.type === 'user' && message.parent_tool_use_id === null)
       this.toolResults(message);
-    else if (message.type === 'result') this.expired(resultInputs(message));
+    // print mode never backgrounds a forked command, so its input's result follows the fork's end even when its notification is lost
+    else if (message.type === 'result')
+      this.expired(
+        resultInputs(message),
+        message.subtype !== 'success' || message.is_error,
+      );
   }
 
   private task(message: Extract<SDKMessage, { type: 'system' }>): void {
@@ -205,34 +210,24 @@ export class ClaudeProjection {
       this.settled();
     } else if (message.subtype === 'model_refusal_fallback')
       this.retract(message.retracted_message_uuids ?? []);
-    else if (message.subtype === 'local_command_output') {
-      this.messages()?.replace(message.uuid, message.content);
-
-      this.options.onEvent({
-        type: 'text',
-        id: message.uuid,
-        text: message.content,
-        replace: true,
-      });
-    }
   }
 
   /** the oldest sent command the task's description names opens a row, since Claude Code shows no other sign it runs. */
   private forkStarted(id: string, description: string): void {
     const sent = [...this.dispatches].find(
-      ([, name]) =>
-        description === `/${name}` || description.startsWith(`/${name} `),
+      ([, { name }]) => description === `/${name}`,
     );
 
     if (!sent) return;
 
-    this.dispatches.delete(sent[0]);
-    this.forks.set(id, sent[0]);
+    const [input, { name, args }] = sent;
+    this.dispatches.delete(input);
+    this.forks.set(id, input);
 
     this.options.onEvent({
       type: 'tool',
       id,
-      title: description,
+      title: args ? `/${name} ${args}` : `/${name}`,
       text: '',
       done: false,
     });

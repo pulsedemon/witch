@@ -1080,7 +1080,7 @@ class ClaudeSession implements AgentSession {
     if (message.session_id !== this.info.id) return;
 
     const { command_uuid: uuid, state } = message;
-    this.projection.acknowledged(uuid, state);
+    this.projection.lifecycle(uuid, state);
 
     if (this.compaction?.lifecycle(uuid, state)) this.completeCompaction();
 
