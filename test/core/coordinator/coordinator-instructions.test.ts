@@ -53,6 +53,7 @@ for (const runtime of ['codex', 'claude'] as const) {
       'Before asking for visual approval',
       'claim its full URL through Witch',
       '--review-plan <draft> --review-brief <brief> --review-model <routed-model>',
+      'Run that command with its working directory in the session directory',
     ])
       assert.ok(context.includes(rule), rule);
 
