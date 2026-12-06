@@ -54,11 +54,15 @@ export async function conversationsIn(
   project: string,
   deadline: number,
 ): Promise<string[]> {
-  const signal = AbortSignal.timeout(checkDeadline(deadline));
+  // aborts with an AbortError, as a project read cut off at its deadline does, where AbortSignal.timeout would throw a TimeoutError
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), checkDeadline(deadline));
 
   const projects = await Promise.all(
-    records.map((record) => directoryProject(memory, record.cwd, signal)),
-  );
+    records.map((record) =>
+      directoryProject(memory, record.cwd, controller.signal),
+    ),
+  ).finally(() => clearTimeout(timer));
 
   return records.flatMap((record, index) =>
     projects[index] === project ? [record.id] : [],

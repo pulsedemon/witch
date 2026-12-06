@@ -9,6 +9,8 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { SessionCoordination } from '../../../src/core/coordination/coordination.js';
+import { conversationsIn } from '../../../src/core/coordination/discovery.js';
+import type { Discovery } from '../../../src/core/coordination/discovery.js';
 import type {
   SelectionTicket,
   TaskClaim,
@@ -438,6 +440,31 @@ for (const stall of [
       );
     });
   });
+
+test('a recipient lookup cut off between project reads rejects as an abort', async () => {
+  // like Memory.scopePaths, a read checks its signal between git commands
+  const memory = {
+    scopePaths: (_directory: string, signal: AbortSignal) =>
+      new Promise((_, reject) =>
+        signal.addEventListener('abort', () => {
+          try {
+            signal.throwIfAborted();
+          } catch (error) {
+            reject(error);
+          }
+        }),
+      ),
+  } as unknown as Memory;
+
+  const discovery = {
+    records: [record('recipient', '/recipient')],
+  } as unknown as Discovery;
+
+  await assert.rejects(
+    conversationsIn(memory, discovery, 'project', Date.now() + 50),
+    { name: 'AbortError' },
+  );
+});
 
 test('a merge publication whose recipient lookup fails before its deadline shows the failure and publishes on a later attempt', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
