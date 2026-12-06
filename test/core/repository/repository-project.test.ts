@@ -4,7 +4,13 @@ import { join } from 'node:path';
 import { test } from 'vitest';
 import type { Repository } from '../../../src/core/repository/repository.js';
 import { git } from '../../fixtures/git.js';
-import { harness, none, pr, settle } from '../../fixtures/repository-follow.js';
+import {
+  harness,
+  none,
+  pr,
+  settle,
+  unavailable,
+} from '../../fixtures/repository-follow.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { until } from '../../fixtures/within.js';
 
@@ -303,4 +309,60 @@ test("a branch's pull request is not kept for its departure when a round's proje
   await step();
   await settle();
   assert.equal(followed(), undefined);
+});
+
+test("a lone answer for another project between two of the original's keeps what's followed and queued", async (t) => {
+  const held = Promise.withResolvers<string>();
+  let flipped = false;
+  let answers: string[] = [];
+
+  const { watch, state, step, wait, followed } = harness(
+    t.onTestFinished,
+    (selector, branch) => {
+      if (selector === 'feat/old')
+        return flipped
+          ? pr('OPEN', { number: 8, branch: 'feat/old' })
+          : unavailable();
+
+      if (selector === '' && branch === 'feat/x') return pr('OPEN');
+
+      return selector === '' && flipped
+        ? held.promise
+        : none(selector || branch);
+    },
+    {
+      previous: 'refs/heads/feat/old',
+      project: async () => answers.shift() ?? 'a',
+    },
+  );
+
+  await settle();
+  state.branch = 'main';
+  await step();
+  assert.deepEqual(followed(), ['#7 OPEN']);
+  // the branch's read takes the lone answer and waits on gh while a round reads both of its own
+  flipped = true;
+  answers = ['b'];
+  watch.refreshPullRequest();
+  await wait(90_000);
+  held.resolve(pr('OPEN', { number: 9, branch: 'main' }));
+  await settle();
+  assert.deepEqual(followed(), ['#7 OPEN', '#8 OPEN']);
+  assert.equal(watch.snapshot?.followedProject, 'a');
+});
+
+test("a branch's answer of no pull request is discarded when the project reads around it differ", async (t) => {
+  const answers = ['b'];
+
+  const { watch, step } = harness(
+    t.onTestFinished,
+    (selector, branch) => none(selector || branch),
+    { branch: 'main', project: async () => answers.shift() ?? 'a' },
+  );
+
+  await settle();
+  assert.equal(watch.snapshot?.pullRequestAbsent, undefined);
+  await step();
+  assert.equal(watch.snapshot?.pullRequestAbsent, true);
+  assert.equal(watch.snapshot?.pullRequestProject, 'a');
 });

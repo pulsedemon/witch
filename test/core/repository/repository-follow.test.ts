@@ -1056,6 +1056,9 @@ test('followed pull requests go when the project changes', async (t) => {
       project = 'b';
       held.resolve(pr('MERGED'));
       await settle();
+      // the round's reads disagree, so it accepts nothing and the next read adopts the change
+      assert.deepEqual(followed(), ['#7 OPEN']);
+      await wait(90_000);
     }
 
     assert.equal(watch.snapshot?.followed, undefined, when);
@@ -1082,8 +1085,9 @@ test('followed pull requests go when the project changes', async (t) => {
     project = 'b';
     state.branch = 'main';
     await step();
-    await wait(90_000);
-    assert.deepEqual(named(), []);
+    await wait(180_000);
+    // the round that adopts the change still asks for the old name, accepts nothing and doesn't keep it queued
+    assert.deepEqual(named(), ['feat/x']);
     assert.equal(followed(), undefined);
   }
 

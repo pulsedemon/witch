@@ -276,7 +276,8 @@ const fallback = 60_000;
  * read by branch during which the project or the Git config changed is discarded, since `gh` finds the repository
  * through the remotes as they are while it runs. the pull request of a branch the checkout left stays in `followed`, an
  * open one read by its URL every 90 seconds, until it closes, the checkout returns to its branch, `unfollow` drops it or
- * the project changes. while `gh` has no answer for one, it keeps its last reading.
+ * both project reads of one pull request read or round agree on another project. while `gh` has no answer for one, it
+ * keeps its last reading.
  */
 export class RepositoryWatch {
   snapshot?: Repository;
@@ -309,7 +310,7 @@ export class RepositoryWatch {
   private readonly seen = new Map<string, number>();
   /** when each URL last left `followed` for good, so a read begun before that can't bring it back. */
   private readonly departed = new Map<string, number>();
-  /** the last answer of a project read, which everything followed belongs to. */
+  /** the project the last agreeing pair of project reads answered, which everything followed belongs to. */
   private current?: { project?: string };
   /** why the last round's project read failed. */
   private projectFailure?: string;
@@ -626,7 +627,18 @@ export class RepositoryWatch {
 
     try {
       const config = this.project ? await this.configStamp() : '';
-      project = await this.readProject();
+      project = await this.project?.();
+
+      // a lone transient project answer at either end discards the read rather than emptying what's followed
+      const settle = async () => {
+        if (
+          !this.project ||
+          (project === (await this.project()) &&
+            config === (await this.configStamp()))
+        )
+          this.adopt(project);
+        else discard();
+      };
 
       const view = await this.view().catch((error: unknown) => {
         if (!unavailable(error)) throw error;
@@ -634,20 +646,11 @@ export class RepositoryWatch {
         absent = missing(error);
       });
 
-      // a project read empties what's followed when it sees a passing change, so an answer of none checks the config alone
-      if (absent && this.project && config !== (await this.configStamp()))
-        discard();
+      if (absent) await settle();
       else if (view) {
         value = await this.withChecks(view, report);
         const conflict = await this.conflicted(branch, value, report);
-
-        if (
-          this.project &&
-          (project !== (await this.readProject()) ||
-            config !== (await this.configStamp()))
-        )
-          discard();
-
+        await settle();
         read = value;
 
         if (
@@ -670,8 +673,8 @@ export class RepositoryWatch {
 
     let failure = [...failures].join('; ') || undefined;
 
-    // a round's project read can land between this read's last one and here, and `publish` stamps followed with it
-    if (read?.branch === branch && this.current?.project === project) {
+    // a read that wasn't discarded adopted its project above with no await since, so it belongs to what's followed
+    if (read?.branch === branch) {
       const found = reading(read, started, []);
 
       // a read by URL taken back on a return to the branch can be newer than this one
@@ -912,10 +915,11 @@ export class RepositoryWatch {
     }
   }
 
-  /** another project's answer empties everything followed first, so nothing read under one project is used under the next. */
-  private async readProject(): Promise<string | undefined> {
-    const project = await this.project?.();
-
+  /**
+   * takes the project both reads of one pull request read or round answered. another project empties everything followed
+   * first, so nothing read under one project is used under the next, and a lone transient answer empties nothing.
+   */
+  private adopt(project: string | undefined): void {
     if (this.current && this.current.project !== project) {
       this.followed.length = 0;
       this.names.clear();
@@ -930,8 +934,6 @@ export class RepositoryWatch {
     }
 
     this.current = { project };
-
-    return project;
   }
 
   /** drops a followed pull request, as once its merge is cleaned up. */
@@ -1082,9 +1084,10 @@ export class RepositoryWatch {
 
   /**
    * reads the pull requests that were due at `now`: a queued branch by name, which follows an open one or one merged
-   * since the branch was first seen checked out, and a followed one by URL. the project is read before and after, and a
-   * round that saw it change accepts nothing. the Git config is read around the names too, and one that changed leaves
-   * them queued. a failure stays with the name or pull request whose read it was, so a round changes only those it read.
+   * since the branch was first seen checked out, and a followed one by URL. the project is read before and after; a round
+   * whose reads agree adopts that project before accepting, and one that saw it change accepts nothing. the Git config
+   * is read around the names too, and one that changed leaves them queued. a failure stays with the name or pull request
+   * whose read it was, so a round changes only those it read.
    */
   private async round(now: number): Promise<void> {
     const named: (() => void)[] = [];
@@ -1097,7 +1100,7 @@ export class RepositoryWatch {
       const names = [...this.names].filter(([, { at }]) => due(at));
       const fenced = this.project !== undefined && names.length > 0;
       const config = fenced ? await this.configStamp() : '';
-      const project = await this.readProject();
+      const project = await this.project?.();
       const asked = new Set<string>();
       const repositories = new Map<string, Promise<string>>();
 
@@ -1246,9 +1249,11 @@ export class RepositoryWatch {
         }
       }
 
-      if ((await this.readProject()) === project) {
-        if (!fenced || config === (await this.configStamp()))
-          for (const accept of named) accept();
+      if ((await this.project?.()) === project) {
+        const configured = !fenced || config === (await this.configStamp());
+        this.adopt(project);
+
+        if (configured) for (const accept of named) accept();
 
         for (const accept of accepted) accept();
       }
