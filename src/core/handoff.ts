@@ -230,7 +230,10 @@ export function interruptedFamiliarContext(
   ].join('\n');
 }
 
-/** handoff context rebuilt from the transcript when the source can't summarize. unread prompts are left out, since the queue sends them again. */
+/**
+ * handoff context rebuilt from the transcript when the source can't summarize. unread prompts are left out, since the queue sends them again.
+ * earlier user messages and the agent message each replies to outrank older output, since rerunning a tool can't recover them.
+ */
 export function transcriptContext(items: readonly DisplayItem[]): string {
   const rows = items
     .toReversed()
@@ -241,62 +244,88 @@ export function transcriptContext(items: readonly DisplayItem[]): string {
         item.kind === 'tool',
     );
 
-  const kept = new Map<number, string>();
-  let size = 0;
-  const request = rows.findIndex((row) => row.kind === 'user');
-
-  const keep = (index: number, available: number) => {
-    const item = rows[index]!;
+  const texts = rows.map((item) => {
     const body = item.reportRun === undefined ? item.text : '';
 
-    const parts =
-      item.kind === 'user'
-        ? ['User: ', body]
-        : item.kind === 'assistant'
-          ? [item.title ?? 'Assistant', ': ', body]
-          : [
-              'Tool',
-              item.done === false ? ' (unfinished)' : '',
-              ': ',
-              [item.title, item.path].filter(Boolean).join(' '),
-              ...(item.done && body ? ['\n', body] : []),
-            ];
+    if (item.kind === 'user') return `User: ${body}`;
 
-    const truncated =
-      parts.reduce((total, part) => total + part.length, 0) > available;
+    if (item.kind === 'assistant')
+      return `${item.title ?? 'Assistant'}: ${body}`;
 
-    let remaining = truncated ? available - 12 : available;
-    let text = '';
+    return [
+      'Tool',
+      item.done === false ? ' (unfinished)' : '',
+      ': ',
+      [item.title, item.path].filter(Boolean).join(' '),
+      ...(item.done && body ? ['\n', body] : []),
+    ].join('');
+  });
 
-    for (const part of parts) {
-      text += part.slice(0, remaining);
-      remaining -= Math.min(part.length, remaining);
+  const kept = new Map<number, string>();
+  let size = 0;
+  const room = () => transcriptLimit - size - 2;
 
-      if (!remaining) break;
-    }
-
-    if (truncated) text += ' [truncated]';
-
+  const keep = (index: number, text = texts[index]!) => {
     kept.set(index, text);
     size += text.length + 2;
-
-    return truncated;
   };
 
+  /** keeps rows while each fits whole and returns the position of the first that doesn't. */
+  const fill = (indices: readonly number[]) => {
+    for (const [position, index] of indices.entries()) {
+      if (texts[index]!.length > room()) return position;
+
+      keep(index);
+    }
+
+    return indices.length;
+  };
+
+  /** keeps rows while each fits whole, then the start of the first that doesn't. */
+  const fillTruncating = (indices: readonly number[]) => {
+    const index = indices[fill(indices)];
+    const available = room();
+    const marker = ' [truncated]';
+
+    if (index !== undefined && available > marker.length)
+      keep(index, texts[index]!.slice(0, available - marker.length) + marker);
+  };
+
+  const request = rows.findIndex((row) => row.kind === 'user');
+  const others = [...rows.keys()].filter((index) => index !== request);
+
   // reports can fill the budget, but the destination still needs the request they answer.
-  if (request !== -1) keep(request, transcriptLimit - 2);
+  if (request !== -1) fillTruncating([request]);
 
-  for (const index of rows.keys()) {
-    if (index === request) continue;
+  const older = others.slice(fill(others));
 
-    const available = transcriptLimit - size - 2;
+  /** the agent's last message before the user row at `index`. */
+  const asked = (index: number) => {
+    for (let earlier = index + 1; earlier < rows.length; earlier++) {
+      const { kind } = rows[earlier]!;
 
-    if (available <= 12) break;
+      if (kind === 'user') return;
 
-    if (keep(index, available)) break;
+      if (kind === 'assistant') return earlier;
+    }
+  };
+
+  // a row too large to fit whole is skipped, so it can't crowd out the shorter instructions before it
+  for (const [index, row] of rows.entries()) {
+    if (row.kind !== 'user') continue;
+
+    if (!kept.has(index)) fill([index]);
+
+    const question = asked(index);
+
+    if (kept.has(index) && question !== undefined && !kept.has(question))
+      fill([question]);
   }
 
-  const omitted = kept.size < rows.length ? ' Earlier rows are omitted.' : '';
+  fillTruncating(older.filter((index) => !kept.has(index)));
+
+  const omitted =
+    kept.size < rows.length ? ' Some transcript rows are omitted.' : '';
 
   return [
     `The previous runtime could not summarize, so Witch rebuilt this from the conversation transcript.${omitted}`,
