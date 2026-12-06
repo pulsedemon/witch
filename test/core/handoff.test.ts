@@ -34,7 +34,7 @@ const items: DisplayItem[] = [
 ];
 
 /** a host whose source answers the summary request with `summary`, recording what happens in order. */
-function stubHost(summary: TurnResult, activity = false) {
+function stubHost(summary: TurnResult, activity = false, rows = items) {
   const conversation: ConversationRecord = {
     ...record('c', '/w', 'claude'),
     lastTurn: { id: 'turn', status: 'failed' },
@@ -55,7 +55,7 @@ function stubHost(summary: TurnResult, activity = false) {
 
   const host = {
     conversation: () => conversation,
-    snapshot: (): Snapshot => ({ ...initialSnapshot([]), items }),
+    snapshot: (): Snapshot => ({ ...initialSnapshot([]), items: rows }),
     memory: () => ({}) as Memory,
     coordination: () => undefined,
     cancelled: () => false,
@@ -340,7 +340,7 @@ test('transcript context keeps the newest rows, tool titles and paths with their
 
   const capped = transcriptContext(long);
   assert.ok(capped.length <= 60_000 + 200);
-  assert.match(capped, /Earlier rows are omitted\./);
+  assert.match(capped, /Some transcript rows are omitted\./);
   assert.ok(capped.endsWith(long.at(-1)!.text));
   assert.ok(!capped.includes(`User: 0 x`));
 });
@@ -409,11 +409,174 @@ test('a newest row over the limit keeps its start instead of leaving no context'
 
   assert.match(
     context,
-    /Earlier rows are omitted\.\n\nUser: migrate the store x/,
+    /Some transcript rows are omitted\.\n\nUser: migrate the store x/,
   );
 
   assert.ok(context.endsWith(' [truncated]'));
   assert.ok(!context.includes('User: earlier'));
+});
+
+/** a reviewer assignment, then output over the budget, then a later answer the assignment qualifies. */
+const qualified: DisplayItem[] = [
+  { id: 'assign', kind: 'user', text: 'Use a Codex reviewer.', cwd: '/w' },
+  {
+    id: 'a1',
+    kind: 'assistant',
+    title: 'claude',
+    text: 'Reviewing.',
+    cwd: '/w',
+  },
+  {
+    id: 'output',
+    kind: 'tool',
+    title: 'Bash',
+    done: true,
+    text: `test log ${'x'.repeat(70_000)}`,
+    cwd: '/w',
+  },
+  { id: 'answer', kind: 'user', text: 'Skip the scope check.', cwd: '/w' },
+  {
+    id: 'a2',
+    kind: 'assistant',
+    title: 'claude',
+    text: 'Skipping.',
+    cwd: '/w',
+  },
+  {
+    id: 'queued',
+    kind: 'user',
+    text: 'Queued request.',
+    unread: true,
+    cwd: '/w',
+  },
+];
+
+/** asserts `context` holds each text once, in this order. */
+function inOrder(context: string, ...texts: string[]) {
+  const positions = texts.map((text) => {
+    assert.equal(context.split(text).length, 2, text);
+
+    return context.indexOf(text);
+  });
+
+  assert.deepEqual(
+    positions,
+    positions.toSorted((left, right) => left - right),
+  );
+}
+
+test('an earlier instruction survives output over the budget beside the later answer it qualifies', () => {
+  const context = transcriptContext(qualified);
+
+  inOrder(
+    context,
+    'User: Use a Codex reviewer.',
+    'Tool: Bash\ntest log x',
+    'User: Skip the scope check.',
+    'claude: Skipping.',
+  );
+
+  assert.ok(context.length <= 60_200);
+  assert.match(context, /\[truncated\]/);
+  assert.ok(!context.includes('Queued request.'));
+
+  const after = transcriptContext([
+    { id: 'assign', kind: 'user', text: 'Use a Codex reviewer.', cwd: '/w' },
+    { id: 'answer', kind: 'user', text: 'Skip the scope check.', cwd: '/w' },
+    {
+      id: 'output',
+      kind: 'tool',
+      title: 'Bash',
+      done: true,
+      text: `test log ${'x'.repeat(70_000)}`,
+      cwd: '/w',
+    },
+  ]);
+
+  inOrder(
+    after,
+    'User: Use a Codex reviewer.',
+    'User: Skip the scope check.',
+    'Tool: Bash\ntest log x',
+  );
+
+  assert.ok(after.endsWith(' [truncated]'));
+});
+
+test('earlier user rows never displace a report the newest rows keep whole', () => {
+  const report: DisplayItem = {
+    id: 'report',
+    kind: 'tool',
+    title: 'Review completed',
+    done: true,
+    text: 'Keep the foreign key.',
+    cwd: '/w',
+  };
+
+  const paste: DisplayItem = {
+    id: 'paste',
+    kind: 'user',
+    text: `p ${'x'.repeat(70_000)}`,
+    cwd: '/w',
+  };
+
+  // the newest request leaves room for the report and nothing else
+  const crowded = transcriptContext([
+    paste,
+    { id: 'request', kind: 'user', text: 'r'.repeat(59_940), cwd: '/w' },
+    report,
+  ]);
+
+  assert.match(crowded, /Tool: Review completed\nKeep the foreign key\.$/);
+  assert.ok(!crowded.includes('User: p'));
+
+  const steered = transcriptContext([
+    paste,
+    report,
+    { id: 'steer', kind: 'user', text: 'Also check the docs.', cwd: '/w' },
+  ]);
+
+  inOrder(
+    steered,
+    'User: p x',
+    'Tool: Review completed\nKeep the foreign key.',
+    'User: Also check the docs.',
+  );
+
+  assert.match(steered, / \[truncated\]\n\nTool: Review completed/);
+  assert.ok(steered.length <= 60_200);
+});
+
+test('a refused summary hands off every instruction since the last clear', async () => {
+  const { host, conversation } = stubHost(
+    { status: 'failed', text: '', error: 'usage limit reached' },
+    false,
+    [
+      { id: 'old', kind: 'user', text: 'Pre-clear request.', cwd: '/w' },
+      {
+        id: 'clear',
+        kind: 'notice',
+        text: 'Context cleared',
+        contextCleared: true,
+        cwd: '/w',
+      },
+      ...qualified,
+    ],
+  );
+
+  await handoff(host, selection);
+  assert.equal(conversation.agent, 'codex');
+  const summary = conversation.handoff?.summary;
+  assert.ok(summary);
+
+  inOrder(
+    summary,
+    'User: Use a Codex reviewer.',
+    'User: Skip the scope check.',
+  );
+
+  assert.ok(!summary.includes('Pre-clear request.'));
+  assert.ok(!summary.includes('Queued request.'));
 });
 
 test('a background failure continues completed work without changing its recorded outcome', async () => {
