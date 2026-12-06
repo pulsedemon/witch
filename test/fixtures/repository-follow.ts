@@ -72,6 +72,8 @@ export function harness(
     project,
     checks = async () => '{}',
     config,
+    push = {},
+    base,
   }: {
     branch?: string;
     /** what `@{-1}` answers, or how asking fails. unset, there is no previous branch. */
@@ -80,6 +82,10 @@ export function harness(
     checks?: () => Promise<string>;
     /** a real checkout whose Git config the watch stamps; unset, stamping fails. */
     config?: string;
+    /** each branch's push remote, given as its URL. */
+    push?: Record<string, string>;
+    /** what `gh repo view` names as the base repository. unset, reading it fails. */
+    base?: string;
   } = {},
 ) {
   vi.useRealTimers();
@@ -91,6 +97,7 @@ export function harness(
 
   const state = { branch, status: true };
   const reads: string[] = [];
+  let baseReads = 0;
   const published: Repository[] = [];
 
   const watch = new RepositoryWatch(
@@ -105,6 +112,23 @@ export function harness(
 
       if (command === 'gh' && args[0] === 'api')
         return { stdout: await checks() };
+
+      if (command === 'gh' && args[0] === 'repo') {
+        baseReads++;
+
+        if (base === undefined) throw new Error('the base was read');
+
+        return { stdout: `${base}\n` };
+      }
+
+      if (args[0] === 'for-each-ref')
+        return {
+          stdout: Object.entries(push)
+            .map(([name, url]) => `refs/heads/${name}\0${url}\n`)
+            .join(''),
+        };
+
+      if (args[0] === 'ls-remote') return { stdout: `${args.at(-1)}\n` };
 
       if (command === 'gh') {
         const selector = args[2] === '--json' ? '' : args[2]!;
@@ -158,6 +182,7 @@ export function harness(
     },
     /** `gh pr view` reads by name or URL. */
     named: () => reads.filter(Boolean),
+    baseReads: () => baseReads,
     followed: () =>
       watch.snapshot?.followed?.map(
         ({ number, state }) => `#${number} ${state}`,

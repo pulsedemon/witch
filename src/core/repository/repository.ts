@@ -740,6 +740,46 @@ export class RepositoryWatch {
     return parsePullRequest(stdout);
   }
 
+  /**
+   * the selector that finds `name`'s own pull request: `owner:name` when the branch pushes to a repository other than
+   * gh's base, since gh matches a bare name only against branches in the base repository.
+   */
+  private async selector(
+    name: string,
+    readBase: () => Promise<string>,
+  ): Promise<string> {
+    const git = async (args: string[]) =>
+      (await this.run('git', args, { cwd: this.cwd, timeout: 10_000 })).stdout;
+
+    const ref = `refs/heads/${name}`;
+
+    // the pattern also matches the branches below it, as `fix` matches `fix/x`
+    const remote = (
+      await git([
+        'for-each-ref',
+        '--format=%(refname)%00%(push:remotename)',
+        ref,
+      ])
+    )
+      .split('\n')
+      .map((line) => line.split('\0'))
+      .find(([refname]) => refname === ref)?.[1];
+
+    if (!remote) return name;
+
+    const repository = /[:/]([^/:]+)\/([^/]+?)(?:\.git)?\/?$/.exec(
+      (await git(['ls-remote', '--get-url', remote])).trim(),
+    );
+
+    if (!repository) return name;
+
+    const [, owner, repo] = repository;
+
+    return `${owner}/${repo}`.toLowerCase() === (await readBase()).toLowerCase()
+      ? name
+      : `${owner}:${name}`;
+  }
+
   readPullRequestByUrl(url: string, signal: AbortSignal): Promise<PullRequest> {
     return this.view(url, signal);
   }
@@ -1019,10 +1059,11 @@ export class RepositoryWatch {
   }
 
   /**
-   * reads the pull requests that were due at `now`: a queued branch by name, which follows an open one or one merged
-   * since the branch was first seen checked out, and a followed one by URL. the project is read before and after, and a
-   * round that saw it change accepts nothing. the Git config is read around the names too, and one that changed leaves
-   * them queued. a failure stays with the name or pull request whose read it was, so a round changes only those it read.
+   * reads the pull requests that were due at `now`: a queued branch by name, owner-qualified when it pushes outside
+   * gh's base, which follows an open one or one merged since the branch was first seen checked out, and a followed
+   * one by URL. the project is read before and after, and a round that saw it change accepts nothing. the Git config
+   * is read around the names too, and one that changed leaves them queued. a failure stays with the name or pull
+   * request whose read it was, so a round changes only those it read.
    */
   private async round(now: number): Promise<void> {
     const named: (() => void)[] = [];
@@ -1037,6 +1078,14 @@ export class RepositoryWatch {
       const config = fenced ? await this.configStamp() : '';
       const project = await this.readProject();
       const asked = new Set<string>();
+      let base: Promise<string> | undefined;
+
+      const readBase = () =>
+        (base ??= this.run(
+          'gh',
+          ['repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner'],
+          { cwd: this.cwd, timeout: 30_000 },
+        ).then(({ stdout }) => stdout.trim()));
 
       for (const [name] of names) {
         const last = this.names.get(name);
@@ -1054,7 +1103,7 @@ export class RepositoryWatch {
         const failures: string[] = [];
 
         try {
-          const value = await this.view(name);
+          const value = await this.view(await this.selector(name, readBase));
 
           const found =
             value.branch === name &&

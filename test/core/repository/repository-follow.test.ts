@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test, vi } from 'vitest';
+import type { RegisterCleanup } from '../../fixtures/cleanup.js';
 import { view } from '../../fixtures/repository.js';
 import {
   harness,
@@ -1370,4 +1371,56 @@ test("a read by name that fails doesn't discard the one answered before it in th
   answers = true;
   await wait(90_000);
   assert.deepEqual(followed(), ['#1 OPEN']);
+});
+
+/** the checkout's own branch pushes as `push`, and upstream's own `feat/x` is open as #9. */
+const forked = (register: RegisterCleanup, push?: string) =>
+  harness(
+    register,
+    (selector) =>
+      selector === 'fork-owner:feat/x'
+        ? pr('OPEN', { number: 8 })
+        : selector === 'feat/x'
+          ? pr('OPEN', { number: 9 })
+          : none(selector || 'feat/x'),
+    {
+      ...(push === undefined ? {} : { push: { 'feat/x': push } }),
+      base: 'upstream-owner/witch',
+    },
+  );
+
+test("a branch left that pushes to a fork is read as its owner's, so upstream's branch of the same name isn't followed", async (t) => {
+  const { state, step, named, followed } = forked(
+    t.onTestFinished,
+    'git@github.com:fork-owner/witch.git',
+  );
+
+  await settle();
+  state.branch = 'main';
+  await step();
+  assert.deepEqual(named(), ['fork-owner:feat/x']);
+  assert.deepEqual(followed(), ['#8 OPEN']);
+});
+
+test('a branch left that pushes to the base repository, however its URL is cased, is read by its bare name', async (t) => {
+  const { state, step, named, followed } = forked(
+    t.onTestFinished,
+    'https://github.com/Upstream-Owner/Witch.git',
+  );
+
+  await settle();
+  state.branch = 'main';
+  await step();
+  assert.deepEqual(named(), ['feat/x']);
+  assert.deepEqual(followed(), ['#9 OPEN']);
+});
+
+test("a branch left with no push remote is read by its bare name without reading gh's base", async (t) => {
+  const { state, step, named, followed, baseReads } = forked(t.onTestFinished);
+  await settle();
+  state.branch = 'main';
+  await step();
+  assert.deepEqual(named(), ['feat/x']);
+  assert.deepEqual(followed(), ['#9 OPEN']);
+  assert.equal(baseReads(), 0);
 });
