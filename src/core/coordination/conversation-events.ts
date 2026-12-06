@@ -1,4 +1,7 @@
-import { serializedReadBudget } from '../../persistence/coordination.js';
+import {
+  DeadlineExpired,
+  serializedReadBudget,
+} from '../../persistence/coordination.js';
 import type { CoordinationStore } from '../../persistence/coordination.js';
 import type { TaskClaim } from './coordination-state.js';
 import type { SessionCoordination } from './coordination.js';
@@ -110,17 +113,21 @@ export class ConversationEvents {
 
     this.publishing ??= this.publication
       .serialize(async () => {
-        // one deadline for the whole step; merges it leaves pending retry on the next tick
+        // one deadline for the step's recipient lookups; merges it leaves pending retry on the next tick
         const deadline = Date.now() + serializedReadBudget;
 
         for (const [id, observation] of this.pendingMerges) {
           const { project, source, pullRequest } = observation;
 
-          observation.recipients ??= await this.publication.recipients(
-            project,
-            source,
-            deadline,
-          );
+          observation.recipients ??= await this.publication
+            .recipients(project, source, deadline)
+            .catch((error: unknown) => {
+              throw Date.now() >= deadline
+                ? new DeadlineExpired(
+                    'Coordination request expired: a merge recipient lookup ran past its deadline.',
+                  )
+                : error;
+            });
 
           await this.registry.recordMerge(
             project,

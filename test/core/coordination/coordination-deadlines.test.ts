@@ -377,54 +377,68 @@ test('a request cancels a stalled earlier project read and keeps the next projec
   assert.deepEqual(await f.registry.claims(), [later.claim]);
 });
 
-test('a merge publication whose project read stalls lets a queued claim through and publishes on a later attempt', async (t) => {
-  const cleanup = orderedCleanup(t.onTestFinished);
-  const f = await session(cleanup);
-  const paused = pauseProbe((child) => child.spawnfile === 'git');
+// a merge from another conversation skips the source's own project read, so discovery and the recipients' reads run first
+for (const stall of [
+  { read: 'source project read', file: 'git', own: true },
+  { read: 'discovery probe', file: '/usr/bin/perl', own: false },
+  { read: 'recipient project read', file: 'git', own: false },
+] as const)
+  test(`a merge publication whose ${stall.read} stalls lets a queued claim through and publishes on a later attempt`, async (t) => {
+    const cleanup = orderedCleanup(t.onTestFinished);
+    const f = await session(cleanup);
+    const source = stall.own ? f.conversation.id : 'merge-source';
+    const paused = pauseProbe((child) => child.spawnfile === stall.file);
 
-  const merged: PullRequest = {
-    number: 17,
-    url: 'https://github.com/example/project/pull/17',
-    state: 'MERGED',
-    branch: 'feat/merge',
-    base: 'main',
-    commit: 'head-1',
-  };
+    const merged: PullRequest = {
+      number: 17,
+      url: 'https://github.com/example/project/pull/17',
+      state: 'MERGED',
+      branch: 'feat/merge',
+      base: 'main',
+      commit: 'head-1',
+    };
 
-  f.coordination.events.observeMerge(f.project, f.conversation.id, merged);
-  let claimed: ReturnType<typeof f.claim> | undefined;
+    f.coordination.events.observeMerge(f.project, source, merged);
+    let claimed: ReturnType<typeof f.claim> | undefined;
 
-  try {
-    const child = await within(paused.started, 2000, 'publication Git started');
-    claimed = f.claim(Date.now() + 4 * serializedReadBudget);
+    try {
+      const child = await within(paused.started, 2000, `${stall.read} started`);
+      claimed = f.claim(Date.now() + 4 * serializedReadBudget);
 
-    const outcome = await within(
-      claimed,
-      3 * serializedReadBudget,
-      'claim handled',
+      const outcome = await within(
+        claimed,
+        3 * serializedReadBudget,
+        'claim handled',
+      );
+
+      assert.equal(outcome.kind, 'claimed');
+      assert.equal(child.signalCode, 'SIGKILL');
+      assert.equal(paused.ended, true);
+    } finally {
+      await paused.close();
+      await claimed?.catch(() => {});
+    }
+
+    // a lookup cut off at its deadline is retried, so it isn't shown as coordination failing
+    assert.equal(
+      f.coordination['failures'].get('merge-publish')?.expired,
+      true,
     );
 
-    assert.equal(outcome.kind, 'claimed');
-    assert.equal(child.signalCode, 'SIGKILL');
-    assert.equal(paused.ended, true);
-  } finally {
-    await paused.close();
-    await claimed?.catch(() => {});
-  }
-
-  assert.deepEqual(
-    await f.registry.mergeEvents(f.project, f.conversation.id),
-    [],
-  );
-
-  await until('the merge is published', async () => {
-    await f.coordination.events.publishMerges();
-
-    return (
-      (await f.registry.mergeEvents(f.project, f.conversation.id)).length === 1
+    assert.deepEqual(
+      await f.registry.mergeEvents(f.project, f.conversation.id),
+      [],
     );
+
+    await until('the merge is published', async () => {
+      await f.coordination.events.publishMerges();
+
+      return (
+        (await f.registry.mergeEvents(f.project, f.conversation.id)).length ===
+        1
+      );
+    });
   });
-});
 
 test('a turn context whose project read stalls lets a queued claim through', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
