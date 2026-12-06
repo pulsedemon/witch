@@ -14,7 +14,10 @@ import type {
   TaskClaim,
 } from '../../../src/core/coordination/coordination-state.js';
 import { Memory } from '../../../src/memory/memory.js';
-import { CoordinationStore } from '../../../src/persistence/coordination.js';
+import {
+  CoordinationStore,
+  serializedReadBudget,
+} from '../../../src/persistence/coordination.js';
 import { tryOpenLocked } from '../../../src/persistence/lock.js';
 import { identifyProcess, ps } from '../../../src/persistence/process.js';
 import { StateStore } from '../../../src/persistence/store.js';
@@ -28,7 +31,14 @@ import {
 } from '../../fixtures/coordination.js';
 import { record } from '../../fixtures/store.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { within } from '../../fixtures/within.js';
+import { until, within } from '../../fixtures/within.js';
+import type { PullRequest } from '../../../src/core/repository/pull-requests.js';
+
+// a short budget, so a stalled serialized read gives up without the test waiting 10 s
+vi.mock('../../../src/persistence/coordination.js', async (original) => ({
+  ...(await original()),
+  serializedReadBudget: 1500,
+}));
 
 const identity = (await identifyProcess(process.pid))!;
 const input = { reference: 'task:chosen', summary: 'Chosen task' };
@@ -365,6 +375,82 @@ test('a request cancels a stalled earlier project read and keeps the next projec
   assert.equal(later.claim.owner.project, project);
   assert.equal(f.coordination['active']!.project, project);
   assert.deepEqual(await f.registry.claims(), [later.claim]);
+});
+
+test('a merge publication whose project read stalls lets a queued claim through and publishes on a later attempt', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const f = await session(cleanup);
+  const paused = pauseProbe((child) => child.spawnfile === 'git');
+
+  const merged: PullRequest = {
+    number: 17,
+    url: 'https://github.com/example/project/pull/17',
+    state: 'MERGED',
+    branch: 'feat/merge',
+    base: 'main',
+    commit: 'head-1',
+  };
+
+  f.coordination.events.observeMerge(f.project, f.conversation.id, merged);
+  let claimed: ReturnType<typeof f.claim> | undefined;
+
+  try {
+    const child = await within(paused.started, 2000, 'publication Git started');
+    claimed = f.claim(Date.now() + 4 * serializedReadBudget);
+
+    const outcome = await within(
+      claimed,
+      3 * serializedReadBudget,
+      'claim handled',
+    );
+
+    assert.equal(outcome.kind, 'claimed');
+    assert.equal(child.signalCode, 'SIGKILL');
+    assert.equal(paused.ended, true);
+  } finally {
+    await paused.close();
+    await claimed?.catch(() => {});
+  }
+
+  assert.deepEqual(
+    await f.registry.mergeEvents(f.project, f.conversation.id),
+    [],
+  );
+
+  await until('the merge is published', async () => {
+    await f.coordination.events.publishMerges();
+
+    return (
+      (await f.registry.mergeEvents(f.project, f.conversation.id)).length === 1
+    );
+  });
+});
+
+test('a turn context whose project read stalls lets a queued claim through', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const f = await session(cleanup);
+  const paused = pauseProbe((child) => child.spawnfile === 'git');
+  const context = f.coordination.context('projects/elsewhere');
+  let claimed: ReturnType<typeof f.claim> | undefined;
+
+  try {
+    const child = await within(paused.started, 2000, 'context Git started');
+    claimed = f.claim(Date.now() + 4 * serializedReadBudget);
+
+    const outcome = await within(
+      claimed,
+      3 * serializedReadBudget,
+      'claim handled',
+    );
+
+    assert.equal(outcome.kind, 'claimed');
+    assert.equal(child.signalCode, 'SIGKILL');
+    assert.equal(paused.ended, true);
+  } finally {
+    await paused.close();
+    await claimed?.catch(() => {});
+    await context.catch(() => {});
+  }
 });
 
 test('a discovery error waits for its stalled lock probe before releasing the ledger', async (t) => {

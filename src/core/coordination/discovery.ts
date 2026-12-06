@@ -47,6 +47,24 @@ export async function directoryProject(
   }
 }
 
+/** the ids of the discovered conversations whose directory is in `project`. */
+export async function projectRecords(
+  memory: Memory,
+  { records }: Discovery,
+  project: string,
+  deadline: number,
+): Promise<string[]> {
+  const signal = AbortSignal.timeout(checkDeadline(deadline));
+
+  const projects = await Promise.all(
+    records.map((record) => directoryProject(memory, record.cwd, signal)),
+  );
+
+  return records.flatMap((record, index) =>
+    projects[index] === project ? [record.id] : [],
+  );
+}
+
 /** `held` is the caller's own publishing activation, whose lock it already holds. */
 export async function discover(
   { registry, store, memory }: Sources,

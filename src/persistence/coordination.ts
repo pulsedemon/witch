@@ -287,6 +287,8 @@ export async function beforeDeadline<T>(
 
 /** how long a store transaction gets when it runs on its own clock instead of a caller's deadline. */
 export const transactionBudget = 1000;
+/** how long one serialized coordination step's project and discovery reads may run, so a stalled git or probe can't hold the queue behind it. */
+export const serializedReadBudget = 10_000;
 
 export class CoordinationStore {
   private constructor(

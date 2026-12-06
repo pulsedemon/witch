@@ -1,3 +1,4 @@
+import { serializedReadBudget } from '../../persistence/coordination.js';
 import type { CoordinationStore } from '../../persistence/coordination.js';
 import type { TaskClaim } from './coordination-state.js';
 import type { SessionCoordination } from './coordination.js';
@@ -36,8 +37,12 @@ interface MergePublication {
 
   serialize(work: () => Promise<void>): Promise<void>;
 
-  /** the open conversations in `project`, read after `source` rereads its own project. */
-  recipients(project: string, source: string): Promise<string[]>;
+  /** the open conversations in `project`, read after `source` rereads its own project, within `deadline`. */
+  recipients(
+    project: string,
+    source: string,
+    deadline: number,
+  ): Promise<string[]>;
 
   refresh(): Promise<void>;
 }
@@ -105,12 +110,16 @@ export class ConversationEvents {
 
     this.publishing ??= this.publication
       .serialize(async () => {
+        // one deadline for the whole step; merges it leaves pending retry on the next tick
+        const deadline = Date.now() + serializedReadBudget;
+
         for (const [id, observation] of this.pendingMerges) {
           const { project, source, pullRequest } = observation;
 
           observation.recipients ??= await this.publication.recipients(
             project,
             source,
+            deadline,
           );
 
           await this.registry.recordMerge(
