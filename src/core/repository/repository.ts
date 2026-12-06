@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process';
 import { realpathSync, watch } from 'node:fs';
 import type { FSWatcher } from 'node:fs';
+import { stat } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import { errorMessage, issuesText } from '../../errors.js';
-import { projectKey, remoteIdentity } from '../../memory/memory.js';
 import { within } from '../../paths.js';
 import {
   checksExpected,
@@ -256,17 +257,6 @@ function reading(
   return result;
 }
 
-function repositoryUrl(pullRequestUrl: string): string {
-  return pullRequestUrl.replace(/\/pull\/\d+$/, '');
-}
-
-/** `gh` finds a branch's pull request through the remotes as they are when it runs, so only its URL shows whose it is. */
-function inProject({ url }: PullRequest, project: string | undefined): boolean {
-  const identity = remoteIdentity(repositoryUrl(url));
-
-  return identity !== undefined && projectKey(identity) === project;
-}
-
 /** how soon a change is read, so one save's several writes take one read. */
 const debounce = 100;
 /**
@@ -283,10 +273,10 @@ const fallback = 60_000;
  * and one `interval`. elsewhere, or once a watch fails, status is read every `interval`, since Linux's recursive watch
  * loses a file once it is replaced by rename. each read shows until the next; a failed one leaves its field out, and a
  * pull request read that failed for a reason nobody expects says why in `pullRequestFailure`. with a project reader, a
- * pull request read by branch counts only when its repository keys to the project, and one from another repository
- * fails its read and is never followed. the pull request of a branch the checkout left stays in `followed`, an open
- * one read by its URL every 90 seconds, until it closes, the checkout returns to its branch, `unfollow` drops it or the
- * project changes. while `gh` has no answer for one, it keeps its last reading.
+ * read by branch during which the project or the Git config changed is discarded, since `gh` finds the repository
+ * through the remotes as they are while it runs. the pull request of a branch the checkout left stays in `followed`, an
+ * open one read by its URL every 90 seconds, until it closes, the checkout returns to its branch, `unfollow` drops it or
+ * the project changes. while `gh` has no answer for one, it keeps its last reading.
  */
 export class RepositoryWatch {
   snapshot?: Repository;
@@ -620,12 +610,22 @@ export class RepositoryWatch {
     let project: string | undefined;
     const failures = new Set<string>();
 
+    // the answer's repository comes from the config as it was while gh ran, which can change and change back
+    const discard = () => {
+      value = undefined;
+      absent = false;
+      project = undefined;
+      failures.clear();
+      this.refreshPullRequest();
+    };
+
     // the checks and base tip reads keep their fallbacks when they fail, and say why when nobody expects the failure
     const report = (error: unknown) => {
       if (!unavailable(error)) failures.add(reason(error));
     };
 
     try {
+      const config = this.project ? await this.configStamp() : '';
       project = await this.readProject();
 
       const view = await this.view().catch((error: unknown) => {
@@ -634,18 +634,19 @@ export class RepositoryWatch {
         absent = missing(error);
       });
 
-      if (view && this.project && !inProject(view, project)) {
-        failures.add(
-          `#${view.number} is in ${repositoryUrl(view.url)}, not this checkout's project`,
-        );
-
-        project = undefined;
-      } else if (view) {
+      // a project read empties what's followed when it sees a passing change, so an answer of none checks the config alone
+      if (absent && this.project && config !== (await this.configStamp()))
+        discard();
+      else if (view) {
         value = await this.withChecks(view, report);
         const conflict = await this.conflicted(branch, value, report);
 
-        if (this.project && project !== (await this.readProject()))
-          value = undefined;
+        if (
+          this.project &&
+          (project !== (await this.readProject()) ||
+            config !== (await this.configStamp()))
+        )
+          discard();
 
         read = value;
 
@@ -771,6 +772,82 @@ export class RepositoryWatch {
       value.checks = 'pending';
 
     return value;
+  }
+
+  /**
+   * where `gh` finds the remotes: every config file Git reads, with included ones as Git expands their paths, and `HEAD`
+   * for `includeIf.onbranch`. Git replaces a file to change it, so a change undone since still shows. '' when Git fails.
+   */
+  private async configStamp(): Promise<string> {
+    const env = { ...process.env };
+    // it redirects `git config` alone, not the remote reads gh makes
+    delete env.GIT_CONFIG;
+
+    const git = async (args: string[]) =>
+      (await this.run('git', args, { cwd: this.cwd, timeout: 10_000, env }))
+        .stdout;
+
+    try {
+      const [[top, gitDir, common], includes, ...implicit] = await Promise.all([
+        git([
+          'rev-parse',
+          '--show-toplevel',
+          '--absolute-git-dir',
+          '--path-format=absolute',
+          '--git-common-dir',
+        ]).then((stdout) => stdout.split('\n')),
+        git([
+          'config',
+          '--show-origin',
+          '-z',
+          '--type=path',
+          '--get-regexp',
+          '^include(if\\..*)?\\.path$',
+        ]).catch((error: unknown) => {
+          // no includes
+          if ((error as { code?: unknown }).code === 1) return '';
+
+          throw error;
+        }),
+        // Git before 2.42 can't name them, which leaves the repository's own files
+        git(['var', 'GIT_CONFIG_SYSTEM']).catch(() => ''),
+        git(['var', 'GIT_CONFIG_GLOBAL']).catch(() => ''),
+      ]);
+
+      if (!top || !gitDir || !common) return '';
+
+      const files = new Set([
+        ...implicit.flatMap((stdout) => stdout.split('\n').filter(Boolean)),
+        join(common, 'config'),
+        join(gitDir, 'config.worktree'),
+        join(gitDir, 'HEAD'),
+      ]);
+
+      const entries = includes.split('\0');
+
+      // an origin, then a key and its value on two lines. Git names the repository's own file from the top level
+      for (let index = 0; index + 1 < entries.length; index += 2) {
+        const origin = /^file:(.+)$/s.exec(entries[index]!)?.[1];
+        const target = entries[index + 1]!.split('\n')[1];
+
+        if (origin && target)
+          files.add(resolve(dirname(resolve(top, origin)), target));
+      }
+
+      const stamps = await Promise.all(
+        [...files].map(async (file) => {
+          const found = await stat(file, { bigint: true }).catch(() => {});
+
+          return found?.isFile()
+            ? `${file}:${found.ino}:${found.size}:${found.mtimeNs}:${found.ctimeNs}`
+            : `${file}:-`;
+        }),
+      );
+
+      return stamps.sort().join('\n');
+    } catch {
+      return '';
+    }
   }
 
   /** another project's answer empties everything followed first, so nothing read under one project is used under the next. */
@@ -942,25 +1019,30 @@ export class RepositoryWatch {
   }
 
   /**
-   * reads the pull requests that were due at `now`: a queued branch by name, which follows an open one in the project
-   * or one merged since the branch was first seen checked out, and a followed one by URL. the project is read before
-   * and after, and a round that saw it change accepts nothing. a failure stays with the name or pull request whose read
-   * it was, so a round changes only those it read.
+   * reads the pull requests that were due at `now`: a queued branch by name, which follows an open one or one merged
+   * since the branch was first seen checked out, and a followed one by URL. the project is read before and after, and a
+   * round that saw it change accepts nothing. the Git config is read around the names too, and one that changed leaves
+   * them queued. a failure stays with the name or pull request whose read it was, so a round changes only those it read.
    */
   private async round(now: number): Promise<void> {
+    const named: (() => void)[] = [];
     const accepted: (() => void)[] = [];
     let failure: string | undefined;
 
     try {
-      const project = await this.readProject();
       const due = (at: number) => now - at >= reread;
+      // a name queued after the config is read waits for a round that reads it before and after
+      const names = [...this.names].filter(([, { at }]) => due(at));
+      const fenced = this.project !== undefined && names.length > 0;
+      const config = fenced ? await this.configStamp() : '';
+      const project = await this.readProject();
       const asked = new Set<string>();
 
-      for (const [name, { at }] of [...this.names]) {
+      for (const [name] of names) {
         const last = this.names.get(name);
 
         // the checkout can return to a branch, or the project change, while an earlier read runs
-        if (!due(at) || !last) continue;
+        if (!last) continue;
 
         const started = Date.now();
         // its last failure shows until this read answers
@@ -977,7 +1059,6 @@ export class RepositoryWatch {
           const found =
             value.branch === name &&
             this.branch !== name &&
-            (!this.project || inProject(value, project)) &&
             (value.state === 'OPEN'
               ? await this.withChecks(value, (error) => {
                   if (!unavailable(error))
@@ -987,7 +1068,7 @@ export class RepositoryWatch {
                 this.mergedSince(name, value) &&
                 value);
 
-          accepted.push(() => {
+          named.push(() => {
             if (!current()) return;
 
             this.names.delete(name);
@@ -1001,7 +1082,7 @@ export class RepositoryWatch {
           });
         } catch (error) {
           if (missing(error))
-            accepted.push(() => {
+            named.push(() => {
               if (current()) this.names.delete(name);
             });
           else if (!unavailable(error))
@@ -1071,8 +1152,12 @@ export class RepositoryWatch {
         }
       }
 
-      if ((await this.readProject()) === project)
+      if ((await this.readProject()) === project) {
+        if (!fenced || config === (await this.configStamp()))
+          for (const accept of named) accept();
+
         for (const accept of accepted) accept();
+      }
     } catch (error) {
       // the project read failed, so everything due waits out another interval
       for (const waiting of [...this.names.values(), ...this.followed])

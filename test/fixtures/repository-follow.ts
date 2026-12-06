@@ -1,4 +1,6 @@
+import { execFile } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { vi } from 'vitest';
 import { RepositoryWatch } from '../../src/core/repository/repository.js';
 import type { Repository } from '../../src/core/repository/repository.js';
@@ -60,6 +62,14 @@ export const timedOut = () =>
 
 type Answer = string | Error | Promise<string>;
 
+const execute = promisify(execFile);
+
+/** what the watch runs to stamp the Git config, rather than to read status or `@{-1}`. */
+const stamping = (args: string[]) =>
+  args[0] === 'var' ||
+  (args[0] === 'rev-parse' && args.includes('--show-toplevel')) ||
+  (args[0] === 'config' && args.includes('--get-regexp'));
+
 /**
  * a polling watch over `/work` on `feat/x`, at a faked time of 0. `answer` gets `gh pr view`'s selector, '' for the
  * checked-out branch's own read, and the branch checked out when it ran.
@@ -72,12 +82,15 @@ export function harness(
     previous,
     project,
     checks = async () => '{}',
+    config,
   }: {
     branch?: string;
     /** what `@{-1}` answers, or how asking fails. unset, there is no previous branch. */
     previous?: string | (() => string);
     project?: () => Promise<string>;
     checks?: () => Promise<string>;
+    /** a real checkout whose Git config the watch stamps; unset, stamping fails. */
+    config?: string;
   } = {},
 ) {
   vi.useRealTimers();
@@ -93,7 +106,14 @@ export function harness(
 
   const watch = new RepositoryWatch(
     '/work',
-    async (command, args) => {
+    async (command, args, { env }) => {
+      if (command === 'git' && stamping(args)) {
+        if (config === undefined)
+          throw Object.assign(new Error('Command failed: git'), { code: 128 });
+
+        return execute('git', args, { cwd: config, env });
+      }
+
       if (command === 'gh' && args[0] === 'api')
         return { stdout: await checks() };
 

@@ -123,14 +123,6 @@ export function projectKey(identity: string): string {
   return `projects/${name}-${createHash('sha256').update(identity).digest('hex').slice(0, 16)}`;
 }
 
-/** the `host/path` a URL or scp-style remote keys its project by, or undefined for a local path. */
-export function remoteIdentity(url: string): string | undefined {
-  const [, host, scp, path] = remote.exec(url) ?? [];
-  const name = host ?? scp;
-
-  return name && `${name.toLowerCase()}/${path}`;
-}
-
 /** a run of percent escapes as text; one that isn't UTF-8 names no APFS path, so it stays escaped. */
 function decoded(run: string): string {
   try {
@@ -363,10 +355,11 @@ export class Memory {
     // outside any repository there is no top level either, so git needn't be asked
     if (outside) return { identity: cwd, top: cwd };
 
-    const identity = origin && remoteIdentity(origin);
+    const [, url, scp, path] = (origin && remote.exec(origin)) || [];
+    const host = url ?? scp;
     const top = (await read(['rev-parse', '--show-toplevel'])) || cwd;
 
-    if (identity) return { identity, top };
+    if (host) return { identity: `${host.toLowerCase()}/${path}`, top };
 
     if (!origin) return { identity: top, top };
 
