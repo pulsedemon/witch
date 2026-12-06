@@ -11,9 +11,15 @@ export const pullRequestSchema = z.object({
   base: z.string(),
   /** an empty rollup starts as none; the watch keeps it pending while checks are expected. */
   checks: z.enum(['passing', 'failing', 'pending', 'none']).optional(),
-  /** failed checks eligible for automatic repair. */
+  /** failed checks eligible for automatic repair. `status` marks a commit status, which a check run can share a name with. */
   failed: z
-    .array(z.object({ name: z.string(), url: z.string().optional() }))
+    .array(
+      z.object({
+        name: z.string(),
+        url: z.string().optional(),
+        status: z.literal(true).optional(),
+      }),
+    )
     .optional(),
   /** an open pull request's mergeability as GitHub last computed it, `UNKNOWN` while it computes. */
   mergeable: z.enum(['MERGEABLE', 'CONFLICTING', 'UNKNOWN']).optional(),
@@ -106,13 +112,17 @@ export function parsePullRequest(json: string): PullRequest {
   let missingConclusion = false;
   let pending = false;
 
-  const fail = (name: string, url: string | null | undefined) =>
-    failed.push({ name, ...(url ? { url } : {}) });
+  const fail = (name: string, url: string | null | undefined, status?: true) =>
+    failed.push({
+      name,
+      ...(url ? { url } : {}),
+      ...(status ? { status } : {}),
+    });
 
   for (const check of checks) {
     if (check.__typename === 'StatusContext') {
       if (['FAILURE', 'ERROR'].includes(check.state))
-        fail(check.context, check.targetUrl);
+        fail(check.context, check.targetUrl, true);
       else if (['PENDING', 'EXPECTED'].includes(check.state)) pending = true;
 
       continue;
