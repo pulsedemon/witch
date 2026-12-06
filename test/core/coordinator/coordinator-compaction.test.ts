@@ -177,6 +177,90 @@ test('a compaction inside a turn steers memory and the fixed instructions back i
   }
 });
 
+/** holds the first git command run after the call, which the post-compaction resend's context build makes, and passes the rest. */
+function holdNextGit(f: Awaited<ReturnType<typeof fixture>>) {
+  const caught = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let held = false;
+
+  f.hook.current = async (_, run) => {
+    if (held) return run();
+
+    held = true;
+    caught.resolve();
+    await release.promise;
+
+    return run();
+  };
+
+  return { caught: caught.promise, release: () => release.resolve() };
+}
+
+test('a prompt sent while the compaction resend builds its context steers after that context', async () => {
+  const f = await fixture(),
+    c = f.coordinator,
+    gate = new TurnGate();
+
+  try {
+    await c.send('remember-port');
+    f.a.gate = gate;
+    const turn = c.send('long turn');
+    await within(gate.entered, 3000, 'turn start');
+    const native = f.a.sessions.at(-1)!;
+    const steer = native.session.steer.bind(native.session);
+    const order: string[] = [];
+
+    native.session.steer = async (prompt, options) => {
+      const taken = await steer(prompt, options);
+
+      if (taken) order.push(options?.contextOnly ? 'context' : prompt);
+
+      return taken;
+    };
+
+    const build = holdNextGit(f);
+    native.options.onEvent({ type: 'compacted' });
+    await within(build.caught, 3000, 'resend context build');
+    const steered = c.send('steered during the resend');
+    build.release();
+    await within(steered, 3000, 'steered prompt');
+    assert.deepEqual(order, ['context', 'steered during the resend']);
+    gate.open();
+    await turn;
+  } finally {
+    gate.open();
+    await c.close();
+  }
+});
+
+test('a turn that ends while the compaction resend builds its context releases the waiting prompt to the next turn', async () => {
+  const f = await fixture(),
+    c = f.coordinator,
+    gate = new TurnGate();
+
+  let held: ReturnType<typeof holdNextGit> | undefined;
+
+  try {
+    await c.send('remember-port');
+    f.a.gate = gate;
+    const turn = c.send('long turn');
+    await within(gate.entered, 3000, 'turn start');
+    held = holdNextGit(f);
+    f.a.sessions.at(-1)!.options.onEvent({ type: 'compacted' });
+    await within(held.caught, 3000, 'resend context build');
+    const steered = c.send('sent while the context builds');
+    gate.open();
+    await turn;
+    await within(steered, 10000, 'queued prompt');
+    assert.equal(f.a.inputs.at(-1)!.prompt, 'sent while the context builds');
+    assert.match(f.a.inputs.at(-1)!.context!, /Accepted shared memory/);
+  } finally {
+    held?.release();
+    gate.open();
+    await c.close();
+  }
+});
+
 test('a compaction inside a turn resends once a refused steer is admitted after the compaction completes', async () => {
   const f = await fixture(),
     c = f.coordinator,
