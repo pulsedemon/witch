@@ -32,7 +32,7 @@ import {
   commandLifecycle,
   pendingInput,
   uncertainInput,
-  unknownInput,
+  unverifiedEnd,
   recordResult,
   acknowledgeInput,
   resolveTurn,
@@ -1426,7 +1426,7 @@ class ClaudeSession implements AgentSession {
       this.finish(turn, {
         status: 'failed',
         text: this.reportedStopTimeout ? turn.messages.text : '',
-        error: unknown ? unknownInput : text,
+        error: unknown ? unverifiedEnd(this.backgroundRun!, text) : text,
         ...unwrittenInput(turn),
         ...(limit ? { exhausted: true, limit } : {}),
       });

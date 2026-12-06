@@ -456,8 +456,16 @@ export function resolveTurn(
   });
 }
 
-export const unknownInput =
-  'Claude ran out of usage; queued input consumption could not be verified. Resume explicitly.';
+const unverifiedInput =
+  'Queued input consumption could not be verified. Resume explicitly.';
+
+const unknownInput = `Claude ran out of usage. ${unverifiedInput}`;
+
+/** names usage only for a run whose exhaustion was confirmed; otherwise the end reason says why the turn ended. */
+export const unverifiedEnd = (
+  { exhausted }: { exhausted: boolean },
+  reason: string,
+) => `${exhausted ? unknownInput : unverifiedInput} ${reason}`;
 
 export function pendingInput(turn: Turn | undefined): boolean {
   return (
