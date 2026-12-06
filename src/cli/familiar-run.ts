@@ -1,3 +1,4 @@
+import { fstatSync, statSync } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { familiarMarker } from '../agents/familiar-report.js';
@@ -393,6 +394,7 @@ export async function registerFamiliar(
   });
 
   const deadline = Date.now() + controlWindow;
+  const discarded = stdoutDiscarded();
 
   for (;;) {
     if (stopped()) throw new Error('Familiar stopped before launch.');
@@ -427,7 +429,24 @@ export async function registerFamiliar(
         `Unexpected familiar registration reply: ${outcome.kind}`,
       );
 
+    // a marker on `/dev/null` never arrives, though Witch's own reviewers are admitted without one and never see pending
+    if (discarded)
+      throw new Error(
+        "Witch registers a familiar from the marker it writes to stdout, but this familiar's stdout is discarded. Keep its stdout connected to the background command's output.",
+      );
+
     await delay(100);
+  }
+}
+
+function stdoutDiscarded(): boolean {
+  try {
+    const stdout = fstatSync(1);
+    const nul = statSync('/dev/null');
+
+    return stdout.dev === nul.dev && stdout.ino === nul.ino;
+  } catch {
+    return false;
   }
 }
 
