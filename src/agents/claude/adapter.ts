@@ -556,7 +556,7 @@ class ClaudeSession implements AgentSession {
     turn.inputs.set(uuid, { pending: true });
     turn.commandRecords.set(uuid, { records, writeAttempted: false });
 
-    if (skill && !skill.builtin) this.projection.pendingCast(uuid, skill.name);
+    if (skill) this.projection.dispatched(uuid, skill);
 
     return turn.finished.promise;
   }
@@ -689,8 +689,7 @@ class ClaudeSession implements AgentSession {
         contextOnly,
       });
 
-      if (skill && !skill.builtin)
-        this.projection.pendingCast(uuid, skill.name);
+      if (skill) this.projection.dispatched(uuid, skill);
     } else {
       turn.held = true;
       void this.reply(turn, command, prompt);
@@ -1081,6 +1080,7 @@ class ClaudeSession implements AgentSession {
     if (message.session_id !== this.info.id) return;
 
     const { command_uuid: uuid, state } = message;
+    this.projection.acknowledged(uuid, state);
 
     if (this.compaction?.lifecycle(uuid, state)) this.completeCompaction();
 
@@ -1481,6 +1481,7 @@ class ClaudeSession implements AgentSession {
         result = { ...result, unreadContext: this.takeUnreadContext() };
 
       this.turn = undefined;
+      this.projection.expired([...turn.inputs.keys()]);
 
       this.compaction?.finish({
         status: turn.interrupted ? 'interrupted' : 'failed',

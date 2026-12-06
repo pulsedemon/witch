@@ -3,14 +3,14 @@ import type {
   SDKPartialAssistantMessage,
   SDKAssistantMessage,
 } from '@anthropic-ai/claude-agent-sdk';
-import { commandLifecycle } from './turn.js';
+import { commandLifecycle, resultInputs } from './turn.js';
 import { acknowledged, skillCasts } from './spells.js';
 import { reportedDiff } from './diff.js';
 import { reportedModel } from './models.js';
 import { claudeTitle } from './tool-title.js';
 import { mergeCasts } from '../familiar-report.js';
 import type { TurnText } from '../turn-text.js';
-import type { Cast, SessionOptions, Subagent } from '../types.js';
+import type { Cast, SessionOptions, SkillCall, Subagent } from '../types.js';
 
 export class ClaudeProjection {
   private currentMessage = '';
@@ -18,6 +18,10 @@ export class ClaudeProjection {
   /** the subagents still running, kept beside the rows so a settlement needn't scan every finished one. */
   private readonly running = new Set<string>();
   private readonly pendingCasts = new Map<string, string>();
+  /** the commands Witch sent, by input uuid, oldest first. each can open one row for the ambient task it forks. */
+  private readonly dispatches = new Map<string, string>();
+  /** the input that sent each forked command whose row is open, by task id. */
+  private readonly forks = new Map<string, string>();
   private readonly workflows = new Set<string>();
   /** the task ids the last live set listed. a foreground familiar is never listed, so only a task listed before can end by leaving it. */
   private listed = new Set<string>();
@@ -56,8 +60,24 @@ export class ClaudeProjection {
       this.subagent({ ...subagent, effort: level });
   }
 
-  pendingCast(id: string, name: string): void {
-    this.pendingCasts.set(id, name);
+  /** a spell is announced once Claude Code starts its input; a built-in command has no cast. */
+  dispatched(input: string, { name, builtin }: SkillCall): void {
+    this.dispatches.set(input, name);
+
+    if (!builtin) this.pendingCasts.set(input, name);
+  }
+
+  acknowledged(input: string, state: string): void {
+    if (state === 'cancelled' || state === 'discarded' || state === 'refused')
+      this.expired([input]);
+  }
+
+  /** the inputs can no longer fork a command, and a forked command's row still open for one of them failed. */
+  expired(inputs: readonly (string | undefined)[]): void {
+    for (const input of inputs) if (input) this.dispatches.delete(input);
+
+    for (const [id, input] of this.forks)
+      if (inputs.includes(input)) this.forkEnded(id, true);
   }
 
   /** calls `listener` whenever the workflows and task subagents holding the session have all ended. */
@@ -114,6 +134,7 @@ export class ClaudeProjection {
       this.subagentFrame(message);
     else if (message.type === 'user' && message.parent_tool_use_id === null)
       this.toolResults(message);
+    else if (message.type === 'result') this.expired(resultInputs(message));
   }
 
   private task(message: Extract<SDKMessage, { type: 'system' }>): void {
@@ -144,7 +165,15 @@ export class ClaudeProjection {
 
       this.held = true;
       this.startedHolder();
-    } else if (message.subtype === 'background_tasks_changed') {
+    } else if (
+      // a model's Skill call names its tool use, so only a command Witch sent forks without one
+      message.subtype === 'task_started' &&
+      message.task_type === 'local_agent' &&
+      message.ambient &&
+      message.tool_use_id === undefined
+    )
+      this.forkStarted(message.task_id, message.description);
+    else if (message.subtype === 'background_tasks_changed') {
       const listed = new Set(message.tasks.map(({ task_id }) => task_id));
 
       // registry removal or a full output queue can omit the task notification.
@@ -162,6 +191,9 @@ export class ClaudeProjection {
       this.listed = listed;
       this.settled();
     } else if (message.subtype === 'task_notification') {
+      if (this.forks.has(message.task_id))
+        this.forkEnded(message.task_id, message.status !== 'completed');
+
       if (this.late(message)) return;
 
       this.workflows.delete(message.task_id);
@@ -173,6 +205,50 @@ export class ClaudeProjection {
       this.settled();
     } else if (message.subtype === 'model_refusal_fallback')
       this.retract(message.retracted_message_uuids ?? []);
+    else if (message.subtype === 'local_command_output') {
+      this.messages()?.replace(message.uuid, message.content);
+
+      this.options.onEvent({
+        type: 'text',
+        id: message.uuid,
+        text: message.content,
+        replace: true,
+      });
+    }
+  }
+
+  /** the oldest sent command the task's description names opens a row, since Claude Code shows no other sign it runs. */
+  private forkStarted(id: string, description: string): void {
+    const sent = [...this.dispatches].find(
+      ([, name]) =>
+        description === `/${name}` || description.startsWith(`/${name} `),
+    );
+
+    if (!sent) return;
+
+    this.dispatches.delete(sent[0]);
+    this.forks.set(id, sent[0]);
+
+    this.options.onEvent({
+      type: 'tool',
+      id,
+      title: description,
+      text: '',
+      done: false,
+    });
+  }
+
+  private forkEnded(id: string, failed: boolean): void {
+    this.forks.delete(id);
+
+    this.options.onEvent({
+      type: 'tool',
+      id,
+      title: '',
+      text: '',
+      done: true,
+      ...(failed ? { failed: true } : {}),
+    });
   }
 
   private streamed(message: SDKPartialAssistantMessage): void {
