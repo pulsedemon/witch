@@ -1,5 +1,10 @@
 import type { Repository } from '../../src/core/repository/repository.js';
 import type { PullRequest } from '../../src/core/repository/pull-requests.js';
+import { projectKey } from '../../src/memory/memory.js';
+
+/** the project of a checkout whose origin is GitHub's `owner/name`, as in `git@github.com:o/r.git`. */
+export const githubProject = (repository: string) =>
+  projectKey(`github.com/${repository}`);
 
 /** open pull request #7 from `feat/x` into `main`; only an open one gets `checks`, as `parsePullRequest` reads it. */
 export function pullRequest(fields: Partial<PullRequest> = {}): PullRequest {

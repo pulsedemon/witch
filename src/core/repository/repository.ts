@@ -4,6 +4,7 @@ import type { FSWatcher } from 'node:fs';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import { errorMessage, issuesText } from '../../errors.js';
+import { projectKey, remoteIdentity } from '../../memory/memory.js';
 import { within } from '../../paths.js';
 import {
   checksExpected,
@@ -255,6 +256,17 @@ function reading(
   return result;
 }
 
+function repositoryUrl(pullRequestUrl: string): string {
+  return pullRequestUrl.replace(/\/pull\/\d+$/, '');
+}
+
+/** `gh` finds a branch's pull request through the remotes as they are when it runs, so only its URL shows whose it is. */
+function inProject({ url }: PullRequest, project: string | undefined): boolean {
+  const identity = remoteIdentity(repositoryUrl(url));
+
+  return identity !== undefined && projectKey(identity) === project;
+}
+
 /** how soon a change is read, so one save's several writes take one read. */
 const debounce = 100;
 /**
@@ -270,10 +282,11 @@ const fallback = 60_000;
  * one per `interval`, and a minute without a read starts one, so a change whose event is lost shows within a minute
  * and one `interval`. elsewhere, or once a watch fails, status is read every `interval`, since Linux's recursive watch
  * loses a file once it is replaced by rename. each read shows until the next; a failed one leaves its field out, and a
- * pull request read that failed for a reason nobody expects says why in `pullRequestFailure`. the pull request of a
- * branch the checkout left stays in `followed`, an open one read by its URL every 90 seconds, until it closes, the
- * checkout returns to its branch, `unfollow` drops it or the project changes. while `gh` has no answer for one, it
- * keeps its last reading.
+ * pull request read that failed for a reason nobody expects says why in `pullRequestFailure`. with a project reader, a
+ * pull request read by branch counts only when its repository keys to the project, and one from another repository
+ * fails its read and is never followed. the pull request of a branch the checkout left stays in `followed`, an open
+ * one read by its URL every 90 seconds, until it closes, the checkout returns to its branch, `unfollow` drops it or the
+ * project changes. while `gh` has no answer for one, it keeps its last reading.
  */
 export class RepositoryWatch {
   snapshot?: Repository;
@@ -621,7 +634,13 @@ export class RepositoryWatch {
         absent = missing(error);
       });
 
-      if (view) {
+      if (view && this.project && !inProject(view, project)) {
+        failures.add(
+          `#${view.number} is in ${repositoryUrl(view.url)}, not this checkout's project`,
+        );
+
+        project = undefined;
+      } else if (view) {
         value = await this.withChecks(view, report);
         const conflict = await this.conflicted(branch, value, report);
 
@@ -650,7 +669,8 @@ export class RepositoryWatch {
 
     let failure = [...failures].join('; ') || undefined;
 
-    if (read?.branch === branch) {
+    // a round's project read can land between this read's last one and here, and `publish` stamps followed with it
+    if (read?.branch === branch && this.current?.project === project) {
       const found = reading(read, started, []);
 
       // a read by URL taken back on a return to the branch can be newer than this one
@@ -685,11 +705,10 @@ export class RepositoryWatch {
 
     if (this.snapshot?.branch !== branch) return;
 
-    const repository: Repository = {
-      ...this.snapshot,
-      pullRequest: value,
-      ...(project === undefined ? {} : { pullRequestProject: project }),
-    };
+    const repository: Repository = { ...this.snapshot, pullRequest: value };
+
+    if (project === undefined) delete repository.pullRequestProject;
+    else repository.pullRequestProject = project;
 
     if (absent) repository.pullRequestAbsent = true;
     else delete repository.pullRequestAbsent;
@@ -923,10 +942,10 @@ export class RepositoryWatch {
   }
 
   /**
-   * reads the pull requests that were due at `now`: a queued branch by name, which follows an open one or one merged since
-   * the branch was first seen checked out, and a followed one by URL. the project is read before and after, and a round
-   * that saw it change accepts nothing. a failure stays with the name or pull request whose read it was, so a round
-   * changes only those it read.
+   * reads the pull requests that were due at `now`: a queued branch by name, which follows an open one in the project
+   * or one merged since the branch was first seen checked out, and a followed one by URL. the project is read before
+   * and after, and a round that saw it change accepts nothing. a failure stays with the name or pull request whose read
+   * it was, so a round changes only those it read.
    */
   private async round(now: number): Promise<void> {
     const accepted: (() => void)[] = [];
@@ -958,6 +977,7 @@ export class RepositoryWatch {
           const found =
             value.branch === name &&
             this.branch !== name &&
+            (!this.project || inProject(value, project)) &&
             (value.state === 'OPEN'
               ? await this.withChecks(value, (error) => {
                   if (!unavailable(error))
