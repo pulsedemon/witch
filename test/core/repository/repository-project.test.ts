@@ -1,15 +1,12 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { promisify } from 'node:util';
 import { test } from 'vitest';
 import type { Repository } from '../../../src/core/repository/repository.js';
+import { git } from '../../fixtures/git.js';
 import { harness, none, pr, settle } from '../../fixtures/repository-follow.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { until } from '../../fixtures/within.js';
-
-const execute = promisify(execFile);
 
 /** whether any snapshot published `#9`, the answer read while the config named another repository. */
 const showedOtherRepository = (published: Repository[]) =>
@@ -29,9 +26,8 @@ async function checkout(rewrite: (typeof rewrites)[number]) {
   const main = join(root, 'main');
   const worktree = join(root, 'worktree');
   const included = join(root, 'included.cfg');
-  const git = (cwd: string, ...args: string[]) => execute('git', args, { cwd });
   await writeFile(included, '');
-  await execute('git', ['init', '-q', main]);
+  await git(root, 'init', '-q', main);
   await git(main, 'commit', '-q', '--allow-empty', '-m', 'start');
   await git(main, 'remote', 'add', 'origin', 'https://github.com/o/a.git');
   await git(main, 'config', 'include.path', included);
