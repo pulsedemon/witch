@@ -24,5 +24,10 @@ export function aborted(error: unknown): boolean {
 
 /** another operation holds the phase, so nothing ran and nothing failed. */
 export class Refusal extends Error {
-  reported = false;
+  constructor(
+    message: string,
+    public reported = false,
+  ) {
+    super(message);
+  }
 }

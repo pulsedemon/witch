@@ -235,12 +235,17 @@ for (const picker of [false, true])
         () => c.snapshot.phase === 'idle' && !c.snapshot.commandsPending,
       );
 
-      const notices = c.snapshot.items.filter(
-        ({ kind, text }) =>
-          kind === 'notice' && text === 'Model change canceled',
+      const notices = c.snapshot.items.flatMap(({ kind, text }) =>
+        kind === 'notice' && /^Model (change|choice) canceled/.test(text)
+          ? [text]
+          : [],
       );
 
-      assert.equal(notices.length, 1);
+      // the saved row replaces the transient refusal
+      assert.deepEqual(notices, [
+        'Model choice canceled: stopped before it applied',
+      ]);
+
       assert.deepEqual(a.compactions, []);
 
       const saved = (await readRecord(root, c.snapshot.conversation!.id))
