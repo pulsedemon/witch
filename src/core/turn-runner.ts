@@ -192,6 +192,14 @@ export class TurnRunner {
   private readonly familiarReports = new Map<string, ReportInbox>();
   private reportPause = new AbortController();
   private openTurns = 0;
+  private readonly resends = new Set<Promise<void>>();
+
+  /** settles once every pending post-compaction context resend has steered, given up or ended with its turn; steered input waits for it. */
+  get contextResent(): Promise<void> | undefined {
+    return this.resends.size
+      ? Promise.all(this.resends).then(() => {})
+      : undefined;
+  }
 
   get reportSignal(): AbortSignal {
     return this.reportPause.signal;
@@ -967,6 +975,7 @@ export class TurnRunner {
   ): () => void {
     let stopped = false;
     let restored: { policy?: CoordinationSnapshot } | undefined;
+    const ended = Promise.withResolvers<void>();
 
     const live = () =>
       !stopped && !this.host.cancelled() && this.link.session === session;
@@ -1017,13 +1026,19 @@ export class TurnRunner {
         return;
       }
 
-      void resend().catch((error: unknown) =>
-        this.host.notice(errorMessage(error)),
-      );
+      const resending: Promise<void> = Promise.race([
+        resend().catch((error: unknown) =>
+          this.host.notice(errorMessage(error)),
+        ),
+        ended.promise,
+      ]).finally(() => this.resends.delete(resending));
+
+      this.resends.add(resending);
     });
 
     return () => {
       stopped = true;
+      ended.resolve();
       stopHook?.();
       unsubscribe();
     };

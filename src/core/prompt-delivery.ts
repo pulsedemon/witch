@@ -434,6 +434,19 @@ export class PromptDelivery {
 
     if (!session || !this.steerable(ordinary)) return false;
 
+    // the turn can settle meanwhile and let a Witch-started turn begin, which must not take a prompt sent before it
+    const moved = () =>
+      !this.steerable(ordinary) ||
+      this.turns.steerable !== turn ||
+      this.link.session !== session;
+
+    // everything steered in, `!` commands too, follows the context resent after a compaction no hook restored
+    if (this.turns.contextResent) {
+      while (this.turns.contextResent) await this.turns.contextResent;
+
+      if (moved()) return false;
+    }
+
     if (command !== undefined) {
       if (!this.host.replied()) return false;
 
@@ -452,14 +465,7 @@ export class PromptDelivery {
         .prepare(ids, this.host.files()!)
         .catch(() => undefined);
 
-      // the turn can settle meanwhile and let a Witch-started turn begin, which must not take a prompt sent before it
-      if (
-        !images ||
-        !this.steerable(ordinary) ||
-        this.turns.steerable !== turn ||
-        this.link.session !== session
-      )
-        return false;
+      if (!images || moved()) return false;
     }
 
     const steering = skill
