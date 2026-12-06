@@ -161,13 +161,7 @@ export class ClaudeProjection {
 
       // a missed task_started still holds, but a stale set can't revive a run that ended
       for (const task of message.tasks)
-        if (
-          this.holds(task) &&
-          !this.workflows.has(task.task_id) &&
-          !this.running.has(task.task_id) &&
-          !this.endedRun(task)
-        )
-          this.hold(task);
+        if (this.holds(task) && !this.endedRun(task)) this.hold(task);
 
       // registry removal or a full output queue can omit the task notification.
       for (const id of this.listed) {
@@ -206,18 +200,24 @@ export class ClaudeProjection {
       this.retract(message.retracted_message_uuids ?? []);
   }
 
-  /** ambient tasks are housekeeping, such as forked-skill workers. */
+  /** ambient tasks are housekeeping, such as forked-skill workers. a task already holding holds again only for a later run, since a live set can list it before its task_started. */
   private holds(
     task: Pick<
       SDKTaskStartedMessage,
       'task_id' | 'run_id' | 'task_type' | 'ambient'
     >,
   ): boolean {
+    const run = this.runs.get(task.task_id);
+
+    const holding =
+      this.workflows.has(task.task_id) || this.running.has(task.task_id);
+
     return (
       (task.task_type === 'local_agent' ||
         task.task_type === 'local_workflow') &&
       !task.ambient &&
-      !this.late(task)
+      !this.late(task) &&
+      (!holding || Boolean(task.run_id && run && task.run_id > run))
     );
   }
 
