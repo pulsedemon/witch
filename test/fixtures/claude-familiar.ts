@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import type { ChildProcessByStdio } from 'node:child_process';
+import type { Readable, Writable } from 'node:stream';
 import { randomUUID } from 'node:crypto';
 import { chmod, copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -24,6 +26,7 @@ export async function claudeFamiliar(
     openStdin = false,
     preload = [] as string[],
     positional = [] as string[],
+    discardStdout = false,
   } = {},
 ) {
   const root = await scratch('witch-review-');
@@ -97,14 +100,14 @@ export async function claudeFamiliar(
         WITCH_FAMILIAR_FIXTURE: mode,
         WITCH_FAMILIAR_MARK: 'kept',
       },
-      stdio: ['pipe', 'pipe', 'pipe'],
+      stdio: ['pipe', discardStdout ? 'ignore' : 'pipe', 'pipe'],
     },
-  );
+  ) as ChildProcessByStdio<Writable, Readable | null, Readable>;
 
   let stdout = '';
   let stderr = '';
 
-  child.stdout.on('data', (chunk: Buffer) => {
+  child.stdout?.on('data', (chunk: Buffer) => {
     stdout += chunk.toString();
   });
 

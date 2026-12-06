@@ -1,6 +1,8 @@
 import { quote } from '../../src/shell.js';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import type { ChildProcessByStdio } from 'node:child_process';
+import type { Readable, Writable } from 'node:stream';
 import { randomUUID } from 'node:crypto';
 import {
   chmod,
@@ -50,6 +52,8 @@ async function fixture(
     response?: UserResponse;
     waitForResponse?: boolean;
     reject?: boolean;
+    pending?: boolean;
+    discardStdout?: boolean;
     existing?: boolean;
     lean?: boolean;
     nativeOverrides?: string[];
@@ -177,7 +181,11 @@ syncBuiltinESMExports();
         case 'familiar-register':
           return options.reject
             ? { kind: 'error', message: 'No active connection' }
-            : { kind: 'familiar-registered' };
+            : {
+                kind: options.pending
+                  ? 'familiar-pending'
+                  : 'familiar-registered',
+              };
 
         case 'familiar-request':
           return { kind: 'familiar-request-pending' };
@@ -230,14 +238,14 @@ syncBuiltinESMExports();
         WITCH_CODEX_FAMILIAR_FIXTURE: options.mode ?? 'success',
         WITCH_JOBS: 'owned-mark',
       },
-      stdio: 'pipe',
+      stdio: ['pipe', options.discardStdout ? 'ignore' : 'pipe', 'pipe'],
     },
-  );
+  ) as ChildProcessByStdio<Writable, Readable | null, Readable>;
 
   let stdout = '',
     stderr = '';
 
-  child.stdout.on('data', (chunk: Buffer) => {
+  child.stdout?.on('data', (chunk: Buffer) => {
     stdout += chunk.toString();
   });
 
@@ -731,6 +739,28 @@ test('rejected registration and an existing report both prevent Codex from launc
     } finally {
       await f.close();
     }
+  }
+});
+
+test('a Codex familiar with discarded stdout fails on its first pending registration', async () => {
+  const f = await fixture({
+    pending: true,
+    discardStdout: true,
+    // keeps a regression to the window's timeout inside the test timeout
+    preload: ['--import', cliDeadlineHook('control-window')],
+  });
+
+  try {
+    assert.equal(await f.closed, 1);
+    await assert.rejects(f.launch(), { code: 'ENOENT' });
+    assert.equal(f.requests.length, 1);
+
+    assert.match(
+      await readFile(f.report, 'utf8'),
+      /stdout is discarded\. Keep its stdout connected/,
+    );
+  } finally {
+    await f.close();
   }
 });
 

@@ -113,6 +113,31 @@ test('a familiar launched from a foreground Claude command is backgrounded, regi
   }
 });
 
+test('a Claude familiar with discarded stdout fails on its first pending registration', async () => {
+  const f = await claudeFamiliar(
+    'success',
+    async () => ({ kind: 'familiar-pending' }),
+    undefined,
+    [],
+    {
+      discardStdout: true,
+      // keeps a regression to the window's timeout inside the test timeout
+      preload: ['--import', cliDeadlineHook('control-window')],
+    },
+  );
+
+  try {
+    assert.equal(await f.closed, 1);
+    await assert.rejects(f.launch(), { code: 'ENOENT' });
+    assert.equal(f.requests.length, 1);
+    const message = /stdout is discarded\. Keep its stdout connected/;
+    assert.match(f.output().stderr, message);
+    assert.match(await readFile(join(f.root, 'report.txt'), 'utf8'), message);
+  } finally {
+    await f.close();
+  }
+});
+
 test("the wrapper retries a lost marker, preserves native inputs and saves the latest turn's result only after child exit", async () => {
   let registrations = 0;
 
