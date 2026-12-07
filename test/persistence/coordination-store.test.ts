@@ -265,7 +265,12 @@ for (const size of [1, 8])
     });
 
     assert.equal(await readFile(file, 'utf8'), original);
-    assert.ok(probes.ps <= 1, `${probes.ps} process probes`);
+
+    assert.ok(
+      probes.ps + probes.kernel <= 1,
+      `${probes.ps + probes.kernel} process probes`,
+    );
+
     assert.ok(probes.perl <= 2, `${probes.perl} lock probes`);
 
     await assert.rejects(

@@ -794,7 +794,11 @@ for (const size of [1, 8])
         ),
       );
 
-      assert.ok(probes.ps <= 3, probes.ps + ' process probes');
+      assert.ok(
+        probes.ps + probes.kernel <= 3,
+        probes.ps + probes.kernel + ' process probes',
+      );
+
       assert.ok(probes.perl <= 6, probes.perl + ' lock probes');
       assert.deepEqual(new Set(readStatePaths), expectedOpenStatePaths);
       assert.equal(readStatePaths.length, expectedOpenStatePaths.size);

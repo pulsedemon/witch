@@ -8,13 +8,10 @@ import { test } from 'vitest';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { runShell } from '../../../src/agents/claude/user-shell.js';
-import {
-  JobWatch,
-  parseDetails,
-  parseProcesses,
-} from '../../../src/core/jobs/jobs.js';
+import { JobWatch, jobRows } from '../../../src/core/jobs/jobs.js';
 import type { Job, Row } from '../../../src/core/jobs/jobs.js';
 import { ps } from '../../../src/persistence/process.js';
+import { tableRow } from '../../fixtures/processes.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { until, within } from '../../fixtures/within.js';
 import {
@@ -351,9 +348,9 @@ test("a later group given a tracked group's id is not a job", async () => {
 });
 
 test('a process given the pid of one that exited has another identity', () => {
-  const [exited, later] = parseProcesses([
-    '  501     1   501 Ss   Thu Oct 15 18:50:27 2026 sh',
-    '  501     1   501 Ss   Thu Oct 15 19:02:03 2026 sh',
+  const [exited, later] = jobRows([
+    tableRow({ pid: 501, started: 'Thu Oct 15 18:50:27 2026' }),
+    tableRow({ pid: 501, started: 'Thu Oct 15 19:02:03 2026' }),
   ]);
 
   assert.notEqual(later?.identity, exited?.identity);
@@ -371,7 +368,7 @@ test("a job listed while a read gives its id to the agent's next command can't s
 
   try {
     const listing = jobs.list();
-    // the listing has read and waits on ps for the details
+    // the listing has read and waits on the details
     await new Promise(setImmediate);
     rows = commandRows(group, `${group} b`);
 
@@ -425,7 +422,7 @@ test('a job listed during a slower read keeps its generation', async () => {
   }
 });
 
-test('a process that left its tracked group before ps describes it is not a job', async () => {
+test('a process that left its tracked group before its details are read is not a job', async () => {
   const jobs = new JobWatch({
     interval: 60_000,
     processes: async () => [
@@ -557,12 +554,29 @@ test("a job sums parsed CPU and keeps its earliest start and oldest non-leader's
         identity: '5004244 a',
       },
     ],
-    describe: async () =>
-      parseDetails([
-        '  5004244  5004242   6.0 Thu Oct 15 18:50:29 2026     cc b.c',
-        '  5004242  5004242  30.5 Thu Oct 15 18:50:27 2026     make -j2',
-        '  5004243  5004242  40.5 Thu Oct 15 18:50:28 2026     cc a.c',
-      ]),
+    describe: async () => [
+      {
+        pid: 5004244,
+        pgid: 5004242,
+        cpu: 6,
+        startedAt: Date.UTC(2026, 9, 15, 18, 50, 29),
+        command: 'cc b.c',
+      },
+      {
+        pid: 5004242,
+        pgid: 5004242,
+        cpu: 30.5,
+        startedAt: Date.UTC(2026, 9, 15, 18, 50, 27),
+        command: 'make -j2',
+      },
+      {
+        pid: 5004243,
+        pgid: 5004242,
+        cpu: 40.5,
+        startedAt: Date.UTC(2026, 9, 15, 18, 50, 28),
+        command: 'cc a.c',
+      },
+    ],
   });
 
   try {
@@ -583,25 +597,6 @@ test("a job sums parsed CPU and keeps its earliest start and oldest non-leader's
   } finally {
     jobs.close();
   }
-});
-
-test('a start date parses whether or not ps pads its day', () => {
-  assert.deepEqual(
-    parseDetails([
-      '  501   501   0.0 Fri Oct  9 22:34:18 2026     sleep 60',
-      '  502   502   0.0 Thu Oct 15 18:50:27 2026     sleep 61',
-    ]).map(({ startedAt }) => startedAt),
-    [Date.UTC(2026, 9, 9, 22, 34, 18), Date.UTC(2026, 9, 15, 18, 50, 27)],
-  );
-});
-
-test('a command holding a line separator is described', () => {
-  assert.deepEqual(
-    parseDetails([
-      '  501   501   0.0 Thu Oct 15 18:50:27 2026     node -e a\u2028b',
-    ]).map(({ command }) => command),
-    ['node -e a\u2028b'],
-  );
 });
 
 test('a failed background read keeps the jobs it had', async () => {
@@ -644,11 +639,6 @@ test('a failed background read keeps the jobs it had', async () => {
   }
 });
 
-test('a failed ps listing of every process rejects rather than listing none', async () => {
-  // an unknown keyword exits 1, as a listed pid that is gone does
-  await assert.rejects(ps('bogus='), { code: 1 });
-});
-
 test('a job whose processes exit after a read lists as nothing and stops without an error', async () => {
   const sleep = spawn('/bin/sleep', ['72.5'], {
     detached: true,
@@ -670,7 +660,7 @@ test('a job whose processes exit after a read lists as nothing and stops without
     assert.equal(job?.group, group);
     sleep.kill('SIGKILL');
     await once(sleep, 'exit');
-    // ps describes none of the read's processes
+    // the details hold none of the read's processes
     assert.deepEqual(await jobs.list(), []);
     // the signal finds the group empty, and the read after it no longer shows the command
     stale = 1;
@@ -1038,7 +1028,7 @@ test('a report from a pid that leads no group adds no job, though the group it s
   }
 });
 
-test("a report written while a read's ps runs is a job at the next read, and stays one after its shell exits", async () => {
+test('a report written while a read lists the table is a job at the next read, and stays one after its shell exits', async () => {
   const directory = await scratch('witch-jobs-');
 
   const tables: (() => Promise<Row[]>)[] = [
@@ -1334,10 +1324,27 @@ test("a launchd child carrying another instance's mark, or one extending this ma
 });
 
 test('process names do not alter start identities', () => {
-  const rows = parseProcesses([
-    '5100101 1 5100101 Ss Fri Oct  9 22:34:18 2026 tmux',
-    '5100102 1 5100102 S Tue Oct 20 22:34:18 2026 node',
-    '5100103 1 5100103 Z Tue Oct 20 22:34:18 2026 node',
+  const rows = jobRows([
+    tableRow({
+      pid: 5100101,
+      pgid: 5100101,
+      started: 'Fri Oct  9 22:34:18 2026',
+      name: 'tmux',
+      leadsSession: true,
+    }),
+    tableRow({
+      pid: 5100102,
+      pgid: 5100102,
+      started: 'Tue Oct 20 22:34:18 2026',
+      name: 'node',
+    }),
+    tableRow({
+      pid: 5100103,
+      pgid: 5100103,
+      started: 'Tue Oct 20 22:34:18 2026',
+      name: 'node',
+      zombie: true,
+    }),
   ]);
 
   assert.deepEqual(
@@ -1349,8 +1356,14 @@ test('process names do not alter start identities', () => {
   );
 
   assert.equal(
-    parseProcesses(['5100101 1 5100101 Ss Fri Oct  9 22:34:18 2026 node'])[0]!
-      .identity,
+    jobRows([
+      tableRow({
+        pid: 5100101,
+        pgid: 5100101,
+        started: 'Fri Oct  9 22:34:18 2026',
+        name: 'node',
+      }),
+    ])[0]!.identity,
     rows[0]!.identity,
   );
 });

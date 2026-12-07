@@ -19,6 +19,7 @@ import {
   type RegisterCleanup,
 } from '../../fixtures/cleanup.js';
 import { TurnGate } from '../../fixtures/agent.js';
+import { isLockProbe } from '../../fixtures/probes.js';
 import { pauseProbe } from '../../fixtures/processes.js';
 import { until, within } from '../../fixtures/within.js';
 
@@ -457,8 +458,7 @@ test('a workload probe killed at its deadline reports the routing timeout', asyn
   // every fixture session shares this process's pid, so discovery skips ps and its lock probe stands in.
   // background coordination reads spawn the same probe, so only the routing read's is paused
   const paused = pauseProbe(
-    (child) =>
-      routing.getStore() === true && child.spawnfile === '/usr/bin/perl',
+    (child) => routing.getStore() === true && isLockProbe(child),
   );
 
   try {

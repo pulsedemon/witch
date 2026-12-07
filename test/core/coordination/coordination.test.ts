@@ -112,8 +112,12 @@ test('idle discovery without peers probes only conversation ownership', async (t
   });
 
   const a = await start('A');
-  const { ps, perl } = await countProbes(() => a.coordination.context());
-  assert.deepEqual({ ps, perl }, { ps: 0, perl: 1 });
+
+  const { ps, kernel, perl } = await countProbes(() =>
+    a.coordination.context(),
+  );
+
+  assert.deepEqual({ ps, kernel, perl }, { ps: 0, kernel: 0, perl: 1 });
 });
 
 test('clones expose current task metadata without themselves or another project, and token-only updates do not write presence', async (t) => {

@@ -22,6 +22,7 @@ import { tryOpenLocked } from '../../../src/persistence/lock.js';
 import { identifyProcess, ps } from '../../../src/persistence/process.js';
 import { StateStore } from '../../../src/persistence/store.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
+import { isLockProbe, isProcessProbe } from '../../fixtures/probes.js';
 import { pauseProbe } from '../../fixtures/processes.js';
 import type { RegisterCleanup } from '../../fixtures/cleanup.js';
 import {
@@ -144,8 +145,7 @@ for (const probe of ['process', 'conversation', 'activation'] as const)
     await writeFile(file, JSON.stringify(ledger));
 
     const paused = pauseProbe(
-      (child) =>
-        child.spawnfile === (probe === 'process' ? '/bin/ps' : '/usr/bin/perl'),
+      probe === 'process' ? isProcessProbe : isLockProbe,
       probe === 'activation' ? 2 : 1,
     );
 
@@ -293,8 +293,7 @@ for (const probe of [
       (child) =>
         probe === 'project' || probe === 'legacy-project'
           ? child.spawnfile === 'git' && child.spawnargs.includes('remote')
-          : child.spawnfile ===
-            (probe === 'process' ? '/bin/ps' : '/usr/bin/perl'),
+          : (probe === 'process' ? isProcessProbe : isLockProbe)(child),
       probe === 'legacy-project'
         ? 3
         : probe === 'project' || probe === 'activation'
@@ -386,17 +385,19 @@ const merged: PullRequest = {
   commit: 'head-1',
 };
 
+const isGit = (child: ChildProcess) => child.spawnfile === 'git';
+
 // a merge from this conversation rereads its project first; one from another conversation starts with discovery, then the recipients' reads
 for (const stall of [
-  { read: 'source project read', file: 'git', own: true },
-  { read: 'discovery probe', file: '/usr/bin/perl', own: false },
-  { read: 'recipient project read', file: 'git', own: false },
+  { read: 'source project read', matches: isGit, own: true },
+  { read: 'discovery probe', matches: isLockProbe, own: false },
+  { read: 'recipient project read', matches: isGit, own: false },
 ] as const)
   test(`a merge publication whose ${stall.read} stalls lets a queued claim through and publishes on a later attempt`, async (t) => {
     const cleanup = orderedCleanup(t.onTestFinished);
     const f = await session(cleanup);
     const source = stall.own ? f.conversation.id : 'merge-source';
-    const paused = pauseProbe((child) => child.spawnfile === stall.file);
+    const paused = pauseProbe(stall.matches);
     f.coordination.events.observeMerge(f.project, source, merged);
     let claimed: ReturnType<typeof f.claim> | undefined;
 
@@ -521,7 +522,7 @@ test('a discovery error waits for its stalled lock probe before releasing the le
     .spyOn(CoordinationStore.prototype, 'presences')
     .mockRejectedValue(failure);
 
-  const paused = pauseProbe((child) => child.spawnfile === '/usr/bin/perl');
+  const paused = pauseProbe(isLockProbe);
 
   const rejected = assert.rejects(f.claim(Date.now() + requestTimeout), {
     message: `Presence read failed. Nothing was applied, so the command can be run again once its cause is fixed.`,

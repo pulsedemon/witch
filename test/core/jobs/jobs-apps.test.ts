@@ -101,10 +101,14 @@ test('marked app roots exclude their trees, while commands and tools stay jobs',
           .filter((pid) => pid !== terminal.pid && pid !== unmarkedApp.pid)
           .map((pid) => [pid, undefined]),
       ),
-    executables: async (pids) => {
+    arguments: async (pids) => {
       lookedUp.push(...pids);
 
-      return new Map([...paths].filter(([pid]) => pids.includes(pid)));
+      return new Map(
+        [...paths]
+          .filter(([pid]) => pids.includes(pid))
+          .map(([pid, path]) => [pid, [path]]),
+      );
     },
   });
 
@@ -156,11 +160,12 @@ for (const joins of ['later', 'in the read that opens the app']) {
     const directory = await scratch('witch-jobs-');
 
     const environment = vi
-      .spyOn(processes, 'ps')
-      .mockImplementation(async (_format, pids) =>
+      .spyOn(processes, 'processCommands')
+      .mockImplementation(async (pids) =>
         pids!.map(
           (pid) =>
-            `${pid} node WITCH_JOBS=${directory} XPC_SERVICE_NAME=${pid === app.pid || pid === terminal.pid ? 'application.com.witch-test.editor.2' : '0'}`,
+            // the kernel keeps a line separator in an argument, where ps escaped it
+            `${pid} node --label=a\u2028b WITCH_JOBS=${directory} XPC_SERVICE_NAME=${pid === app.pid || pid === terminal.pid ? 'application.com.witch-test.editor.2' : '0'}`,
         ),
       );
 
@@ -178,7 +183,7 @@ for (const joins of ['later', 'in the read that opens the app']) {
             startedAt: 0,
             command: '',
           })),
-      executables: async (pids) => {
+      arguments: async (pids) => {
         lookedUp.push(...pids);
 
         const paths = new Map([
@@ -186,7 +191,11 @@ for (const joins of ['later', 'in the read that opens the app']) {
           ...strays.map(({ pid }) => [pid, '/usr/local/bin/node'] as const),
         ]);
 
-        return new Map([...paths].filter(([pid]) => pids.includes(pid)));
+        return new Map(
+          [...paths]
+            .filter(([pid]) => pids.includes(pid))
+            .map(([pid, path]) => [pid, [path]]),
+        );
       },
     });
 
@@ -234,10 +243,12 @@ test('an excluded app keeps an inactive watch reading', async () => {
         command: '',
       })),
     marked: async (pids) => new Map(pids.map((pid) => [pid, undefined])),
-    executables: async (pids) => {
+    arguments: async (pids) => {
       assert.deepEqual(pids, [app.pid]);
 
-      return new Map([[app.pid, '/Applications/Code.app/Contents/MacOS/Code']]);
+      return new Map([
+        [app.pid, ['/Applications/Code.app/Contents/MacOS/Code']],
+      ]);
     },
   });
 
@@ -335,11 +346,8 @@ for (const service of [undefined, 'application.com.witch-test.host.1']) {
     let rows: Row[] = [];
 
     const environment = vi
-      .spyOn(processes, 'ps')
-      .mockImplementation(async (format, pids, options) => {
-        assert.equal(format, 'pid=,command=');
-        assert.equal(options?.environment, true);
-
+      .spyOn(processes, 'processCommands')
+      .mockImplementation(async (pids) => {
         return pids!.map((pid) => {
           const application = services.get(pid);
 
@@ -364,8 +372,8 @@ for (const service of [undefined, 'application.com.witch-test.host.1']) {
           startedAt: 0,
           command: 'node',
         })),
-      executables: async (pids) =>
-        new Map(pids.map((pid) => [pid, '/usr/local/bin/node'])),
+      arguments: async (pids) =>
+        new Map(pids.map((pid) => [pid, ['/usr/local/bin/node']])),
     });
 
     const original = process.env.XPC_SERVICE_NAME;
