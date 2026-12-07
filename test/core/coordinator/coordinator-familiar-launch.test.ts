@@ -24,7 +24,7 @@ import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { unitCoordinationFixture } from '../../fixtures/coordination.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { DOWN, show } from '../../fixtures/ui.js';
-import { appears, until, within } from '../../fixtures/within.js';
+import { appears, eventually, until, within } from '../../fixtures/within.js';
 
 const receipt = 'Finished the workspace task.';
 
@@ -509,14 +509,16 @@ test('a failed stop reports the stream error and leaves the worker tracked until
     new shutdown.NativeStopTimeout(),
   );
 
+  // the familiar's own notices name the task too
   const diagnostic = () =>
     coordinator.snapshot.items.find(
       ({ kind, text }) =>
-        kind === 'notice' && text.includes(`Workspace task ${run.slice(0, 8)}`),
+        kind === 'notice' &&
+        text.includes(`Could not stop Workspace task ${run.slice(0, 8)}`),
     );
 
   await f.finish();
-  await until('worker stop diagnostic', () => !!diagnostic());
+  await eventually(t.signal, 'worker stop diagnostic', () => !!diagnostic());
   const warning = diagnostic()!;
   assert.equal(warning.warning, true);
   assert.match(warning.text, /JSON/);
