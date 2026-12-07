@@ -793,7 +793,17 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
 
     assert.match(
       rule,
-      /An intermittently failing test outside your change is a bug/,
+      /A test outside your change that fails intermittently or is slow is a bug under this rule, not a flaw for the rule above, even when it passes/,
+    );
+
+    assert.match(
+      rule,
+      /A test is slow when it waits on real time, such as a production timeout, a sleep or a poll interval, instead of a fake clock or an awaited event, or when it takes a large share of its file's run time in the test runner's per-test durations/,
+    );
+
+    assert.match(
+      rule,
+      /Fix a slow or flaky test by removing its real-time wait or its sensitivity to load, not by raising its timeout/,
     );
 
     assert.match(
@@ -803,7 +813,7 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
 
     assert.match(
       rule,
-      /Environmental failures, transient external-service failures, speculative improvements and warnings that show no broken behavior are not bugs to file/,
+      /Environmental failures, transient external-service failures, speculative improvements and warnings that show no broken behavior are not bugs to file; a Witch workflow problem or rule gap the task shows is not among them, and a test that fails or times out only under load is not an environmental failure\./,
     );
 
     assert.match(
