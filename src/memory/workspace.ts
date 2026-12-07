@@ -12,6 +12,12 @@ import { dirname, join, posix, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { errorMessage } from '../errors.js';
 import { escapeRegExp } from '../regexp.js';
+import {
+  conflictCounts,
+  mergeIndex,
+  mergeLines,
+  onlyAdditions,
+} from './merge.js';
 import { branchOf, indexNote, main, notePath, printable } from './names.js';
 import type { Memory, MemoryScope } from './memory.js';
 import { within } from '../paths.js';
@@ -26,30 +32,6 @@ interface CapturedNotes {
 export interface MemoryConflict {
   paths: string[];
   diff: string;
-}
-
-/** an index with each non-blank line of `added` it lacks appended once, in its own line endings. */
-function mergeLines(index: string, added: string): string {
-  const eol = index.includes('\r\n') ? '\r\n' : '\n';
-  const present = new Set(index.split(/\r?\n/));
-
-  const missing = [...new Set(added.split(/\r?\n/))].filter(
-    (line) => line.trim() && !present.has(line),
-  );
-
-  if (!missing.length) return index;
-
-  let end = index.length;
-
-  while (end > 0 && index[end - 1] === '\n') {
-    end--;
-
-    if (end > 0 && index[end - 1] === '\r') end--;
-  }
-
-  const kept = index.slice(0, end);
-
-  return `${kept ? `${kept}${eol}` : ''}${missing.join(eol)}${eol}`;
 }
 
 const nameCharacter = /[\p{L}\p{N}_\-./~]/u;
@@ -227,35 +209,6 @@ function mergeResult(output: Buffer): {
     ],
     relocated,
   };
-}
-
-/** `git merge-file` exits with its conflict count, capped at 127. */
-const conflictCounts = Array.from({ length: 128 }, (_, count) => count);
-
-/**
- * whether each of a diff3 merge's `conflicts` hunks has an empty base. a separator line in the replayed side's
- * addition makes the hunk ambiguous, so it counts as a change.
- */
-function onlyAdditions(
-  merged: string,
-  label: string,
-  conflicts: number,
-): boolean {
-  const lines = merged.split('\n');
-  let hunks = 0;
-
-  for (const [index, line] of lines.entries()) {
-    if (line !== `||||||| ${label}`) continue;
-
-    const end = lines.indexOf(`>>>>>>> ${label}`, index);
-    const hunk = lines.slice(index + 1, end);
-
-    if (hunk.lastIndexOf('=======') !== 0) return false;
-
-    hunks++;
-  }
-
-  return hunks === conflicts;
 }
 
 /** one conversation's memory: a worktree of the shared bare repository on its own branch. ignore rules never apply, so no `.gitignore` or user excludes file can hide a note. */
@@ -507,7 +460,7 @@ export class Workspace {
       if (!moved && !first.repointed) return { revision: latest, ...first };
 
       if ((await this.publish()) === 'published') {
-        // a rebase onto another conversation's notes can merge old links back into MEMORY.md
+        // a rebase onto another conversation's notes can bring in lines with old links
         let { repointed, notice } = first;
 
         for (let again = 0; again < 5; again++) {
@@ -941,9 +894,9 @@ export class Workspace {
     let tree = merged.tree;
 
     if (merged.conflict) {
-      const additions = await this.additionBlobs(merged.entries);
+      const resolved = await this.resolvedBlobs(merged.entries);
 
-      if (!additions)
+      if (!resolved)
         return {
           paths: [
             ...new Set(
@@ -974,7 +927,7 @@ export class Workspace {
         for (const entry of entries.split('\0')) {
           const tab = entry.indexOf('\t');
           const path = entry.slice(tab + 1);
-          const blob = additions.get(path);
+          const blob = resolved.get(path);
 
           if (blob)
             updates.push(
@@ -982,7 +935,7 @@ export class Workspace {
             );
         }
 
-        if (updates.length !== additions.size)
+        if (updates.length !== resolved.size)
           throw new Error(
             'Could not locate every conflicting note in the merge tree',
           );
@@ -1026,7 +979,7 @@ export class Workspace {
     let merged = false;
 
     try {
-      merged = await this.mergeAdditions();
+      merged = await this.resolveStops();
 
       if (!merged) return await this.rebaseConflict();
     } finally {
@@ -1148,20 +1101,20 @@ export class Workspace {
   }
 
   /**
-   * finishes a stopped rebase when every conflict in every replayed commit only adds lines at the same place on both
-   * sides, keeping both additions. returns false, leaving the rebase stopped, at the first conflict that isn't.
+   * finishes a stopped rebase when `resolvedBlobs` settles every replayed commit's conflicts. returns false, leaving
+   * the rebase stopped, at the first it can't.
    */
-  private async mergeAdditions(): Promise<boolean> {
+  private async resolveStops(): Promise<boolean> {
     for (;;) {
       const entries = (await this.git(['ls-files', '--unmerged', '-z']))
         .split('\0')
         .filter(Boolean);
 
-      const additions = await this.additionBlobs(entries);
+      const resolved = await this.resolvedBlobs(entries);
 
-      if (!additions) return false;
+      if (!resolved) return false;
 
-      for (const [path, blob] of additions) {
+      for (const [path, blob] of resolved) {
         const content = await this.memory.run(this.root, [
           'cat-file',
           'blob',
@@ -1188,7 +1141,11 @@ export class Workspace {
     }
   }
 
-  private async additionBlobs(
+  /**
+   * the merged blob of each conflicting note, or undefined when one can't be settled: an index merges by line, any
+   * other note only when both sides added lines at the same place.
+   */
+  private async resolvedBlobs(
     entries: string[],
   ): Promise<Map<string, string> | undefined> {
     const stages = new Map<string, Map<string, string>>();
@@ -1206,10 +1163,26 @@ export class Workspace {
     // a stop without unmerged notes, such as a file/directory conflict, isn't one this can settle
     if (!stages.size) return undefined;
 
-    const additions = new Map<string, string>();
+    const resolved = new Map<string, string>();
 
     for (const [path, blobs] of stages) {
       const [base, ours, theirs] = ['1', '2', '3'].map((s) => blobs.get(s));
+
+      if (posix.basename(path) === indexNote) {
+        if (!ours || !theirs) return undefined;
+
+        const merged = mergeIndex(
+          base && (await this.blobText(base)),
+          await this.blobText(ours),
+          await this.blobText(theirs),
+        );
+
+        if (merged === undefined) return undefined;
+
+        resolved.set(path, await this.writeBlob(merged));
+
+        continue;
+      }
 
       if (!base || !ours || !theirs) return undefined;
 
@@ -1243,10 +1216,22 @@ export class Workspace {
         { codes: conflictCounts },
       );
 
-      additions.set(path, union.stdout.toString().trim());
+      resolved.set(path, union.stdout.toString().trim());
     }
 
-    return additions;
+    return resolved;
+  }
+
+  private async blobText(blob: string): Promise<string> {
+    return (
+      await this.memory.run(this.root, ['cat-file', 'blob', blob])
+    ).stdout.toString('utf8');
+  }
+
+  private async writeBlob(text: string): Promise<string> {
+    return (
+      await this.git(['hash-object', '-w', '--stdin'], { input: text })
+    ).trim();
   }
 
   /** the original branch can undo the commit that stopped replay. */
@@ -1364,6 +1349,34 @@ export class Workspace {
           { env },
         );
 
+      // `-X ours` would also drop their side of a change that only touches mine
+      for (const path of await this.bothChangedIndexes(base, head, latest)) {
+        const merged = mergeIndex(
+          (await this.has(base, path))
+            ? await this.blobText(`${base}:${path}`)
+            : undefined,
+          await this.blobText(`${latest}:${path}`),
+          await this.blobText(`${head}:${path}`),
+          true,
+        )!;
+
+        const [mode] = (
+          await this.git(
+            ['--literal-pathspecs', 'ls-files', '--stage', '-z', '--', path],
+            { env },
+          )
+        ).split(' ');
+
+        await this.git(
+          [
+            'update-index',
+            '--cacheinfo',
+            `${mode},${await this.writeBlob(merged)},${path}`,
+          ],
+          { env },
+        );
+      }
+
       const written = (await this.git(['write-tree'], { env })).trim();
 
       const messages = await this.git([
@@ -1413,6 +1426,33 @@ export class Workspace {
     await mkdir(dirname(destination), { recursive: true });
     await writeFile(destination, content);
     await this.commit(`chore(memory): restore ${file}`);
+  }
+
+  /** the index notes present on both sides that each side changed since `base`. */
+  private async bothChangedIndexes(
+    base: string,
+    head: string,
+    latest: string,
+  ): Promise<string[]> {
+    const changed = async (revision: string) =>
+      (
+        await this.git([
+          'diff',
+          '--no-renames',
+          '--diff-filter=AM',
+          '--name-only',
+          '-z',
+          base,
+          revision,
+          '--',
+        ])
+      )
+        .split('\0')
+        .filter((path) => posix.basename(path) === indexNote);
+
+    const mine = new Set(await changed(head));
+
+    return (await changed(latest)).filter((path) => mine.has(path));
   }
 
   private async has(revision: string, path: string): Promise<boolean> {

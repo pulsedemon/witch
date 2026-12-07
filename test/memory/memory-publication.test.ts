@@ -319,6 +319,111 @@ test('keep mine wins conflicting lines and merges every other change, and discar
   }
 });
 
+const index = 'global/MEMORY.md';
+
+const indexOf = (...bullets: string[]) =>
+  `# Global memory\n${bullets.map((bullet) => `- ${bullet}\n`).join('')}`;
+
+/** theirs publishes `theirLines` and mine then tries `myLines`, both from an index of one, two and three. */
+async function indexEdits(
+  f: Awaited<ReturnType<typeof fixture>>,
+  theirLines: string[],
+  myLines: string[],
+) {
+  const { workspace: theirs } = await f.open('theirs');
+  const { workspace: mine } = await f.open('mine');
+  await save(theirs, { [index]: indexOf('one', 'two', 'three') });
+  await theirs.publish();
+  await f.begin(mine, f.project);
+  await save(theirs, { [index]: indexOf(...theirLines) });
+  await theirs.publish();
+  await save(mine, { [index]: indexOf(...myLines) });
+
+  return { mine, published: await mine.publish() };
+}
+
+test('an index line both sides reword stops publication, and keep or discard leaves one wording', async () => {
+  for (const decision of ['keep', 'discard'] as const) {
+    const f = await fixture();
+
+    const { mine, published } = await indexEdits(
+      f,
+      ['one', 'two by theirs', 'three'],
+      ['one', 'two by mine', 'three'],
+    );
+
+    assert.ok(published !== 'published');
+    assert.deepEqual(published.paths, [index]);
+
+    if (decision === 'keep') await mine.keepMine();
+    else await mine.discardMine();
+
+    assert.equal(await mine.publish(), 'published');
+
+    assert.equal(
+      await f.memory.read(main, index),
+      indexOf(
+        'one',
+        `two by ${decision === 'keep' ? 'mine' : 'theirs'}`,
+        'three',
+      ),
+    );
+  }
+});
+
+test('rewordings of neighboring index lines and an addition beside them publish without a conflict', async () => {
+  const f = await fixture();
+
+  const { published } = await indexEdits(
+    f,
+    ['one', 'two by theirs', 'three', 'four by theirs'],
+    ['one', 'two', 'three by mine'],
+  );
+
+  assert.equal(published, 'published');
+
+  assert.equal(
+    await f.memory.read(main, index),
+    indexOf('one', 'two by theirs', 'three by mine', 'four by theirs'),
+  );
+});
+
+test('keep mine on an index conflict keeps their change beside it', async () => {
+  const f = await fixture();
+
+  const { mine, published } = await indexEdits(
+    f,
+    ['one', 'two by theirs', 'three', 'four by theirs'],
+    ['one', 'two by mine', 'three by mine'],
+  );
+
+  assert.ok(published !== 'published');
+  await mine.keepMine();
+  assert.equal(await mine.publish(), 'published');
+
+  assert.equal(
+    await f.memory.read(main, index),
+    indexOf('one', 'two by mine', 'three by mine', 'four by theirs'),
+  );
+});
+
+test('initialize drops the union merge an older repository set on its indexes', async () => {
+  const f = await fixture();
+  const attributes = join(f.memory.root, 'info', 'attributes');
+  await mkdir(join(f.memory.root, 'info'), { recursive: true });
+  await writeFile(attributes, 'MEMORY.md merge=union\n*.bin binary\n');
+  await f.memory.initialize();
+  assert.equal(await readFile(attributes, 'utf8'), '*.bin binary\n');
+
+  const { published } = await indexEdits(
+    f,
+    ['one', 'two by theirs', 'three'],
+    ['one', 'two by mine', 'three'],
+  );
+
+  assert.ok(published !== 'published');
+});
+
 for (const [name, conflictingPath, myFiles, theirFiles, keptFiles] of [
   [
     'keep mine keeps its directory at a file/directory conflict',

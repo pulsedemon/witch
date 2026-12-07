@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   lstat,
   mkdir,
+  readFile,
   realpath,
   rename,
   rm,
@@ -12,7 +13,7 @@ import { basename, dirname, join } from 'node:path';
 import { Workspace } from './workspace.js';
 import { branches, indexNote, main, notePath, printable } from './names.js';
 import { present } from '../persistence/directories.js';
-import { gone } from '../persistence/json.js';
+import { gone, unlessGone } from '../persistence/json.js';
 
 export interface MemoryScope {
   global: string;
@@ -207,7 +208,7 @@ export class Memory {
 
   /** builds the seeded bare repository beside its final path, so a second instance never sees it half made. */
   async initialize(): Promise<void> {
-    if (await present(this.root)) return;
+    if (await present(this.root)) return this.dropUnionMerge();
 
     const parent = dirname(this.root);
     await mkdir(parent, { recursive: true, mode: 0o700 });
@@ -221,15 +222,6 @@ export class Memory {
       'main',
       building,
     ]);
-
-    // git init copies info/ from its template, which may not have one
-    await mkdir(join(building, 'info'), { recursive: true });
-
-    // every agent indexes its notes in MEMORY.md, so overlapping index lines merge instead of conflicting
-    await writeFile(
-      join(building, 'info', 'attributes'),
-      `${indexNote} merge=union\n`,
-    );
 
     const blob = await this.git(building, ['hash-object', '-w', '--stdin'], {
       input: '# Global memory\n',
@@ -261,6 +253,20 @@ export class Memory {
 
       await rm(building, { recursive: true, force: true });
     }
+  }
+
+  /** repositories from before indexes merged by line carry this attribute, which would keep both sides of a reworded line. */
+  private async dropUnionMerge(): Promise<void> {
+    const file = join(this.root, 'info', 'attributes');
+    const text = await unlessGone(readFile(file, 'utf8'));
+    const union = `${indexNote} merge=union\n`;
+
+    if (!text?.includes(union)) return;
+
+    const kept = text.replace(union, '');
+
+    if (kept) await writeFile(file, kept);
+    else await rm(file);
   }
 
   workspace(directory: string, id: string): Workspace {

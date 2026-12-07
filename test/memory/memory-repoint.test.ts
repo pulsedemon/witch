@@ -246,8 +246,8 @@ async function workspace(
   await target.publish();
 }
 
-/** a MEMORY.md whose concurrent union merge brings an old link back after the first repoint publishes. */
-async function unionRace() {
+/** a MEMORY.md line another conversation adds with an old link while the first repoint publishes. */
+async function oldLinkRace() {
   const f = await fixture();
   const s = await scratch('witch-repoint-');
   const w = join(s, 'w/main');
@@ -275,8 +275,8 @@ async function unionRace() {
   return { ...f, w, c, ledger, first, scope, index, raced: () => raced };
 }
 
-test('a repoint survives a concurrent union merge of MEMORY.md', async () => {
-  const f = await unionRace();
+test('a repoint also repoints an old link another conversation adds to MEMORY.md as it publishes', async () => {
+  const f = await oldLinkRace();
   await f.first.begin(f.scope, f.ledger);
   assert.ok(f.raced());
   const merged = await f.memory.read(main, f.index);
@@ -285,7 +285,7 @@ test('a repoint survives a concurrent union merge of MEMORY.md', async () => {
 });
 
 test('a failed repoint after the first publish is still reported', async () => {
-  const f = await unionRace();
+  const f = await oldLinkRace();
   const hook = f.hook.current;
 
   f.hook.current = async (command, run, options) => {
@@ -302,7 +302,7 @@ test('a failed repoint after the first publish is still reported', async () => {
 });
 
 test('a follow-up repoint that loses to another conversation starts the turn from main', async () => {
-  const f = await unionRace();
+  const f = await oldLinkRace();
   const publish = f.first.publish.bind(f.first);
 
   const spy = vi
