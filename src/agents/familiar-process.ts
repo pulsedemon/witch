@@ -6,6 +6,7 @@ import { controlWindow } from '../persistence/control-window.js';
 import {
   processArguments,
   ps,
+  psEach,
   runs,
   runsBefore,
   settleBefore,
@@ -150,7 +151,7 @@ export async function inspectFamiliarProcesses(
   };
 
   const rows = await within('reading the process table', () =>
-    ps('pid=,ppid=,lstart=', [reported.wrapper, reported.child], options),
+    psEach('pid=,ppid=,lstart=', [reported.wrapper, reported.child], options),
   );
 
   const found = new Map(
