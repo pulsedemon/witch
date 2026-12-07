@@ -685,7 +685,7 @@ test('the fixed instructions audit follow-ups before any handoff or release, not
 
     assert.match(
       audit,
-      /Fix each other valid suggestion the work leaves unfixed in the current change when it is small and verifiable, needs no product decision and the task authorizes the edit; otherwise file it as a follow-up, or name it in your reply with the reason it is neither/,
+      /Fix each other valid suggestion the work leaves unfixed in the current change when it is small and verifiable, needs no product decision, the task authorizes the edit and the user hasn't stopped, released or transferred the work; otherwise file it as a follow-up, or name it in your reply with the reason it is neither/,
     );
 
     assert.match(
@@ -760,7 +760,7 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
 
     assert.match(
       rule,
-      /The follow-up audit still files work left outside the pr or task, whether deliberately deferred or a valid suggestion declined; it does not defer a newly discovered fixable bug or a blocker belonging to the current pr/,
+      /The follow-up audit still handles work left outside the pr or task, whether deliberately deferred or a valid suggestion declined; it does not defer a newly discovered fixable bug or a blocker belonging to the current pr/,
     );
 
     assert.match(
