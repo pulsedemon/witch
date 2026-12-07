@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { setTimeout as delay } from 'node:timers/promises';
 import { createElement, useState } from 'react';
 import stringWidth from 'string-width';
 import * as wrapping from 'wrap-ansi';
@@ -7,7 +6,7 @@ import { test, vi } from 'vitest';
 import { Preview as PreviewOwner } from '../../src/core/preview.js';
 import { Preview } from '../../src/ui/Preview.js';
 import { App } from '../../src/ui/App.js';
-import { show, fake, ENTER, openCommand } from '../fixtures/ui.js';
+import { show, fake, ENTER, openCommand, settle } from '../fixtures/ui.js';
 import { until } from '../fixtures/within.js';
 
 vi.mock('wrap-ansi', { spy: true });
@@ -93,7 +92,10 @@ test('a tall preview preserves question text, options and typed answers, and tra
     });
 
     await until('chat preview', () => f.ui.text().includes('current row 0'));
+    // the request's key guard and App's snapshot batching both run on setTimeout
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     f.coordinator.publish({ requests: [question] });
+    vi.advanceTimersByTime(40);
 
     await until(
       'request placement',
@@ -108,7 +110,11 @@ test('a tall preview preserves question text, options and typed answers, and tra
     ])
       assert.ok(f.ui.text().includes(text), f.ui.text());
 
-    await delay(550);
+    vi.advanceTimersByTime(500);
+    vi.useRealTimers();
+    // the guard lifting changes no frame; the input listener attaches in the effect after the render
+    await settle();
+    await settle();
     f.ui.stdin.write('Keep this version');
     await until('draft', () => f.ui.text().includes('Keep this version'));
     f.ui.stdin.write(ENTER);

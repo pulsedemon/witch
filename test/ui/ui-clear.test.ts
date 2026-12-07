@@ -1,12 +1,19 @@
 import assert from 'node:assert/strict';
-import { setTimeout as delay } from 'node:timers/promises';
 import { createElement } from 'react';
 import { test } from 'vitest';
 import type { DisplayItem } from '../../src/core/state.js';
 import { App } from '../../src/ui/App.js';
 import { Screen } from '../../src/ui/terminal/screen.js';
 import { unitFixture } from '../fixtures/coordinator.js';
-import { show, fake, drag, left, ENTER, SHIFT_ENTER } from '../fixtures/ui.js';
+import {
+  show,
+  fake,
+  drag,
+  left,
+  draft,
+  ENTER,
+  SHIFT_ENTER,
+} from '../fixtures/ui.js';
 import { until } from '../fixtures/within.js';
 import { CMD_C } from '../fixtures/ui-transcript.js';
 
@@ -30,8 +37,7 @@ const message = (id: string, text = id): DisplayItem => ({
 });
 
 async function submit(ui: ReturnType<typeof show>, text: string) {
-  ui.stdin.write(text);
-  await delay(30);
+  await draft(ui, text);
   ui.stdin.write(ENTER);
 }
 
@@ -132,7 +138,7 @@ test('the reminder stays stable when its row displaces the last archived row', a
 
     for (let i = 0; i < 3; i++) {
       coordinator.publish({ usage: { context: i } });
-      await delay(70);
+      await until(`context ${i}`, () => ui.text().includes(`CTX ${i}%`));
       assert.match(ui.text(), /Earlier messages shown here/);
 
       assert.equal(

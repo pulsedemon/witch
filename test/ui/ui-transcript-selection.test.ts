@@ -1,9 +1,16 @@
 import assert from 'node:assert/strict';
 import { test, vi } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
 import { createElement } from 'react';
 import { App } from '../../src/ui/App.js';
-import { ENTER, drag, fake, left, openCommand, show } from '../fixtures/ui.js';
+import {
+  ENTER,
+  drag,
+  fake,
+  left,
+  openCommand,
+  settle,
+  show,
+} from '../fixtures/ui.js';
 import { until } from '../fixtures/within.js';
 import {
   CMD_C,
@@ -43,7 +50,7 @@ test('a drag over the transcript highlights it and Cmd+C copies it with wrapped 
       CMD_C,
     ]) {
       ui.stdin.write(data);
-      await delay(60);
+      await settle();
     }
 
     assert.deepEqual(copied, []);
@@ -55,7 +62,7 @@ test('a drag over the transcript highlights it and Cmd+C copies it with wrapped 
     ui.stdin.write(click(1, 2));
     await until('no highlight', () => !ui.frame().includes('\u001b[7m'));
     ui.stdin.write(CMD_C);
-    await delay(60);
+    await settle();
     assert.deepEqual(copied, [words]);
     // a second press on 1,2 would count as a double click
     ui.stdin.write(click(2, 2));
@@ -73,13 +80,13 @@ test('a drag over the transcript highlights it and Cmd+C copies it with wrapped 
     );
 
     ui.stdin.write(left('press', 50, 2));
-    await delay(60);
+    await settle();
     ui.resize(60);
     await until('the narrow layout', () => ui.text().includes(' omicron pi'));
 
     for (const data of [left('drag', 5, 2), left('release', 5, 2), CMD_C]) {
       ui.stdin.write(data);
-      await delay(60);
+      await settle();
     }
 
     assert.ok(!ui.frame().includes('\u001b[7m'));
@@ -102,7 +109,7 @@ test('a drag over the transcript highlights it and Cmd+C copies it with wrapped 
       CMD_C,
     ]) {
       wide.stdin.write(data);
-      await delay(60);
+      await settle();
     }
 
     assert.deepEqual(copiedWide, []);
@@ -147,10 +154,10 @@ test('a drag inside the view leaves it where it is, on its first and last rows t
     ui.stdin.write(left('press', 1, 5));
     ui.stdin.write(left('drag', 1, 8));
     ui.stdin.write(left('drag', 1, 1));
-    await delay(60);
+    await settle();
     assert.equal(first(ui), bottom - 2);
     ui.stdin.write(left('drag', 1, last));
-    await delay(60);
+    await settle();
     assert.equal(first(ui), bottom - 2);
   } finally {
     ui.unmount();
@@ -448,7 +455,7 @@ test('a selection follows its text as output above it grows, and drops for good 
     ui.stdin.write(ENTER);
     await until('the collapsed tool', () => !ui.text().includes('line two'));
     ui.stdin.write(CMD_C);
-    await delay(60);
+    await settle();
     assert.equal(copied.length, 2);
     ui.stdin.write(ENTER);
 
@@ -457,7 +464,7 @@ test('a selection follows its text as output above it grows, and drops for good 
     );
 
     ui.stdin.write(CMD_C);
-    await delay(60);
+    await settle();
     assert.equal(copied.length, 2);
     // the new transcript starts with a title like the one selected, so only the item drops it
     await select(1, 3, 1, 'You');
@@ -469,7 +476,7 @@ test('a selection follows its text as output above it grows, and drops for good 
     await until('the new transcript', () => !ui.text().includes('run'));
     assert.ok(!ui.frame().includes('\u001b[7m'));
     ui.stdin.write(CMD_C);
-    await delay(60);
+    await settle();
     assert.equal(copied.length, 2);
   } finally {
     ui.unmount();
@@ -493,7 +500,7 @@ test('a selection drops when output arrives under one of its ends', async () => 
     await until('the longer reply', () => ui.text().includes('gamma'));
     assert.ok(!ui.frame().includes('\u001b[7m'));
     ui.stdin.write(CMD_C);
-    await delay(60);
+    await settle();
     assert.deepEqual(copied, []);
     // pressed on the blank row now under gamma and dragged up, so the next line lands under the press
     drag(ui, [30, 5], [1, 2]);
@@ -506,7 +513,7 @@ test('a selection drops when output arrives under one of its ends', async () => 
     await until('the reply under the press', () => ui.text().includes('delta'));
     assert.ok(!ui.frame().includes('\u001b[7m'));
     ui.stdin.write(CMD_C);
-    await delay(60);
+    await settle();
     assert.deepEqual(copied, []);
   } finally {
     ui.unmount();
@@ -547,9 +554,9 @@ test('a drag into the left margin or above a transcript at its top reaches the e
     );
 
     drag(ui, [5, 8], [8, 2]);
-    await delay(60);
+    await settle();
     ui.stdin.write(CMD_C);
-    await delay(60);
+    await settle();
     assert.equal(copied.length, 2);
   } finally {
     ui.unmount();
@@ -571,7 +578,7 @@ test('a drag back along a row selects from the pointer to the press, one forward
     // a typed c and Cmd+V leave the clipboard alone
     ui.stdin.write('c');
     ui.stdin.write('\u001b[118;9u');
-    await delay(60);
+    await settle();
     assert.deepEqual(copied, []);
     ui.stdin.write(CMD_C);
     await until('the copy', () => copied.length > 0);
@@ -605,16 +612,16 @@ test('a press or release anywhere ends a drag, so a drag report with no press of
     await until('the transcript', () => ui.frame().includes('\u001b[7malpha'));
     // Ghostty keeps a Shift+press for itself but reports its motion once Shift lifts
     ui.stdin.write(left('drag', 16, 2));
-    await delay(60);
+    await settle();
     ui.stdin.write(CMD_C);
     await until('the copy', () => copied.length > 0);
     assert.deepEqual(copied, ['alpha']);
     ui.stdin.write(left('press', 1, 2));
     ui.stdin.write(left('drag', 5, 2));
     drag(ui, [5, 15], [6, 15]);
-    await delay(60);
+    await settle();
     ui.stdin.write(CMD_C);
-    await delay(60);
+    await settle();
     assert.deepEqual(copied, ['alpha']);
   } finally {
     ui.unmount();
@@ -648,9 +655,9 @@ test('a held press whose width changes ends its drag, so the width coming back b
     await until('the narrow layout again', narrow);
     ui.stdin.write(left('drag', 10, 2));
     ui.stdin.write(left('release', 10, 2));
-    await delay(60);
+    await settle();
     ui.stdin.write(CMD_C);
-    await delay(60);
+    await settle();
     assert.ok(!ui.frame().includes('\u001b[7malpha'));
     assert.deepEqual(copied, []);
   } finally {
@@ -682,7 +689,7 @@ test('a drag and Cmd+C in one read copy what the drag selected, and a click and 
 
     await until('the highlight', () => ui.frame().includes('\u001b[7mbeta'));
     ui.stdin.write(click(20, 9) + CMD_C);
-    await delay(60);
+    await settle();
     assert.deepEqual(copied, ['alpha']);
   } finally {
     ui.unmount();
@@ -710,7 +717,7 @@ test('a drag past the transcript top or bottom scrolls it a row a move, and past
     );
 
     await until('three rows up', () => first(ui) === bottom - 3);
-    await delay(60);
+    await settle();
     ui.stdin.write(CMD_C);
     await until('the copy', () => copied.length > 0);
 
@@ -750,7 +757,7 @@ test('Cmd+C copies nothing while a page covers the selection or from blank rows 
     await until('the highlight', () => ui.frame().includes('\u001b[7mhello'));
     await openCommand(ui, '/help', '/new  New');
     ui.stdin.write(CMD_C);
-    await delay(60);
+    await settle();
     assert.deepEqual(copied, []);
     ui.stdin.write('\u001b');
     await until('the transcript', () => ui.frame().includes('\u001b[7mhello'));
@@ -766,7 +773,7 @@ test('Cmd+C copies nothing while a page covers the selection or from blank rows 
     );
 
     ui.stdin.write(CMD_C);
-    await delay(60);
+    await settle();
     assert.deepEqual(copied, ['hello']);
   } finally {
     ui.unmount();
@@ -890,7 +897,7 @@ test('a wheel that cannot move the transcript leaves a plain press unselected', 
       left('press', 1, 2) + '\u001b[<65;2;3M' + left('release', 1, 2) + CMD_C,
     );
 
-    await delay(60);
+    await settle();
     assert.deepEqual(copied, []);
     assert.ok(!ui.frame().includes('\u001b[7m'));
   } finally {
@@ -1296,7 +1303,7 @@ for (const edge of ['top', 'bottom'] as const) {
 
       assert.equal(vi.getTimerCount(), timers);
       tick();
-      await delay(60);
+      await settle();
       assert.equal(first(ui), before + direction * 2 - 1);
     } finally {
       ui.unmount();

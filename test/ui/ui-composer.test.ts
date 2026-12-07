@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
-import { test } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
+import { test, vi } from 'vitest';
 import chalk from 'chalk';
 import { createElement } from 'react';
 import type { Snapshot } from '../../src/core/snapshot.js';
@@ -18,6 +17,9 @@ import {
   LEFT,
   TAB,
   commands,
+  composerReady,
+  draft,
+  settle,
 } from '../fixtures/ui.js';
 import { until } from '../fixtures/within.js';
 
@@ -25,6 +27,20 @@ const skills = [
   { name: 'x-one', description: 'First skill' },
   { name: 'x-two', description: 'Second skill' },
 ];
+
+/** publishes `phase` once the starting view is on screen, and waits for the header to show it. */
+async function reach(
+  context: ReturnType<typeof fake>,
+  ui: ReturnType<typeof show>,
+  phase: Snapshot['phase'],
+) {
+  await until('the starting view', () => ui.text().startsWith('STARTING'));
+  context.coordinator.publish({ phase });
+
+  await until(`the ${phase} phase`, () =>
+    ui.text().startsWith(phase.toUpperCase()),
+  );
+}
 
 /** mounts while starting and then goes to `phase`, so App's key listener comes before the composer's as in the real app. */
 async function launched(snapshot: Partial<Snapshot>, files?: string[]) {
@@ -34,9 +50,7 @@ async function launched(snapshot: Partial<Snapshot>, files?: string[]) {
     createElement(App, { coordinator: context.app, onExit: () => {} }),
   );
 
-  await delay(60);
-  context.coordinator.publish({ phase: snapshot.phase ?? 'idle' });
-  await delay(60);
+  await reach(context, ui, snapshot.phase ?? 'idle');
 
   return { ...context, ui };
 }
@@ -179,7 +193,7 @@ test('Enter inserts a file without sending', async () => {
       ui.text().includes('┃ see @src/app.ts'),
     );
 
-    await delay(60);
+    await settle();
     assert.deepEqual(calls, []);
   } finally {
     ui.unmount();
@@ -198,7 +212,7 @@ test('a paste the coordinator turns into an image marker goes into the draft and
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     ui.stdin.write('session');
     await until('the draft', () => ui.text().includes('┃ session'));
     ui.stdin.write('\u001b[200~/tmp/shot.png\u001b[201~');
@@ -216,19 +230,36 @@ test('a paste the coordinator turns into an image marker goes into the draft and
 });
 
 test('Up chooses in an open list without moving the cursor, and moves it once a space closes the list', async () => {
+  // the list marks its choice by inverse video, which has no code without color
+  const level = chalk.level;
+  chalk.level = 3;
   const { ui } = await launched({}, ['src/app.ts', 'src/apx.ts']);
 
   try {
-    ui.stdin.write('abc');
-    await delay(30);
+    const selected = (path: string) =>
+      ui
+        .frame()
+        .split('\n')
+        .some((line) => line.includes(path) && line.includes('\u001b[7m'));
+
+    await draft(ui, 'abc');
     ui.stdin.write(SHIFT_ENTER);
-    await delay(30);
+
+    await until(
+      'a second line',
+      () =>
+        ui
+          .text()
+          .split('\n')
+          .filter((line) => line.trimStart().startsWith('┃')).length === 2,
+    );
+
     ui.stdin.write('see @sr');
     await until('the file list', () => ui.text().includes('@src/apx.ts'));
     ui.stdin.write(DOWN);
-    await delay(30);
+    await until('the second file chosen', () => selected('@src/apx.ts'));
     ui.stdin.write(UP);
-    await delay(30);
+    await until('the first file chosen', () => selected('@src/app.ts'));
     ui.stdin.write(TAB);
 
     await until('the first file at the token', () =>
@@ -239,27 +270,32 @@ test('Up chooses in an open list without moving the cursor, and moves it once a 
     await until('typing on the first line', () => ui.text().includes('┃ abcZ'));
   } finally {
     ui.unmount();
+    chalk.level = level;
   }
 });
 
 test('tool focus hides a remounted draft list, which shows once focus returns', async () => {
   const { ui, coordinator } = await launched({ skills });
   const conversation = coordinator.snapshot.conversation!;
+  // App batches snapshots on a 40 ms timer, and the remounted composer attaches its listeners in effects after the render
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
-  const open = (id: string) =>
+  const open = async (id: string) => {
     coordinator.publish({ conversation: { ...conversation, id } });
+    vi.advanceTimersByTime(40);
+    await settle();
+    await settle();
+  };
 
   try {
-    open('d');
-    await delay(60);
+    await open('d');
     ui.stdin.write('/x');
     await until('the list', () => ui.text().includes('/x-one'));
-    open('c');
+    await open('c');
     await until('the empty draft', () => !ui.text().includes('/x-one'));
     ui.stdin.write(TAB);
     await until('tool focus', () => ui.text().includes('ESC LEAVE TOOLS'));
-    open('d');
-    await delay(100);
+    await open('d');
     assert.ok(!ui.text().includes('/x-one'));
     ui.stdin.write(TAB);
     await until('the list again', () => ui.text().includes('/x-one'));
@@ -403,7 +439,7 @@ test('the composer grows with its text up to half the body, sizes a ! command be
   };
 
   try {
-    await delay(60);
+    await composerReady(ui);
     assert.equal(composerRows(), 1);
     // 94 columns hold 200 characters and the cursor in 3 rows
     ui.stdin.write('x'.repeat(200));
@@ -742,7 +778,7 @@ test('a draft starting with ! draws the border potion green and opens no file li
       () => ui.frame().includes(POTION) && ui.text().includes('┃ ! cat @sr'),
     );
 
-    await delay(60);
+    await settle();
     assert.equal(listed(), false);
     // Home stops after the `!`, and Backspace there takes it
     ui.stdin.write('\u001b[H\u007f\u001b[F');
@@ -764,15 +800,14 @@ test('a ! command is sent and recorded with its !, and a lone ! sends nothing an
   );
 
   try {
-    await delay(60);
-    ui.stdin.write('!');
-    await delay(30);
+    await composerReady(ui);
+    await draft(ui, '!');
     ui.stdin.write(ENTER);
-    await delay(60);
+    await settle();
     assert.deepEqual(calls, []);
     assert.ok(ui.text().includes('┃ ! '), ui.text());
     ui.stdin.write('git status');
-    await delay(30);
+    await until('the command', () => ui.text().includes('┃ ! git status'));
     ui.stdin.write(ENTER);
     await until('the send', () => calls.length > 0);
     assert.deepEqual(calls, [['send', '!git status', { composer: true }]]);
@@ -804,7 +839,7 @@ test('↑ onto an earlier prompt keeps saving the draft typed before it', async 
   );
 
   try {
-    await delay(60);
+    await composerReady(ui);
     ui.stdin.write('x');
     await until('the draft', () => ui.text().includes('┃ x'));
     ui.stdin.write(UP);
@@ -826,9 +861,7 @@ async function short(snapshot: Partial<Snapshot>) {
     4,
   );
 
-  await delay(60);
-  context.coordinator.publish({ phase: snapshot.phase ?? 'idle' });
-  await delay(60);
+  await reach(context, ui, snapshot.phase ?? 'idle');
 
   return { ...context, ui };
 }
@@ -854,7 +887,7 @@ test('Escape with a completion list too short to draw interrupts the turn', asyn
 
   try {
     ui.stdin.write('/');
-    await delay(30);
+    await until('the typed /', () => !ui.text().includes('Ask the agent'));
     ui.stdin.write('\u001b');
 
     await until('the interrupt', () =>

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { act, createElement, createRef, type ReactElement } from 'react';
 import { render } from 'ink-testing-library';
 import { test, vi } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setImmediate } from 'node:timers/promises';
 import { Input, type InputHandle } from '../../src/ui/input/Input.js';
 import { Request } from '../../src/ui/Request.js';
 import { render as renderTerminal, Box } from 'ink';
@@ -32,15 +32,22 @@ async function mount(element: ReactElement) {
 const press = (stdin: { write: (data: string) => unknown }, data: string) =>
   act(async () => {
     stdin.write(data);
-    await delay(0);
+    await setImmediate();
   });
 
-/** Ink holds a lone Escape for 20 ms in case a sequence follows. a later, longer timer fires after it */
-const escape = (stdin: { write: (data: string) => unknown }) =>
-  act(async () => {
-    stdin.write('\u001b');
-    await delay(30);
-  });
+/** Ink holds a lone Escape for 20 ms in case a sequence follows, so the clock steps past it. */
+async function escape(stdin: { write: (data: string) => unknown }) {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+  try {
+    await act(async () => {
+      stdin.write('\u001b');
+      await vi.advanceTimersByTimeAsync(20);
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+}
 
 const unmount = (ui: { unmount: () => void }) =>
   act(async () => {

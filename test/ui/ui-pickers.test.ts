@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
-import { setImmediate } from 'node:timers/promises';
 import { createElement } from 'react';
 import type { JobWatch } from '../../src/core/jobs/jobs.js';
 import { App } from '../../src/ui/App.js';
@@ -19,15 +18,10 @@ import {
   commands,
   composerReady,
   draft,
+  settle,
 } from '../fixtures/ui.js';
 import { CMD_C, mounted } from '../fixtures/ui-transcript.js';
 import { until, within } from '../fixtures/within.js';
-
-/** settled promises' continuations run in the first event-loop turn, and the render they schedule in the second, so an update they make is on screen after both. */
-async function settle() {
-  await setImmediate();
-  await setImmediate();
-}
 
 async function submitCommand(ui: ReturnType<typeof show>, command: string) {
   await composerReady(ui);
