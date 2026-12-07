@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import {
   identifyProcesses,
   lstart,
+  processArguments,
   processCommands,
   processTable,
 } from '../../src/persistence/process.js';
@@ -206,6 +207,15 @@ test.runIf(darwin)(
 test.runIf(darwin)('the commands read of no pids lists nothing', async () => {
   assert.deepEqual(await processCommands([]), []);
 });
+
+test.runIf(darwin)(
+  'each kernel read takes a negative pid as a pid, not a perl switch',
+  async () => {
+    assert.deepEqual([...(await identifyProcesses([-1, 1])).keys()], [1]);
+    assert.deepEqual(await processCommands([-1]), []);
+    assert.deepEqual(await processArguments([-1]), new Map());
+  },
+);
 
 test.runIf(darwin)(
   'the kernel table gives each field ps does for a session leader, a plain child and a zombie',
