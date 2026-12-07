@@ -422,7 +422,7 @@ test('a late reply stays until the host expires the exchange at its deadline plu
   onTestFinished(() => finish.resolve());
   await mailbox(bound, request);
 
-  await host(bound, async () => {
+  const { host: opened } = await host(bound, async () => {
     entered.resolve();
     await finish.promise;
 
@@ -432,8 +432,9 @@ test('a late reply stays until the host expires the exchange at its deadline plu
   await entered.promise;
   vi.setSystemTime(request.deadline + window);
   finish.resolve();
-  const reply = join(replies(bound), `${request.id}.json`);
-  await eventually(signal, 'the late reply', () => replied(reply));
+  // the host's scan after the handler settles is where an early expiry would drop the exchange
+  await opened.drain();
+  assert.ok(await replied(join(replies(bound), `${request.id}.json`)));
   assert.equal((await entries(inbox(bound))).length, 1);
   vi.setSystemTime(request.deadline + 2 * window);
 
