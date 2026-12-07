@@ -419,6 +419,7 @@ export async function registerFamiliar(
         run,
         name,
         runtime,
+        pid: process.pid,
         ...(planReview && { planReview: true as const }),
       },
       deadline,
