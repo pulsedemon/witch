@@ -13,6 +13,7 @@ import {
 } from '../../src/persistence/process.js';
 import type { ProcessRow } from '../../src/persistence/process.js';
 import { holdPs } from '../fixtures/processes.js';
+import { scratch } from '../fixtures/scratch.js';
 import { within } from '../fixtures/within.js';
 
 const darwin = process.platform === 'darwin';
@@ -139,6 +140,33 @@ test.runIf(darwin && process.getuid!() !== 0)(
     assert.deepEqual(await processCommands([1]), ['1 (launchd)']);
   },
 );
+
+test.runIf(darwin)(
+  'the kernel table trims a process name the way ps does',
+  async (t) => {
+    // an unsigned copy is killed at exec, so the copy gets an ad hoc signature
+    const executable = `${await scratch('witch-process-name-')}/pad `;
+    await run('/bin/cp', ['/bin/sleep', executable]);
+    await run('/usr/bin/codesign', ['-f', '-s', '-', executable]);
+    const child = spawn(executable, ['30'], { stdio: 'ignore' });
+
+    t.onTestFinished(() => {
+      child.kill('SIGKILL');
+    });
+
+    await once(child, 'spawn');
+
+    const row = (await processTable()).find(
+      (candidate) => candidate.pid === child.pid,
+    );
+
+    assert.equal(row?.name, 'pad');
+  },
+);
+
+test.runIf(darwin)('the commands read of no pids lists nothing', async () => {
+  assert.deepEqual(await processCommands([]), []);
+});
 
 test.runIf(darwin)(
   'the kernel table gives each field ps does for a session leader, a plain child and a zombie',

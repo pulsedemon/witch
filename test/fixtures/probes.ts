@@ -1,7 +1,7 @@
 import type { ChildProcess } from 'node:child_process';
 import { subscribe, unsubscribe } from 'node:diagnostics_channel';
 
-/** whether `child` reads the kernel's process table, which `perl` also does for locks and arguments. */
+/** whether `child` reads the kernel's process table, as opposed to the other perls, which locks and arguments use. */
 function isKernelProcessRead(child: ChildProcess): boolean {
   return (
     child.spawnfile === '/usr/bin/perl' &&

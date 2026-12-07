@@ -83,14 +83,14 @@ async function cpuByPid(
   const queue = [...pids];
 
   const worker = async () => {
-    for (
-      let pid: number | undefined;
-      performance.now() < deadline && (pid = queue.shift()) !== undefined;
-    ) {
+    for (let pid = queue.shift(); pid !== undefined; pid = queue.shift()) {
+      // one clock read, since a timeout of 0 leaves execFile's ps unbounded
+      const left = deadline - performance.now();
+
+      if (left <= 0) return;
+
       const lines = await settleBefore(
-        ps('%cpu=', [pid], {
-          timeout: Math.ceil(deadline - performance.now()),
-        }),
+        ps('%cpu=', [pid], { timeout: Math.ceil(left) }),
         deadline,
       );
 

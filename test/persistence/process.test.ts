@@ -127,7 +127,7 @@ test('process identities preserve native start strings across a batch', async (t
     identifyProcesses([live.pid!, exited.pid!, process.pid, live.pid!]),
   );
 
-  // two or more pids read the kernel on macOS, where one `ps -p` can hang on a process stuck in it
+  // two or more pids read the kernel on macOS, because a multi-pid `ps -p` reads the whole table, which one blocked process stalls
   assert.deepEqual(
     batch,
     process.platform === 'linux'

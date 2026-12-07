@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { test, vi } from 'vitest';
 import { promisify } from 'node:util';
 import { JobWatch } from '../../../src/core/jobs/jobs.js';
+import * as processes from '../../../src/persistence/process.js';
 import { processArguments } from '../../../src/persistence/process.js';
 import { holdPs } from '../../fixtures/processes.js';
 
@@ -89,3 +90,43 @@ test.runIf(process.platform === 'darwin')(
     }
   },
 );
+
+test('a job sums the %cpu each of its processes reports', async (t) => {
+  const sleepers = Array.from({ length: 2 }, () =>
+    spawn('/bin/sleep', ['30'], { detached: true, stdio: 'ignore' }),
+  );
+
+  t.onTestFinished(() => {
+    for (const sleeper of sleepers) sleeper.kill('SIGKILL');
+  });
+
+  await Promise.all(sleepers.map((sleeper) => once(sleeper, 'spawn')));
+  const [first, second] = sleepers.map(({ pid }) => pid!);
+
+  const cpu = new Map([
+    [first!, ' 12.5'],
+    [second!, '  3.0'],
+  ]);
+
+  const ps = vi
+    .spyOn(processes, 'ps')
+    .mockImplementation(async (format, pids) =>
+      format === '%cpu=' ? [cpu.get(pids![0]!)!] : [],
+    );
+
+  t.onTestFinished(() => ps.mockRestore());
+  const jobs = new JobWatch({ interval: 60_000 });
+  t.onTestFinished(() => jobs.close());
+
+  for (const pid of [first!, second!]) jobs.track(pid);
+
+  assert.deepEqual(
+    (await jobs.list())
+      .map(({ group, cpu }) => ({ group, cpu }))
+      .sort((a, b) => a.group - b.group),
+    [
+      { group: first!, cpu: 12.5 },
+      { group: second!, cpu: 3 },
+    ].sort((a, b) => a.group - b.group),
+  );
+});
