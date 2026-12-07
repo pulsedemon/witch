@@ -824,7 +824,7 @@ export class Coordinator {
     return this.link.changeModel(selection, async (session) => {
       const selected = await this.runtimes.applyModel(session, selection);
 
-      // RuntimeSwitch saves why the choice was canceled, so no transient notice repeats it
+      // this apply holds the conversation, so only close drops the canceled row RuntimeSwitch saves
       if (this.cancelled || session.closed)
         throw new Refusal('Model change canceled', true);
 

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'vitest';
 import { Coordinator } from '../../../src/core/coordinator.js';
+import type { Refusal } from '../../../src/errors.js';
 import { ConversationStore } from '../../../src/persistence/store.js';
 import { TurnGate, holdConnect } from '../../fixtures/agent.js';
 import {
@@ -159,6 +160,10 @@ for (const outcome of [
           false,
         );
       }
+
+      // close drops the saved row, so the refusal stays for the transient notice
+      if (outcome === 'close')
+        assert.equal((refusal as Refusal).reported, false);
 
       await within(sending, 2000, 'the turn');
 

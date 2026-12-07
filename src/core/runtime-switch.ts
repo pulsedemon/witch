@@ -166,14 +166,13 @@ export class RuntimeSwitch {
     try {
       await route();
     } catch (error) {
-      if (!this.holds(record)) {
+      if (!this.holds(record))
         record.canceled(
           host.cancelled() ? 'stopped before it applied' : errorMessage(error),
         );
 
-        // a row the conversation change dropped leaves the transient notice to report it
-        if (error instanceof Refusal && record.saved) error.reported = true;
-      }
+      // a row the conversation change dropped leaves the transient notice to report it
+      if (error instanceof Refusal && record.saved) error.reported = true;
 
       throw error;
     } finally {
