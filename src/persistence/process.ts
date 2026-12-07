@@ -140,20 +140,6 @@ export async function ps(
   }
 }
 
-/**
- * `ps` rows for each listed process that still runs, one pid per call. macOS `ps` reads the whole process table for more
- * than one pid, and that read hangs, past SIGKILL, while any process on the machine blocks it.
- */
-export async function psEach(
-  format: string,
-  pids: readonly number[],
-  options: { timeout?: number } = {},
-): Promise<string[]> {
-  return (
-    await Promise.all(pids.map((pid) => ps(format, [pid], options)))
-  ).flat();
-}
-
 /** Witch's own identity from the first read that included it, since a running process keeps its pid and start. */
 let own: ProcessIdentity | undefined;
 
@@ -173,7 +159,7 @@ export async function identifyProcesses(
 
   if (!probed.length) return identities;
 
-  for (const line of await psEach('pid=,lstart=', probed, options)) {
+  for (const line of await ps('pid=,lstart=', probed, options)) {
     const [, id, started] = /^\s*(\d+)\s+(.+?)\s*$/.exec(line)!;
     const pid = Number(id);
     identities.set(pid, { pid, started: started! });

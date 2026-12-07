@@ -25,7 +25,6 @@ import {
   identifyProcess,
   processArguments,
   ps,
-  psEach,
   runs,
   runsBefore,
   terminateBefore,
@@ -528,10 +527,10 @@ test('a process lookup slower than 5 s is still accepted within the control wind
   const lookup = Promise.withResolvers<void>();
   vi.useFakeTimers({ toFake: ['Date', 'performance'] });
 
-  vi.mocked(psEach).mockImplementationOnce(async (...args) => {
+  vi.mocked(ps).mockImplementationOnce(async (...args) => {
     await lookup.promise;
 
-    return actual.psEach(...args);
+    return actual.ps(...args);
   });
 
   const deadline = Date.now() + 5000;
@@ -558,7 +557,7 @@ async function heldLookups(
   held: { table: number; argv: number; identity: number },
 ) {
   const { wrapper: pid, child } = w.reported;
-  const rows = await actual.psEach('pid=,ppid=,lstart=', [pid, child]);
+  const rows = await actual.ps('pid=,ppid=,lstart=', [pid, child]);
   const argv = await actual.processArguments([pid]);
   vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
 
@@ -575,11 +574,17 @@ async function heldLookups(
       }, ms);
     });
 
-  // only the wrapper's lookups are held, since the fixture's disposal reads the child through the same functions
-  vi.mocked(psEach).mockImplementation((format, pids, options) =>
-    pids.includes(pid)
-      ? after(held.table, rows, options)
-      : actual.psEach(format, pids, options),
+  // only the inspection's lookups are held, since the fixture's disposal reads the same processes through other formats
+  vi.mocked(ps).mockImplementation((format, pids, options) =>
+    format === 'pid=,ppid=,lstart='
+      ? after(
+          held.table,
+          rows.filter((row) =>
+            pids?.includes(Number(row.trim().split(/\s+/)[0])),
+          ),
+          options,
+        )
+      : actual.ps(format, pids, options),
   );
 
   vi.mocked(processArguments).mockImplementation((pids, options) =>
@@ -596,7 +601,7 @@ async function heldLookups(
 
   // restoreAllMocks leaves an automock's implementation in place
   onTestFinished(() => {
-    vi.mocked(psEach).mockImplementation(actual.psEach);
+    vi.mocked(ps).mockImplementation(actual.ps);
     vi.mocked(processArguments).mockImplementation(actual.processArguments);
     vi.mocked(runs).mockImplementation(actual.runs);
   });
