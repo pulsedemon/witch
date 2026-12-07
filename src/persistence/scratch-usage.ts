@@ -135,7 +135,7 @@ export function classifyScratch(
     const commands = new Map<number, string>();
 
     for (const line of observation.commands) {
-      const match = /^\s*(\d+)\s(.*)$/.exec(line);
+      const match = /^\s*(\d+)\s(.*)$/s.exec(line);
 
       if (!match) return results;
 

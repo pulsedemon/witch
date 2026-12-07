@@ -11,6 +11,7 @@ import {
   identifyProcess,
   identifyProcesses,
   processArguments,
+  ps,
   runs,
   settleBefore,
   stopLeftProcesses,
@@ -69,6 +70,11 @@ test('process arguments preserve boundaries and omit exited processes', async (t
   await ended;
   assert.deepEqual(await processArguments([child.pid!]), new Map());
   assert.deepEqual(await processArguments([]), new Map());
+});
+
+test('a failed ps listing of every process rejects rather than listing none', async () => {
+  // an unknown keyword exits 1, as a listed pid that is gone does
+  await assert.rejects(ps('bogus='), { code: 1 });
 });
 
 test('boot identity comes from the native boot session', async () => {

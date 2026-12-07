@@ -39,23 +39,32 @@ for my $record (@records) {
 }
 `;
 
-// a zombie is listed as <defunct> and any other process the kernel refuses arguments for by name in parentheses, as ps prints them.
-const commandsQuery = `${kernelProcesses}
-my $mib = pack('i*', 1, 8);
+// argc, then the saved executable path padded to eight bytes on 64-bit macOS, then argv, the environment and the
+// kernel's own strings. ps replaces argument separators with spaces; KERN_PROCARGS2 preserves them.
+const argumentsReader = `
+my $argmax = pack('i*', 1, 8);
 my $maximum = pack('i', 0);
-my $size = pack('Q', length($maximum));
-syscall(202, $mib, 2, $maximum, $size, 0, 0) == 0 or die "Cannot read KERN_ARGMAX: $!";
-my $buffer = "\\0" x unpack('i', $maximum);
+my $length = pack('Q', length($maximum));
+syscall(202, $argmax, 2, $maximum, $length, 0, 0) == 0 or die "Cannot read KERN_ARGMAX: $!";
+sub arguments {
+  my $mib = pack('i*', 1, 49, $_[0]);
+  my $buffer = "\\0" x unpack('i', $maximum);
+  my $size = pack('Q', length($buffer));
+  syscall(202, $mib, 3, $buffer, $size, 0, 0) == 0 or return;
+  my $count = unpack('i', $buffer);
+  $buffer = substr($buffer, 4, unpack('Q', $size) - 4);
+  $buffer = substr($buffer, (index($buffer, "\\0") + 8) & ~7);
+  return ($count, split(/\\0/, $buffer, -1));
+}
+sub refused { $!{ESRCH} || $!{EINVAL} || $!{EPERM} || $!{EACCES} }
+`;
+
+// a zombie is listed as <defunct> and any other process the kernel refuses arguments for by name in parentheses, as ps prints them.
+const commandsQuery = `${kernelProcesses}${argumentsReader}
 for my $record (@records) {
   my $pid = unpack('i', substr($record, 40, 4));
-  $mib = pack('i*', 1, 49, $pid);
-  $size = pack('Q', length($buffer));
   my $text;
-  if (syscall(202, $mib, 3, $buffer, $size, 0, 0) == 0) {
-    my $count = unpack('i', $buffer);
-    my $rest = substr($buffer, 4, unpack('Q', $size) - 4);
-    $rest = substr($rest, (index($rest, "\\0") + 8) & ~7);
-    my @fields = split(/\\0/, $rest, -1);
+  if (my ($count, @fields) = arguments($pid)) {
     # the environment ends at the first empty string, before the kernel's own strings
     my $end = $count;
     $end++ while $end < @fields && $fields[$end] ne '';
@@ -63,7 +72,7 @@ for my $record (@records) {
     $text =~ tr/\\n/ /;
   } elsif ($!{ESRCH}) {
     next;
-  } elsif ($!{EINVAL} || $!{EPERM} || $!{EACCES}) {
+  } elsif (refused()) {
     $text = unpack('C', substr($record, 36, 1)) == 5 ? '<defunct>' : '(' . unpack('Z*', substr($record, 243, 17)) . ')';
   } else {
     die "Cannot read arguments for $pid: $!";
@@ -72,25 +81,9 @@ for my $record (@records) {
 }
 `;
 
-// ps replaces argument separators with spaces; KERN_PROCARGS2 preserves them.
-const argumentsQuery = `
-my $mib = pack('i*', 1, 8);
-my $maximum = pack('i', 0);
-my $size = pack('Q', length($maximum));
-syscall(202, $mib, 2, $maximum, $size, 0, 0) == 0 or die "Cannot read KERN_ARGMAX: $!";
+const argumentsQuery = `${argumentsReader}
 for my $pid (@ARGV) {
-  $mib = pack('i*', 1, 49, $pid);
-  my $buffer = "\\0" x unpack('i', $maximum);
-  $size = pack('Q', length($buffer));
-  if (syscall(202, $mib, 3, $buffer, $size, 0, 0) != 0) {
-    next if $!{ESRCH} || $!{EINVAL} || $!{EPERM} || $!{EACCES};
-    die "Cannot read arguments for $pid: $!";
-  }
-  my $count = unpack('i', $buffer);
-  $buffer = substr($buffer, 4, unpack('Q', $size) - 4);
-  # the saved executable path is padded to eight bytes on 64-bit macOS.
-  $buffer = substr($buffer, (index($buffer, "\\0") + 8) & ~7);
-  my @args = split(/\\0/, $buffer, -1);
+  my ($count, @args) = arguments($pid) or refused() ? next : die "Cannot read arguments for $pid: $!";
   print join("\\0", $pid, $count, @args[0 .. $count - 1]), "\\0";
 }
 `;
@@ -161,7 +154,7 @@ const months = [
 ];
 
 /** `ps`'s `lstart` for an epoch second, in UTC. */
-function lstart(seconds: number): string {
+export function lstart(seconds: number): string {
   const date = new Date(seconds * 1000);
   const two = (value: number) => String(value).padStart(2, '0');
 
@@ -179,8 +172,9 @@ export interface ProcessRow extends ProcessIdentity {
   leadsSession: boolean;
 }
 
-const kernelOptions = (options: { timeout?: number }, maxBuffer: number) => ({
-  maxBuffer,
+// an environment is about 5 KB, so the default 1 MiB overflows at about 200 processes
+const kernelOptions = (options: { timeout?: number }) => ({
+  maxBuffer: 64 << 20,
   ...(options.timeout === undefined
     ? {}
     : { timeout: options.timeout, killSignal: 'SIGKILL' as const }),
@@ -193,7 +187,7 @@ async function kernelTable(
   const { stdout } = await execute(
     '/usr/bin/perl',
     ['-e', tableQuery, ...pids.map(String)],
-    kernelOptions(options, 64 << 20),
+    kernelOptions(options),
   );
 
   const fields = stdout.split('\0');
@@ -271,7 +265,7 @@ export async function processCommands(
   const { stdout } = await execute(
     '/usr/bin/perl',
     ['-e', commandsQuery, ...(pids ?? []).map(String)],
-    kernelOptions(options, 64 << 20),
+    kernelOptions(options),
   );
 
   const fields = stdout.split('\0');

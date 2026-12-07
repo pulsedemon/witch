@@ -368,7 +368,7 @@ test("a job listed while a read gives its id to the agent's next command can't s
 
   try {
     const listing = jobs.list();
-    // the listing has read and waits on ps for the details
+    // the listing has read and waits on the details
     await new Promise(setImmediate);
     rows = commandRows(group, `${group} b`);
 
@@ -422,7 +422,7 @@ test('a job listed during a slower read keeps its generation', async () => {
   }
 });
 
-test('a process that left its tracked group before ps describes it is not a job', async () => {
+test('a process that left its tracked group before its details are read is not a job', async () => {
   const jobs = new JobWatch({
     interval: 60_000,
     processes: async () => [
@@ -639,11 +639,6 @@ test('a failed background read keeps the jobs it had', async () => {
   }
 });
 
-test('a failed ps listing of every process rejects rather than listing none', async () => {
-  // an unknown keyword exits 1, as a listed pid that is gone does
-  await assert.rejects(ps('bogus='), { code: 1 });
-});
-
 test('a job whose processes exit after a read lists as nothing and stops without an error', async () => {
   const sleep = spawn('/bin/sleep', ['72.5'], {
     detached: true,
@@ -665,7 +660,7 @@ test('a job whose processes exit after a read lists as nothing and stops without
     assert.equal(job?.group, group);
     sleep.kill('SIGKILL');
     await once(sleep, 'exit');
-    // ps describes none of the read's processes
+    // the details hold none of the read's processes
     assert.deepEqual(await jobs.list(), []);
     // the signal finds the group empty, and the read after it no longer shows the command
     stale = 1;
@@ -1033,7 +1028,7 @@ test('a report from a pid that leads no group adds no job, though the group it s
   }
 });
 
-test("a report written while a read's ps runs is a job at the next read, and stays one after its shell exits", async () => {
+test('a report written while a read lists the table is a job at the next read, and stays one after its shell exits', async () => {
   const directory = await scratch('witch-jobs-');
 
   const tables: (() => Promise<Row[]>)[] = [

@@ -7,12 +7,13 @@ import { test } from 'vitest';
 import { promisify } from 'node:util';
 import {
   identifyProcesses,
+  lstart,
   processCommands,
   processTable,
 } from '../../src/persistence/process.js';
 import type { ProcessRow } from '../../src/persistence/process.js';
 import { holdPs } from '../fixtures/processes.js';
-import { until, within } from '../fixtures/within.js';
+import { within } from '../fixtures/within.js';
 
 const darwin = process.platform === 'darwin';
 const run = promisify(execFile);
@@ -98,12 +99,12 @@ async function fixtures(cleanup: (stop: () => void) => void) {
 
   const plain = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
 
-  // the parent never reaps its child, which leaves a zombie, and says so once the child has closed the pipe
+  // the parent never reaps its child, which leaves a zombie, and says so once SIGCHLD shows the child has exited
   const parent = spawn(
     '/usr/bin/perl',
     [
       '-e',
-      '$| = 1; pipe(R, W); my $p = fork; exit 0 if !$p && close(R); close W; <R>; print "$p\\n"; sleep 60;',
+      'use POSIX; $| = 1; sigprocmask(SIG_BLOCK, POSIX::SigSet->new(SIGCHLD)); $SIG{CHLD} = sub {}; my $p = fork; exit 0 if !$p; sigsuspend(POSIX::SigSet->new()); print "$p\\n"; sleep 60;',
     ],
     { stdio: ['ignore', 'pipe', 'ignore'] },
   );
@@ -112,11 +113,6 @@ async function fixtures(cleanup: (stop: () => void) => void) {
   const [output] = (await once(parent.stdout!, 'data')) as [Buffer];
   const zombie = Number(output.toString());
 
-  await until(
-    'the child to become a zombie',
-    async () => (await psRows([zombie]))[0]?.zombie === true,
-  );
-
   return {
     leader: leader.pid!,
     plain: plain.pid!,
@@ -124,6 +120,25 @@ async function fixtures(cleanup: (stop: () => void) => void) {
     parent: parent.pid!,
   };
 }
+
+test('a start reads as ps lstart in UTC, its day padded with a space', () => {
+  assert.equal(
+    lstart(Date.UTC(2026, 11, 17, 3, 4, 5) / 1000),
+    'Thu Dec 17 03:04:05 2026',
+  );
+
+  assert.equal(
+    lstart(Date.UTC(2026, 0, 7, 23, 59, 9) / 1000),
+    'Wed Jan  7 23:59:09 2026',
+  );
+});
+
+test.runIf(darwin && process.getuid!() !== 0)(
+  'the commands read names a process whose arguments the kernel refuses in parentheses',
+  async () => {
+    assert.deepEqual(await processCommands([1]), ['1 (launchd)']);
+  },
+);
 
 test.runIf(darwin)(
   'the kernel table gives each field ps does for a session leader, a plain child and a zombie',

@@ -442,7 +442,7 @@ test('a stopped command waits out a slow listing of its group', async () => {
   const command = await left(unreaped());
   let listings = 0;
 
-  // stands in for a full listing that takes 1500 ms, killed at the caller's timeout as `ps` would be
+  // stands in for a full listing that takes 1500 ms, killed at the caller's timeout
   vi.mocked(processTable).mockImplementation(async (options) => {
     if (listings++) return actual.processTable(options);
 
@@ -476,7 +476,7 @@ test('a stopped command waits out a slow listing of its group', async () => {
   }
 });
 
-/** makes the full group listing fail as a `ps` killed at its timeout would, after `during` runs. */
+/** makes the full group listing fail as one killed at its timeout would, after `during` runs. */
 function failListing(during: () => Promise<void> = async () => {}) {
   let listings = 0;
 
