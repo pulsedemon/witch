@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setImmediate } from 'node:timers/promises';
 import { createElement } from 'react';
 import type { JobWatch } from '../../src/core/jobs/jobs.js';
 import { App } from '../../src/ui/App.js';
@@ -17,17 +17,21 @@ import {
   drag,
   openCommand,
   commands,
+  composerReady,
+  draft,
 } from '../fixtures/ui.js';
 import { CMD_C, mounted } from '../fixtures/ui-transcript.js';
 import { until, within } from '../fixtures/within.js';
 
-async function submitCommand(ui: ReturnType<typeof show>, command: string) {
-  await until('the composer', () =>
-    ui.text().includes('Ask the agent, or type /help'),
-  );
+/** settled promises' continuations run in the first event-loop turn, and the render they schedule in the second, so an update they make is on screen after both. */
+async function settle() {
+  await setImmediate();
+  await setImmediate();
+}
 
-  ui.stdin.write(command);
-  await until(`${command} in the composer`, () => ui.text().includes(command));
+async function submitCommand(ui: ReturnType<typeof show>, command: string) {
+  await composerReady(ui);
+  await draft(ui, command);
   ui.stdin.write(ENTER);
 }
 
@@ -53,9 +57,8 @@ test('Escape during model refresh keeps chat usable', async () => {
       return b.catalog;
     };
 
-    await delay(60);
-    ui.stdin.write('/model');
-    await delay(30);
+    await composerReady(ui);
+    await draft(ui, '/model');
     ui.stdin.write(ENTER);
     const signal = await within(entered.promise, 2000, 'model discovery');
 
@@ -77,8 +80,7 @@ test('Escape during model refresh keeps chat usable', async () => {
     assert.equal(coordinator.snapshot.error, undefined);
     assert.ok(!ui.text().includes('Models ·'), ui.text());
     assert.ok(!ui.text().includes('This operation was aborted'), ui.text());
-    ui.stdin.write('after canceled refresh');
-    await delay(30);
+    await draft(ui, 'after canceled refresh');
     ui.stdin.write(ENTER);
 
     await until(
@@ -117,16 +119,14 @@ for (const [choice, keys, effort, outcome] of [
     const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
     try {
-      await delay(60);
+      await composerReady(ui);
       await openCommand(ui, '/model', 'Model M');
-      await delay(30);
       ui.stdin.write(ENTER);
 
       await until('the effort picker', () =>
         ui.text().includes('Keep current effort'),
       );
 
-      await delay(30);
       ui.stdin.write(keys);
       await until('the selection', () => calls.length === 2);
 
@@ -149,9 +149,8 @@ test('/model then Enter, an effort and Enter in one read select that effort', as
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await openCommand(ui, '/model', 'Model M');
-    await delay(30);
     ui.stdin.write(`${ENTER}high${ENTER}`);
     await until('the selection', () => calls.length === 2);
 
@@ -182,16 +181,14 @@ for (const [choice, keys, outcome] of [
     const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
     try {
-      await delay(60);
+      await composerReady(ui);
       await openCommand(ui, '/model', 'Model M');
-      await delay(30);
       ui.stdin.write(ENTER);
 
       await until('the effort picker', () =>
         ui.text().includes('Keep current effort'),
       );
 
-      await delay(30);
       ui.stdin.write(ENTER);
 
       await until('the window picker', () =>
@@ -199,7 +196,6 @@ for (const [choice, keys, outcome] of [
       );
 
       assert.match(ui.text(), /1M[\s\S]*Keep 200K/);
-      await delay(30);
       ui.stdin.write(keys);
 
       await until(
@@ -207,7 +203,7 @@ for (const [choice, keys, outcome] of [
         () => !ui.text().includes('Context window for Model M'),
       );
 
-      await delay(30);
+      await settle();
 
       assert.deepEqual(calls, [
         ['refreshModels'],
@@ -240,9 +236,8 @@ test('Escape while a picked model is still being selected opens no context windo
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await openCommand(ui, '/model', 'Model M');
-    await delay(30);
     ui.stdin.write(ENTER);
 
     await until('the selection', () =>
@@ -250,9 +245,14 @@ test('Escape while a picked model is still being selected opens no context windo
     );
 
     ui.stdin.write('\u001b');
-    await delay(60);
+
+    await until(
+      'the selection canceled',
+      () => !coordinator.snapshot.commandsPending,
+    );
+
     selecting.resolve();
-    await delay(100);
+    await settle();
     assert.ok(!ui.text().includes('Context window'), ui.text());
   } finally {
     selecting.resolve();
@@ -279,16 +279,14 @@ test('a failed 1M choice for a model without efforts stops the rest of the comma
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await openCommand(ui, '/model /clear', 'Model M');
-    await delay(30);
     ui.stdin.write(ENTER);
 
     await until('the window picker', () =>
       ui.text().includes('Context window for Model M'),
     );
 
-    await delay(30);
     ui.stdin.write(ENTER);
 
     await until('the reported failure', () =>
@@ -318,12 +316,11 @@ test('a model picked on another runtime is never offered a context window', asyn
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await openCommand(ui, '/model', 'b · X');
-    await delay(30);
     ui.stdin.write(ENTER);
     await until('the selection', () => calls.length === 2);
-    await delay(60);
+    await settle();
 
     assert.deepEqual(calls, [
       ['refreshModels'],
@@ -351,9 +348,8 @@ test('a model name carrying a link sequence shows as plain text in the effort pi
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await openCommand(ui, '/model', 'Model M');
-    await delay(30);
     ui.stdin.write(ENTER);
 
     await until('the effort picker', () =>
@@ -383,9 +379,8 @@ for (const typed of ['gpt-5.1', 'gpt-6'])
     const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
     try {
-      await delay(60);
+      await composerReady(ui);
       await openCommand(ui, '/model', 'gpt-5.1-codex');
-      await delay(30);
       ui.stdin.write(`${typed}${ENTER}`);
       await until('the selection', () => calls.length === 2);
 
@@ -415,7 +410,7 @@ test('a long picker shows as many choices as its rows hold', async () => {
   );
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await openCommand(ui, '/model', 'Models ·');
 
     const shown = ui
@@ -447,7 +442,7 @@ test('a picker keeps a choice row at every height', async () => {
   );
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await openCommand(ui, '/model', 'Models ·');
 
     for (let rows = 12; rows >= 3; rows--) {
@@ -482,9 +477,8 @@ for (const [typed, call] of [
     const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
     try {
-      await delay(60);
-      ui.stdin.write(typed);
-      await delay(30);
+      await composerReady(ui);
+      await draft(ui, typed);
       ui.stdin.write(ENTER);
       await until('the call', () => calls.length > 0);
       assert.deepEqual(calls, [call]);
@@ -535,9 +529,8 @@ test('/model with an ID only another runtime lists selects that runtime', async 
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
-    ui.stdin.write('/model x');
-    await delay(30);
+    await composerReady(ui);
+    await draft(ui, '/model x');
     ui.stdin.write(ENTER);
     await until('the call', () => calls.length > 0);
 
@@ -561,10 +554,9 @@ for (const effort of ['low', undefined])
     const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
     try {
-      await delay(60);
+      await composerReady(ui);
       await openCommand(ui, '/model', 'b · Same');
       assert.match(ui.text(), /a · Same/);
-      await delay(30);
       ui.stdin.write(DOWN);
       ui.stdin.write(ENTER);
 
@@ -574,7 +566,6 @@ for (const effort of ['low', undefined])
 
       assert.match(ui.text(), /low/);
       assert.doesNotMatch(ui.text(), /high/);
-      await delay(30);
       ui.stdin.write(`${effort ?? ''}${ENTER}`);
       await until('selection', () => calls.length === 2);
 
@@ -595,10 +586,9 @@ test('closing the combined picker sends no selection and help advertises no agen
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     assert.match(ui.text(), /Use \/model/);
     await openCommand(ui, '/model', 'a · M');
-    await delay(30);
     ui.stdin.write('\u001b');
     await until('picker closed', () => !ui.text().includes('Models ·'));
     assert.deepEqual(calls, [['refreshModels']]);
@@ -606,7 +596,7 @@ test('closing the combined picker sends no selection and help advertises no agen
     assert.match(ui.text(), /\/model/);
     assert.doesNotMatch(ui.text(), /\/agent/);
     ui.stdin.write('\u001b');
-    await delay(60);
+    await until('help closed', () => !ui.text().includes('Keyboard help'));
     await commands(ui);
     assert.match(ui.text(), /Choose model and reasoning/);
     assert.doesNotMatch(ui.text(), /Switch agent/);
@@ -633,23 +623,20 @@ test('the composer stays closed while a second switch waits in the command queue
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
-    ui.stdin.write('/new b');
-    await delay(30);
+    await composerReady(ui);
+    await draft(ui, '/new b');
     ui.stdin.write(ENTER);
     await until('the switch', () => calls.length > 0);
-    await delay(60);
     ui.stdin.write('hello');
-    await delay(60);
+    await settle();
     assert.ok(!ui.text().includes('┃ hello'));
     await commands(ui);
     ui.stdin.write(`new${ENTER}`);
-    await delay(60);
+    await until('the chat view', () => !ui.text().includes('Commands'));
     assert.deepEqual(calls, [['newConversation', 'b']]);
     assert.equal(coordinator.snapshot.commandsPending, true);
-    await delay(60);
     ui.stdin.write('again');
-    await delay(60);
+    await settle();
     assert.ok(!ui.text().includes('┃ again'));
 
     coordinator.publish({
@@ -668,7 +655,12 @@ test('the composer stays closed while a second switch waits in the command queue
       ['newConversation', undefined],
     ]);
 
-    await delay(60);
+    await until(
+      'the next conversation',
+      () => !ui.text().startsWith('STARTING'),
+    );
+
+    await settle();
     ui.stdin.write('there');
 
     await until('typing in the next conversation', () =>
@@ -693,10 +685,10 @@ test('a prompt sent in the same read as a switch stays in the draft of the conve
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     ui.stdin.write(`/new b${ENTER}hello${ENTER}`);
     await until('the switch', () => calls.length > 0);
-    await delay(60);
+    await settle();
     assert.deepEqual(calls, [['newConversation', 'b']]);
 
     coordinator.publish({
@@ -730,12 +722,14 @@ test('the composer takes typing again once a switch fails', async () => {
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
-    ui.stdin.write('/new b');
-    await delay(30);
+    await composerReady(ui);
+    await draft(ui, '/new b');
     ui.stdin.write(ENTER);
-    await until('the switch', () => calls.length > 0);
-    await delay(60);
+
+    await until('the reported failure', () =>
+      calls.some(([name]) => name === 'notice'),
+    );
+
     ui.stdin.write('hello');
     await until('typing', () => ui.text().includes('┃ hello'));
   } finally {
@@ -753,7 +747,7 @@ for (const [name, keys] of [
     const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
     try {
-      await delay(60);
+      await composerReady(ui);
       await commands(ui);
       ui.stdin.write(keys);
 
@@ -761,7 +755,6 @@ for (const [name, keys] of [
         ui.text().includes('a · Other'),
       );
 
-      await delay(30);
       ui.stdin.write(ENTER);
       await until('the selection', () => calls.length > 0);
       assert.deepEqual(calls, [['selectConversation', 'c2']]);
@@ -783,7 +776,7 @@ test('a conversation picked in /sessions keeps the composer from typing until it
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await commands(ui);
     ui.stdin.write(`sess${ENTER}`);
 
@@ -791,19 +784,23 @@ test('a conversation picked in /sessions keeps the composer from typing until it
       ui.text().includes('a · Other'),
     );
 
-    await delay(30);
     ui.stdin.write(ENTER);
     await until('the switch', () => calls.length > 0);
-    await delay(60);
     ui.stdin.write('hello');
-    await delay(60);
+    await settle();
     assert.ok(!ui.text().includes('┃ hello'));
 
     coordinator.publish({
       conversation: { ...coordinator.snapshot.conversation!, id: 'c2' },
+      phase: 'idle',
     });
 
-    await delay(60);
+    await until(
+      'the next conversation',
+      () => !ui.text().startsWith('STARTING'),
+    );
+
+    await settle();
     ui.stdin.write('there');
 
     await until('typing in the next conversation', () =>
@@ -838,7 +835,7 @@ test('/sessions tells same-titled conversations apart by when they last changed'
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await commands(ui);
     ui.stdin.write(`sess${ENTER}`);
 
@@ -860,7 +857,7 @@ test('a filter resets the picker selection within the same read', async () => {
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await commands(ui);
     ui.stdin.write(`${DOWN}conv${ENTER}`);
 
@@ -877,10 +874,9 @@ test('reopening the picker resets its selection', async () => {
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await commands(ui);
     ui.stdin.write(DOWN);
-    await delay(30);
     ui.stdin.write('\u001b');
     await until('the chat view', () => !ui.text().includes('Commands'));
     await commands(ui);
@@ -911,7 +907,7 @@ for (const sameRead of [false, true])
       );
 
       try {
-        await delay(60);
+        await composerReady(ui);
         await commands(ui);
         ui.stdin.write('ex');
 
@@ -979,7 +975,7 @@ test('/jobs lists each job on one row with its CPU, age and command, also after 
   );
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await commands(ui);
     ui.stdin.write(`jobs${ENTER}`);
 
@@ -1004,7 +1000,6 @@ test('/jobs lists each job on one row with its CPU, age and command, also after 
     );
 
     ui.stdin.write(DOWN);
-    await delay(30);
     ui.stdin.write(ENTER);
     await until('the report', () => calls.length > 1);
 
@@ -1035,7 +1030,7 @@ test('/jobs without jobs or with none listed says none are running', async () =>
     );
 
     try {
-      await delay(60);
+      await composerReady(ui);
       await commands(ui);
       ui.stdin.write(`jobs${ENTER}`);
 
@@ -1063,7 +1058,7 @@ test('/jobs reports a list that fails', async () => {
   );
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await commands(ui);
     ui.stdin.write(`jobs${ENTER}`);
     await until('the report', () => calls.length > 0);
@@ -1082,14 +1077,12 @@ test('/compact dispatches locally and discards surrounding prose without sending
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
-    ui.stdin.write('/compact');
-    await delay(30);
+    await composerReady(ui);
+    await draft(ui, '/compact');
     ui.stdin.write(ENTER);
     await until('local compaction', () => calls.length === 1);
     assert.deepEqual(calls, [['compact']]);
-    ui.stdin.write('/compact instructions');
-    await delay(30);
+    await draft(ui, '/compact instructions');
     ui.stdin.write(ENTER);
     await until('local compaction', () => calls.length === 2);
     assert.deepEqual(calls[1], ['compact']);
@@ -1103,11 +1096,10 @@ test('/compact discards multiline prose without sending a prompt', async () => {
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     ui.stdin.write('/compact first');
     ui.stdin.write(SHIFT_ENTER);
-    ui.stdin.write('second');
-    await delay(30);
+    await draft(ui, 'second');
     ui.stdin.write(ENTER);
     await until('local compaction', () => calls.length > 0);
     assert.deepEqual(calls, [['compact']]);
@@ -1135,7 +1127,7 @@ test('/model starts on and marks the live model, and Keep names its effort', asy
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await openCommand(ui, '/model', 'Model N');
     await until('the marked model', () => /Model N · current/.test(ui.text()));
     ui.stdin.write(ENTER);
@@ -1160,11 +1152,12 @@ test('a picker with no drawn choice row takes only a typed command', async () =>
   );
 
   try {
-    await delay(60);
+    // one row draws no composer to wait for, so give the mount's input listeners their turn to attach
+    await settle();
     ui.stdin.write(CTRL_P);
-    await delay(60);
+    await settle();
     ui.stdin.write(ENTER);
-    await delay(60);
+    await settle();
     assert.ok(!calls.some(([call]) => call === 'newConversation'));
     ui.stdin.write(`new${ENTER}`);
 
@@ -1187,7 +1180,7 @@ test('Down after a cleared filter in the same read moves through the unfiltered 
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await openCommand(ui, '/model', 'Model M');
     ui.stdin.write('zzz');
     await until('the empty filter', () => !ui.text().includes('Model M'));
@@ -1211,7 +1204,7 @@ test('the command picker names each command and says when a filter matches none'
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await commands(ui);
     assert.match(ui.text(), /\/new +New conversation/);
     assert.match(ui.text(), /\/exit, \/quit +Exit/);
@@ -1228,6 +1221,8 @@ test('a note history that finishes after Escape opens no picker', async () => {
   const history =
     Promise.withResolvers<{ revision: string; subject: string }[]>();
 
+  let requested = false;
+
   Object.assign(app, {
     memoryView: async () => ({ revision: 'r', scope: [], root: '/m' }),
   });
@@ -1235,22 +1230,26 @@ test('a note history that finishes after Escape opens no picker', async () => {
   Object.assign(app.memory, {
     catalog: async () => [{ path: 'global/note.md' }],
     read: async () => 'note body',
-    history: () => history.promise,
+    history: () => {
+      requested = true;
+
+      return history.promise;
+    },
   });
 
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await openCommand(ui, '/memory', 'global/note.md');
     ui.stdin.write(`note${ENTER}`);
     await until('the note page', () => ui.text().includes('e EDIT'));
     ui.stdin.write('h');
-    await delay(30);
+    await until('the history request', () => requested);
     ui.stdin.write('\u001b');
     await until('the chat', () => !ui.text().includes('e EDIT'));
     history.resolve([{ revision: 'past1234', subject: 'old entry' }]);
-    await delay(120);
+    await settle();
     assert.doesNotMatch(ui.text(), /Restore a memory version/);
   } finally {
     ui.unmount();
@@ -1334,7 +1333,7 @@ test('Escape releases review and navigation holds before a pending model refresh
 
     assert.ok(calls.some(([kind]) => kind === 'interrupt'));
     refresh.resolve(true);
-    await delay(60);
+    await settle();
     assert.doesNotMatch(ui.text(), /Models ·/);
   } finally {
     refresh.resolve(false);
