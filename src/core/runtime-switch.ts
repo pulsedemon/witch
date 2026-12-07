@@ -152,8 +152,12 @@ export class RuntimeSwitch {
       new ChoiceRecord(
         `${agentLabel(host.snapshot().agents, selection.agent)} · ${modelName(host.snapshot(), selection.agent, selection.id)}${effort}`,
         (text) => {
-          if (!host.closed() && host.conversation() === conversation)
-            host.notice(text);
+          if (host.closed() || host.conversation() !== conversation)
+            return false;
+
+          host.notice(text);
+
+          return true;
         },
       );
 
@@ -167,7 +171,8 @@ export class RuntimeSwitch {
           host.cancelled() ? 'stopped before it applied' : errorMessage(error),
         );
 
-        if (error instanceof Refusal) error.reported = true;
+        // a row the conversation change dropped leaves the transient notice to report it
+        if (error instanceof Refusal && record.saved) error.reported = true;
       }
 
       throw error;

@@ -608,6 +608,71 @@ for (const mode of ['manual', 'foreground', 'background'] as const) {
   });
 }
 
+test('a held manual switch whose retry never reaches its handoff saves why it was canceled', async () => {
+  const f = await exhaustion();
+  const { coordinator } = f;
+
+  try {
+    await reachHandoffRecovery(f, 'manual');
+
+    vi.spyOn(coordinator, 'selectModel').mockRejectedValueOnce(
+      new Error('retry refused'),
+    );
+
+    await assert.rejects(coordinator.recoverMemory('accept'), /retry refused/);
+    const { id } = coordinator.snapshot.conversation!;
+    await coordinator.close();
+
+    assert.deepEqual(await savedModelNotices(f.store, id), [
+      ...opusChoice,
+      'Model choice: codex · gpt-6.1-astra',
+      'Model choice canceled: the retry after memory recovery did not run',
+    ]);
+  } finally {
+    vi.restoreAllMocks();
+    await coordinator.close();
+  }
+});
+
+test('a held manual switch replaced by another choice saves its cancellation', async () => {
+  const f = await exhaustion();
+  const { coordinator, codex } = f;
+
+  try {
+    await reachHandoffRecovery(f, 'manual');
+    const select = coordinator.selectModel.bind(coordinator);
+
+    // the retry carries a different choice, as a new switch would
+    vi.spyOn(coordinator, 'selectModel').mockImplementationOnce(() =>
+      select({ agent: 'codex', id: 'gpt-6-astra' }),
+    );
+
+    await coordinator.recoverMemory('accept');
+
+    await until(
+      'replacing switch',
+      () =>
+        coordinator.snapshot.phase === 'idle' &&
+        coordinator.snapshot.conversation!.agent === 'codex',
+    );
+
+    assert.equal(codex.sessions.length, 1);
+    const { id } = coordinator.snapshot.conversation!;
+    await coordinator.close();
+
+    assert.deepEqual(await savedModelNotices(f.store, id), [
+      ...opusChoice,
+      'Model choice: codex · gpt-6.1-astra',
+      'Model choice: codex · gpt-6-astra',
+      'Model choice canceled: replaced by another switch',
+      'Model applied: codex · gpt-6-astra',
+    ]);
+  } finally {
+    vi.restoreAllMocks();
+    await coordinator.close();
+  }
+});
+
 for (const dirty of [true, false])
   test(`Escape during the post-disconnect memory read cancels destination launch (dirty: ${dirty})`, async () => {
     const { coordinator, claude, codex, hook, store } = await exhaustion();
@@ -703,4 +768,13 @@ test('a file-review handoff keeps its continuation through a late memory decisio
     held.resolve();
     await reviewing;
   }
+
+  const { id } = h.coordinator.snapshot.conversation!;
+  await h.coordinator.close();
+
+  // the review handoff interrupts, and its retry after recovery continues the same choice
+  assert.deepEqual(await savedModelNotices(h.f.store, id), [
+    'Model choice: codex · codex-model, interrupts the current work',
+    'Model applied: codex · codex-model',
+  ]);
 });

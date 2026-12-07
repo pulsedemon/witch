@@ -1,18 +1,20 @@
 /** the saved transcript rows of one accepted `/model` choice: its acceptance, then the first outcome, so each choice ends once. */
 export class ChoiceRecord {
-  private accepted = false;
-  private settled = false;
+  private state: 'new' | 'accepted' | 'settled' = 'new';
+  /** the outcome row reached the conversation's history, so no transient notice needs to repeat it. */
+  saved = false;
 
+  /** `notice` returns whether it saved the row. */
   constructor(
     private readonly label: string,
-    private readonly notice: (text: string) => void,
+    private readonly notice: (text: string) => boolean,
   ) {}
 
   /** the first call writes; a later one, such as the retry after memory recovery, writes nothing. */
   accept(timing?: 'waits' | 'interrupts'): void {
-    if (this.accepted) return;
+    if (this.state !== 'new') return;
 
-    this.accepted = true;
+    this.state = 'accepted';
 
     const next =
       timing === 'waits'
@@ -25,20 +27,19 @@ export class ChoiceRecord {
   }
 
   applied(): void {
-    if (this.settle()) this.notice(`Model applied: ${this.label}`);
+    this.settle(`Model applied: ${this.label}`);
   }
 
   canceled(reason: string): void {
-    if (this.settle()) this.notice(`Model choice canceled: ${reason}`);
+    this.settle(`Model choice canceled: ${reason}`);
   }
 
   /** a route that never waits, such as a change applied during a turn, accepts with its outcome. */
-  private settle(): boolean {
-    if (this.settled) return false;
+  private settle(text: string): void {
+    if (this.state === 'settled') return;
 
     this.accept();
-    this.settled = true;
-
-    return true;
+    this.state = 'settled';
+    this.saved = this.notice(text);
   }
 }

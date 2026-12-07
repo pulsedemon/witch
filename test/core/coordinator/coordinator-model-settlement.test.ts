@@ -146,16 +146,19 @@ for (const outcome of [
       } else settlement.fail(new Error('disk full'));
 
       await within(lapsed, 2000, 'the lapsed choice');
-      // the picker reports a rejected choice; the saved row already says why
-      coordinator.report(refusal);
 
-      assert.equal(
-        coordinator.snapshot.items.some(
-          ({ kind, text }) =>
-            kind === 'notice' && text === 'Model change canceled',
-        ),
-        false,
-      );
+      // the picker reports a rejected choice; the saved row already says why. an error phase or close reports nothing either way
+      if (outcome === 'interrupt' || outcome === 'queued interrupt') {
+        coordinator.report(refusal);
+
+        assert.equal(
+          coordinator.snapshot.items.some(
+            ({ kind, text }) =>
+              kind === 'notice' && text === 'Model change canceled',
+          ),
+          false,
+        );
+      }
 
       await within(sending, 2000, 'the turn');
 
