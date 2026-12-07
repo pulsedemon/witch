@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict';
-import { setTimeout as delay } from 'node:timers/promises';
 import { createElement, Profiler } from 'react';
 import { test, vi } from 'vitest';
 import { App } from '../../src/ui/App.js';
-import { fake, left, show } from '../fixtures/ui.js';
+import { fake, left, settle, show } from '../fixtures/ui.js';
 import { CMD_C, first, long, wheelUp } from '../fixtures/ui-transcript.js';
 import { until } from '../fixtures/within.js';
 
@@ -54,12 +53,12 @@ for (const [edge, unit, presses] of [
       ui.stdin.write(CMD_C);
       await until('the selected text', () => copied.length === 1);
       assert.ok(copied[0]!.length > 0);
-      await delay(60);
+      await settle();
       const beforeTicks = commits;
 
       for (let tick = 0; tick < 5; tick++) {
         vi.advanceTimersByTime(50);
-        await delay(60);
+        await settle();
         assert.equal(commits, beforeTicks);
       }
 

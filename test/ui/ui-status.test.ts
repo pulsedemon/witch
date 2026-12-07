@@ -3,7 +3,6 @@ import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test, vi } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
 import { createElement } from 'react';
 import type { Snapshot } from '../../src/core/snapshot.js';
 import { SidebarView } from '../fixtures/ui.js';
@@ -14,7 +13,14 @@ import { StateStore } from '../../src/persistence/store.js';
 import { frameWriter } from '../fixtures/codex-adapter.js';
 import { EmptyMemory } from '../fixtures/empty-memory.js';
 import { scratch } from '../fixtures/scratch.js';
-import { show, forgedLink, fake } from '../fixtures/ui.js';
+import {
+  show,
+  forgedLink,
+  fake,
+  composerReady,
+  settle,
+  draft,
+} from '../fixtures/ui.js';
 import { until } from '../fixtures/within.js';
 import { unitFixture as coordinatorFixture } from '../fixtures/coordinator.js';
 import { TurnGate } from '../fixtures/agent.js';
@@ -250,6 +256,15 @@ test('a project name, model and permission mode carrying a link sequence show as
 });
 
 test('the pentacle follows independent activity across sidebar visibility changes and returns to rest', async () => {
+  // the animation steps on useTick's shared setTimeout, read through Date
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+
+  const step = () => {
+    vi.advanceTimersByTime(50);
+
+    return true;
+  };
+
   const braille = (text: string) => text.match(/[⠁-⣿]/g)?.join('');
 
   // the working row's spinner is braille too, so only the sidebar's cells count
@@ -267,7 +282,9 @@ test('the pentacle follows independent activity across sidebar visibility change
   );
 
   try {
-    await delay(60);
+    await composerReady(narrow);
+    step();
+    await settle();
     assert.equal(braille(narrow.text()), undefined);
   } finally {
     narrow.unmount();
@@ -285,20 +302,22 @@ test('the pentacle follows independent activity across sidebar visibility change
     await until('the pentacle', () => !!inSidebar(ui.text()));
     const rest = inSidebar(ui.text());
     coordinator.pentacle.set(source, true);
-    await until('a turn', () => inSidebar(ui.text()) !== rest);
+    await until('a turn', () => step() && inSidebar(ui.text()) !== rest);
     assert.equal(coordinator.snapshot.phase, 'idle');
     coordinator.pentacle.set(source, false);
     await until('the rest', () => inSidebar(ui.text()) === rest);
-    await delay(200);
+    vi.advanceTimersByTime(200);
+    await settle();
     assert.equal(inSidebar(ui.text()), rest);
     coordinator.pentacle.set(source, true);
-    await until('another turn', () => inSidebar(ui.text()) !== rest);
+    await until('another turn', () => step() && inSidebar(ui.text()) !== rest);
     ui.resize(114);
     await until('the hidden sidebar', () => !braille(ui.text()));
     coordinator.pentacle.set(source, false);
     ui.resize(115);
     await until('the restored rest', () => inSidebar(ui.text()) === rest);
-    await delay(200);
+    vi.advanceTimersByTime(200);
+    await settle();
     assert.equal(inSidebar(ui.text()), rest);
     ui.resize(114);
     await until('the hidden sidebar again', () => !braille(ui.text()));
@@ -307,7 +326,7 @@ test('the pentacle follows independent activity across sidebar visibility change
 
     await until(
       'activity started while hidden',
-      () => !!inSidebar(ui.text()) && inSidebar(ui.text()) !== rest,
+      () => step() && !!inSidebar(ui.text()) && inSidebar(ui.text()) !== rest,
     );
   } finally {
     coordinator.pentacle.set(source, false);
@@ -1144,9 +1163,8 @@ for (const [key, label] of [
     );
 
     try {
-      await delay(60);
-      ui.stdin.write('/compact');
-      await delay(30);
+      await composerReady(ui);
+      await draft(ui, '/compact');
       ui.stdin.write(ENTER);
       await until('compacting phase', () => ui.text().startsWith('COMPACTING'));
       assert.ok(ui.text().includes('existing transcript'));

@@ -1,8 +1,10 @@
 import { EventEmitter } from 'node:events';
+import { setImmediate } from 'node:timers/promises';
 import { Box, render } from 'ink';
 import { createElement, useSyncExternalStore } from 'react';
 import type { ReactElement } from 'react';
 import stripAnsi from 'strip-ansi';
+import { vi } from 'vitest';
 import type { Coordinator } from '../../src/core/coordinator.js';
 import type { Snapshot } from '../../src/core/snapshot.js';
 import { initialSnapshot } from '../../src/core/snapshot.js';
@@ -266,6 +268,18 @@ export const composerReady = (ui: ReturnType<typeof show>) =>
   until('the composer', () =>
     ui.text().includes('Ask the agent, or type /help'),
   );
+
+/** settled promises' continuations run in the first event-loop turn, and the render they schedule in the second, so an update they make is on screen after both. */
+export async function settle() {
+  await setImmediate();
+  await setImmediate();
+}
+
+/** on a fake clock, passes the 500 ms in which a new request ignores keys, then lets React commit the change. */
+export async function requestReady() {
+  await vi.advanceTimersByTimeAsync(500);
+  await settle();
+}
 
 /** types `text` and waits for the composer to show it, so a following key acts on all of it. */
 export async function draft(ui: ReturnType<typeof show>, text: string) {

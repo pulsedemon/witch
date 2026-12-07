@@ -1,11 +1,18 @@
 import assert from 'node:assert/strict';
-import { setTimeout as delay } from 'node:timers/promises';
 import { createElement } from 'react';
 import { test, vi } from 'vitest';
 import { App } from '../../src/ui/App.js';
 import { Graphics, placeholder } from '../../src/ui/transcript/images.js';
 import { png } from '../fixtures/png.js';
-import { drag, fake, left, openCommand, show } from '../fixtures/ui.js';
+import {
+  draft,
+  drag,
+  fake,
+  left,
+  openCommand,
+  settle,
+  show,
+} from '../fixtures/ui.js';
 import {
   CMD_C,
   first,
@@ -53,7 +60,7 @@ test('Escape interrupts after an image-only drag that draws no selection', async
       .findIndex((line) => line.includes(placeholder));
 
     drag(ui, [1, row], [4, row]);
-    await delay(60);
+    await settle();
     assert.ok(!ui.frame().includes('\u001b[7m'));
     ui.stdin.write('\u001b');
     await until('the interrupt', () => calls.length > 0);
@@ -79,10 +86,9 @@ test('Escape clears a selection without copying or interrupting, then the next E
     await until('the cleared highlight', () => !highlighted(ui));
     assert.deepEqual(calls, []);
     ui.stdin.write(CMD_C);
-    await delay(60);
-    assert.deepEqual(copied, ['alpha']);
     ui.stdin.write('\u001b');
     await until('the interrupt', () => calls.length > 0);
+    assert.deepEqual(copied, ['alpha']);
     assert.deepEqual(calls, [['interrupt']]);
   } finally {
     ui.unmount();
@@ -106,7 +112,7 @@ test('a drag and Escape in one read clear the selection before it renders', asyn
     );
 
     await until('the initial copy', () => copied.length > 0);
-    await delay(60);
+    await draft(ui, 'z');
     assert.deepEqual(copied, ['alpha']);
     assert.ok(!highlighted(ui));
     assert.deepEqual(calls, []);
@@ -137,7 +143,7 @@ test('Escape ends a held edge drag so timer ticks and later motion cannot restor
     const position = first(ui);
     vi.advanceTimersByTime(200);
     ui.stdin.write(left('drag', 4, 6) + left('release', 4, 6) + CMD_C);
-    await delay(60);
+    await draft(ui, 'z');
     assert.equal(first(ui), position);
     assert.ok(!ui.frame().includes('\u001b[7m'));
     assert.deepEqual(copied, []);

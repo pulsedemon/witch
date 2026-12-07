@@ -1,13 +1,19 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
 import { createElement } from 'react';
 import { chmod, mkdir, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Coordinator } from '../../src/core/coordinator.js';
 import type { Snapshot } from '../../src/core/snapshot.js';
 import { App } from '../../src/ui/App.js';
-import { show, fake } from '../fixtures/ui.js';
+import {
+  show,
+  fake,
+  composerReady,
+  draft,
+  commands,
+  settle,
+} from '../fixtures/ui.js';
 import { until } from '../fixtures/within.js';
 import { unitFixture } from '../fixtures/coordinator.js';
 import { record } from '../fixtures/store.js';
@@ -177,12 +183,12 @@ for (const cleanup of [false, true]) {
     );
 
     try {
-      await delay(60);
+      await composerReady(ui);
 
       if (cleanup) {
         coordinator.publish({ phase: 'cleaning' });
         await until('cleanup', () => ui.text().startsWith('CLEANING'));
-        await delay(60);
+        await settle();
         assert.deepEqual(calls, []);
         assert.ok(!ui.text().includes('say hello'));
       }
@@ -192,9 +198,10 @@ for (const cleanup of [false, true]) {
       assert.ok(ui.text().includes('Ask the agent, or type /help'));
       assert.ok(!ui.text().includes('say hello'));
       coordinator.publish({ phase: 'running' });
-      await delay(60);
+      await until('running', () => ui.text().startsWith('RUNNING'));
       coordinator.publish({ phase: 'idle' });
-      await delay(60);
+      await until('idle again', () => !ui.text().startsWith('RUNNING'));
+      await settle();
 
       assert.deepEqual(
         calls.filter(([name]) => name === 'send'),
@@ -218,13 +225,13 @@ test('a prompt sent while the load connects goes after the initial prompt, which
   );
 
   try {
-    await delay(60);
-    ui.stdin.write('and then this');
-    await delay(30);
+    await composerReady(ui);
+    await draft(ui, 'and then this');
     ui.stdin.write('\r');
     await until('the sends', () => calls.length > 1);
     coordinator.publish({ phase: 'running' });
-    await delay(60);
+    await until('running', () => ui.text().startsWith('RUNNING'));
+    await settle();
 
     assert.deepEqual(calls, [
       ['send', 'say hello', { composer: false }],
@@ -270,7 +277,7 @@ for (const [name, update, focusTools] of [
     );
 
     try {
-      await delay(60);
+      await composerReady(ui);
 
       if (focusTools) {
         ui.stdin.write('\t');
@@ -280,15 +287,13 @@ for (const [name, update, focusTools] of [
       coordinator.publish(update as Partial<Snapshot>);
 
       if (update.phase === 'recovery') {
-        await delay(60);
+        await until('recovery', () => ui.text().startsWith('RECOVERY'));
         coordinator.publish({ phase: 'idle', recovery: undefined });
       }
 
       await until('the seeded composer', () =>
         ui.text().includes('┃ say hello'),
       );
-
-      await delay(60);
 
       assert.deepEqual(
         calls.filter(([call]) => call === 'send'),
@@ -312,9 +317,8 @@ test('an initial prompt that comes back to the composer goes ahead of a draft ty
   );
 
   try {
-    await delay(60);
-    ui.stdin.write('typed');
-    await until('the draft', () => ui.text().includes('┃ typed'));
+    await composerReady(ui);
+    await draft(ui, 'typed');
 
     coordinator.publish({
       phase: 'idle',
@@ -339,14 +343,10 @@ test('queued prompts left at idle or in an error come back ahead of the draft, a
     const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
     try {
-      await delay(60);
-      ui.stdin.write('newer');
-      await until('the draft', () => ui.text().includes('┃ newer'));
+      await composerReady(ui);
+      await draft(ui, 'newer');
 
-      if (covered) {
-        ui.stdin.write('\u0010');
-        await until('the picker', () => ui.text().includes('Commands'));
-      }
+      if (covered) await commands(ui);
 
       coordinator.publish({
         phase,
@@ -372,9 +372,8 @@ test('a reopened conversation puts its saved queue ahead of its saved draft, als
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
-    ui.stdin.write('\u0010');
-    await until('the picker', () => ui.text().includes('Commands'));
+    await composerReady(ui);
+    await commands(ui);
 
     coordinator.publish({
       phase: 'idle',
@@ -403,9 +402,12 @@ test('the composer takes typing while an open conversation connects, and none be
     const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
     try {
-      await delay(60);
+      await composerReady(ui);
       ui.stdin.write('hello');
-      await delay(60);
+
+      if (open) await until('hello', () => ui.text().includes('┃ hello'));
+      else await settle();
+
       assert.equal(ui.text().includes('┃ hello'), open);
     } finally {
       ui.unmount();

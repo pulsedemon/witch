@@ -1,13 +1,12 @@
 import assert from 'node:assert/strict';
 import { test, vi } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
 import { createElement, Profiler } from 'react';
 import { Lexer } from 'marked';
 import type { Coordinator } from '../../src/core/coordinator.js';
 import type { CoordinationSnapshot } from '../../src/core/coordination/coordination-state.js';
 import type { Memory } from '../../src/memory/memory.js';
 import { App } from '../../src/ui/App.js';
-import { fake, show, openCommand, ENTER } from '../fixtures/ui.js';
+import { fake, show, openCommand, settle, ENTER } from '../fixtures/ui.js';
 import { until } from '../fixtures/within.js';
 import { first as firstRow, wheelUp } from '../fixtures/ui-transcript.js';
 
@@ -222,11 +221,13 @@ test('page key releases do not scroll', async () => {
     await until('initial page', () => first() === 1);
     ui.stdin.write('\u001b[6;1:1~\u001b[6;1:3~');
     await until('page press', () => first() !== 1);
-    await delay(60);
+    await settle();
     assert.equal(first(), 17);
     ui.stdin.write('\u001b[1;1:3A');
-    await delay(60);
-    assert.equal(first(), 17);
+    ui.stdin.write('\u001b[A');
+    await until('one row up', () => first() === 16);
+    await settle();
+    assert.equal(first(), 16);
   } finally {
     ui.unmount();
   }

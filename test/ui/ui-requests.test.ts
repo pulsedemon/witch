@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { beforeEach, test, vi } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
 import { createElement } from 'react';
 import { App } from '../../src/ui/App.js';
 import type { UserRequest } from '../../src/agents/types.js';
@@ -11,6 +10,9 @@ import {
   DOWN,
   approval,
   openCommand,
+  composerReady,
+  settle,
+  requestReady,
 } from '../fixtures/ui.js';
 import { eventually, until } from '../fixtures/within.js';
 
@@ -22,11 +24,9 @@ beforeEach(() => {
   });
 });
 
-/** passes the 500 ms in which a new request ignores keys, then gives React the real time it takes to commit the change. */
-async function ready() {
-  await vi.advanceTimersByTimeAsync(500);
-  await delay(50);
-}
+/** a clock only the test advances, so a guard's deadline can't pass under load. a published snapshot renders after a 40 ms advance. */
+const frozenClock = () =>
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
 const fileApproval = (id: string, title: string): UserRequest => ({
   ...approval,
@@ -67,7 +67,7 @@ test('a short question keeps its selected option visible and submits that option
 
   try {
     await until('first visible option', () => ui.text().includes('› 1. first'));
-    await ready();
+    await requestReady();
     ui.stdin.write(DOWN);
 
     await until('second visible option', () =>
@@ -113,7 +113,7 @@ for (const height of [8, 12]) {
         ui.text().includes('What is your name?'),
       );
 
-      await ready();
+      await requestReady();
       // keys reaching the input before it commits as active are dropped, so probes confirm it first; deleting one per probe
       // sent clears every one it took, since deleting from an empty input does nothing
       let probes = 0;
@@ -175,7 +175,7 @@ test('a question preserves manual scrolling across resize and follows a changed 
 
   try {
     await until('question options', () => firstOption() === '1. option 1');
-    await ready();
+    await requestReady();
     ui.stdin.write('\u001b[6~');
     await until('next page', () => firstOption() === '29. option 29');
 
@@ -219,7 +219,7 @@ for (const [width, allow, decline] of [
 
     try {
       await until('allow selection', () => ui.text() === allow);
-      await ready();
+      await requestReady();
       ui.stdin.write(DOWN);
       await until('decline selection', () => ui.text() === decline);
       ui.stdin.write(ENTER);
@@ -267,8 +267,10 @@ test('approval diffs scroll and expand without responding', async () => {
     assert.match(ui.text(), /reason: review this change/);
     assert.match(ui.text(), /grant_root: \/work/);
     assert.match(ui.text(), /Allow once.*Decline.*Cancel turn/);
+    const frames = ui.frames().length;
     ui.resize(80);
-    await delay(60);
+    await until('the resized frame', () => ui.frames().length > frames);
+    await settle();
     assert.match(ui.text(), /45 \+proposal_45/);
     assert.deepEqual(calls, []);
     ui.stdin.write('\u001b[111;5u');
@@ -281,7 +283,7 @@ test('approval diffs scroll and expand without responding', async () => {
     );
 
     assert.doesNotMatch(ui.text(), /proposal_45/);
-    await ready();
+    await requestReady();
     ui.stdin.write(DOWN + ENTER);
     await until('decline', () => calls.length > 0);
 
@@ -294,6 +296,8 @@ test('approval diffs scroll and expand without responding', async () => {
 });
 
 test('file approval expansion resets for the next request', async () => {
+  frozenClock();
+
   const { app, coordinator, calls } = fake({
     phase: 'running',
     requests: [fileApproval('first', 'first')],
@@ -312,6 +316,7 @@ test('file approval expansion resets for the next request', async () => {
     ui.stdin.write('\u001b[6~'.repeat(3));
     await until('first final line', () => ui.text().includes('45 +first_45'));
     coordinator.publish({ requests: [fileApproval('second', 'second')] });
+    await vi.advanceTimersByTimeAsync(40);
 
     await until(
       'second preview',
@@ -321,7 +326,7 @@ test('file approval expansion resets for the next request', async () => {
     );
 
     ui.stdin.write('y');
-    await delay(60);
+    await settle();
     assert.deepEqual(calls, []);
     assert.doesNotMatch(ui.text(), /first_45|second_11|second_45/);
   } finally {
@@ -334,9 +339,9 @@ test('modified approval letters do not answer', async () => {
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await ready();
+    await requestReady();
     ui.stdin.write('\u001b[121;5u\u001b[110;3u\u001b[121;9u');
-    await delay(60);
+    await settle();
     assert.deepEqual(calls, []);
     ui.stdin.write('y');
     await until('plain approval', () => calls.length > 0);
@@ -357,7 +362,7 @@ for (const [name, keys, decision] of [
     const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
     try {
-      await ready();
+      await requestReady();
       ui.stdin.write(keys);
       await until('the response', () => calls.length > 0);
       assert.deepEqual(calls, [['respond', 'r1', { decision }]]);
@@ -386,7 +391,7 @@ test('two questions answered in one read each get their own option', async () =>
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await ready();
+    await requestReady();
     ui.stdin.write(`1${ENTER}${DOWN}${ENTER}`);
     await until('the response', () => calls.length > 0);
 
@@ -428,6 +433,8 @@ for (const [columns, body] of [
   });
 
 test('a new request ignores keys for its first 500 ms', async () => {
+  frozenClock();
+
   const { app, coordinator, calls } = fake({
     phase: 'running',
     requests: [approval],
@@ -437,13 +444,16 @@ test('a new request ignores keys for its first 500 ms', async () => {
 
   try {
     await until('the request', () => ui.text().includes('Approval required'));
-    // a key in the instant the request appears beats even a 0 ms guard
-    await delay(150);
     ui.stdin.write('y');
     ui.stdin.write('\u001b');
-    await delay(100);
+    await vi.advanceTimersByTimeAsync(499);
+    // a guard shorter than 500 ms would have lifted by this render
+    await settle();
+    ui.stdin.write('y');
+    await settle();
     assert.deepEqual(calls, []);
-    await delay(500);
+    await vi.advanceTimersByTimeAsync(1);
+    await settle();
     ui.stdin.write('y');
     await until('the accept', () => calls.length > 0);
 
@@ -451,10 +461,12 @@ test('a new request ignores keys for its first 500 ms', async () => {
       requests: [{ ...approval, id: 'r2', title: 'rm -rf dist' }],
     });
 
+    await vi.advanceTimersByTimeAsync(40);
     await until('the next request', () => ui.text().includes('rm -rf dist'));
-    await delay(150);
+    await vi.advanceTimersByTimeAsync(499);
+    await settle();
     ui.stdin.write('y');
-    await delay(100);
+    await settle();
     assert.deepEqual(calls, [['respond', 'r1', { decision: 'accept' }]]);
   } finally {
     ui.unmount();
@@ -479,9 +491,10 @@ test('a new request ignores keys for its first 500 ms', async () => {
 
   try {
     await until('the question', () => asked.text().includes('Pick?'));
-    await delay(150);
+    await vi.advanceTimersByTimeAsync(499);
+    await settle();
     asked.stdin.write(ENTER);
-    await delay(100);
+    await settle();
     assert.deepEqual(question.calls, []);
   } finally {
     asked.unmount();
@@ -509,7 +522,6 @@ test('a new request scrolls with PageDown before its other keys work', async () 
 
   try {
     await until('the request', () => ui.text().includes('Approval required'));
-    await delay(150);
     ui.stdin.write('\u001b[6~y');
 
     // one 30-row page down from the top, as in the page key test above
@@ -542,7 +554,7 @@ test('Escape declines a question and the turn continues', async () => {
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await ready();
+    await requestReady();
     ui.stdin.write('\u001b');
     await until('the decline', () => calls.length > 0);
     assert.deepEqual(calls, [['respond', 'q', { decision: 'decline' }]]);
@@ -620,7 +632,7 @@ test('a request preserves the page it covers and keeps arrows for selection', as
   };
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await openCommand(ui, '/help', '/new  New');
     ui.stdin.write(wheelDown.repeat(5));
     await until('scrolled help', () => !ui.text().includes('/new  New'));
@@ -641,7 +653,7 @@ test('a request preserves the page it covers and keeps arrows for selection', as
     await until('request', () => ui.text().includes('d1\n'));
     ui.stdin.write(wheelDown.repeat(5));
     await until('request scrolled', () => requestTop() === 'd3');
-    await ready();
+    await requestReady();
     ui.stdin.write(DOWN);
     await until('decline selected', () => ui.text().includes('› Decline'));
     assert.equal(requestTop(), 'd3');
