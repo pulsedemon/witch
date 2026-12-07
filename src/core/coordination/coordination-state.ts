@@ -138,7 +138,7 @@ export const coordinationActionSchema = z.discriminatedUnion('kind', [
     kind: z.literal('ownership'),
     repository: z
       .string()
-      .regex(/^[\w.-]+\/[\w.-]+$/, 'Use --ownership <owner>/<repo>.'),
+      .regex(/^[\w-]+\/(?!\.\.?$)[\w.-]+$/, 'Use --ownership <owner>/<repo>.'),
   }),
 ]);
 

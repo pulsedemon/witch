@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { parseCommand, writeControl } from '../../../src/cli/cli-control.js';
 import type { ReadOwnership } from '../../../src/core/coordination/github-ownership.js';
-import { callControl } from '../../../src/persistence/control.js';
+import { callControl, NotHandled } from '../../../src/persistence/control.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { unitCoordinationFixture } from '../../fixtures/coordination.js';
+import { within } from '../../fixtures/within.js';
 
 const prefix = [
   '--control-dir',
@@ -23,7 +25,15 @@ test('--ownership takes an owner and repository', () => {
     { kind: 'ownership', repository: 'acme/widget' },
   );
 
-  for (const repository of ['widget', 'acme/widget/extra', 'acme/', ''])
+  for (const repository of [
+    'widget',
+    'acme/widget/extra',
+    'acme/',
+    '',
+    '../widget',
+    'acme/..',
+    'acme/.',
+  ])
     assert.throws(
       () => parseCommand([...prefix, '--ownership', repository]),
       /Use --ownership <owner>\/<repo>\./,
@@ -88,6 +98,60 @@ test("the host reads the repository in the session's checkout before the request
     ['acme/widget', join(root, 'A'), deadline - 2000],
     ['acme/other', join(root, 'A'), deadline - 2000],
   ]);
+});
+
+test('a version 2 --ownership is answered while a claim holds the task mailbox', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const gate = Promise.withResolvers<void>();
+  const assigning = Promise.withResolvers<void>();
+  cleanup(() => gate.resolve());
+
+  const f = await unitCoordinationFixture(
+    cleanup,
+    async () => {
+      assigning.resolve();
+      await gate.promise;
+
+      return { assigned: [] };
+    },
+    { ownership: async () => ({ standing: 'owned' }) },
+  );
+
+  const a = await f.start();
+  const claim = a.claim('task:held');
+  await within(assigning.promise, 10_000, 'the claim reaching assignment');
+  const deadline = Date.now() + 5000;
+
+  const result = await callControl(
+    await a.binding(),
+    { kind: 'ownership', repository: 'acme/widget' },
+    deadline,
+    undefined,
+    true,
+  );
+
+  assert.ok(Date.now() < deadline);
+  assert.equal(result.kind === 'ownership' && result.standing, 'owned');
+  gate.resolve();
+  assert.equal((await claim).kind, 'claimed');
+});
+
+test('a version 2 --ownership admitted after its deadline is not handled', async (t) => {
+  const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
+  const a = await f.start();
+  const bound = await a.binding();
+
+  await assert.rejects(
+    a.coordination['handle']({
+      version: 2,
+      id: randomUUID(),
+      conversation: bound.conversation,
+      activation: bound.activation,
+      deadline: Date.now() - 1,
+      action: { kind: 'ownership', repository: 'acme/widget' },
+    }),
+    NotHandled,
+  );
 });
 
 test('the text output is the standing line, then the reason when there is one', () => {
