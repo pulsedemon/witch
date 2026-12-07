@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { AgentSession } from '../../src/agents/types.js';
 import { Coordinator } from '../../src/core/coordinator.js';
@@ -239,6 +240,24 @@ export async function stranded(
   await memory.commit(`chore(memory): save notes\n\nconversation: ${id}`);
 
   return { id, files: created, memory };
+}
+
+/** whether no operation, run save or prompt delivery is in flight, before and after an event-loop turn, so every decision an earlier event or a settled promise's continuation started has been made. */
+export async function quiescent(coordinator: Coordinator): Promise<boolean> {
+  const internals = coordinator as unknown as {
+    task?: Promise<unknown>;
+    runSave?: object;
+    delivery: { drained?: Promise<void> };
+  };
+
+  const idle = () =>
+    !internals.task && !internals.runSave && !internals.delivery.drained;
+
+  if (!idle()) return false;
+
+  await setImmediate();
+
+  return idle();
 }
 
 export const notices = (coordinator: Coordinator) =>

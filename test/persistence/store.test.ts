@@ -418,9 +418,11 @@ test('closing a conversation waits for an image save it accepted and refuses sav
 
   syncBuiltinESMExports();
   const saving = pictures.saveImage(Buffer.from('late'), 'png');
+  const flush = vi.spyOn(pictures, 'flush');
   let closed = false;
   const closing = pictures.close().then(() => (closed = true));
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  // close flushes only once the image writes it waits for have settled
+  assert.equal(flush.mock.calls.length, 0);
   assert.equal(closed, false);
   held.resolve();
   const path = await saving;

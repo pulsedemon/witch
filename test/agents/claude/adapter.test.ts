@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { access, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import { test } from 'vitest';
 import { AbortError } from '@anthropic-ai/claude-agent-sdk';
 import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
@@ -951,7 +952,7 @@ test('a CLI that exits mid-turn ends the turn only once its stderr is complete, 
 
     while (!session.closed) {
       assert.ok(Date.now() < deadline, 'the session never closed');
-      await new Promise((resolve) => setImmediate(resolve));
+      await setImmediate();
     }
 
     assert.equal(finished, false);
@@ -1410,7 +1411,8 @@ test('a process report that rejects fails the connect without an unhandled rejec
       /no process record/,
     );
 
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    // node reports a rejection left unhandled once the microtasks after it have run
+    await setImmediate();
     assert.deepEqual(unhandled, []);
   } finally {
     process.off('unhandledRejection', record);
