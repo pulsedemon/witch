@@ -1,10 +1,18 @@
 import assert from 'node:assert/strict';
 import { createElement } from 'react';
-import { setTimeout as delay } from 'node:timers/promises';
 import { test, vi } from 'vitest';
 import type { DisplayItem } from '../../src/core/state.js';
 import { App } from '../../src/ui/App.js';
-import { fake, left, show, DOWN, ENTER, UP } from '../fixtures/ui.js';
+import {
+  composerReady,
+  fake,
+  left,
+  settle,
+  show,
+  DOWN,
+  ENTER,
+  UP,
+} from '../fixtures/ui.js';
 import { until } from '../fixtures/within.js';
 import { CMD_C } from '../fixtures/ui-transcript.js';
 
@@ -51,7 +59,7 @@ test('the selected tool stays selected when a tool is added above it', async () 
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     ui.stdin.write(`\t${DOWN}${DOWN}`);
 
     await until('gamma selected', () =>
@@ -89,7 +97,12 @@ test('Tab and Enter toggle a tool group, and its members are selectable once ope
     );
 
     ui.stdin.write(UP);
-    await delay(30);
+
+    await until(
+      'alpha deselected',
+      () => !row(ui, 'alpha tool').includes('\u001b[7m'),
+    );
+
     ui.stdin.write(ENTER);
     await until('the closed group', () => ui.text().includes('+ ✓ 2 tools'));
     assert.ok(!ui.text().split('TOOLS')[0]!.includes('alpha tool'));
@@ -106,13 +119,17 @@ test('a group open through a member collapses on one Enter', async () => {
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     ui.stdin.write(`\t${ENTER}`);
     await until('alpha open', () => ui.text().includes('alpha output'));
     coordinator.publish({ items: [agentTool('alpha'), agentTool('beta')] });
     await until('the group, open', () => ui.text().includes('− ✓ 2 tools'));
     ui.stdin.write(UP);
-    await delay(30);
+
+    await until('the group selected', () =>
+      row(ui, '2 tools').includes('\u001b[7m'),
+    );
+
     ui.stdin.write(ENTER);
     await until('the closed group', () => ui.text().includes('+ ✓ 2 tools'));
     assert.ok(!ui.text().includes('alpha output'));
@@ -135,7 +152,7 @@ test('reading earlier output keeps its position when a running tool joins a grou
   const top = () => ui.text().split('\n')[1]!.trim();
 
   try {
-    await delay(60);
+    await composerReady(ui);
     ui.stdin.write(`\t${DOWN}`);
     await until('beta at the top', () => top().endsWith('beta tool'));
     ui.stdin.write('\u001b');
@@ -170,7 +187,7 @@ test('a selected tool that joins a group leaves the group selected', async () =>
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     ui.stdin.write(`\t${DOWN}${DOWN}`);
 
     await until('beta selected', () =>
@@ -251,7 +268,7 @@ test("clicking a tool's marker toggles it and a click on its title text does not
   try {
     await until('the tool', () => ui.text().includes('+ ✓ alpha tool'));
     click(8);
-    await delay(60);
+    await settle();
     assert.ok(!ui.text().includes('alpha output'));
     click(1);
     await until('the open tool', () => ui.text().includes('alpha output'));
@@ -314,13 +331,13 @@ test('Tab keeps a tool on the last transcript row in view once the hints take a 
     // a read-earlier view keeps its top, so the tool sits on its last row
     for (let step = 0; step < 40 && !marker.test(ui.text()); step++) {
       ui.stdin.write(wheelDown);
-      await delay(20);
+      await settle();
     }
 
     assert.match(ui.text(), marker);
     ui.stdin.write(TAB);
     await until('the tool hints', () => ui.text().includes('ESC LEAVE TOOLS'));
-    await delay(60);
+    await settle();
     assert.match(ui.text(), marker);
   } finally {
     ui.unmount();

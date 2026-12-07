@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
-import { test } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
+import { test, vi } from 'vitest';
 import { createElement } from 'react';
 import { applyDisplayUpdate } from '../../src/core/state.js';
 import { App } from '../../src/ui/App.js';
@@ -11,9 +10,12 @@ import {
   ENTER,
   TAB,
   approval,
+  composerReady,
+  draft,
   drag,
   fake,
   openCommand,
+  settle,
   show,
   tools,
 } from '../fixtures/ui.js';
@@ -57,9 +59,8 @@ test('Tab, Down and Enter in one read expand a tool instead of submitting the dr
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
-    ui.stdin.write('hello');
-    await delay(30);
+    await composerReady(ui);
+    await draft(ui, 'hello');
     ui.stdin.write(`\t${DOWN}${ENTER}`);
 
     await until('the expanded tool', () =>
@@ -98,7 +99,7 @@ test('a manually expanded tool stays open when its project diff arrives', async 
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     ui.stdin.write(`\t${ENTER}`);
 
     await until('the opened input', () =>
@@ -135,9 +136,9 @@ test('a manual collapse survives a project diff and batched toggles use the prev
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     ui.stdin.write(`\t${ENTER}${ENTER}`);
-    await delay(60);
+    await until('tool focus', () => ui.text().includes('ESC LEAVE TOOLS'));
     coordinator.publish({ items: [completedEdit] });
 
     await until('the completed tool', () =>
@@ -159,8 +160,7 @@ test('a manual collapse survives a project diff and batched toggles use the prev
   );
 
   try {
-    await delay(60);
-    assert.match(opened.text(), /2 \+B/);
+    await until('the automatic diff', () => /2 \+B/.test(opened.text()));
     opened.stdin.write(`\t${ENTER}`);
 
     await until('the collapsed automatic tool', () =>
@@ -178,11 +178,15 @@ test('a conversation switch resets the tool selection within the next read', asy
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     ui.stdin.write(`\t${DOWN}`);
-    await delay(30);
+    await until('tool focus', () => ui.text().includes('ESC LEAVE TOOLS'));
     ui.stdin.write('\u001b');
-    await delay(30);
+
+    await until(
+      'tools unfocused',
+      () => !ui.text().includes('ESC LEAVE TOOLS'),
+    );
 
     coordinator.publish({
       conversation: { ...coordinator.snapshot.conversation!, id: 'c2' },
@@ -217,7 +221,7 @@ test('two page keys in one read scroll two pages, PageDown back to the bottom fo
       .map((row) => row.trim());
 
   try {
-    await delay(60);
+    await composerReady(ui);
     ui.stdin.write('\u001b[5~\u001b[5~');
     // 302 lines in a 29-row transcript start at row 273; two pages up is 215
     await until('two pages up', () => rows()[1] === 'row 215');
@@ -229,6 +233,9 @@ test('two page keys in one read scroll two pages, PageDown back to the bottom fo
       () => !ui.text().includes('READING EARLIER OUTPUT'),
     );
 
+    // the request's key guard and App's snapshot batching both run on setTimeout
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
     coordinator.publish({
       phase: 'running',
       requests: [
@@ -239,7 +246,13 @@ test('two page keys in one read scroll two pages, PageDown back to the bottom fo
       ],
     });
 
-    await delay(600);
+    vi.advanceTimersByTime(40);
+    await until('the request', () => ui.text().includes('Approval required'));
+    vi.advanceTimersByTime(500);
+    vi.useRealTimers();
+    // lifting the guard changes no frame; the page keys attach in the effect after the render
+    await settle();
+    await settle();
     ui.stdin.write('\u001b[6~\u001b[6~');
 
     // the detail starts on line 4, and two 30-row pages down show line 61
@@ -374,7 +387,7 @@ test('the wheel scrolls a page and a request by rows', async () => {
   );
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await openCommand(ui, '/help', '/new  New');
     // the COMMANDS heading sits above /new
     ui.stdin.write(wheelDown.repeat(3));
@@ -421,7 +434,7 @@ test('a click and a wheel step between keys leave the draft as typed', async () 
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     ui.stdin.write(`xq\u001b[<0;3;4M\u001b[<0;3;4m${wheelUp}zw`);
     await until('the draft', () => ui.text().includes('xqzw'));
   } finally {
@@ -437,15 +450,14 @@ test('a typed cross-runtime /model returns to live output', async () => {
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     ui.stdin.write('\u001b[5~');
 
     await until('earlier output', () =>
       ui.text().includes('READING EARLIER OUTPUT'),
     );
 
-    ui.stdin.write('/model b:m');
-    await delay(30);
+    await draft(ui, '/model b:m');
     ui.stdin.write(ENTER);
     await until('the switch', () => calls.length > 0);
     await until('live output', () => !ui.text().includes('READING EARLIER'));
@@ -467,11 +479,12 @@ test('Down with tools focused and no tools keeps the reading position, and End r
   const top = () => ui.text().split('\n')[1]?.trim();
 
   try {
-    await delay(60);
+    await composerReady(ui);
     ui.stdin.write('\u001b[5~');
     await until('a page up', () => top() === 'row 244');
     ui.stdin.write(`\t${DOWN}`);
-    await delay(60);
+    await until('tool focus', () => ui.text().includes('ESC LEAVE TOOLS'));
+    await settle();
     assert.equal(top(), 'row 244');
     ui.stdin.write('\u001b[F');
     // the tools hint takes a transcript row
@@ -486,7 +499,7 @@ test('Escape while tools are focused during a turn leaves focus without interrup
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     ui.stdin.write('\t');
     await until('tool focus', () => ui.text().includes('ESC LEAVE TOOLS'));
     ui.stdin.write('\u001b');
@@ -594,6 +607,13 @@ test('Ctrl+O expands only the selected tool without editing the draft', async ()
   }
 });
 
+/** the width of the composer's top border, which fills the frame. */
+const borderWidth = (ui: { text(): string }) =>
+  ui
+    .text()
+    .split('\n')
+    .find((line) => line.includes('┏'))?.length;
+
 test('batched tool appends preserve selection and a reading position through row views', async ({
   signal,
 }) => {
@@ -674,7 +694,11 @@ test('batched tool appends preserve selection and a reading position through row
 
     const first = ui.text().split('\n')[1];
     append('newest row\n');
-    await delay(100);
+
+    await eventually(signal, 'the new output notice', () =>
+      ui.text().includes('↓ New messages'),
+    );
+
     assert.equal(ui.text().split('\n')[1], first);
     ui.stdin.write('\u001b[6~'.repeat(20));
 
@@ -685,8 +709,9 @@ test('batched tool appends preserve selection and a reading position through row
     );
 
     assert.ok(ui.text().includes('newest row'));
+    const wide = borderWidth(ui);
     ui.resize(70);
-    await delay(100);
+    await until('the narrower frame', () => borderWidth(ui) !== wide);
     assert.ok(ui.text().includes('newest row'));
     await selectReply();
 
@@ -703,7 +728,7 @@ test('batched tool appends preserve selection and a reading position through row
     );
 
     ui.stdin.write(CMD_C);
-    await delay(60);
+    await draft(ui, 'z');
     assert.deepEqual(copied, ['selected']);
   } finally {
     ui.unmount();
@@ -792,7 +817,11 @@ test('batched assistant Markdown preserves typing, selection and reading positio
 
     const first = ui.text().split('\n')[1];
     append('Newest [source](src/newest.ts:9).\n\n');
-    await delay(100);
+
+    await until('the new output notice', () =>
+      ui.text().includes('↓ New messages'),
+    );
+
     assert.equal(ui.text().split('\n')[1], first);
     ui.stdin.write('\u001b[6~'.repeat(20));
 
@@ -806,18 +835,19 @@ test('batched assistant Markdown preserves typing, selection and reading positio
     assert.ok(ui.frame().includes('vscode://file/work/src/newest.ts:9'));
     assert.ok(ui.frame().includes('\u001b[4m'));
     assert.ok(ui.text().includes('following notice'));
+    const wide = borderWidth(ui);
     ui.resize(70);
-    await delay(100);
+    await until('the narrower frame', () => borderWidth(ui) !== wide);
     assert.ok(ui.text().includes('Newest source'));
     assert.ok(ui.frame().includes('vscode://file/work/src/newest.ts:9'));
     ui.stdin.write(CMD_C);
-    await delay(60);
-    assert.deepEqual(copied, ['selected']);
     ui.stdin.write(ENTER);
 
     await until('the preserved draft is sent', () =>
       calls.some((call) => call[0] === 'send'),
     );
+
+    assert.deepEqual(copied, ['selected']);
 
     assert.deepEqual(
       calls.find((call) => call[0] === 'send'),
