@@ -393,3 +393,30 @@ test.runIf(process.platform === 'linux')(
     );
   },
 );
+
+test.runIf(process.platform === 'linux')(
+  'the table lists a process whose name is empty',
+  async (t) => {
+    // PR_SET_NAME with an empty name, after which the child says it is ready
+    const child = spawn(
+      'python3',
+      [
+        '-c',
+        'import ctypes, sys, time; ctypes.CDLL(None).prctl(15, b"", 0, 0, 0); print(flush=True); time.sleep(30)',
+      ],
+      { stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+
+    t.onTestFinished(() => {
+      child.kill('SIGKILL');
+    });
+
+    await once(child.stdout!, 'data');
+
+    const row = (await processTable()).find(
+      (candidate) => candidate.pid === child.pid,
+    );
+
+    assert.equal(row?.name, '');
+  },
+);

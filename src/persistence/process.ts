@@ -224,7 +224,7 @@ export async function processTable(
     await ps('pid=,ppid=,pgid=,uid=,stat=,lstart=,ucomm=', undefined, options)
   ).map((line) => {
     const match =
-      /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\w+ \w+ +\d+ [\d:]+ \d+)\s+(.+?)\s*$/.exec(
+      /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\w+ \w+ +\d+ [\d:]+ \d+)\s*(.*?)\s*$/.exec(
         line,
       );
 
