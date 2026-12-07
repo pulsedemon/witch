@@ -1,9 +1,10 @@
 import { z } from 'zod';
-import { errorMessage } from '../../errors.js';
+import { failureText } from '../../errors.js';
 import { githubLogin, githubRequest } from './github-request.js';
 
 export const ownershipSchema = z.object({
   standing: z.enum(['owned', 'member', 'outside', 'unconfirmed']),
+  private: z.boolean().optional(),
   reason: z.string().optional(),
 });
 
@@ -18,9 +19,10 @@ export type ReadOwnership = (
 const repositorySchema = z.object({
   fork: z.boolean(),
   owner: z.string().min(1),
+  private: z.boolean(),
 });
 
-/** whether the signed-in GitHub user owns `repository` or belongs to its organization; a failed or late read is `unconfirmed`. */
+/** whether the signed-in GitHub user owns `repository` or belongs to its organization, and for those whether it is private; a failed or late read is `unconfirmed`. */
 export const readGitHubOwnership: ReadOwnership = async (
   repository,
   cwd,
@@ -33,22 +35,24 @@ export const readGitHubOwnership: ReadOwnership = async (
   );
 
   try {
-    const { fork, owner } = repositorySchema.parse(
+    const found = repositorySchema.parse(
       JSON.parse(
         await request(
           `repos/${repository}`,
           '--jq',
-          '{fork: .fork, owner: .owner.login}',
+          '{fork: .fork, owner: .owner.login, private: .private}',
         ),
       ),
     );
 
     // a fork's bugs belong upstream
-    if (fork) return { standing: 'outside' };
+    if (found.fork) return { standing: 'outside' };
 
-    const same = (login: string) => login.toLowerCase() === owner.toLowerCase();
+    const same = (login: string) =>
+      login.toLowerCase() === found.owner.toLowerCase();
 
-    if (same(await githubLogin(request))) return { standing: 'owned' };
+    if (same(await githubLogin(request)))
+      return { standing: 'owned', private: found.private };
 
     const organizations = await request(
       'user/memberships/orgs?state=active',
@@ -57,10 +61,10 @@ export const readGitHubOwnership: ReadOwnership = async (
       '.[].organization.login',
     );
 
-    return {
-      standing: organizations.split('\n').some(same) ? 'member' : 'outside',
-    };
+    return organizations.split('\n').some(same)
+      ? { standing: 'member', private: found.private }
+      : { standing: 'outside' };
   } catch (error) {
-    return { standing: 'unconfirmed', reason: errorMessage(error) };
+    return { standing: 'unconfirmed', reason: failureText(error) };
   }
 };

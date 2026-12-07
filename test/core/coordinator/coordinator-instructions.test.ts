@@ -523,7 +523,7 @@ test('the fixed instructions file a bug in a repository the user owns or belongs
 
     assert.match(
       rule,
-      /When that repository is public, keep the task project's name, paths, code, data and credentials out of the issue\./,
+      /Unless --ownership reports it private, keep the task project's name, paths, code, data and credentials out of the issue\./,
     );
 
     assert.match(

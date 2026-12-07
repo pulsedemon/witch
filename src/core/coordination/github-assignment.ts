@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { errorMessage } from '../../errors.js';
+import { errorMessage, failureText } from '../../errors.js';
 import { githubReference } from './coordination-state.js';
 import { githubLogin, githubRequest } from './github-request.js';
 import type { TaskClaim } from './coordination-state.js';
@@ -36,7 +36,7 @@ export async function assignGitHubTask(
   try {
     login = await githubLogin(request);
   } catch (error) {
-    return { assigned: [], failure: errorMessage(error) };
+    return { assigned: [], failure: failureText(error) };
   }
 
   const assigned: string[] = [];
@@ -70,7 +70,7 @@ export async function assignGitHubTask(
 
       assigned.push(reference);
     } catch (error) {
-      failures.push(`${endpoint}: ${errorMessage(error)}`);
+      failures.push(`${endpoint}: ${failureText(error)}`);
     }
   }
 

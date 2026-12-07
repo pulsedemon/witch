@@ -1,4 +1,4 @@
-import type { ZodError } from 'zod';
+import { ZodError } from 'zod';
 
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -11,6 +11,10 @@ export function issuesText(error: ZodError): string {
       path.length ? `${path.join('.')}: ${message}` : message,
     )
     .join('; ');
+}
+
+export function failureText(error: unknown): string {
+  return error instanceof ZodError ? issuesText(error) : errorMessage(error);
 }
 
 /** the message `work` fails with, or undefined once it succeeds. */

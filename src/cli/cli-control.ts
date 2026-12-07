@@ -562,6 +562,9 @@ function describe(outcome: ControlOutcome): string {
     case 'ownership':
       return [
         `Ownership: ${outcome.repository} ${outcome.standing}`,
+        ...(outcome.private === undefined
+          ? []
+          : [`Visibility: ${outcome.private ? 'private' : 'public'}`]),
         ...(outcome.reason ? [`Reason: ${oneLine(outcome.reason)}`] : []),
       ].join('\n');
 

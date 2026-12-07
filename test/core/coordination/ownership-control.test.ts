@@ -154,14 +154,19 @@ test('a version 2 --ownership admitted after its deadline is not handled', async
   );
 });
 
-test('the text output is the standing line, then the reason when there is one', () => {
+test('the text output is the standing line, then the visibility or the reason when there is one', () => {
   const write = vi
     .spyOn(process.stdout, 'write')
     .mockImplementation(() => true);
 
   assert.equal(
     writeControl(
-      { kind: 'ownership', repository: 'acme/widget', standing: 'owned' },
+      {
+        kind: 'ownership',
+        repository: 'acme/widget',
+        standing: 'member',
+        private: true,
+      },
       false,
     ),
     0,
@@ -183,7 +188,7 @@ test('the text output is the standing line, then the reason when there is one', 
   assert.deepEqual(
     write.mock.calls.map(([text]) => text),
     [
-      'Ownership: acme/widget owned\n',
+      'Ownership: acme/widget member\nVisibility: private\n',
       'Ownership: acme/widget unconfirmed\nReason: gh is unavailable\n',
     ],
   );

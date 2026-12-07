@@ -27,8 +27,8 @@ function gh(replies: Record<string, string | Error>) {
 const read = (repository: string, deadline = Date.now() + 5000) =>
   readGitHubOwnership(repository, process.cwd(), deadline);
 
-const repository = (owner: string, fork = false) =>
-  JSON.stringify({ fork, owner });
+const repository = (owner: string, fork = false, hidden = false) =>
+  JSON.stringify({ fork, owner, private: hidden });
 
 test('an owner equal to the login in another case is owned, and the memberships are never read', async () => {
   const calls = gh({
@@ -36,7 +36,10 @@ test('an owner equal to the login in another case is owned, and the memberships 
     user: 'acme\n',
   });
 
-  assert.deepEqual(await read('acme/widget'), { standing: 'owned' });
+  assert.deepEqual(await read('acme/widget'), {
+    standing: 'owned',
+    private: false,
+  });
 
   assert.deepEqual(
     calls.map((args) => args[3]),
@@ -46,12 +49,15 @@ test('an owner equal to the login in another case is owned, and the memberships 
 
 test('an organization in the active memberships is a member whatever the role, and the read asks for no role', async () => {
   const calls = gh({
-    'repos/acme-org/widget': repository('acme-org'),
+    'repos/acme-org/widget': repository('acme-org', false, true),
     user: 'task-user\n',
     [memberships]: 'other\nAcme-Org\n',
   });
 
-  assert.deepEqual(await read('acme-org/widget'), { standing: 'member' });
+  assert.deepEqual(await read('acme-org/widget'), {
+    standing: 'member',
+    private: true,
+  });
 
   assert.deepEqual(calls.at(-1), [
     'api',
@@ -92,6 +98,15 @@ test('an expired deadline starts no command and is unconfirmed without naming as
   assert.ok(result.reason);
   assert.doesNotMatch(result.reason, /assign/i);
   assert.deepEqual(calls, []);
+});
+
+test('a repository response missing a field is unconfirmed with a readable reason', async () => {
+  gh({ 'repos/acme/widget': JSON.stringify({ fork: false, owner: 'acme' }) });
+
+  assert.deepEqual(await read('acme/widget'), {
+    standing: 'unconfirmed',
+    reason: 'private: Invalid input: expected boolean, received undefined',
+  });
 });
 
 test('a failed membership read is unconfirmed with its reason, not outside or owned', async () => {
