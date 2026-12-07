@@ -9,6 +9,7 @@ import {
   checkDeadline,
   DeadlineExpired,
   probeFailure,
+  serializedReadBudget,
   transactionBudget,
 } from '../../persistence/coordination.js';
 import type { Ledger, Verify } from '../../persistence/coordination.js';
@@ -38,7 +39,7 @@ import {
 } from './coordination-policy.js';
 import {
   configStamp,
-  directoryProject,
+  conversationsIn,
   discover,
   projectDiscovery,
 } from './discovery.js';
@@ -320,23 +321,15 @@ export class SessionCoordination {
       {
         closed: () => this.closed,
         serialize: (work) => this.serialize(work),
-        recipients: async (project, source) => {
+        recipients: async (project, source, deadline) => {
           const active = this.active;
 
           if (active?.conversation.id === source)
-            await this.refreshProject(active);
+            await this.refreshProject(active, deadline);
 
-          const discovery = await this.discover(++this.revision);
+          const discovery = await this.discover(++this.revision, deadline);
 
-          const recipients = await Promise.all(
-            discovery.records.map(async (record) =>
-              (await directoryProject(this.memory, record.cwd)) === project
-                ? record.id
-                : undefined,
-            ),
-          );
-
-          return recipients.filter((id) => id !== undefined);
+          return conversationsIn(this.memory, discovery, project, deadline);
         },
         refresh: () => this.refreshEvents(),
       },
@@ -826,7 +819,7 @@ export class SessionCoordination {
       await this.serialize(async () => {
         // a turn's own read stands in for another while it matches and no read failed
         if (project !== active.project || this.failures.has('project'))
-          await this.refreshProject(active);
+          await this.refreshProject(active, Date.now() + serializedReadBudget);
 
         const state: RequestState = {};
         await this.retireProject(active, state);

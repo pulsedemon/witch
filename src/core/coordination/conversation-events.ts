@@ -1,3 +1,8 @@
+import { aborted } from '../../errors.js';
+import {
+  DeadlineExpired,
+  serializedReadBudget,
+} from '../../persistence/coordination.js';
 import type { CoordinationStore } from '../../persistence/coordination.js';
 import type { TaskClaim } from './coordination-state.js';
 import type { SessionCoordination } from './coordination.js';
@@ -36,8 +41,12 @@ interface MergePublication {
 
   serialize(work: () => Promise<void>): Promise<void>;
 
-  /** the open conversations in `project`, read after `source` rereads its own project. */
-  recipients(project: string, source: string): Promise<string[]>;
+  /** the open conversations in `project`, read after `source` rereads its own project, within `deadline`. */
+  recipients(
+    project: string,
+    source: string,
+    deadline: number,
+  ): Promise<string[]>;
 
   refresh(): Promise<void>;
 }
@@ -47,6 +56,13 @@ interface MergeObservation {
   source: string;
   pullRequest: PullRequest;
   recipients?: string[];
+}
+
+/** only the step's deadline cuts its reads off, as an AbortError or as AbortSignal.timeout's TimeoutError. */
+function cutOff(error: unknown): boolean {
+  return (
+    aborted(error) || (error instanceof Error && error.name === 'TimeoutError')
+  );
 }
 
 function same(a: EventScope | undefined, b: EventScope | undefined): boolean {
@@ -105,13 +121,21 @@ export class ConversationEvents {
 
     this.publishing ??= this.publication
       .serialize(async () => {
+        // one deadline for the step's recipient lookups; merges it leaves pending retry on the next tick
+        const deadline = Date.now() + serializedReadBudget;
+
         for (const [id, observation] of this.pendingMerges) {
           const { project, source, pullRequest } = observation;
 
-          observation.recipients ??= await this.publication.recipients(
-            project,
-            source,
-          );
+          observation.recipients ??= await this.publication
+            .recipients(project, source, deadline)
+            .catch((error: unknown) => {
+              throw cutOff(error)
+                ? new DeadlineExpired(
+                    'Coordination request expired: a merge recipient lookup ran past its deadline.',
+                  )
+                : error;
+            });
 
           await this.registry.recordMerge(
             project,

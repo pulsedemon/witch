@@ -31,7 +31,7 @@ interface Sources {
 }
 
 /** the project `directory` belongs to, or undefined when the directory is gone. */
-export async function directoryProject(
+async function directoryProject(
   memory: Memory,
   directory: string,
   signal?: AbortSignal,
@@ -45,6 +45,24 @@ export async function directoryProject(
 
     return undefined;
   }
+}
+
+/** the ids of the discovered conversations whose directory is in `project`. */
+export async function conversationsIn(
+  memory: Memory,
+  { records }: Discovery,
+  project: string,
+  deadline: number,
+): Promise<string[]> {
+  const signal = AbortSignal.timeout(checkDeadline(deadline));
+
+  const projects = await Promise.all(
+    records.map((record) => directoryProject(memory, record.cwd, signal)),
+  );
+
+  return records.flatMap((record, index) =>
+    projects[index] === project ? [record.id] : [],
+  );
 }
 
 /** `held` is the caller's own publishing activation, whose lock it already holds. */

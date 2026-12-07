@@ -14,7 +14,10 @@ import type {
   TaskClaim,
 } from '../../../src/core/coordination/coordination-state.js';
 import { Memory } from '../../../src/memory/memory.js';
-import { CoordinationStore } from '../../../src/persistence/coordination.js';
+import {
+  CoordinationStore,
+  serializedReadBudget,
+} from '../../../src/persistence/coordination.js';
 import { tryOpenLocked } from '../../../src/persistence/lock.js';
 import { identifyProcess, ps } from '../../../src/persistence/process.js';
 import { StateStore } from '../../../src/persistence/store.js';
@@ -28,7 +31,14 @@ import {
 } from '../../fixtures/coordination.js';
 import { record } from '../../fixtures/store.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { within } from '../../fixtures/within.js';
+import { until, within } from '../../fixtures/within.js';
+import type { PullRequest } from '../../../src/core/repository/pull-requests.js';
+
+// a short budget, so a stalled serialized read gives up without the test waiting 10 s
+vi.mock('../../../src/persistence/coordination.js', async (original) => ({
+  ...(await original()),
+  serializedReadBudget: 1500,
+}));
 
 const identity = (await identifyProcess(process.pid))!;
 const input = { reference: 'task:chosen', summary: 'Chosen task' };
@@ -365,6 +375,141 @@ test('a request cancels a stalled earlier project read and keeps the next projec
   assert.equal(later.claim.owner.project, project);
   assert.equal(f.coordination['active']!.project, project);
   assert.deepEqual(await f.registry.claims(), [later.claim]);
+});
+
+const merged: PullRequest = {
+  number: 17,
+  url: 'https://github.com/example/project/pull/17',
+  state: 'MERGED',
+  branch: 'feat/merge',
+  base: 'main',
+  commit: 'head-1',
+};
+
+// a merge from this conversation rereads its project first; one from another conversation starts with discovery, then the recipients' reads
+for (const stall of [
+  { read: 'source project read', file: 'git', own: true },
+  { read: 'discovery probe', file: '/usr/bin/perl', own: false },
+  { read: 'recipient project read', file: 'git', own: false },
+] as const)
+  test(`a merge publication whose ${stall.read} stalls lets a queued claim through and publishes on a later attempt`, async (t) => {
+    const cleanup = orderedCleanup(t.onTestFinished);
+    const f = await session(cleanup);
+    const source = stall.own ? f.conversation.id : 'merge-source';
+    const paused = pauseProbe((child) => child.spawnfile === stall.file);
+    f.coordination.events.observeMerge(f.project, source, merged);
+    let claimed: ReturnType<typeof f.claim> | undefined;
+
+    try {
+      const child = await within(paused.started, 2000, `${stall.read} started`);
+      claimed = f.claim(Date.now() + 4 * serializedReadBudget);
+
+      const outcome = await within(
+        claimed,
+        3 * serializedReadBudget,
+        'claim handled',
+      );
+
+      assert.equal(outcome.kind, 'claimed');
+      assert.equal(child.signalCode, 'SIGKILL');
+      assert.equal(paused.ended, true);
+    } finally {
+      await paused.close();
+      await claimed?.catch(() => {});
+    }
+
+    // a lookup cut off at its deadline is retried, so it isn't shown as coordination failing
+    assert.equal(
+      f.coordination['failures'].get('merge-publish')?.expired,
+      true,
+    );
+
+    assert.deepEqual(
+      await f.registry.mergeEvents(f.project, f.conversation.id),
+      [],
+    );
+
+    await until('the merge is published', async () => {
+      await f.coordination.events.publishMerges();
+
+      return (
+        (await f.registry.mergeEvents(f.project, f.conversation.id)).length ===
+        1
+      );
+    });
+  });
+
+// a lookup that fails on its own shows; a read cut off between git commands throws AbortSignal.timeout's TimeoutError, which counts as expired
+for (const lookup of [
+  {
+    failure: new Error('fatal: not a git repository'),
+    outcome: 'shows the failure',
+    expired: false,
+  },
+  {
+    failure: new DOMException('The operation timed out.', 'TimeoutError'),
+    outcome: 'counts as expired',
+    expired: true,
+  },
+])
+  test(`a merge publication whose recipient lookup rejects with ${lookup.failure.name} ${lookup.outcome} and publishes on a later attempt`, async (t) => {
+    const cleanup = orderedCleanup(t.onTestFinished);
+    const f = await session(cleanup);
+
+    const reading = vi
+      .spyOn(f.memory, 'scopePaths')
+      .mockRejectedValueOnce(lookup.failure);
+
+    try {
+      f.coordination.events.observeMerge(f.project, f.conversation.id, merged);
+
+      await until('the lookup fails', () =>
+        f.coordination['failures'].has('merge-publish'),
+      );
+
+      assert.equal(
+        f.coordination['failures'].get('merge-publish')?.expired,
+        lookup.expired,
+      );
+    } finally {
+      reading.mockRestore();
+    }
+
+    await until('the merge is published', async () => {
+      await f.coordination.events.publishMerges();
+
+      return (
+        (await f.registry.mergeEvents(f.project, f.conversation.id)).length ===
+        1
+      );
+    });
+  });
+
+test('a turn context whose project read stalls lets a queued claim through', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const f = await session(cleanup);
+  const paused = pauseProbe((child) => child.spawnfile === 'git');
+  const context = f.coordination.context('projects/elsewhere');
+  let claimed: ReturnType<typeof f.claim> | undefined;
+
+  try {
+    const child = await within(paused.started, 2000, 'context Git started');
+    claimed = f.claim(Date.now() + 4 * serializedReadBudget);
+
+    const outcome = await within(
+      claimed,
+      3 * serializedReadBudget,
+      'claim handled',
+    );
+
+    assert.equal(outcome.kind, 'claimed');
+    assert.equal(child.signalCode, 'SIGKILL');
+    assert.equal(paused.ended, true);
+  } finally {
+    await paused.close();
+    await claimed?.catch(() => {});
+    await context.catch(() => {});
+  }
 });
 
 test('a discovery error waits for its stalled lock probe before releasing the ledger', async (t) => {
