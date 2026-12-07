@@ -8,6 +8,70 @@ import type { ConversationStore } from './store.js';
 
 const execute = promisify(execFile);
 
+// kinfo_proc is 648 bytes. with no pids this reads KERN_PROC_ALL, else KERN_PROC_PID for each.
+const kernelProcesses = `
+sub processes {
+  my ($mib, $length) = @_;
+  my $size = pack('Q', 0);
+  syscall(202, $mib, $length, 0, $size, 0, 0) == 0 or die "Cannot size processes: $!";
+  my $buffer = "\\0" x (unpack('Q', $size) * 2 + 648 * 16);
+  $size = pack('Q', length($buffer));
+  syscall(202, $mib, $length, $buffer, $size, 0, 0) == 0 or die "Cannot read processes: $!";
+  return map { substr($buffer, $_ * 648, 648) } 0 .. unpack('Q', $size) / 648 - 1;
+}
+# ps lists no pid 0, the kernel itself
+my @records = grep { unpack('i', substr($_, 40, 4)) != 0 } (@ARGV
+  ? map { processes(pack('i*', 1, 14, 1, $_), 4) } @ARGV
+  : processes(pack('i*', 1, 14, 0), 3));
+`;
+
+const tableQuery = `${kernelProcesses}
+for my $record (@records) {
+  print join("\\0",
+    unpack('q', substr($record, 0, 8)),
+    unpack('C', substr($record, 36, 1)),
+    unpack('i', substr($record, 40, 4)),
+    unpack('i', substr($record, 560, 4)),
+    unpack('i', substr($record, 564, 4)),
+    unpack('l', substr($record, 420, 4)),
+    unpack('i', substr($record, 612, 4)),
+    unpack('Z*', substr($record, 243, 17))), "\\0";
+}
+`;
+
+// a zombie is listed as <defunct> and any other process the kernel refuses arguments for by name in parentheses, as ps prints them.
+const commandsQuery = `${kernelProcesses}
+my $mib = pack('i*', 1, 8);
+my $maximum = pack('i', 0);
+my $size = pack('Q', length($maximum));
+syscall(202, $mib, 2, $maximum, $size, 0, 0) == 0 or die "Cannot read KERN_ARGMAX: $!";
+my $buffer = "\\0" x unpack('i', $maximum);
+for my $record (@records) {
+  my $pid = unpack('i', substr($record, 40, 4));
+  $mib = pack('i*', 1, 49, $pid);
+  $size = pack('Q', length($buffer));
+  my $text;
+  if (syscall(202, $mib, 3, $buffer, $size, 0, 0) == 0) {
+    my $count = unpack('i', $buffer);
+    my $rest = substr($buffer, 4, unpack('Q', $size) - 4);
+    $rest = substr($rest, (index($rest, "\\0") + 8) & ~7);
+    my @fields = split(/\\0/, $rest, -1);
+    # the environment ends at the first empty string, before the kernel's own strings
+    my $end = $count;
+    $end++ while $end < @fields && $fields[$end] ne '';
+    $text = join(' ', @fields[0 .. $end - 1]);
+    $text =~ tr/\\n/ /;
+  } elsif ($!{ESRCH}) {
+    next;
+  } elsif ($!{EINVAL} || $!{EPERM} || $!{EACCES}) {
+    $text = unpack('C', substr($record, 36, 1)) == 5 ? '<defunct>' : '(' . unpack('Z*', substr($record, 243, 17)) . ')';
+  } else {
+    die "Cannot read arguments for $pid: $!";
+  }
+  print join("\\0", $pid, $text), "\\0";
+}
+`;
+
 // ps replaces argument separators with spaces; KERN_PROCARGS2 preserves them.
 const argumentsQuery = `
 my $mib = pack('i*', 1, 8);
@@ -79,6 +143,146 @@ export async function processArguments(
   return result;
 }
 
+const weekdays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+const months = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+];
+
+/** `ps`'s `lstart` for an epoch second, in UTC. */
+function lstart(seconds: number): string {
+  const date = new Date(seconds * 1000);
+  const two = (value: number) => String(value).padStart(2, '0');
+
+  return `${weekdays[date.getUTCDay()]} ${months[date.getUTCMonth()]} ${String(date.getUTCDate()).padStart(2)} ${two(date.getUTCHours())}:${two(date.getUTCMinutes())}:${two(date.getUTCSeconds())} ${date.getUTCFullYear()}`;
+}
+
+/** one process of the table. `started` is `ps`'s `lstart` in UTC, so a row is a `ProcessIdentity`. */
+export interface ProcessRow extends ProcessIdentity {
+  ppid: number;
+  pgid: number;
+  /** the effective user id. */
+  uid: number;
+  name: string;
+  zombie: boolean;
+  leadsSession: boolean;
+}
+
+const kernelOptions = (options: { timeout?: number }, maxBuffer: number) => ({
+  maxBuffer,
+  ...(options.timeout === undefined
+    ? {}
+    : { timeout: options.timeout, killSignal: 'SIGKILL' as const }),
+});
+
+async function kernelTable(
+  pids: readonly number[],
+  options: { timeout?: number },
+): Promise<ProcessRow[]> {
+  const { stdout } = await execute(
+    '/usr/bin/perl',
+    ['-e', tableQuery, ...pids.map(String)],
+    kernelOptions(options, 64 << 20),
+  );
+
+  const fields = stdout.split('\0');
+  const rows: ProcessRow[] = [];
+
+  for (let at = 0; at + 8 <= fields.length; at += 8) {
+    const [seconds, state, pid, ppid, pgid, uid, flags, name] = fields.slice(
+      at,
+      at + 8,
+    );
+
+    rows.push({
+      pid: Number(pid),
+      ppid: Number(ppid),
+      pgid: Number(pgid),
+      uid: Number(uid),
+      started: lstart(Number(seconds)),
+      name: name!,
+      zombie: Number(state) === 5,
+      leadsSession: (Number(flags) & 0x2) !== 0,
+    });
+  }
+
+  return rows;
+}
+
+/** every process, from the kernel on macOS and from `ps` on Linux. */
+export async function processTable(
+  options: { timeout?: number } = {},
+): Promise<ProcessRow[]> {
+  if (process.platform !== 'linux') return kernelTable([], options);
+
+  return (
+    await ps('pid=,ppid=,pgid=,uid=,stat=,lstart=,ucomm=', undefined, options)
+  ).map((line) => {
+    const match =
+      /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\w+ \w+ +\d+ [\d:]+ \d+)\s+(.+?)\s*$/.exec(
+        line,
+      );
+
+    if (!match) throw new Error('Incomplete process observation.');
+
+    const [, pid, ppid, pgid, uid, state, started, name] = match;
+
+    return {
+      pid: Number(pid),
+      ppid: Number(ppid),
+      pgid: Number(pgid),
+      uid: Number(uid),
+      started: started!,
+      name: name!,
+      zombie: state!.startsWith('Z'),
+      leadsSession: state!.includes('s'),
+    };
+  });
+}
+
+/**
+ * `<pid> <command>` lines for the listed processes, or every process without a list, with each command's environment
+ * after its arguments. a zombie is listed as `<defunct>` and any other process whose arguments the kernel refuses by its name in
+ * parentheses, as `ps` prints them. an argument or environment entry's newlines become spaces so each line is one process.
+ */
+export async function processCommands(
+  pids?: readonly number[],
+  options: { timeout?: number } = {},
+): Promise<string[]> {
+  if (process.platform === 'linux')
+    return ps('pid=,command=', pids && [...pids], {
+      ...options,
+      environment: true,
+    });
+
+  if (pids && !pids.length) return [];
+
+  const { stdout } = await execute(
+    '/usr/bin/perl',
+    ['-e', commandsQuery, ...(pids ?? []).map(String)],
+    kernelOptions(options, 64 << 20),
+  );
+
+  const fields = stdout.split('\0');
+  const lines: string[] = [];
+
+  for (let at = 0; at + 2 <= fields.length; at += 2)
+    lines.push(`${fields[at]} ${fields[at + 1]}`);
+
+  return lines;
+}
+
 export async function bootSession(): Promise<string> {
   if (process.platform === 'linux')
     return (await readFile('/proc/sys/kernel/random/boot_id', 'utf8')).trim();
@@ -93,8 +297,8 @@ export async function bootSession(): Promise<string> {
 
 /**
  * `ps -o format` for the listed processes, or every process without a list, with each command's environment after it
- * when `environment` is set. dates and decimals are C's, which Date and Number parse, and dates are in UTC so a time
- * zone change keeps every identity. Linux's C.UTF-8 keeps command text intact even when a user's locale is unavailable.
+ * when `environment` is set, on Linux only. dates and decimals are C's, which Date and Number parse, and dates are in
+ * UTC so a time zone change keeps every identity. Linux's C.UTF-8 keeps command text intact even when a user's locale is unavailable.
  */
 export async function ps(
   format: string,
@@ -107,9 +311,7 @@ export async function ps(
       [
         ...(process.platform === 'linux'
           ? [options.environment ? 'eww' : 'ww']
-          : options.environment
-            ? ['-E']
-            : []),
+          : []),
         ...(pids ? ['-p', pids.join(',')] : ['-A']),
         '-o',
         format,
@@ -159,11 +361,16 @@ export async function identifyProcesses(
 
   if (!probed.length) return identities;
 
-  for (const line of await ps('pid=,lstart=', probed, options)) {
-    const [, id, started] = /^\s*(\d+)\s+(.+?)\s*$/.exec(line)!;
-    const pid = Number(id);
-    identities.set(pid, { pid, started: started! });
-  }
+  // one process keeps ps -p, which answers for every process but one stuck in the kernel, so a blocked one stays attributable
+  if (process.platform !== 'linux' && probed.length > 1)
+    for (const { pid, started } of await kernelTable(probed, options))
+      identities.set(pid, { pid, started });
+  else
+    for (const line of await ps('pid=,lstart=', probed, options)) {
+      const [, id, started] = /^\s*(\d+)\s+(.+?)\s*$/.exec(line)!;
+      const pid = Number(id);
+      identities.set(pid, { pid, started: started! });
+    }
 
   own ??= identities.get(process.pid);
 

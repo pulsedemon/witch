@@ -3,7 +3,14 @@ import { readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
-import { processArguments, ps } from '../../persistence/process.js';
+import {
+  processArguments,
+  processCommands,
+  processTable,
+  ps,
+  settleBefore,
+} from '../../persistence/process.js';
+import type { ProcessRow } from '../../persistence/process.js';
 import { quote } from '../../shell.js';
 import { isEmacsDaemon, isEmacsName } from './emacs.js';
 
@@ -49,92 +56,97 @@ interface Detail {
   command: string;
 }
 
-/** reads `ps -o pid=,ppid=,pgid=,stat=,lstart=,ucomm=` lines, leaving zombies out so a job whose processes have all exited drops. */
-export function parseProcesses(lines: string[]): Row[] {
-  return lines.flatMap((line) => {
-    const [pid, ppid, pgid, stat, ...rest] = line.trim().split(/\s+/);
-
-    return stat!.startsWith('Z')
-      ? []
-      : [
-          {
-            pid: Number(pid),
-            ppid: Number(ppid),
-            pgid: Number(pgid),
-            name: rest.slice(5).join(' '),
-            leadsSession: stat!.includes('s'),
-            identity: `${pid} ${rest.slice(0, 5).join(' ')}`,
-          },
-        ];
-  });
+/** a table's rows as jobs sees them, leaving zombies out so a job whose processes have all exited drops. */
+export function jobRows(table: readonly ProcessRow[]): Row[] {
+  return table
+    .filter(({ zombie }) => !zombie)
+    .map(({ pid, ppid, pgid, name, leadsSession, started }) => ({
+      pid,
+      ppid,
+      pgid,
+      name,
+      leadsSession,
+      identity: `${pid} ${started.replace(/\s+/g, ' ')}`,
+    }));
 }
 
-async function processTable(): Promise<Row[]> {
-  return parseProcesses(await ps('pid=,ppid=,pgid=,stat=,lstart=,ucomm='));
+async function processRows(): Promise<Row[]> {
+  return jobRows(await processTable());
 }
 
-const detail =
-  /^\s*(\d+)\s+(\d+)\s+([\d.]+)\s+(\w+ \w+ +\d+ [\d:]+ \d+)\s+(.*)$/s;
-
-/** reads `ps -o pid=,pgid=,%cpu=,lstart=,command=` lines with dates in UTC. */
-export function parseDetails(lines: string[]): Detail[] {
-  return lines.flatMap((line) => {
-    const match = detail.exec(line);
-
-    return match
-      ? [
-          {
-            pid: Number(match[1]),
-            pgid: Number(match[2]),
-            cpu: Number(match[3]),
-            startedAt: new Date(`${match[4]!} UTC`).getTime(),
-            command: match[5]!,
-          },
-        ]
-      : [];
-  });
-}
-
-async function describe(pids: number[]): Promise<Detail[]> {
-  return parseDetails(await ps('pid=,pgid=,%cpu=,lstart=,command=', pids));
-}
-
-async function byPid(
-  fields: string,
+/** reads each tracked pid's `%cpu` with `ps -p`, which a blocked process can stall, so a pid unanswered by `deadline` counts 0. */
+async function cpuByPid(
   pids: number[],
-  options?: { environment: boolean },
-): Promise<[number, string][]> {
-  return (await ps(fields, pids, options)).flatMap<[number, string]>((line) => {
-    const [, pid, rest] = /^\s*(\d+)\s(.*)$/s.exec(line) ?? [];
+  deadline: number,
+): Promise<Map<number, number>> {
+  const cpus = new Map<number, number>();
+  const queue = [...pids];
 
-    return pid ? [[Number(pid), rest!]] : [];
-  });
+  const worker = async () => {
+    for (
+      let pid: number | undefined;
+      performance.now() < deadline && (pid = queue.shift()) !== undefined;
+    ) {
+      const lines = await settleBefore(
+        ps('%cpu=', [pid], {
+          timeout: Math.ceil(deadline - performance.now()),
+        }),
+        deadline,
+      );
+
+      cpus.set(pid, Number(lines?.[0]) || 0);
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(4, queue.length) }, worker));
+
+  return cpus;
 }
 
-/** marked pids and their macOS service names. ps prints no environment for Apple's platform binaries. */
+async function describe(
+  pids: number[],
+  readArguments: (pids: number[]) => Promise<Map<number, string[]>>,
+): Promise<Detail[]> {
+  const deadline = performance.now() + 2000;
+  const wanted = new Set(pids);
+  const rows = (await processTable()).filter(({ pid }) => wanted.has(pid));
+
+  const [args, cpus] = await Promise.all([
+    readArguments(rows.map(({ pid }) => pid)),
+    cpuByPid(
+      rows.map(({ pid }) => pid),
+      deadline,
+    ),
+  ]);
+
+  return rows.map(({ pid, pgid, started, name }) => ({
+    pid,
+    pgid,
+    cpu: cpus.get(pid) ?? 0,
+    startedAt: new Date(`${started} UTC`).getTime(),
+    command: args.get(pid)?.join(' ') ?? `(${name})`,
+  }));
+}
+
+/** marked pids and their macOS service names. the kernel withholds the environment of Apple's platform binaries. */
 async function carrying(
   entry: string,
   pids: number[],
 ): Promise<Map<number, string | undefined>> {
   return new Map(
-    (await byPid('pid=,command=', pids, { environment: true })).flatMap(
-      ([pid, rest]) => {
-        if (!` ${rest} `.includes(` ${entry} `)) return [];
+    (await processCommands(pids)).flatMap((line) => {
+      const [, pid, rest] = /^\s*(\d+)\s(.*)$/s.exec(line) ?? [];
 
-        // use the last value because ps appends the environment after arguments.
-        const service = [
-          ...rest.matchAll(/(?:^| )XPC_SERVICE_NAME=([^ ]*)/g),
-        ].at(-1)?.[1];
+      if (!pid || !` ${rest} `.includes(` ${entry} `)) return [];
 
-        return [[pid, service] as const];
-      },
-    ),
+      // use the last value because the environment follows the arguments.
+      const service = [
+        ...rest!.matchAll(/(?:^| )XPC_SERVICE_NAME=([^ ]*)/g),
+      ].at(-1)?.[1];
+
+      return [[Number(pid), service] as const];
+    }),
   );
-}
-
-/** each listed process's argv[0], which LaunchServices and Chromium set to the executable's full path. */
-async function executables(pids: number[]): Promise<Map<number, string>> {
-  return new Map(await byPid('pid=,comm=', pids));
 }
 
 async function boundaries(
@@ -219,7 +231,7 @@ function userApp(
  *
  * with a `directory`, Claude Code runs `script` as its `CLAUDE_ENV_FILE` ahead of each Bash command, in the shell that
  * leads the command's group. the script records that shell's pid in the directory, and the next read takes the group
- * as handed over. every command also carries `environment`, the mark, which `ps -E` reads from each launchd child no
+ * as handed over. every command also carries `environment`, the mark, which the kernel reads from each launchd child no
  * read has seen and the processes below it, though not from Apple's platform binaries. a marked process's group, and
  * those below it, are then tracked, unless its service names another macOS application. a marked launchd child
  * running an executable in an app's Contents/MacOS while leading its own group, or a helper from its
@@ -266,17 +278,15 @@ export class JobWatch {
       settle?: number;
       /** how long a job has to exit on SIGTERM before SIGKILL, in milliseconds. */
       grace?: number;
-      /** reads the process table, from `ps` without it. */
+      /** reads the process table, from the kernel without it. */
       processes?: () => Promise<Row[]>;
-      /** describes the tracked processes for `list`, from `ps` without it. */
+      /** describes the tracked processes for `list`, from the kernel and `ps -p` for `%cpu` without it. */
       describe?: (pids: number[]) => Promise<Detail[]>;
       /** an existing directory this instance alone reports into; without it nothing reports or is marked. */
       directory?: string;
-      /** marked pids and their macOS service names, from `ps` without it. */
+      /** marked pids and their macOS service names, from the kernel without it. */
       marked?: (pids: number[]) => Promise<Map<number, string | undefined>>;
-      /** each listed process's argv[0], from `ps -o comm=` without it. */
-      executables?: (pids: number[]) => Promise<Map<number, string>>;
-      /** exact process arguments, including argv[0]. */
+      /** exact process arguments, including argv[0], which LaunchServices and Chromium set to the executable's full path. */
       arguments?: (pids: number[]) => Promise<Map<number, string[]>>;
       resume?: JobCheckpoint;
     } = {},
@@ -385,9 +395,12 @@ export class JobWatch {
 
     if (!tracked.length) return [];
 
-    // ps reports a process's group as it is by then, which can be one the read never tracked
+    // the table is read again here, so a process's group is as it is by then, which can be one the read never tracked
     const details = (
-      await (this.options.describe ?? describe)(tracked.map(({ pid }) => pid))
+      await (
+        this.options.describe ??
+        ((pids) => describe(pids, this.options.arguments ?? processArguments))
+      )(tracked.map(({ pid }) => pid))
     ).filter(({ pgid }) => groups.has(pgid));
 
     return [...Map.groupBy(details, ({ pgid }) => pgid)]
@@ -463,17 +476,17 @@ export class JobWatch {
   private async read(): Promise<Row[]> {
     const changes = this.activityChanges;
     const began = performance.now();
-    // a group handed over while this read's ps runs can be missing from its rows, so it waits for the next read
+    // a group handed over while this read's table is read can be missing from its rows, so it waits for the next read
     const handed = [...this.handed];
 
-    // a report collected after ps could name a group ps never saw, which this read would drop. one in the copy alone
+    // a report collected after the table could name a group it never saw, which this read would drop. one in the copy alone
     // would be lost when its shell still runs now and exits before the next read
     for (const pid of await this.reports()) {
       handed.push(pid);
       this.handed.add(pid);
     }
 
-    const rows = await (this.options.processes ?? processTable)();
+    const rows = await (this.options.processes ?? processRows)();
     const children = Map.groupBy(rows, ({ ppid }) => ppid);
 
     const { excluded, excludedGroups } = await boundaries(
@@ -550,17 +563,17 @@ export class JobWatch {
         const markedRoots = roots.filter(({ pid }) => marked.has(pid));
 
         const paths = markedRoots.length
-          ? await (this.options.executables ?? executables)(
+          ? await (this.options.arguments ?? processArguments)(
               markedRoots.map(({ pid }) => pid),
             )
-          : new Map<number, string>();
+          : new Map<number, string[]>();
 
         for (const candidate of candidates) {
           if (
             !userApp(
               candidate,
               marked.get(candidate.pid),
-              paths.get(candidate.pid),
+              paths.get(candidate.pid)?.[0],
             )
           )
             continue;

@@ -121,12 +121,19 @@ test('process identities preserve native start strings across a batch', async (t
     identifyProcesses([live.pid!, exited.pid!, process.pid, live.pid!]),
   );
 
-  assert.deepEqual(batch, { value: expected, ps: 1, perl: 0, git: 0, sh: 0 });
+  // two or more pids read the kernel on macOS, where one `ps -p` can hang on a process stuck in it
+  assert.deepEqual(
+    batch,
+    process.platform === 'linux'
+      ? { value: expected, ps: 1, kernel: 0, perl: 0, git: 0, sh: 0 }
+      : { value: expected, ps: 0, kernel: 1, perl: 0, git: 0, sh: 0 },
+  );
 
   // the batch included this process, so later reads answer it without a probe
   assert.deepEqual(await countProbes(() => identifyProcesses([process.pid])), {
     value: new Map([[process.pid, expected.get(process.pid)!]]),
     ps: 0,
+    kernel: 0,
     perl: 0,
     git: 0,
     sh: 0,
@@ -134,7 +141,7 @@ test('process identities preserve native start strings across a batch', async (t
 
   assert.deepEqual(
     await countProbes(() => identifyProcesses([live.pid!, process.pid])),
-    { value: expected, ps: 1, perl: 0, git: 0, sh: 0 },
+    { value: expected, ps: 1, kernel: 0, perl: 0, git: 0, sh: 0 },
   );
 
   assert.deepEqual(await identifyProcess(live.pid!), expected.get(live.pid!));
@@ -143,6 +150,7 @@ test('process identities preserve native start strings across a batch', async (t
   assert.deepEqual(await countProbes(() => identifyProcesses([exited.pid!])), {
     value: new Map(),
     ps: 1,
+    kernel: 0,
     perl: 0,
     git: 0,
     sh: 0,
@@ -151,6 +159,7 @@ test('process identities preserve native start strings across a batch', async (t
   assert.deepEqual(await countProbes(() => identifyProcesses([])), {
     value: new Map(),
     ps: 0,
+    kernel: 0,
     perl: 0,
     git: 0,
     sh: 0,

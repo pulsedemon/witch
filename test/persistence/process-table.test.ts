@@ -1,0 +1,380 @@
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
+import { test } from 'vitest';
+import { promisify } from 'node:util';
+import {
+  identifyProcesses,
+  processCommands,
+  processTable,
+} from '../../src/persistence/process.js';
+import type { ProcessRow } from '../../src/persistence/process.js';
+import { holdPs } from '../fixtures/processes.js';
+import { until, within } from '../fixtures/within.js';
+
+const darwin = process.platform === 'darwin';
+const run = promisify(execFile);
+
+const psEnvironment = {
+  ...process.env,
+  LC_ALL: undefined,
+  LC_TIME: 'C',
+  LC_NUMERIC: 'C',
+  TZ: 'UTC',
+};
+
+const columns = 'pid=,ppid=,pgid=,uid=,stat=,lstart=,ucomm=';
+
+/** `ps`'s own row for each listed pid, which is the oracle for the kernel's. */
+async function psRows(pids?: number[]): Promise<ProcessRow[]> {
+  const { stdout } = await run(
+    '/bin/ps',
+    [...(pids ? ['-p', pids.join(',')] : ['-A']), '-o', columns],
+    { env: psEnvironment, maxBuffer: 64 << 20 },
+  ).catch((error: { code?: number; stdout?: string }) => {
+    // ps exits 1 when none of the listed pids exists
+    if (error.code === 1) return { stdout: '' };
+
+    throw error;
+  });
+
+  return stdout
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => {
+      const [, pid, ppid, pgid, uid, state, started, name] =
+        /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(-?\d+)\s+(\S+)\s+(\w+ \w+ +\d+ [\d:]+ \d+)\s+(.+?)\s*$/.exec(
+          line,
+        )!;
+
+      return {
+        pid: Number(pid),
+        ppid: Number(ppid),
+        pgid: Number(pgid),
+        uid: Number(uid),
+        started: started!,
+        name: name!,
+        zombie: state!.startsWith('Z'),
+        leadsSession: state!.includes('s'),
+      };
+    });
+}
+
+/** ps prints a newline and a tab as octal escapes, where the kernel read yields a space and the tab. */
+const decoded = (text: string) =>
+  text.replace(/\\012/g, ' ').replace(/\\011/g, '\t');
+
+/** `ps -E`'s command text with its environment for a pid, as the line `processCommands` yields. */
+async function psCommand(pid: number): Promise<string | undefined> {
+  const { stdout } = await run(
+    '/bin/ps',
+    ['-E', '-p', String(pid), '-o', 'pid=,command='],
+    { env: psEnvironment, maxBuffer: 64 << 20 },
+  ).catch((error: { code?: number }) => {
+    if (error.code === 1) return { stdout: '' };
+
+    throw error;
+  });
+
+  const line = stdout.replace(/\n$/, '');
+
+  return line ? decoded(line.replace(/^\s+/, '')) : undefined;
+}
+
+/** children the test starts: a session leader, a plain child and a zombie. */
+async function fixtures(cleanup: (stop: () => void) => void) {
+  const spawned: ChildProcess[] = [];
+
+  cleanup(() => {
+    for (const child of spawned) child.kill('SIGKILL');
+  });
+
+  const leader = spawn('/bin/sleep', ['30'], {
+    detached: true,
+    stdio: 'ignore',
+  });
+
+  const plain = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+
+  // the parent never reaps its child, which leaves a zombie, and says so once the child has closed the pipe
+  const parent = spawn(
+    '/usr/bin/perl',
+    [
+      '-e',
+      '$| = 1; pipe(R, W); my $p = fork; exit 0 if !$p && close(R); close W; <R>; print "$p\\n"; sleep 60;',
+    ],
+    { stdio: ['ignore', 'pipe', 'ignore'] },
+  );
+
+  spawned.push(leader, plain, parent);
+  const [output] = (await once(parent.stdout!, 'data')) as [Buffer];
+  const zombie = Number(output.toString());
+
+  await until(
+    'the child to become a zombie',
+    async () => (await psRows([zombie]))[0]?.zombie === true,
+  );
+
+  return {
+    leader: leader.pid!,
+    plain: plain.pid!,
+    zombie,
+    parent: parent.pid!,
+  };
+}
+
+test.runIf(darwin)(
+  'the kernel table gives each field ps does for a session leader, a plain child and a zombie',
+  async (t) => {
+    const f = await fixtures(t.onTestFinished);
+    const pids = [f.leader, f.plain, f.zombie, f.parent];
+    const expected = await psRows(pids);
+    const table = await processTable();
+
+    assert.deepEqual(
+      pids.map((pid) => table.find((row) => row.pid === pid)),
+      pids.map((pid) => expected.find((row) => row.pid === pid)),
+    );
+
+    assert.equal(table.find((row) => row.pid === f.zombie)?.zombie, true);
+    assert.equal(table.find((row) => row.pid === f.leader)?.leadsSession, true);
+    assert.equal(table.find((row) => row.pid === f.plain)?.leadsSession, false);
+  },
+);
+
+test.runIf(darwin)(
+  'the kernel table lists the processes ps does, with starts in its format',
+  async () => {
+    const before = await psRows();
+    const table = await processTable();
+    const after = await psRows();
+    const tablePids = new Set(table.map(({ pid }) => pid));
+    const afterPids = new Set(after.map(({ pid }) => pid));
+
+    // this test's own ps and perl children exist in one listing only
+    const own = (pid: number, rows: ProcessRow[]) =>
+      rows.find((row) => row.pid === pid)?.ppid === process.pid;
+
+    for (const { pid } of before)
+      if (afterPids.has(pid) && !own(pid, before))
+        assert.ok(tablePids.has(pid), `${pid} is missing from the table`);
+
+    const seen = new Set([...before, ...after].map(({ pid }) => pid));
+
+    for (const { pid, ppid } of table)
+      if (ppid !== process.pid)
+        assert.ok(seen.has(pid), `${pid} is not in either ps listing`);
+
+    for (const { started } of table)
+      assert.match(started, /^\w{3} \w{3} [ \d]\d \d\d:\d\d:\d\d \d{4}$/);
+  },
+);
+
+test.runIf(darwin)(
+  'identities read in a batch match ps -p read one pid at a time, zombies and exited pids included',
+  async (t) => {
+    const f = await fixtures(t.onTestFinished);
+    const exited = spawn(process.execPath, ['-e', '']);
+    await once(exited, 'close');
+    const pids = [f.leader, f.zombie, exited.pid!, f.plain];
+    const expected = new Map<number, { pid: number; started: string }>();
+
+    for (const pid of pids) {
+      const [row] = await psRows([pid]);
+
+      if (row) expected.set(pid, { pid, started: row.started });
+    }
+
+    assert.equal(expected.size, 3);
+    assert.deepEqual(await identifyProcesses(pids), expected);
+  },
+);
+
+test.runIf(darwin)(
+  'the commands read gives ps -E text for a marked child, an argument with a newline and a tab, and a zombie',
+  async (t) => {
+    const f = await fixtures(t.onTestFinished);
+
+    const child = spawn(
+      process.execPath,
+      ['-e', 'setInterval(() => {}, 1000)', '--', 'one\ntwo\tthree'],
+      { stdio: 'ignore', env: { ...process.env, WITCH_KERNEL_MARK: 'marked' } },
+    );
+
+    t.onTestFinished(() => {
+      child.kill('SIGKILL');
+    });
+
+    await once(child, 'spawn');
+    const lines = await processCommands([child.pid!, f.zombie]);
+
+    assert.deepEqual(lines, [
+      await psCommand(child.pid!),
+      await psCommand(f.zombie),
+    ]);
+
+    assert.match(lines[0]!, /WITCH_KERNEL_MARK=marked/);
+    assert.match(lines[0]!, /one two\tthree/);
+    assert.match(lines[1]!, /^\d+ <defunct>$/);
+  },
+);
+
+test.runIf(darwin)(
+  'the commands read of every process matches ps -E for own-uid processes past 1 MiB of output',
+  async (t) => {
+    // four 300 KB environments put the listing over the 1 MiB default of execFile
+    const padded = Array.from({ length: 4 }, () =>
+      spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+        stdio: 'ignore',
+        env: { ...process.env, WITCH_PADDING: 'x'.repeat(300_000) },
+      }),
+    );
+
+    t.onTestFinished(() => {
+      for (const child of padded) child.kill('SIGKILL');
+    });
+
+    await Promise.all(padded.map((child) => once(child, 'spawn')));
+    const table = await processTable();
+    const lines = await processCommands();
+    assert.ok(lines.join('\n').length > 1 << 20);
+
+    const own = table.filter(
+      ({ uid, ppid }) => uid === process.getuid!() && ppid !== process.pid,
+    );
+
+    const { stdout } = await run(
+      '/bin/ps',
+      ['-A', '-E', '-o', 'pid=,command='],
+      {
+        env: psEnvironment,
+        maxBuffer: 64 << 20,
+      },
+    );
+
+    const byPid = (rows: string[]) =>
+      new Map(
+        rows.map((line) => {
+          const [, pid, text] = /^\s*(\d+) (.*)$/s.exec(line)!;
+
+          return [Number(pid), text!];
+        }),
+      );
+
+    const kernel = byPid(lines);
+    const oracle = byPid(stdout.split('\n').filter(Boolean));
+
+    // ps is setuid root and reads other users' arguments, which a user's own reads refuse
+    // ps escapes control characters, which a literal escape in an argument can't be told from, so those lines are left out.
+    // a process that execs or exits between the two reads shows as a parenthesized name in one of them
+    const comparable = (pid: number) =>
+      [kernel.get(pid), oracle.get(pid)].every(
+        (text) => text !== undefined && !/\\[0-7]{3}|^\(.*\)$/.test(text),
+      );
+
+    for (const { pid } of own)
+      if (comparable(pid))
+        assert.equal(kernel.get(pid), oracle.get(pid), `process ${pid}`);
+
+    for (const child of padded) {
+      assert.ok(kernel.get(child.pid!)!.length > 300_000);
+      assert.equal(kernel.get(child.pid!), oracle.get(child.pid!));
+    }
+  },
+);
+
+test.runIf(darwin)(
+  'every table, identity and command read answers while every ps is stopped',
+  async (t) => {
+    const f = await fixtures(t.onTestFinished);
+    const identities = await identifyProcesses([f.leader, f.plain, f.zombie]);
+    const hold = holdPs();
+
+    try {
+      const table = await within(processTable(), 10_000, 'the table read');
+
+      assert.deepEqual(
+        table.find((row) => row.pid === f.leader)?.leadsSession,
+        true,
+      );
+
+      assert.deepEqual(
+        await within(
+          identifyProcesses([f.leader, f.plain, f.zombie]),
+          10_000,
+          'the batch identity read',
+        ),
+        identities,
+      );
+
+      assert.deepEqual(
+        await within(
+          processCommands([f.leader, f.zombie]),
+          10_000,
+          'the listed commands read',
+        ),
+        [`${f.leader} /bin/sleep 30`, `${f.zombie} <defunct>`],
+      );
+
+      assert.ok(
+        (
+          await within(processCommands(), 10_000, 'the full commands read')
+        ).some((line) => line.startsWith(`${process.pid} `)),
+      );
+
+      assert.equal(hold.held.length, 0);
+    } finally {
+      await hold.release();
+    }
+  },
+);
+
+test.runIf(process.platform === 'linux')(
+  'the table gives the fields /proc does for a child',
+  async (t) => {
+    const child = spawn('/bin/sleep', ['30'], {
+      detached: true,
+      stdio: 'ignore',
+    });
+
+    t.onTestFinished(() => {
+      child.kill('SIGKILL');
+    });
+
+    await once(child, 'spawn');
+    const pid = child.pid!;
+    const stat = await readFile(`/proc/${pid}/stat`, 'utf8');
+
+    const [state, ppid, pgid, session] = stat
+      .slice(stat.lastIndexOf(')') + 2)
+      .split(' ');
+
+    const status = await readFile(`/proc/${pid}/status`, 'utf8');
+    const effective = /^Uid:\s+\d+\s+(\d+)/m.exec(status)![1];
+
+    const row = (await processTable()).find(
+      (candidate) => candidate.pid === pid,
+    );
+
+    assert.deepEqual(
+      {
+        ppid: row?.ppid,
+        pgid: row?.pgid,
+        uid: row?.uid,
+        name: row?.name,
+        zombie: row?.zombie,
+        leadsSession: row?.leadsSession,
+      },
+      {
+        ppid: Number(ppid),
+        pgid: Number(pgid),
+        uid: Number(effective),
+        name: 'sleep',
+        zombie: state === 'Z',
+        leadsSession: Number(session) === pid,
+      },
+    );
+  },
+);

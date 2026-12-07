@@ -2,11 +2,11 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { ProcessIdentity } from '../core/state.js';
 import { within } from '../paths.js';
-import { ps, sameProcess } from './process.js';
+import { processCommands, processTable, sameProcess } from './process.js';
+import type { ProcessRow } from './process.js';
 
 const execute = promisify(execFile);
 export const scratchProbeTimeout = 10_000;
-const processColumns = 'pid=,ppid=,uid=,stat=,lstart=,ucomm=';
 
 export type ScratchUse = 'used' | 'unused' | 'unknown';
 
@@ -19,16 +19,10 @@ export interface ScratchCandidate {
 }
 
 export interface ScratchObservation {
-  before: readonly string[];
-  after: readonly string[];
+  before: readonly ProcessRow[];
+  after: readonly ProcessRow[];
   commands: readonly string[];
   files: string;
-}
-
-interface Process extends ProcessIdentity {
-  ppid: number;
-  uid: number;
-  name: string;
 }
 
 interface FileReference {
@@ -38,34 +32,10 @@ interface FileReference {
   name: string;
 }
 
-function processes(lines: readonly string[]): Map<number, Process> {
-  const rows = new Map<number, Process>();
-
-  for (const line of lines) {
-    const match =
-      /^\s*(\d+)\s+(\d+)\s+(-?\d+)\s+(\S+)\s+(\w+ \w+ +\d+ [\d:]+ \d+)\s+(.+?)\s*$/.exec(
-        line,
-      );
-
-    if (!match) throw new Error('Incomplete process observation.');
-
-    const [, pid, ppid, uid, state, started, name] = match;
-
-    if (state!.startsWith('Z')) continue;
-
-    if (!Number.isFinite(Date.parse(`${started!} UTC`)))
-      throw new Error('Unknown process start time.');
-
-    rows.set(Number(pid), {
-      pid: Number(pid),
-      ppid: Number(ppid),
-      uid: Number(uid),
-      started: started!,
-      name: name!,
-    });
-  }
-
-  return rows;
+function processes(rows: readonly ProcessRow[]): Map<number, ProcessRow> {
+  return new Map(
+    rows.filter(({ zombie }) => !zombie).map((row) => [row.pid, row]),
+  );
 }
 
 function files(output: string): {
@@ -129,9 +99,7 @@ function files(output: string): {
 export async function scratchRequiresBoot(): Promise<boolean> {
   try {
     const rows = processes(
-      await ps(processColumns, undefined, {
-        timeout: scratchProbeTimeout,
-      }),
+      await processTable({ timeout: scratchProbeTimeout }),
     );
 
     return (
@@ -214,7 +182,7 @@ export function classifyScratch(
 
       if (!previousBoot && (!owner || requiresBoot)) continue;
 
-      // a reader that neither holds a file here nor names the root where ps can read looks unrelated, and loses it.
+      // a reader that neither holds a file here nor names the root where it can be read looks unrelated, and loses it.
       const relevant = [...after.values()].filter(
         (row) =>
           row.pid > 1 &&
@@ -257,15 +225,10 @@ export async function inspectScratch(
   const unknown = unknownUse(candidates);
 
   try {
-    const before = await ps(processColumns, undefined, {
-      timeout: scratchProbeTimeout,
-    });
+    const before = await processTable({ timeout: scratchProbeTimeout });
 
     const [commands, opened] = await Promise.allSettled([
-      ps('pid=,command=', undefined, {
-        environment: true,
-        timeout: scratchProbeTimeout,
-      }),
+      processCommands(undefined, { timeout: scratchProbeTimeout }),
       execute(
         process.platform === 'linux' ? '/usr/bin/lsof' : '/usr/sbin/lsof',
         ['-nP', '-F0pfnt'],
@@ -284,9 +247,7 @@ export async function inspectScratch(
     )
       return unknown;
 
-    const after = await ps(processColumns, undefined, {
-      timeout: scratchProbeTimeout,
-    });
+    const after = await processTable({ timeout: scratchProbeTimeout });
 
     return classifyScratch(candidates, {
       before,
