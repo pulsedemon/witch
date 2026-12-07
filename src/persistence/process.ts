@@ -248,8 +248,9 @@ export async function processTable(
 
 /**
  * `<pid> <command>` lines for the listed processes, or every process without a list, with each command's environment
- * after its arguments. a zombie is listed as `<defunct>` and any other process whose arguments the kernel refuses by its name in
- * parentheses, as `ps` prints them. an argument or environment entry's newlines become spaces so each line is one process.
+ * after its arguments. on macOS a zombie is listed as `<defunct>` and any other process whose arguments the kernel refuses by
+ * its name in parentheses, as `ps` prints them, and an argument or environment entry's newlines become spaces so each line
+ * is one process. Linux returns `ps`'s own text.
  */
 export async function processCommands(
   pids?: readonly number[],

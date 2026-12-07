@@ -132,7 +132,40 @@ test('a start reads as ps lstart in UTC, its day padded with a space', () => {
     lstart(Date.UTC(2026, 0, 7, 23, 59, 9) / 1000),
     'Wed Jan  7 23:59:09 2026',
   );
+
+  // every month, and seven days in a row for every weekday, named as toUTCString names them
+  const starts = [
+    ...Array.from({ length: 12 }, (_, month) => Date.UTC(2026, month, 28)),
+    ...Array.from({ length: 7 }, (_, day) => Date.UTC(2026, 5, 1 + day)),
+  ];
+
+  for (const start of starts) {
+    const [weekday, day, month, year] = new Date(start)
+      .toUTCString()
+      .split(/,? /);
+
+    assert.equal(
+      lstart(start / 1000),
+      `${weekday} ${month} ${String(Number(day)).padStart(2)} 00:00:00 ${year}`,
+    );
+  }
 });
+
+test.runIf(darwin)(
+  'a kernel read that outlasts its timeout is killed',
+  async () => {
+    // perl takes far longer than 1 ms to start
+    await assert.rejects(processTable({ timeout: 1 }), {
+      killed: true,
+      signal: 'SIGKILL',
+    });
+
+    await assert.rejects(processCommands(undefined, { timeout: 1 }), {
+      killed: true,
+      signal: 'SIGKILL',
+    });
+  },
+);
 
 test.runIf(darwin && process.getuid!() !== 0)(
   'the commands read names a process whose arguments the kernel refuses in parentheses',

@@ -107,9 +107,9 @@ async function describe(
   pids: number[],
   readArguments: (pids: number[]) => Promise<Map<number, string[]>>,
 ): Promise<Detail[]> {
-  const deadline = performance.now() + 2000;
   const wanted = new Set(pids);
   const rows = (await processTable()).filter(({ pid }) => wanted.has(pid));
+  const deadline = performance.now() + 2000;
 
   const [args, cpus] = await Promise.all([
     readArguments(rows.map(({ pid }) => pid)),

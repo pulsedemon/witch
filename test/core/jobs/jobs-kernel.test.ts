@@ -91,7 +91,7 @@ test.runIf(process.platform === 'darwin')(
   },
 );
 
-test('a job sums the %cpu each of its processes reports', async (t) => {
+test("a job's cpu is the %cpu ps reports for its process", async (t) => {
   const sleepers = Array.from({ length: 2 }, () =>
     spawn('/bin/sleep', ['30'], { detached: true, stdio: 'ignore' }),
   );
