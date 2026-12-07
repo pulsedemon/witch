@@ -180,7 +180,7 @@ if (fault.startsWith('stalled-')) {
 ) {
   const now = Date.now;
   const timeout = join(root, 'mail-timeout');
-  Date.now = () => now() + (existsSync(timeout) ? 31000 : 0);
+  Date.now = () => now() + (existsSync(timeout) ? 91000 : 0);
 } else {
   const handle = await open(draftFile);
   const prototype = Object.getPrototypeOf(handle);
