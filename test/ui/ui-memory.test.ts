@@ -272,6 +272,8 @@ test('a recovery that appears while typing ignores keys for its first 500 ms', a
     );
 
     vi.advanceTimersByTime(499);
+    // a guard shorter than 500 ms would have lifted by this render
+    await settle();
     ui.stdin.write('d');
     await settle();
     assert.equal(calls.length, count - 1);

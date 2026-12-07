@@ -452,6 +452,8 @@ test('a new request ignores keys for its first 500 ms', async () => {
     ui.stdin.write('y');
     ui.stdin.write('\u001b');
     await vi.advanceTimersByTimeAsync(499);
+    // a guard shorter than 500 ms would have lifted by this render
+    await settle();
     ui.stdin.write('y');
     await settle();
     assert.deepEqual(calls, []);
@@ -467,6 +469,7 @@ test('a new request ignores keys for its first 500 ms', async () => {
     await vi.advanceTimersByTimeAsync(40);
     await until('the next request', () => ui.text().includes('rm -rf dist'));
     await vi.advanceTimersByTimeAsync(499);
+    await settle();
     ui.stdin.write('y');
     await settle();
     assert.deepEqual(calls, [['respond', 'r1', { decision: 'accept' }]]);
@@ -494,6 +497,7 @@ test('a new request ignores keys for its first 500 ms', async () => {
   try {
     await until('the question', () => asked.text().includes('Pick?'));
     await vi.advanceTimersByTimeAsync(499);
+    await settle();
     asked.stdin.write(ENTER);
     await settle();
     assert.deepEqual(question.calls, []);
