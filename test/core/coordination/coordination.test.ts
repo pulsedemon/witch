@@ -16,7 +16,7 @@ import {
 import { watching } from '../../fixtures/control-host.js';
 import { record } from '../../fixtures/store.js';
 import { selectionTurn } from '../../fixtures/task-selection.js';
-import { until, within } from '../../fixtures/within.js';
+import { eventually, until, within } from '../../fixtures/within.js';
 import { countProbes } from '../../fixtures/probes.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import type { RegisterCleanup } from '../../fixtures/cleanup.js';
@@ -470,13 +470,13 @@ test('a successful familiar mailbox read leaves a failing task mailbox read show
       return readdir(...args);
     });
 
-  const failed = Promise.withResolvers<void>();
+  let failed = false;
   let clears = 0;
 
   const unsubscribe = a.coordination.subscribe(() => {
     const { error } = a.coordination.snapshot;
 
-    if (error?.includes('Persistent mailbox')) failed.resolve();
+    if (error?.includes('Persistent mailbox')) failed = true;
     else if (error === undefined) clears++;
   });
 
@@ -486,11 +486,17 @@ test('a successful familiar mailbox read leaves a failing task mailbox read show
   });
 
   await files.writeFile(join(task, 'probe'), '');
-  await within(failed.promise, 3000, 'task mailbox read failure');
+  await eventually(t.signal, 'the task mailbox read failure', () => failed);
   const cleared = clears;
   const before = familiarReads;
   await files.writeFile(join(familiar, 'probe'), '');
-  await until('a familiar mailbox read', () => familiarReads > before);
+
+  await eventually(
+    t.signal,
+    'a familiar mailbox read',
+    () => familiarReads > before,
+  );
+
   await a.coordination['familiarHost']!.drain();
   assert.equal(clears, cleared);
   assert.match(a.coordination.snapshot.error ?? '', /Persistent mailbox/);
