@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { open, realpath } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { familiarEnvironment } from '../agents/claude/familiar-environment.js';
 import { ClaudeTask, taskInput } from '../agents/claude/task.js';
 import type { FamiliarProgress } from '../agents/familiar-report.js';
 import { withEffort } from '../agents/familiar-requests.js';
@@ -52,15 +53,12 @@ function effortHook(marker: string) {
   ];
 }
 
-/** outranks user, project and local settings, so the routed model runs as named and an overload doesn't switch it; lean turns hooks off, and `marker` adds the effort hook. */
+/** outranks user, project and local settings, so the familiar env applies; lean turns hooks off, and `marker` adds the effort hook. */
 function settings(lean: boolean, control?: string, marker?: string) {
   const path = control?.replace(/[\\*?[\]]/g, '\\$&');
 
   return JSON.stringify({
-    env: {
-      CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP: '1',
-      CLAUDE_CODE_NO_MODEL_FALLBACK: '1',
-    },
+    env: familiarEnvironment,
     ...(lean && { disableAllHooks: true }),
     ...(marker && {
       hooks: { PreToolUse: effortHook(marker), Stop: effortHook(marker) },

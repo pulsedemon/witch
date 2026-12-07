@@ -7,6 +7,7 @@ import type { FamiliarProgress } from '../familiar-report.js';
 import { nativeLaunch } from '../native-launch.js';
 import { stopDeadline, terminateChild } from '../shutdown.js';
 import { readLines, watchChild } from '../stderr.js';
+import { familiarEnvironment } from './familiar-environment.js';
 import { ClaudeTask, taskInput } from './task.js';
 
 export const workspaceTools = ['Read', 'Write'] as const;
@@ -74,10 +75,7 @@ export async function startWorkspaceFamiliar(
     'none',
     '--settings',
     JSON.stringify({
-      env: {
-        CLAUDE_CODE_NO_MODEL_FALLBACK: '1',
-        CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP: '1',
-      },
+      env: familiarEnvironment,
       disableAllHooks: true,
       disableClaudeAiConnectors: true,
       autoMemoryEnabled: false,
