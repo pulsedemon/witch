@@ -1,5 +1,4 @@
 import { EventEmitter } from 'node:events';
-import { setTimeout as delay } from 'node:timers/promises';
 import { Box, render } from 'ink';
 import { createElement, useSyncExternalStore } from 'react';
 import type { ReactElement } from 'react';
@@ -262,14 +261,25 @@ export const LEFT = '\u001b[D';
 export const TAB = '\u001b[9u';
 export const CTRL_P = '\u001b[112;5u';
 
+/** waits for the empty chat composer; its input listeners attach in an effect after the first frame. */
+export const composerReady = (ui: ReturnType<typeof show>) =>
+  until('the composer', () =>
+    ui.text().includes('Ask the agent, or type /help'),
+  );
+
+/** types `text` and waits for the composer to show it, so a following key acts on all of it. */
+export async function draft(ui: ReturnType<typeof show>, text: string) {
+  ui.stdin.write(text);
+  await until(`${text} in the composer`, () => ui.text().includes(`┃ ${text}`));
+}
+
 /** types `command`, submits it and waits for its view to show `text`. */
 export async function openCommand(
   ui: ReturnType<typeof show>,
   command: string,
   text: string,
 ) {
-  ui.stdin.write(command);
-  await delay(30);
+  await draft(ui, command);
   ui.stdin.write(ENTER);
   await until(`${command} to show ${text}`, () => ui.text().includes(text));
 }
@@ -295,7 +305,6 @@ export const approval = {
 export async function commands(ui: ReturnType<typeof show>) {
   ui.stdin.write('\u0010');
   await until('the command picker', () => ui.text().includes('Commands'));
-  await delay(30);
 }
 
 /** an SGR report of the left button at a zero-based cell: down, held moving there, or up. */
