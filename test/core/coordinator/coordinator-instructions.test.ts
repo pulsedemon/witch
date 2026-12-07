@@ -658,12 +658,17 @@ test('the fixed instructions audit follow-ups before handing back or releasing a
 
     assert.match(
       audit,
-      /Before handing back a task that has a pull request, review findings or recorded deferred work, including your reply after opening or updating its pull request, and before releasing its claim, complete a follow-up audit without waiting for another user prompt; a turn Witch starts to handle review feedback, or only to release finished work after a merge or closure, needs none/,
+      /Before handing back a task that has a pull request, review findings or recorded deferred work, including your reply after opening or updating its pull request, and before releasing its claim, complete a follow-up audit without waiting for another user prompt; a turn Witch starts on its own needs none unless it continues work the user already authorized/,
     );
 
     assert.match(
       audit,
       /This covers a pull request you opened or continued, a task without one, and a review that stopped incomplete or lacked a required reviewer/,
+    );
+
+    assert.match(
+      audit,
+      /Findings from reviewing a pull request you neither opened nor continued go in that review, not in issues/,
     );
 
     assert.match(
