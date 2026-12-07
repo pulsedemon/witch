@@ -186,6 +186,7 @@ test("the wrapper retries a lost marker, preserves native inputs and saves the l
       env: {
         CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP: '1',
         CLAUDE_CODE_NO_MODEL_FALLBACK: '1',
+        CLAUDE_CODE_SILENT_TURN_REMINDER: '0',
       },
     });
 
@@ -802,6 +803,7 @@ test('a lean familiar starts Claude with hooks, MCP servers and slash commands o
         env: {
           CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP: '1',
           CLAUDE_CODE_NO_MODEL_FALLBACK: '1',
+          CLAUDE_CODE_SILENT_TURN_REMINDER: '0',
         },
         disableAllHooks: true,
       }),

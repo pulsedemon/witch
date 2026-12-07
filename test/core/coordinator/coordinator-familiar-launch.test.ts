@@ -614,8 +614,15 @@ test('the request view grants the fixed workspace preset and its report reaches 
   assert.equal(option('--tools'), 'Read,Write');
   assert.equal(option('--allowedTools'), 'Read,Write');
   assert.equal(option('--permission-mode'), 'dontAsk');
+  const settings = JSON.parse(option('--settings')!);
 
-  assert.deepEqual(JSON.parse(option('--settings')!).permissions, {
+  assert.deepEqual(settings.env, {
+    CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP: '1',
+    CLAUDE_CODE_NO_MODEL_FALLBACK: '1',
+    CLAUDE_CODE_SILENT_TURN_REMINDER: '0',
+  });
+
+  assert.deepEqual(settings.permissions, {
     blockReadsOutsideWorkingDirectories: true,
     blockWritesOutsideWorkingDirectories: true,
     blockFileToolReadsOutsideWorkingDirectories: true,
