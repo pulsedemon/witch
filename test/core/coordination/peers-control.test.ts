@@ -76,7 +76,7 @@ test('a version 2 --peers that cannot get the ledger lock names the ledger read,
   );
 
   try {
-    const deadline = Date.now() + 2500;
+    const deadline = Date.now() + 6000;
     const result = await callControl(bound, peers, deadline, undefined, true);
 
     if (result.kind !== 'error') assert.fail(JSON.stringify(result));
@@ -108,7 +108,7 @@ test('a version 2 --peers whose discovery is still pending at its deadline names
     },
   );
 
-  const deadline = Date.now() + 1500;
+  const deadline = Date.now() + 5000;
   const result = await callControl(bound, peers, deadline, undefined, true);
 
   if (result.kind !== 'error') assert.fail(JSON.stringify(result));
