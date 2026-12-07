@@ -658,7 +658,7 @@ test('the fixed instructions audit follow-ups before handing back or releasing a
 
     assert.match(
       audit,
-      /Before handing back a task that has a pull request, review findings or recorded deferred work, including your reply after opening or updating its pull request, and before releasing its claim, complete a follow-up audit without waiting for another user prompt; a release turn Witch starts after a merge or closure needs none/,
+      /Before handing back a task that has a pull request, review findings or recorded deferred work, including your reply after opening or updating its pull request, and before releasing its claim, complete a follow-up audit without waiting for another user prompt; a turn Witch starts to handle review feedback, or only to release finished work after a merge or closure, needs none/,
     );
 
     assert.match(
@@ -688,7 +688,7 @@ test('the fixed instructions audit follow-ups before handing back or releasing a
 
     assert.match(
       audit,
-      /Name a flaw small enough for that rule that you still leave unfixed in your reply, without filing it\. File any other as a follow-up, including one whose fix you couldn't complete, or name it in your reply with the reason it is neither/,
+      /Name a flaw small enough for that rule that you still leave unfixed in your reply with the reason, without filing it\. File any other as a follow-up, including a larger one whose fix you couldn't complete, or name it in your reply with the reason it is neither/,
     );
 
     assert.match(
@@ -698,12 +698,12 @@ test('the fixed instructions audit follow-ups before handing back or releasing a
 
     assert.match(
       audit,
-      /File an audit follow-up only in the repository of a pull request you opened or one --ownership reports as owned or member; otherwise name it in your reply/,
+      /File an audit follow-up only in the repository of a pull request you opened or in a repository --ownership reports as owned or member; otherwise name it in your reply/,
     );
 
     assert.match(
       audit,
-      /In your final reply, report the new or existing issues and the suggestions you fixed or named, or explicitly say no follow-ups were warranted/,
+      /In that reply, report the new or existing issues and the suggestions you fixed or named, or explicitly say no follow-ups were warranted/,
     );
 
     assert.match(
