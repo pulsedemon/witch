@@ -417,6 +417,15 @@ export function referenceLabel(reference: string, project: string): string {
   return reference.replace(`task:${project}:`, 'task:');
 }
 
+/** a claim's stored `reference` in a form `taskReference` accepts again. */
+export function referenceInput(reference: string, project: string): string {
+  const issue = githubReference(reference);
+
+  return issue
+    ? `https://github.com/${issue.repository}/issues/${issue.number}`
+    : referenceLabel(reference, project);
+}
+
 /** the parts of a `github:owner/repo#n` reference, which `taskReference` writes. */
 export function githubReference(
   reference: string,

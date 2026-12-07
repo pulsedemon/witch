@@ -1,5 +1,6 @@
 import type { ConversationRecord } from '../state.js';
 import {
+  referenceInput,
   taskReference,
   type ClaimInput,
   type TaskClaim,
@@ -61,13 +62,17 @@ export class PullRequestWork {
       );
   }
 
+  /**
+   * `previous` is this conversation's claim before the request. a suggestion it promoted is the work the user asked to
+   * start: its references join the claimed work, or stay one item of their own beside `separate` work.
+   */
   async claimed(
     claim: TaskClaim,
     input: ClaimInput,
     opened?: string,
     prior?: string,
     separate = false,
-    previousReferences?: readonly string[],
+    previous?: TaskClaim,
   ): Promise<void> {
     const record = this.record();
 
@@ -76,12 +81,26 @@ export class PullRequestWork {
     const project = claim.owner.project;
     const key = taskReference(input.reference, project);
     const work = this.work(claim) ?? { claim: claim.id, items: {} };
+
+    const promoted =
+      previous?.suggestion && previous.id === claim.id
+        ? previous.references.map((value) => referenceInput(value, project))
+        : [];
+
+    if (separate && promoted[0])
+      work.items[taskReference(promoted[0], project)] ??= {
+        references: promoted,
+      };
+
     const existing = work.items[key];
 
     const priorKey =
       prior === undefined ? undefined : taskReference(prior, project);
 
-    const previous = priorKey === undefined ? undefined : work.items[priorKey];
+    const priorItem =
+      priorKey === undefined ? undefined : holder(work, priorKey, project);
+
+    const carried = priorItem === undefined ? undefined : work.items[priorItem];
 
     const known = new Set(
       Object.values(work.items).flatMap((item) =>
@@ -103,19 +122,21 @@ export class PullRequestWork {
         input.reference,
         ...(input.aliases ?? []),
         ...(existing?.references ?? []),
-        ...(previous?.references ?? []),
+        ...(carried?.references ?? []),
         ...(prior === undefined ? [] : [prior]),
+        ...(separate ? [] : promoted),
       ].map((reference) => [taskReference(reference, project), reference]),
     );
 
-    if (priorKey !== undefined && priorKey !== key) delete work.items[priorKey];
+    if (priorItem !== undefined && priorItem !== key)
+      delete work.items[priorItem];
 
     const unassigned = new Set([
       ...(work.unassigned ?? []),
       ...claim.references.filter(
         (reference) => !known.has(reference) && !references.has(reference),
       ),
-      ...(previousReferences ?? []).filter(
+      ...(previous && !previous.suggestion ? previous.references : []).filter(
         (reference) => !known.has(reference),
       ),
     ]);
@@ -232,4 +253,23 @@ export class PullRequestWork {
       );
     });
   }
+}
+
+/** the item keyed by `reference`, or else the one item without an opened pull request that lists it. */
+function holder(
+  work: Work,
+  reference: string,
+  project: string,
+): string | undefined {
+  if (work.items[reference]) return reference;
+
+  const listing = Object.entries(work.items).filter(
+    ([, item]) =>
+      !item.opened &&
+      item.references.some(
+        (value) => taskReference(value, project) === reference,
+      ),
+  );
+
+  return listing.length === 1 ? listing[0]![0] : undefined;
 }

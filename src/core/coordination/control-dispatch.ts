@@ -36,6 +36,7 @@ import {
   type CoordinationAction,
   type CoordinationSnapshot,
   type SelectionScope,
+  type TaskClaim,
   type TransferTarget,
 } from './coordination-state.js';
 import { projectDiscovery, type Discovery } from './discovery.js';
@@ -653,7 +654,7 @@ async function claimOutcome(
   };
 
   let claim;
-  let previousReferences: readonly string[] | undefined;
+  let previous: TaskClaim | undefined;
 
   try {
     claim = await host.change(
@@ -672,7 +673,7 @@ async function claimOutcome(
               opened,
               action.prWork,
               action.withClaim !== undefined,
-              previousReferences,
+              previous,
             );
 
             state.applied = true;
@@ -686,7 +687,8 @@ async function claimOutcome(
           (entry) => entry.owner.conversation === owner.conversation,
         );
 
-        previousReferences = existing?.references;
+        // reserve mutates this ledger entry before claimed() reads it
+        previous = existing && structuredClone(existing);
 
         if (
           action.withClaim !== undefined &&

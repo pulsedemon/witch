@@ -7,6 +7,8 @@ import { TurnGate } from '../../fixtures/agent.js';
 import { until, within } from '../../fixtures/within.js';
 import { repositoryRead } from '../../fixtures/repository.js';
 import { head, setup } from '../../fixtures/pr-repair.js';
+import { orderedCleanup } from '../../fixtures/cleanup.js';
+import { selectionTurn } from '../../fixtures/task-selection.js';
 
 const prefix = 'Witch started this turn because your claimed pull request';
 const closed = 'https://github.com/o/r/issues/8';
@@ -285,6 +287,125 @@ test('a side PR closed outside the watcher releases only its exclusive reference
   ]);
 
   assert.equal(s.turns().length, 1);
+});
+
+const issueA = 'https://github.com/o/r/issues/11';
+const issueB = 'https://github.com/o/r/issues/12';
+
+/** `merging` holding a suggestion of issue A with `alias`, as `--recommend A --alias <alias>` leaves it, in place of its claim. */
+async function suggested(t: TestContext, alias = issueB) {
+  const s = await merging(t, []);
+  const binding = await s.x.binding();
+
+  const released = await callControl(binding, {
+    kind: 'release',
+    claim: (await s.x.query()).ownClaim!.id,
+  });
+
+  assert.equal(released.kind, 'released');
+  const selecting = await selectionTurn(orderedCleanup(t.onTestFinished), s.x);
+  const { ticket } = await selecting.select();
+
+  const suggestion = await callControl(binding, {
+    kind: 'recommend',
+    selection: ticket.id,
+    input: { reference: issueA, aliases: [alias], summary: 'issue A' },
+  });
+
+  assert.equal(suggestion.kind, 'claimed');
+  await selecting.finish();
+
+  /** registers pull request `url` for `prWork`, merges it, and resolves with the references its release turn listed and released. */
+  const release = async (prWork: string, url = s.pullRequest().url) => {
+    const turns = s.turns().length;
+
+    const opened = await callControl(binding, {
+      kind: 'claim',
+      openedPr: true,
+      prWork,
+      input: { reference: url, summary: 'opened PR' },
+    });
+
+    if (opened.kind !== 'claimed') assert.fail(JSON.stringify(opened));
+
+    let listed: string[] | undefined;
+
+    s.x.a.onSend = async (prompt) => {
+      if (!prompt.startsWith(prefix)) return;
+
+      const [, instruction] = prompt.split(
+        `selectively release these exact references from claim ${opened.claim.id}: `,
+      );
+
+      const [serialized] = instruction!.split(
+        '. Preserve all other references.',
+      );
+
+      listed = JSON.parse(serialized!) as string[];
+
+      const outcome = await callControl(binding, {
+        kind: 'release-references',
+        claim: opened.claim.id,
+        references: listed,
+      });
+
+      assert.equal(outcome.kind, 'references-released');
+    };
+
+    await s.deliver(url);
+    await until('release turn', () => s.turns().length === turns + 1);
+    await s.idle();
+    assert.ok(listed);
+
+    return { url, listed: listed.toSorted() };
+  };
+
+  return { ...s, release };
+}
+
+test('a merge releases the aliases of the suggestion its pull request finishes', async (t) => {
+  const s = await suggested(t);
+  const { url, listed } = await s.release(issueA);
+  assert.deepEqual(listed, [issueA, issueB, url].toSorted());
+  assert.equal((await s.x.query()).ownClaim, undefined);
+});
+
+test('a merge releases a task alias of the suggestion in the form a release accepts', async (t) => {
+  const s = await suggested(t, 'task:Notes');
+  const { url, listed } = await s.release(issueA);
+  assert.deepEqual(listed, [issueA, 'task:notes', url].toSorted());
+  assert.equal((await s.x.query()).ownClaim, undefined);
+});
+
+test('a suggestion promoted through its alias still finishes with a pull request for its task', async (t) => {
+  const s = await suggested(t);
+  assert.equal((await s.x.claim(issueB, 'issue A')).kind, 'claimed');
+  const { url, listed } = await s.release(issueA);
+  assert.deepEqual(listed, [issueA, issueB, url].toSorted());
+  assert.equal((await s.x.query()).ownClaim, undefined);
+});
+
+test("separate work claimed beside a suggestion releases none of the suggestion's references, which finish with the suggestion's own pull request", async (t) => {
+  const s = await suggested(t);
+
+  const side = await callControl(await s.x.binding(), {
+    kind: 'claim',
+    withClaim: issueA,
+    input: { reference: 'task:side', summary: 'side work' },
+  });
+
+  assert.equal(side.kind, 'claimed');
+  const { url, listed } = await s.release('task:side');
+  assert.deepEqual(listed, ['task:side', url].toSorted());
+
+  assert.deepEqual((await s.x.query()).ownClaim?.references, [
+    'github:o/r#11',
+    'github:o/r#12',
+  ]);
+
+  const own = await s.release(issueA, 'https://github.com/o/r/pull/30');
+  assert.deepEqual(own.listed, [issueA, issueB, own.url].toSorted());
+  assert.equal((await s.x.query()).ownClaim, undefined);
 });
 
 test('a merge of an unclaimed pull request, or one on another GitHub host, starts no turn', async (t) => {
