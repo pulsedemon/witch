@@ -14,6 +14,7 @@ import {
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { Coordinator } from '../../../src/core/coordinator.js';
+import { StartupTiming } from '../../../src/core/startup-timing.js';
 import type {
   Conversation,
   ConversationRecord,
@@ -688,6 +689,72 @@ test('a plain launch starts a new conversation even when this directory has one'
     await coordinator.close();
   }
 });
+
+test('a timed launch saves its load steps with the opened conversation, and an untimed one saves nothing', async () => {
+  const { coordinator: first, store, project, a } = await unitFixture();
+  await first.close();
+  const file = join(store.root, 'startup-timing.jsonl');
+  await assert.rejects(readFile(file), { code: 'ENOENT' });
+  const timing = new StartupTiming();
+
+  const coordinator = new Coordinator(store, first.memory, [
+    { adapter: a, executable: 'a' },
+  ]);
+
+  try {
+    await coordinator.initialize(project, { timing });
+    const lines = (await readFile(file, 'utf8')).split('\n').filter(Boolean);
+    assert.equal(lines.length, 1);
+
+    const saved = JSON.parse(lines[0]!) as {
+      conversation: string;
+      steps: Array<{ step: string; ms: number }>;
+    };
+
+    assert.equal(saved.conversation, coordinator.snapshot.conversation!.id);
+
+    assert.deepEqual(
+      saved.steps.map(({ step }) => step),
+      ['memory', 'records', 'moves', 'listing', 'recovery', 'open'],
+    );
+
+    for (const { ms } of saved.steps)
+      assert.ok(Number.isInteger(ms) && ms >= 0);
+  } finally {
+    await coordinator.close();
+  }
+});
+
+for (const resume of [false, true])
+  test(`a ${resume ? 'continued' : 'new'} launch scans the conversation records once and lists them once`, async () => {
+    const { coordinator: first, store, root, project, a } = await unitFixture();
+    await first.close();
+    const elsewhere = join(root, 'elsewhere');
+    await mkdir(elsewhere);
+    await used(store, root, record('here', project), 1000);
+    await used(store, root, record('there', elsewhere), 2000);
+    const scans = vi.spyOn(store, 'records');
+    const listings = vi.spyOn(store, 'listing');
+
+    const coordinator = new Coordinator(store, first.memory, [
+      { adapter: a, executable: 'a' },
+    ]);
+
+    try {
+      await coordinator.initialize(project, { continue: resume });
+
+      if (resume) assert.equal(coordinator.snapshot.conversation!.id, 'here');
+
+      assert.equal(
+        scans.mock.calls.filter(([ids]) => ids === undefined).length,
+        1,
+      );
+
+      assert.equal(listings.mock.calls.length, 1);
+    } finally {
+      await coordinator.close();
+    }
+  });
 
 test("/sessions lists only this directory's conversations", async () => {
   const { coordinator, store, root, project } = await unitFixture();

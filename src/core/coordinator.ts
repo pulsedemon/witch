@@ -10,7 +10,6 @@ import { Compaction } from './compaction.js';
 import { Attachments, unnumbered } from './attachments.js';
 import { agentLabel, initialSnapshot, type Snapshot } from './snapshot.js';
 import { randomUUID } from 'node:crypto';
-import { realpath } from 'node:fs/promises';
 import type { AgentRegistration } from '../agents/registry.js';
 import { aborted, errorMessage, failureOf, Refusal } from '../errors.js';
 import { joinStops, NativeStop, stopDeadline } from '../agents/shutdown.js';
@@ -24,8 +23,7 @@ import type {
   StateStore,
 } from '../persistence/store.js';
 import { ConversationOutput } from './conversation-output.js';
-import { startupMoves } from './repository/move-repair.js';
-import { launchRecord, recoverConversations } from './startup-recovery.js';
+import { prepareLaunch, type Launch } from './startup-recovery.js';
 import { editInVSCode } from './editor.js';
 import { editNote, memoryView, recoverMemory } from './memory-actions.js';
 import { NoTurnRuns, saveHold } from './no-turn-runs.js';
@@ -66,11 +64,6 @@ import {
 } from './state.js';
 
 const localActivity = Symbol('local activity');
-
-interface Launch {
-  continue?: boolean;
-  conversation?: string;
-}
 
 export class Coordinator {
   readonly pentacle = new PentacleActivity();
@@ -456,29 +449,34 @@ export class Coordinator {
     }
   }
   private async load(directory: string, options: Launch): Promise<void> {
-    await this.memory.initialize();
-    const cwd = await realpath(directory);
-    const moved = await startupMoves(this.store, this.memory, cwd);
+    const { moved, target, report } = await prepareLaunch(
+      this.store,
+      this.memory,
+      this.agents,
+      directory,
+      options,
+    );
 
-    const id =
-      options.conversation ??
-      (options.continue
-        ? (await this.store.conversations(cwd))[0]?.id
-        : undefined);
-
-    const report = await recoverConversations(this.store, this.memory, id);
     let scope: MemoryScope;
 
     try {
-      scope = await this.openConversation(
-        id
-          ? { id }
-          : { create: await launchRecord(this.store, this.agents, cwd) },
-      );
+      scope = await this.openConversation(target);
     } catch (error) {
       if (report === undefined) throw error;
 
       throw new Error(`${errorMessage(error)}\n\n${report}`, { cause: error });
+    }
+
+    if (options.timing) {
+      options.timing.mark('open');
+
+      await this.store
+        .addStartupTiming(this.current().id, options.timing.steps)
+        .catch((error: unknown) =>
+          this.notice(`Could not save startup timing: ${errorMessage(error)}`, {
+            save: false,
+          }),
+        );
     }
 
     // a failed connect leaves the conversation open, as a failed send does

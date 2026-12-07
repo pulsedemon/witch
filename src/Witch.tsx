@@ -11,6 +11,7 @@ import { controlPrefix } from './cli/cli-control.js';
 import type { parseCommand } from './cli/cli-control.js';
 import { Coordinator } from './core/coordinator.js';
 import { SessionCoordination } from './core/coordination/coordination.js';
+import { StartupTiming } from './core/startup-timing.js';
 import { JobWatch, jobCheckpointSchema } from './core/jobs/jobs.js';
 import { watchBuild } from './core/repository/build-watch.js';
 import { watchMerges } from './core/repository/merge-watch.js';
@@ -71,6 +72,8 @@ export async function runWitch(
     jobs: handedJobs,
   }: Handover,
 ) {
+  const timing = new StartupTiming();
+  timing.mark('modules');
   let store: StateStore;
 
   try {
@@ -80,6 +83,7 @@ export async function runWitch(
     process.exit(1);
   }
 
+  timing.mark('store');
   const prompt = positionals.join(' ');
   let stopTerminal: (() => void) | undefined;
 
@@ -109,6 +113,7 @@ export async function runWitch(
     resume: scratchResume,
   });
 
+  timing.mark('scratch');
   const checkpointPath = join(scratch.directory, '.witch-jobs.json');
 
   if (handedJobs !== undefined && scratchResume === undefined)
@@ -137,6 +142,7 @@ export async function runWitch(
     keep: scratchResume !== undefined,
   });
 
+  timing.mark('directories');
   process.env.TMPDIR = scratch.directory;
   const memory = new Memory(memoryRepository(store.root));
 
@@ -147,11 +153,15 @@ export async function runWitch(
     (binding, arbitrated) => controlPrefix(binding, cli, arbitrated),
   );
 
+  timing.mark('coordination');
+
   const notifications = await NotificationSchedule.open(
     join(store.root, 'notifications'),
   );
 
+  timing.mark('notifications');
   const registrations = await installedAgents();
+  timing.mark('agents');
 
   const coordinator = new Coordinator(
     store,
@@ -173,6 +183,7 @@ export async function runWitch(
 
   const stopWake = keepAwake(coordinator, jobs, warn);
   const policy = await DelegationStore.open(join(store.root, 'delegation'));
+  timing.mark('delegation');
 
   coordination.router = router(coordinator, policy, (deadline) =>
     coordination.routingDemand(deadline),
@@ -328,10 +339,13 @@ export async function runWitch(
     notifications,
   );
 
+  timing.mark('interface');
+
   void coordinator
     .initialize(process.cwd(), {
       continue: values.continue,
       conversation: handedOver,
+      timing,
     })
     // initialize shows its own failure
     .catch(() => {});

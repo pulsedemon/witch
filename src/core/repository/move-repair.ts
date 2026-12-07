@@ -29,7 +29,7 @@ import type {
 } from '../../persistence/directories.js';
 import { stopLeftProcesses } from '../../persistence/process.js';
 import { LockedElsewhere, moveHistory } from '../../persistence/store.js';
-import type { StateStore } from '../../persistence/store.js';
+import type { RecordScan, StateStore } from '../../persistence/store.js';
 import { quote } from '../../shell.js';
 import { runCommand } from './command.js';
 import type { Run } from './repository.js';
@@ -43,6 +43,8 @@ export interface MoveReport {
   blocked: Array<{ path: string; reason: string; repository?: string }>;
   unresolved: Array<{ path: string; conversations: number; worktree: boolean }>;
   suspended: Array<Move & { conversations: number }>;
+  /** set once a conversation's rewrite starts, since one that fails can already have saved its record. */
+  rewrote: boolean;
 }
 
 /**
@@ -259,7 +261,7 @@ async function recordMoves(
 /**
  * finds where known directories went, repairs the Git links of their worktrees and rewrites the conversations saved
  * in them, stopping the native processes and `!` shells a crash left running there. `declared` is a move the user
- * asserts, checked before anything is written; `preview` writes nothing.
+ * asserts, checked before anything is written; `preview` writes nothing. `scan` stands in for reading the records.
  */
 export async function repairMoves(
   store: StateStore,
@@ -269,16 +271,18 @@ export async function repairMoves(
     declared: asked,
     preview = false,
     run = runCommand,
-  }: { declared?: Move; preview?: boolean; run?: Run } = {},
+    scan,
+  }: { declared?: Move; preview?: boolean; run?: Run; scan?: RecordScan } = {},
 ): Promise<MoveReport> {
   const report: MoveReport = {
     repaired: [],
     blocked: [],
     unresolved: [],
     suspended: [],
+    rewrote: false,
   };
 
-  const { records, unreadable } = await store.records();
+  const { records, unreadable } = scan ?? (await store.records());
   const scopes: Scopes = new Map();
 
   if (asked)
@@ -434,6 +438,8 @@ async function repairConversations(
 
         continue;
       }
+
+      if (!preview) report.rewrote = true;
 
       const repaired =
         preview ||
@@ -808,15 +814,25 @@ export function describeMoves(
   return lines.join('\n');
 }
 
-/** the startup notice for moved directories, or the reason they couldn't be checked. */
+/** the startup notice for moved directories, or the reason they couldn't be checked, and `scan` as the repair left it. */
 export async function startupMoves(
   store: StateStore,
   memory: Memory,
   cwd: string,
-): Promise<string | undefined> {
-  return repairMoves(store, memory, cwd).then(
-    (report) => describeMoves(report, store.root),
-    (error: unknown) =>
-      `Could not inspect moved directories: ${errorMessage(error)}`,
-  );
+  scan: RecordScan,
+): Promise<{ notice: string | undefined; scan: RecordScan }> {
+  try {
+    const report = await repairMoves(store, memory, cwd, { scan });
+
+    return {
+      notice: describeMoves(report, store.root),
+      scan: report.rewrote ? await store.records() : scan,
+    };
+  } catch (error) {
+    // a repair that failed partway may have rewritten records
+    return {
+      notice: `Could not inspect moved directories: ${errorMessage(error)}`,
+      scan: await store.records(),
+    };
+  }
 }
