@@ -126,32 +126,31 @@ export function claudeFamiliarArgv(
 
 /**
  * Witch's own identities for a reported pair, accepted only when the child's parent is the wrapper and the wrapper runs as
- * this session's Claude familiar. throws the reason it refuses, including the inspection outlasting the control window the
- * wrapper waits for its answer.
+ * this session's Claude familiar. throws the reason it refuses, including a lookup outlasting its control window. the
+ * wrapper polls while this runs, so each lookup gets its own window rather than sharing one.
  */
 export async function inspectFamiliarProcesses(
   reported: ReportedProcesses,
   prefix: string,
 ): Promise<FamiliarProcesses> {
-  const deadline = performance.now() + controlWindow;
-  const timeout = () => Math.max(1, Math.ceil(deadline - performance.now()));
+  const options = { timeout: controlWindow };
 
-  const within = async <T>(work: () => Promise<T>): Promise<T> => {
-    const result =
-      performance.now() < deadline
-        ? await settleBefore(work(), deadline)
-        : undefined;
+  // the deadline comes first, so a lookup killed by its own timeout lands at or after it and still names the lookup
+  const within = async <T>(
+    lookup: string,
+    work: () => Promise<T>,
+  ): Promise<T> => {
+    const deadline = performance.now() + controlWindow;
+    const result = await settleBefore(work(), deadline);
 
     if (result === undefined)
-      throw new Error('The familiar process inspection timed out.');
+      throw new Error(`The familiar process inspection timed out ${lookup}.`);
 
     return result;
   };
 
-  const rows = await within(() =>
-    ps('pid=,ppid=,lstart=', [reported.wrapper, reported.child], {
-      timeout: timeout(),
-    }),
+  const rows = await within('reading the process table', () =>
+    ps('pid=,ppid=,lstart=', [reported.wrapper, reported.child], options),
   );
 
   const found = new Map(
@@ -171,8 +170,8 @@ export async function inspectFamiliarProcesses(
     throw new Error('The reported native process is not the wrapper’s child.');
 
   const argv = (
-    await within(() =>
-      processArguments([reported.wrapper], { timeout: timeout() }),
+    await within("reading the wrapper's arguments", () =>
+      processArguments([reported.wrapper], options),
     )
   ).get(reported.wrapper);
 
@@ -184,7 +183,11 @@ export async function inspectFamiliarProcesses(
   const identity = { pid: reported.wrapper, started: wrapper.started };
 
   // a pid reused between the two reads would pair one process's arguments with another's identity
-  if (!(await within(() => runs(identity, { timeout: timeout() }))))
+  if (
+    !(await within("rechecking the wrapper's identity", () =>
+      runs(identity, options),
+    ))
+  )
     throw new Error('The reported wrapper exited during its inspection.');
 
   return {

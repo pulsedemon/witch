@@ -9,7 +9,7 @@ import {
   claudeFamiliar,
   launchedSettings,
 } from '../fixtures/claude-familiar.js';
-import { until } from '../fixtures/within.js';
+import { eventually, until } from '../fixtures/within.js';
 
 test("the effort hook reports the main thread's effort, nothing for a subagent and none for a skill call", () => {
   const argv = claudeArguments([], false, 'witch-effort-test:');
@@ -152,7 +152,9 @@ test("a non-lean read-only Claude review keeps its effort hooks and ends without
   }
 });
 
-test("a lean read-only Claude review's final update keeps the effort Claude applied to its answer's model", async () => {
+test("a lean read-only Claude review's final update keeps the effort Claude applied to its answer's model", async ({
+  signal,
+}) => {
   const f = await claudeFamiliar(
     'claude-effort-gated',
     async (request) => ({
@@ -165,7 +167,7 @@ test("a lean read-only Claude review's final update keeps the effort Claude appl
   );
 
   try {
-    await until('a running update with the applied effort', () =>
+    await eventually(signal, 'a running update with the applied effort', () =>
       f.updates().some(({ progress }) => progress.effort === 'xhigh'),
     );
 

@@ -23,6 +23,7 @@ import { writeJson } from '../../src/persistence/json.js';
 import type * as Process from '../../src/persistence/process.js';
 import {
   identifyProcess,
+  processArguments,
   ps,
   runs,
   runsBefore,
@@ -544,6 +545,100 @@ test('a process lookup slower than 5 s is still accepted within the control wind
     async () => (await f.report(w.reported)).kind === 'familiar-updated',
   );
 });
+
+/**
+ * holds each of the inspection's lookups for `held` ms of fake time before it answers with the wrapper's real values,
+ * killing it at the timeout it was given as `execFile` does.
+ */
+async function heldLookups(
+  onTestFinished: TestContext['onTestFinished'],
+  w: Awaited<ReturnType<typeof wrapper>>,
+  held: { table: number; argv: number; identity: number },
+) {
+  const { wrapper: pid, child } = w.reported;
+  const rows = await actual.ps('pid=,ppid=,lstart=', [pid, child]);
+  const argv = await actual.processArguments([pid]);
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+
+  const after = <T>(ms: number, value: T, options?: { timeout?: number }) =>
+    new Promise<T>((resolve, reject) => {
+      const kill = setTimeout(
+        () => reject(new Error('Command killed')),
+        options?.timeout ?? 0,
+      );
+
+      setTimeout(() => {
+        clearTimeout(kill);
+        resolve(value);
+      }, ms);
+    });
+
+  // only the wrapper's lookups are held, since the fixture's disposal reads the child through the same functions
+  vi.mocked(ps).mockImplementation((format, pids, options) =>
+    pids?.includes(pid)
+      ? after(held.table, rows, options)
+      : actual.ps(format, pids, options),
+  );
+
+  vi.mocked(processArguments).mockImplementation((pids, options) =>
+    pids.includes(pid)
+      ? after(held.argv, argv, options)
+      : actual.processArguments(pids, options),
+  );
+
+  vi.mocked(runs).mockImplementation((recorded, options) =>
+    recorded.pid === pid
+      ? after(held.identity, true, options)
+      : actual.runs(recorded, options),
+  );
+
+  // restoreAllMocks leaves an automock's implementation in place
+  onTestFinished(() => {
+    vi.mocked(ps).mockImplementation(actual.ps);
+    vi.mocked(processArguments).mockImplementation(actual.processArguments);
+    vi.mocked(runs).mockImplementation(actual.runs);
+  });
+}
+
+test('lookups that each answer within the control window are accepted even when together they outlast it', async ({
+  onTestFinished,
+}) => {
+  await using w = await wrapper();
+  const expected = await identifyProcess(w.reported.wrapper);
+
+  await heldLookups(onTestFinished, w, {
+    table: 20_000,
+    argv: 20_000,
+    identity: 20_000,
+  });
+
+  const inspection = inspectFamiliarProcesses(w.reported, w.prefix);
+  await vi.advanceTimersByTimeAsync(60_000);
+  assert.deepEqual(await inspection, { wrapper: expected, child: w.child });
+});
+
+for (const [lookup, held] of [
+  ['reading the process table', { table: 30_500, argv: 0, identity: 0 }],
+  ["reading the wrapper's arguments", { table: 0, argv: 30_500, identity: 0 }],
+  [
+    "rechecking the wrapper's identity",
+    { table: 0, argv: 0, identity: 30_500 },
+  ],
+] as const)
+  test(`a lookup that outlasts its own control window refuses the report and names it: ${lookup}`, async ({
+    onTestFinished,
+  }) => {
+    await using w = await wrapper();
+    await heldLookups(onTestFinished, w, held);
+
+    const refused = assert.rejects(
+      inspectFamiliarProcesses(w.reported, w.prefix),
+      { message: `The familiar process inspection timed out ${lookup}.` },
+    );
+
+    await vi.advanceTimersByTimeAsync(31_000);
+    await refused;
+  });
 
 test('a Codex familiar is offered no process report and has one refused', async ({
   signal,
