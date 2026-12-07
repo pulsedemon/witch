@@ -136,14 +136,13 @@ export class RuntimeSwitch {
     this.hopped = false;
   }
 
-  /** saves a manual choice's acceptance and one outcome around `route`; the retry after memory recovery continues the held choice. */
+  /** saves a manual choice's acceptance and one outcome around `route`, unless `changeModel` already saved it; the retry after memory recovery continues the held choice. */
   async choose(
     selection: ModelSelection,
     route: () => Promise<void>,
   ): Promise<void> {
     const host = this.host;
     const conversation = host.conversation();
-    const sameRuntime = selection.agent === conversation.agent;
     const effort = selection.effort ? ` ${selection.effort}` : '';
 
     const record =
@@ -180,8 +179,29 @@ export class RuntimeSwitch {
       this.choices.delete(selection);
     }
 
-    if (sameRuntime) record.applied();
-    else if (!this.holds(record)) record.canceled('stopped before it applied');
+    if (!this.holds(record)) record.canceled('stopped before it applied');
+  }
+
+  /** a same-runtime choice's row says applied once `change` saves the session, even if the operation carrying it fails afterwards. */
+  async changeModel(
+    selection: ModelSelection,
+    change: (
+      apply: (
+        session: AgentSession,
+      ) => Promise<ConversationRecord['sessions'][string]>,
+    ) => Promise<void>,
+  ): Promise<void> {
+    await change(async (session) => {
+      const selected = await this.applyModel(session, selection);
+
+      // this apply holds the conversation, so only close drops the canceled row `choose` saves
+      if (this.host.cancelled() || session.closed)
+        throw new Refusal('Model change canceled', true);
+
+      return selected;
+    });
+
+    this.choices.get(selection)?.applied();
   }
 
   private holds(record: ChoiceRecord): boolean {
@@ -332,7 +352,7 @@ export class RuntimeSwitch {
     }
   }
 
-  async applyModel(session: AgentSession, selection: ModelSelection) {
+  private async applyModel(session: AgentSession, selection: ModelSelection) {
     const { agent, id } = selection;
     this.selecting = true;
 
