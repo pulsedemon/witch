@@ -1,13 +1,26 @@
 import assert from 'node:assert/strict';
-import { setTimeout as delay } from 'node:timers/promises';
 import { createElement } from 'react';
-import { test } from 'vitest';
+import { beforeEach, test, vi } from 'vitest';
 import { applyDisplayUpdate } from '../../src/core/state.js';
 import type { DisplayItem } from '../../src/core/state.js';
 import { App } from '../../src/ui/App.js';
 import { sidebarWidth } from '../../src/ui/status/sidebar-layout.js';
-import { approval, ENTER, fake, show } from '../fixtures/ui.js';
+import { approval, ENTER, fake, settle, show } from '../fixtures/ui.js';
 import { until } from '../fixtures/within.js';
+
+// the App's other timers keep real pace, so only the 500 ms in which a new request ignores keys is stepped
+beforeEach(() => {
+  vi.useFakeTimers({
+    toFake: ['setTimeout', 'clearTimeout'],
+    shouldAdvanceTime: true,
+  });
+});
+
+/** passes the 500 ms in which a new request ignores keys, then lets React commit the change. */
+async function ready() {
+  await vi.advanceTimersByTimeAsync(500);
+  await settle();
+}
 
 const call = (name: string, done = false): DisplayItem => ({
   id: `turn/a/${name}`,
@@ -369,7 +382,8 @@ test('small approval and recovery views keep visible decisions and preserved scr
   );
 
   try {
-    await delay(550);
+    await until('the request', () => ui.text().includes('Approval required'));
+    await ready();
     ui.stdin.write('\u001b[B\u001b[6~');
     await until('decline selected', () => ui.text().includes('› Decline'));
 
@@ -413,7 +427,7 @@ test('small approval and recovery views keep visible decisions and preserved scr
       ui.text().includes('Unfinished memory changes'),
     );
 
-    await delay(550);
+    await ready();
     await resize(ui, 30, 23);
     await until('small recovery', () => ui.text().includes('a ACCEPT'));
     ui.stdin.write('a');
@@ -560,7 +574,8 @@ test('a partly answered request retains answers and edits its input while small'
   const ui = show(createElement(App, { coordinator: app, onExit() {} }));
 
   try {
-    await delay(550);
+    await until('the request', () => ui.text().includes('Question 1/2'));
+    await ready();
     ui.stdin.write('first answer' + ENTER);
     await until('second question', () => ui.text().includes('Question 2/2'));
     ui.stdin.write('second answer');

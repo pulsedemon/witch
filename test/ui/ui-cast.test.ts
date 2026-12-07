@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { setTimeout as delay } from 'node:timers/promises';
 import { createElement } from 'react';
 import { tokenize } from '@alcalzone/ansi-tokenize';
 import { Text } from 'ink';
@@ -21,7 +20,7 @@ import { sigilCast } from '../../src/ui/status/cast-sigil.js';
 import { kaomojiCast } from '../../src/ui/status/cast-kaomoji.js';
 import { tickMs } from '../../src/ui/useTick.js';
 import { foreground, isFinal } from '../fixtures/cast.js';
-import { drag, fake, show } from '../fixtures/ui.js';
+import { drag, fake, settle, show } from '../fixtures/ui.js';
 import { until } from '../fixtures/within.js';
 import {
   long,
@@ -64,11 +63,12 @@ const ticker = (prefix: string) => idFor(kaomojiCast, 'brainstorming', prefix);
 
 type View = ReturnType<typeof show>;
 
-const titles = (ui: View) =>
-  ui
-    .frame()
+const titlesIn = (frame: string) =>
+  frame
     .split('\n')
     .filter((line) => stripAnsi(line).trim().startsWith('✦ Spell'));
+
+const titles = (ui: View) => titlesIn(ui.frame());
 
 const settled = (ui: View) => {
   const shown = titles(ui);
@@ -97,11 +97,12 @@ const render = (items: DisplayItem[], columns = 100, rows = 40) => {
   };
 };
 
-/** five reads 100 ms apart, every one showing only final titles. */
+/** five reads with 100 ms of the frozen clock between them, every one showing only final titles. */
 async function staysFinal(ui: View) {
   for (let read = 0; read < 5; read++) {
     assert.ok(settled(ui), ui.frame());
-    await delay(100);
+    vi.advanceTimersByTime(100);
+    await settle();
   }
 }
 
@@ -340,10 +341,7 @@ test('a new cast animates its title, then settles on the final title and stays',
     await until('the animated title', () => animating(ui));
     vi.advanceTimersByTime(castMs);
     await until('the final title', () => settled(ui));
-    await delay(150);
-    assert.ok(settled(ui));
-    await delay(150);
-    assert.ok(settled(ui));
+    await staysFinal(ui);
   } finally {
     ui.unmount();
   }
@@ -396,7 +394,7 @@ test('selecting a live heading shows and copies its canonical text through settl
     await until('the copied spell', () => copied.length === 1);
     assert.deepEqual(copied, ['✦ Spell\nCast review']);
     vi.advanceTimersByTime(castMs);
-    await delay(60);
+    await settle();
     assert.ok(selected());
     assert.ok(titles(ui)[0]!.includes('\u001b[7m'));
     ui.stdin.write(CMD_C);
@@ -582,19 +580,13 @@ test('a cast published again after its window, while hidden, shows final from it
     coordinator.publish({ items: [] });
     await until('the hidden title', () => titles(ui).length === 0);
     vi.setSystemTime(Date.parse(live.at!) + castMs + 300);
+    const before = ui.frames().length;
     coordinator.publish({ items: [live] });
-    let seen = 0;
-
-    for (const started = Date.now(); Date.now() - started < 400;) {
-      if (titles(ui).length) {
-        seen++;
-        assert.ok(settled(ui), ui.frame());
-      }
-
-      await delay(10);
-    }
-
-    assert.ok(seen > 0);
+    await until('the title', () => titles(ui).length > 0);
+    await settle();
+    const shown = ui.frames().slice(before).flatMap(titlesIn);
+    assert.ok(shown.length > 0);
+    assert.ok(shown.every(isFinal), shown.join('\n'));
   } finally {
     ui.unmount();
   }
@@ -710,7 +702,7 @@ test('a cast at the top of the viewport keeps the phase row intact', async () =>
   try {
     await until('the top cast', () => animating(ui));
     vi.advanceTimersByTime(900);
-    await delay(40);
+    await settle();
     const rows = ui.text().split('\n');
     assert.equal(rows[0]?.trim(), 'IDLE');
     assert.ok(rows[1]?.includes('✦ Spell'), ui.text());
@@ -732,7 +724,7 @@ test('a cast between clock boundaries stays live until its actual expiry', async
     vi.advanceTimersByTime(27);
     await until('the live hook', () => ui.text() === 'casting');
     vi.advanceTimersByTime(castMs - 28);
-    await delay(20);
+    await settle();
     assert.equal(ui.text(), 'casting');
     vi.advanceTimersByTime(tickMs);
     await until('settlement on the next tick', () => ui.text() === 'settled');
@@ -753,7 +745,7 @@ test('a live cast too narrow for its heading preserves the canonical wrapped row
     );
 
     vi.advanceTimersByTime(900);
-    await delay(20);
+    await settle();
     assert.equal(live.ui.text().match(/Spell/gu)?.length, 1);
     assert.equal(live.ui.text(), old.ui.text());
     live.ui.stdin.write('x');

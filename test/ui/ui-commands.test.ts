@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { createElement } from 'react';
-import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'vitest';
 import { App } from '../../src/ui/App.js';
 import { parseCommands } from '../../src/ui/commands/commands.js';
@@ -8,7 +7,16 @@ import type { WitchCommand } from '../../src/ui/commands/commands.js';
 import type { StateStore } from '../../src/persistence/store.js';
 import { readRecord, unitFixture } from '../fixtures/coordinator.js';
 import { TurnGate } from '../fixtures/agent.js';
-import { show, fake, prompts, ENTER, UP } from '../fixtures/ui.js';
+import {
+  show,
+  fake,
+  prompts,
+  composerReady,
+  draft,
+  settle,
+  ENTER,
+  UP,
+} from '../fixtures/ui.js';
 import { until, within } from '../fixtures/within.js';
 
 const cases: [string, WitchCommand[] | undefined][] = [
@@ -133,9 +141,16 @@ test('native aliases keep embedded Witch commands as arguments while Witch names
     ]);
 });
 
-async function submit(ui: ReturnType<typeof show>, text: string) {
+/** types `text`, waits for the composer to show it, and submits it; shell mode draws `!` apart from the command. */
+async function type(ui: ReturnType<typeof show>, text: string) {
+  if (!text.startsWith('!')) return draft(ui, text);
+
   ui.stdin.write(text);
-  await delay(30);
+  await until('the shell command', () => ui.text().includes(text.slice(1)));
+}
+
+async function submit(ui: ReturnType<typeof show>, text: string) {
+  await type(ui, text);
   ui.stdin.write(ENTER);
 }
 
@@ -151,7 +166,7 @@ test('embedded commands finish compaction and model application before queued pr
   );
 
   try {
-    await delay(70);
+    await composerReady(ui);
     f.a.gate = gate;
     const parent = c.send('original parent');
     await gate.entered;
@@ -215,14 +230,12 @@ for (const picker of [false, true])
       };
 
       ui = show(createElement(App, { coordinator: c, onExit: () => {} }));
-      await delay(70);
+      await composerReady(ui);
       await submit(ui, picker ? '/model /compact' : '/model a:a-new /compact');
 
       if (picker) {
         await until('model picker', () => ui!.text().includes('Models ·'));
-        ui.stdin.write('a-new');
-        await delay(30);
-        ui.stdin.write(ENTER);
+        ui.stdin.write(`a-new${ENTER}`);
       }
 
       await within(entered.promise, 3000, 'the model check');
@@ -277,7 +290,7 @@ test('model and nested effort selection include native application before the fo
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(70);
+    await composerReady(ui);
     await submit(ui, '/model /compact');
     await until('model picker', () => ui.text().includes('Models ·'));
     ui.stdin.write(ENTER);
@@ -287,7 +300,7 @@ test('model and nested effort selection include native application before the fo
     );
 
     assert.deepEqual(calls, [['refreshModels']]);
-    await submit(ui, 'high');
+    ui.stdin.write(`high${ENTER}`);
     await until('model applying', () => calls.length === 2);
     assert.equal(coordinator.snapshot.commandsPending, true);
 
@@ -320,7 +333,7 @@ for (const key of ['\u001b', '\u0010'])
     const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
     try {
-      await delay(70);
+      await composerReady(ui);
       await submit(ui, '/model /compact');
       await until('model picker', () => ui.text().includes('Models ·'));
       ui.stdin.write(key);
@@ -351,13 +364,13 @@ for (const key of ['\u001b', '\u0010'])
     }
   });
 
-for (const [draft, between] of [
+for (const [typed, between] of [
   ['', false],
   ['', true],
   ['/clear', false],
   ['! printf /compact', false],
 ] as const)
-  test(`canceling two batches preserves ordinary input ${between ? 'between batches' : 'after batches'} and draft ${JSON.stringify(draft)}`, async () => {
+  test(`canceling two batches preserves ordinary input ${between ? 'between batches' : 'after batches'} and draft ${JSON.stringify(typed)}`, async () => {
     const f = await unitFixture(),
       c = f.coordinator,
       gate = new TurnGate();
@@ -381,7 +394,7 @@ for (const [draft, between] of [
     };
 
     try {
-      await delay(70);
+      await composerReady(ui);
       f.a.gate = gate;
       const parent = c.send('ordinary parent');
       await gate.entered;
@@ -396,9 +409,8 @@ for (const [draft, between] of [
 
       await until('ordinary queue', () => c.snapshot.queue.length === 1);
 
-      if (draft) ui.stdin.write(draft);
+      if (typed) await type(ui, typed);
 
-      await delay(40);
       ui.stdin.write('\u0003');
       await parent;
 
@@ -410,7 +422,7 @@ for (const [draft, between] of [
           !c.snapshot.pendingCompaction,
       );
 
-      await delay(70);
+      await until('pending rows gone', () => !ui.text().includes('Pending:'));
       assert.equal(cleared, 0);
       assert.deepEqual(f.a.steers, []);
 
@@ -430,15 +442,15 @@ for (const [draft, between] of [
           : ['/compact', '/clear', 'fix the failing test'],
       );
 
-      if (draft) {
+      if (typed) {
         assert.deepEqual(c.snapshot.queue, ['fix the failing test']);
         ui.stdin.write(UP);
-        await delay(40);
+        await settle();
         assert.deepEqual(c.snapshot.queue, ['fix the failing test']);
 
-        for (let i = draft.length; i > 0; i--) {
+        for (let i = typed.length; i > 0; i--) {
           ui.stdin.write('\u007f');
-          await delay(15);
+          await settle();
 
           if (i > 1)
             assert.deepEqual(c.snapshot.queue, ['fix the failing test']);
@@ -500,7 +512,7 @@ for (const failure of ['native', 'refusal'] as const)
     const first = failure === 'native' ? '/compact' : '/new b';
 
     try {
-      await delay(70);
+      await composerReady(ui);
       await submit(ui, first);
       await submit(ui, '/model a-big high /clear');
       stopped.resolve(false);
@@ -545,7 +557,7 @@ test('unsafe queued-message merging retains native shell boundaries until an exp
   const ui = show(createElement(App, { coordinator: c, onExit: () => {} }));
 
   try {
-    await delay(70);
+    await composerReady(ui);
     f.a.gate = gate;
     const parent = c.send('original');
     await gate.entered;
@@ -573,7 +585,7 @@ test('unsafe queued-message merging retains native shell boundaries until an exp
 
     assert.equal(ui.text().includes('Press ↑ to edit queued messages'), false);
     ui.stdin.write(UP);
-    await delay(50);
+    await settle();
     assert.deepEqual(c.snapshot.queue, ['queued prose', '! printf /compact']);
     f.a.gate = undefined;
     f.a.refuseSteer = true;
@@ -612,7 +624,7 @@ test('/review hands its files to the coordinator, and a failed review cancels th
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(70);
+    await composerReady(ui);
     await submit(ui, '/review a.md docs/b.md /clear');
 
     await until('the canceled batch', () =>
@@ -645,7 +657,7 @@ test('/help draws its section headings in bold violet', async () => {
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await submit(ui, '/help');
     await until('the help page', () => ui.text().includes('COMPOSER'));
     assert.ok(ui.frame().includes('\u001b[38;2;168;85;247m\u001b[1mCOMMANDS'));
@@ -659,7 +671,7 @@ test('a page an earlier command in a batch opened stays open while a later one r
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await submit(ui, '/help /compact');
 
     await until(
@@ -669,7 +681,7 @@ test('a page an earlier command in a batch opened stays open while a later one r
         !coordinator.snapshot.commandsPending,
     );
 
-    await delay(60);
+    await settle();
     assert.ok(ui.text().includes('COMPOSER'), 'help after /compact ran');
     ui.stdin.write('\u001b');
     await until('chat', () => !ui.text().includes('COMPOSER'));

@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
 import { createElement } from 'react';
 import stringWidth from 'string-width';
 import type { FileDiff, UserRequest } from '../../src/agents/types.js';
@@ -12,6 +11,7 @@ import {
   approval,
   fake,
   openCommand,
+  settle,
   show,
 } from '../fixtures/ui.js';
 import { until } from '../fixtures/within.js';
@@ -494,7 +494,11 @@ test('the sidebar width transition preserves the reading line and draft', async 
 
     items = applyDisplayUpdate(items, output('\nnewest src/latest.ts:9'));
     coordinator.publish({ items });
-    await delay(100);
+
+    await until('the new messages marker', () =>
+      ui.text().includes('New messages'),
+    );
+
     assert.match(ui.text().split('\n')[1]!, /^\s*row 21 src\/main.ts:7/);
     ui.stdin.write('\u001b[6~'.repeat(20));
 
@@ -591,7 +595,7 @@ test('a terminal with no tool window to release keeps no footer', async () => {
 
   try {
     await until('the composer', () => ui.text().includes('Ask the agent'));
-    await delay(50);
+    await settle();
     assert.equal(ui.text().split('\n').length, 4);
     assert.doesNotMatch(ui.text(), /CTX|Details/);
   } finally {

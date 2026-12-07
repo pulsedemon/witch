@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { beforeEach, test, vi } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
 import { createElement } from 'react';
 import { App } from '../../src/ui/App.js';
 import type { UserRequest } from '../../src/agents/types.js';
@@ -11,6 +10,8 @@ import {
   DOWN,
   approval,
   openCommand,
+  composerReady,
+  settle,
 } from '../fixtures/ui.js';
 import { eventually, until } from '../fixtures/within.js';
 
@@ -22,11 +23,15 @@ beforeEach(() => {
   });
 });
 
-/** passes the 500 ms in which a new request ignores keys, then gives React the real time it takes to commit the change. */
+/** passes the 500 ms in which a new request ignores keys, then lets React commit the change. */
 async function ready() {
   await vi.advanceTimersByTimeAsync(500);
-  await delay(50);
+  await settle();
 }
+
+/** a clock only the test advances, so a guard's deadline can't pass under load. a published snapshot renders after a 40 ms advance. */
+const frozenClock = () =>
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
 const fileApproval = (id: string, title: string): UserRequest => ({
   ...approval,
@@ -267,8 +272,10 @@ test('approval diffs scroll and expand without responding', async () => {
     assert.match(ui.text(), /reason: review this change/);
     assert.match(ui.text(), /grant_root: \/work/);
     assert.match(ui.text(), /Allow once.*Decline.*Cancel turn/);
+    const frames = ui.frames().length;
     ui.resize(80);
-    await delay(60);
+    await until('the resized frame', () => ui.frames().length > frames);
+    await settle();
     assert.match(ui.text(), /45 \+proposal_45/);
     assert.deepEqual(calls, []);
     ui.stdin.write('\u001b[111;5u');
@@ -294,6 +301,8 @@ test('approval diffs scroll and expand without responding', async () => {
 });
 
 test('file approval expansion resets for the next request', async () => {
+  frozenClock();
+
   const { app, coordinator, calls } = fake({
     phase: 'running',
     requests: [fileApproval('first', 'first')],
@@ -312,6 +321,7 @@ test('file approval expansion resets for the next request', async () => {
     ui.stdin.write('\u001b[6~'.repeat(3));
     await until('first final line', () => ui.text().includes('45 +first_45'));
     coordinator.publish({ requests: [fileApproval('second', 'second')] });
+    await vi.advanceTimersByTimeAsync(40);
 
     await until(
       'second preview',
@@ -321,7 +331,7 @@ test('file approval expansion resets for the next request', async () => {
     );
 
     ui.stdin.write('y');
-    await delay(60);
+    await settle();
     assert.deepEqual(calls, []);
     assert.doesNotMatch(ui.text(), /first_45|second_11|second_45/);
   } finally {
@@ -336,7 +346,7 @@ test('modified approval letters do not answer', async () => {
   try {
     await ready();
     ui.stdin.write('\u001b[121;5u\u001b[110;3u\u001b[121;9u');
-    await delay(60);
+    await settle();
     assert.deepEqual(calls, []);
     ui.stdin.write('y');
     await until('plain approval', () => calls.length > 0);
@@ -428,6 +438,8 @@ for (const [columns, body] of [
   });
 
 test('a new request ignores keys for its first 500 ms', async () => {
+  frozenClock();
+
   const { app, coordinator, calls } = fake({
     phase: 'running',
     requests: [approval],
@@ -437,13 +449,14 @@ test('a new request ignores keys for its first 500 ms', async () => {
 
   try {
     await until('the request', () => ui.text().includes('Approval required'));
-    // a key in the instant the request appears beats even a 0 ms guard
-    await delay(150);
     ui.stdin.write('y');
     ui.stdin.write('\u001b');
-    await delay(100);
+    await vi.advanceTimersByTimeAsync(499);
+    ui.stdin.write('y');
+    await settle();
     assert.deepEqual(calls, []);
-    await delay(500);
+    await vi.advanceTimersByTimeAsync(1);
+    await settle();
     ui.stdin.write('y');
     await until('the accept', () => calls.length > 0);
 
@@ -451,10 +464,11 @@ test('a new request ignores keys for its first 500 ms', async () => {
       requests: [{ ...approval, id: 'r2', title: 'rm -rf dist' }],
     });
 
+    await vi.advanceTimersByTimeAsync(40);
     await until('the next request', () => ui.text().includes('rm -rf dist'));
-    await delay(150);
+    await vi.advanceTimersByTimeAsync(499);
     ui.stdin.write('y');
-    await delay(100);
+    await settle();
     assert.deepEqual(calls, [['respond', 'r1', { decision: 'accept' }]]);
   } finally {
     ui.unmount();
@@ -479,9 +493,9 @@ test('a new request ignores keys for its first 500 ms', async () => {
 
   try {
     await until('the question', () => asked.text().includes('Pick?'));
-    await delay(150);
+    await vi.advanceTimersByTimeAsync(499);
     asked.stdin.write(ENTER);
-    await delay(100);
+    await settle();
     assert.deepEqual(question.calls, []);
   } finally {
     asked.unmount();
@@ -509,7 +523,6 @@ test('a new request scrolls with PageDown before its other keys work', async () 
 
   try {
     await until('the request', () => ui.text().includes('Approval required'));
-    await delay(150);
     ui.stdin.write('\u001b[6~y');
 
     // one 30-row page down from the top, as in the page key test above
@@ -620,7 +633,7 @@ test('a request preserves the page it covers and keeps arrows for selection', as
   };
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await openCommand(ui, '/help', '/new  New');
     ui.stdin.write(wheelDown.repeat(5));
     await until('scrolled help', () => !ui.text().includes('/new  New'));
