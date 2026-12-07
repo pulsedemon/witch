@@ -136,7 +136,7 @@ export class RuntimeSwitch {
     this.hopped = false;
   }
 
-  /** saves a manual choice's acceptance and one outcome around `route`, unless `changeModel` already saved it; the retry after memory recovery continues the held choice. */
+  /** saves a manual choice's acceptance and cancels it if `route` ends before `changeModel` or a handoff's activation saves it as applied; the retry after memory recovery continues the held choice. */
   async choose(
     selection: ModelSelection,
     route: () => Promise<void>,
