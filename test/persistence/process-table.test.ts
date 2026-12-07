@@ -164,6 +164,12 @@ test.runIf(darwin)(
       killed: true,
       signal: 'SIGKILL',
     });
+
+    // two pids, so the read goes to the kernel rather than ps -p
+    await assert.rejects(identifyProcesses([1, process.ppid], { timeout: 1 }), {
+      killed: true,
+      signal: 'SIGKILL',
+    });
   },
 );
 
