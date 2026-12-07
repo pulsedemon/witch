@@ -23,6 +23,7 @@ import { writeJson } from '../../src/persistence/json.js';
 import type * as Process from '../../src/persistence/process.js';
 import {
   identifyProcess,
+  processArguments,
   ps,
   runs,
   runsBefore,
@@ -543,6 +544,56 @@ test('a process lookup slower than 5 s is still accepted within the control wind
     'the accepted process report',
     async () => (await f.report(w.reported)).kind === 'familiar-updated',
   );
+});
+
+/** holds each of the inspection's lookups for `held` ms of fake time before it answers with the wrapper's real values. */
+async function heldLookups(
+  w: Awaited<ReturnType<typeof wrapper>>,
+  held: { table: number; argv: number; identity: number },
+) {
+  const { wrapper: pid, child } = w.reported;
+  const rows = await actual.ps('pid=,ppid=,lstart=', [pid, child]);
+  const argv = await actual.processArguments([pid]);
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+
+  const after = <T>(ms: number, value: T) =>
+    new Promise<T>((resolve) => setTimeout(() => resolve(value), ms));
+
+  vi.mocked(ps).mockImplementationOnce(() => after(held.table, rows));
+
+  vi.mocked(processArguments).mockImplementationOnce(() =>
+    after(held.argv, argv),
+  );
+
+  // the fixture's disposal rechecks the child through the same function
+  vi.mocked(runs).mockImplementation((recorded, options) =>
+    recorded.pid === pid
+      ? after(held.identity, true)
+      : actual.runs(recorded, options),
+  );
+}
+
+test('lookups that each answer within the control window are accepted even when together they outlast it', async () => {
+  await using w = await wrapper();
+  const expected = await identifyProcess(w.reported.wrapper);
+  await heldLookups(w, { table: 20_000, argv: 20_000, identity: 20_000 });
+  const inspection = inspectFamiliarProcesses(w.reported, w.prefix);
+  await vi.advanceTimersByTimeAsync(60_000);
+  assert.deepEqual(await inspection, { wrapper: expected, child: w.child });
+});
+
+test('a lookup that outlasts its own control window refuses the report and names the lookup', async () => {
+  await using w = await wrapper();
+  await heldLookups(w, { table: 20_000, argv: 30_500, identity: 0 });
+  const inspection = inspectFamiliarProcesses(w.reported, w.prefix);
+
+  const refused = assert.rejects(
+    inspection,
+    /timed out reading the wrapper's arguments/,
+  );
+
+  await vi.advanceTimersByTimeAsync(51_000);
+  await refused;
 });
 
 test('a Codex familiar is offered no process report and has one refused', async ({
