@@ -643,6 +643,83 @@ test('the fixed instructions file work a presented plan scopes out before presen
   }
 });
 
+test('the fixed instructions audit follow-ups before handing back or releasing a task, not only after opening a pull request', async () => {
+  const f = await unitFixture();
+
+  try {
+    await f.coordinator.send('Initial task');
+    const context = f.a.inputs.at(-1)!.context!;
+
+    const audit = context
+      .split('\n\n')
+      .find((paragraph) => paragraph.startsWith('Before handing back a task'));
+
+    assert.ok(audit, context);
+
+    assert.match(
+      audit,
+      /Before handing back a task that has a pull request, review findings or recorded deferred work, including your reply after opening or updating its pull request, and before releasing its claim, complete a follow-up audit without waiting for another user prompt; a turn Witch starts on its own, such as for review feedback, a repair or a merge, needs none unless it takes on work beyond its own request, such as an approved plan's next step/,
+    );
+
+    assert.match(
+      audit,
+      /This covers a pull request you opened or continued, a task without one, and a review that stopped incomplete or lacked a required reviewer/,
+    );
+
+    assert.match(
+      audit,
+      /Findings from a pull request you were asked only to review go in that review, not in issues/,
+    );
+
+    assert.match(
+      audit,
+      /Check recorded deferred work, review findings including suggestions/,
+    );
+
+    assert.match(
+      audit,
+      /A tradeoff is accepted only when the user decided it or a plan decision the user approved covers it; declining a suggestion yourself doesn't make it one/,
+    );
+
+    assert.match(
+      audit,
+      /Do not file already-fixed findings, accepted tradeoffs or speculative improvements, and a suggestion that verifies against current code is not speculative; keep blockers belonging to the current pull request in that work/,
+    );
+
+    assert.match(
+      audit,
+      /Fix each other valid suggestion the work leaves unfixed in the current change while it is open, when the rule above on leaving the codebase better would have you fix it and the user hasn't stopped, released or transferred the work/,
+    );
+
+    assert.match(
+      audit,
+      /Name a flaw small enough for that rule that you still leave unfixed in your reply with the reason, without filing it\. File any other as a follow-up, including a larger one whose fix you couldn't complete, or name it in your reply with the reason it is neither/,
+    );
+
+    assert.match(
+      audit,
+      /Use the issue workflow below, creating one issue for each distinct concrete follow-up without a match and linking the source pull request or issue in it when there is one/,
+    );
+
+    assert.match(
+      audit,
+      /File an audit follow-up only in the repository of a pull request you opened or in a repository --ownership reports as owned or member; otherwise name it in your reply/,
+    );
+
+    assert.match(
+      audit,
+      /In that reply, report the new or existing issues and the suggestions you fixed or named, or explicitly say no follow-ups were warranted/,
+    );
+
+    assert.match(
+      audit,
+      /If a search or write is blocked, name each unfiled item and the blocked step, and report the audit as incomplete rather than saying no follow-ups remain/,
+    );
+  } finally {
+    await f.coordinator.close();
+  }
+});
+
 test('the fixed instructions fix discovered bugs and file only blocked follow-ups', async () => {
   const f = await unitFixture();
 
@@ -696,7 +773,7 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
 
     assert.match(
       rule,
-      /The post-pr follow-up audit still files work deliberately deferred outside the pr by decision; it does not defer a newly discovered fixable bug or a blocker belonging to the current pr/,
+      /The follow-up audit still handles work left outside the pr or task, whether deliberately deferred or a valid suggestion declined; it does not defer a newly discovered fixable bug or a blocker belonging to the current pr/,
     );
 
     assert.match(
@@ -730,31 +807,10 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
     );
 
     const audit = paragraphs.find((paragraph) =>
-      paragraph.startsWith('After successfully opening a pull request'),
+      paragraph.startsWith('Before handing back a task'),
     );
 
     assert.ok(audit, context);
-    assert.match(audit, /Check recorded deferred work, review findings/);
-
-    assert.match(
-      audit,
-      /Do not file already-fixed findings, accepted tradeoffs or speculative improvements; keep blockers belonging to the current pull request in that work/,
-    );
-
-    assert.match(
-      audit,
-      /Use the issue workflow below, creating one issue for each distinct concrete follow-up without a match and linking the source pull request in it/,
-    );
-
-    assert.match(
-      audit,
-      /In your final reply, report the new or existing issues, or explicitly say no follow-ups were warranted/,
-    );
-
-    assert.match(
-      audit,
-      /report the audit as incomplete rather than saying no follow-ups remain/,
-    );
 
     const plan = paragraphs.find((paragraph) =>
       paragraph.startsWith('When you present a plan'),
@@ -778,12 +834,12 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
 
     assert.match(
       workflow,
-      /use the current repository for other work a plan scopes out and for a blocked bug, the pull request's repository for an audit follow-up, pulsedemon\/witch for a defect of Witch itself and the bug's own repository for a bug in a repository your user owns or belongs to, whichever rule finds it/,
+      /use the current repository for other work a plan scopes out and for a blocked bug, the repository of the pull request or task an audit follow-up comes from, pulsedemon\/witch for a defect of Witch itself and the bug's own repository for a bug in a repository your user owns or belongs to, whichever rule finds it/,
     );
 
     assert.match(
       workflow,
-      /File a Witch defect or a bug in a repository your user owns or belongs to at once on the bug rule's terms, in place of the plan rule's timing and source link and the audit's source pull request link/,
+      /File a Witch defect or a bug in a repository your user owns or belongs to at once on the bug rule's terms, in place of the plan rule's timing and source link and the audit's source link/,
     );
 
     assert.match(
