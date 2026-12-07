@@ -17,16 +17,11 @@ export function mergeInstruction({
   release,
 }: MergeFollowup): string {
   const { url, branch, base, commit, state } = pullRequest;
-  const closed = state === 'CLOSED';
 
-  const event = closed
-    ? 'closed'
-    : `merged ${branch} into ${base}, its branch head at ${commit}`;
-
-  // the pull request's own checks ran on its branch, so only the merge commit's runs test what landed
-  const checks = closed
-    ? ''
-    : ` Read its merge commit from that view's mergeCommit field and wait in this turn for the CI runs GitHub starts on that commit to finish. GitHub can take a minute to start them, and a base with no push CI has none. A run cancelled by a newer push to ${base} is covered by that push's run, so wait for that one instead, and report a cancellation nothing superseded without filing anything. A failed run is a bug in the merged work: handle it as your bug rule directs for a fix that needs new authorization, and don't continue other work. If an earlier turn in this conversation already checked these runs, use its result. If they haven't finished after 30 minutes, report them with their URLs and stop your watch, since a running brew can block releasing the claim's last reference.`;
+  const event =
+    state === 'CLOSED'
+      ? 'closed'
+      : `merged ${branch} into ${base}, its branch head at ${commit}`;
 
   const finish = release
     ? `When the finished work and its delegated work have ended, selectively release these exact references from claim ${release.claim}: ${JSON.stringify(release.references)}. Preserve all other references.`
@@ -36,7 +31,7 @@ export function mergeInstruction({
     ? 'This turn only releases finished work.'
     : 'Continue only work the user already authorized that your claim still holds, such as the next step of an approved plan, including that work’s own commits, pushes and pull requests.';
 
-  return `Witch started this turn because your claimed pull request ${url} ${event}. This is not a new user request. First check this turn's peer snapshot and stop if this session no longer claims ${url}. Then confirm the ${closed ? 'closure' : 'merge'} with gh pr view.${checks} ${work} ${finish} Don't merge pull requests. Stop and report anything that needs new authorization, within native permissions. When no authorized work remains, report that and stop.`;
+  return `Witch started this turn because your claimed pull request ${url} ${event}. This is not a new user request. First check this turn's peer snapshot and stop if this session no longer claims ${url}. Then confirm the ${state === 'CLOSED' ? 'closure' : 'merge'} with gh pr view. ${work} ${finish} Don't merge pull requests. Stop and report anything that needs new authorization, within native permissions. When no authorized work remains, report that and stop.`;
 }
 
 interface MergeHost {

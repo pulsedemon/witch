@@ -93,11 +93,6 @@ test('a merge of a claimed pull request starts one turn while the claim holds ot
     /pull request https:\/\/github\.com\/o\/r\/pull\/7 merged feat\/x into main, its branch head at /,
   );
 
-  assert.match(
-    turn!.prompt,
-    /Read its merge commit from that view's mergeCommit field and wait in this turn for the CI runs/,
-  );
-
   assert.match(turn!.prompt, /Don't merge pull requests/);
 
   assert.match(
@@ -250,8 +245,6 @@ test('a side PR closed outside the watcher releases only its exclusive reference
     if (!prompt.startsWith(prefix)) return;
 
     assert.match(prompt, /This turn only releases finished work/);
-    // a closed pull request has no merge commit to check
-    assert.doesNotMatch(prompt, /mergeCommit/);
 
     const [, instruction] = prompt.split(
       `selectively release these exact references from claim ${opened.claim.id}: `,
