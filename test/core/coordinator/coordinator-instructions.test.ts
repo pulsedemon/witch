@@ -658,7 +658,7 @@ test('the fixed instructions audit follow-ups before handing back or releasing a
 
     assert.match(
       audit,
-      /Before handing back a task that has a pull request, review findings or recorded deferred work, including your reply after opening or updating its pull request, and before releasing its claim, complete a follow-up audit without waiting for another user prompt; a turn Witch starts on its own, such as for review feedback, a repair or a merge, needs none unless it takes on work beyond its own request, such as an approved plan's next step/,
+      /Before handing back a task that has a pull request, review findings, recorded deferred work or a defect you saw and didn't fix, including your reply after opening or updating its pull request, and before releasing its claim, complete a follow-up audit without waiting for another user prompt; a turn Witch starts on its own, such as for review feedback, a repair or a merge, needs none unless it takes on work beyond its own request, such as an approved plan's next step/,
     );
 
     assert.match(
@@ -674,6 +674,16 @@ test('the fixed instructions audit follow-ups before handing back or releasing a
     assert.match(
       audit,
       /Check recorded deferred work, review findings including suggestions/,
+    );
+
+    assert.match(
+      audit,
+      /and defects you saw during the task in Witch, spells or other repositories, including ones you worked around\./,
+    );
+
+    assert.match(
+      audit,
+      /A seen defect not yet filed or fixed follows the bug rule below and its destinations instead of that limit\./,
     );
 
     assert.match(
@@ -708,7 +718,7 @@ test('the fixed instructions audit follow-ups before handing back or releasing a
 
     assert.match(
       audit,
-      /In that reply, report the new or existing issues and the suggestions you fixed or named, or explicitly say no follow-ups were warranted/,
+      /In that reply, report the new or existing issues and the suggestions you fixed or named, or explicitly say no follow-ups were warranted, which needs every seen defect filed, fixed or named/,
     );
 
     assert.match(
