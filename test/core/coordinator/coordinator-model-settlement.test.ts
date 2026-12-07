@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'vitest';
 import { Coordinator } from '../../../src/core/coordinator.js';
 import type { Refusal } from '../../../src/errors.js';
@@ -49,7 +48,12 @@ test('a same-runtime model choice made while a finished turn settles waits and a
       );
 
     await coordinator.send('/after');
-    await delay(100);
+
+    await until(
+      'the model choice waiting',
+      () => coordinator.snapshot.pendingModel !== undefined,
+    );
+
     assert.deepEqual(a.selections.slice(before), []);
     assert.deepEqual(coordinator.snapshot.queue, ['/after']);
     settlement.release();

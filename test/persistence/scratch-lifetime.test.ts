@@ -18,7 +18,7 @@ import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { ProcessIdentity } from '../../src/core/state.js';
 import { identifyProcess } from '../../src/persistence/process.js';
@@ -705,9 +705,29 @@ test('concurrent cleaners retain a root until its owning sweep completes', async
 });
 
 test('close joins pending cleanup and stops subsequent sweeps', async (t) => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   const parent = await scratch('witch-scratch-close-');
   const holder = await holdFixture(t, parent);
   await holder.release();
+  const open = files.open;
+  let closes = 0;
+
+  vi.spyOn(files, 'open').mockImplementation(
+    async (...args: Parameters<typeof files.open>) => {
+      const handle = await open(...args);
+      const close = handle.close.bind(handle);
+
+      handle.close = () => {
+        closes++;
+
+        return close();
+      };
+
+      return handle;
+    },
+  );
+
+  syncBuiltinESMExports();
   const inspecting = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   let initial = true;
@@ -730,14 +750,18 @@ test('close joins pending cleanup and stops subsequent sweeps', async (t) => {
   });
 
   try {
+    await vi.advanceTimersByTimeAsync(10);
     await within(inspecting.promise, 5000, 'periodic inspection');
     let closed = false;
+    const unclosed = closes;
 
     const closing = cleaner.close().then(() => {
       closed = true;
     });
 
-    await delay(50);
+    // without the join, close releases the root's lock as soon as it runs
+    await setImmediate();
+    assert.equal(closes, unclosed);
     assert.equal(closed, false);
     assert.equal(existsSync(holder.directory), true);
     release.resolve();
@@ -752,11 +776,13 @@ test('close joins pending cleanup and stops subsequent sweeps', async (t) => {
     );
 
     await writeFile(join(later, 'marker'), 'after close');
-    await delay(80);
+    assert.equal(vi.getTimerCount(), 0);
     assert.equal(await readFile(join(later, 'marker'), 'utf8'), 'after close');
   } finally {
     release.resolve();
     await cleaner.close();
+    vi.restoreAllMocks();
+    syncBuiltinESMExports();
   }
 });
 

@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
-import { test, vi } from 'vitest';
+import { onTestFinished, test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
 import type {
   CoordinationAction,
@@ -38,6 +37,19 @@ const id = (client: Client) => client.coordinator.snapshot.conversation!.id;
 
 const prompts = (client: Client) =>
   client.a.inputs.filter(({ author }) => !author).map(({ prompt }) => prompt);
+
+/** whether the client has started a Witch answer turn since this call; the turn publishes `answering` as it starts. */
+function watchAnswering(client: Client) {
+  let seen = false;
+
+  const unsubscribe = client.coordinator.subscribe(() => {
+    if (client.coordinator.snapshot.answering) seen = true;
+  });
+
+  onTestFinished(unsubscribe);
+
+  return () => seen;
+}
 
 const interrupts = (client: Client) =>
   client.a.stops.filter(({ operation }) => operation === 'interrupt').length;
@@ -85,6 +97,7 @@ async function holdsAutomatic(from: Client, client: Client, name: string) {
     (await client.query()).ownClaim ?? (await claimed(client, name));
 
   const before = answerTurns(client).length;
+  const answering = watchAnswering(client);
 
   const asked = await control(from, {
     kind: 'ask',
@@ -95,8 +108,7 @@ async function holdsAutomatic(from: Client, client: Client, name: string) {
   assert.equal(asked.kind, 'peer-request', JSON.stringify(asked));
   await refreshed(client);
   await refreshed(client);
-  // an unheld session would start its answer turn within this
-  await delay(500);
+  assert.equal(answering(), false);
   assert.equal(answerTurns(client).length, before);
 }
 
@@ -404,8 +416,8 @@ test('a recipient that Claude Code runs on its own confirms once that run ends',
   const issued = await pause(i);
   await refreshed(a);
   await refreshed(a);
-  // an unheld confirmation would be written within this
-  await delay(500);
+  // an unheld confirmation is queued by the read and written by this flush
+  await a.coordination['writes'].flush();
   assert.equal((await statuses(f, issued))[id(a)], 'pending');
   emit({ type: 'running', running: false });
 
@@ -639,7 +651,13 @@ test('a failed pause read is retried on the next tick without another write', as
     (a.coordination.snapshot.error ?? '').includes('pauses unreadable'),
   );
 
-  await delay(200);
+  // a tick that finds a refresh still running leaves the next one to decide
+  await Promise.all([
+    a.coordination['refreshing']?.promise,
+    a.coordination['events'].pending,
+  ]);
+
+  await a.coordination['writes'].flush();
   assert.equal((await statuses(f, issued))[id(a)], 'pending');
 
   for (const tick of ticks) tick();
@@ -750,14 +768,15 @@ test('automatic work waits for a restarted recipient to read its pauses', async 
   });
 
   const restarted = await f.start('A', { conversation });
+  const answering = watchAnswering(restarted);
   await control(i, { kind: 'ask', claim: claim.id, message: 'Awake?' });
   await refreshed(restarted);
   await refreshed(restarted);
-  await delay(500);
+  assert.equal(answering(), false);
   assert.deepEqual(answerTurns(restarted), []);
   failing = false;
   await refreshed(restarted);
-  await delay(500);
+  assert.equal(answering(), false);
   assert.deepEqual(answerTurns(restarted), []);
 });
 
@@ -947,8 +966,9 @@ test('automatic work after /clear waits for the new activation to read its pause
     return read.call(this, recipient);
   });
 
+  const answering = watchAnswering(a);
   await a.coordinator.clear();
   await refreshed(a);
-  await delay(500);
+  assert.equal(answering(), false);
   assert.deepEqual(answerTurns(a), []);
 });

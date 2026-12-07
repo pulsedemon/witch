@@ -105,7 +105,17 @@ test('a held ! command interrupted before Claude Code read it runs once', async 
 
     await within(coordinator.interrupt(), 5000, 'interrupt');
     await within(turn, 5000, 'turn');
-    await delay(300);
+
+    await until(
+      'the command run and delivery settled',
+      async () =>
+        coordinator.snapshot.phase === 'idle' &&
+        !coordinator.snapshot.commandsPending &&
+        !coordinator['delivery'].drained &&
+        (await readFile(join(cwd, 'executions'), 'utf8').catch(() => ''))
+          .length > 0,
+    );
+
     assert.equal(await readFile(join(cwd, 'executions'), 'utf8'), 'once\n');
     assert.equal(children.length, 1);
     assert.deepEqual(coordinator.snapshot.queue, []);

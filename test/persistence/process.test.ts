@@ -3,7 +3,6 @@ import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { test, vi } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { ProcessIdentity } from '../../src/core/state.js';
 import {
@@ -260,7 +259,8 @@ test('a lookup or stop that reaches its deadline acts on nothing', async (t) => 
 
   await once(live, 'spawn');
   const identity = (await identifyProcess(live.pid!))!;
+  const kill = vi.spyOn(process, 'kill');
   assert.equal(await terminateBefore(identity, performance.now() - 1), false);
-  await delay(300);
+  assert.equal(kill.mock.calls.length, 0);
   assert.ok(await runs(identity));
 });

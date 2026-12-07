@@ -3,11 +3,11 @@ import { execFile, spawn } from 'node:child_process';
 import { realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setImmediate } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { bashRecord, runShell } from '../../../src/agents/claude/user-shell.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { until, within } from '../../fixtures/within.js';
+import { appears, until, within } from '../../fixtures/within.js';
 
 const execute = promisify(execFile);
 
@@ -98,12 +98,25 @@ test("an abort kills the command's whole process group and reports it interrupte
 
 test('a command whose background child holds its output ends when the shell exits and forwards nothing after', async () => {
   const cwd = await scratch('witch-shell-');
-  const { chunks, result } = run('echo parent; (sleep 0.3; echo late) &', cwd);
-  const shell = await within(result, 2000, 'the command');
-  assert.match(shell.output, /parent\n$/);
-  assert.equal(shell.code, 0);
-  await delay(600);
-  assert.doesNotMatch(chunks.join(''), /late/);
+
+  const { chunks, result } = run(
+    'echo parent; (until [ -e go ]; do sleep 0.05; done; echo late; touch done) &',
+    cwd,
+  );
+
+  try {
+    const shell = await within(result, 2000, 'the command');
+    assert.match(shell.output, /parent\n$/);
+    assert.equal(shell.code, 0);
+    await writeFile(join(cwd, 'go'), '');
+    await appears(join(cwd, 'done'));
+    // the pipe held `late` before `done` existed, so a read of it runs by the second turn
+    await setImmediate();
+    await setImmediate();
+    assert.doesNotMatch(chunks.join(''), /late/);
+  } finally {
+    await writeFile(join(cwd, 'go'), '');
+  }
 });
 
 test("a background child holding a command's output doesn't keep the process alive", async () => {

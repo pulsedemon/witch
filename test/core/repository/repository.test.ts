@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { access, appendFile, mkdir, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setImmediate } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import {
@@ -11,7 +11,12 @@ import {
   parseStatus,
 } from '../../../src/core/repository/repository.js';
 import { parsePullRequest } from '../../../src/core/repository/pull-requests.js';
-import { view } from '../../fixtures/repository.js';
+import {
+  advanceIdle,
+  advanceRead,
+  firstRead,
+  view,
+} from '../../fixtures/repository.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { until } from '../../fixtures/within.js';
 import { identity } from '../../fixtures/git.js';
@@ -969,7 +974,7 @@ test('the watch reads the pull request once per branch, again when the branch ch
   watch.subscribe(() => published++);
 
   try {
-    await delay(20);
+    await firstRead(watch);
     assert.equal(watch.snapshot?.pullRequest?.number, 4);
     assert.equal(watch.snapshot?.pullRequest?.checks, 'pending');
 
@@ -979,20 +984,17 @@ test('the watch reads the pull request once per branch, again when the branch ch
     );
 
     const settled = published;
-    vi.advanceTimersByTime(5000);
-    await delay(20);
+    await advanceIdle();
     assert.equal(published, settled);
     branch = 'feat/x';
-    vi.advanceTimersByTime(5000);
-    await delay(20);
+    await advanceRead(watch);
+    await until('the read by name', () => named.length === 1);
     assert.equal(watch.snapshot?.branch, 'feat/x');
     assert.deepEqual(reads, ['main', 'feat/x']);
     assert.deepEqual(named, ['main']);
-    vi.advanceTimersByTime(85_000);
-    await delay(20);
+    await advanceIdle(85_000);
     assert.deepEqual(reads, ['main', 'feat/x']);
-    vi.advanceTimersByTime(5000);
-    await delay(20);
+    await advanceRead(watch);
     assert.deepEqual(reads, ['main', 'feat/x', 'feat/x']);
     assert.deepEqual(named, ['main']);
   } finally {
@@ -1022,24 +1024,20 @@ test('a failed git read leaves Git out, and a failed gh read leaves the pull req
   });
 
   try {
-    await delay(20);
+    await setImmediate();
     assert.equal(watch.snapshot?.branch, undefined);
     repository = true;
-    vi.advanceTimersByTime(5000);
-    await delay(20);
-    assert.equal(watch.snapshot?.branch, 'main');
+    await vi.advanceTimersByTimeAsync(5000);
+    await until('the branch', () => watch.snapshot?.branch === 'main');
     assert.equal(watch.snapshot?.pullRequest, undefined);
     assert.equal(reads, 1);
-    vi.advanceTimersByTime(85_000);
-    await delay(20);
+    await advanceIdle(85_000);
     assert.equal(reads, 1);
-    vi.advanceTimersByTime(5000);
-    await delay(20);
-    assert.equal(reads, 2);
+    await vi.advanceTimersByTimeAsync(5000);
+    await until('the second read', () => reads === 2);
     repository = false;
-    vi.advanceTimersByTime(5000);
-    await delay(20);
-    assert.equal(watch.snapshot?.branch, undefined);
+    await vi.advanceTimersByTimeAsync(5000);
+    await until('Git left out', () => watch.snapshot?.branch === undefined);
   } finally {
     watch.close();
   }
@@ -1072,26 +1070,27 @@ test('a read still running skips the next ticks, and a pull request read for a b
   try {
     vi.advanceTimersByTime(5000);
     vi.advanceTimersByTime(5000);
-    await delay(20);
+    await until('the status read', () => git.length > 0);
     assert.equal(git.length, 1);
     git[0]!.resolve({ stdout: `# branch.head ${branch}\n` });
-    await delay(20);
-    assert.equal(watch.snapshot?.branch, 'main');
+    await until('the first branch', () => watch.snapshot?.branch === 'main');
     assert.equal(gh.length, 1);
     branch = 'feat/x';
 
     for (let tick = 0; tick < 3; tick++) {
-      vi.advanceTimersByTime(5000);
-      await delay(20);
+      const before = git.length;
+      await vi.advanceTimersByTimeAsync(5000);
+      await until('the status read', () => git.length > before);
       git.at(-1)!.resolve({ stdout: `# branch.head ${branch}\n` });
-      await delay(20);
     }
 
+    await until('the new branch', () => watch.snapshot?.branch === 'feat/x');
+    await setImmediate();
     assert.equal(watch.snapshot?.branch, 'feat/x');
     // the branch's own read is still running, and leaving main reads main's pull request by name
     assert.deepEqual(selectors, ['--json', 'main']);
     gh[0]!.resolve({ stdout: view({ state: 'OPEN', statusCheckRollup: [] }) });
-    await delay(20);
+    await firstRead(watch);
     assert.equal(watch.snapshot?.pullRequest, undefined);
   } finally {
     watch.close();

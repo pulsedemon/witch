@@ -28,7 +28,13 @@ import {
 } from '../fixtures/cli-deadline.js';
 import { killRecorded } from '../fixtures/processes.js';
 import { scratch } from '../fixtures/scratch.js';
-import { appears, until, within } from '../fixtures/within.js';
+import {
+  appears,
+  eventually,
+  exists,
+  until,
+  within,
+} from '../fixtures/within.js';
 
 const escalation = ['--import', cliDeadlineHook('kill-escalation')];
 
@@ -863,8 +869,12 @@ test('a completed familiar saves only its answer while its denials stay in stdou
   }
 });
 
-test('a slow accepted progress reply is not republished and the terminal snapshot follows it', async () => {
+test('a slow accepted progress reply is not republished and the terminal snapshot follows it', async ({
+  onTestFinished,
+}) => {
   let delayed = false;
+  const answer = Promise.withResolvers<void>();
+  onTestFinished(() => answer.resolve());
 
   const f = await claudeFamiliar('success', async (request) => {
     if (request.action.kind === 'familiar-register')
@@ -872,13 +882,23 @@ test('a slow accepted progress reply is not republished and the terminal snapsho
 
     if (!delayed) {
       delayed = true;
-      await delay(1800);
+      await answer.promise;
     }
 
     return { kind: 'familiar-updated' };
   });
 
   try {
+    // the final report is saved just before the terminal snapshot is pushed behind the held reply
+    await until('the saved report', () =>
+      readFile(join(f.root, 'report.txt'), 'utf8').then(
+        (text) => text !== '',
+        () => false,
+      ),
+    );
+
+    answer.resolve();
+
     assert.equal(
       await within(f.closed, 5000, 'slow reply completion'),
       0,
@@ -1025,9 +1045,12 @@ test('an error exit overrides a native success result', async () => {
   }
 });
 
-test('an exhausted progress timeout leaves the child running and delivers its final report after recovery', async () => {
+test('an exhausted progress timeout leaves the child running and delivers its final report after recovery', async ({
+  signal,
+}) => {
   const gate = Promise.withResolvers<void>();
   const entered = Promise.withResolvers<void>();
+  const timedOut = join(await scratch('witch-progress-timeout-'), 'marker');
 
   const f = await claudeFamiliar(
     'gated',
@@ -1042,7 +1065,7 @@ test('an exhausted progress timeout leaves the child running and delivers its fi
     },
     undefined,
     [],
-    { preload: ['--import', cliDeadlineHook('progress-report')] },
+    { preload: ['--import', cliDeadlineHook('progress-report', timedOut)] },
   );
 
   try {
@@ -1051,7 +1074,7 @@ test('an exhausted progress timeout leaves the child running and delivers its fi
     const native = await identifyProcess(launch.pid);
     assert.ok(native);
     await within(entered.promise, 3000, 'stalled progress');
-    await delay(shortControlWindow + 2000);
+    await eventually(signal, 'the progress timeout', () => exists(timedOut));
     assert.equal(f.child.exitCode, null);
     assert.deepEqual(await identifyProcess(launch.pid), native);
     await writeFile(join(f.root, 'exit'), 'yes');

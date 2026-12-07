@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFile, readFile } from 'node:fs/promises';
+import { appendFile, readdir, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
+import { test, vi } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { controlPrefix, parseCommand } from '../../src/cli/cli-control.js';
 import { ControlHost, callControl } from '../../src/persistence/control.js';
+import { CoordinationStore } from '../../src/persistence/coordination.js';
 import type { ControlOutcome } from '../../src/persistence/control.js';
 import {
   cliDeadlineHook,
@@ -16,7 +16,7 @@ import {
 } from '../fixtures/cli-deadline.js';
 import { coordinationFixture } from '../fixtures/coordination.js';
 import { selectionTurn } from '../fixtures/task-selection.js';
-import { until, within } from '../fixtures/within.js';
+import { eventually, until, within } from '../fixtures/within.js';
 import { orderedCleanup } from '../fixtures/cleanup.js';
 import type { RegisterCleanup } from '../fixtures/cleanup.js';
 
@@ -133,6 +133,7 @@ test(
   'waiting helpers leave the host responsive beyond a request deadline and start work in FIFO order',
   async (t) => {
     const cleanup = orderedCleanup(t.onTestFinished);
+    const polls = vi.spyOn(CoordinationStore.prototype, 'selection');
     const f = await coordinationFixture(cleanup);
     await f.checkout('D');
 
@@ -183,6 +184,8 @@ test(
       async () => (await f.registry.state()).selections.length === 2,
     );
 
+    const secondQueued = Date.now();
+
     const last = choose(third, 'C').then((result) => {
       thirdDone = true;
 
@@ -194,8 +197,24 @@ test(
       async () => (await f.registry.state()).selections.length === 3,
     );
 
-    // longer than one request's window, so only a fresh request can still be waiting
-    await delay(shortControlWindow + 1000);
+    const thirdQueued = Date.now();
+    const [, queuedSecond, queuedThird] = (await f.registry.state()).selections;
+
+    /** a poll made a window after the ticket was queued is a fresh request, since the helper's first one lapsed by then. */
+    const polledLater = (id: string, queued: number) =>
+      polls.mock.calls.some(
+        ([, selection, deadline]) =>
+          selection === id && deadline >= queued + 2 * shortControlWindow,
+      );
+
+    await eventually(
+      t.signal,
+      'status polls past the first request window',
+      () =>
+        polledLater(queuedSecond!.id, secondQueued) &&
+        polledLater(queuedThird!.id, thirdQueued),
+    );
+
     assert.equal(secondDone, false);
     assert.equal(thirdDone, false);
 
@@ -383,8 +402,37 @@ for (const [failure, signal] of [
 
     await within(entered.promise, 5000, 'status request');
     const queued = (await f.registry.state()).selections[1]!;
+    const inbox = join(binding.directory, 'inbox');
+    let request = '';
+
+    for (const name of await readdir(inbox))
+      if (
+        (await readFile(join(inbox, name), 'utf8')).includes(
+          '"selection-status"',
+        )
+      )
+        request = join(inbox, name);
+
+    assert.ok(request, 'the status request');
+    let touched = (await stat(request)).mtimeMs;
+    let touches = 0;
     waiting.child.kill(signal);
-    await delay(100);
+
+    // the helper renotifies a waiting request every 100 ms, so two touches after the signal mean its loop has handled it
+    await until(
+      'the helper to wait on, and turn after, the signal',
+      async () => {
+        const latest = (await stat(request)).mtimeMs;
+
+        if (latest !== touched) {
+          touched = latest;
+          touches++;
+        }
+
+        return touches >= 2;
+      },
+    );
+
     release.resolve();
     const result = await within(waiting.result, 5000, 'helper cancellation');
     assert.equal(result.code, 130);

@@ -11,6 +11,11 @@ const patches = {
     file: 'cli/familiar-run',
     match: /deadline = Date\.now\(\) \+ controlWindow/,
     replacement: `deadline = Date.now() + (action.kind === 'familiar-update' && action.progress.status === 'running' ? ${shortControlWindow} : controlWindow)`,
+    // the running update that timed out is dropped and the run goes on; `MARK` is the statement writing the marker file
+    marker: {
+      match: /(error instanceof ControlTimeoutError\s*\)\s*)continue;/,
+      replacement: '$1{ MARK continue; }',
+    },
   },
   'final-report': {
     file: 'cli/familiar-run',
@@ -52,17 +57,22 @@ const patches = {
 
 type Deadline = keyof typeof patches;
 
-export function cliDeadlineHook(deadline: Deadline): string {
+/** with a `marker` path, the child also writes that file when the deadline is reached. */
+export function cliDeadlineHook(deadline: Deadline, marker?: string): string {
   const url = new URL(import.meta.url);
-  url.hash = deadline;
+  url.hash = marker ? `${deadline}:${encodeURIComponent(marker)}` : deadline;
 
   return url.href;
 }
 
-const deadline = new URL(import.meta.url).hash.slice(1) as Deadline | '';
+const [deadline, markerPath] = new URL(import.meta.url).hash
+  .slice(1)
+  .split(':') as [Deadline | '', string?];
 
 if (deadline) {
-  const { file, match, replacement } = patches[deadline];
+  const patch = patches[deadline];
+  const { file, match, replacement } = patch;
+  const marker = 'marker' in patch ? patch.marker : undefined;
   const cli = process.argv[1]!;
   const target = new URL(file + extname(cli), pathToFileURL(cli)).href;
 
@@ -73,11 +83,24 @@ if (deadline) {
       if (url !== target) return loaded;
 
       const source = String(loaded.source);
-      const patched = source.replace(match, replacement);
+      let patched = source.replace(match, replacement);
 
       // not node:assert, whose import makes a piped stderr nonblocking before the CLI records its inherited flags
       if (patched === source)
         throw new Error(`${deadline} deadline missing in ${file}`);
+
+      if (markerPath && marker) {
+        const mark = `process.getBuiltinModule('node:fs').writeFileSync(${JSON.stringify(decodeURIComponent(markerPath))}, '');`;
+        const before = patched;
+
+        patched = patched.replace(
+          marker.match,
+          marker.replacement.replace('MARK', () => mark),
+        );
+
+        if (patched === before)
+          throw new Error(`${deadline} marker missing in ${file}`);
+      }
 
       return { ...loaded, source: patched };
     },

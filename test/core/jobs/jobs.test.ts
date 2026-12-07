@@ -25,20 +25,15 @@ import {
   orphanRow,
 } from '../../fixtures/jobs.js';
 
-/** lists until `ready` holds, failing after five seconds. */
+/** lists until `ready` holds. */
 async function listed(
   jobs: JobWatch,
   ready: (list: Job[]) => boolean,
 ): Promise<Job[]> {
-  for (const end = Date.now() + 5000; Date.now() < end;) {
-    const list = await jobs.list();
+  let list: Job[] = [];
+  await until('the jobs', async () => ready((list = await jobs.list())), 250);
 
-    if (ready(list)) return list;
-
-    await delay(20);
-  }
-
-  assert.fail('timed out waiting for the jobs');
+  return list;
 }
 
 function gone(pid: number): boolean {
@@ -69,7 +64,11 @@ test("jobs are the groups an agent's commands start, one stays listed after its 
 
   try {
     // only the background poll sees the stuck command under the agent, since its member is orphaned before the first list
-    await delay(500);
+    await until(
+      'the poll to track the stuck command and the fixture helper',
+      () => jobs['groups'].has(stuck) && jobs['groups'].size >= 3,
+    );
+
     process.kill(stuck, 'SIGKILL');
     await until('the stuck command to be gone', () => gone(stuck));
     const list = await listed(jobs, (found) => found.length >= 3);
@@ -392,13 +391,14 @@ test("a job listed while a read gives its id to the agent's next command can't s
 
 test('a job listed during a slower read keeps its generation', async () => {
   let reads = 0;
+  const slow = Promise.withResolvers<void>();
 
   const jobs = new JobWatch({
     interval: 60_000,
     processes: async () => {
       // the first read is slow and saw the table before the agent's next command started
       if (!reads++) {
-        await delay(100);
+        await slow.promise;
 
         return commandRows(5004242, '5004242 a');
       }
@@ -412,7 +412,11 @@ test('a job listed during a slower read keeps its generation', async () => {
   });
 
   try {
-    const overlapping = (await Promise.all([jobs.list(), jobs.list()])).flat();
+    const first = jobs.list();
+    await until('the slow read', () => reads === 1);
+    const second = jobs.list();
+    slow.resolve();
+    const overlapping = (await Promise.all([first, second])).flat();
     const later = await jobs.list();
 
     for (const job of overlapping)

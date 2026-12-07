@@ -13,7 +13,6 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'vitest';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -276,8 +275,14 @@ test('the CLI opens the pressed link or image, copies selected text and runs que
     );
 
     const first = screen.linkAt(1, 4)!;
+    const start = output.length;
     write(mouse('press', 1, 4));
-    await delay(50);
+
+    // the pointer handler writes the hand and records the pressed link in one call
+    await wait('the pressed link', () =>
+      output.slice(start).includes('\u001b]22;pointer\u0007'),
+    );
+
     write('\u001b[5~');
 
     await wait(

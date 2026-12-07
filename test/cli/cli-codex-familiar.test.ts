@@ -13,7 +13,6 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { test } from 'vitest';
 import { codexArguments } from '../../src/cli/cli-codex-familiar.js';
@@ -33,10 +32,7 @@ import {
   turnStarted,
 } from '../fixtures/codex-native.js';
 import { identifyProcess } from '../../src/persistence/process.js';
-import {
-  cliDeadlineHook,
-  shortControlWindow,
-} from '../fixtures/cli-deadline.js';
+import { cliDeadlineHook } from '../fixtures/cli-deadline.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
 import { eventually, exists, until, within } from '../fixtures/within.js';
@@ -991,6 +987,7 @@ test('a Codex familiar survives an exhausted progress timeout and delivers its p
   onTestFinished,
 }) => {
   const gate = Promise.withResolvers<void>();
+  const timedOut = join(await scratch('witch-progress-timeout-'), 'marker');
   let entered = false;
   let approvalResolved = false;
 
@@ -998,7 +995,7 @@ test('a Codex familiar survives an exhausted progress timeout and delivers its p
     {
       mode: 'gated-completion',
       startupDeadline: 'stalled',
-      preload: ['--import', cliDeadlineHook('progress-report')],
+      preload: ['--import', cliDeadlineHook('progress-report', timedOut)],
     },
     async (request) => {
       if (request.action.kind === 'familiar-request-resolved')
@@ -1027,7 +1024,7 @@ test('a Codex familiar survives an exhausted progress timeout and delivers its p
   const launch = await f.launch();
   const native = await identifyProcess(launch.pid);
   assert.ok(native);
-  await delay(shortControlWindow + 2000);
+  await eventually(signal, 'the progress timeout', () => exists(timedOut));
   assert.equal(await exists(join(f.root, 'startup-deadline-fired')), false);
   assert.equal(f.child.exitCode, null);
   assert.deepEqual(await identifyProcess(launch.pid), native);

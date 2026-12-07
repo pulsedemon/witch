@@ -4,7 +4,6 @@ import { randomUUID } from 'node:crypto';
 import { writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
 import { main } from '../../../src/memory/names.js';
 import type { SessionInfo } from '../../../src/agents/types.js';
 import type { ConversationRecord } from '../../../src/core/state.js';
@@ -831,13 +830,9 @@ test('a late event from a released session reaches neither conversation', async 
     );
 
     assert.equal(rejection, undefined);
-
-    for (let elapsed = 0; elapsed < 200; elapsed += 20) {
-      assert.deepEqual(await files(previous), before);
-      assert.deepEqual(await files(target), adopted);
-      await delay(20);
-    }
-
+    await coordinator['files']!.flush();
+    assert.deepEqual(await files(previous), before);
+    assert.deepEqual(await files(target), adopted);
     assert.equal(coordinator.snapshot.items, items);
     assert.notEqual((await readRecord(root, target)).process?.pid, sleeper.pid);
 

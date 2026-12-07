@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { test, vi } from 'vitest';
 import { NativeStop, NativeStopTimeout } from '../../../src/agents/shutdown.js';
 import { runCommand } from '../../../src/core/repository/command.js';
@@ -407,22 +406,20 @@ test('a stopped command returns while its killed member is unreaped', async () =
 test('a stopped command waits out a slow listing of its group', async () => {
   const command = await left(unreaped());
   let listings = 0;
+  const slow = Promise.withResolvers<void>();
 
-  // stands in for a full listing that takes 1500 ms, killed at the caller's timeout as `ps` would be
+  // stands in for a full listing that outlasts a caller's timeout under 1500 ms, which `ps` would kill
   vi.mocked(ps).mockImplementation(async (format, pids, options) => {
     if (format !== 'pgid=,stat=' || pids || listings++)
       return actual.ps(format, pids, options);
 
-    if (options?.timeout !== undefined && options.timeout < 1500) {
-      await delay(options.timeout);
-
+    if (options?.timeout !== undefined && options.timeout < 1500)
       throw Object.assign(
         new Error(`Command failed: /bin/ps -A -o ${format}`),
         { killed: true, signal: 'SIGKILL' },
       );
-    }
 
-    await delay(1500);
+    await slow.promise;
 
     return actual.ps(format, pids, options);
   });
@@ -430,6 +427,8 @@ test('a stopped command waits out a slow listing of its group', async () => {
   try {
     const member = command.pid('member')!;
     command.abort();
+    await until('the listing', () => listings === 1);
+    slow.resolve();
 
     await assert.rejects(within(command.run, 15_000, 'the stopped command'), {
       name: 'AbortError',
