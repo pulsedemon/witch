@@ -278,13 +278,13 @@ export class JobWatch {
       settle?: number;
       /** how long a job has to exit on SIGTERM before SIGKILL, in milliseconds. */
       grace?: number;
-      /** reads the process table, from the kernel without it. */
+      /** reads the process table, from `processTable` without it. */
       processes?: () => Promise<Row[]>;
-      /** describes the tracked processes for `list`, from the kernel and `ps -p` for `%cpu` without it. */
+      /** describes the tracked processes for `list`, from `processTable` and `ps -p` for `%cpu` without it. */
       describe?: (pids: number[]) => Promise<Detail[]>;
       /** an existing directory this instance alone reports into; without it nothing reports or is marked. */
       directory?: string;
-      /** marked pids and their macOS service names, from the kernel without it. */
+      /** marked pids and their macOS service names, from `processCommands` without it. */
       marked?: (pids: number[]) => Promise<Map<number, string | undefined>>;
       /** exact process arguments, including argv[0], which LaunchServices and Chromium set to the executable's full path. */
       arguments?: (pids: number[]) => Promise<Map<number, string[]>>;

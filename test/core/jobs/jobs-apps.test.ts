@@ -164,7 +164,8 @@ for (const joins of ['later', 'in the read that opens the app']) {
       .mockImplementation(async (pids) =>
         pids!.map(
           (pid) =>
-            `${pid} node WITCH_JOBS=${directory} XPC_SERVICE_NAME=${pid === app.pid || pid === terminal.pid ? 'application.com.witch-test.editor.2' : '0'}`,
+            // the kernel keeps a line separator in an argument, where ps escaped it
+            `${pid} node --label=a\u2028b WITCH_JOBS=${directory} XPC_SERVICE_NAME=${pid === app.pid || pid === terminal.pid ? 'application.com.witch-test.editor.2' : '0'}`,
         ),
       );
 
