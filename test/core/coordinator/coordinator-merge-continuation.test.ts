@@ -90,7 +90,7 @@ test('a merge of a claimed pull request starts one turn while the claim holds ot
 
   assert.match(
     turn!.prompt,
-    /pull request https:\/\/github\.com\/o\/r\/pull\/7 merged feat\/x into main/,
+    /pull request https:\/\/github\.com\/o\/r\/pull\/7 merged feat\/x into main, its branch head at /,
   );
 
   assert.match(turn!.prompt, /Don't merge pull requests/);
