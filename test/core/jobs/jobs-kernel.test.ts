@@ -4,12 +4,13 @@ import { once } from 'node:events';
 import { test, vi } from 'vitest';
 import { promisify } from 'node:util';
 import { JobWatch } from '../../../src/core/jobs/jobs.js';
+import { processArguments } from '../../../src/persistence/process.js';
 import { holdPs } from '../../fixtures/processes.js';
 
 const run = promisify(execFile);
 
 test.runIf(process.platform === 'darwin')(
-  'jobs list at 0% for a pid whose ps never answers, with at most 4 ps reads at once, and stop while every ps is stopped',
+  'jobs list at 0% for a pid whose ps never answers, with at most 4 ps reads at once, name a process whose arguments are refused, and stop while every ps is stopped',
   async (t) => {
     const sleepers = Array.from({ length: 6 }, () =>
       spawn('/bin/sleep', ['30'], { detached: true, stdio: 'ignore' }),
@@ -30,7 +31,17 @@ test.runIf(process.platform === 'darwin')(
       },
     );
 
-    const jobs = new JobWatch({ interval: 60_000 });
+    // the kernel refuses the first sleeper's arguments, as it does another user's
+    const jobs = new JobWatch({
+      interval: 60_000,
+      arguments: async (pids) => {
+        const args = await processArguments(pids);
+        args.delete(first);
+
+        return args;
+      },
+    });
+
     t.onTestFinished(() => jobs.close());
 
     for (const { pid } of sleepers) jobs.track(pid!);
@@ -54,7 +65,11 @@ test.runIf(process.platform === 'darwin')(
           .map(({ group, command, cpu }) => ({ group, command, cpu }))
           .sort((a, b) => a.group - b.group),
         sleepers
-          .map(({ pid }) => ({ group: pid!, command: '/bin/sleep 30', cpu: 0 }))
+          .map(({ pid }) => ({
+            group: pid!,
+            command: pid === first ? '(sleep)' : '/bin/sleep 30',
+            cpu: 0,
+          }))
           .sort((a, b) => a.group - b.group),
       );
 

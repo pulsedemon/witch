@@ -162,6 +162,7 @@ test.runIf(darwin)(
 test.runIf(darwin)(
   'the kernel table lists the processes ps does, with starts in its format',
   async () => {
+    const listed = Date.now();
     const before = await psRows();
     const table = await processTable();
     const after = await psRows();
@@ -176,11 +177,12 @@ test.runIf(darwin)(
       if (afterPids.has(pid) && !own(pid, before))
         assert.ok(tablePids.has(pid), `${pid} is missing from the table`);
 
-    const seen = new Set([...before, ...after].map(({ pid }) => pid));
+    const beforePids = new Set(before.map(({ pid }) => pid));
 
-    for (const { pid, ppid } of table)
-      if (ppid !== process.pid)
-        assert.ok(seen.has(pid), `${pid} is not in either ps listing`);
+    // other workers start and end processes between the reads; one that began a second before the first listing was in it
+    for (const { pid, started } of table)
+      if (Date.parse(`${started} UTC`) < listed - 1000)
+        assert.ok(beforePids.has(pid), `${pid} is not in the first ps listing`);
 
     for (const { started } of table)
       assert.match(started, /^\w{3} \w{3} [ \d]\d \d\d:\d\d:\d\d \d{4}$/);

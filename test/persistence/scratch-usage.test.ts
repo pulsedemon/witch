@@ -113,6 +113,18 @@ const cases: {
     },
   },
   {
+    name: 'a command holding a line separator before the root it names',
+    expected: 'used',
+    change(seen) {
+      add(seen, 900002, 1, late);
+
+      seen.commands = [
+        ...seen.commands,
+        `900002 node --label=a\u2028b\rc TMPDIR=${directory}`,
+      ];
+    },
+  },
+  {
     name: 'a tmux server that neither opens nor names the root',
     expected: 'unused',
     change(seen) {

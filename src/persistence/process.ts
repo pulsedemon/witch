@@ -205,7 +205,8 @@ async function kernelTable(
       pgid: Number(pgid),
       uid: Number(uid),
       started: lstart(Number(seconds)),
-      name: name!,
+      // ps trims a name's trailing spaces
+      name: name!.trimEnd(),
       zombie: Number(state) === 5,
       leadsSession: (Number(flags) & 0x2) !== 0,
     });
@@ -355,7 +356,7 @@ export async function identifyProcesses(
 
   if (!probed.length) return identities;
 
-  // one process keeps ps -p, which answers for every process but one stuck in the kernel, so a blocked one stays attributable
+  // ps -p with one pid reads only that process, but with more it reads the whole table, which one blocked process stalls
   if (process.platform !== 'linux' && probed.length > 1)
     for (const { pid, started } of await kernelTable(probed, options))
       identities.set(pid, { pid, started });
