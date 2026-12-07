@@ -79,7 +79,7 @@ async function host(
     handle,
     () => {},
     undefined,
-    true,
+    { arbitrated: true },
   );
 
   onTestFinished(() => opened.close());

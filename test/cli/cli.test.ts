@@ -424,7 +424,7 @@ test('the bound launch command sends its task in a v2 request and prints the run
       throw error;
     },
     undefined,
-    true,
+    { arbitrated: true },
   );
 
   try {

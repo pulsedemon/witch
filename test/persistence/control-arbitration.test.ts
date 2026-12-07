@@ -47,8 +47,7 @@ async function host(
     handle,
     (error) => failures.push(error),
     undefined,
-    allowed,
-    concurrent,
+    { arbitrated: allowed, concurrent },
   );
 
   onTestFinished(() => opened.close());

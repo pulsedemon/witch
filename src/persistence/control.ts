@@ -463,10 +463,15 @@ export class ControlHost {
     handle: (request: ControlRequest) => Promise<ControlOutcome>,
     failed: (error: unknown) => void,
     recovered?: () => void,
-    /** accepts version 2 requests, which it takes before running them; only the task mailbox's host does. */
-    arbitrated = false,
-    /** true admits immediately; a string serializes requests in that group separately from the default queue. */
-    concurrent?: (request: ControlRequest) => boolean | string,
+    {
+      arbitrated = false,
+      concurrent,
+    }: {
+      /** accepts version 2 requests, which it takes before running them; only the task mailbox's host does. */
+      arbitrated?: boolean;
+      /** true admits immediately; a string serializes requests in that group separately from the default queue. */
+      concurrent?: (request: ControlRequest) => boolean | string;
+    } = {},
   ): Promise<ControlHost> {
     for (const name of ['inbox', 'replies'])
       await files.mkdir(join(directory, name), {
