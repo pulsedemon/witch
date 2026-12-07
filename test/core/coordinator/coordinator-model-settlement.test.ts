@@ -275,6 +275,44 @@ test('a model choice made after a stop waits for its settlement and applies once
   }
 });
 
+test('an idle same-runtime model choice keeps its applied row when the settlement after it fails', async () => {
+  const { coordinator, root, store } = await unitFixture();
+  const { id } = coordinator.snapshot.conversation!;
+  const flush = ConversationStore.prototype.flush;
+  let failed = false;
+
+  // only settlement flushes once the choice is saved; the apply's own save doesn't
+  ConversationStore.prototype.flush = function () {
+    if (
+      failed ||
+      coordinator.snapshot.conversation?.sessions.a?.model !== 'a-big'
+    )
+      return flush.call(this);
+
+    failed = true;
+
+    return Promise.reject(new Error('disk full'));
+  };
+
+  try {
+    await assert.rejects(coordinator.selectModel({ agent: 'a', id: 'a-big' }), {
+      message: 'Restart Witch: disk full',
+    });
+
+    assert.equal(coordinator.snapshot.error, 'Restart Witch: disk full');
+    await coordinator.close();
+    assert.equal((await readRecord(root, id)).sessions.a!.model, 'a-big');
+
+    assert.deepEqual(await savedModelNotices(store, id), [
+      'Model choice: a · a-big',
+      'Model applied: a · a-big',
+    ]);
+  } finally {
+    ConversationStore.prototype.flush = flush;
+    await coordinator.close();
+  }
+});
+
 test('a model choice after Escape waits for the interrupt response even after the turn settled', async () => {
   const { coordinator, a } = await unitFixture();
   const session = a.sessions[0]!.session;

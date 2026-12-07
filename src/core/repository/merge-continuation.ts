@@ -21,7 +21,7 @@ export function mergeInstruction({
   const event =
     state === 'CLOSED'
       ? 'closed'
-      : `merged ${branch} into ${base} at ${commit}`;
+      : `merged ${branch} into ${base}, its branch head at ${commit}`;
 
   const finish = release
     ? `When the finished work and its delegated work have ended, selectively release these exact references from claim ${release.claim}: ${JSON.stringify(release.references)}. Preserve all other references.`

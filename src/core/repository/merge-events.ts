@@ -31,7 +31,7 @@ export function mergeNotices(
 
     return {
       id: `project-merge/${event.id}`,
-      text: `Project merge: [#${number}](${url}) merged ${branch} into ${base} at ${commit}. Observed by Witch session ${event.source}.`,
+      text: `Project merge: [#${number}](${url}) merged ${branch} into ${base}, its branch head at ${commit}. Observed by Witch session ${event.source}.`,
     };
   });
 }

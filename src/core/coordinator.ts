@@ -822,15 +822,9 @@ export class Coordinator {
   }
 
   private changeModel(selection: ModelSelection): Promise<void> {
-    return this.link.changeModel(selection, async (session) => {
-      const selected = await this.runtimes.applyModel(session, selection);
-
-      // this apply holds the conversation, so only close drops the canceled row RuntimeSwitch saves
-      if (this.cancelled || session.closed)
-        throw new Refusal('Model change canceled', true);
-
-      return selected;
-    });
+    return this.runtimes.changeModel(selection, (apply) =>
+      this.link.changeModel(selection, apply),
+    );
   }
 
   interrupt(options: AgentStopOptions = {}): Promise<void> {
