@@ -292,8 +292,8 @@ test('a side PR closed outside the watcher releases only its exclusive reference
 const issueA = 'https://github.com/o/r/issues/11';
 const issueB = 'https://github.com/o/r/issues/12';
 
-/** `merging` holding a suggestion of issue A with alias B, as `--recommend A --alias B` leaves it, in place of its claim. */
-async function suggested(t: TestContext) {
+/** `merging` holding a suggestion of issue A with `alias`, as `--recommend A --alias <alias>` leaves it, in place of its claim. */
+async function suggested(t: TestContext, alias = issueB) {
   const s = await merging(t, []);
   const binding = await s.x.binding();
 
@@ -309,7 +309,7 @@ async function suggested(t: TestContext) {
   const suggestion = await callControl(binding, {
     kind: 'recommend',
     selection: ticket.id,
-    input: { reference: issueA, aliases: [issueB], summary: 'issue A' },
+    input: { reference: issueA, aliases: [alias], summary: 'issue A' },
   });
 
   assert.equal(suggestion.kind, 'claimed');
@@ -367,6 +367,13 @@ test('a merge releases the aliases of the suggestion its pull request finishes',
   const s = await suggested(t);
   const { url, listed } = await s.release(issueA);
   assert.deepEqual(listed, [issueA, issueB, url].toSorted());
+  assert.equal((await s.x.query()).ownClaim, undefined);
+});
+
+test('a merge releases a task alias of the suggestion in the form a release accepts', async (t) => {
+  const s = await suggested(t, 'task:Notes');
+  const { url, listed } = await s.release(issueA);
+  assert.deepEqual(listed, [issueA, 'task:notes', url].toSorted());
   assert.equal((await s.x.query()).ownClaim, undefined);
 });
 
