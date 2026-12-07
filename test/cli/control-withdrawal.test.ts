@@ -11,7 +11,7 @@ import type {
   ControlRequest,
 } from '../../src/persistence/control.js';
 import { binding } from '../fixtures/control-host.js';
-import { until, within } from '../fixtures/within.js';
+import { eventually, until, within } from '../fixtures/within.js';
 
 vi.mock('../../src/persistence/control-window.js', () => ({
   controlWindow: 1000,
@@ -87,6 +87,27 @@ async function host(
   return opened;
 }
 
+/** pauses the clock while `taken` is false and resumes it from there, so a slow pickup under load can't use up the 1 s window. */
+function holdClock(taken: () => boolean) {
+  const now = Date.now.bind(Date);
+  let paused: number | undefined = now();
+  let lost = 0;
+
+  vi.spyOn(Date, 'now').mockImplementation(() => {
+    if (!taken()) {
+      paused ??= now();
+
+      return paused - lost;
+    }
+
+    if (paused !== undefined) lost += now() - paused;
+
+    paused = undefined;
+
+    return now() - lost;
+  });
+}
+
 const arbitrate = () => {
   vi.stubEnv('WITCH_CONTROL_PROTOCOL', '2');
 
@@ -95,11 +116,14 @@ const arbitrate = () => {
   });
 };
 
-test('a withdrawn selection-status poll names the ticket and says to rerun --select-next', async () => {
+test('a withdrawn selection-status poll names the ticket and says to rerun --select-next', async ({
+  signal,
+}) => {
   arbitrate();
   const bound = await binding();
   const output = capture();
   const seen: string[] = [];
+  holdClock(() => seen.length > 0);
 
   const opened = await host(bound, async (request) => {
     seen.push(request.action.kind);
@@ -108,7 +132,7 @@ test('a withdrawn selection-status poll names the ticket and says to rerun --sel
   });
 
   const running = runControl(command(bound, '--select-next', randomUUID()));
-  await until('the first answer', () => seen.length > 0);
+  await eventually(signal, 'the first answer', () => seen.length > 0);
   await opened.close();
   assert.equal(await within(running, 10_000, 'the command'), 1);
   assert.deepEqual(seen, ['select-next']);
@@ -118,11 +142,14 @@ test('a withdrawn selection-status poll names the ticket and says to rerun --sel
   assert.doesNotMatch(output.text(), /Query peers/);
 });
 
-test('a withdrawn cancel-selection after an interrupt names the ticket and says to retry the cancellation', async () => {
+test('a withdrawn cancel-selection after an interrupt names the ticket and says to retry the cancellation', async ({
+  signal,
+}) => {
   arbitrate();
   const bound = await binding();
   const output = capture();
   const seen: string[] = [];
+  holdClock(() => seen.length > 0);
 
   const opened = await host(bound, async (request) => {
     seen.push(request.action.kind);
@@ -131,7 +158,7 @@ test('a withdrawn cancel-selection after an interrupt names the ticket and says 
   });
 
   const running = runControl(command(bound, '--select-next', randomUUID()));
-  await until('the first answer', () => seen.length > 0);
+  await eventually(signal, 'the first answer', () => seen.length > 0);
   await opened.close();
   output.interrupt();
   assert.equal(await within(running, 10_000, 'the command'), 1);
@@ -139,13 +166,17 @@ test('a withdrawn cancel-selection after an interrupt names the ticket and says 
   assert.doesNotMatch(output.text(), /--select-next again/);
 });
 
-test('an interrupt during a withdrawn status poll still cancels the ticket after the poll window', async () => {
+test('an interrupt during a withdrawn status poll still cancels the ticket after the poll window', async ({
+  signal,
+}) => {
   arbitrate();
   const bound = await binding();
   const output = capture();
   const gate = Promise.withResolvers<void>();
   const blocked = Promise.withResolvers<void>();
   const seen: string[] = [];
+  let awaited = 1;
+  holdClock(() => seen.length >= awaited);
 
   await host(bound, async (request) => {
     seen.push(request.action.kind);
@@ -166,7 +197,7 @@ test('an interrupt during a withdrawn status poll still cancels the ticket after
   const inbox = join(bound.directory, 'inbox');
   const requests = async () => (await files.readdir(inbox)).length;
   const running = runControl(command(bound, '--select-next', randomUUID()));
-  await until('the first answer', () => seen.length > 0);
+  await eventually(signal, 'the first answer', () => seen.length > 0);
 
   // the host stays busy, so the status poll queues behind this request and is withdrawn
   const busy = callControl(
@@ -193,6 +224,7 @@ test('an interrupt during a withdrawn status poll still cancels the ticket after
     return false;
   });
 
+  awaited = 3;
   gate.resolve();
   assert.equal(await within(running, 10_000, 'the command'), 130);
   await busy;
@@ -204,6 +236,8 @@ test('a command sends version 2 only when the host set the control protocol, and
   const bound = await binding();
   capture();
   const versions: number[] = [];
+  let sent = 0;
+  holdClock(() => versions.length === sent);
 
   await host(bound, async (request) => {
     versions.push(request.version);
@@ -211,7 +245,12 @@ test('a command sends version 2 only when the host set the control protocol, and
     return { kind: 'released' };
   });
 
-  const release = () => runControl(command(bound, '--release', randomUUID()));
+  const release = () => {
+    sent++;
+
+    return runControl(command(bound, '--release', randomUUID()));
+  };
+
   vi.stubEnv('WITCH_CONTROL_PROTOCOL', undefined);
 
   onTestFinished(() => {
