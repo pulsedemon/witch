@@ -6,16 +6,11 @@ import type {
 import {
   githubReference,
   presenceStatus,
+  referenceInput,
   referenceLabel,
   selectionStatus,
 } from '../../core/coordination/coordination-state.js';
 import { hyperlink, oneLine, plain } from '../links.js';
-
-function referenceTarget(
-  issue: NonNullable<ReturnType<typeof githubReference>>,
-): string {
-  return `https://github.com/${issue.repository}/issues/${issue.number}`;
-}
 
 export function peerTitle(peer: CoordinationSnapshot['peers'][number]): string {
   const title = oneLine(
@@ -23,10 +18,15 @@ export function peerTitle(peer: CoordinationSnapshot['peers'][number]): string {
       `${peer.presence.title}${peer.selection ? '' : ' (unclaimed)'}`,
   );
 
-  const issue = peer.claim?.references.map(githubReference).find(Boolean);
+  const claim = peer.claim;
+  const issue = claim?.references.find((value) => githubReference(value));
 
-  return issue
-    ? hyperlink(title, referenceTarget(issue), peer.presence.cwd)
+  return claim && issue
+    ? hyperlink(
+        title,
+        referenceInput(issue, claim.owner.project),
+        peer.presence.cwd,
+      )
     : title;
 }
 
@@ -52,7 +52,7 @@ function claimText(claim: TaskClaim): string {
       return issue
         ? hyperlink(
             `${issue.repository}#${issue.number}`,
-            referenceTarget(issue),
+            referenceInput(reference, claim.owner.project),
             '/',
           )
         : oneLine(referenceLabel(reference, claim.owner.project));
