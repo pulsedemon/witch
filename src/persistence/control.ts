@@ -81,6 +81,13 @@ const routedSchema = z.object({
   effort: z.string().optional(),
 });
 
+const [affiliated, outside, unconfirmed] = ownershipSchema.options;
+
+const ownershipReply = {
+  kind: z.literal('ownership'),
+  repository: z.string(),
+};
+
 const controlOutcomeSchema = z.discriminatedUnion('kind', [
   familiarOutcomeSchema,
   z.object({ kind: z.literal('familiar-launched'), run: idSchema }),
@@ -135,10 +142,11 @@ const controlOutcomeSchema = z.discriminatedUnion('kind', [
       .array(z.object({ runtime: z.string(), reason: z.string() }))
       .optional(),
   }),
-  ownershipSchema.extend({
-    kind: z.literal('ownership'),
-    repository: z.string(),
-  }),
+  z.discriminatedUnion('standing', [
+    affiliated.extend(ownershipReply),
+    outside.extend(ownershipReply),
+    unconfirmed.extend(ownershipReply),
+  ]),
 ]);
 
 const controlResultSchema = controlOutcomeSchema.and(

@@ -2,11 +2,24 @@ import { z } from 'zod';
 import { failureText } from '../../errors.js';
 import { githubLogin, githubRequest } from './github-request.js';
 
-export const ownershipSchema = z.object({
-  standing: z.enum(['owned', 'member', 'outside', 'unconfirmed']),
-  private: z.boolean().optional(),
-  reason: z.string().optional(),
-});
+// a field the standing doesn't allow is `never`, not omitted, so a present value fails rather than being stripped
+export const ownershipSchema = z.discriminatedUnion('standing', [
+  z.object({
+    standing: z.enum(['owned', 'member']),
+    private: z.boolean(),
+    reason: z.never().optional(),
+  }),
+  z.object({
+    standing: z.literal('outside'),
+    private: z.never().optional(),
+    reason: z.never().optional(),
+  }),
+  z.object({
+    standing: z.literal('unconfirmed'),
+    private: z.never().optional(),
+    reason: z.string(),
+  }),
+]);
 
 export type Ownership = z.infer<typeof ownershipSchema>;
 
