@@ -418,6 +418,11 @@ export class ControlHost {
   private readonly handling = new Map<string, Promise<void>>();
   /** each serial group takes one reply descriptor at a time. */
   private readonly busy = new Set<false | string>();
+  /** requests already parsed, so a read only opens new entries; under load, rereading each one held the queue for seconds. */
+  private readonly known = new Map<
+    string,
+    { request: ControlRequest; answered: boolean }
+  >();
   /** a change arrived during the read in progress. */
   private stale = false;
   /** a failed read waits for its retry, so a burst of events doesn't repeat the failure. */
@@ -611,6 +616,7 @@ export class ControlHost {
   /** resolves to the earliest time it must look again at a request it leaves answered; a request it starts is looked at again when its handler settles. */
   private async read(): Promise<number | undefined> {
     let wake: number | undefined;
+    const listed = new Set<string>();
 
     for (const name of await files.readdir(join(this.directory, 'inbox'))) {
       if (this.closed) return wake;
@@ -619,46 +625,58 @@ export class ControlHost {
 
       const parsed = idSchema.safeParse(name.slice(0, -5));
 
-      if (!parsed.success || this.handling.has(parsed.data)) continue;
+      if (!parsed.success) continue;
 
       const id = parsed.data;
+      listed.add(id);
 
-      const answered = await files
-        .access(join(this.directory, 'replies', name))
-        .then(
-          () => true,
-          (error: unknown) => {
-            if ((error as NodeJS.ErrnoException).code === 'ENOENT')
-              return false;
+      if (this.handling.has(id)) continue;
 
-            throw error;
-          },
-        );
+      let entry = this.known.get(id);
 
-      const text = await read(join(this.directory, 'inbox', name), true);
+      if (!entry) {
+        const answered = await files
+          .access(join(this.directory, 'replies', name))
+          .then(
+            () => true,
+            (error: unknown) => {
+              if ((error as NodeJS.ErrnoException).code === 'ENOENT')
+                return false;
 
-      if (text === undefined) continue;
+              throw error;
+            },
+          );
 
-      let request: ControlRequest;
+        const text = await read(join(this.directory, 'inbox', name), true);
 
-      try {
-        const envelope = controlRequestSchema.parse(JSON.parse(text));
+        if (text === undefined) continue;
 
-        if (envelope.id !== id)
-          throw new Error('Request id does not match its file.');
+        try {
+          const envelope = controlRequestSchema.parse(JSON.parse(text));
 
-        if (envelope.version === 2 && !this.arbitrated)
-          throw new Error('This mailbox does not take version 2 requests.');
+          if (envelope.id !== id)
+            throw new Error('Request id does not match its file.');
 
-        request = envelope;
-      } catch (error) {
-        if (!answered)
-          await this.reply(id, { kind: 'error', message: errorMessage(error) });
+          if (envelope.version === 2 && !this.arbitrated)
+            throw new Error('This mailbox does not take version 2 requests.');
 
-        continue;
+          entry = { request: envelope, answered };
+        } catch (error) {
+          if (!answered)
+            await this.reply(id, {
+              kind: 'error',
+              message: errorMessage(error),
+            });
+
+          continue;
+        }
+
+        this.known.set(id, entry);
       }
 
-      if (!answered) {
+      const { request } = entry;
+
+      if (!entry.answered) {
         const concurrent = this.concurrent?.(request) ?? false;
 
         if (concurrent === true || !this.busy.has(concurrent))
@@ -669,6 +687,7 @@ export class ControlHost {
 
       if (Date.now() >= expiry(request)) {
         await this.expire(id);
+        this.known.delete(id);
 
         continue;
       }
@@ -676,10 +695,13 @@ export class ControlHost {
       wake = Math.min(wake ?? Infinity, expiry(request));
     }
 
+    for (const id of this.known.keys())
+      if (!listed.has(id)) this.known.delete(id);
+
     return wake;
   }
 
-  /** a failed handler backs off like a failed read; either way the inbox is read again once it settles. */
+  /** a failed handler backs off like a failed read, and its entry is read from disk again; either way the inbox is read again once it settles. */
   private start(
     id: string,
     request: ControlRequest,
@@ -689,12 +711,17 @@ export class ControlHost {
 
     const handling = this.respond(id, request)
       .catch((error: unknown) => {
+        this.known.delete(id);
         this.failed(error);
         this.backoff = true;
         clearTimeout(this.timer);
         this.schedule(Date.now() + interval);
       })
       .finally(() => {
+        const entry = this.known.get(id);
+
+        if (entry) entry.answered = true;
+
         this.handling.delete(id);
 
         if (concurrent !== true) this.busy.delete(concurrent);
