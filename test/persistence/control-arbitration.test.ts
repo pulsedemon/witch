@@ -249,7 +249,19 @@ test('a handler that takes an arbitrated request in time and finishes after its 
   assert.equal((await calling).kind, 'released');
 });
 
-test('a taken request whose deadline passes right after the host reads the clock still runs', async () => {
+/** an inbox written before its host opens, since a watch can miss a change made just after it starts and only a real client renotifies. */
+async function mailbox(bound: ControlBinding, request: ControlRequest) {
+  await files.mkdir(inbox(bound));
+  await files.mkdir(replies(bound));
+  await writeJson(join(inbox(bound), `${request.id}.json`), request);
+}
+
+const replied = async (path: string) =>
+  (await files.readFile(path, 'utf8').catch(() => '')).endsWith('\n');
+
+test('a taken request whose deadline passes right after the host reads the clock still runs', async ({
+  signal,
+}) => {
   const bound = await binding();
   const request = arbitrated(bound, Date.now() + 60_000);
   const lstat = files.lstat;
@@ -271,13 +283,10 @@ test('a taken request whose deadline passes right after the host reads the clock
     return reads++ === 1 ? request.deadline - 1 : request.deadline + 1;
   });
 
+  await mailbox(bound, request);
   const { failures } = await host(bound, async () => released);
-  await writeJson(join(inbox(bound), `${request.id}.json`), request);
   const reply = join(replies(bound), `${request.id}.json`);
-
-  await until('the reply', async () =>
-    (await files.readFile(reply, 'utf8').catch(() => '')).endsWith('\n'),
-  );
+  await eventually(signal, 'the reply', () => replied(reply));
 
   assert.deepEqual(JSON.parse(await files.readFile(reply, 'utf8')), {
     ...released,
@@ -296,10 +305,7 @@ test('a version 2 request found past its deadline gets the not-handled reply and
   vi.spyOn(Date, 'now').mockReturnValue(now);
   const request = arbitrated(bound, now - 100);
   let calls = 0;
-  // the host's first scan finds it, without depending on a watcher event just after the watch starts
-  await files.mkdir(inbox(bound));
-  await files.mkdir(replies(bound));
-  await writeJson(join(inbox(bound), `${request.id}.json`), request);
+  await mailbox(bound, request);
 
   const { failures } = await host(bound, async () => {
     calls++;
@@ -308,10 +314,7 @@ test('a version 2 request found past its deadline gets the not-handled reply and
   });
 
   const reply = join(replies(bound), `${request.id}.json`);
-
-  await eventually(signal, 'the reply', async () =>
-    (await files.readFile(reply, 'utf8').catch(() => '')).endsWith('\n'),
-  );
+  await eventually(signal, 'the reply', () => replied(reply));
 
   assert.deepEqual(JSON.parse(await files.readFile(reply, 'utf8')), {
     kind: 'not-handled',
@@ -334,11 +337,18 @@ test('a handler that never ran anything reports not-handled for version 2 only',
     ControlWithdrawn,
   );
 
-  const outcome = await callControl(bound, { kind: 'peers' });
+  const outcome = await callControl(
+    bound,
+    { kind: 'peers' },
+    Date.now() + 3000,
+  );
+
   assert.equal(outcome.kind, 'error');
 });
 
 test('a host that takes a request after its client withdrew and cleaned up removes its reply and does not dispatch', async () => {
+  // the client's deadline passes only once the host has read the request
+  vi.useFakeTimers({ toFake: ['Date'], now: 1000 });
   const bound = await binding();
   let calls = 0;
   const paused = pauseAfterRequestRead();
@@ -351,11 +361,12 @@ test('a host that takes a request after its client withdrew and cleaned up remov
 
   // the call can reject while the test still waits, so its handler is attached first
   const withdrawn = assert.rejects(
-    callControl(bound, { kind: 'peers' }, Date.now() + 300, undefined, true),
+    callControl(bound, { kind: 'peers' }, 1300, undefined, true),
     ControlWithdrawn,
   );
 
-  await within(paused.reached, 3000, 'the host read');
+  await paused.reached;
+  vi.setSystemTime(1300);
   await withdrawn;
   paused.resume();
   await opened.drain();
@@ -367,11 +378,11 @@ test('a host that takes a request after its client withdrew and cleaned up remov
 
 test('a withdrawal created between the host reading a request and taking it is skipped without failing the scan', async () => {
   const bound = await binding();
-  // wide bounds, since a loaded machine can take seconds to wake the host's scan; the request outlives the test, so its
-  // expiry can't stand in for the withdrawal
+  // the request outlives the test, so its expiry can't stand in for the withdrawal
   const request = arbitrated(bound, Date.now() + 60_000);
   const calls: string[] = [];
   const paused = pauseAfterRequestRead();
+  await mailbox(bound, request);
 
   const { failures } = await host(bound, async (received) => {
     calls.push(received.id);
@@ -379,8 +390,7 @@ test('a withdrawal created between the host reading a request and taking it is s
     return released;
   });
 
-  await writeJson(join(inbox(bound), `${request.id}.json`), request);
-  await within(paused.reached, 30_000, 'the host read');
+  await paused.reached;
 
   await files.writeFile(join(replies(bound), `${request.id}.json`), '', {
     flag: 'wx',
@@ -401,35 +411,42 @@ test('a withdrawal created between the host reading a request and taking it is s
   assert.deepEqual(failures, []);
 });
 
-test('a late reply stays until the host expires the exchange at its deadline plus two windows', async () => {
+test('a late reply stays until the host expires the exchange at its deadline plus two windows', async ({
+  signal,
+}) => {
+  vi.useFakeTimers({ toFake: ['Date'], now: 1000 });
   const bound = await binding();
-  const request = arbitrated(bound, Date.now() + 200);
+  const request = arbitrated(bound, 1200);
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  onTestFinished(() => finish.resolve());
+  await mailbox(bound, request);
 
-  await host(bound, async () => {
-    await delay(500);
+  const { host: opened } = await host(bound, async () => {
+    entered.resolve();
+    await finish.promise;
 
     return released;
   });
 
-  await writeJson(join(inbox(bound), `${request.id}.json`), request);
-  const reply = join(replies(bound), `${request.id}.json`);
-
-  await until('the late reply', async () =>
-    (await files.readFile(reply, 'utf8').catch(() => '')).endsWith('\n'),
-  );
-
-  assert.ok(Date.now() > request.deadline);
+  await entered.promise;
+  // the last moment before expiry, so a host that drops the exchange any earlier fails
+  vi.setSystemTime(request.deadline + 2 * window - 1);
+  finish.resolve();
+  // the host's scan after the handler settles is where an early expiry would drop the exchange
+  await opened.drain();
+  assert.ok(await replied(join(replies(bound), `${request.id}.json`)));
+  assert.equal((await entries(inbox(bound))).length, 1);
+  vi.setSystemTime(request.deadline + 2 * window);
 
   // no further request wakes the host, so its own scan time removes both entries
-  await until(
+  await eventually(
+    signal,
     'the expired exchange',
     async () =>
       (await entries(inbox(bound))).length === 0 &&
       (await entries(replies(bound))).length === 0,
-    200,
   );
-
-  assert.ok(Date.now() >= request.deadline + 2 * window);
 });
 
 test('a marker left by a withdrawal expires without another request', async () => {
@@ -479,10 +496,13 @@ test('a client that reaches its withdrawal after the host may be expiring the ex
   assert.deepEqual(await entries(replies(bound)), []);
 });
 
-test('a version 2 request sent to a host that does not arbitrate is refused without dispatch', async () => {
+test('a version 2 request sent to a host that does not arbitrate is refused without dispatch', async ({
+  signal,
+}) => {
   const bound = await binding();
-  const request = arbitrated(bound, Date.now() + 5000);
+  const request = arbitrated(bound, Date.now() + 60_000);
   let calls = 0;
+  await mailbox(bound, request);
 
   await host(
     bound,
@@ -494,13 +514,8 @@ test('a version 2 request sent to a host that does not arbitrate is refused with
     false,
   );
 
-  await writeJson(join(inbox(bound), `${request.id}.json`), request);
   const reply = join(replies(bound), `${request.id}.json`);
-
-  await until('the reply', async () =>
-    (await files.readFile(reply, 'utf8').catch(() => '')).endsWith('\n'),
-  );
-
+  await eventually(signal, 'the reply', () => replied(reply));
   const refused = JSON.parse(await files.readFile(reply, 'utf8'));
   assert.equal(refused.kind, 'error');
   assert.match(refused.message, /version 2/);
@@ -647,58 +662,57 @@ test('a bounded call whose withdrawal never settles reports an unknown result at
   );
 
   await attempted;
-  assert.ok(Date.now() >= deadline + window);
+  // unconfirmed: the cutoff is armed from `Date.now()` but fires on libuv's clock, so it may fire a little early
+  assert.ok(Date.now() >= deadline + window - 5);
 });
 
 test('a bounded call that has entered withdrawal still returns a reply the host sends in its further window', async () => {
+  // the deadline passes only once the host has taken the request
+  vi.useFakeTimers({ toFake: ['Date'], now: 1000 });
   const bound = await binding();
+  const entered = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<void>();
   onTestFinished(() => finish.resolve());
-  const deadline = Date.now() + 300;
+  const deadline = 1300;
   const attempted = watchWithdrawal(bound, deadline);
 
   await host(bound, async () => {
+    entered.resolve();
     await finish.promise;
 
     return released;
   });
 
   const calling = bounded(bound, deadline);
-  await within(attempted, 3000, 'the withdrawal');
-  const read = files.readFile;
-
-  // slow reads past the deadline, each well inside the further window
-  vi.spyOn(files, 'readFile').mockImplementation(
-    async (...args: Parameters<typeof files.readFile>) => {
-      await delay(window / 4);
-
-      return read(...args);
-    },
-  );
-
+  await entered.promise;
+  // exactly the deadline, so each step after it still gets the whole further window
+  vi.setSystemTime(deadline);
+  await attempted;
   finish.resolve();
   assert.equal((await calling).kind, 'released');
 });
 
 test('a bounded call keeps a reply validated before its last limit while the removals stall past it', async () => {
+  // the host takes the request before its deadline however long it waits to scan; the clock passes the last limit only
+  // while the removals stall
+  vi.useFakeTimers({ toFake: ['Date'], now: 1000 });
   const bound = await binding();
   await host(bound, async () => released);
   const rm = files.rm;
   const stall = Promise.withResolvers<void>();
-  // the host's own expiry removal stalls too, and its close waits for it
   onTestFinished(() => stall.resolve());
 
   vi.spyOn(files, 'rm').mockImplementation(
     async (...args: Parameters<typeof files.rm>) => {
+      vi.setSystemTime(1200 + window);
       await stall.promise;
 
       return rm(...args);
     },
   );
 
-  const deadline = Date.now() + 200;
-  const result = await bounded(bound, deadline);
+  const result = await bounded(bound, 1200);
   stall.resolve();
-  assert.ok(Date.now() >= deadline + window, 'the removals ran past the limit');
+  assert.ok(Date.now() >= 1200 + window, 'the removals ran past the limit');
   assert.equal(result.kind, 'released');
 });

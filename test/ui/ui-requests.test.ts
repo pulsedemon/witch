@@ -12,7 +12,7 @@ import {
   approval,
   openCommand,
 } from '../fixtures/ui.js';
-import { until } from '../fixtures/within.js';
+import { eventually, until } from '../fixtures/within.js';
 
 // the App's timers keep real pace, so only the 500 ms in which a new request ignores keys is stepped
 beforeEach(() => {
@@ -87,7 +87,9 @@ test('a short question keeps its selected option visible and submits that option
 });
 
 for (const height of [8, 12]) {
-  test(`a free-form question stays visible at 20 by ${height}`, async () => {
+  test(`a free-form question stays visible at 20 by ${height}`, async ({
+    signal,
+  }) => {
     const { app, calls } = fake({
       requests: [
         {
@@ -112,8 +114,29 @@ for (const height of [8, 12]) {
       );
 
       await ready();
+      // keys reaching the input before it commits as active are dropped, so probes confirm it first; deleting one per probe
+      // sent clears every one it took, since deleting from an empty input does nothing
+      let probes = 0;
+
+      await eventually(signal, 'an active input', () => {
+        if (ui.text().includes('~')) return true;
+
+        ui.stdin.write('~');
+        probes++;
+
+        return false;
+      });
+
+      for (let i = 0; i < probes; i++) ui.stdin.write('\u007f');
+
+      await eventually(
+        signal,
+        'cleared probes',
+        () => !ui.text().includes('~'),
+      );
+
       ui.stdin.write('Ada' + ENTER);
-      await until('typed answer', () => calls.length > 0);
+      await eventually(signal, 'typed answer', () => calls.length > 0);
 
       assert.deepEqual(calls, [
         ['respond', 'q', { decision: 'accept', answers: { name: ['Ada'] } }],

@@ -8,7 +8,7 @@ import { test, vi } from 'vitest';
 import { RepositoryWatch } from '../../../src/core/repository/repository.js';
 import type { Run } from '../../../src/core/repository/repository.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { until } from '../../fixtures/within.js';
+import { eventually, until } from '../../fixtures/within.js';
 import { identity } from '../../fixtures/git.js';
 
 const execute = promisify(execFile);
@@ -55,9 +55,14 @@ function counting(hold?: (started: number) => Promise<void> | undefined) {
   return { run, status };
 }
 
-/** the read the widened watch schedules once `rev-parse` answers. */
-const widened = (status: { finished: number }) =>
-  until('read after the watch widens', () => status.finished >= 2);
+/** the read the widened watch schedules once `rev-parse` answers; with `signal`, bounded only by the test timeout. */
+const widened = (status: { finished: number }, signal?: AbortSignal) => {
+  const read = () => status.finished >= 2;
+
+  return signal
+    ? eventually(signal, 'read after the watch widens', read)
+    : until('read after the watch widens', read);
+};
 
 /** waits until no status read has started for `window` ms; a watch that polls or wakes itself never gets there. */
 async function settled(status: { started: number }, window = 300) {
@@ -216,12 +221,18 @@ watching("a linked worktree's staged change is read", async (t) => {
   const { run, status } = counting();
   const watch = new RepositoryWatch(linked, run, undefined, { interval: 50 });
   t.onTestFinished(() => watch.close());
-  await widened(status);
+  await widened(status, t.signal);
   await writeFile(join(linked, 'tracked.txt'), 'changed\n');
-  await until('modified file', () => watch.snapshot?.modified === 1);
+
+  await eventually(
+    t.signal,
+    'modified file',
+    () => watch.snapshot?.modified === 1,
+  );
+
   // the index lives in the main repository's Git dir, outside the worktree
   await git(linked, 'add', 'tracked.txt');
-  await until('staged file', () => watch.snapshot?.staged === 1);
+  await eventually(t.signal, 'staged file', () => watch.snapshot?.staged === 1);
 });
 
 watching('a plain directory that becomes a repository gains Git', async (t) => {
@@ -365,10 +376,11 @@ watching(
     });
 
     t.onTestFinished(() => watch.close());
-    await widened(status);
+    await widened(status, t.signal);
     await writeFile(join(work, 'other.txt'), 'o\n');
 
-    await until(
+    await eventually(
+      t.signal,
       'change outside the cwd',
       () => watch.snapshot?.untracked === 1,
     );
@@ -437,17 +449,31 @@ watching('a closed watch reads nothing more', async (t) => {
     const { run, status } = counting();
     const watch = new RepositoryWatch(work, run, undefined, { interval: 50 });
     t.onTestFinished(() => watch.close());
-    await widened(status);
+    await widened(status, t.signal);
 
     if (pending) {
+      // the debounce holds the read until the test advances it, however late the poll looks
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       await writeFile(join(work, 'pending.txt'), 'p\n');
-      await until('a scheduled read', () => watch['scheduled'] !== undefined);
+
+      await eventually(
+        t.signal,
+        'a scheduled read',
+        () => watch['scheduled'] !== undefined,
+      );
     }
 
+    const reads = status.started;
     watch.close();
+
+    if (pending) {
+      vi.advanceTimersByTime(1000);
+      vi.useRealTimers();
+    }
+
     await writeFile(join(work, `after-${pending}.txt`), 'a\n');
     await delay(300);
-    assert.equal(status.started, 2);
+    assert.equal(status.started, reads);
   }
 });
 
@@ -537,18 +563,26 @@ watching(
     );
 
     t.onTestFinished(() => watch.close());
-    await until('original conflict', () => !!watch.snapshot?.conflict);
+
+    await eventually(
+      t.signal,
+      'original conflict',
+      () => !!watch.snapshot?.conflict,
+    );
+
     await git(work, 'commit', '--allow-empty', '--quiet', '-m', 'resolution');
     const b = (await git(work, 'rev-parse', 'HEAD')).stdout.trim();
 
-    await until(
+    await eventually(
+      t.signal,
       'local commit observed',
       () => watch.snapshot?.commit === b && watch.snapshot.ahead === 1,
     );
 
     await git(work, 'push', '--quiet');
 
-    await until(
+    await eventually(
+      t.signal,
       'pushed resolution',
       () =>
         watch.snapshot?.pullRequest?.commit === b &&
