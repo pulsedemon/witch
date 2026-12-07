@@ -3,8 +3,16 @@ import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
-import { CoordinationStore } from '../../../src/persistence/coordination.js';
-import { callControl, NotHandled } from '../../../src/persistence/control.js';
+import {
+  CoordinationStore,
+  transactionBudget,
+} from '../../../src/persistence/coordination.js';
+import {
+  callControl,
+  type ControlBinding,
+  type ControlRequest,
+  NotHandled,
+} from '../../../src/persistence/control.js';
 import { openLocked } from '../../../src/persistence/lock.js';
 import { StateStore } from '../../../src/persistence/store.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
@@ -15,6 +23,17 @@ import {
 import { within } from '../../fixtures/within.js';
 
 const peers = { kind: 'peers' } as const;
+
+function request(bound: ControlBinding, deadline: number): ControlRequest {
+  return {
+    version: 2,
+    id: randomUUID(),
+    conversation: bound.conversation,
+    activation: bound.activation,
+    deadline,
+    action: peers,
+  };
+}
 
 test('a version 2 --peers is answered while a claim holds the task mailbox', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
@@ -59,15 +78,22 @@ test('a version 2 --peers that cannot get the ledger lock names the ledger read,
   const bound = await a.binding();
   const budgets: number[] = [];
   const state = CoordinationStore.prototype.state;
+  vi.useFakeTimers({ toFake: ['Date'] });
 
-  vi.spyOn(CoordinationStore.prototype, 'state').mockImplementation(function (
-    this: CoordinationStore,
-    ...args: Parameters<typeof state>
-  ) {
-    budgets.push((args[0] ?? Infinity) - Date.now());
+  // each attempt tries the held lock before the clock reaches its deadline
+  const attempts = vi
+    .spyOn(CoordinationStore.prototype, 'state')
+    .mockImplementation(function (
+      this: CoordinationStore,
+      ...args: Parameters<typeof state>
+    ) {
+      const deadline = args[0] ?? Infinity;
+      budgets.push(deadline - Date.now());
+      const read = state.apply(this, args);
+      vi.setSystemTime(deadline);
 
-    return state.apply(this, args);
-  });
+      return read;
+    });
 
   const lock = await openLocked(
     join(f.store.root, 'coordination', 'lock'),
@@ -76,21 +102,26 @@ test('a version 2 --peers that cannot get the ledger lock names the ledger read,
   );
 
   try {
-    const deadline = Date.now() + 6000;
-    const result = await callControl(bound, peers, deadline, undefined, true);
-
-    if (result.kind !== 'error') assert.fail(JSON.stringify(result));
-
-    assert.match(result.message, /the ledger read did not finish/);
-    assert.ok(budgets.length >= 2, `${budgets.length} ledger attempts`);
-
-    assert.ok(
-      budgets.every((budget) => budget <= 1000),
-      String(budgets),
+    // bounded reads arm a real timer for the whole deadline, so it must outlast the attempts
+    await assert.rejects(
+      a.coordination['handle'](
+        request(bound, Date.now() + 10 * transactionBudget),
+      ),
+      /the ledger read did not finish/,
     );
   } finally {
+    // cleanup reads the ledger again after the clock has passed the deadline
+    attempts.mockRestore();
+    vi.useRealTimers();
     await lock.close();
   }
+
+  assert.ok(budgets.length >= 2, `${budgets.length} ledger attempts`);
+
+  assert.ok(
+    budgets.every((budget) => budget <= transactionBudget),
+    String(budgets),
+  );
 });
 
 test('a version 2 --peers whose discovery is still pending at its deadline names session discovery', async (t) => {
@@ -101,6 +132,7 @@ test('a version 2 --peers whose discovery is still pending at its deadline names
   const bound = await a.binding();
   const stalled = Promise.withResolvers<never>();
   const open = StateStore.prototype.openConversations;
+  const state = CoordinationStore.prototype.state;
 
   vi.spyOn(StateStore.prototype, 'openConversations').mockImplementation(
     function (this: StateStore, ...args: Parameters<typeof open>) {
@@ -108,12 +140,31 @@ test('a version 2 --peers whose discovery is still pending at its deadline names
     },
   );
 
-  const deadline = Date.now() + 5000;
-  const result = await callControl(bound, peers, deadline, undefined, true);
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const deadline = Date.now() + 30_000;
 
-  if (result.kind !== 'error') assert.fail(JSON.stringify(result));
+  // discovery's cutoff is armed after the ledger read, so it arms with a millisecond left
+  const ledger = vi
+    .spyOn(CoordinationStore.prototype, 'state')
+    .mockImplementation(async function (
+      this: CoordinationStore,
+      ...args: Parameters<typeof state>
+    ) {
+      const read = await state.apply(this, args);
+      vi.setSystemTime(deadline - 1);
 
-  assert.match(result.message, /session discovery did not finish/);
+      return read;
+    });
+
+  try {
+    await assert.rejects(
+      a.coordination['handle'](request(bound, deadline)),
+      /session discovery did not finish/,
+    );
+  } finally {
+    ledger.mockRestore();
+    vi.useRealTimers();
+  }
 });
 
 test('a version 2 --peers admitted after its deadline is not handled', async (t) => {
@@ -123,14 +174,7 @@ test('a version 2 --peers admitted after its deadline is not handled', async (t)
   const bound = await a.binding();
 
   await assert.rejects(
-    a.coordination['handle']({
-      version: 2,
-      id: randomUUID(),
-      conversation: bound.conversation,
-      activation: bound.activation,
-      deadline: Date.now() - 1,
-      action: peers,
-    }),
+    a.coordination['handle'](request(bound, Date.now() - 1)),
     NotHandled,
   );
 });
