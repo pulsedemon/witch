@@ -116,6 +116,7 @@ const controlActions = new Set([
   'select-next',
   'cancel-selection',
   'route',
+  'ownership',
 ]);
 
 /** the script of a `sh|bash|zsh -c|-lc <script>` wrapper, or undefined for any other command. */

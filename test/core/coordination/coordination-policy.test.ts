@@ -37,6 +37,7 @@ test('solo context retains PR claims and selection without requiring other task 
     // a solo session can still pause sessions in other projects
     '--pause --json',
     '--to <session-id>',
+    '--ownership <owner>/<repo> --json',
   ])
     assert.ok(input.context!.includes(command));
 

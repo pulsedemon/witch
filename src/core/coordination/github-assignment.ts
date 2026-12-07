@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { errorMessage } from '../../errors.js';
-import { runCommand } from '../repository/command.js';
 import { githubReference } from './coordination-state.js';
+import { githubLogin, githubRequest } from './github-request.js';
 import type { TaskClaim } from './coordination-state.js';
 
 /** resolves the references GitHub confirmed and any failure so the caller can warn while retaining ownership. */
@@ -25,28 +25,16 @@ export async function assignGitHubTask(
 
   if (!issues.length) return { assigned: [] };
 
-  const request = async (endpoint: string, ...args: string[]) => {
-    const timeout = deadline - Date.now();
-
-    if (timeout <= 0) throw new Error('GitHub assignment deadline expired.');
-
-    const { stdout } = await runCommand(
-      'gh',
-      ['api', '--hostname', 'github.com', endpoint, ...args],
-      { cwd, timeout, killSignal: 'SIGKILL' },
-    );
-
-    return stdout;
-  };
+  const request = githubRequest(
+    cwd,
+    deadline,
+    'GitHub assignment deadline expired.',
+  );
 
   let login: string;
 
   try {
-    login = z
-      .string()
-      .trim()
-      .min(1)
-      .parse(await request('user', '--jq', '.login'));
+    login = await githubLogin(request);
   } catch (error) {
     return { assigned: [], failure: errorMessage(error) };
   }

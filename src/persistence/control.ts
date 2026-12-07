@@ -22,6 +22,7 @@ import {
   selectionStateSchema,
 } from '../core/coordination/coordination-state.js';
 import type { CoordinationAction } from '../core/coordination/coordination-state.js';
+import { ownershipSchema } from '../core/coordination/github-ownership.js';
 import {
   peerRequestSchema,
   peerRequestStatusSchema,
@@ -131,6 +132,10 @@ const controlOutcomeSchema = z.discriminatedUnion('kind', [
     sittingOut: z
       .array(z.object({ runtime: z.string(), reason: z.string() }))
       .optional(),
+  }),
+  ownershipSchema.extend({
+    kind: z.literal('ownership'),
+    repository: z.string(),
   }),
 ]);
 

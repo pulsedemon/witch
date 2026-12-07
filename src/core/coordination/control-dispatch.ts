@@ -1,6 +1,7 @@
 import { isFamiliarAction } from '../../agents/familiar-report.js';
 import { errorMessage } from '../../errors.js';
 import type { assignGitHubTask } from './github-assignment.js';
+import type { ReadOwnership } from './github-ownership.js';
 import { recordTaskAssignment } from './github-assignment.js';
 import {
   beforeDeadline,
@@ -59,7 +60,7 @@ export function controlConcurrency(request: ControlRequest): boolean | string {
 
   if (request.action.kind === 'launch-familiar') return request.action.kind;
 
-  return request.action.kind === 'peers';
+  return request.action.kind === 'peers' || request.action.kind === 'ownership';
 }
 
 export interface DispatchHost {
@@ -67,6 +68,7 @@ export interface DispatchHost {
   readonly store: StateStore;
   readonly process: ProcessIdentity;
   readonly assign: typeof assignGitHubTask;
+  readonly ownership: ReadOwnership;
   readonly work: PullRequestWork;
   state(): Snapshot | undefined;
 
@@ -149,7 +151,7 @@ function applying<T>(
  * answers a version 2 peers request outside SessionCoordination.serialize, so work stalled there can't hold it.
  * each read gives up at the request's deadline, and each ledger attempt holds the lock no longer than the tick's refresh does.
  */
-export async function answerPeers(
+async function answerPeers(
   host: DispatchHost,
   request: ControlRequest,
 ): Promise<ControlOutcome> {
@@ -212,6 +214,39 @@ export async function answerPeers(
   return { kind: 'peers', snapshot };
 }
 
+/** the read ends before the request expires, so the reply can be written. */
+async function answerOwnership(
+  host: DispatchHost,
+  request: ControlRequest,
+  repository: string,
+): Promise<ControlOutcome> {
+  const active = host.admit(request);
+
+  return {
+    kind: 'ownership',
+    repository,
+    ...(await host.ownership(
+      repository,
+      active.conversation.cwd,
+      request.deadline - 2000,
+    )),
+  };
+}
+
+/** answers the requests that skip SessionCoordination.serialize, or returns nothing for the others. */
+export function answerUnserialized(
+  host: DispatchHost,
+  request: ControlRequest,
+): Promise<ControlOutcome> | undefined {
+  const { action } = request;
+
+  if (action.kind === 'ownership')
+    return answerOwnership(host, request, action.repository);
+
+  if (action.kind === 'peers' && request.version === 2)
+    return answerPeers(host, request);
+}
+
 /** runs inside SessionCoordination.serialize; every ledger write goes through host.change. */
 export async function dispatchControl(
   host: DispatchHost,
@@ -253,6 +288,7 @@ export async function dispatchControl(
       isFamiliarAction(action) ||
       action.kind === 'launch-familiar' ||
       action.kind === 'route' ||
+      action.kind === 'ownership' ||
       action.kind === 'preview' ||
       action.kind === 'preview-status' ||
       action.kind === 'preview-close'
