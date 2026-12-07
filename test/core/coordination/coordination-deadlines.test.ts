@@ -439,7 +439,7 @@ for (const stall of [
     });
   });
 
-// a read cut off between git commands throws its AbortSignal.timeout reason
+// a lookup that fails on its own shows; a read cut off between git commands throws AbortSignal.timeout's TimeoutError, which counts as expired
 for (const lookup of [
   {
     failure: new Error('fatal: not a git repository'),

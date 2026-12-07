@@ -39,9 +39,9 @@ import {
 } from './coordination-policy.js';
 import {
   configStamp,
+  conversationsIn,
   discover,
   projectDiscovery,
-  conversationsIn,
 } from './discovery.js';
 import { movedNotices, TransferResponder } from './task-transfer.js';
 import type { Discovery } from './discovery.js';

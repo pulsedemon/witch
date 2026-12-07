@@ -58,6 +58,13 @@ interface MergeObservation {
   recipients?: string[];
 }
 
+/** only the step's deadline cuts its reads off, as an AbortError or as AbortSignal.timeout's TimeoutError. */
+function cutOff(error: unknown): boolean {
+  return (
+    aborted(error) || (error instanceof Error && error.name === 'TimeoutError')
+  );
+}
+
 function same(a: EventScope | undefined, b: EventScope | undefined): boolean {
   return a?.conversation === b?.conversation && a?.project === b?.project;
 }
@@ -123,9 +130,7 @@ export class ConversationEvents {
           observation.recipients ??= await this.publication
             .recipients(project, source, deadline)
             .catch((error: unknown) => {
-              // only the deadline cuts these reads off, as an AbortError or as AbortSignal.timeout's TimeoutError
-              throw aborted(error) ||
-                (error instanceof Error && error.name === 'TimeoutError')
+              throw cutOff(error)
                 ? new DeadlineExpired(
                     'Coordination request expired: a merge recipient lookup ran past its deadline.',
                   )
