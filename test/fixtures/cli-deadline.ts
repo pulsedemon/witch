@@ -6,19 +6,16 @@ export const shortControlWindow = 4000;
 export const shortStopWindow = 4000;
 const reviewCheckWindow = 1500;
 
-const familiarUpdate = {
-  file: 'cli/familiar-run',
-  match: /deadline = Date\.now\(\) \+ controlWindow/,
-};
-
 const patches = {
   'progress-report': {
-    ...familiarUpdate,
+    file: 'cli/familiar-run',
+    match: /deadline = Date\.now\(\) \+ controlWindow/,
     replacement: `deadline = Date.now() + (action.kind === 'familiar-update' && action.progress.status === 'running' ? ${shortControlWindow} : controlWindow)`,
   },
   'final-report': {
-    ...familiarUpdate,
-    replacement: `deadline = Date.now() + (action.kind === 'familiar-update' && action.progress.status !== 'running' ? ${shortControlWindow} : controlWindow)`,
+    file: 'cli/familiar-run',
+    match: /completedReportWindows \* controlWindow/,
+    replacement: `${shortControlWindow}`,
   },
   'control-window': {
     file: 'persistence/control-window',

@@ -82,12 +82,18 @@ export class FamiliarReports {
       let outcome: ControlResult;
 
       try {
-        outcome = await callFamiliar(this.binding, {
-          kind: 'familiar-update',
-          run: this.run,
-          sequence: this.sequence++,
-          progress,
-        });
+        outcome = await callFamiliar(
+          this.binding,
+          {
+            kind: 'familiar-update',
+            run: this.run,
+            sequence: this.sequence++,
+            progress,
+          },
+          progress.status === 'completed'
+            ? { deadline: Date.now() + completedReportWindows * controlWindow }
+            : {},
+        );
       } catch (error) {
         if (
           progress.status === 'running' &&
@@ -192,6 +198,8 @@ export async function saveFinalReport(
   );
 }
 
+/** a completed report carries finished work, and a loaded familiar mailbox has answered past one window while still answering; a host that is gone still fails it. */
+const completedReportWindows = 3;
 /** how long a Claude familiar has to read its stdin prompt and then deliver it to Claude, an admitted Claude plan review to prepare its inputs, and an admitted Codex familiar to reach turn dispatch; each phase gets the full allowance. */
 export const startupDeadlineMs = 180_000;
 /** a timed out write may still land, so a later write to the same receipt, even by a retried settlement, could interleave with it. */
