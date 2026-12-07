@@ -32,6 +32,7 @@ import {
 import { quote } from '../../src/shell.js';
 import { fixture } from '../fixtures/codex-adapter.js';
 import { orphan } from '../fixtures/familiar-orphan.js';
+import { countProbes } from '../fixtures/probes.js';
 import { scratch } from '../fixtures/scratch.js';
 import { eventually, until, within } from '../fixtures/within.js';
 
@@ -573,10 +574,16 @@ async function heldLookups(
       }, ms);
     });
 
-  // only the wrapper's lookups are held, since the fixture's disposal reads the child through the same functions
+  // only the inspection's lookups are held, since the fixture's disposal reads the same processes through other formats
   vi.mocked(ps).mockImplementation((format, pids, options) =>
-    pids?.includes(pid)
-      ? after(held.table, rows, options)
+    format === 'pid=,ppid=,lstart='
+      ? after(
+          held.table,
+          rows.filter((row) =>
+            pids?.includes(Number(row.trim().split(/\s+/)[0])),
+          ),
+          options,
+        )
       : actual.ps(format, pids, options),
   );
 
@@ -599,6 +606,23 @@ async function heldLookups(
     vi.mocked(runs).mockImplementation(actual.runs);
   });
 }
+
+test('the inspection reads the wrapper and its child one pid per ps call, since a read of several waits on every process', async () => {
+  await using w = await wrapper();
+  const expected = await identifyProcess(w.reported.wrapper);
+
+  assert.deepEqual(
+    await countProbes(() => inspectFamiliarProcesses(w.reported, w.prefix)),
+    {
+      value: { wrapper: expected, child: w.child },
+      // one ps each for the wrapper and the child, and one to recheck the wrapper
+      ps: 3,
+      perl: process.platform === 'linux' ? 0 : 1,
+      git: 0,
+      sh: 0,
+    },
+  );
+});
 
 test('lookups that each answer within the control window are accepted even when together they outlast it', async ({
   onTestFinished,

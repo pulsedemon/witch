@@ -370,8 +370,7 @@ export class SessionCoordination {
       (request) => coordination.handle(request),
       (error) => coordination.fail('control', error),
       () => coordination.recover('control'),
-      true,
-      controlConcurrency,
+      { arbitrated: true, concurrent: controlConcurrency },
     );
 
     try {
@@ -390,6 +389,8 @@ export class SessionCoordination {
           ),
         (error) => coordination.fail('familiar-control', error),
         () => coordination.recover('familiar-control'),
+        // a process poll answers from memory, and under load waiting behind registrations and reports cost it its window
+        { concurrent: ({ action }) => action.kind === 'familiar-process' },
       );
     } catch (error) {
       await coordination.host.close();

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { promises as files } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { TaskStatus } from '../../../src/agents/types.js';
+import type { AgentSession, TaskStatus } from '../../../src/agents/types.js';
 import { parseStatus } from '../../../src/core/repository/repository.js';
 import { presenceStatus } from '../../../src/core/coordination/coordination-state.js';
 import { CoordinationStore } from '../../../src/persistence/coordination.js';
@@ -500,6 +501,51 @@ test('a successful familiar mailbox read leaves a failing task mailbox read show
   await a.coordination['familiarHost']!.drain();
   assert.equal(clears, cleared);
   assert.match(a.coordination.snapshot.error ?? '', /Persistent mailbox/);
+});
+
+test('a familiar process poll is answered while a registration still holds the familiar queue', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const { start } = await unitCoordinationFixture(cleanup);
+  const a = await start();
+  const release = Promise.withResolvers<void>();
+  let registering = false;
+
+  const familiar: Pick<NonNullable<AgentSession['familiar']>, 'report'> = {
+    report: async (action) => {
+      if (action.kind !== 'familiar-register')
+        return { kind: 'familiar-pending' };
+
+      registering = true;
+      await release.promise;
+
+      return { kind: 'familiar-updated' };
+    },
+  };
+
+  a.coordination.attach(() => ({ familiar }) as unknown as AgentSession);
+  cleanup(() => release.resolve());
+  const bound = a.coordination.familiarBinding();
+  const run = randomUUID();
+
+  const registration = callControl(bound, {
+    kind: 'familiar-register',
+    run,
+    name: 'f1',
+    runtime: 'claude',
+  });
+
+  await eventually(t.signal, 'the held registration', () => registering);
+
+  // a short deadline, so a poll queued behind the registration fails here rather than at the test timeout
+  const poll = await callControl(
+    bound,
+    { kind: 'familiar-process', run, wrapper: 1, child: 2 },
+    Date.now() + 5000,
+  );
+
+  assert.equal(poll.kind, 'familiar-pending');
+  release.resolve();
+  assert.equal((await registration).kind, 'familiar-updated');
 });
 
 test('a slow presence retry preserves newer state without accumulating retries', async (t) => {

@@ -175,7 +175,7 @@ export async function dispatchFamiliar(
     throw new Error('This runtime cannot report delegated familiars.');
 
   if (action.kind === 'familiar-register' && action.planReview) {
-    // the mailbox answers one request at a time, so a stalled lookup would hold every later one
+    // the mailbox answers every request but process polls one at a time, so a stalled lookup would hold the rest
     const { path, identity } = await beforeDeadline(
       reviewDirectory(active.conversation.cwd),
       request.deadline,

@@ -149,8 +149,15 @@ export async function inspectFamiliarProcesses(
     return result;
   };
 
-  const rows = await within('reading the process table', () =>
-    ps('pid=,ppid=,lstart=', [reported.wrapper, reported.child], options),
+  // macOS ps reads the whole process table for more than one pid, which hangs, past SIGKILL, while any process blocks it
+  const rows = await within('reading the process table', async () =>
+    (
+      await Promise.all(
+        [reported.wrapper, reported.child].map((pid) =>
+          ps('pid=,ppid=,lstart=', [pid], options),
+        ),
+      )
+    ).flat(),
   );
 
   const found = new Map(

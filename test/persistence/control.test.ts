@@ -572,32 +572,25 @@ test('acknowledgement between reply lookup and request read cannot dispatch the 
   const work = join(bound.directory, 'handled');
   const failures: unknown[] = [];
 
-  const host = await ControlHost.open(
-    bound.directory,
-    async () => {
-      await files.appendFile(work, 'handled\n');
+  const open = () =>
+    ControlHost.open(
+      bound.directory,
+      async () => {
+        await files.appendFile(work, 'handled\n');
 
-      return { kind: 'released' };
-    },
-    (error) => failures.push(error),
-  );
+        return { kind: 'released' };
+      },
+      (error) => failures.push(error),
+    );
 
+  let host = await open();
   const calling = callControl(bound, { kind: 'release', claim: randomUUID() });
 
   try {
     await within(replyRead.promise, 3000, 'reply read');
-
-    // the blocked client can't re-notify, so touch its request to start the host's next lookup
-    const [pending] = (
-      await files.readdir(join(bound.directory, 'inbox'))
-    ).filter((name) => name.endsWith('.json'));
-
-    await files.lutimes(
-      join(bound.directory, 'inbox', pending!),
-      new Date(),
-      new Date(),
-    );
-
+    // a host looks up the reply only of a request it hasn't parsed, so a reopened host meets the race
+    await host.close();
+    host = await open();
     await within(lookup.promise, 3000, 'next reply lookup');
     acknowledge.resolve();
     assert.equal((await calling).kind, 'released');
@@ -609,6 +602,84 @@ test('acknowledgement between reply lookup and request read cannot dispatch the 
     acknowledge.resolve();
     resumeLookup.resolve();
     await calling.catch(() => {});
+    await host.close();
+  }
+});
+
+test('the host reads a request from disk once while its entry stays, waiting behind a busy group or answered', async () => {
+  const bound = await binding();
+  const blocking = envelope(bound);
+  const waiting = envelope(bound);
+  const gate = Promise.withResolvers<void>();
+  const started: string[] = [];
+  const failures: unknown[] = [];
+  const reply = join(bound.directory, 'replies', `${waiting.id}.json`);
+
+  const host = await ControlHost.open(
+    bound.directory,
+    async (request) => {
+      started.push(request.id);
+
+      if (request.id === blocking.id) await gate.promise;
+
+      return { kind: 'released' };
+    },
+    (error) => failures.push(error),
+  );
+
+  try {
+    await watching(bound.directory);
+    // after watching(), which restores its own readdir spy
+    const access = vi.spyOn(files, 'access');
+    const readdir = vi.spyOn(files, 'readdir');
+    const lookups = () => access.mock.calls.filter(([path]) => path === reply);
+
+    /** later inbox reads, each started by a file the host skips because it isn't `.json` */
+    const reads = async (count: number) => {
+      for (let at = 0; at < count; at++) {
+        const seen = readdir.mock.calls.length;
+
+        await files.writeFile(
+          join(bound.directory, 'inbox', `probe-${at}`),
+          '',
+        );
+
+        await until(
+          'the next inbox read',
+          () => readdir.mock.calls.length > seen,
+        );
+      }
+    };
+
+    await writeJson(
+      join(bound.directory, 'inbox', `${blocking.id}.json`),
+      blocking,
+    );
+
+    await until('the blocking request', () => started.length === 1);
+
+    await writeJson(
+      join(bound.directory, 'inbox', `${waiting.id}.json`),
+      waiting,
+    );
+
+    await until('the waiting request read', () => lookups().length > 0);
+    await reads(3);
+    assert.deepEqual(started, [blocking.id]);
+    gate.resolve();
+    await until('the waiting request', () => started.length === 2);
+
+    await until('its reply', async () =>
+      (await files.readdir(join(bound.directory, 'replies'))).includes(
+        `${waiting.id}.json`,
+      ),
+    );
+
+    await reads(3);
+    assert.equal(lookups().length, 1);
+    assert.deepEqual(failures, []);
+  } finally {
+    gate.resolve();
     await host.close();
   }
 });
