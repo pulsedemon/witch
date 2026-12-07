@@ -402,6 +402,16 @@ test.runIf(darwin)(
         identities,
       );
 
+      // two pids are the fewest that read the kernel; one stays on ps -p
+      assert.deepEqual(
+        await within(
+          identifyProcesses([f.leader, f.plain]),
+          10_000,
+          'the two-pid identity read',
+        ),
+        new Map([f.leader, f.plain].map((pid) => [pid, identities.get(pid)])),
+      );
+
       assert.deepEqual(
         await within(
           processCommands([f.leader, f.zombie]),

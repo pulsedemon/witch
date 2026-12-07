@@ -56,7 +56,8 @@ sub arguments {
   $buffer = substr($buffer, (index($buffer, "\\0") + 8) & ~7);
   return ($count, split(/\\0/, $buffer, -1));
 }
-sub refused { $!{ESRCH} || $!{EINVAL} || $!{EPERM} || $!{EACCES} }
+# EIO comes from a process tearing down its address space, which ps also lists by name
+sub refused { $!{ESRCH} || $!{EINVAL} || $!{EPERM} || $!{EACCES} || $!{EIO} }
 `;
 
 // a zombie is listed as <defunct> and any other process the kernel refuses arguments for by name in parentheses, as ps prints them.
@@ -118,7 +119,7 @@ export async function processArguments(
 
   const { stdout } = await execute(
     '/usr/bin/perl',
-    ['-e', argumentsQuery, ...pids.map(String)],
+    ['-e', argumentsQuery, '--', ...pids.map(String)],
     options.timeout === undefined
       ? {}
       : { timeout: options.timeout, killSignal: 'SIGKILL' },
@@ -186,7 +187,7 @@ async function kernelTable(
 ): Promise<ProcessRow[]> {
   const { stdout } = await execute(
     '/usr/bin/perl',
-    ['-e', tableQuery, ...pids.map(String)],
+    ['-e', tableQuery, '--', ...pids.map(String)],
     kernelOptions(options),
   );
 
@@ -267,7 +268,7 @@ export async function processCommands(
 
   const { stdout } = await execute(
     '/usr/bin/perl',
-    ['-e', commandsQuery, ...(pids ?? []).map(String)],
+    ['-e', commandsQuery, '--', ...(pids ?? []).map(String)],
     kernelOptions(options),
   );
 
