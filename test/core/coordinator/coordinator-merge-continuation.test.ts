@@ -315,9 +315,9 @@ async function suggested(t: TestContext, alias = issueB) {
   assert.equal(suggestion.kind, 'claimed');
   await selecting.finish();
 
-  /** registers pull request #7 for `prWork`, merges it, and resolves with the references its release turn listed and released. */
-  const release = async (prWork: string) => {
-    const url = s.pullRequest().url;
+  /** registers pull request `url` for `prWork`, merges it, and resolves with the references its release turn listed and released. */
+  const release = async (prWork: string, url = s.pullRequest().url) => {
+    const turns = s.turns().length;
 
     const opened = await callControl(binding, {
       kind: 'claim',
@@ -352,8 +352,8 @@ async function suggested(t: TestContext, alias = issueB) {
       assert.equal(outcome.kind, 'references-released');
     };
 
-    await s.deliver();
-    await until('release turn', () => s.turns().length === 1);
+    await s.deliver(url);
+    await until('release turn', () => s.turns().length === turns + 1);
     await s.idle();
     assert.ok(listed);
 
@@ -385,7 +385,7 @@ test('a suggestion promoted through its alias still finishes with a pull request
   assert.equal((await s.x.query()).ownClaim, undefined);
 });
 
-test("separate work claimed beside a suggestion releases none of the suggestion's references", async (t) => {
+test("separate work claimed beside a suggestion releases none of the suggestion's references, which finish with the suggestion's own pull request", async (t) => {
   const s = await suggested(t);
 
   const side = await callControl(await s.x.binding(), {
@@ -402,6 +402,10 @@ test("separate work claimed beside a suggestion releases none of the suggestion'
     'github:o/r#11',
     'github:o/r#12',
   ]);
+
+  const own = await s.release(issueA, 'https://github.com/o/r/pull/30');
+  assert.deepEqual(own.listed, [issueA, issueB, own.url].toSorted());
+  assert.equal((await s.x.query()).ownClaim, undefined);
 });
 
 test('a merge of an unclaimed pull request, or one on another GitHub host, starts no turn', async (t) => {
