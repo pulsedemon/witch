@@ -123,8 +123,9 @@ export class ConversationEvents {
           observation.recipients ??= await this.publication
             .recipients(project, source, deadline)
             .catch((error: unknown) => {
-              // only the deadline aborts these reads, and its timer can fire before Date.now() reaches it
-              throw aborted(error)
+              // only the deadline cuts these reads off, as an AbortError or as AbortSignal.timeout's TimeoutError
+              throw aborted(error) ||
+                (error instanceof Error && error.name === 'TimeoutError')
                 ? new DeadlineExpired(
                     'Coordination request expired: a merge recipient lookup ran past its deadline.',
                   )

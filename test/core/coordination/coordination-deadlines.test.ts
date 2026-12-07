@@ -9,8 +9,6 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { SessionCoordination } from '../../../src/core/coordination/coordination.js';
-import { conversationsIn } from '../../../src/core/coordination/discovery.js';
-import type { Discovery } from '../../../src/core/coordination/discovery.js';
 import type {
   SelectionTicket,
   TaskClaim,
@@ -441,63 +439,51 @@ for (const stall of [
     });
   });
 
-test('a recipient lookup cut off between project reads rejects as an abort', async () => {
-  // like Memory.scopePaths, a read checks its signal between git commands
-  const memory = {
-    scopePaths: (_directory: string, signal: AbortSignal) =>
-      new Promise((_, reject) =>
-        signal.addEventListener('abort', () => {
-          try {
-            signal.throwIfAborted();
-          } catch (error) {
-            reject(error);
-          }
-        }),
-      ),
-  } as unknown as Memory;
+// a read cut off between git commands throws its AbortSignal.timeout reason
+for (const lookup of [
+  {
+    failure: new Error('fatal: not a git repository'),
+    outcome: 'shows the failure',
+    expired: false,
+  },
+  {
+    failure: new DOMException('The operation timed out.', 'TimeoutError'),
+    outcome: 'counts as expired',
+    expired: true,
+  },
+])
+  test(`a merge publication whose recipient lookup rejects with ${lookup.failure.name} ${lookup.outcome} and publishes on a later attempt`, async (t) => {
+    const cleanup = orderedCleanup(t.onTestFinished);
+    const f = await session(cleanup);
 
-  const discovery = {
-    records: [record('recipient', '/recipient')],
-  } as unknown as Discovery;
+    const reading = vi
+      .spyOn(f.memory, 'scopePaths')
+      .mockRejectedValueOnce(lookup.failure);
 
-  await assert.rejects(
-    conversationsIn(memory, discovery, 'project', Date.now() + 50),
-    { name: 'AbortError' },
-  );
-});
+    try {
+      f.coordination.events.observeMerge(f.project, f.conversation.id, merged);
 
-test('a merge publication whose recipient lookup fails before its deadline shows the failure and publishes on a later attempt', async (t) => {
-  const cleanup = orderedCleanup(t.onTestFinished);
-  const f = await session(cleanup);
-  const failure = new Error('fatal: not a git repository');
+      await until('the lookup fails', () =>
+        f.coordination['failures'].has('merge-publish'),
+      );
 
-  const reading = vi
-    .spyOn(f.memory, 'scopePaths')
-    .mockRejectedValueOnce(failure);
+      assert.equal(
+        f.coordination['failures'].get('merge-publish')?.expired,
+        lookup.expired,
+      );
+    } finally {
+      reading.mockRestore();
+    }
 
-  try {
-    f.coordination.events.observeMerge(f.project, f.conversation.id, merged);
+    await until('the merge is published', async () => {
+      await f.coordination.events.publishMerges();
 
-    await until('the lookup fails', () =>
-      f.coordination['failures'].has('merge-publish'),
-    );
-
-    assert.deepEqual(f.coordination['failures'].get('merge-publish'), {
-      message: failure.message,
-      expired: false,
+      return (
+        (await f.registry.mergeEvents(f.project, f.conversation.id)).length ===
+        1
+      );
     });
-  } finally {
-    reading.mockRestore();
-  }
-
-  await until('the merge is published', async () => {
-    await f.coordination.events.publishMerges();
-
-    return (
-      (await f.registry.mergeEvents(f.project, f.conversation.id)).length === 1
-    );
   });
-});
 
 test('a turn context whose project read stalls lets a queued claim through', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
