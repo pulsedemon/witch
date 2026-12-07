@@ -172,7 +172,8 @@ export class RuntimeSwitch {
         );
 
       // a row the conversation change dropped leaves the transient notice to report it
-      if (error instanceof Refusal && record.saved) error.reported = true;
+      if (error instanceof Refusal && record.outcomeSaved)
+        error.reported = true;
 
       throw error;
     } finally {
