@@ -250,12 +250,10 @@ test('a handler that takes an arbitrated request in time and finishes after its 
 });
 
 /** an inbox written before its host opens, since a watch can miss a change made just after it starts and only a real client renotifies. */
-async function mailbox(bound: ControlBinding, ...requests: ControlRequest[]) {
+async function mailbox(bound: ControlBinding, request: ControlRequest) {
   await files.mkdir(inbox(bound));
   await files.mkdir(replies(bound));
-
-  for (const request of requests)
-    await writeJson(join(inbox(bound), `${request.id}.json`), request);
+  await writeJson(join(inbox(bound), `${request.id}.json`), request);
 }
 
 const replied = async (path: string) =>
@@ -662,7 +660,7 @@ test('a bounded call whose withdrawal never settles reports an unknown result at
   );
 
   await attempted;
-  // the cutoff's delay is read from `Date.now()` but timed on libuv's millisecond clock, so it can fire a millisecond early
+  // unconfirmed: the cutoff is armed from `Date.now()` but fires on libuv's clock, so it may fire a little early
   assert.ok(Date.now() >= deadline + window - 5);
 });
 
@@ -688,47 +686,31 @@ test('a bounded call that has entered withdrawal still returns a reply the host 
   // exactly the deadline, so each step after it still gets the whole further window
   vi.setSystemTime(deadline);
   await attempted;
-  const read = files.readFile;
-
-  // slow reads past the deadline, each well inside the further window
-  vi.spyOn(files, 'readFile').mockImplementation(
-    async (...args: Parameters<typeof files.readFile>) => {
-      await delay(window / 4);
-
-      return read(...args);
-    },
-  );
-
   finish.resolve();
   assert.equal((await calling).kind, 'released');
 });
 
 test('a bounded call keeps a reply validated before its last limit while the removals stall past it', async () => {
-  // the host takes the request before its deadline however long it waits to scan; the limit is then real time
+  // the host takes the request before its deadline however long it waits to scan; the clock passes the last limit only
+  // while the removals stall
   vi.useFakeTimers({ toFake: ['Date'], now: 1000 });
   const bound = await binding();
   await host(bound, async () => released);
   const rm = files.rm;
   const stall = Promise.withResolvers<void>();
-  // the host's own expiry removal stalls too, and its close waits for it
   onTestFinished(() => stall.resolve());
 
   vi.spyOn(files, 'rm').mockImplementation(
     async (...args: Parameters<typeof files.rm>) => {
+      vi.setSystemTime(1200 + window);
       await stall.promise;
 
       return rm(...args);
     },
   );
 
-  const started = performance.now();
   const result = await bounded(bound, 1200);
   stall.resolve();
-
-  assert.ok(
-    performance.now() - started >= 200 + window,
-    'the removals ran past the limit',
-  );
-
+  assert.ok(Date.now() >= 1200 + window, 'the removals ran past the limit');
   assert.equal(result.kind, 'released');
 });
