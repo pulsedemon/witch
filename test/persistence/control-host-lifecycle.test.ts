@@ -442,16 +442,18 @@ test('expiry cleanup tolerates concurrent acknowledgement', async () => {
   const work = join(bound.directory, 'handled');
   const failures: unknown[] = [];
 
-  const host = await ControlHost.open(
-    bound.directory,
-    async () => {
-      await files.appendFile(work, 'handled\n');
+  const open = () =>
+    ControlHost.open(
+      bound.directory,
+      async () => {
+        await files.appendFile(work, 'handled\n');
 
-      return { kind: 'released' };
-    },
-    (error) => failures.push(error),
-  );
+        return { kind: 'released' };
+      },
+      (error) => failures.push(error),
+    );
 
+  let host = await open();
   await host.drain();
 
   const calling = callControl(
@@ -462,14 +464,10 @@ test('expiry cleanup tolerates concurrent acknowledgement', async () => {
 
   try {
     await until('client reply read', () => clientWaiting);
-
-    // the host's next read comes from its expiry timer or a late event, and either reaches the deadline
-    await until(
-      'the next host read',
-      () => hostWaiting || vi.getTimerCount() === 1,
-    );
-
+    // a host rereads only a request it hasn't parsed, so a host reopened past the deadline reads it while expiring it
+    await host.close();
     vi.advanceTimersByTime(10_000);
+    host = await open();
     await until('host request read', () => hostWaiting);
     acknowledge.resolve();
     assert.equal((await calling).kind, 'released');
