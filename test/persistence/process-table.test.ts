@@ -220,17 +220,14 @@ test.runIf(darwin)(
   },
 );
 
-test.runIf(darwin)(
-  'the kernel table lists processes by pid, as ps does',
-  async () => {
-    const pids = (await processTable()).map(({ pid }) => pid);
+test.runIf(darwin)('the kernel table lists processes by pid', async () => {
+  const pids = (await processTable()).map(({ pid }) => pid);
 
-    assert.deepEqual(
-      pids,
-      pids.toSorted((a, b) => a - b),
-    );
-  },
-);
+  assert.deepEqual(
+    pids,
+    pids.toSorted((a, b) => a - b),
+  );
+});
 
 test.runIf(darwin)(
   'the kernel table lists the processes ps does, with starts in its format',

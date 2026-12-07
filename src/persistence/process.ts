@@ -212,7 +212,7 @@ async function kernelTable(
     });
   }
 
-  // the kernel lists newest first; ps lists by pid, which jobs relies on to break same-second ties
+  // the kernel lists newest first; jobs breaks a group's same-second ties by pid, which is ps's order within one terminal
   return rows.sort((a, b) => a.pid - b.pid);
 }
 

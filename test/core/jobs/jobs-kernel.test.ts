@@ -1,18 +1,17 @@
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { test, vi } from 'vitest';
-import { promisify } from 'node:util';
 import { JobWatch } from '../../../src/core/jobs/jobs.js';
 import * as processes from '../../../src/persistence/process.js';
 import { processArguments } from '../../../src/persistence/process.js';
 import { holdPs } from '../../fixtures/processes.js';
 
-const run = promisify(execFile);
-
 test.runIf(process.platform === 'darwin')(
   'jobs list at 0% for a pid whose ps never answers, with at most 4 ps reads at once, name a process whose arguments are refused, and stop while every ps is stopped',
   async (t) => {
+    const before = Date.now();
+
     const sleepers = Array.from({ length: 6 }, () =>
       spawn('/bin/sleep', ['30'], { detached: true, stdio: 'ignore' }),
     );
@@ -22,15 +21,8 @@ test.runIf(process.platform === 'darwin')(
     });
 
     await Promise.all(sleepers.map((sleeper) => once(sleeper, 'spawn')));
+    const after = Date.now();
     const first = sleepers[0]!.pid!;
-
-    const { stdout } = await run(
-      '/bin/ps',
-      ['-p', String(first), '-o', 'lstart='],
-      {
-        env: { ...process.env, LC_ALL: undefined, LC_TIME: 'C', TZ: 'UTC' },
-      },
-    );
 
     // the kernel refuses the first sleeper's arguments, as it does another user's
     const jobs = new JobWatch({
@@ -74,11 +66,10 @@ test.runIf(process.platform === 'darwin')(
           .sort((a, b) => a.group - b.group),
       );
 
-      assert.equal(
-        list.find(({ group }) => group === first)?.startedAt,
-        Date.parse(`${stdout.trim()} UTC`),
-      );
-
+      // a start has whole seconds, so it can fall up to a second before the clock read ahead of the spawn
+      const startedAt = list.find(({ group }) => group === first)!.startedAt;
+      assert.ok(startedAt >= Math.floor(before / 1000) * 1000, `${startedAt}`);
+      assert.ok(startedAt <= after, `${startedAt}`);
       assert.equal(hold.held.length, 4);
       const job = list.find(({ group }) => group === first)!;
       const exited = once(sleepers[0]!, 'exit');
