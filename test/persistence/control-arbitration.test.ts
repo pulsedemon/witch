@@ -430,7 +430,8 @@ test('a late reply stays until the host expires the exchange at its deadline plu
   });
 
   await entered.promise;
-  vi.setSystemTime(request.deadline + window);
+  // the last moment before expiry, so a host that drops the exchange any earlier fails
+  vi.setSystemTime(request.deadline + 2 * window - 1);
   finish.resolve();
   // the host's scan after the handler settles is where an early expiry would drop the exchange
   await opened.drain();
