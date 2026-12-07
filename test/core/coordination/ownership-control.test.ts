@@ -5,6 +5,7 @@ import { test, vi } from 'vitest';
 import { parseCommand, writeControl } from '../../../src/cli/cli-control.js';
 import type { ReadOwnership } from '../../../src/core/coordination/github-ownership.js';
 import { callControl, NotHandled } from '../../../src/persistence/control.js';
+import { DeadlineExpired } from '../../../src/persistence/coordination.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { unitCoordinationFixture } from '../../fixtures/coordination.js';
 import { within } from '../../fixtures/within.js';
@@ -48,7 +49,7 @@ test("the host reads the repository in the session's checkout before the request
     reads.push(args);
 
     return args[0] === 'acme/widget'
-      ? { standing: 'member' }
+      ? { standing: 'member', private: true }
       : { standing: 'unconfirmed', reason: 'gh is unavailable' };
   };
 
@@ -79,6 +80,7 @@ test("the host reads the repository in the session's checkout before the request
       kind: 'ownership',
       repository: 'acme/widget',
       standing: 'member',
+      private: true,
       id: undefined,
     },
   );
@@ -151,6 +153,24 @@ test('a version 2 --ownership admitted after its deadline is not handled', async
       action: { kind: 'ownership', repository: 'acme/widget' },
     }),
     NotHandled,
+  );
+});
+
+test('a version 1 --ownership admitted after its deadline fails rather than reporting not handled', async (t) => {
+  const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
+  const a = await f.start();
+  const bound = await a.binding();
+
+  await assert.rejects(
+    a.coordination['handle']({
+      version: 1,
+      id: randomUUID(),
+      conversation: bound.conversation,
+      activation: bound.activation,
+      deadline: Date.now() - 1,
+      action: { kind: 'ownership', repository: 'acme/widget' },
+    }),
+    DeadlineExpired,
   );
 });
 

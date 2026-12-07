@@ -505,3 +505,17 @@ test('an expired assignment starts no command and a stalled GitHub command is re
 
   assert.throws(() => process.kill(calls[1]!.pid, 0), { code: 'ESRCH' });
 });
+
+test('an empty login fails assignment with a one-line reason', async () => {
+  vi.spyOn(command, 'runCommand').mockImplementation(async () => ({
+    stdout: '\n',
+  }));
+
+  assert.deepEqual(
+    await assignGitHubTask([issueReference], process.cwd(), Date.now() + 5000),
+    {
+      assigned: [],
+      failure: 'Too small: expected string to have >=1 characters',
+    },
+  );
+});
