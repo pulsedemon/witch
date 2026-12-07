@@ -7,6 +7,7 @@ import type { CoordinationSnapshot } from '../../src/core/coordination/coordinat
 import { callControl } from '../../src/persistence/control.js';
 import { SidebarView } from '../fixtures/ui.js';
 import { App } from '../../src/ui/App.js';
+import { coordinationText } from '../../src/ui/commands/peers.js';
 import { TurnGate } from '../fixtures/agent.js';
 import {
   unitCoordinationFixture,
@@ -643,4 +644,53 @@ test("/task take shows the idle owner's claim in this conversation's task view",
   } finally {
     ui.unmount();
   }
+});
+
+test('/task and /peers show a suggestion beside the active claim, and /task shows the queue position with both', () => {
+  const owner = peer(1);
+  const own = { ...owner.claim!, owner: { ...owner.claim!.owner } };
+
+  const suggestion = {
+    ...own,
+    id: randomUUID(),
+    summary: 'Next issue',
+    references: ['github:example/demo#9'],
+    suggestion: { selection: randomUUID() },
+  };
+
+  const ticket = {
+    id: randomUUID(),
+    owner: own.owner,
+    activation: randomUUID(),
+    turn: randomUUID(),
+  };
+
+  const task = coordinationText(
+    {
+      ...snapshot([]),
+      ownClaim: own,
+      ownSuggestion: suggestion,
+      ownSelection: { ticket, position: 2 },
+    },
+    'task',
+  );
+
+  const rows = task.split('\n');
+  assert.ok(rows.includes('Queued #2 for task selection'));
+  assert.ok(rows.includes('Task 1'));
+  assert.ok(rows.includes('Suggested task'));
+  assert.ok(rows.includes('Next issue'));
+  assert.ok(rows.includes(`Claim: ${own.id}`));
+  assert.ok(rows.includes(`Claim: ${suggestion.id}`));
+  assert.equal(rows.filter((row) => row === 'Suggested task').length, 1);
+
+  const peers = coordinationText(
+    snapshot([{ ...owner, claim: own, suggestion }]),
+    'peers',
+  ).split('\n');
+
+  assert.ok(peers.includes(`Claim: ${own.id}`));
+  assert.ok(peers.includes(`Claim: ${suggestion.id}`));
+  assert.ok(peers.includes('Suggested task'));
+  assert.ok(peers.includes('agent-1 | idle | branch-1'));
 });

@@ -8,11 +8,12 @@ import {
   CoordinationStore,
   checkDeadline,
   DeadlineExpired,
+  ownEntries,
   probeFailure,
   serializedReadBudget,
   transactionBudget,
 } from '../../persistence/coordination.js';
-import type { Ledger, Verify } from '../../persistence/coordination.js';
+import type { Verify } from '../../persistence/coordination.js';
 import { ControlHost } from '../../persistence/control.js';
 import type {
   ControlBinding,
@@ -63,33 +64,10 @@ import { QueuedWrites } from './queued-writes.js';
 import { checkAnswering, type PeerRequest } from './peer-requests.js';
 import { Preview } from '../preview.js';
 import type { PeerAnswer } from './peer-answers.js';
-import type {
-  Conversation,
-  ConversationRecord,
-  ProcessIdentity,
-} from '../state.js';
+import type { Conversation, ProcessIdentity } from '../state.js';
 import { collectDemand, type Demand } from '../runtime/demand.js';
 import { PullRequestWork } from './pull-request-work.js';
-
-export interface Activation {
-  conversation: ConversationRecord;
-  project: string;
-  binding: ControlBinding;
-  openedAt: number;
-  accepting: boolean;
-  publishing: boolean;
-  release(): Promise<void>;
-  /** the repository's Git config, shared by its linked worktrees, unset outside a repository. a global `insteadOf` rewrite of the origin and a local origin's own config are not stamped. */
-  config?: string;
-  /** the config's stamp when the tick last queued a project read. */
-  configured?: string;
-  /** that read is queued or running. */
-  rescoping?: boolean;
-  /** the coordination signature when the tick last refreshed. */
-  observed?: string;
-  /** when the tick last refreshed, from `performance.now()`. */
-  rereadAt?: number;
-}
+import type { Activation, LedgerView, RequestState } from './activation.js';
 
 /** lock holders and process exits change no file, so the tick rereads them this often. */
 const rereadInterval = 60_000;
@@ -114,19 +92,6 @@ interface Failure {
   message: string;
   /** the operation ran out of its own deadline: it is retried, and isn't shown as coordination being down. */
   expired: boolean;
-}
-
-export interface LedgerView {
-  revision: number;
-  ledger: Ledger;
-}
-
-export interface RequestState {
-  deadline?: number;
-  /** a ledger call the control action made for itself resolved; housekeeping writes leave it unset. */
-  applied?: boolean;
-  ledger?: LedgerView;
-  discovery?: { revision: number; promise: Promise<Discovery> };
 }
 
 /** how long activation waits for other sessions' ledger writes, since a failure here fails the conversation's opening. */
@@ -800,17 +765,20 @@ export class SessionCoordination {
 
     await this.finishCleanup(state);
 
-    const claim = (await this.readLedger(state)).ledger.claims.find(
-      (claim) =>
-        claim.owner.conversation === active.conversation.id &&
-        claim.suggestion &&
-        claim.owner.project !== active.project,
+    const { suggestion } = ownEntries(
+      (await this.readLedger(state)).ledger.claims,
+      active.conversation.id,
     );
 
-    if (claim) {
-      this.claimReleases.add(claim.owner.conversation);
-      await this.finishCleanup(state);
-    }
+    if (suggestion && suggestion.owner.project !== active.project)
+      await this.change(state, (verify) =>
+        this.registry.release(
+          suggestion.owner,
+          suggestion.id,
+          state?.deadline ?? Date.now() + transactionBudget,
+          verify,
+        ),
+      );
   }
 
   async context(project?: string): Promise<{
@@ -864,18 +832,20 @@ export class SessionCoordination {
     await this.serialize(async () => {
       const state: RequestState = {};
 
-      const claim = (await this.readLedger(state)).ledger.claims.find(
-        (entry) => entry.owner.conversation === active.conversation.id,
+      // the active claim goes first, so its refusal leaves the suggestion too
+      const owned = ownEntries(
+        (await this.readLedger(state)).ledger.claims,
+        active.conversation.id,
       );
 
-      if (!claim) return;
-
-      await this.dispatchUser(
-        active,
-        { kind: 'release', claim: claim.id },
-        10_000,
-        state,
-      );
+      for (const claim of [owned.active, owned.suggestion])
+        if (claim)
+          await this.dispatchUser(
+            active,
+            { kind: 'release', claim: claim.id },
+            10_000,
+            state,
+          );
     });
   }
 

@@ -154,6 +154,7 @@ export const sessionPresenceSchema = conversationSummarySchema.extend({
   selectionQueue: z.literal(1).optional(),
   peerRequests: z.literal(1).optional(),
   pauses: z.literal(1).optional(),
+  claimSelection: z.literal(1).optional(),
   project: z.string(),
   activation: z.string().uuid(),
   process: processIdentity,
@@ -175,10 +176,12 @@ export const coordinationSnapshotSchema = z.object({
     z.object({
       presence: sessionPresenceSchema,
       claim: taskClaimSchema.optional(),
+      suggestion: taskClaimSchema.optional(),
       selection: selectionStateSchema.optional(),
     }),
   ),
   ownClaim: taskClaimSchema.optional(),
+  ownSuggestion: taskClaimSchema.optional(),
   ownSelection: selectionStateSchema.optional(),
   reservations: z.array(
     z.object({

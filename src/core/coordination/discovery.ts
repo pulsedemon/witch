@@ -1,6 +1,10 @@
 import { statSync } from 'node:fs';
 import type { Memory } from '../../memory/memory.js';
-import { checkDeadline, remaining } from '../../persistence/coordination.js';
+import {
+  checkDeadline,
+  ownEntries,
+  remaining,
+} from '../../persistence/coordination.js';
 import type {
   CoordinationStore,
   Ledger,
@@ -14,6 +18,7 @@ import {
 import type {
   CoordinationSnapshot,
   SessionPresence,
+  TaskClaim,
 } from './coordination-state.js';
 
 export interface Discovery {
@@ -158,6 +163,19 @@ export async function discover(
   return { revision, live, opened, records, unregistered };
 }
 
+/** `claim` is the active claim, or the suggestion when that is all the conversation holds; `suggestion` is one beside an active claim. */
+function heldClaims(
+  claims: readonly TaskClaim[],
+  conversation: string,
+): { claim?: TaskClaim; suggestion?: TaskClaim } {
+  const { active, suggestion } = ownEntries(claims, conversation);
+
+  return {
+    ...((active ?? suggestion) ? { claim: active ?? suggestion } : {}),
+    ...(active && suggestion ? { suggestion } : {}),
+  };
+}
+
 /** one conversation's view of discovery and the ledger within a project. */
 export function projectDiscovery(
   conversation: string,
@@ -172,9 +190,7 @@ export function projectDiscovery(
     (state) => state.ticket.owner.conversation === conversation,
   );
 
-  const ownClaim = claims.find(
-    (claim) => claim.owner.conversation === conversation,
-  );
+  const own = heldClaims(claims, conversation);
 
   const projectClaims = claims.filter(
     (claim) =>
@@ -193,9 +209,7 @@ export function projectDiscovery(
       selection: positions.find(
         (state) => state.ticket.owner.conversation === presence.id,
       ),
-      claim: projectClaims.find(
-        (claim) => claim.owner.conversation === presence.id,
-      ),
+      ...heldClaims(projectClaims, presence.id),
     }));
 
   const reservations: CoordinationSnapshot['reservations'] =
@@ -218,7 +232,8 @@ export function projectDiscovery(
 
   return {
     peers,
-    ownClaim,
+    ...(own.claim ? { ownClaim: own.claim } : {}),
+    ...(own.suggestion ? { ownSuggestion: own.suggestion } : {}),
     ownSelection,
     reservations,
     unregistered: discovery.unregistered.get(project) ?? [],

@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { CoordinationStore } from '../../persistence/coordination.js';
-import type { Activation } from './coordination.js';
+import type { Activation } from './activation.js';
 import { taskActivity, type SessionPresence } from './coordination-state.js';
 import type { Snapshot } from '../snapshot.js';
 import type { ProcessIdentity } from '../state.js';
@@ -151,6 +151,7 @@ export class PresencePublisher {
       selectionQueue: 1,
       peerRequests: 1,
       pauses: 1,
+      claimSelection: 1,
       project: active.project,
       activation: active.binding.activation,
       process: this.host.process,

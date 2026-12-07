@@ -388,3 +388,74 @@ test('an ownership check answers from the standing claim while the ledger lock i
     await release();
   }
 });
+
+for (const [change, past] of [
+  ['promote', 'promoted'],
+  ['replace', 'replaced'],
+  ['cancel', 'cancelled'],
+] as const)
+  test(`review binding stays on the active claim beside a suggestion and after it is ${past}`, async (t) => {
+    const cleanup = orderedCleanup(t.onTestFinished);
+
+    const f = await unitCoordinationFixture(cleanup, async (references) => ({
+      assigned: references,
+    }));
+
+    const a = await f.start('A');
+    const source = reviewSource();
+    await attach(f, a, source);
+    const [issue] = source.closingIssues as [string];
+    const claimed = await a.claim(issue, 'finish the fix');
+
+    if (claimed.kind !== 'claimed') assert.fail(JSON.stringify(claimed));
+
+    const turn = await selectionTurn(cleanup, a);
+    const { ticket } = await turn.select();
+    const suggestion = await turn.recommend(ticket.id);
+    await turn.finish();
+
+    const bound = await a.coordination.reviews.bind(
+      source.pullRequest,
+      source.closingIssues,
+    );
+
+    assert.equal(bound!.claim.id, claimed.claim.id);
+
+    assert.ok(
+      (await f.registry.claims()).some(({ id }) => id === suggestion.id),
+    );
+
+    const binding = await a.binding();
+
+    const outcome =
+      change === 'promote'
+        ? await a.claim(
+            'https://github.com/acme/queue/issues/17',
+            'fix and issue 17',
+          )
+        : change === 'replace'
+          ? await callControl(binding, {
+              kind: 'claim',
+              withClaim: issue,
+              input: { reference: 'task:other', summary: 'fix and other' },
+            })
+          : await callControl(binding, {
+              kind: 'release',
+              claim: suggestion.id,
+            });
+
+    assert.ok(
+      ['claimed', 'released'].includes(outcome.kind),
+      JSON.stringify(outcome),
+    );
+
+    const [kept, ...rest] = await f.registry.claims();
+    assert.deepEqual(rest, []);
+    assert.equal(kept!.id, claimed.claim.id);
+    assert.ok(kept!.references.includes('github:team/project#12'));
+
+    assert.equal(
+      await a.coordination.reviews.owns(kept!.id, source.pullRequest),
+      true,
+    );
+  });

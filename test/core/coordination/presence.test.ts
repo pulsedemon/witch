@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test, vi } from 'vitest';
 import { PresencePublisher } from '../../../src/core/coordination/presence.js';
-import type { Activation } from '../../../src/core/coordination/coordination.js';
+import type { Activation } from '../../../src/core/coordination/activation.js';
 import type { SessionPresence } from '../../../src/core/coordination/coordination-state.js';
 import { initialSnapshot } from '../../../src/core/snapshot.js';
 import { record } from '../../fixtures/store.js';

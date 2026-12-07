@@ -9,8 +9,12 @@ import {
 import type { TransferField } from '../../../src/core/coordination/coordination-state.js';
 import {
   awaitTransfer,
+  TransferResponder,
   transferRefusal,
 } from '../../../src/core/coordination/task-transfer.js';
+import type { Activation } from '../../../src/core/coordination/activation.js';
+import type { TaskClaim } from '../../../src/core/coordination/coordination-state.js';
+import { PullRequestWork } from '../../../src/core/coordination/pull-request-work.js';
 import { USAGE_CURRENT_MS } from '../../../src/core/runtime/usage.js';
 import type { Snapshot } from '../../../src/core/snapshot.js';
 import { FixtureAgent, TurnGate } from '../../fixtures/agent.js';
@@ -24,6 +28,7 @@ import {
   pauseDiscovery,
 } from '../../fixtures/coordination.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
+import { selectionTurn } from '../../fixtures/task-selection.js';
 import { until, within } from '../../fixtures/within.js';
 import { pullRequest, repositoryRead } from '../../fixtures/repository.js';
 
@@ -1335,4 +1340,130 @@ test('a handover leaves the owner without the claim while its ledger reads run o
     handing.mockRestore();
     state.mockRestore();
   }
+});
+
+/** `a` holds `task:shared` and a recommendation beside it. */
+async function suggesting(t: TestContext) {
+  const f = await transfer(t);
+  const turn = await selectionTurn(orderedCleanup(t.onTestFinished), f.a);
+  const { ticket } = await turn.select();
+  const suggestion = await turn.recommend(ticket.id);
+  await turn.finish();
+  const [active] = await f.registry.claims();
+
+  return { ...f, suggestion, active: active! };
+}
+
+test('taking the suggestion beside an active claim leaves the active claim with its owner', async (t) => {
+  const { b, answer, registry, suggestion, active } = await suggesting(t);
+
+  await driveTransfer(() =>
+    Promise.all([
+      b.coordination.takeTask('https://github.com/acme/queue/issues/17'),
+      answer(),
+    ]),
+  );
+
+  const taker = b.coordinator.snapshot.conversation!.id;
+
+  const moved = (await registry.claims()).find(
+    ({ id }) => id === suggestion.id,
+  );
+
+  assert.equal(moved?.owner.conversation, taker);
+  assert.equal(moved?.suggestion, undefined);
+
+  assert.deepEqual(
+    (await registry.claims()).find(({ id }) => id === active.id),
+    active,
+  );
+});
+
+test('taking the active claim leaves the suggestion with its owner', async (t) => {
+  const { a, b, answer, registry, suggestion, active } = await suggesting(t);
+
+  await driveTransfer(() =>
+    Promise.all([b.coordination.takeTask('task:shared'), answer()]),
+  );
+
+  const claims = await registry.claims();
+
+  assert.equal(
+    claims.find(({ id }) => id === active.id)?.owner.conversation,
+    b.coordinator.snapshot.conversation!.id,
+  );
+
+  assert.deepEqual(
+    claims.find(({ id }) => id === suggestion.id),
+    suggestion,
+  );
+
+  assert.equal(
+    suggestion.owner.conversation,
+    a.coordinator.snapshot.conversation!.id,
+  );
+});
+
+test('the owner answers the entry whose request is not refused yet', () => {
+  const owner = { conversation: 'owner', project: 'p' };
+  const process = { pid: 1, started: 'then' };
+
+  const request = {
+    to: { conversation: 'taker', project: 'p' },
+    activation: '00000000-0000-4000-8000-000000000001',
+    process,
+    expires: Number.MAX_SAFE_INTEGER,
+  };
+
+  const entry = (id: string, rest: Partial<TaskClaim>): TaskClaim => ({
+    id,
+    owner,
+    references: [`task:${id}`],
+    summary: id,
+    createdAt: 0,
+    process,
+    ...rest,
+  });
+
+  const refused = entry('00000000-0000-4000-8000-00000000000a', {
+    transfer: { ...request, refusal: 'It is running.' },
+  });
+
+  const fresh = entry('00000000-0000-4000-8000-00000000000b', {
+    suggestion: { selection: '00000000-0000-4000-8000-000000000002' },
+    transfer: request,
+  });
+
+  const active = {
+    conversation: { id: 'owner' },
+    project: 'p',
+  } as Activation;
+
+  const handed: string[] = [];
+
+  const responder = new TransferResponder({
+    registry: {
+      handOver: async (_owner, id) => {
+        handed.push(id);
+
+        return undefined;
+      },
+    },
+    work: new PullRequestWork(
+      () => undefined,
+      async () => {},
+    ),
+    serialize: (work) => work(),
+    change: (work) => work(async () => {}),
+    admit: () => active,
+    state: () => undefined,
+    refresh: async () => {},
+    admitted: () => true,
+    failed: (error) => assert.fail(String(error)),
+    recovered: () => {},
+  });
+
+  // the handover starts synchronously, so a refused first entry would leave this empty
+  responder.answer(active, { claims: [refused, fresh], selections: [] });
+  assert.deepEqual(handed, [fresh.id]);
 });

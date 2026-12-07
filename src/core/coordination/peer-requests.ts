@@ -96,11 +96,17 @@ export function checkAnswering(
     );
 }
 
-type Peer = { claim?: { id: string }; presence: { peerRequests?: 1 } };
+type Peer = {
+  claim?: { id: string };
+  suggestion?: { id: string };
+  presence: { peerRequests?: 1 };
+};
 
 /** the claim's owner must be a live session here whose Witch can answer. */
 function checkOwner(peers: readonly Peer[], claim: string): void {
-  const peer = peers.find((peer) => peer.claim?.id === claim);
+  const peer = peers.find(
+    (peer) => peer.claim?.id === claim || peer.suggestion?.id === claim,
+  );
 
   if (!peer)
     throw new Error(

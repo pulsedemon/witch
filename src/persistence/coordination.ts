@@ -130,12 +130,11 @@ function claimInput(owner: ClaimOwner, input: ClaimInput) {
   };
 }
 
-function reserve(
+function conflicting(
   ledger: Ledger,
   owner: ClaimOwner,
   input: ReturnType<typeof claimInput>,
-  process: ProcessIdentity,
-): TaskClaim {
+): void {
   const conflict = ledger.claims.find(
     (claim) =>
       claim.owner.conversation !== owner.conversation &&
@@ -143,33 +142,88 @@ function reserve(
   );
 
   if (conflict) throw new ClaimConflict(conflict);
+}
 
-  const existing = ledger.claims.find(
-    (claim) => claim.owner.conversation === owner.conversation,
+function overlaps(
+  claim: TaskClaim,
+  owner: ClaimOwner,
+  input: ReturnType<typeof claimInput>,
+): boolean {
+  return (
+    sameOwner(claim.owner, owner) &&
+    input.references.some((value) => claim.references.includes(value))
+  );
+}
+
+/** a conversation's active claim and its suggestion, which may sit beside each other. */
+export function ownEntries(claims: readonly TaskClaim[], conversation: string) {
+  const own = claims.filter(
+    (claim) => claim.owner.conversation === conversation,
   );
 
-  if (existing) {
-    if (
-      sameOwner(existing.owner, owner) &&
-      input.references.some((value) => existing.references.includes(value))
-    ) {
-      existing.references = [
-        ...new Set([...existing.references, ...input.references]),
-      ];
+  return {
+    active: own.find((claim) => !claim.suggestion),
+    suggestion: own.find((claim) => claim.suggestion),
+  };
+}
 
-      existing.summary = input.summary;
-      existing.process = process;
-      delete existing.suggestion;
+/** reserves `input` for `owner`. beside an active claim, naming the suggestion promotes it and `replace` drops it. */
+function reserve(
+  ledger: Ledger,
+  owner: ClaimOwner,
+  input: ReturnType<typeof claimInput>,
+  process: ProcessIdentity,
+  replace: boolean,
+): TaskClaim {
+  conflicting(ledger, owner, input);
+  const { active, suggestion } = ownEntries(ledger.claims, owner.conversation);
+  const adjacent = suggestion && overlaps(suggestion, owner, input);
+  const promoted = active && adjacent ? suggestion : undefined;
+  const target = active ?? (adjacent ? suggestion : undefined);
 
-      return existing;
-    }
+  if (active && !promoted && !overlaps(active, owner, input))
+    throw new Error('Release the current task before claiming another.');
 
-    if (!existing.suggestion)
-      throw new Error('Release the current task before claiming another.');
+  if (
+    promoted &&
+    [active, promoted].some(
+      (entry) => entry?.transfer || entry?.automaticTransfer,
+    )
+  )
+    throw new Error(
+      'Wait for the pending task transfer before promoting the suggestion.',
+    );
 
-    ledger.claims.splice(ledger.claims.indexOf(existing), 1);
+  if (target) {
+    target.references = [
+      ...new Set([
+        ...target.references,
+        ...input.references,
+        ...(promoted?.references ?? []),
+      ]),
+    ];
+
+    target.summary = input.summary;
+    target.process = process;
+    delete target.suggestion;
+
+    if (active && suggestion && (promoted || replace))
+      ledger.claims.splice(ledger.claims.indexOf(suggestion), 1);
+
+    return target;
   }
 
+  if (suggestion) ledger.claims.splice(ledger.claims.indexOf(suggestion), 1);
+
+  return add(ledger, owner, input, process);
+}
+
+function add(
+  ledger: Ledger,
+  owner: ClaimOwner,
+  input: ReturnType<typeof claimInput>,
+  process: ProcessIdentity,
+): TaskClaim {
   const claim: TaskClaim = {
     id: randomUUID(),
     owner,
@@ -837,11 +891,9 @@ export class CoordinationStore {
     verify: Verify,
   ): Promise<void> {
     await this.mutate(deadline, verify, (ledger) => {
-      const claim = ledger.claims.find((claim) =>
-        sameOwner(claim.owner, owner),
-      );
-
-      if (claim && !claim.process) claim.process = process;
+      for (const claim of ledger.claims)
+        if (sameOwner(claim.owner, owner) && !claim.process)
+          claim.process = process;
     });
   }
 
@@ -852,6 +904,7 @@ export class CoordinationStore {
     deadline: number,
     verify: Verify,
     prepare?: (claim: TaskClaim) => Promise<void>,
+    replace = false,
   ): Promise<TaskClaim> {
     const normalized = claimInput(owner, input);
 
@@ -859,11 +912,16 @@ export class CoordinationStore {
       deadline,
       verify,
       (ledger) => {
-        const claim = reserve(ledger, owner, normalized, process);
+        // a queued conversation holds no suggestion, so only `replace` ends its place beside an active claim
+        const keeping =
+          !!ownEntries(ledger.claims, owner.conversation).active && !replace;
 
-        ledger.selections = ledger.selections.filter(
-          (ticket) => ticket.owner.conversation !== owner.conversation,
-        );
+        const claim = reserve(ledger, owner, normalized, process, replace);
+
+        if (!keeping)
+          ledger.selections = ledger.selections.filter(
+            (ticket) => ticket.owner.conversation !== owner.conversation,
+          );
 
         return claim;
       },
@@ -1151,14 +1209,13 @@ export class CoordinationStore {
 
       if (existing) return selection(ledger, scope, existing.id);
 
-      const claim = ledger.claims.find(
-        (claim) => claim.owner.conversation === scope.owner.conversation,
+      const { suggestion } = ownEntries(
+        ledger.claims,
+        scope.owner.conversation,
       );
 
-      if (claim && !claim.suggestion)
-        throw new Error('Release the current task before choosing another.');
-
-      if (claim) ledger.claims.splice(ledger.claims.indexOf(claim), 1);
+      if (suggestion)
+        ledger.claims.splice(ledger.claims.indexOf(suggestion), 1);
 
       const ticket = { ...scope, id: randomUUID() };
       ledger.selections.push(ticket);
@@ -1214,7 +1271,13 @@ export class CoordinationStore {
       if (selection(ledger, scope, id).position !== 1)
         throw new Error('Wait for first position before recommending a task.');
 
-      const claim = reserve(ledger, scope.owner, normalized, process);
+      conflicting(ledger, scope.owner, normalized);
+      const { active } = ownEntries(ledger.claims, scope.owner.conversation);
+
+      if (active && overlaps(active, scope.owner, normalized))
+        throw new Error('This conversation already holds this task.');
+
+      const claim = add(ledger, scope.owner, normalized, process);
       claim.suggestion = { selection: id };
 
       ledger.selections = ledger.selections.filter(

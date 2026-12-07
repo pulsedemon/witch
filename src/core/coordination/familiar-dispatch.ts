@@ -15,7 +15,7 @@ import type { LaunchAuthority } from '../familiar-launches.js';
 import type { router } from '../runtime/router.js';
 import type { Snapshot } from '../snapshot.js';
 import type { Conversation } from '../state.js';
-import type { Activation } from './coordination.js';
+import type { Activation } from './activation.js';
 import type { CoordinationAction } from './coordination-state.js';
 
 export class FamiliarAdmission {

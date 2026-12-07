@@ -9,6 +9,7 @@ import {
   ClaimConflict,
   DeadlineExpired,
   LedgerWritten,
+  ownEntries,
   transactionBudget,
   type CoordinationStore,
   type Ledger,
@@ -24,7 +25,7 @@ import {
   openedPullRequest,
   type PullRequestWork,
 } from './pull-request-work.js';
-import type { Activation, LedgerView, RequestState } from './coordination.js';
+import type { Activation, LedgerView, RequestState } from './activation.js';
 import {
   checkTaskRelease,
   checkTaskTake,
@@ -472,6 +473,13 @@ async function releaseOutcome(
     async (ledger) => {
       host.admit(request);
 
+      // running familiars and brews belong to the active claim, not to a suggestion beside it
+      if (
+        ledger.claims.find((entry) => entry.id === action.claim)?.suggestion &&
+        ownEntries(ledger.claims, owner.conversation).active
+      )
+        return;
+
       // running familiars and brews keep an owner while the claim keeps a reference
       if (action.kind === 'release-references') {
         const released = action.references.map((value) =>
@@ -547,9 +555,13 @@ function admissionCheck(
         'Release the existing task in its original project before claiming in this project.',
       );
 
+    const holdsActive = !!snapshot.ownClaim && !snapshot.ownClaim.suggestion;
+
     if (action.kind === 'select-next') {
       const older = snapshot.peers.filter(
-        (peer) => !peer.presence.selectionQueue,
+        (peer) =>
+          !peer.presence.selectionQueue ||
+          (holdsActive && !peer.presence.claimSelection),
       );
 
       if (older.length)
@@ -558,10 +570,12 @@ function admissionCheck(
         );
     }
 
+    // running work belongs to the active claim, which these actions leave alone
     if (
-      action.kind === 'select-next' ||
-      action.kind === 'recommend' ||
-      (action.kind === 'claim' && snapshot.ownSelection)
+      !holdsActive &&
+      (action.kind === 'select-next' ||
+        action.kind === 'recommend' ||
+        (action.kind === 'claim' && snapshot.ownSelection))
     )
       checkTaskRelease(host.state(), false);
   };
@@ -678,17 +692,27 @@ async function claimOutcome(
 
             state.applied = true;
           },
+          action.withClaim !== undefined,
         ),
       ),
       async (ledger) => {
         await verify(ledger);
 
-        const existing = ledger.claims.find(
-          (entry) => entry.owner.conversation === owner.conversation,
+        const { active, suggestion } = ownEntries(
+          ledger.claims,
+          owner.conversation,
         );
 
+        const existing = active ?? suggestion;
+
+        const before = [input.reference, ...input.aliases].some((value) =>
+          suggestion?.references.includes(taskReference(value, owner.project)),
+        )
+          ? suggestion
+          : active;
+
         // reserve mutates this ledger entry before claimed() reads it
-        previous = existing && structuredClone(existing);
+        previous = before && structuredClone(before);
 
         if (
           action.withClaim !== undefined &&
