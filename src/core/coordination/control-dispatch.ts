@@ -1,6 +1,7 @@
 import { isFamiliarAction } from '../../agents/familiar-report.js';
 import { errorMessage } from '../../errors.js';
 import type { assignGitHubTask } from './github-assignment.js';
+import type { ReadOwnership } from './github-ownership.js';
 import { recordTaskAssignment } from './github-assignment.js';
 import {
   beforeDeadline,
@@ -13,7 +14,7 @@ import {
   type Ledger,
   type Verify,
 } from '../../persistence/coordination.js';
-import { NotHandled } from '../../persistence/control.js';
+import { NotHandled, replyMargin } from '../../persistence/control.js';
 import type {
   ControlOutcome,
   ControlRequest,
@@ -59,7 +60,7 @@ export function controlConcurrency(request: ControlRequest): boolean | string {
 
   if (request.action.kind === 'launch-familiar') return request.action.kind;
 
-  return request.action.kind === 'peers';
+  return request.action.kind === 'peers' || request.action.kind === 'ownership';
 }
 
 export interface DispatchHost {
@@ -67,6 +68,7 @@ export interface DispatchHost {
   readonly store: StateStore;
   readonly process: ProcessIdentity;
   readonly assign: typeof assignGitHubTask;
+  readonly ownership: ReadOwnership;
   readonly work: PullRequestWork;
   state(): Snapshot | undefined;
 
@@ -145,25 +147,28 @@ function applying<T>(
   };
 }
 
+/** admits a request answered outside SessionCoordination.serialize. */
+function admitUnserialized(host: DispatchHost, request: ControlRequest) {
+  try {
+    return host.admit(request);
+  } catch (error) {
+    // the request waited in the mailbox past its deadline, so nothing ran
+    if (error instanceof DeadlineExpired && request.version === 2)
+      throw new NotHandled();
+
+    throw error;
+  }
+}
+
 /**
  * answers a version 2 peers request outside SessionCoordination.serialize, so work stalled there can't hold it.
  * each read gives up at the request's deadline, and each ledger attempt holds the lock no longer than the tick's refresh does.
  */
-export async function answerPeers(
+async function answerPeers(
   host: DispatchHost,
   request: ControlRequest,
 ): Promise<ControlOutcome> {
-  let active;
-
-  try {
-    active = host.admit(request);
-  } catch (error) {
-    // the request waited in the mailbox past its deadline, so nothing ran
-    if (error instanceof DeadlineExpired) throw new NotHandled();
-
-    throw error;
-  }
-
+  const active = admitUnserialized(host, request);
   checkAnswering(host.state()?.answering, { kind: 'peers' });
   const { deadline } = request;
   const state: RequestState = { deadline };
@@ -212,6 +217,38 @@ export async function answerPeers(
   return { kind: 'peers', snapshot };
 }
 
+async function answerOwnership(
+  host: DispatchHost,
+  request: ControlRequest,
+  repository: string,
+): Promise<ControlOutcome> {
+  const active = admitUnserialized(host, request);
+
+  return {
+    kind: 'ownership',
+    repository,
+    ...(await host.ownership(
+      repository,
+      active.conversation.cwd,
+      request.deadline - replyMargin,
+    )),
+  };
+}
+
+/** answers the requests that skip SessionCoordination.serialize, or returns nothing for the others. */
+export function answerUnserialized(
+  host: DispatchHost,
+  request: ControlRequest,
+): Promise<ControlOutcome> | undefined {
+  const { action } = request;
+
+  if (action.kind === 'ownership')
+    return answerOwnership(host, request, action.repository);
+
+  if (action.kind === 'peers' && request.version === 2)
+    return answerPeers(host, request);
+}
+
 /** runs inside SessionCoordination.serialize; every ledger write goes through host.change. */
 export async function dispatchControl(
   host: DispatchHost,
@@ -253,6 +290,7 @@ export async function dispatchControl(
       isFamiliarAction(action) ||
       action.kind === 'launch-familiar' ||
       action.kind === 'route' ||
+      action.kind === 'ownership' ||
       action.kind === 'preview' ||
       action.kind === 'preview-status' ||
       action.kind === 'preview-close'

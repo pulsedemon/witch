@@ -22,6 +22,7 @@ import {
   selectionStateSchema,
 } from '../core/coordination/coordination-state.js';
 import type { CoordinationAction } from '../core/coordination/coordination-state.js';
+import { ownershipSchema } from '../core/coordination/github-ownership.js';
 import {
   peerRequestSchema,
   peerRequestStatusSchema,
@@ -54,6 +55,8 @@ const idSchema = z.string().uuid();
 const renotify = 100;
 /** how soon a failed read retries, and how often an inbox without a watch is read. */
 const interval = 250;
+/** a handler's GitHub work ends this long before the request's deadline, so the reply is written in time. */
+export const replyMargin = 2000;
 
 export const controlBindingSchema = z.object({
   directory: z.string().min(1),
@@ -131,6 +134,10 @@ const controlOutcomeSchema = z.discriminatedUnion('kind', [
     sittingOut: z
       .array(z.object({ runtime: z.string(), reason: z.string() }))
       .optional(),
+  }),
+  ownershipSchema.extend({
+    kind: z.literal('ownership'),
+    repository: z.string(),
   }),
 ]);
 

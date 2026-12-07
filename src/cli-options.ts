@@ -32,6 +32,7 @@ export const cliOptions = {
   resume: { type: 'string' },
   'pause-status': { type: 'string' },
   route: { type: 'string' },
+  ownership: { type: 'string' },
   of: { type: 'string' },
   named: { type: 'string' },
   tier: { type: 'string' },

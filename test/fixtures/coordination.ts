@@ -126,6 +126,7 @@ interface FixtureOptions {
   nativeProcesses?: boolean;
   jobs?: ConstructorParameters<typeof Coordinator>[3];
   workspaceFamiliarExecutable?: string;
+  ownership?: Parameters<typeof SessionCoordination.open>[5];
 }
 
 export async function coordinationFixture(
@@ -139,6 +140,7 @@ export async function coordinationFixture(
     nativeProcesses = true,
     jobs,
     workspaceFamiliarExecutable,
+    ownership,
   }: FixtureOptions & { unit?: boolean } = {},
 ) {
   const root = await scratch('witch-coordination-');
@@ -191,6 +193,7 @@ export async function coordinationFixture(
       directory,
       (binding, arbitrated) => controlPrefix(binding, cliEntry, arbitrated),
       assign,
+      ownership,
     );
 
     const a = new FixtureAgent('a');

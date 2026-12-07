@@ -134,6 +134,12 @@ export const coordinationActionSchema = z.discriminatedUnion('kind', [
     tier: tier.optional(),
     sitOut: z.array(z.string().min(1)).min(1).optional(),
   }),
+  z.object({
+    kind: z.literal('ownership'),
+    repository: z
+      .string()
+      .regex(/^[\w-]+\/(?!\.\.?$)[\w.-]+$/, 'Use --ownership <owner>/<repo>.'),
+  }),
 ]);
 
 export const conversationSummarySchema = conversationSchema.pick({

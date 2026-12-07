@@ -5,7 +5,7 @@ import { stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
-import { errorMessage, issuesText } from '../../errors.js';
+import { errorMessage, failureText } from '../../errors.js';
 import { within } from '../../paths.js';
 import {
   checksExpected,
@@ -211,10 +211,6 @@ function unavailable(error: unknown): boolean {
 
   return typeof code !== 'string' || code === 'ENOENT';
 }
-
-/** a failed read on one line; zod's own message is a JSON document. */
-const reason = (error: unknown) =>
-  error instanceof z.ZodError ? issuesText(error) : errorMessage(error);
 
 /** `gh pr view` found no pull request, which answers a read where any other failure leaves it open. */
 const missing = (error: unknown) =>
@@ -622,7 +618,7 @@ export class RepositoryWatch {
 
     // the checks and base tip reads keep their fallbacks when they fail, and say why when nobody expects the failure
     const report = (error: unknown) => {
-      if (!unavailable(error)) failures.add(reason(error));
+      if (!unavailable(error)) failures.add(failureText(error));
     };
 
     try {
@@ -666,7 +662,7 @@ export class RepositoryWatch {
       }
     } catch (error) {
       value = undefined;
-      failures.add(reason(error));
+      failures.add(failureText(error));
     } finally {
       this.fetching = undefined;
     }
@@ -1046,7 +1042,7 @@ export class RepositoryWatch {
       // with --verify --quiet, Git exits 1 when there is no previous branch. any other failure is asked again
       this.recalled = (error as { code?: unknown }).code === 1;
 
-      if (!this.recalled) failure = `previous branch: ${reason(error)}`;
+      if (!this.recalled) failure = `previous branch: ${failureText(error)}`;
     } finally {
       this.recalling = false;
     }
@@ -1153,7 +1149,7 @@ export class RepositoryWatch {
             (value.state === 'OPEN'
               ? await this.withChecks(value, (error) => {
                   if (!unavailable(error))
-                    failures.push(`${name}: ${reason(error)}`);
+                    failures.push(`${name}: ${failureText(error)}`);
                 })
               : value.state === 'MERGED' &&
                 this.mergedSince(name, value) &&
@@ -1177,7 +1173,7 @@ export class RepositoryWatch {
               if (current()) this.names.delete(name);
             });
           else if (!unavailable(error))
-            queued.failure = `${name}: ${reason(error)}`;
+            queued.failure = `${name}: ${failureText(error)}`;
           else {
             // gh has no answer for any name right now, so those not read yet wait out the interval with this one
             for (const [other, waiting] of this.names)
@@ -1203,7 +1199,7 @@ export class RepositoryWatch {
         try {
           const value = await this.withChecks(await this.view(url), (error) => {
             if (!unavailable(error))
-              failures.push(`#${number}: ${reason(error)}`);
+              failures.push(`#${number}: ${failureText(error)}`);
           });
 
           accepted.push(() => {
@@ -1243,7 +1239,7 @@ export class RepositoryWatch {
               ...current,
               started,
               at: started,
-              failure: `#${number}: ${reason(error)}`,
+              failure: `#${number}: ${failureText(error)}`,
             });
           });
         }
@@ -1262,7 +1258,7 @@ export class RepositoryWatch {
       for (const waiting of [...this.names.values(), ...this.followed])
         if (now - waiting.at >= reread) waiting.at = Date.now();
 
-      failure = reason(error);
+      failure = failureText(error);
     }
 
     this.projectFailure = failure;

@@ -46,13 +46,14 @@ import {
 import { movedNotices, TransferResponder } from './task-transfer.js';
 import type { Discovery } from './discovery.js';
 import { assignGitHubTask } from './github-assignment.js';
+import { readGitHubOwnership } from './github-ownership.js';
 import { ReviewOwnership } from '../repository/review-ownership.js';
 import { pullRequestForStatus } from '../repository/repository.js';
 import type { Repository } from '../repository/repository.js';
 import { ConversationEvents } from './conversation-events.js';
 import {
   activationOwner,
-  answerPeers,
+  answerUnserialized,
   controlConcurrency,
   dispatchControl,
   type DispatchHost,
@@ -232,6 +233,7 @@ export class SessionCoordination {
     ) => string,
     private readonly process: ProcessIdentity,
     private readonly assign: typeof assignGitHubTask,
+    ownership: typeof readGitHubOwnership,
   ) {
     this.presence = new PresencePublisher({
       registry,
@@ -282,6 +284,7 @@ export class SessionCoordination {
       store,
       process,
       assign,
+      ownership,
       work: this.work,
       state: () => this.state,
       turn: () => this.turn,
@@ -342,6 +345,7 @@ export class SessionCoordination {
     directory: string,
     prefix: (binding: ControlBinding, arbitrated: boolean) => string,
     assign: typeof assignGitHubTask = assignGitHubTask,
+    ownership: typeof readGitHubOwnership = readGitHubOwnership,
   ): Promise<SessionCoordination> {
     const identity = await identifyProcess(process.pid);
 
@@ -358,6 +362,7 @@ export class SessionCoordination {
       prefix,
       identity,
       assign,
+      ownership,
     );
 
     coordination.host = await ControlHost.open(
@@ -1175,8 +1180,9 @@ export class SessionCoordination {
       return this.router(request.action);
     }
 
-    if (request.action.kind === 'peers' && request.version === 2)
-      return answerPeers(this.control, request);
+    const answered = answerUnserialized(this.control, request);
+
+    if (answered) return answered;
 
     return this.serialize(() => dispatchControl(this.control, request, false));
   }

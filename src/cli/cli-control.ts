@@ -54,6 +54,7 @@ const actionOptions = [
   'resume',
   'pause-status',
   'route',
+  'ownership',
   'launch-familiar',
 ] as const;
 
@@ -246,6 +247,9 @@ function controlAction(
         tier: values.tier,
         ...(values['sit-out'] && { sitOut: values['sit-out'] }),
       };
+
+    case 'ownership':
+      return { kind: 'ownership', repository: values.ownership };
 
     default:
       return name satisfies never;
@@ -553,6 +557,15 @@ function describe(outcome: ControlOutcome): string {
         ...(outcome.sittingOut ?? []).map(
           ({ runtime, reason }) => `Sitting out: ${runtime}\nReason: ${reason}`,
         ),
+      ].join('\n');
+
+    case 'ownership':
+      return [
+        `Ownership: ${outcome.repository} ${outcome.standing}`,
+        ...(outcome.private === undefined
+          ? []
+          : [`Visibility: ${outcome.private ? 'private' : 'public'}`]),
+        ...(outcome.reason ? [`Reason: ${oneLine(outcome.reason)}`] : []),
       ].join('\n');
 
     case 'preview':

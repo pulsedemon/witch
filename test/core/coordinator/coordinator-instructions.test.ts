@@ -473,7 +473,7 @@ test("the fixed instructions file a Witch defect in Witch's tracker, including w
 
     assert.match(
       rule,
-      /Unless your current task fixes it, file it at once in Witch's own tracker, pulsedemon\/witch, without asking, with the evidence that shows it, whatever project the task is in and also when you work around it and continue; that is the one exception to telling the user about another project's bug/,
+      /Unless your current task fixes it, file it at once in Witch's own tracker, pulsedemon\/witch, without asking, with the evidence that shows it, whatever project the task is in and also when you work around it and continue\./,
     );
 
     assert.match(
@@ -497,6 +497,39 @@ test("the fixed instructions file a Witch defect in Witch's tracker, including w
     );
 
     assert.doesNotMatch(context, /tell the user when the current repository/);
+  } finally {
+    await f.coordinator.close();
+  }
+});
+
+test('the fixed instructions file a bug in a repository the user owns or belongs to where --ownership says owned or member, and tell the user otherwise', async () => {
+  const f = await unitFixture();
+
+  try {
+    await f.coordinator.send('Initial task');
+    const context = f.a.inputs.at(-1)!.context!;
+    const paragraphs = context.split('\n\n');
+
+    const rule = paragraphs.find((paragraph) =>
+      paragraph.startsWith('When you find a concrete bug'),
+    );
+
+    assert.ok(rule, context);
+
+    assert.match(
+      rule,
+      /The other case is a bug in a repository your user owns or belongs to through an organization: when the control command's --ownership reports owned or member for it, file it there at once without asking, with the evidence that shows it\./,
+    );
+
+    assert.match(
+      rule,
+      /Unless --ownership reports it private, keep the task project's name, paths, code, data and credentials out of the issue\./,
+    );
+
+    assert.match(
+      rule,
+      /When it reports outside or unconfirmed, or you can't run it, tell the user instead\./,
+    );
   } finally {
     await f.coordinator.close();
   }
@@ -668,7 +701,7 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
 
     assert.match(
       rule,
-      /Tell the user about a bug in another project's code instead of filing it in that project's tracker/,
+      /Tell the user about a bug in another project's code instead of filing it in that project's tracker, except in the two cases below/,
     );
 
     assert.match(
@@ -693,7 +726,7 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
 
     assert.match(
       rule,
-      /If a search or write is blocked, report the bug and the blocked step instead/,
+      /If a search or write is blocked, or the repository has issues disabled, report the bug and the blocked step instead/,
     );
 
     const audit = paragraphs.find((paragraph) =>
@@ -745,12 +778,12 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
 
     assert.match(
       workflow,
-      /use the current repository for other work a plan scopes out and for a blocked bug, the pull request's repository for an audit follow-up and pulsedemon\/witch for a defect of Witch itself, whichever rule finds it/,
+      /use the current repository for other work a plan scopes out and for a blocked bug, the pull request's repository for an audit follow-up, pulsedemon\/witch for a defect of Witch itself and the bug's own repository for a bug in a repository your user owns or belongs to, whichever rule finds it/,
     );
 
     assert.match(
       workflow,
-      /File such a defect at once with the bug rule's evidence, source link and public-tracker terms, in place of the plan rule's timing and source link and the audit's source pull request link/,
+      /File a Witch defect or a bug in a repository your user owns or belongs to at once on the bug rule's terms, in place of the plan rule's timing and source link and the audit's source pull request link/,
     );
 
     assert.match(
