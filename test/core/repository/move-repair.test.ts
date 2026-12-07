@@ -1057,7 +1057,8 @@ test("a repaired conversation's ownership counts from the mapping it followed, n
 
       if (args[0] === 'worktree' && args[1] === 'list' && ++lists === 2) {
         during = Date.now();
-        await new Promise((settled) => setTimeout(settled, 5));
+        // every later reading, such as the rewrite's end, comes after this one
+        vi.useFakeTimers({ toFake: ['Date'], now: during + 1000 });
       }
 
       return result;

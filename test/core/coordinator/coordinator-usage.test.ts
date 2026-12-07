@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import { test, vi } from 'vitest';
 import { identifyProcess } from '../../../src/persistence/process.js';
 import {
@@ -212,12 +213,25 @@ test("a peer answer's spend goes to the state ledger, a failed append only shows
     void report([tokens]);
     let closed = false;
 
+    // disconnect lets go of its connection, waits for the usage appends, then publishes
+    const { link } = coordinator as unknown as {
+      link: { connection?: object };
+    };
+
+    let published = false;
+
+    const unsubscribe = coordinator.subscribe(() => {
+      if (!link.connection) published = true;
+    });
+
     const closing = coordinator.close().then(() => {
       closed = true;
     });
 
-    await until('the session closes', () => a.sessions[0]!.session.closed);
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await until('the connection is let go', () => !link.connection);
+    await setImmediate();
+    unsubscribe();
+    assert.equal(published, false);
     assert.equal(closed, false);
     held.resolve();
     await closing;

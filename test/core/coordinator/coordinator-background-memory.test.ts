@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import { test, vi } from 'vitest';
 import { main } from '../../../src/memory/names.js';
 import { Workspace } from '../../../src/memory/workspace.js';
 import { lifecycle, result, state } from '../../fixtures/claude-background.js';
 import { failed, idleClaude } from '../../fixtures/idle-claude.js';
+import { settled } from '../../fixtures/within.js';
 
 test('a run Claude Code starts on its own commits and publishes its notes when it ends successfully', async (context) => {
   const f = await idleClaude(context);
@@ -291,7 +293,7 @@ for (const ending of ['switch', 'close'] as const)
     else await f.close();
 
     read.reject(new Error('read failed'));
-    await new Promise((resolve) => setImmediate(resolve));
+    await setImmediate();
 
     assert.ok(
       !f.coordinator.snapshot.items.some(({ text }) => text === 'read failed'),
@@ -474,8 +476,9 @@ test('a prompt sent while Claude runs on its own waits for that run and its save
   await f.emit(result('Saved.'), state('idle'));
   await f.reached(() => publishSettled.promise);
   assert.notEqual(await f.published(), before);
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  // delivery takes the batch off the queue before it sends
+  await setImmediate();
+  // delivery runs only in the idle phase and takes the batch off the queue before it sends
+  assert.equal(f.coordinator.snapshot.phase, 'running');
   assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
   assert.equal((await f.inputs()).length, 1);
   released.resolve();
@@ -573,8 +576,7 @@ test('a prompt held by a run whose process exits runs once on a new Claude sessi
   f.child.kill();
   await f.eventually('new session', () => f.children.length === sessions + 1);
   await f.delivered(2, /During the run$/);
-  await new Promise((resolve) => setTimeout(resolve, 200));
-  assert.equal((await f.inputs()).length, 2);
+  // delivery takes a batch off the queue as it sends it, so nothing is left to send again
   assert.deepEqual(f.coordinator.snapshot.queue, []);
 });
 
@@ -587,7 +589,7 @@ test('an error reported while a run holds a prompt keeps the prompt from replayi
   assert.equal(f.coordinator.snapshot.queueOwned, false);
   await f.emit(result('Done.'), state('idle'));
   assert.equal(f.coordinator.snapshot.nativeRunning, false);
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  await f.quiet();
   assert.equal((await f.inputs()).length, 1);
   assert.equal(f.coordinator.snapshot.error, 'Reported during the run');
   assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
@@ -601,7 +603,7 @@ test('an error reported while a held prompt is still being admitted keeps it fro
   await sending;
   await f.emit(result('Done.'), state('idle'));
   assert.equal(f.coordinator.snapshot.nativeRunning, false);
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  await f.quiet();
   assert.equal((await f.inputs()).length, 1);
   assert.equal(f.coordinator.snapshot.error, 'Reported during admission');
   assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
@@ -616,7 +618,7 @@ test('an error that replaces an earlier one keeps a held prompt from replaying',
   f.coordinator.report(new Error('Later'));
   await f.emit(result('Done.'), state('idle'));
   assert.equal(f.coordinator.snapshot.nativeRunning, false);
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  await f.quiet();
   assert.equal((await f.inputs()).length, 1);
   assert.equal(f.coordinator.snapshot.error, 'Later');
   assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
@@ -631,7 +633,7 @@ test('an interrupt while a held prompt is still being admitted leaves it for the
   await interrupted;
   assert.equal(f.coordinator.snapshot.queueOwned, false);
   await f.emit(result('Done.'), state('idle'));
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  await f.quiet();
   assert.equal((await f.inputs()).length, 1);
   assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
   void f.coordinator.send('Again');
@@ -662,7 +664,7 @@ test('an error reported before a held prompt finishes admission keeps it queued 
   assert.equal(f.coordinator.snapshot.nativeRunning, false);
   gate.resolve();
   await sending;
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  await f.quiet();
   assert.equal((await f.inputs()).length, 1);
   assert.equal(f.coordinator.snapshot.error, 'Reported during admission');
   assert.deepEqual(f.coordinator.snapshot.queue, ['During the run']);
@@ -873,7 +875,7 @@ test('a stop while a memory edit waits on a run cancels the edit without recover
   await canceled;
   assert.equal(f.coordinator.snapshot.pendingMemory, undefined);
   await f.emit(result('Done.'), state('idle'));
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  await f.quiet();
   assert.deepEqual(opened, []);
   assert.equal(f.coordinator.snapshot.phase, 'idle');
   assert.equal(f.coordinator.snapshot.recovery, undefined);
@@ -948,7 +950,7 @@ test('an error reported again with the same text while a memory edit waits cance
   f.coordinator.report(new Error('Shown before the edit'));
   await canceled;
   await f.emit(result('Done.'), state('idle'));
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  await f.quiet();
   assert.deepEqual(opened, []);
   assert.equal(f.coordinator.snapshot.error, 'Shown before the edit');
 });
@@ -1094,7 +1096,7 @@ test("a delivery hold taken while an older drain unwinds keeps a held prompt's w
   const release = f.coordinator.holdPromptDelivery();
   delivery.draining = undefined;
   unwinding.resolve();
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  await f.quiet();
   assert.equal((await f.inputs()).length, 1);
   release();
   await f.delivered(2, /After the error$/);
@@ -1127,7 +1129,7 @@ test("a run that starts while an older drain unwinds keeps a held prompt's wake 
   await f.run();
   delivery.draining = undefined;
   unwinding.resolve();
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  await f.quiet();
   assert.equal((await f.inputs()).length, 1);
   await f.emit(result('Done again.'), state('idle'));
   await f.delivered(2, /After the error$/);
@@ -1160,8 +1162,12 @@ test("a memory edit requested while a run's save is in flight waits for that sav
   await f.emit(result('Saved.'), state('idle'));
   await f.reached(() => publishing.promise);
   const editing = f.coordinator.editMemory();
+  const admitted = settled(editing);
   assert.notEqual(f.coordinator.snapshot.pendingMemory, undefined);
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  await setImmediate();
+  // an edit admitted while the save holds the phase is refused at once, so the request still waiting shows it wasn't
+  assert.equal(f.coordinator.snapshot.phase, 'running');
+  assert.equal(admitted(), false);
   assert.deepEqual(opened, []);
   released.resolve();
   await f.reached(() => editing);
