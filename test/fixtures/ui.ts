@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { setImmediate } from 'node:timers/promises';
 import { Box, render } from 'ink';
 import { createElement, useSyncExternalStore } from 'react';
 import type { ReactElement } from 'react';
@@ -266,6 +267,12 @@ export const composerReady = (ui: ReturnType<typeof show>) =>
   until('the composer', () =>
     ui.text().includes('Ask the agent, or type /help'),
   );
+
+/** settled promises' continuations run in the first event-loop turn, and the render they schedule in the second, so an update they make is on screen after both. */
+export async function settle() {
+  await setImmediate();
+  await setImmediate();
+}
 
 /** types `text` and waits for the composer to show it, so a following key acts on all of it. */
 export async function draft(ui: ReturnType<typeof show>, text: string) {
