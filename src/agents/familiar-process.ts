@@ -135,8 +135,13 @@ export async function inspectFamiliarProcesses(
 ): Promise<FamiliarProcesses> {
   const options = { timeout: controlWindow };
 
-  const within = async <T>(lookup: string, work: Promise<T>): Promise<T> => {
-    const result = await settleBefore(work, performance.now() + controlWindow);
+  // the deadline comes first, so a lookup killed by its own timeout lands at or after it and still names the lookup
+  const within = async <T>(
+    lookup: string,
+    work: () => Promise<T>,
+  ): Promise<T> => {
+    const deadline = performance.now() + controlWindow;
+    const result = await settleBefore(work(), deadline);
 
     if (result === undefined)
       throw new Error(`The familiar process inspection timed out ${lookup}.`);
@@ -144,8 +149,7 @@ export async function inspectFamiliarProcesses(
     return result;
   };
 
-  const rows = await within(
-    'reading the process table',
+  const rows = await within('reading the process table', () =>
     ps('pid=,ppid=,lstart=', [reported.wrapper, reported.child], options),
   );
 
@@ -166,8 +170,7 @@ export async function inspectFamiliarProcesses(
     throw new Error('The reported native process is not the wrapper’s child.');
 
   const argv = (
-    await within(
-      "reading the wrapper's arguments",
+    await within("reading the wrapper's arguments", () =>
       processArguments([reported.wrapper], options),
     )
   ).get(reported.wrapper);
@@ -181,8 +184,7 @@ export async function inspectFamiliarProcesses(
 
   // a pid reused between the two reads would pair one process's arguments with another's identity
   if (
-    !(await within(
-      "rechecking the wrapper's identity",
+    !(await within("rechecking the wrapper's identity", () =>
       runs(identity, options),
     ))
   )

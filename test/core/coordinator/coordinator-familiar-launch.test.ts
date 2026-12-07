@@ -110,7 +110,7 @@ console.log(result);
   const pending = () => state().requests[0];
 
   const approval = async () => {
-    await until('familiar launch approval', () => !!pending());
+    await eventually(t.signal, 'familiar launch approval', () => !!pending());
 
     return pending()!;
   };
