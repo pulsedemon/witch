@@ -643,7 +643,7 @@ test('the fixed instructions file work a presented plan scopes out before presen
   }
 });
 
-test('the fixed instructions audit follow-ups before any handoff or release, not only after opening a pull request', async () => {
+test('the fixed instructions audit follow-ups before handing back or releasing a task, not only after opening a pull request', async () => {
   const f = await unitFixture();
 
   try {
@@ -652,15 +652,13 @@ test('the fixed instructions audit follow-ups before any handoff or release, not
 
     const audit = context
       .split('\n\n')
-      .find((paragraph) =>
-        paragraph.startsWith('Before the final handoff of a task'),
-      );
+      .find((paragraph) => paragraph.startsWith('Before handing back a task'));
 
     assert.ok(audit, context);
 
     assert.match(
       audit,
-      /Before the final handoff of a task that has a pull request, review findings or recorded deferred work, and before releasing its claim, complete a follow-up audit without waiting for another user prompt; a release turn Witch starts after a merge or closure needs none/,
+      /Before handing back a task that has a pull request, review findings or recorded deferred work, including your reply after opening or updating its pull request, and before releasing its claim, complete a follow-up audit without waiting for another user prompt; a release turn Witch starts after a merge or closure needs none/,
     );
 
     assert.match(
@@ -685,12 +683,22 @@ test('the fixed instructions audit follow-ups before any handoff or release, not
 
     assert.match(
       audit,
-      /Fix each other valid suggestion the work leaves unfixed in the current change while it is open, when the rule above on leaving the codebase better would have you fix it and the user hasn't stopped, released or transferred the work; otherwise file it as a follow-up, or name it in your reply with the reason it is neither/,
+      /Fix each other valid suggestion the work leaves unfixed in the current change while it is open, when the rule above on leaving the codebase better would have you fix it and the user hasn't stopped, released or transferred the work/,
+    );
+
+    assert.match(
+      audit,
+      /Name a flaw small enough for that rule that you still leave unfixed in your reply, without filing it\. File any other as a follow-up, including one whose fix you couldn't complete, or name it in your reply with the reason it is neither/,
     );
 
     assert.match(
       audit,
       /Use the issue workflow below, creating one issue for each distinct concrete follow-up without a match and linking the source pull request or issue in it when there is one/,
+    );
+
+    assert.match(
+      audit,
+      /File an audit follow-up only in the repository of a pull request you opened or one --ownership reports as owned or member; otherwise name it in your reply/,
     );
 
     assert.match(
@@ -794,7 +802,7 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
     );
 
     const audit = paragraphs.find((paragraph) =>
-      paragraph.startsWith('Before the final handoff of a task'),
+      paragraph.startsWith('Before handing back a task'),
     );
 
     assert.ok(audit, context);
