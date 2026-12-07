@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { errorMessage, failureText } from '../../errors.js';
 import { githubReference } from './coordination-state.js';
+import { replyMargin } from '../../persistence/control.js';
 import { githubLogin, githubRequest } from './github-request.js';
 import type { TaskClaim } from './coordination-state.js';
 
@@ -96,7 +97,7 @@ export async function recordTaskAssignment(
       (reference) => !claim.assigned?.includes(reference),
     ),
     cwd,
-    deadline - 2000,
+    deadline - replyMargin,
   );
 
   let recorded = claim;

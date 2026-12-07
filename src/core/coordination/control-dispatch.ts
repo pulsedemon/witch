@@ -14,7 +14,7 @@ import {
   type Ledger,
   type Verify,
 } from '../../persistence/coordination.js';
-import { NotHandled } from '../../persistence/control.js';
+import { NotHandled, replyMargin } from '../../persistence/control.js';
 import type {
   ControlOutcome,
   ControlRequest,
@@ -217,7 +217,6 @@ async function answerPeers(
   return { kind: 'peers', snapshot };
 }
 
-/** the read ends before the request expires, so the reply can be written. */
 async function answerOwnership(
   host: DispatchHost,
   request: ControlRequest,
@@ -231,7 +230,7 @@ async function answerOwnership(
     ...(await host.ownership(
       repository,
       active.conversation.cwd,
-      request.deadline - 2000,
+      request.deadline - replyMargin,
     )),
   };
 }
