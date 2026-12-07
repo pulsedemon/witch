@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict';
-import { test } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
+import { test, vi } from 'vitest';
 import { createElement } from 'react';
 import { App } from '../../src/ui/App.js';
-import { show, fake, approval } from '../fixtures/ui.js';
+import { show, fake, approval, composerReady, draft } from '../fixtures/ui.js';
 import { until } from '../fixtures/within.js';
 
 // /ex runs from the list; a trailing space opens no list, so /quit resolves as an alias in submit
@@ -22,9 +21,8 @@ for (const typed of ['/ex', '/quit '])
     );
 
     try {
-      await delay(60);
-      ui.stdin.write(typed);
-      await delay(30);
+      await composerReady(ui);
+      await draft(ui, typed);
       ui.stdin.write('\r');
       await until('the exit', () => exits === 1);
       assert.deepEqual(calls, []);
@@ -51,9 +49,8 @@ test('/restart restarts without exiting or sending a prompt', async () => {
   );
 
   try {
-    await delay(60);
-    ui.stdin.write('/restart');
-    await delay(30);
+    await composerReady(ui);
+    await draft(ui, '/restart');
     ui.stdin.write('\r');
     await until('the restart', () => restarts === 1);
     assert.equal(exits, 0);
@@ -87,7 +84,7 @@ for (const phase of ['idle', 'cleaning'] as const)
     const { ui, calls, state } = exiting({ phase });
 
     try {
-      await delay(60);
+      await composerReady(ui);
       ui.stdin.write('\u0003');
       await until('the exit hint', () => ui.text().includes(hint));
       assert.equal(state.exits, 0);
@@ -103,9 +100,8 @@ test('Ctrl+C while running interrupts and keeps the composer text', async () => 
   const { ui, calls, state } = exiting({ phase: 'running' });
 
   try {
-    await delay(60);
-    ui.stdin.write('draft text');
-    await until('the draft', () => ui.text().includes('draft text'));
+    await composerReady(ui);
+    await draft(ui, 'draft text');
     ui.stdin.write('\u0003');
     await until('the interrupt', () => calls.length > 0);
 
@@ -125,9 +121,8 @@ test('Ctrl+C with text in the composer clears it without exiting', async () => {
   const { ui, state } = exiting({});
 
   try {
-    await delay(60);
-    ui.stdin.write('draft text');
-    await until('the draft', () => ui.text().includes('draft text'));
+    await composerReady(ui);
+    await draft(ui, 'draft text');
     ui.stdin.write('\u0003');
 
     await until(
@@ -167,7 +162,7 @@ test('Ctrl+C in memory recovery quits at once, even with a request open', async 
   });
 
   try {
-    await delay(60);
+    await until('the recovery view', () => ui.text().startsWith('RECOVERY'));
     ui.stdin.write('\u0003');
     await until('the exit', () => state.exits === 1);
     assert.ok(!calls.some(([call]) => call === 'interrupt'));
@@ -177,12 +172,14 @@ test('Ctrl+C in memory recovery quits at once, even with a request open', async 
 });
 
 test('a second Ctrl+C after the window arms again instead of exiting', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   const { ui, state } = exiting({});
 
   try {
-    await delay(60);
+    await composerReady(ui);
     ui.stdin.write('\u0003');
     await until('the exit hint', () => ui.text().includes(hint));
+    vi.advanceTimersByTime(1000);
     await until('the hint expires', () => !ui.text().includes(hint));
     ui.stdin.write('\u0003');
     await until('the hint again', () => ui.text().includes(hint));
@@ -206,12 +203,11 @@ test('Ctrl+C while closing quits instead of interrupting again', async () => {
   );
 
   try {
-    await delay(60);
+    await composerReady(ui);
     coordinator.publish({ phase: 'closing' });
     await until('the closing frame', () => ui.text().includes('CLOSING'));
     ui.stdin.write('\u0003');
-    await delay(60);
-    assert.equal(exits, 1);
+    await until('the exit', () => exits === 1);
     assert.ok(!calls.some(([call]) => call === 'interrupt'));
   } finally {
     ui.unmount();
@@ -232,7 +228,7 @@ test('Escape interrupts merge cleanup without exiting', async () => {
   );
 
   try {
-    await delay(60);
+    await composerReady(ui);
     ui.stdin.write('\u001b');
     await until('the cleanup interrupt', () => calls.length > 0);
     assert.deepEqual(calls, [['interrupt']]);

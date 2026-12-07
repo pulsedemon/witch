@@ -9,8 +9,7 @@ import {
   unlink,
 } from 'node:fs/promises';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import { createElement } from 'react';
 import { render } from 'ink-testing-library';
 import stripAnsi from 'strip-ansi';
@@ -22,12 +21,26 @@ import { FixtureAgent } from '../fixtures/agent.js';
 import { hookedGit, passThrough } from '../fixtures/git.js';
 import { scratch } from '../fixtures/scratch.js';
 import { seededMemory } from '../fixtures/seeded-memory.js';
-import { show, forgedLink, fake, ENTER, openCommand } from '../fixtures/ui.js';
+import {
+  show,
+  forgedLink,
+  fake,
+  openCommand,
+  composerReady,
+  settle,
+} from '../fixtures/ui.js';
 import { until } from '../fixtures/within.js';
 
 // ink-testing-library's stdout has no rows, so each render would spawn tput to read the terminal height
 process.env.COLUMNS = '100';
 process.env.LINES = '24';
+
+/** filters the open picker to `text` and opens its first row. */
+async function pick(ui: ReturnType<typeof show>, text: string) {
+  ui.stdin.write(text);
+  await settle();
+  ui.stdin.write('\r');
+}
 
 /** a stored conversation whose memory worktree is ready for notes, before it opens. */
 async function conversation() {
@@ -77,32 +90,28 @@ test('a deleted note remains discoverable and can be restored through its histor
   );
 
   const ui = render(createElement(App, { coordinator, onExit: () => {} }));
+  const text = () => stripAnsi(ui.lastFrame() ?? '');
 
   try {
-    await delay(40);
-    ui.stdin.write('/memory');
-    await delay(30);
-    ui.stdin.write('\r');
-
-    await until(
-      'the deleted note',
-      () => !!ui.lastFrame()?.includes('(deleted)'),
+    await until('the composer', () =>
+      text().includes('Ask the agent, or type /help'),
     );
 
-    assert.match(stripAnsi(ui.lastFrame()!), /decisions.md \(deleted\)/);
+    ui.stdin.write('/memory');
+    await until('the command', () => text().includes('┃ /memory'));
+    ui.stdin.write('\r');
+    await until('the deleted note', () => text().includes('(deleted)'));
+    assert.match(text(), /decisions.md \(deleted\)/);
     assert.ok(ui.lastFrame()!.includes(`vscode://file${reference}`));
-    await delay(30);
     ui.stdin.write('decisions.md');
-    await delay(30);
+    await settle();
     ui.stdin.write('\r');
 
-    await until(
-      'the restore prompt',
-      () => !!ui.lastFrame()?.includes('Restore a memory version'),
+    await until('the restore prompt', () =>
+      text().includes('Restore a memory version'),
     );
 
     assert.ok(!ui.lastFrame()!.includes('delete reference'));
-    await delay(30);
     ui.stdin.write('\r');
 
     await until(
@@ -122,6 +131,8 @@ test('a deleted note remains discoverable and can be restored through its histor
 });
 
 test('the conflict view resolves with k and d, ignores a and Option+K, and links notes into the worktree', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
   const { app, calls } = fake({
     phase: 'recovery',
     recovery: {
@@ -153,12 +164,13 @@ test('the conflict view resolves with k and d, ignores a and Option+K, and links
 
     assert.ok(!ui.frame().includes('memory.git'));
     // past the 500 ms recovery guard, so the view, not the guard, ignores a and Option+K
-    await delay(600);
+    vi.advanceTimersByTime(500);
+    await settle();
 
-    for (const key of ['a', '\u001b[107;3u', 'k', 'd']) {
-      ui.stdin.write(key);
-      await delay(30);
-    }
+    for (const key of ['a', '\u001b[107;3u', 'k', 'd']) ui.stdin.write(key);
+
+    // keys are handled in order, so both choices landing means nothing before them was taken
+    await until('both choices', () => calls.length >= 2);
 
     assert.deepEqual(calls, [
       ['recoverMemory', 'keep'],
@@ -213,6 +225,8 @@ test('an error naming a note drops a link forged in the name', async () => {
 });
 
 test('the pending view ignores k and letters typed with Ctrl, Option or Cmd', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
   const { app, calls } = fake({
     phase: 'recovery',
     recovery: { kind: 'pending', paths: [], diff: 'New file: x', root: '/m' },
@@ -225,14 +239,14 @@ test('the pending view ignores k and letters typed with Ctrl, Option or Cmd', as
       ui.text().includes('a ACCEPT | d DISCARD'),
     );
 
-    await delay(600);
+    vi.advanceTimersByTime(500);
+    await settle();
 
     // Cmd+← as Ghostty sends it, Option+D and Cmd+D come between k and a
-    for (const key of ['k', '\u0001', '\u001b[100;3u', '\u001b[100;9u', 'a']) {
+    for (const key of ['k', '\u0001', '\u001b[100;3u', '\u001b[100;9u', 'a'])
       ui.stdin.write(key);
-      await delay(30);
-    }
 
+    await until('the accept', () => calls.length >= 1);
     assert.deepEqual(calls, [['recoverMemory', 'accept']]);
   } finally {
     ui.unmount();
@@ -240,6 +254,7 @@ test('the pending view ignores k and letters typed with Ctrl, Option or Cmd', as
 });
 
 test('a recovery that appears while typing ignores keys for its first 500 ms', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   const { app, coordinator, calls } = fake({ phase: 'running' });
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
@@ -249,25 +264,30 @@ test('a recovery that appears while typing ignores keys for its first 500 ms', a
       recovery: { kind: 'pending', paths: [], diff: 'New file: x', root: '/m' },
     });
 
+    // the app batches snapshots on a 40 ms timer, which starts the guard once it renders the view
+    vi.advanceTimersByTime(40);
+
     await until('the pending view', () =>
       ui.text().includes('a ACCEPT | d DISCARD'),
     );
 
-    // a key in the instant the view appears beats even a 0 ms guard
-    await delay(150);
+    vi.advanceTimersByTime(499);
     ui.stdin.write('d');
-    await delay(100);
+    await settle();
     assert.equal(calls.length, count - 1);
-    await delay(500);
+    vi.advanceTimersByTime(1);
+    await settle();
     ui.stdin.write('d');
     await until('the discard', () => calls.length === count);
   };
 
   try {
+    await composerReady(ui);
     // past 500 ms from mount, so a guard counted from mount has already lifted
-    await delay(700);
+    vi.advanceTimersByTime(700);
     await discardOnce(1);
     coordinator.publish({ phase: 'running' });
+    vi.advanceTimersByTime(40);
     await until('the composer', () => !ui.text().includes('d DISCARD'));
     await discardOnce(2);
 
@@ -473,7 +493,7 @@ test('/memory reads one commit even when main moves during the action', async ()
   const ui = show(createElement(App, { coordinator, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await openCommand(ui, '/memory', 'global/other.md');
 
     // only the launch's connect report, no error from reading memory
@@ -502,7 +522,7 @@ test('/memory shows a long note whose name holds a line break on one row, linked
   const row = `global/first second${'x'.repeat(77)}…`;
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await openCommand(ui, '/memory', row);
     ui.stdin.write('\u001b');
     await until('the chat', () => !ui.text().includes(row));
@@ -524,12 +544,9 @@ test('a note page shows a name that holds a line break on its title row', async 
   const ui = show(createElement(App, { coordinator, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await openCommand(ui, '/memory', 'global/first second.md');
-    await delay(30);
-    ui.stdin.write('second');
-    await delay(30);
-    ui.stdin.write(ENTER);
+    await pick(ui, 'second');
     await until('the note page', () => ui.text().includes('A note.'));
     const rows = ui.text().split('\n');
 
@@ -554,13 +571,10 @@ test('memory without a worktree shows no links, builds no worktree, and keeps hi
       .find((line) => stripAnsi(line).includes(text)) ?? '';
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await openCommand(ui, '/memory', 'global/MEMORY.md');
     assert.ok(!row('global/MEMORY.md').includes('\u001b]8;'));
-    await delay(30);
-    ui.stdin.write('global/mem');
-    await delay(30);
-    ui.stdin.write('\r');
+    await pick(ui, 'global/mem');
 
     await until('the note page', () =>
       ui.text().includes('e EDIT | h HISTORY'),
@@ -613,25 +627,21 @@ test('a note page scrolls by rows and full pages and stops at its last row', asy
   const pageDown = '\u001b[6~';
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await openCommand(ui, '/memory', 'long.md');
-    await delay(30);
-    ui.stdin.write('long.md');
-    await delay(30);
-    ui.stdin.write('\r');
+    await pick(ui, 'long.md');
     await until('the note page', () => shown()[0] === 1);
     const rows = shown().length;
     ui.stdin.write(pageDown);
     await until('the second page', () => shown()[0] !== 1);
     assert.equal(shown()[0], rows + 1);
 
-    for (let page = 0; page < 60 / rows + 1; page++) {
-      await delay(30);
+    await until('the last row', () => {
       ui.stdin.write(pageDown);
-    }
 
-    await until('the last row', () => shown().at(-1) === 60);
-    await delay(30);
+      return shown().at(-1) === 60;
+    });
+
     ui.stdin.write('\u001b[A');
     await until('one row up', () => shown().at(-1) === 59);
     ui.stdin.write('\u001b[B');
@@ -654,12 +664,9 @@ test('e on a note page edits that note, letters typed with Ctrl, Option or Cmd l
   const ui = show(createElement(App, { coordinator, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await openCommand(ui, '/memory', 'other.md');
-    await delay(30);
-    ui.stdin.write('other.md');
-    await delay(30);
-    ui.stdin.write('\r');
+    await pick(ui, 'other.md');
     await until('the note page', () => ui.text().includes('e EDIT'));
 
     // Cmd+→ as Ghostty sends it, Option+E, Cmd+E and Option+H leave the page where it is
@@ -670,7 +677,7 @@ test('e on a note page edits that note, letters typed with Ctrl, Option or Cmd l
       '\u001b[104;3u',
     ]) {
       ui.stdin.write(key);
-      await delay(60);
+      await settle();
       assert.ok(ui.text().includes('e EDIT'), JSON.stringify(key));
     }
 
@@ -680,7 +687,6 @@ test('e on a note page edits that note, letters typed with Ctrl, Option or Cmd l
     await until('idle', () => coordinator.snapshot.phase === 'idle');
     // the edit's notice already names other.md
     await openCommand(ui, '/memory', 'Edit project essentials');
-    await delay(30);
     ui.stdin.write('\r');
     await until('the second edit', () => edited.length === 2);
     assert.match(edited[1]!, /\/MEMORY\.md$/);
@@ -701,12 +707,9 @@ test('e on a note page while the agent runs on its own shows the edit as pending
   const ui = show(createElement(App, { coordinator, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await openCommand(ui, '/memory', 'other.md');
-    await delay(30);
-    ui.stdin.write('other.md');
-    await delay(30);
-    ui.stdin.write('\r');
+    await pick(ui, 'other.md');
     await until('the note page', () => ui.text().includes('e EDIT'));
 
     // a native run the agent starts on its own leaves the phase idle
@@ -727,8 +730,7 @@ test('e on a note page while the agent runs on its own shows the edit as pending
       () => coordinator.snapshot.pendingMemory === undefined,
     );
 
-    await delay(60);
-    assert.doesNotMatch(ui.text(), /Pending:/);
+    await until('the pending row gone', () => !ui.text().includes('Pending:'));
     assert.deepEqual(edited, []);
   } finally {
     ui.unmount();
@@ -746,12 +748,9 @@ test('Escape in the same read as e on a note page cancels the edit', async () =>
   const ui = show(createElement(App, { coordinator, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await openCommand(ui, '/memory', 'other.md');
-    await delay(30);
-    ui.stdin.write('other.md');
-    await delay(30);
-    ui.stdin.write('\r');
+    await pick(ui, 'other.md');
     await until('the note page', () => ui.text().includes('e EDIT'));
 
     (coordinator as unknown as { publish(update: object): void }).publish({
@@ -773,7 +772,6 @@ test('Escape in the same read as e on a note page cancels the edit', async () =>
     );
 
     unsubscribe();
-    await delay(60);
     assert.ok(pending.includes('global/other.md'));
     assert.deepEqual(edited, []);
   } finally {
@@ -806,12 +804,9 @@ test('Escape just after a pending edit is admitted, before the next render, canc
   };
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await openCommand(ui, '/memory', 'other.md');
-    await delay(30);
-    ui.stdin.write('other.md');
-    await delay(30);
-    ui.stdin.write('\r');
+    await pick(ui, 'other.md');
     await until('the note page', () => ui.text().includes('e EDIT'));
     internals.publish({ nativeRunning: true });
     ui.stdin.write('e');
@@ -854,7 +849,7 @@ test('a pending memory request shows its note name on one plain row', async () =
   const ui = show(createElement(App, { coordinator, onExit: () => {} }));
 
   try {
-    await delay(60);
+    await composerReady(ui);
 
     (coordinator as unknown as { publish(update: object): void }).publish({
       pendingMemory: {
@@ -897,15 +892,12 @@ test('a note page links its relative Markdown targets beside the note once its w
   const open = async () => {
     // the edit's notice already names index.md
     await openCommand(ui, '/memory', 'Edit project essentials');
-    await delay(30);
-    ui.stdin.write('index.md');
-    await delay(30);
-    ui.stdin.write('\r');
+    await pick(ui, 'index.md');
     await until('the note page', () => ui.text().includes('e EDIT'));
   };
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await open();
     assert.ok(!ui.frame().includes('other.md'));
     ui.stdin.write('\u001b');
@@ -948,15 +940,12 @@ test('a note file name carrying a link sequence shows as plain text in the picke
   const ui = show(createElement(App, { coordinator, onExit: () => {} }));
 
   const choose = async () => {
-    await delay(30);
-    ui.stdin.write('Forged note');
-    await delay(30);
-    ui.stdin.write('\r');
+    await pick(ui, 'Forged note');
     await until('the note page', () => ui.text().includes('e EDIT'));
   };
 
   try {
-    await delay(60);
+    await composerReady(ui);
     await openCommand(ui, '/memory', 'global/forged');
     assert.ok(!ui.frame().includes('\u001b]8;;..:1'));
     ui.stdin.write('\u001b');
@@ -1001,7 +990,6 @@ test('a note file name carrying a link sequence shows as plain text in the picke
       ui.text().includes('Restore a memory version'),
     );
 
-    await delay(30);
     ui.stdin.write('\r');
 
     await until('the restore notice', () =>

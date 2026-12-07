@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { createElement, useLayoutEffect } from 'react';
 import { App } from '../../src/ui/App.js';
 import { TurnGate } from '../fixtures/agent.js';
@@ -17,6 +16,9 @@ import {
   DOWN,
   UP,
   tools,
+  composerReady,
+  draft,
+  settle,
 } from '../fixtures/ui.js';
 import { until, within } from '../fixtures/within.js';
 
@@ -67,9 +69,8 @@ test('Enter during a turn sends the draft and empties the composer', async () =>
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
-    ui.stdin.write('hello');
-    await delay(30);
+    await composerReady(ui);
+    await draft(ui, 'hello');
     ui.stdin.write(ENTER);
     await until('the send', () => calls.length > 0);
     assert.deepEqual(calls, [['send', 'hello', { composer: true }]]);
@@ -106,7 +107,7 @@ test('queued prompts show above the command window with a hint, and ↑ on the f
     ui.stdin.write('second');
     await until('the draft', () => ui.text().includes('┃ second'));
     ui.stdin.write(UP);
-    await delay(60);
+    await settle();
     assert.deepEqual(calls, []);
     ui.stdin.write(UP);
     await until('the queue taken back', () => !ui.text().includes('❯ one'));
@@ -362,6 +363,15 @@ test('accepting failed-turn memory returns queued prompts ahead of the draft', a
 
   try {
     await until('the composer', () => ui.text().includes('┃ Ask the agent'));
+    // the app batches snapshots on a 40 ms timer, which `flush` runs, and the recovery view's key guard is a 500 ms one
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+    const flush = () => {
+      vi.advanceTimersByTime(40);
+
+      return true;
+    };
+
     a.gate = gate;
     a.failNext = true;
     a.refuseSteer = true;
@@ -374,16 +384,19 @@ test('accepting failed-turn memory returns queued prompts ahead of the draft', a
     gate.open();
     await sending;
 
-    await until('the recovery page', () =>
-      ui.text().includes('Unfinished memory changes'),
+    await until(
+      'the recovery page',
+      () => flush() && ui.text().includes('Unfinished memory changes'),
     );
 
-    await delay(550);
+    vi.advanceTimersByTime(500);
+    await settle();
     ui.stdin.write('a');
     const rows = ['┃ /audit', '┃ queued followup', '┃ unsent draft'];
 
-    await until('the restored draft', () =>
-      rows.every((row) => ui.text().includes(row)),
+    await until(
+      'the restored draft',
+      () => flush() && rows.every((row) => ui.text().includes(row)),
     );
 
     const offsets = rows.map((row) => ui.text().indexOf(row));
@@ -400,7 +413,8 @@ test('accepting failed-turn memory returns queued prompts ahead of the draft', a
 
     await until(
       'the explicit submission completes',
-      () => a.inputs.length > 1 && coordinator.snapshot.phase === 'idle',
+      () =>
+        flush() && a.inputs.length > 1 && coordinator.snapshot.phase === 'idle',
     );
 
     assert.deepEqual(turns(a), [
@@ -441,10 +455,9 @@ test('↑ in an open completion list leaves the queue', async () => {
 
   try {
     await until('the queue', () => ui.text().includes('❯ one'));
-    ui.stdin.write('/');
-    await delay(60);
+    await draft(ui, '/');
     ui.stdin.write(UP);
-    await delay(60);
+    await settle();
     assert.deepEqual(calls, []);
     assert.ok(ui.text().includes('❯ one'));
   } finally {
@@ -465,7 +478,7 @@ test('Tab and ↑ in one read focus tools and leave the queue', async () => {
     await until('the queue', () => ui.text().includes('❯ one'));
     ui.stdin.write(`\t${UP}`);
     await until('the focused tools', () => ui.text().includes('TAB COMPOSE'));
-    await delay(60);
+    await settle();
     assert.deepEqual(calls, []);
     assert.ok(ui.text().includes('❯ one'));
   } finally {
@@ -478,11 +491,10 @@ test('↑ with nothing queued and no earlier prompts leaves the draft as typed',
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
   try {
-    await delay(60);
-    ui.stdin.write('abc');
-    await delay(30);
+    await composerReady(ui);
+    await draft(ui, 'abc');
     ui.stdin.write(UP);
-    await delay(60);
+    await settle();
     assert.deepEqual(calls, []);
     assert.ok(ui.text().includes('┃ abc'));
   } finally {
@@ -499,20 +511,19 @@ test('↑ on the first line shows older prompts from this directory with the cur
   );
 
   try {
-    await delay(60);
-    ui.stdin.write('draft');
-    await until('the draft', () => ui.text().includes('┃ draft'));
+    await composerReady(ui);
+    await draft(ui, 'draft');
     ui.stdin.write(UP);
     await until('the newer prompt', () => ui.text().includes('┃ newer'));
     ui.stdin.write(UP);
-    await delay(60);
+    await settle();
     assert.ok(!ui.text().includes('┃ older'), ui.text());
     ui.stdin.write(UP);
     await until('the older prompt', () => ui.text().includes('┃ older'));
     ui.stdin.write(DOWN);
     await until('the newer prompt again', () => ui.text().includes('┃ newer'));
     ui.stdin.write(DOWN);
-    await delay(60);
+    await settle();
     assert.ok(!ui.text().includes('┃ draft'), ui.text());
     ui.stdin.write(DOWN);
     await until('the draft again', () => ui.text().includes('┃ draft'));
@@ -530,7 +541,7 @@ test('an edit to a recalled prompt survives browsing and is sent and recorded, t
   );
 
   try {
-    await delay(60);
+    await composerReady(ui);
     ui.stdin.write(UP);
     await until('the first prompt', () => ui.text().includes('┃ first'));
     ui.stdin.write(' edited');
@@ -604,11 +615,9 @@ test('a prompt and a Witch command are recorded once each, and neither a blank s
   );
 
   try {
-    await delay(60);
+    await composerReady(ui);
     ui.stdin.write(ENTER);
-    await delay(30);
-    ui.stdin.write('hello');
-    await delay(30);
+    await draft(ui, 'hello');
     ui.stdin.write(ENTER);
     await until('the send', () => calls.some(([, text]) => text === 'hello'));
     ui.stdin.write(UP);
@@ -620,8 +629,7 @@ test('a prompt and a Witch command are recorded once each, and neither a blank s
       () => calls.filter(([, text]) => text === 'hello').length === 2,
     );
 
-    ui.stdin.write('/model gpt');
-    await delay(30);
+    await draft(ui, '/model gpt');
     ui.stdin.write(ENTER);
 
     await until('the model', () =>
@@ -668,23 +676,22 @@ test('prompts that come back mid-browse end browsing and go ahead of the draft t
   );
 
   try {
-    await delay(60);
-    ui.stdin.write('draft');
-    await until('the draft', () => ui.text().includes('┃ draft'));
+    await composerReady(ui);
+    await draft(ui, 'draft');
     ui.stdin.write(UP);
     await until('the recalled prompt', () => ui.text().includes('┃ one'));
     coordinator.publish({ queue: ['late'] });
     await until('the returned prompt', () => ui.text().includes('┃ late'));
 
-    const [late, draft] = ['┃ late', '┃ draft'].map((row) =>
+    const [late, typed] = ['┃ late', '┃ draft'].map((row) =>
       ui.text().indexOf(row),
     );
 
-    assert.ok(late! >= 0 && draft! > late!, ui.text());
+    assert.ok(late! >= 0 && typed! > late!, ui.text());
     assert.ok(!ui.text().includes('┃ one'), ui.text());
     ui.stdin.write(DOWN);
     ui.stdin.write(DOWN);
-    await delay(60);
+    await settle();
     assert.ok(ui.text().includes('┃ late'), ui.text());
   } finally {
     ui.unmount();
@@ -705,7 +712,7 @@ test('an initial prompt sent mid-browse leaves the browsed prompt in place witho
   );
 
   try {
-    await delay(60);
+    await composerReady(ui);
     ui.stdin.write(UP);
     await until('the recalled command', () => ui.text().includes('┃ /mo'));
     coordinator.publish({ phase: 'idle' });
@@ -714,7 +721,7 @@ test('an initial prompt sent mid-browse leaves the browsed prompt in place witho
       calls.some(([name]) => name === 'send'),
     );
 
-    await delay(60);
+    await settle();
     assert.ok(ui.text().includes('┃ /mo'), ui.text());
     assert.ok(!ui.text().includes('Choose model and reasoning'), ui.text());
     ui.stdin.write(UP);
@@ -744,7 +751,7 @@ test('an initial prompt sent after browsing back to the draft is the first promp
   );
 
   try {
-    await delay(60);
+    await composerReady(ui);
     ui.stdin.write(UP);
     await until('the newest prompt', () => ui.text().includes('┃ newest'));
     ui.stdin.write(DOWN);
@@ -779,11 +786,11 @@ test('a recalled prompt opens no completion list until it is edited, even with t
   );
 
   try {
-    await delay(60);
+    await composerReady(ui);
     ui.stdin.write(UP);
     await until('the prompt naming a file', () => ui.text().includes('┃ next'));
     ui.stdin.write(UP);
-    await delay(60);
+    await settle();
     assert.doesNotMatch(ui.text(), /^ *@src\/a\.ts *$/m);
     ui.stdin.write(UP);
     await until('the command', () => ui.text().includes('┃ /mo'));
@@ -813,9 +820,8 @@ test('a conversation switch starts browsing again at the newest prompt as record
   );
 
   try {
-    await delay(60);
-    ui.stdin.write('draft');
-    await until('the draft', () => ui.text().includes('┃ draft'));
+    await composerReady(ui);
+    await draft(ui, 'draft');
     ui.stdin.write(UP);
     await until('the newest prompt', () => ui.text().includes('┃ one'));
     ui.stdin.write(' edited');
@@ -829,7 +835,7 @@ test('a conversation switch starts browsing again at the newest prompt as record
     );
 
     ui.stdin.write(DOWN);
-    await delay(60);
+    await settle();
     assert.ok(ui.text().includes('┃ Ask the agent'), ui.text());
     ui.stdin.write(UP);
 
@@ -888,7 +894,9 @@ test('an idle queue delivery still owns stays queued, and comes back to the comp
 
   try {
     await until('the queue', () => ui.text().includes('❯ held'));
-    await delay(100);
+    // the take-back is rechecked on every snapshot, so a later one on screen means the recheck ran while delivery still owned the queue
+    coordinator.publish({ usage: { context: 9 } });
+    await until('a later snapshot', () => ui.text().includes('CTX 9%'));
     assert.deepEqual(calls, []);
     coordinator.publish({ queueOwned: false });
     await until('the queue taken back', () => calls.length > 0);

@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { setTimeout as delay } from 'node:timers/promises';
 import { createElement } from 'react';
 import { test } from 'vitest';
 import type { Snapshot } from '../../src/core/snapshot.js';
@@ -319,14 +318,11 @@ test('only a click on the shown button jumps and transcript selection still copi
         left('release', column + 3, row),
     );
 
-    await delay(80);
-    assert.equal(first(ui), reading);
-    assert.ok(ui.text().includes(label));
-
     ui.stdin.write(
       left('press', column, row) + wheelUp + left('release', column, row),
     );
 
+    // reads are handled in order, so the wheel landing one row up means the click and drag before it did not jump
     await until('wheel only', () => first(ui) === reading - 1);
     assert.ok(ui.text().includes(label));
 
@@ -357,7 +353,8 @@ test('indications belong to their conversation and survive covered chat', async 
     const reading = first(ui);
     await openCommand(ui, '/help', '/new  New');
     update({ ...long, text: '\narrival behind help' });
-    await delay(100);
+    coordinator.publish({ usage: { context: 41 } });
+    await until('later status', () => ui.text().includes('CTX 41%'));
     assert.ok(!ui.text().includes(label));
     click(ui, [40, 20]);
     ui.stdin.write('\u001b');
@@ -442,10 +439,10 @@ test('layout and status changes do not announce messages', async () => {
 
     assert.ok(!ui.text().includes(label));
     ui.stdin.write(TAB + ENTER);
-    await delay(80);
+    await until('expanded tool', () => ui.text().includes('expanded output'));
     assert.ok(!ui.text().includes(label));
     ui.stdin.write(TAB);
-    assert.ok(ui.text().includes('second line'));
+    await until('composer', () => ui.text().includes('second line'));
   } finally {
     ui.unmount();
   }
