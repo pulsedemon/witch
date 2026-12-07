@@ -201,6 +201,18 @@ export async function idleClaude(
     return reopened;
   };
 
+  /** the reasons notices give for notes a self-started run left unsaved. */
+  const unsaved = () =>
+    coordinator.snapshot.items.flatMap(({ kind, text }) => {
+      const reason =
+        kind === 'notice' &&
+        /^Claude Code's notes from its own run wait for recovery: (.*)\.$/.exec(
+          text,
+        )?.[1];
+
+      return reason ? [reason] : [];
+    });
+
   /** the message of the commit an accepted recovery put on `main`. */
   const recovered = async () =>
     (
@@ -225,5 +237,6 @@ export async function idleClaude(
     close,
     reopen,
     recovered,
+    unsaved,
   };
 }

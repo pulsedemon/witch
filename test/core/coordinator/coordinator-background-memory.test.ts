@@ -43,6 +43,7 @@ test('a run Claude Code starts on its own commits and publishes its notes when i
   assert.match(commit, /brew\.md/);
   assert.equal(await f.dirty(), false);
   assert.equal(f.coordinator.snapshot.recovery, undefined);
+  assert.deepEqual(f.unsaved(), []);
   const next = f.coordinator.send('Next');
   await f.delivered(2, /Next/);
   const uuid = ((await f.inputs())[1] as { uuid: string }).uuid;
@@ -215,6 +216,7 @@ test("a later successful run leaves a failed run's notes for recovery", async (c
   await f.run();
   await writeFile(join(f.notes, 'brew.md'), 'written before a failure\n');
   await f.emit(failed, state('idle'));
+  await f.eventually('failed run notice', () => f.unsaved().length > 0);
   await f.run();
   await f.emit(result('Saved.'), state('idle'));
 
@@ -231,6 +233,9 @@ test("a later successful run leaves a failed run's notes for recovery", async (c
     f.coordinator.snapshot.recovery.diff,
     /written before a failure/,
   );
+
+  // the later run's dirty start is the same notes, already explained
+  assert.deepEqual(f.unsaved(), ["the run didn't finish successfully"]);
 });
 
 test('a run the user asked to stop keeps its notes for recovery', async (context) => {

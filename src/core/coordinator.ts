@@ -8,7 +8,7 @@ import { FeedbackController } from './review/feedback-controller.js';
 import { PullRequestRepair } from './repository/pr-repair.js';
 import { Compaction } from './compaction.js';
 import { Attachments, unnumbered } from './attachments.js';
-import { initialSnapshot, type Snapshot } from './snapshot.js';
+import { agentLabel, initialSnapshot, type Snapshot } from './snapshot.js';
 import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import type { AgentRegistration } from '../agents/registry.js';
@@ -28,7 +28,7 @@ import { startupMoves } from './repository/move-repair.js';
 import { launchRecord, recoverConversations } from './startup-recovery.js';
 import { editInVSCode } from './editor.js';
 import { editNote, memoryView, recoverMemory } from './memory-actions.js';
-import { NoTurnRuns } from './no-turn-runs.js';
+import { NoTurnRuns, saveHold } from './no-turn-runs.js';
 import { listFiles } from './files.js';
 import { questionReply } from './prompts.js';
 import type { WorkTreeChanges } from './repository/work-tree-changes.js';
@@ -111,10 +111,11 @@ export class Coordinator {
     save: () => {
       if (!this.files?.closed) this.persist(this.save());
     },
-    readFailed: (error, workspace) => {
+    warn: (text, workspace, save) => {
       if (this.workspace === workspace && !this.closed)
-        this.notice(errorMessage(error), { warning: true, save: false });
+        this.notice(text, { warning: true, save });
     },
+    label: (agent) => agentLabel(this.snapshot.agents, agent),
   });
   /** the native start current at the last stop, even one a peer answer took, since which process a stop reaches isn't known here; kept apart from `runs.current`, which a run starting during a save never gets. */
   private stoppedStart?: number;
@@ -1385,25 +1386,20 @@ export class Coordinator {
   private runEnded(outcome: 'completed' | 'unfinished'): void {
     const run = this.runs.ended();
 
-    if (
-      outcome !== 'completed' ||
-      this.snapshot.sourceReserved ||
-      !run ||
-      this.stoppedStart === this.nativeStarts ||
-      this.snapshot.phase !== 'idle' ||
-      this.task ||
-      this.pendingStops.size ||
-      this.closed ||
-      this.record?.activity ||
-      this.halted() ||
-      this.snapshot.requests.length ||
-      this.snapshot.automatic ||
-      this.pauses.held ||
-      this.snapshot.pendingModel ||
-      this.compaction.pending ||
-      this.runtimes.backgroundPending
-    )
-      return;
+    if (!run || this.closed) return;
+
+    const held = saveHold({
+      outcome,
+      stopped:
+        this.stoppedStart === this.nativeStarts || !!this.pendingStops.size,
+      halted: this.halted(),
+      paused: this.pauses.held,
+      compacting: this.compaction.pending,
+      switching: this.runtimes.backgroundPending,
+      snapshot: this.snapshot,
+    });
+
+    if (held) return this.runs.held(run, held);
 
     const agent = this.current().agent;
     const id = this.current().notesRun?.id ?? randomUUID();
@@ -1422,20 +1418,24 @@ export class Coordinator {
       'running',
       async () => {
         // a dirty start leaves the notes to this operation's settlement, which enters recovery
-        if (!(await run.clean)) return;
+        if (!(await run.clean)) return this.runs.dirtyStart(run);
 
         await this.files!.flush();
+        let refused: string | undefined;
 
-        await commitNotes(
-          this.workspace!,
-          this.current(),
-          agent,
-          id,
-          () =>
-            !this.cancelled &&
-            this.runtimes.acceptMemory(agent) &&
-            this.nativeStarts === starts,
-        );
+        await commitNotes(this.workspace!, this.current(), agent, id, () => {
+          refused ??= this.cancelled
+            ? 'a stop was asked as they saved'
+            : !this.runtimes.acceptMemory(agent)
+              ? 'a usage-limit switch is pending'
+              : this.nativeStarts !== starts
+                ? 'another run started as they saved'
+                : undefined;
+
+          return !refused;
+        });
+
+        if (refused) await this.runs.refused(run, refused);
       },
       'idle',
       starts,
