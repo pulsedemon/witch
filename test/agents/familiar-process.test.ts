@@ -25,6 +25,7 @@ import {
   identifyProcess,
   processArguments,
   ps,
+  psEach,
   runs,
   runsBefore,
   terminateBefore,
@@ -32,6 +33,7 @@ import {
 import { quote } from '../../src/shell.js';
 import { fixture } from '../fixtures/codex-adapter.js';
 import { orphan } from '../fixtures/familiar-orphan.js';
+import { countProbes } from '../fixtures/probes.js';
 import { scratch } from '../fixtures/scratch.js';
 import { eventually, until, within } from '../fixtures/within.js';
 
@@ -526,10 +528,10 @@ test('a process lookup slower than 5 s is still accepted within the control wind
   const lookup = Promise.withResolvers<void>();
   vi.useFakeTimers({ toFake: ['Date', 'performance'] });
 
-  vi.mocked(ps).mockImplementationOnce(async (...args) => {
+  vi.mocked(psEach).mockImplementationOnce(async (...args) => {
     await lookup.promise;
 
-    return actual.ps(...args);
+    return actual.psEach(...args);
   });
 
   const deadline = Date.now() + 5000;
@@ -556,7 +558,7 @@ async function heldLookups(
   held: { table: number; argv: number; identity: number },
 ) {
   const { wrapper: pid, child } = w.reported;
-  const rows = await actual.ps('pid=,ppid=,lstart=', [pid, child]);
+  const rows = await actual.psEach('pid=,ppid=,lstart=', [pid, child]);
   const argv = await actual.processArguments([pid]);
   vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
 
@@ -574,10 +576,10 @@ async function heldLookups(
     });
 
   // only the wrapper's lookups are held, since the fixture's disposal reads the child through the same functions
-  vi.mocked(ps).mockImplementation((format, pids, options) =>
-    pids?.includes(pid)
+  vi.mocked(psEach).mockImplementation((format, pids, options) =>
+    pids.includes(pid)
       ? after(held.table, rows, options)
-      : actual.ps(format, pids, options),
+      : actual.psEach(format, pids, options),
   );
 
   vi.mocked(processArguments).mockImplementation((pids, options) =>
@@ -594,11 +596,28 @@ async function heldLookups(
 
   // restoreAllMocks leaves an automock's implementation in place
   onTestFinished(() => {
-    vi.mocked(ps).mockImplementation(actual.ps);
+    vi.mocked(psEach).mockImplementation(actual.psEach);
     vi.mocked(processArguments).mockImplementation(actual.processArguments);
     vi.mocked(runs).mockImplementation(actual.runs);
   });
 }
+
+test('the inspection reads the wrapper and its child one pid per ps call, since a read of several waits on every process', async () => {
+  await using w = await wrapper();
+  const expected = await identifyProcess(w.reported.wrapper);
+
+  assert.deepEqual(
+    await countProbes(() => inspectFamiliarProcesses(w.reported, w.prefix)),
+    {
+      value: { wrapper: expected, child: w.child },
+      // one ps each for the wrapper and the child, and one to recheck the wrapper
+      ps: 3,
+      perl: process.platform === 'linux' ? 0 : 1,
+      git: 0,
+      sh: 0,
+    },
+  );
+});
 
 test('lookups that each answer within the control window are accepted even when together they outlast it', async ({
   onTestFinished,

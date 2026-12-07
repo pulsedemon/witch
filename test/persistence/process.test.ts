@@ -121,7 +121,8 @@ test('process identities preserve native start strings across a batch', async (t
     identifyProcesses([live.pid!, exited.pid!, process.pid, live.pid!]),
   );
 
-  assert.deepEqual(batch, { value: expected, ps: 1, perl: 0, git: 0, sh: 0 });
+  // one ps per distinct pid, since macOS reads every process for a list and that read can hang on any of them
+  assert.deepEqual(batch, { value: expected, ps: 3, perl: 0, git: 0, sh: 0 });
 
   // the batch included this process, so later reads answer it without a probe
   assert.deepEqual(await countProbes(() => identifyProcesses([process.pid])), {
