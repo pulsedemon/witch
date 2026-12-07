@@ -1,20 +1,76 @@
 import type { AgentRegistration } from '../agents/registry.js';
+import { realpath } from 'node:fs/promises';
 import { errorMessage } from '../errors.js';
 import { branchOf } from '../memory/names.js';
 import type { Memory } from '../memory/memory.js';
 import { present } from '../persistence/directories.js';
 import { LockedElsewhere } from '../persistence/store.js';
-import type { ConversationStore, StateStore } from '../persistence/store.js';
+import type {
+  ConversationStore,
+  RecordScan,
+  StateStore,
+} from '../persistence/store.js';
+import { startupMoves } from './repository/move-repair.js';
 import { createConversation } from './state.js';
 import type { Conversation } from './state.js';
+import type { StartupTiming } from './startup-timing.js';
 
-/** a new conversation in `cwd` continues on the latest conversation's agent while it is installed. */
-export async function launchRecord(
+export interface Launch {
+  continue?: boolean;
+  conversation?: string;
+  /** marks the steps up to the opened conversation, which the coordinator saves to the state root. */
+  timing?: StartupTiming;
+}
+
+/**
+ * everything a launch does before opening its conversation: move repair, choosing the conversation to open and
+ * recovering the others, sharing one scan of the conversation records.
+ */
+export async function prepareLaunch(
   store: StateStore,
+  memory: Memory,
+  agents: readonly AgentRegistration[],
+  directory: string,
+  { continue: resume, conversation, timing }: Launch,
+): Promise<{
+  moved: string | undefined;
+  target: { id: string } | { create: Conversation };
+  report: string | undefined;
+}> {
+  await memory.initialize();
+  timing?.mark('memory');
+  const cwd = await realpath(directory);
+  const read = await store.records();
+  timing?.mark('records');
+  const { notice: moved, scan } = await startupMoves(store, memory, cwd, read);
+  timing?.mark('moves');
+  let id = conversation;
+  let source: Conversation | undefined;
+
+  if (id === undefined) {
+    if (resume) id = (await store.listing(scan.records, cwd))[0]?.id;
+
+    if (id === undefined) [source] = await store.listing(scan.records);
+
+    timing?.mark('listing');
+  }
+
+  const report = await recoverConversations(store, memory, scan, id);
+  timing?.mark('recovery');
+
+  return {
+    moved,
+    target: id ? { id } : { create: launchRecord(source, agents, cwd) },
+    report,
+  };
+}
+
+/** a new conversation in `cwd` continues on `source`, the latest conversation, and its agent while it is installed. */
+function launchRecord(
+  source: Conversation | undefined,
   agents: readonly AgentRegistration[],
   cwd: string,
-): Promise<Conversation> {
-  const [source] = await store.conversations();
+): Conversation {
   const installed = agents.filter(({ executable }) => executable);
 
   const agent =
@@ -28,10 +84,15 @@ export async function launchRecord(
 export async function recoverConversations(
   store: StateStore,
   memory: Memory,
+  scan: RecordScan,
   skip: string | undefined,
 ): Promise<string | undefined> {
-  const { records, unreadable } = await store.records();
   const ahead = new Set(await memory.unpublished());
+  const scanned = new Set(scan.records.map(({ id }) => id));
+  // a conversation another Witch created after the scan can already have unpublished memory
+  const late = await store.records([...ahead].filter((id) => !scanned.has(id)));
+  const records = [...scan.records, ...late.records];
+  const unreadable = [...scan.unreadable, ...late.unreadable];
 
   const lines = unreadable.map(
     ({ file, error }) => `- ${file} can't be read: ${error}`,

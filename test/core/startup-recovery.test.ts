@@ -28,7 +28,14 @@ test('the launch sweep says when it cannot look at a directory and still reports
   const hidden = await unfinished(blocked);
   const seen = await unfinished(context.project);
   unreadable(t, blocked);
-  const report = (await recoverConversations(store, memory, undefined)) ?? '';
+
+  const report =
+    (await recoverConversations(
+      store,
+      memory,
+      await store.records(),
+      undefined,
+    )) ?? '';
 
   assert.match(
     report,
@@ -69,7 +76,12 @@ test('a terminated branch lookup preserves the pending activity during startup',
   };
 
   assert.match(
-    (await recoverConversations(f.store, f.memory, undefined))!,
+    (await recoverConversations(
+      f.store,
+      f.memory,
+      await f.store.records(),
+      undefined,
+    ))!,
     /Git terminated by SIGTERM/,
   );
 
@@ -99,7 +111,12 @@ test('startup reports dirty notes with an empty refusal tree and accept attribut
   assert.deepEqual(await f.memory.unpublished(), []);
 
   assert.match(
-    (await recoverConversations(f.store, f.memory, undefined)) ?? '',
+    (await recoverConversations(
+      f.store,
+      f.memory,
+      await f.store.records(),
+      undefined,
+    )) ?? '',
     /unfinished memory changes/,
   );
 
@@ -144,7 +161,12 @@ test('startup retains pending edits and aligns the checkout after refusal public
   await writeFile(pending, 'pending');
 
   assert.match(
-    (await recoverConversations(f.store, f.memory, undefined))!,
+    (await recoverConversations(
+      f.store,
+      f.memory,
+      await f.store.records(),
+      undefined,
+    ))!,
     /unfinished memory changes/,
   );
 
@@ -152,7 +174,12 @@ test('startup retains pending edits and aligns the checkout after refusal public
   await rm(pending);
 
   assert.equal(
-    await recoverConversations(f.store, f.memory, undefined),
+    await recoverConversations(
+      f.store,
+      f.memory,
+      await f.store.records(),
+      undefined,
+    ),
     undefined,
   );
 
@@ -171,4 +198,21 @@ test('startup retains pending edits and aligns the checkout after refusal public
   );
 
   assert.equal(await f.memory.read('main', 'global/refused.md'), 'refused');
+});
+
+test('an unpublished branch whose state was written after the scan is not reported as stateless, and one without state is', async () => {
+  const f = await fixture();
+  await f.coordinator.close();
+  const scan = await f.store.records();
+  const late = await stranded(f, { 'global/late.md': 'late' });
+  await late.files.close();
+  const orphan = await stranded(f, { 'global/orphan.md': 'orphan' });
+  await orphan.files.close();
+  await rm(join(orphan.files.directory, 'state.json'));
+
+  const report =
+    (await recoverConversations(f.store, f.memory, scan, undefined)) ?? '';
+
+  assert.doesNotMatch(report, new RegExp(`${late.id} has unpublished memory`));
+  assert.match(report, new RegExp(`${orphan.id} has unpublished memory`));
 });

@@ -1188,7 +1188,12 @@ test('a later native writer leaves mixed refusal notes manual after reopening', 
     await coordinator.close();
 
     assert.match(
-      (await recoverConversations(store, memory, undefined))!,
+      (await recoverConversations(
+        store,
+        memory,
+        await store.records(),
+        undefined,
+      ))!,
       /unfinished memory changes/,
     );
 

@@ -25,6 +25,7 @@ import type {
   DisplayUpdate,
 } from '../core/state.js';
 import type { AnswerTokens } from '../agents/types.js';
+import type { StartupStep } from '../core/startup-timing.js';
 import { mapper, newestMoveTime, readLedger } from './directories.js';
 import { within } from '../paths.js';
 import { gone, replaceFile, unlessGone, writeJson } from './json.js';
@@ -174,6 +175,11 @@ interface UnreadableRecord {
   error: string;
 }
 
+export interface RecordScan {
+  records: ConversationRecord[];
+  unreadable: UnreadableRecord[];
+}
+
 export class StateStore {
   private adding: Promise<void> = Promise.resolve();
 
@@ -185,10 +191,7 @@ export class StateStore {
     return new StateStore(root);
   }
 
-  async records(ids?: readonly string[]): Promise<{
-    records: ConversationRecord[];
-    unreadable: UnreadableRecord[];
-  }> {
+  async records(ids?: readonly string[]): Promise<RecordScan> {
     const records: ConversationRecord[] = [];
     const unreadable: UnreadableRecord[] = [];
 
@@ -209,9 +212,17 @@ export class StateStore {
 
   /** conversations that have history or a saved draft or queue, newest first: this directory's, or every directory's without one. */
   async conversations(cwd?: string): Promise<ListedConversation[]> {
+    return this.listing((await this.records()).records, cwd);
+  }
+
+  /** `records` as `conversations` lists them. */
+  async listing(
+    records: readonly ConversationRecord[],
+    cwd?: string,
+  ): Promise<ListedConversation[]> {
     const listed: ListedConversation[] = [];
 
-    for (const record of (await this.records()).records) {
+    for (const record of records) {
       if (cwd !== undefined && record.cwd !== cwd) continue;
 
       const directory = this.directory(record.id);
@@ -321,18 +332,29 @@ export class StateStore {
     answer: { at: string; conversation: string; runtime: string },
     tokens: readonly AnswerTokens[],
   ): Promise<void> {
+    await this.append(
+      'peer-answer-usage.jsonl',
+      tokens.map((model) => ({ ...answer, ...model })),
+    );
+  }
+
+  /** appends how long each step of this launch's startup took, up to opening `conversation`, to find a slow one. */
+  async addStartupTiming(
+    conversation: string,
+    steps: readonly StartupStep[],
+  ): Promise<void> {
+    await this.append('startup-timing.jsonl', [
+      { at: new Date().toISOString(), pid: process.pid, conversation, steps },
+    ]);
+  }
+
+  private async append(name: string, entries: readonly object[]) {
     // each line starts with a newline, so a line a crash cut short can't swallow the next one
     const lines = Buffer.from(
-      tokens
-        .map((model) => `\n${JSON.stringify({ ...answer, ...model })}`)
-        .join(''),
+      entries.map((entry) => `\n${JSON.stringify(entry)}`).join(''),
     );
 
-    const file = await open(
-      join(this.root, 'peer-answer-usage.jsonl'),
-      'a',
-      0o600,
-    );
+    const file = await open(join(this.root, name), 'a', 0o600);
 
     try {
       // one write call, which other instances' appends never split; a short one is a failure, not a retry
