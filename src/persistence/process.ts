@@ -212,7 +212,8 @@ async function kernelTable(
     });
   }
 
-  return rows;
+  // the kernel lists newest first; ps lists by pid, which jobs relies on to break same-second ties
+  return rows.sort((a, b) => a.pid - b.pid);
 }
 
 /** every process, from the kernel on macOS and from `ps` on Linux. */
