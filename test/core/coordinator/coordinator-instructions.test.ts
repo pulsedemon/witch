@@ -685,7 +685,7 @@ test('the fixed instructions audit follow-ups before any handoff or release, not
 
     assert.match(
       audit,
-      /Fix each other valid suggestion the work leaves unfixed in the current change when it is small and verifiable, needs no product decision, the task authorizes the edit and the user hasn't stopped, released or transferred the work; otherwise file it as a follow-up, or name it in your reply with the reason it is neither/,
+      /Fix each other valid suggestion the work leaves unfixed in the current change while it is open, when the rule above on leaving the codebase better would have you fix it and the user hasn't stopped, released or transferred the work; otherwise file it as a follow-up, or name it in your reply with the reason it is neither/,
     );
 
     assert.match(
