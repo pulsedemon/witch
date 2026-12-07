@@ -3,6 +3,7 @@ import type {
   ExhaustedLimit,
   TurnResult,
 } from '../agents/types.js';
+import { errorMessage, Refusal } from '../errors.js';
 import type { Memory } from '../memory/memory.js';
 import type { SessionCoordination } from './coordination/coordination.js';
 import { taskActivity } from './coordination/coordination-state.js';
@@ -11,6 +12,7 @@ import {
   type WorkerContinuation,
   type PreparedSummary,
 } from './handoff.js';
+import { ChoiceRecord } from './runtime/choice-record.js';
 import {
   modelEffort,
   modelName,
@@ -46,6 +48,9 @@ export interface SwitchHost {
   cancelled(): boolean;
 
   closed(): boolean;
+
+  /** the conversation is in error or its last turn failed. */
+  halted(): boolean;
 
   session(): AgentSession | undefined;
 
@@ -115,7 +120,10 @@ export class RuntimeSwitch {
     conversation: ConversationRecord;
     selection: ModelSelection;
     prepared: PreparedSummary;
+    record?: ChoiceRecord;
   };
+  /** each manual choice in flight, by the selection its route passes along. */
+  private readonly choices = new Map<ModelSelection, ChoiceRecord>();
   private pending?: PendingSwitch;
   private continuation?: TurnResult;
   private stopping?: PromiseWithResolvers<void>;
@@ -128,8 +136,61 @@ export class RuntimeSwitch {
     this.hopped = false;
   }
 
+  /** saves a manual choice's acceptance and one outcome around `route`; the retry after memory recovery continues the held choice. */
+  async choose(
+    selection: ModelSelection,
+    route: () => Promise<void>,
+  ): Promise<void> {
+    const host = this.host;
+    const conversation = host.conversation();
+    const sameRuntime = selection.agent === conversation.agent;
+    const effort = selection.effort ? ` ${selection.effort}` : '';
+
+    const record =
+      (this.manualRecovery?.selection === selection &&
+        this.manualRecovery.record) ||
+      new ChoiceRecord(
+        `${agentLabel(host.snapshot().agents, selection.agent)} · ${modelName(host.snapshot(), selection.agent, selection.id)}${effort}`,
+        (text) => {
+          if (host.closed() || host.conversation() !== conversation)
+            return false;
+
+          host.notice(text);
+
+          return true;
+        },
+      );
+
+    this.choices.set(selection, record);
+
+    try {
+      await route();
+    } catch (error) {
+      if (!this.holds(record))
+        record.canceled(
+          host.cancelled() ? 'stopped before it applied' : errorMessage(error),
+        );
+
+      // a row the conversation change dropped leaves the transient notice to report it
+      if (error instanceof Refusal && record.outcomeSaved)
+        error.reported = true;
+
+      throw error;
+    } finally {
+      this.choices.delete(selection);
+    }
+
+    if (sameRuntime) record.applied();
+    else if (!this.holds(record)) record.canceled('stopped before it applied');
+  }
+
+  private holds(record: ChoiceRecord): boolean {
+    return this.manualRecovery?.record === record;
+  }
+
   /** ends the forced usage refresh at once; the probe finishes under its own timeout. */
   stop(): void {
+    this.manualRecovery?.record?.canceled('stopped before it applied');
     this.manualRecovery = undefined;
     this.stopping?.resolve();
     this.clearPending();
@@ -308,22 +369,38 @@ export class RuntimeSwitch {
     unchanged: () => boolean,
   ): Promise<boolean> {
     const host = this.host;
+    const record = pending && this.choices.get(pending);
 
-    if (!task && !stops.size && (host.snapshot().phase !== 'idle' || ready()))
+    if (!task && !stops.size && (host.snapshot().phase !== 'idle' || ready())) {
+      record?.accept();
+
       return true;
+    }
 
     const settling = [task, draining, ...stops];
     const current = () => unchanged() && !host.closed();
+    record?.accept('waits');
 
     if (pending) host.publish({ pendingModel: pending });
 
     try {
       const settled = await Promise.allSettled(settling);
 
-      if (settled.some(({ status }) => status === 'rejected')) return false;
+      if (settled.some(({ status }) => status === 'rejected')) {
+        record?.canceled('the work it waited for failed');
+
+        return false;
+      }
 
       if (current() && !ready())
         await waitWhile(host.subscribe, () => current() && !ready());
+
+      if (!current() && !host.closed())
+        record?.canceled(
+          host.halted()
+            ? 'the work it waited for failed'
+            : 'the work it waited for stopped',
+        );
 
       return current();
     } finally {
@@ -359,6 +436,7 @@ export class RuntimeSwitch {
     },
   ): Promise<void> {
     const host = this.host;
+    this.choices.get(selection)?.accept('interrupts');
 
     const continuation: WorkerContinuation = {
       resume: hold.resume,
@@ -415,12 +493,16 @@ export class RuntimeSwitch {
     workers?: WorkerContinuation,
   ): Promise<void> {
     const manual = this.manualRecovery;
+    const record = this.choices.get(selection);
 
     const prepared =
       manual?.conversation === this.host.conversation() &&
       manual.selection === selection
         ? manual.prepared
         : undefined;
+
+    if (manual?.selection !== selection)
+      manual?.record?.canceled('replaced by another switch');
 
     this.manualRecovery = undefined;
 
@@ -449,6 +531,7 @@ export class RuntimeSwitch {
                 conversation: host.conversation(),
                 selection: choice,
                 prepared,
+                record,
               };
           }),
         send: async (prompt, kind, images) => {
@@ -494,6 +577,7 @@ export class RuntimeSwitch {
         activated: () => {
           if (workers) this.selectedReviewChoice(selection);
 
+          record?.applied();
           host.failed(false);
 
           // the destination never asked the source's questions; a failed switch keeps them
@@ -542,7 +626,13 @@ export class RuntimeSwitch {
         if (request?.recovering && this.pending === request)
           this.clearPending();
 
-        if (this.manualRecovery === manual) this.manualRecovery = undefined;
+        if (manual && this.manualRecovery === manual) {
+          manual.record?.canceled(
+            `memory recovery failed: ${errorMessage(error)}`,
+          );
+
+          this.manualRecovery = undefined;
+        }
 
         this.host.changed();
       }
@@ -567,7 +657,13 @@ export class RuntimeSwitch {
       try {
         await this.host.resumeSelection(manual.selection);
       } finally {
-        if (this.manualRecovery === manual) this.manualRecovery = undefined;
+        if (this.manualRecovery === manual) {
+          manual.record?.canceled(
+            'the retry after memory recovery did not run',
+          );
+
+          this.manualRecovery = undefined;
+        }
 
         this.host.changed();
       }

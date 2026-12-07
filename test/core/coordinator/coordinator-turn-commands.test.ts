@@ -6,6 +6,7 @@ import { TurnGate } from '../../fixtures/agent.js';
 import {
   notices,
   readRecord,
+  savedModelNotices,
   turns,
   unitFixture,
 } from '../../fixtures/coordinator.js';
@@ -242,7 +243,7 @@ test('a native alias has a call on initial and steered input while a text alias 
 });
 
 test('a turn that takes model changes applies a same-runtime choice before its reply', async () => {
-  const { coordinator, a } = await unitFixture();
+  const { coordinator, a, store } = await unitFixture();
   const gate = new TurnGate();
 
   try {
@@ -257,6 +258,14 @@ test('a turn that takes model changes applies a same-runtime choice before its r
     assert.equal(coordinator.snapshot.conversation!.sessions.a!.model, 'a-big');
     gate.open();
     await within(sending, 2000, 'the turn');
+    const { id } = coordinator.snapshot.conversation!;
+    await coordinator.close();
+
+    // it never waits, so its acceptance is saved with its outcome
+    assert.deepEqual(await savedModelNotices(store, id), [
+      'Model choice: a · a-big high',
+      'Model applied: a · a-big high',
+    ]);
   } finally {
     gate.open();
     await coordinator.close();

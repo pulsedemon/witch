@@ -73,6 +73,27 @@ export async function readRecord(
   ) as ConversationRecord;
 }
 
+/** the model-choice notices a conversation saved; its coordinator must be closed so the history is flushed. */
+export async function savedModelNotices(
+  store: StateStore,
+  id: string,
+): Promise<string[]> {
+  const history = await readFile(
+    join(store.root, 'conversations', id, 'history.jsonl'),
+    'utf8',
+  );
+
+  return history
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as { kind: string; text: string })
+    .filter(
+      ({ kind, text }) =>
+        kind === 'notice' && /^Model (choice|applied)/.test(text),
+    )
+    .map(({ text }) => text);
+}
+
 export async function fixture(
   editFile?: ConstructorParameters<typeof Coordinator>[4],
   /** runs before the launch connects. */

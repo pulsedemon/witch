@@ -13,13 +13,14 @@ import { holdConnect, TurnGate } from '../../fixtures/agent.js';
 import {
   readRecord,
   fixture,
+  savedModelNotices,
   unitFixture,
 } from '../../fixtures/coordinator.js';
 import { record } from '../../fixtures/store.js';
 import { until, within } from '../../fixtures/within.js';
 
 test('handoff returns to the original native session with updated context, and a switch to the current or an uninstalled agent sends nothing', async () => {
-  const { coordinator, a, b } = await unitFixture();
+  const { coordinator, a, b, store } = await unitFixture();
 
   try {
     await coordinator.send(' Start the migration\n');
@@ -50,6 +51,18 @@ test('handoff returns to the original native session with updated context, and a
     );
 
     assert.equal(a.inputs.length, sent);
+    const { id } = coordinator.snapshot.conversation!;
+    await coordinator.close();
+
+    // the uninstalled choice was never accepted
+    assert.deepEqual(await savedModelNotices(store, id), [
+      'Model choice: b · b-model',
+      'Model applied: b · b-model',
+      'Model choice: a · a-model',
+      'Model applied: a · a-model',
+      'Model choice: a · a-model',
+      'Model applied: a · a-model',
+    ]);
   } finally {
     await coordinator.close();
   }
@@ -1027,6 +1040,13 @@ test('a handoff cancelled during the continuation stays with the destination', a
     });
 
     await within(gate.entered, 2000, 'the continuation');
+
+    assert.ok(
+      coordinator.snapshot.items.some(
+        ({ text }) => text === 'Model applied: b · b-big high',
+      ),
+    );
+
     await coordinator.interrupt();
     await within(switching, 2000, 'the handoff');
     const conversation = coordinator.snapshot.conversation!;
@@ -1034,6 +1054,12 @@ test('a handoff cancelled during the continuation stays with the destination', a
     assert.equal(conversation.handoff?.activated, true);
     assert.equal(conversation.sessions.b!.requestedModel, 'b-big');
     assert.equal(conversation.sessions.b!.effort, 'high');
+    await coordinator.close();
+
+    assert.deepEqual(await savedModelNotices(context.store, conversation.id), [
+      'Model choice: b · b-big high',
+      'Model applied: b · b-big high',
+    ]);
   } finally {
     gate.open();
     await coordinator.close();

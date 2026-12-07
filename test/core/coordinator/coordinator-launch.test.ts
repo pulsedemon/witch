@@ -28,6 +28,7 @@ import {
   activity,
   readRecord,
   fixture,
+  savedModelNotices,
   unitFixture,
   stranded,
 } from '../../fixtures/coordinator.js';
@@ -957,7 +958,7 @@ test('a failed first connect keeps the remembered model, and a model chosen next
 });
 
 test('a model the agent rejects while disconnected keeps the stored one, so the next turn connects with it', async () => {
-  const { coordinator, a, root } = await unitFixture();
+  const { coordinator, a, root, store } = await unitFixture();
 
   try {
     await coordinator.selectModel({ agent: 'a', id: 'a-big' });
@@ -976,6 +977,14 @@ test('a model the agent rejects while disconnected keeps the stored one, so the 
     await coordinator.send('Continue');
     assert.equal(a.sessions.length, opened + 1);
     assert.equal(a.sessions.at(-1)!.options.model, 'a-big');
+    await coordinator.close();
+
+    assert.deepEqual(await savedModelNotices(store, id), [
+      'Model choice: a · a-big',
+      'Model applied: a · a-big',
+      'Model choice: a · a-typo',
+      'Model choice canceled: Unknown model',
+    ]);
   } finally {
     await coordinator.close();
   }

@@ -21,3 +21,13 @@ export function failureOf(work: Promise<unknown>): Promise<string | undefined> {
 export function aborted(error: unknown): boolean {
   return error instanceof Error && error.name === 'AbortError';
 }
+
+/** another operation holds the phase, so nothing ran and nothing failed. */
+export class Refusal extends Error {
+  constructor(
+    message: string,
+    public reported = false,
+  ) {
+    super(message);
+  }
+}
