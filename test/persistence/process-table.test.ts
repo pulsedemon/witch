@@ -13,7 +13,7 @@ import {
   processTable,
 } from '../../src/persistence/process.js';
 import type { ProcessRow } from '../../src/persistence/process.js';
-import { holdPs } from '../fixtures/processes.js';
+import { holdPs, pauseProbe } from '../fixtures/processes.js';
 import { scratch } from '../fixtures/scratch.js';
 import { within } from '../fixtures/within.js';
 
@@ -155,22 +155,23 @@ test('a start reads as ps lstart in UTC, its day padded with a space', () => {
 test.runIf(darwin)(
   'a kernel read that outlasts its timeout is killed',
   async () => {
-    // perl takes far longer than 1 ms to start
-    await assert.rejects(processTable({ timeout: 1 }), {
-      killed: true,
-      signal: 'SIGKILL',
-    });
+    const killed = async (read: (timeout: number) => Promise<unknown>) => {
+      const paused = pauseProbe((child) => child.spawnfile === '/usr/bin/perl');
 
-    await assert.rejects(processCommands(undefined, { timeout: 1 }), {
-      killed: true,
-      signal: 'SIGKILL',
-    });
+      try {
+        await assert.rejects(read(100), { killed: true, signal: 'SIGKILL' });
+      } finally {
+        await paused.close();
+      }
+    };
+
+    await killed((timeout) => processTable({ timeout }));
+    await killed((timeout) => processCommands(undefined, { timeout }));
 
     // two pids, so the read goes to the kernel rather than ps -p
-    await assert.rejects(identifyProcesses([1, process.ppid], { timeout: 1 }), {
-      killed: true,
-      signal: 'SIGKILL',
-    });
+    await killed((timeout) =>
+      identifyProcesses([1, process.ppid], { timeout }),
+    );
   },
 );
 
