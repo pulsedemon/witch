@@ -91,7 +91,7 @@ test.runIf(process.platform === 'darwin')(
   },
 );
 
-test("a job's cpu is the %cpu ps reports for its process", async (t) => {
+test("a job's cpu is the %cpu ps reports for its process, read for tracked pids only", async (t) => {
   const sleepers = Array.from({ length: 2 }, () =>
     spawn('/bin/sleep', ['30'], { detached: true, stdio: 'ignore' }),
   );
@@ -108,11 +108,17 @@ test("a job's cpu is the %cpu ps reports for its process", async (t) => {
     [second!, '  3.0'],
   ]);
 
+  const read: number[] = [];
+
   const ps = vi
     .spyOn(processes, 'ps')
-    .mockImplementation(async (format, pids) =>
-      format === '%cpu=' ? [cpu.get(pids![0]!)!] : [],
-    );
+    .mockImplementation(async (format, pids) => {
+      if (format !== '%cpu=') return [];
+
+      read.push(pids![0]!);
+
+      return [cpu.get(pids![0]!)!];
+    });
 
   t.onTestFinished(() => ps.mockRestore());
   const jobs = new JobWatch({ interval: 60_000 });
@@ -128,5 +134,11 @@ test("a job's cpu is the %cpu ps reports for its process", async (t) => {
       { group: first!, cpu: 12.5 },
       { group: second!, cpu: 3 },
     ].sort((a, b) => a.group - b.group),
+  );
+
+  // the table holds every process; only the tracked ones are read
+  assert.deepEqual(
+    read.toSorted((a, b) => a - b),
+    [first!, second!].toSorted((a, b) => a - b),
   );
 });

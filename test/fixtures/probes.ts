@@ -14,7 +14,7 @@ export function isProcessProbe(child: ChildProcess): boolean {
   return child.spawnfile === '/bin/ps' || isKernelProcessRead(child);
 }
 
-/** a lock probe, which is every perl that doesn't read the process table. */
+/** a lock or arguments probe, which is every perl that doesn't read the process table. */
 export function isLockProbe(child: ChildProcess): boolean {
   return child.spawnfile === '/usr/bin/perl' && !isKernelProcessRead(child);
 }
