@@ -660,7 +660,7 @@ test('the fixed instructions audit follow-ups before any handoff or release, not
 
     assert.match(
       audit,
-      /Before the final handoff of a task that has a pull request, review findings or recorded deferred work, and before releasing its claim, complete a follow-up audit without waiting for another user prompt/,
+      /Before the final handoff of a task that has a pull request, review findings or recorded deferred work, and before releasing its claim, complete a follow-up audit without waiting for another user prompt; a release turn Witch starts after a merge or closure needs none/,
     );
 
     assert.match(
