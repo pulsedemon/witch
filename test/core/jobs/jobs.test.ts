@@ -846,7 +846,7 @@ test('stop reports SIGTERM then SIGKILL and rejects while reads still show the j
   }
 });
 
-test("a ! command's group handed to track is a job from the first read, though its shell has already exited, and stops", async () => {
+test("a ! command's group handed to track is a job from the first read, though its shell has already exited, and stops", async (t) => {
   const jobs = new JobWatch({ interval: 60_000 });
 
   try {
@@ -857,7 +857,10 @@ test("a ! command's group handed to track is a job from the first read, though i
       onSpawn: (pid) => jobs.track(pid),
     });
 
-    const list = await jobs.list();
+    // just after the shell exits, its `&` child can still be the forked zsh
+    const list = await listed(t.signal, jobs, (found) =>
+      found.some(({ command }) => command === 'sleep 60.271'),
+    );
 
     assert.deepEqual(
       list.map(({ command }) => command),
