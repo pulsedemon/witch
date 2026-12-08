@@ -135,9 +135,10 @@ test('mechanical checks skip a Unix socket citation', async () => {
     [
       '--input-type=module',
       '-e',
-      "import { createServer } from 'node:net'; createServer().listen('n.sock', () => console.log('ready'));",
+      // stdin ends with the worker, whose inherited stderr would otherwise keep Vitest waiting
+      "import { createServer } from 'node:net'; process.stdin.resume().once('end', () => process.exit()); createServer().listen('n.sock', () => console.log('ready'));",
     ],
-    { cwd: root, stdio: ['ignore', 'pipe', 'inherit'] },
+    { cwd: root, stdio: ['pipe', 'pipe', 'inherit'] },
   );
 
   const closed = once(child, 'close');
