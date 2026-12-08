@@ -12,7 +12,7 @@ const featureDeadline = {
   message: 'Codex did not list its features.',
 };
 
-/** `undefined` when the read failed, so the next choice reads again. */
+/** `undefined` when the read failed, so the next turn reads again. */
 async function readStepSwitching(
   rpc: JsonRpc,
   threadId: string,
@@ -56,7 +56,7 @@ export class CodexModelSettings {
     private readonly threadId: () => string,
   ) {}
 
-  /** the feature's value from the last successful `readStepSwitching`; until one succeeds, choices wait for the turn. */
+  /** the feature's value from the last successful `readStepSwitching`, which each turn start retries until one succeeds; until then, choices wait for the turn. */
   get stepSwitching(): boolean {
     return this.switching;
   }

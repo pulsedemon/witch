@@ -272,53 +272,54 @@ test('a turn that takes model changes applies a same-runtime choice before its r
   }
 });
 
-test('a choice during a turn is decided after the session reads, applies only without a reload, and refuses a second choice meanwhile', async () => {
+test('during a turn that takes model changes, a choice that needs a reload waits for the turn', async () => {
   const { coordinator, a } = await unitFixture();
   const gate = new TurnGate();
-  const read = Promise.withResolvers<void>();
-  let reads = 0;
 
   try {
     a.gate = gate;
     a.takesModel = true;
     a.reloads.add('a-big');
-
-    a.prepareModelChange = () => {
-      reads++;
-
-      return read.promise;
-    };
-
     const sending = coordinator.send('Start');
     await within(gate.entered, 2000, 'the gated turn');
     const before = a.selections.length;
-    const applying = coordinator.selectModel({ agent: 'a', id: 'a-model' });
-    assert.equal(reads, 1);
-
-    await assert.rejects(
-      coordinator.selectModel({ agent: 'a', id: 'a-big', effort: 'high' }),
-      /Stop the current operation first/,
-    );
-
-    assert.equal(a.selections.length, before);
-    read.resolve();
-    await within(applying, 2000, 'the choice');
-    assert.equal(coordinator.snapshot.phase, 'running');
-    assert.deepEqual(a.selections.at(-1), ['a-model', null]);
     const selection = { agent: 'a', id: 'a-big', effort: 'high' };
     const waiting = coordinator.selectModel(selection);
-
-    await until(
-      'the pending choice',
-      () => !!coordinator.snapshot.pendingModel,
-    );
-
     assert.deepEqual(coordinator.snapshot.pendingModel, selection);
-    assert.equal(a.selections.length, before + 1);
+    assert.equal(a.selections.length, before);
     gate.open();
     await within(sending, 2000, 'the turn');
     await within(waiting, 2000, 'the waiting choice');
     assert.deepEqual(a.selections.at(-1), ['a-big', 'high']);
+  } finally {
+    gate.open();
+    await coordinator.close();
+  }
+});
+
+test('a choice made before the turn can take it is pending at once, and a stop cancels it', async () => {
+  const { coordinator, a } = await unitFixture();
+  const gate = new TurnGate();
+
+  try {
+    a.gate = gate;
+    const sending = coordinator.send('Start');
+    await within(gate.entered, 2000, 'the gated turn');
+    const before = a.selections.length;
+    const selection = { agent: 'a', id: 'a-model', effort: 'high' };
+
+    const canceled = assert.rejects(coordinator.selectModel(selection), {
+      message: 'Model change canceled',
+    });
+
+    assert.deepEqual(coordinator.snapshot.pendingModel, selection);
+    // the session learning it can take choices, as Codex does when its feature read lands, doesn't revive this one
+    a.takesModel = true;
+    await coordinator.interrupt();
+    await within(canceled, 2000, 'the canceled choice');
+    await within(sending, 2000, 'the turn');
+    assert.equal(a.selections.length, before);
+    assert.equal(coordinator.snapshot.pendingModel, undefined);
   } finally {
     gate.open();
     await coordinator.close();

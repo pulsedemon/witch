@@ -130,8 +130,6 @@ export class FixtureAgent implements AgentAdapter {
   takesModel = false;
   /** models a turn can't take, as Codex can't reload its compaction window mid-turn. */
   readonly reloads = new Set<string>();
-  /** the session's read before a choice during a turn is decided, as Codex reads its step switching feature. */
-  prepareModelChange?: () => Promise<void>;
   /** what each session's `skills()` returns. */
   skills: Skill[] = [];
   failSkills = false;
@@ -272,8 +270,6 @@ export class FixtureAgent implements AgentAdapter {
     const takesModel = () =>
       !closed && !!turn && !shell && (this.takesModel || replied());
 
-    const prepare = () => this.prepareModelChange;
-
     const session: AgentSession = {
       get info() {
         return info;
@@ -289,9 +285,6 @@ export class FixtureAgent implements AgentAdapter {
       },
       get takesModel() {
         return takesModel();
-      },
-      get prepareModelChange() {
-        return prepare();
       },
       backgroundActive: false,
       canSelectModel: (model) =>
