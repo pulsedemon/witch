@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { chmod, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import { promisify } from 'node:util';
 import { runShell } from '../../../src/agents/claude/user-shell.js';
 import { JobWatch, jobRows } from '../../../src/core/jobs/jobs.js';
@@ -615,6 +615,7 @@ test("a job sums parsed CPU and keeps its earliest start and oldest non-leader's
 });
 
 test('a failed background read keeps the jobs it had', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   let rows: Row[] | undefined = commandRows(5004242, '5004242 a');
   let failures = 0;
 
@@ -633,8 +634,12 @@ test('a failed background read keeps the jobs it had', async () => {
   try {
     const before = await jobs.list();
     rows = undefined;
+
     // the timer reads again after a failed read
-    await until('a second failed read', () => failures > 1);
+    for (const tick of [1, 2]) {
+      await vi.advanceTimersByTimeAsync(20);
+      assert.equal(failures, tick);
+    }
 
     // the agent exited, leaving its command to launchd
     rows = [
@@ -884,6 +889,68 @@ test('a group handed to track while a read runs is a job at the next read and af
     assert.deepEqual(
       (await jobs.list()).map(({ group }) => group),
       [5100000, 5100002],
+    );
+  } finally {
+    jobs.close();
+  }
+});
+
+/** a `!` command's shell, which a read reaches only through a group handed to `track`. */
+const handedShell: Row = {
+  pid: 5100100,
+  ppid: process.pid,
+  pgid: 5100100,
+  name: 'sh',
+  leadsSession: true,
+  identity: '5100100 a',
+};
+
+test('a listing called during a read that began before a group was handed reads again and includes it', async () => {
+  const earlierTable = Promise.withResolvers<Row[]>();
+  const tables = [earlierTable.promise, Promise.resolve([handedShell])];
+
+  const jobs = new JobWatch({
+    interval: 60_000,
+    processes: () => tables.shift()!,
+    describe: leaders,
+  });
+
+  try {
+    const earlier = jobs.list();
+    jobs.track(handedShell.pgid);
+    const listing = jobs.list();
+    earlierTable.resolve([handedShell]);
+    assert.deepEqual(await earlier, []);
+
+    assert.deepEqual(
+      (await listing).map(({ group }) => group),
+      [handedShell.pgid],
+    );
+  } finally {
+    jobs.close();
+  }
+});
+
+test("a listing that waits out another caller's failed read lists from its own", async () => {
+  const failingTable = Promise.withResolvers<Row[]>();
+  const tables = [failingTable.promise, Promise.resolve([handedShell])];
+
+  const jobs = new JobWatch({
+    interval: 60_000,
+    processes: () => tables.shift()!,
+    describe: leaders,
+  });
+
+  try {
+    jobs.track(handedShell.pgid);
+    const earlier = jobs.list();
+    const listing = jobs.list();
+    failingTable.reject(new Error('earlier read failed'));
+    await assert.rejects(earlier, /earlier read failed/);
+
+    assert.deepEqual(
+      (await listing).map(({ group }) => group),
+      [handedShell.pgid],
     );
   } finally {
     jobs.close();
