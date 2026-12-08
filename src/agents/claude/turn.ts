@@ -249,6 +249,8 @@ export function unreadInput(
     (uuid) => turn.commandRecords.get(uuid)?.records ?? [],
   );
 
+  if (queued.includes(reportInput(turn)!)) reportsUnread(turn);
+
   return {
     unread: queued.flatMap((uuid) => turn.inputs.get(uuid)?.prompt ?? []),
     ...(queued.includes(turn.initialInput!) ? { inputUnread: true } : {}),
@@ -266,6 +268,9 @@ export function unwrittenInput(
   const inputUnsent =
     turn.initialInput !== undefined &&
     turn.commandRecords.get(turn.initialInput)?.writeAttempted === false;
+
+  if (turn.commandRecords.get(reportInput(turn)!)?.writeAttempted === false)
+    reportsUnread(turn);
 
   // input goes in order, so what was steered behind unwritten input is unwritten too
   const unread = inputUnsent
@@ -339,6 +344,12 @@ export function correlateResult(
 /** familiar reports ride on the context message when a typed send has one. */
 function reportInput(turn: Turn): string | undefined {
   return turn.context ?? turn.initialInput;
+}
+
+/** reports whose receipt is unconfirmed are unread when the message carrying them was unsent or still queued. */
+function reportsUnread(turn: Turn): void {
+  if (turn.initialReportDelivery === 'unconfirmed')
+    turn.initialReportDelivery = 'unread';
 }
 
 export function recordResult(
@@ -456,12 +467,7 @@ export function resolveTurn(
     ...(turn.interrupted && { status: 'interrupted' }),
     ...(result.exhausted &&
       (turn.mixedMemory || !sessionLifecycle) && { mixedMemory: true }),
-    ...(delivery && {
-      familiarReportDelivery:
-        delivery === 'unconfirmed' && (result.inputUnsent || result.inputUnread)
-          ? 'unread'
-          : delivery,
-    }),
+    ...(delivery && { familiarReportDelivery: delivery }),
   });
 }
 
