@@ -14,7 +14,7 @@ import { scratch } from '../fixtures/scratch.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { cliDeadlineHook, shortStopWindow } from '../fixtures/cli-deadline.js';
 import { readRecord } from '../fixtures/coordinator.js';
-import { eventually, exists, until, within } from '../fixtures/within.js';
+import { eventually, exists, within } from '../fixtures/within.js';
 import { promisify, stripVTControlCharacters } from 'node:util';
 import { StateStore } from '../../src/persistence/store.js';
 import { identifyProcess, sameProcess } from '../../src/persistence/process.js';
@@ -145,12 +145,8 @@ async function check(
       return check();
     };
 
-    // the replacement's startup can stall past any poll budget under load, so only the test timeout bounds it
-    return (
-      action === 'restart'
-        ? eventually(signal, what, running)
-        : until(what, running, 600)
-    ).catch((cause: unknown) => {
+    // startup can stall past any poll budget under load, so only the test timeout bounds a wait; the elapsed check bounds the stop
+    return eventually(signal, what, running).catch((cause: unknown) => {
       throw new Error(
         `${what}: ${stripVTControlCharacters(output).slice(-8000)}\n${stderr}`,
         { cause },
