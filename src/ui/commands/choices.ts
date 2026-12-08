@@ -10,12 +10,17 @@ export type Picker = (
   title: string,
   choices: readonly Choice[],
   choose: (id: string) => void | boolean | Promise<void | boolean>,
-  /** `current` names the choice in effect, which the picker starts on and marks. */
-  options?: { custom?: boolean; current?: string; coversRequest?: boolean },
+  /** `current` names the choice in effect, which the picker starts on and marks. `coversChoice` keeps a covered request hidden until the chosen command opens its view or uncovers it. */
+  options?: {
+    custom?: boolean;
+    current?: string;
+    coversRequest?: boolean;
+    coversChoice?: boolean;
+  },
 ) => Promise<boolean>;
 
 export type View =
-  | { kind: 'chat' }
+  | { kind: 'chat'; coversRequest?: true }
   | { kind: 'coordination'; mode: 'peers' | 'task' }
   | {
       kind: 'picker';

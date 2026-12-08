@@ -1384,22 +1384,30 @@ test('/jobs can stop a worker before the current model command finishes', async 
   }
 });
 
-test('opening Models from a focused approval preserves the unanswered request', async () => {
-  const { app, calls } = fake({ requests: [approval] });
-  const ui = show(createElement(App, { coordinator: app, onExit() {} }));
+const familiarApproval = { ...approval, id: 'familiar/run/r1' };
 
-  try {
-    await until('approval', () => ui.text().includes('Decline'));
-    await commands(ui);
-    ui.stdin.write(`model${ENTER}`);
-    await until('Models picker', () => ui.text().includes('Models ·'));
-    ui.stdin.write('\u001b');
-    await until('approval restored', () => ui.text().includes('Decline'));
-    assert.ok(!calls.some(([name]) => name === 'respond'));
-  } finally {
-    ui.unmount();
-  }
-});
+test.each([
+  ['a coordinator', approval],
+  ['a familiar', familiarApproval],
+])(
+  'opening Models from %s approval preserves the unanswered request',
+  async (_, request) => {
+    const { app, calls } = fake({ requests: [request] });
+    const ui = show(createElement(App, { coordinator: app, onExit() {} }));
+
+    try {
+      await until('approval', () => ui.text().includes('Decline'));
+      await commands(ui);
+      ui.stdin.write(`model${ENTER}`);
+      await until('Models picker', () => ui.text().includes('Models ·'));
+      ui.stdin.write('\u001b');
+      await until('approval restored', () => ui.text().includes('Decline'));
+      assert.ok(!calls.some(([name]) => name === 'respond'));
+    } finally {
+      ui.unmount();
+    }
+  },
+);
 
 test('recovery owns clipboard selection while an MCP request is pending', async () => {
   const request = {

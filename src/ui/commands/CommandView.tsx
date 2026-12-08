@@ -190,6 +190,14 @@ export function useCommandViews({
     );
   };
 
+  /** a request covered while Models opens shows again when Models doesn't open. */
+  const uncoverRequest = () => {
+    const current = viewRef.current;
+
+    if (current.kind === 'chat' && current.coversRequest)
+      setView({ kind: 'chat' });
+  };
+
   const selectModel = (id: string, effort?: string, live?: () => boolean) =>
     chooseModel(
       {
@@ -270,7 +278,21 @@ export function useCommandViews({
           break;
         }
 
-        if (!(await coordinator.refreshModels()) || !active()) return false;
+        let refreshed: boolean;
+
+        try {
+          refreshed = await coordinator.refreshModels();
+        } catch (error) {
+          uncoverRequest();
+
+          throw error;
+        }
+
+        if (!refreshed || !active()) {
+          uncoverRequest();
+
+          return false;
+        }
 
         const { native, conversation, models } = coordinator.snapshot;
         const agent = native?.agent ?? conversation!.agent;
@@ -440,7 +462,7 @@ export function useCommandViews({
               label: `${[id, ...aliases].map((name) => `/${name}`).join(', ')}  ${label}`,
             })),
           (id) => command(id as CommandName),
-          { coversRequest: modelsOnly },
+          { coversRequest: modelsOnly, coversChoice: modelsOnly },
         ),
       ),
     submit,
