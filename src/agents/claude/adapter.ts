@@ -9,6 +9,7 @@ import { ClaudeMcp } from './mcp.js';
 import { ClaudeProjection } from './projection.js';
 import { RunInputs } from './run-inputs.js';
 import { content, readImages, userMessage } from './content.js';
+import type { MessageRole } from './content.js';
 import { pushInitialInput } from './initial-input.js';
 import { spawn } from 'node:child_process';
 import { nativeLaunch } from '../native-launch.js';
@@ -992,7 +993,7 @@ class ClaudeSession implements AgentSession {
   private push(
     content: SDKUserMessage['message']['content'],
     composed = false,
-    role?: 'typed' | 'context',
+    role?: MessageRole,
   ): string {
     const input = userMessage(this.info.id, content, composed, role);
     this.input.push(input);

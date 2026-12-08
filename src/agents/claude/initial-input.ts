@@ -1,13 +1,9 @@
 import type { SkillCall, SendOptions } from '../types.js';
 import { content } from './content.js';
-import type { Content, ImageBlock } from './content.js';
+import type { Content, ImageBlock, MessageRole } from './content.js';
 import type { Turn } from './turn.js';
 
-type Push = (
-  content: Content,
-  composed: boolean,
-  role?: 'typed' | 'context',
-) => string;
+type Push = (content: Content, composed: boolean, role?: MessageRole) => string;
 
 interface Initial {
   prompt: string;
@@ -54,7 +50,8 @@ export function pushInitialInput(
 
   if (lead) {
     turn.context = lead;
-    turn.inputs.set(lead, { pending: true, contextOnly: true });
+    // a refused context message fails the turn, as the single message it replaces did
+    turn.inputs.set(lead, { pending: true });
     turn.commandRecords.set(lead, { records, writeAttempted: false });
   }
 

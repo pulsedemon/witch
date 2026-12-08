@@ -6,15 +6,14 @@ import type { SkillCall, TurnResult } from '../types.js';
 
 export type Content = SDKUserMessage['message']['content'];
 
-/**
- * `typed` is what the person typed and is stamped human; `context` is Witch's own text, which Claude reads without
- * answering it, so it also goes as written.
- */
+/** `typed` holds what the person typed and is stamped human; `context` holds Witch's text, which Claude takes in without replying. */
+export type MessageRole = 'typed' | 'context';
+
 export function userMessage(
   session: string,
   content: Content,
   composed: boolean,
-  role?: 'typed' | 'context',
+  role?: MessageRole,
 ) {
   return {
     type: 'user' as const,
@@ -22,7 +21,7 @@ export function userMessage(
     session_id: session,
     message: { role: 'user' as const, content },
     parent_tool_use_id: null,
-    ...((composed || role === 'context') && { client_composed: true as const }),
+    ...(composed && { client_composed: true as const }),
     ...(role === 'typed' && { origin: { kind: 'human' as const } }),
     ...(role === 'context' && { shouldQuery: false }),
   };
