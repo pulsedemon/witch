@@ -190,7 +190,8 @@ test(
       return result;
     });
 
-    await until(
+    await eventually(
+      t.signal,
       'second ticket',
       async () => (await f.registry.state()).selections.length === 2,
     );
@@ -203,7 +204,8 @@ test(
       return result;
     });
 
-    await until(
+    await eventually(
+      t.signal,
       'third ticket',
       async () => (await f.registry.state()).selections.length === 3,
     );
@@ -229,11 +231,8 @@ test(
     assert.equal(secondDone, false);
     assert.equal(thirdDone, false);
 
-    const peers = await within(
-      invoke(cleanup, second.prefix, f.root, '--peers').result,
-      5000,
-      'peers while helper waits',
-    );
+    const peers = await invoke(cleanup, second.prefix, f.root, '--peers')
+      .result;
 
     assert.equal(peers.outcome.kind, 'peers');
 
@@ -245,7 +244,7 @@ test(
     ).result;
 
     await first.finish();
-    const ready = await within(waiting, 5000, 'automatic second grant');
+    const ready = await waiting;
 
     assert.deepEqual(
       ready.snapshot.peers.find((peer) => peer.claim)?.claim?.references,
@@ -255,7 +254,7 @@ test(
     assert.equal(a.coordinator.snapshot.phase, 'idle');
     await second.recommend(ready.selection.ticket.id, 18);
     await second.finish();
-    const final = await within(last, 5000, 'automatic third grant');
+    const final = await last;
     await third.recommend(final.selection.ticket.id, 19);
     await third.finish();
     assert.equal(await readFile(markers, 'utf8'), 'A\nB\nC\n');
@@ -293,19 +292,20 @@ test('a waiting helper can cancel without ending its native turn and rejoin at t
     `--select-next ${second.turn}`,
   );
 
-  await until(
+  await eventually(
+    t.signal,
     'waiter enqueued',
     async () => (await f.registry.state()).selections.length === 2,
   );
 
   const queued = (await f.registry.state()).selections[1]!;
 
-  const cancel = await within(
-    invoke(cleanup, second.prefix, f.root, `--cancel-selection ${queued.id}`)
-      .result,
-    5000,
-    'cancel while helper waits',
-  );
+  const cancel = await invoke(
+    cleanup,
+    second.prefix,
+    f.root,
+    `--cancel-selection ${queued.id}`,
+  ).result;
 
   assert.equal(cancel.outcome.kind, 'selection-cancelled');
   const cancelled = await waiting.result;
