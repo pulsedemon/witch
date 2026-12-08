@@ -26,6 +26,7 @@ import type {
 } from '../core/state.js';
 import type { AnswerTokens } from '../agents/types.js';
 import type { StartupStep } from '../core/startup-timing.js';
+import type { ControlTiming } from './control-timing.js';
 import { mapper, newestMoveTime, readLedger } from './directories.js';
 import { within } from '../paths.js';
 import { gone, replaceFile, unlessGone, writeJson } from './json.js';
@@ -345,6 +346,16 @@ export class StateStore {
   ): Promise<void> {
     await this.append('startup-timing.jsonl', [
       { at: new Date().toISOString(), pid: process.pid, conversation, steps },
+    ]);
+  }
+
+  /** appends one slow or expired mailbox exchange's step timing, to find the step that held it. */
+  async addControlTiming(
+    mailbox: 'task' | 'familiar',
+    timing: ControlTiming,
+  ): Promise<void> {
+    await this.append('control-timing.jsonl', [
+      { at: new Date().toISOString(), pid: process.pid, mailbox, ...timing },
     ]);
   }
 

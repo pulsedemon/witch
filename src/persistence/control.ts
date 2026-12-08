@@ -29,6 +29,13 @@ import {
 } from '../core/coordination/peer-requests.js';
 import { pauseSchema, pauseStatusSchema } from '../core/coordination/pauses.js';
 import { checkDeadline } from './coordination.js';
+import { controlTiming, LoopSamples, slowExchange } from './control-timing.js';
+import type {
+  ControlTiming,
+  Exchange,
+  Pass,
+  PassCause,
+} from './control-timing.js';
 import { controlWindow } from './control-window.js';
 import { writeJson } from './json.js';
 import { noFollowAny, openWithoutSymlinks } from './open-file.js';
@@ -284,6 +291,8 @@ export async function callControl(
     return Promise.race([step, cutoff]).finally(() => clearTimeout(timer));
   };
 
+  const writing = Date.now();
+
   await bound(writeJson(inbox, request, proceed)).catch((error: unknown) => {
     // the write may have landed, so its outcome is as unknown as a lost reply's
     if (lapsed) throw unknown(error);
@@ -294,6 +303,9 @@ export async function callControl(
       cause: error,
     });
   });
+
+  // a slow write spends the deadline before the host can see the request, so the failure says so
+  const wrote = Date.now() - writing;
 
   /** the inbox entry first, so the host can't take a request already reported withdrawn. */
   const clean = async () => {
@@ -398,7 +410,9 @@ export async function callControl(
     }
 
     throw new ControlTimeoutError(
-      'The host did not reply before the deadline.',
+      wrote >= slowExchange
+        ? `The host did not reply before the deadline. Writing the request took ${Math.round(wrote / 1000)} s.`
+        : 'The host did not reply before the deadline.',
     );
   } catch (error) {
     if (error instanceof ControlWithdrawn) throw error;
@@ -432,8 +446,12 @@ export class ControlHost {
   /** requests already parsed, so a read only opens new entries; under load, rereading each one held the queue for seconds. */
   private readonly known = new Map<
     string,
-    { request: ControlRequest; answered: boolean }
+    { request: ControlRequest; answered: boolean; exchange: Exchange }
   >();
+  /** the first unserved ask for a read pass. */
+  private asked?: { cause: PassCause; at: number };
+  private previous?: Pass;
+  private readonly loop = new LoopSamples();
   /** a change arrived during the read in progress. */
   private stale = false;
   /** a failed read waits for its retry, so a burst of events doesn't repeat the failure. */
@@ -449,24 +467,25 @@ export class ControlHost {
     private readonly recovered?: () => void,
     private readonly arbitrated = false,
     private readonly concurrent?: (request: ControlRequest) => boolean | string,
+    private readonly slow?: (timing: ControlTiming) => void,
   ) {
     try {
       this.watcher = watch(
         join(directory, 'inbox'),
         { persistent: false },
-        () => this.poll(),
+        () => this.poll('change'),
       );
 
       // Node has already closed an errored watcher
       this.watcher.on('error', () => {
         this.watcher = undefined;
-        this.poll();
+        this.poll('timer');
       });
     } catch {
       // without a watch the inbox is read every `interval`
     }
 
-    this.poll();
+    this.poll('timer');
   }
 
   static async open(
@@ -477,11 +496,14 @@ export class ControlHost {
     {
       arbitrated = false,
       concurrent,
+      slow,
     }: {
       /** accepts version 2 requests, which it takes before running them; only the task mailbox's host does. */
       arbitrated?: boolean;
       /** true admits immediately; a string serializes requests in that group separately from the default queue. */
       concurrent?: (request: ControlRequest) => boolean | string;
+      /** receives each exchange answered `slowExchange` or more after its request's write began, or expired unanswered. */
+      slow?: (timing: ControlTiming) => void;
     } = {},
   ): Promise<ControlHost> {
     for (const name of ['inbox', 'replies'])
@@ -497,7 +519,13 @@ export class ControlHost {
       recovered,
       arbitrated,
       concurrent,
+      slow,
     );
+  }
+
+  /** an event-loop sample, so a slow exchange's record measures the loop from close to when its request was written. */
+  sample(): void {
+    this.loop.take();
   }
 
   async drain(): Promise<void> {
@@ -516,8 +544,13 @@ export class ControlHost {
     await this.drain();
   }
 
-  private poll(): void {
-    if (this.closed || this.backoff) return;
+  private poll(cause: PassCause): void {
+    if (this.closed) return;
+
+    const sample = this.loop.take();
+    this.asked ??= { cause, at: sample.at };
+
+    if (this.backoff) return;
 
     if (this.reading) {
       this.stale = true;
@@ -528,15 +561,31 @@ export class ControlHost {
     clearTimeout(this.timer);
     this.stale = false;
 
-    this.reading = this.read().then(
+    const pass: Pass = {
+      cause: this.asked.cause,
+      requested: this.asked.at,
+      started: sample.at,
+      loop: sample,
+    };
+
+    this.asked = undefined;
+
+    const ended = () => {
+      pass.ended = Date.now();
+      this.previous = pass;
+    };
+
+    this.reading = this.read(pass).then(
       (wake) => {
+        ended();
         this.reading = undefined;
         this.recovered?.();
 
-        if (this.stale) this.poll();
+        if (this.stale) this.poll('change');
         else this.schedule(wake);
       },
       (error: unknown) => {
+        ended();
         this.reading = undefined;
         this.failed(error);
         this.backoff = true;
@@ -554,7 +603,7 @@ export class ControlHost {
     this.timer = setTimeout(
       () => {
         this.backoff = false;
-        this.poll();
+        this.poll('timer');
       },
       // Node warns on a negative delay and fires one past 2 ** 31 - 1 after 1 ms
       Math.min(Math.max(0, at - Date.now()), 2 ** 31 - 1),
@@ -634,14 +683,17 @@ export class ControlHost {
   }
 
   /** resolves to the earliest time it must look again at a request it leaves answered; a request it starts is looked at again when its handler settles. */
-  private async read(): Promise<number | undefined> {
+  private async read(pass: Pass): Promise<number | undefined> {
     let wake: number | undefined;
     const listed = new Set<string>();
+    const previous = this.previous;
+    const names = await files.readdir(join(this.directory, 'inbox'));
+    pass.listed = Date.now();
 
     // under load each entry's file operations wait seconds on the threadpool, so a pass reads its entries together
     const entries = await Promise.allSettled(
-      (await files.readdir(join(this.directory, 'inbox'))).map(async (name) => {
-        const at = await this.entry(name, listed);
+      names.map(async (name) => {
+        const at = await this.entry(name, listed, pass, previous);
 
         if (at !== undefined) wake = Math.min(wake ?? Infinity, at);
       }),
@@ -660,6 +712,8 @@ export class ControlHost {
   private async entry(
     name: string,
     listed: Set<string>,
+    pass: Pass,
+    previous: Pass | undefined,
   ): Promise<number | undefined> {
     if (this.closed || !name.endsWith('.json')) return;
 
@@ -675,9 +729,8 @@ export class ControlHost {
     let entry = this.known.get(id);
 
     if (!entry) {
-      const answered = await files
-        .access(join(this.directory, 'replies', name))
-        .then(
+      const [answered, created] = await Promise.all([
+        files.access(join(this.directory, 'replies', name)).then(
           () => true,
           (error: unknown) => {
             if ((error as NodeJS.ErrnoException).code === 'ENOENT')
@@ -685,11 +738,22 @@ export class ControlHost {
 
             throw error;
           },
-        );
+        ),
+        // the client writes a temporary file and renames it here, so this is when its write began; 0 where the filesystem keeps none
+        files.lstat(join(this.directory, 'inbox', name)).then(
+          ({ birthtimeMs }) => birthtimeMs || Date.now(),
+          (error: unknown) => {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
 
+            throw error;
+          },
+        ),
+      ]);
+
+      const checked = Date.now();
       const text = await read(join(this.directory, 'inbox', name), true);
 
-      if (text === undefined) return;
+      if (text === undefined || created === undefined) return;
 
       try {
         const envelope = controlRequestSchema.parse(JSON.parse(text));
@@ -700,7 +764,19 @@ export class ControlHost {
         if (envelope.version === 2 && !this.arbitrated)
           throw new Error('This mailbox does not take version 2 requests.');
 
-        entry = { request: envelope, answered };
+        entry = {
+          request: envelope,
+          answered,
+          exchange: {
+            created,
+            pass,
+            ...(previous?.ended !== undefined &&
+              previous.ended > created && { previous }),
+            checked,
+            read: Date.now(),
+            loop: this.loop.before(created),
+          },
+        };
       } catch (error) {
         if (!answered)
           await this.reply(id, {
@@ -714,13 +790,13 @@ export class ControlHost {
       this.known.set(id, entry);
     }
 
-    const { request } = entry;
+    const { request, exchange } = entry;
 
     if (!entry.answered) {
       const concurrent = this.concurrent?.(request) ?? false;
 
       if (concurrent === true || !this.busy.has(concurrent))
-        this.start(id, request, concurrent);
+        this.start(id, request, exchange, concurrent);
 
       return;
     }
@@ -755,11 +831,12 @@ export class ControlHost {
   private start(
     id: string,
     request: ControlRequest,
+    exchange: Exchange,
     concurrent: boolean | string,
   ) {
     if (concurrent !== true) this.busy.add(concurrent);
 
-    const handling = this.respond(id, request)
+    const handling = this.respond(id, request, exchange)
       .catch((error: unknown) => {
         this.known.delete(id);
         this.backOff(error);
@@ -773,15 +850,20 @@ export class ControlHost {
 
         if (concurrent !== true) this.busy.delete(concurrent);
 
-        this.poll();
+        this.poll('settled');
       });
 
     this.handling.set(id, handling);
   }
 
-  private async respond(id: string, request: ControlRequest): Promise<void> {
+  private async respond(
+    id: string,
+    request: ControlRequest,
+    exchange: Exchange,
+  ): Promise<void> {
     let outcome: ControlOutcome | typeof notHandled;
     let taken: FileHandle | undefined;
+    exchange.handled = Date.now();
 
     try {
       if (request.version === 2) {
@@ -804,20 +886,27 @@ export class ControlHost {
           : { kind: 'error', message: errorMessage(error) };
     }
 
+    exchange.settled = Date.now();
+
     if (Date.now() >= expiry(request)) {
+      this.slow?.(controlTiming(exchange, request, 'expired'));
       await taken?.close();
       await this.expire(id);
 
       return;
     }
 
-    await this.reply(id, outcome, taken);
+    await this.reply(id, outcome, taken, exchange);
+
+    if (exchange.synced! - exchange.created >= slowExchange)
+      this.slow?.(controlTiming(exchange, request, 'replied'));
   }
 
   private async reply(
     id: string,
     outcome: ControlOutcome | typeof notHandled,
     taken?: FileHandle,
+    exchange?: Exchange,
   ): Promise<void> {
     // a fresh descriptor cannot follow a redirected parent or overwrite an existing file.
     const file =
@@ -831,7 +920,12 @@ export class ControlHost {
     try {
       // the final newline marks a complete reply while clients can observe a partial write.
       await file.writeFile(`${JSON.stringify({ ...outcome, id })}\n`);
+
+      if (exchange) exchange.written = Date.now();
+
       await file.sync();
+
+      if (exchange) exchange.synced = Date.now();
     } finally {
       await file.close();
     }
