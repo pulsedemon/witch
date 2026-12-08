@@ -188,6 +188,8 @@ test("Codex's included-usage permission survives rolling updates until a read re
     );
 
   try {
+    // the startup read would otherwise join the next one and can catch the file mid-write
+    await f.session.readAccountUsage!();
     await usage(true);
     await f.session.readAccountUsage!();
     const allowed = f.session.usage.account!.ordinaryUsage!;
