@@ -10,10 +10,8 @@ import type {
   SelectionState,
   TaskClaim,
 } from '../../src/core/coordination/coordination-state.js';
-import {
-  ClaimConflict,
-  CoordinationStore,
-} from '../../src/persistence/coordination.js';
+import { CoordinationStore } from '../../src/persistence/coordination.js';
+import { ClaimConflict } from '../../src/persistence/claim-ledger.js';
 import { identifyProcess } from '../../src/persistence/process.js';
 import { StateStore } from '../../src/persistence/store.js';
 import { record } from '../fixtures/store.js';
@@ -618,8 +616,6 @@ test('an active claim waits in the queue, reserves a recommendation and promotes
     f.identity,
     deadline(),
     verify,
-    undefined,
-    true,
   );
 
   assert.equal(promoted.id, active.id);
@@ -809,4 +805,16 @@ test('adoption binds every entry a legacy owner holds', async (t) => {
     claims.map((claim) => claim.process),
     [f.identity, f.identity],
   );
+});
+
+test('a suggestion release never throws for an entry another owner holds or that is no longer a suggestion', async (t) => {
+  const { f, a, active } = await holding(orderedCleanup(t.onTestFinished));
+  const first = await f.begin(a);
+  const suggestion = await f.recommend(a, first.ticket.id, 17);
+  const b = await f.scope('B');
+  await f.store.releaseSuggestion(b.owner, suggestion.id, deadline(), verify);
+  await f.store.releaseSuggestion(a.owner, active.id, deadline(), verify);
+  assert.deepEqual(await f.store.claims(), [active, suggestion]);
+  await f.store.releaseSuggestion(a.owner, suggestion.id, deadline(), verify);
+  assert.deepEqual(await f.store.claims(), [active]);
 });

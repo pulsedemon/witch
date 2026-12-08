@@ -1,10 +1,7 @@
 import { statSync } from 'node:fs';
 import type { Memory } from '../../memory/memory.js';
-import {
-  checkDeadline,
-  ownEntries,
-  remaining,
-} from '../../persistence/coordination.js';
+import { checkDeadline, remaining } from '../../persistence/coordination.js';
+import { ownEntries } from '../../persistence/claim-ledger.js';
 import type {
   CoordinationStore,
   Ledger,

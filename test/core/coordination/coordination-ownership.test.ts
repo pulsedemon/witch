@@ -952,17 +952,16 @@ test('a failed release of the suggestion left in an earlier project is retried o
   const cleanup = orderedCleanup(t.onTestFinished);
   const ticks = pauseDiscovery(vi.spyOn);
   const { f, a, active, suggestion } = await holdingBoth(cleanup);
-  const release = CoordinationStore.prototype.release;
+  const release = CoordinationStore.prototype.releaseSuggestion;
   let failing = true;
 
-  vi.spyOn(CoordinationStore.prototype, 'release').mockImplementation(function (
-    this: CoordinationStore,
-    ...args: Parameters<typeof release>
-  ) {
-    return failing
-      ? Promise.reject(new Error('Suggestion cleanup unavailable'))
-      : release.apply(this, args);
-  });
+  vi.spyOn(CoordinationStore.prototype, 'releaseSuggestion').mockImplementation(
+    function (this: CoordinationStore, ...args: Parameters<typeof release>) {
+      return failing
+        ? Promise.reject(new Error('Suggestion cleanup unavailable'))
+        : release.apply(this, args);
+    },
+  );
 
   await git(
     '-C',

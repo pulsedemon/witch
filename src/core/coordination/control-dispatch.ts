@@ -6,15 +6,14 @@ import { recordTaskAssignment } from './github-assignment.js';
 import {
   beforeDeadline,
   checkDeadline,
-  ClaimConflict,
   DeadlineExpired,
   LedgerWritten,
-  ownEntries,
   transactionBudget,
   type CoordinationStore,
   type Ledger,
   type Verify,
 } from '../../persistence/coordination.js';
+import { ClaimConflict, ownEntries } from '../../persistence/claim-ledger.js';
 import { NotHandled, replyMargin } from '../../persistence/control.js';
 import type {
   ControlOutcome,

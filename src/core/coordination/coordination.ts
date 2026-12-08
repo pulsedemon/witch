@@ -8,11 +8,11 @@ import {
   CoordinationStore,
   checkDeadline,
   DeadlineExpired,
-  ownEntries,
   probeFailure,
   serializedReadBudget,
   transactionBudget,
 } from '../../persistence/coordination.js';
+import { ownEntries } from '../../persistence/claim-ledger.js';
 import type { Verify } from '../../persistence/coordination.js';
 import { ControlHost } from '../../persistence/control.js';
 import type {
@@ -729,7 +729,7 @@ export class SessionCoordination {
 
       for (const [id, owner] of this.suggestionReleases) {
         await this.change(state, (verify) =>
-          this.registry.release(
+          this.registry.releaseSuggestion(
             owner,
             id,
             state?.deadline ?? Date.now() + transactionBudget,
