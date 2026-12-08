@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { signalGroup } from '../agents/shutdown.js';
@@ -279,6 +279,75 @@ export async function processCommands(
     lines.push(`${fields[at]} ${fields[at + 1]}`);
 
   return lines;
+}
+
+/**
+ * whether `wrapper` writes stdout to a regular file other than the one its native command writes to: the stdout of the
+ * ancestor `native` started. a Claude command's own stdout is a regular file too. false whenever it can't tell.
+ */
+export async function stdoutRedirected(
+  wrapper: number,
+  native: number,
+  options: { timeout?: number } = {},
+): Promise<boolean> {
+  try {
+    const parents = new Map(
+      (await processTable(options)).map(({ pid, ppid }) => [pid, ppid]),
+    );
+
+    let command = wrapper;
+
+    for (;;) {
+      const parent = parents.get(command);
+
+      if (parent === undefined || parent <= 1) return false;
+
+      if (parent === native) break;
+
+      command = parent;
+    }
+
+    const [own, commands] = await stdoutFiles([wrapper, command], options);
+
+    return !!own && own !== commands;
+  } catch {
+    return false;
+  }
+}
+
+/** each process's stdout as `device:inode` when it is a regular file. */
+async function stdoutFiles(
+  pids: readonly number[],
+  options: { timeout?: number },
+): Promise<(string | undefined)[]> {
+  if (process.platform === 'linux')
+    return Promise.all(
+      pids.map(async (pid) => {
+        const stats = await stat(`/proc/${pid}/fd/1`);
+
+        return stats.isFile() ? `${stats.dev}:${stats.ino}` : undefined;
+      }),
+    );
+
+  const { stdout } = await execute(
+    '/usr/sbin/lsof',
+    ['-b', '-w', '-a', '-p', pids.join(','), '-d', '1', '-F', 'ptDi'],
+    kernelOptions(options),
+  );
+
+  const files = new Map<number, string>();
+
+  for (const block of stdout.split(/^p/m).slice(1)) {
+    const [pid, ...fields] = block.split('\n');
+
+    const field = (tag: string) =>
+      fields.find((line) => line.startsWith(tag))?.slice(1);
+
+    if (field('t') === 'REG')
+      files.set(Number(pid), `${field('D')}:${field('i')}`);
+  }
+
+  return pids.map((pid) => files.get(pid));
 }
 
 export async function bootSession(): Promise<string> {

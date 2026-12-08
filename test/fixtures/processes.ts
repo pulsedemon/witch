@@ -1,8 +1,13 @@
-import type { ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { subscribe, unsubscribe } from 'node:diagnostics_channel';
+import { once } from 'node:events';
+import { open } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { Readable } from 'node:stream';
 import type { ProcessIdentity } from '../../src/core/state.js';
 import { runs } from '../../src/persistence/process.js';
 import type { ProcessRow } from '../../src/persistence/process.js';
+import { scratch } from './scratch.js';
 
 /** SIGKILLs a fixture process that still runs; one that exits before the signal, or whose pid was reused, is left alone. */
 export async function killRecorded(
@@ -150,6 +155,34 @@ export function holdPs() {
           child.kill('SIGKILL');
 
       await Promise.all(closed);
+    },
+  };
+}
+
+/**
+ * starts a stand-in native command whose stdout is `own.log`. it runs `inner` in a shell that keeps that stdout; `inner`
+ * starts a `sleep` and writes its pid to fd 3.
+ */
+export async function nativeTree(inner: string) {
+  const cwd = await scratch('process-stdout-');
+  const own = await open(join(cwd, 'own.log'), 'w');
+
+  const native = spawn('sh', ['-c', `sh -c '${inner}'; :`], {
+    cwd,
+    detached: true,
+    stdio: ['ignore', own.fd, 'ignore', 'pipe'],
+  });
+
+  await own.close();
+  const [pid] = (await once(native.stdio[3] as Readable, 'data')) as [Buffer];
+
+  return {
+    native: native.pid!,
+    wrapper: Number(pid.toString()),
+    async [Symbol.asyncDispose]() {
+      const exited = once(native, 'exit');
+      process.kill(-native.pid!, 'SIGKILL');
+      await exited;
     },
   };
 }
