@@ -747,7 +747,6 @@ export class Coordinator {
   async selectModel(selection: ModelSelection): Promise<void> {
     if (
       this.changingModel ||
-      this.link.preparingModel ||
       this.snapshot.pendingModel ||
       this.runtimes.reviewSwitchPending
     )
@@ -779,10 +778,8 @@ export class Coordinator {
           !this.delivery.automaticHeld && !this.snapshot.queue.length,
       });
 
-    const takes = this.link.takesModel(selection);
-
     if (
-      !(typeof takes === 'boolean' ? takes : await takes) ||
+      !this.link.takesModel(selection) ||
       this.snapshot.sourceReserved ||
       this.pendingStops.size > 0
     ) {
