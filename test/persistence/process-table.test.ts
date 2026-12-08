@@ -480,12 +480,12 @@ test.runIf(darwin)(
     const kernel = byPid(lines);
     const oracle = byPid(stdout.split('\n').filter(Boolean));
     // a process can exec, exit or rewrite its own arguments between the reads, so only text the kernel read the same before and after ps is compared
-    const settled = byPid(await processCommands());
+    const reread = byPid(await processCommands());
 
     // ps escapes control characters, which a literal escape in an argument can't be told from, and shows a process that is
     // exec-ing or exiting as a parenthesized name, so those lines are left out
     const comparable = (pid: number) =>
-      kernel.get(pid) === settled.get(pid) &&
+      kernel.get(pid) === reread.get(pid) &&
       [kernel.get(pid), oracle.get(pid)].every(
         (text) => text !== undefined && !/\\[0-7]{3}|^\(.*\)$/.test(text),
       );
