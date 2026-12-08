@@ -51,7 +51,7 @@ await mkdir(cwd);
 
 const instructions = `This is a synthetic protocol check. ${
   values.scenario === 'spell'
-    ? 'Perform only the exact prompt. You may run the probe-spell skill and launch one subagent when asked.'
+    ? 'Perform only the exact prompt. You may run the probe-spell and relay-spell skills and launch one subagent when asked.'
     : 'Perform only the exact prompt. Do not load skills or delegate.'
 }\n`;
 
@@ -59,14 +59,20 @@ await writeFile(join(cwd, 'AGENTS.md'), instructions);
 await writeFile(join(cwd, 'CLAUDE.md'), instructions);
 
 if (values.scenario === 'spell') {
-  for (const skills of ['.claude/skills', '.agents/skills']) {
-    await mkdir(join(cwd, skills, 'probe-spell'), { recursive: true });
+  const probes = [
+    ['probe-spell', 'probe', 'PROBE CAST'],
+    ['relay-spell', 'relay', 'RELAY CAST'],
+  ] as const;
 
-    await writeFile(
-      join(cwd, skills, 'probe-spell', 'SKILL.md'),
-      '---\nname: probe-spell\ndescription: Answers a protocol probe. Use when asked to run the probe spell.\n---\n\nReply with exactly `PROBE CAST` followed by any arguments you were given, and nothing else.\n',
-    );
-  }
+  for (const skills of ['.claude/skills', '.agents/skills'])
+    for (const [name, spell, reply] of probes) {
+      await mkdir(join(cwd, skills, name), { recursive: true });
+
+      await writeFile(
+        join(cwd, skills, name, 'SKILL.md'),
+        `---\nname: ${name}\ndescription: Answers a protocol probe. Use when asked to run the ${spell} spell.\n---\n\nReply with exactly \`${reply}\` followed by any arguments you were given, and nothing else.\n`,
+      );
+    }
 
   execFileSync('git', ['init', '-q'], { cwd });
 }

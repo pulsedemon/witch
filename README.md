@@ -116,7 +116,7 @@ python3 scripts/check-scratch-lifetime.py "$PWD/dist/cli.js"
 
 To add another installed agent, implement [AgentAdapter](src/agents/types.ts), register it in [registry.ts](src/agents/registry.ts), pin its package in [nativeExecutable](src/agents/executable.ts), and add protocol tests that prove its observable turn, approval, cancellation and resume behavior. The coordinator and UI consume the existing contract. What an adapter owns is in the [rules](docs/rules.md).
 
-[package.json](package.json) pins the Claude Code (through `@anthropic-ai/claude-agent-sdk`) and Codex versions Witch runs, and its lockfile owns the rest. The [native protocol manifest](test/fixtures/native/manifest.json) records the CLI version, model and launch arguments each capture used.
+[package.json](package.json) pins the Claude Code (through `@anthropic-ai/claude-agent-sdk`) and Codex versions Witch runs, and its lockfile owns the rest. The [native protocol manifest](test/fixtures/native/manifest.json) records the CLI version, model and launch arguments each capture used. A scenario recaptured on a later pin carries its own `version`, and `sdk` for Claude, over its runtime's.
 
 `pnpm native:check --runtime <runtime> --out <new directory>` ([check-native-runtime.ts](scripts/check-native-runtime.ts)) checks the pinned binary, or `--executable`. Without `--allow-account-usage` it checks startup and discovery only. Full qualification also requires `--previous-root <checkout>`, whose pinned binary creates an isolated old-version conversation, and spends native account usage. `--model` selects an available model; failed and incomplete checks retain diagnostics in the output directory.
 
