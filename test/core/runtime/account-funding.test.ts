@@ -167,6 +167,57 @@ test('native Codex credit states reach both rendered layouts beside a full weekl
   }
 });
 
+test("Codex's included-usage permission survives rolling updates until a read replaces it, and a null one stays null", async () => {
+  const f = await controlledFixture();
+
+  const usage = (ordinaryUsageAllowed: boolean | null) =>
+    writeFile(
+      join(f.cwd, 'account-usage.json'),
+      JSON.stringify({
+        accountId: 'test-account',
+        ordinaryUsageAllowed,
+        rateLimits: {
+          limitId: 'codex',
+          primary: {
+            usedPercent: 100,
+            windowDurationMins: 10080,
+            resetsAt: 2000000000,
+          },
+        },
+      }),
+    );
+
+  try {
+    // the startup read would otherwise join the next one and can catch the file mid-write
+    await f.session.readAccountUsage!();
+    await usage(true);
+    await f.session.readAccountUsage!();
+    const allowed = f.session.usage.account!.ordinaryUsage!;
+    assert.equal(allowed.allowed, true);
+
+    await f.emit({
+      method: 'account/rateLimits/updated',
+      params: {
+        rateLimits: {
+          limitId: 'codex',
+          primary: {
+            usedPercent: 100,
+            windowDurationMins: 10080,
+            resetsAt: 2000000000,
+          },
+        },
+      },
+    });
+
+    assert.equal(f.session.usage.account!.ordinaryUsage, allowed);
+    await usage(null);
+    await f.session.readAccountUsage!();
+    assert.equal(f.session.usage.account!.ordinaryUsage!.allowed, null);
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});
+
 test('a rolling update retains the credit timestamp, ignores another quota, and cannot erase a spending denial', async () => {
   const f = await controlledFixture();
 

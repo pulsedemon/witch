@@ -44,16 +44,27 @@ function windowMinutes(name: string): number {
 async function readRateLimits(rpc: JsonRpc): Promise<{
   rateLimits: z.infer<typeof rateLimits>;
   accountId?: string | null;
+  ordinaryUsage: NonNullable<AccountReading['ordinaryUsage']>;
 }> {
-  const response = z
-    .object({ rateLimits, accountId: z.string().nullish() })
+  const { ordinaryUsageAllowed, ...response } = z
+    .object({
+      rateLimits,
+      accountId: z.string().nullish(),
+      ordinaryUsageAllowed: z.boolean().nullish().catch(undefined),
+    })
     .parse(
       await rpc.request('account/rateLimits/read', {
         excludeResetCreditDetails: true,
       }),
     );
 
-  return response;
+  return {
+    ...response,
+    ordinaryUsage: {
+      allowed: ordinaryUsageAllowed ?? null,
+      observedAt: Date.now(),
+    },
+  };
 }
 
 function workspaceDenied(reason: string | null | undefined): boolean {
@@ -136,7 +147,12 @@ export async function probeAccountUsage(
   rpc: JsonRpc,
   previous: AccountReading,
 ): Promise<AccountReading> {
-  const { rateLimits: update, accountId } = await readRateLimits(rpc);
+  const {
+    rateLimits: update,
+    accountId,
+    ordinaryUsage,
+  } = await readRateLimits(rpc);
+
   const { primary, secondary, limitId } = update;
   const identity = accountIdentity(accountId, limitId) ?? previous.identity;
 
@@ -153,6 +169,7 @@ export async function probeAccountUsage(
     ...previous,
     ...(identity ? { identity } : {}),
     ...accountFunding(update, true),
+    ordinaryUsage,
     limits: [
       ...limits,
       ...previous.limits.filter(
@@ -174,12 +191,17 @@ export class CodexAccount {
   async read(rpc: JsonRpc): Promise<AccountReading | undefined> {
     const previous = this.reading;
     const before = { ...this.windows };
-    const { rateLimits, accountId } = await readRateLimits(rpc);
+    const { rateLimits, accountId, ordinaryUsage } = await readRateLimits(rpc);
     const current = this.reading;
     const windows = { ...this.windows };
-    const reading = this.update(rateLimits, true, accountId);
+    const updated = this.update(rateLimits, true, accountId);
 
-    if (!reading || (current.identity && current.identity !== reading.identity))
+    if (!updated) return;
+
+    const reading = { ...updated, ordinaryUsage };
+    this.reading = reading;
+
+    if (current.identity && current.identity !== reading.identity)
       return reading;
 
     this.windows = {

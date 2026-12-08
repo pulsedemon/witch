@@ -382,3 +382,54 @@ test('explicit rules retain placement until protection is needed and shift off a
       },
     );
 });
+
+test("Codex's own included-usage permission decides its room over its window, and a null or stale one leaves the window to decide", () => {
+  const review = (
+    percent: number,
+    ordinaryUsage: AccountReading['ordinaryUsage'],
+  ) =>
+    ask({
+      caller: 'claude',
+      of: { runtime: 'claude', model: 'claude-opus-5-5' },
+      accounts: {
+        claude: account(40, 67),
+        codex: { ...account(percent, 141), ordinaryUsage },
+      },
+      demand: { ...empty, coordinators: { claude: 1 } },
+    });
+
+  const allowed = review(100, { allowed: true, observedAt: now });
+
+  assert.deepEqual(
+    allowed.routes.map(({ runtime }) => runtime),
+    ['codex', 'claude'],
+  );
+
+  assert.match(allowed.routes[0]!.reason, /7D 100%, .*included usage allowed/);
+
+  for (const ordinaryUsage of [
+    { allowed: null, observedAt: now },
+    { allowed: true, observedAt: now - USAGE_CURRENT_MS - 1 },
+  ]) {
+    const spent = review(100, ordinaryUsage);
+
+    assert.deepEqual(
+      spent.routes.map(({ runtime }) => runtime),
+      ['claude'],
+    );
+
+    assert.match(
+      spent.folded![0]!.reason,
+      /codex has a full applicable usage window/,
+    );
+  }
+
+  const refused = review(40, { allowed: false, observedAt: now });
+
+  assert.deepEqual(
+    refused.routes.map(({ runtime }) => runtime),
+    ['claude'],
+  );
+
+  assert.match(refused.folded![0]!.reason, /codex allows no included usage/);
+});

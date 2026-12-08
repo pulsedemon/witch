@@ -50,6 +50,9 @@ const readingSchema = z.object({
       observedAt,
     })
     .optional(),
+  ordinaryUsage: z
+    .object({ allowed: z.boolean().nullable(), observedAt })
+    .optional(),
   identity: z.string().optional(),
 }) satisfies z.ZodType<SharedReading>;
 

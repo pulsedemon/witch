@@ -206,7 +206,12 @@ function standing(
     return `${window} ${Math.round(percent)}%${left && `, resets in ${left}`}`;
   });
 
-  const { funding } = account;
+  const { funding, ordinaryUsage } = account;
+
+  if (ordinaryUsage?.allowed != null && current(ordinaryUsage, now))
+    parts.push(
+      `included usage ${ordinaryUsage.allowed ? 'allowed' : 'not allowed'}`,
+    );
 
   if (funding) {
     const text =
@@ -619,7 +624,9 @@ function placement({
     const protection = state.out
       ? ''
       : state.spent
-        ? `${runtime} has a full applicable usage window`
+        ? state.allowed === false
+          ? `${runtime} allows no included usage`
+          : `${runtime} has a full applicable usage window`
         : state.reserved
           ? !demand || demand.unknown.includes(runtime)
             ? `${runtime} needs a capacity reserve while coordinator activity is unknown`

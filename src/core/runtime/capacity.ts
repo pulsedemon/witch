@@ -1,6 +1,13 @@
 import type { AccountReading, Limit } from '../../agents/types.js';
 import type { Demand } from './demand.js';
-import { creditCapacity, headroom, limitsFor, over, refused } from './usage.js';
+import {
+  creditCapacity,
+  current,
+  headroom,
+  limitsFor,
+  over,
+  refused,
+} from './usage.js';
 
 /** relative quota pressure, not a prediction of task cost or equal token allowances. */
 function allowance(limits: readonly Limit[], now: number): number {
@@ -34,9 +41,12 @@ export function capacity(
   // a refused runtime has no room whatever its windows say until a later reading shows it recovered
   const out = refused(account, model, now);
   const credits = !out && creditCapacity(account, now) === 'available';
-  const included = !out && headroom(limits, 100, now);
-  const spent = out || over(limits, 100, now);
-  const high = out || over(limits, shiftAt, now);
+  const ordinary = account?.ordinaryUsage;
+  // Codex admits included work at a full window, and its schema forbids inferring recovery from percentages
+  const allowed = ordinary && current(ordinary, now) ? ordinary.allowed : null;
+  const included = !out && (allowed ?? headroom(limits, 100, now));
+  const spent = out || (allowed === null ? over(limits, 100, now) : !allowed);
+  const high = spent || over(limits, shiftAt, now);
 
   const reserved =
     high &&
@@ -54,6 +64,7 @@ export function capacity(
   return {
     out,
     credits,
+    allowed,
     included,
     spent,
     high,
