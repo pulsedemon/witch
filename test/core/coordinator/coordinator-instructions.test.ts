@@ -886,6 +886,34 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
     );
 
     assert.match(workflow, /Native approval rules still apply/);
+    const metadata = paragraphs[above + 1]!;
+
+    assert.match(
+      metadata,
+      /^Whenever you create an issue, in any repository and whoever asked for it, first read that repository's issue types and issue fields through GitHub's GraphQL API, from `repository \{ issueTypes issueFields \}`, selecting each type's, field's and option's id and name/,
+    );
+
+    assert.match(
+      metadata,
+      /Create the issue with the type that fits it, or none when no type fits, and a value for each field its evidence settles, leaving the other fields empty/,
+    );
+
+    assert.match(
+      metadata,
+      /`gh issue create --type` sets only the type, so set field values through the `createIssue` mutation's `issueFields` or with `setIssueFieldValue` after creating/,
+    );
+
+    assert.match(metadata, /Then read the issue's type and field values back/);
+
+    assert.match(
+      metadata,
+      /When the repository has none, create the issue as before/,
+    );
+
+    assert.match(
+      metadata,
+      /When the read or a set fails, create or keep the issue and report the failure beside its link/,
+    );
   } finally {
     await f.coordinator.close();
   }
