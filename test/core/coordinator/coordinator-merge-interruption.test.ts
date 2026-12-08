@@ -80,7 +80,7 @@ async function interruptedCleanup(
 const { writeFileSync } = require('node:fs');
 const action = process.argv[2];
 if (action === 'reconcile') {
-  writeFileSync(${JSON.stringify(reconciling)}, '');
+  writeFileSync(${JSON.stringify(reconciling)}, String(process.pid));
   setInterval(() => {}, 1000);
   return;
 }
@@ -172,12 +172,12 @@ exec "$real_git" "$@"
   let pids: number[] = [];
 
   register(async () => {
-    // the held reconcile runs under one of these, and ending it stops the command's process group
-    for (const controller of deadlines) controller.abort();
+    const held = await readFile(reconciling, 'utf8').then(Number, () => 0);
+    const owned = held ? [...pids, held] : pids;
 
     for (const line of await psEach(
       'pid=,command=',
-      pids.length ? pids : [process.pid],
+      owned.length ? owned : [process.pid],
     )) {
       if (!line.includes(bin) && !line.includes(ready)) continue;
 
@@ -224,7 +224,9 @@ exec "$real_git" "$@"
       // observed now, so a failed wait below reports that failure alone
       void interrupting.catch(() => {});
       await until('the held reconcile', () => exists(reconciling), 1500);
-      deadlines.at(-1)!.abort(new DOMException('timed out', 'TimeoutError'));
+      const heldDeadline = deadlines.at(-1);
+      assert.ok(heldDeadline, 'the held reconcile requested no 1 s deadline');
+      heldDeadline.abort(new DOMException('timed out', 'TimeoutError'));
       await interrupting;
     },
     stopped: async () =>
