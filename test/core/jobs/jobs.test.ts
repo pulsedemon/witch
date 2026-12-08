@@ -49,11 +49,16 @@ test("jobs are the groups an agent's commands start, one stays listed after its 
     .map(Number) as [number, number, number];
 
   try {
-    // only the background poll sees the stuck command under the agent, since its member is orphaned before the first list
+    // only a poll sees the stuck command under the agent, since its member is orphaned before the first list. joining
+    // the poll surfaces a read that misses its bound, which the timer swallows
     await eventually(
       t.signal,
       'the poll to track the stuck command and the fixture helper',
-      () => jobs['groups'].has(stuck) && jobs['groups'].size >= 3,
+      async () => {
+        await jobs['poll']();
+
+        return jobs['groups'].has(stuck) && jobs['groups'].size >= 3;
+      },
     );
 
     process.kill(stuck, 'SIGKILL');
