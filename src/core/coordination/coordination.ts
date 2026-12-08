@@ -11,14 +11,14 @@ import {
   probeFailure,
   serializedReadBudget,
   transactionBudget,
+  type Verify,
 } from '../../persistence/coordination.js';
 import { ownEntries } from '../../persistence/claim-ledger.js';
-import type { Verify } from '../../persistence/coordination.js';
-import { ControlHost } from '../../persistence/control.js';
-import type {
-  ControlBinding,
-  ControlOutcome,
-  ControlRequest,
+import {
+  ControlHost,
+  type ControlBinding,
+  type ControlOutcome,
+  type ControlRequest,
 } from '../../persistence/control.js';
 import { identifyProcess, sameProcess } from '../../persistence/process.js';
 import type { StateStore } from '../../persistence/store.js';
@@ -32,7 +32,11 @@ import {
   type SelectionScope,
 } from './coordination-state.js';
 import type { Reviewers } from '../review/reviewers.js';
-import { dispatchFamiliar, FamiliarAdmission } from './familiar-dispatch.js';
+import {
+  dispatchFamiliar,
+  FamiliarAdmission,
+  familiarConcurrency,
+} from './familiar-dispatch.js';
 import type { router } from '../runtime/router.js';
 import type { Snapshot } from '../snapshot.js';
 import {
@@ -44,9 +48,9 @@ import {
   conversationsIn,
   discover,
   projectDiscovery,
+  type Discovery,
 } from './discovery.js';
 import { movedNotices, TransferResponder } from './task-transfer.js';
-import type { Discovery } from './discovery.js';
 import { assignGitHubTask } from './github-assignment.js';
 import { readGitHubOwnership } from './github-ownership.js';
 import { ReviewOwnership } from '../repository/review-ownership.js';
@@ -359,8 +363,7 @@ export class SessionCoordination {
           ),
         (error) => coordination.fail('familiar-control', error),
         () => coordination.recover('familiar-control'),
-        // a process poll answers from memory, and under load waiting behind registrations and reports cost it its window
-        { concurrent: ({ action }) => action.kind === 'familiar-process' },
+        { concurrent: familiarConcurrency },
       );
     } catch (error) {
       await coordination.host.close();
@@ -1143,22 +1146,7 @@ export class SessionCoordination {
       this.admit(request);
       checkAnswering(this.state?.answering, action);
 
-      if (action.kind === 'preview')
-        return Promise.resolve({
-          kind: 'preview',
-          preview: this.preview.show(action.document),
-        });
-
-      const closed =
-        action.kind === 'preview-close'
-          ? this.preview.close(action.preview)
-          : undefined;
-
-      return Promise.resolve({
-        kind: 'preview',
-        preview: this.preview.snapshot?.status,
-        closed,
-      });
+      return Promise.resolve(this.preview.answer(action));
     }
 
     if (action.kind === 'review') {

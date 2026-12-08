@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import stringWidth from 'string-width';
 import { z } from 'zod';
+import type { ControlOutcome } from '../persistence/control.js';
+import type { CoordinationAction } from './coordination/coordination-state.js';
 
 export const previewBytes = 2 * 1024 * 1024;
 /** bound per-frame Ink parsing; the document limit alone permits expensive repeated redraws. */
@@ -154,6 +156,21 @@ export class Preview {
 
   clear(): void {
     if (this.current) this.publish(undefined);
+  }
+
+  answer(
+    action: Extract<
+      CoordinationAction,
+      { kind: 'preview' | 'preview-status' | 'preview-close' }
+    >,
+  ): ControlOutcome {
+    if (action.kind === 'preview')
+      return { kind: 'preview', preview: this.show(action.document) };
+
+    const closed =
+      action.kind === 'preview-close' ? this.close(action.preview) : undefined;
+
+    return { kind: 'preview', preview: this.current?.status, closed };
   }
 
   placed(id: string, placement?: Placement): void {
