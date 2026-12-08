@@ -9,8 +9,8 @@ import { promisify } from 'node:util';
 import { runShell } from '../../../src/agents/claude/user-shell.js';
 import { JobWatch, jobRows } from '../../../src/core/jobs/jobs.js';
 import type { Job, Row } from '../../../src/core/jobs/jobs.js';
-import { ps } from '../../../src/persistence/process.js';
-import { tableRow } from '../../fixtures/processes.js';
+import { processTable, ps } from '../../../src/persistence/process.js';
+import { psEach, tableRow } from '../../fixtures/processes.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { until, within } from '../../fixtures/within.js';
 import {
@@ -180,17 +180,15 @@ test('the process-tree fixture and its MCP helpers exit after their test parent 
     let helper: number | undefined;
 
     await until('the complete fixture tree', async () => {
-      const rows = (await ps('pid=,ppid=')).map((line) =>
-        line.trim().split(/\s+/).map(Number),
-      );
+      const rows = await processTable();
 
       for (let size = 0; size !== owned.size;) {
         size = owned.size;
 
-        for (const [pid, ppid] of rows) if (owned.has(ppid!)) owned.add(pid!);
+        for (const { pid, ppid } of rows) if (owned.has(ppid)) owned.add(pid);
       }
 
-      helper = rows.find(([, ppid]) => ppid === server)?.[0];
+      helper = rows.find(({ ppid }) => ppid === server)?.pid;
 
       return owned.size === 8 && helper !== undefined;
     });
@@ -206,7 +204,7 @@ test('the process-tree fixture and its MCP helpers exit after their test parent 
       return checks.every(({ length }) => length >= 2);
     });
 
-    assert.equal((await ps('pid=', [...owned])).length, owned.size);
+    assert.equal((await psEach('pid=', [...owned])).length, owned.size);
     assert.equal(parent.exitCode, null);
     assert.equal(parent.signalCode, null);
     parent.kill('SIGKILL');
@@ -231,7 +229,7 @@ test('the process-tree fixture and its MCP helpers exit after their test parent 
     if (owned.size)
       await until(
         'fixture cleanup',
-        async () => (await ps('pid=', [...owned])).length === 0,
+        async () => (await psEach('pid=', [...owned])).length === 0,
       );
   }
 });
