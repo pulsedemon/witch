@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { writeFile } from 'node:fs/promises';
 import { test } from 'vitest';
 import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
-import { createTurn, unwrittenInput } from '../../../src/agents/claude/turn.js';
+import { pushInitialInput } from '../../../src/agents/claude/initial-input.js';
+import {
+  createTurn,
+  unreadInput,
+  unwrittenInput,
+} from '../../../src/agents/claude/turn.js';
 import type { AgentEvent } from '../../../src/agents/types.js';
 import {
   fixture,
@@ -154,22 +160,137 @@ test('a steer carries human origin only when typed', async () => {
   }
 });
 
-test('input is unsent when the CLI took the context message but not the typed one', () => {
+test('a typed send keeps command records on the context message alone, so unsent or unread input returns them once', () => {
   const turn = createTurn();
-  const context = randomUUID();
-  const typed = randomUUID();
-  turn.context = context;
-  turn.initialInput = typed;
-  turn.inputs.set(context, { pending: true, contextOnly: true });
-  turn.inputs.set(typed, { pending: true });
+  const pushed: string[] = [];
 
-  turn.commandRecords.set(context, {
-    records: ['ran ls'],
-    writeAttempted: true,
-  });
+  pushInitialInput(
+    turn,
+    () => {
+      pushed.push(randomUUID());
 
-  turn.commandRecords.set(typed, { records: [], writeAttempted: false });
-  assert.deepEqual(unwrittenInput(turn), { inputUnsent: true });
+      return pushed.at(-1)!;
+    },
+    {
+      prompt: 'look',
+      options: { context: 'Witch context', typed: true },
+      records: ['ran ls'],
+      blocks: [],
+    },
+  );
+
+  const [context, typed] = pushed;
+  assert.equal(turn.context, context);
+  assert.equal(turn.initialInput, typed);
+  assert.deepEqual(unwrittenInput(turn).unreadContext, ['ran ls']);
+
+  assert.deepEqual(unreadInput(turn, [context!, typed!]).unreadContext, [
+    'ran ls',
+  ]);
+
+  // the CLI took the context message but not the typed one
+  turn.commandRecords.get(context!)!.writeAttempted = true;
+  const unsent = unwrittenInput(turn);
+  assert.equal(unsent.inputUnsent, true);
+  assert.equal(unsent.unreadContext, undefined);
+});
+
+test('a typed send puts records, reports and Witch context in the context message, and the spell and its images in the typed one', async () => {
+  const { session, cwd } = await fixture();
+  const shot = join(cwd, 'shot.png');
+
+  try {
+    await writeFile(shot, 'png bytes');
+    await session.shell('printf alpha');
+
+    await session.send('/review main', {
+      typed: true,
+      context: 'Witch context',
+      skill: { name: 'review', args: 'main' },
+      images: [shot],
+      familiarReports: ['worker report'],
+    });
+
+    const [context, typed] = await readInputs(cwd);
+
+    assert.deepEqual(context!.message.content, [
+      {
+        type: 'document',
+        source: {
+          type: 'text',
+          media_type: 'text/plain',
+          data: 'worker report',
+        },
+      },
+      {
+        type: 'text',
+        text: '<bash-input>printf alpha</bash-input>\n<bash-stdout>alpha</bash-stdout><bash-stderr></bash-stderr>',
+      },
+      { type: 'text', text: 'Witch context' },
+    ]);
+
+    assert.equal(context!.origin, undefined);
+
+    assert.deepEqual(typed!.message.content, [
+      {
+        type: 'image',
+        source: {
+          type: 'base64',
+          media_type: 'image/png',
+          data: Buffer.from('png bytes').toString('base64'),
+        },
+      },
+      { type: 'text', text: '/review main' },
+    ]);
+
+    assert.deepEqual(typed!.origin, human);
+  } finally {
+    await session.close();
+  }
+});
+
+test('a refused context message fails the typed turn and leaves its reports unread', async () => {
+  const events: AgentEvent[] = [];
+  const f = await fixture((event) => events.push(event), 'hold-initial');
+
+  const emit = frameWriter(
+    f.cwd,
+    (name) =>
+      events.some((e) => e.type === 'skills' && e.skills[0]?.name === name),
+    f.child,
+  );
+
+  try {
+    const sending = f.session.send('Ask', {
+      typed: true,
+      context: 'Witch context',
+      familiarReports: ['a report'],
+    });
+
+    await until(
+      'both messages written',
+      async () => (await readInputs(f.cwd)).length === 2,
+    );
+
+    const [context, typed] = (await readInputs(f.cwd)).map(({ uuid }) => uuid!);
+
+    await emit(
+      state('running'),
+      lifecycle(context!, 'refused'),
+      lifecycle(typed!, 'started'),
+      await runInit(f.session.info.id, [typed!]),
+      result('Done', [typed!]),
+      lifecycle(typed!, 'completed'),
+      state('idle'),
+    );
+
+    const outcome = await within(sending, 2000, 'the split turn');
+    assert.equal(outcome.status, 'failed');
+    assert.equal(outcome.error, 'Claude refused a prompt');
+    assert.equal(outcome.familiarReportDelivery, 'unread');
+  } finally {
+    await f.session.close();
+  }
 });
 
 test('a split send keeps the run owned through both results', async () => {
