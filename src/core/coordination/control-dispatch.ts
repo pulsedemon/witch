@@ -26,6 +26,7 @@ import {
 } from './pull-request-work.js';
 import type { Activation, LedgerView, RequestState } from './activation.js';
 import {
+  checkTaskChoice,
   checkTaskRelease,
   checkTaskTake,
   conversationSummarySchema,
@@ -577,7 +578,7 @@ function admissionCheck(
         action.kind === 'recommend' ||
         (action.kind === 'claim' && snapshot.ownSelection))
     )
-      checkTaskRelease(host.state(), false);
+      checkTaskChoice(host.state());
   };
 }
 
