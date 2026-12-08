@@ -604,9 +604,9 @@ for (const [window, usage, compacted] of [
   [200_000, 79, false],
   [200_000, 80, true],
   [200_000, 81, true],
-  [1_000_000, 59.9, false],
-  [1_000_000, 60, true],
-  [1_000_000, 61, true],
+  [1_000_000, 39.9, false],
+  [1_000_000, 40, true],
+  [1_000_000, 41, true],
   [1_000_000, undefined, false],
 ] as const) {
   test(`queued work at ${usage ?? 'unknown'} percent of ${window ?? 'unknown'} tokens makes one scheduling decision before delivery`, async () => {

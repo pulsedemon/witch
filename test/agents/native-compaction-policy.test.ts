@@ -73,7 +73,7 @@ test('Claude converts the native buffer into the target and preserves unrelated 
     Math.floor(
       (Number(sent[0]!.env?.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE) / 100) * 980_000,
     ),
-    600_000,
+    400_000,
   );
 
   sample = context(200_000, 167_000);
@@ -273,7 +273,7 @@ test('Codex applies the resolved window limit on resume and reloads a smaller mo
     const initial = f.calls.find((call) => call.method === 'thread/resume')!
       .params as { config: Record<string, unknown> };
 
-    assert.equal(initial.config.model_auto_compact_token_limit, 600_000);
+    assert.equal(initial.config.model_auto_compact_token_limit, 400_000);
     assert.equal(initial.config.model_auto_compact_token_limit_scope, 'total');
     f.calls.length = 0;
     await f.session.selectModel('model-b', 'high');
@@ -332,7 +332,7 @@ test('Codex uses the saved model for implicit resume without overriding native m
       .params as { model?: string; config: Record<string, unknown> };
 
     assert.equal(resume.model, undefined);
-    assert.equal(resume.config.model_auto_compact_token_limit, 600_000);
+    assert.equal(resume.config.model_auto_compact_token_limit, 400_000);
     assert.equal(resume.config.model_reasoning_effort, undefined);
     assert.equal(f.session.info.model, 'model-a');
   } finally {
@@ -1022,7 +1022,7 @@ test('Codex repairs a failed reload before selecting a model with the previous l
     assert.equal(f.session.info.model, 'model-a');
     assert.equal(f.session.info.nativeEffort, 'high');
     const last = f.calls.at(-1)!.params as { config: Record<string, unknown> };
-    assert.equal(last.config.model_auto_compact_token_limit, 600000);
+    assert.equal(last.config.model_auto_compact_token_limit, 400000);
     const sending = f.session.send('continue on the original model');
 
     await until('recovered model prompt approval', () =>
@@ -1155,7 +1155,7 @@ test('Codex publishes default and maximum usable capacities before a turn and ke
   }
 });
 
-test('Codex reloads a changed window even when both compaction thresholds are capped at 600k', async () => {
+test('Codex reloads a changed window even when both compaction thresholds are capped at 400k', async () => {
   const calls: RpcMessage[] = [];
 
   const f = await fixture(undefined, {
@@ -1190,7 +1190,7 @@ test('Codex reloads a changed window even when both compaction thresholds are ca
 
     const params = calls.at(-1)!.params as { config: Record<string, unknown> };
     assert.equal(params.config.model_context_window, 850_000);
-    assert.equal(params.config.model_auto_compact_token_limit, 600_000);
+    assert.equal(params.config.model_auto_compact_token_limit, 400_000);
   } finally {
     await close(f.session, f.cwd);
   }

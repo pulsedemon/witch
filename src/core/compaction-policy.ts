@@ -5,7 +5,7 @@ export function compactionThreshold(contextWindow: number): {
   tokens: number;
 } {
   const tokens = Math.floor(
-    Math.min((contextWindow * defaultCompactionPercent) / 100, 600_000),
+    Math.min((contextWindow * defaultCompactionPercent) / 100, 400_000),
   );
 
   return { percent: (tokens / contextWindow) * 100, tokens };
