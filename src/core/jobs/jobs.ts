@@ -387,8 +387,13 @@ export class JobWatch {
     this.announce();
   }
 
-  /** the tracked jobs as of a fresh read, oldest first. */
+  /**
+   * the tracked jobs, oldest first, from a read that began after the call, since one in flight can predate a `track`.
+   * that earlier read's failure belongs to whoever started it, so only this call's own read rejects.
+   */
   async list(): Promise<Job[]> {
+    if (this.polling) await this.polling.catch(() => {});
+
     const tracked = await this.poll();
     // a read during describe replaces the map, so this keeps the generations of the read these rows came from
     const groups = this.groups;
