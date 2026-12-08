@@ -9,7 +9,7 @@ import {
   signalGroup,
   stopOptions,
 } from '../../agents/shutdown.js';
-import { ps } from '../../persistence/process.js';
+import { processTable } from '../../persistence/process.js';
 import type { Run } from './repository.js';
 
 const execute = promisify(execFile);
@@ -167,23 +167,19 @@ async function cancellable(
         const members = async () => {
           if (group === undefined) return false;
 
-          // bounds a hung listing; a slow one under load must not fail the stop
-          const listing = await ps('pgid=,stat=', undefined, {
-            timeout: 10_000,
-          }).catch((error: unknown) => {
-            // a group a signal finds empty has stopped, whatever the listing did
-            probe();
+          // a slow listing under load must not fail the stop, so only a hung one is cut off
+          const listing = await processTable({ timeout: 10_000 }).catch(
+            (error: unknown) => {
+              // a group a signal finds empty has stopped, whatever the listing did
+              probe();
 
-            if (group === undefined) return [];
+              if (group === undefined) return [];
 
-            throw error;
-          });
+              throw error;
+            },
+          );
 
-          return listing.some((line) => {
-            const [id, state] = line.trim().split(/\s+/);
-
-            return Number(id) === group && !state?.startsWith('Z');
-          });
+          return listing.some(({ pgid, zombie }) => pgid === group && !zombie);
         };
 
         while (await members()) {

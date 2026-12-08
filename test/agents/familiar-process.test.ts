@@ -636,6 +636,7 @@ test('the inspection reads the wrapper and its child one pid per ps call, since 
       value: { wrapper: expected, child: w.child },
       // one ps each for the wrapper and the child, and one to recheck the wrapper
       ps: 3,
+      kernel: 0,
       perl: process.platform === 'linux' ? 0 : 1,
       git: 0,
       sh: 0,

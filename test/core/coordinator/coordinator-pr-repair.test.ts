@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import { test, vi } from 'vitest';
 import * as github from '../../../src/core/review/github-reviews.js';
 import { answerInstruction } from '../../../src/core/coordination/peer-requests.js';
@@ -206,7 +207,7 @@ test('a stopped repair holds automatic turns until the next prompt and is never 
   await s.idle();
   s.x.a.gate = undefined;
   s.observe(s.read({ commit: head(2) }));
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  await s.quiet();
   assert.equal(s.repairs().length, 1, 'held after the stop');
   await s.c.send('next prompt');
   await until('repair of the new head', () => s.repairs().length === 2);
@@ -279,7 +280,7 @@ test('a checkout on another branch declines the repair with one notice until the
 
   assert.equal(s.c.repair.ready(), false, 'declined until the next prompt');
   s.observe(s.read());
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  await s.quiet();
   assert.equal(s.repairs().length, 0);
 
   assert.equal(
@@ -401,7 +402,7 @@ test('an admission overtaken by a prompt or a stop records nothing and repairs o
     await s.idle();
 
     if (kind === 'stop') {
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await s.quiet();
       assert.equal(s.repairs().length, 0, kind);
       assert.deepEqual((await s.record()).conflictRepairs ?? [], [], kind);
       await s.c.send('user prompt');
@@ -427,7 +428,7 @@ test('a native run that starts during a repair admission holds the repair until 
   const emit = s.x.a.sessions.at(-1)!.options.onEvent;
   emit({ type: 'running', running: true });
   gate.release();
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  await s.quiet();
   assert.equal(s.repairs().length, 0);
   emit({ type: 'running', running: false });
   await until('repair', () => s.repairs().length === 1);
@@ -444,7 +445,7 @@ test('an error reported while a repair admission unwinds keeps a prompt the run 
   s.c.report(new Error('Reported while held'));
   emit({ type: 'running', running: false });
   gate.release();
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  await s.quiet();
   assert.ok(!s.x.a.inputs.some(({ prompt }) => prompt === 'held prompt'));
   assert.equal(s.c.snapshot.error, 'Reported while held');
   assert.deepEqual(s.c.snapshot.queue, ['held prompt']);
@@ -570,7 +571,7 @@ test('an ownership check that throws declines with its error, reported once per 
   await s.c.send('retry');
   await s.idle();
   s.observe(s.read());
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  await s.quiet();
   assert.equal(s.notices().filter((text) => text === blocker).length, 1);
   owns.mockRejectedValue(new Error('Git unavailable.'));
   await s.c.send('retry again');
@@ -667,7 +668,7 @@ test('the wired conflict watch survives a conversation switch and a restart with
 
     for (const listener of listeners) listener();
 
-    await new Promise((resolve) => setImmediate(resolve));
+    await setImmediate();
   } finally {
     release();
     stop();
@@ -688,7 +689,7 @@ test('a new conflict does not steer prompts a replied turn refused', async (t) =
   assert.deepEqual(s.c.snapshot.queue, ['queued prompt']);
   s.x.a.refuseSteer = false;
   s.observe(s.read());
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  await setImmediate();
   assert.deepEqual(s.x.a.steers, []);
   gate.open();
   s.x.a.gate = undefined;
@@ -1196,8 +1197,10 @@ test('a steer the agent takes after the check repair completes still announces i
   const sending = s.c.send('accepted late');
   await until('steer sent', () => s.x.a.steers.includes('accepted late'));
   gate.open();
+  // the turn's result reaches the coordinator before the steer's reply does
+  await gate.result;
   s.x.a.gate = undefined;
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  await setImmediate();
   accepted.resolve();
   await sending;
   await s.idle();
@@ -1306,7 +1309,7 @@ test('a prompt queued during a check repair stays queued when a compaction ends 
   const compact = s.c.compact();
   native.options.onEvent({ type: 'compacted' });
   assert.equal(await within(compact, 5000, 'busy compact'), true);
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  await setImmediate();
   assert.deepEqual(s.x.a.steers, []);
   assert.deepEqual(s.c.snapshot.queue, ['refused while preparing']);
   s.x.a.replied = false;

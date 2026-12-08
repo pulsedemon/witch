@@ -2,7 +2,7 @@ import type { TestContext } from 'vitest';
 import type { Repository } from '../../src/core/repository/repository.js';
 import type { PullRequest } from '../../src/core/repository/pull-requests.js';
 import { orderedCleanup } from './cleanup.js';
-import { notices } from './coordinator.js';
+import { notices, quiescent } from './coordinator.js';
 import { git, unitCoordinationFixture } from './coordination.js';
 import { until } from './within.js';
 import { record as savedRecord } from './feedback-reviews.js';
@@ -69,6 +69,10 @@ export async function setup(t: TestContext, name = 'A') {
   const idle = (coordinator = c) =>
     until('idle', () => coordinator.snapshot.phase === 'idle');
 
+  /** waits until the coordinator has acted on every event so far. */
+  const quiet = (coordinator = c) =>
+    until('the coordinator settles', () => quiescent(coordinator));
+
   return {
     f,
     x,
@@ -79,6 +83,7 @@ export async function setup(t: TestContext, name = 'A') {
     observe,
     repairs,
     idle,
+    quiet,
     record: (client = x) => savedRecord(f, client),
     notices: (coordinator = c) => notices(coordinator),
   };

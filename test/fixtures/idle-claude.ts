@@ -13,6 +13,7 @@ import {
   launcher,
   stubClaudeSideQueries,
 } from './claude-adapter.js';
+import { quiescent } from './coordinator.js';
 import { seededMemory } from './seeded-memory.js';
 import { scratch } from './scratch.js';
 import { eventually as polled } from './within.js';
@@ -183,6 +184,10 @@ export async function idleClaude(
       assert.match(received[count - 1]!.message.content, prompt);
     });
 
+  /** waits until the coordinator has acted on every event so far. */
+  const quiet = () =>
+    eventually('the coordinator settles', () => quiescent(coordinator));
+
   /** closes this coordinator and opens the conversation again on a new one, as a restart does. */
   const reopen = async () => {
     await close();
@@ -232,6 +237,7 @@ export async function idleClaude(
     dirty,
     inputs,
     delivered,
+    quiet,
     child,
     children: source.children,
     close,

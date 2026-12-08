@@ -153,8 +153,8 @@ test("an idle Witch's ticks probe nothing until its coordination files change or
   });
 
   assert.deepEqual(
-    { ps: quiet.ps, perl: quiet.perl, git: quiet.git },
-    { ps: 0, perl: 0, git: 0 },
+    { ps: quiet.ps, kernel: quiet.kernel, perl: quiet.perl, git: quiet.git },
+    { ps: 0, kernel: 0, perl: 0, git: 0 },
   );
 
   await f.registry.publish(otherPresence(f.own));
@@ -163,8 +163,13 @@ test("an idle Witch's ticks probe nothing until its coordination files change or
   const minute = await countProbes(() => tick(f.a.coordination, 60_000));
 
   assert.deepEqual(
-    { ps: minute.ps, perl: minute.perl, git: minute.git },
-    { ps: 0, perl: 1, git: 0 },
+    {
+      ps: minute.ps,
+      kernel: minute.kernel,
+      perl: minute.perl,
+      git: minute.git,
+    },
+    { ps: 0, kernel: 0, perl: 1, git: 0 },
   );
 });
 

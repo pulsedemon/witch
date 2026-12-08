@@ -48,9 +48,11 @@ test("the host reads the repository in the session's checkout before the request
   const read: ReadOwnership = async (...args) => {
     reads.push(args);
 
-    return args[0] === 'acme/widget'
-      ? { standing: 'member', private: true }
-      : { standing: 'unconfirmed', reason: 'gh is unavailable' };
+    if (args[0] === 'acme/widget') return { standing: 'member', private: true };
+
+    if (args[0] === 'acme/fork') return { standing: 'outside' };
+
+    return { standing: 'unconfirmed', reason: 'gh is unavailable' };
   };
 
   const { start, root } = await unitCoordinationFixture(
@@ -71,6 +73,12 @@ test("the host reads the repository in the session's checkout before the request
   const unconfirmed = await callControl(
     await f.binding(),
     { kind: 'ownership', repository: 'acme/other' },
+    deadline,
+  );
+
+  const outside = await callControl(
+    await f.binding(),
+    { kind: 'ownership', repository: 'acme/fork' },
     deadline,
   );
 
@@ -96,9 +104,20 @@ test("the host reads the repository in the session's checkout before the request
     },
   );
 
+  assert.deepEqual(
+    { ...outside, id: undefined },
+    {
+      kind: 'ownership',
+      repository: 'acme/fork',
+      standing: 'outside',
+      id: undefined,
+    },
+  );
+
   assert.deepEqual(reads, [
     ['acme/widget', join(root, 'A'), deadline - 2000],
     ['acme/other', join(root, 'A'), deadline - 2000],
+    ['acme/fork', join(root, 'A'), deadline - 2000],
   ]);
 });
 
@@ -116,7 +135,7 @@ test('a version 2 --ownership is answered while a claim holds the task mailbox',
 
       return { assigned: [] };
     },
-    { ownership: async () => ({ standing: 'owned' }) },
+    { ownership: async () => ({ standing: 'owned', private: false }) },
   );
 
   const a = await f.start();

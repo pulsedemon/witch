@@ -165,6 +165,36 @@ test('a reply for another request is not accepted or acknowledged', async () => 
   ]);
 });
 
+test('an ownership reply carrying a field its standing does not allow is not accepted', async () => {
+  const bound = await binding();
+  await exchange(bound);
+
+  const calling = callControl(bound, {
+    kind: 'ownership',
+    repository: 'acme/widget',
+  });
+
+  const rejected = assert.rejects(calling, (error: unknown) => {
+    assert.ok(error instanceof Error);
+    assert.equal(error instanceof ControlTimeoutError, false);
+    assert.match(error.message, /result unknown.*private/s);
+
+    return true;
+  });
+
+  const id = await published(bound);
+
+  await writeJson(join(bound.directory, 'replies', `${id}.json`), {
+    id,
+    kind: 'ownership',
+    repository: 'acme/widget',
+    standing: 'outside',
+    private: true,
+  });
+
+  await rejected;
+});
+
 test('a FIFO planted at the reply path cannot hold a control call past its deadline', async () => {
   const bound = await binding();
   await exchange(bound);

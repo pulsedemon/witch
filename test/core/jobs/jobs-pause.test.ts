@@ -183,7 +183,7 @@ test('a job list while paused finds an orphan and resumes the reads', async () =
     },
     describe: leaders,
     marked: async (pids) => new Map(pids.map((pid) => [pid, undefined])),
-    executables: async () => new Map(),
+    arguments: async () => new Map(),
   });
 
   try {
