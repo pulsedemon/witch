@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ChildProcess } from 'node:child_process';
 import { subscribe, unsubscribe } from 'node:diagnostics_channel';
 
@@ -19,12 +20,20 @@ export function isLockProbe(child: ChildProcess): boolean {
   return child.spawnfile === '/usr/bin/perl' && !isKernelProcessRead(child);
 }
 
-/** `ps` counts `/bin/ps` spawns, `kernel` the perl reads of the process table, and `perl` every other perl, which locks and arguments use. */
+const counting = new AsyncLocalStorage<object>();
+
+/**
+ * `ps` counts `/bin/ps` spawns, `kernel` the perl reads of the process table, and `perl` every other perl, which locks and
+ * arguments use. only spawns from `run`'s own async context count, so work an earlier test left running is excluded.
+ */
 export async function countProbes<T>(run: () => Promise<T>) {
   const probes = { ps: 0, kernel: 0, perl: 0, git: 0, sh: 0 };
+  const own = {};
 
   const observe = (message: unknown) => {
     const { process: child } = message as { process: ChildProcess };
+
+    if (counting.getStore() !== own) return;
 
     child.once('spawn', () => {
       if (child.spawnfile === '/bin/ps') probes.ps++;
@@ -41,7 +50,7 @@ export async function countProbes<T>(run: () => Promise<T>) {
   subscribe('child_process', observe);
 
   try {
-    return { value: await run(), ...probes };
+    return { value: await counting.run(own, run), ...probes };
   } finally {
     unsubscribe('child_process', observe);
   }
