@@ -358,6 +358,57 @@ test('a refused context message fails the typed turn and leaves its reports unre
   }
 });
 
+test("a failed result for the context message fails the typed turn, though the prompt's own result succeeds", async () => {
+  const events: AgentEvent[] = [];
+  const f = await fixture((event) => events.push(event), 'hold-initial');
+
+  const emit = frameWriter(
+    f.cwd,
+    (name) =>
+      events.some((e) => e.type === 'skills' && e.skills[0]?.name === name),
+    f.child,
+  );
+
+  try {
+    const sending = f.session.send('Ask', {
+      typed: true,
+      context: 'Witch context',
+    });
+
+    await until(
+      'both messages written',
+      async () => (await readInputs(f.cwd)).length === 2,
+    );
+
+    const [context, typed] = (await readInputs(f.cwd)).map(({ uuid }) => uuid!);
+    const id = f.session.info.id;
+
+    await emit(
+      state('running'),
+      lifecycle(context!, 'started'),
+      await runInit(id, [context!]),
+      lifecycle(context!, 'completed'),
+      {
+        ...result('', [context!]),
+        subtype: 'error_during_execution',
+        is_error: true,
+        errors: ['Context failure.'],
+      },
+      lifecycle(typed!, 'started'),
+      await runInit(id, [typed!]),
+      result('Done', [typed!]),
+      lifecycle(typed!, 'completed'),
+      state('idle'),
+    );
+
+    const outcome = await within(sending, 2000, 'the split turn');
+    assert.equal(outcome.status, 'failed');
+    assert.equal(outcome.error, 'Context failure.');
+  } finally {
+    await f.session.close();
+  }
+});
+
 test('a split send keeps the run owned through both results', async () => {
   const events: AgentEvent[] = [];
   const f = await fixture((event) => events.push(event), 'hold-initial');
