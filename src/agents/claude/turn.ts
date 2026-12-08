@@ -31,6 +31,8 @@ export interface Turn {
   inputError?: string;
   commandRecords: Map<string, { records: string[]; writeAttempted: boolean }>;
   initialInput?: string;
+  /** the Witch context message sent ahead of a typed `initialInput`; its result isn't the turn's answer. */
+  context?: string;
   initialReportDelivery?: ReportDelivery;
   /** keep native idle from settling the turn before the steered command's reply is queued. */
   held: boolean;
@@ -334,13 +336,18 @@ export function correlateResult(
   return matched > 0;
 }
 
+/** familiar reports ride on the context message when a typed send has one. */
+function reportInput(turn: Turn): string | undefined {
+  return turn.context ?? turn.initialInput;
+}
+
 export function recordResult(
   turn: Turn,
   result: TurnResult,
   uuids: (string | undefined)[],
   messageLifecycle: boolean,
 ): void {
-  if (turn.initialReportDelivery && uuids.includes(turn.initialInput))
+  if (turn.initialReportDelivery && uuids.includes(reportInput(turn)))
     turn.initialReportDelivery = 'consumed';
 
   if (messageLifecycle)
@@ -354,6 +361,8 @@ export function recordResult(
       if (result.status !== 'completed' && !turn.interrupted)
         turn.inputError ??= result.error;
     }
+
+  if (turn.context && uuids.every((uuid) => uuid === turn.context)) return;
 
   // Claude Code answers an interrupt with an error result whose text is its own diagnostic
   turn.result =
@@ -418,7 +427,7 @@ export function acknowledgeInput(
   const delivery = reportDisposition(state);
 
   if (
-    uuid === turn.initialInput &&
+    uuid === reportInput(turn) &&
     turn.initialReportDelivery &&
     turn.initialReportDelivery !== 'consumed'
   )

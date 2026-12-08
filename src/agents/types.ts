@@ -403,6 +403,8 @@ export interface SendOptions {
   purpose?: TurnPurpose;
   answer?: AnswerInput;
   images?: readonly string[];
+  /** the prompt is text the person typed; the runtime keeps Witch-composed content apart from it. */
+  typed?: true;
 }
 
 export type RunInputOutcome = Readonly<
@@ -488,6 +490,8 @@ export interface AgentSession {
       skill?: SkillCall;
       contextOnly?: true;
       images?: readonly string[];
+      /** the prompt is text the person typed; the runtime keeps Witch-composed content apart from it. */
+      typed?: true;
     },
   ): Promise<boolean>;
 

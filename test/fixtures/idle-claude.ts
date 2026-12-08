@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { vi, type TestContext } from 'vitest';
+import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { Coordinator } from '../../src/core/coordinator.js';
 import { main } from '../../src/memory/names.js';
 import type { Workspace } from '../../src/memory/workspace.js';
@@ -169,7 +170,11 @@ export async function idleClaude(
   const dirty = async () =>
     (await memory.git(notes!, ['status', '--porcelain'])).trim() !== '';
 
-  const inputs = () => jsonLines(join(source.cwd, 'inputs.jsonl'));
+  /** the prompts the scripted Claude took, without the Witch context messages that go ahead of typed ones. */
+  const inputs = async () =>
+    (
+      (await jsonLines(join(source.cwd, 'inputs.jsonl'))) as SDKUserMessage[]
+    ).filter(({ shouldQuery }) => shouldQuery !== false);
 
   /** waits until the scripted Claude sessions have recorded `count` inputs between them, then checks there are exactly `count` and the last matches `prompt`. */
   const delivered = (count: number, prompt: RegExp) =>

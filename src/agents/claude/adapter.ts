@@ -9,6 +9,7 @@ import { ClaudeMcp } from './mcp.js';
 import { ClaudeProjection } from './projection.js';
 import { RunInputs } from './run-inputs.js';
 import { content, readImages, userMessage } from './content.js';
+import { pushInitialInput } from './initial-input.js';
 import { spawn } from 'node:child_process';
 import { nativeLaunch } from '../native-launch.js';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -539,22 +540,18 @@ class ClaudeSession implements AgentSession {
 
     const records = this.takeUnreadContext();
 
-    const input =
-      context === undefined
-        ? prompt
-        : `${context}\n\n${purpose === 'user' ? 'User' : 'Witch'} request:\n${prompt}`;
+    const uuid = pushInitialInput(turn, (...args) => this.push(...args), {
+      prompt,
+      options,
+      records,
+      blocks,
+      reports,
+      skill,
+    });
 
-    const uuid = this.push(
-      content(records, input, blocks, skill, reports),
-      !skill && prompt.trim().startsWith('/'),
-    );
-
-    turn.initialInput = uuid;
     turn.initialReportDelivery = reports?.length ? 'unconfirmed' : undefined;
     turn.idle = false;
     turn.started.resolve(true);
-    turn.inputs.set(uuid, { pending: true });
-    turn.commandRecords.set(uuid, { records, writeAttempted: false });
 
     if (skill) this.projection.dispatched(uuid, skill);
 
@@ -642,7 +639,7 @@ class ClaudeSession implements AgentSession {
     prompt: string,
     options: Parameters<AgentSession['steer']>[1] = {},
   ): Promise<boolean> {
-    const { command, skill, contextOnly, images = [] } = options;
+    const { command, skill, contextOnly, images = [], typed } = options;
     const blocks = readImages(images);
 
     if (!Array.isArray(blocks)) return false;
@@ -681,6 +678,7 @@ class ClaudeSession implements AgentSession {
           ? content([], skill ? '' : prompt, blocks, skill)
           : prompt,
         !skill && prompt.trim().startsWith('/'),
+        typed && 'typed',
       );
 
       turn.inputs.set(uuid, {
@@ -994,8 +992,9 @@ class ClaudeSession implements AgentSession {
   private push(
     content: SDKUserMessage['message']['content'],
     composed = false,
+    role?: 'typed' | 'context',
   ): string {
-    const input = userMessage(this.info.id, content, composed);
+    const input = userMessage(this.info.id, content, composed, role);
     this.input.push(input);
 
     return input.uuid;

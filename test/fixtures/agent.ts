@@ -106,9 +106,12 @@ export class FixtureAgent implements AgentAdapter {
     author?: 'witch';
     answer?: AnswerInput;
     images?: readonly string[];
+    typed?: true;
   }[] = [];
   /** prompts steered into a turn in flight. */
   readonly steers: string[] = [];
+  /** the steered prompts sent as the person's typed text. */
+  readonly typedSteers: string[] = [];
   /** the images of each entry in `steers`. */
   readonly steerImages: (readonly string[])[] = [];
   readonly contextSteers: string[] = [];
@@ -391,7 +394,7 @@ export class FixtureAgent implements AgentAdapter {
       },
       steer: async (
         prompt,
-        { command, skill, contextOnly, images = [] } = {},
+        { command, skill, contextOnly, images = [], typed } = {},
       ) => {
         if (
           !turn ||
@@ -405,6 +408,8 @@ export class FixtureAgent implements AgentAdapter {
         else {
           this.steers.push(prompt);
           this.steerImages.push(images);
+
+          if (typed) this.typedSteers.push(prompt);
         }
 
         if (skill) this.skillSteers.push(skill);
@@ -457,6 +462,7 @@ export class FixtureAgent implements AgentAdapter {
           purpose = 'user',
           answer,
           images = [],
+          typed,
         } = {},
       ): Promise<TurnResult> => {
         if (closed) throw new Error('Session closed');
@@ -483,6 +489,7 @@ export class FixtureAgent implements AgentAdapter {
           ...(purpose === 'user' ? {} : { author: 'witch' as const }),
           ...(answer ? { answer } : {}),
           ...(images.length ? { images } : {}),
+          ...(typed ? { typed } : {}),
         });
 
         if (this.onSend) await this.onSend(prompt);

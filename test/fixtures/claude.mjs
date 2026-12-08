@@ -267,7 +267,10 @@ const toolResult = (id, content, parent = null, extra = {}) =>
 let results = 0;
 
 const result = (fields = {}) => {
-  results++;
+  // a result that ran no turn is no later native frame for a test to wait on
+  const turn = fields.num_turns !== 0;
+
+  if (turn) results++;
 
   send({
     type: 'result',
@@ -288,13 +291,14 @@ const result = (fields = {}) => {
 
   // a later native frame proves the adapter consumed the result before a test continues.
   if (
-    mode === 'background' ||
-    [
-      'background familiar',
-      'background workflow',
-      'reporting familiar',
-      'dropped tasks',
-    ].includes(run.lastPrompt)
+    turn &&
+    (mode === 'background' ||
+      [
+        'background familiar',
+        'background workflow',
+        'reporting familiar',
+        'dropped tasks',
+      ].includes(run.lastPrompt))
   )
     task('commands_changed', {
       commands: [
@@ -416,6 +420,48 @@ const context = {
   stateCommands,
 };
 
+/** acknowledges a pushed input and reports the init that starts its run. */
+const begin = (message) => {
+  // Claude Code starts a pushed input before init advertises lifecycle acknowledgements
+  if (mode === 'spell-user' || mode === 'background')
+    for (const state of ['queued', 'started'])
+      send({
+        type: 'command_lifecycle',
+        command_uuid: message.uuid,
+        state,
+        uuid: randomUUID(),
+        session_id,
+      });
+
+  send({
+    type: 'system',
+    subtype: 'init',
+    model,
+    permissionMode: 'default',
+    cwd: process.cwd(),
+    session_id,
+    tools: [],
+    mcp_servers: mcpServers().map(({ name, status }) => ({ name, status })),
+    slash_commands: [],
+    apiKeySource: 'none',
+    output_style: 'default',
+    agents: [],
+    skills: !['init-skills', 'reload-late', 'reload-refused'].includes(mode)
+      ? []
+      : ({
+          'swap skills': ['advisor'],
+          'repeat skills': ['advisor', 'advisor'],
+        }[run.lastPrompt] ?? ['autocompact']),
+    plugins: [],
+    uuid: randomUUID(),
+    claude_code_version: nativeVersion,
+    ...(['background', 'spell-user'].includes(mode)
+      ? { capabilities: ['msg_lifecycle_v1'] }
+      : {}),
+    ...(mode === 'init-effort' ? { effort: 'max' } : {}),
+  });
+};
+
 for await (const line of lines) {
   const message = JSON.parse(line);
 
@@ -436,11 +482,6 @@ for await (const line of lines) {
 
   if (mode === 'background' || mode === 'catalog' || mode === 'mcp')
     appendFileSync(join(process.cwd(), 'wire.jsonl'), `${line}\n`);
-
-  if (mode === 'pending-model' && message.type === 'user')
-    message.message.content = message.message.content
-      .split('User request:\n')
-      .at(-1);
 
   if (message.type === 'control_request') {
     const request = message.request;
@@ -767,7 +808,20 @@ for await (const line of lines) {
     });
   } else if (message.type === 'user') {
     appendFileSync(join(process.cwd(), 'inputs.jsonl'), `${line}\n`);
-    lastInput = message.uuid;
+
+    // a message that starts no turn still starts a run of its own and gets a zero-turn result, with no idle after it
+    if (message.shouldQuery === false && mode !== 'hold-initial') {
+      begin(message);
+
+      result({
+        result: '',
+        num_turns: 0,
+        user_message_uuid: message.uuid,
+        user_message_uuids: [message.uuid],
+      });
+
+      continue;
+    }
 
     if (mode === 'background') {
       if (run.lastPrompt) {
@@ -776,6 +830,8 @@ for await (const line of lines) {
         continue;
       }
     }
+
+    lastInput = message.uuid;
 
     if (mode === 'compaction' && message.message.content === '/compact') {
       // whole, through a rename, since the test polls for it and parses what it reads
@@ -870,52 +926,7 @@ for await (const line of lines) {
       JSON.stringify(run.lastPrompt),
     );
 
-    if (
-      mode === 'coordinator-reporting' &&
-      typeof run.lastPrompt === 'string' &&
-      run.lastPrompt.endsWith('User request:\nreporting familiar')
-    )
-      run.lastPrompt = 'reporting familiar';
-
-    // Claude Code starts a pushed input before init advertises lifecycle acknowledgements
-    if (mode === 'spell-user' || mode === 'background')
-      for (const state of ['queued', 'started'])
-        send({
-          type: 'command_lifecycle',
-          command_uuid: message.uuid,
-          state,
-          uuid: randomUUID(),
-          session_id,
-        });
-
-    send({
-      type: 'system',
-      subtype: 'init',
-      model,
-      permissionMode: 'default',
-      cwd: process.cwd(),
-      session_id,
-      tools: [],
-      mcp_servers: mcpServers().map(({ name, status }) => ({ name, status })),
-      slash_commands: [],
-      apiKeySource: 'none',
-      output_style: 'default',
-      agents: [],
-      skills: !['init-skills', 'reload-late', 'reload-refused'].includes(mode)
-        ? []
-        : ({
-            'swap skills': ['advisor'],
-            'repeat skills': ['advisor', 'advisor'],
-          }[run.lastPrompt] ?? ['autocompact']),
-      plugins: [],
-      uuid: randomUUID(),
-      claude_code_version: nativeVersion,
-      ...(['background', 'spell-user'].includes(mode)
-        ? { capabilities: ['msg_lifecycle_v1'] }
-        : {}),
-      ...(mode === 'init-effort' ? { effort: 'max' } : {}),
-    });
-
+    begin(message);
     state('running');
 
     if (mode === 'peer-answer') {

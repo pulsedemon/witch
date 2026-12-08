@@ -12,6 +12,7 @@ import {
   jsonLines,
   launcher,
   stubClaudeSideQueries,
+  typedSend,
 } from '../../fixtures/claude-adapter.js';
 import {
   holdSettlement,
@@ -126,7 +127,8 @@ test('a held ! command interrupted before Claude Code read it runs once', async 
       next = (await readFile(join(cwd, 'inputs.jsonl'), 'utf8'))
         .trimEnd()
         .split('\n')
-        .at(-1)!;
+        .slice(-2)
+        .join('\n');
 
       return next.includes('next prompt');
     });
@@ -256,12 +258,7 @@ for (const [entry, route, failures] of [
         if (route === 'switch') {
           await coordinator.newConversation();
           await coordinator.send('other');
-
-          assert.equal(
-            ((await content(cwd)) as string).includes(record),
-            false,
-          );
-
+          assert.equal((await typedSend(cwd)).context.includes(record), false);
           await coordinator.selectConversation(original);
         }
 
@@ -275,15 +272,14 @@ for (const [entry, route, failures] of [
             false,
           );
 
-        const next = (await content(cwd)) as string;
-        assert.equal(next.split(record).length - 1, 1);
-        const request = failures === 2 ? 'first recovery\nnext' : 'next';
+        const next = await typedSend(cwd);
+        assert.equal(next.context.split(record).length - 1, 1);
 
-        assert.ok(
-          next.indexOf(record) < next.indexOf(`User request:\n${request}`),
+        assert.equal(
+          next.prompt,
+          failures === 2 ? 'first recovery\nnext' : 'next',
         );
 
-        assert.ok(next.endsWith(`User request:\n${request}`));
         assert.deepEqual(coordinator.snapshot.queue, []);
 
         assert.equal(
@@ -301,7 +297,7 @@ for (const [entry, route, failures] of [
         );
 
         await coordinator.send('again');
-        assert.equal(((await content(cwd)) as string).includes(record), false);
+        assert.equal((await typedSend(cwd)).context.includes(record), false);
         assert.equal(await readFile(join(cwd, 'executions'), 'utf8'), 'once\n');
       } finally {
         await coordinator.close();
@@ -426,15 +422,9 @@ test('an unread shell result survives reconnect as context without rerunning its
 
     assert.equal(args.length, 2);
     assert.ok(args[1]!.includes(`--resume=${native}`));
-    const received = (await content(cwd)) as string;
-    assert.equal(received.split(record).length - 1, 1);
-
-    assert.ok(
-      received.indexOf(record) <
-        received.indexOf('User request:\nWhat did the command print?'),
-    );
-
-    assert.ok(received.endsWith('User request:\nWhat did the command print?'));
+    const received = await typedSend(cwd);
+    assert.equal(received.context.split(record).length - 1, 1);
+    assert.equal(received.prompt, 'What did the command print?');
     assert.equal(await readFile(join(cwd, 'executions'), 'utf8'), 'once\n');
 
     assert.equal(
@@ -457,7 +447,7 @@ test('an unread shell result survives reconnect as context without rerunning its
     );
 
     await finishedTurn(coordinator, () => coordinator.send('again'));
-    assert.equal(((await content(cwd)) as string).includes(record), false);
+    assert.equal((await typedSend(cwd)).context.includes(record), false);
     assert.equal(await readFile(join(cwd, 'executions'), 'utf8'), 'once\n');
   } finally {
     await coordinator.close();
@@ -582,12 +572,7 @@ for (const mode of [
         else {
           await coordinator.newConversation();
           await coordinator.send('other');
-
-          assert.equal(
-            ((await content(cwd)) as string).includes(record),
-            false,
-          );
-
+          assert.equal((await typedSend(cwd)).context.includes(record), false);
           await coordinator.selectConversation(original);
         }
 
@@ -598,17 +583,13 @@ for (const mode of [
           assert.ok(args[1]!.includes(`--resume=${native}`));
         }
 
-        const received = (await content(cwd)) as string;
-        assert.equal(received.split(record).length - 1, 1);
-
-        assert.ok(
-          received.indexOf(record) < received.indexOf('User request:\nnext'),
-        );
-
+        const received = await typedSend(cwd);
+        assert.equal(received.context.split(record).length - 1, 1);
+        assert.equal(received.prompt, 'next');
         assert.equal(await readFile(join(cwd, 'executions'), 'utf8'), 'once\n');
         assert.deepEqual(coordinator.snapshot.queue, []);
         await coordinator.send('again');
-        assert.equal(((await content(cwd)) as string).includes(record), false);
+        assert.equal((await typedSend(cwd)).context.includes(record), false);
         assert.equal(await readFile(join(cwd, 'executions'), 'utf8'), 'once\n');
       } finally {
         await writeFile(join(cwd, 'go'), '');
@@ -830,7 +811,7 @@ for (const interrupted of [false, true]) {
           1,
         );
 
-        assert.equal((await f.inputs()).length, 2);
+        assert.equal((await f.inputs()).length, 3);
 
         if (interrupted) {
           assert.equal(f.coordinator.snapshot.phase, 'recovery');
@@ -886,7 +867,7 @@ test('a refused steered prompt remains in the transcript', async () => {
       1,
     );
 
-    assert.equal((await f.inputs()).length, 2);
+    assert.equal((await f.inputs()).length, 3);
     assert.deepEqual(f.completed, []);
   } finally {
     f.unsubscribe();

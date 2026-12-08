@@ -6,6 +6,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { vi } from 'vitest';
+import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { writeJson } from '../../src/persistence/json.js';
 import { ClaudeAdapter } from '../../src/agents/claude/adapter.js';
 import type { AgentEvent, SessionOptions } from '../../src/agents/types.js';
@@ -146,6 +147,28 @@ export async function jsonLines(file: string): Promise<unknown[]> {
 
 export const content = async (cwd: string) =>
   JSON.parse(await readFile(join(cwd, 'content.json'), 'utf8')) as unknown;
+
+const textOf = (content: SDKUserMessage['message']['content']) =>
+  typeof content === 'string'
+    ? content
+    : content
+        .flatMap((block) => (block.type === 'text' ? block.text : []))
+        .join('\n');
+
+/** the last typed message the fixture received, and the text of the Witch context message sent ahead of it. */
+export async function typedSend(cwd: string) {
+  const inputs = (await jsonLines(
+    join(cwd, 'inputs.jsonl'),
+  )) as SDKUserMessage[];
+
+  const index = inputs.findLastIndex(({ origin }) => origin?.kind === 'human');
+  const ahead = inputs[index - 1];
+
+  return {
+    prompt: textOf(inputs[index]!.message.content),
+    context: ahead?.shouldQuery === false ? textOf(ahead.message.content) : '',
+  };
+}
 
 export function frameWriter(
   cwd: string,

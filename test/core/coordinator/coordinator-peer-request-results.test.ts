@@ -19,7 +19,10 @@ import { callControl } from '../../../src/persistence/control.js';
 import { NotificationSchedule } from '../../../src/persistence/notifications.js';
 import { watchTerminal } from '../../../src/ui/terminal/terminal.js';
 import { TurnGate } from '../../fixtures/agent.js';
-import { stubClaudeSideQueries } from '../../fixtures/claude-adapter.js';
+import {
+  stubClaudeSideQueries,
+  typedSend,
+} from '../../fixtures/claude-adapter.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import type { RegisterCleanup } from '../../fixtures/cleanup.js';
 import {
@@ -835,9 +838,9 @@ test("Claude answer turns are labeled as Witch's", async (t) => {
     JSON.parse(await readFile(join(cwd, 'content.json'), 'utf8')) as string;
 
   await within(owner.coordinator.send('user turn'), 10_000, 'user turn');
-  const user = await content();
-  assert.match(user, /Delegate work only through Witch/);
-  assert.ok(user.endsWith('User request:\nuser turn'));
+  const user = await typedSend(cwd);
+  assert.match(user.context, /Delegate work only through Witch/);
+  assert.equal(user.prompt, 'user turn');
   const request = await answerTurn();
   const input = await content();
   assert.ok(input.endsWith(`Witch request:\n${answerInstruction}`));

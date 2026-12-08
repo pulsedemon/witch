@@ -4,12 +4,17 @@ import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { errorMessage } from '../../errors.js';
 import type { SkillCall, TurnResult } from '../types.js';
 
-type Content = SDKUserMessage['message']['content'];
+export type Content = SDKUserMessage['message']['content'];
 
+/**
+ * `typed` is what the person typed and is stamped human; `context` is Witch's own text, which Claude reads without
+ * answering it, so it also goes as written.
+ */
 export function userMessage(
   session: string,
   content: Content,
   composed: boolean,
+  role?: 'typed' | 'context',
 ) {
   return {
     type: 'user' as const,
@@ -17,12 +22,17 @@ export function userMessage(
     session_id: session,
     message: { role: 'user' as const, content },
     parent_tool_use_id: null,
-    ...(composed && { client_composed: true as const }),
+    ...((composed || role === 'context') && { client_composed: true as const }),
+    ...(role === 'typed' && { origin: { kind: 'human' as const } }),
+    ...(role === 'context' && { shouldQuery: false }),
   };
 }
 
 // `@anthropic-ai/sdk`, which names this type, isn't a direct dependency
-type ImageBlock = Extract<Exclude<Content, string>[number], { type: 'image' }>;
+export type ImageBlock = Extract<
+  Exclude<Content, string>[number],
+  { type: 'image' }
+>;
 
 /** reads synchronously, so no await opens a gap in which an interrupt is ignored; a failure is the turn's result. */
 export function readImages(

@@ -73,12 +73,45 @@ async function recordedRefusal() {
         join(cwd, 'inputs.jsonl'),
       )) as SDKUserMessage[];
 
-      message = inputs[index];
+      // the frames below script the prompts, not the context messages sent ahead of them
+      message = inputs.filter(({ shouldQuery }) => shouldQuery !== false)[
+        index
+      ];
 
       return !!message?.uuid;
     });
 
     return message!;
+  };
+
+  const init = async (
+    input: SDKUserMessage,
+    uuids?: string[],
+    run?: number,
+  ) => {
+    assert.ok(input.session_id);
+
+    return { ...(await runInit(input.session_id, uuids, run)), model };
+  };
+
+  /** the frames that settle the context message sent ahead of `typed`, as a native run answers it first. */
+  const ahead = async (typed: SDKUserMessage) => {
+    const inputs = (await jsonLines(
+      join(cwd, 'inputs.jsonl'),
+    )) as SDKUserMessage[];
+
+    const context =
+      inputs[inputs.findIndex(({ uuid }) => uuid === typed.uuid) - 1];
+
+    assert.equal(context?.shouldQuery, false);
+    const uuid = context!.uuid!;
+
+    return [
+      ...began(uuid),
+      await init(context!, [uuid]),
+      result('', [uuid]),
+      lifecycle(uuid, 'completed'),
+    ];
   };
 
   return {
@@ -87,6 +120,7 @@ async function recordedRefusal() {
     memory,
     project,
     input,
+    ahead,
     connect: async () => {
       await coordinator.initialize(cwd);
       await coordinator.selectModel({ agent: 'claude', id: model });
@@ -94,11 +128,7 @@ async function recordedRefusal() {
 
       return frameWriter(cwd, (name) => barriers.has(name), children[0]!);
     },
-    init: async (input: SDKUserMessage, uuids?: string[], run?: number) => {
-      assert.ok(input.session_id);
-
-      return { ...(await runInit(input.session_id, uuids, run)), model };
-    },
+    init,
     record: (id: string) => readRecord(cwd, id),
     reopen: () => new Coordinator(store, memory, agents),
     cwd,
@@ -212,7 +242,12 @@ for (const entry of [
     const afterResult = entry === 'steer sent after the first result';
     const beforeIdle = afterResult || entry === 'steer before native idle';
     let current = first;
-    await emit(state('running'), ...began(first.uuid!));
+
+    await emit(
+      state('running'),
+      ...(await f.ahead(first)),
+      ...began(first.uuid!),
+    );
 
     if (steer) {
       await emit(await f.init(first, [first.uuid!]));
@@ -288,7 +323,7 @@ for (const earlierOwned of [false, true])
     const first = await f.input(0);
     const notes: Record<string, string> = {};
     let input = first;
-    await emit(state('running'));
+    await emit(state('running'), ...(await f.ahead(first)));
 
     if (earlierOwned) {
       await emit(...began(first.uuid!), await f.init(first, [first.uuid!]));

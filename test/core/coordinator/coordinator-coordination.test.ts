@@ -21,6 +21,7 @@ import { holdConnect, TurnGate } from '../../fixtures/agent.js';
 import {
   frameWriter,
   stubClaudeSideQueries,
+  typedSend,
 } from '../../fixtures/claude-adapter.js';
 import {
   driveTransfer,
@@ -1077,12 +1078,15 @@ for (const name of ['claude', 'codex'] as const) {
         );
 
         const input = name === 'claude' ? json : json.params.input;
-        assert.equal(input[0].type, 'text');
+
+        // Claude gets the typed spell alone, as its command
+        if (name === 'claude') assert.equal(input, prompt);
+        else assert.equal(input[0].type, 'text');
 
         if (index === 0 || a) {
           const context: string =
             name === 'claude'
-              ? input[0].text
+              ? (await typedSend(join(root, 'A'))).context
               : JSON.parse(
                   await readFile(join(root, 'A', 'context.json'), 'utf8'),
                 ).items[0].content[0].text;
@@ -1118,43 +1122,26 @@ for (const name of ['claude', 'codex'] as const) {
             if (index === 0)
               assert.ok(context.includes((await a.binding()).activation));
           }
-
-          if (name === 'claude')
-            assert.ok(input[0].text.endsWith(`User request:\n${prompt}`));
         } else {
           // the account usage line goes with every turn, coordinated or not
           const usage =
             name === 'claude'
-              ? input[0].text
+              ? (await typedSend(join(root, 'A'))).context
               : JSON.parse(
                   await readFile(join(root, 'A', 'context.json'), 'utf8'),
                 ).items[0].content[0].text;
 
-          assert.match(
-            usage,
-            /^Account usage: [^\n]+\.(?:\n\nUser request:\n|$)/,
-          );
-
+          assert.match(usage, /^Account usage: [^\n]+\.$/);
           assert.ok(!usage.includes('You are running inside Witch'));
-
-          if (name === 'claude')
-            assert.ok(input[0].text.endsWith(`User request:\n${prompt}`));
         }
 
-        if (name === 'codex') assert.equal(input[0].text, prompt);
+        if (name === 'codex') {
+          assert.equal(input[0].text, prompt);
 
-        assert.deepEqual(
-          input.slice(1),
-          name === 'claude'
-            ? [{ type: 'text', text: prompt }]
-            : [
-                {
-                  type: 'skill',
-                  name: 'review',
-                  path: '/skills/review/SKILL.md',
-                },
-              ],
-        );
+          assert.deepEqual(input.slice(1), [
+            { type: 'skill', name: 'review', path: '/skills/review/SKILL.md' },
+          ]);
+        }
 
         if (name === 'codex' && !a && index === 0)
           await rename(
