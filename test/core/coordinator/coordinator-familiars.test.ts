@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test, vi } from 'vitest';
 import { FamiliarRun } from '../../../src/agents/familiar-requests.js';
+import { transcriptLimit } from '../../../src/core/handoff.js';
 import { reviewDirectory } from '../../../src/core/review/review-files.js';
 import type { Snapshot } from '../../../src/core/snapshot.js';
 import { ConversationStore } from '../../../src/persistence/store.js';
@@ -44,7 +45,7 @@ test('an exhausted source retains stopped familiar identities outside the transc
       subagent: {
         ...completed,
         status: 'completed',
-        report: `Keep the unique index. ${'x'.repeat(70_000)}`,
+        report: `Keep the unique index. ${'x'.repeat(transcriptLimit + 10_000)}`,
       },
     });
 
