@@ -26,6 +26,7 @@ test('interrupting inactive model discovery keeps the connected session', async 
       id: 'brew',
       description: 'Watch output',
       status: 'running',
+      startedAt: 10_000,
     };
 
     options.onEvent({ type: 'command', command });
@@ -73,12 +74,7 @@ test('interrupting inactive model discovery keeps the connected session', async 
     assert.deepEqual(coordinator.snapshot.items, before.items);
     assert.deepEqual(coordinator.snapshot.skills, before.skills);
     assert.deepEqual(coordinator.snapshot.usage, before.usage);
-
-    assert.deepEqual(
-      coordinator.snapshot.backgroundCommands,
-      before.backgroundCommands,
-    );
-
+    assert.deepEqual(coordinator.snapshot.backgroundCommands, [command]);
     const after = await readRecord(root, before.conversation!.id);
     assert.deepEqual(after.process, saved.process);
     assert.ok(saved.process);

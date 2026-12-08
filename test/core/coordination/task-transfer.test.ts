@@ -223,14 +223,24 @@ test('a running turn, a native run, a running brew and memory recovery each refu
 
   emit({
     type: 'command',
-    command: { id: 'brew', description: 'Work', status: 'running' },
+    command: {
+      id: 'brew',
+      description: 'Work',
+      status: 'running',
+      startedAt: 0,
+    },
   });
 
   await refuses(/It has running familiars or brews\. Stop them there/);
 
   emit({
     type: 'command',
-    command: { id: 'brew', description: 'Work', status: 'completed' },
+    command: {
+      id: 'brew',
+      description: 'Work',
+      status: 'completed',
+      startedAt: 0,
+    },
   });
 
   a.a.interruptNext = true;
@@ -1018,14 +1028,24 @@ test('automatic transfer keeps running turns, familiars, brews and recovery with
 
   f.emit({
     type: 'command',
-    command: { id: 'brew', description: 'Work', status: 'running' },
+    command: {
+      id: 'brew',
+      description: 'Work',
+      status: 'running',
+      startedAt: 0,
+    },
   });
 
   await refuses();
 
   f.emit({
     type: 'command',
-    command: { id: 'brew', description: 'Work', status: 'completed' },
+    command: {
+      id: 'brew',
+      description: 'Work',
+      status: 'completed',
+      startedAt: 0,
+    },
   });
 
   f.nativeOwner.interruptNext = true;

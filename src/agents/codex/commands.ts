@@ -33,6 +33,7 @@ interface Command {
   threadId: string;
   turnId: string;
   itemId: string;
+  startedAt: number;
   processId?: string;
   lookup?: Promise<void>;
   lookupError?: string;
@@ -140,6 +141,7 @@ export class CodexCommands {
         threadId,
         turnId: z.string().parse(params.turnId),
         itemId,
+        startedAt: Date.now(),
         processId:
           typeof item.processId === 'string' ? item.processId : undefined,
         ended: false,
@@ -468,7 +470,13 @@ export class CodexCommands {
         )
           continue;
 
-        entry.command = { id, description, status: 'running' };
+        entry.command = {
+          id,
+          description,
+          status: 'running',
+          startedAt: entry.startedAt,
+        };
+
         this.emit({ type: 'command', command: entry.command });
       }
     } catch (error) {

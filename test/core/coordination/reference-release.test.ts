@@ -160,7 +160,12 @@ for (const activity of ['familiar', 'brew'] as const)
       else
         emit({
           type: 'command',
-          command: { id: 'brew', description: 'Main command', status },
+          command: {
+            id: 'brew',
+            description: 'Main command',
+            status,
+            startedAt: 0,
+          },
         });
     };
 

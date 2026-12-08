@@ -1,10 +1,8 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { Box, Text } from 'ink';
 import { basename } from 'node:path';
-import type {
-  TimedBackgroundCommand,
-  TimedSubagent,
-} from '../../core/snapshot.js';
+import type { BackgroundCommand } from '../../agents/types.js';
+import type { TimedSubagent } from '../../core/snapshot.js';
 import { familiarTitle } from '../../core/familiars.js';
 import type { ModelChoice } from '../../core/runtime/models.js';
 import { taskActivity } from '../../core/coordination/coordination-state.js';
@@ -77,7 +75,7 @@ export function Sidebar({
 }: {
   height: number;
   activity: PentacleActivity;
-  brews: readonly TimedBackgroundCommand[];
+  brews: readonly BackgroundCommand[];
   subagents: readonly TimedSubagent[];
   models?: readonly ModelChoice[];
   peers?: CoordinationSnapshot['peers'];

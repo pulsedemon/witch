@@ -408,7 +408,12 @@ test('task release refuses running or background work in chat without changing p
 
     a.a.sessions.at(-1)!.options.onEvent({
       type: 'command',
-      command: { id: 'brew', description: 'Work', status: 'running' },
+      command: {
+        id: 'brew',
+        description: 'Work',
+        status: 'running',
+        startedAt: 0,
+      },
     });
 
     enter(ui, '/task release');
@@ -422,7 +427,12 @@ test('task release refuses running or background work in chat without changing p
 
     a.a.sessions.at(-1)!.options.onEvent({
       type: 'command',
-      command: { id: 'brew', description: 'Work', status: 'completed' },
+      command: {
+        id: 'brew',
+        description: 'Work',
+        status: 'completed',
+        startedAt: 0,
+      },
     });
 
     enter(ui, '/task release');

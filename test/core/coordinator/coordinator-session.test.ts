@@ -44,7 +44,7 @@ test('the pentacle follows foreground work and every running local task', async 
   const brew = (id: string, status: BackgroundCommand['status']) =>
     a.sessions[0]!.options.onEvent({
       type: 'command',
-      command: { id, description: `Run ${id}`, status },
+      command: { id, description: `Run ${id}`, status, startedAt: 0 },
     });
 
   const familiar = (status: Subagent['status']) =>
@@ -538,14 +538,17 @@ describe('Codex brew events keep the coordinator active after its reply', () => 
     });
 });
 
-test('brew lifecycle stamps each start, preserves start order and ignores repeated starts and unlisted ends', async () => {
-  vi.useFakeTimers({ toFake: ['Date'] });
+test("brew lifecycle keeps each brew's first start time, preserves start order and ignores repeated starts and unlisted ends", async () => {
   const { coordinator, a } = await fixture();
 
-  const emit = (id: string, status: BackgroundCommand['status']) =>
+  const emit = (
+    id: string,
+    status: BackgroundCommand['status'],
+    startedAt = 10_000,
+  ) =>
     a.sessions[0]!.options.onEvent({
       type: 'command',
-      command: { id, description: 'Start the server', status },
+      command: { id, description: 'Start the server', status, startedAt },
     });
 
   const rows = () =>
@@ -561,12 +564,10 @@ test('brew lifecycle stamps each start, preserves start order and ignores repeat
   };
 
   try {
-    vi.setSystemTime(10_000);
     emit('serve', 'running');
     assert.deepEqual(coordinator.snapshot.backgroundCommands, [serve]);
     assert.deepEqual(rows(), [['Brew started  Start the server', '', true]]);
-    vi.setSystemTime(20_000);
-    emit('serve', 'running');
+    emit('serve', 'running', 20_000);
     assert.deepEqual(coordinator.snapshot.backgroundCommands, [serve]);
     assert.equal(rows().length, 1);
     await coordinator.send('hello');
@@ -574,8 +575,7 @@ test('brew lifecycle stamps each start, preserves start order and ignores repeat
     emit('ghost', 'failed');
     assert.deepEqual(coordinator.snapshot.backgroundCommands, [serve]);
     assert.equal(rows().length, 1);
-    vi.setSystemTime(30_000);
-    emit('preview', 'running');
+    emit('preview', 'running', 30_000);
 
     assert.deepEqual(coordinator.snapshot.backgroundCommands, [
       serve,
@@ -612,8 +612,16 @@ test('a failed familiar or brew ends on a ✗ row, and one that completed or sto
 
       onEvent({ type: 'subagent', subagent: { ...subagent, status } });
       const command = { id: `brew ${status}`, description: 'Start the server' };
-      onEvent({ type: 'command', command: { ...command, status: 'running' } });
-      onEvent({ type: 'command', command: { ...command, status } });
+
+      onEvent({
+        type: 'command',
+        command: { ...command, status: 'running', startedAt: 0 },
+      });
+
+      onEvent({
+        type: 'command',
+        command: { ...command, status, startedAt: 0 },
+      });
     }
 
     const { lines } = new TranscriptLayout().render(
@@ -647,7 +655,12 @@ test("a brew still running when its session closes ends stopped, and the closed 
   const emit = (id: string) =>
     a.sessions[0]!.options.onEvent({
       type: 'command',
-      command: { id, description: 'Start the server', status: 'running' },
+      command: {
+        id,
+        description: 'Start the server',
+        status: 'running',
+        startedAt: 0,
+      },
     });
 
   try {
@@ -782,6 +795,7 @@ test('close releases the conversation when its disconnect throws', async () => {
       id: 'serve',
       description: 'Start the server',
       status: 'running',
+      startedAt: 0,
     },
   });
 

@@ -254,12 +254,18 @@ test('a reported familiar replaces its brew and retitles observed identity witho
         id: 'review-command',
         description: 'review',
         status: 'running',
+        startedAt: 0,
       },
     });
 
     emit({
       type: 'command',
-      command: { id: 'server', description: 'dev server', status: 'running' },
+      command: {
+        id: 'server',
+        description: 'dev server',
+        status: 'running',
+        startedAt: 0,
+      },
     });
 
     emit({ type: 'subagent', subagent: { ...worker, status: 'running' } });
@@ -270,6 +276,7 @@ test('a reported familiar replaces its brew and retitles observed identity witho
         id: 'review-command',
         description: 'review',
         status: 'running',
+        startedAt: 0,
         familiar: worker.id,
       },
     });
@@ -280,6 +287,7 @@ test('a reported familiar replaces its brew and retitles observed identity witho
         id: 'review-command',
         description: 'review',
         status: 'running',
+        startedAt: 0,
         familiar: worker.id,
       },
     });
@@ -528,7 +536,12 @@ test('familiar and brew rows retain identity, order and reports after reopening'
 
     emit({
       type: 'command',
-      command: { id: 'preview', description: 'Preview', status: 'running' },
+      command: {
+        id: 'preview',
+        description: 'Preview',
+        status: 'running',
+        startedAt: 0,
+      },
     });
 
     emit({ type: 'subagent', subagent: { ...worker, status: 'running' } });

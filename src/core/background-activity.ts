@@ -99,7 +99,7 @@ export function updateBackgroundActivity(
   return {
     state: {
       backgroundCommands: running
-        ? [...state.backgroundCommands, { ...command, startedAt: Date.now() }]
+        ? [...state.backgroundCommands, command]
         : state.backgroundCommands.filter(({ id }) => id !== command.id),
     },
     rows: [

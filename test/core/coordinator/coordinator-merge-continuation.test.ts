@@ -149,7 +149,12 @@ test('a sole opened PR waits for its brew and gets one release turn after merge'
 
   emit({
     type: 'command',
-    command: { id: 'brew', description: 'verify PR', status: 'running' },
+    command: {
+      id: 'brew',
+      description: 'verify PR',
+      status: 'running',
+      startedAt: 0,
+    },
   });
 
   s.x.a.onSend = async (prompt) => {
@@ -172,7 +177,12 @@ test('a sole opened PR waits for its brew and gets one release turn after merge'
 
   emit({
     type: 'command',
-    command: { id: 'brew', description: 'verify PR', status: 'completed' },
+    command: {
+      id: 'brew',
+      description: 'verify PR',
+      status: 'completed',
+      startedAt: 0,
+    },
   });
 
   s.c.merges.observe();
