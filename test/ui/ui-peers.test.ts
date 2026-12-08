@@ -157,9 +157,10 @@ for (const [height, expected] of [
       '+1 MORE',
     ],
   ],
-  [16, ['BREWS', '+2 MORE', '● brew 3', 'FAMILIARS [1]', '+1 MORE']],
+  [16, ['BREWS', '+2 MORE', '● 0S | brew 3', 'FAMILIARS [1]', '+1 MORE']],
 ] as const) {
   test(`at ${height} rows peers preserve local group counts and the whole pentacle`, async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
     const fixture = peersApp(snapshot([0, 1, 2, 3, 4].map(peer)));
 
     fixture.coordinator.publish({
@@ -167,6 +168,7 @@ for (const [height, expected] of [
         id: String(i),
         description: `brew ${i}`,
         status: 'running' as const,
+        startedAt: Date.now(),
       })),
       subagents: [
         {

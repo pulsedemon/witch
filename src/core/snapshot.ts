@@ -16,6 +16,11 @@ export interface TimedSubagent extends Subagent {
   rows: { start: string; end?: string };
 }
 
+/** a listed brew and when Witch saw it start, in epoch milliseconds. */
+export interface TimedBackgroundCommand extends BackgroundCommand {
+  startedAt: number;
+}
+
 export interface Snapshot {
   phase: Phase;
   /** when the current or last uninterrupted working period began, in epoch milliseconds. */
@@ -44,7 +49,7 @@ export interface Snapshot {
   /** the session's familiars and Witch's own reviewers in the order first listed; a turn drops the finished ones except plan reviews. */
   subagents: readonly TimedSubagent[];
   /** the live session's running background commands, which Witch calls brews, in start order. */
-  backgroundCommands: readonly BackgroundCommand[];
+  backgroundCommands: readonly TimedBackgroundCommand[];
   agents: readonly { id: string; label: string; installed: boolean }[];
   native?: SessionInfo;
   usage: Usage;

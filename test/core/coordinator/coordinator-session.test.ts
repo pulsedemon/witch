@@ -538,7 +538,8 @@ describe('Codex brew events keep the coordinator active after its reply', () => 
     });
 });
 
-test('brew lifecycle preserves start order and ignores repeated starts and unlisted ends', async () => {
+test('brew lifecycle stamps each start, preserves start order and ignores repeated starts and unlisted ends', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
   const { coordinator, a } = await fixture();
 
   const emit = (id: string, status: BackgroundCommand['status']) =>
@@ -556,12 +557,15 @@ test('brew lifecycle preserves start order and ignores repeated starts and unlis
     id: 'serve',
     description: 'Start the server',
     status: 'running',
+    startedAt: 10_000,
   };
 
   try {
+    vi.setSystemTime(10_000);
     emit('serve', 'running');
     assert.deepEqual(coordinator.snapshot.backgroundCommands, [serve]);
     assert.deepEqual(rows(), [['Brew started  Start the server', '', true]]);
+    vi.setSystemTime(20_000);
     emit('serve', 'running');
     assert.deepEqual(coordinator.snapshot.backgroundCommands, [serve]);
     assert.equal(rows().length, 1);
@@ -570,11 +574,12 @@ test('brew lifecycle preserves start order and ignores repeated starts and unlis
     emit('ghost', 'failed');
     assert.deepEqual(coordinator.snapshot.backgroundCommands, [serve]);
     assert.equal(rows().length, 1);
+    vi.setSystemTime(30_000);
     emit('preview', 'running');
 
     assert.deepEqual(coordinator.snapshot.backgroundCommands, [
       serve,
-      { ...serve, id: 'preview' },
+      { ...serve, id: 'preview', startedAt: 30_000 },
     ]);
 
     emit('preview', 'completed');

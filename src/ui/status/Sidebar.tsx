@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { Box, Text } from 'ink';
 import { basename } from 'node:path';
-import type { BackgroundCommand } from '../../agents/types.js';
-import type { TimedSubagent } from '../../core/snapshot.js';
+import type {
+  TimedBackgroundCommand,
+  TimedSubagent,
+} from '../../core/snapshot.js';
 import { familiarTitle } from '../../core/familiars.js';
 import type { ModelChoice } from '../../core/runtime/models.js';
 import { taskActivity } from '../../core/coordination/coordination-state.js';
@@ -75,7 +77,7 @@ export function Sidebar({
 }: {
   height: number;
   activity: PentacleActivity;
-  brews: readonly BackgroundCommand[];
+  brews: readonly TimedBackgroundCommand[];
   subagents: readonly TimedSubagent[];
   models?: readonly ModelChoice[];
   peers?: CoordinationSnapshot['peers'];
@@ -99,6 +101,8 @@ export function Sidebar({
       : restAngle;
 
   const [now, setNow] = useState(Date.now);
+  // one that started since the last tick shows 0S, not -1S
+  const since = (startedAt: number) => elapsed(Math.max(0, now - startedAt));
 
   const familiars = lineage(
     subagents.filter(({ status }) => status === 'running'),
@@ -131,14 +135,15 @@ export function Sidebar({
   }).familiars;
 
   const usage = usageText.length > 0;
+  const timed = running || brews.length > 0;
 
   useEffect(() => {
-    if (!running) return;
+    if (!timed) return;
 
     const timer = setInterval(() => setNow(Date.now()), 1000);
 
     return () => clearInterval(timer);
-  }, [running]);
+  }, [timed]);
 
   const lines = useMemo(() => pentacle(angle, columns, rows), [angle]);
   const below = rows + (usage ? 1 + usageText.length : 0);
@@ -218,7 +223,8 @@ export function Sidebar({
             )}
             {listedBrews.shown.map((brew) => (
               <Text key={brew.id} wrap="truncate-end">
-                <Text color={accent}>●</Text> {oneLine(brew.description)}
+                <Text color={accent}>●</Text>{' '}
+                {piped([since(brew.startedAt), oneLine(brew.description)])}
               </Text>
             ))}
           </>
@@ -244,8 +250,7 @@ export function Sidebar({
                 <Text wrap="truncate-end" dimColor>
                   {'  '.repeat(depth + 1)}
                   {piped([
-                    // one that started since the last tick shows 0S, not -1S
-                    elapsed(Math.max(0, now - subagent.startedAt)),
+                    since(subagent.startedAt),
                     `${subagent.tools ?? 0} TOOL${subagent.tools === 1 ? '' : 'S'}`,
                   ])}
                 </Text>
