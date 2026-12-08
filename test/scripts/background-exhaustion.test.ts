@@ -22,6 +22,7 @@ import * as nativeProfile from '../../src/agents/native-check/native-verificatio
 import { FixtureAgent } from '../fixtures/agent.js';
 import { initialSnapshot } from '../../src/core/snapshot.js';
 import { createConversation } from '../../src/core/state.js';
+import { JobWatch } from '../../src/core/jobs/jobs.js';
 import { identifyProcess, runs } from '../../src/persistence/process.js';
 import { quote } from '../../src/shell.js';
 import { scratch } from '../fixtures/scratch.js';
@@ -1069,6 +1070,9 @@ for (const condition of [
         runtime === 'claude' ? source : destination,
       );
 
+    // the case starts no process, so its cleanup's listing is empty without reading the machine's process table, which load can stall
+    const listing = vi.spyOn(JobWatch.prototype, 'list').mockResolvedValue([]);
+
     try {
       const result = await runCase(
         {
@@ -1109,6 +1113,7 @@ for (const condition of [
 
       assert.equal(fact('destination-model'), 'gpt-6-astra');
     } finally {
+      listing.mockRestore();
       profile.mockRestore();
     }
   });
