@@ -8,7 +8,6 @@ import { probeProcesses } from '../../../src/agents/native-check/native-scenario
 import { identifyProcess } from '../../../src/persistence/process.js';
 import { holdPs } from '../../fixtures/processes.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { within } from '../../fixtures/within.js';
 
 test.runIf(process.platform === 'darwin')(
   'the native check lists a probe under the native process while every ps is stopped',
@@ -42,20 +41,8 @@ test.runIf(process.platform === 'darwin')(
     const probe = await identifyProcess(Number(pid.toString()));
     assert.ok(nativeIdentity && probe);
     const hold = holdPs();
-
-    try {
-      assert.deepEqual(
-        await within(
-          probeProcesses(nativeIdentity, cwd),
-          15_000,
-          'the probe listing',
-        ),
-        [probe],
-      );
-
-      assert.equal(hold.held.length, 0);
-    } finally {
-      await hold.release();
-    }
+    t.onTestFinished(() => hold.release());
+    assert.deepEqual(await probeProcesses(nativeIdentity, cwd), [probe]);
+    assert.equal(hold.held.length, 0);
   },
 );
