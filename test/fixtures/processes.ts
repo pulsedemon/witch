@@ -5,9 +5,14 @@ import { open } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Readable } from 'node:stream';
 import type { ProcessIdentity } from '../../src/core/state.js';
-import { runs } from '../../src/persistence/process.js';
+import { ps, runs } from '../../src/persistence/process.js';
 import type { ProcessRow } from '../../src/persistence/process.js';
 import { scratch } from './scratch.js';
+
+/** `ps` rows for `pids`, one pid per read, since a read of several hangs while any process blocks macOS ps. */
+export async function psEach(format: string, pids: number[], read = ps) {
+  return (await Promise.all(pids.map((pid) => read(format, [pid])))).flat();
+}
 
 /** SIGKILLs a fixture process that still runs; one that exits before the signal, or whose pid was reused, is left alone. */
 export async function killRecorded(

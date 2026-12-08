@@ -33,6 +33,7 @@ import { quote } from '../../src/shell.js';
 import { fixture } from '../fixtures/codex-adapter.js';
 import { orphan } from '../fixtures/familiar-orphan.js';
 import { countProbes } from '../fixtures/probes.js';
+import { psEach } from '../fixtures/processes.js';
 import { scratch } from '../fixtures/scratch.js';
 import { eventually, until, within } from '../fixtures/within.js';
 
@@ -576,7 +577,7 @@ async function heldLookups(
   held: { table: number; argv: number; identity: number },
 ) {
   const { wrapper: pid, child } = w.reported;
-  const rows = await actual.ps('pid=,ppid=,lstart=', [pid, child]);
+  const rows = await psEach('pid=,ppid=,lstart=', [pid, child], actual.ps);
   const argv = await actual.processArguments([pid]);
   vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
 

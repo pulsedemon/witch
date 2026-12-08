@@ -13,7 +13,7 @@ import { refreshInstall } from '../../../src/core/repository/install-refresh.js'
 import type { MergeCleanup } from '../../../src/core/repository/merged.js';
 import type { Repository } from '../../../src/core/repository/repository.js';
 import { openLocked } from '../../../src/persistence/lock.js';
-import { identifyProcess, ps } from '../../../src/persistence/process.js';
+import { identifyProcess } from '../../../src/persistence/process.js';
 import type { ConversationStore } from '../../../src/persistence/store.js';
 import { quote } from '../../../src/shell.js';
 import { FixtureAgent, TurnGate } from '../../fixtures/agent.js';
@@ -27,6 +27,7 @@ import { record } from '../../fixtures/store.js';
 import { eventually, until, within } from '../../fixtures/within.js';
 import type { RegisterCleanup } from '../../fixtures/cleanup.js';
 import { git } from '../../fixtures/git.js';
+import { psEach } from '../../fixtures/processes.js';
 import { repositoryRead } from '../../fixtures/repository.js';
 import { pullRequest, withGit } from '../../fixtures/merged.js';
 
@@ -985,7 +986,7 @@ exec "$real_git" "$@"
   let pids: number[] = [];
 
   register(async () => {
-    for (const line of await ps(
+    for (const line of await psEach(
       'pid=,command=',
       pids.length ? pids : [process.pid],
     )) {
@@ -1030,7 +1031,7 @@ exec "$real_git" "$@"
     entered,
     stopped: async () =>
       assert.deepEqual(
-        (await ps('pid=,stat=', pids)).filter(
+        (await psEach('pid=,stat=', pids)).filter(
           (line) => !line.trim().split(/\s+/)[1]?.startsWith('Z'),
         ),
         [],
