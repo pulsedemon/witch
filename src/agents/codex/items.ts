@@ -27,7 +27,7 @@ export function turnErrorCodes(
   return keys.length === 1 && keys[0] ? { nativeErrorCode: keys[0] } : {};
 }
 
-export function fileDiffs(changes: z.infer<typeof fileChanges>): FileDiff[] {
+function fileDiffs(changes: z.infer<typeof fileChanges>): FileDiff[] {
   return changes.map(({ path, kind, diff }) =>
     kind.type === 'update'
       ? {
@@ -49,7 +49,7 @@ export const messageQuestions = z.array(
 
 const changedFiles = z.array(z.object({ path: z.string() })).catch([]);
 
-export const fileChanges = z.array(
+const fileChanges = z.array(
   z.object({
     path: z.string(),
     kind: z.object({

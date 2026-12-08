@@ -6,17 +6,26 @@ const featurePage = z.object({
   nextCursor: z.string().nullish(),
 });
 
-/** a failed read counts as off, which leaves choices waiting for the turn as they would without the feature. */
+const featureDeadline = {
+  milliseconds: 10_000,
+  message: 'Codex did not list its features.',
+};
+
+/** `undefined` when the read failed, so the next choice reads again. */
 async function readStepSwitching(
   rpc: JsonRpc,
   threadId: string,
-): Promise<boolean> {
+): Promise<boolean | undefined> {
   let cursor: string | null | undefined;
 
   try {
     do {
       const page = featurePage.parse(
-        await rpc.request('experimentalFeature/list', { threadId, cursor }),
+        await rpc.request(
+          'experimentalFeature/list',
+          { threadId, cursor },
+          { deadline: featureDeadline },
+        ),
       );
 
       const feature = page.data.find(
@@ -28,7 +37,7 @@ async function readStepSwitching(
       cursor = page.nextCursor;
     } while (cursor);
   } catch {
-    return false;
+    return undefined;
   }
 
   return false;
@@ -36,9 +45,8 @@ async function readStepSwitching(
 
 /** a Codex thread's model and effort requests, and the turn-level ones its `step_model_switching` feature allows; Witch reads that feature and never writes it. */
 export class CodexModelSettings {
-  /** the feature's value once `readStepSwitching` has run. */
-  stepSwitching = false;
-  private reading?: Promise<boolean>;
+  private switching = false;
+  private reading?: Promise<boolean | undefined>;
   private notification?: ReturnType<typeof Promise.withResolvers<void>>;
   private saving?: Promise<void>;
 
@@ -47,9 +55,23 @@ export class CodexModelSettings {
     private readonly threadId: () => string,
   ) {}
 
+  /** the feature's value from the last successful `readStepSwitching`; until one succeeds, choices wait for the turn. */
+  get stepSwitching(): boolean {
+    return this.switching;
+  }
+
   async readStepSwitching(): Promise<void> {
-    this.reading ??= readStepSwitching(this.rpc, this.threadId());
-    this.stepSwitching = await this.reading;
+    const reading = (this.reading ??= readStepSwitching(
+      this.rpc,
+      this.threadId(),
+    ));
+
+    const enabled = await reading;
+
+    if (enabled === undefined && this.reading === reading)
+      this.reading = undefined;
+
+    this.switching = enabled ?? false;
   }
 
   /** a choice made during a turn that is still saving for later turns; a new turn waits for it before its model request. */
@@ -70,28 +92,32 @@ export class CodexModelSettings {
   }
 
   /**
-   * with `turnId`, the turn's next model request takes the choice before the thread keeps it for later turns, and a
-   * refusal changes neither. `changed` is read again before the thread update, since Codex notifies only on a change.
+   * with `turn`, the turn's next model request takes the choice before the thread keeps it for later turns, and a
+   * refusal changes neither: a thread update that fails puts the turn back on `turn.restore`. `changed` is read
+   * again before the thread update, since Codex notifies only on a change.
    */
   async update(
     model: string,
     effort: string | null | undefined,
     changed: () => boolean,
-    turnId?: string,
+    turn?: { id: string; restore: { model: string; effort?: string } },
   ): Promise<void> {
-    if (turnId === undefined || !changed())
-      return this.updateThread(model, effort, changed);
+    if (!turn || !changed()) return this.updateThread(model, effort, changed);
 
     const saving = (async () => {
-      // the turn update reads a `null` effort as unchanged, so only the thread update carries one
-      await this.rpc.request('turn/settings/update', {
-        threadId: this.threadId(),
-        turnId,
-        model,
-        ...(effort != null && { effort }),
-      });
+      await this.updateTurn(turn.id, model, effort);
 
-      await this.updateThread(model, effort, changed);
+      try {
+        await this.updateThread(model, effort, changed);
+      } catch (error) {
+        await this.updateTurn(
+          turn.id,
+          turn.restore.model,
+          turn.restore.effort,
+        ).catch(() => {});
+
+        throw error;
+      }
     })();
 
     this.saving = saving.catch(() => {});
@@ -101,6 +127,20 @@ export class CodexModelSettings {
     } finally {
       this.saving = undefined;
     }
+  }
+
+  /** the turn update reads a `null` effort as unchanged, so only the thread update carries one. */
+  private async updateTurn(
+    turnId: string,
+    model: string,
+    effort: string | null | undefined,
+  ): Promise<void> {
+    await this.rpc.request('turn/settings/update', {
+      threadId: this.threadId(),
+      turnId,
+      model,
+      ...(effort != null && { effort }),
+    });
   }
 
   private async updateThread(

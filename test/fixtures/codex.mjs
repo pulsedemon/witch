@@ -818,6 +818,8 @@ for await (const line of lines) {
     reply(session());
   }
 
+  if (modelSettings(request, { reply, reject, file })) continue;
+
   if (request.method === 'thread/settings/update') {
     if (mode === 'identity') {
       record('settings.json', request);
@@ -845,8 +847,6 @@ for await (const line of lines) {
             : { model: run.model, effort },
       });
   }
-
-  if (modelSettings(request, { reply, reject, file })) continue;
 
   if (request.method === 'thread/read') {
     if (mode === 'identity') {

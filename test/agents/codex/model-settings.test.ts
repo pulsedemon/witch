@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
 import type { AgentEvent, TurnResult } from '../../../src/agents/types.js';
@@ -265,7 +265,7 @@ test('a turn update Codex refuses fails the choice with its reason and leaves th
   const f = await codex(['step-switching', 'turn-settings-refused']);
 
   try {
-    await f.turn();
+    const { running } = await f.turn();
 
     await assert.rejects(
       f.session.selectModel('model-b', 'high'),
@@ -275,6 +275,85 @@ test('a turn update Codex refuses fails the choice with its reason and leaves th
     assert.equal(f.requests('turn/settings/update').length, 1);
     assert.deepEqual(f.requests('thread/settings/update'), []);
     assert.equal(f.session.info.model, 'model-a');
+    await f.emit(turnFrame());
+    await within(running, 2000, 'the first turn');
+    // the refused choice leaves nothing for the next turn to wait on
+    const { running: next } = await f.turn(2);
+    await f.emit(turnFrame('turn-2'));
+
+    assert.equal(
+      (await within(next, 2000, 'the next turn')).status,
+      'completed',
+    );
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});
+
+test('a thread update Codex refuses after the turn took the choice puts the turn back', async () => {
+  const f = await codex(['step-switching', 'thread-settings-refused']);
+
+  try {
+    await f.turn();
+
+    await assert.rejects(
+      f.session.selectModel('model-b', 'high'),
+      /thread settings refused/,
+    );
+
+    assert.deepEqual(
+      f.requests('turn/settings/update').map(({ params }) => params),
+      [
+        {
+          threadId: 'native-thread',
+          turnId: 'turn-1',
+          model: 'model-b',
+          effort: 'high',
+        },
+        {
+          threadId: 'native-thread',
+          turnId: 'turn-1',
+          model: 'model-a',
+          effort: 'low',
+        },
+      ],
+    );
+
+    assert.equal(f.session.info.model, 'model-a');
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});
+
+test('a feature read that failed is read again on the next choice', async () => {
+  const f = await codex(['step-switching', 'feature-fail']);
+
+  try {
+    await f.turn();
+    assert.equal(f.session.takesModel, false);
+    await rm(join(f.cwd, 'feature-fail'));
+    await f.session.prepareModelChange!();
+    assert.equal(f.session.takesModel, true);
+    assert.equal(f.requests('experimentalFeature/list').length, 2);
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});
+
+test('a choice during a turn with automatic compaction on applies without reloading the thread', async () => {
+  const f = await codex(['step-switching'], true);
+
+  try {
+    await f.turn();
+    const before = f.sent.length;
+    await within(f.session.selectModel('model-c', 'high'), 2000, 'the choice');
+
+    assert.deepEqual(
+      f.sent.slice(before).map(({ method }) => method),
+      ['turn/settings/update', 'thread/settings/update'],
+    );
+
+    assert.equal(f.session.info.model, 'model-c');
   } finally {
     await close(f.session, f.cwd);
   }

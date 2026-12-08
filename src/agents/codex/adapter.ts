@@ -480,7 +480,12 @@ class CodexSession implements AgentSession {
       () =>
         model !== this.native.model ||
         (effort != null && effort !== this.native.effort),
-      turn?.id,
+      turn?.id === undefined
+        ? undefined
+        : {
+            id: turn.id,
+            restore: { model: this.native.model, effort: this.native.effort },
+          },
     );
 
     this.native.contextWindow = contextWindow;
@@ -938,6 +943,7 @@ class CodexSession implements AgentSession {
       )
         checkReviewTurn(params, message.method, this.reviewed?.id);
 
+      // familiar approvals need their proposal even when no main transcript row owns it
       const diff = this.proposals.observe(notification);
       this.commands.receive(notification);
       this.familiars.cast(notification, child, this.castIndex);
@@ -962,7 +968,6 @@ class CodexSession implements AgentSession {
     }
   }
 
-  /** familiar approvals need their proposal even when no main transcript row owns it. */
   /** Codex sends a spawned thread's notifications to every connection, under that thread's id. */
   private childThread(message: RpcMessage): string | undefined {
     // a subagent's approval is asked here, so its resolution is too

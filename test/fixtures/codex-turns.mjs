@@ -1,5 +1,5 @@
 import process from 'node:process';
-import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { setInterval } from 'node:timers';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -1146,14 +1146,21 @@ export function scriptedQuestion(familiar, turn, notify, file) {
 }
 
 /**
- * answers the feature list and turn settings updates, recording each request. `step-switching` turns the native feature on,
- * `feature-pages` lists it on a second page and `feature-fail` refuses the read; `turn-settings-refused` refuses as a
- * model-safety check does and `turn-settings-ended` answers as for an ended turn.
+ * answers the feature list and turn settings updates. `step-switching` turns the native feature on, `feature-pages`
+ * lists it on a second page and `feature-fail` refuses the read; `turn-settings-refused` refuses as a model-safety
+ * check does, `turn-settings-ended` answers as for an ended turn and `thread-settings-refused` refuses the thread update.
  */
 export function modelSettings(request, { reply, reject, file }) {
-  if (request.method === 'experimentalFeature/list') {
-    appendFileSync(file('features.jsonl'), `${JSON.stringify(request)}\n`);
+  if (
+    request.method === 'thread/settings/update' &&
+    existsSync(file('thread-settings-refused'))
+  ) {
+    reject(-32600, 'thread settings refused');
 
+    return true;
+  }
+
+  if (request.method === 'experimentalFeature/list') {
     if (existsSync(file('feature-fail'))) {
       reject(-32600, 'feature list failed');
 
@@ -1180,8 +1187,6 @@ export function modelSettings(request, { reply, reject, file }) {
   }
 
   if (request.method !== 'turn/settings/update') return false;
-
-  appendFileSync(file('turn-settings.jsonl'), `${JSON.stringify(request)}\n`);
 
   if (existsSync(file('turn-settings-refused')))
     reject(-32600, 'the destination changes the admitted safety settings');
