@@ -448,21 +448,20 @@ test('the bound launch command sends its task in a v2 request and prints the run
   }
 });
 
-test('startup advertises the workspace launch only when opted in', async (t) => {
-  const root = await scratch('witch-cli-launch-setting-');
-  const codex = join(root, 'codex');
-  const fixture = join(repository, 'test/fixtures/codex.mjs');
+for (const enabled of [false, true])
+  test(`startup ${enabled ? 'advertises' : 'omits'} the workspace launch when ${enabled ? 'opted in' : 'unset'}`, async (t) => {
+    const root = await scratch('witch-cli-launch-setting-');
+    const codex = join(root, 'codex');
+    const fixture = join(repository, 'test/fixtures/codex.mjs');
 
-  await writeFile(
-    codex,
-    `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fixture)} brews "$@"\n`,
-    { mode: 0o700 },
-  );
+    await writeFile(
+      codex,
+      `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fixture)} brews "$@"\n`,
+      { mode: 0o700 },
+    );
 
-  const cli = await compiledCli();
-
-  for (const enabled of [false, true]) {
-    const project = join(root, enabled ? 'enabled' : 'unset');
+    const cli = await compiledCli();
+    const project = join(root, 'project');
     await mkdir(project);
 
     const child = spawn(
@@ -521,8 +520,7 @@ test('startup advertises the workspace launch only when opted in', async (t) => 
     child.kill('SIGTERM');
     const [code] = await within(closed, 15_000, 'CLI shutdown');
     assert.equal(code, 0, stderr);
-  }
-});
+  });
 
 test('claim warnings survive the control transport in JSON and plain output without failing local ownership', async () => {
   const root = await scratch('witch-cli-assignment-');
