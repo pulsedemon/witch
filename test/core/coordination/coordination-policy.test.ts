@@ -50,6 +50,28 @@ test('solo context retains PR claims and selection without requiring other task 
   assert.equal(selection.position, 1);
 });
 
+test('a solo suggestion beside an active claim keeps the promotion text, and selection no longer requires releasing', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const { start } = await unitCoordinationFixture(cleanup);
+  const a = await start();
+  assert.equal((await a.claim()).kind, 'claimed');
+  const choosing = await selectionTurn(cleanup, a);
+  const { ticket } = await choosing.select();
+  await choosing.recommend(ticket.id);
+  await choosing.finish();
+  const { instructions, snapshot } = await a.coordination.context();
+  assert.ok(snapshot.ownSuggestion);
+  assert.match(instructions, /Selection keeps an active claim/);
+  assert.doesNotMatch(instructions, /selection requires finishing/);
+  assert.match(instructions, /Promote its suggestion to an active claim/);
+  assert.match(instructions, /summary covering both pieces of work/);
+
+  assert.match(
+    instructions,
+    /naming a reference the active claim holds also releases your recorded suggestion[^.]*; naming the suggestion's reference promotes it instead/,
+  );
+});
+
 test('policy overrides survive fixed-instruction caching and ignore other projects', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
   const { start } = await unitCoordinationFixture(cleanup);
@@ -207,11 +229,11 @@ for (const owned of ['active claim', 'recorded suggestion']) {
     );
 
     assert.match(input.instructions, /--claim/);
+    const promotion = /Promote its suggestion to an active claim/;
 
-    assert.match(
-      input.instructions,
-      /Promote its suggestion to an active claim for review watching/,
-    );
+    if (owned === 'active claim')
+      assert.doesNotMatch(input.instructions, promotion);
+    else assert.match(input.instructions, promotion);
 
     assert.match(input.context, /New work needs no claim/);
     assert.deepEqual(await registry.claims(), before);

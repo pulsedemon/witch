@@ -78,6 +78,7 @@ const refusedWhileAnswering = new Set<CoordinationAction['kind']>([
   'ask',
   'preview',
   'preview-close',
+  'review',
   'claim',
   'release',
   'release-references',
@@ -92,15 +93,21 @@ export function checkAnswering(
 ): void {
   if (answering && refusedWhileAnswering.has(action.kind))
     throw new Error(
-      'Answer the current peer requests without asking or pausing other sessions, changing claims or changing previews.',
+      'Answer the current peer requests without asking or pausing other sessions, changing claims, changing previews or requesting reviews.',
     );
 }
 
-type Peer = { claim?: { id: string }; presence: { peerRequests?: 1 } };
+type Peer = {
+  claim?: { id: string };
+  suggestion?: { id: string };
+  presence: { peerRequests?: 1 };
+};
 
 /** the claim's owner must be a live session here whose Witch can answer. */
 function checkOwner(peers: readonly Peer[], claim: string): void {
-  const peer = peers.find((peer) => peer.claim?.id === claim);
+  const peer = peers.find(
+    (peer) => peer.claim?.id === claim || peer.suggestion?.id === claim,
+  );
 
   if (!peer)
     throw new Error(

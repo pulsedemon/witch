@@ -3,7 +3,6 @@ import { constants } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import { chmod, open, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { beforeEach, test, vi } from 'vitest';
 import { cleanUpMerge } from '../../../src/core/repository/merged.js';
 import type { MergeCleanup } from '../../../src/core/repository/merged.js';
@@ -25,7 +24,7 @@ import {
   configureGitEnvironment,
   execute,
 } from '../../fixtures/merged-environment.js';
-import { exists, until } from '../../fixtures/within.js';
+import { eventually, exists } from '../../fixtures/within.js';
 
 configureGitEnvironment();
 const plans = (checkout: string) => join(checkout, 'docs/superpowers/plans');
@@ -112,6 +111,7 @@ async function hook(
 
 /** starts a cleanup, aborts it once `marker` appears, and returns its progress after it rejects. */
 async function interrupt(
+  signal: AbortSignal,
   checkout: string,
   tip: string,
   marker: string,
@@ -125,7 +125,7 @@ async function interrupt(
   });
 
   try {
-    await until('the held command', () => exists(marker), 500);
+    await eventually(signal, 'the held command', () => exists(marker));
   } finally {
     controller.abort();
   }
@@ -422,19 +422,27 @@ test('a checkout that goes back to the merged branch during the fetch keeps it',
  * waits until a reader has the FIFO open, runs `act`, then lets the reader see another branch. the FIFO goes before the
  * reader can finish, so the scan after it finds nothing.
  */
-async function hold(fifo: string, act: () => Promise<unknown>) {
-  let writer: FileHandle | undefined;
+async function hold(
+  signal: AbortSignal,
+  fifo: string,
+  act: () => Promise<unknown>,
+) {
+  let opened: FileHandle | undefined;
 
-  for (let attempt = 0; !writer; attempt++)
+  await eventually(signal, 'a reader on the FIFO', async () => {
     try {
-      writer = await open(fifo, constants.O_WRONLY | constants.O_NONBLOCK);
+      opened = await open(fifo, constants.O_WRONLY | constants.O_NONBLOCK);
+
+      return true;
     } catch (error) {
       // ENXIO: nobody has it open to read yet
-      if ((error as NodeJS.ErrnoException).code !== 'ENXIO' || attempt > 1000)
-        throw error;
+      if ((error as NodeJS.ErrnoException).code !== 'ENXIO') throw error;
 
-      await delay(10);
+      return false;
     }
+  });
+
+  const writer = opened!;
 
   try {
     await act();
@@ -446,7 +454,9 @@ async function hold(fifo: string, act: () => Promise<unknown>) {
 }
 
 for (const during of ['switch', 'worktree'] as const)
-  test(`a ${during === 'switch' ? 'switch back to' : 'worktree that takes'} the merged branch while its owners are scanned keeps it`, async () => {
+  test(`a ${during === 'switch' ? 'switch back to' : 'worktree that takes'} the merged branch while its owners are scanned keeps it`, async ({
+    signal,
+  }) => {
     const { root, checkout, other, tip } = await merged();
     await merge(other, 'feat/x');
     await git(checkout, 'switch', 'main');
@@ -460,7 +470,7 @@ for (const during of ['switch', 'worktree'] as const)
       if (++checks === 2) {
         await execute('/usr/bin/mkfifo', [fifo]);
 
-        holding = hold(fifo, () =>
+        holding = hold(signal, fifo, () =>
           during === 'switch'
             ? git(checkout, 'switch', 'feat/x')
             : git(checkout, 'worktree', 'add', holder, 'feat/x'),
@@ -653,13 +663,15 @@ test('a branch that is already gone still loses its plans, and the base is still
   });
 });
 
-test('an interrupted cleanup on the base starts again from the top, with the base where it went since', async () => {
+test('an interrupted cleanup on the base starts again from the top, with the base where it went since', async ({
+  signal,
+}) => {
   const { root, checkout, other, tip } = await merged();
   await merge(other, 'feat/x');
   await git(checkout, 'switch', 'main');
   // the head branch's fetch is the first, and the fast-forward's the second
   const marker = await slowFetch(root, checkout, 2);
-  const progress = await interrupt(checkout, tip, marker);
+  const progress = await interrupt(signal, checkout, tip, marker);
   assert.deepEqual(await branches(checkout), ['main']);
   await git(checkout, 'config', '--unset', 'remote.origin.uploadpack');
   await git(other, 'commit', '--allow-empty', '-m', 'newer');
@@ -682,7 +694,9 @@ test('an interrupted cleanup on the base starts again from the top, with the bas
   );
 });
 
-test('a deletion interrupted off the merged branch is recorded, and a branch recreated afterwards stays', async () => {
+test('a deletion interrupted off the merged branch is recorded, and a branch recreated afterwards stays', async ({
+  signal,
+}) => {
   const { root, checkout, other, tip } = await merged();
   await merge(other, 'feat/x');
   await git(checkout, 'switch', '-c', 'feat/y', 'main');
@@ -695,7 +709,7 @@ test('a deletion interrupted off the merged branch is recorded, and a branch rec
     `[ "$1" = committed ] || exit 0\ngrep -q ' refs/heads/feat/x$' || exit 0\ntouch ${quote(marker)}\nsleep 30`,
   );
 
-  const progress = await interrupt(checkout, tip, marker);
+  const progress = await interrupt(signal, checkout, tip, marker);
   await git(checkout, 'config', '--unset', 'core.hooksPath');
   assert.deepEqual(await branches(checkout), ['feat/y', 'main']);
   assert.deepEqual(progress.deleted, ['feat/x']);
@@ -731,7 +745,9 @@ test('a deletion interrupted off the merged branch is recorded, and a branch rec
   );
 });
 
-test('an already gone branch interrupted inside the fast-forward counts the base it moved, wherever the checkout went since', async () => {
+test('an already gone branch interrupted inside the fast-forward counts the base it moved, wherever the checkout went since', async ({
+  signal,
+}) => {
   const { root, checkout, other, tip } = await merged();
   await merge(other, 'feat/x');
   await git(checkout, 'switch', 'main');
@@ -739,7 +755,7 @@ test('an already gone branch interrupted inside the fast-forward counts the base
   await git(checkout, 'branch', '-D', 'feat/x');
   const marker = join(root, 'merging');
   await hook(root, checkout, 'post-merge', `touch ${quote(marker)}\nsleep 30`);
-  const progress = await interrupt(checkout, tip, marker);
+  const progress = await interrupt(signal, checkout, tip, marker);
   await git(checkout, 'config', '--unset', 'core.hooksPath');
 
   assert.equal(
@@ -790,7 +806,9 @@ test('an already gone branch interrupted inside the fast-forward counts the base
   );
 });
 
-test("an already gone branch interrupted inside the fast-forward's fetch doesn't count a base that never moved", async () => {
+test("an already gone branch interrupted inside the fast-forward's fetch doesn't count a base that never moved", async ({
+  signal,
+}) => {
   const { root, checkout, other, tip } = await merged();
   await merge(other, 'feat/x');
   await git(checkout, 'switch', '-c', 'feat/y', 'main');
@@ -798,7 +816,7 @@ test("an already gone branch interrupted inside the fast-forward's fetch doesn't
   await git(checkout, 'switch', 'main');
   await git(checkout, 'branch', '-D', 'feat/x');
   const marker = await slowFetch(root, checkout, 1);
-  const progress = await interrupt(checkout, tip, marker);
+  const progress = await interrupt(signal, checkout, tip, marker);
   await git(checkout, 'config', '--unset', 'remote.origin.uploadpack');
   await git(checkout, 'switch', 'feat/y');
 

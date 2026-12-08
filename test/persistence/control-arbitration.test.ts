@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { constants, promises as files } from 'node:fs';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setImmediate } from 'node:timers/promises';
 import { onTestFinished, test, vi } from 'vitest';
 import {
   callControl,
@@ -19,7 +19,7 @@ import type {
 import { writeJson } from '../../src/persistence/json.js';
 import { binding, envelope } from '../fixtures/control-host.js';
 import { descriptorPath } from '../fixtures/descriptor-path.js';
-import { eventually, until, within } from '../fixtures/within.js';
+import { eventually, settled, until, within } from '../fixtures/within.js';
 
 vi.mock('../../src/persistence/control-window.js', () => ({
   controlWindow: 400,
@@ -199,7 +199,7 @@ test('closing waits for a handler still running after its scan ended', async () 
   await within(reached.promise, 3000, 'the stalled handler');
   let closed = false;
   const closing = opened.close().then(() => (closed = true));
-  await delay(200);
+  await setImmediate();
   assert.equal(closed, false);
   gate.resolve();
   await closing;
@@ -642,27 +642,49 @@ test('a bounded call whose withdrawal never settles reports an unknown result at
   const bound = await binding();
   await files.mkdir(inbox(bound));
   await files.mkdir(replies(bound));
-  const deadline = Date.now() + 300;
+
+  vi.useFakeTimers({
+    toFake: ['Date', 'setTimeout', 'clearTimeout'],
+    now: 1000,
+  });
+
+  const deadline = 1300;
   const attempted = watchWithdrawal(bound, deadline, true);
+  const call = bounded(bound, deadline);
+  const done = settled(call);
+  // the deadline passes during the inbox write, so the client goes straight to its withdrawal
+  vi.setSystemTime(deadline);
 
-  await assert.rejects(
-    within(bounded(bound, deadline), 5000, 'the bounded call'),
-    (error: unknown) => {
-      assert.ok(error instanceof ControlTimeoutError);
-      assert.ok(!(error instanceof ControlWithdrawn));
-
-      assert.equal(
-        error.message,
-        'Coordination result unknown. Query peers before doing work. The host did not reply before the deadline.',
-      );
-
-      return true;
-    },
+  assert.equal(
+    await Promise.race([
+      attempted.then(() => 'attempted'),
+      call.then(
+        () => 'settled',
+        () => 'settled',
+      ),
+    ]),
+    'attempted',
+    'the call settled before attempting its withdrawal',
   );
 
-  await attempted;
-  // unconfirmed: the cutoff is armed from `Date.now()` but fires on libuv's clock, so it may fire a little early
-  assert.ok(Date.now() >= deadline + window - 5);
+  vi.advanceTimersByTime(window - 1);
+  await setImmediate();
+  assert.ok(!done(), 'the cutoff fired before the end of the further window');
+  vi.advanceTimersByTime(1);
+  await setImmediate();
+  assert.ok(done(), 'the cutoff did not fire at the end of the further window');
+
+  await assert.rejects(call, (error: unknown) => {
+    assert.ok(error instanceof ControlTimeoutError);
+    assert.ok(!(error instanceof ControlWithdrawn));
+
+    assert.equal(
+      error.message,
+      'Coordination result unknown. Query peers before doing work. The host did not reply before the deadline.',
+    );
+
+    return true;
+  });
 });
 
 test('a bounded call that has entered withdrawal still returns a reply the host sends in its further window', async () => {

@@ -182,7 +182,7 @@ test('control requests stay scoped while an automatic answer is in flight', asyn
   const before = await f.registry.claims();
 
   const refusal =
-    'Answer the current peer requests without asking or pausing other sessions, changing claims or changing previews.';
+    'Answer the current peer requests without asking or pausing other sessions, changing claims, changing previews or requesting reviews.';
 
   for (const action of [
     { kind: 'ask', claim: other.id, message: 'Back to you?' },
@@ -195,6 +195,7 @@ test('control requests stay scoped while an automatic answer is in flight', asyn
     },
     { kind: 'pause' },
     { kind: 'resume', pause: randomUUID() },
+    { kind: 'review', files: 'plan.md' },
   ] as const) {
     const result = await callControl(binding, action);
 

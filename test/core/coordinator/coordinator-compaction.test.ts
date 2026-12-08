@@ -567,7 +567,12 @@ test('compaction preserves active background records and pending handoff context
 
     native.options.onEvent({
       type: 'command',
-      command: { id: 'brew', description: 'background', status: 'running' },
+      command: {
+        id: 'brew',
+        description: 'background',
+        status: 'running',
+        startedAt: 0,
+      },
     });
 
     native.options.onEvent({

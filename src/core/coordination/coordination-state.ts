@@ -72,6 +72,7 @@ export const coordinationActionSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('preview'), document: previewDocumentSchema }),
   z.object({ kind: z.literal('preview-status') }),
   z.object({ kind: z.literal('preview-close'), preview: z.string().uuid() }),
+  z.object({ kind: z.literal('review'), files: z.string() }),
   z.object({ kind: z.literal('peers') }),
   z.object({
     kind: z.literal('claim'),
@@ -154,6 +155,7 @@ export const sessionPresenceSchema = conversationSummarySchema.extend({
   selectionQueue: z.literal(1).optional(),
   peerRequests: z.literal(1).optional(),
   pauses: z.literal(1).optional(),
+  claimSelection: z.literal(1).optional(),
   project: z.string(),
   activation: z.string().uuid(),
   process: processIdentity,
@@ -175,10 +177,12 @@ export const coordinationSnapshotSchema = z.object({
     z.object({
       presence: sessionPresenceSchema,
       claim: taskClaimSchema.optional(),
+      suggestion: taskClaimSchema.optional(),
       selection: selectionStateSchema.optional(),
     }),
   ),
   ownClaim: taskClaimSchema.optional(),
+  ownSuggestion: taskClaimSchema.optional(),
   ownSelection: selectionStateSchema.optional(),
   reservations: z.array(
     z.object({
@@ -277,6 +281,13 @@ export function checkTaskRelease(
   if (taskActivity(snapshot).running)
     throw new Error(
       'Stop the running familiars and brews before releasing the task.',
+    );
+}
+
+export function checkTaskChoice(snapshot: Snapshot | undefined): void {
+  if (taskActivity(snapshot).running)
+    throw new Error(
+      'Stop the running familiars and brews before choosing or reserving a task.',
     );
 }
 
@@ -384,8 +395,14 @@ export function claimReference(
 
   if (value.startsWith('task:')) {
     const name = value.slice(5).trim().replace(/\s+/g, ' ').toLowerCase();
+    // accepts the stored form `--claim` and `--peers` print back without qualifying it twice
+    const qualified = `${project.toLowerCase()}:`;
 
-    if (name) return `task:${project}:${name}`;
+    const own = name.startsWith(qualified)
+      ? name.slice(qualified.length)
+      : name;
+
+    if (own) return `task:${project}:${own}`;
   } else {
     try {
       const url = new URL(value);

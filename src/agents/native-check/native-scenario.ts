@@ -17,7 +17,7 @@ import type { ProcessIdentity } from '../../core/state.js';
 import {
   identifyProcesses,
   processArguments,
-  ps,
+  processTable,
   sameProcess,
 } from '../../persistence/process.js';
 import { errorMessage } from '../../errors.js';
@@ -128,57 +128,8 @@ export async function nativeScenario(
 
     if (!nativeProcess) return;
 
-    const rows = (await ps('pid=,ppid=,lstart=')).flatMap((line) => {
-      const match = /^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line);
-
-      return match
-        ? [
-            {
-              pid: Number(match[1]),
-              parent: Number(match[2]),
-              started: match[3]!,
-            },
-          ]
-        : [];
-    });
-
-    if (
-      !sameProcess(
-        rows.find((row) => row.pid === nativeProcess!.pid),
-        nativeProcess,
-      )
-    )
-      return;
-
-    const owned = new Set([nativeProcess.pid]);
-    let added = true;
-
-    while (added) {
-      added = false;
-
-      for (const row of rows)
-        if (owned.has(row.parent) && !owned.has(row.pid)) {
-          owned.add(row.pid);
-          added = true;
-        }
-    }
-
-    owned.delete(nativeProcess.pid);
-    const argumentsByPid = await processArguments([...owned]);
-
-    for (const row of rows) {
-      const args = argumentsByPid.get(row.pid);
-
-      if (
-        args &&
-        basename(args[0] ?? '') === 'node' &&
-        (args[1] === 'probe.mjs' || args[1] === join(options.cwd, 'probe.mjs'))
-      )
-        probes.set(`${row.pid}:${row.started}`, {
-          pid: row.pid,
-          started: row.started,
-        });
-    }
+    for (const probe of await probeProcesses(nativeProcess, options.cwd))
+      probes.set(`${probe.pid}:${probe.started}`, probe);
   };
 
   const probeStarted = (count: number) =>
@@ -300,6 +251,48 @@ export async function nativeScenario(
     throw new AggregateError(failures, failures.map(errorMessage).join('\n'));
 
   return events;
+}
+
+/** the `node probe.mjs` processes descended from `native`, or none once `native` has exited or its pid was reused. */
+export async function probeProcesses(
+  native: ProcessIdentity,
+  cwd: string,
+): Promise<ProcessIdentity[]> {
+  const rows = await processTable();
+
+  if (
+    !sameProcess(
+      rows.find((row) => row.pid === native.pid),
+      native,
+    )
+  )
+    return [];
+
+  const owned = new Set([native.pid]);
+  let added = true;
+
+  while (added) {
+    added = false;
+
+    for (const row of rows)
+      if (owned.has(row.ppid) && !owned.has(row.pid)) {
+        owned.add(row.pid);
+        added = true;
+      }
+  }
+
+  owned.delete(native.pid);
+  const argumentsByPid = await processArguments([...owned]);
+
+  return rows.flatMap(({ pid, started }) => {
+    const args = argumentsByPid.get(pid);
+
+    return args &&
+      basename(args[0] ?? '') === 'node' &&
+      (args[1] === 'probe.mjs' || args[1] === join(cwd, 'probe.mjs'))
+      ? [{ pid, started }]
+      : [];
+  });
 }
 
 async function basic(run: ScenarioRun): Promise<void> {

@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFile, readFile } from 'node:fs/promises';
+import { appendFile, readdir, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
+import { test, vi } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { controlPrefix, parseCommand } from '../../src/cli/cli-control.js';
 import { ControlHost, callControl } from '../../src/persistence/control.js';
+import { CoordinationStore } from '../../src/persistence/coordination.js';
 import type { ControlOutcome } from '../../src/persistence/control.js';
 import {
   cliDeadlineHook,
@@ -16,7 +16,7 @@ import {
 } from '../fixtures/cli-deadline.js';
 import { coordinationFixture } from '../fixtures/coordination.js';
 import { selectionTurn } from '../fixtures/task-selection.js';
-import { until, within } from '../fixtures/within.js';
+import { eventually, until, within } from '../fixtures/within.js';
 import { orderedCleanup } from '../fixtures/cleanup.js';
 import type { RegisterCleanup } from '../fixtures/cleanup.js';
 
@@ -27,7 +27,7 @@ function invoke(
   prefix: string,
   cwd: string,
   args: string,
-  timeout = 45_000,
+  timeout?: number,
   preload?: string,
 ) {
   const env = { ...process.env };
@@ -74,10 +74,21 @@ function invoke(
         };
       },
     )
-    .then((result) => ({
-      ...result,
-      outcome: JSON.parse(result.stdout) as ControlOutcome,
-    }));
+    .then((result) => {
+      try {
+        return {
+          ...result,
+          outcome: JSON.parse(result.stdout) as ControlOutcome,
+        };
+      } catch {
+        throw new Error(
+          `unparsable control output (exit ${result.code}): ${JSON.stringify(result)}`,
+        );
+      }
+    });
+
+  // a test that fails before awaiting the result would otherwise report its parse failure against a later test
+  result.catch(() => {});
 
   return { result, child };
 }
@@ -133,6 +144,7 @@ test(
   'waiting helpers leave the host responsive beyond a request deadline and start work in FIFO order',
   async (t) => {
     const cleanup = orderedCleanup(t.onTestFinished);
+    const polls = vi.spyOn(CoordinationStore.prototype, 'selection');
     const f = await coordinationFixture(cleanup);
     await f.checkout('D');
 
@@ -178,10 +190,13 @@ test(
       return result;
     });
 
-    await until(
+    await eventually(
+      t.signal,
       'second ticket',
       async () => (await f.registry.state()).selections.length === 2,
     );
+
+    const secondQueued = Date.now();
 
     const last = choose(third, 'C').then((result) => {
       thirdDone = true;
@@ -189,21 +204,35 @@ test(
       return result;
     });
 
-    await until(
+    await eventually(
+      t.signal,
       'third ticket',
       async () => (await f.registry.state()).selections.length === 3,
     );
 
-    // longer than one request's window, so only a fresh request can still be waiting
-    await delay(shortControlWindow + 1000);
+    const thirdQueued = Date.now();
+    const [, queuedSecond, queuedThird] = (await f.registry.state()).selections;
+
+    /** a poll made a window after the ticket was queued is a fresh request, since the helper's first one lapsed by then. */
+    const polledLater = (id: string, queued: number) =>
+      polls.mock.calls.some(
+        ([, selection, deadline]) =>
+          selection === id && deadline >= queued + 2 * shortControlWindow,
+      );
+
+    await eventually(
+      t.signal,
+      'status polls past the first request window',
+      () =>
+        polledLater(queuedSecond!.id, secondQueued) &&
+        polledLater(queuedThird!.id, thirdQueued),
+    );
+
     assert.equal(secondDone, false);
     assert.equal(thirdDone, false);
 
-    const peers = await within(
-      invoke(cleanup, second.prefix, f.root, '--peers').result,
-      5000,
-      'peers while helper waits',
-    );
+    const peers = await invoke(cleanup, second.prefix, f.root, '--peers')
+      .result;
 
     assert.equal(peers.outcome.kind, 'peers');
 
@@ -215,7 +244,7 @@ test(
     ).result;
 
     await first.finish();
-    const ready = await within(waiting, 5000, 'automatic second grant');
+    const ready = await waiting;
 
     assert.deepEqual(
       ready.snapshot.peers.find((peer) => peer.claim)?.claim?.references,
@@ -225,7 +254,7 @@ test(
     assert.equal(a.coordinator.snapshot.phase, 'idle');
     await second.recommend(ready.selection.ticket.id, 18);
     await second.finish();
-    const final = await within(last, 5000, 'automatic third grant');
+    const final = await last;
     await third.recommend(final.selection.ticket.id, 19);
     await third.finish();
     assert.equal(await readFile(markers, 'utf8'), 'A\nB\nC\n');
@@ -263,19 +292,20 @@ test('a waiting helper can cancel without ending its native turn and rejoin at t
     `--select-next ${second.turn}`,
   );
 
-  await until(
+  await eventually(
+    t.signal,
     'waiter enqueued',
     async () => (await f.registry.state()).selections.length === 2,
   );
 
   const queued = (await f.registry.state()).selections[1]!;
 
-  const cancel = await within(
-    invoke(cleanup, second.prefix, f.root, `--cancel-selection ${queued.id}`)
-      .result,
-    5000,
-    'cancel while helper waits',
-  );
+  const cancel = await invoke(
+    cleanup,
+    second.prefix,
+    f.root,
+    `--cancel-selection ${queued.id}`,
+  ).result;
 
   assert.equal(cancel.outcome.kind, 'selection-cancelled');
   const cancelled = await waiting.result;
@@ -381,12 +411,49 @@ for (const [failure, signal] of [
       `--select-next ${second.turn}`,
     );
 
-    await within(entered.promise, 5000, 'status request');
+    const early = await Promise.race([entered.promise, waiting.result]);
+
+    assert.equal(
+      early,
+      undefined,
+      `helper ended before its status request: ${JSON.stringify(early)}`,
+    );
+
     const queued = (await f.registry.state()).selections[1]!;
+    const inbox = join(binding.directory, 'inbox');
+    let request = '';
+
+    for (const name of await readdir(inbox))
+      if (
+        (await readFile(join(inbox, name), 'utf8').catch(() => '')).includes(
+          '"selection-status"',
+        )
+      )
+        request = join(inbox, name);
+
+    assert.ok(request, 'the status request');
+    let touched = (await stat(request)).mtimeMs;
+    let touches = 0;
     waiting.child.kill(signal);
-    await delay(100);
+
+    // the helper renotifies a waiting request every 100 ms, so two touches after the signal mean its loop has handled it
+    await eventually(
+      t.signal,
+      'the helper to wait on, and turn after, the signal',
+      async () => {
+        const latest = (await stat(request)).mtimeMs;
+
+        if (latest !== touched) {
+          touched = latest;
+          touches++;
+        }
+
+        return touches >= 2;
+      },
+    );
+
     release.resolve();
-    const result = await within(waiting.result, 5000, 'helper cancellation');
+    const result = await waiting.result;
     assert.equal(result.code, 130);
     assert.equal(result.outcome.kind, 'selection-cancelled');
 
@@ -406,6 +473,232 @@ for (const [failure, signal] of [
 
     assert.deepEqual(failures, []);
   });
+
+const pull = 'https://github.com/acme/queue/pull/5';
+
+const issue = (number: number) =>
+  `https://github.com/acme/queue/issues/${number}`;
+
+type Started = Awaited<
+  ReturnType<Awaited<ReturnType<typeof coordinationFixture>>['start']>
+>;
+
+/** the agent's session reports a running familiar, which blocks releasing its claim. */
+function runningFamiliar(client: Started) {
+  client.a.sessions.at(-1)!.options.onEvent({
+    type: 'subagent',
+    subagent: {
+      id: 'worker',
+      name: 'Worker',
+      kind: 'review',
+      status: 'running',
+    },
+  });
+}
+
+test('a conversation with an active claim and a running familiar waits, recommends and promotes beside it', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const f = await coordinationFixture(cleanup);
+  await f.checkout('D');
+
+  const a = await f.start(),
+    b = await f.start('B'),
+    c = await f.start('D');
+
+  const held = await a.claim(pull, 'Open PR');
+
+  if (held.kind !== 'claimed') assert.fail(JSON.stringify(held));
+
+  const active = held.claim;
+  const mine = await selectionTurn(cleanup, a);
+  const theirs = await selectionTurn(cleanup, b);
+  runningFamiliar(a);
+  const head = await theirs.select();
+
+  const waiting = invoke(
+    cleanup,
+    mine.prefix,
+    f.root,
+    `--select-next ${mine.turn}`,
+  );
+
+  await until(
+    'A queued behind B',
+    async () => (await f.registry.state()).selections.length === 2,
+  );
+
+  await theirs.recommend(head.ticket.id, 18);
+  await theirs.finish();
+  const granted = await within(waiting.result, 5000, 'A reaches position 1');
+  assert.equal(granted.code, 0);
+
+  if (granted.outcome.kind !== 'selection') assert.fail(granted.stdout);
+
+  assert.equal(granted.outcome.selection.position, 1);
+
+  const suggested = await invoke(
+    cleanup,
+    mine.prefix,
+    f.root,
+    `--recommend ${issue(17)} --selection ${granted.outcome.selection.ticket.id} --summary 'Issue 17'`,
+  ).result;
+
+  assert.equal(suggested.outcome.kind, 'claimed');
+  await mine.finish();
+  const again = await selectionTurn(cleanup, b);
+  assert.equal((await again.select()).position, 1);
+
+  const own = async () =>
+    (await f.registry.claims()).filter(
+      ({ owner }) => owner.conversation === active.owner.conversation,
+    );
+
+  const beside = await own();
+  assert.deepEqual(beside[0], active);
+  assert.deepEqual(beside[1]?.references, ['github:acme/queue#17']);
+  assert.ok(beside[1]?.suggestion);
+
+  const conflicts = async () => {
+    for (const reference of [pull, issue(17)])
+      assert.equal((await c.claim(reference, 'taken')).kind, 'conflict');
+  };
+
+  await conflicts();
+
+  const promoted = await invoke(
+    cleanup,
+    mine.prefix,
+    f.root,
+    `--claim ${issue(17)} --summary 'Pull request and issue 17'`,
+  ).result;
+
+  if (promoted.outcome.kind !== 'claimed') assert.fail(promoted.stdout);
+
+  assert.equal(promoted.outcome.claim.id, active.id);
+  const [claim, ...rest] = await own();
+  assert.deepEqual(rest, []);
+  assert.equal(claim!.id, active.id);
+  assert.deepEqual(claim!.owner, active.owner);
+  assert.equal(claim!.createdAt, active.createdAt);
+
+  assert.deepEqual(claim!.references, [
+    ...active.references,
+    'github:acme/queue#17',
+  ]);
+
+  assert.equal(claim!.summary, 'Pull request and issue 17');
+  assert.equal(claim!.suggestion, undefined);
+  await conflicts();
+});
+
+test('replacing and cancelling a suggestion beside an active claim leave the claim alone while a familiar runs', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const f = await coordinationFixture(cleanup);
+  const a = await f.start();
+  const held = await a.claim(pull, 'Open PR');
+
+  if (held.kind !== 'claimed') assert.fail(JSON.stringify(held));
+
+  const active = held.claim;
+  const turn = await selectionTurn(cleanup, a);
+  runningFamiliar(a);
+
+  const run = async (args: string) => {
+    const { outcome, stdout } = await invoke(cleanup, turn.prefix, f.root, args)
+      .result;
+
+    return { outcome, stdout };
+  };
+
+  const select = async () => {
+    const { outcome, stdout } = await run(`--select-next ${turn.turn}`);
+
+    if (outcome.kind !== 'selection') assert.fail(stdout);
+
+    return outcome.selection.ticket.id;
+  };
+
+  const recommend = async (number: number) => {
+    const { outcome, stdout } = await run(
+      `--recommend ${issue(number)} --selection ${await select()} --summary 'Issue ${number}'`,
+    );
+
+    if (outcome.kind !== 'claimed') assert.fail(stdout);
+
+    return outcome.claim;
+  };
+
+  const held17 = await recommend(17);
+  const second = await recommend(18);
+  assert.notEqual(second.id, held17.id);
+  assert.deepEqual(await f.registry.claims(), [active, second]);
+
+  const replaced = await run(
+    `--claim task:side --with-claim ${pull} --summary 'Pull request and side work'`,
+  );
+
+  if (replaced.outcome.kind !== 'claimed') assert.fail(replaced.stdout);
+
+  assert.equal(replaced.outcome.claim.id, active.id);
+  const [side, ...rest] = await f.registry.claims();
+  assert.deepEqual(rest, []);
+  assert.equal(side!.id, active.id);
+  assert.equal(side!.references.length, 2);
+  assert.deepEqual((await f.registry.state()).selections, []);
+  const third = await recommend(19);
+  const released = await run(`--release ${third.id}`);
+  assert.equal(released.outcome.kind, 'released');
+  assert.deepEqual(await f.registry.claims(), [side]);
+});
+
+test('selection beside an active claim refuses while a live peer cannot hold a suggestion beside it', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const f = await coordinationFixture(cleanup);
+  const publish = CoordinationStore.prototype.publish;
+
+  vi.spyOn(CoordinationStore.prototype, 'publish').mockImplementation(function (
+    this: CoordinationStore,
+    presence,
+  ) {
+    const published = { ...presence };
+
+    if (presence.cwd === join(f.root, 'B')) delete published.claimSelection;
+
+    return publish.call(this, published);
+  });
+
+  const a = await f.start();
+  const b = await f.start('B');
+  const held = await a.claim(pull, 'Open PR');
+
+  if (held.kind !== 'claimed') assert.fail(JSON.stringify(held));
+
+  const turn = await selectionTurn(cleanup, a);
+
+  const select = () =>
+    callControl(turn.binding, { kind: 'select-next', turn: turn.turn });
+
+  const refused = await select();
+
+  if (refused.kind !== 'error') assert.fail(JSON.stringify(refused));
+
+  assert.match(refused.message, /Restart or close these Witch sessions/);
+
+  assert.match(
+    refused.message,
+    new RegExp(b.coordinator.snapshot.conversation!.id),
+  );
+
+  assert.deepEqual((await f.registry.state()).selections, []);
+
+  const released = await callControl(turn.binding, {
+    kind: 'release',
+    claim: held.claim.id,
+  });
+
+  assert.equal(released.kind, 'released');
+  assert.equal((await select()).kind, 'selection');
+});
 
 test('selection commands validate bindings and action-specific arguments before startup', () => {
   const turn = randomUUID(),

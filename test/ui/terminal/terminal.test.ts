@@ -133,7 +133,12 @@ test('the terminal title of an idle session reads background while a brew runs a
 
   coordinator.publish({
     backgroundCommands: [
-      { id: 'serve', description: 'Serve', status: 'running' },
+      {
+        id: 'serve',
+        description: 'Serve',
+        status: 'running',
+        startedAt: 0,
+      },
     ],
   });
 
@@ -515,7 +520,12 @@ const familiar: TimedSubagent = {
   rows: { start: 'reviewer-start' },
 };
 
-const brew = { id: 'serve', description: 'Serve', status: 'running' } as const;
+const brew = {
+  id: 'serve',
+  description: 'Serve',
+  status: 'running',
+  startedAt: 0,
+} as const;
 
 for (const [hold, release] of [
   [{ nativeRunning: true }, { nativeRunning: false }],

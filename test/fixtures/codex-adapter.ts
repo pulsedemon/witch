@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { writeFile } from 'node:fs/promises';
+import { setImmediate } from 'node:timers/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CodexAdapter } from '../../src/agents/codex/adapter.js';
@@ -52,7 +53,10 @@ export async function fixture(
     familiarBinding?: ControlBinding;
     commandPrefixes?: CommandPrefixes;
     familiarCleanup?: SessionOptions['familiarCleanup'];
-    onClient?: (message: RpcMessage) => void;
+    onClient?: (
+      message: RpcMessage,
+      child: ChildProcessWithoutNullStreams,
+    ) => void;
     onAnswerProcess?: SessionOptions['onAnswerProcess'];
     onAnswerUsage?: SessionOptions['onAnswerUsage'];
     model?: string;
@@ -79,7 +83,7 @@ export async function fixture(
       const write = child.stdin.write;
 
       child.stdin.write = (...args) => {
-        onClient(JSON.parse(args[0] as string) as RpcMessage);
+        onClient(JSON.parse(args[0] as string) as RpcMessage, child);
 
         return Reflect.apply(write, child.stdin, args) as boolean;
       };
@@ -222,5 +226,24 @@ export async function controlledFixture(
     reply,
     commands: () =>
       events.flatMap((e) => (e.type === 'command' ? [e.command] : [])),
+  };
+}
+
+/** options for a fixture, and a promise that settles once the adapter's reader has taken the reply to the first `method` request. */
+export function replyTo(method: string) {
+  const done = Promise.withResolvers<void>();
+  let id: RpcMessage['id'];
+
+  return {
+    onClient(message: RpcMessage, child: ChildProcessWithoutNullStreams) {
+      if (message.method !== method || id !== undefined) return;
+
+      id = message.id;
+
+      child.stdout.on('data', (chunk: string) => {
+        if (chunk.includes(`"id":${id},`)) done.resolve();
+      });
+    },
+    replied: done.promise.then(() => setImmediate()),
   };
 }

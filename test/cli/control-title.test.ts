@@ -44,6 +44,7 @@ for (const [args, title] of [
     'preview frame with spaces.json',
   ],
   ['--preview-close preview-id --json', 'preview-close preview-id'],
+  ["--review 'plan.md notes.md' --json", 'review plan.md notes.md'],
   [
     '--summary "mentions --release" --claim task:inspect-math-mjs-exports --alias task:exports --json',
     'claim task:inspect-math-mjs-exports',

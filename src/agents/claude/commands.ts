@@ -45,6 +45,7 @@ interface Command {
   /** a dropped plan review's wait for its exit notification, which a later listing cancels. */
   exitWait?: NodeJS.Timeout;
   status: TaskStatus;
+  startedAt: number;
   familiars: FamiliarSlot[];
 }
 
@@ -191,7 +192,7 @@ export class ClaudeCommands {
   }
 
   private start(
-    input: Omit<Command, 'listed' | 'status' | 'familiars'>,
+    input: Omit<Command, 'listed' | 'status' | 'startedAt' | 'familiars'>,
   ): Command | undefined {
     const previous = this.entries.get(input.id);
 
@@ -219,6 +220,7 @@ export class ClaudeCommands {
       ...input,
       listed: false,
       status: 'running',
+      startedAt: Date.now(),
       familiars: [],
     };
 
@@ -239,6 +241,7 @@ export class ClaudeCommands {
         id: entry.id,
         description: entry.description,
         status: entry.status,
+        startedAt: entry.startedAt,
         ...(familiar ? { familiar: familiar.subagent.id } : {}),
       },
     });

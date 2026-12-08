@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setImmediate } from 'node:timers/promises';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
@@ -33,6 +33,7 @@ import { quote } from '../../src/shell.js';
 import { fixture } from '../fixtures/codex-adapter.js';
 import { orphan } from '../fixtures/familiar-orphan.js';
 import { countProbes } from '../fixtures/probes.js';
+import { psEach } from '../fixtures/processes.js';
 import { scratch } from '../fixtures/scratch.js';
 import { eventually, until, within } from '../fixtures/within.js';
 
@@ -386,6 +387,25 @@ function patientCleanup(
   });
 }
 
+/** fires the watch's next check on the fake clock and waits for its wrapper lookup to be acted on. */
+async function checkWatch() {
+  const lookups = vi.mocked(ps).mock.calls.length;
+  await vi.advanceTimersByTimeAsync(1000);
+  await vi.mocked(ps).mock.results[lookups]!.value;
+  await setImmediate();
+  // a stop would look again
+  assert.equal(vi.mocked(ps).mock.calls.length, lookups + 1);
+}
+
+/** a lookup still running when the fake clock moves would hit its own deadline early, so the clock waits for the last one. */
+async function advanceWatch() {
+  const last = vi.mocked(ps).mock.results.at(-1)?.value as
+    Promise<unknown> | undefined;
+
+  await last?.catch(() => {});
+  await vi.advanceTimersByTimeAsync(1000);
+}
+
 test('a wrapper lost while its carrier still runs has its accepted native child stopped', async ({
   signal,
   onTestFinished,
@@ -426,31 +446,34 @@ test('a wrapper lost after its command ended still has its native child stopped'
   onTestFinished,
 }) => {
   patientCleanup(onTestFinished, true);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   await using w = await wrapper();
   const f = claude(w.prefix, { signal });
   await f.register();
   await accept(signal, f.report, w.reported);
   f.complete();
-  await delay(1500);
+  await checkWatch();
   assert.ok(await runs(w.child));
   await w.lose();
 
-  await eventually(
-    signal,
-    'the native child stopping',
-    async () => !(await runs(w.child)),
-  );
+  await eventually(signal, 'the native child stopping', async () => {
+    // once the stop is issued the 30 s fake deadline would only run down
+    if (!vi.mocked(terminateBefore).mock.calls.length) await advanceWatch();
+
+    return !(await runs(w.child));
+  });
 });
 
 test('a live wrapper keeps its own cleanup, so Witch leaves the accepted native child running', async ({
   signal,
 }) => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   await using w = await wrapper();
   const f = claude(w.prefix, { signal });
   await f.register();
   await accept(signal, f.report, w.reported);
   f.complete();
-  await delay(1500);
+  await checkWatch();
   assert.ok(await runs(w.child));
   await f.cleanup.join();
   assert.ok(await runs(w.child));
@@ -501,6 +524,7 @@ test('an inspection that finishes after its requests stop leaves Witch nothing t
 }) => {
   await using w = await wrapper();
   const f = claude(w.prefix, { signal });
+  const watch = vi.spyOn(f.cleanup, 'watch');
   await f.register();
   assert.equal((await f.report(w.reported)).kind, 'familiar-pending');
 
@@ -511,11 +535,7 @@ test('an inspection that finishes after its requests stop leaves Witch nothing t
   );
 
   await assert.rejects(f.report(w.reported, Date.now() - 1));
-  await w.lose();
-  const stops = vi.mocked(stopOrphan).mock.calls.length;
-  await delay(1500);
-  assert.equal(vi.mocked(stopOrphan).mock.calls.length, stops);
-  assert.ok(await runs(w.child));
+  assert.equal(watch.mock.calls.length, 0);
 });
 
 test('a process lookup slower than 5 s is still accepted within the control window', async ({
@@ -557,7 +577,7 @@ async function heldLookups(
   held: { table: number; argv: number; identity: number },
 ) {
   const { wrapper: pid, child } = w.reported;
-  const rows = await actual.ps('pid=,ppid=,lstart=', [pid, child]);
+  const rows = await psEach('pid=,ppid=,lstart=', [pid, child], actual.ps);
   const argv = await actual.processArguments([pid]);
   vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
 
@@ -617,6 +637,7 @@ test('the inspection reads the wrapper and its child one pid per ps call, since 
       value: { wrapper: expected, child: w.child },
       // one ps each for the wrapper and the child, and one to recheck the wrapper
       ps: 3,
+      kernel: 0,
       perl: process.platform === 'linux' ? 0 : 1,
       git: 0,
       sh: 0,
@@ -837,6 +858,7 @@ test('a wrapper that exited without being reaped counts as gone', async () => {
 });
 
 test('shutdown’s join waits for a stop already running and for a wrapper it finds gone', async ({
+  signal,
   onTestFinished,
 }) => {
   await using started = await orphan();
@@ -860,8 +882,17 @@ test('shutdown’s join waits for a stop already running and for a wrapper it fi
   await within(signalled.promise, 5000, 'the first stop');
   cleanup.watch('found', found.processes);
   let joined = false;
+  const stops = vi.mocked(terminateBefore).mock.calls.length;
   const joining = cleanup.join().then(() => (joined = true));
-  await delay(200);
+
+  await eventually(
+    signal,
+    'the found wrapper’s stop',
+    () => vi.mocked(terminateBefore).mock.calls.length > stops,
+  );
+
+  await vi.mocked(terminateBefore).mock.results[stops]!.value;
+  await setImmediate();
   assert.equal(joined, false);
   release.resolve();
   await joining;
@@ -900,8 +931,9 @@ test('shutdown’s join reports a stop it could not confirm by its deadline, and
   ]);
 
   // a watch registered once the join began is never started
+  const timers = vi.spyOn(globalThis, 'setTimeout');
   cleanup.watch('late', o.processes);
-  await delay(1500);
+  assert.equal(timers.mock.calls.length, 0);
   assert.equal(notices.length, 1);
   assert.ok(await runs(o.child));
 });

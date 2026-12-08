@@ -273,7 +273,12 @@ test('recommendation keeps the next chooser waiting until a brew ends', async (t
 
   const emit = a.a.sessions.at(-1)!.options.onEvent;
   const command = { id: 'triage', description: 'Inspect candidate tasks' };
-  emit({ type: 'command', command: { ...command, status: 'running' } });
+
+  emit({
+    type: 'command',
+    command: { ...command, status: 'running', startedAt: 0 },
+  });
+
   const before = await f.ledger();
 
   const action = {
@@ -286,7 +291,11 @@ test('recommendation keeps the next chooser waiting until a brew ends', async (t
 
   if (blocked.kind !== 'error') assert.fail(JSON.stringify(blocked));
 
-  assert.match(blocked.message, /familiars and brews/);
+  assert.match(
+    blocked.message,
+    /^Stop the running familiars and brews before choosing or reserving a task\./,
+  );
+
   assert.equal(await f.ledger(), before);
 
   const queued = await callControl(second.binding, {
@@ -297,7 +306,12 @@ test('recommendation keeps the next chooser waiting until a brew ends', async (t
   if (queued.kind !== 'selection') assert.fail(JSON.stringify(queued));
 
   assert.equal(queued.selection.position, 2);
-  emit({ type: 'command', command: { ...command, status: 'completed' } });
+
+  emit({
+    type: 'command',
+    command: { ...command, status: 'completed', startedAt: 0 },
+  });
+
   const recommended = await callControl(first.binding, action);
 
   if (recommended.kind !== 'claimed') assert.fail(JSON.stringify(recommended));

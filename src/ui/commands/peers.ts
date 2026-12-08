@@ -73,25 +73,27 @@ export function coordinationText(
     : [];
 
   if (mode === 'task') {
-    sections.push(
-      snapshot.ownSelection
-        ? selectionText(snapshot.ownSelection)
-        : snapshot.ownClaim
-          ? claimText(snapshot.ownClaim)
-          : 'No task claimed.',
-    );
+    const own = [
+      ...(snapshot.ownSelection ? [selectionText(snapshot.ownSelection)] : []),
+      ...[snapshot.ownClaim, snapshot.ownSuggestion].flatMap((claim) =>
+        claim ? [claimText(claim)] : [],
+      ),
+    ];
+
+    sections.push(...(own.length ? own : ['No task claimed.']));
 
     return sections.join('\n\n');
   }
 
   for (const peer of snapshot.peers) {
-    const { presence, claim, selection } = peer;
+    const { presence, claim, suggestion, selection } = peer;
 
     sections.push(
       [
         claim
           ? claimText(claim)
           : `${oneLine(presence.title)}\n${selection ? selectionText(selection) : 'Unclaimed'}\nConversation: ${oneLine(presence.id)}`,
+        ...(suggestion ? [claimText(suggestion)] : []),
         `${oneLine(presence.agent)} | ${peerStatus(peer)}${selection || claim?.suggestion ? ` | ${presenceStatus(presence)}` : ''} | ${oneLine(presence.branch ?? 'No branch')}`,
         hyperlink(oneLine(presence.cwd), presence.cwd, presence.cwd),
       ].join('\n'),

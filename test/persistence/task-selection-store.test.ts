@@ -10,20 +10,19 @@ import type {
   SelectionState,
   TaskClaim,
 } from '../../src/core/coordination/coordination-state.js';
-import {
-  ClaimConflict,
-  CoordinationStore,
-} from '../../src/persistence/coordination.js';
+import { CoordinationStore } from '../../src/persistence/coordination.js';
+import { ClaimConflict } from '../../src/persistence/claim-ledger.js';
 import { identifyProcess } from '../../src/persistence/process.js';
 import { StateStore } from '../../src/persistence/store.js';
 import { record } from '../fixtures/store.js';
 import { scratch } from '../fixtures/scratch.js';
-import { within } from '../fixtures/within.js';
 import { orderedCleanup } from '../fixtures/cleanup.js';
 import type { RegisterCleanup } from '../fixtures/cleanup.js';
 
 const verify = async () => {};
-const deadline = () => Date.now() + 5000;
+// past the 60 s test timeout, so a store call under load fails at the timeout rather than on its own deadline
+const span = 120_000;
+const deadline = () => Date.now() + span;
 
 const input = (number: number) => ({
   reference: `https://github.com/acme/queue/issues/${number}`,
@@ -63,10 +62,15 @@ async function fixture(register: RegisterCleanup) {
   };
 }
 
-function contender(register: RegisterCleanup, root: string, name: string) {
+function contender(
+  register: RegisterCleanup,
+  root: string,
+  name: string,
+  signal: AbortSignal,
+) {
   const child = fork(
     new URL('../fixtures/task-selector.mts', import.meta.url),
-    [root, name],
+    [root, name, String(span)],
     {
       cwd: root,
       execArgv: ['--import', import.meta.resolve('tsx')],
@@ -84,15 +88,22 @@ function contender(register: RegisterCleanup, root: string, name: string) {
     await exited;
   });
 
-  return {
-    ready: within(once(child, 'message'), 5000, 'selector ready'),
-    async call(kind: string, issue?: number) {
-      const response = within(
-        once(child, 'message'),
-        5000,
-        'selector response',
-      );
+  /** the child's next message, failing at once if the child exits first. */
+  const reply = (what: string) =>
+    Promise.race([
+      once(child, 'message', { signal }),
+      exited.then(([code, killed]) => {
+        throw new Error(`${what}: the selector exited with ${code ?? killed}`);
+      }),
+    ]);
 
+  const ready = reply('selector ready');
+  void ready.catch(() => {});
+
+  return {
+    ready,
+    async call(kind: string, issue?: number) {
+      const response = reply('selector response');
       child.send({ kind, issue });
 
       const [message] = (await response) as [
@@ -113,9 +124,9 @@ function contender(register: RegisterCleanup, root: string, name: string) {
 test('three processes advance in enqueue order and reserve distinct tasks', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
   const f = await fixture(cleanup);
-  const a = contender(cleanup, f.root, 'A');
-  const b = contender(cleanup, f.root, 'B');
-  const c = contender(cleanup, f.root, 'C');
+  const a = contender(cleanup, f.root, 'A', t.signal);
+  const b = contender(cleanup, f.root, 'B', t.signal);
+  const c = contender(cleanup, f.root, 'C', t.signal);
   await Promise.all([a.ready, b.ready, c.ready]);
 
   const states = [
@@ -170,8 +181,8 @@ test('three processes advance in enqueue order and reserve distinct tasks', asyn
 test('a dead head advances the next process while other live claims remain', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
   const f = await fixture(cleanup);
-  const a = contender(cleanup, f.root, 'A');
-  const b = contender(cleanup, f.root, 'B');
+  const a = contender(cleanup, f.root, 'A', t.signal);
+  const b = contender(cleanup, f.root, 'B', t.signal);
   await Promise.all([a.ready, b.ready]);
   await a.call('begin');
   assert.equal(((await b.call('begin')) as SelectionState).position, 2);
@@ -193,8 +204,8 @@ test('a crashed active owner releases its task while another process keeps its c
   const cleanup = orderedCleanup(t.onTestFinished);
   const f = await fixture(cleanup);
 
-  const a = contender(cleanup, f.root, 'A'),
-    b = contender(cleanup, f.root, 'B');
+  const a = contender(cleanup, f.root, 'A', t.signal),
+    b = contender(cleanup, f.root, 'B', t.signal);
 
   await Promise.all([a.ready, b.ready]);
   await a.call('claim', 90);
@@ -353,7 +364,6 @@ test('promotion keeps identity and aliases while different work replaces a sugge
   ]);
 
   assert.equal(promoted.suggestion, undefined);
-  await assert.rejects(f.begin(a), /Release the current task/);
   await f.store.releaseConversation(a.owner, f.identity, deadline(), verify);
   assert.deepEqual(await f.store.claims(), []);
   const second = await f.begin(a);
@@ -555,4 +565,269 @@ test('version one migrates only on a change and unsupported ledgers stay untouch
     await assert.rejects(f.begin(a));
     assert.equal(await readFile(f.file, 'utf8'), invalid);
   }
+});
+
+const pr = {
+  reference: 'https://github.com/acme/queue/pull/5',
+  summary: 'Open pull request',
+};
+
+const prKey = 'github:acme/queue#5';
+const issueKey = (number: number) => `github:acme/queue#${number}`;
+
+/** `a` holds an active claim on pull request 5. */
+async function holding(register: RegisterCleanup) {
+  const f = await fixture(register);
+  const a = await f.scope('A');
+
+  const active = await f.store.claim(
+    a.owner,
+    pr,
+    f.identity,
+    deadline(),
+    verify,
+  );
+
+  return { f, a, active };
+}
+
+test('an active claim waits in the queue, reserves a recommendation and promotes it into the same claim', async (t) => {
+  const { f, a, active } = await holding(orderedCleanup(t.onTestFinished));
+  const b = await f.scope('B');
+  const c = await f.scope('C');
+  const ahead = await f.begin(b);
+  const mine = await f.begin(a);
+  assert.equal(mine.position, 2);
+  await f.store.cancelSelection(b, ahead.ticket.id, deadline(), verify);
+
+  assert.equal(
+    (await f.store.selection(a, mine.ticket.id, deadline(), verify)).position,
+    1,
+  );
+
+  const suggestion = await f.recommend(a, mine.ticket.id, 17);
+  const next = await f.begin(b);
+  assert.equal(next.position, 1);
+  assert.notEqual(suggestion.id, active.id);
+  assert.deepEqual((await f.store.state()).claims, [active, suggestion]);
+
+  for (const reference of [pr.reference, input(17).reference])
+    await assert.rejects(
+      f.store.claim(
+        c.owner,
+        { reference, summary: 'taken' },
+        f.identity,
+        deadline(),
+        verify,
+      ),
+      ClaimConflict,
+    );
+
+  const promoted = await f.store.claim(
+    a.owner,
+    { ...input(17), summary: 'Pull request and issue 17' },
+    f.identity,
+    deadline(),
+    verify,
+  );
+
+  assert.equal(promoted.id, active.id);
+  assert.deepEqual(promoted.owner, active.owner);
+  assert.equal(promoted.createdAt, active.createdAt);
+  assert.deepEqual(promoted.references, [prKey, issueKey(17)]);
+  assert.equal(promoted.summary, 'Pull request and issue 17');
+  assert.equal(promoted.suggestion, undefined);
+  assert.deepEqual((await f.store.state()).claims, [promoted]);
+  assert.deepEqual((await f.store.state()).selections, [next.ticket]);
+});
+
+test('reselecting, claiming named work and releasing replace or cancel the suggestion without touching the active claim', async (t) => {
+  const { f, a, active } = await holding(orderedCleanup(t.onTestFinished));
+  const first = await f.begin(a);
+  const old = await f.recommend(a, first.ticket.id, 17);
+  const second = await f.begin(a);
+  assert.deepEqual((await f.store.state()).claims, [active]);
+  const again = await f.recommend(a, second.ticket.id, 18);
+  assert.notEqual(again.id, old.id);
+
+  const side = await f.store.claim(
+    a.owner,
+    {
+      reference: 'task:side',
+      aliases: [pr.reference],
+      summary: 'Side work',
+    },
+    f.identity,
+    deadline(),
+    verify,
+    undefined,
+    true,
+  );
+
+  assert.equal(side.id, active.id);
+  assert.deepEqual(side.references, [prKey, 'task:project-p:side']);
+  assert.deepEqual((await f.store.state()).claims, [side]);
+  const third = await f.begin(a);
+  const last = await f.recommend(a, third.ticket.id, 19);
+  await f.store.release(a.owner, last.id, deadline(), verify);
+  assert.deepEqual((await f.store.state()).claims, [side]);
+});
+
+test("a recommendation naming the conversation's own active reference is refused", async (t) => {
+  const { f, a } = await holding(orderedCleanup(t.onTestFinished));
+  const selection = await f.begin(a);
+  const before = await readFile(f.file, 'utf8');
+
+  await assert.rejects(
+    f.store.recommend(
+      a,
+      selection.ticket.id,
+      { reference: pr.reference, summary: 'again' },
+      f.identity,
+      deadline(),
+      verify,
+    ),
+    /already holds this task/,
+  );
+
+  assert.equal(await readFile(f.file, 'utf8'), before);
+});
+
+test('a claim that overlaps only the active claim keeps the suggestion and the selection ticket', async (t) => {
+  const { f, a } = await holding(orderedCleanup(t.onTestFinished));
+  const first = await f.begin(a);
+  const suggestion = await f.recommend(a, first.ticket.id, 17);
+
+  const refreshed = await f.store.claim(
+    a.owner,
+    { ...pr, summary: 'Refreshed' },
+    f.identity,
+    deadline(),
+    verify,
+  );
+
+  assert.equal(refreshed.summary, 'Refreshed');
+  assert.deepEqual((await f.store.state()).claims, [refreshed, suggestion]);
+  const ticket = (await f.begin(a)).ticket;
+
+  await f.store.claim(
+    a.owner,
+    { ...pr, summary: 'Refreshed again' },
+    f.identity,
+    deadline(),
+    verify,
+  );
+
+  assert.deepEqual((await f.store.state()).selections, [ticket]);
+});
+
+test('different named work claimed beside an active claim ends its queued place', async (t) => {
+  const { f, a } = await holding(orderedCleanup(t.onTestFinished));
+  const b = await f.scope('B');
+  await f.begin(a);
+  const behind = await f.begin(b);
+
+  await f.store.claim(
+    a.owner,
+    { reference: 'task:side', aliases: [pr.reference], summary: 'Side work' },
+    f.identity,
+    deadline(),
+    verify,
+    undefined,
+    true,
+  );
+
+  assert.deepEqual((await f.store.state()).selections, [behind.ticket]);
+});
+
+for (const [field, entry] of [
+  ['transfer', 'active claim'],
+  ['transfer', 'suggestion'],
+  ['automaticTransfer', 'active claim'],
+] as const)
+  test(`promotion beside an active claim waits for a pending ${field} of the ${entry}`, async (t) => {
+    const { f, a, active } = await holding(orderedCleanup(t.onTestFinished));
+    const first = await f.begin(a);
+    const suggestion = await f.recommend(a, first.ticket.id, 17);
+    const b = await f.scope('B');
+
+    await f.store.requestTransfer(
+      b.owner,
+      field === 'automaticTransfer'
+        ? { field, claim: active, input: pr }
+        : {
+            field,
+            reference:
+              entry === 'active claim' ? pr.reference : input(17).reference,
+          },
+      {
+        activation: b.activation,
+        process: f.identity,
+        expires: deadline,
+      },
+      deadline(),
+      verify,
+    );
+
+    const before = await readFile(f.file, 'utf8');
+
+    await assert.rejects(
+      f.store.claim(a.owner, input(17), f.identity, deadline(), verify),
+      /pending task transfer/,
+    );
+
+    assert.equal(await readFile(f.file, 'utf8'), before);
+
+    assert.deepEqual(
+      (await f.store.claims()).map(({ id }) => id),
+      [active.id, suggestion.id],
+    );
+  });
+
+test('adoption binds every entry a legacy owner holds', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const f = await fixture(cleanup);
+  const conversations = await StateStore.open(f.root);
+  const opened = await conversations.create(record('old', f.root));
+  cleanup(() => opened.close());
+  const owner = { conversation: 'old', project: 'project-p' };
+
+  const legacy = (reference: string, suggestion?: boolean): TaskClaim => ({
+    id: randomUUID(),
+    owner,
+    references: [reference],
+    summary: reference,
+    createdAt: 1,
+    ...(suggestion ? { suggestion: { selection: randomUUID() } } : {}),
+  });
+
+  await writeFile(
+    f.file,
+    JSON.stringify({
+      version: 2,
+      claims: [legacy(prKey), legacy(issueKey(17), true)],
+      selections: [],
+    }),
+  );
+
+  await f.store.adoptClaim(owner, f.identity, deadline(), verify);
+  const claims = await f.store.claims();
+  assert.equal(claims.length, 2);
+
+  assert.deepEqual(
+    claims.map((claim) => claim.process),
+    [f.identity, f.identity],
+  );
+});
+
+test('a suggestion release never throws for an entry another owner holds or that is no longer a suggestion', async (t) => {
+  const { f, a, active } = await holding(orderedCleanup(t.onTestFinished));
+  const first = await f.begin(a);
+  const suggestion = await f.recommend(a, first.ticket.id, 17);
+  const b = await f.scope('B');
+  await f.store.releaseSuggestion(b.owner, suggestion.id, deadline(), verify);
+  await f.store.releaseSuggestion(a.owner, active.id, deadline(), verify);
+  assert.deepEqual(await f.store.claims(), [active, suggestion]);
+  await f.store.releaseSuggestion(a.owner, suggestion.id, deadline(), verify);
+  assert.deepEqual(await f.store.claims(), [active]);
 });

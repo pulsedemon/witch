@@ -1,9 +1,67 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'vitest';
+import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
+import { test, vi } from 'vitest';
+import { ClaudeCommands } from '../../../src/agents/claude/commands.js';
 import type { AgentEvent } from '../../../src/agents/types.js';
 import { fixture, frameWriter } from '../../fixtures/claude-adapter.js';
+
+test('a shell moved to the background becomes a brew timed from its task start', () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const events: AgentEvent[] = [];
+
+  const commands = new ClaudeCommands(
+    {
+      getTaskOutput: async () => ({ output: '' }),
+      backgroundTasks: async () => true,
+      stopTask: async () => {},
+    },
+    undefined,
+    () => 'session',
+    () => false,
+    (event) => events.push(event),
+  );
+
+  const receive = (fields: object) =>
+    commands.receive({
+      type: 'system',
+      session_id: 'session',
+      ...fields,
+    } as SDKMessage);
+
+  vi.setSystemTime(10_000);
+
+  receive({
+    subtype: 'task_started',
+    task_id: 'shell',
+    task_type: 'local_bash',
+    description: 'Run tests',
+    is_backgrounded: false,
+  });
+
+  vi.setSystemTime(20_000);
+
+  receive({
+    subtype: 'task_updated',
+    task_id: 'shell',
+    patch: { is_backgrounded: true },
+  });
+
+  assert.deepEqual(
+    events.flatMap((event) =>
+      event.type === 'command' ? [event.command] : [],
+    ),
+    [
+      {
+        id: 'shell',
+        description: 'Run tests',
+        status: 'running',
+        startedAt: 10_000,
+      },
+    ],
+  );
+});
 
 test('native familiar model-only frames preserve task state', async () => {
   const events: AgentEvent[] = [];
@@ -287,6 +345,8 @@ test("Claude's subagent tasks report their parent, run and how they finished, it
 });
 
 test("Claude's background shells are commands from when the live set lists them, whether started there or moved there, until their notification, and neither foreground shells nor agents are", async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const startedAt = Date.now();
   const events: AgentEvent[] = [];
   const { session } = await fixture((event) => events.push(event));
 
@@ -298,10 +358,20 @@ test("Claude's background shells are commands from when the live set lists them,
         event.type === 'command' ? [event.command] : [],
       ),
       [
-        { id: 'serve', description: 'Start the server', status: 'running' },
-        { id: 'moved', description: 'Run tests', status: 'running' },
-        { id: 'serve', description: 'Start the server', status: 'failed' },
-        { id: 'moved', description: 'Run tests', status: 'stopped' },
+        {
+          id: 'serve',
+          description: 'Start the server',
+          status: 'running',
+          startedAt,
+        },
+        { id: 'moved', description: 'Run tests', status: 'running', startedAt },
+        {
+          id: 'serve',
+          description: 'Start the server',
+          status: 'failed',
+          startedAt,
+        },
+        { id: 'moved', description: 'Run tests', status: 'stopped', startedAt },
       ],
     );
 

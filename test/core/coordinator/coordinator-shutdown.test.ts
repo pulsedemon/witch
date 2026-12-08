@@ -3,9 +3,8 @@ import { spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import { CodexAdapter } from '../../../src/agents/codex/adapter.js';
 import { Coordinator } from '../../../src/core/coordinator.js';
 import { StateStore } from '../../../src/persistence/store.js';
@@ -88,13 +87,24 @@ for (const discovery of [false, true])
 
     try {
       await appears(join(project, 'initializing.json'));
+      const kill = vi.spyOn(child!, 'kill');
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       closing = coordinator.close({ restart: true });
       const closed = settled(closing);
-      await delay(2500);
+      // past the 2 s SIGTERM grace, where a stop that isn't a restart sends SIGKILL
+      await vi.advanceTimersByTimeAsync(2500);
+
+      assert.deepEqual(
+        kill.mock.calls.filter(([signal]) => signal === 'SIGKILL'),
+        [],
+      );
+
       assert.equal(child!.signalCode, null);
       assert.equal(child!.exitCode, null);
       assert.equal(closed(), false);
     } finally {
+      vi.useRealTimers();
+
       if (child && child.exitCode === null && child.signalCode === null)
         child.kill('SIGKILL');
 

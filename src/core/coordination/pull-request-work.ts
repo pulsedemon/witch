@@ -63,8 +63,9 @@ export class PullRequestWork {
   }
 
   /**
-   * `previous` is this conversation's claim before the request. a suggestion it promoted is the work the user asked to
-   * start: its references join the claimed work, or stay one item of their own beside `separate` work.
+   * `previous` is the suggestion the request promotes, or else this conversation's claim before it. a promoted
+   * suggestion is the work the user asked to start: its references join the claimed work, or stay one item of their
+   * own beside `separate` work or an active claim.
    */
   async claimed(
     claim: TaskClaim,
@@ -82,10 +83,9 @@ export class PullRequestWork {
     const key = taskReference(input.reference, project);
     const work = this.work(claim) ?? { claim: claim.id, items: {} };
 
-    const promoted =
-      previous?.suggestion && previous.id === claim.id
-        ? previous.references.map((value) => referenceInput(value, project))
-        : [];
+    const promoted = previous?.suggestion
+      ? previous.references.map((value) => referenceInput(value, project))
+      : [];
 
     if (separate && promoted[0])
       work.items[taskReference(promoted[0], project)] ??= {

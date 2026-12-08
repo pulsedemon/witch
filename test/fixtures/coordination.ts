@@ -26,7 +26,7 @@ import { seededMemory } from './seeded-memory.js';
 import { EmptyMemory } from './empty-memory.js';
 import { ephemeralFiles } from './ephemeral-files.js';
 import type { RegisterCleanup } from './cleanup.js';
-import { eventually, settled } from './within.js';
+import { eventually, settled, until } from './within.js';
 
 const execute = promisify(execFile);
 export const git = (...args: string[]) => execute('git', args);
@@ -517,4 +517,11 @@ export function expireAfterLock(): void {
 
     return held;
   });
+}
+
+/** waits for the debounced presence write to land, so a read after it sees everything published so far. */
+export async function presenceWritten(coordination: SessionCoordination) {
+  const presence = coordination['presence'];
+  await until('presence write started', () => !presence['scheduled']);
+  await presence.idle();
 }

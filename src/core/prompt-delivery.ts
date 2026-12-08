@@ -5,7 +5,7 @@ import type { Compaction } from './compaction.js';
 import type { SessionCoordination } from './coordination/coordination.js';
 import type { ConversationPauses } from './coordination/conversation-pauses.js';
 import type { FeedbackController } from './review/feedback-controller.js';
-import type { RetainedReview } from './review/review-run.js';
+import type { FileReviews, RetainedReview } from './review/review-run.js';
 import type { MergeContinuation } from './repository/merge-continuation.js';
 import type { PullRequestRepair } from './repository/pr-repair.js';
 import { shellCommand, skillCall, ranCommand } from './prompts.js';
@@ -56,6 +56,13 @@ interface DeliveryHost {
   report(error: unknown): void;
 
   operate(operation: () => Promise<void>): Promise<void>;
+
+  notice(text: string, options?: { save?: boolean }): void;
+
+  reviews: Pick<FileReviews, 'request' | 'requested' | 'takeRequest'>;
+
+  /** `/review` for the agent's request, whose outcome the agent hears even when it never ran. */
+  review(argument: string): Promise<boolean>;
 }
 
 export class PromptDelivery {
@@ -91,7 +98,10 @@ export class PromptDelivery {
     private readonly repair: PullRequestRepair,
     private readonly merges: MergeContinuation,
     private readonly coordination?: SessionCoordination,
-  ) {}
+  ) {
+    if (coordination)
+      coordination.requestReview = (files) => this.requestReview(files);
+  }
 
   get admitted(): Promise<unknown> {
     return this.admitting;
@@ -162,6 +172,66 @@ export class PromptDelivery {
     this.halts++;
 
     if (reported) this.reports++;
+
+    this.dropReviewRequest(
+      reported ? 'an error was reported' : 'a turn failed',
+    );
+  }
+
+  /** records the session agent's `--review` request, which runs after its turn and the queued prompts. */
+  requestReview(argument: string): void {
+    const { phase } = this.host.snapshot();
+
+    if (this.host.opening() || (phase !== 'idle' && phase !== 'running'))
+      throw new Error(
+        `Witch can't take a /review request while ${this.host.opening() ? 'a conversation opens' : phase}.`,
+      );
+
+    if (!this.turns.turnOpen || this.automaticHeld)
+      throw new Error(
+        'Request a /review during a turn. Witch drops requests that outlive one.',
+      );
+
+    this.host.reviews.request(argument);
+    this.host.notice(`Pending: /review ${argument}`);
+    this.drainAfter();
+  }
+
+  /** a request that hasn't started doesn't outlive the work that asked for it, so it can't run after an unrelated prompt. */
+  dropReviewRequest(why: string): void {
+    const argument = this.host.reviews.takeRequest();
+    const record = this.host.record();
+
+    if (argument === undefined || !record || this.host.closed()) return;
+
+    const text = `Witch did not run /review ${argument}: ${why}`;
+    this.turns.retain(record.id, [text]);
+
+    // a reported error is already on screen, and publishing it again here would run inside its publish
+    if (!this.host.snapshot().error) this.host.notice(text);
+  }
+
+  private async runReviewRequest(): Promise<boolean> {
+    if (!this.automaticReady() || this.host.snapshot().queue.length)
+      return false;
+
+    const argument = this.host.reviews.takeRequest();
+
+    if (argument === undefined) return false;
+
+    await this.host.review(argument);
+
+    if (this.host.cancelled() || this.host.halted()) return true;
+
+    await this.host.operate(async () => {
+      await this.turns.run(
+        `Continue the task that requested /review ${argument}, using its outcome.`,
+        'turn',
+        { silent: 'correction' },
+      );
+    });
+
+    return true;
   }
 
   /** an interrupt leaves a queue a native run held to the composer, including a prompt still being admitted into it. */
@@ -613,6 +683,7 @@ export class PromptDelivery {
         this.automaticReady() &&
         (this.turns.pendingFamiliarReports.length > 0 ||
           this.answerReady() ||
+          this.host.reviews.requested !== undefined ||
           this.repair.ready() ||
           this.feedback.ready() ||
           this.merges.ready())
@@ -698,6 +769,12 @@ export class PromptDelivery {
           } else if (this.answerReady() && !tried.has(answers)) {
             tried.add(answers);
             ran = await this.runAutomatic(() => this.turns.answerPeers());
+          } else if (
+            !tried.has('review') &&
+            this.host.reviews.requested !== undefined
+          ) {
+            tried.add('review');
+            ran = await this.runAutomatic(() => this.runReviewRequest());
           } else if (this.repair.ready())
             ran = await this.runAutomatic(() => this.repair.run());
           else if (!tried.has('feedback') && this.feedback.ready()) {
@@ -777,6 +854,9 @@ export class PromptDelivery {
 
       // a repair or merge that became ready while this drain ran had its wake dropped
       if (
+        (this.host.reviews.requested !== undefined &&
+          this.automaticReady() &&
+          !this.host.snapshot().queue.length) ||
         this.repair.ready() ||
         this.merges.ready() ||
         this.runtimes.backgroundPending

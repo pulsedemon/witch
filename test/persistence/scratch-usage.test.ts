@@ -1,17 +1,27 @@
 import assert from 'node:assert/strict';
 import { mkdir, open, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { test } from 'vitest';
 import {
   classifyScratch,
   inspectScratch,
+  scratchProbeTimeout,
+  scratchRequiresBoot,
 } from '../../src/persistence/scratch-usage.js';
 import type {
   ScratchCandidate,
   ScratchObservation,
   ScratchUse,
 } from '../../src/persistence/scratch-usage.js';
+import {
+  holdPs,
+  tableRow,
+  unparseableTableRow,
+} from '../fixtures/processes.js';
 import { scratch } from '../fixtures/scratch.js';
+import { within } from '../fixtures/within.js';
 
 const directory = '/fixture/scratch/root space';
 const early = 'Sat Oct 24 05:00:00 2026';
@@ -27,7 +37,7 @@ function row(
   name = 'node',
   uid = process.getuid!(),
 ) {
-  return `${pid} ${ppid} ${uid} S ${start} ${name}`;
+  return tableRow({ pid, ppid, uid, started: start, name });
 }
 
 function reference(pid: number, fd: string, path: string, type = 'DIR') {
@@ -77,6 +87,15 @@ const cases: {
     },
   },
   {
+    name: 'a zombie of the exact live owner',
+    expected: 'unused',
+    change(seen) {
+      const zombie = { ...row(owner.pid, current, started), zombie: true };
+      seen.before = [...seen.before, zombie];
+      seen.after = [...seen.after, zombie];
+    },
+  },
+  {
     name: 'a later unrelated process reusing the owner pid',
     expected: 'unused',
     change(seen) {
@@ -96,6 +115,18 @@ const cases: {
     change(seen) {
       add(seen, 900002, 1, late);
       seen.commands = [...seen.commands, `900002 node TMPDIR=${directory}`];
+    },
+  },
+  {
+    name: 'a command holding a line separator before the root it names',
+    expected: 'used',
+    change(seen) {
+      add(seen, 900002, 1, late);
+
+      seen.commands = [
+        ...seen.commands,
+        `900002 node --label=a\u2028b\rc TMPDIR=${directory}`,
+      ];
     },
   },
   {
@@ -186,10 +217,10 @@ const cases: {
     },
   },
   {
-    name: 'malformed process output',
+    name: 'an observation without the inspecting process',
     expected: 'unknown',
     change(seen) {
-      seen.after = ['incomplete'];
+      seen.after = [];
     },
   },
   {
@@ -298,3 +329,110 @@ test('scratch inspection keeps an open file protected without modifying its cont
     await lock.close();
   }
 });
+
+test.runIf(process.platform === 'linux')(
+  'scratch inspection reports unknown for a held file when a ps row cannot be parsed',
+  async () => {
+    const root = await scratch('witch-usage-');
+    const directory = join(root, 'root with spaces');
+    await mkdir(directory);
+    const lock = await open(directory, 'r');
+    const file = await open(join(directory, 'marker'), 'w');
+
+    const candidate = {
+      directory,
+      previousBoot: true,
+      requiresBoot: false,
+      lockFd: lock.fd,
+    };
+
+    try {
+      assert.equal((await inspectScratch([candidate])).get(directory), 'used');
+      const injected = unparseableTableRow();
+
+      try {
+        assert.equal(
+          (await inspectScratch([candidate])).get(directory),
+          'unknown',
+        );
+      } finally {
+        injected.release();
+      }
+    } finally {
+      await file.close();
+      await lock.close();
+    }
+  },
+);
+
+test.runIf(process.platform === 'linux')(
+  'scratch cleanup waits for a boot when the process listing fails',
+  async () => {
+    const injected = unparseableTableRow();
+
+    try {
+      assert.equal(await scratchRequiresBoot(), true);
+    } finally {
+      injected.release();
+    }
+  },
+);
+
+test.runIf(process.platform === 'darwin')(
+  'scratch inspection classifies a held file and reads the boot requirement while every ps is stopped',
+  async () => {
+    const root = await scratch('witch-usage-');
+    const directory = join(root, 'root with spaces');
+    await mkdir(directory);
+    const marker = join(directory, 'marker');
+    await writeFile(marker, 'still needed');
+    const lock = await open(directory, 'r');
+    const file = await open(marker, 'r');
+
+    // tmux decides the requirement, so the oracle is whether one runs. pgrep rather than ps -A, which a blocked process stalls
+    const tmux = await within(
+      promisify(execFile)('/usr/bin/pgrep', ['-x', 'tmux']).then(
+        () => true,
+        (error: { code?: number }) => {
+          // pgrep exits 1 when nothing matches
+          if (error.code === 1) return false;
+
+          throw error;
+        },
+      ),
+      scratchProbeTimeout,
+      'the tmux oracle',
+    );
+
+    const hold = holdPs();
+
+    try {
+      assert.deepEqual(
+        await within(
+          inspectScratch([
+            {
+              directory,
+              previousBoot: true,
+              requiresBoot: false,
+              lockFd: lock.fd,
+            },
+          ]),
+          15_000,
+          'the scratch inspection',
+        ),
+        new Map([[directory, 'used']]),
+      );
+
+      assert.equal(
+        await within(scratchRequiresBoot(), 15_000, 'the boot requirement'),
+        tmux,
+      );
+
+      assert.equal(hold.held.length, 0);
+    } finally {
+      await hold.release();
+      await file.close();
+      await lock.close();
+    }
+  },
+);

@@ -108,7 +108,12 @@ test('the phase row of an idle session reads background while a brew runs and ru
 
     coordinator.publish({
       backgroundCommands: [
-        { id: 'serve', description: 'Serve', status: 'running' },
+        {
+          id: 'serve',
+          description: 'Serve',
+          status: 'running',
+          startedAt: Date.now(),
+        },
       ],
     });
 
@@ -775,6 +780,7 @@ test('a terminal too narrow for the sidebar counts running familiars and brews i
     id,
     description: `brew ${id}`,
     status: 'running' as const,
+    startedAt: Date.now(),
   });
 
   for (const columns of [90, 140]) {
@@ -855,15 +861,19 @@ const brew = (index: number): Snapshot['backgroundCommands'][number] => ({
   id: `${index}`,
   description: `brew ${index}`,
   status: 'running',
+  startedAt: Date.now(),
 });
 
-test('the sidebar lists running brews above the familiars, each with what it is for on one row, and no heading once none run', async () => {
+test('the sidebar lists running brews above the familiars, each with its time and what it is for on one row, and no heading once none run', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+
   const { app, coordinator } = fake({
     backgroundCommands: [
       {
         id: 's',
         description: 'start\nthe documentation development server',
         status: 'running',
+        startedAt: Date.now(),
       },
     ],
     subagents: [familiar('a', 'map code')],
@@ -880,7 +890,7 @@ test('the sidebar lists running brews above the familiars, each with what it is 
     // a description that wrapped would push FAMILIARS down
     assert.deepEqual(sidebarRows(ui.text()).slice(0, 4), [
       'BREWS',
-      '● start the documentation devel…',
+      '● 0S | start the documentation …',
       'FAMILIARS [1]',
       '● map code',
     ]);
@@ -892,7 +902,65 @@ test('the sidebar lists running brews above the familiars, each with what it is 
   }
 });
 
+test('a brew row shows how long the brew has run and counts up on the sidebar tick while only brews run', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+  vi.setSystemTime(100_000);
+
+  const { app } = fake({
+    backgroundCommands: [{ ...brew(1), startedAt: 35_000 }],
+  });
+
+  const ui = show(
+    createElement(SidebarView, { coordinator: app, height: 19 }),
+    115,
+    19,
+  );
+
+  try {
+    await until('the brew', () =>
+      sidebarRows(ui.text()).includes('● 1M05S | brew 1'),
+    );
+
+    vi.advanceTimersByTime(1000);
+
+    await until('the next second', () =>
+      sidebarRows(ui.text()).includes('● 1M06S | brew 1'),
+    );
+  } finally {
+    ui.unmount();
+  }
+});
+
+test("the first brew listed after an idle stretch shows its time at once, not the clock's last reading", async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+  vi.setSystemTime(100_000);
+  const { app, coordinator } = fake({});
+
+  const ui = show(
+    createElement(SidebarView, { coordinator: app, height: 19 }),
+    115,
+    19,
+  );
+
+  try {
+    await until('the sidebar', () => /[⠁-⣿]/.test(ui.text()));
+    vi.setSystemTime(700_000);
+
+    coordinator.publish({
+      backgroundCommands: [{ ...brew(1), startedAt: 400_000 }],
+    });
+
+    await until('the brew', () =>
+      sidebarRows(ui.text()).includes('● 5M00S | brew 1'),
+    );
+  } finally {
+    ui.unmount();
+  }
+});
+
 test('brews take the sidebar rows first and show their last whole brews under a count when they overflow, leave a running familiar its heading and +N MORE row, and familiars take the rows they leave', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+
   const { app, coordinator } = fake({
     backgroundCommands: [1, 2, 3, 4, 5, 6, 7, 8].map(brew),
   });
@@ -921,12 +989,12 @@ test('brews take the sidebar rows first and show their last whole brews under a 
     assert.deepEqual(above(), [
       'BREWS',
       '+2 MORE',
-      '● brew 3',
-      '● brew 4',
-      '● brew 5',
-      '● brew 6',
-      '● brew 7',
-      '● brew 8',
+      '● 0S | brew 3',
+      '● 0S | brew 4',
+      '● 0S | brew 5',
+      '● 0S | brew 6',
+      '● 0S | brew 7',
+      '● 0S | brew 8',
     ]);
 
     coordinator.publish({ subagents: [familiar('1', 'task 1')] });
@@ -935,10 +1003,10 @@ test('brews take the sidebar rows first and show their last whole brews under a 
     assert.deepEqual(above(), [
       'BREWS',
       '+4 MORE',
-      '● brew 5',
-      '● brew 6',
-      '● brew 7',
-      '● brew 8',
+      '● 0S | brew 5',
+      '● 0S | brew 6',
+      '● 0S | brew 7',
+      '● 0S | brew 8',
       'FAMILIARS [1]',
       '+1 MORE',
     ]);
@@ -954,8 +1022,8 @@ test('brews take the sidebar rows first and show their last whole brews under a 
 
     assert.deepEqual(rows, [
       'BREWS',
-      '● brew 1',
-      '● brew 2',
+      '● 0S | brew 1',
+      '● 0S | brew 2',
       'FAMILIARS [2]',
       '+1 MORE',
       '● task 2',

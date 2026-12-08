@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { closeSync, constants, promises as files, openSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { test, vi } from 'vitest';
-import { setTimeout as delay, setImmediate } from 'node:timers/promises';
+import { setImmediate } from 'node:timers/promises';
 import {
   callControl,
   ControlHost,
@@ -31,18 +31,18 @@ async function exchange(bound: ControlBinding): Promise<void> {
 
 /** a synchronous writer can't queue in the threadpool behind the reader it releases from the FIFO's open. */
 async function releaseReader(fifo: string): Promise<void> {
-  for (let attempt = 0; ; attempt++)
+  await until('the FIFO reader', () => {
     try {
       closeSync(openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK));
 
-      return;
+      return true;
     } catch (error) {
       // ENXIO: no reader has it open yet
-      if ((error as NodeJS.ErrnoException).code !== 'ENXIO' || attempt >= 200)
-        throw error;
+      if ((error as NodeJS.ErrnoException).code !== 'ENXIO') throw error;
 
-      await delay(10);
+      return false;
     }
+  });
 }
 
 /** the id of the request a client published to the inbox. */
@@ -163,6 +163,36 @@ test('a reply for another request is not accepted or acknowledged', async () => 
   assert.deepEqual(await files.readdir(join(bound.directory, 'replies')), [
     `${id}.json`,
   ]);
+});
+
+test('an ownership reply carrying a field its standing does not allow is not accepted', async () => {
+  const bound = await binding();
+  await exchange(bound);
+
+  const calling = callControl(bound, {
+    kind: 'ownership',
+    repository: 'acme/widget',
+  });
+
+  const rejected = assert.rejects(calling, (error: unknown) => {
+    assert.ok(error instanceof Error);
+    assert.equal(error instanceof ControlTimeoutError, false);
+    assert.match(error.message, /result unknown.*private/s);
+
+    return true;
+  });
+
+  const id = await published(bound);
+
+  await writeJson(join(bound.directory, 'replies', `${id}.json`), {
+    id,
+    kind: 'ownership',
+    repository: 'acme/widget',
+    standing: 'outside',
+    private: true,
+  });
+
+  await rejected;
 });
 
 test('a FIFO planted at the reply path cannot hold a control call past its deadline', async () => {

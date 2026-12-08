@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { access, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { describe, test } from 'vitest';
+import { describe, test, vi } from 'vitest';
 import { appears, until, within } from '../../fixtures/within.js';
 import {
   fixture,
@@ -24,13 +24,16 @@ const terminals = (...entries: [string, string][]) => ({
   nextCursor: null,
 });
 
-test('Codex commands become brews only after their originating turn ends', async () => {
+test('Codex commands become brews only after their originating turn ends, timed from when they started', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
   const f = await controlledFixture();
 
   try {
     const first = f.session.send('first');
     await appears(join(f.cwd, 'turn-1.json'));
+    vi.setSystemTime(10_000);
     await f.emit(commandFrame('short'), commandFrame('long'));
+    vi.setSystemTime(20_000);
     assert.deepEqual(f.commands(), []);
 
     await assert.rejects(access(join(f.cwd, 'list-1.json')), {
@@ -63,6 +66,7 @@ test('Codex commands become brews only after their originating turn ends', async
         id: 'native-thread/long',
         description: 'run the long command',
         status: 'running',
+        startedAt: 10_000,
       },
     ]);
 
@@ -109,6 +113,7 @@ test('Codex brew order follows command starts', async () => {
 });
 
 test('a Codex brew listed on a later terminal page still becomes a brew', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
   const f = await controlledFixture();
 
   try {
@@ -138,6 +143,7 @@ test('a Codex brew listed on a later terminal page still becomes a brew', async 
       {
         id: 'native-thread/late',
         description: 'second page command',
+        startedAt: Date.now(),
         status: 'running',
       },
     ]);

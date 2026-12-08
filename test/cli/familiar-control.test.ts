@@ -19,13 +19,17 @@ import {
 } from '../../src/persistence/control.js';
 import { checkDeadline } from '../../src/persistence/coordination.js';
 import { identify } from '../../src/persistence/directories.js';
+import { stdoutRedirected } from '../../src/persistence/process.js';
 import {
   coordinationFixture,
   pauseDiscovery,
 } from '../fixtures/coordination.js';
 import { orderedCleanup } from '../fixtures/cleanup.js';
+import { nativeTree } from '../fixtures/processes.js';
 import { scratch } from '../fixtures/scratch.js';
 import { within } from '../fixtures/within.js';
+
+vi.mock('../../src/persistence/process.js', { spy: true });
 
 test('familiar request parsing enforces the absolute diff path contract', () => {
   const input = {
@@ -209,6 +213,49 @@ test('a stalled checkout lookup during plan-review registration leaves the famil
     syncBuiltinESMExports();
     held.resolve(cwd);
   }
+});
+
+test("a pending registration fails once the familiar's stdout is found going to a file its native command doesn't read", async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  pauseDiscovery(vi.spyOn);
+  const client = await (await coordinationFixture(cleanup)).start();
+  const session = client.a.sessions[0]!;
+
+  session.session.familiar = {
+    report: async () => ({ kind: 'familiar-pending' }),
+  };
+
+  await using tree = await nativeTree(
+    'sleep 30 > other.log & echo $! >&3; wait',
+  );
+
+  await session.options.onProcess(tree.native);
+  const binding = client.coordination.familiarBinding();
+
+  const action: FamiliarAction = {
+    kind: 'familiar-register',
+    run: randomUUID(),
+    name: 'review',
+    runtime: 'claude',
+    pid: tree.wrapper,
+  };
+
+  const checks = vi.mocked(stdoutRedirected).mock.results.length;
+  assert.equal((await callControl(binding, action)).kind, 'familiar-pending');
+
+  assert.equal(
+    await vi.mocked(stdoutRedirected).mock.results[checks]!.value,
+    true,
+    "the stdout check didn't find the redirect",
+  );
+
+  const outcome = await callControl(binding, action);
+  assert.equal(outcome.kind, 'error');
+
+  assert.match(
+    outcome.message,
+    /stdout goes to a file the background command doesn't read\. Keep its stdout connected/,
+  );
 });
 
 test('an explicit control deadline reaches the host and prevents late report acceptance', async () => {

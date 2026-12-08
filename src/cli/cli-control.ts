@@ -41,6 +41,7 @@ const actionOptions = [
   'preview',
   'preview-status',
   'preview-close',
+  'review',
   'peers',
   'claim',
   'release',
@@ -163,6 +164,9 @@ function controlAction(
 
     case 'preview-close':
       return { kind: 'preview-close', preview: values['preview-close'] };
+
+    case 'review':
+      return { kind: 'review', files: values.review };
 
     case 'peers':
       return { kind: 'peers' };
@@ -578,6 +582,9 @@ function describe(outcome: ControlOutcome): string {
           : 'No preview is open.',
       ].join('\n');
 
+    case 'review':
+      return 'Review admitted. It runs after this turn.';
+
     case 'peers': {
       const snapshot = outcome.snapshot;
 
@@ -591,15 +598,24 @@ function describe(outcome: ControlOutcome): string {
                 `${snapshot.ownClaim.suggestion ? 'Suggested task' : 'Current task'}: ${oneLine(snapshot.ownClaim.summary)} (${snapshot.ownClaim.id})`,
               ]
             : []),
+          ...(snapshot.ownSuggestion
+            ? [
+                `Suggested task: ${oneLine(snapshot.ownSuggestion.summary)} (${snapshot.ownSuggestion.id})`,
+              ]
+            : []),
           ...(snapshot.ownSelection
             ? [
                 `Selection ${snapshot.ownSelection.ticket.id}: ${selectionStatus(snapshot.ownSelection)}`,
               ]
             : []),
-          ...snapshot.peers.map(
-            (peer) =>
-              `${oneLine(peer.claim?.summary ?? peer.presence.title)} | ${oneLine(peer.presence.agent)} | ${peerStatus(peer)} | ${oneLine(peer.presence.cwd)} | ${oneLine(peer.presence.id)}`,
-          ),
+          ...snapshot.peers.flatMap((peer) => [
+            `${oneLine(peer.claim?.summary ?? peer.presence.title)} | ${oneLine(peer.presence.agent)} | ${peerStatus(peer)} | ${oneLine(peer.presence.cwd)} | ${oneLine(peer.presence.id)}`,
+            ...(peer.suggestion
+              ? [
+                  `Suggested task: ${oneLine(peer.suggestion.summary)} (${peer.suggestion.id})`,
+                ]
+              : []),
+          ]),
           ...snapshot.reservations.map(
             ({ claim, status }) =>
               `${oneLine(claim.summary)} | ${status} | ${oneLine(claim.owner.conversation)} | ${claim.id}`,

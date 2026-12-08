@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test, vi } from 'vitest';
 import { FamiliarRun } from '../../../src/agents/familiar-requests.js';
+import { transcriptLimit } from '../../../src/core/handoff.js';
 import { reviewDirectory } from '../../../src/core/review/review-files.js';
 import type { Snapshot } from '../../../src/core/snapshot.js';
 import { ConversationStore } from '../../../src/persistence/store.js';
@@ -11,7 +12,7 @@ import {
   continuation,
   exhaustion,
 } from '../../fixtures/coordinator-exhaustion.js';
-import { within } from '../../fixtures/within.js';
+import { until, within } from '../../fixtures/within.js';
 
 test('an exhausted source retains stopped familiar identities outside the transcript budget', async () => {
   const { coordinator, claude, codex, store } = await exhaustion();
@@ -44,7 +45,7 @@ test('an exhausted source retains stopped familiar identities outside the transc
       subagent: {
         ...completed,
         status: 'completed',
-        report: `Keep the unique index. ${'x'.repeat(70_000)}`,
+        report: `Keep the unique index. ${'x'.repeat(transcriptLimit + 10_000)}`,
       },
     });
 
@@ -254,12 +255,18 @@ test('a reported familiar replaces its brew and retitles observed identity witho
         id: 'review-command',
         description: 'review',
         status: 'running',
+        startedAt: 0,
       },
     });
 
     emit({
       type: 'command',
-      command: { id: 'server', description: 'dev server', status: 'running' },
+      command: {
+        id: 'server',
+        description: 'dev server',
+        status: 'running',
+        startedAt: 0,
+      },
     });
 
     emit({ type: 'subagent', subagent: { ...worker, status: 'running' } });
@@ -270,6 +277,7 @@ test('a reported familiar replaces its brew and retitles observed identity witho
         id: 'review-command',
         description: 'review',
         status: 'running',
+        startedAt: 0,
         familiar: worker.id,
       },
     });
@@ -280,6 +288,7 @@ test('a reported familiar replaces its brew and retitles observed identity witho
         id: 'review-command',
         description: 'review',
         status: 'running',
+        startedAt: 0,
         familiar: worker.id,
       },
     });
@@ -528,7 +537,12 @@ test('familiar and brew rows retain identity, order and reports after reopening'
 
     emit({
       type: 'command',
-      command: { id: 'preview', description: 'Preview', status: 'running' },
+      command: {
+        id: 'preview',
+        description: 'Preview',
+        status: 'running',
+        startedAt: 0,
+      },
     });
 
     emit({ type: 'subagent', subagent: { ...worker, status: 'running' } });
@@ -1117,15 +1131,7 @@ test("a familiar's reported usage refusal marks its runtime, also after its comm
 
     assert.ok(coordinator.snapshot.accounts.codex!.exhausted);
     assert.equal(coordinator.snapshot.accounts.claude?.exhausted, undefined);
-
-    await within(
-      (async () => {
-        while (codex.accountReads.length === reads)
-          await new Promise((resolve) => setTimeout(resolve, 10));
-      })(),
-      2000,
-      'forced codex reread',
-    );
+    await until('forced codex reread', () => codex.accountReads.length > reads);
   } finally {
     await coordinator.close();
   }

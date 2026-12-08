@@ -4,42 +4,23 @@ import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { chmod, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
+import { test, vi } from 'vitest';
 import { promisify } from 'node:util';
 import { runShell } from '../../../src/agents/claude/user-shell.js';
-import {
-  JobWatch,
-  parseDetails,
-  parseProcesses,
-} from '../../../src/core/jobs/jobs.js';
-import type { Job, Row } from '../../../src/core/jobs/jobs.js';
-import { ps } from '../../../src/persistence/process.js';
+import { JobWatch, jobRows } from '../../../src/core/jobs/jobs.js';
+import type { Row } from '../../../src/core/jobs/jobs.js';
+import { processTable, ps } from '../../../src/persistence/process.js';
+import { psEach, tableRow } from '../../fixtures/processes.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { until, within } from '../../fixtures/within.js';
+import { eventually, until, within } from '../../fixtures/within.js';
 import {
   agentRow,
   commandRows,
   groupLeaders,
   leaders,
+  listed,
   orphanRow,
 } from '../../fixtures/jobs.js';
-
-/** lists until `ready` holds, failing after five seconds. */
-async function listed(
-  jobs: JobWatch,
-  ready: (list: Job[]) => boolean,
-): Promise<Job[]> {
-  for (const end = Date.now() + 5000; Date.now() < end;) {
-    const list = await jobs.list();
-
-    if (ready(list)) return list;
-
-    await delay(20);
-  }
-
-  assert.fail('timed out waiting for the jobs');
-}
 
 function gone(pid: number): boolean {
   try {
@@ -51,7 +32,7 @@ function gone(pid: number): boolean {
   }
 }
 
-test("jobs are the groups an agent's commands start, one stays listed after its leader exits, and stop kills a member that ignores SIGTERM and leaves other groups alone", async () => {
+test("jobs are the groups an agent's commands start, one stays listed after its leader exits, and stop kills a member that ignores SIGTERM and leaves other groups alone", async (t) => {
   const jobs = new JobWatch({ interval: 50, grace: 300 });
   const spawnedAt = Date.now();
 
@@ -68,11 +49,21 @@ test("jobs are the groups an agent's commands start, one stays listed after its 
     .map(Number) as [number, number, number];
 
   try {
-    // only the background poll sees the stuck command under the agent, since its member is orphaned before the first list
-    await delay(500);
+    // only a poll sees the stuck command under the agent, since its member is orphaned before the first list. joining
+    // the poll surfaces a read that misses its bound, which the timer swallows
+    await eventually(
+      t.signal,
+      'the poll to track the stuck command and the fixture helper',
+      async () => {
+        await jobs['poll']();
+
+        return jobs['groups'].has(stuck) && jobs['groups'].size >= 3;
+      },
+    );
+
     process.kill(stuck, 'SIGKILL');
     await until('the stuck command to be gone', () => gone(stuck));
-    const list = await listed(jobs, (found) => found.length >= 3);
+    const list = await listed(t.signal, jobs, (found) => found.length >= 3);
 
     const commands = new Map(
       list.map(({ group, command }) => [group, command]),
@@ -138,7 +129,7 @@ test("jobs are the groups an agent's commands start, one stays listed after its 
   }
 });
 
-test('the process-tree fixture and its MCP helpers exit after their test parent is killed', async () => {
+test('the process-tree fixture and its MCP helpers exit after their test parent is killed', async (t) => {
   const cwd = await scratch('witch-jobs-fixture-');
 
   const parent = spawn(
@@ -161,7 +152,11 @@ test('the process-tree fixture and its MCP helpers exit after their test parent 
     ],
     {
       cwd,
-      env: { ...process.env, NODE_TEST_CONTEXT: undefined },
+      env: {
+        ...process.env,
+        NODE_TEST_CONTEXT: undefined,
+        PROCESS_TREE_POLL_SECONDS: '0.02',
+      },
       stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
     },
   );
@@ -180,31 +175,40 @@ test('the process-tree fixture and its MCP helpers exit after their test parent 
     owned.add(fixture);
     let helper: number | undefined;
 
-    await until('the complete fixture tree', async () => {
-      const rows = (await ps('pid=,ppid=')).map((line) =>
-        line.trim().split(/\s+/).map(Number),
-      );
+    await eventually(t.signal, 'the complete fixture tree', async () => {
+      const rows = await processTable();
 
       for (let size = 0; size !== owned.size;) {
         size = owned.size;
 
-        for (const [pid, ppid] of rows) if (owned.has(ppid!)) owned.add(pid!);
+        for (const { pid, ppid } of rows) if (owned.has(ppid)) owned.add(pid);
       }
 
-      helper = rows.find(([, ppid]) => ppid === server)?.[0];
+      helper = rows.find(({ ppid }) => ppid === server)?.pid;
 
       return owned.size === 8 && helper !== undefined;
     });
 
-    await delay(1500);
-    assert.equal((await ps('pid=', [...owned])).length, owned.size);
+    // a second recorded check shows each looper judged its parent alive after the first
+    await until('every looper to check its parent twice', async () => {
+      const checks = await Promise.all(
+        ['fixture', 'running', 'server', 'helper'].map((name) =>
+          readFile(join(cwd, `checks-${name}`), 'utf8').catch(() => ''),
+        ),
+      );
+
+      return checks.every(({ length }) => length >= 2);
+    });
+
+    assert.equal((await psEach('pid=', [...owned])).length, owned.size);
     assert.equal(parent.exitCode, null);
     assert.equal(parent.signalCode, null);
     parent.kill('SIGKILL');
     await exited;
 
     for (const pid of [fixture, server, helper!])
-      await until(
+      await eventually(
+        t.signal,
         `process ${pid} to exit after its parent`,
         async () => (await ps('pid=', [pid])).length === 0,
       );
@@ -222,24 +226,72 @@ test('the process-tree fixture and its MCP helpers exit after their test parent 
     if (owned.size)
       await until(
         'fixture cleanup',
-        async () => (await ps('pid=', [...owned])).length === 0,
+        async () => (await psEach('pid=', [...owned])).length === 0,
       );
   }
 });
 
-test("a group that a process its command's shell left behind starts or moves to is a job that stops", async () => {
+test('the orphan-group fixture exits after its test parent is killed', async () => {
+  const parent = spawn(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `
+        import { spawn } from 'node:child_process';
+        const fixture = spawn(process.execPath, [process.argv[1]], { stdio: ['pipe', 'pipe', 'inherit'] });
+        fixture.stdout.once('data', (data) => process.send([fixture.pid, Number(String(data))]));
+        process.once('disconnect', () => process.exit(0));
+      `,
+      join(import.meta.dirname, '../../fixtures/orphan-group.mjs'),
+    ],
+    { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] },
+  );
+
+  const exited = once(parent, 'exit');
+  let fixture: number | undefined;
+  let command: number | undefined;
+
+  try {
+    [[fixture, command]] = (await within(
+      once(parent, 'message'),
+      3000,
+      'fixture startup',
+    )) as [[number, number]];
+
+    parent.kill('SIGKILL');
+    await exited;
+
+    await until(
+      'the fixture to exit after its parent',
+      async () => (await ps('pid=', [fixture!])).length === 0,
+    );
+  } finally {
+    parent.kill('SIGKILL');
+    await exited;
+
+    for (const target of [fixture, command && -command])
+      try {
+        if (target) process.kill(target, 'SIGKILL');
+      } catch {
+        // already gone
+      }
+  }
+});
+
+test("a group that a process its command's shell left behind starts or moves to is a job that stops", async (t) => {
   const jobs = new JobWatch({ interval: 50 });
 
   const agent = spawn(
     process.execPath,
     [join(import.meta.dirname, '../../fixtures/orphan-group.mjs')],
-    { stdio: ['ignore', 'pipe', 'inherit'] },
+    { stdio: ['pipe', 'pipe', 'inherit'] },
   );
 
   const command = Number(String((await once(agent.stdout, 'data'))[0]).trim());
 
   try {
-    const list = await listed(jobs, (found) => found.length >= 3);
+    const list = await listed(t.signal, jobs, (found) => found.length >= 3);
     // the groups formed after the shell exited, so only the processes it left lead to them
     assert.ok(gone(command));
 
@@ -351,9 +403,9 @@ test("a later group given a tracked group's id is not a job", async () => {
 });
 
 test('a process given the pid of one that exited has another identity', () => {
-  const [exited, later] = parseProcesses([
-    '  501     1   501 Ss   Thu Oct 15 18:50:27 2026 sh',
-    '  501     1   501 Ss   Thu Oct 15 19:02:03 2026 sh',
+  const [exited, later] = jobRows([
+    tableRow({ pid: 501, started: 'Thu Oct 15 18:50:27 2026' }),
+    tableRow({ pid: 501, started: 'Thu Oct 15 19:02:03 2026' }),
   ]);
 
   assert.notEqual(later?.identity, exited?.identity);
@@ -371,7 +423,7 @@ test("a job listed while a read gives its id to the agent's next command can't s
 
   try {
     const listing = jobs.list();
-    // the listing has read and waits on ps for the details
+    // the listing has read and waits on the details
     await new Promise(setImmediate);
     rows = commandRows(group, `${group} b`);
 
@@ -392,13 +444,14 @@ test("a job listed while a read gives its id to the agent's next command can't s
 
 test('a job listed during a slower read keeps its generation', async () => {
   let reads = 0;
+  const slow = Promise.withResolvers<void>();
 
   const jobs = new JobWatch({
     interval: 60_000,
     processes: async () => {
       // the first read is slow and saw the table before the agent's next command started
       if (!reads++) {
-        await delay(100);
+        await slow.promise;
 
         return commandRows(5004242, '5004242 a');
       }
@@ -412,7 +465,11 @@ test('a job listed during a slower read keeps its generation', async () => {
   });
 
   try {
-    const overlapping = (await Promise.all([jobs.list(), jobs.list()])).flat();
+    const first = jobs.list();
+    await until('the slow read', () => reads === 1);
+    const second = jobs.list();
+    slow.resolve();
+    const overlapping = (await Promise.all([first, second])).flat();
     const later = await jobs.list();
 
     for (const job of overlapping)
@@ -425,7 +482,7 @@ test('a job listed during a slower read keeps its generation', async () => {
   }
 });
 
-test('a process that left its tracked group before ps describes it is not a job', async () => {
+test('a process that left its tracked group before its details are read is not a job', async () => {
   const jobs = new JobWatch({
     interval: 60_000,
     processes: async () => [
@@ -452,7 +509,7 @@ test('a process that left its tracked group before ps describes it is not a job'
   }
 });
 
-test('a time zone change keeps a job and its generation', async () => {
+test('a time zone change keeps a job and its generation', async (t) => {
   const jobs = new JobWatch({ interval: 60_000 });
 
   const agent = spawn(
@@ -470,7 +527,7 @@ test('a time zone change keeps a job and its generation', async () => {
 
   try {
     const before = (
-      await listed(jobs, (found) =>
+      await listed(t.signal, jobs, (found) =>
         found.some(
           ({ group, command }) => group === running && command === 'sleep 61.5',
         ),
@@ -557,12 +614,29 @@ test("a job sums parsed CPU and keeps its earliest start and oldest non-leader's
         identity: '5004244 a',
       },
     ],
-    describe: async () =>
-      parseDetails([
-        '  5004244  5004242   6.0 Thu Oct 15 18:50:29 2026     cc b.c',
-        '  5004242  5004242  30.5 Thu Oct 15 18:50:27 2026     make -j2',
-        '  5004243  5004242  40.5 Thu Oct 15 18:50:28 2026     cc a.c',
-      ]),
+    describe: async () => [
+      {
+        pid: 5004244,
+        pgid: 5004242,
+        cpu: 6,
+        startedAt: Date.UTC(2026, 9, 15, 18, 50, 29),
+        command: 'cc b.c',
+      },
+      {
+        pid: 5004242,
+        pgid: 5004242,
+        cpu: 30.5,
+        startedAt: Date.UTC(2026, 9, 15, 18, 50, 27),
+        command: 'make -j2',
+      },
+      {
+        pid: 5004243,
+        pgid: 5004242,
+        cpu: 40.5,
+        startedAt: Date.UTC(2026, 9, 15, 18, 50, 28),
+        command: 'cc a.c',
+      },
+    ],
   });
 
   try {
@@ -585,26 +659,8 @@ test("a job sums parsed CPU and keeps its earliest start and oldest non-leader's
   }
 });
 
-test('a start date parses whether or not ps pads its day', () => {
-  assert.deepEqual(
-    parseDetails([
-      '  501   501   0.0 Fri Oct  9 22:34:18 2026     sleep 60',
-      '  502   502   0.0 Thu Oct 15 18:50:27 2026     sleep 61',
-    ]).map(({ startedAt }) => startedAt),
-    [Date.UTC(2026, 9, 9, 22, 34, 18), Date.UTC(2026, 9, 15, 18, 50, 27)],
-  );
-});
-
-test('a command holding a line separator is described', () => {
-  assert.deepEqual(
-    parseDetails([
-      '  501   501   0.0 Thu Oct 15 18:50:27 2026     node -e a\u2028b',
-    ]).map(({ command }) => command),
-    ['node -e a\u2028b'],
-  );
-});
-
 test('a failed background read keeps the jobs it had', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   let rows: Row[] | undefined = commandRows(5004242, '5004242 a');
   let failures = 0;
 
@@ -623,8 +679,12 @@ test('a failed background read keeps the jobs it had', async () => {
   try {
     const before = await jobs.list();
     rows = undefined;
+
     // the timer reads again after a failed read
-    await until('a second failed read', () => failures > 1);
+    for (const tick of [1, 2]) {
+      await vi.advanceTimersByTimeAsync(20);
+      assert.equal(failures, tick);
+    }
 
     // the agent exited, leaving its command to launchd
     rows = [
@@ -642,11 +702,6 @@ test('a failed background read keeps the jobs it had', async () => {
   } finally {
     jobs.close();
   }
-});
-
-test('a failed ps listing of every process rejects rather than listing none', async () => {
-  // an unknown keyword exits 1, as a listed pid that is gone does
-  await assert.rejects(ps('bogus='), { code: 1 });
 });
 
 test('a job whose processes exit after a read lists as nothing and stops without an error', async () => {
@@ -670,7 +725,7 @@ test('a job whose processes exit after a read lists as nothing and stops without
     assert.equal(job?.group, group);
     sleep.kill('SIGKILL');
     await once(sleep, 'exit');
-    // ps describes none of the read's processes
+    // the details hold none of the read's processes
     assert.deepEqual(await jobs.list(), []);
     // the signal finds the group empty, and the read after it no longer shows the command
     stale = 1;
@@ -680,7 +735,7 @@ test('a job whose processes exit after a read lists as nothing and stops without
   }
 });
 
-test('a job whose processes exited is gone before they are reaped', async () => {
+test('a job whose processes exited is gone before they are reaped', async (t) => {
   const jobs = new JobWatch({ interval: 60_000 });
 
   // an agent that never reaps its command
@@ -697,10 +752,10 @@ test('a job whose processes exited is gone before they are reaped', async () => 
   const command = Number(String((await once(agent.stdout, 'data'))[0]).trim());
 
   try {
-    const [job] = await listed(jobs, (found) => found.length > 0);
+    const [job] = await listed(t.signal, jobs, (found) => found.length > 0);
     assert.equal(job?.group, command);
     process.kill(command, 'SIGKILL');
-    await listed(jobs, (found) => !found.length);
+    await listed(t.signal, jobs, (found) => !found.length);
     await jobs.stop(job!);
   } finally {
     agent.kill('SIGKILL');
@@ -791,7 +846,7 @@ test('stop reports SIGTERM then SIGKILL and rejects while reads still show the j
   }
 });
 
-test("a ! command's group handed to track is a job from the first read, though its shell has already exited, and stops", async () => {
+test("a ! command's group handed to track is a job from the first read, though its shell has already exited, and stops", async (t) => {
   const jobs = new JobWatch({ interval: 60_000 });
 
   try {
@@ -802,7 +857,10 @@ test("a ! command's group handed to track is a job from the first read, though i
       onSpawn: (pid) => jobs.track(pid),
     });
 
-    const list = await jobs.list();
+    // just after the shell exits, its `&` child can still be the forked zsh
+    const list = await listed(t.signal, jobs, (found) =>
+      found.some(({ command }) => command === 'sleep 60.271'),
+    );
 
     assert.deepEqual(
       list.map(({ command }) => command),
@@ -885,6 +943,68 @@ test('a group handed to track while a read runs is a job at the next read and af
   }
 });
 
+/** a `!` command's shell, which a read reaches only through a group handed to `track`. */
+const handedShell: Row = {
+  pid: 5100100,
+  ppid: process.pid,
+  pgid: 5100100,
+  name: 'sh',
+  leadsSession: true,
+  identity: '5100100 a',
+};
+
+test('a listing called during a read that began before a group was handed reads again and includes it', async () => {
+  const earlierTable = Promise.withResolvers<Row[]>();
+  const tables = [earlierTable.promise, Promise.resolve([handedShell])];
+
+  const jobs = new JobWatch({
+    interval: 60_000,
+    processes: () => tables.shift()!,
+    describe: leaders,
+  });
+
+  try {
+    const earlier = jobs.list();
+    jobs.track(handedShell.pgid);
+    const listing = jobs.list();
+    earlierTable.resolve([handedShell]);
+    assert.deepEqual(await earlier, []);
+
+    assert.deepEqual(
+      (await listing).map(({ group }) => group),
+      [handedShell.pgid],
+    );
+  } finally {
+    jobs.close();
+  }
+});
+
+test("a listing that waits out another caller's failed read lists from its own", async () => {
+  const failingTable = Promise.withResolvers<Row[]>();
+  const tables = [failingTable.promise, Promise.resolve([handedShell])];
+
+  const jobs = new JobWatch({
+    interval: 60_000,
+    processes: () => tables.shift()!,
+    describe: leaders,
+  });
+
+  try {
+    jobs.track(handedShell.pgid);
+    const earlier = jobs.list();
+    const listing = jobs.list();
+    failingTable.reject(new Error('earlier read failed'));
+    await assert.rejects(earlier, /earlier read failed/);
+
+    assert.deepEqual(
+      (await listing).map(({ group }) => group),
+      [handedShell.pgid],
+    );
+  } finally {
+    jobs.close();
+  }
+});
+
 test('a handed group stays a job while any process holds its id, and once a read finds it empty, a later group given its id is not', async () => {
   // each orphan is new to its read, so only the handed group reaches it
   const orphan = (pid: number) => orphanRow(pid, 5100000);
@@ -912,7 +1032,7 @@ test('a handed group stays a job while any process holds its id, and once a read
   }
 });
 
-test('a shell that reports its pid makes its group a job after it exits, and its report is consumed', async () => {
+test('a shell that reports its pid makes its group a job after it exits, and its report is consumed', async (t) => {
   const directory = await scratch('witch-jobs-');
   const jobs = new JobWatch({ directory, interval: 60_000 });
 
@@ -932,7 +1052,7 @@ test('a shell that reports its pid makes its group a job after it exits, and its
     await once(shell, 'exit');
 
     // just after the shell exits, its `&` child can still be the forked zsh, whose command line holds the perl's
-    const list = await listed(jobs, (found) =>
+    const list = await listed(t.signal, jobs, (found) =>
       found.some(
         ({ command }) =>
           command === '/usr/bin/perl -e sleep 60.31 witch-jobs-fixture',
@@ -1038,7 +1158,7 @@ test('a report from a pid that leads no group adds no job, though the group it s
   }
 });
 
-test("a report written while a read's ps runs is a job at the next read, and stays one after its shell exits", async () => {
+test('a report written while a read lists the table is a job at the next read, and stays one after its shell exits', async () => {
   const directory = await scratch('witch-jobs-');
 
   const tables: (() => Promise<Row[]>)[] = [
@@ -1334,10 +1454,27 @@ test("a launchd child carrying another instance's mark, or one extending this ma
 });
 
 test('process names do not alter start identities', () => {
-  const rows = parseProcesses([
-    '5100101 1 5100101 Ss Fri Oct  9 22:34:18 2026 tmux',
-    '5100102 1 5100102 S Tue Oct 20 22:34:18 2026 node',
-    '5100103 1 5100103 Z Tue Oct 20 22:34:18 2026 node',
+  const rows = jobRows([
+    tableRow({
+      pid: 5100101,
+      pgid: 5100101,
+      started: 'Fri Oct  9 22:34:18 2026',
+      name: 'tmux',
+      leadsSession: true,
+    }),
+    tableRow({
+      pid: 5100102,
+      pgid: 5100102,
+      started: 'Tue Oct 20 22:34:18 2026',
+      name: 'node',
+    }),
+    tableRow({
+      pid: 5100103,
+      pgid: 5100103,
+      started: 'Tue Oct 20 22:34:18 2026',
+      name: 'node',
+      zombie: true,
+    }),
   ]);
 
   assert.deepEqual(
@@ -1349,8 +1486,14 @@ test('process names do not alter start identities', () => {
   );
 
   assert.equal(
-    parseProcesses(['5100101 1 5100101 Ss Fri Oct  9 22:34:18 2026 node'])[0]!
-      .identity,
+    jobRows([
+      tableRow({
+        pid: 5100101,
+        pgid: 5100101,
+        started: 'Fri Oct  9 22:34:18 2026',
+        name: 'node',
+      }),
+    ])[0]!.identity,
     rows[0]!.identity,
   );
 });

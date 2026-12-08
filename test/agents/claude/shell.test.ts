@@ -637,8 +637,8 @@ test("a command that ends while Claude Code answers the familiar's report sends 
     await until('the report', () => seen.texts.includes('Reported.'));
     await allow(cwd, 'go');
     await until('the command ends', () => seen.ended(gated));
-    // time for a reply sent too early to reach the fixture
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    // Claude Code answers this request in stdin order, so it has read any reply sent before it
+    await session.contextUsage();
     await allow(cwd, 'allow-idle');
     assert.equal((await within(turn, 3000, 'turn')).status, 'completed');
     assert.deepEqual(await content(cwd), replyBlocks(gated, 'held\n'));
@@ -662,8 +662,8 @@ test('a command that ends while Claude Code runs again after idle sends its repl
     await until('the run', () => seen.texts.includes('Brewed.'));
     await allow(cwd, 'go');
     await until('the command ends', () => seen.ended(gated));
-    // time for a reply sent too early to reach the fixture
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    // Claude Code answers this request in stdin order, so it has read any reply sent before it
+    await session.contextUsage();
     await allow(cwd, 'allow-rest');
     assert.equal((await within(turn, 3000, 'turn')).status, 'completed');
     assert.deepEqual(await content(cwd), replyBlocks(gated, 'held\n'));

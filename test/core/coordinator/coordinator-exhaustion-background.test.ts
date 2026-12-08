@@ -16,7 +16,7 @@ import { passThrough } from '../../fixtures/git.js';
 import { png } from '../../fixtures/png.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { until, within } from '../../fixtures/within.js';
-import { notices } from '../../fixtures/coordinator.js';
+import { notices, quiescent } from '../../fixtures/coordinator.js';
 import {
   continuation,
   exhaustion,
@@ -191,7 +191,7 @@ test('an interrupt during a pending switch leaves a prompt the run held for the 
     await coordinator.interrupt();
     assert.equal(coordinator.snapshot.queueOwned, false);
     emit({ type: 'running', running: false });
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await until('the coordinator settles', () => quiescent(coordinator));
     assert.equal(claude.inputs.length, 1);
     assert.equal(codex.inputs.length, 0);
     assert.deepEqual(coordinator.snapshot.queue, ['Held by the run']);
@@ -214,7 +214,7 @@ test('an error reported while a switch is pending gives the held queue back', as
     coordinator.report(new Error('Reported during the switch'));
     assert.equal(coordinator.snapshot.queueOwned, false);
     emit({ type: 'running', running: false });
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await until('the coordinator settles', () => quiescent(coordinator));
     assert.equal(coordinator.snapshot.queueOwned, false);
     assert.equal(claude.inputs.length, 1);
     assert.equal(codex.inputs.length, 0);
@@ -364,7 +364,7 @@ test('a background switch with no destination reports a blocker and retains queu
     assert.equal(codex.inputs.length, 0);
     assert.deepEqual(coordinator.snapshot.queue, ['Retain this']);
     await until('switch settled', () => coordinator.snapshot.phase === 'idle');
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await until('the coordinator settles', () => quiescent(coordinator));
     // the composer takes the queue back only once delivery lets go of it
     assert.equal(coordinator.snapshot.queueOwned, false);
   } finally {

@@ -204,6 +204,8 @@ export interface BackgroundCommand {
   /** what the agent said it's for, or the command when it said nothing. */
   description: string;
   status: TaskStatus;
+  /** when the adapter first saw the native command, in epoch milliseconds, even when it began in the foreground or Codex lists it only after its turn. */
+  startedAt: number;
 }
 
 /** a run of lines from a unified diff, each starting with ' ', '+' or '-', numbered on each side from its start. */

@@ -12,7 +12,8 @@ import {
   serializedReadBudget,
   transactionBudget,
 } from '../../persistence/coordination.js';
-import type { Ledger, Verify } from '../../persistence/coordination.js';
+import { ownEntries } from '../../persistence/claim-ledger.js';
+import type { Verify } from '../../persistence/coordination.js';
 import { ControlHost } from '../../persistence/control.js';
 import type {
   ControlBinding,
@@ -25,6 +26,7 @@ import {
   checkTaskRelease,
   checkTaskTake,
   emptySnapshot,
+  type ClaimOwner,
   type CoordinationAction,
   type CoordinationSnapshot,
   type SelectionScope,
@@ -63,33 +65,10 @@ import { QueuedWrites } from './queued-writes.js';
 import { checkAnswering, type PeerRequest } from './peer-requests.js';
 import { Preview } from '../preview.js';
 import type { PeerAnswer } from './peer-answers.js';
-import type {
-  Conversation,
-  ConversationRecord,
-  ProcessIdentity,
-} from '../state.js';
+import type { Conversation, ProcessIdentity } from '../state.js';
 import { collectDemand, type Demand } from '../runtime/demand.js';
 import { PullRequestWork } from './pull-request-work.js';
-
-export interface Activation {
-  conversation: ConversationRecord;
-  project: string;
-  binding: ControlBinding;
-  openedAt: number;
-  accepting: boolean;
-  publishing: boolean;
-  release(): Promise<void>;
-  /** the repository's Git config, shared by its linked worktrees, unset outside a repository. a global `insteadOf` rewrite of the origin and a local origin's own config are not stamped. */
-  config?: string;
-  /** the config's stamp when the tick last queued a project read. */
-  configured?: string;
-  /** that read is queued or running. */
-  rescoping?: boolean;
-  /** the coordination signature when the tick last refreshed. */
-  observed?: string;
-  /** when the tick last refreshed, from `performance.now()`. */
-  rereadAt?: number;
-}
+import type { Activation, LedgerView, RequestState } from './activation.js';
 
 /** lock holders and process exits change no file, so the tick rereads them this often. */
 const rereadInterval = 60_000;
@@ -114,19 +93,6 @@ interface Failure {
   message: string;
   /** the operation ran out of its own deadline: it is retried, and isn't shown as coordination being down. */
   expired: boolean;
-}
-
-export interface LedgerView {
-  revision: number;
-  ledger: Ledger;
-}
-
-export interface RequestState {
-  deadline?: number;
-  /** a ledger call the control action made for itself resolved; housekeeping writes leave it unset. */
-  applied?: boolean;
-  ledger?: LedgerView;
-  discovery?: { revision: number; promise: Promise<Discovery> };
 }
 
 /** how long activation waits for other sessions' ledger writes, since a failure here fails the conversation's opening. */
@@ -187,6 +153,8 @@ export class SessionCoordination {
   private host!: ControlHost;
   private familiarHost!: ControlHost;
   private live?: () => AgentSession | undefined;
+  /** records an agent's `--review` request, or throws the reason it can't run. */
+  requestReview?: (files: string) => void;
   /** answers `--route` outside the serialized claim queue, so background claim work doesn't delay it. */
   router?: ReturnType<typeof router>;
   ownFamiliars?: Pick<Reviewers, 'report' | 'update'>;
@@ -218,6 +186,8 @@ export class SessionCoordination {
   private turn?: SelectionScope;
   private cancellations = new Map<string, SelectionScope>();
   private claimReleases = new Set<string>();
+  /** suggestions left in an earlier project, by claim id; the rest of the conversation's claims stay. */
+  private suggestionReleases = new Map<string, ClaimOwner>();
   private maintaining?: Promise<void>;
   private ending = false;
   private closed = false;
@@ -759,6 +729,19 @@ export class SessionCoordination {
         this.claimReleases.delete(conversation);
       }
 
+      for (const [id, owner] of this.suggestionReleases) {
+        await this.change(state, (verify) =>
+          this.registry.releaseSuggestion(
+            owner,
+            id,
+            state?.deadline ?? Date.now() + transactionBudget,
+            verify,
+          ),
+        );
+
+        this.suggestionReleases.delete(id);
+      }
+
       this.failures.delete('selection');
     } catch (error) {
       this.fail('selection', error);
@@ -768,7 +751,12 @@ export class SessionCoordination {
   }
 
   private maintain(): Promise<void> {
-    if (this.closed || (!this.cancellations.size && !this.claimReleases.size))
+    if (
+      this.closed ||
+      (!this.cancellations.size &&
+        !this.claimReleases.size &&
+        !this.suggestionReleases.size)
+    )
       return Promise.resolve();
 
     this.maintaining ??= this.serialize(() => this.finishCleanup())
@@ -800,15 +788,13 @@ export class SessionCoordination {
 
     await this.finishCleanup(state);
 
-    const claim = (await this.readLedger(state)).ledger.claims.find(
-      (claim) =>
-        claim.owner.conversation === active.conversation.id &&
-        claim.suggestion &&
-        claim.owner.project !== active.project,
+    const { suggestion } = ownEntries(
+      (await this.readLedger(state)).ledger.claims,
+      active.conversation.id,
     );
 
-    if (claim) {
-      this.claimReleases.add(claim.owner.conversation);
+    if (suggestion && suggestion.owner.project !== active.project) {
+      this.suggestionReleases.set(suggestion.id, suggestion.owner);
       await this.finishCleanup(state);
     }
   }
@@ -864,18 +850,20 @@ export class SessionCoordination {
     await this.serialize(async () => {
       const state: RequestState = {};
 
-      const claim = (await this.readLedger(state)).ledger.claims.find(
-        (entry) => entry.owner.conversation === active.conversation.id,
+      // the active claim goes first, so its refusal leaves the suggestion too
+      const owned = ownEntries(
+        (await this.readLedger(state)).ledger.claims,
+        active.conversation.id,
       );
 
-      if (!claim) return;
-
-      await this.dispatchUser(
-        active,
-        { kind: 'release', claim: claim.id },
-        10_000,
-        state,
-      );
+      for (const claim of [owned.active, owned.suggestion])
+        if (claim)
+          await this.dispatchUser(
+            active,
+            { kind: 'release', claim: claim.id },
+            10_000,
+            state,
+          );
     });
   }
 
@@ -1171,6 +1159,18 @@ export class SessionCoordination {
         preview: this.preview.snapshot?.status,
         closed,
       });
+    }
+
+    if (action.kind === 'review') {
+      this.admit(request);
+      checkAnswering(this.state?.answering, action);
+
+      if (!this.requestReview)
+        throw new Error('This Witch cannot run reviews.');
+
+      this.requestReview(action.files);
+
+      return Promise.resolve({ kind: 'review', admitted: true });
     }
 
     if (request.action.kind === 'route') {

@@ -15,11 +15,15 @@ import { until } from './within.js';
 import { quote } from '../../src/shell.js';
 
 const [mode, parent, value] = process.argv.slice(2) as [string, string, string];
-const deadline = setTimeout(() => process.exit(1), 30_000);
 
 try {
   if (mode === 'worker' || mode === 'descendant') {
-    while (!existsSync(join(parent, `release-${mode}`))) await delay(20);
+    while (!existsSync(join(parent, `release-${mode}`))) {
+      // a test cut off before its release leaves this detached child behind, so it ends once the test file's scratch is removed
+      if (!existsSync(parent)) process.exit(1);
+
+      await delay(20);
+    }
 
     if (mode === 'worker') {
       const child = spawn(
@@ -104,8 +108,10 @@ try {
         worker = Number(result.output);
         await writeFile(join(parent, 'worker.pid'), String(worker));
 
-        await until('original worker listing', async () =>
-          (await jobs.list()).some((job) => job.group === group),
+        await until(
+          'original worker listing',
+          async () => (await jobs.list()).some((job) => job.group === group),
+          Infinity,
         );
       }
 
@@ -240,6 +246,5 @@ try {
       );
   }
 } finally {
-  clearTimeout(deadline);
   process.stdin.pause();
 }

@@ -13,13 +13,12 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'vitest';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
-import { until, within } from '../fixtures/within.js';
+import { eventually, unlessAborted, within } from '../fixtures/within.js';
 import { StateStore } from '../../src/persistence/store.js';
 import { Screen } from '../../src/ui/terminal/screen.js';
 import { turnFrame } from '../fixtures/codex-adapter.js';
@@ -35,7 +34,10 @@ interface DesktopEvent {
   requested?: string;
 }
 
-test('the CLI opens the pressed link or image, copies selected text and runs queued prompts after desktop failures', async () => {
+test('the CLI opens the pressed link or image, copies selected text and runs queued prompts after desktop failures', async ({
+  signal,
+  annotate,
+}) => {
   const repository = fileURLToPath(new URL('../../', import.meta.url));
   const root = await scratch('witch-cli-desktop-');
   const cli = await compiledCli();
@@ -170,33 +172,33 @@ test('the CLI opens the pressed link or image, copies selected text and runs que
     } else messages.push(message);
   });
 
-  const wait = (name: string, check: () => unknown, attempts?: number) => {
+  const wait = (name: string, check: () => unknown) => {
     const started = performance.now();
 
-    return until(
-      name,
-      async () => {
-        assert.equal(
-          child.exitCode,
-          null,
-          `${name}: exited ${child.exitCode}; ${stderr}`,
-        );
+    return eventually(signal, name, async () => {
+      assert.equal(
+        child.exitCode,
+        null,
+        `${name}: exited ${child.exitCode}; ${stderr}`,
+      );
 
-        return Boolean(await check());
-      },
-      attempts,
-    ).catch((error: unknown) => {
-      throw new Error(
-        `${name}: ${stripAnsi(output)}\n${stderr}\n${JSON.stringify({
+      return Boolean(await check());
+    }).catch((error: unknown) => {
+      const report = `${name}: ${stripAnsi(output)}\n${stderr}\n${JSON.stringify(
+        {
           pid: child.pid,
           exitCode: child.exitCode,
           signalCode: child.signalCode,
           sinceSpawn: performance.now() - spawned,
           waiting: performance.now() - started,
           diagnostics,
-        })}`,
-        { cause: error },
-      );
+        },
+      )}`;
+
+      // the timeout's failure reports only itself, so a wait cut off by it goes on the test as an annotation
+      if (signal.aborted) void annotate(report);
+
+      throw new Error(report, { cause: error });
     });
   };
 
@@ -272,12 +274,17 @@ test('the CLI opens the pressed link or image, copies selected text and runs que
       () =>
         output.includes('IDLE') &&
         screen.linkAt(1, 4)?.startsWith('https://example.com/'),
-      500,
     );
 
     const first = screen.linkAt(1, 4)!;
+    const start = output.length;
     write(mouse('press', 1, 4));
-    await delay(50);
+
+    // the pointer handler writes the hand and records the pressed link in one call
+    await wait('the pressed link', () =>
+      output.slice(start).includes('\u001b]22;pointer\u0007'),
+    );
+
     write('\u001b[5~');
 
     await wait(
@@ -498,8 +505,8 @@ test('the CLI opens the pressed link or image, copies selected text and runs que
 
     // an idle Ctrl+C asks for a second press before exiting
     write('\u0003\u0003');
-    const [code, signal] = await within(closed, 5000, 'CLI exit');
-    assert.equal(code, 0, `${stderr} ${signal}`);
+    const [code, exitSignal] = await unlessAborted(closed, signal);
+    assert.equal(code, 0, `${stderr} ${exitSignal}`);
     assert.equal(existsSync(fileURLToPath(saved)), false);
   } finally {
     await writeFile(join(project, 'release'), 'yes');

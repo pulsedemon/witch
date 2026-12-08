@@ -5,7 +5,7 @@ import type {
   Ledger,
   Verify,
 } from '../../persistence/coordination.js';
-import type { Activation } from './coordination.js';
+import type { Activation } from './activation.js';
 import { taskActivity, taskReference } from './coordination-state.js';
 import type {
   ClaimInput,
@@ -105,11 +105,16 @@ export class TransferResponder {
   constructor(private readonly host: ResponderHost) {}
 
   answer(active: Activation, ledger: Ledger): void {
-    const claim = ledger.claims.find(
+    const requested = ledger.claims.filter(
       (claim) =>
         claim.owner.conversation === active.conversation.id &&
         (claim.transfer || claim.automaticTransfer),
     );
+
+    const claim =
+      requested.find(
+        (claim) => !(claim.transfer ?? claim.automaticTransfer)?.refusal,
+      ) ?? requested[0];
 
     if (!claim) {
       // a request that went away takes its failure with it

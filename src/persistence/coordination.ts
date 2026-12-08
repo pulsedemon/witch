@@ -6,7 +6,6 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import {
-  claimInputSchema,
   sessionPresenceSchema,
   selectionTicketSchema,
   selectionStates,
@@ -48,6 +47,16 @@ import type { PullRequest } from '../core/repository/pull-requests.js';
 import { identifyProcesses, sameProcess } from './process.js';
 import { lockedFiles, openLocked, tryOpenLocked } from './lock.js';
 import { readJson, writeJson } from './json.js';
+import {
+  add,
+  ClaimConflict,
+  claimInput,
+  overlaps,
+  ownEntries,
+  refuseConflict,
+  reserve,
+  sameOwner,
+} from './claim-ledger.js';
 import type { StateStore } from './store.js';
 
 const ledgerSchema = z.discriminatedUnion('version', [
@@ -101,86 +110,12 @@ const pauses: StoredList<Pause> = {
   schema: z.array(pauseSchema),
 };
 
-function sameOwner(left: ClaimOwner, right: ClaimOwner): boolean {
-  return (
-    left.conversation === right.conversation && left.project === right.project
-  );
-}
-
 function sameScope(left: SelectionScope, right: SelectionScope): boolean {
   return (
     sameOwner(left.owner, right.owner) &&
     left.activation === right.activation &&
     left.turn === right.turn
   );
-}
-
-function claimInput(owner: ClaimOwner, input: ClaimInput) {
-  const { reference, aliases = [], summary } = claimInputSchema.parse(input);
-
-  return {
-    references: [
-      ...new Set(
-        [reference, ...aliases].map((value) =>
-          taskReference(value, owner.project),
-        ),
-      ),
-    ],
-    summary,
-  };
-}
-
-function reserve(
-  ledger: Ledger,
-  owner: ClaimOwner,
-  input: ReturnType<typeof claimInput>,
-  process: ProcessIdentity,
-): TaskClaim {
-  const conflict = ledger.claims.find(
-    (claim) =>
-      claim.owner.conversation !== owner.conversation &&
-      claim.references.some((value) => input.references.includes(value)),
-  );
-
-  if (conflict) throw new ClaimConflict(conflict);
-
-  const existing = ledger.claims.find(
-    (claim) => claim.owner.conversation === owner.conversation,
-  );
-
-  if (existing) {
-    if (
-      sameOwner(existing.owner, owner) &&
-      input.references.some((value) => existing.references.includes(value))
-    ) {
-      existing.references = [
-        ...new Set([...existing.references, ...input.references]),
-      ];
-
-      existing.summary = input.summary;
-      existing.process = process;
-      delete existing.suggestion;
-
-      return existing;
-    }
-
-    if (!existing.suggestion)
-      throw new Error('Release the current task before claiming another.');
-
-    ledger.claims.splice(ledger.claims.indexOf(existing), 1);
-  }
-
-  const claim: TaskClaim = {
-    id: randomUUID(),
-    owner,
-    ...input,
-    createdAt: Date.now(),
-    process,
-  };
-
-  ledger.claims.push(claim);
-
-  return claim;
 }
 
 function selection(
@@ -196,14 +131,6 @@ function selection(
     throw new Error('This selection is no longer current.');
 
   return state;
-}
-
-export class ClaimConflict extends Error {
-  constructor(readonly claim: TaskClaim) {
-    super(
-      `Task already reserved by ${claim.owner.conversation}: ${claim.summary}`,
-    );
-  }
 }
 
 function parties(
@@ -837,11 +764,9 @@ export class CoordinationStore {
     verify: Verify,
   ): Promise<void> {
     await this.mutate(deadline, verify, (ledger) => {
-      const claim = ledger.claims.find((claim) =>
-        sameOwner(claim.owner, owner),
-      );
-
-      if (claim && !claim.process) claim.process = process;
+      for (const claim of ledger.claims)
+        if (sameOwner(claim.owner, owner) && !claim.process)
+          claim.process = process;
     });
   }
 
@@ -852,6 +777,7 @@ export class CoordinationStore {
     deadline: number,
     verify: Verify,
     prepare?: (claim: TaskClaim) => Promise<void>,
+    replace = false,
   ): Promise<TaskClaim> {
     const normalized = claimInput(owner, input);
 
@@ -859,11 +785,16 @@ export class CoordinationStore {
       deadline,
       verify,
       (ledger) => {
-        const claim = reserve(ledger, owner, normalized, process);
+        // a queued conversation holds no suggestion, so only `replace` ends its place beside an active claim
+        const keeping =
+          !!ownEntries(ledger.claims, owner.conversation).active && !replace;
 
-        ledger.selections = ledger.selections.filter(
-          (ticket) => ticket.owner.conversation !== owner.conversation,
-        );
+        const claim = reserve(ledger, owner, normalized, process, replace);
+
+        if (!keeping)
+          ledger.selections = ledger.selections.filter(
+            (ticket) => ticket.owner.conversation !== owner.conversation,
+          );
 
         return claim;
       },
@@ -915,6 +846,25 @@ export class CoordinationStore {
         if (claim) await prepare?.(claim);
       },
     );
+  }
+
+  /** drops `id` only while it is still `owner`'s suggestion, so a promoted or taken entry is left alone. */
+  async releaseSuggestion(
+    owner: ClaimOwner,
+    id: string,
+    deadline: number,
+    verify: Verify,
+  ): Promise<void> {
+    await this.mutate(deadline, verify, (ledger) => {
+      ledger.claims = ledger.claims.filter(
+        (claim) =>
+          !(
+            claim.id === id &&
+            claim.suggestion &&
+            sameOwner(claim.owner, owner)
+          ),
+      );
+    });
   }
 
   async releaseReferences(
@@ -1151,14 +1101,13 @@ export class CoordinationStore {
 
       if (existing) return selection(ledger, scope, existing.id);
 
-      const claim = ledger.claims.find(
-        (claim) => claim.owner.conversation === scope.owner.conversation,
+      const { suggestion } = ownEntries(
+        ledger.claims,
+        scope.owner.conversation,
       );
 
-      if (claim && !claim.suggestion)
-        throw new Error('Release the current task before choosing another.');
-
-      if (claim) ledger.claims.splice(ledger.claims.indexOf(claim), 1);
+      if (suggestion)
+        ledger.claims.splice(ledger.claims.indexOf(suggestion), 1);
 
       const ticket = { ...scope, id: randomUUID() };
       ledger.selections.push(ticket);
@@ -1214,7 +1163,13 @@ export class CoordinationStore {
       if (selection(ledger, scope, id).position !== 1)
         throw new Error('Wait for first position before recommending a task.');
 
-      const claim = reserve(ledger, scope.owner, normalized, process);
+      refuseConflict(ledger, scope.owner, normalized);
+      const { active } = ownEntries(ledger.claims, scope.owner.conversation);
+
+      if (active && overlaps(active, scope.owner, normalized))
+        throw new Error('This conversation already holds this task.');
+
+      const claim = add(ledger, scope.owner, normalized, process);
       claim.suggestion = { selection: id };
 
       ledger.selections = ledger.selections.filter(

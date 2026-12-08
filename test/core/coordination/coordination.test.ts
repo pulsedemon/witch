@@ -4,7 +4,6 @@ import { promises as files } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
 import type { AgentSession, TaskStatus } from '../../../src/agents/types.js';
 import { parseStatus } from '../../../src/core/repository/repository.js';
 import { presenceStatus } from '../../../src/core/coordination/coordination-state.js';
@@ -12,6 +11,7 @@ import { CoordinationStore } from '../../../src/persistence/coordination.js';
 import { callControl } from '../../../src/persistence/control.js';
 import {
   fixedProjectScopes,
+  presenceWritten,
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
 import { watching } from '../../fixtures/control-host.js';
@@ -112,8 +112,12 @@ test('idle discovery without peers probes only conversation ownership', async (t
   });
 
   const a = await start('A');
-  const { ps, perl } = await countProbes(() => a.coordination.context());
-  assert.deepEqual({ ps, perl }, { ps: 0, perl: 1 });
+
+  const { ps, kernel, perl } = await countProbes(() =>
+    a.coordination.context(),
+  );
+
+  assert.deepEqual({ ps, kernel, perl }, { ps: 0, kernel: 0, perl: 1 });
 });
 
 test('clones expose current task metadata without themselves or another project, and token-only updates do not write presence', async (t) => {
@@ -148,14 +152,14 @@ test('clones expose current task metadata without themselves or another project,
     [join(root, 'B')],
   );
 
-  await delay(150);
+  await presenceWritten(a.coordination);
   const before = await registry.presences();
 
   a.a.sessions
     .at(-1)!
     .options.onEvent({ type: 'usage', usage: { context: 42 } });
 
-  await delay(150);
+  await presenceWritten(a.coordination);
   assert.deepEqual(await registry.presences(), before);
   const peerText = JSON.stringify(before);
   assert.ok(!peerText.includes('Changed summary'));
@@ -386,7 +390,7 @@ for (const failures of [1, 2]) {
         .options.onEvent({ type: 'usage', usage: { context: 42 } });
 
       await vi.advanceTimersByTimeAsync(2000);
-      await delay(150);
+      await presenceWritten(a.coordination);
       assert.equal(attempts, failures + 1);
       assert.deepEqual(await registry.presences(), before);
     } finally {
@@ -815,7 +819,12 @@ test('waiting and idle background work stay visible and retain ownership through
 
   emit({
     type: 'command',
-    command: { id: 'brew', description: 'Work', status: 'running' },
+    command: {
+      id: 'brew',
+      description: 'Work',
+      status: 'running',
+      startedAt: 0,
+    },
   });
 
   await until(
@@ -829,7 +838,12 @@ test('waiting and idle background work stay visible and retain ownership through
 
   emit({
     type: 'command',
-    command: { id: 'brew', description: 'Work', status: 'completed' },
+    command: {
+      id: 'brew',
+      description: 'Work',
+      status: 'completed',
+      startedAt: 0,
+    },
   });
 
   emit({
@@ -891,7 +905,7 @@ test('task counts, pentacle and release follow running work', async (t) => {
   const brew = (id: string, status: TaskStatus) =>
     emit({
       type: 'command',
-      command: { id, description: id, status },
+      command: { id, description: id, status, startedAt: 0 },
     });
 
   familiar('first', 'running');

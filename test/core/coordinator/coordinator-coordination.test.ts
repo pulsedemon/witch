@@ -914,7 +914,12 @@ test('native closure preserves finished work and ends running activity once', as
 
   native.options.onEvent({
     type: 'command',
-    command: { id: 'brew', description: 'Fixture brew', status: 'running' },
+    command: {
+      id: 'brew',
+      description: 'Fixture brew',
+      status: 'running',
+      startedAt: 0,
+    },
   });
 
   await native.session.close();

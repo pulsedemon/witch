@@ -8,13 +8,10 @@ import { test } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
-import { eventually, exists, within } from '../fixtures/within.js';
 import { Preview } from '../../src/core/preview.js';
 import { ControlHost } from '../../src/persistence/control.js';
-import {
-  ClaimConflict,
-  CoordinationStore,
-} from '../../src/persistence/coordination.js';
+import { CoordinationStore } from '../../src/persistence/coordination.js';
+import { ClaimConflict } from '../../src/persistence/claim-ledger.js';
 import { StateStore } from '../../src/persistence/store.js';
 import { identifyProcess } from '../../src/persistence/process.js';
 import { controlPrefix } from '../../src/cli/cli-control.js';
@@ -450,82 +447,6 @@ test('the bound launch command sends its task in a v2 request and prints the run
   }
 });
 
-test('startup advertises the workspace launch only when opted in', async (t) => {
-  const root = await scratch('witch-cli-launch-setting-');
-  const codex = join(root, 'codex');
-  const fixture = join(repository, 'test/fixtures/codex.mjs');
-
-  await writeFile(
-    codex,
-    `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fixture)} brews "$@"\n`,
-    { mode: 0o700 },
-  );
-
-  const cli = await compiledCli();
-
-  for (const enabled of [false, true]) {
-    const project = join(root, enabled ? 'enabled' : 'unset');
-    await mkdir(project);
-
-    const child = spawn(
-      process.execPath,
-      [
-        '--import',
-        join(repository, 'test/fixtures/cli-terminal.mjs'),
-        cli,
-        '--state-dir',
-        join(project, 'state'),
-        'hold',
-      ],
-      {
-        cwd: project,
-        env: {
-          PATH: process.env.PATH,
-          HOME: root,
-          TMPDIR: root,
-          TERM: 'xterm-256color',
-          WITCH_CODEX_EXECUTABLE: codex,
-          WITCH_CLAUDE_EXECUTABLE: '',
-          WITCH_EXPERIMENTAL_FAMILIAR_LAUNCH: enabled ? '1' : undefined,
-        },
-        stdio: 'pipe',
-      },
-    );
-
-    const closed = once(child, 'close');
-    child.stdout.resume();
-    let stderr = '';
-
-    child.stderr.setEncoding('utf8').on('data', (text) => {
-      stderr += text;
-    });
-
-    t.onTestFinished(async () => {
-      if (child.exitCode === null && child.signalCode === null)
-        child.kill('SIGKILL');
-
-      await closed;
-    });
-
-    const context = join(project, 'context.json');
-
-    await eventually(t.signal, 'initial turn', () => {
-      assert.equal(child.exitCode, null, stderr);
-
-      return exists(join(project, 'prompt.json'));
-    });
-
-    assert.equal(
-      (await readFile(context, 'utf8')).includes('--launch-familiar'),
-      enabled,
-    );
-
-    child.kill('SIGTERM');
-    const [code] = await within(closed, 15_000, 'CLI shutdown');
-    assert.equal(code, 0, stderr);
-  }
-});
-
 test('claim warnings survive the control transport in JSON and plain output without failing local ownership', async () => {
   const root = await scratch('witch-cli-assignment-');
 
@@ -799,6 +720,48 @@ test('preview CLI reads a quoted file locally and sends validated frame data thr
     const closed = await run(`${prefix} --preview-close ${id} --json`);
     assert.equal(JSON.parse(closed.stdout).closed, true);
     assert.equal(owner.snapshot, undefined);
+  } finally {
+    await host.close();
+  }
+});
+
+test('--review sends its file argument through the bound mailbox and prints the admission', async () => {
+  const directory = await scratch('witch-review-cli-');
+
+  const binding = {
+    directory: join(directory, 'control'),
+    conversation: 'review',
+    activation: randomUUID(),
+  };
+
+  const seen: unknown[] = [];
+
+  const host = await ControlHost.open(
+    binding.directory,
+    async (request) => {
+      seen.push(request.action);
+
+      return { kind: 'review', admitted: true };
+    },
+    (error) => {
+      throw error;
+    },
+  );
+
+  const prefix = controlPrefix(binding, await compiledCli());
+
+  try {
+    const json = await run(`${prefix} --review ${quote('a b.md c.md')} --json`);
+    assert.equal(json.code, 0, json.stderr);
+    assert.equal(JSON.parse(json.stdout).admitted, true);
+    const text = await run(`${prefix} --review c.md`);
+    assert.equal(text.code, 0, text.stderr);
+    assert.match(text.stdout, /Review admitted/);
+
+    assert.deepEqual(seen, [
+      { kind: 'review', files: 'a b.md c.md' },
+      { kind: 'review', files: 'c.md' },
+    ]);
   } finally {
     await host.close();
   }

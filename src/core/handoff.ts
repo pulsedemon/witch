@@ -6,8 +6,11 @@ import type { SwitchHost } from './runtime-switch.js';
 import { contextStart } from './state.js';
 import type { ConversationRecord, DisplayItem } from './state.js';
 
-/** keeps a long transcript within the destination's context. */
-const transcriptLimit = 60_000;
+/**
+ * a quarter of the room a 200k-window Claude model, the smallest destination, leaves under compaction at 80% after a
+ * Witch first turn (38,455 tokens), at 3.5 characters per token for source code; Codex's windows and ratio are larger.
+ */
+export const transcriptLimit = 100_000;
 
 type HandoffHost = Pick<
   SwitchHost,

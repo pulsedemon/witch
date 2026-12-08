@@ -195,6 +195,31 @@ export const pullRequest = (tip: string): PullRequest => ({
 
 export const idle = async () => false;
 
+export async function mergedOrigin(
+  root: string,
+  project: string,
+  worktree = false,
+) {
+  const origin = join(root, 'origin.git');
+  const install = worktree ? join(root, 'launcher') : project;
+  await git(root, 'init', '--bare', origin);
+  await git(root, 'clone', origin, install);
+  await git(install, 'commit', '--allow-empty', '-m', 'base');
+  await git(install, 'push', '-u', 'origin', 'main');
+  const base = await git(install, 'rev-parse', 'HEAD');
+
+  if (worktree) await git(install, 'worktree', 'add', '-b', 'feat/x', project);
+  else await git(project, 'switch', '-c', 'feat/x');
+
+  await git(project, 'commit', '--allow-empty', '-m', 'feature');
+  const tip = await git(project, 'rev-parse', 'HEAD');
+  await git(project, 'push', 'origin', 'feat/x:main');
+  await git(project, 'config', 'branch.feat/x.remote', 'origin');
+  await git(project, 'config', 'branch.feat/x.merge', 'refs/heads/feat/x');
+
+  return { origin, install, base, tip };
+}
+
 // `git branch` would also list a detached HEAD
 export const branches = async (checkout: string) =>
   (

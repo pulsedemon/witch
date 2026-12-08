@@ -6,37 +6,53 @@ import {
   copyFile,
   mkdir,
   readFile,
-  rm,
   symlink,
   writeFile,
 } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { test } from 'vitest';
 import stripAnsi from 'strip-ansi';
 import { openLocked } from '../../src/persistence/lock.js';
 import { scratch } from '../fixtures/scratch.js';
-import { eventually, until, within } from '../fixtures/within.js';
+import { eventually } from '../fixtures/within.js';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const suiteFiles = ['test/first.test.ts', 'test/second.test.ts'];
+const firstFile = suiteFiles.slice(0, 1);
+const vitestCli = join(repository, 'node_modules/vitest/vitest.mjs');
+// a failing pnpm command lists the whole process table (`ps -A`), which macOS can block for minutes under load,
+// and pnpm's startup is a third of a nested run, so only the passing case that covers `pnpm test` goes through it
+const vitest = (...args: string[]) => [process.execPath, vitestCli, ...args];
+
+/** the `test` script's arguments on Vitest's CLI, for cases that stand for the test command. */
+async function testScript() {
+  const { scripts } = JSON.parse(
+    await readFile(join(repository, 'package.json'), 'utf8'),
+  ) as { scripts: { test: string } };
+
+  const [command, ...args] = scripts.test.split(' ');
+  assert.equal(command, 'vitest', scripts.test);
+
+  return vitest(...args);
+}
 
 function suite(label: string, failure = '') {
   return `import assert from 'node:assert/strict';
 import { appendFileSync } from 'node:fs';
-import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'vitest';
 test(${JSON.stringify(label)}, async () => {
   appendFileSync(process.env.MARKERS, ${JSON.stringify(`${label}:start\n`)});
-  await delay(20);
   ${failure ? `assert.fail(${JSON.stringify(failure)});` : ''}
   appendFileSync(process.env.MARKERS, ${JSON.stringify(`${label}:end\n`)});
 });
 `;
 }
 
-async function fixture(sharedTmp?: string) {
+async function fixture(
+  files: readonly string[] = suiteFiles,
+  sharedTmp?: string,
+) {
   const root = await scratch('witch-test-runner-');
 
   for (const file of [
@@ -60,16 +76,19 @@ async function fixture(sharedTmp?: string) {
   const tmp = sharedTmp ?? join(root, 'tmp');
   await mkdir(tmp, { recursive: true });
 
-  for (const file of suiteFiles) await writeFile(join(root, file), suite(file));
+  for (const file of files) await writeFile(join(root, file), suite(file));
 
   const markers = join(root, 'markers');
   await writeFile(markers, '');
   const gate = join(root, 'suite-gate.lock');
 
-  async function start(args: string[], env: NodeJS.ProcessEnv = {}) {
+  async function start(
+    [command, ...args]: string[],
+    env: NodeJS.ProcessEnv = {},
+  ) {
     await writeFile(markers, '');
 
-    const child = spawn('pnpm', args, {
+    const child = spawn(command!, args, {
       cwd: root,
       env: {
         ...process.env,
@@ -116,18 +135,22 @@ async function fixture(sharedTmp?: string) {
     markers,
     gate,
     start,
-    async run() {
-      const running = await start(['test']);
+    /** a timeout logs the nested output and stops the run, since Vitest fails the test without unwinding it. */
+    async run(signal: AbortSignal, command = vitest('run')) {
+      const running = await start(command);
+
+      const abort = () => {
+        process.stderr.write(running.output());
+        void running.stop();
+      };
+
+      signal.addEventListener('abort', abort, { once: true });
 
       try {
-        const [code, signal] = await within(
-          running.closed,
-          60_000,
-          'test command',
-        );
-
+        const [code, killed] = await running.closed;
+        signal.throwIfAborted();
         const output = running.output();
-        assert.equal(signal, null, output);
+        assert.equal(killed, null, output);
 
         return {
           code,
@@ -137,13 +160,16 @@ async function fixture(sharedTmp?: string) {
             .filter(Boolean),
         };
       } finally {
+        signal.removeEventListener('abort', abort);
         await running.stop();
       }
     },
   };
 }
 
-test('the test command executes each file once and discovers newly added nested files', async () => {
+test('the test command executes each file once and discovers newly added nested files', async ({
+  signal,
+}) => {
   const f = await fixture();
 
   for (const added of [false, true]) {
@@ -153,7 +179,7 @@ test('the test command executes each file once and discovers newly added nested 
       await writeFile(join(nested, 'added.test.ts'), suite('added'));
     }
 
-    const result = await f.run();
+    const result = await f.run(signal, ['pnpm', 'test']);
     assert.equal(result.code, 0, result.output);
     const labels = added ? [...suiteFiles, 'added'] : suiteFiles;
 
@@ -164,7 +190,9 @@ test('the test command executes each file once and discovers newly added nested 
   }
 });
 
-test('an assertion fails the test command without hiding its diagnostic', async () => {
+test('an assertion fails the test command without hiding its diagnostic', async ({
+  signal,
+}) => {
   const f = await fixture();
 
   await writeFile(
@@ -172,25 +200,22 @@ test('an assertion fails the test command without hiding its diagnostic', async 
     suite('failing', 'assertion sentinel'),
   );
 
-  const result = await f.run();
+  const result = await f.run(signal, await testScript());
   assert.equal(result.code, 1, result.output);
   assert.ok(result.output.includes('assertion sentinel'), result.output);
   assert.equal(result.markers.includes('failing:start'), true);
   assert.equal(result.markers.includes('failing:end'), false);
 });
 
-test('an empty discovered suite fails the test command', async () => {
-  const f = await fixture();
-
-  for (const file of suiteFiles) await rm(join(f.root, file));
-
-  const result = await f.run();
+test('an empty discovered suite fails the test command', async ({ signal }) => {
+  const f = await fixture([]);
+  const result = await f.run(signal, await testScript());
   assert.equal(result.code, 1, result.output);
   assert.ok(result.output.includes('No test files found'), result.output);
   assert.deepEqual(result.markers, []);
 });
 
-test('suite discovery excludes child fixtures', async () => {
+test('suite discovery excludes child fixtures', async ({ signal }) => {
   const f = await fixture();
 
   await writeFile(
@@ -198,7 +223,7 @@ test('suite discovery excludes child fixtures', async () => {
     suite('child', 'child fixture was collected'),
   );
 
-  const result = await f.run();
+  const result = await f.run(signal);
   assert.equal(result.code, 0, result.output);
 
   assert.deepEqual(
@@ -208,8 +233,10 @@ test('suite discovery excludes child fixtures', async () => {
 });
 
 for (const failure of [false, true])
-  test(`Vitest removes a ${failure ? 'failing' : 'passing'} file's scratch after its last case`, async () => {
-    const f = await fixture();
+  test(`Vitest removes a ${failure ? 'failing' : 'passing'} file's scratch after its last case`, async ({
+    signal,
+  }) => {
+    const f = await fixture(firstFile);
 
     await writeFile(
       join(f.root, suiteFiles[0]!),
@@ -232,7 +259,7 @@ test('later case retains earlier scratch', async () => {
 `,
     );
 
-    const result = await f.run();
+    const result = await f.run(signal);
     assert.equal(result.code, failure ? 1 : 0, result.output);
 
     if (failure) assert.ok(result.output.includes('scratch failure sentinel'));
@@ -247,10 +274,13 @@ test('later case retains earlier scratch', async () => {
     assert.equal(existsSync(dirname(paths[0]!)), false);
   });
 
-test('a later Vitest run recovers killed-worker scratch while another live run retains its files', async () => {
-  const killed = await fixture();
-  const live = await fixture(killed.tmp);
-  const recovery = await fixture(killed.tmp);
+test('a later Vitest run recovers killed-worker scratch while another live run retains its files', async ({
+  signal,
+}) => {
+  // a sibling suite's setup would sweep the killed worker's scratch before the run checks it
+  const killed = await fixture(firstFile);
+  const live = await fixture(firstFile, killed.tmp);
+  const recovery = await fixture(firstFile, killed.tmp);
 
   const held = `import { appendFileSync, existsSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -263,15 +293,13 @@ test('holds scratch until released', async () => {
 });
 `;
 
-  // a sibling suite's setup would sweep the killed worker's scratch before the run checks it
-  for (const f of [killed, live]) {
+  for (const f of [killed, live])
     await writeFile(join(f.root, suiteFiles[0]!), held);
-    await rm(join(f.root, suiteFiles[1]!));
-  }
 
   // starting a nested run under load outlasts a short poll, so this waits until that run ends or holds scratch
   const owner = async (f: typeof killed, running: ReturnType<typeof f.run>) => {
     let ended: string | undefined;
+    let line: string | undefined;
 
     void running.then(
       (result) => {
@@ -282,31 +310,30 @@ test('holds scratch until released', async () => {
       },
     );
 
-    for (;;) {
-      const line = (await readFile(f.markers, 'utf8'))
+    await eventually(signal, 'the run holding scratch', async () => {
+      line = (await readFile(f.markers, 'utf8'))
         .split('\n')
         .find((line) => line.startsWith('held:'));
 
-      if (line)
-        return JSON.parse(line.slice('held:'.length)) as {
-          directory: string;
-          pid: number;
-        };
-
-      if (ended !== undefined)
+      if (line === undefined && ended !== undefined)
         assert.fail(`Vitest run ended without holding scratch:\n${ended}`);
 
-      await delay(20);
-    }
+      return line !== undefined;
+    });
+
+    return JSON.parse(line!.slice('held:'.length)) as {
+      directory: string;
+      pid: number;
+    };
   };
 
   let dying: ReturnType<typeof killed.run> | undefined;
   let surviving: ReturnType<typeof live.run> | undefined;
 
   try {
-    dying = killed.run();
+    dying = killed.run(signal);
     const dead = await owner(killed, dying);
-    surviving = live.run();
+    surviving = live.run(signal);
     const survivor = await owner(live, surviving);
     process.kill(dead.pid, 'SIGKILL');
     const failed = await dying;
@@ -322,7 +349,7 @@ test('recovers a dead worker', async () => { await scratch('next-'); });
 `,
     );
 
-    const recovered = await recovery.run();
+    const recovered = await recovery.run(signal);
     assert.equal(recovered.code, 0, recovered.output);
     assert.equal(existsSync(dirname(dead.directory)), false);
     assert.equal(existsSync(survivor.directory), true);
@@ -339,8 +366,10 @@ test('recovers a dead worker', async () => { await scratch('next-'); });
 });
 
 for (const failure of [false, true])
-  test(`setup restores clocks and spies after resource cleanup in a ${failure ? 'failing' : 'passing'} case`, async () => {
-    const f = await fixture();
+  test(`setup restores clocks and spies after resource cleanup in a ${failure ? 'failing' : 'passing'} case`, async ({
+    signal,
+  }) => {
+    const f = await fixture(firstFile);
 
     await writeFile(
       join(f.root, suiteFiles[0]!),
@@ -354,14 +383,13 @@ test('resource cleanup retains its mock state', async context => {
   vi.useFakeTimers({ toFake: ['Date'], now: 1000 });
   vi.spyOn(target, 'value').mockReturnValue('mocked');
   context.onTestFinished(() => report({phase:'resource', value:target.value(), now:Date.now()}));
-  await new Promise(resolve => setTimeout(resolve, 10));
   ${failure ? "assert.fail('setup failure sentinel');" : ''}
 });
 test('the following case sees restored state', () => report({phase:'next', value:target.value(), sameDate:Date===realDate}));
 `,
     );
 
-    const result = await f.run();
+    const result = await f.run(signal);
     assert.equal(result.code, failure ? 1 : 0, result.output);
 
     if (failure) assert.ok(result.output.includes('setup failure sentinel'));
@@ -383,8 +411,10 @@ for (const [clock, toFake] of [
   ['intervals', ['setInterval', 'clearInterval']],
 ] as const)
   for (const failure of [false, true])
-    test(`ordered cleanup restores ${clock} after a ${failure ? 'failing' : 'passing'} case`, async () => {
-      const f = await fixture();
+    test(`ordered cleanup restores ${clock} after a ${failure ? 'failing' : 'passing'} case`, async ({
+      signal,
+    }) => {
+      const f = await fixture(firstFile);
 
       await writeFile(
         join(f.root, suiteFiles[0]!),
@@ -403,12 +433,11 @@ test('dependent resources close before restoration', context => {
   let callbacks = 0;
   ${clock === 'Date' ? '' : `const timer = ${clock === 'timeouts' ? 'setTimeout' : 'setInterval'}(() => callbacks++, 20);`}
   cleanup(async () => {
-    await new Promise(resolve => original.setTimeout(resolve, 10));
+    await new Promise(resolve => setImmediate(resolve));
     firstClosed = true;
     report({ phase: 'first', value: target.value() });
   });
-  cleanup(async () => {
-    await new Promise(resolve => original.setTimeout(resolve, 10));
+  cleanup(() => {
     assert.equal(firstClosed, true, 'first resource must finish before the dependent release');
     ${clock === 'Date' ? '' : `${clock === 'timeouts' ? 'clearTimeout' : 'clearInterval'}(timer);`}
     vi.advanceTimersByTime(100);
@@ -423,7 +452,7 @@ test('the following case sees restored globals', () => {
 `,
       );
 
-      const result = await f.run();
+      const result = await f.run(signal);
       assert.equal(result.code, failure ? 1 : 0, result.output);
 
       if (failure)
@@ -442,7 +471,7 @@ test('the following case sees restored globals', () => {
     });
 
 // two files over a one-worker pool make a suite-sized run
-const suiteSized = ['exec', 'vitest', 'run', '--maxWorkers=1'];
+const suiteSized = vitest('run', '--maxWorkers=1');
 const waiting = 'Waiting for another suite-sized test run';
 
 type Running = Awaited<
@@ -516,7 +545,7 @@ for (const [kind, maxWorkers, env] of [
   test(`${kind} doesn't wait for a held gate`, async () => {
     const f = await fixture();
     const lock = await openLocked(f.gate, constants.O_RDWR | constants.O_CREAT);
-    const running = await f.start(['exec', 'vitest', 'run', maxWorkers], env);
+    const running = await f.start(vitest('run', maxWorkers), env);
 
     try {
       await finished(running, f.markers);
@@ -549,7 +578,9 @@ test('Ctrl-C ends a run waiting for the gate before its tests start', async ({
   }
 });
 
-test('a child-only fixture edit reruns the selected watch suite', async () => {
+test('a child-only fixture edit reruns the selected watch suite', async ({
+  signal,
+}) => {
   const f = await fixture();
   const child = join(f.root, 'test/fixtures/child.mjs');
   const ready = "process.stdout.write('ready');\n";
@@ -571,28 +602,22 @@ test('observes the child result', () => {
 `,
   );
 
-  const watching = await f.start([
-    'exec',
-    'vitest',
-    '--watch',
-    suiteFiles[0]!,
-    '--clearScreen=false',
-  ]);
+  const watching = await f.start(
+    vitest('--watch', suiteFiles[0]!, '--clearScreen=false'),
+  );
 
+  // the poll sees the abort only after Vitest has failed the test, so the output goes out here
+  const abort = () => process.stderr.write(watching.output());
+  signal.addEventListener('abort', abort, { once: true });
   let offset = 0;
 
   async function completed(expected: 'PASS' | 'FAIL') {
-    await until(
-      'completed watch run',
-      () =>
-        watching
-          .output()
-          .slice(offset)
-          .includes('press h to show help, press q to quit'),
-      500,
-    ).catch((error: unknown) => {
-      throw new Error(watching.output(), { cause: error });
-    });
+    await eventually(signal, 'completed watch run', () =>
+      watching
+        .output()
+        .slice(offset)
+        .includes('press h to show help, press q to quit'),
+    );
 
     const output = watching.output().slice(offset);
     assert.ok(output.includes(expected), output);
@@ -616,6 +641,7 @@ test('observes the child result', () => {
       'watch:ready',
     ]);
   } finally {
+    signal.removeEventListener('abort', abort);
     await watching.stop();
   }
 });

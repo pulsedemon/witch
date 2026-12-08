@@ -2,13 +2,18 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { test, vi } from 'vitest';
-import { NativeStop, NativeStopTimeout } from '../../../src/agents/shutdown.js';
+import {
+  NativeStop,
+  NativeStopTimeout,
+  signalGroup,
+} from '../../../src/agents/shutdown.js';
 import { runCommand } from '../../../src/core/repository/command.js';
-import { ps } from '../../../src/persistence/process.js';
+import { processTable, ps } from '../../../src/persistence/process.js';
+import type { ProcessRow } from '../../../src/persistence/process.js';
 import type * as Process from '../../../src/persistence/process.js';
 import { quote } from '../../../src/shell.js';
+import { holdPs } from '../../fixtures/processes.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { until, within } from '../../fixtures/within.js';
 
@@ -340,7 +345,7 @@ test("an abort after the command's exit still kills what stayed in its group", a
     assert.equal(await running(member), true);
     command.abort();
 
-    await assert.rejects(within(command.run, 15_000, 'the stopped command'), {
+    await assert.rejects(command.run, {
       name: 'AbortError',
     });
 
@@ -393,7 +398,7 @@ test('a stopped command returns while its killed member is unreaped', async () =
     assert.equal(await running(member), true);
     command.abort();
 
-    await assert.rejects(within(command.run, 15_000, 'the stopped command'), {
+    await assert.rejects(command.run, {
       name: 'AbortError',
     });
 
@@ -404,32 +409,63 @@ test('a stopped command returns while its killed member is unreaped', async () =
   }
 });
 
+test.runIf(process.platform === 'darwin')(
+  'a stopped command ends its group and returns while every ps is stopped',
+  async () => {
+    const command = await left('sleep 30 & echo $! > member.pid', { lost: 1 });
+    const member = command.pid('member')!;
+    const hold = holdPs();
+
+    try {
+      command.abort();
+
+      await assert.rejects(within(command.run, 15_000, 'the stopped command'), {
+        name: 'AbortError',
+      });
+
+      assert.deepEqual(
+        command
+          .signals()
+          .filter((signal) => signal.startsWith('SIGKILL'))
+          .slice(0, 2),
+        ['SIGKILL lost', 'SIGKILL ok'],
+      );
+
+      assert.equal(hold.held.length, 0);
+    } finally {
+      await hold.release();
+      await command.close();
+    }
+
+    assert.equal(await running(member), false);
+  },
+);
+
 test('a stopped command waits out a slow listing of its group', async () => {
   const command = await left(unreaped());
   let listings = 0;
+  const slow = Promise.withResolvers<void>();
 
-  // stands in for a full listing that takes 1500 ms, killed at the caller's timeout as `ps` would be
-  vi.mocked(ps).mockImplementation(async (format, pids, options) => {
-    if (format !== 'pgid=,stat=' || pids || listings++)
-      return actual.ps(format, pids, options);
+  // stands in for a full listing that outlasts a caller's timeout under 1500 ms, which would be killed
+  vi.mocked(processTable).mockImplementation(async (options) => {
+    if (listings++) return actual.processTable(options);
 
-    if (options?.timeout !== undefined && options.timeout < 1500) {
-      await delay(options.timeout);
+    if (options?.timeout !== undefined && options.timeout < 1500)
+      throw Object.assign(new Error('Command failed: /usr/bin/perl'), {
+        killed: true,
+        signal: 'SIGKILL',
+      });
 
-      throw Object.assign(
-        new Error(`Command failed: /bin/ps -A -o ${format}`),
-        { killed: true, signal: 'SIGKILL' },
-      );
-    }
+    await slow.promise;
 
-    await delay(1500);
-
-    return actual.ps(format, pids, options);
+    return actual.processTable(options);
   });
 
   try {
     const member = command.pid('member')!;
     command.abort();
+    await until('the listing', () => listings === 1);
+    slow.resolve();
 
     await assert.rejects(within(command.run, 15_000, 'the stopped command'), {
       name: 'AbortError',
@@ -438,23 +474,20 @@ test('a stopped command waits out a slow listing of its group', async () => {
     assert.equal(listings, 1);
     assert.equal(await running(member), false);
   } finally {
-    vi.mocked(ps).mockImplementation(actual.ps);
+    vi.mocked(processTable).mockImplementation(actual.processTable);
     await command.close();
   }
 });
 
-/** makes the full group listing fail as a `ps` killed at its timeout would, after `during` runs. */
+/** makes the full group listing fail as one killed at its timeout would, after `during` runs. */
 function failListing(during: () => Promise<void> = async () => {}) {
   let listings = 0;
 
-  vi.mocked(ps).mockImplementation(async (format, pids, options) => {
-    if (format !== 'pgid=,stat=' || pids)
-      return actual.ps(format, pids, options);
-
+  vi.mocked(processTable).mockImplementation(async () => {
     listings++;
     await during();
 
-    throw Object.assign(new Error(`Command failed: /bin/ps -A -o ${format}`), {
+    throw Object.assign(new Error('Command failed: /usr/bin/perl'), {
       killed: true,
       signal: 'SIGKILL',
     });
@@ -466,13 +499,14 @@ function failListing(during: () => Promise<void> = async () => {}) {
 test('a stopped command whose group listing fails returns once its killed member is reaped', async () => {
   const command = await left(unreaped());
 
-  // the member's parent exits during the listing, so the kernel reaps the member before the listing fails
+  // the member's parent exits during the listing, so the kernel reaps the member before the listing fails. the group
+  // answers for a moment after its member leaves `ps`, so this waits on the signal the stop reads
   const listings = failListing(async () => {
     process.kill(command.pid('outside')!, 'SIGKILL');
 
     await until(
       'the member to be reaped',
-      async () => !(await actual.ps('pid=', [command.pid('member')!])).length,
+      () => !signalGroup(command.pid('leader')!, 0),
     );
   });
 
@@ -485,7 +519,7 @@ test('a stopped command whose group listing fails returns once its killed member
 
     assert.equal(listings(), 1);
   } finally {
-    vi.mocked(ps).mockImplementation(actual.ps);
+    vi.mocked(processTable).mockImplementation(actual.processTable);
     await command.close();
   }
 });
@@ -498,13 +532,13 @@ test('a stopped command whose group listing fails keeps the failure while its ki
     command.abort();
 
     await assert.rejects(within(command.run, 15_000, 'the stopped command'), {
-      message: /^Command failed: \/bin\/ps -A -o pgid=,stat=/,
+      message: /^Command failed: \/usr\/bin\/perl/,
     });
 
     assert.equal(listings(), 1);
     assert.equal(await running(command.pid('outside')!), true);
   } finally {
-    vi.mocked(ps).mockImplementation(actual.ps);
+    vi.mocked(processTable).mockImplementation(actual.processTable);
     await command.close();
   }
 });
@@ -512,13 +546,10 @@ test('a stopped command whose group listing fails keeps the failure while its ki
 test("a stopped command fails at the caller's stop deadline while its group listing hangs", async () => {
   const command = await left(unreaped());
   // settles in cleanup, so the released command's group watch ends with the test
-  const hung = Promise.withResolvers<string[]>();
+  const hung = Promise.withResolvers<ProcessRow[]>();
   let listed = false;
 
-  vi.mocked(ps).mockImplementation(async (format, pids, options) => {
-    if (format !== 'pgid=,stat=' || pids)
-      return actual.ps(format, pids, options);
-
+  vi.mocked(processTable).mockImplementation(async () => {
     listed = true;
 
     return hung.promise;
@@ -538,7 +569,7 @@ test("a stopped command fails at the caller's stop deadline while its group list
     assert.ok(elapsed >= 290 && elapsed < 1000, `rejected after ${elapsed} ms`);
   } finally {
     hung.resolve([]);
-    vi.mocked(ps).mockImplementation(actual.ps);
+    vi.mocked(processTable).mockImplementation(actual.processTable);
     await command.close();
   }
 });
@@ -549,13 +580,8 @@ test('a command released at its stop deadline still stops its group when the lea
     { exits: false, lost: 1 },
   );
 
-  const hung = Promise.withResolvers<string[]>();
-
-  vi.mocked(ps).mockImplementation(async (format, pids, options) =>
-    format === 'pgid=,stat=' && !pids
-      ? hung.promise
-      : actual.ps(format, pids, options),
-  );
+  const hung = Promise.withResolvers<ProcessRow[]>();
+  vi.mocked(processTable).mockImplementation(async () => hung.promise);
 
   try {
     command.abort(new NativeStop({ deadline: performance.now() + 300 }));
@@ -576,7 +602,7 @@ test('a command released at its stop deadline still stops its group when the lea
     await until('the member to stop', async () => !(await running(member)));
   } finally {
     hung.resolve([]);
-    vi.mocked(ps).mockImplementation(actual.ps);
+    vi.mocked(processTable).mockImplementation(actual.processTable);
     await command.close();
   }
 });

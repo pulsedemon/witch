@@ -18,7 +18,7 @@ import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setImmediate } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { ProcessIdentity } from '../../src/core/state.js';
 import { identifyProcess } from '../../src/persistence/process.js';
@@ -28,7 +28,7 @@ import type {
   ScratchUse,
 } from '../../src/persistence/scratch-usage.js';
 import { scratch } from '../fixtures/scratch.js';
-import { settled, until, within } from '../fixtures/within.js';
+import { eventually, settled } from '../fixtures/within.js';
 
 const execute = promisify(execFile);
 const fixture = join(import.meta.dirname, '../fixtures/scratch-lifetime.ts');
@@ -45,11 +45,17 @@ const unused = async (candidates: readonly ScratchCandidate[]) =>
 const firstBoot = { boot: async () => bootA, inspect: unused };
 const laterBoot = { boot: async () => bootB, inspect: unused };
 
-async function runFixture(parent: string, mode = 'restart', ...args: string[]) {
+/** the test's `signal` kills a stalled fixture child once the test times out. */
+async function runFixture(
+  signal: AbortSignal,
+  parent: string,
+  mode = 'restart',
+  ...args: string[]
+) {
   const { stdout } = await execute(
     process.execPath,
     ['--import', loader, fixture, mode, parent, ...args],
-    { env: { ...process.env, NODE_TEST_CONTEXT: undefined }, timeout: 20_000 },
+    { env: { ...process.env, NODE_TEST_CONTEXT: undefined }, signal },
   );
 
   return stdout
@@ -65,16 +71,12 @@ async function runFixture(parent: string, mode = 'restart', ...args: string[]) {
     );
 }
 
-/** `bounded` caps the holder's startup and exit at 5 s each; without it the test timeout does. */
+/** starting a node holder is what a loaded machine stretches, so its startup and exit wait only on the test timeout, which kills it. */
 async function holdFixture(
   t: TestContext,
   parent: string,
   mode: 'hold' | 'hold-unowned' | 'restart-gap' = 'hold',
-  bounded = true,
 ) {
-  const wait = <T>(promise: Promise<T>, what: string) =>
-    bounded ? within(promise, 5000, what) : promise;
-
   const child = spawn(
     process.execPath,
     ['--import', loader, fixture, mode, parent, bootA],
@@ -97,7 +99,7 @@ async function holdFixture(
 
   t.onTestFinished(close);
 
-  // the holder's 30 s watchdog closes it, so a holder that never locks fails here instead of leaving the wait pending
+  // a holder that exits before locking fails here; one that stalls is killed when the test times out
   const locked = Promise.race([
     once(output, 'line'),
     ended.then(([code, signal]) => {
@@ -107,7 +109,7 @@ async function holdFixture(
     }),
   ]);
 
-  const [directory] = (await wait(locked, 'scratch lock')) as [string];
+  const [directory] = (await locked) as [string];
 
   return {
     directory,
@@ -115,7 +117,7 @@ async function holdFixture(
     async release() {
       try {
         child.stdin.end('release');
-        const [code] = await wait(ended, 'scratch holder exit');
+        const [code] = await ended;
         assert.equal(code, 0);
       } finally {
         await close();
@@ -124,10 +126,15 @@ async function holdFixture(
   };
 }
 
+/** Darwin's `O_EXLOCK`, which Node doesn't export. */
+const exclusiveLock = 0x20;
+
 test('fresh scratch waits for a competing sweep and records its owner', async (t) => {
   const parent = await scratch('witch-scratch-contention-');
   const created = Promise.withResolvers<string>();
+  const locking = Promise.withResolvers<number>();
   const mkdir = files.mkdir;
+  const open = files.open;
   let holder: Awaited<ReturnType<typeof holdFixture>> | undefined;
   let opening: Promise<ScratchSpace> | undefined;
 
@@ -138,7 +145,7 @@ test('fresh scratch waits for a competing sweep and records its owner', async (t
         const directory = String(args[0]);
 
         if (dirname(directory) === parent) {
-          holder = await holdFixture(t, directory, 'hold-unowned', false).catch(
+          holder = await holdFixture(t, directory, 'hold-unowned').catch(
             (error: unknown) => {
               created.reject(error);
 
@@ -153,19 +160,35 @@ test('fresh scratch waits for a competing sweep and records its owner', async (t
       },
     );
 
+    vi.spyOn(files, 'open').mockImplementation(
+      (...args: Parameters<typeof files.open>) => {
+        if (dirname(String(args[0])) === parent)
+          locking.resolve(Number(args[1]));
+
+        return open(...args);
+      },
+    );
+
     syncBuiltinESMExports();
     opening = ScratchSpace.open(parent, firstBoot);
     const isSettled = settled(opening);
-    // starting the holder's node child is what a loaded machine stretches, so only the test timeout bounds it
     const directory = await created.promise;
-    await delay(150);
+    const flags = await locking.promise;
+    // on Linux the same flag picks flock's blocking mode
+    assert.equal(flags & files.constants.O_NONBLOCK, 0);
+
+    if (process.platform === 'darwin')
+      assert.equal(flags & exclusiveLock, exclusiveLock);
+
+    // a lock that didn't block has settled within a threadpool round trip
+    await stat(directory);
 
     if (isSettled()) await opening;
 
     assert.equal(isSettled(), false);
     await holder!.release();
     holder = undefined;
-    const space = await within(opening, 5000, 'fresh scratch acquisition');
+    const space = await opening;
     assert.equal(space.directory, directory);
     assert.equal((await stat(directory)).mode & 0o777, 0o700);
     const owner = await identifyProcess(process.pid);
@@ -219,9 +242,9 @@ test('concurrent scratch opens retain distinct owned directories', async (t) => 
   await Promise.all(holders.map((holder) => holder.release()));
 });
 
-test('scratch resumes in place and stays private, then an exited owner is reclaimed on the next launch', async () => {
+test('scratch resumes in place and stays private, then an exited owner is reclaimed on the next launch', async (t) => {
   const parent = await scratch('witch-scratch-');
-  const [before, after] = await runFixture(parent);
+  const [before, after] = await runFixture(t.signal, parent);
   assert.ok(before);
   assert.ok(before.identity);
   assert.deepEqual(after, before);
@@ -300,12 +323,12 @@ test("a held directory remains untouched during another instance's sweep", async
   assert.equal(existsSync(holder.directory), false);
 });
 
-test('the first restart adopts its numeric scratch without moving files', async () => {
+test('the first restart adopts its numeric scratch without moving files', async (t) => {
   const parent = await scratch('witch-scratch-');
   const live = join(parent, String(process.pid));
   await mkdir(live);
   await writeFile(join(live, 'marker'), 'another live owner');
-  const [before, after] = await runFixture(parent, 'legacy');
+  const [before, after] = await runFixture(t.signal, parent, 'legacy');
   assert.ok(before);
   assert.ok(before.identity);
   assert.equal(before.directory, join(parent, String(before.identity.pid)));
@@ -330,7 +353,7 @@ for (const [mode, restarts] of [
   ['survivor', 2],
   ['survivor-legacy', 2],
 ] as const) {
-  test(`scratch remains usable by a worker and its later child after ${mode} with ${restarts} restarts`, async () => {
+  test(`scratch remains usable by a worker and its later child after ${mode} with ${restarts} restarts`, async (t) => {
     const parent = await scratch('witch-scratch-worker-');
 
     const gone = (pid: number) => {
@@ -346,7 +369,13 @@ for (const [mode, restarts] of [
     };
 
     try {
-      const reports = await runFixture(parent, mode, String(restarts));
+      const reports = await runFixture(
+        t.signal,
+        parent,
+        mode,
+        String(restarts),
+      );
+
       const first = reports[0]!;
       assert.equal(reports.length, restarts + 1);
       assert.ok(first.worker);
@@ -360,11 +389,13 @@ for (const [mode, restarts] of [
 
       await writeFile(join(parent, 'release-worker'), 'release');
 
-      await until('worker marker read', () =>
+      await eventually(t.signal, 'worker marker read', () =>
         existsSync(join(parent, 'worker.result')),
       );
 
-      await until('original worker exit', () => gone(first.worker!));
+      await eventually(t.signal, 'original worker exit', () =>
+        gone(first.worker!),
+      );
 
       assert.equal(
         await readFile(join(parent, 'worker.result'), 'utf8'),
@@ -380,24 +411,28 @@ for (const [mode, restarts] of [
       await next.close();
       await writeFile(join(parent, 'release-descendant'), 'release');
 
-      await until('descendant marker read', () =>
+      await eventually(t.signal, 'descendant marker read', () =>
         existsSync(join(parent, 'descendant.result')),
       );
 
-      await until('descendant exit', () => gone(descendant));
+      await eventually(t.signal, 'descendant exit', () => gone(descendant));
 
       assert.equal(
         await readFile(join(parent, 'descendant.result'), 'utf8'),
         'before restart',
       );
     } finally {
-      for (const name of ['worker', 'descendant']) {
+      const names = ['worker', 'descendant'];
+
+      for (const name of names)
         await writeFile(join(parent, `release-${name}`), 'release');
+
+      for (const name of names) {
         const file = join(parent, `${name}.pid`);
 
         if (existsSync(file)) {
           const pid = Number(await readFile(file, 'utf8'));
-          await until(`${name} cleanup`, () => gone(pid));
+          await eventually(t.signal, `${name} cleanup`, () => gone(pid));
         }
       }
     }
@@ -509,7 +544,7 @@ test('scratch resume rejects a different owner or an invalid location', async ()
       resume: original.directory,
     });
 
-    await assert.rejects(within(resuming, 5000, 'busy scratch resume'), {
+    await assert.rejects(resuming, {
       code: 'EAGAIN',
     });
   } finally {
@@ -618,7 +653,7 @@ test('a live owner resumes while another root is still being inspected', async (
   });
 
   try {
-    await within(inspecting.promise, 5000, 'paused cleanup inspection');
+    await inspecting.promise;
 
     assert.equal(
       await readFile(join(holder.directory, 'marker'), 'utf8'),
@@ -633,7 +668,7 @@ test('a live owner resumes while another root is still being inspected', async (
     );
 
     release.resolve();
-    const cleaner = await within(opening, 5000, 'completed cleanup');
+    const cleaner = await opening;
     await cleaner.close();
     assert.equal(existsSync(abandoned), false);
   } finally {
@@ -642,9 +677,9 @@ test('a live owner resumes while another root is still being inspected', async (
   }
 });
 
-test('uncertain ownership survives restart after the observed process has gone', async () => {
+test('uncertain ownership survives restart after the observed process has gone', async (t) => {
   const parent = await scratch('witch-scratch-uncertain-');
-  const [before, after] = await runFixture(parent, 'uncertain');
+  const [before, after] = await runFixture(t.signal, parent, 'uncertain');
   assert.ok(before);
   assert.deepEqual(after, before);
   const cleaner = await ScratchSpace.open(parent, { inspect: unused });
@@ -685,7 +720,7 @@ test('concurrent cleaners retain a root until its owning sweep completes', async
   let second: ScratchSpace | undefined;
 
   try {
-    await within(inspecting.promise, 5000, 'first cleaner inspection');
+    await inspecting.promise;
     second = await ScratchSpace.open(parent, laterBoot);
 
     assert.equal(
@@ -694,7 +729,7 @@ test('concurrent cleaners retain a root until its owning sweep completes', async
     );
 
     release.resolve();
-    const first = await within(opening, 5000, 'first cleaner completion');
+    const first = await opening;
     await first.close();
     assert.equal(existsSync(holder.directory), false);
   } finally {
@@ -705,9 +740,29 @@ test('concurrent cleaners retain a root until its owning sweep completes', async
 });
 
 test('close joins pending cleanup and stops subsequent sweeps', async (t) => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   const parent = await scratch('witch-scratch-close-');
   const holder = await holdFixture(t, parent);
   await holder.release();
+  const open = files.open;
+  let closes = 0;
+
+  vi.spyOn(files, 'open').mockImplementation(
+    async (...args: Parameters<typeof files.open>) => {
+      const handle = await open(...args);
+      const close = handle.close.bind(handle);
+
+      handle.close = () => {
+        closes++;
+
+        return close();
+      };
+
+      return handle;
+    },
+  );
+
+  syncBuiltinESMExports();
   const inspecting = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   let initial = true;
@@ -730,18 +785,22 @@ test('close joins pending cleanup and stops subsequent sweeps', async (t) => {
   });
 
   try {
-    await within(inspecting.promise, 5000, 'periodic inspection');
+    await vi.advanceTimersByTimeAsync(10);
+    await inspecting.promise;
     let closed = false;
+    const unclosed = closes;
 
     const closing = cleaner.close().then(() => {
       closed = true;
     });
 
-    await delay(50);
+    // without the join, close releases the root's lock as soon as it runs
+    await setImmediate();
+    assert.equal(closes, unclosed);
     assert.equal(closed, false);
     assert.equal(existsSync(holder.directory), true);
     release.resolve();
-    await within(closing, 5000, 'joined cleanup');
+    await closing;
     assert.equal(existsSync(holder.directory), false);
     const later = join(parent, randomUUID());
     await mkdir(later);
@@ -752,15 +811,18 @@ test('close joins pending cleanup and stops subsequent sweeps', async (t) => {
     );
 
     await writeFile(join(later, 'marker'), 'after close');
-    await delay(80);
+    assert.equal(vi.getTimerCount(), 0);
     assert.equal(await readFile(join(later, 'marker'), 'utf8'), 'after close');
   } finally {
     release.resolve();
     await cleaner.close();
+    vi.restoreAllMocks();
+    syncBuiltinESMExports();
   }
 });
 
 test('a failed observation preserves files and the next periodic sweep reclaims them', async (t) => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   const parent = await scratch('witch-scratch-retry-');
   const holder = await holdFixture(t, parent);
   await holder.release();
@@ -786,7 +848,10 @@ test('a failed observation preserves files and the next periodic sweep reclaims 
       'held',
     );
 
-    await until('periodic reclamation', () => !existsSync(holder.directory));
+    await vi.advanceTimersByTimeAsync(20);
+    // close joins the sweep the interval started
+    await cleaner.close();
+    assert.equal(existsSync(holder.directory), false);
   } finally {
     await cleaner.close();
   }
