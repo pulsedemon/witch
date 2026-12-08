@@ -52,7 +52,7 @@ async function status() {
   return text;
 }
 
-test('a newer build ends the top row with the badge at the main column edge, with or without the sidebar', async () => {
+test('a newer build ends the top row with the badge one column inside the main column edge, with or without the sidebar', async () => {
   for (const [columns, main] of [
     [100, 100],
     [140, 140 - sidebarWidth],
@@ -61,7 +61,8 @@ test('a newer build ends the top row with the badge at the main column edge, wit
 
     try {
       await until('the badge', () => top().includes(badge));
-      assert.equal(top().indexOf(badge) + badge.length, main);
+      assert.equal(top().indexOf(badge) + badge.length, main - 1);
+      assert.match(top(), /^ \S/);
       assert.ok(top().startsWith(await status()));
     } finally {
       ui.unmount();
@@ -98,9 +99,10 @@ test('a build published while the session runs redraws the top row with the badg
   }
 });
 
-test('a main column too narrow for the status, a space and the badge leaves the status whole and omits the badge', async () => {
+test('a main column too narrow for its padding, the status, a space and the badge leaves the status whole and omits the badge', async () => {
+  // the drawn status already holds the left padding column
   const text = await status();
-  const fits = text.length + 1 + badge.length;
+  const fits = text.length + 1 + badge.length + 1;
 
   for (const [columns, shown] of [
     [fits, true],

@@ -821,7 +821,7 @@ test('the minimum terminal preserves the composer and live balance beside two ac
         const text = ui.text();
 
         return (
-          text.startsWith(phase.toUpperCase()) &&
+          text.startsWith(` ${phase.toUpperCase()}`) &&
           text.includes('Pending: /compact') === pendingCompaction &&
           /extra off: USD 651 minor\s+units spent \/ USD 10000\s+minor units cap/.test(
             text,
@@ -841,7 +841,7 @@ test('the minimum terminal preserves the composer and live balance beside two ac
     }
 
     coordinator.publish({ phase: 'idle', pendingCompaction: false });
-    await until('idle composer', () => ui.text().startsWith('IDLE'));
+    await until('idle composer', () => ui.text().startsWith(' IDLE'));
     ui.stdin.write(ENTER);
 
     await until('complete draft sent', () =>

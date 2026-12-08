@@ -187,7 +187,7 @@ for (const cleanup of [false, true]) {
 
       if (cleanup) {
         coordinator.publish({ phase: 'cleaning' });
-        await until('cleanup', () => ui.text().startsWith('CLEANING'));
+        await until('cleanup', () => ui.text().startsWith(' CLEANING'));
         await settle();
         assert.deepEqual(calls, []);
         assert.ok(!ui.text().includes('say hello'));
@@ -198,9 +198,9 @@ for (const cleanup of [false, true]) {
       assert.ok(ui.text().includes('Ask the agent, or type /help'));
       assert.ok(!ui.text().includes('say hello'));
       coordinator.publish({ phase: 'running' });
-      await until('running', () => ui.text().startsWith('RUNNING'));
+      await until('running', () => ui.text().startsWith(' RUNNING'));
       coordinator.publish({ phase: 'idle' });
-      await until('idle again', () => !ui.text().startsWith('RUNNING'));
+      await until('idle again', () => !ui.text().startsWith(' RUNNING'));
       await settle();
 
       assert.deepEqual(
@@ -230,7 +230,7 @@ test('a prompt sent while the load connects goes after the initial prompt, which
     ui.stdin.write('\r');
     await until('the sends', () => calls.length > 1);
     coordinator.publish({ phase: 'running' });
-    await until('running', () => ui.text().startsWith('RUNNING'));
+    await until('running', () => ui.text().startsWith(' RUNNING'));
     await settle();
 
     assert.deepEqual(calls, [
@@ -287,7 +287,7 @@ for (const [name, update, focusTools] of [
       coordinator.publish(update as Partial<Snapshot>);
 
       if (update.phase === 'recovery') {
-        await until('recovery', () => ui.text().startsWith('RECOVERY'));
+        await until('recovery', () => ui.text().startsWith(' RECOVERY'));
         coordinator.publish({ phase: 'idle', recovery: undefined });
       }
 

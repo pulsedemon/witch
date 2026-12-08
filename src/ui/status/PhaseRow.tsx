@@ -34,7 +34,7 @@ export function PhaseRow({
   copied: boolean;
   /** a newer build waits for `/restart` */
   update: boolean;
-  /** the main column's columns */
+  /** the main column's columns inside its padding */
   width: number;
 }) {
   const { familiars, brews } = taskActivity(state);

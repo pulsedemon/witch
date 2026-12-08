@@ -137,7 +137,7 @@ test('instant completion keeps its title through idle, context clear and newer c
     assert.match(ui.text(), /\+ ✓ 2 tools/);
     assert.ok(!ui.text().includes('hidden output'));
     coordinator.publish({ phase: 'idle' });
-    await until('idle', () => ui.text().startsWith('IDLE'));
+    await until('idle', () => ui.text().startsWith(' IDLE'));
     assert.match(windowText(ui), /✓ quick/);
 
     publish({
@@ -344,7 +344,7 @@ test('shrinking preserves editing, the reading anchor and Ctrl+C interrupt', asy
     }
 
     coordinator.publish({ phase: 'idle' });
-    await until('idle', () => ui.text().startsWith('IDLE'));
+    await until('idle', () => ui.text().startsWith(' IDLE'));
     await resize(ui, 30, 23);
     await until('small idle', () => ui.text().includes('retained draft'));
     ui.stdin.write('\u0003');

@@ -62,7 +62,7 @@ test('the status line waits for a live model and uses its runtime label, and the
     });
 
     await until('the live label', () => /^ LIVE LABEL \|/m.test(ui.text()));
-    assert.match(row(0), /^IDLE \| ON-REQUEST/);
+    assert.match(row(0), /^ IDLE \| ON-REQUEST/);
   } finally {
     ui.unmount();
   }
@@ -104,7 +104,7 @@ test('the phase row of an idle session reads background while a brew runs and ru
   const phase = () => ui.text().split('\n')[0] ?? '';
 
   try {
-    await until('the idle row', () => /^IDLE\b/.test(phase()));
+    await until('the idle row', () => /^ IDLE\b/.test(phase()));
 
     coordinator.publish({
       backgroundCommands: [
@@ -117,11 +117,11 @@ test('the phase row of an idle session reads background while a brew runs and ru
       ],
     });
 
-    await until('the background row', () => /^BACKGROUND\b/.test(phase()));
+    await until('the background row', () => /^ BACKGROUND\b/.test(phase()));
     coordinator.publish({ nativeRunning: true });
-    await until('the running row', () => /^RUNNING\b/.test(phase()));
+    await until('the running row', () => /^ RUNNING\b/.test(phase()));
     coordinator.publish({ nativeRunning: false, backgroundCommands: [] });
-    await until('the idle row again', () => /^IDLE\b/.test(phase()));
+    await until('the idle row again', () => /^ IDLE\b/.test(phase()));
   } finally {
     ui.unmount();
   }
@@ -1234,13 +1234,17 @@ for (const [key, label] of [
       await composerReady(ui);
       await draft(ui, '/compact');
       ui.stdin.write(ENTER);
-      await until('compacting phase', () => ui.text().startsWith('COMPACTING'));
+
+      await until('compacting phase', () =>
+        ui.text().startsWith(' COMPACTING'),
+      );
+
       assert.ok(ui.text().includes('existing transcript'));
       ui.resize(130);
 
       await until(
         'compacting after resize',
-        () => ui.text().startsWith('COMPACTING') && ui.text().includes('┃'),
+        () => ui.text().startsWith(' COMPACTING') && ui.text().includes('┃'),
       );
 
       ui.stdin.write('distinct queued input' + ENTER);
