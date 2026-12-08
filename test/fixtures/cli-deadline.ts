@@ -53,11 +53,31 @@ const patches = {
     match: /(review\.verifyReceipt\(expected\),\s*)stopDeadline\(\)/,
     replacement: `$1stopDeadline(performance.now() + ${reviewCheckWindow})`,
   },
+  // a process report's reply validates just before its cutoff, however long the host took
+  'validated-cutoff': {
+    file: 'cli/cli-familiar',
+    match: /validatedAt = performance\.now\(\);/,
+    replacement: 'validatedAt = performance.now(); cutoff = validatedAt + 1;',
+    // `_destroyed` is Node's own flag on a cleared timer; the mark shows validation cleared the window timer
+    marker: {
+      match:
+        /(const outcome = await Promise\.race\(\[call, abandoned, expired\]\);)/,
+      replacement: '$1 if (timer._destroyed) MARK',
+    },
+  },
+  // marks only: the terminal snapshot is pushed once this point is passed
+  'terminal-report': {
+    file: 'cli/cli-familiar',
+    marker: {
+      match: /await reports\.finish\(terminal\);/,
+      replacement: 'MARK await reports.finish(terminal);',
+    },
+  },
 };
 
 type Deadline = keyof typeof patches;
 
-/** with a `marker` path, the child also writes that file at the deadline's marker point; only `progress-report` has one, where a running update times out. */
+/** with a `marker` path, the child also writes that file at the deadline's marker point. */
 export function cliDeadlineHook(deadline: Deadline, marker?: string): string {
   const url = new URL(import.meta.url);
   url.hash = marker ? `${deadline}:${encodeURIComponent(marker)}` : deadline;
@@ -71,7 +91,7 @@ const [deadline, markerPath] = new URL(import.meta.url).hash
 
 if (deadline) {
   const patch = patches[deadline];
-  const { file, match, replacement } = patch;
+  const { file } = patch;
   const marker = 'marker' in patch ? patch.marker : undefined;
   const cli = process.argv[1]!;
   const target = new URL(file + extname(cli), pathToFileURL(cli)).href;
@@ -83,10 +103,14 @@ if (deadline) {
       if (url !== target) return loaded;
 
       const source = String(loaded.source);
-      let patched = source.replace(match, replacement);
+
+      let patched =
+        'match' in patch
+          ? source.replace(patch.match, patch.replacement)
+          : source;
 
       // not node:assert, whose import makes a piped stderr nonblocking before the CLI records its inherited flags
-      if (patched === source)
+      if ('match' in patch && patched === source)
         throw new Error(`${deadline} deadline missing in ${file}`);
 
       if (markerPath) {

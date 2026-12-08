@@ -18,7 +18,7 @@ import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
-import { setImmediate, setTimeout as delay } from 'node:timers/promises';
+import { setImmediate } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { ProcessIdentity } from '../../src/core/state.js';
 import { identifyProcess } from '../../src/persistence/process.js';
@@ -124,10 +124,15 @@ async function holdFixture(
   };
 }
 
+/** Darwin's `O_EXLOCK`, which Node doesn't export. */
+const exclusiveLock = 0x20;
+
 test('fresh scratch waits for a competing sweep and records its owner', async (t) => {
   const parent = await scratch('witch-scratch-contention-');
   const created = Promise.withResolvers<string>();
+  const locking = Promise.withResolvers<number>();
   const mkdir = files.mkdir;
+  const open = files.open;
   let holder: Awaited<ReturnType<typeof holdFixture>> | undefined;
   let opening: Promise<ScratchSpace> | undefined;
 
@@ -153,12 +158,29 @@ test('fresh scratch waits for a competing sweep and records its owner', async (t
       },
     );
 
+    vi.spyOn(files, 'open').mockImplementation(
+      (...args: Parameters<typeof files.open>) => {
+        if (dirname(String(args[0])) === parent)
+          locking.resolve(Number(args[1]));
+
+        return open(...args);
+      },
+    );
+
     syncBuiltinESMExports();
     opening = ScratchSpace.open(parent, firstBoot);
     const isSettled = settled(opening);
     // starting the holder's node child is what a loaded machine stretches, so only the test timeout bounds it
     const directory = await created.promise;
-    await delay(150);
+    const flags = await locking.promise;
+    // on Linux the same flag picks flock's blocking mode
+    assert.equal(flags & files.constants.O_NONBLOCK, 0);
+
+    if (process.platform === 'darwin')
+      assert.equal(flags & exclusiveLock, exclusiveLock);
+
+    // a lock that didn't block has settled within a threadpool round trip
+    await stat(directory);
 
     if (isSettled()) await opening;
 

@@ -20,7 +20,7 @@ import {
 } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
-import { setImmediate, setTimeout as delay } from 'node:timers/promises';
+import timers, { setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { test, vi } from 'vitest';
 import type { FamiliarAction } from '../../../src/agents/familiar-report.js';
@@ -724,6 +724,19 @@ test('an abort after the commands exit ends cleanup at its own deadline and stop
       return true;
     });
 
+  const delay = timers.setTimeout;
+
+  // the cleanup polls sleep through node:timers/promises, which fake timers don't reach
+  const poll = vi
+    .spyOn(timers, 'setTimeout')
+    .mockImplementation((...args) =>
+      args.length === 1 && args[0] === 25
+        ? new Promise((resolve) => setTimeout(resolve, 25))
+        : delay(...args),
+    );
+
+  syncBuiltinESMExports();
+
   try {
     const controller = new AbortController();
 
@@ -736,19 +749,19 @@ test('an abort after the commands exit ends cleanup at its own deadline and stop
     });
 
     await until('the cleanup wait', () => sent.includes(0));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
     controller.abort(new NativeStop({ deadline: performance.now() + 500 }));
-
-    await assert.rejects(
-      within(running, 3000, 'the missed stop'),
-      NativeStopTimeout,
-    );
-
+    const missed = assert.rejects(running, NativeStopTimeout);
     // each poll probes once more as it wakes past the deadline
-    await delay(300);
+    await vi.advanceTimersByTimeAsync(1000);
+    await missed;
     const probes = sent.length;
-    await delay(200);
+    await vi.advanceTimersByTimeAsync(1000);
     assert.equal(sent.length, probes);
   } finally {
+    vi.useRealTimers();
+    poll.mockRestore();
+    syncBuiltinESMExports();
     spy.mockRestore();
   }
 });

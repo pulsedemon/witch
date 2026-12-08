@@ -12,7 +12,6 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { fcntlSync } from 'fs-ext';
 import { test } from 'vitest';
@@ -174,14 +173,24 @@ async function launch(command: string, options: Launch) {
   await writeFile(gate, 'go\n');
   const started = performance.now();
 
-  if (options.stalledStdout)
+  if (options.stalledStdout) {
+    let ended = false;
+    void exited.then(() => (ended = true));
+    const logged = () => readFile(log, 'utf8').catch(() => '');
+
     void until('a queued small write', async () =>
-      (await readFile(log, 'utf8').catch(() => '')).includes('"queued"'),
+      (await logged()).includes('"queued"'),
     ).then(async () => {
-      // past the settle window, so a finishing step that misses the queued write has already replaced itself
-      await delay(2000);
+      // a finishing step that misses the queued write replaces itself as its settle window ends, instead of draining
+      await until(
+        'the drain after the settle window',
+        async () => ended || (await logged()).includes('"drain"'),
+        Infinity,
+      );
+
       output[0]!.cat?.kill('SIGCONT');
     });
+  }
 
   try {
     const status = await within(exited, 20_000, 'the command exit').catch(

@@ -2,13 +2,13 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
 import type { AgentSession } from '../../../src/agents/types.js';
 import { Coordinator } from '../../../src/core/coordinator.js';
 import { StateStore } from '../../../src/persistence/store.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { jsonLines, launcher } from '../../fixtures/claude-adapter.js';
 import {
+  awaitedModelChange,
   unitFixture as fixture,
   readRecord,
 } from '../../fixtures/coordinator.js';
@@ -394,6 +394,7 @@ for (const stop of ['interrupt', 'close'] as const)
           });
 
         await within(entered.promise, 2000, 'the model change');
+        const awaited = awaitedModelChange(coordinator);
 
         if (ended) {
           gate.open();
@@ -407,8 +408,8 @@ for (const stop of ['interrupt', 'close'] as const)
         await within(closed.promise, 2000, 'the cancelled native session');
 
         if (stop === 'close') {
-          // keep the rejection pending beyond the native close, which alone must not release the conversation
-          await delay(400);
+          // the native close alone must not release the conversation while the turn waits on the rejection
+          await within(awaited, 2000, 'the turn to wait on the model change');
           assert.ok(!order.includes('coordinator closed'));
         }
 
