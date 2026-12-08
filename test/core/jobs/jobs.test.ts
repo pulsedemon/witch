@@ -234,13 +234,61 @@ test('the process-tree fixture and its MCP helpers exit after their test parent 
   }
 });
 
+test('the orphan-group fixture exits after its test parent is killed', async () => {
+  const parent = spawn(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `
+        import { spawn } from 'node:child_process';
+        const fixture = spawn(process.execPath, [process.argv[1]], { stdio: ['pipe', 'pipe', 'inherit'] });
+        fixture.stdout.once('data', (data) => process.send([fixture.pid, Number(String(data))]));
+        process.once('disconnect', () => process.exit(0));
+      `,
+      join(import.meta.dirname, '../../fixtures/orphan-group.mjs'),
+    ],
+    { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] },
+  );
+
+  const exited = once(parent, 'exit');
+  let fixture: number | undefined;
+  let command: number | undefined;
+
+  try {
+    [[fixture, command]] = (await within(
+      once(parent, 'message'),
+      3000,
+      'fixture startup',
+    )) as [[number, number]];
+
+    parent.kill('SIGKILL');
+    await exited;
+
+    await until(
+      'the fixture to exit after its parent',
+      async () => (await ps('pid=', [fixture!])).length === 0,
+    );
+  } finally {
+    parent.kill('SIGKILL');
+    await exited;
+
+    for (const target of [fixture, command && -command])
+      try {
+        if (target) process.kill(target, 'SIGKILL');
+      } catch {
+        // already gone
+      }
+  }
+});
+
 test("a group that a process its command's shell left behind starts or moves to is a job that stops", async () => {
   const jobs = new JobWatch({ interval: 50 });
 
   const agent = spawn(
     process.execPath,
     [join(import.meta.dirname, '../../fixtures/orphan-group.mjs')],
-    { stdio: ['ignore', 'pipe', 'inherit'] },
+    { stdio: ['pipe', 'pipe', 'inherit'] },
   );
 
   const command = Number(String((await once(agent.stdout, 'data'))[0]).trim());

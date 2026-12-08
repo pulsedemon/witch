@@ -3,7 +3,6 @@
 // once the agent has. prints the command's group id.
 import { spawn } from 'node:child_process';
 import process from 'node:process';
-import { setInterval } from 'node:timers';
 
 const command = spawn(
   '/bin/sh',
@@ -15,4 +14,5 @@ const command = spawn(
 );
 
 process.stdout.write(`${command.pid}\n`);
-setInterval(() => {}, 60_000);
+// exits with its parent, since Vitest waits on the worker stderr it inherits
+process.stdin.resume().once('end', () => process.exit(0));

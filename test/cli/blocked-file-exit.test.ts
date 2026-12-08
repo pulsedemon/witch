@@ -107,7 +107,8 @@ async function launch(command: string, options: Launch) {
       return { ended: Promise.resolve(), text: () => '' };
     }
 
-    const cat = spawn('cat', [], { stdio: [reader, 'pipe', 'inherit'] });
+    // a stopped or blocked cat left by a timed-out test would hold an inherited stderr, and Vitest waits on it
+    const cat = spawn('cat', [], { stdio: [reader, 'pipe', 'ignore'] });
     closeSync(reader);
 
     if (index === 0 && options.stalledStdout) cat.kill('SIGSTOP');

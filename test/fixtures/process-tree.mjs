@@ -39,5 +39,14 @@ process.stdout.write(`${stuck.pid} ${running.pid} ${server.pid}\n`);
 setInterval(() => {
   if (process.ppid === 1) process.exit(0);
 
-  if (recorded) appendFileSync('checks-fixture', '.');
+  if (!recorded) return;
+
+  try {
+    appendFileSync('checks-fixture', '.');
+  } catch (error) {
+    // a timed-out test's scratch is removed while its parent still runs, so the test is over
+    if (error.code === 'ENOENT') process.exit(0);
+
+    throw error;
+  }
 }, poll * 1000);
