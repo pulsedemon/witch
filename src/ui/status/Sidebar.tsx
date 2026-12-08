@@ -138,6 +138,8 @@ export function Sidebar({
   useEffect(() => {
     if (!timed) return;
 
+    // the first timed entry must not read the time left from the last idle period
+    setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 1000);
 
     return () => clearInterval(timer);

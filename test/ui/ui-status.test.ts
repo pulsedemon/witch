@@ -931,6 +931,33 @@ test('a brew row shows how long the brew has run and counts up on the sidebar ti
   }
 });
 
+test("the first brew listed after an idle stretch shows its time at once, not the clock's last reading", async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+  vi.setSystemTime(100_000);
+  const { app, coordinator } = fake({});
+
+  const ui = show(
+    createElement(SidebarView, { coordinator: app, height: 19 }),
+    115,
+    19,
+  );
+
+  try {
+    await until('the sidebar', () => /[⠁-⣿]/.test(ui.text()));
+    vi.setSystemTime(700_000);
+
+    coordinator.publish({
+      backgroundCommands: [{ ...brew(1), startedAt: 400_000 }],
+    });
+
+    await until('the brew', () =>
+      sidebarRows(ui.text()).includes('● 5M00S | brew 1'),
+    );
+  } finally {
+    ui.unmount();
+  }
+});
+
 test('brews take the sidebar rows first and show their last whole brews under a count when they overflow, leave a running familiar its heading and +N MORE row, and familiars take the rows they leave', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
 
