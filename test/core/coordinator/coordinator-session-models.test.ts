@@ -316,11 +316,9 @@ for (const stop of ['interrupt', 'close'] as const)
       // as Codex's does, the change ends only when its session closes
       session.selectModel = async () => {
         entered.resolve();
+        await until('the session to close', () => session.closed);
 
-        for (let wait = 0; wait < 100 && !session.closed; wait++)
-          await delay(10);
-
-        throw new Error(session.closed ? 'Session closed' : 'Still open');
+        throw new Error('Session closed');
       };
 
       const selecting = coordinator.selectModel({ agent: 'a', id: 'next' });

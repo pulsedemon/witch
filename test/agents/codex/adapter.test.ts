@@ -2,12 +2,11 @@ import assert from 'node:assert/strict';
 import { access, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
 import type { AgentEvent, Usage } from '../../../src/agents/types.js';
 import { appears, settled, until, within } from '../../fixtures/within.js';
 import type { RpcMessage } from '../../../src/agents/codex/json-rpc.js';
 import { untimed } from '../../fixtures/limits.js';
-import { fixture, close } from '../../fixtures/codex-adapter.js';
+import { fixture, close, replyTo } from '../../fixtures/codex-adapter.js';
 
 test("threads start with the mark in Codex's shell environment policy", async () => {
   const { session, cwd } = await fixture(undefined, {
@@ -101,13 +100,11 @@ test('a request Codex resolves itself leaves the queue before the turn ends', as
 
   try {
     const turn = session.send('withdrawn');
-    await appears(join(cwd, 'replied'));
-    await delay(50);
+    const types = () => events.map((event) => event.type);
+    await until('resolved', () => types().includes('request-resolved'));
 
     assert.deepEqual(
-      events
-        .map((event) => event.type)
-        .filter((type) => type.startsWith('request')),
+      types().filter((type) => type.startsWith('request')),
       ['request', 'request-resolved'],
     );
 
@@ -408,15 +405,15 @@ test('a steered spell is refused and Codex gets no turn/steer', async () => {
 });
 
 test('interrupt waits for the native turn to complete', async () => {
-  const { session, cwd } = await fixture();
+  const reply = replyTo('turn/interrupt');
+  const { session, cwd } = await fixture(undefined, reply);
 
   try {
     const turn = session.send('hold');
     await appears(join(cwd, 'prompt.json'));
     const interrupting = session.interrupt();
     const done = settled(interrupting);
-    await appears(join(cwd, 'replied'));
-    await delay(50);
+    await reply.replied;
     assert.equal(done(), false);
     await writeFile(join(cwd, 'release'), 'yes');
     await within(interrupting, 2000, 'interrupt');
@@ -473,13 +470,13 @@ test('an interrupt answered after the turn completed resolves with the completed
 });
 
 test('model selection waits for the settings notification', async () => {
-  const { session, cwd } = await fixture();
+  const reply = replyTo('thread/settings/update');
+  const { session, cwd } = await fixture(undefined, reply);
 
   try {
     const selecting = session.selectModel('held');
     const done = settled(selecting);
-    await appears(join(cwd, 'replied'));
-    await delay(50);
+    await reply.replied;
     assert.equal(done(), false);
     await writeFile(join(cwd, 'release'), 'yes');
     await within(selecting, 2000, 'model selection');

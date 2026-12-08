@@ -11,7 +11,6 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { test } from 'vitest';
 import stripAnsi from 'strip-ansi';
@@ -25,11 +24,9 @@ const suiteFiles = ['test/first.test.ts', 'test/second.test.ts'];
 function suite(label: string, failure = '') {
   return `import assert from 'node:assert/strict';
 import { appendFileSync } from 'node:fs';
-import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'vitest';
 test(${JSON.stringify(label)}, async () => {
   appendFileSync(process.env.MARKERS, ${JSON.stringify(`${label}:start\n`)});
-  await delay(20);
   ${failure ? `assert.fail(${JSON.stringify(failure)});` : ''}
   appendFileSync(process.env.MARKERS, ${JSON.stringify(`${label}:end\n`)});
 });
@@ -247,7 +244,9 @@ test('later case retains earlier scratch', async () => {
     assert.equal(existsSync(dirname(paths[0]!)), false);
   });
 
-test('a later Vitest run recovers killed-worker scratch while another live run retains its files', async () => {
+test('a later Vitest run recovers killed-worker scratch while another live run retains its files', async ({
+  signal,
+}) => {
   const killed = await fixture();
   const live = await fixture(killed.tmp);
   const recovery = await fixture(killed.tmp);
@@ -272,6 +271,7 @@ test('holds scratch until released', async () => {
   // starting a nested run under load outlasts a short poll, so this waits until that run ends or holds scratch
   const owner = async (f: typeof killed, running: ReturnType<typeof f.run>) => {
     let ended: string | undefined;
+    let line: string | undefined;
 
     void running.then(
       (result) => {
@@ -282,22 +282,21 @@ test('holds scratch until released', async () => {
       },
     );
 
-    for (;;) {
-      const line = (await readFile(f.markers, 'utf8'))
+    await eventually(signal, 'the run holding scratch', async () => {
+      line = (await readFile(f.markers, 'utf8'))
         .split('\n')
         .find((line) => line.startsWith('held:'));
 
-      if (line)
-        return JSON.parse(line.slice('held:'.length)) as {
-          directory: string;
-          pid: number;
-        };
-
-      if (ended !== undefined)
+      if (line === undefined && ended !== undefined)
         assert.fail(`Vitest run ended without holding scratch:\n${ended}`);
 
-      await delay(20);
-    }
+      return line !== undefined;
+    });
+
+    return JSON.parse(line!.slice('held:'.length)) as {
+      directory: string;
+      pid: number;
+    };
   };
 
   let dying: ReturnType<typeof killed.run> | undefined;
@@ -354,7 +353,6 @@ test('resource cleanup retains its mock state', async context => {
   vi.useFakeTimers({ toFake: ['Date'], now: 1000 });
   vi.spyOn(target, 'value').mockReturnValue('mocked');
   context.onTestFinished(() => report({phase:'resource', value:target.value(), now:Date.now()}));
-  await new Promise(resolve => setTimeout(resolve, 10));
   ${failure ? "assert.fail('setup failure sentinel');" : ''}
 });
 test('the following case sees restored state', () => report({phase:'next', value:target.value(), sameDate:Date===realDate}));
@@ -403,12 +401,11 @@ test('dependent resources close before restoration', context => {
   let callbacks = 0;
   ${clock === 'Date' ? '' : `const timer = ${clock === 'timeouts' ? 'setTimeout' : 'setInterval'}(() => callbacks++, 20);`}
   cleanup(async () => {
-    await new Promise(resolve => original.setTimeout(resolve, 10));
+    await new Promise(resolve => setImmediate(resolve));
     firstClosed = true;
     report({ phase: 'first', value: target.value() });
   });
-  cleanup(async () => {
-    await new Promise(resolve => original.setTimeout(resolve, 10));
+  cleanup(() => {
     assert.equal(firstClosed, true, 'first resource must finish before the dependent release');
     ${clock === 'Date' ? '' : `${clock === 'timeouts' ? 'clearTimeout' : 'clearInterval'}(timer);`}
     vi.advanceTimersByTime(100);

@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'vitest';
 import type { TestContext } from 'vitest';
 import { watchMerges } from '../../../src/core/repository/merge-watch.js';
@@ -294,8 +293,15 @@ test('a stop after child cleanup holds parent repair until the next user prompt'
   const s = await stack(t);
   await s.mergeChild();
   await s.c.interrupt();
+  let started = false;
+
+  s.c.subscribe(() => {
+    if (s.c.snapshot.automatic) started = true;
+  });
+
   await s.conflict();
-  await delay(100);
+  // a repair takes the phase as it starts, within the conflict's observation
+  assert.equal(started, false);
   assert.deepEqual(s.repairs(), []);
   assert.deepEqual((await s.x.query()).ownClaim, s.claim);
   await s.c.send('Resume the authorized stack maintenance');

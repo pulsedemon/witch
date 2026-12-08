@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { test } from 'vitest';
 import { running } from '../../../src/agents/shutdown.js';
@@ -581,20 +580,22 @@ test.skipIf(process.platform !== 'darwin')(
       );
     };
 
-    /** `until` counts attempts, and each of these reads spawns a process, so this one keeps to elapsed time. */
     const eventually = async (what: string, count: number) => {
-      const deadline = performance.now() + 10_000;
       let seen: string[] = [];
 
-      while (performance.now() < deadline) {
-        seen = await held();
-
-        if (seen.length === count) return seen;
-
-        await delay(50);
+      try {
+        await until(
+          what,
+          async () => (seen = await held()).length === count,
+          300,
+        );
+      } catch (error) {
+        throw new Error(`${(error as Error).message}: ${seen.join(' | ')}`, {
+          cause: error,
+        });
       }
 
-      return assert.fail(`timed out waiting for ${what}: ${seen.join(' | ')}`);
+      return seen;
     };
 
     try {

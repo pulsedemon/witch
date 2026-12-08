@@ -145,7 +145,7 @@ promises.rm = async (path, ...rest) => {
   } catch {}
   if (report) {
     appendFileSync(${JSON.stringify(log)}, JSON.stringify({ path, started: Date.now() }) + '\\n');
-    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await new Promise(() => {});
   }
   return rm(path, ...rest);
 };

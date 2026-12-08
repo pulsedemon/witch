@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { constants, promises as files } from 'node:fs';
 import { join } from 'node:path';
-import { setImmediate, setTimeout as delay } from 'node:timers/promises';
+import { setImmediate } from 'node:timers/promises';
 import { onTestFinished, test, vi } from 'vitest';
 import {
   callControl,
@@ -199,7 +199,7 @@ test('closing waits for a handler still running after its scan ended', async () 
   await within(reached.promise, 3000, 'the stalled handler');
   let closed = false;
   const closing = opened.close().then(() => (closed = true));
-  await delay(200);
+  await setImmediate();
   assert.equal(closed, false);
   gate.resolve();
   await closing;

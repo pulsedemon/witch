@@ -24,6 +24,7 @@ import {
   legacyLock,
   measureControl,
   pauseDiscovery,
+  presenceWritten,
   transferExpiry,
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
@@ -606,7 +607,7 @@ test('a delayed presence writer drains before replacement activation publishes',
     );
 
     await a.coordinator.close();
-    await delay(150);
+    await presenceWritten(a.coordination);
     assert.deepEqual(await registry.presences(), []);
   } finally {
     finish.resolve();

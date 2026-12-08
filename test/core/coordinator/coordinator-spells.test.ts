@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
-import { setTimeout as delay } from 'node:timers/promises';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import type { Subagent } from '../../../src/agents/types.js';
 import type { Coordinator } from '../../../src/core/coordinator.js';
 import { unitFixture } from '../../fixtures/coordinator.js';
@@ -62,12 +61,13 @@ test('a spell event shows one cast row, which reopening keeps', async () => {
 
 test('a repeated cast keeps its one row and first time, before and after a reconnect', async () => {
   const f = await unitFixture();
+  vi.useFakeTimers({ toFake: ['Date'] });
 
   try {
     const emit = f.a.sessions[0]!.options.onEvent;
     emit({ type: 'spell', cast: tdd });
     const [row] = casts(f.coordinator);
-    await delay(5);
+    vi.advanceTimersByTime(5);
     emit({ type: 'spell', cast: tdd });
     assert.deepEqual(casts(f.coordinator), [row]);
     (await reconnect(f))({ type: 'spell', cast: tdd });

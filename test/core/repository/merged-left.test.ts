@@ -3,7 +3,6 @@ import { constants } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import { chmod, open, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { beforeEach, test, vi } from 'vitest';
 import { cleanUpMerge } from '../../../src/core/repository/merged.js';
 import type { MergeCleanup } from '../../../src/core/repository/merged.js';
@@ -423,18 +422,26 @@ test('a checkout that goes back to the merged branch during the fetch keeps it',
  * reader can finish, so the scan after it finds nothing.
  */
 async function hold(fifo: string, act: () => Promise<unknown>) {
-  let writer: FileHandle | undefined;
+  let opened: FileHandle | undefined;
 
-  for (let attempt = 0; !writer; attempt++)
-    try {
-      writer = await open(fifo, constants.O_WRONLY | constants.O_NONBLOCK);
-    } catch (error) {
-      // ENXIO: nobody has it open to read yet
-      if ((error as NodeJS.ErrnoException).code !== 'ENXIO' || attempt > 1000)
-        throw error;
+  await until(
+    'a reader on the FIFO',
+    async () => {
+      try {
+        opened = await open(fifo, constants.O_WRONLY | constants.O_NONBLOCK);
 
-      await delay(10);
-    }
+        return true;
+      } catch (error) {
+        // ENXIO: nobody has it open to read yet
+        if ((error as NodeJS.ErrnoException).code !== 'ENXIO') throw error;
+
+        return false;
+      }
+    },
+    500,
+  );
+
+  const writer = opened!;
 
   try {
     await act();

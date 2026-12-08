@@ -65,7 +65,9 @@ const released = path => access(path).then(() => true, () => false);
 while (!(await released(${JSON.stringify(release)})) && !(await released(${JSON.stringify(release)} + '.' + process.pid))) await delay(20);
 if (message.content === 'malformed stream') {
   console.log('invalid JSON');
-  await delay(60000);
+  // held until the parent kills it, or a minute if a failed test never does
+  setTimeout(() => {}, 60_000);
+  await new Promise(() => {});
 }
 console.log(result);
 `,

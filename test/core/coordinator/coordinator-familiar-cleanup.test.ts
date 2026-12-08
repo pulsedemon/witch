@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { test, vi } from 'vitest';
 import type * as Process from '../../../src/persistence/process.js';
 import { terminateBefore } from '../../../src/persistence/process.js';
@@ -76,8 +75,14 @@ test('a cleanup notice arriving while a conversation switch replaces the store l
       // the store counts as closed from here until the switch installs the next one
       const closing = close.call(this);
       cleanup.watch('stubborn', stubborn.processes);
+
       // the watch's first tick finds the wrapper gone and its stop gives up at once
-      await delay(2500);
+      await until(
+        'the cleanup notice waiting for the switch',
+        () => cleanup['pending'].length === 1,
+        400,
+      );
+
       held = true;
 
       return closing;

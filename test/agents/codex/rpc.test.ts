@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { setTimeout as delay } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import { ClaudeAdapter } from '../../../src/agents/claude/adapter.js';
 import { CodexAdapter } from '../../../src/agents/codex/adapter.js';
@@ -58,6 +57,8 @@ test('RPC restart closure retains the existing SIGTERM policy', async () => {
 
   try {
     await write(child, rpc, Buffer.from('{"method":"ready"}\n'));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const kill = vi.spyOn(child, 'kill');
 
     const closing = rpc
       .close({ restart: true, deadline: performance.now() + 50 })
@@ -67,9 +68,10 @@ test('RPC restart closure retains the existing SIGTERM policy', async () => {
         return escalated;
       });
 
-    await delay(150);
+    await vi.advanceTimersByTimeAsync(150);
+    vi.useRealTimers();
     assert.equal(stopped, false);
-    assert.equal(child.signalCode, null);
+    assert.deepEqual(kill.mock.calls, [['SIGTERM']]);
     child.kill('SIGKILL');
 
     assert.equal(
