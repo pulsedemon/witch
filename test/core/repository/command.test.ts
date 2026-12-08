@@ -3,7 +3,11 @@ import { readFileSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
-import { NativeStop, NativeStopTimeout } from '../../../src/agents/shutdown.js';
+import {
+  NativeStop,
+  NativeStopTimeout,
+  signalGroup,
+} from '../../../src/agents/shutdown.js';
 import { runCommand } from '../../../src/core/repository/command.js';
 import { processTable, ps } from '../../../src/persistence/process.js';
 import type { ProcessRow } from '../../../src/persistence/process.js';
@@ -495,13 +499,14 @@ function failListing(during: () => Promise<void> = async () => {}) {
 test('a stopped command whose group listing fails returns once its killed member is reaped', async () => {
   const command = await left(unreaped());
 
-  // the member's parent exits during the listing, so the kernel reaps the member before the listing fails
+  // the member's parent exits during the listing, so the kernel reaps the member before the listing fails. the group
+  // answers for a moment after its member leaves `ps`, so this waits on the signal the stop reads
   const listings = failListing(async () => {
     process.kill(command.pid('outside')!, 'SIGKILL');
 
     await until(
       'the member to be reaped',
-      async () => !(await actual.ps('pid=', [command.pid('member')!])).length,
+      () => !signalGroup(command.pid('leader')!, 0),
     );
   });
 
