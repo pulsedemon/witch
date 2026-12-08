@@ -286,7 +286,11 @@ test('recommendation keeps the next chooser waiting until a brew ends', async (t
 
   if (blocked.kind !== 'error') assert.fail(JSON.stringify(blocked));
 
-  assert.match(blocked.message, /familiars and brews/);
+  assert.match(
+    blocked.message,
+    /^Stop the running familiars and brews before choosing or reserving a task\./,
+  );
+
   assert.equal(await f.ledger(), before);
 
   const queued = await callControl(second.binding, {

@@ -15,6 +15,7 @@ import {
   savedModelNotices,
   unitFixture,
 } from '../../fixtures/coordinator.js';
+import { exhaustion } from '../../fixtures/coordinator-exhaustion.js';
 import { record } from '../../fixtures/store.js';
 import { until, within } from '../../fixtures/within.js';
 
@@ -1181,6 +1182,65 @@ test('a /model switch whose source cannot reconnect activates with transcript co
     assert.match(b.inputs[0]!.context!, /could not summarize/);
     assert.match(b.inputs[0]!.context!, /User: Start the migration/);
   } finally {
+    await coordinator.close();
+  }
+});
+
+test('a same-runtime choice that a handoff in flight turns into a stopped handoff back is canceled, not applied', async () => {
+  const { coordinator, claude, codex, hook, store } = await exhaustion();
+  const gate = new TurnGate();
+
+  try {
+    await coordinator.send('first');
+    claude.gate = gate;
+
+    const leaving = coordinator.selectModel({
+      agent: 'codex',
+      id: 'gpt-6.1-astra',
+    });
+
+    await within(gate.entered, 2000, 'the summary turn');
+    assert.equal(coordinator.snapshot.phase, 'switching');
+
+    const returning = coordinator.selectModel({
+      agent: 'claude',
+      id: 'claude-sonnet-5-5',
+    });
+
+    let stopped = false;
+
+    // the stop lands on the memory read after the handoff back closes Codex, before Claude reconnects
+    hook.current = async (args, run) => {
+      if (
+        !stopped &&
+        codex.sessions.at(-1)?.session.closed &&
+        args.includes('status')
+      ) {
+        stopped = true;
+        await coordinator.interrupt();
+      }
+
+      return run();
+    };
+
+    gate.open();
+    await leaving;
+    await returning;
+    assert.equal(stopped, true);
+    assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
+    const { id } = coordinator.snapshot.conversation!;
+    await coordinator.close();
+
+    assert.deepEqual(await savedModelNotices(store, id), [
+      'Model choice: claude · Opus 5.5',
+      'Model applied: claude · Opus 5.5',
+      'Model choice: codex · gpt-6.1-astra',
+      'Model choice: claude · Sonnet 5.5, waits for running work',
+      'Model applied: codex · gpt-6.1-astra',
+      'Model choice canceled: stopped before it applied',
+    ]);
+  } finally {
+    gate.open();
     await coordinator.close();
   }
 });
