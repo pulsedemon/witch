@@ -407,7 +407,7 @@ for (const [failure, signal] of [
 
     for (const name of await readdir(inbox))
       if (
-        (await readFile(join(inbox, name), 'utf8')).includes(
+        (await readFile(join(inbox, name), 'utf8').catch(() => '')).includes(
           '"selection-status"',
         )
       )
