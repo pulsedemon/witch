@@ -68,7 +68,7 @@ test('a solo suggestion beside an active claim keeps the promotion text, and sel
 
   assert.match(
     instructions,
-    /--with-claim[^.]*\. Beside an active claim it also releases your recorded suggestion/,
+    /naming a reference the active claim holds also releases your recorded suggestion[^.]*; naming the suggestion's reference promotes it instead/,
   );
 });
 
