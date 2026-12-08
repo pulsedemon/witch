@@ -151,7 +151,8 @@ test('a copy leaves out a marked rule and the space after it, turns a marked tab
 });
 
 test('selected text drops trailing spaces in time linear in a long run of spaces before text', () => {
-  const started = performance.now();
+  // processor time, since a loaded machine stretches wall time without the trim doing more work
+  const started = process.cpuUsage();
 
   assert.equal(
     selectedText(
@@ -164,7 +165,8 @@ test('selected text drops trailing spaces in time linear in a long run of spaces
   );
 
   // a trim that backtracks over the run takes seconds
-  assert.ok(performance.now() - started < 500);
+  const { user, system } = process.cpuUsage(started);
+  assert.ok(user + system < 500_000);
 });
 
 test('selection keeps complete emoji clusters containing variation selectors and joiners', () => {
