@@ -1,36 +1,56 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
-import { test, vi } from 'vitest';
+import { promises as files } from 'node:fs';
+import { join, sep } from 'node:path';
+import { onTestFinished, test, vi } from 'vitest';
 import type { FamiliarProgress } from '../../src/agents/familiar-report.js';
 import { FamiliarReports } from '../../src/cli/familiar-run.js';
 import { ControlHost } from '../../src/persistence/control.js';
+import { controlWindow } from '../../src/persistence/control-window.js';
 import { scratch } from '../fixtures/scratch.js';
 
-const window = 1000;
+const start = 1_000_000;
 
-vi.mock('../../src/persistence/control-window.js', () => ({
-  controlWindow: 1000,
-}));
+const failure =
+  /Familiar reporting failed: .*did not reply before the deadline/;
 
-/** a host that holds each terminal update until `answer` settles, recording the statuses it received. */
-async function reporting(answer: () => Promise<void>) {
+/**
+ * a host that holds the terminal update until `answer`, on a `Date` frozen at `start`, the only clock either side reads for
+ * a deadline. step it only once `entered` settles, so the host's own deadline check sees an unexpired request.
+ */
+async function reporting() {
+  vi.useFakeTimers({ toFake: ['Date'], now: start });
   const directory = join(await scratch('witch-final-report-'), 'control');
   const statuses: string[] = [];
+  const entered = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<void>();
+  let polled = Promise.withResolvers<void>();
+  const read = files.readFile;
+
+  // the client checks its deadline in the same tick as each read of its reply
+  vi.spyOn(files, 'readFile').mockImplementation((...args) => {
+    if (String(args[0]).includes(`${sep}replies${sep}`)) polled.resolve();
+
+    return read(...args);
+  });
 
   const host = await ControlHost.open(
     directory,
     async ({ action }) => {
       const { status } = (action as { progress: FamiliarProgress }).progress;
       statuses.push(status);
-
-      if (status !== 'running') await answer();
+      entered.resolve();
+      await answer.promise;
 
       return { kind: 'familiar-updated' };
     },
     () => {},
   );
+
+  onTestFinished(async () => {
+    answer.resolve();
+    await host.close();
+  });
 
   const reports = new FamiliarReports(
     { directory, conversation: 'conversation', activation: randomUUID() },
@@ -38,53 +58,59 @@ async function reporting(answer: () => Promise<void>) {
     () => {},
   );
 
-  return { host, reports, statuses };
+  /** moves the clock to `time` and settles at the client's next read of its reply. */
+  const step = (time: number) => {
+    polled = Promise.withResolvers<void>();
+    vi.setSystemTime(time);
+
+    return polled.promise;
+  };
+
+  return {
+    reports,
+    statuses,
+    entered: entered.promise,
+    answer: answer.resolve,
+    step,
+  };
 }
 
-test('a completed report survives a host that answers after one control window', async () => {
-  const { host, reports, statuses } = await reporting(() => delay(2 * window));
+const waiting = (polled: Promise<void>, finishing: Promise<void>) =>
+  Promise.race([
+    polled,
+    finishing.then(
+      () => assert.fail('the report settled before its deadline'),
+      () => assert.fail('the report failed before its deadline'),
+    ),
+  ]);
 
-  try {
-    await reports.finish({ status: 'completed', report: 'Done.' });
-    assert.deepEqual(statuses, ['completed']);
-  } finally {
-    await host.close();
-  }
+const failed = (polled: Promise<void>, finishing: Promise<void>) =>
+  Promise.race([
+    assert.rejects(finishing, failure),
+    polled.then(() => assert.fail('the report outlived its deadline')),
+  ]);
+
+test('a completed report is answered just before three control windows', async () => {
+  const { reports, statuses, entered, answer, step } = await reporting();
+  const finishing = reports.finish({ status: 'completed', report: 'Done.' });
+  await entered;
+  await waiting(step(start + 3 * controlWindow - 1), finishing);
+  answer();
+  await finishing;
+  assert.deepEqual(statuses, ['completed']);
 });
 
-test('a completed report to a host that never answers fails after three control windows', async () => {
-  const gate = Promise.withResolvers<void>();
-  const { host, reports } = await reporting(() => gate.promise);
-  const started = Date.now();
-
-  try {
-    await assert.rejects(
-      reports.finish({ status: 'completed', report: 'Done.' }),
-      /Familiar reporting failed: .*did not reply before the deadline/,
-    );
-
-    // measured on Date.now, the clock that sets and checks the deadline; performance.now can read up to 1 ms longer
-    assert.ok(Date.now() - started >= 3 * window);
-  } finally {
-    gate.resolve();
-    await host.close();
-  }
+test('a completed report to a host that never answers fails at three control windows', async () => {
+  const { reports, entered, step } = await reporting();
+  const finishing = reports.finish({ status: 'completed', report: 'Done.' });
+  await entered;
+  await failed(step(start + 3 * controlWindow), finishing);
 });
 
-test('a failed report fails sooner than a completed one', async () => {
-  const gate = Promise.withResolvers<void>();
-  const { host, reports } = await reporting(() => gate.promise);
-  const started = Date.now();
-
-  try {
-    await assert.rejects(
-      reports.finish({ status: 'failed', report: 'Broke.' }),
-      /Familiar reporting failed: .*did not reply before the deadline/,
-    );
-
-    assert.ok(Date.now() - started < 3 * window);
-  } finally {
-    gate.resolve();
-    await host.close();
-  }
+test('a failed report to a host that never answers fails at one control window', async () => {
+  const { reports, entered, step } = await reporting();
+  const finishing = reports.finish({ status: 'failed', report: 'Broke.' });
+  await entered;
+  await waiting(step(start + controlWindow - 1), finishing);
+  await failed(step(start + controlWindow), finishing);
 });
