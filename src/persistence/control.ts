@@ -425,6 +425,8 @@ export class ControlHost {
   private reading?: Promise<void>;
   /** requests whose handlers are running, by id. */
   private readonly handling = new Map<string, Promise<void>>();
+  /** answered requests whose files are being removed, by id. */
+  private readonly expiring = new Map<string, Promise<void>>();
   /** each serial group takes one reply descriptor at a time. */
   private readonly busy = new Set<false | string>();
   /** requests already parsed, so a read only opens new entries; under load, rereading each one held the queue for seconds. */
@@ -499,8 +501,12 @@ export class ControlHost {
   }
 
   async drain(): Promise<void> {
-    while (this.reading || this.handling.size)
-      await Promise.all([this.reading, ...this.handling.values()]);
+    while (this.reading || this.handling.size || this.expiring.size)
+      await Promise.all([
+        this.reading,
+        ...this.handling.values(),
+        ...this.expiring.values(),
+      ]);
   }
 
   async close(): Promise<void> {
@@ -632,87 +638,117 @@ export class ControlHost {
     let wake: number | undefined;
     const listed = new Set<string>();
 
-    for (const name of await files.readdir(join(this.directory, 'inbox'))) {
-      if (this.closed) return wake;
+    // under load each entry's file operations wait seconds on the threadpool, so a pass reads its entries together
+    const entries = await Promise.allSettled(
+      (await files.readdir(join(this.directory, 'inbox'))).map(async (name) => {
+        const at = await this.entry(name, listed);
 
-      if (!name.endsWith('.json')) continue;
-
-      const parsed = idSchema.safeParse(name.slice(0, -5));
-
-      if (!parsed.success) continue;
-
-      const id = parsed.data;
-      listed.add(id);
-
-      if (this.handling.has(id)) continue;
-
-      let entry = this.known.get(id);
-
-      if (!entry) {
-        const answered = await files
-          .access(join(this.directory, 'replies', name))
-          .then(
-            () => true,
-            (error: unknown) => {
-              if ((error as NodeJS.ErrnoException).code === 'ENOENT')
-                return false;
-
-              throw error;
-            },
-          );
-
-        const text = await read(join(this.directory, 'inbox', name), true);
-
-        if (text === undefined) continue;
-
-        try {
-          const envelope = controlRequestSchema.parse(JSON.parse(text));
-
-          if (envelope.id !== id)
-            throw new Error('Request id does not match its file.');
-
-          if (envelope.version === 2 && !this.arbitrated)
-            throw new Error('This mailbox does not take version 2 requests.');
-
-          entry = { request: envelope, answered };
-        } catch (error) {
-          if (!answered)
-            await this.reply(id, {
-              kind: 'error',
-              message: errorMessage(error),
-            });
-
-          continue;
-        }
-
-        this.known.set(id, entry);
-      }
-
-      const { request } = entry;
-
-      if (!entry.answered) {
-        const concurrent = this.concurrent?.(request) ?? false;
-
-        if (concurrent === true || !this.busy.has(concurrent))
-          this.start(id, request, concurrent);
-
-        continue;
-      }
-
-      if (Date.now() >= expiry(request)) {
-        await this.expire(id);
-        this.known.delete(id);
-
-        continue;
-      }
-
-      wake = Math.min(wake ?? Infinity, expiry(request));
-    }
+        if (at !== undefined) wake = Math.min(wake ?? Infinity, at);
+      }),
+    );
 
     for (const id of this.known.keys())
       if (!listed.has(id)) this.known.delete(id);
 
+    for (const entry of entries)
+      if (entry.status === 'rejected') throw entry.reason;
+
     return wake;
+  }
+
+  /** starts or expires one inbox entry; resolves to when an answered request must be looked at again. */
+  private async entry(
+    name: string,
+    listed: Set<string>,
+  ): Promise<number | undefined> {
+    if (this.closed || !name.endsWith('.json')) return;
+
+    const parsed = idSchema.safeParse(name.slice(0, -5));
+
+    if (!parsed.success) return;
+
+    const id = parsed.data;
+    listed.add(id);
+
+    if (this.handling.has(id) || this.expiring.has(id)) return;
+
+    let entry = this.known.get(id);
+
+    if (!entry) {
+      const answered = await files
+        .access(join(this.directory, 'replies', name))
+        .then(
+          () => true,
+          (error: unknown) => {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT')
+              return false;
+
+            throw error;
+          },
+        );
+
+      const text = await read(join(this.directory, 'inbox', name), true);
+
+      if (text === undefined) return;
+
+      try {
+        const envelope = controlRequestSchema.parse(JSON.parse(text));
+
+        if (envelope.id !== id)
+          throw new Error('Request id does not match its file.');
+
+        if (envelope.version === 2 && !this.arbitrated)
+          throw new Error('This mailbox does not take version 2 requests.');
+
+        entry = { request: envelope, answered };
+      } catch (error) {
+        if (!answered)
+          await this.reply(id, {
+            kind: 'error',
+            message: errorMessage(error),
+          });
+
+        return;
+      }
+
+      this.known.set(id, entry);
+    }
+
+    const { request } = entry;
+
+    if (!entry.answered) {
+      const concurrent = this.concurrent?.(request) ?? false;
+
+      if (concurrent === true || !this.busy.has(concurrent))
+        this.start(id, request, concurrent);
+
+      return;
+    }
+
+    if (Date.now() < expiry(request)) return expiry(request);
+
+    this.expireAnswered(id);
+  }
+
+  /** a stalled cleanup holds only its own entry, which stays known until it settles; a failure backs off like a failed read. */
+  private expireAnswered(id: string): void {
+    const expiring = this.expire(id)
+      .then(
+        () => {
+          this.known.delete(id);
+        },
+        (error: unknown) => this.backOff(error),
+      )
+      .finally(() => this.expiring.delete(id));
+
+    this.expiring.set(id, expiring);
+  }
+
+  private backOff(error: unknown): void {
+    this.failed(error);
+    this.backoff = true;
+    clearTimeout(this.timer);
+    this.schedule(Date.now() + interval);
   }
 
   /** a failed handler backs off like a failed read, and its entry is read from disk again; either way the inbox is read again once it settles. */
@@ -726,10 +762,7 @@ export class ControlHost {
     const handling = this.respond(id, request)
       .catch((error: unknown) => {
         this.known.delete(id);
-        this.failed(error);
-        this.backoff = true;
-        clearTimeout(this.timer);
-        this.schedule(Date.now() + interval);
+        this.backOff(error);
       })
       .finally(() => {
         const entry = this.known.get(id);

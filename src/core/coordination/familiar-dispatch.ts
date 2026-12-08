@@ -144,6 +144,16 @@ export class FamiliarAdmission {
   }
 }
 
+/** a process poll answers from memory; other requests wait only behind their own familiar's, since under load a shared queue cost them their window. */
+export function familiarConcurrency({
+  action,
+}: ControlRequest): boolean | string {
+  return (
+    action.kind === 'familiar-process' ||
+    (isFamiliarAction(action) && action.run)
+  );
+}
+
 /** each pending registration's stdout check by run, so its repeated polls start only one. */
 const redirects = new Map<string, { redirected?: boolean }>();
 
