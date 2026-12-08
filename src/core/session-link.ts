@@ -509,7 +509,17 @@ export class SessionLink {
     try {
       const session = await this.connect(selection.agent, undefined, selection);
       conversation.sessions[selection.agent] = await apply(session);
-      await this.host.save();
+
+      try {
+        await this.host.save();
+      } catch (error) {
+        // a live session already runs the new model, so the conversation shows it even when saving it fails
+        if (!starting)
+          this.host.publish({ conversation, native: session.info });
+
+        throw error;
+      }
+
       this.host.publish({ conversation, native: session.info });
     } catch (error) {
       if (!starting) throw error;
