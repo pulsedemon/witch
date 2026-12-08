@@ -51,10 +51,10 @@ export const view = (fields: object) =>
 export const firstRead = (watch: RepositoryWatch) =>
   until('the first read', () => watch.pullRequestReadAt !== undefined);
 
-/** advances the fake clock and waits for the pull request read it starts, which `pullRequestReadAt` moves on only after publishing. */
-export async function advanceRead(watch: RepositoryWatch, ms = 5000) {
+/** advances the fake clock 5 s and waits for the pull request read it starts, which `pullRequestReadAt` moves on only after publishing. */
+export async function advanceRead(watch: RepositoryWatch) {
   const before = watch.pullRequestReadAt;
-  await vi.advanceTimersByTimeAsync(ms);
+  await vi.advanceTimersByTimeAsync(5000);
 
   await until(
     'the pull request read',

@@ -57,7 +57,7 @@ const patches = {
 
 type Deadline = keyof typeof patches;
 
-/** with a `marker` path, the child also writes that file when the deadline is reached. */
+/** with a `marker` path, the child also writes that file at the deadline's marker point; only `progress-report` has one, where a running update times out. */
 export function cliDeadlineHook(deadline: Deadline, marker?: string): string {
   const url = new URL(import.meta.url);
   url.hash = marker ? `${deadline}:${encodeURIComponent(marker)}` : deadline;
@@ -89,7 +89,9 @@ if (deadline) {
       if (patched === source)
         throw new Error(`${deadline} deadline missing in ${file}`);
 
-      if (markerPath && marker) {
+      if (markerPath) {
+        if (!marker) throw new Error(`${deadline} has no marker in ${file}`);
+
         const mark = `process.getBuiltinModule('node:fs').writeFileSync(${JSON.stringify(decodeURIComponent(markerPath))}, '');`;
         const before = patched;
 
