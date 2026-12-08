@@ -130,7 +130,7 @@ function claimInput(owner: ClaimOwner, input: ClaimInput) {
   };
 }
 
-function conflicting(
+function refuseConflict(
   ledger: Ledger,
   owner: ClaimOwner,
   input: ReturnType<typeof claimInput>,
@@ -175,7 +175,7 @@ function reserve(
   process: ProcessIdentity,
   replace: boolean,
 ): TaskClaim {
-  conflicting(ledger, owner, input);
+  refuseConflict(ledger, owner, input);
   const { active, suggestion } = ownEntries(ledger.claims, owner.conversation);
   const adjacent = suggestion && overlaps(suggestion, owner, input);
   const promoted = active && adjacent ? suggestion : undefined;
@@ -1271,7 +1271,7 @@ export class CoordinationStore {
       if (selection(ledger, scope, id).position !== 1)
         throw new Error('Wait for first position before recommending a task.');
 
-      conflicting(ledger, scope.owner, normalized);
+      refuseConflict(ledger, scope.owner, normalized);
       const { active } = ownEntries(ledger.claims, scope.owner.conversation);
 
       if (active && overlaps(active, scope.owner, normalized))

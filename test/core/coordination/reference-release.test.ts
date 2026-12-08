@@ -262,3 +262,58 @@ test('a suggestion promoted beside an opened pull request is work of its own tha
     `task:${opened.claim.owner.project}:notes`,
   ]);
 });
+
+for (const flag of ['--with-claim', '--pr-work'] as const)
+  test(`${flag} may name the suggestion held beside an opened pull request`, async (t) => {
+    const cleanup = orderedCleanup(t.onTestFinished);
+    const f = await unitCoordinationFixture(cleanup);
+    const a = await f.start();
+    const binding = await a.binding();
+    const pull = 'https://github.com/acme/queue/pull/5';
+    const issue = 'https://github.com/acme/queue/issues/17';
+    const next = 'https://github.com/acme/queue/pull/6';
+
+    const opened = await callControl(binding, {
+      kind: 'claim',
+      openedPr: true,
+      input: { reference: pull, summary: 'Open pull request' },
+    });
+
+    if (opened.kind !== 'claimed') assert.fail(JSON.stringify(opened));
+
+    const choosing = await selectionTurn(cleanup, a);
+    const { ticket } = await choosing.select();
+
+    await callControl(binding, {
+      kind: 'recommend',
+      selection: ticket.id,
+      input: { reference: issue, summary: 'Issue 17' },
+    });
+
+    await choosing.finish();
+
+    const claimed = await callControl(
+      binding,
+      flag === '--with-claim'
+        ? {
+            kind: 'claim',
+            withClaim: issue,
+            input: {
+              reference: 'task:side',
+              summary: 'Pull request, issue 17 and side work',
+            },
+          }
+        : {
+            kind: 'claim',
+            openedPr: true,
+            prWork: issue,
+            input: { reference: next, summary: 'Pull requests 5 and 6' },
+          },
+    );
+
+    if (claimed.kind !== 'claimed') assert.fail(JSON.stringify(claimed));
+
+    assert.equal(claimed.claim.id, opened.claim.id);
+    assert.ok(claimed.claim.references.includes('github:acme/queue#17'));
+    assert.equal((await a.query()).ownSuggestion, undefined);
+  });

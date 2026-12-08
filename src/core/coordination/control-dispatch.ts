@@ -703,10 +703,13 @@ async function claimOutcome(
           owner.conversation,
         );
 
-        const existing = active ?? suggestion;
+        const holder = (reference: string) =>
+          [active, suggestion].find((entry) =>
+            entry?.references.includes(taskReference(reference, owner.project)),
+          );
 
-        const before = [input.reference, ...input.aliases].some((value) =>
-          suggestion?.references.includes(taskReference(value, owner.project)),
+        const before = [input.reference, ...input.aliases].some(
+          (value) => suggestion && holder(value) === suggestion,
         )
           ? suggestion
           : active;
@@ -714,18 +717,17 @@ async function claimOutcome(
         // reserve mutates this ledger entry before claimed() reads it
         previous = before && structuredClone(before);
 
-        if (
-          action.withClaim !== undefined &&
-          !existing?.references.includes(
-            taskReference(action.withClaim, owner.project),
-          )
-        )
+        if (action.withClaim !== undefined && !holder(action.withClaim))
           throw new Error(
             '--with-claim must name a reference you already hold.',
           );
 
         if (action.prWork !== undefined)
-          host.work.prior(existing, action.prWork, owner.project);
+          host.work.prior(
+            holder(action.prWork) ?? active,
+            action.prWork,
+            owner.project,
+          );
       },
     );
   } catch (error) {

@@ -8,6 +8,7 @@ import { callControl } from '../../src/persistence/control.js';
 import { SidebarView } from '../fixtures/ui.js';
 import { App } from '../../src/ui/App.js';
 import { coordinationText } from '../../src/ui/commands/peers.js';
+import { writeControl } from '../../src/cli/cli-control.js';
 import { TurnGate } from '../fixtures/agent.js';
 import {
   unitCoordinationFixture,
@@ -693,4 +694,51 @@ test('/task and /peers show a suggestion beside the active claim, and /task show
   assert.ok(peers.includes(`Claim: ${suggestion.id}`));
   assert.ok(peers.includes('Suggested task'));
   assert.ok(peers.includes('agent-1 | idle | branch-1'));
+});
+
+test('--peers text lists the suggestion beside its own and a peer active claim', () => {
+  const owner = peer(1);
+
+  const own = {
+    ...owner.claim!,
+    id: randomUUID(),
+    summary: 'Own pull request',
+  };
+
+  const suggested = (summary: string) => ({
+    ...own,
+    id: randomUUID(),
+    summary,
+    suggestion: { selection: randomUUID() },
+  });
+
+  const mine = suggested('Own next issue');
+  const theirs = suggested('Peer next issue');
+
+  const write = vi
+    .spyOn(process.stdout, 'write')
+    .mockImplementation(() => true);
+
+  try {
+    writeControl(
+      {
+        kind: 'peers',
+        snapshot: {
+          ...snapshot([{ ...owner, suggestion: theirs }]),
+          ownClaim: own,
+          ownSuggestion: mine,
+        },
+      },
+      false,
+    );
+
+    assert.deepEqual(String(write.mock.calls[0]![0]).split('\n').slice(0, 4), [
+      `Current task: Own pull request (${own.id})`,
+      `Suggested task: Own next issue (${mine.id})`,
+      'Task 1 | agent-1 | idle | /work/checkout-1 | peer-1',
+      `Suggested task: Peer next issue (${theirs.id})`,
+    ]);
+  } finally {
+    write.mockRestore();
+  }
 });

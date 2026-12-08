@@ -712,42 +712,62 @@ test('a claim that overlaps only the active claim keeps the suggestion and the s
   assert.deepEqual((await f.store.state()).selections, [ticket]);
 });
 
-test('promotion beside an active claim waits for a pending transfer', async (t) => {
-  const { f, a, active } = await holding(orderedCleanup(t.onTestFinished));
-  const first = await f.begin(a);
-  await f.recommend(a, first.ticket.id, 17);
+test('different named work claimed beside an active claim ends its queued place', async (t) => {
+  const { f, a } = await holding(orderedCleanup(t.onTestFinished));
   const b = await f.scope('B');
+  await f.begin(a);
+  const behind = await f.begin(b);
 
-  await f.store.requestTransfer(
-    b.owner,
-    { field: 'transfer', reference: pr.reference },
-    {
-      activation: b.activation,
-      process: f.identity,
-      expires: () => Date.now() + 5000,
-    },
+  await f.store.claim(
+    a.owner,
+    { reference: 'task:side', aliases: [pr.reference], summary: 'Side work' },
+    f.identity,
     deadline(),
     verify,
+    undefined,
+    true,
   );
 
-  const before = await readFile(f.file, 'utf8');
+  assert.deepEqual((await f.store.state()).selections, [behind.ticket]);
+});
 
-  await assert.rejects(
-    f.store.claim(
-      a.owner,
-      input(17),
-      f.identity,
+for (const entry of ['active claim', 'suggestion'] as const)
+  test(`promotion beside an active claim waits for a pending transfer of the ${entry}`, async (t) => {
+    const { f, a, active } = await holding(orderedCleanup(t.onTestFinished));
+    const first = await f.begin(a);
+    const suggestion = await f.recommend(a, first.ticket.id, 17);
+    const b = await f.scope('B');
+
+    await f.store.requestTransfer(
+      b.owner,
+      {
+        field: 'transfer',
+        reference:
+          entry === 'active claim' ? pr.reference : input(17).reference,
+      },
+      {
+        activation: b.activation,
+        process: f.identity,
+        expires: () => Date.now() + 5000,
+      },
       deadline(),
       verify,
-      undefined,
-      true,
-    ),
-    /pending task transfer/,
-  );
+    );
 
-  assert.equal(await readFile(f.file, 'utf8'), before);
-  assert.equal((await f.store.claims())[0]!.id, active.id);
-});
+    const before = await readFile(f.file, 'utf8');
+
+    await assert.rejects(
+      f.store.claim(a.owner, input(17), f.identity, deadline(), verify),
+      /pending task transfer/,
+    );
+
+    assert.equal(await readFile(f.file, 'utf8'), before);
+
+    assert.deepEqual(
+      (await f.store.claims()).map(({ id }) => id),
+      [active.id, suggestion.id],
+    );
+  });
 
 test('adoption binds every entry a legacy owner holds', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
