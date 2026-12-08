@@ -19,6 +19,7 @@ import {
 } from '../../src/persistence/control.js';
 import { checkDeadline } from '../../src/persistence/coordination.js';
 import { identify } from '../../src/persistence/directories.js';
+import { stdoutRedirected } from '../../src/persistence/process.js';
 import {
   coordinationFixture,
   pauseDiscovery,
@@ -27,6 +28,8 @@ import { orderedCleanup } from '../fixtures/cleanup.js';
 import { nativeTree } from '../fixtures/processes.js';
 import { scratch } from '../fixtures/scratch.js';
 import { within } from '../fixtures/within.js';
+
+vi.mock('../../src/persistence/process.js', { spy: true });
 
 test('familiar request parsing enforces the absolute diff path contract', () => {
   const input = {
@@ -237,12 +240,16 @@ test("a pending registration fails once the familiar's stdout is found going to 
     pid: tree.wrapper,
   };
 
-  let outcome = await callControl(binding, action);
+  const checks = vi.mocked(stdoutRedirected).mock.results.length;
+  assert.equal((await callControl(binding, action)).kind, 'familiar-pending');
 
-  // the first pending reply starts the check, and each later one reads it
-  while (outcome.kind === 'familiar-pending')
-    outcome = await callControl(binding, action);
+  assert.equal(
+    await vi.mocked(stdoutRedirected).mock.results[checks]!.value,
+    true,
+    "the stdout check didn't find the redirect",
+  );
 
+  const outcome = await callControl(binding, action);
   assert.equal(outcome.kind, 'error');
 
   assert.match(
