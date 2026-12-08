@@ -10,7 +10,7 @@ import { RepositoryWatch } from '../../../src/core/repository/repository.js';
 import type { Run } from '../../../src/core/repository/repository.js';
 import { advanceIdle } from '../../fixtures/repository.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { eventually, until, within } from '../../fixtures/within.js';
+import { eventually, until } from '../../fixtures/within.js';
 import { identity } from '../../fixtures/git.js';
 
 const execute = promisify(execFile);
@@ -35,9 +35,9 @@ async function workTree(): Promise<string> {
   return work;
 }
 
-/** waits for a canary event, but not past 2 s, since macOS may drop a watch's events while another opens. */
+/** waits for a canary event, but not past 2 s, since macOS may drop a watch's events while another opens; `node:timers/promises` isn't faked, so the bound holds under a fake clock. */
 const bounded = (arrived: Promise<void>) =>
-  within(arrived, 2000, 'the canary event').catch(() => {});
+  Promise.race([arrived, delay(2000, undefined, { ref: false })]);
 
 /** delegates Git to `execFile` and refuses gh, counting status reads as they start and finish, and every Git call as it starts. */
 function counting(hold?: (started: number) => Promise<void> | undefined) {
