@@ -23,6 +23,7 @@ import { keepAwake } from './core/jobs/wake.js';
 import { Memory, memoryRepository } from './memory/memory.js';
 import { instanceDirectory } from './persistence/instance.js';
 import { writeJson } from './persistence/json.js';
+import { SharedUsageStore } from './persistence/account-usage.js';
 import { DelegationStore } from './persistence/delegation.js';
 import { router } from './core/runtime/router.js';
 import { NotificationSchedule } from './persistence/notifications.js';
@@ -173,6 +174,10 @@ export async function runWitch(
     changes,
     staging,
     workspaceFamiliarExecutable(),
+  );
+
+  coordinator.accountUsage.share(
+    new SharedUsageStore(join(store.root, 'usage.json')),
   );
 
   /** a desktop action that failed; nothing in the conversation depends on it. */

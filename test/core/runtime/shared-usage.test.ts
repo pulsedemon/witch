@@ -1,0 +1,328 @@
+import assert from 'node:assert/strict';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { afterEach, beforeEach, test, vi } from 'vitest';
+import type { AccountReading, Limit } from '../../../src/agents/types.js';
+import { mergeShared } from '../../../src/core/runtime/shared-usage.js';
+import {
+  AccountUsage,
+  USAGE_CURRENT_MS,
+} from '../../../src/core/runtime/usage.js';
+import { SharedUsageStore } from '../../../src/persistence/account-usage.js';
+import { FixtureAgent } from '../../fixtures/agent.js';
+import { scratch } from '../../fixtures/scratch.js';
+
+const limit = (window: string, percent: number, observedAt: number): Limit => ({
+  window,
+  percent,
+  observedAt,
+});
+
+const percents = (reading: { limits: readonly Limit[] } | undefined) =>
+  reading?.limits.map(({ window, percent }) => `${window} ${percent}`);
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+/** a session's readings shared through `dir`; `settled` waits for the file reads and writes it has started. */
+async function session(dir: string) {
+  const agent = new FixtureAgent('b');
+  const published: Record<string, AccountReading>[] = [];
+
+  const usage = new AccountUsage(
+    [{ adapter: agent, executable: 'b' }],
+    (accounts) => published.push(accounts),
+  );
+
+  const store = new SharedUsageStore(join(dir, 'usage.json'));
+  const calls: Promise<unknown>[] = [];
+  const read = store.read.bind(store);
+  const update = store.update.bind(store);
+  const failures: Error[] = [];
+
+  store.read = () => {
+    const call = read();
+    calls.push(call);
+
+    return call;
+  };
+
+  store.update = (merge) => {
+    const failure = failures.shift();
+    const call = failure ? Promise.reject(failure) : update(merge);
+    calls.push(call);
+
+    return call;
+  };
+
+  usage.share(store);
+
+  const settled = async () => {
+    for (let index = 0; index < calls.length; index++)
+      await calls[index]!.catch(() => {});
+
+    // the sharing loop's own handlers run after the calls it awaited
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+
+  await settled();
+
+  return {
+    agent,
+    usage,
+    published,
+    settled,
+    failures,
+    latest: () => published.at(-1)?.b,
+  };
+}
+
+type Session = Awaited<ReturnType<typeof session>>;
+
+async function tick(...sessions: Session[]) {
+  vi.advanceTimersByTime(2000);
+
+  for (const each of sessions) await each.settled();
+}
+
+async function shared(dir: string) {
+  return JSON.parse(await readFile(join(dir, 'usage.json'), 'utf8')) as Record<
+    string,
+    AccountReading
+  >;
+}
+
+test('a newer window from another process replaces an older one, and an older or tied one does not', () => {
+  const merged = mergeShared(
+    {
+      limits: [limit('5H', 10, 100), limit('7D', 20, 100), limit('1H', 1, 300)],
+    },
+    {
+      limits: [
+        limit('5H', 30, 200),
+        limit('7D', 40, 100),
+        limit('1H', 2, 200),
+        limit('1D', 5, 50),
+      ],
+    },
+  );
+
+  assert.deepEqual(percents(merged), ['5H 30', '7D 20', '1H 1', '1D 5']);
+});
+
+test('an empty window list from another process clears nothing, and a reading with nothing newer comes back as it was', () => {
+  const base = { limits: [limit('7D', 20, 100)] };
+  assert.equal(mergeShared(base, { limits: [] }), base);
+  assert.equal(mergeShared(base, { limits: [limit('7D', 99, 50)] }), base);
+});
+
+test('per-model windows come from the side with the newer one, and an absent list keeps the other', () => {
+  const older = [{ ...limit('7D', 10, 100), model: 'Fable' }];
+  const newer = [{ ...limit('7D', 60, 200), model: 'Fable' }];
+  const base = { limits: [], modelLimits: older };
+
+  assert.equal(
+    mergeShared(base, { limits: [], modelLimits: newer }).modelLimits,
+    newer,
+  );
+
+  assert.equal(mergeShared(base, { limits: [] }).modelLimits, older);
+
+  assert.equal(
+    mergeShared(
+      { limits: [], modelLimits: newer },
+      { limits: [], modelLimits: older },
+    ).modelLimits,
+    newer,
+  );
+});
+
+test('a reading without an identity merges into an identified one, and another identity replaces it only when not older', () => {
+  const base = { identity: 'first', limits: [limit('7D', 20, 100)] };
+  const anonymous = mergeShared(base, { limits: [limit('7D', 30, 200)] });
+  assert.equal(anonymous.identity, 'first');
+  assert.deepEqual(percents(anonymous), ['7D 30']);
+
+  const other = {
+    identity: 'second',
+    limits: [limit('5H', 70, 100)],
+  };
+
+  assert.equal(mergeShared(base, other), other);
+
+  assert.equal(
+    mergeShared(base, { ...other, limits: [limit('5H', 70, 99)] }),
+    base,
+  );
+});
+
+test("a reading one session records reaches another's accounts after a tick, without its refusal mark", async () => {
+  const dir = await scratch('shared-usage-');
+  const first = await session(dir);
+  const second = await session(dir);
+  const observedAt = Date.now();
+  first.agent.accountReading = { limits: [limit('7D', 42, observedAt)] };
+  first.usage.report('b', { limits: [limit('7D', 42, observedAt)] });
+  first.usage.exhausted('b', '/w');
+  await first.settled();
+  await tick(first, second);
+  await tick(first, second);
+  assert.deepEqual(percents(second.latest()), ['7D 42']);
+  assert.equal(second.latest()!.exhausted, undefined);
+  assert.notEqual(first.latest()!.exhausted, undefined);
+  assert.equal('exhausted' in (await shared(dir)).b!, false);
+  await Promise.all([first.usage.close({}), second.usage.close({})]);
+});
+
+test('a reading already shared is published before the first refresh decides to read', async () => {
+  const dir = await scratch('shared-usage-');
+  const observedAt = Date.now();
+
+  await new SharedUsageStore(join(dir, 'usage.json')).update(() => ({
+    b: {
+      limits: [limit('7D', 55, observedAt)],
+      funding: { kind: 'unavailable', observedAt },
+    },
+  }));
+
+  const agent = new FixtureAgent('b');
+  const published: Record<string, AccountReading>[] = [];
+
+  const usage = new AccountUsage(
+    [{ adapter: agent, executable: 'b' }],
+    (accounts) => published.push(accounts),
+  );
+
+  usage.share(new SharedUsageStore(join(dir, 'usage.json')));
+  await usage.refresh('b', '/w');
+  assert.deepEqual(percents(published.at(-1)?.b), ['7D 55']);
+  assert.equal(agent.accountReads.length, 0);
+  await usage.close({});
+});
+
+test('a shared observation dated in the future is taken as observed now', async () => {
+  const dir = await scratch('shared-usage-');
+  const ahead = Date.now() + USAGE_CURRENT_MS;
+
+  await new SharedUsageStore(join(dir, 'usage.json')).update(() => ({
+    b: {
+      limits: [limit('7D', 64, ahead)],
+      funding: { kind: 'unavailable', observedAt: ahead },
+    },
+  }));
+
+  const late = await session(dir);
+  assert.deepEqual(percents(late.latest()), ['7D 64']);
+  assert.ok(late.latest()!.limits[0]!.observedAt < ahead);
+  assert.ok(late.latest()!.funding!.observedAt < ahead);
+  await late.usage.close({});
+});
+
+test('an older local report or probe result leaves a newer shared reading in place', async () => {
+  const dir = await scratch('shared-usage-');
+  const first = await session(dir);
+  const second = await session(dir);
+  const observedAt = Date.now();
+  const funding = { kind: 'unavailable' as const, observedAt };
+  const modelLimits = [{ ...limit('7D', 80, observedAt), model: 'Fable' }];
+
+  first.usage.report('b', {
+    limits: [limit('7D', 70, observedAt)],
+    modelLimits,
+    funding,
+  });
+
+  await tick(first, second);
+  await tick(first, second);
+
+  second.usage.report('b', {
+    limits: [limit('7D', 10, observedAt - 1000)],
+    modelLimits: [{ ...limit('7D', 5, observedAt - 1000), model: 'Fable' }],
+    funding: { kind: 'unavailable', observedAt: observedAt - 1000 },
+  });
+
+  assert.deepEqual(percents(second.latest()), ['7D 70']);
+  assert.equal(second.latest()!.modelLimits![0]!.percent, 80);
+  assert.equal(second.latest()!.funding!.observedAt, observedAt);
+  await Promise.all([first.usage.close({}), second.usage.close({})]);
+});
+
+test('a probe result newer than a reading shared during the probe replaces it', async () => {
+  const dir = await scratch('shared-usage-');
+  const first = await session(dir);
+  const second = await session(dir);
+  const observedAt = Date.now();
+  const read = Promise.withResolvers<AccountReading>();
+  second.agent.accountRead = () => read.promise;
+  const probe = second.usage.refresh('b', '/w');
+
+  first.usage.report('b', {
+    limits: [limit('7D', 30, observedAt)],
+    funding: { kind: 'unavailable', observedAt },
+  });
+
+  await tick(first, second);
+  await tick(first, second);
+  assert.deepEqual(percents(second.latest()), ['7D 30']);
+
+  read.resolve({
+    limits: [limit('7D', 35, observedAt + 1000)],
+    funding: { kind: 'unavailable', observedAt: observedAt + 1000 },
+  });
+
+  await probe;
+  assert.deepEqual(percents(second.latest()), ['7D 35']);
+  assert.equal(second.latest()!.funding!.observedAt, observedAt + 1000);
+  await Promise.all([first.usage.close({}), second.usage.close({})]);
+});
+
+test('writes of different runtimes from two sessions both survive', async () => {
+  const dir = await scratch('shared-usage-');
+  const first = await session(dir);
+  const second = await session(dir);
+  const observedAt = Date.now();
+  first.usage.report('b', { limits: [limit('7D', 1, observedAt)] });
+  second.usage.report('c', { limits: [limit('7D', 2, observedAt)] });
+  await tick(first, second);
+  const file = await shared(dir);
+  assert.deepEqual(percents(file.b), ['7D 1']);
+  assert.deepEqual(percents(file.c), ['7D 2']);
+  await Promise.all([first.usage.close({}), second.usage.close({})]);
+});
+
+test('close sends the last queued reading, and a failed write lands on a later tick', async () => {
+  const dir = await scratch('shared-usage-');
+  const first = await session(dir);
+  const observedAt = Date.now();
+  first.failures.push(new Error('disk full'));
+  first.usage.report('b', { limits: [limit('7D', 11, observedAt)] });
+  await tick(first);
+  await assert.rejects(readFile(join(dir, 'usage.json')), { code: 'ENOENT' });
+  await tick(first);
+  assert.deepEqual(percents((await shared(dir)).b), ['7D 11']);
+  first.usage.report('b', { limits: [limit('7D', 12, observedAt + 1)] });
+  await first.usage.close({});
+  assert.deepEqual(percents((await shared(dir)).b), ['7D 12']);
+});
+
+test('a local clear is not written back, and an unparseable file leaves readings as they are', async () => {
+  const dir = await scratch('shared-usage-');
+  const first = await session(dir);
+  const observedAt = Date.now();
+  first.usage.report('b', { limits: [limit('7D', 20, observedAt)] });
+  await tick(first);
+  const before = await readFile(join(dir, 'usage.json'), 'utf8');
+  first.usage.report('b', { limits: [] });
+  await tick(first);
+  assert.equal(await readFile(join(dir, 'usage.json'), 'utf8'), before);
+  await writeFile(join(dir, 'usage.json'), '{');
+  const published = first.published.length;
+  await tick(first);
+  assert.equal(first.published.length, published);
+  await first.usage.close({});
+});
