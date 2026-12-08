@@ -423,6 +423,7 @@ test("a job listed while a read gives its id to the agent's next command can't s
 
   try {
     const listing = jobs.list();
+    listing.catch(() => {}); // awaited below, unless the second listing fails first
     // the listing has read and waits on the details
     await new Promise(setImmediate);
     rows = commandRows(group, `${group} b`);
