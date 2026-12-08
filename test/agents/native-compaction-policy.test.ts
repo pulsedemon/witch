@@ -592,7 +592,12 @@ for (const action of ['compact', 'shell'] as const) {
         f.calls.some((call) => call.method === method),
       );
 
-      assert.deepEqual(f.calls.map((call) => call.method).slice(0, 3), [
+      // every turn start also reads the step switching feature, which a reload doesn't order
+      const reload = f.calls
+        .map((call) => call.method)
+        .filter((name) => name !== 'experimentalFeature/list');
+
+      assert.deepEqual(reload.slice(0, 3), [
         'thread/unsubscribe',
         'thread/resume',
         method,

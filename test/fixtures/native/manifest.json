@@ -9,7 +9,7 @@
     "machine": "synthetic remote-control hostname and installation identity"
   },
   "codex": {
-    "version": "0.172.0",
+    "version": "0.174.0",
     "model": "gpt-6.1-sol",
     "scenarios": {
       "basic": {
@@ -66,7 +66,7 @@
             ]
           }
         ],
-        "capturedOn": "2026-12-03"
+        "capturedOn": "2026-12-08"
       },
       "control": {
         "files": ["control-0.jsonl"],
@@ -97,7 +97,7 @@
             ]
           }
         ],
-        "capturedOn": "2026-12-03"
+        "capturedOn": "2026-12-08"
       },
       "background": {
         "files": ["background-0.jsonl"],
@@ -128,11 +128,10 @@
             ]
           }
         ],
-        "capturedOn": "2026-12-03"
+        "capturedOn": "2026-12-08"
       },
       "spell": {
         "capturedOn": "2026-12-08",
-        "version": "0.174.0",
         "files": ["spell-0.jsonl"],
         "launches": [
           {

@@ -40,6 +40,8 @@ async function codex(files: string[] = [], compaction = false) {
   const events: AgentEvent[] = [];
   const sent: RpcMessage[] = [];
   const wire: string[] = [];
+  const answered = new Set<unknown>();
+  let partial = '';
   let watching = false;
 
   const f = await fixture((event) => events.push(event), {
@@ -53,10 +55,21 @@ async function codex(files: string[] = [], compaction = false) {
       watching = true;
 
       child.stdout.on('data', (chunk: Buffer) => {
-        for (const method of chunk
-          .toString()
-          .matchAll(/"method":"(thread\/settings\/updated)"/g))
+        const text = chunk.toString();
+
+        for (const method of text.matchAll(
+          /"method":"(thread\/settings\/updated)"/g,
+        ))
           wire.push(`received ${method[1]}`);
+
+        const lines = (partial + text).split('\n');
+        partial = lines.pop()!;
+
+        for (const line of lines) {
+          const reply = /^\{"id":(\d+),/.exec(line);
+
+          if (reply) answered.add(Number(reply[1]));
+        }
       });
     },
     ...(compaction && {
@@ -76,16 +89,25 @@ async function codex(files: string[] = [], compaction = false) {
   const requests = (method: string) =>
     sent.filter((message) => message.method === method);
 
-  /** starts an ordinary turn and waits until Codex has named it. */
+  /** waits until Codex has answered every feature read sent so far and the session has taken the answers in. */
+  const featureRead = async () => {
+    await until('the feature read', () => {
+      const reads = requests('experimentalFeature/list');
+
+      return reads.length > 0 && reads.every(({ id }) => answered.has(id));
+    });
+  };
+
+  /** starts an ordinary turn and waits until Codex has named it and the session has read the feature. */
   const turn = async (index = 1): Promise<{ running: Promise<TurnResult> }> => {
     const running = f.session.send(`turn ${index}`);
     await appears(join(f.cwd, `turn-${index}.json`));
-    await f.session.prepareModelChange!();
+    await featureRead();
 
     return { running };
   };
 
-  return { ...f, events, sent, wire, emit, requests, turn };
+  return { ...f, events, sent, wire, emit, requests, turn, featureRead };
 }
 
 test('a choice during a Codex turn reaches the turn, then the thread, and shows while the turn runs', async () => {
@@ -157,8 +179,11 @@ test("the feature read follows Codex's pages until it finds the feature, once pe
   const f = await codex(['step-switching', 'feature-pages']);
 
   try {
-    await f.turn();
-    await f.session.prepareModelChange!();
+    const { running } = await f.turn();
+    assert.equal(f.session.takesModel, true);
+    await f.emit(turnFrame());
+    await within(running, 2000, 'the first turn');
+    await f.turn(2);
     assert.equal(f.session.takesModel, true);
 
     assert.deepEqual(
@@ -184,7 +209,7 @@ test('a Codex turn that is compacting, running a command, being interrupted or n
         await writeFile(join(f.cwd, 'hold-start'), 'yes');
         void f.session.send('unnamed');
         await appears(join(f.cwd, 'prompt.json'));
-        await f.session.prepareModelChange!();
+        await f.featureRead();
       },
     ],
     [
@@ -192,7 +217,7 @@ test('a Codex turn that is compacting, running a command, being interrupted or n
       async (f) => {
         void f.session.shell('hold');
         await appears(join(f.cwd, 'replied'));
-        await f.session.prepareModelChange!();
+        await f.featureRead();
       },
     ],
     [
@@ -240,7 +265,7 @@ test('a Codex compaction turn takes no choice', async () => {
   try {
     void f.session.compact();
     await f.emit(turnFrame('compact-1', 'inProgress'));
-    await f.session.prepareModelChange!();
+    await f.featureRead();
     assert.equal(f.session.takesModel, false);
     assert.deepEqual(f.requests('turn/settings/update'), []);
   } finally {
@@ -373,14 +398,16 @@ test('a thread update Codex refuses after the turn took the choice puts the turn
   }
 });
 
-test('a feature read that failed is read again on the next choice', async () => {
+test('a feature read that failed is read again when the next turn starts', async () => {
   const f = await codex(['step-switching', 'feature-fail']);
 
   try {
-    await f.turn();
+    const { running } = await f.turn();
     assert.equal(f.session.takesModel, false);
     await rm(join(f.cwd, 'feature-fail'));
-    await f.session.prepareModelChange!();
+    await f.emit(turnFrame());
+    await within(running, 2000, 'the first turn');
+    await f.turn(2);
     assert.equal(f.session.takesModel, true);
     assert.equal(f.requests('experimentalFeature/list').length, 2);
   } finally {

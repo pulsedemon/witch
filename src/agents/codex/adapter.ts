@@ -425,10 +425,6 @@ class CodexSession implements AgentSession {
     );
   }
 
-  prepareModelChange(): Promise<void> {
-    return this.settings.readStepSwitching();
-  }
-
   canSelectModel(
     model: string,
     contextWindow: ContextWindowChoice | undefined = this.native.contextWindow,
@@ -520,6 +516,8 @@ class CodexSession implements AgentSession {
     };
 
     this.turn = turn;
+    // read before any choice this turn, so `takesModel` never has to wait on it
+    void this.settings.readStepSwitching();
 
     return turn;
   }

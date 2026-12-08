@@ -139,7 +139,7 @@ for (const runtime of ['codex', 'claude'] as const) {
 
         const expected =
           runtime === 'codex'
-            ? [{ window: '7D', percent: 6, resetsAt: 1796887612 }]
+            ? [{ window: '7D', percent: 100, resetsAt: 1797033567 }]
             : [{ window: '7D', percent: 37, resetsAt: 1796507999.952 }];
 
         assert.deepEqual(limits[0], expected);
@@ -567,7 +567,7 @@ test('a choice during a Codex turn reads the feature and updates the turn throug
     await writeFile(join(f.cwd, 'step-switching'), 'yes');
     void f.session.send('turn');
     await appears(join(f.cwd, 'turn-1.json'));
-    await f.session.prepareModelChange!();
+    await until('the feature read', () => f.session.takesModel);
     sent.length = 0;
     await f.session.selectModel('model-b', 'high');
     assert.deepEqual(sent, ['turn/settings/update', 'thread/settings/update']);
