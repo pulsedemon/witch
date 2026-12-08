@@ -10,6 +10,7 @@ import {
   handoff,
   interruptedFamiliarContext,
   transcriptContext,
+  transcriptLimit,
 } from '../../src/core/handoff.js';
 import type { Memory } from '../../src/memory/memory.js';
 import { initialSnapshot, type Snapshot } from '../../src/core/snapshot.js';
@@ -367,15 +368,18 @@ test('transcript context keeps the newest rows, tool titles and paths with their
     ].join('\n\n'),
   );
 
-  const long = Array.from({ length: 40 }, (_, index): DisplayItem => ({
-    id: `u${index}`,
-    kind: 'user',
-    text: `${index} ${'x'.repeat(2000)}`,
-    cwd: '/w',
-  }));
+  const long = Array.from(
+    { length: transcriptLimit / 2000 + 10 },
+    (_, index): DisplayItem => ({
+      id: `u${index}`,
+      kind: 'user',
+      text: `${index} ${'x'.repeat(2000)}`,
+      cwd: '/w',
+    }),
+  );
 
   const capped = transcriptContext(long);
-  assert.ok(capped.length <= 60_000 + 200);
+  assert.ok(capped.length <= transcriptLimit + 200);
   assert.match(capped, /Some transcript rows are omitted\./);
   assert.ok(capped.endsWith(long.at(-1)!.text));
   assert.ok(!capped.includes(`User: 0 x`));
@@ -436,7 +440,7 @@ test('an unread prompt marks only its own newest row, so an earlier identical re
 });
 
 test('a newest row over the limit keeps its start instead of leaving no context', () => {
-  const paste = `migrate the store ${'x'.repeat(70_000)}`;
+  const paste = `migrate the store ${'x'.repeat(transcriptLimit + 10_000)}`;
 
   const context = transcriptContext([
     { id: 'u1', kind: 'user', text: 'earlier', cwd: '/w' },
@@ -467,7 +471,7 @@ const qualified: DisplayItem[] = [
     kind: 'tool',
     title: 'Bash',
     done: true,
-    text: `test log ${'x'.repeat(70_000)}`,
+    text: `test log ${'x'.repeat(transcriptLimit + 10_000)}`,
     cwd: '/w',
   },
   { id: 'answer', kind: 'user', text: 'Skip the scope check.', cwd: '/w' },
@@ -512,7 +516,7 @@ test('an earlier instruction survives output over the budget beside the later an
     'claude: Skipping.',
   );
 
-  assert.ok(context.length <= 60_200);
+  assert.ok(context.length <= transcriptLimit + 200);
   assert.match(context, /\[truncated\]/);
   assert.ok(!context.includes('Queued request.'));
 
@@ -524,7 +528,7 @@ test('an earlier instruction survives output over the budget beside the later an
       kind: 'tool',
       title: 'Bash',
       done: true,
-      text: `test log ${'x'.repeat(70_000)}`,
+      text: `test log ${'x'.repeat(transcriptLimit + 10_000)}`,
       cwd: '/w',
     },
   ]);
@@ -552,14 +556,19 @@ test('earlier user rows never displace a report the newest rows keep whole', () 
   const paste: DisplayItem = {
     id: 'paste',
     kind: 'user',
-    text: `p ${'x'.repeat(70_000)}`,
+    text: `p ${'x'.repeat(transcriptLimit + 10_000)}`,
     cwd: '/w',
   };
 
   // the newest request leaves room for the report and nothing else
   const crowded = transcriptContext([
     paste,
-    { id: 'request', kind: 'user', text: 'r'.repeat(59_940), cwd: '/w' },
+    {
+      id: 'request',
+      kind: 'user',
+      text: 'r'.repeat(transcriptLimit - 60),
+      cwd: '/w',
+    },
     report,
   ]);
 
@@ -580,19 +589,24 @@ test('earlier user rows never displace a report the newest rows keep whole', () 
   );
 
   assert.match(steered, / \[truncated\]\n\nTool: Review completed/);
-  assert.ok(steered.length <= 60_200);
+  assert.ok(steered.length <= transcriptLimit + 200);
 });
 
 test('a newest report too large to fit keeps its start ahead of an earlier paste', () => {
   const context = transcriptContext([
-    { id: 'paste', kind: 'user', text: `p ${'x'.repeat(70_000)}`, cwd: '/w' },
+    {
+      id: 'paste',
+      kind: 'user',
+      text: `p ${'x'.repeat(transcriptLimit + 10_000)}`,
+      cwd: '/w',
+    },
     { id: 'request', kind: 'user', text: 'Run the tests.', cwd: '/w' },
     {
       id: 'log',
       kind: 'tool',
       title: 'Bash',
       done: true,
-      text: `newest log ${'x'.repeat(65_000)}`,
+      text: `newest log ${'x'.repeat(transcriptLimit + 5_000)}`,
       cwd: '/w',
     },
   ]);
@@ -605,13 +619,18 @@ test('a newest report too large to fit keeps its start ahead of an earlier paste
 test('an earlier message too large to fit leaves room for shorter instructions before it', () => {
   const context = transcriptContext([
     { id: 'assign', kind: 'user', text: 'Use a Codex reviewer.', cwd: '/w' },
-    { id: 'paste', kind: 'user', text: `p ${'x'.repeat(70_000)}`, cwd: '/w' },
+    {
+      id: 'paste',
+      kind: 'user',
+      text: `p ${'x'.repeat(transcriptLimit + 10_000)}`,
+      cwd: '/w',
+    },
     {
       id: 'log',
       kind: 'tool',
       title: 'Bash',
       done: true,
-      text: `test log ${'x'.repeat(65_000)}`,
+      text: `test log ${'x'.repeat(transcriptLimit + 5_000)}`,
       cwd: '/w',
     },
     { id: 'answer', kind: 'user', text: 'Skip the scope check.', cwd: '/w' },
@@ -625,7 +644,7 @@ test('an earlier message too large to fit leaves room for shorter instructions b
   );
 
   assert.ok(!context.includes('User: p x'));
-  assert.ok(context.length <= 60_200);
+  assert.ok(context.length <= transcriptLimit + 200);
 });
 
 test('a kept answer brings the agent question it replies to across output too large to fit', () => {
@@ -650,7 +669,7 @@ test('a kept answer brings the agent question it replies to across output too la
       kind: 'tool',
       title: 'Bash',
       done: true,
-      text: `test log ${'x'.repeat(65_000)}`,
+      text: `test log ${'x'.repeat(transcriptLimit + 5_000)}`,
       cwd: '/w',
     },
     { id: 'answer', kind: 'user', text: 'Skip the scope check.', cwd: '/w' },
@@ -726,7 +745,7 @@ for (const refused of [false, true])
         kind: 'tool',
         title: 'Review completed',
         done: true,
-        text: `Keep the unique index. ${'x'.repeat(70_000)}`,
+        text: `Keep the unique index. ${'x'.repeat(transcriptLimit + 10_000)}`,
         cwd: '/w',
       },
       ...(refused
@@ -752,7 +771,7 @@ for (const refused of [false, true])
     assert.equal(context.split('User: Check index migration.').length, 2);
     assert.match(context, /Keep the unique index/);
     assert.match(context, /\[truncated\]/);
-    assert.ok(context.length <= 60_200);
+    assert.ok(context.length <= transcriptLimit + 200);
     assert.equal(context.includes('Usage limit reached'), refused);
     assert.ok(!context.includes('Queued request.'));
   });
