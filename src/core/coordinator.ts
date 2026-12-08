@@ -766,7 +766,8 @@ export class Coordinator {
       (this.fileReviews.preserve() ||
         this.fileReviews.active ||
         this.delivery.pausedReport ||
-        this.familiarLaunches?.running)
+        this.familiarLaunches?.running ||
+        (this.snapshot.phase === 'running' && this.turns.turnOpen))
     )
       return this.runtimes.reviewHandoff(selection, {
         stop: () => this.stopCurrent(),
