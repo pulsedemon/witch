@@ -91,6 +91,11 @@ test('a request runs after its turn and the queued prompt, as the /review operat
     ['Work', 'queued', `${follow} plan.md, using its outcome.`],
   );
 
+  assert.deepEqual(
+    h.claude.inputs.map(({ typed }) => typed),
+    [true, true, undefined],
+  );
+
   assert.match(
     followUps(h)[0]!.context!,
     /Witch ran \/review plan\.md: settled: round 1 found no blockers in a full pass · 1 rounds · 0 blockers sent for correction · 0 non-blocking findings sent · 0 mechanical failures remain · reports in /,

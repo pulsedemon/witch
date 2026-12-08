@@ -539,8 +539,8 @@ export class PromptDelivery {
     }
 
     const steering = skill
-      ? session.steer(prompt.trimStart(), { skill, images })
-      : session.steer(prompt, { images });
+      ? session.steer(prompt.trimStart(), { skill, images, typed: true })
+      : session.steer(prompt, { images, typed: true });
 
     this.turns.steered(steering);
 

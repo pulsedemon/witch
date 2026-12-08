@@ -849,6 +849,7 @@ export class TurnRunner {
                 requestFile: batch.file,
               },
               images,
+              ...(queued && command === undefined && { typed: true as const }),
             });
 
             watch = watchClaimPolicy(

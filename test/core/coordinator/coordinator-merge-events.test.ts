@@ -15,6 +15,7 @@ import type { Repository } from '../../../src/core/repository/repository.js';
 import type { PullRequest } from '../../../src/core/repository/pull-requests.js';
 import { CoordinationStore } from '../../../src/persistence/coordination.js';
 import { TurnGate } from '../../fixtures/agent.js';
+import { typedSend } from '../../fixtures/claude-adapter.js';
 import {
   coordinationFixture,
   git,
@@ -461,16 +462,14 @@ for (const name of ['codex', 'claude'] as const) {
         'approved',
       );
     } else {
-      const content = JSON.parse(
-        await readFile(join(cwd, 'content.json'), 'utf8'),
-      ) as string;
+      const sent = await typedSend(cwd);
 
       assert.deepEqual(
-        events(content).map(({ pullRequest }) => pullRequest),
+        events(sent.context).map(({ pullRequest }) => pullRequest),
         [merged],
       );
 
-      assert.ok(content.endsWith(`User request:\n${prompt}`));
+      assert.equal(sent.prompt, prompt);
     }
   });
 }

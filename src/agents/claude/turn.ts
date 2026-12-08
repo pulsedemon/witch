@@ -31,6 +31,8 @@ export interface Turn {
   inputError?: string;
   commandRecords: Map<string, { records: string[]; writeAttempted: boolean }>;
   initialInput?: string;
+  /** the Witch context message sent ahead of a typed `initialInput`; its result isn't the turn's answer. */
+  context?: string;
   initialReportDelivery?: ReportDelivery;
   /** keep native idle from settling the turn before the steered command's reply is queued. */
   held: boolean;
@@ -247,6 +249,8 @@ export function unreadInput(
     (uuid) => turn.commandRecords.get(uuid)?.records ?? [],
   );
 
+  if (queued.includes(reportInput(turn)!)) reportsUnread(turn);
+
   return {
     unread: queued.flatMap((uuid) => turn.inputs.get(uuid)?.prompt ?? []),
     ...(queued.includes(turn.initialInput!) ? { inputUnread: true } : {}),
@@ -264,6 +268,9 @@ export function unwrittenInput(
   const inputUnsent =
     turn.initialInput !== undefined &&
     turn.commandRecords.get(turn.initialInput)?.writeAttempted === false;
+
+  if (turn.commandRecords.get(reportInput(turn)!)?.writeAttempted === false)
+    reportsUnread(turn);
 
   // input goes in order, so what was steered behind unwritten input is unwritten too
   const unread = inputUnsent
@@ -334,13 +341,24 @@ export function correlateResult(
   return matched > 0;
 }
 
+/** familiar reports ride on the context message when a typed send has one. */
+function reportInput(turn: Turn): string | undefined {
+  return turn.context ?? turn.initialInput;
+}
+
+/** reports whose receipt is unconfirmed are unread when the message carrying them was unsent or still queued. */
+function reportsUnread(turn: Turn): void {
+  if (turn.initialReportDelivery === 'unconfirmed')
+    turn.initialReportDelivery = 'unread';
+}
+
 export function recordResult(
   turn: Turn,
   result: TurnResult,
   uuids: (string | undefined)[],
   messageLifecycle: boolean,
 ): void {
-  if (turn.initialReportDelivery && uuids.includes(turn.initialInput))
+  if (turn.initialReportDelivery && uuids.includes(reportInput(turn)))
     turn.initialReportDelivery = 'consumed';
 
   if (messageLifecycle)
@@ -354,6 +372,8 @@ export function recordResult(
       if (result.status !== 'completed' && !turn.interrupted)
         turn.inputError ??= result.error;
     }
+
+  if (turn.context && uuids.every((uuid) => uuid === turn.context)) return;
 
   // Claude Code answers an interrupt with an error result whose text is its own diagnostic
   turn.result =
@@ -418,7 +438,7 @@ export function acknowledgeInput(
   const delivery = reportDisposition(state);
 
   if (
-    uuid === turn.initialInput &&
+    uuid === reportInput(turn) &&
     turn.initialReportDelivery &&
     turn.initialReportDelivery !== 'consumed'
   )
@@ -447,12 +467,7 @@ export function resolveTurn(
     ...(turn.interrupted && { status: 'interrupted' }),
     ...(result.exhausted &&
       (turn.mixedMemory || !sessionLifecycle) && { mixedMemory: true }),
-    ...(delivery && {
-      familiarReportDelivery:
-        delivery === 'unconfirmed' && (result.inputUnsent || result.inputUnread)
-          ? 'unread'
-          : delivery,
-    }),
+    ...(delivery && { familiarReportDelivery: delivery }),
   });
 }
 

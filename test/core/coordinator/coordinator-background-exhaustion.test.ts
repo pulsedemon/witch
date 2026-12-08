@@ -115,7 +115,7 @@ for (const timing of ['queued', 'waiting', 'late', 'exit'] as const)
         await until(
           'input waiting behind native work',
           async () =>
-            (await jsonLines(join(source.cwd, 'inputs.jsonl'))).length === 2,
+            (await jsonLines(join(source.cwd, 'inputs.jsonl'))).length === 4,
         );
 
       if (timing === 'waiting') {
@@ -211,7 +211,8 @@ for (const timing of ['queued', 'waiting', 'late', 'exit'] as const)
 
       assert.equal(
         (await jsonLines(join(source.cwd, 'inputs.jsonl'))).length,
-        written ? 2 : 1,
+        // each prompt goes behind a context message
+        written ? 4 : 2,
       );
     } finally {
       await coordinator.close();

@@ -271,6 +271,7 @@ test('a failed report turn holds the user queue and retries the unread report wi
   finished.resolve({ ...failed, inputUnsent: true });
   await drained;
   assert.equal(f.inputs.length, 1);
+  assert.equal(f.inputs[0]?.options?.typed, undefined);
   assert.deepEqual(f.snapshot().queue, ['Keep the existing names.']);
   await f.delivery.send('Review @user-reference next.');
 
@@ -281,6 +282,7 @@ test('a failed report turn holds the user queue and retries the unread report wi
 
   assert.ok(!f.inputs[1]?.options?.context?.includes(report));
   assert.deepEqual(f.inputs[1]?.options?.familiarReports, [attributed]);
+  assert.equal(f.inputs[1]?.options?.typed, true);
   await f.delivery.send('Finish.');
   assert.equal(f.inputs[2]?.options?.familiarReports, undefined);
 });

@@ -50,6 +50,7 @@ test('a ! prompt runs its command, then a turn that sends the prompt as typed an
     assert.deepEqual(a.shells, ['git status']);
     assert.equal(a.inputs.length, 1);
     assert.equal(a.inputs[0]!.prompt, '!git status');
+    assert.equal(a.inputs[0]!.typed, undefined);
     assert.ok(a.inputs[0]!.context!.includes(ranCommand));
     const { items } = coordinator.snapshot;
 
@@ -191,6 +192,32 @@ test('after the reply, a listed spell steers trimmed with its call, and an unlis
     gate.open();
     await within(sending, 2000, 'the turn');
     assert.deepEqual(turns(a), [['Start', undefined]]);
+  } finally {
+    gate.open();
+    await coordinator.close();
+  }
+});
+
+test('a queued turn and the prompts and spells steered into it are typed, and a steered ! command is not', async () => {
+  const { coordinator, a } = await unitFixture(undefined, (a) => {
+    a.skills = [{ name: 'review', description: 'Review changes' }];
+  });
+
+  const gate = new TurnGate();
+
+  try {
+    a.gate = gate;
+    const sending = coordinator.send('Start');
+    await within(gate.entered, 2000, 'the gated turn');
+    a.replied = true;
+    await coordinator.send('more');
+    await coordinator.send(' /review now');
+    await coordinator.send('!git status');
+    assert.equal(a.steers.length, 3);
+    assert.deepEqual(a.typedSteers, ['more', '/review now']);
+    gate.open();
+    await within(sending, 2000, 'the turn');
+    assert.equal(a.inputs[0]!.typed, true);
   } finally {
     gate.open();
     await coordinator.close();

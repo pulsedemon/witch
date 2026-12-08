@@ -5,7 +5,10 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'vitest';
 import { CodexAdapter } from '../../../src/agents/codex/adapter.js';
-import { launcher as claudeLauncher } from '../../fixtures/claude-adapter.js';
+import {
+  launcher as claudeLauncher,
+  typedSend,
+} from '../../fixtures/claude-adapter.js';
 import { unreportedContextCatalog } from '../../fixtures/codex-adapter.js';
 import { coordinationFixture } from '../../fixtures/coordination.js';
 import { unitFixture, readRecord } from '../../fixtures/coordinator.js';
@@ -31,16 +34,15 @@ for (const runtime of ['codex', 'claude'] as const) {
       { adapter, executable: runtime },
     ]);
 
-    const capture = claude
-      ? join(claude.cwd, 'content.json')
-      : join(f.root, 'A', 'context.json');
-
+    const capture = join(f.root, 'A', 'context.json');
     const prompt = 'turn text';
 
     const readContext = async (): Promise<string> => {
+      if (claude) return (await typedSend(claude.cwd)).context;
+
       const outbound = JSON.parse(await readFile(capture, 'utf8'));
 
-      return claude ? outbound : outbound.items[0].content[0].text;
+      return outbound.items[0].content[0].text;
     };
 
     await coordinator.send(prompt);
