@@ -394,6 +394,7 @@ test.runIf(darwin)(
     const lines = await processCommands();
     assert.ok(lines.join('\n').length > 1 << 20);
 
+    // ps is setuid root and reads other users' arguments, which a user's own reads refuse
     const own = table.filter(
       ({ uid, ppid }) => uid === process.getuid!() && ppid !== process.pid,
     );
@@ -418,22 +419,26 @@ test.runIf(darwin)(
 
     const kernel = byPid(lines);
     const oracle = byPid(stdout.split('\n').filter(Boolean));
+    // a process can exec, exit or rewrite its own arguments between the reads, so only text the kernel read the same before and after ps is compared
+    const settled = byPid(await processCommands());
 
-    // ps is setuid root and reads other users' arguments, which a user's own reads refuse
-    // ps escapes control characters, which a literal escape in an argument can't be told from, so those lines are left out.
-    // a process that execs or exits between the two reads shows as a parenthesized name in one of them
+    // ps escapes control characters, which a literal escape in an argument can't be told from, and shows a process that is
+    // exec-ing or exiting as a parenthesized name, so those lines are left out
     const comparable = (pid: number) =>
+      kernel.get(pid) === settled.get(pid) &&
       [kernel.get(pid), oracle.get(pid)].every(
         (text) => text !== undefined && !/\\[0-7]{3}|^\(.*\)$/.test(text),
       );
 
-    for (const { pid } of own)
-      if (comparable(pid))
-        assert.equal(kernel.get(pid), oracle.get(pid), `process ${pid}`);
+    // the texts hold other processes' environments, so a failure names only the pid
+    const same = (pid: number) =>
+      assert.ok(kernel.get(pid) === oracle.get(pid), `process ${pid} differs`);
+
+    for (const { pid } of own) if (comparable(pid)) same(pid);
 
     for (const child of padded) {
       assert.ok(kernel.get(child.pid!)!.length > 300_000);
-      assert.equal(kernel.get(child.pid!), oracle.get(child.pid!));
+      same(child.pid!);
     }
   },
 );
