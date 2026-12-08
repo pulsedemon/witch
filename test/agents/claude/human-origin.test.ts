@@ -67,6 +67,28 @@ test('a typed send with nothing ahead of it goes alone as human', async () => {
   }
 });
 
+test('a typed send with command records and no Witch context puts the records in a context message', async () => {
+  const { session, cwd } = await fixture();
+
+  try {
+    await session.shell('printf alpha');
+    await session.send('Ask', { typed: true });
+    const [context, typed] = await readInputs(cwd);
+
+    assert.equal(
+      context!.message.content,
+      '<bash-input>printf alpha</bash-input>\n<bash-stdout>alpha</bash-stdout><bash-stderr></bash-stderr>',
+    );
+
+    assert.equal(context!.shouldQuery, false);
+    assert.equal(context!.origin, undefined);
+    assert.equal(typed!.message.content, 'Ask');
+    assert.deepEqual(typed!.origin, human);
+  } finally {
+    await session.close();
+  }
+});
+
 for (const purpose of ['user', 'pr-review'] as const)
   test(`an untyped ${purpose} send goes as one message with no origin`, async () => {
     const { session, cwd } = await fixture();
@@ -106,28 +128,31 @@ test("the context message's zero-turn result doesn't finish the turn, and the ty
 });
 
 test('familiar reports on a typed send are consumed once the context result names them', async () => {
-  const f = await background();
+  const events: AgentEvent[] = [];
+  const f = await fixture((event) => events.push(event), 'hold-initial');
+
+  const emit = frameWriter(
+    f.cwd,
+    (name) =>
+      events.some((e) => e.type === 'skills' && e.skills[0]?.name === name),
+    f.child,
+  );
 
   try {
-    await f.emit(state('idle'));
-    await f.turn;
-
-    const sending = f.session.send('Read it.', {
+    const sending = f.session.send('Ask', {
       typed: true,
       familiarReports: ['a report'],
     });
 
     await until(
       'both messages written',
-      async () => (await f.inputs()).length === 3,
+      async () => (await readInputs(f.cwd)).length === 2,
     );
 
-    const [, context, typed] = await f.inputs();
-    assert.equal(context!.shouldQuery, false);
-    assert.deepEqual(typed!.origin, human);
-    await f.emit(result('', [context!.uuid!]));
+    const [context] = await readInputs(f.cwd);
+    await emit(result('', [context!.uuid!]));
     f.child.kill();
-    const outcome = await sending;
+    const outcome = await within(sending, 2000, 'the split turn');
     assert.equal(outcome.status, 'failed');
     assert.equal(outcome.familiarReportDelivery, 'consumed');
   } finally {
@@ -193,6 +218,46 @@ test('a typed send keeps command records on the context message alone, so unsent
   const unsent = unwrittenInput(turn);
   assert.equal(unsent.inputUnsent, true);
   assert.equal(unsent.unreadContext, undefined);
+});
+
+test("a typed send's reports go unread only when the context message carrying them does", () => {
+  const split = () => {
+    const turn = createTurn();
+    turn.initialReportDelivery = 'unconfirmed';
+    const pushed: string[] = [];
+
+    pushInitialInput(
+      turn,
+      () => {
+        pushed.push(randomUUID());
+
+        return pushed.at(-1)!;
+      },
+      {
+        prompt: 'look',
+        options: { typed: true },
+        records: [],
+        blocks: [],
+        reports: ['a report'],
+      },
+    );
+
+    return { turn, context: pushed[0]!, typed: pushed[1]! };
+  };
+
+  const written = split();
+  written.turn.commandRecords.get(written.context)!.writeAttempted = true;
+  assert.equal(unwrittenInput(written.turn).inputUnsent, true);
+  assert.equal(written.turn.initialReportDelivery, 'unconfirmed');
+  const unsent = split();
+  unwrittenInput(unsent.turn);
+  assert.equal(unsent.turn.initialReportDelivery, 'unread');
+  const typedQueued = split();
+  unreadInput(typedQueued.turn, [typedQueued.typed]);
+  assert.equal(typedQueued.turn.initialReportDelivery, 'unconfirmed');
+  const bothQueued = split();
+  unreadInput(bothQueued.turn, [bothQueued.context, bothQueued.typed]);
+  assert.equal(bothQueued.turn.initialReportDelivery, 'unread');
 });
 
 test('a typed send puts records, reports and Witch context in the context message, and the spell and its images in the typed one', async () => {
