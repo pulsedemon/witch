@@ -443,7 +443,7 @@ async function spell(run: ScenarioRun): Promise<void> {
   from = events.length;
 
   const familiar = await run.session.send(
-    'Launch exactly one subagent. Its task: run the probe spell with argument fam and report what it said. Wait for it, then repeat its report.',
+    'Launch exactly one subagent. Its task: run the relay spell with argument fam and report what it said. Wait for it, then repeat its report.',
   );
 
   assert.equal(familiar.status, 'completed', familiar.error);
@@ -454,9 +454,9 @@ async function spell(run: ScenarioRun): Promise<void> {
       .some(
         (event) =>
           event.type === 'subagent' &&
-          event.subagent.spells?.some(({ name }) => name === 'probe-spell'),
+          event.subagent.spells?.some(({ name }) => name === 'relay-spell'),
       ),
-    'a familiar casts the probe spell',
+    'a familiar casts the relay spell',
   );
 
   from = events.length;
