@@ -1,5 +1,6 @@
 import process from 'node:process';
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import { setInterval } from 'node:timers';
 import { setTimeout as delay } from 'node:timers/promises';
 
 /** a schema-valid reroute of the main thread's first turn. */
@@ -1192,4 +1193,13 @@ export function modelSettings(request, { reply, reject, file }) {
     });
 
   return true;
+}
+
+/** a timed-out test can lose the fixture; once its scratch is removed the test is over, so stop polling for frames. */
+export function exitWithScratch() {
+  setInterval(
+    (directory) => existsSync(directory) || process.exit(0),
+    1000,
+    process.cwd(),
+  ).unref();
 }
