@@ -564,7 +564,7 @@ const pr = {
 const prKey = 'github:acme/queue#5';
 const issueKey = (number: number) => `github:acme/queue#${number}`;
 
-/** `a` holds an active claim on pull request 5 with a started familiar's process identity. */
+/** `a` holds an active claim on pull request 5. */
 async function holding(register: RegisterCleanup) {
   const f = await fixture(register);
   const a = await f.scope('A');
@@ -731,8 +731,12 @@ test('different named work claimed beside an active claim ends its queued place'
   assert.deepEqual((await f.store.state()).selections, [behind.ticket]);
 });
 
-for (const entry of ['active claim', 'suggestion'] as const)
-  test(`promotion beside an active claim waits for a pending transfer of the ${entry}`, async (t) => {
+for (const [field, entry] of [
+  ['transfer', 'active claim'],
+  ['transfer', 'suggestion'],
+  ['automaticTransfer', 'active claim'],
+] as const)
+  test(`promotion beside an active claim waits for a pending ${field} of the ${entry}`, async (t) => {
     const { f, a, active } = await holding(orderedCleanup(t.onTestFinished));
     const first = await f.begin(a);
     const suggestion = await f.recommend(a, first.ticket.id, 17);
@@ -740,11 +744,13 @@ for (const entry of ['active claim', 'suggestion'] as const)
 
     await f.store.requestTransfer(
       b.owner,
-      {
-        field: 'transfer',
-        reference:
-          entry === 'active claim' ? pr.reference : input(17).reference,
-      },
+      field === 'automaticTransfer'
+        ? { field, claim: active, input: pr }
+        : {
+            field,
+            reference:
+              entry === 'active claim' ? pr.reference : input(17).reference,
+          },
       {
         activation: b.activation,
         process: f.identity,

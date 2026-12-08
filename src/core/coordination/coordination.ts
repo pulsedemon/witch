@@ -26,6 +26,7 @@ import {
   checkTaskRelease,
   checkTaskTake,
   emptySnapshot,
+  type ClaimOwner,
   type CoordinationAction,
   type CoordinationSnapshot,
   type SelectionScope,
@@ -183,6 +184,8 @@ export class SessionCoordination {
   private turn?: SelectionScope;
   private cancellations = new Map<string, SelectionScope>();
   private claimReleases = new Set<string>();
+  /** suggestions left in an earlier project, by claim id; the rest of the conversation's claims stay. */
+  private suggestionReleases = new Map<string, ClaimOwner>();
   private maintaining?: Promise<void>;
   private ending = false;
   private closed = false;
@@ -724,6 +727,19 @@ export class SessionCoordination {
         this.claimReleases.delete(conversation);
       }
 
+      for (const [id, owner] of this.suggestionReleases) {
+        await this.change(state, (verify) =>
+          this.registry.release(
+            owner,
+            id,
+            state?.deadline ?? Date.now() + transactionBudget,
+            verify,
+          ),
+        );
+
+        this.suggestionReleases.delete(id);
+      }
+
       this.failures.delete('selection');
     } catch (error) {
       this.fail('selection', error);
@@ -733,7 +749,12 @@ export class SessionCoordination {
   }
 
   private maintain(): Promise<void> {
-    if (this.closed || (!this.cancellations.size && !this.claimReleases.size))
+    if (
+      this.closed ||
+      (!this.cancellations.size &&
+        !this.claimReleases.size &&
+        !this.suggestionReleases.size)
+    )
       return Promise.resolve();
 
     this.maintaining ??= this.serialize(() => this.finishCleanup())
@@ -770,15 +791,10 @@ export class SessionCoordination {
       active.conversation.id,
     );
 
-    if (suggestion && suggestion.owner.project !== active.project)
-      await this.change(state, (verify) =>
-        this.registry.release(
-          suggestion.owner,
-          suggestion.id,
-          state?.deadline ?? Date.now() + transactionBudget,
-          verify,
-        ),
-      );
+    if (suggestion && suggestion.owner.project !== active.project) {
+      this.suggestionReleases.set(suggestion.id, suggestion.owner);
+      await this.finishCleanup(state);
+    }
   }
 
   async context(project?: string): Promise<{

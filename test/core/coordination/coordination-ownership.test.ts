@@ -948,6 +948,40 @@ test('retiring a project releases only the suggestion left beside an active clai
   assert.deepEqual(await f.registry.claims(), [active]);
 });
 
+test('a failed release of the suggestion left in an earlier project is retried on the tick', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const ticks = pauseDiscovery(vi.spyOn);
+  const { f, a, active, suggestion } = await holdingBoth(cleanup);
+  const release = CoordinationStore.prototype.release;
+  let failing = true;
+
+  vi.spyOn(CoordinationStore.prototype, 'release').mockImplementation(function (
+    this: CoordinationStore,
+    ...args: Parameters<typeof release>
+  ) {
+    return failing
+      ? Promise.reject(new Error('Suggestion cleanup unavailable'))
+      : release.apply(this, args);
+  });
+
+  await git(
+    '-C',
+    join(f.root, 'A'),
+    'remote',
+    'set-url',
+    'origin',
+    join(f.root, 'other'),
+  );
+
+  a.a.gate = undefined;
+  await a.coordinator.send('Continue');
+  assert.deepEqual(await f.registry.claims(), [active, suggestion]);
+  failing = false;
+  ticks[0]!();
+  await a.coordination['maintaining'];
+  assert.deepEqual(await f.registry.claims(), [active]);
+});
+
 test('/task release releases both entries but still refuses while a familiar runs', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
   const { f, a, active, suggestion } = await holdingBoth(cleanup);
