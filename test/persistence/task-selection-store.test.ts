@@ -16,12 +16,13 @@ import { identifyProcess } from '../../src/persistence/process.js';
 import { StateStore } from '../../src/persistence/store.js';
 import { record } from '../fixtures/store.js';
 import { scratch } from '../fixtures/scratch.js';
-import { within } from '../fixtures/within.js';
 import { orderedCleanup } from '../fixtures/cleanup.js';
 import type { RegisterCleanup } from '../fixtures/cleanup.js';
 
 const verify = async () => {};
-const deadline = () => Date.now() + 5000;
+// past the 60 s test timeout, so a store call under load fails at the timeout rather than on its own deadline
+const span = 120_000;
+const deadline = () => Date.now() + span;
 
 const input = (number: number) => ({
   reference: `https://github.com/acme/queue/issues/${number}`,
@@ -61,10 +62,15 @@ async function fixture(register: RegisterCleanup) {
   };
 }
 
-function contender(register: RegisterCleanup, root: string, name: string) {
+function contender(
+  register: RegisterCleanup,
+  root: string,
+  name: string,
+  signal: AbortSignal,
+) {
   const child = fork(
     new URL('../fixtures/task-selector.mts', import.meta.url),
-    [root, name],
+    [root, name, String(span)],
     {
       cwd: root,
       execArgv: ['--import', import.meta.resolve('tsx')],
@@ -82,15 +88,22 @@ function contender(register: RegisterCleanup, root: string, name: string) {
     await exited;
   });
 
-  return {
-    ready: within(once(child, 'message'), 5000, 'selector ready'),
-    async call(kind: string, issue?: number) {
-      const response = within(
-        once(child, 'message'),
-        5000,
-        'selector response',
-      );
+  /** the child's next message, failing at once if the child exits first. */
+  const reply = (what: string) =>
+    Promise.race([
+      once(child, 'message', { signal }),
+      exited.then(([code, killed]) => {
+        throw new Error(`${what}: the selector exited with ${code ?? killed}`);
+      }),
+    ]);
 
+  const ready = reply('selector ready');
+  void ready.catch(() => {});
+
+  return {
+    ready,
+    async call(kind: string, issue?: number) {
+      const response = reply('selector response');
       child.send({ kind, issue });
 
       const [message] = (await response) as [
@@ -111,9 +124,9 @@ function contender(register: RegisterCleanup, root: string, name: string) {
 test('three processes advance in enqueue order and reserve distinct tasks', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
   const f = await fixture(cleanup);
-  const a = contender(cleanup, f.root, 'A');
-  const b = contender(cleanup, f.root, 'B');
-  const c = contender(cleanup, f.root, 'C');
+  const a = contender(cleanup, f.root, 'A', t.signal);
+  const b = contender(cleanup, f.root, 'B', t.signal);
+  const c = contender(cleanup, f.root, 'C', t.signal);
   await Promise.all([a.ready, b.ready, c.ready]);
 
   const states = [
@@ -168,8 +181,8 @@ test('three processes advance in enqueue order and reserve distinct tasks', asyn
 test('a dead head advances the next process while other live claims remain', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
   const f = await fixture(cleanup);
-  const a = contender(cleanup, f.root, 'A');
-  const b = contender(cleanup, f.root, 'B');
+  const a = contender(cleanup, f.root, 'A', t.signal);
+  const b = contender(cleanup, f.root, 'B', t.signal);
   await Promise.all([a.ready, b.ready]);
   await a.call('begin');
   assert.equal(((await b.call('begin')) as SelectionState).position, 2);
@@ -191,8 +204,8 @@ test('a crashed active owner releases its task while another process keeps its c
   const cleanup = orderedCleanup(t.onTestFinished);
   const f = await fixture(cleanup);
 
-  const a = contender(cleanup, f.root, 'A'),
-    b = contender(cleanup, f.root, 'B');
+  const a = contender(cleanup, f.root, 'A', t.signal),
+    b = contender(cleanup, f.root, 'B', t.signal);
 
   await Promise.all([a.ready, b.ready]);
   await a.call('claim', 90);
@@ -750,7 +763,7 @@ for (const [field, entry] of [
       {
         activation: b.activation,
         process: f.identity,
-        expires: () => Date.now() + 5000,
+        expires: deadline,
       },
       deadline(),
       verify,
