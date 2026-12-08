@@ -29,7 +29,7 @@ import {
   composerReady,
   settle,
 } from '../fixtures/ui.js';
-import { until } from '../fixtures/within.js';
+import { eventually, until } from '../fixtures/within.js';
 
 // ink-testing-library's stdout has no rows, so each render would spawn tput to read the terminal height
 process.env.COLUMNS = '100';
@@ -538,7 +538,9 @@ test('/memory shows a long note whose name holds a line break on one row, linked
   }
 });
 
-test('a note page shows a name that holds a line break on its title row', async () => {
+test('a note page shows a name that holds a line break on its title row', async ({
+  signal,
+}) => {
   const { seed, coordinator } = await memoryApp();
   await writeFile(join(seed.root, 'global', 'first\nsecond.md'), 'A note.');
   await seed.commit('chore(memory): save a note');
@@ -549,7 +551,11 @@ test('a note page shows a name that holds a line break on its title row', async 
     await composerReady(ui);
     await openCommand(ui, '/memory', 'global/first second.md');
     await pick(ui, 'second');
-    await until('the note page', () => ui.text().includes('A note.'));
+
+    await eventually(signal, 'the note page', () =>
+      ui.text().includes('A note.'),
+    );
+
     const rows = ui.text().split('\n');
 
     assert.equal(
@@ -562,7 +568,9 @@ test('a note page shows a name that holds a line break on its title row', async 
   }
 });
 
-test('memory without a worktree shows no links, builds no worktree, and keeps history', async () => {
+test('memory without a worktree shows no links, builds no worktree, and keeps history', async ({
+  signal,
+}) => {
   const { root, coordinator } = await memoryApp();
   const ui = show(createElement(App, { coordinator, onExit: () => {} }));
 
@@ -578,7 +586,7 @@ test('memory without a worktree shows no links, builds no worktree, and keeps hi
     assert.ok(!row('global/MEMORY.md').includes('\u001b]8;'));
     await pick(ui, 'global/mem');
 
-    await until('the note page', () =>
+    await eventually(signal, 'the note page', () =>
       ui.text().includes('e EDIT | h HISTORY'),
     );
 
@@ -606,7 +614,9 @@ test('memory without a worktree shows no links, builds no worktree, and keeps hi
   }
 });
 
-test('a note page scrolls by rows and full pages and stops at its last row', async () => {
+test('a note page scrolls by rows and full pages and stops at its last row', async ({
+  signal,
+}) => {
   const { seed, coordinator } = await memoryApp();
 
   await writeFile(
@@ -632,7 +642,7 @@ test('a note page scrolls by rows and full pages and stops at its last row', asy
     await composerReady(ui);
     await openCommand(ui, '/memory', 'long.md');
     await pick(ui, 'long.md');
-    await until('the note page', () => shown()[0] === 1);
+    await eventually(signal, 'the note page', () => shown()[0] === 1);
     const rows = shown().length;
     ui.stdin.write(pageDown);
     await until('the second page', () => shown()[0] !== 1);
@@ -656,7 +666,9 @@ test('a note page scrolls by rows and full pages and stops at its last row', asy
   }
 });
 
-test('e on a note page edits that note, letters typed with Ctrl, Option or Cmd leave it open, and the + entry edits project essentials', async () => {
+test('e on a note page edits that note, letters typed with Ctrl, Option or Cmd leave it open, and the + entry edits project essentials', async ({
+  signal,
+}) => {
   const edited: string[] = [];
 
   const { coordinator } = await memoryApp(async (file) => {
@@ -669,7 +681,10 @@ test('e on a note page edits that note, letters typed with Ctrl, Option or Cmd l
     await composerReady(ui);
     await openCommand(ui, '/memory', 'other.md');
     await pick(ui, 'other.md');
-    await until('the note page', () => ui.text().includes('e EDIT'));
+
+    await eventually(signal, 'the note page', () =>
+      ui.text().includes('e EDIT'),
+    );
 
     // Cmd+→ as Ghostty sends it, Option+E, Cmd+E and Option+H leave the page where it is
     for (const key of [
@@ -699,7 +714,9 @@ test('e on a note page edits that note, letters typed with Ctrl, Option or Cmd l
   }
 });
 
-test('e on a note page while the agent runs on its own shows the edit as pending, and Escape cancels it', async () => {
+test('e on a note page while the agent runs on its own shows the edit as pending, and Escape cancels it', async ({
+  signal,
+}) => {
   const edited: string[] = [];
 
   const { coordinator } = await memoryApp(async (file) => {
@@ -712,7 +729,10 @@ test('e on a note page while the agent runs on its own shows the edit as pending
     await composerReady(ui);
     await openCommand(ui, '/memory', 'other.md');
     await pick(ui, 'other.md');
-    await until('the note page', () => ui.text().includes('e EDIT'));
+
+    await eventually(signal, 'the note page', () =>
+      ui.text().includes('e EDIT'),
+    );
 
     // a native run the agent starts on its own leaves the phase idle
     (coordinator as unknown as { publish(update: object): void }).publish({
@@ -740,7 +760,9 @@ test('e on a note page while the agent runs on its own shows the edit as pending
   }
 });
 
-test('Escape in the same read as e on a note page cancels the edit', async () => {
+test('Escape in the same read as e on a note page cancels the edit', async ({
+  signal,
+}) => {
   const edited: string[] = [];
 
   const { coordinator } = await memoryApp(async (file) => {
@@ -753,7 +775,10 @@ test('Escape in the same read as e on a note page cancels the edit', async () =>
     await composerReady(ui);
     await openCommand(ui, '/memory', 'other.md');
     await pick(ui, 'other.md');
-    await until('the note page', () => ui.text().includes('e EDIT'));
+
+    await eventually(signal, 'the note page', () =>
+      ui.text().includes('e EDIT'),
+    );
 
     (coordinator as unknown as { publish(update: object): void }).publish({
       nativeRunning: true,
@@ -782,7 +807,9 @@ test('Escape in the same read as e on a note page cancels the edit', async () =>
   }
 });
 
-test('Escape just after a pending edit is admitted, before the next render, cancels the edit', async () => {
+test('Escape just after a pending edit is admitted, before the next render, cancels the edit', async ({
+  signal,
+}) => {
   const edited: string[] = [];
   let aborted = false;
 
@@ -809,7 +836,11 @@ test('Escape just after a pending edit is admitted, before the next render, canc
     await composerReady(ui);
     await openCommand(ui, '/memory', 'other.md');
     await pick(ui, 'other.md');
-    await until('the note page', () => ui.text().includes('e EDIT'));
+
+    await eventually(signal, 'the note page', () =>
+      ui.text().includes('e EDIT'),
+    );
+
     internals.publish({ nativeRunning: true });
     ui.stdin.write('e');
 
@@ -884,7 +915,9 @@ test('a pending memory request shows its note name on one plain row', async () =
   }
 });
 
-test('a note page links its relative Markdown targets beside the note once its worktree holds the revision', async () => {
+test('a note page links its relative Markdown targets beside the note once its worktree holds the revision', async ({
+  signal,
+}) => {
   const { root, seed, coordinator } = await memoryApp();
   await writeFile(join(seed.root, 'global', 'index.md'), '- [Other](other.md)');
   await seed.commit('chore(memory): add index');
@@ -895,7 +928,10 @@ test('a note page links its relative Markdown targets beside the note once its w
     // the edit's notice already names index.md
     await openCommand(ui, '/memory', 'Edit project essentials');
     await pick(ui, 'index.md');
-    await until('the note page', () => ui.text().includes('e EDIT'));
+
+    await eventually(signal, 'the note page', () =>
+      ui.text().includes('e EDIT'),
+    );
   };
 
   try {
@@ -924,7 +960,9 @@ test('a note page links its relative Markdown targets beside the note once its w
   }
 });
 
-test('a note file name carrying a link sequence shows as plain text in the picker, on its page and in its notices', async () => {
+test('a note file name carrying a link sequence shows as plain text in the picker, on its page and in its notices', async ({
+  signal,
+}) => {
   const { root, seed, coordinator } = await memoryApp();
 
   // a file name holds no slash, so a forged target can only be a local path. notices render Markdown, so the name forges Markdown links too
@@ -943,7 +981,10 @@ test('a note file name carrying a link sequence shows as plain text in the picke
 
   const choose = async () => {
     await pick(ui, 'Forged note');
-    await until('the note page', () => ui.text().includes('e EDIT'));
+
+    await eventually(signal, 'the note page', () =>
+      ui.text().includes('e EDIT'),
+    );
   };
 
   try {
