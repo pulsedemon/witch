@@ -131,6 +131,8 @@
         "capturedOn": "2026-12-03"
       },
       "spell": {
+        "capturedOn": "2026-12-08",
+        "version": "0.174.0",
         "files": ["spell-0.jsonl"],
         "launches": [
           {
@@ -158,8 +160,7 @@
               "mcp_servers={}"
             ]
           }
-        ],
-        "capturedOn": "2026-12-03"
+        ]
       }
     }
   },
@@ -347,7 +348,9 @@
         ]
       },
       "spell": {
-        "capturedOn": "2026-12-01",
+        "capturedOn": "2026-12-08",
+        "version": "2.1.337",
+        "sdk": "0.3.337",
         "files": ["spell-0.jsonl", "spell-1.jsonl"],
         "launches": [
           {
@@ -362,7 +365,7 @@
               "--model=haiku",
               "--permission-prompt-tool=stdio",
               "--include-partial-messages",
-              "--session-id=6fe568a2-46b1-4b53-8a38-dd32ed8cfe99",
+              "--session-id=9adec053-bea6-4ea4-b4b3-dfa6e22b8f4f",
               "--setting-sources=project",
               "--strict-mcp-config",
               "--permission-mode=default",

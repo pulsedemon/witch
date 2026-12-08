@@ -99,15 +99,22 @@ async function project(directory: string, spells = false): Promise<string> {
   await writeFile(join(cwd, 'CLAUDE.md'), instructions);
 
   if (spells) {
-    for (const source of ['.claude/skills', '.agents/skills']) {
-      const path = join(cwd, source, 'probe-spell');
-      await mkdir(path, { recursive: true });
+    // a Codex familiar can inherit its parent's history, so its spell must be one the parent never read
+    const probes = [
+      ['probe-spell', 'native probe', 'PROBE CAST'],
+      ['relay-spell', 'familiar probe', 'RELAY CAST'],
+    ] as const;
 
-      await writeFile(
-        join(path, 'SKILL.md'),
-        '---\nname: probe-spell\ndescription: Answers the synthetic native probe.\n---\n\nReply with exactly `PROBE CAST` followed by any arguments. Do nothing else.\n',
-      );
-    }
+    for (const source of ['.claude/skills', '.agents/skills'])
+      for (const [name, probe, reply] of probes) {
+        const path = join(cwd, source, name);
+        await mkdir(path, { recursive: true });
+
+        await writeFile(
+          join(path, 'SKILL.md'),
+          `---\nname: ${name}\ndescription: Answers the synthetic ${probe}.\n---\n\nReply with exactly \`${reply}\` followed by any arguments. Do nothing else.\n`,
+        );
+      }
 
     await execute('git', ['init', '-q'], { cwd });
   }
