@@ -316,7 +316,8 @@ export function App({
   const recovering = state.phase === 'recovery';
 
   const request =
-    recovering || (view.kind === 'picker' && view.coversRequest)
+    recovering ||
+    ((view.kind === 'picker' || view.kind === 'chat') && view.coversRequest)
       ? undefined
       : state.requests[0];
 
@@ -754,7 +755,7 @@ export function App({
     if (key.ctrl && input === 'c') {
       // a second Ctrl+C while closing quits without waiting for the agent; a request can outlive its turn into recovery
       if (state.phase === 'closing' || state.phase === 'recovery') onExit();
-      else if (busy || request || batches.pending) {
+      else if (busy || state.requests.length || batches.pending) {
         run(coordinator.interrupt());
         batches.cancel();
         dismissPicker(false);
@@ -809,7 +810,13 @@ export function App({
     if (key.tab && completion.liveList(bufferRef.current)) return;
 
     if (key.escape) {
-      if (viewRef.current.kind !== 'chat') dismissPicker();
+      const current = viewRef.current;
+
+      // Escape while Models opens over a request drops the command, as it dismisses a picker
+      if (current.kind === 'chat' && current.coversRequest) {
+        batches.cancel(false);
+        dismissPicker();
+      } else if (current.kind !== 'chat') dismissPicker();
       else if (toolFocus.focusedRef.current) toolFocus.setFocused(false);
       else if (
         busy ||
@@ -828,7 +835,8 @@ export function App({
     }
 
     if (key.ctrl && input === 'p') {
-      run(commandViews.showCommands());
+      // inside a picker that covers a request, Ctrl+P keeps the request covered
+      run(commandViews.showCommands(state.requests.length > 0));
 
       return;
     }

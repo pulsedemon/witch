@@ -237,7 +237,7 @@ for (const [command, message] of [
     }
   });
 
-test('/model during a turn shows its pending choice and delivers queued input after the handoff', async () => {
+test('/model during a turn with a familiar running shows its pending choice and delivers queued input after the handoff', async () => {
   const { coordinator, a, b } = await fixture();
   const gate = new TurnGate();
   a.gate = gate;
@@ -245,8 +245,16 @@ test('/model during a turn shows its pending choice and delivers queued input af
   const ui = show(createElement(App, { coordinator, onExit: () => {} }));
   const sending = coordinator.send('held turn');
 
+  // an agent-launched familiar dies with its session, so the choice waits instead of interrupting
+  const familiar = (status: 'running' | 'completed') =>
+    a.sessions.at(-1)!.options.onEvent({
+      type: 'subagent',
+      subagent: { id: 'native', name: 'native review', kind: 'review', status },
+    });
+
   try {
     await within(gate.entered, 3000, 'the gated turn');
+    familiar('running');
     ui.stdin.write('/model b:b-big');
 
     await until('the model command', () =>
@@ -273,6 +281,7 @@ test('/model during a turn shows its pending choice and delivers queued input af
       coordinator.snapshot.queue.includes('queued followup'),
     );
 
+    familiar('completed');
     gate.open();
 
     await until('the destination turn', () =>

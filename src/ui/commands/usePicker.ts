@@ -60,7 +60,7 @@ export function usePicker({
     title,
     entries,
     choose,
-    { custom = false, current, coversRequest } = {},
+    { custom = false, current, coversRequest, coversChoice } = {},
   ) => {
     if (disposed.current) return Promise.resolve(false);
 
@@ -96,7 +96,13 @@ export function usePicker({
         });
 
         // chat renders before the rest of Enter's read, so the keys typed after the choice reach the composer
-        flushSync(() => setView({ kind: 'chat' }));
+        flushSync(() =>
+          setView(
+            coversChoice
+              ? { kind: 'chat', coversRequest: true }
+              : { kind: 'chat' },
+          ),
+        );
 
         void (async () => {
           try {

@@ -8,7 +8,9 @@ import {
   fake,
   ENTER,
   DOWN,
+  CTRL_P,
   approval,
+  commands,
   openCommand,
   composerReady,
   settle,
@@ -664,6 +666,139 @@ test('a request preserves the page it covers and keeps arrows for selection', as
     coordinator.publish({ phase: 'idle', requests: [] });
     await until('restored help', () => ui.text().includes('Keyboard help'));
     assert.deepEqual(helpBody(), before);
+  } finally {
+    ui.unmount();
+  }
+});
+
+/** opens Commands over the approval and chooses /model, leaving the model refresh to the caller. */
+async function chooseModels(ui: ReturnType<typeof show>) {
+  await until('approval', () => ui.text().includes('Decline'));
+  await requestReady();
+  await commands(ui);
+  ui.stdin.write(`model${ENTER}`);
+
+  await until(
+    'the approval covered while Models opens',
+    () => !ui.text().includes('Commands') && !ui.text().includes('Decline'),
+  );
+}
+
+test('keys typed while Models opens over an approval never answer it', async () => {
+  const { app, coordinator, calls } = fake({ requests: [approval] });
+  const refreshed = Promise.withResolvers<boolean>();
+  coordinator.refreshModels = () => refreshed.promise;
+  const ui = show(createElement(App, { coordinator: app, onExit() {} }));
+
+  try {
+    await chooseModels(ui);
+    await requestReady();
+    ui.stdin.write('y');
+    ui.stdin.write(ENTER);
+    await settle();
+    assert.ok(!ui.text().includes('Decline'));
+    refreshed.resolve(true);
+    await until('Models picker', () => ui.text().includes('Models ·'));
+    ui.stdin.write('\u001b');
+    await until('approval restored', () => ui.text().includes('Decline'));
+    assert.ok(!calls.some(([name]) => name === 'respond'));
+  } finally {
+    refreshed.resolve(true);
+    ui.unmount();
+  }
+});
+
+test('Escape while Models opens over an approval uncovers it unanswered', async () => {
+  const { app, coordinator, calls } = fake({ requests: [approval] });
+  const refreshed = Promise.withResolvers<boolean>();
+  coordinator.refreshModels = () => refreshed.promise;
+  const ui = show(createElement(App, { coordinator: app, onExit() {} }));
+
+  try {
+    await chooseModels(ui);
+    ui.stdin.write('\u001b');
+    await until('approval restored', () => ui.text().includes('Decline'));
+    refreshed.resolve(true);
+    await settle();
+    assert.ok(!ui.text().includes('Models ·'));
+    assert.ok(!calls.some(([name]) => name === 'respond'));
+  } finally {
+    refreshed.resolve(true);
+    ui.unmount();
+  }
+});
+
+test('Ctrl+P in Models over an approval keeps it covered', async () => {
+  const { app, calls } = fake({ requests: [approval] });
+  const ui = show(createElement(App, { coordinator: app, onExit() {} }));
+
+  try {
+    await until('approval', () => ui.text().includes('Decline'));
+    await commands(ui);
+    ui.stdin.write(`model${ENTER}`);
+    await until('Models picker', () => ui.text().includes('Models ·'));
+    ui.stdin.write(CTRL_P);
+    await until('Commands', () => ui.text().includes('Commands'));
+    assert.ok(!ui.text().includes('Decline'));
+    assert.ok(!ui.text().includes('/jobs'));
+    ui.stdin.write('\u001b');
+    await until('approval restored', () => ui.text().includes('Decline'));
+    assert.ok(!calls.some(([name]) => name === 'respond'));
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('Ctrl+C in Commands over an idle approval interrupts instead of arming exit', async () => {
+  const { app, calls } = fake({
+    requests: [{ ...approval, survivesTurn: true }],
+  });
+
+  let exited = false;
+
+  const ui = show(
+    createElement(App, {
+      coordinator: app,
+      onExit: () => {
+        exited = true;
+      },
+    }),
+  );
+
+  try {
+    await until('approval', () => ui.text().includes('Decline'));
+    await commands(ui);
+    ui.stdin.write('\u0003');
+
+    await until('interrupt', () =>
+      calls.some(([name]) => name === 'interrupt'),
+    );
+
+    ui.stdin.write('\u0003');
+    await settle();
+    assert.equal(exited, false);
+    assert.ok(!calls.some(([name]) => name === 'respond'));
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('a request that arrives while Models covers an approval waits behind it unanswered', async () => {
+  const { app, coordinator, calls } = fake({ requests: [approval] });
+  const ui = show(createElement(App, { coordinator: app, onExit() {} }));
+
+  try {
+    await until('approval', () => ui.text().includes('Decline'));
+    await commands(ui);
+    ui.stdin.write(`model${ENTER}`);
+    await until('Models picker', () => ui.text().includes('Models ·'));
+    coordinator.publish({ requests: [approval, { ...approval, id: 'r2' }] });
+    await settle();
+    assert.ok(ui.text().includes('Models ·'));
+    assert.ok(!ui.text().includes('Decline'));
+    ui.stdin.write('\u001b');
+    await until('approval restored', () => ui.text().includes('Decline'));
+    assert.ok(!calls.some(([name]) => name === 'respond'));
   } finally {
     ui.unmount();
   }

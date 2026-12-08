@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
+import type { UserRequest } from '../../../src/agents/types.js';
 import { ranCommand } from '../../../src/core/prompts.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import {
@@ -375,7 +376,14 @@ test('a model choice waits for a turn that cannot take it and applies before que
   }
 });
 
-test('another runtime chosen during a turn waits without stopping it, then hands off', async () => {
+const approval: UserRequest = {
+  id: 'r1',
+  kind: 'approval',
+  title: 'rm -rf build',
+  detail: '{}',
+};
+
+test('another runtime chosen during a turn interrupts it, settles its approval unanswered and continues on the destination', async () => {
   const { coordinator, a, b } = await unitFixture();
   const gate = new TurnGate();
 
@@ -383,9 +391,39 @@ test('another runtime chosen during a turn waits without stopping it, then hands
     a.gate = gate;
     const sending = coordinator.send('Start');
     await within(gate.entered, 2000, 'the gated turn');
-    const release = coordinator.holdPromptDelivery();
-    const discoveries = b.discoveries.length;
-    const sourceInputs = a.inputs.length;
+    const source = a.sessions.at(-1)!;
+    source.options.onEvent({ type: 'request', request: approval });
+    const selection = { agent: 'b', id: 'b-big' };
+    await within(coordinator.selectModel(selection), 3000, 'the handoff');
+    assert.equal(source.session.closed, true);
+    assert.deepEqual(a.responses, []);
+    assert.deepEqual(coordinator.snapshot.requests, []);
+    assert.equal(coordinator.snapshot.conversation!.agent, 'b');
+    assert.equal(coordinator.snapshot.native!.model, 'b-big');
+    await until('the task on the destination', () => turns(b).length === 1);
+    await within(sending, 2000, 'the turn');
+  } finally {
+    gate.open();
+    await coordinator.close();
+  }
+});
+
+test('another runtime chosen while an agent-launched familiar runs waits and leaves the approval answerable', async () => {
+  const { coordinator, a } = await unitFixture();
+  const gate = new TurnGate();
+
+  const familiar = (status: 'running' | 'completed') => ({
+    type: 'subagent' as const,
+    subagent: { id: 'native', name: 'native review', kind: 'review', status },
+  });
+
+  try {
+    a.gate = gate;
+    const sending = coordinator.send('Start');
+    await within(gate.entered, 2000, 'the gated turn');
+    const source = a.sessions.at(-1)!;
+    source.options.onEvent(familiar('running'));
+    source.options.onEvent({ type: 'request', request: approval });
     const selection = { agent: 'b', id: 'b-big' };
 
     const choosing = coordinator.selectModel(selection).then(
@@ -394,20 +432,39 @@ test('another runtime chosen during a turn waits without stopping it, then hands
     );
 
     assert.deepEqual(coordinator.snapshot.pendingModel, selection);
-    assert.equal(a.inputs.length, sourceInputs);
-    assert.equal(a.sessions.at(-1)!.session.closed, false);
-    assert.deepEqual(a.stops, []);
-    assert.equal(b.sessions.length, 0);
-    assert.equal(b.discoveries.length, discoveries);
+    assert.equal(source.session.closed, false);
+    assert.deepEqual(coordinator.snapshot.requests, [approval]);
+    await coordinator.respond(approval.id, { decision: 'accept' });
+    assert.deepEqual(a.responses, [[approval.id, { decision: 'accept' }]]);
+    source.options.onEvent(familiar('completed'));
     gate.open();
     assert.equal(await within(choosing, 3000, 'the handoff'), undefined);
     assert.equal(coordinator.snapshot.conversation!.agent, 'b');
-    assert.equal(coordinator.snapshot.native!.model, 'b-big');
-    assert.equal(coordinator.snapshot.pendingModel, undefined);
-    release();
     await within(sending, 2000, 'the turn');
   } finally {
     gate.open();
+    await coordinator.close();
+  }
+});
+
+test('another runtime chosen at idle with a surviving approval hands off without answering it', async () => {
+  const { coordinator, a } = await unitFixture();
+
+  try {
+    await coordinator.send('Start');
+    const source = a.sessions.at(-1)!;
+
+    source.options.onEvent({
+      type: 'request',
+      request: { ...approval, survivesTurn: true },
+    });
+
+    await coordinator.selectModel({ agent: 'b', id: 'b-big' });
+    assert.equal(source.session.closed, true);
+    assert.deepEqual(a.responses, []);
+    assert.deepEqual(coordinator.snapshot.requests, []);
+    assert.equal(coordinator.snapshot.conversation!.agent, 'b');
+  } finally {
     await coordinator.close();
   }
 });
