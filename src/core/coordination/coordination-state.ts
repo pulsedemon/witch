@@ -284,6 +284,13 @@ export function checkTaskRelease(
     );
 }
 
+export function checkTaskChoice(snapshot: Snapshot | undefined): void {
+  if (taskActivity(snapshot).running)
+    throw new Error(
+      'Stop the running familiars and brews before choosing or reserving a task.',
+    );
+}
+
 /** names unregistered sessions where a refusal asks the user to restart or close them. */
 export function unregisteredList(
   entries: readonly z.infer<typeof conversationSummarySchema>[],
