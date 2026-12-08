@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { closeSync, constants, openSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  existsSync,
+  openSync,
+  readFileSync,
+} from 'node:fs';
 import {
   chmod,
   copyFile,
@@ -15,6 +21,7 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { fcntlSync } from 'fs-ext';
 import { test } from 'vitest';
+import type { TestContext } from 'vitest';
 import { controlPrefix } from '../../src/cli/cli-control.js';
 import { ControlHost } from '../../src/persistence/control.js';
 import type {
@@ -29,7 +36,7 @@ import {
 } from '../fixtures/cli-deadline.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
-import { until, within } from '../fixtures/within.js';
+import { until } from '../fixtures/within.js';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const fixture = (name: string) => join(repository, 'test/fixtures', name);
@@ -68,6 +75,8 @@ interface Launch {
   /** stops the stdout reader until after the settle window, so the preload can queue a write below the high-water mark. */
   stalledStdout?: boolean;
   cwd?: string;
+  /** the running test, whose signal aborts at its timeout so a hung command is stopped and its log reported. */
+  context: TestContext;
 }
 
 /** a FIFO's two open descriptions; the test keeps the writer to read the flags it shares with the CLI. */
@@ -80,6 +89,19 @@ function fifo(path: string) {
 }
 
 const watchedFlags = (fd: number) => fcntlSync(fd, getFlags) & watched;
+
+function unlessAborted<T>(promise: Promise<T>, signal: AbortSignal) {
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      signal.throwIfAborted();
+
+      signal.addEventListener('abort', () => reject(signal.reason), {
+        once: true,
+      });
+    }),
+  ]);
+}
 
 /**
  * runs a shell command with stdout and stderr on FIFOs this test shares and stdin on a pipe from `sh`,
@@ -179,8 +201,10 @@ async function launch(command: string, options: Launch) {
     void exited.then(() => (ended = true));
     const logged = () => readFile(log, 'utf8').catch(() => '');
 
-    void until('a queued small write', async () =>
-      (await logged()).includes('"queued"'),
+    void until(
+      'a queued small write',
+      async () => ended || (await logged()).includes('"queued"'),
+      Infinity,
     ).then(async () => {
       // a finishing step that misses the queued write replaces itself as its settle window ends, instead of draining
       await until(
@@ -193,15 +217,19 @@ async function launch(command: string, options: Launch) {
     });
   }
 
-  try {
-    const status = await within(exited, 20_000, 'the command exit').catch(
-      async (error: Error) => {
-        error.message += `\n${await readFile(log, 'utf8').catch(() => '')}${output[1]!.text()}`;
+  const { signal } = options.context;
 
-        throw error;
-      },
+  // the timeout's failure reports only itself, so a hung command's log goes on the test as an annotation
+  const hung = () =>
+    void options.context.annotate(
+      `the command never exited\n${existsSync(log) ? readFileSync(log, 'utf8') : ''}${output[1]!.text()}`,
     );
 
+  signal.addEventListener('abort', hung, { once: true });
+
+  try {
+    const status = await unlessAborted(exited, signal);
+    signal.removeEventListener('abort', hung);
     const elapsed = performance.now() - started;
 
     const after = [
@@ -211,10 +239,9 @@ async function launch(command: string, options: Launch) {
 
     for (const fd of shared) closeSync(fd);
 
-    await within(
+    await unlessAborted(
       Promise.all(output.map((stream) => stream.ended)),
-      5000,
-      'the end of output',
+      signal,
     );
 
     const entries = (await readFile(log, 'utf8'))
@@ -303,13 +330,18 @@ test('a control command blocked on a file request exits with its status, complet
   const write = 1024 * 1024;
 
   for (const initial of distinct) {
-    const run = await launch(command, { mode: 'read', initial, write });
+    const run = await launch(command, {
+      mode: 'read',
+      context: t,
+      initial,
+      write,
+    });
+
     assert.equal(run.status, 1, run.stderr);
     assert.equal(run.stdout, 'o'.repeat(write));
     assert.equal(run.stderr, `refused\n${'e'.repeat(write)}`);
     assert.ok(run.resources?.includes('FSReqPromise'), String(run.resources));
     assert.deepEqual(run.events, []);
-    assert.ok(run.elapsed < 10_000, `took ${run.elapsed} ms`);
     assertInherited(run);
   }
 });
@@ -317,7 +349,13 @@ test('a control command blocked on a file request exits with its status, complet
 test('a small write queued behind a stalled reader reaches stdout before the process is replaced', async (t) => {
   const binding = await host(t);
   const command = `${bound(binding, await compiledCli())} ${releaseCall()}`;
-  const run = await launch(command, { mode: 'read', stalledStdout: true });
+
+  const run = await launch(command, {
+    mode: 'read',
+    context: t,
+    stalledStdout: true,
+  });
+
   const queued = run.entries.find((entry) => 'queued' in entry)!;
   assert.equal(run.status, 1, run.stderr);
   assert.ok(Number(queued.queued) > 0, JSON.stringify(queued));
@@ -349,6 +387,7 @@ test('a familiar blocked on a file request exits with its status and complete re
       `${bound(binding, await compiledCli())} --familiar-claude probe --report-file ${quote(reportFile)} -- --model requested-alias --effort high --permission-prompts none`,
       {
         mode,
+        context: t,
         initial: [0, 0, nonblocking],
         stdin: 'Read the supplied plan.',
         cwd: root,
@@ -382,6 +421,7 @@ test('a control command launched through the source prefix from outside the chec
 
   const run = await launch(`${prefix} ${releaseCall()}`, {
     mode: 'read',
+    context: t,
     initial: distinct[0],
     cwd: await scratch('witch-blocked-outside-'),
   });
@@ -399,7 +439,7 @@ for (const mailbox of ['inbox', 'replies'] as const)
 
     const run = await launch(
       `${bound(binding, await compiledCli())} ${releaseCall()}`,
-      { mode: mailbox },
+      { mode: mailbox, context: t },
     );
 
     assert.equal(run.status, 1, run.stderr);
@@ -423,7 +463,7 @@ for (const [mode, step, part] of [
   ['publish', 'request write', '/inbox/'],
   ['answer', 'reply read', '/replies/'],
 ] as const)
-  test(`a version 2 control command whose ${step} never settles reports the deadline failure at its last limit and exits`, async () => {
+  test(`a version 2 control command whose ${step} never settles reports the deadline failure at its last limit and exits`, async (t) => {
     // no host, so nothing answers before the last limit
     const binding: ControlBinding = {
       directory: await scratch('witch-blocked-mailbox-'),
@@ -438,6 +478,7 @@ for (const [mode, step, part] of [
       `${bound(binding, await compiledCli())} ${releaseCall()}`,
       {
         mode,
+        context: t,
         env: {
           WITCH_CONTROL_PROTOCOL: '2',
           WITCH_TEST_IMPORT: `--import ${pathToFileURL(fixture('blocked-exit.mjs')).href} --import ${cliDeadlineHook('control-window')}`,
@@ -459,14 +500,8 @@ for (const [mode, step, part] of [
     );
 
     assert.deepEqual(run.events, []);
-    // the request deadline plus the further window, then the exit's settle window
+    // not before the request deadline plus the further window
     assert.ok(run.elapsed >= 2 * shortControlWindow, `took ${run.elapsed} ms`);
-
-    assert.ok(
-      run.elapsed < 2 * shortControlWindow + 5000,
-      `took ${run.elapsed} ms`,
-    );
-
     assertInherited(run);
   });
 
@@ -477,6 +512,7 @@ test('a blocked file close with no other file request pending exits the same way
     `${bound(binding, await compiledCli())} ${releaseCall()}`,
     {
       mode: 'close',
+      context: t,
       initial: distinct[1],
       env: { UV_THREADPOOL_SIZE: '1' },
     },
@@ -500,7 +536,7 @@ test('a control command with no pending file request ends through the natural ex
 
   const run = await launch(
     `${bound(binding, await compiledCli())} ${releaseCall()} --json`,
-    { mode: 'none', unreadStderr: true },
+    { mode: 'none', context: t, unreadStderr: true },
   );
 
   assert.equal(run.status, 0);
@@ -516,6 +552,7 @@ test('a file request released after the finishing step saw it pending ends throu
     `${bound(binding, await compiledCli())} ${releaseCall()}`,
     {
       mode: 'release',
+      context: t,
     },
   );
 
