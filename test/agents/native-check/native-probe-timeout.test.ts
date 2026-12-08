@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test, vi } from 'vitest';
-import { nativeScenario } from '../../../src/agents/native-check/native-scenario.js';
+import {
+  nativeScenario,
+  probeProcesses,
+} from '../../../src/agents/native-check/native-scenario.js';
 import type { SessionOptions } from '../../../src/agents/types.js';
 import type * as Process from '../../../src/persistence/process.js';
 import type { ProcessRow } from '../../../src/persistence/process.js';
@@ -85,5 +88,25 @@ test('a probe that never starts times out naming the native process and what des
 
       return true;
     },
+  );
+});
+
+test('a native pid that now holds another process reads as replaced, and an absent one as missing', async () => {
+  const cwd = await scratch('witch-native-probe-state-');
+  const earlier = { pid: native.pid, started: 'Mon Dec  7 18:00:00 2026' };
+  // read is a measured duration, so it is left out of the comparison
+  const replaced = await probeProcesses(earlier, cwd);
+
+  assert.deepEqual(
+    { ...replaced, read: 0 },
+    { native: earlier, read: 0, state: 'replaced', started: native.started },
+  );
+
+  const absent = { pid: 424244, started: native.started };
+  const missing = await probeProcesses(absent, cwd);
+
+  assert.deepEqual(
+    { ...missing, read: 0 },
+    { native: absent, read: 0, state: 'missing' },
   );
 });

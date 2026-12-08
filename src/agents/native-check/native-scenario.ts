@@ -131,15 +131,14 @@ export async function nativeScenario(
     return waitFor(
       'native probe process',
       async () => {
-        const native = nativeProcess;
-
         const observation =
-          native && (await probeProcesses(native, options.cwd));
+          nativeProcess && (await probeProcesses(nativeProcess, options.cwd));
 
-        polls.record(performance.now() - waiting, native, observation);
+        polls.record(performance.now() - waiting, observation);
 
-        for (const probe of observation?.probes ?? [])
-          probes.set(`${probe.pid}:${probe.started}`, probe);
+        if (observation?.state === 'matched')
+          for (const probe of observation.probes)
+            probes.set(`${probe.pid}:${probe.started}`, probe);
 
         return probes.size >= count;
       },
@@ -259,16 +258,22 @@ export async function nativeScenario(
 }
 
 /** what one probe poll found under `native`. */
-export interface ProbeObservation {
-  /** `replaced` is the start time of the process now holding the native pid. */
-  native: 'matched' | 'missing' | { replaced: string };
-  /** `args` is absent when the process's arguments couldn't be read. */
-  descendants: (ProcessIdentity & { ppid: number; args?: string[] })[];
-  /** the `node probe.mjs` descendants. */
-  probes: ProcessIdentity[];
+export type ProbeObservation = {
+  native: ProcessIdentity;
   /** milliseconds spent reading the process table and arguments. */
   read: number;
-}
+} & (
+  | {
+      state: 'matched';
+      /** `args` is absent when the process's arguments couldn't be read. */
+      descendants: (ProcessIdentity & { ppid: number; args?: string[] })[];
+      /** the `node probe.mjs` descendants. */
+      probes: ProcessIdentity[];
+    }
+  | { state: 'missing' }
+  /** `started` is the start time of the process now holding the native pid. */
+  | { state: 'replaced'; started: string }
+);
 
 export async function probeProcesses(
   native: ProcessIdentity,
@@ -280,10 +285,11 @@ export async function probeProcesses(
 
   if (!sameProcess(row, native))
     return {
-      native: row ? { replaced: row.started } : 'missing',
-      descendants: [],
-      probes: [],
+      native,
       read: performance.now() - reading,
+      ...(row
+        ? { state: 'replaced' as const, started: row.started }
+        : { state: 'missing' as const }),
     };
 
   const owned = new Set([native.pid]);
@@ -312,7 +318,8 @@ export async function probeProcesses(
     }));
 
   return {
-    native: 'matched',
+    native,
+    state: 'matched',
     descendants,
     probes: descendants.flatMap(({ pid, started, args }) =>
       args &&
@@ -339,13 +346,9 @@ export class ProbePolls {
 
   private dropped = 0;
 
-  /** `at` is the poll's milliseconds since the wait began; `native` is the identity it polled for. */
-  record(
-    at: number,
-    native: ProcessIdentity | undefined,
-    observation?: ProbeObservation,
-  ): void {
-    const seen = describePoll(native, observation);
+  /** `at` is the poll's milliseconds since the wait began; no observation means no native process was known. */
+  record(at: number, observation?: ProbeObservation): void {
+    const seen = describePoll(observation);
     const read = observation?.read ?? 0;
     const run = this.runs.at(-1);
 
@@ -381,18 +384,15 @@ export class ProbePolls {
   }
 }
 
-function describePoll(
-  native: ProcessIdentity | undefined,
-  observation: ProbeObservation | undefined,
-): string {
-  if (!native || !observation) return 'no native process';
+function describePoll(observation: ProbeObservation | undefined): string {
+  if (!observation) return 'no native process';
 
-  const identity = `native ${native.pid} started ${native.started}`;
+  const identity = `native ${observation.native.pid} started ${observation.native.started}`;
 
-  if (observation.native === 'missing') return `${identity} is gone`;
+  if (observation.state === 'missing') return `${identity} is gone`;
 
-  if (observation.native !== 'matched')
-    return `${identity} was replaced by a process started ${observation.native.replaced}`;
+  if (observation.state === 'replaced')
+    return `${identity} was replaced by a process started ${observation.started}`;
 
   if (!observation.descendants.length) return `${identity}, no descendants`;
 
