@@ -182,7 +182,7 @@ export class RuntimeSwitch {
     if (!this.holds(record)) record.canceled('stopped before it applied');
   }
 
-  /** a same-runtime choice's row says applied once `change` saves the session, even if the operation carrying it fails afterwards. */
+  /** a same-runtime choice's row says applied once the conversation keeps the session `change` applied, even if saving it or the operation carrying it fails afterwards. */
   async changeModel(
     selection: ModelSelection,
     change: (
@@ -191,17 +191,26 @@ export class RuntimeSwitch {
       ) => Promise<ConversationRecord['sessions'][string]>,
     ) => Promise<void>,
   ): Promise<void> {
-    await change(async (session) => {
-      const selected = await this.applyModel(session, selection);
+    let selected: ConversationRecord['sessions'][string] | undefined;
 
-      // this apply holds the conversation, so only close drops the canceled row `choose` saves
-      if (this.host.cancelled() || session.closed)
-        throw new Refusal('Model change canceled', true);
+    try {
+      await change(async (session) => {
+        selected = await this.applyModel(session, selection);
 
-      return selected;
-    });
+        // this apply holds the conversation, so only close drops the canceled row `choose` saves
+        if (this.host.cancelled() || session.closed)
+          throw new Refusal('Model change canceled', true);
 
-    this.choices.get(selection)?.applied();
+        return selected;
+      });
+    } finally {
+      // a live session keeps the model it took when its save fails; a session started for the choice rolls it back
+      if (
+        selected &&
+        this.host.conversation().sessions[selection.agent] === selected
+      )
+        this.choices.get(selection)?.applied();
+    }
   }
 
   private holds(record: ChoiceRecord): boolean {

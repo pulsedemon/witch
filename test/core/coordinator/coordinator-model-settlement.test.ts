@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { mkdir, rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { test } from 'vitest';
 import { Coordinator } from '../../../src/core/coordinator.js';
 import type { Refusal } from '../../../src/errors.js';
@@ -314,6 +316,72 @@ test('an idle same-runtime model choice keeps its applied row when the settlemen
   } finally {
     ConversationStore.prototype.flush = flush;
     await coordinator.close();
+  }
+});
+
+/** replaces the conversation's record file with a directory, so every later record save fails as a full disk would. */
+async function breakRecordSaves(root: string, id: string): Promise<string> {
+  const file = join(root, 'state', 'conversations', id, 'state.json');
+  await rm(file);
+  await mkdir(join(file, 'blocked'), { recursive: true });
+
+  return file;
+}
+
+function modelNotices(coordinator: Coordinator): string[] {
+  return coordinator.snapshot.items.flatMap((item) =>
+    item.kind === 'notice' && item.text.startsWith('Model') ? [item.text] : [],
+  );
+}
+
+test('a live session that takes a model choice shows it applied when saving it fails', async () => {
+  const { coordinator, a, root } = await unitFixture();
+  const { id } = coordinator.snapshot.conversation!;
+  const { session } = a.sessions.at(-1)!;
+  const file = await breakRecordSaves(root, id);
+
+  try {
+    await assert.rejects(coordinator.selectModel({ agent: 'a', id: 'a-big' }));
+    assert.equal(session.info.model, 'a-big');
+    assert.equal(coordinator.snapshot.native?.model, 'a-big');
+    assert.equal(coordinator.snapshot.conversation!.sessions.a!.model, 'a-big');
+    assert.equal(coordinator.snapshot.phase, 'error');
+
+    assert.deepEqual(modelNotices(coordinator), [
+      'Model choice: a · a-big',
+      'Model applied: a · a-big',
+    ]);
+  } finally {
+    await rm(file, { recursive: true });
+    await coordinator.close().catch(() => {});
+  }
+});
+
+test('a session started for a model choice rolls it back when saving it fails', async () => {
+  const { coordinator, a, root } = await unitFixture();
+  const { id } = coordinator.snapshot.conversation!;
+  await a.sessions.at(-1)!.session.close();
+  const before = coordinator.snapshot.conversation!.sessions.a!.model;
+  const file = await breakRecordSaves(root, id);
+
+  try {
+    const error: unknown = await coordinator
+      .selectModel({ agent: 'a', id: 'a-big' })
+      .then(
+        () => assert.fail('the choice applied'),
+        (rejected: unknown) => rejected,
+      );
+
+    assert.notEqual(before, 'a-big');
+    assert.equal(coordinator.snapshot.conversation!.sessions.a!.model, before);
+
+    assert.deepEqual(modelNotices(coordinator), [
+      'Model choice: a · a-big',
+      `Model choice canceled: ${(error as Error).message}`,
+    ]);
+  } finally {
+    await rm(file, { recursive: true });
+    await coordinator.close().catch(() => {});
   }
 });
 
