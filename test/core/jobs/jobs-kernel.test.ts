@@ -3,9 +3,12 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { test, vi } from 'vitest';
 import { JobWatch } from '../../../src/core/jobs/jobs.js';
+import type { Row } from '../../../src/core/jobs/jobs.js';
 import * as processes from '../../../src/persistence/process.js';
 import { processArguments } from '../../../src/persistence/process.js';
+import { commandRows, leaders } from '../../fixtures/jobs.js';
 import { holdPs } from '../../fixtures/processes.js';
+import { settled } from '../../fixtures/within.js';
 
 test.runIf(process.platform === 'darwin')(
   'jobs list at 0% for a pid whose ps never answers, with at most 4 ps reads at once, name a process whose arguments are refused, and stop while every ps is stopped',
@@ -132,4 +135,49 @@ test("a job's cpu is the %cpu ps reports for its process, read for tracked pids 
     read.toSorted((a, b) => a - b),
     [first!, second!].toSorted((a, b) => a - b),
   );
+});
+
+test('a process read that never answers rejects at its bound with the read named, and the jobs it had stay', async () => {
+  vi.useFakeTimers({
+    toFake: [
+      'setTimeout',
+      'clearTimeout',
+      'setInterval',
+      'clearInterval',
+      'performance',
+    ],
+  });
+
+  let stalled = false;
+
+  const jobs = new JobWatch({
+    // past the bound, so no poll tick starts another stalled read
+    interval: 60_000,
+    processes: () =>
+      stalled
+        ? new Promise<Row[]>(() => {})
+        : Promise.resolve(commandRows(5004242, '5004242 a')),
+    describe: leaders,
+  });
+
+  try {
+    const before = await jobs.list();
+    assert.equal(before.length, 1);
+    stalled = true;
+    const listing = jobs.list();
+    const done = settled(listing);
+
+    const rejected = assert.rejects(listing, {
+      message: "The process table didn't answer within 10 s.",
+    });
+
+    await vi.advanceTimersByTimeAsync(9_999);
+    assert.equal(done(), false);
+    await vi.advanceTimersByTimeAsync(1);
+    await rejected;
+    stalled = false;
+    assert.deepEqual(await jobs.list(), before);
+  } finally {
+    jobs.close();
+  }
 });

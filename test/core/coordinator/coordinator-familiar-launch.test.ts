@@ -22,6 +22,7 @@ import { sidebarWidth } from '../../../src/ui/status/sidebar-layout.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { unitCoordinationFixture } from '../../fixtures/coordination.js';
+import { listed } from '../../fixtures/jobs.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { DOWN, show } from '../../fixtures/ui.js';
 import { appears, eventually, until, within } from '../../fixtures/within.js';
@@ -529,7 +530,11 @@ test('a failed stop reports the stream error and leaves the worker tracked until
   assert.equal(warning.warning, true);
   assert.match(warning.text, /JSON/);
   assert.match(warning.text, /Native agent shutdown timed out/);
-  assert.ok((await jobs.list()).some(({ group }) => group === pid));
+
+  await listed(t.signal, jobs, (list) =>
+    list.some(({ group }) => group === pid),
+  );
+
   assert.equal(await runs(identity), true);
   await coordinator.close();
   await sending;
@@ -653,7 +658,10 @@ test('the request view grants the fixed workspace preset and its report reaches 
     'running',
   );
 
-  assert.ok((await f.jobs.list()).some(({ group }) => group === pid));
+  await listed(t.signal, f.jobs, (list) =>
+    list.some(({ group }) => group === pid),
+  );
+
   await f.finish();
 
   await until('report in the destination', () =>
@@ -899,9 +907,12 @@ test('jobs stop a granted worker after switching and conversation close reaps th
   );
 
   await sending;
-  const job = (await jobs.list()).find(({ group }) => group === first.pid);
-  assert.ok(job);
-  await jobs.stop(job);
+
+  const listing = await listed(t.signal, jobs, (list) =>
+    list.some(({ group }) => group === first.pid),
+  );
+
+  await jobs.stop(listing.find(({ group }) => group === first.pid)!);
 
   const stops = () =>
     coordinator.snapshot.items.filter(

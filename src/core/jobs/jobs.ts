@@ -70,8 +70,27 @@ export function jobRows(table: readonly ProcessRow[]): Row[] {
     }));
 }
 
-async function processRows(): Promise<Row[]> {
-  return jobRows(await processTable());
+async function processRows(timeout: number): Promise<Row[]> {
+  return jobRows(await processTable({ timeout }));
+}
+
+/** how long one process read may take. ordinary reads take well under a second, even under heavy load. */
+const readBound = 10_000;
+
+/** `read`'s result, rejecting once the bound passes, since a child stuck in the kernel outlives its own timeout. */
+async function bounded<T extends object>(
+  what: string,
+  read: (timeout: number) => Promise<T>,
+): Promise<T> {
+  const result = await settleBefore(
+    read(readBound),
+    performance.now() + readBound,
+  );
+
+  if (!result)
+    throw new Error(`${what} didn't answer within ${readBound / 1000} s.`);
+
+  return result;
 }
 
 /** reads each tracked pid's `%cpu` with `ps -p`, which a blocked process can stall, so a pid unanswered by `deadline` counts 0. */
@@ -105,10 +124,15 @@ async function cpuByPid(
 
 async function describe(
   pids: number[],
+  timeout: number,
   readArguments: (pids: number[]) => Promise<Map<number, string[]>>,
 ): Promise<Detail[]> {
   const wanted = new Set(pids);
-  const rows = (await processTable()).filter(({ pid }) => wanted.has(pid));
+
+  const rows = (await processTable({ timeout })).filter(({ pid }) =>
+    wanted.has(pid),
+  );
+
   const deadline = performance.now() + 2000;
 
   const [args, cpus] = await Promise.all([
@@ -132,9 +156,10 @@ async function describe(
 async function carrying(
   entry: string,
   pids: number[],
+  timeout: number,
 ): Promise<Map<number, string | undefined>> {
   return new Map(
-    (await processCommands(pids)).flatMap((line) => {
+    (await processCommands(pids, { timeout })).flatMap((line) => {
       const [, pid, rest] = /^\s*(\d+)\s(.*)$/s.exec(line) ?? [];
 
       if (!pid || !` ${rest} `.includes(` ${entry} `)) return [];
@@ -400,12 +425,21 @@ export class JobWatch {
 
     if (!tracked.length) return [];
 
+    const pids = tracked.map(({ pid }) => pid);
+
     // the table is read again here, so a process's group is as it is by then, which can be one the read never tracked
     const details = (
-      await (
-        this.options.describe ??
-        ((pids) => describe(pids, this.options.arguments ?? processArguments))
-      )(tracked.map(({ pid }) => pid))
+      await bounded(
+        'Job details',
+        (timeout) =>
+          this.options.describe?.(pids) ??
+          describe(
+            pids,
+            timeout,
+            this.options.arguments ??
+              ((pids) => processArguments(pids, { timeout })),
+          ),
+      )
     ).filter(({ pgid }) => groups.has(pgid));
 
     return [...Map.groupBy(details, ({ pgid }) => pgid)]
@@ -491,14 +525,18 @@ export class JobWatch {
       this.handed.add(pid);
     }
 
-    const rows = await (this.options.processes ?? processRows)();
+    const rows = await bounded(
+      'The process table',
+      (timeout) => this.options.processes?.() ?? processRows(timeout),
+    );
+
     const children = Map.groupBy(rows, ({ ppid }) => ppid);
 
     const { excluded, excludedGroups } = await boundaries(
       rows,
       children,
       this.excluded,
-      this.options.arguments ?? processArguments,
+      this.readArguments,
     );
 
     // the agents' commands lead sessions and their MCP servers don't. a server's detached helpers sit a level deeper
@@ -557,10 +595,14 @@ export class JobWatch {
       const candidates = roots.flatMap(below);
 
       if (candidates.length) {
-        const marked = await (
-          this.options.marked ??
-          ((pids) => carrying(`${mark}=${directory}`, pids))
-        )(candidates.map(({ pid }) => pid));
+        const pids = candidates.map(({ pid }) => pid);
+
+        const marked = await bounded(
+          'Process commands',
+          (timeout) =>
+            this.options.marked?.(pids) ??
+            carrying(`${mark}=${directory}`, pids, timeout),
+        );
 
         // LaunchServices starts an app in a group of its own, and `open --env` hands it the mark, as VS Code's `code`
         // does. the app, its terminals and its frameworks' helpers, such as its crash handler, are the user's. a
@@ -568,9 +610,7 @@ export class JobWatch {
         const markedRoots = roots.filter(({ pid }) => marked.has(pid));
 
         const paths = markedRoots.length
-          ? await (this.options.arguments ?? processArguments)(
-              markedRoots.map(({ pid }) => pid),
-            )
+          ? await this.readArguments(markedRoots.map(({ pid }) => pid))
           : new Map<number, string[]>();
 
         for (const candidate of candidates) {
@@ -638,6 +678,13 @@ export class JobWatch {
 
     return tracked;
   }
+
+  private readArguments = (pids: number[]) =>
+    bounded(
+      'Process arguments',
+      (timeout) =>
+        this.options.arguments?.(pids) ?? processArguments(pids, { timeout }),
+    );
 
   /** takes the pids reported since the last read. */
   private async reports(): Promise<number[]> {

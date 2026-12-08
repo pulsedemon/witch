@@ -8,29 +8,19 @@ import { test, vi } from 'vitest';
 import { promisify } from 'node:util';
 import { runShell } from '../../../src/agents/claude/user-shell.js';
 import { JobWatch, jobRows } from '../../../src/core/jobs/jobs.js';
-import type { Job, Row } from '../../../src/core/jobs/jobs.js';
+import type { Row } from '../../../src/core/jobs/jobs.js';
 import { processTable, ps } from '../../../src/persistence/process.js';
 import { psEach, tableRow } from '../../fixtures/processes.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { until, within } from '../../fixtures/within.js';
+import { eventually, until, within } from '../../fixtures/within.js';
 import {
   agentRow,
   commandRows,
   groupLeaders,
   leaders,
+  listed,
   orphanRow,
 } from '../../fixtures/jobs.js';
-
-/** lists until `ready` holds. */
-async function listed(
-  jobs: JobWatch,
-  ready: (list: Job[]) => boolean,
-): Promise<Job[]> {
-  let list: Job[] = [];
-  await until('the jobs', async () => ready((list = await jobs.list())), 250);
-
-  return list;
-}
 
 function gone(pid: number): boolean {
   try {
@@ -42,7 +32,7 @@ function gone(pid: number): boolean {
   }
 }
 
-test("jobs are the groups an agent's commands start, one stays listed after its leader exits, and stop kills a member that ignores SIGTERM and leaves other groups alone", async () => {
+test("jobs are the groups an agent's commands start, one stays listed after its leader exits, and stop kills a member that ignores SIGTERM and leaves other groups alone", async (t) => {
   const jobs = new JobWatch({ interval: 50, grace: 300 });
   const spawnedAt = Date.now();
 
@@ -59,15 +49,21 @@ test("jobs are the groups an agent's commands start, one stays listed after its 
     .map(Number) as [number, number, number];
 
   try {
-    // only the background poll sees the stuck command under the agent, since its member is orphaned before the first list
-    await until(
+    // only a poll sees the stuck command under the agent, since its member is orphaned before the first list. joining
+    // the poll surfaces a read that misses its bound, which the timer swallows
+    await eventually(
+      t.signal,
       'the poll to track the stuck command and the fixture helper',
-      () => jobs['groups'].has(stuck) && jobs['groups'].size >= 3,
+      async () => {
+        await jobs['poll']();
+
+        return jobs['groups'].has(stuck) && jobs['groups'].size >= 3;
+      },
     );
 
     process.kill(stuck, 'SIGKILL');
     await until('the stuck command to be gone', () => gone(stuck));
-    const list = await listed(jobs, (found) => found.length >= 3);
+    const list = await listed(t.signal, jobs, (found) => found.length >= 3);
 
     const commands = new Map(
       list.map(({ group, command }) => [group, command]),
@@ -133,7 +129,7 @@ test("jobs are the groups an agent's commands start, one stays listed after its 
   }
 });
 
-test('the process-tree fixture and its MCP helpers exit after their test parent is killed', async () => {
+test('the process-tree fixture and its MCP helpers exit after their test parent is killed', async (t) => {
   const cwd = await scratch('witch-jobs-fixture-');
 
   const parent = spawn(
@@ -179,7 +175,7 @@ test('the process-tree fixture and its MCP helpers exit after their test parent 
     owned.add(fixture);
     let helper: number | undefined;
 
-    await until('the complete fixture tree', async () => {
+    await eventually(t.signal, 'the complete fixture tree', async () => {
       const rows = await processTable();
 
       for (let size = 0; size !== owned.size;) {
@@ -211,7 +207,8 @@ test('the process-tree fixture and its MCP helpers exit after their test parent 
     await exited;
 
     for (const pid of [fixture, server, helper!])
-      await until(
+      await eventually(
+        t.signal,
         `process ${pid} to exit after its parent`,
         async () => (await ps('pid=', [pid])).length === 0,
       );
@@ -282,7 +279,7 @@ test('the orphan-group fixture exits after its test parent is killed', async () 
   }
 });
 
-test("a group that a process its command's shell left behind starts or moves to is a job that stops", async () => {
+test("a group that a process its command's shell left behind starts or moves to is a job that stops", async (t) => {
   const jobs = new JobWatch({ interval: 50 });
 
   const agent = spawn(
@@ -294,7 +291,7 @@ test("a group that a process its command's shell left behind starts or moves to 
   const command = Number(String((await once(agent.stdout, 'data'))[0]).trim());
 
   try {
-    const list = await listed(jobs, (found) => found.length >= 3);
+    const list = await listed(t.signal, jobs, (found) => found.length >= 3);
     // the groups formed after the shell exited, so only the processes it left lead to them
     assert.ok(gone(command));
 
@@ -512,7 +509,7 @@ test('a process that left its tracked group before its details are read is not a
   }
 });
 
-test('a time zone change keeps a job and its generation', async () => {
+test('a time zone change keeps a job and its generation', async (t) => {
   const jobs = new JobWatch({ interval: 60_000 });
 
   const agent = spawn(
@@ -530,7 +527,7 @@ test('a time zone change keeps a job and its generation', async () => {
 
   try {
     const before = (
-      await listed(jobs, (found) =>
+      await listed(t.signal, jobs, (found) =>
         found.some(
           ({ group, command }) => group === running && command === 'sleep 61.5',
         ),
@@ -738,7 +735,7 @@ test('a job whose processes exit after a read lists as nothing and stops without
   }
 });
 
-test('a job whose processes exited is gone before they are reaped', async () => {
+test('a job whose processes exited is gone before they are reaped', async (t) => {
   const jobs = new JobWatch({ interval: 60_000 });
 
   // an agent that never reaps its command
@@ -755,10 +752,10 @@ test('a job whose processes exited is gone before they are reaped', async () => 
   const command = Number(String((await once(agent.stdout, 'data'))[0]).trim());
 
   try {
-    const [job] = await listed(jobs, (found) => found.length > 0);
+    const [job] = await listed(t.signal, jobs, (found) => found.length > 0);
     assert.equal(job?.group, command);
     process.kill(command, 'SIGKILL');
-    await listed(jobs, (found) => !found.length);
+    await listed(t.signal, jobs, (found) => !found.length);
     await jobs.stop(job!);
   } finally {
     agent.kill('SIGKILL');
@@ -849,7 +846,7 @@ test('stop reports SIGTERM then SIGKILL and rejects while reads still show the j
   }
 });
 
-test("a ! command's group handed to track is a job from the first read, though its shell has already exited, and stops", async () => {
+test("a ! command's group handed to track is a job from the first read, though its shell has already exited, and stops", async (t) => {
   const jobs = new JobWatch({ interval: 60_000 });
 
   try {
@@ -860,7 +857,10 @@ test("a ! command's group handed to track is a job from the first read, though i
       onSpawn: (pid) => jobs.track(pid),
     });
 
-    const list = await jobs.list();
+    // just after the shell exits, its `&` child can still be the forked zsh
+    const list = await listed(t.signal, jobs, (found) =>
+      found.some(({ command }) => command === 'sleep 60.271'),
+    );
 
     assert.deepEqual(
       list.map(({ command }) => command),
@@ -1032,7 +1032,7 @@ test('a handed group stays a job while any process holds its id, and once a read
   }
 });
 
-test('a shell that reports its pid makes its group a job after it exits, and its report is consumed', async () => {
+test('a shell that reports its pid makes its group a job after it exits, and its report is consumed', async (t) => {
   const directory = await scratch('witch-jobs-');
   const jobs = new JobWatch({ directory, interval: 60_000 });
 
@@ -1052,7 +1052,7 @@ test('a shell that reports its pid makes its group a job after it exits, and its
     await once(shell, 'exit');
 
     // just after the shell exits, its `&` child can still be the forked zsh, whose command line holds the perl's
-    const list = await listed(jobs, (found) =>
+    const list = await listed(t.signal, jobs, (found) =>
       found.some(
         ({ command }) =>
           command === '/usr/bin/perl -e sleep 60.31 witch-jobs-fixture',
