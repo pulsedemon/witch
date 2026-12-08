@@ -1,4 +1,9 @@
 import type { AgentRegistration } from '../../agents/registry.js';
+import type {
+  SharedReading,
+  SharedReadings,
+  SharedUsageStore,
+} from '../../persistence/account-usage.js';
 import { NativeStop } from '../../agents/shutdown.js';
 import type {
   AccountReading,
@@ -10,6 +15,7 @@ import type {
   Limit,
   ModelLimit,
 } from '../../agents/types.js';
+import { mergeShared, newest, UsageSharing } from './shared-usage.js';
 
 /** older account observations cannot establish current capacity. */
 export const USAGE_CURRENT_MS = 10 * 60_000;
@@ -324,6 +330,16 @@ function settle(mark: Exhaustion, { funding }: AccountReading): Exhaustion {
   return { ...mark, balance: funding.balance };
 }
 
+/** a reading's observed entries, by reference. */
+function entries(reading: SharedReading | undefined): object[] {
+  return [
+    ...(reading?.limits ?? []),
+    reading?.modelLimits,
+    reading?.funding,
+    reading?.creditAccess,
+  ].filter((entry) => entry !== undefined);
+}
+
 function sameMark(a: Exhaustion | undefined, b: Exhaustion | undefined) {
   return a === b || (a?.at === b?.at && a?.balance === b?.balance);
 }
@@ -336,6 +352,9 @@ export class AccountUsage {
   private readonly probes = new Map<AbortController, Promise<void>>();
   private closed = false;
   private session?: AgentSession;
+  private sharing?: UsageSharing;
+  /** entries taken from the shared file, which an older local report or a concurrent probe can't replace. */
+  private readonly adopted = new WeakSet<object>();
 
   constructor(
     private readonly agents: readonly AgentRegistration[],
@@ -343,6 +362,15 @@ export class AccountUsage {
       accounts: Record<string, AccountReading>,
     ) => void,
   ) {}
+
+  /** shares readings with the other Witch processes on `store`'s state directory, before any read starts. */
+  share(store: SharedUsageStore): void {
+    this.sharing = new UsageSharing(store, {
+      readings: () => this.accounts,
+      adopt: (readings) => this.adopt(readings),
+      closed: () => this.closed,
+    });
+  }
 
   /** omitted account fields retain their observation; an empty window list clears windows. */
   report(agent: string, account: AccountReading | undefined): void {
@@ -355,7 +383,18 @@ export class AccountUsage {
         ? undefined
         : stored;
 
-    const { limits } = account;
+    const guarded = account.limits.map((limit) =>
+      this.fresher(
+        previous?.limits.find(({ window }) => window === limit.window),
+        limit,
+      ),
+    );
+
+    const limits = guarded.every(
+      (limit, index) => limit === account.limits[index],
+    )
+      ? account.limits
+      : guarded;
 
     // a session's first report knows only its own windows, so one it leaves out keeps the earlier reading
     const kept = limits.length
@@ -365,14 +404,79 @@ export class AccountUsage {
       : [];
 
     const reading = kept.length ? [...limits, ...kept] : limits;
+    const modelLimits = previous?.modelLimits;
 
     this.store(agent, {
       ...previous,
       ...account,
       limits: reading,
+      ...(account.modelLimits &&
+        modelLimits &&
+        this.adopted.has(modelLimits) &&
+        newest(modelLimits) > newest(account.modelLimits) && { modelLimits }),
+      ...(account.funding && {
+        funding: this.fresher(previous?.funding, account.funding),
+      }),
+      ...(account.creditAccess && {
+        creditAccess: this.fresher(
+          previous?.creditAccess,
+          account.creditAccess,
+        ),
+      }),
       // a refusal recorded before the account identified itself still belongs to it
       exhausted: stored?.identity ? previous?.exhausted : stored?.exhausted,
     });
+  }
+
+  /** `stored` when it came from the shared file and is newer than `incoming`. */
+  private fresher<T extends { observedAt: number }>(
+    stored: T | undefined,
+    incoming: T,
+  ): T {
+    return stored &&
+      this.adopted.has(stored) &&
+      stored.observedAt > incoming.observedAt
+      ? stored
+      : incoming;
+  }
+
+  /** whether `entry`, a change made during a probe, came from the shared file and is older than the probe's `incoming`. */
+  private yields(
+    entry: { observedAt: number } | undefined,
+    incoming: { observedAt: number } | undefined,
+  ): boolean {
+    return (
+      !!entry &&
+      !!incoming &&
+      this.adopted.has(entry) &&
+      incoming.observedAt > entry.observedAt
+    );
+  }
+
+  private adopt(readings: SharedReadings): void {
+    for (const [agent, reading] of Object.entries(readings)) {
+      const stored = this.accounts[agent];
+      const merged = mergeShared(stored, reading);
+
+      if (merged === stored) continue;
+
+      const own = new Set<object>(entries(stored));
+
+      for (const entry of entries(merged))
+        if (!own.has(entry)) this.adopted.add(entry);
+
+      this.store(
+        agent,
+        {
+          ...merged,
+          exhausted:
+            stored?.identity && stored.identity !== merged.identity
+              ? undefined
+              : stored?.exhausted,
+        },
+        true,
+      );
+    }
   }
 
   /** records a confirmed usage refusal; the first credit balance observed after it is the floor recovery must beat. */
@@ -389,7 +493,8 @@ export class AccountUsage {
     });
   }
 
-  private store(agent: string, reading: AccountReading): void {
+  /** `shared` marks a reading taken from the shared file, which isn't sent back to it. */
+  private store(agent: string, reading: AccountReading, shared = false): void {
     const previous = this.accounts[agent];
     const { exhausted, ...rest } = reading;
     const mark = exhausted && settle(exhausted, reading);
@@ -399,19 +504,20 @@ export class AccountUsage {
         ? { ...rest, exhausted: mark }
         : rest;
 
-    if (
+    const same =
       previous?.limits.length === next.limits.length &&
       next.limits.every((limit, index) => limit === previous.limits[index]) &&
       previous.modelLimits === next.modelLimits &&
       previous.funding === next.funding &&
       previous.creditAccess === next.creditAccess &&
-      previous.identity === next.identity &&
-      sameMark(previous.exhausted, next.exhausted)
-    )
-      return;
+      previous.identity === next.identity;
+
+    if (same && sameMark(previous.exhausted, next.exhausted)) return;
 
     this.accounts = { ...this.accounts, [agent]: next };
     this.publish(this.accounts);
+
+    if (!same && !shared) this.sharing?.changed(agent);
   }
 
   /** a live session's connect read counts as its first attempt; later reads use its method or existing polling. */
@@ -438,6 +544,12 @@ export class AccountUsage {
     cwd: string,
     { force = false, after = -Infinity } = {},
   ): Promise<void> {
+    // a reading another process already shared can make this read unnecessary
+    if (this.sharing?.loading)
+      return this.sharing.loaded.then(() =>
+        this.refresh(agent, cwd, { force, after }),
+      );
+
     const running = this.reads.get(agent);
 
     if (running) return running;
@@ -482,6 +594,7 @@ export class AccountUsage {
     for (const abort of this.probes.keys()) abort.abort(new NativeStop(stop));
 
     await Promise.allSettled(this.probes.values());
+    await this.sharing?.close(stop.deadline);
   }
 
   private probe(agent: string, cwd: string): Promise<void> | undefined {
@@ -534,7 +647,7 @@ export class AccountUsage {
                 (entry) => entry.window === limit.window,
               );
 
-              return newer ? [newer] : [];
+              return newer ? [this.yields(newer, limit) ? limit : newer] : [];
             })
           : (current?.limits ?? []).filter((limit) => changed(limit.window));
 
@@ -552,13 +665,21 @@ export class AccountUsage {
                 ),
               ]
             : limits,
-          ...(current?.funding !== previous?.funding
+          ...(current?.funding !== previous?.funding &&
+          !this.yields(current?.funding, reading.funding)
             ? { funding: current?.funding }
             : {}),
-          ...(current?.creditAccess !== previous?.creditAccess
+          ...(current?.creditAccess !== previous?.creditAccess &&
+          !this.yields(current?.creditAccess, reading.creditAccess)
             ? { creditAccess: current?.creditAccess }
             : {}),
-          ...(current?.modelLimits !== previous?.modelLimits
+          ...(current?.modelLimits !== previous?.modelLimits &&
+          !(
+            current?.modelLimits &&
+            reading.modelLimits &&
+            this.adopted.has(current.modelLimits) &&
+            newest(reading.modelLimits) > newest(current.modelLimits)
+          )
             ? { modelLimits: current?.modelLimits }
             : {}),
           // the adapter echoes the reading the probe started from, which can hold an older mark
