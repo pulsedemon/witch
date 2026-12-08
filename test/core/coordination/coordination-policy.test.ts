@@ -65,6 +65,11 @@ test('a solo suggestion beside an active claim keeps the promotion text, and sel
   assert.doesNotMatch(instructions, /selection requires finishing/);
   assert.match(instructions, /Promote its suggestion to an active claim/);
   assert.match(instructions, /summary covering both pieces of work/);
+
+  assert.match(
+    instructions,
+    /--with-claim[^.]*\. Beside an active claim it also releases your recorded suggestion/,
+  );
 });
 
 test('policy overrides survive fixed-instruction caching and ignore other projects', async (t) => {
