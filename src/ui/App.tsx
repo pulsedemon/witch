@@ -1072,7 +1072,12 @@ export function App({
     <Box width={size.columns} height={size.rows} overflow="hidden">
       <Box width={columns} height={height}>
         <Box flexDirection="column" width={width} height={height}>
-          <Box height={phaseRows} flexShrink={0} overflow="hidden">
+          <Box
+            height={phaseRows}
+            flexShrink={0}
+            paddingX={padding}
+            overflow="hidden"
+          >
             <PhaseRow
               state={state}
               reading={top !== null && view.kind === 'chat'}
@@ -1080,7 +1085,7 @@ export function App({
               exitArmed={exit.armed}
               copied={copied}
               update={update}
-              width={width}
+              width={bodyWidth}
             />
           </Box>
           <Box

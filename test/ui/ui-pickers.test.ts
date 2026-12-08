@@ -651,7 +651,7 @@ test('the composer stays closed while a second switch waits in the command queue
 
     await until(
       'the next conversation',
-      () => !ui.text().startsWith('STARTING'),
+      () => !ui.text().startsWith(' STARTING'),
     );
 
     await settle();
@@ -791,7 +791,7 @@ test('a conversation picked in /sessions keeps the composer from typing until it
 
     await until(
       'the next conversation',
-      () => !ui.text().startsWith('STARTING'),
+      () => !ui.text().startsWith(' STARTING'),
     );
 
     await settle();

@@ -162,7 +162,7 @@ test('Ctrl+C in memory recovery quits at once, even with a request open', async 
   });
 
   try {
-    await until('the recovery view', () => ui.text().startsWith('RECOVERY'));
+    await until('the recovery view', () => ui.text().startsWith(' RECOVERY'));
     ui.stdin.write('\u0003');
     await until('the exit', () => state.exits === 1);
     assert.ok(!calls.some(([call]) => call === 'interrupt'));

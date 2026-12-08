@@ -34,11 +34,11 @@ async function reach(
   ui: ReturnType<typeof show>,
   phase: Snapshot['phase'],
 ) {
-  await until('the starting view', () => ui.text().startsWith('STARTING'));
+  await until('the starting view', () => ui.text().startsWith(' STARTING'));
   context.coordinator.publish({ phase });
 
   await until(`the ${phase} phase`, () =>
-    ui.text().startsWith(phase.toUpperCase()),
+    ui.text().startsWith(` ${phase.toUpperCase()}`),
   );
 }
 

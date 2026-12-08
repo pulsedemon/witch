@@ -55,7 +55,7 @@ test('a completed report survives a host that answers after one control window',
 test('a completed report to a host that never answers fails after three control windows', async () => {
   const gate = Promise.withResolvers<void>();
   const { host, reports } = await reporting(() => gate.promise);
-  const started = performance.now();
+  const started = Date.now();
 
   try {
     await assert.rejects(
@@ -63,7 +63,8 @@ test('a completed report to a host that never answers fails after three control 
       /Familiar reporting failed: .*did not reply before the deadline/,
     );
 
-    assert.ok(performance.now() - started >= 3 * window);
+    // measured on Date.now, the clock that sets and checks the deadline; performance.now can read up to 1 ms longer
+    assert.ok(Date.now() - started >= 3 * window);
   } finally {
     gate.resolve();
     await host.close();
@@ -73,7 +74,7 @@ test('a completed report to a host that never answers fails after three control 
 test('a failed report fails sooner than a completed one', async () => {
   const gate = Promise.withResolvers<void>();
   const { host, reports } = await reporting(() => gate.promise);
-  const started = performance.now();
+  const started = Date.now();
 
   try {
     await assert.rejects(
@@ -81,7 +82,7 @@ test('a failed report fails sooner than a completed one', async () => {
       /Familiar reporting failed: .*did not reply before the deadline/,
     );
 
-    assert.ok(performance.now() - started < 3 * window);
+    assert.ok(Date.now() - started < 3 * window);
   } finally {
     gate.resolve();
     await host.close();
