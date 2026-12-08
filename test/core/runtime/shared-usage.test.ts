@@ -121,6 +121,31 @@ test('an empty window list from another process clears nothing, and a reading wi
   assert.equal(mergeShared(base, { limits: [limit('7D', 99, 50)] }), base);
 });
 
+test('included-usage permission comes from the side with the newer observation, and an absent one keeps the other', () => {
+  const base = {
+    limits: [],
+    ordinaryUsage: { allowed: false, observedAt: 100 },
+  };
+
+  assert.deepEqual(
+    mergeShared(base, {
+      limits: [],
+      ordinaryUsage: { allowed: true, observedAt: 200 },
+    }).ordinaryUsage,
+    { allowed: true, observedAt: 200 },
+  );
+
+  assert.equal(
+    mergeShared(base, {
+      limits: [],
+      ordinaryUsage: { allowed: true, observedAt: 50 },
+    }),
+    base,
+  );
+
+  assert.equal(mergeShared(base, { limits: [] }), base);
+});
+
 test('per-model windows come from the side with the newer one, and an absent list keeps the other', () => {
   const older = [{ ...limit('7D', 10, 100), model: 'Fable' }];
   const newer = [{ ...limit('7D', 60, 200), model: 'Fable' }];
@@ -166,13 +191,20 @@ test("a reading one session records reaches another's accounts after a tick, wit
   const first = await session(dir);
   const second = await session(dir);
   const observedAt = Date.now();
+  const ordinaryUsage = { allowed: true, observedAt };
   first.agent.accountReading = { limits: [limit('7D', 42, observedAt)] };
-  first.usage.report('b', { limits: [limit('7D', 42, observedAt)] });
+
+  first.usage.report('b', {
+    limits: [limit('7D', 42, observedAt)],
+    ordinaryUsage,
+  });
+
   first.usage.exhausted('b', '/w');
   await first.settled();
   await tick(first, second);
   await tick(first, second);
   assert.deepEqual(percents(second.latest()), ['7D 42']);
+  assert.deepEqual(second.latest()!.ordinaryUsage, ordinaryUsage);
   assert.equal(second.latest()!.exhausted, undefined);
   assert.notEqual(first.latest()!.exhausted, undefined);
   assert.equal('exhausted' in (await shared(dir)).b!, false);

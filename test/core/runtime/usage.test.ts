@@ -775,6 +775,27 @@ test('unlimited credits observed after a refusal let the runtime back', () => {
   assert.equal(latest().exhausted, undefined);
 });
 
+test('included usage the runtime allows after a refusal lets it back at a full window, and a denial or an earlier permission does not', () => {
+  const { usage, latest, tick, at } = exhaustion();
+
+  const permitted = (allowed: boolean): AccountReading => ({
+    limits: [window('7D', 100, { observedAt: at() })],
+    ordinaryUsage: { allowed, observedAt: at() },
+  });
+
+  const before = permitted(true);
+  tick();
+  usage.exhausted('b', '/w');
+  tick();
+  usage.report('b', before);
+  assert.equal(refused(latest(), 'model', at()), true);
+  usage.report('b', permitted(false));
+  assert.equal(refused(latest(), 'model', at()), true);
+  tick();
+  usage.report('b', permitted(true));
+  assert.equal(latest().exhausted, undefined);
+});
+
 test('a refusal survives the account first identifying itself and ends with another account', () => {
   const { usage, latest, at } = exhaustion();
   usage.exhausted('b', '/w');

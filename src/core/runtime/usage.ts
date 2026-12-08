@@ -119,16 +119,32 @@ export function due(account: AccountReading | undefined, now: number): boolean {
 }
 
 /**
- * the refused limit reset, or a reading observed after the refusal shows room, unlimited credits or a balance above
- * the lowest seen since: Codex has reported usable credits in the bucket Witch reads while refusing for usage.
+ * the refused limit reset, or a reading observed after the refusal shows room, permission for included usage,
+ * unlimited credits or a balance above the lowest seen since: Codex has reported usable credits in the bucket Witch
+ * reads while refusing for usage.
  */
 function recovered(
-  { exhausted, limits, modelLimits, funding, creditAccess }: AccountReading,
+  {
+    exhausted,
+    limits,
+    modelLimits,
+    funding,
+    creditAccess,
+    ordinaryUsage,
+  }: AccountReading,
   now: number,
 ): boolean {
   const { at, limit, balance } = exhausted!;
 
   if (limit?.resetsAt !== undefined && limit.resetsAt * 1000 <= now)
+    return true;
+
+  if (
+    !limit?.model &&
+    ordinaryUsage?.allowed === true &&
+    ordinaryUsage.observedAt > at &&
+    current(ordinaryUsage, now)
+  )
     return true;
 
   const applicable = limit?.model
@@ -337,6 +353,7 @@ function entries(reading: SharedReading | undefined): object[] {
     reading?.modelLimits,
     reading?.funding,
     reading?.creditAccess,
+    reading?.ordinaryUsage,
   ].filter((entry) => entry !== undefined);
 }
 
@@ -421,6 +438,12 @@ export class AccountUsage {
         creditAccess: this.fresher(
           previous?.creditAccess,
           account.creditAccess,
+        ),
+      }),
+      ...(account.ordinaryUsage && {
+        ordinaryUsage: this.fresher(
+          previous?.ordinaryUsage,
+          account.ordinaryUsage,
         ),
       }),
       // a refusal recorded before the account identified itself still belongs to it
@@ -510,6 +533,7 @@ export class AccountUsage {
       previous.modelLimits === next.modelLimits &&
       previous.funding === next.funding &&
       previous.creditAccess === next.creditAccess &&
+      previous.ordinaryUsage === next.ordinaryUsage &&
       previous.identity === next.identity;
 
     if (same && sameMark(previous.exhausted, next.exhausted)) return;
@@ -561,6 +585,7 @@ export class AccountUsage {
       ...(account?.limits ?? []),
       account?.funding,
       account?.creditAccess,
+      account?.ordinaryUsage,
     ];
 
     if (
@@ -672,6 +697,10 @@ export class AccountUsage {
           ...(current?.creditAccess !== previous?.creditAccess &&
           !this.yields(current?.creditAccess, reading.creditAccess)
             ? { creditAccess: current?.creditAccess }
+            : {}),
+          ...(current?.ordinaryUsage !== previous?.ordinaryUsage &&
+          !this.yields(current?.ordinaryUsage, reading.ordinaryUsage)
+            ? { ordinaryUsage: current?.ordinaryUsage }
             : {}),
           ...(current?.modelLimits !== previous?.modelLimits &&
           !(

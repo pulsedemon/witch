@@ -21,6 +21,7 @@ function newestOf(reading: SharedReading): number {
     ...(reading.modelLimits ?? []),
     reading.funding,
     reading.creditAccess,
+    reading.ordinaryUsage,
   ]);
 }
 
@@ -66,6 +67,7 @@ export function mergeShared<T extends SharedReading>(
 
   const funding = later(base.funding, incoming.funding);
   const creditAccess = later(base.creditAccess, incoming.creditAccess);
+  const ordinaryUsage = later(base.ordinaryUsage, incoming.ordinaryUsage);
   const identity = base.identity ?? incoming.identity;
 
   if (
@@ -74,6 +76,7 @@ export function mergeShared<T extends SharedReading>(
     modelLimits === base.modelLimits &&
     funding === base.funding &&
     creditAccess === base.creditAccess &&
+    ordinaryUsage === base.ordinaryUsage &&
     identity === base.identity
   )
     return base;
@@ -84,6 +87,7 @@ export function mergeShared<T extends SharedReading>(
     ...(modelLimits && { modelLimits }),
     ...(funding && { funding }),
     ...(creditAccess && { creditAccess }),
+    ...(ordinaryUsage && { ordinaryUsage }),
     ...(identity && { identity }),
   };
 }
@@ -101,6 +105,9 @@ export function untilNow(reading: SharedReading, now: number): SharedReading {
     }),
     ...(reading.funding && { funding: clamp(reading.funding) }),
     ...(reading.creditAccess && { creditAccess: clamp(reading.creditAccess) }),
+    ...(reading.ordinaryUsage && {
+      ordinaryUsage: clamp(reading.ordinaryUsage),
+    }),
   };
 }
 

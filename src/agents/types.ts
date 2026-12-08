@@ -145,6 +145,8 @@ export interface AccountReading {
     state: 'available' | 'unavailable' | 'unknown';
     observedAt: number;
   };
+  /** the runtime's own permission for included usage; `null` when it reported none, which leaves the decision to `limits`. */
+  ordinaryUsage?: { allowed: boolean | null; observedAt: number };
   /** native account and quota identity, when reported. */
   identity?: string;
   /** recorded only by AccountUsage when the account refused work for its usage; adapters carry it over with the previous reading. */
