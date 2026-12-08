@@ -36,7 +36,7 @@ import {
 } from '../fixtures/cli-deadline.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
-import { until } from '../fixtures/within.js';
+import { unlessAborted, until } from '../fixtures/within.js';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const fixture = (name: string) => join(repository, 'test/fixtures', name);
@@ -89,19 +89,6 @@ function fifo(path: string) {
 }
 
 const watchedFlags = (fd: number) => fcntlSync(fd, getFlags) & watched;
-
-function unlessAborted<T>(promise: Promise<T>, signal: AbortSignal) {
-  return Promise.race([
-    promise,
-    new Promise<never>((_, reject) => {
-      signal.throwIfAborted();
-
-      signal.addEventListener('abort', () => reject(signal.reason), {
-        once: true,
-      });
-    }),
-  ]);
-}
 
 /**
  * runs a shell command with stdout and stderr on FIFOs this test shares and stdin on a pipe from `sh`,

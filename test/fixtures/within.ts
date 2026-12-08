@@ -59,6 +59,20 @@ export const eventually = (
     Infinity,
   );
 
+/** `promise`, or a rejection with the signal's reason once it aborts, such as a test's `signal` at its timeout. */
+export function unlessAborted<T>(promise: Promise<T>, signal: AbortSignal) {
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      signal.throwIfAborted();
+
+      signal.addEventListener('abort', () => reject(signal.reason), {
+        once: true,
+      });
+    }),
+  ]);
+}
+
 export const exists = (path: string) =>
   access(path).then(
     () => true,
