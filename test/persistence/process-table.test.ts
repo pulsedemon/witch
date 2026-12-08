@@ -450,8 +450,9 @@ test.runIf(darwin)(
     });
 
     await Promise.all(padded.map((child) => once(child, 'spawn')));
-    const table = await processTable();
-    const lines = await processCommands();
+    const timed = { timeout: scratchProbeTimeout };
+    const table = await processTable(timed);
+    const lines = await processCommands(undefined, timed);
     assert.ok(lines.join('\n').length > 1 << 20);
 
     // ps is setuid root and reads other users' arguments, which a user's own reads refuse
@@ -459,13 +460,13 @@ test.runIf(darwin)(
       ({ uid, ppid }) => uid === process.getuid!() && ppid !== process.pid,
     );
 
-    const { stdout } = await run(
-      '/bin/ps',
-      ['-A', '-E', '-o', 'pid=,command='],
-      {
+    const { stdout } = await within(
+      run('/bin/ps', ['-A', '-E', '-o', 'pid=,command='], {
         env: psEnvironment,
         maxBuffer: 64 << 20,
-      },
+      }),
+      scratchProbeTimeout,
+      'the ps -E oracle',
     );
 
     const byPid = (rows: string[]) =>
@@ -480,19 +481,36 @@ test.runIf(darwin)(
     const kernel = byPid(lines);
     const oracle = byPid(stdout.split('\n').filter(Boolean));
     // a process can exec, exit or rewrite its own arguments between the reads, so only text the kernel read the same before and after ps is compared
-    const reread = byPid(await processCommands());
+    const reread = byPid(await processCommands(undefined, timed));
 
-    // ps escapes control characters, which a literal escape in an argument can't be told from, and shows a process that is
-    // exec-ing or exiting as a parenthesized name, so those lines are left out
+    // ps writes control characters in its own notation (`\011`, `^[`, `^?`, `M^@`), including a newline the kernel text
+    // holds as a space, and shows a process that is exec-ing or exiting as a parenthesized name, so those lines are left out
     const comparable = (pid: number) =>
       kernel.get(pid) === reread.get(pid) &&
+      !/\p{Cc}/u.test(kernel.get(pid) ?? '') &&
       [kernel.get(pid), oracle.get(pid)].every(
         (text) => text !== undefined && !/\\[0-7]{3}|^\(.*\)$/.test(text),
       );
 
-    // the texts hold other processes' environments, so a failure names only the pid
-    const same = (pid: number) =>
-      assert.ok(kernel.get(pid) === oracle.get(pid), `process ${pid} differs`);
+    const names = new Map(table.map(({ pid, name }) => [pid, name]));
+
+    // the texts hold other processes' environments, so a failure names only the process and its first differing characters
+    const same = (pid: number) => {
+      const [text, expected] = [kernel.get(pid) ?? '', oracle.get(pid) ?? ''];
+
+      if (text === expected) return;
+
+      let at = 0;
+
+      while (text[at] === expected[at]) at++;
+
+      const point = (of: string) =>
+        at < of.length ? `U+${of.codePointAt(at)!.toString(16)}` : 'end';
+
+      assert.fail(
+        `process ${pid} (${names.get(pid)}) differs at ${at}: ${point(text)}, ps ${point(expected)}`,
+      );
+    };
 
     for (const { pid } of own) if (comparable(pid)) same(pid);
 
