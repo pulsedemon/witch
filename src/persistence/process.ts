@@ -217,10 +217,18 @@ async function kernelTable(
   return rows.sort((a, b) => a.pid - b.pid);
 }
 
-/** every process, from the kernel on macOS and from `ps` on Linux. */
-export async function processTable(
+/** every process, from the kernel on macOS and from `ps` on Linux, rejecting once a nonzero `timeout` passes. */
+export function processTable(
   options: { timeout?: number } = {},
 ): Promise<ProcessRow[]> {
+  return options.timeout
+    ? answeredWithin('The process table', options.timeout, (timeout) =>
+        readTable({ timeout }),
+      )
+    : readTable({});
+}
+
+async function readTable(options: { timeout?: number }): Promise<ProcessRow[]> {
   if (process.platform !== 'linux') return kernelTable([], options);
 
   return (
@@ -252,11 +260,22 @@ export async function processTable(
  * `<pid> <command>` lines for the listed processes, or every process without a list, with each command's environment
  * after its arguments. on macOS a zombie is listed as `<defunct>` and any other process whose arguments the kernel refuses by
  * its name in parentheses, as `ps` prints them, and an argument or environment entry's newlines become spaces so each line
- * is one process. Linux returns `ps`'s own text.
+ * is one process. Linux returns `ps`'s own text. rejects once a nonzero `timeout` passes.
  */
-export async function processCommands(
+export function processCommands(
   pids?: readonly number[],
   options: { timeout?: number } = {},
+): Promise<string[]> {
+  return options.timeout
+    ? answeredWithin('Process commands', options.timeout, (timeout) =>
+        readCommands(pids, { timeout }),
+      )
+    : readCommands(pids, {});
+}
+
+async function readCommands(
+  pids: readonly number[] | undefined,
+  options: { timeout?: number },
 ): Promise<string[]> {
   if (process.platform === 'linux')
     return ps('pid=,command=', pids && [...pids], {
@@ -563,6 +582,25 @@ export async function settleBefore<T>(
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * `read`'s result, rejecting with `what` named once `timeout` passes, since execFile rejects a killed child only on `close`,
+ * which a child stuck in the kernel never reaches.
+ */
+export async function answeredWithin<T extends object>(
+  what: string,
+  timeout: number,
+  read: (timeout: number) => Promise<T>,
+): Promise<T> {
+  // the deadline comes first, so a child killed at its own timeout settles past it and reads as unanswered
+  const deadline = performance.now() + timeout;
+  const result = await settleBefore(read(timeout), deadline);
+
+  if (!result)
+    throw new Error(`${what} didn't answer within ${timeout / 1000} s.`);
+
+  return result;
 }
 
 /** the recorded process's liveness, or undefined when `deadline` passes before the lookup answers. */

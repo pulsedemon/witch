@@ -50,7 +50,8 @@ test.runIf(process.platform === 'darwin')(
       });
 
       const listing = jobs.list();
-      await hold.started;
+      // a listing whose table read fails first rejects here instead of leaving the test waiting for a ps
+      await Promise.race([hold.started, listing]);
       // the 2 s the cpu reads share passes on the fake clock
       vi.advanceTimersByTime(2000);
       const list = await listing;

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import {
+  answeredWithin,
   processArguments,
   processCommands,
   processTable,
@@ -76,22 +77,6 @@ async function processRows(timeout: number): Promise<Row[]> {
 
 /** how long one process read may take. ordinary reads take well under a second, even under heavy load. */
 const readBound = 10_000;
-
-/** `read`'s result, rejecting once the bound passes, since a child stuck in the kernel outlives its own timeout. */
-async function bounded<T extends object>(
-  what: string,
-  read: (timeout: number) => Promise<T>,
-): Promise<T> {
-  const result = await settleBefore(
-    read(readBound),
-    performance.now() + readBound,
-  );
-
-  if (!result)
-    throw new Error(`${what} didn't answer within ${readBound / 1000} s.`);
-
-  return result;
-}
 
 /** reads each tracked pid's `%cpu` with `ps -p`, which a blocked process can stall, so a pid unanswered by `deadline` counts 0. */
 async function cpuByPid(
@@ -429,8 +414,9 @@ export class JobWatch {
 
     // the table is read again here, so a process's group is as it is by then, which can be one the read never tracked
     const details = (
-      await bounded(
+      await answeredWithin(
         'Job details',
+        readBound,
         (timeout) =>
           this.options.describe?.(pids) ??
           describe(
@@ -525,8 +511,9 @@ export class JobWatch {
       this.handed.add(pid);
     }
 
-    const rows = await bounded(
+    const rows = await answeredWithin(
       'The process table',
+      readBound,
       (timeout) => this.options.processes?.() ?? processRows(timeout),
     );
 
@@ -597,8 +584,9 @@ export class JobWatch {
       if (candidates.length) {
         const pids = candidates.map(({ pid }) => pid);
 
-        const marked = await bounded(
+        const marked = await answeredWithin(
           'Process commands',
+          readBound,
           (timeout) =>
             this.options.marked?.(pids) ??
             carrying(`${mark}=${directory}`, pids, timeout),
@@ -680,8 +668,9 @@ export class JobWatch {
   }
 
   private readArguments = (pids: number[]) =>
-    bounded(
+    answeredWithin(
       'Process arguments',
+      readBound,
       (timeout) =>
         this.options.arguments?.(pids) ?? processArguments(pids, { timeout }),
     );

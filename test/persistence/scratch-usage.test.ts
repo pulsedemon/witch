@@ -7,6 +7,7 @@ import { test } from 'vitest';
 import {
   classifyScratch,
   inspectScratch,
+  scratchProbeTimeout,
   scratchRequiresBoot,
 } from '../../src/persistence/scratch-usage.js';
 import type {
@@ -388,12 +389,20 @@ test.runIf(process.platform === 'darwin')(
     const lock = await open(directory, 'r');
     const file = await open(marker, 'r');
 
-    // tmux decides the requirement, so the oracle is whether one runs
-    const tmux = (
-      await promisify(execFile)('/bin/ps', ['-A', '-o', 'ucomm='])
-    ).stdout
-      .split('\n')
-      .some((name) => name.trim() === 'tmux');
+    // tmux decides the requirement, so the oracle is whether one runs. pgrep rather than ps -A, which a blocked process stalls
+    const tmux = await within(
+      promisify(execFile)('/usr/bin/pgrep', ['-x', 'tmux']).then(
+        () => true,
+        (error: { code?: number }) => {
+          // pgrep exits 1 when nothing matches
+          if (error.code === 1) return false;
+
+          throw error;
+        },
+      ),
+      scratchProbeTimeout,
+      'the tmux oracle',
+    );
 
     const hold = holdPs();
 
