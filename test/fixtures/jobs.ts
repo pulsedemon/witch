@@ -1,4 +1,5 @@
-import type { Row } from '../../src/core/jobs/jobs.js';
+import type { Job, JobWatch, Row } from '../../src/core/jobs/jobs.js';
+import { eventually } from './within.js';
 
 /**
  * invented pids sit above Linux's pid limit, 4194304, so none can be the test process's own pid, which a read
@@ -49,4 +50,22 @@ export function orphanRow(pid: number, pgid = pid): Row {
     leadsSession: false,
     identity: `${pid} a`,
   };
+}
+
+/**
+ * lists until `ready` holds, for as long as the test runs. a listing that misses its read bound fails the wait at once,
+ * naming the read, since one listing can take three bounds and a second would outlast the test timeout.
+ */
+export async function listed(
+  signal: AbortSignal,
+  jobs: JobWatch,
+  ready: (list: Job[]) => boolean,
+): Promise<Job[]> {
+  let list: Job[] = [];
+
+  await eventually(signal, 'the jobs', async () =>
+    ready((list = await jobs.list())),
+  );
+
+  return list;
 }
