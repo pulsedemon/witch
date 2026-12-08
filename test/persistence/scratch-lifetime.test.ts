@@ -822,6 +822,7 @@ test('close joins pending cleanup and stops subsequent sweeps', async (t) => {
 });
 
 test('a failed observation preserves files and the next periodic sweep reclaims them', async (t) => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   const parent = await scratch('witch-scratch-retry-');
   const holder = await holdFixture(t, parent);
   await holder.release();
@@ -847,11 +848,10 @@ test('a failed observation preserves files and the next periodic sweep reclaims 
       'held',
     );
 
-    await eventually(
-      t.signal,
-      'periodic reclamation',
-      () => !existsSync(holder.directory),
-    );
+    await vi.advanceTimersByTimeAsync(20);
+    // close joins the sweep the interval started
+    await cleaner.close();
+    assert.equal(existsSync(holder.directory), false);
   } finally {
     await cleaner.close();
   }
