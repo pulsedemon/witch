@@ -72,6 +72,7 @@ import type { PeerAnswer } from './peer-answers.js';
 import type { Conversation, ProcessIdentity } from '../state.js';
 import { collectDemand, type Demand } from '../runtime/demand.js';
 import { PullRequestWork } from './pull-request-work.js';
+import { controlTimingLog } from './control-timing-log.js';
 import type { Activation, LedgerView, RequestState } from './activation.js';
 
 /** lock holders and process exits change no file, so the tick rereads them this often. */
@@ -91,7 +92,8 @@ type FailureSource =
   | 'merge-events'
   | 'peer-requests'
   | 'pauses'
-  | 'merge-publish';
+  | 'merge-publish'
+  | 'control-timing';
 
 interface Failure {
   message: string;
@@ -339,12 +341,18 @@ export class SessionCoordination {
       ownership,
     );
 
+    const slow = controlTimingLog(
+      store,
+      (error) => coordination.fail('control-timing', error),
+      () => coordination.recover('control-timing'),
+    );
+
     coordination.host = await ControlHost.open(
       directory,
       (request) => coordination.handle(request),
       (error) => coordination.fail('control', error),
       () => coordination.recover('control'),
-      { arbitrated: true, concurrent: controlConcurrency },
+      { arbitrated: true, concurrent: controlConcurrency, slow: slow('task') },
     );
 
     try {
@@ -363,7 +371,7 @@ export class SessionCoordination {
           ),
         (error) => coordination.fail('familiar-control', error),
         () => coordination.recover('familiar-control'),
-        { concurrent: familiarConcurrency },
+        { concurrent: familiarConcurrency, slow: slow('familiar') },
       );
     } catch (error) {
       await coordination.host.close();
@@ -1244,6 +1252,8 @@ export class SessionCoordination {
 
   /** starts its refreshes synchronously, so a caller can read `refreshing` as soon as it returns. */
   private tick(): void {
+    this.host.sample();
+    this.familiarHost.sample();
     void this.maintain();
     void this.writes.flush();
     void this.presence.retry();
