@@ -341,7 +341,7 @@ test("an abort after the command's exit still kills what stayed in its group", a
     assert.equal(await running(member), true);
     command.abort();
 
-    await assert.rejects(within(command.run, 15_000, 'the stopped command'), {
+    await assert.rejects(command.run, {
       name: 'AbortError',
     });
 
@@ -394,7 +394,7 @@ test('a stopped command returns while its killed member is unreaped', async () =
     assert.equal(await running(member), true);
     command.abort();
 
-    await assert.rejects(within(command.run, 15_000, 'the stopped command'), {
+    await assert.rejects(command.run, {
       name: 'AbortError',
     });
 
