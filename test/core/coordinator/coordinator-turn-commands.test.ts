@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
 import { ranCommand } from '../../../src/core/prompts.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import {
+  awaitedModelChange,
   notices,
   readRecord,
   savedModelNotices,
@@ -489,12 +489,12 @@ for (const rejected of [false, true])
           : change;
 
         await within(entered.promise, 2000, 'the model change');
+        const awaited = awaitedModelChange(coordinator);
         a.refuseSteer = true;
         await coordinator.send('/queued');
         gate.open();
         await within(gate.result, 2000, 'the native turn');
-        // the native result precedes coordinator persistence and its next queue read
-        await delay(400);
+        await within(awaited, 2000, 'the turn to wait on the model change');
         assert.deepEqual(atNextSend, []);
         assert.deepEqual(coordinator.snapshot.queue, ['/queued']);
         release.resolve();

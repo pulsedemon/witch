@@ -22,8 +22,25 @@ const git = (cwd: string, ...args: string[]) =>
     cwd,
   });
 
-/** macOS reports changes made just before a watch starts, so setup ends with a pause. */
-const quiet = () => delay(150);
+/** waits until macOS has delivered the setup events under `root`, which it can still report to a watch opened just after; the sentinel sits outside the tree the test watches. */
+async function flushed(root: string, signal: AbortSignal) {
+  let seen = false;
+
+  const canary = watchFiles(root, { recursive: true }, (_, name) => {
+    if (name === 'sentinel') seen = true;
+  });
+
+  try {
+    // FSEvents can drop an event under load, so each poll writes the sentinel again
+    await eventually(signal, 'the setup events', async () => {
+      if (!seen) await writeFile(join(root, 'sentinel'), '');
+
+      return seen;
+    });
+  } finally {
+    canary.close();
+  }
+}
 
 async function workTree(): Promise<string> {
   const work = join(await scratch('witch-repository-watch-'), 'work');
@@ -71,32 +88,38 @@ const widened = (status: { finished: number }, signal?: AbortSignal) => {
     : until('read after the watch widens', read);
 };
 
-/** waits until no status read has started for `window` ms; a watch that polls or wakes itself never gets there. */
-async function settled(status: { started: number }, window = 300) {
-  let reads = status.started;
-  let since = performance.now();
+/** how many reads start over ten intervals of a faked `setInterval`, each read finishing before the next tick; a watch that polls starts one per tick. */
+async function readsOverTicks(
+  watch: RepositoryWatch,
+  status: { started: number },
+  interval: number,
+) {
+  const before = status.started;
 
-  await until('status reads to stop', () => {
-    if (status.started !== reads) {
-      reads = status.started;
-      since = performance.now();
-    }
+  for (let tick = 0; tick < 10; tick++) {
+    await vi.advanceTimersByTimeAsync(interval);
+    await until('the read to finish', () => !watch['refreshing']);
+  }
 
-    return performance.now() - since >= window;
-  });
+  return status.started - before;
 }
 
 watching(
   'a quiet work tree runs no status reads between changes, and a change is read promptly',
   async (t) => {
     const work = await workTree();
-    await quiet();
+    await flushed(dirname(work), t.signal);
+
+    vi.useFakeTimers({
+      toFake: ['setInterval', 'clearInterval', 'performance'],
+    });
+
     const { run, status } = counting();
     const watch = new RepositoryWatch(work, run, undefined, { interval: 50 });
     t.onTestFinished(() => watch.close());
     await widened(status);
-    // macOS can still report the new tree's setup after the watch opens, which is a change to read
-    await settled(status);
+    // a late setup event the flush missed is one change to read
+    assert.ok((await readsOverTicks(watch, status, 50)) <= 1);
     await writeFile(join(work, 'new.txt'), 'n\n');
     await until('untracked file', () => watch.snapshot?.untracked === 1);
   },
@@ -106,7 +129,7 @@ watching(
   'a burst of changes reads at most once per interval and shows the final state',
   async (t) => {
     const work = await workTree();
-    await quiet();
+    await flushed(dirname(work), t.signal);
     const finishes: number[] = [];
 
     const { run, status } = counting(() => {
@@ -149,7 +172,7 @@ watching(
 
 watching('a change during a read is read after it', async (t) => {
   const work = await workTree();
-  await quiet();
+  await flushed(dirname(work), t.signal);
 
   const reading = Promise.withResolvers<void>(),
     release = Promise.withResolvers<void>();
@@ -181,9 +204,9 @@ watching(
       now: 0,
     });
 
-    const directory = await scratch('witch-repository-pr-');
-    await mkdir(join(directory, '.git'));
-    await quiet();
+    const directory = join(await scratch('witch-repository-pr-'), 'tree');
+    await mkdir(join(directory, '.git'), { recursive: true });
+    await flushed(dirname(directory), t.signal);
 
     let statuses = 0,
       reads = 0;
@@ -236,7 +259,6 @@ watching("a linked worktree's staged change is read", async (t) => {
   const work = await workTree();
   const linked = join(dirname(work), 'linked');
   await git(work, 'worktree', 'add', '--quiet', linked);
-  await quiet();
   const { run, status } = counting();
   const watch = new RepositoryWatch(linked, run, undefined, { interval: 50 });
   t.onTestFinished(() => watch.close());
@@ -258,7 +280,6 @@ watching('a plain directory that becomes a repository gains Git', async (t) => {
   const directory = await scratch('witch-repository-plain-');
   const initialized = await scratch('witch-repository-initialized-');
   await git(initialized, 'init', '--quiet', '-b', 'main');
-  await quiet();
   const { run, status } = counting();
 
   const watch = new RepositoryWatch(directory, run, undefined, {
@@ -284,7 +305,7 @@ watching(
     const parent = await scratch('witch-repository-parent-');
     const directory = join(parent, 'sub');
     await mkdir(directory);
-    await quiet();
+    await flushed(parent, t.signal);
 
     let failures = 0,
       runs = 0;
@@ -329,7 +350,6 @@ watching(
     });
 
     const work = await workTree();
-    await quiet();
     const { run, status } = counting();
     const watch = new RepositoryWatch(work, run, undefined, { interval: 50 });
     t.onTestFinished(() => watch.close());
@@ -363,7 +383,7 @@ watching(
     });
 
     const work = await workTree();
-    await quiet();
+    await flushed(dirname(work), t.signal);
     const { run, status } = counting();
     const watch = new RepositoryWatch(work, run, undefined, { interval: 50 });
     t.onTestFinished(() => watch.close());
@@ -393,7 +413,6 @@ watching(
     await writeFile(join(work, 'src', 'keep.txt'), 'k\n');
     await git(work, 'add', '.');
     await git(work, 'commit', '--quiet', '-m', 'src');
-    await quiet();
     const { run, status } = counting();
 
     const watch = new RepositoryWatch(join(work, 'src'), run, undefined, {
@@ -417,8 +436,9 @@ watching(
   async (t) => {
     const directory = await scratch('witch-repository-retry-');
     await mkdir(join(directory, '.git'));
-    const plain = await scratch('witch-repository-plain-');
-    await quiet();
+    const plain = join(await scratch('witch-repository-plain-'), 'tree');
+    await mkdir(plain);
+    await flushed(dirname(plain), t.signal);
     let statuses = 0;
 
     const watch = new RepositoryWatch(
@@ -447,6 +467,10 @@ watching(
     await until('retried read', () => watch.snapshot?.branch === 'main');
     const reads = { started: 0 };
 
+    vi.useFakeTimers({
+      toFake: ['setInterval', 'clearInterval', 'performance'],
+    });
+
     const outside = new RepositoryWatch(
       plain,
       async () => {
@@ -460,14 +484,14 @@ watching(
 
     t.onTestFinished(() => outside.close());
     await until('first read outside a repository', () => reads.started >= 1);
-    // macOS can still report the directory's setup after the watch opens, which is a change to read
-    await settled(reads);
+    await until('the first read to finish', () => !outside['refreshing']);
+    // a late setup event the flush missed is one change to read
+    assert.ok((await readsOverTicks(outside, reads, 50)) <= 1);
   },
 );
 
 watching('a closed watch reads nothing more', async (t) => {
   const work = await workTree();
-  await quiet();
 
   // a pending read would block the next change's read, so each close is checked alone
   for (const pending of [true, false]) {
@@ -475,15 +499,6 @@ watching('a closed watch reads nothing more', async (t) => {
     const watch = new RepositoryWatch(work, run, undefined, { interval: 50 });
     t.onTestFinished(() => watch.close());
     await widened(status, t.signal);
-    const file = `after-${pending}.txt`;
-    const seen = Promise.withResolvers<void>();
-
-    // the write's event reaches this second watch too, so its arrival says the closed watch's own would have by now
-    const canary = watchFiles(work, { recursive: true }, (_, name) => {
-      if (name === file) seen.resolve();
-    });
-
-    t.onTestFinished(() => canary.close());
     // the fake clock holds the debounce, so a read a late event schedules starts when the test advances it
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
@@ -497,10 +512,17 @@ watching('a closed watch reads nothing more', async (t) => {
       );
     }
 
+    const listeners = watch['watchers']!.flatMap((watcher) =>
+      watcher.listeners('change'),
+    );
+
     const reads = status.runs;
     watch.close();
-    await writeFile(join(work, file), 'a\n');
-    await bounded(seen.promise);
+
+    // an event macOS delivers after the close
+    for (const listener of listeners)
+      (listener as (event: string, name: string) => void)('change', 'late.txt');
+
     await vi.advanceTimersByTimeAsync(1000);
     vi.useRealTimers();
     assert.equal(status.runs, reads);
@@ -509,7 +531,6 @@ watching('a closed watch reads nothing more', async (t) => {
 
 watching('a watch whose watcher fails polls', async (t) => {
   const work = await workTree();
-  await quiet();
   const { run, status } = counting();
   const watch = new RepositoryWatch(work, run, undefined, { interval: 50 });
   t.onTestFinished(() => watch.close());
@@ -522,7 +543,6 @@ watching(
   'a watch that cannot widen polls, since its top-level watch misses changes below it',
   async (t) => {
     const directory = await scratch('witch-repository-widen-');
-    await quiet();
 
     // Git fails to answer, or answers a root that cannot be watched
     for (const root of [undefined, join(directory, 'gone')]) {
@@ -562,7 +582,6 @@ watching(
     await git(work, 'remote', 'add', 'origin', remote);
     await git(work, 'push', '--quiet', '-u', 'origin', 'HEAD');
     const a = (await git(work, 'rev-parse', 'HEAD')).stdout.trim();
-    await quiet();
 
     const watch = new RepositoryWatch(
       work,

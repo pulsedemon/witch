@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
 import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentSession, TurnResult } from '../../../src/agents/types.js';
 import { Coordinator } from '../../../src/core/coordinator.js';
@@ -119,6 +118,21 @@ test('a held ! command interrupted before Claude Code read it runs once', async 
     assert.equal(await readFile(join(cwd, 'executions'), 'utf8'), 'once\n');
     assert.equal(children.length, 1);
     assert.deepEqual(coordinator.snapshot.queue, []);
+    // the fixture holds this turn open, so it is never awaited
+    void coordinator.send('next prompt');
+    let next = '';
+
+    await until('the next prompt', async () => {
+      next = (await readFile(join(cwd, 'inputs.jsonl'), 'utf8'))
+        .trimEnd()
+        .split('\n')
+        .at(-1)!;
+
+      return next.includes('next prompt');
+    });
+
+    // Claude Code never read the command's record, so it reaches Claude once, with the next prompt
+    assert.equal(next.split("<bash-input>printf 'once").length, 2);
   } finally {
     await coordinator.close();
   }
@@ -759,7 +773,13 @@ for (const interrupted of [false, true]) {
 
         for (const frames of [[idle], [running, lifecycle]]) {
           await f.emit(...frames);
-          await Promise.race([f.turn, delay(250)]);
+
+          // the adapter decides completion while it handles the frames, before `emit` returns
+          assert.ok(
+            (f.coordinator['link'].session as unknown as { turn?: object })
+              .turn,
+            'outstanding input must keep the native turn open',
+          );
 
           assert.equal(
             await accepted(),

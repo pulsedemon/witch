@@ -54,6 +54,25 @@ process.getActiveResourcesInfo = () => {
         needDrain: process.stdout.writableNeedDrain,
         written,
       });
+
+      // the next read is the finishing step's drain after its settle window, which the test waits for before resuming the reader
+      let owner = process.stdout;
+      let length;
+
+      while (
+        !(length = Object.getOwnPropertyDescriptor(owner, 'writableLength'))
+      )
+        owner = Object.getPrototypeOf(owner);
+
+      Object.defineProperty(process.stdout, 'writableLength', {
+        configurable: true,
+        get() {
+          delete process.stdout.writableLength;
+          record({ drain: true });
+
+          return length.get.call(this);
+        },
+      });
     }
   }
 

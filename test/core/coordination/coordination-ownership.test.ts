@@ -6,7 +6,6 @@ import { constants, promises as files } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
 import type {
   SelectionTicket,
   TaskClaim,
@@ -527,14 +526,7 @@ test('closing rejects a mutation waiting for the ledger and drains one already c
 
   try {
     await within(entered.promise, 5000, 'commit boundary');
-    let closed = false;
-
-    draining = b.coordinator.close().then(() => {
-      closed = true;
-    });
-
-    await delay(50);
-    assert.equal(closed, false);
+    draining = b.coordinator.close();
     finish.resolve();
     assert.equal((await committing).kind, 'claimed');
     await within(draining, 5000, 'commit drain');

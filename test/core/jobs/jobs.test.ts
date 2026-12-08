@@ -5,7 +5,6 @@ import { existsSync } from 'node:fs';
 import { chmod, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { runShell } from '../../../src/agents/claude/user-shell.js';
 import { JobWatch, jobRows } from '../../../src/core/jobs/jobs.js';
@@ -157,7 +156,11 @@ test('the process-tree fixture and its MCP helpers exit after their test parent 
     ],
     {
       cwd,
-      env: { ...process.env, NODE_TEST_CONTEXT: undefined },
+      env: {
+        ...process.env,
+        NODE_TEST_CONTEXT: undefined,
+        PROCESS_TREE_POLL_SECONDS: '0.02',
+      },
       stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
     },
   );
@@ -192,7 +195,17 @@ test('the process-tree fixture and its MCP helpers exit after their test parent 
       return owned.size === 8 && helper !== undefined;
     });
 
-    await delay(1500);
+    // a second recorded check shows each looper judged its parent alive after the first
+    await until('every looper to check its parent twice', async () => {
+      const checks = await Promise.all(
+        ['fixture', 'running', 'server', 'helper'].map((name) =>
+          readFile(join(cwd, `checks-${name}`), 'utf8').catch(() => ''),
+        ),
+      );
+
+      return checks.every(({ length }) => length >= 2);
+    });
+
     assert.equal((await ps('pid=', [...owned])).length, owned.size);
     assert.equal(parent.exitCode, null);
     assert.equal(parent.signalCode, null);

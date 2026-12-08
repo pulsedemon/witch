@@ -268,3 +268,25 @@ export const notices = (coordinator: Coordinator) =>
 /** each turn's prompt and spell, in the order the agent got them. */
 export const turns = (a: FixtureAgent) =>
   a.inputs.map(({ prompt, skill }) => [prompt, skill]);
+
+/** resolves once the running operation awaits the pending model change; `await` calls a returned thenable's `then`, which a native promise hides. */
+export function awaitedModelChange(coordinator: Coordinator): Promise<void> {
+  const change = (coordinator as unknown as { changingModel: Promise<void> })
+    .changingModel;
+
+  const awaited = Promise.withResolvers<void>();
+
+  change.catch = (onRejected) => {
+    const caught = Promise.prototype.catch.call(change, onRejected);
+
+    return {
+      then: (...args: Parameters<typeof caught.then>) => {
+        awaited.resolve();
+
+        return caught.then(...args);
+      },
+    } as typeof caught;
+  };
+
+  return awaited.promise;
+}

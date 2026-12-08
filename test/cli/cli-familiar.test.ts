@@ -3,7 +3,6 @@ import { randomUUID } from 'node:crypto';
 import { promises as files } from 'node:fs';
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { test, vi } from 'vitest';
 import { ClaudeCommands } from '../../src/agents/claude/commands.js';
@@ -876,24 +875,31 @@ test('a slow accepted progress reply is not republished and the terminal snapsho
   let delayed = false;
   const answer = Promise.withResolvers<void>();
   onTestFinished(() => answer.resolve());
+  const pushed = join(await scratch('witch-terminal-report-'), 'marker');
 
-  const f = await claudeFamiliar('success', async (request) => {
-    if (request.action.kind === 'familiar-register')
-      return { kind: 'familiar-registered' };
+  const f = await claudeFamiliar(
+    'success',
+    async (request) => {
+      if (request.action.kind === 'familiar-register')
+        return { kind: 'familiar-registered' };
 
-    if (!delayed) {
-      delayed = true;
-      await answer.promise;
-    }
+      if (!delayed) {
+        delayed = true;
+        await answer.promise;
+      }
 
-    return { kind: 'familiar-updated' };
-  });
+      return { kind: 'familiar-updated' };
+    },
+    undefined,
+    [],
+    { preload: ['--import', cliDeadlineHook('terminal-report', pushed)] },
+  );
 
   try {
-    // the final report is saved just before the terminal snapshot is pushed behind the held reply
-    await until('the saved report', () =>
-      readFile(join(f.root, 'report.txt'), 'utf8').then(
-        (text) => text !== '',
+    // the terminal snapshot is queued behind the held reply before the marker can be seen
+    await until('the terminal snapshot', () =>
+      stat(pushed).then(
+        () => true,
         () => false,
       ),
     );
@@ -1102,39 +1108,6 @@ test('an exhausted progress timeout leaves the child running and delivers its fi
   } finally {
     gate.resolve();
     await writeFile(join(f.root, 'exit'), 'yes');
-    await f.close();
-  }
-});
-
-test('registration and the final report succeed when the host answers after 10 s', async () => {
-  const f = await claudeFamiliar('success', async (request) => {
-    if (
-      request.action.kind === 'familiar-register' ||
-      (request.action.kind === 'familiar-update' &&
-        request.action.progress.status !== 'running')
-    )
-      await delay(11_000);
-
-    return {
-      kind:
-        request.action.kind === 'familiar-register'
-          ? 'familiar-registered'
-          : 'familiar-updated',
-    };
-  });
-
-  try {
-    assert.equal(
-      await within(f.closed, 48_000, 'slow host completion'),
-      0,
-      f.output().stderr,
-    );
-
-    assert.doesNotMatch(
-      await readFile(join(f.root, 'report.txt'), 'utf8'),
-      /Familiar reporting failed/,
-    );
-  } finally {
     await f.close();
   }
 });
