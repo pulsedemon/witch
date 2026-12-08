@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { watch as watchFiles } from 'node:fs';
 import { mkdir, rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -7,6 +8,7 @@ import { promisify } from 'node:util';
 import { test, vi } from 'vitest';
 import { RepositoryWatch } from '../../../src/core/repository/repository.js';
 import type { Run } from '../../../src/core/repository/repository.js';
+import { advanceIdle } from '../../fixtures/repository.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { eventually, until } from '../../fixtures/within.js';
 import { identity } from '../../fixtures/git.js';
@@ -33,13 +35,18 @@ async function workTree(): Promise<string> {
   return work;
 }
 
-/** delegates Git to `execFile` and refuses gh, counting status reads as they start and finish. */
+/** waits for a canary event, but not past 2 s, since macOS may drop a watch's events while another opens; `node:timers/promises` isn't faked, so the bound holds under a fake clock. */
+const bounded = (arrived: Promise<void>) =>
+  Promise.race([arrived, delay(2000, undefined, { ref: false })]);
+
+/** delegates Git to `execFile` and refuses gh, counting status reads as they start and finish, and every Git call as it starts. */
 function counting(hold?: (started: number) => Promise<void> | undefined) {
-  const status = { started: 0, finished: 0 };
+  const status = { started: 0, finished: 0, runs: 0 };
 
   const run: Run = async (command, args, options) => {
     if (command === 'gh') throw new Error('no pull requests found');
 
+    status.runs++;
     const read = args.includes('status');
     const started = read ? ++status.started : 0;
     const { stdout } = await execute(command, args, options);
@@ -112,10 +119,24 @@ watching(
     t.onTestFinished(() => watch.close());
     await widened(status);
     const first = performance.now();
+    const arrivals = new Map<string, () => void>();
+
+    // each file waits for its own event, so the burst runs at the pace the events arrive
+    const canary = watchFiles(work, { recursive: true }, (_, name) =>
+      arrivals.get(name ?? '')?.(),
+    );
+
+    t.onTestFinished(() => canary.close());
 
     for (let index = 0; index < 30; index++) {
-      await writeFile(join(work, `burst-${index}.txt`), 'x\n');
-      await delay(10);
+      const file = `burst-${index}.txt`;
+
+      const arrived = new Promise<void>((resolve) =>
+        arrivals.set(file, resolve),
+      );
+
+      await writeFile(join(work, file), 'x\n');
+      await bounded(arrived);
     }
 
     await until('every burst file', () => watch.snapshot?.untracked === 30);
@@ -145,8 +166,7 @@ watching('a change during a read is read after it', async (t) => {
   t.onTestFinished(() => watch.close());
   await reading.promise;
   await writeFile(join(work, 'during.txt'), 'd\n');
-  // the change's event arrives within milliseconds, while the read is still held
-  await delay(150);
+  await until('the change event', () => watch['stale']);
   release.resolve();
   await until('change read after the held read', () => status.finished >= 2);
   assert.equal(watch.snapshot?.untracked, 0);
@@ -204,8 +224,7 @@ watching(
     t.onTestFinished(() => watch.close());
     await until('first pull request read', () => reads === 1);
     await until('read after the watch widens', () => statuses === 2);
-    vi.advanceTimersByTime(85_000);
-    await delay(20);
+    await advanceIdle(85_000);
     assert.equal(reads, 1);
     vi.advanceTimersByTime(5000);
     await until('pull request reread', () => reads === 2);
@@ -248,7 +267,7 @@ watching('a plain directory that becomes a repository gains Git', async (t) => {
 
   t.onTestFinished(() => watch.close());
   await until('first read', () => status.started >= 1);
-  await delay(100);
+  await until('the read ends', () => !watch['refreshing']);
   assert.equal(watch.snapshot, undefined);
   // a top-level event must arrive with a usable repository; later writes inside .git need the minute retry
   await rename(join(initialized, '.git'), join(directory, '.git'));
@@ -266,12 +285,16 @@ watching(
     const directory = join(parent, 'sub');
     await mkdir(directory);
     await quiet();
-    let failures = 0;
+
+    let failures = 0,
+      runs = 0;
 
     const watch = new RepositoryWatch(
       directory,
       async (command, args, options) => {
         if (command === 'gh') throw new Error('no pull requests found');
+
+        runs++;
 
         try {
           return await execute(command, args, options);
@@ -289,10 +312,11 @@ watching(
     await until('failed first read', () => failures === 1);
     // the watch sees nothing above its directory
     await git(parent, 'init', '--quiet', '-b', 'main');
-    vi.advanceTimersByTime(59_000);
-    await delay(100);
+    const before = runs;
+    await vi.advanceTimersByTimeAsync(59_000);
+    assert.equal(runs, before);
     assert.equal(watch.snapshot, undefined);
-    vi.advanceTimersByTime(1000);
+    await vi.advanceTimersByTimeAsync(1000);
     await until('Git after the retry', () => watch.snapshot?.branch === 'main');
   },
 );
@@ -322,10 +346,11 @@ watching(
     );
 
     await writeFile(join(work, 'lost.txt'), 'l\n');
-    vi.advanceTimersByTime(59_000);
-    await delay(100);
+    const before = status.runs;
+    await vi.advanceTimersByTimeAsync(59_000);
+    assert.equal(status.runs, before);
     assert.equal(watch.snapshot?.untracked, 0);
-    vi.advanceTimersByTime(1000);
+    await vi.advanceTimersByTimeAsync(1000);
     await until('lost change', () => watch.snapshot?.untracked === 1);
   },
 );
@@ -450,10 +475,19 @@ watching('a closed watch reads nothing more', async (t) => {
     const watch = new RepositoryWatch(work, run, undefined, { interval: 50 });
     t.onTestFinished(() => watch.close());
     await widened(status, t.signal);
+    const file = `after-${pending}.txt`;
+    const seen = Promise.withResolvers<void>();
+
+    // the write's event reaches this second watch too, so its arrival says the closed watch's own would have by now
+    const canary = watchFiles(work, { recursive: true }, (_, name) => {
+      if (name === file) seen.resolve();
+    });
+
+    t.onTestFinished(() => canary.close());
+    // the fake clock holds the debounce, so a read a late event schedules starts when the test advances it
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
     if (pending) {
-      // the debounce holds the read until the test advances it, however late the poll looks
-      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       await writeFile(join(work, 'pending.txt'), 'p\n');
 
       await eventually(
@@ -463,17 +497,13 @@ watching('a closed watch reads nothing more', async (t) => {
       );
     }
 
-    const reads = status.started;
+    const reads = status.runs;
     watch.close();
-
-    if (pending) {
-      vi.advanceTimersByTime(1000);
-      vi.useRealTimers();
-    }
-
-    await writeFile(join(work, `after-${pending}.txt`), 'a\n');
-    await delay(300);
-    assert.equal(status.started, reads);
+    await writeFile(join(work, file), 'a\n');
+    await bounded(seen.promise);
+    await vi.advanceTimersByTimeAsync(1000);
+    vi.useRealTimers();
+    assert.equal(status.runs, reads);
   }
 });
 

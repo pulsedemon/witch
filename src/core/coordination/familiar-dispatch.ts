@@ -1,10 +1,14 @@
-import { isFamiliarAction } from '../../agents/familiar-report.js';
+import {
+  isFamiliarAction,
+  type ReviewScope,
+} from '../../agents/familiar-report.js';
 import type { AgentSession } from '../../agents/types.js';
 import type {
   ControlOutcome,
   ControlRequest,
 } from '../../persistence/control.js';
 import { controlWindow } from '../../persistence/control-window.js';
+import { stdoutRedirected } from '../../persistence/process.js';
 import {
   beforeDeadline,
   checkDeadline,
@@ -140,6 +144,9 @@ export class FamiliarAdmission {
   }
 }
 
+/** each pending registration's stdout check by run, so its repeated polls start only one. */
+const redirects = new Map<string, { redirected?: boolean }>();
+
 export async function dispatchFamiliar(
   request: ControlRequest,
   conversation: string | undefined,
@@ -174,6 +181,8 @@ export async function dispatchFamiliar(
   if (!familiar)
     throw new Error('This runtime cannot report delegated familiars.');
 
+  let scope: ReviewScope | undefined;
+
   if (action.kind === 'familiar-register' && action.planReview) {
     // the mailbox answers every request but process polls one at a time, so a stalled lookup would hold the rest
     const { path, identity } = await beforeDeadline(
@@ -182,13 +191,41 @@ export async function dispatchFamiliar(
     );
 
     admit();
-
-    return familiar.report(action, request.deadline, {
-      cwd: path,
-      identity,
-      scratch: scratch,
-    });
+    scope = { cwd: path, identity, scratch };
   }
 
-  return familiar.report(action, request.deadline);
+  const outcome = await familiar.report(action, request.deadline, scope);
+
+  if (action.kind !== 'familiar-register') return outcome;
+
+  if (outcome.kind !== 'familiar-pending') {
+    redirects.delete(action.run);
+
+    return outcome;
+  }
+
+  const native = active.conversation.process?.pid;
+
+  if (action.pid === undefined || native === undefined) return outcome;
+
+  const check = redirects.get(action.run);
+
+  if (!check) {
+    const started: { redirected?: boolean } = {};
+    redirects.set(action.run, started);
+
+    void stdoutRedirected(action.pid, native, { timeout: controlWindow }).then(
+      (redirected) => {
+        started.redirected = redirected;
+      },
+    );
+  } else if (check.redirected) {
+    redirects.delete(action.run);
+
+    throw new Error(
+      "Witch registers a familiar from the marker it writes to stdout, but this familiar's stdout goes to a file the background command doesn't read. Keep its stdout connected to the background command's output.",
+    );
+  }
+
+  return outcome;
 }

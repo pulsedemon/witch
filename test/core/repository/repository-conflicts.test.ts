@@ -1,12 +1,17 @@
 import assert from 'node:assert/strict';
 import { test, vi } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setImmediate } from 'node:timers/promises';
 import {
   RepositoryWatch,
   parseStatus,
 } from '../../../src/core/repository/repository.js';
 import type { Run } from '../../../src/core/repository/repository.js';
-import { view } from '../../fixtures/repository.js';
+import {
+  advanceIdle,
+  advanceRead,
+  firstRead,
+  view,
+} from '../../fixtures/repository.js';
 import { until } from '../../fixtures/within.js';
 
 /** a watch on `main` whose pull request reads answer with `answer`, recording each tip lookup's arguments. */
@@ -76,12 +81,11 @@ test("a conflicting read records its base's tip, and only a mergeable or closed 
   const read = async (next: object | Error) => {
     answer = next;
     watch.refreshPullRequest();
-    vi.advanceTimersByTime(5000);
-    await delay(20);
+    await advanceRead(watch);
   };
 
   try {
-    await delay(20);
+    await firstRead(watch);
 
     assert.deepEqual(reads.tips, [
       [
@@ -134,18 +138,15 @@ test('an uncomputed mergeability is read again after 10 seconds, while a status 
   const { watch, reads } = conflictWatch({ answer: () => answer });
 
   try {
-    await delay(20);
+    await firstRead(watch);
     answer = { mergeable: 'UNKNOWN' };
     watch.refreshPullRequest();
-    vi.advanceTimersByTime(5000);
-    await delay(20);
+    await advanceRead(watch);
     assert.equal(reads.pr, 2);
-    vi.advanceTimersByTime(5000);
-    await delay(20);
+    await advanceIdle();
     assert.equal(reads.pr, 2);
     assert.ok(watch.snapshot?.conflict);
-    vi.advanceTimersByTime(5000);
-    await delay(20);
+    await advanceRead(watch);
     assert.equal(reads.pr, 3);
   } finally {
     watch.close();
@@ -171,19 +172,17 @@ test('another local branch leaves a conflict out of the snapshot, and a read for
   });
 
   try {
-    await delay(20);
+    await firstRead(watch);
     assert.ok(watch.snapshot?.conflict);
     project = 'b';
     answer = { mergeable: 'MERGEABLE' };
     watch.refreshPullRequest();
-    vi.advanceTimersByTime(5000);
-    await delay(20);
+    await advanceRead(watch);
     assert.ok(watch.snapshot?.conflict);
     project = 'a';
     answer = new Error('no pull requests found');
     branch = 'feat/y';
-    vi.advanceTimersByTime(5000);
-    await delay(20);
+    await advanceRead(watch);
     assert.equal(watch.snapshot?.branch, 'feat/y');
     assert.equal(watch.snapshot?.conflict, undefined);
   } finally {
@@ -210,17 +209,14 @@ test('a refresh asked for while a pull request read runs reads again once it end
   });
 
   try {
-    await delay(20);
-    assert.equal(gh.length, 1);
+    await until('the first read', () => gh.length === 1);
     watch.refreshPullRequest();
-    vi.advanceTimersByTime(5000);
-    await delay(20);
+    await advanceIdle();
     assert.equal(gh.length, 1);
     gh[0]!.resolve({ stdout: view({ state: 'OPEN', statusCheckRollup: [] }) });
-    await delay(20);
-    vi.advanceTimersByTime(5000);
-    await delay(20);
-    assert.equal(gh.length, 2);
+    await firstRead(watch);
+    await vi.advanceTimersByTimeAsync(5000);
+    await until('the second read', () => gh.length === 2);
   } finally {
     watch.close();
   }
@@ -240,10 +236,13 @@ test('a detached head reads no pull request', async () => {
     return { stdout: '# branch.head (detached)\n' };
   });
 
+  const statuses = () => calls.filter(([, args]) => args.includes('status'));
+
   try {
-    await delay(20);
-    vi.advanceTimersByTime(5000);
-    await delay(20);
+    await until('the first status', () => statuses().length === 1);
+    await vi.advanceTimersByTimeAsync(5000);
+    await until('the second status', () => statuses().length === 2);
+    await setImmediate();
     assert.equal(watch.snapshot?.branch, 'HEAD');
     assert.equal(calls.length, 5);
 
@@ -281,7 +280,7 @@ test('a detached head reads no pull request', async () => {
       }
     }
 
-    assert.equal(calls.filter(([, args]) => args.includes('status')).length, 2);
+    assert.equal(statuses().length, 2);
     assert.equal(calls.filter(([, args]) => args[0] === 'rev-parse').length, 1);
   } finally {
     watch.close();
@@ -312,10 +311,9 @@ test('a cached pull request keeps its observed project until a fresh scoped read
     );
 
     project = 'project-b';
-    vi.advanceTimersByTime(5000);
-    await delay(20);
+    await advanceIdle();
     assert.equal(watch.snapshot?.pullRequestProject, 'project-a');
-    vi.advanceTimersByTime(85_000);
+    await vi.advanceTimersByTimeAsync(85_000);
 
     await until(
       'fresh scoped observation',
@@ -350,7 +348,7 @@ test('a project change during a pull request read invalidates the observation', 
 
   try {
     await until('scope recheck', () => scopeReads === 2);
-    await new Promise((resolve) => setImmediate(resolve));
+    await setImmediate();
     assert.equal(watch.snapshot?.pullRequest, undefined);
   } finally {
     watch.close();
@@ -369,13 +367,16 @@ test('head and upstream status changes refresh the pull request, while file edit
     dirty = false;
 
   let reads = 0;
+  let statuses = 0;
 
-  const watch = new RepositoryWatch('/work', async (command) => {
+  const watch = new RepositoryWatch('/work', async (command, args) => {
     if (command === 'gh') {
       reads++;
 
       return { stdout: view({ state: 'OPEN', headRefOid: commit }) };
     }
+
+    if (args.includes('status')) statuses++;
 
     return {
       stdout: `# branch.head feat/x\n# branch.oid ${commit}\n# branch.upstream ${upstream}\n# branch.ab +${ahead} -0\n${dirty ? '? file.txt\n' : ''}`,
@@ -390,8 +391,10 @@ test('head and upstream status changes refresh the pull request, while file edit
   );
 
   const step = async () => {
-    vi.advanceTimersByTime(5000);
-    await delay(20);
+    const before = statuses;
+    await vi.advanceTimersByTimeAsync(5000);
+    await until('the status read', () => statuses > before);
+    await setImmediate();
   };
 
   dirty = true;
@@ -441,7 +444,7 @@ test('an awaited admission refresh reads after an older request and publishes be
     finished = true;
   });
 
-  await delay(20);
+  await setImmediate();
   assert.equal(finished, false);
   assert.equal(reads, 1);
   pending.resolve({ stdout: view({ state: 'OPEN', mergeable: 'UNKNOWN' }) });

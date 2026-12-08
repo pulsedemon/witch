@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { test, vi } from 'vitest';
 import {
   closeReport,
@@ -10,9 +9,11 @@ import {
   settlePlanReview,
 } from '../../src/cli/familiar-run.js';
 import type { PlanReview } from '../../src/cli/plan-review.js';
-import { ControlHost } from '../../src/persistence/control.js';
+import { callControl, ControlHost } from '../../src/persistence/control.js';
 import { scratch } from '../fixtures/scratch.js';
 import { until } from '../fixtures/within.js';
+
+vi.mock('../../src/persistence/control.js', { spy: true });
 
 test('held progress waits for release, and a terminal report still goes out while held', async () => {
   const directory = join(await scratch('witch-familiar-reports-'), 'control');
@@ -39,7 +40,7 @@ test('held progress waits for release, and a terminal report still goes out whil
 
     reports.hold();
     reports.push({ status: 'running', tools: 1 });
-    await delay(300);
+    assert.equal(vi.mocked(callControl).mock.calls.length, 0);
     assert.deepEqual(statuses, []);
     reports.release();
     await until('the released progress', () => statuses.length === 1);

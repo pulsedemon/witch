@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { setTimeout as delay } from 'node:timers/promises';
 import { test, vi } from 'vitest';
 import { JobWatch } from '../../../src/core/jobs/jobs.js';
 import type { Row } from '../../../src/core/jobs/jobs.js';
@@ -7,13 +6,23 @@ import { leaders, orphanRow } from '../../fixtures/jobs.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { until } from '../../fixtures/within.js';
 
-/** the read count once a read has happened and the count has stayed put for 100 ms, failing after a second. */
-async function stopped(reads: () => number): Promise<number> {
-  for (const end = Date.now() + 1000; Date.now() < end;) {
-    const count = reads();
-    await delay(100);
+const fakeClock = () =>
+  vi.useFakeTimers({
+    toFake: ['setInterval', 'clearInterval', 'performance'],
+  });
 
-    // a stalled loop can end the wait with the first read still in flight
+/** one interval tick and the read it starts. */
+async function tick(jobs: JobWatch) {
+  await vi.advanceTimersByTimeAsync(20);
+  await jobs['polling'];
+}
+
+/** ticks the fake clock until a tick adds no read after one has happened, which only a paused watch does. */
+async function stopped(jobs: JobWatch, reads: () => number): Promise<number> {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const count = reads();
+    await tick(jobs);
+
     if (count && reads() === count) return count;
   }
 
@@ -21,6 +30,7 @@ async function stopped(reads: () => number): Promise<number> {
 }
 
 test('an inactive watch stops reading once a fresh read finds nothing it tracks, and activity resumes it', async () => {
+  fakeClock();
   let reads = 0;
 
   const jobs = new JobWatch({
@@ -36,10 +46,11 @@ test('an inactive watch stops reading once a fresh read finds nothing it tracks,
   try {
     jobs.setActive(false);
     // the failed read leaves no baseline, so only the read after it pauses
-    const count = await stopped(() => reads);
+    const count = await stopped(jobs, () => reads);
     assert.equal(count, 2);
     jobs.setActive(true);
-    await until('a read', () => reads > count, 5);
+    await tick(jobs);
+    assert.ok(reads > count);
   } finally {
     jobs.close();
   }
@@ -66,6 +77,7 @@ test('an active watch keeps reading with nothing tracked', async () => {
 });
 
 test('an inactive watch keeps reading for settle after activity or its last job ends', async () => {
+  fakeClock();
   const reads: number[] = [];
   let rows: Row[] = [];
 
@@ -82,16 +94,17 @@ test('an inactive watch keeps reading for settle after activity or its last job 
   try {
     const ended = performance.now();
     jobs.setActive(false);
-    await stopped(() => reads.length);
+    await stopped(jobs, () => reads.length);
     assert.ok(reads.at(-1)! - ended >= 150);
     const job = orphanRow(5100951);
     rows = [job];
     const before = reads.length;
     jobs.track(job.pgid);
-    await until('a read that finds the job', () => reads.length > before);
+    await tick(jobs);
+    assert.ok(reads.length > before);
     rows = [];
     const gone = reads.length;
-    await stopped(() => reads.length);
+    await stopped(jobs, () => reads.length);
     assert.ok(reads.at(-1)! - reads[gone]! >= 150);
   } finally {
     jobs.close();
@@ -119,7 +132,7 @@ test('a read that began before activity ended does not pause the watch', async (
     await until('a held read', () => reads > 0);
     jobs.setActive(false);
     held.resolve();
-    assert.ok((await stopped(() => reads)) > 1);
+    await until('a read after the held one', () => reads > 1);
   } finally {
     jobs.close();
   }
@@ -155,6 +168,7 @@ test('a tracked group keeps an inactive watch reading', async () => {
 });
 
 test('a job list while paused finds an orphan and resumes the reads', async () => {
+  fakeClock();
   let rows: Row[] = [];
   let reads = 0;
 
@@ -169,18 +183,12 @@ test('a job list while paused finds an orphan and resumes the reads', async () =
     },
     describe: leaders,
     marked: async (pids) => new Map(pids.map((pid) => [pid, undefined])),
-    executables: async () => new Map(),
+    arguments: async () => new Map(),
   });
 
   try {
     jobs.setActive(false);
-
-    // holds the loop past the first tick, as a loaded machine does
-    setImmediate(() => {
-      for (const end = Date.now() + 150; Date.now() < end;);
-    });
-
-    const count = await stopped(() => reads);
+    const count = await stopped(jobs, () => reads);
     rows = [orphanRow(5100971)];
 
     assert.deepEqual(
@@ -188,7 +196,8 @@ test('a job list while paused finds an orphan and resumes the reads', async () =
       [5100971],
     );
 
-    await until('a timer read', () => reads > count + 1, 5);
+    await tick(jobs);
+    assert.ok(reads > count + 1);
   } finally {
     jobs.close();
   }

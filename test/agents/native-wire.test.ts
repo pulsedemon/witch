@@ -3,7 +3,6 @@ import { spawn } from 'node:child_process';
 import { test } from 'vitest';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import {
   observeWire,
   replayWire,
@@ -16,7 +15,7 @@ import type {
   SessionOptions,
 } from '../../src/agents/types.js';
 import { scratch } from '../fixtures/scratch.js';
-import { within } from '../fixtures/within.js';
+import { until, within } from '../fixtures/within.js';
 import { probeApproval } from '../../src/agents/native-check/native-scenario.js';
 
 test('wire capture retains split JSON lines in both directions without consuming the streams', async () => {
@@ -385,17 +384,29 @@ test('a connection waits for the reply to its skill reload, not another success,
     },
   } as unknown as AgentAdapter;
 
+  let reads = 0;
+
+  const capture = {
+    get frames() {
+      reads++;
+
+      return frames;
+    },
+  };
+
   requireReloadReplyOnConnect(adapter, [
-    { frames } as unknown as ReturnType<typeof observeWire>,
+    capture as unknown as ReturnType<typeof observeWire>,
   ]);
 
+  /** each poll of the capture reads its frames, so a read after `seen` is a check of the current ones. */
+  const polled = (seen: number) => until('a poll', () => reads > seen);
   let connected = false;
 
   const connecting = adapter
     .connect({ onEvent: () => {} } as unknown as SessionOptions)
     .then(() => (connected = true));
 
-  await delay(200);
+  await polled(0);
   assert.equal(connected, false);
 
   frames.push({
@@ -403,7 +414,7 @@ test('a connection waits for the reply to its skill reload, not another success,
     message: { response: { subtype: 'success', request_id: 'reload' } },
   });
 
-  await delay(200);
+  await polled(reads);
   assert.equal(connected, false);
 
   emit({

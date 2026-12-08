@@ -11,7 +11,7 @@ import {
   continuation,
   exhaustion,
 } from '../../fixtures/coordinator-exhaustion.js';
-import { within } from '../../fixtures/within.js';
+import { until, within } from '../../fixtures/within.js';
 
 test('an exhausted source retains stopped familiar identities outside the transcript budget', async () => {
   const { coordinator, claude, codex, store } = await exhaustion();
@@ -1117,15 +1117,7 @@ test("a familiar's reported usage refusal marks its runtime, also after its comm
 
     assert.ok(coordinator.snapshot.accounts.codex!.exhausted);
     assert.equal(coordinator.snapshot.accounts.claude?.exhausted, undefined);
-
-    await within(
-      (async () => {
-        while (codex.accountReads.length === reads)
-          await new Promise((resolve) => setTimeout(resolve, 10));
-      })(),
-      2000,
-      'forced codex reread',
-    );
+    await until('forced codex reread', () => codex.accountReads.length > reads);
   } finally {
     await coordinator.close();
   }

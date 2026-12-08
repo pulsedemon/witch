@@ -24,6 +24,7 @@ import {
   legacyLock,
   measureControl,
   pauseDiscovery,
+  presenceWritten,
   transferExpiry,
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
@@ -606,7 +607,7 @@ test('a delayed presence writer drains before replacement activation publishes',
     );
 
     await a.coordinator.close();
-    await delay(150);
+    await presenceWritten(a.coordination);
     assert.deepEqual(await registry.presences(), []);
   } finally {
     finish.resolve();
@@ -794,7 +795,11 @@ for (const size of [1, 8])
         ),
       );
 
-      assert.ok(probes.ps <= 3, probes.ps + ' process probes');
+      assert.ok(
+        probes.ps + probes.kernel <= 3,
+        probes.ps + probes.kernel + ' process probes',
+      );
+
       assert.ok(probes.perl <= 6, probes.perl + ' lock probes');
       assert.deepEqual(new Set(readStatePaths), expectedOpenStatePaths);
       assert.equal(readStatePaths.length, expectedOpenStatePaths.size);

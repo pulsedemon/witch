@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { closeSync, constants, promises as files, openSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { test, vi } from 'vitest';
-import { setTimeout as delay, setImmediate } from 'node:timers/promises';
+import { setImmediate } from 'node:timers/promises';
 import {
   callControl,
   ControlHost,
@@ -31,18 +31,18 @@ async function exchange(bound: ControlBinding): Promise<void> {
 
 /** a synchronous writer can't queue in the threadpool behind the reader it releases from the FIFO's open. */
 async function releaseReader(fifo: string): Promise<void> {
-  for (let attempt = 0; ; attempt++)
+  await until('the FIFO reader', () => {
     try {
       closeSync(openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK));
 
-      return;
+      return true;
     } catch (error) {
       // ENXIO: no reader has it open yet
-      if ((error as NodeJS.ErrnoException).code !== 'ENXIO' || attempt >= 200)
-        throw error;
+      if ((error as NodeJS.ErrnoException).code !== 'ENXIO') throw error;
 
-      await delay(10);
+      return false;
     }
+  });
 }
 
 /** the id of the request a client published to the inbox. */

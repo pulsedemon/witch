@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { describe, test } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
 import { Coordinator } from '../../../src/core/coordinator.js';
 import type { DisplayItem } from '../../../src/core/state.js';
 import type { Snapshot } from '../../../src/core/snapshot.js';
@@ -1067,7 +1066,7 @@ test('a prompt sent while a switch opens the next conversation is refused, so it
     const switching = coordinator.newConversation();
     await assert.rejects(coordinator.send('Leak'), /next conversation/);
     await switching;
-    await delay(60);
+    await coordinator['delivery'].drained;
     assert.deepEqual(a.inputs, []);
     assert.deepEqual(coordinator.snapshot.queue, []);
   } finally {
@@ -1088,7 +1087,7 @@ test('a failed turn leaves what was queued behind it for the composer instead of
     await coordinator.send('/review');
     gate.open();
     await sending;
-    await delay(60);
+    await coordinator['delivery'].drained;
     assert.equal(coordinator.snapshot.phase, 'idle');
     assert.deepEqual(coordinator.snapshot.queue, ['/review']);
 
@@ -1124,7 +1123,7 @@ test('a prompt whose steer is refused after a failed turn has ended stays for th
     await sending;
     refusal.resolve();
     await steering;
-    await delay(60);
+    await coordinator['delivery'].drained;
     assert.deepEqual(coordinator.snapshot.queue, ['Follow up']);
     assert.equal(a.inputs.length, 1);
     coordinator.unqueue(coordinator.snapshot.conversation!.id, '');
@@ -1154,7 +1153,7 @@ test('a failed handoff continuation leaves what was queued during the switch for
     await coordinator.send('/review');
     gate.open();
     await switching;
-    await delay(60);
+    await coordinator['delivery'].drained;
     assert.equal(coordinator.snapshot.conversation!.agent, 'b');
     assert.equal(coordinator.snapshot.phase, 'idle');
     assert.deepEqual(coordinator.snapshot.queue, ['/review']);
@@ -1229,7 +1228,7 @@ test('a prompt sent just before a switch stays queued for its conversation, so t
     const sending = coordinator.send('Stay');
     await assert.rejects(coordinator.newConversation(), /still queued/);
     await sending;
-    await delay(60);
+    await coordinator['delivery'].drained;
     assert.equal(coordinator.snapshot.conversation!.id, id);
     assert.deepEqual(coordinator.snapshot.queue, ['Stay']);
     assert.deepEqual(a.inputs, []);
@@ -1248,7 +1247,7 @@ test('a conversation switch is refused while prompts are queued, which wait with
     const { id } = coordinator.snapshot.conversation!;
     a.failConnect = false;
     await assert.rejects(coordinator.newConversation(), /still queued/);
-    await delay(60);
+    await coordinator['delivery'].drained;
     assert.equal(coordinator.snapshot.conversation!.id, id);
     assert.match(coordinator.snapshot.error ?? '', /still queued/);
     assert.deepEqual(coordinator.snapshot.queue, ['Start']);

@@ -6,7 +6,6 @@ import { constants } from 'node:fs';
 import { access, chmod, readFile, readdir, writeFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { test, vi } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import type {
@@ -265,7 +264,12 @@ for (const size of [1, 8])
     });
 
     assert.equal(await readFile(file, 'utf8'), original);
-    assert.ok(probes.ps <= 1, `${probes.ps} process probes`);
+
+    assert.ok(
+      probes.ps + probes.kernel <= 1,
+      `${probes.ps + probes.kernel} process probes`,
+    );
+
     assert.ok(probes.perl <= 2, `${probes.perl} lock probes`);
 
     await assert.rejects(
@@ -1104,8 +1108,9 @@ for (const field of ['transfer', 'automaticTransfer'] as const) {
     await f.request(taker, left.activation);
     await left.close();
     assert.deepEqual(await f.store.claims(), [original]);
+    vi.useFakeTimers({ toFake: ['Date'] });
     await f.request(taker, (await f.hold()).activation, Date.now() + 50);
-    await delay(100);
+    vi.advanceTimersByTime(100);
     assert.deepEqual(await f.store.claims(), [original]);
     assert.equal(await f.handOver(original.id), undefined);
     assert.deepEqual(await f.store.claims(), [original]);
@@ -1139,7 +1144,8 @@ test('pause records track each recipient and replay only their own retry', async
   assert.deepEqual(await status(pause.id), { a: 'pending', b: 'pending' });
   await store.confirmPause('a', pause.id, deadline());
   const confirmed = entry(await store.pause('a', pause.id), 'a')!.confirmedAt;
-  await delay(5);
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.advanceTimersByTime(5);
   await store.confirmPause('a', pause.id, deadline());
 
   assert.equal(

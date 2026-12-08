@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { setTimeout as delay } from 'node:timers/promises';
 import { test, vi } from 'vitest';
 import type { Coordinator } from '../../../src/core/coordinator.js';
 import type { MergeEvent } from '../../../src/core/repository/merge-events.js';
@@ -307,8 +306,8 @@ test('a merge into the pull request base reads it again, and a pull request that
   const { coordinator, merged } = fixture(t.onTestFinished, watch);
 
   const step = async () => {
-    vi.advanceTimersByTime(5000);
-    await delay(20);
+    await vi.advanceTimersByTimeAsync(5000);
+    await tick();
   };
 
   await until('first pull request read', () => !!watch.snapshot?.pullRequest);

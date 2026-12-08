@@ -17,7 +17,7 @@ import type { ProcessIdentity } from '../../core/state.js';
 import {
   identifyProcesses,
   processArguments,
-  ps,
+  processTable,
   sameProcess,
 } from '../../persistence/process.js';
 import { errorMessage } from '../../errors.js';
@@ -128,19 +128,7 @@ export async function nativeScenario(
 
     if (!nativeProcess) return;
 
-    const rows = (await ps('pid=,ppid=,lstart=')).flatMap((line) => {
-      const match = /^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line);
-
-      return match
-        ? [
-            {
-              pid: Number(match[1]),
-              parent: Number(match[2]),
-              started: match[3]!,
-            },
-          ]
-        : [];
-    });
+    const rows = await processTable();
 
     if (
       !sameProcess(
@@ -157,7 +145,7 @@ export async function nativeScenario(
       added = false;
 
       for (const row of rows)
-        if (owned.has(row.parent) && !owned.has(row.pid)) {
+        if (owned.has(row.ppid) && !owned.has(row.pid)) {
           owned.add(row.pid);
           added = true;
         }

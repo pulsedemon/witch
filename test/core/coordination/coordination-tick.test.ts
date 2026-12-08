@@ -4,7 +4,6 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { test, vi } from 'vitest';
 import type { SessionCoordination } from '../../../src/core/coordination/coordination.js';
 import type { SessionPresence } from '../../../src/core/coordination/coordination-state.js';
@@ -22,6 +21,7 @@ import {
   unitCoordinationFixture,
   git,
   holdLedgerUntilDeadline,
+  presenceWritten,
 } from '../../fixtures/coordination.js';
 import { record } from '../../fixtures/store.js';
 import { countProbes } from '../../fixtures/probes.js';
@@ -61,8 +61,7 @@ async function quiesce(
   );
 
   await tick(coordination);
-  // the presence write after a project read is debounced by 100 ms
-  await delay(150);
+  await presenceWritten(coordination);
   await tick(coordination);
 }
 
@@ -154,8 +153,8 @@ test("an idle Witch's ticks probe nothing until its coordination files change or
   });
 
   assert.deepEqual(
-    { ps: quiet.ps, perl: quiet.perl, git: quiet.git },
-    { ps: 0, perl: 0, git: 0 },
+    { ps: quiet.ps, kernel: quiet.kernel, perl: quiet.perl, git: quiet.git },
+    { ps: 0, kernel: 0, perl: 0, git: 0 },
   );
 
   await f.registry.publish(otherPresence(f.own));
@@ -164,8 +163,13 @@ test("an idle Witch's ticks probe nothing until its coordination files change or
   const minute = await countProbes(() => tick(f.a.coordination, 60_000));
 
   assert.deepEqual(
-    { ps: minute.ps, perl: minute.perl, git: minute.git },
-    { ps: 0, perl: 1, git: 0 },
+    {
+      ps: minute.ps,
+      kernel: minute.kernel,
+      perl: minute.perl,
+      git: minute.git,
+    },
+    { ps: 0, kernel: 0, perl: 1, git: 0 },
   );
 });
 
@@ -434,31 +438,37 @@ test('project reads land in the order they started', async (t) => {
   const cwd = join(f.root, 'A');
   const scope = f.memory.scopePaths.bind(f.memory);
   const old = await scope(cwd);
+  await git('-C', cwd, 'remote', 'set-url', 'origin', join(f.root, 'other'));
+  const current = await scope(cwd);
   const first = Promise.withResolvers<void>();
   let calls = 0;
 
-  vi.spyOn(f.memory, 'scopePaths').mockImplementation(
-    async (...args: Parameters<typeof scope>) => {
-      // the older read answers with what it saw before the origin changed
-      if (++calls === 1) {
-        await first.promise;
+  vi.spyOn(f.memory, 'scopePaths').mockImplementation(async () => {
+    // the older read answers with what it saw before the origin changed
+    if (++calls === 1) {
+      await first.promise;
 
-        return old;
-      }
+      return old;
+    }
 
-      return scope(...args);
-    },
-  );
+    return current;
+  });
 
   t.onTestFinished(() => {
     vi.restoreAllMocks();
   });
 
-  await git('-C', cwd, 'remote', 'set-url', 'origin', join(f.root, 'other'));
+  const refresh = vi.spyOn(
+    f.a.coordination as unknown as { refreshProject(): Promise<void> },
+    'refreshProject',
+  );
+
   vi.advanceTimersByTime(2000);
+  await until('the older read', () => calls === 1);
+  const requested = refresh.mock.calls.length;
   const context = f.a.coordination.context();
-  // long enough for an unordered newer read to land before the older one
-  await delay(200);
+  // the newer read answers at once, so an unordered one has landed after this turn
+  await until('the newer read', () => refresh.mock.calls.length > requested);
   first.resolve();
   await context;
   await settle(f.a.coordination);
@@ -579,6 +589,7 @@ test("a peers request whose ledger read outlasts a tick's bounded read still ans
 test("a peers request still answers when a tick's later read has its probe killed at the deadline", async (t) => {
   const f = await idle(orderedCleanup(t.onTestFinished));
   const open = f.store.openConversations.bind(f.store);
+  const now = Date.now.bind(Date);
   const holding = Promise.withResolvers<void>();
   const released = Promise.withResolvers<void>();
   let killed = false;
@@ -595,7 +606,8 @@ test("a peers request still answers when a tick's later read has its probe kille
         }
       } else if (timeout !== undefined && args[0] !== undefined) {
         // execFile kills a probe at its timeout and rejects with the failed command, not with an expiry
-        await delay(timeout + 20);
+        // the probe's time passes on the clock its failure is classified by
+        vi.spyOn(Date, 'now').mockImplementation(() => now() + timeout + 20);
         killed = true;
 
         throw Object.assign(new Error('Command failed: /usr/bin/perl'), {

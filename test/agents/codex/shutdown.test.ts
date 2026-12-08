@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import type { AgentEvent } from '../../../src/agents/types.js';
 import { fixture, close } from '../../fixtures/codex-adapter.js';
 import { appears, settled, within } from '../../fixtures/within.js';
@@ -64,11 +63,12 @@ for (const phase of ['start', 'response', 'completion', 'late response'])
   });
 
 test('Codex restart does not acquire the interrupt escalation deadline', async () => {
-  const { session, cwd } = await fixture();
+  const { session, cwd, child } = await fixture();
 
   try {
     const turn = session.send('hold');
     await appears(join(cwd, 'prompt.json'));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
     const interrupting = session.interrupt({
       restart: true,
@@ -77,8 +77,10 @@ test('Codex restart does not acquire the interrupt escalation deadline', async (
 
     const done = settled(interrupting);
     await appears(join(cwd, 'replied'));
-    await delay(150);
+    await vi.advanceTimersByTimeAsync(150);
+    vi.useRealTimers();
     assert.equal(done(), false);
+    assert.equal(child.killed, false);
     assert.equal(session.closed, false);
     await writeFile(join(cwd, 'release'), '');
     await within(interrupting, 2000, 'released restart interrupt');
@@ -89,9 +91,13 @@ test('Codex restart does not acquire the interrupt escalation deadline', async (
 });
 
 test('a successful Codex interruption leaves a fresh budget for the next turn', async () => {
-  const { session, cwd } = await fixture();
+  const { session, cwd, child } = await fixture();
 
   try {
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'performance'],
+    });
+
     const first = session.send('hold');
     await appears(join(cwd, 'prompt.json'));
 
@@ -103,11 +109,13 @@ test('a successful Codex interruption leaves a fresh budget for the next turn', 
     await interrupting;
     assert.equal((await first).status, 'interrupted');
     await unlink(join(cwd, 'release'));
-    await delay(250);
+    await vi.advanceTimersByTimeAsync(250);
     const second = session.send('hold');
     assert.equal(await session.steer('second turn'), true);
     const stopping = session.interrupt({ deadline: performance.now() + 3200 });
-    await delay(50);
+    await vi.advanceTimersByTimeAsync(50);
+    vi.useRealTimers();
+    assert.equal(child.killed, false);
     assert.equal(session.closed, false);
     await writeFile(join(cwd, 'release'), '');
     await within(stopping, 2000, 'second interrupt');

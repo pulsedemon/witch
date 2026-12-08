@@ -3,7 +3,6 @@ import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { test, vi } from 'vitest';
-import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { ProcessIdentity } from '../../src/core/state.js';
 import {
@@ -11,6 +10,7 @@ import {
   identifyProcess,
   identifyProcesses,
   processArguments,
+  ps,
   runs,
   settleBefore,
   stopLeftProcesses,
@@ -71,6 +71,11 @@ test('process arguments preserve boundaries and omit exited processes', async (t
   assert.deepEqual(await processArguments([]), new Map());
 });
 
+test('a failed ps listing of every process rejects rather than listing none', async () => {
+  // an unknown keyword exits 1, as a listed pid that is gone does
+  await assert.rejects(ps('bogus='), { code: 1 });
+});
+
 test('boot identity comes from the native boot session', async () => {
   const expected =
     process.platform === 'linux'
@@ -121,12 +126,19 @@ test('process identities preserve native start strings across a batch', async (t
     identifyProcesses([live.pid!, exited.pid!, process.pid, live.pid!]),
   );
 
-  assert.deepEqual(batch, { value: expected, ps: 1, perl: 0, git: 0, sh: 0 });
+  // two or more pids read the kernel on macOS, because a multi-pid `ps -p` reads the whole table, which one blocked process stalls
+  assert.deepEqual(
+    batch,
+    process.platform === 'linux'
+      ? { value: expected, ps: 1, kernel: 0, perl: 0, git: 0, sh: 0 }
+      : { value: expected, ps: 0, kernel: 1, perl: 0, git: 0, sh: 0 },
+  );
 
   // the batch included this process, so later reads answer it without a probe
   assert.deepEqual(await countProbes(() => identifyProcesses([process.pid])), {
     value: new Map([[process.pid, expected.get(process.pid)!]]),
     ps: 0,
+    kernel: 0,
     perl: 0,
     git: 0,
     sh: 0,
@@ -134,7 +146,7 @@ test('process identities preserve native start strings across a batch', async (t
 
   assert.deepEqual(
     await countProbes(() => identifyProcesses([live.pid!, process.pid])),
-    { value: expected, ps: 1, perl: 0, git: 0, sh: 0 },
+    { value: expected, ps: 1, kernel: 0, perl: 0, git: 0, sh: 0 },
   );
 
   assert.deepEqual(await identifyProcess(live.pid!), expected.get(live.pid!));
@@ -143,6 +155,7 @@ test('process identities preserve native start strings across a batch', async (t
   assert.deepEqual(await countProbes(() => identifyProcesses([exited.pid!])), {
     value: new Map(),
     ps: 1,
+    kernel: 0,
     perl: 0,
     git: 0,
     sh: 0,
@@ -151,6 +164,7 @@ test('process identities preserve native start strings across a batch', async (t
   assert.deepEqual(await countProbes(() => identifyProcesses([])), {
     value: new Map(),
     ps: 0,
+    kernel: 0,
     perl: 0,
     git: 0,
     sh: 0,
@@ -260,7 +274,8 @@ test('a lookup or stop that reaches its deadline acts on nothing', async (t) => 
 
   await once(live, 'spawn');
   const identity = (await identifyProcess(live.pid!))!;
+  const kill = vi.spyOn(process, 'kill');
   assert.equal(await terminateBefore(identity, performance.now() - 1), false);
-  await delay(300);
+  assert.equal(kill.mock.calls.length, 0);
   assert.ok(await runs(identity));
 });

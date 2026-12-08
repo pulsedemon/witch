@@ -59,6 +59,8 @@ export const familiarActionSchema = z.discriminatedUnion('kind', [
     /** the wrapper's runtime, since either runtime's session can launch either wrapper. */
     runtime: z.enum(['claude', 'codex']),
     planReview: z.literal(true).optional(),
+    /** the wrapper's pid, so a pending registration can tell a stdout redirected away from the native command's output. */
+    pid: z.number().int().positive().optional(),
   }),
   z.object({
     kind: z.literal('familiar-update'),
