@@ -108,6 +108,7 @@ export async function nativeScenario(
     what: string,
     predicate: () => boolean | Promise<boolean>,
     attempts = 150,
+    detail?: () => string,
   ) =>
     until(
       what,
@@ -120,28 +121,32 @@ export async function nativeScenario(
         return predicate();
       },
       attempts,
+      detail,
     );
 
-  const observeProbes = async () => {
-    options.signal?.throwIfAborted();
-    abort.signal.throwIfAborted();
+  const probeStarted = (count: number) => {
+    const polls = new ProbePolls();
+    const waiting = performance.now();
 
-    if (!nativeProcess) return;
-
-    for (const probe of await probeProcesses(nativeProcess, options.cwd))
-      probes.set(`${probe.pid}:${probe.started}`, probe);
-  };
-
-  const probeStarted = (count: number) =>
-    waitFor(
+    return waitFor(
       'native probe process',
       async () => {
-        await observeProbes();
+        const native = nativeProcess;
+
+        const observation =
+          native && (await probeProcesses(native, options.cwd));
+
+        polls.record(performance.now() - waiting, native, observation);
+
+        for (const probe of observation?.probes ?? [])
+          probes.set(`${probe.pid}:${probe.started}`, probe);
 
         return probes.size >= count;
       },
       4500,
+      () => polls.report(),
     );
+  };
 
   const onEvent = (event: AgentEvent) => {
     events.push(event);
@@ -253,20 +258,33 @@ export async function nativeScenario(
   return events;
 }
 
-/** the `node probe.mjs` processes descended from `native`, or none once `native` has exited or its pid was reused. */
+/** what one probe poll found under `native`. */
+export interface ProbeObservation {
+  /** `replaced` is the start time of the process now holding the native pid. */
+  native: 'matched' | 'missing' | { replaced: string };
+  /** `args` is absent when the process's arguments couldn't be read. */
+  descendants: (ProcessIdentity & { ppid: number; args?: string[] })[];
+  /** the `node probe.mjs` descendants. */
+  probes: ProcessIdentity[];
+  /** milliseconds spent reading the process table and arguments. */
+  read: number;
+}
+
 export async function probeProcesses(
   native: ProcessIdentity,
   cwd: string,
-): Promise<ProcessIdentity[]> {
+): Promise<ProbeObservation> {
+  const reading = performance.now();
   const rows = await processTable();
+  const row = rows.find(({ pid }) => pid === native.pid);
 
-  if (
-    !sameProcess(
-      rows.find((row) => row.pid === native.pid),
-      native,
-    )
-  )
-    return [];
+  if (!sameProcess(row, native))
+    return {
+      native: row ? { replaced: row.started } : 'missing',
+      descendants: [],
+      probes: [],
+      read: performance.now() - reading,
+    };
 
   const owned = new Set([native.pid]);
   let added = true;
@@ -284,15 +302,106 @@ export async function probeProcesses(
   owned.delete(native.pid);
   const argumentsByPid = await processArguments([...owned]);
 
-  return rows.flatMap(({ pid, started }) => {
-    const args = argumentsByPid.get(pid);
+  const descendants = rows
+    .filter(({ pid }) => owned.has(pid))
+    .map(({ pid, started, ppid }) => ({
+      pid,
+      started,
+      ppid,
+      ...(argumentsByPid.has(pid) && { args: argumentsByPid.get(pid) }),
+    }));
 
-    return args &&
+  return {
+    native: 'matched',
+    descendants,
+    probes: descendants.flatMap(({ pid, started, args }) =>
+      args &&
       basename(args[0] ?? '') === 'node' &&
       (args[1] === 'probe.mjs' || args[1] === join(cwd, 'probe.mjs'))
-      ? [{ pid, started }]
-      : [];
-  });
+        ? [{ pid, started }]
+        : [],
+    ),
+    read: performance.now() - reading,
+  };
+}
+
+const keptRuns = 30;
+
+/** consecutive probe polls that saw the same thing, for a timeout report that names what each poll saw. */
+export class ProbePolls {
+  private readonly runs: {
+    seen: string;
+    count: number;
+    first: number;
+    last: number;
+    longestRead: number;
+  }[] = [];
+
+  private dropped = 0;
+
+  /** `at` is the poll's milliseconds since the wait began; `native` is the identity it polled for. */
+  record(
+    at: number,
+    native: ProcessIdentity | undefined,
+    observation?: ProbeObservation,
+  ): void {
+    const seen = describePoll(native, observation);
+    const read = observation?.read ?? 0;
+    const run = this.runs.at(-1);
+
+    if (run?.seen === seen) {
+      run.count++;
+      run.last = at;
+      run.longestRead = Math.max(run.longestRead, read);
+
+      return;
+    }
+
+    this.runs.push({ seen, count: 1, first: at, last: at, longestRead: read });
+
+    if (this.runs.length > keptRuns) {
+      this.runs.shift();
+      this.dropped++;
+    }
+  }
+
+  report(): string {
+    const seconds = (milliseconds: number) =>
+      `${(milliseconds / 1000).toFixed(1)} s`;
+
+    return [
+      ...(this.dropped
+        ? [`(${this.dropped} earlier runs of polls dropped)`]
+        : []),
+      ...this.runs.map(
+        ({ seen, count, first, last, longestRead }) =>
+          `${count === 1 ? `${seconds(first)}, 1 poll` : `${seconds(first)} to ${seconds(last)}, ${count} polls`}, longest read ${Math.round(longestRead)} ms: ${seen}`,
+      ),
+    ].join('\n');
+  }
+}
+
+function describePoll(
+  native: ProcessIdentity | undefined,
+  observation: ProbeObservation | undefined,
+): string {
+  if (!native || !observation) return 'no native process';
+
+  const identity = `native ${native.pid} started ${native.started}`;
+
+  if (observation.native === 'missing') return `${identity} is gone`;
+
+  if (observation.native !== 'matched')
+    return `${identity} was replaced by a process started ${observation.native.replaced}`;
+
+  if (!observation.descendants.length) return `${identity}, no descendants`;
+
+  return `${identity}, descendants ${observation.descendants
+    .map(
+      ({ pid, ppid, args }) =>
+        `${pid} (ppid ${ppid}) ${args ? JSON.stringify(args) : 'arguments unreadable'}`,
+    )
+    .join(', ')}`;
 }
 
 async function basic(run: ScenarioRun): Promise<void> {
@@ -625,6 +734,7 @@ async function until(
   what: string,
   predicate: () => boolean | Promise<boolean>,
   attempts = 150,
+  detail?: () => string,
 ): Promise<void> {
   for (let attempt = 0; attempt < attempts; attempt++) {
     if (await predicate()) return;
@@ -632,7 +742,9 @@ async function until(
     await delay(20);
   }
 
-  throw new Error(`Timed out waiting for ${what}`);
+  throw new Error(
+    `Timed out waiting for ${what}${detail ? `\n${detail()}` : ''}`,
+  );
 }
 
 async function confirmProbeExit(processes: ProcessIdentity[]): Promise<void> {
