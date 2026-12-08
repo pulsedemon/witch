@@ -14,7 +14,11 @@ import type {
   ScratchObservation,
   ScratchUse,
 } from '../../src/persistence/scratch-usage.js';
-import { holdPs, tableRow } from '../fixtures/processes.js';
+import {
+  holdPs,
+  tableRow,
+  unparseableTableRow,
+} from '../fixtures/processes.js';
 import { scratch } from '../fixtures/scratch.js';
 import { within } from '../fixtures/within.js';
 
@@ -324,6 +328,41 @@ test('scratch inspection keeps an open file protected without modifying its cont
     await lock.close();
   }
 });
+
+test.runIf(process.platform === 'linux')(
+  'scratch inspection reports unknown for a held file when a ps row cannot be parsed',
+  async () => {
+    const root = await scratch('witch-usage-');
+    const directory = join(root, 'root with spaces');
+    await mkdir(directory);
+    const lock = await open(directory, 'r');
+    const file = await open(join(directory, 'marker'), 'w');
+
+    const candidate = {
+      directory,
+      previousBoot: true,
+      requiresBoot: false,
+      lockFd: lock.fd,
+    };
+
+    try {
+      assert.equal((await inspectScratch([candidate])).get(directory), 'used');
+      const injected = unparseableTableRow();
+
+      try {
+        assert.equal(
+          (await inspectScratch([candidate])).get(directory),
+          'unknown',
+        );
+      } finally {
+        injected.release();
+      }
+    } finally {
+      await file.close();
+      await lock.close();
+    }
+  },
+);
 
 test.runIf(process.platform === 'darwin')(
   'scratch inspection classifies a held file and reads the boot requirement while every ps is stopped',

@@ -13,6 +13,7 @@ import { LockedElsewhere, StateStore } from '../../src/persistence/store.js';
 import { scratch } from '../fixtures/scratch.js';
 import { appears, settled, until, within } from '../fixtures/within.js';
 import { record } from '../fixtures/store.js';
+import { preloaded } from '../fixtures/perl.js';
 
 /** a detached shell like a `!` command's, and the pid of the sleep it runs in the background. both ignore SIGTERM, as a command can. */
 async function detachedShell(seconds: string) {
@@ -227,38 +228,31 @@ BEGIN {
 `,
   );
 
-  const previous = {
-    PERL5LIB: process.env.PERL5LIB,
-    PERL5OPT: process.env.PERL5OPT,
-    WITCH_LOCK_PROBE: process.env.WITCH_LOCK_PROBE,
-  };
-
-  process.env.PERL5LIB = root;
-  process.env.PERL5OPT = '-MPauseLock';
-  process.env.WITCH_LOCK_PROBE = root;
-  const observing = store.openConversations(['current']);
-
   try {
-    await appears(join(root, 'ready'), 'lock observation');
-    await held.close();
-    await writeFile(join(root, 'continue'), '');
+    await preloaded(
+      root,
+      'PauseLock',
+      async () => {
+        const observing = store.openConversations(['current']);
 
-    assert.deepEqual(
-      await observing,
-      new Map([['current', { coordinated: true }]]),
+        try {
+          await appears(join(root, 'ready'), 'lock observation');
+          await held.close();
+          await writeFile(join(root, 'continue'), '');
+
+          assert.deepEqual(
+            await observing,
+            new Map([['current', { coordinated: true }]]),
+          );
+        } finally {
+          await writeFile(join(root, 'continue'), '');
+          await observing;
+        }
+      },
+      { WITCH_LOCK_PROBE: root },
     );
   } finally {
-    try {
-      await writeFile(join(root, 'continue'), '');
-      await observing;
-    } finally {
-      for (const [key, value] of Object.entries(previous)) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
-
-      await held.close();
-    }
+    await held.close();
   }
 });
 

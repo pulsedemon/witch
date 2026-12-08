@@ -159,6 +159,39 @@ export function holdPs() {
   };
 }
 
+/** appends a line `processTable` can't parse to each Linux `ps` listing of its columns, until `release`. */
+export function unparseableTableRow() {
+  const observe = (message: unknown) => {
+    const { options } = message as {
+      options: { file: string; args: string[] };
+    };
+
+    if (
+      options.file !== '/bin/ps' ||
+      !options.args.includes('pid=,ppid=,pgid=,uid=,stat=,lstart=,ucomm=')
+    )
+      return;
+
+    options.file = '/bin/sh';
+
+    options.args = [
+      '/bin/sh',
+      '-c',
+      '/bin/ps "$@" && echo unparseable',
+      'sh',
+      ...options.args.slice(1),
+    ];
+  };
+
+  subscribe('tracing:child_process.spawn:start', observe);
+
+  return {
+    release() {
+      unsubscribe('tracing:child_process.spawn:start', observe);
+    },
+  };
+}
+
 /**
  * starts a stand-in native command whose stdout is `own.log`. it runs `inner` in a shell that keeps that stdout; `inner`
  * starts a `sleep` and writes its pid to fd 3.
