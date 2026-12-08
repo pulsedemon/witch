@@ -72,6 +72,7 @@ export const coordinationActionSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('preview'), document: previewDocumentSchema }),
   z.object({ kind: z.literal('preview-status') }),
   z.object({ kind: z.literal('preview-close'), preview: z.string().uuid() }),
+  z.object({ kind: z.literal('review'), files: z.string() }),
   z.object({ kind: z.literal('peers') }),
   z.object({
     kind: z.literal('claim'),

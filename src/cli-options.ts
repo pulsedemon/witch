@@ -10,6 +10,7 @@ export const cliOptions = {
   preview: { type: 'string' },
   'preview-status': { type: 'boolean' },
   'preview-close': { type: 'string' },
+  review: { type: 'string' },
   peers: { type: 'boolean' },
   claim: { type: 'string' },
   'opened-pr': { type: 'boolean' },

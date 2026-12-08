@@ -109,6 +109,7 @@ const controlActions = new Set([
   'preview',
   'preview-status',
   'preview-close',
+  'review',
   'peers',
   'claim',
   'recommend',

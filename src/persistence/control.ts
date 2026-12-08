@@ -96,6 +96,7 @@ const controlOutcomeSchema = z.discriminatedUnion('kind', [
     preview: previewStatusSchema.optional(),
     closed: z.boolean().optional(),
   }),
+  z.object({ kind: z.literal('review'), admitted: z.literal(true) }),
   z.object({ kind: z.literal('peers'), snapshot: coordinationSnapshotSchema }),
   z.object({
     kind: z.literal('claimed'),
