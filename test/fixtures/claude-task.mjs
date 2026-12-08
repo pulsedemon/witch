@@ -326,7 +326,7 @@ if (
 
 if (mode === 'nonzero') process.exitCode = 2;
 else if (mode === 'held-pipe') {
-  const child = spawn(process.execPath, ['-e', 'setTimeout(()=>{},5000)'], {
+  const child = spawn(process.execPath, ['-e', 'setTimeout(()=>{},600_000)'], {
     stdio: ['ignore', 'inherit', 'inherit'],
   });
 
