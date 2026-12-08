@@ -58,3 +58,14 @@ export function nativeExecutable(
 
   return launchable(path) ? path : undefined;
 }
+
+/** the pinned Claude binary for workspace familiars, only while `WITCH_EXPERIMENTAL_FAMILIAR_LAUNCH=1` opts in; ignores the executable override. */
+export function workspaceFamiliarExecutable({
+  environment = process.env,
+  root,
+}: { environment?: NodeJS.ProcessEnv; root?: string } = {}):
+  string | undefined {
+  return environment.WITCH_EXPERIMENTAL_FAMILIAR_LAUNCH === '1'
+    ? nativeExecutable('claude', { environment: {}, root })
+    : undefined;
+}

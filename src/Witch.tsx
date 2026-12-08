@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { render } from 'ink';
 import { installedAgents } from './agents/registry.js';
-import { nativeExecutable } from './agents/executable.js';
+import { workspaceFamiliarExecutable } from './agents/executable.js';
 import { errorMessage } from './errors.js';
 import { controlPrefix } from './cli/cli-control.js';
 import type { parseCommand } from './cli/cli-control.js';
@@ -172,9 +172,7 @@ export async function runWitch(
     coordination,
     changes,
     staging,
-    process.env.WITCH_EXPERIMENTAL_FAMILIAR_LAUNCH === '1'
-      ? nativeExecutable('claude', { environment: {} })
-      : undefined,
+    workspaceFamiliarExecutable(),
   );
 
   /** a desktop action that failed; nothing in the conversation depends on it. */
