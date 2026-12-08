@@ -15,7 +15,7 @@ import type {
   Limit,
   ModelLimit,
 } from '../../agents/types.js';
-import { mergeShared, newest, UsageSharing } from './shared-usage.js';
+import { mergeShared, newest, untilNow, UsageSharing } from './shared-usage.js';
 
 /** older account observations cannot establish current capacity. */
 export const USAGE_CURRENT_MS = 10 * 60_000;
@@ -456,7 +456,7 @@ export class AccountUsage {
   private adopt(readings: SharedReadings): void {
     for (const [agent, reading] of Object.entries(readings)) {
       const stored = this.accounts[agent];
-      const merged = mergeShared(stored, reading);
+      const merged = mergeShared(stored, untilNow(reading, Date.now()));
 
       if (merged === stored) continue;
 

@@ -88,6 +88,22 @@ export function mergeShared<T extends SharedReading>(
   };
 }
 
+/** moves observations dated after `now` to `now`, so a clock that jumped forward can't keep a shared reading current. */
+export function untilNow(reading: SharedReading, now: number): SharedReading {
+  const clamp = <T extends { observedAt: number }>(entry: T): T =>
+    entry.observedAt > now ? { ...entry, observedAt: now } : entry;
+
+  return {
+    ...reading,
+    limits: reading.limits.map(clamp),
+    ...(reading.modelLimits && {
+      modelLimits: reading.modelLimits.map(clamp),
+    }),
+    ...(reading.funding && { funding: clamp(reading.funding) }),
+    ...(reading.creditAccess && { creditAccess: clamp(reading.creditAccess) }),
+  };
+}
+
 function shared({ exhausted, ...reading }: AccountReading): SharedReading {
   void exhausted;
 

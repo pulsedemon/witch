@@ -4,7 +4,10 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, test, vi } from 'vitest';
 import type { AccountReading, Limit } from '../../../src/agents/types.js';
 import { mergeShared } from '../../../src/core/runtime/shared-usage.js';
-import { AccountUsage } from '../../../src/core/runtime/usage.js';
+import {
+  AccountUsage,
+  USAGE_CURRENT_MS,
+} from '../../../src/core/runtime/usage.js';
 import { SharedUsageStore } from '../../../src/persistence/account-usage.js';
 import { FixtureAgent } from '../../fixtures/agent.js';
 import { scratch } from '../../fixtures/scratch.js';
@@ -200,6 +203,24 @@ test('a reading already shared is published before the first refresh decides to 
   assert.deepEqual(percents(published.at(-1)?.b), ['7D 55']);
   assert.equal(agent.accountReads.length, 0);
   await usage.close({});
+});
+
+test('a shared observation dated in the future is taken as observed now', async () => {
+  const dir = await scratch('shared-usage-');
+  const ahead = Date.now() + USAGE_CURRENT_MS;
+
+  await new SharedUsageStore(join(dir, 'usage.json')).update(() => ({
+    b: {
+      limits: [limit('7D', 64, ahead)],
+      funding: { kind: 'unavailable', observedAt: ahead },
+    },
+  }));
+
+  const late = await session(dir);
+  assert.deepEqual(percents(late.latest()), ['7D 64']);
+  assert.ok(late.latest()!.limits[0]!.observedAt < ahead);
+  assert.ok(late.latest()!.funding!.observedAt < ahead);
+  await late.usage.close({});
 });
 
 test('an older local report or probe result leaves a newer shared reading in place', async () => {
