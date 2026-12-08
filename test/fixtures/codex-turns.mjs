@@ -1145,12 +1145,16 @@ export function scriptedQuestion(familiar, turn, notify, file) {
   }
 }
 
+let turnUpdates = 0;
+
 /**
  * answers the feature list and turn settings updates. `step-switching` turns the native feature on, `feature-pages`
  * lists it on a second page and `feature-fail` refuses the read; `turn-settings-refused` refuses as a model-safety
- * check does, `turn-settings-ended` answers as for an ended turn and `thread-settings-refused` refuses the thread update.
+ * check does, `turn-settings-ended` answers as for an ended turn, `hold-turn-settings` answers after `release`,
+ * `turn-restore-refused` refuses every turn update after the first and `thread-settings-refused` refuses the thread
+ * update.
  */
-export function modelSettings(request, { reply, reject, file }) {
+export async function modelSettings(request, { reply, reject, file }) {
   if (
     request.method === 'thread/settings/update' &&
     existsSync(file('thread-settings-refused'))
@@ -1187,6 +1191,17 @@ export function modelSettings(request, { reply, reject, file }) {
   }
 
   if (request.method !== 'turn/settings/update') return false;
+
+  turnUpdates++;
+
+  if (existsSync(file('hold-turn-settings')))
+    while (!existsSync(file('release'))) await delay(5);
+
+  if (turnUpdates > 1 && existsSync(file('turn-restore-refused'))) {
+    reject(-32600, 'the turn can no longer change');
+
+    return true;
+  }
 
   if (existsSync(file('turn-settings-refused')))
     reject(-32600, 'the destination changes the admitted safety settings');

@@ -818,7 +818,7 @@ for await (const line of lines) {
     reply(session());
   }
 
-  if (modelSettings(request, { reply, reject, file })) continue;
+  if (await modelSettings(request, { reply, reject, file })) continue;
 
   if (request.method === 'thread/settings/update') {
     if (mode === 'identity') {

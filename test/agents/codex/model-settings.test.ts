@@ -10,7 +10,7 @@ import {
   frameWriter,
   turnFrame,
 } from '../../fixtures/codex-adapter.js';
-import { appears, within } from '../../fixtures/within.js';
+import { appears, until, within } from '../../fixtures/within.js';
 
 const catalog = async () => ({
   models: [
@@ -265,7 +265,7 @@ test('a turn update Codex refuses fails the choice with its reason and leaves th
   const f = await codex(['step-switching', 'turn-settings-refused']);
 
   try {
-    const { running } = await f.turn();
+    await f.turn();
 
     await assert.rejects(
       f.session.selectModel('model-b', 'high'),
@@ -275,16 +275,64 @@ test('a turn update Codex refuses fails the choice with its reason and leaves th
     assert.equal(f.requests('turn/settings/update').length, 1);
     assert.deepEqual(f.requests('thread/settings/update'), []);
     assert.equal(f.session.info.model, 'model-a');
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});
+
+test('a turn that starts while Codex is refusing a choice still runs', async () => {
+  const f = await codex([
+    'step-switching',
+    'turn-settings-refused',
+    'hold-turn-settings',
+  ]);
+
+  try {
+    const { running } = await f.turn();
+
+    const refused = assert.rejects(
+      f.session.selectModel('model-b', 'high'),
+      /admitted safety settings/,
+    );
+
+    await until(
+      'the held turn update',
+      () => f.requests('turn/settings/update').length === 1,
+    );
+
     await f.emit(turnFrame());
     await within(running, 2000, 'the first turn');
-    // the refused choice leaves nothing for the next turn to wait on
-    const { running: next } = await f.turn(2);
+    const next = f.session.send('turn 2');
+    await writeFile(join(f.cwd, 'release'), 'yes');
+    await refused;
+    await appears(join(f.cwd, 'turn-2.json'));
     await f.emit(turnFrame('turn-2'));
 
     assert.equal(
       (await within(next, 2000, 'the next turn')).status,
       'completed',
     );
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});
+
+test('a turn Codex refuses to put back is named in the failed choice', async () => {
+  const f = await codex([
+    'step-switching',
+    'thread-settings-refused',
+    'turn-restore-refused',
+  ]);
+
+  try {
+    await f.turn();
+
+    await assert.rejects(
+      f.session.selectModel('model-b', 'high'),
+      /thread settings refused; Codex also refused to put the running turn back, so it keeps model-b/,
+    );
+
+    assert.equal(f.requests('turn/settings/update').length, 2);
   } finally {
     await close(f.session, f.cwd);
   }

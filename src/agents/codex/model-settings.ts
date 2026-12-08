@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { errorMessage } from '../../errors.js';
 import type { JsonRpc } from './json-rpc.js';
 
 const featurePage = z.object({
@@ -93,8 +94,8 @@ export class CodexModelSettings {
 
   /**
    * with `turn`, the turn's next model request takes the choice before the thread keeps it for later turns, and a
-   * refusal changes neither: a thread update that fails puts the turn back on `turn.restore`. `changed` is read
-   * again before the thread update, since Codex notifies only on a change.
+   * refusal changes neither: a thread update that fails puts the turn back on `turn.restore`, apart from an effort
+   * the thread had none of, which a turn update can't clear. `changed` is read again before the thread update.
    */
   async update(
     model: string,
@@ -110,13 +111,21 @@ export class CodexModelSettings {
       try {
         await this.updateThread(model, effort, changed);
       } catch (error) {
-        await this.updateTurn(
+        const restored = await this.updateTurn(
           turn.id,
           turn.restore.model,
           turn.restore.effort,
-        ).catch(() => {});
+        ).then(
+          () => true,
+          () => false,
+        );
 
-        throw error;
+        if (restored) throw error;
+
+        throw new Error(
+          `${errorMessage(error)}; Codex also refused to put the running turn back, so it keeps ${model}.`,
+          { cause: error },
+        );
       }
     })();
 
