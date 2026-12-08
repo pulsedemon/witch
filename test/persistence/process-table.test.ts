@@ -4,7 +4,7 @@ import type { ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import { promisify } from 'node:util';
 import {
   identifyProcesses,
@@ -14,6 +14,7 @@ import {
   processTable,
 } from '../../src/persistence/process.js';
 import type { ProcessRow } from '../../src/persistence/process.js';
+import { scratchProbeTimeout } from '../../src/persistence/scratch-usage.js';
 import { preloaded } from '../fixtures/perl.js';
 import {
   holdPs,
@@ -21,7 +22,7 @@ import {
   unparseableTableRow,
 } from '../fixtures/processes.js';
 import { scratch } from '../fixtures/scratch.js';
-import { within } from '../fixtures/within.js';
+import { settled, within } from '../fixtures/within.js';
 
 const darwin = process.platform === 'darwin';
 const run = promisify(execFile);
@@ -38,16 +39,21 @@ const columns = 'pid=,ppid=,pgid=,uid=,stat=,lstart=,ucomm=';
 
 /** `ps`'s own row for each listed pid, which is the oracle for the kernel's. */
 async function psRows(pids?: number[]): Promise<ProcessRow[]> {
-  const { stdout } = await run(
-    '/bin/ps',
-    [...(pids ? ['-p', pids.join(',')] : ['-A']), '-o', columns],
-    { env: psEnvironment, maxBuffer: 64 << 20 },
-  ).catch((error: { code?: number; stdout?: string }) => {
-    // ps exits 1 when none of the listed pids exists
-    if (error.code === 1) return { stdout: '' };
+  // ps -A, or -p with several pids, reads the whole table, which a blocked process stalls
+  const { stdout } = await within(
+    run(
+      '/bin/ps',
+      [...(pids ? ['-p', pids.join(',')] : ['-A']), '-o', columns],
+      { env: psEnvironment, maxBuffer: 64 << 20 },
+    ).catch((error: { code?: number; stdout?: string }) => {
+      // ps exits 1 when none of the listed pids exists
+      if (error.code === 1) return { stdout: '' };
 
-    throw error;
-  });
+      throw error;
+    }),
+    scratchProbeTimeout,
+    'the ps oracle',
+  );
 
   return stdout
     .split('\n')
@@ -159,27 +165,79 @@ test('a start reads as ps lstart in UTC, its day padded with a space', () => {
 });
 
 test.runIf(darwin)(
-  'a kernel read that outlasts its timeout is killed',
+  'a kernel read that outlasts its timeout is killed, and a table read reports it unanswered',
   async () => {
-    const killed = async (read: (timeout: number) => Promise<unknown>) => {
+    const killed = async (
+      read: (timeout: number) => Promise<unknown>,
+      error: object,
+    ) => {
       const paused = pauseProbe((child) => child.spawnfile === '/usr/bin/perl');
 
       try {
-        await assert.rejects(read(100), { killed: true, signal: 'SIGKILL' });
+        await assert.rejects(read(100), error);
       } finally {
         await paused.close();
       }
     };
 
-    await killed((timeout) => processTable({ timeout }));
-    await killed((timeout) => processCommands(undefined, { timeout }));
+    await killed((timeout) => processTable({ timeout }), {
+      message: "The process table didn't answer within 0.1 s.",
+    });
 
-    // two pids, so the read goes to the kernel rather than ps -p
-    await killed((timeout) =>
-      identifyProcesses([1, process.ppid], { timeout }),
+    await killed((timeout) => processCommands(undefined, { timeout }), {
+      message: "Process commands didn't answer within 0.1 s.",
+    });
+
+    // two pids, so the read goes to the kernel rather than ps -p. coordination reads a timeout from this shape
+    await killed(
+      (timeout) => identifyProcesses([1, process.ppid], { timeout }),
+      {
+        killed: true,
+        signal: 'SIGKILL',
+      },
     );
   },
 );
+
+test('a timed table read rejects at its timeout while its reader never closes', async () => {
+  const reader = darwin ? '/usr/bin/perl' : '/bin/ps';
+
+  const stalls = async (
+    read: (timeout: number) => Promise<unknown>,
+    message: string,
+  ) => {
+    const paused = pauseProbe((child) => child.spawnfile === reader);
+
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'performance'],
+    });
+
+    try {
+      // execFile kills on its own real timer, which this test never reaches, so the read can't close
+      const reading = read(10_000);
+      const rejected = assert.rejects(reading, { message });
+      const done = settled(reading);
+      await paused.started;
+      await vi.advanceTimersByTimeAsync(9_999);
+      assert.equal(done(), false);
+      await vi.advanceTimersByTimeAsync(1);
+      await rejected;
+    } finally {
+      vi.useRealTimers();
+      await paused.close();
+    }
+  };
+
+  await stalls(
+    (timeout) => processTable({ timeout }),
+    "The process table didn't answer within 10 s.",
+  );
+
+  await stalls(
+    (timeout) => processCommands(undefined, { timeout }),
+    "Process commands didn't answer within 10 s.",
+  );
+});
 
 test.runIf(darwin && process.getuid!() !== 0)(
   'the commands read names a process whose arguments the kernel refuses in parentheses',
@@ -246,7 +304,7 @@ test.runIf(darwin)(
 
     await once(child, 'spawn');
 
-    const row = (await processTable()).find(
+    const row = (await processTable({ timeout: scratchProbeTimeout })).find(
       (candidate) => candidate.pid === child.pid,
     );
 
@@ -273,7 +331,7 @@ test.runIf(darwin)(
     const f = await fixtures(t.onTestFinished);
     const pids = [f.leader, f.plain, f.zombie, f.parent];
     const expected = await psRows(pids);
-    const table = await processTable();
+    const table = await processTable({ timeout: scratchProbeTimeout });
 
     assert.deepEqual(
       pids.map((pid) => table.find((row) => row.pid === pid)),
@@ -287,7 +345,9 @@ test.runIf(darwin)(
 );
 
 test.runIf(darwin)('the kernel table lists processes by pid', async () => {
-  const pids = (await processTable()).map(({ pid }) => pid);
+  const pids = (await processTable({ timeout: scratchProbeTimeout })).map(
+    ({ pid }) => pid,
+  );
 
   assert.deepEqual(
     pids,
@@ -300,7 +360,7 @@ test.runIf(darwin)(
   async () => {
     const listed = Date.now();
     const before = await psRows();
-    const table = await processTable();
+    const table = await processTable({ timeout: scratchProbeTimeout });
     const after = await psRows();
     const tablePids = new Set(table.map(({ pid }) => pid));
     const afterPids = new Set(after.map(({ pid }) => pid));
