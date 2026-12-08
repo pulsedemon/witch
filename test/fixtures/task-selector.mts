@@ -3,7 +3,7 @@ import { CoordinationStore } from '../../src/persistence/coordination.js';
 import { StateStore } from '../../src/persistence/store.js';
 import { identifyProcess } from '../../src/persistence/process.js';
 
-const [root, conversation] = process.argv.slice(2);
+const [root, conversation, span] = process.argv.slice(2);
 const store = await CoordinationStore.open(await StateStore.open(root!));
 
 const scope = {
@@ -16,15 +16,14 @@ const release = await store.holdActivation(scope.activation);
 const identity = (await identifyProcess(process.pid))!;
 let ticket: string;
 
-// keep the activation lock reachable until the child exits.
-setTimeout(() => {
-  void release();
-  process.exit(1);
-}, 30_000);
+// keeps the activation lock reachable until the child exits, and frees it when a parent dies without killing this child
+process.on('disconnect', () => {
+  void release().finally(() => process.exit(1));
+});
 
 process.on('message', (message: { kind: string; issue?: number }) => {
   void (async () => {
-    const deadline = Date.now() + 5000;
+    const deadline = Date.now() + Number(span);
     const verify = async () => {};
     let value: unknown;
 
