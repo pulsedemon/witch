@@ -213,6 +213,7 @@ test("the wrapper retries a lost marker, preserves native inputs and saves the l
       run: (f.requests[0]!.action as { run: string }).run,
       name: 'plan review',
       runtime: 'claude',
+      pid: f.child.pid,
     });
 
     assert.equal(f.updates().at(-1)!.progress.model, 'claude-response');
