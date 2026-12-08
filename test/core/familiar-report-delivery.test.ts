@@ -208,6 +208,13 @@ function fixture(
       closed: no,
       replied: no,
       userRow: noop,
+      notice: noop,
+      reviews: {
+        request: noop,
+        requested: undefined,
+        takeRequest: () => undefined,
+      },
+      review: () => Promise.resolve(false),
     },
     new Attachments('/project'),
     link,

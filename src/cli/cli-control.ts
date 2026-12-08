@@ -41,6 +41,7 @@ const actionOptions = [
   'preview',
   'preview-status',
   'preview-close',
+  'review',
   'peers',
   'claim',
   'release',
@@ -163,6 +164,9 @@ function controlAction(
 
     case 'preview-close':
       return { kind: 'preview-close', preview: values['preview-close'] };
+
+    case 'review':
+      return { kind: 'review', files: values.review };
 
     case 'peers':
       return { kind: 'peers' };
@@ -577,6 +581,9 @@ function describe(outcome: ControlOutcome): string {
           ? `Preview ${outcome.preview.id}: ${oneLine(outcome.preview.title)} | ${outcome.preview.placement ? `${outcome.preview.placement.rows} of ${outcome.preview.rows} rows placed` : 'not placed'}`
           : 'No preview is open.',
       ].join('\n');
+
+    case 'review':
+      return 'Review admitted. It runs after this turn.';
 
     case 'peers': {
       const snapshot = outcome.snapshot;

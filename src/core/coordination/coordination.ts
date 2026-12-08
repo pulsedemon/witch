@@ -153,6 +153,8 @@ export class SessionCoordination {
   private host!: ControlHost;
   private familiarHost!: ControlHost;
   private live?: () => AgentSession | undefined;
+  /** records an agent's `--review` request, or throws the reason it can't run. */
+  requestReview?: (files: string) => void;
   /** answers `--route` outside the serialized claim queue, so background claim work doesn't delay it. */
   router?: ReturnType<typeof router>;
   ownFamiliars?: Pick<Reviewers, 'report' | 'update'>;
@@ -1157,6 +1159,18 @@ export class SessionCoordination {
         preview: this.preview.snapshot?.status,
         closed,
       });
+    }
+
+    if (action.kind === 'review') {
+      this.admit(request);
+      checkAnswering(this.state?.answering, action);
+
+      if (!this.requestReview)
+        throw new Error('This Witch cannot run reviews.');
+
+      this.requestReview(action.files);
+
+      return Promise.resolve({ kind: 'review', admitted: true });
     }
 
     if (request.action.kind === 'route') {

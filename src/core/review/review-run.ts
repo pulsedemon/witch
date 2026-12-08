@@ -41,6 +41,9 @@ import type { ConversationRecord, DisplayUpdate } from '../state.js';
 /** what a review needs from the coordinator. */
 interface ReviewHost {
   conversation: ConversationRecord;
+
+  /** the agent asked for it, so a run that never started tells the agent why. */
+  requested: boolean;
   coordination:
     | Pick<
         SessionCoordination,
@@ -82,9 +85,22 @@ interface ReviewHost {
   idle(): boolean;
 }
 
+/** `/review`'s file names: quotes or a backslash keep a space inside one name. */
+function reviewNames(argument: string): string[] {
+  return [...argument.matchAll(/(?:[^\s"'\\]|\\[^]|"[^"]*"|'[^']*')+/g)].map(
+    ([name]) =>
+      name.replace(
+        /\\([^])|"([^"]*)"|'([^']*)'/g,
+        (_, escaped?: string, double?: string, single?: string) =>
+          escaped ?? double ?? single!,
+      ),
+  );
+}
+
 export class FileReviews {
   private current?: ReviewLifetime;
   private retained = new Set<ReviewLifetime>();
+  private pending?: string;
 
   constructor(private readonly failed: (error: unknown) => void) {}
 
@@ -108,6 +124,36 @@ export class FileReviews {
     return this.retained.size > 0;
   }
 
+  /** the files of the agent's request that hasn't started. */
+  get requested(): string | undefined {
+    return this.pending;
+  }
+
+  /** records the agent's request, or refuses with the reason. */
+  request(argument: string): void {
+    if (this.active || this.carrying)
+      throw new Error(
+        'A /review is already running. Request another once it ends.',
+      );
+
+    if (this.pending)
+      throw new Error(
+        `A /review of ${this.pending} is already waiting to run. That request stands.`,
+      );
+
+    if (!reviewNames(argument).some(Boolean))
+      throw new Error('Name the files to review.');
+
+    this.pending = argument;
+  }
+
+  takeRequest(): string | undefined {
+    const argument = this.pending;
+    this.pending = undefined;
+
+    return argument;
+  }
+
   stop(reason: Error): Promise<void> | undefined {
     if (!this.current?.retained) return this.current?.stop(reason);
   }
@@ -116,13 +162,43 @@ export class FileReviews {
     await joinStops([...this.retained].map((review) => review.stop(reason)));
   }
 
-  run(argument: string, host: Omit<ReviewHost, 'lifetime'>): Promise<boolean> {
+  async run(
+    argument: string,
+    host: Omit<ReviewHost, 'lifetime'>,
+  ): Promise<boolean> {
     const lifetime = new ReviewLifetime();
     this.current ??= lifetime;
+    const reasons: string[] = [];
+    let retained = false;
 
-    return runReviewCommand(argument, { ...host, lifetime }).finally(() => {
+    try {
+      return await runReviewCommand(argument, {
+        ...host,
+        lifetime,
+        notice: (text) => {
+          reasons.push(text);
+          host.notice(text);
+        },
+        retain: (text) => {
+          retained = true;
+          host.retain(text);
+        },
+      });
+    } catch (error) {
+      if (!host.requested) throw error;
+
+      reasons.push(errorMessage(error));
+      this.failed(error);
+
+      return false;
+    } finally {
       if (this.current === lifetime) this.current = undefined;
-    });
+
+      if (host.requested && !retained)
+        host.retain(
+          `Witch did not run /review ${argument}: ${lifetime.signal.aborted ? 'it was stopped' : (reasons.at(-1) ?? 'it did not start')}`,
+        );
+    }
   }
 }
 
@@ -506,16 +582,7 @@ async function runReview(
     return;
   }
 
-  // quotes or a backslash keep a space inside one name
-  const named = [
-    ...argument.matchAll(/(?:[^\s"'\\]|\\[^]|"[^"]*"|'[^']*')+/g),
-  ].map(([name]) =>
-    name.replace(
-      /\\([^])|"([^"]*)"|'([^']*)'/g,
-      (_, escaped?: string, double?: string, single?: string) =>
-        escaped ?? double ?? single!,
-    ),
-  );
+  const named = reviewNames(argument);
 
   if (!named.some(Boolean)) {
     host.notice('Use /review <files>.');
@@ -628,6 +695,8 @@ async function runReview(
   let reviewed: Texts | undefined;
   let next = { number: 1, closing: false };
   let sittingOut: SitOut[] = [];
+  let rounds = 0;
+  let blockers = 0;
   let nonBlocking = 0;
 
   const outcome = (
@@ -635,7 +704,9 @@ async function runReview(
     ok: boolean,
     remaining = known.length,
   ): ReviewOutcome => {
-    host.retain(`Witch ran /review ${argument}: ${stop}`);
+    host.retain(
+      `Witch ran /review ${argument}: ${stop} · ${rounds} rounds · ${blockers} blockers sent for correction · ${nonBlocking} non-blocking findings sent · ${remaining} mechanical failures remain · reports in ${directory}`,
+    );
 
     return { stop, ok, nonBlocking, remaining, directory };
   };
@@ -812,6 +883,8 @@ async function runReview(
     if (!same((await read()).texts, texts))
       return stopped('the targets changed while reviewers read them');
 
+    rounds++;
+
     const round = {
       number,
       scope,
@@ -829,6 +902,7 @@ async function runReview(
     if (findings.length && !(await host.turn(correctionPrompt({ findings }))))
       return stopped(incomplete);
 
+    blockers += findings.filter(({ blocking }) => blocking).length;
     nonBlocking += findings.filter(({ blocking }) => !blocking).length;
     // read before settling, so a correction that removed a target fails the review
     const corrected = await read();

@@ -402,6 +402,9 @@ export class Coordinator {
         userRow: this.output.userRow,
         report: (error) => this.report(error),
         operate: (operation) => this.operate('running', operation),
+        notice: this.notice,
+        reviews: this.fileReviews,
+        review: (argument) => this.review(argument, true),
       },
       this.attachments,
       this.link,
@@ -509,6 +512,7 @@ export class Coordinator {
         'Wait for the file reviewers before changing conversations',
       );
 
+    this.delivery.dropReviewRequest('the conversation changed');
     this.opening = true;
 
     try {
@@ -670,6 +674,7 @@ export class Coordinator {
   async clear(): Promise<void> {
     await this.operate('starting', async () => {
       await this.refuseQueued();
+      this.delivery.dropReviewRequest('the context was cleared');
       const conversation = this.current();
       await this.fileReviews.close(new NativeStop({}));
       await this.familiarLaunches?.close(stopDeadline());
@@ -826,6 +831,7 @@ export class Coordinator {
   }
 
   interrupt(options: AgentStopOptions = {}): Promise<void> {
+    this.delivery.dropReviewRequest('the work was stopped');
     this.delivery.automaticHeld = true;
     this.delivery.relinquish();
 
@@ -1014,11 +1020,12 @@ export class Coordinator {
   }
 
   /** `/review`'s rounds as one operation; true once they settle or stop at a regression and the operation settles cleanly. */
-  async review(argument: string): Promise<boolean> {
+  async review(argument: string, requested = false): Promise<boolean> {
     const conversation = this.current();
 
     return this.fileReviews.run(argument, {
       conversation,
+      requested,
       coordination: this.coordination,
       reviewers: this.reviewers,
       staging: this.staging,

@@ -78,6 +78,7 @@ const refusedWhileAnswering = new Set<CoordinationAction['kind']>([
   'ask',
   'preview',
   'preview-close',
+  'review',
   'claim',
   'release',
   'release-references',
@@ -92,7 +93,7 @@ export function checkAnswering(
 ): void {
   if (answering && refusedWhileAnswering.has(action.kind))
     throw new Error(
-      'Answer the current peer requests without asking or pausing other sessions, changing claims or changing previews.',
+      'Answer the current peer requests without asking or pausing other sessions, changing claims, changing previews or requesting reviews.',
     );
 }
 

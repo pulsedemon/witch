@@ -81,7 +81,7 @@ export async function harness(
 
   if (options.usage) claude.connectUsage = options.usage;
 
-  const { coordinator, coordination } = await f.start(
+  const { coordinator, coordination, binding } = await f.start(
     'A',
     {},
     [claude, codex].map((adapter) => ({ adapter, executable: adapter.id })),
@@ -261,6 +261,7 @@ export async function harness(
     f,
     coordinator,
     coordination,
+    binding,
     claude,
     codex,
     cwd,

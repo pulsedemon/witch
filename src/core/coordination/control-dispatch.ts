@@ -294,7 +294,8 @@ export async function dispatchControl(
       action.kind === 'ownership' ||
       action.kind === 'preview' ||
       action.kind === 'preview-status' ||
-      action.kind === 'preview-close'
+      action.kind === 'preview-close' ||
+      action.kind === 'review'
     )
       throw new Error('This action is answered before dispatch.');
 
