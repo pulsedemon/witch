@@ -7,6 +7,8 @@ import type { CoordinationSnapshot } from '../../src/core/coordination/coordinat
 import { callControl } from '../../src/persistence/control.js';
 import { SidebarView } from '../fixtures/ui.js';
 import { App } from '../../src/ui/App.js';
+import { coordinationText } from '../../src/ui/commands/peers.js';
+import { writeControl } from '../../src/cli/cli-control.js';
 import { TurnGate } from '../fixtures/agent.js';
 import {
   unitCoordinationFixture,
@@ -642,5 +644,101 @@ test("/task take shows the idle owner's claim in this conversation's task view",
     );
   } finally {
     ui.unmount();
+  }
+});
+
+test('/task and /peers show a suggestion beside the active claim, and /task shows the queue position with both', () => {
+  const owner = peer(1);
+  const own = { ...owner.claim!, owner: { ...owner.claim!.owner } };
+
+  const suggestion = {
+    ...own,
+    id: randomUUID(),
+    summary: 'Next issue',
+    references: ['github:example/demo#9'],
+    suggestion: { selection: randomUUID() },
+  };
+
+  const ticket = {
+    id: randomUUID(),
+    owner: own.owner,
+    activation: randomUUID(),
+    turn: randomUUID(),
+  };
+
+  const task = coordinationText(
+    {
+      ...snapshot([]),
+      ownClaim: own,
+      ownSuggestion: suggestion,
+      ownSelection: { ticket, position: 2 },
+    },
+    'task',
+  );
+
+  const rows = task.split('\n');
+  assert.ok(rows.includes('Queued #2 for task selection'));
+  assert.ok(rows.includes('Task 1'));
+  assert.ok(rows.includes('Suggested task'));
+  assert.ok(rows.includes('Next issue'));
+  assert.ok(rows.includes(`Claim: ${own.id}`));
+  assert.ok(rows.includes(`Claim: ${suggestion.id}`));
+  assert.equal(rows.filter((row) => row === 'Suggested task').length, 1);
+
+  const peers = coordinationText(
+    snapshot([{ ...owner, claim: own, suggestion }]),
+    'peers',
+  ).split('\n');
+
+  assert.ok(peers.includes(`Claim: ${own.id}`));
+  assert.ok(peers.includes(`Claim: ${suggestion.id}`));
+  assert.ok(peers.includes('Suggested task'));
+  assert.ok(peers.includes('agent-1 | idle | branch-1'));
+});
+
+test('--peers text lists the suggestion beside its own and a peer active claim', () => {
+  const owner = peer(1);
+
+  const own = {
+    ...owner.claim!,
+    id: randomUUID(),
+    summary: 'Own pull request',
+  };
+
+  const suggested = (summary: string) => ({
+    ...own,
+    id: randomUUID(),
+    summary,
+    suggestion: { selection: randomUUID() },
+  });
+
+  const mine = suggested('Own next issue');
+  const theirs = suggested('Peer next issue');
+
+  const write = vi
+    .spyOn(process.stdout, 'write')
+    .mockImplementation(() => true);
+
+  try {
+    writeControl(
+      {
+        kind: 'peers',
+        snapshot: {
+          ...snapshot([{ ...owner, suggestion: theirs }]),
+          ownClaim: own,
+          ownSuggestion: mine,
+        },
+      },
+      false,
+    );
+
+    assert.deepEqual(String(write.mock.calls[0]![0]).split('\n').slice(0, 4), [
+      `Current task: Own pull request (${own.id})`,
+      `Suggested task: Own next issue (${mine.id})`,
+      'Task 1 | agent-1 | idle | /work/checkout-1 | peer-1',
+      `Suggested task: Peer next issue (${theirs.id})`,
+    ]);
+  } finally {
+    write.mockRestore();
   }
 });

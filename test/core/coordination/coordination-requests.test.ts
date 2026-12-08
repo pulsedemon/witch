@@ -690,3 +690,49 @@ test('claim finalization preserves a newer discovery failure until recovery', as
     await claiming;
   }
 });
+
+for (const supported of [true, false])
+  test(`--ask on a peer's suggestion beside its active claim ${supported ? 'reaches the owner' : 'refuses an owner that cannot answer'}`, async (t) => {
+    const cleanup = orderedCleanup(t.onTestFinished);
+    const publish = CoordinationStore.prototype.publish;
+
+    vi.spyOn(CoordinationStore.prototype, 'publish').mockImplementation(
+      function (this: CoordinationStore, presence) {
+        const published = { ...presence };
+
+        if (!supported && presence.cwd.endsWith('/B'))
+          delete published.peerRequests;
+
+        return publish.call(this, published);
+      },
+    );
+
+    const { start } = await unitCoordinationFixture(cleanup);
+
+    const a = await start(),
+      b = await start('B');
+
+    assert.equal((await b.claim('task:main', 'Main work')).kind, 'claimed');
+    const turn = await selectionTurn(cleanup, b);
+    const { ticket } = await turn.select();
+    const suggestion = await turn.recommend(ticket.id);
+    await turn.finish();
+
+    const result = await callControl(await a.binding(), {
+      kind: 'ask',
+      claim: suggestion.id,
+      message: 'Which files?',
+    });
+
+    if (supported) {
+      assert.equal(result.kind, 'peer-request', JSON.stringify(result));
+
+      if (result.kind === 'peer-request')
+        assert.equal(result.request.claim, suggestion.id);
+    } else {
+      assert.equal(result.kind, 'error', JSON.stringify(result));
+
+      if (result.kind === 'error')
+        assert.match(result.message, /does not support peer requests/);
+    }
+  });

@@ -11,10 +11,8 @@ import { scratch } from '../fixtures/scratch.js';
 import { eventually, exists, within } from '../fixtures/within.js';
 import { Preview } from '../../src/core/preview.js';
 import { ControlHost } from '../../src/persistence/control.js';
-import {
-  ClaimConflict,
-  CoordinationStore,
-} from '../../src/persistence/coordination.js';
+import { CoordinationStore } from '../../src/persistence/coordination.js';
+import { ClaimConflict } from '../../src/persistence/claim-ledger.js';
 import { StateStore } from '../../src/persistence/store.js';
 import { identifyProcess } from '../../src/persistence/process.js';
 import { controlPrefix } from '../../src/cli/cli-control.js';

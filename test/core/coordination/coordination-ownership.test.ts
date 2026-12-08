@@ -906,3 +906,106 @@ for (const damage of ['JSON', 'EACCES'])
           }
         },
       );
+
+/** `a` holds an active claim and a recommendation beside it. */
+async function holdingBoth(cleanup: ReturnType<typeof orderedCleanup>) {
+  const f = await unitCoordinationFixture(cleanup);
+  const a = await f.start();
+  const held = await a.claim('task:main', 'Main work');
+
+  if (held.kind !== 'claimed') assert.fail(JSON.stringify(held));
+
+  const turn = await selectionTurn(cleanup, a);
+  const { ticket } = await turn.select();
+  const suggestion = await turn.recommend(ticket.id);
+  await turn.finish();
+
+  return { f, a, active: held.claim, suggestion };
+}
+
+test("discovery reports the active claim, the suggestion beside it and a peer's suggestion", async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const { f, a, active, suggestion } = await holdingBoth(cleanup);
+  const b = await f.start('B');
+  const own = await a.query();
+  assert.deepEqual(own.ownClaim, active);
+  assert.deepEqual(own.ownSuggestion, suggestion);
+  const peer = (await b.query()).peers[0]!;
+  assert.deepEqual(peer.claim, active);
+  assert.deepEqual(peer.suggestion, suggestion);
+});
+
+test('retiring a project releases only the suggestion left beside an active claim', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const { f, a, active } = await holdingBoth(cleanup);
+
+  await git(
+    '-C',
+    join(f.root, 'A'),
+    'remote',
+    'set-url',
+    'origin',
+    join(f.root, 'other'),
+  );
+
+  a.a.gate = undefined;
+  await a.coordinator.send('Continue');
+  assert.deepEqual(await f.registry.claims(), [active]);
+});
+
+test('a failed release of the suggestion left in an earlier project is retried on the tick', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const ticks = pauseDiscovery(vi.spyOn);
+  const { f, a, active, suggestion } = await holdingBoth(cleanup);
+  const release = CoordinationStore.prototype.releaseSuggestion;
+  let failing = true;
+
+  vi.spyOn(CoordinationStore.prototype, 'releaseSuggestion').mockImplementation(
+    function (this: CoordinationStore, ...args: Parameters<typeof release>) {
+      return failing
+        ? Promise.reject(new Error('Suggestion cleanup unavailable'))
+        : release.apply(this, args);
+    },
+  );
+
+  await git(
+    '-C',
+    join(f.root, 'A'),
+    'remote',
+    'set-url',
+    'origin',
+    join(f.root, 'other'),
+  );
+
+  a.a.gate = undefined;
+  await a.coordinator.send('Continue');
+  assert.deepEqual(await f.registry.claims(), [active, suggestion]);
+  failing = false;
+  ticks[0]!();
+  await a.coordination['maintaining'];
+  assert.deepEqual(await f.registry.claims(), [active]);
+});
+
+test('/task release releases both entries but still refuses while a familiar runs', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const { f, a, active, suggestion } = await holdingBoth(cleanup);
+  const emit = a.a.sessions.at(-1)!.options.onEvent;
+
+  const familiar = (status: 'running' | 'completed') =>
+    emit({
+      type: 'subagent',
+      subagent: { id: 'worker', name: 'Worker', kind: 'review', status },
+    });
+
+  familiar('running');
+
+  await assert.rejects(
+    a.coordinator.releaseTask(),
+    /Stop the running familiars and brews/,
+  );
+
+  assert.deepEqual(await f.registry.claims(), [active, suggestion]);
+  familiar('completed');
+  await a.coordinator.releaseTask();
+  assert.deepEqual(await f.registry.claims(), []);
+});

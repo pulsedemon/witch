@@ -197,3 +197,123 @@ for (const activity of ['familiar', 'brew'] as const)
     assert.equal((await release(['task:main'])).kind, 'references-released');
     assert.equal((await a.query()).ownClaim, undefined);
   });
+
+test('a suggestion promoted beside an opened pull request is work of its own that survives releasing the pull request', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const f = await unitCoordinationFixture(cleanup);
+  const a = await f.start();
+  const binding = await a.binding();
+  const pull = 'https://github.com/acme/queue/pull/5';
+  const issue = 'https://github.com/acme/queue/issues/17';
+
+  const opened = await callControl(binding, {
+    kind: 'claim',
+    openedPr: true,
+    input: { reference: pull, summary: 'Open pull request' },
+  });
+
+  if (opened.kind !== 'claimed') assert.fail(JSON.stringify(opened));
+
+  const choosing = await selectionTurn(cleanup, a);
+  const { ticket } = await choosing.select();
+
+  const suggestion = await callControl(binding, {
+    kind: 'recommend',
+    selection: ticket.id,
+    input: { reference: issue, aliases: ['task:notes'], summary: 'Issue 17' },
+  });
+
+  assert.equal(suggestion.kind, 'claimed');
+  await choosing.finish();
+
+  const promoted = await callControl(binding, {
+    kind: 'claim',
+    input: { reference: issue, summary: 'Pull request and issue 17' },
+  });
+
+  if (promoted.kind !== 'claimed') assert.fail(JSON.stringify(promoted));
+
+  assert.equal(promoted.claim.id, opened.claim.id);
+  const stored = (await f.store.records([binding.conversation])).records[0];
+  const { items } = stored!.taskWork!;
+
+  assert.deepEqual(items['github:acme/queue#5'], {
+    references: [pull],
+    opened: pull,
+  });
+
+  assert.deepEqual(items['github:acme/queue#17']?.references.toSorted(), [
+    issue,
+    'task:notes',
+  ]);
+
+  assert.equal(items['github:acme/queue#17']?.opened, undefined);
+
+  const released = await callControl(binding, {
+    kind: 'release-references',
+    claim: opened.claim.id,
+    references: [pull],
+  });
+
+  assert.equal(released.kind, 'references-released');
+
+  assert.deepEqual((await a.query()).ownClaim?.references, [
+    'github:acme/queue#17',
+    `task:${opened.claim.owner.project}:notes`,
+  ]);
+});
+
+for (const flag of ['--with-claim', '--pr-work'] as const)
+  test(`${flag} may name the suggestion held beside an opened pull request`, async (t) => {
+    const cleanup = orderedCleanup(t.onTestFinished);
+    const f = await unitCoordinationFixture(cleanup);
+    const a = await f.start();
+    const binding = await a.binding();
+    const pull = 'https://github.com/acme/queue/pull/5';
+    const issue = 'https://github.com/acme/queue/issues/17';
+    const next = 'https://github.com/acme/queue/pull/6';
+
+    const opened = await callControl(binding, {
+      kind: 'claim',
+      openedPr: true,
+      input: { reference: pull, summary: 'Open pull request' },
+    });
+
+    if (opened.kind !== 'claimed') assert.fail(JSON.stringify(opened));
+
+    const choosing = await selectionTurn(cleanup, a);
+    const { ticket } = await choosing.select();
+
+    await callControl(binding, {
+      kind: 'recommend',
+      selection: ticket.id,
+      input: { reference: issue, summary: 'Issue 17' },
+    });
+
+    await choosing.finish();
+
+    const claimed = await callControl(
+      binding,
+      flag === '--with-claim'
+        ? {
+            kind: 'claim',
+            withClaim: issue,
+            input: {
+              reference: 'task:side',
+              summary: 'Pull request, issue 17 and side work',
+            },
+          }
+        : {
+            kind: 'claim',
+            openedPr: true,
+            prWork: issue,
+            input: { reference: next, summary: 'Pull requests 5 and 6' },
+          },
+    );
+
+    if (claimed.kind !== 'claimed') assert.fail(JSON.stringify(claimed));
+
+    assert.equal(claimed.claim.id, opened.claim.id);
+    assert.ok(claimed.claim.references.includes('github:acme/queue#17'));
+    assert.equal((await a.query()).ownSuggestion, undefined);
+  });

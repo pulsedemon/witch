@@ -455,6 +455,232 @@ for (const [failure, signal] of [
     assert.deepEqual(failures, []);
   });
 
+const pull = 'https://github.com/acme/queue/pull/5';
+
+const issue = (number: number) =>
+  `https://github.com/acme/queue/issues/${number}`;
+
+type Started = Awaited<
+  ReturnType<Awaited<ReturnType<typeof coordinationFixture>>['start']>
+>;
+
+/** the agent's session reports a running familiar, which blocks releasing its claim. */
+function runningFamiliar(client: Started) {
+  client.a.sessions.at(-1)!.options.onEvent({
+    type: 'subagent',
+    subagent: {
+      id: 'worker',
+      name: 'Worker',
+      kind: 'review',
+      status: 'running',
+    },
+  });
+}
+
+test('a conversation with an active claim and a running familiar waits, recommends and promotes beside it', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const f = await coordinationFixture(cleanup);
+  await f.checkout('D');
+
+  const a = await f.start(),
+    b = await f.start('B'),
+    c = await f.start('D');
+
+  const held = await a.claim(pull, 'Open PR');
+
+  if (held.kind !== 'claimed') assert.fail(JSON.stringify(held));
+
+  const active = held.claim;
+  const mine = await selectionTurn(cleanup, a);
+  const theirs = await selectionTurn(cleanup, b);
+  runningFamiliar(a);
+  const head = await theirs.select();
+
+  const waiting = invoke(
+    cleanup,
+    mine.prefix,
+    f.root,
+    `--select-next ${mine.turn}`,
+  );
+
+  await until(
+    'A queued behind B',
+    async () => (await f.registry.state()).selections.length === 2,
+  );
+
+  await theirs.recommend(head.ticket.id, 18);
+  await theirs.finish();
+  const granted = await within(waiting.result, 5000, 'A reaches position 1');
+  assert.equal(granted.code, 0);
+
+  if (granted.outcome.kind !== 'selection') assert.fail(granted.stdout);
+
+  assert.equal(granted.outcome.selection.position, 1);
+
+  const suggested = await invoke(
+    cleanup,
+    mine.prefix,
+    f.root,
+    `--recommend ${issue(17)} --selection ${granted.outcome.selection.ticket.id} --summary 'Issue 17'`,
+  ).result;
+
+  assert.equal(suggested.outcome.kind, 'claimed');
+  await mine.finish();
+  const again = await selectionTurn(cleanup, b);
+  assert.equal((await again.select()).position, 1);
+
+  const own = async () =>
+    (await f.registry.claims()).filter(
+      ({ owner }) => owner.conversation === active.owner.conversation,
+    );
+
+  const beside = await own();
+  assert.deepEqual(beside[0], active);
+  assert.deepEqual(beside[1]?.references, ['github:acme/queue#17']);
+  assert.ok(beside[1]?.suggestion);
+
+  const conflicts = async () => {
+    for (const reference of [pull, issue(17)])
+      assert.equal((await c.claim(reference, 'taken')).kind, 'conflict');
+  };
+
+  await conflicts();
+
+  const promoted = await invoke(
+    cleanup,
+    mine.prefix,
+    f.root,
+    `--claim ${issue(17)} --summary 'Pull request and issue 17'`,
+  ).result;
+
+  if (promoted.outcome.kind !== 'claimed') assert.fail(promoted.stdout);
+
+  assert.equal(promoted.outcome.claim.id, active.id);
+  const [claim, ...rest] = await own();
+  assert.deepEqual(rest, []);
+  assert.equal(claim!.id, active.id);
+  assert.deepEqual(claim!.owner, active.owner);
+  assert.equal(claim!.createdAt, active.createdAt);
+
+  assert.deepEqual(claim!.references, [
+    ...active.references,
+    'github:acme/queue#17',
+  ]);
+
+  assert.equal(claim!.summary, 'Pull request and issue 17');
+  assert.equal(claim!.suggestion, undefined);
+  await conflicts();
+});
+
+test('replacing and cancelling a suggestion beside an active claim leave the claim alone while a familiar runs', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const f = await coordinationFixture(cleanup);
+  const a = await f.start();
+  const held = await a.claim(pull, 'Open PR');
+
+  if (held.kind !== 'claimed') assert.fail(JSON.stringify(held));
+
+  const active = held.claim;
+  const turn = await selectionTurn(cleanup, a);
+  runningFamiliar(a);
+
+  const run = async (args: string) => {
+    const { outcome, stdout } = await invoke(cleanup, turn.prefix, f.root, args)
+      .result;
+
+    return { outcome, stdout };
+  };
+
+  const select = async () => {
+    const { outcome, stdout } = await run(`--select-next ${turn.turn}`);
+
+    if (outcome.kind !== 'selection') assert.fail(stdout);
+
+    return outcome.selection.ticket.id;
+  };
+
+  const recommend = async (number: number) => {
+    const { outcome, stdout } = await run(
+      `--recommend ${issue(number)} --selection ${await select()} --summary 'Issue ${number}'`,
+    );
+
+    if (outcome.kind !== 'claimed') assert.fail(stdout);
+
+    return outcome.claim;
+  };
+
+  const held17 = await recommend(17);
+  const second = await recommend(18);
+  assert.notEqual(second.id, held17.id);
+  assert.deepEqual(await f.registry.claims(), [active, second]);
+
+  const replaced = await run(
+    `--claim task:side --with-claim ${pull} --summary 'Pull request and side work'`,
+  );
+
+  if (replaced.outcome.kind !== 'claimed') assert.fail(replaced.stdout);
+
+  assert.equal(replaced.outcome.claim.id, active.id);
+  const [side, ...rest] = await f.registry.claims();
+  assert.deepEqual(rest, []);
+  assert.equal(side!.id, active.id);
+  assert.equal(side!.references.length, 2);
+  assert.deepEqual((await f.registry.state()).selections, []);
+  const third = await recommend(19);
+  const released = await run(`--release ${third.id}`);
+  assert.equal(released.outcome.kind, 'released');
+  assert.deepEqual(await f.registry.claims(), [side]);
+});
+
+test('selection beside an active claim refuses while a live peer cannot hold a suggestion beside it', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const f = await coordinationFixture(cleanup);
+  const publish = CoordinationStore.prototype.publish;
+
+  vi.spyOn(CoordinationStore.prototype, 'publish').mockImplementation(function (
+    this: CoordinationStore,
+    presence,
+  ) {
+    const published = { ...presence };
+
+    if (presence.cwd === join(f.root, 'B')) delete published.claimSelection;
+
+    return publish.call(this, published);
+  });
+
+  const a = await f.start();
+  const b = await f.start('B');
+  const held = await a.claim(pull, 'Open PR');
+
+  if (held.kind !== 'claimed') assert.fail(JSON.stringify(held));
+
+  const turn = await selectionTurn(cleanup, a);
+
+  const select = () =>
+    callControl(turn.binding, { kind: 'select-next', turn: turn.turn });
+
+  const refused = await select();
+
+  if (refused.kind !== 'error') assert.fail(JSON.stringify(refused));
+
+  assert.match(refused.message, /Restart or close these Witch sessions/);
+
+  assert.match(
+    refused.message,
+    new RegExp(b.coordinator.snapshot.conversation!.id),
+  );
+
+  assert.deepEqual((await f.registry.state()).selections, []);
+
+  const released = await callControl(turn.binding, {
+    kind: 'release',
+    claim: held.claim.id,
+  });
+
+  assert.equal(released.kind, 'released');
+  assert.equal((await select()).kind, 'selection');
+});
+
 test('selection commands validate bindings and action-specific arguments before startup', () => {
   const turn = randomUUID(),
     ticket = randomUUID();

@@ -17,11 +17,11 @@ import type {
   TransferField,
 } from '../../src/core/coordination/coordination-state.js';
 import {
-  ClaimConflict,
   CoordinationStore,
   DeadlineExpired,
   LedgerWritten,
 } from '../../src/persistence/coordination.js';
+import { ClaimConflict } from '../../src/persistence/claim-ledger.js';
 import type { QueuedWrite } from '../../src/persistence/coordination.js';
 import { StateStore } from '../../src/persistence/store.js';
 import { entry, pauseStatuses } from '../../src/core/coordination/pauses.js';
