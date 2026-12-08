@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { watch as watchFiles } from 'node:fs';
-import { mkdir, rename, writeFile } from 'node:fs/promises';
+import type { FSWatcher } from 'node:fs';
+import { mkdir, realpath, rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
@@ -52,6 +53,32 @@ async function workTree(): Promise<string> {
   return work;
 }
 
+/** the watch's own event listeners. tests call them instead of waiting on macOS, which can hold an event past the test timeout under load. */
+const listeners = (watch: RepositoryWatch) =>
+  watch['watchers']!.flatMap(
+    (watcher) =>
+      watcher.listeners('change') as ((event: string, name: string) => void)[],
+  );
+
+const notify = (watch: RepositoryWatch) => {
+  for (const listener of listeners(watch)) listener('change', 'changed');
+};
+
+/** the directories each watch opened recursively, recorded from construction on. */
+function recursiveRoots() {
+  const open = vi.spyOn(
+    RepositoryWatch.prototype as unknown as {
+      open(directory: string, recursive: boolean): FSWatcher;
+    },
+    'open',
+  );
+
+  return () =>
+    open.mock.calls
+      .filter(([, recursive]) => recursive)
+      .map(([directory]) => directory);
+}
+
 /** waits for a canary event, but not past 2 s, since macOS may drop a watch's events while another opens; `node:timers/promises` isn't faked, so the bound holds under a fake clock. */
 const bounded = (arrived: Promise<void>) =>
   Promise.race([arrived, delay(2000, undefined, { ref: false })]);
@@ -93,12 +120,13 @@ async function readsOverTicks(
   watch: RepositoryWatch,
   status: { started: number },
   interval: number,
+  signal: AbortSignal,
 ) {
   const before = status.started;
 
   for (let tick = 0; tick < 10; tick++) {
     await vi.advanceTimersByTimeAsync(interval);
-    await until('the read to finish', () => !watch['refreshing']);
+    await eventually(signal, 'the read to finish', () => !watch['refreshing']);
   }
 
   return status.started - before;
@@ -117,11 +145,17 @@ watching(
     const { run, status } = counting();
     const watch = new RepositoryWatch(work, run, undefined, { interval: 50 });
     t.onTestFinished(() => watch.close());
-    await widened(status);
+    await widened(status, t.signal);
     // a late setup event the flush missed is one change to read
-    assert.ok((await readsOverTicks(watch, status, 50)) <= 1);
+    assert.ok((await readsOverTicks(watch, status, 50, t.signal)) <= 1);
     await writeFile(join(work, 'new.txt'), 'n\n');
-    await until('untracked file', () => watch.snapshot?.untracked === 1);
+    notify(watch);
+
+    await eventually(
+      t.signal,
+      'untracked file',
+      () => watch.snapshot?.untracked === 1,
+    );
   },
 );
 
@@ -189,11 +223,23 @@ watching('a change during a read is read after it', async (t) => {
   t.onTestFinished(() => watch.close());
   await reading.promise;
   await writeFile(join(work, 'during.txt'), 'd\n');
-  await until('the change event', () => watch['stale']);
+  notify(watch);
+  assert.ok(watch['stale']);
   release.resolve();
-  await until('change read after the held read', () => status.finished >= 2);
+
+  await eventually(
+    t.signal,
+    'change read after the held read',
+    () => status.finished >= 2,
+  );
+
   assert.equal(watch.snapshot?.untracked, 0);
-  await until('change during the read', () => watch.snapshot?.untracked === 1);
+
+  await eventually(
+    t.signal,
+    'change during the read',
+    () => watch.snapshot?.untracked === 1,
+  );
 });
 
 watching(
@@ -259,11 +305,16 @@ watching("a linked worktree's staged change is read", async (t) => {
   const work = await workTree();
   const linked = join(dirname(work), 'linked');
   await git(work, 'worktree', 'add', '--quiet', linked);
+  const roots = recursiveRoots();
   const { run, status } = counting();
   const watch = new RepositoryWatch(linked, run, undefined, { interval: 50 });
   t.onTestFinished(() => watch.close());
   await widened(status, t.signal);
+  // the index lives in the main repository's Git dir, outside the worktree
+  assert.ok(roots().includes(await realpath(linked)));
+  assert.ok(roots().includes(await realpath(join(work, '.git'))));
   await writeFile(join(linked, 'tracked.txt'), 'changed\n');
+  notify(watch);
 
   await eventually(
     t.signal,
@@ -271,8 +322,8 @@ watching("a linked worktree's staged change is read", async (t) => {
     () => watch.snapshot?.modified === 1,
   );
 
-  // the index lives in the main repository's Git dir, outside the worktree
   await git(linked, 'add', 'tracked.txt');
+  notify(watch);
   await eventually(t.signal, 'staged file', () => watch.snapshot?.staged === 1);
 });
 
@@ -287,12 +338,18 @@ watching('a plain directory that becomes a repository gains Git', async (t) => {
   });
 
   t.onTestFinished(() => watch.close());
-  await until('first read', () => status.started >= 1);
-  await until('the read ends', () => !watch['refreshing']);
+  await eventually(t.signal, 'first read', () => status.started >= 1);
+  await eventually(t.signal, 'the read ends', () => !watch['refreshing']);
   assert.equal(watch.snapshot, undefined);
   // a top-level event must arrive with a usable repository; later writes inside .git need the minute retry
   await rename(join(initialized, '.git'), join(directory, '.git'));
-  await until('Git after init', () => watch.snapshot?.branch === 'main');
+  notify(watch);
+
+  await eventually(
+    t.signal,
+    'Git after init',
+    () => watch.snapshot?.branch === 'main',
+  );
 });
 
 watching(
@@ -413,6 +470,7 @@ watching(
     await writeFile(join(work, 'src', 'keep.txt'), 'k\n');
     await git(work, 'add', '.');
     await git(work, 'commit', '--quiet', '-m', 'src');
+    const roots = recursiveRoots();
     const { run, status } = counting();
 
     const watch = new RepositoryWatch(join(work, 'src'), run, undefined, {
@@ -421,7 +479,9 @@ watching(
 
     t.onTestFinished(() => watch.close());
     await widened(status, t.signal);
+    assert.deepEqual(roots(), [await realpath(work)]);
     await writeFile(join(work, 'other.txt'), 'o\n');
+    notify(watch);
 
     await eventually(
       t.signal,
@@ -486,7 +546,7 @@ watching(
     await until('first read outside a repository', () => reads.started >= 1);
     await until('the first read to finish', () => !outside['refreshing']);
     // a late setup event the flush missed is one change to read
-    assert.ok((await readsOverTicks(outside, reads, 50)) <= 1);
+    assert.ok((await readsOverTicks(outside, reads, 50, t.signal)) <= 1);
   },
 );
 
@@ -503,25 +563,18 @@ watching('a closed watch reads nothing more', async (t) => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
     if (pending) {
-      await writeFile(join(work, 'pending.txt'), 'p\n');
-
-      await eventually(
-        t.signal,
-        'a scheduled read',
-        () => watch['scheduled'] !== undefined,
-      );
+      // a read in progress would mark the change stale instead of scheduling one
+      await eventually(t.signal, 'no read running', () => !watch['refreshing']);
+      notify(watch);
+      assert.notEqual(watch['scheduled'], undefined);
     }
 
-    const listeners = watch['watchers']!.flatMap((watcher) =>
-      watcher.listeners('change'),
-    );
-
+    const late = listeners(watch);
     const reads = status.runs;
     watch.close();
 
     // an event macOS delivers after the close
-    for (const listener of listeners)
-      (listener as (event: string, name: string) => void)('change', 'late.txt');
+    for (const listener of late) listener('change', 'late.txt');
 
     await vi.advanceTimersByTimeAsync(1000);
     vi.useRealTimers();
@@ -620,6 +673,7 @@ watching(
     );
 
     await git(work, 'commit', '--allow-empty', '--quiet', '-m', 'resolution');
+    notify(watch);
     const b = (await git(work, 'rev-parse', 'HEAD')).stdout.trim();
 
     await eventually(
@@ -629,6 +683,7 @@ watching(
     );
 
     await git(work, 'push', '--quiet');
+    notify(watch);
 
     await eventually(
       t.signal,
