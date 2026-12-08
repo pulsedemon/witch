@@ -11,6 +11,7 @@ import { LockedElsewhere, StateStore } from '../../src/persistence/store.js';
 import { record } from '../fixtures/store.js';
 import { scratch } from '../fixtures/scratch.js';
 import { within } from '../fixtures/within.js';
+import { preloaded } from '../fixtures/perl.js';
 import { orderedCleanup } from '../fixtures/cleanup.js';
 import type { RegisterCleanup } from '../fixtures/cleanup.js';
 
@@ -171,29 +172,6 @@ test('batch observation preserves path identity and filesystem failures', async 
     await chmod(free, 0o600);
   }
 });
-
-/** runs `run` with the lock query's perl loading `module` from `directory` first. */
-async function preloaded(
-  directory: string,
-  module: string,
-  run: () => Promise<void>,
-): Promise<void> {
-  const previous = {
-    PERL5LIB: process.env.PERL5LIB,
-    PERL5OPT: process.env.PERL5OPT,
-  };
-
-  try {
-    process.env.PERL5LIB = directory;
-    process.env.PERL5OPT = `-M${module}`;
-    await run();
-  } finally {
-    for (const [key, value] of Object.entries(previous)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-  }
-}
 
 test('query failure never reports an unlocked file', async () => {
   const root = await scratch('witch-lock-query-failure-');

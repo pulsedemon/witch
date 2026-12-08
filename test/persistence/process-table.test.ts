@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { test } from 'vitest';
 import { promisify } from 'node:util';
 import {
@@ -13,7 +14,12 @@ import {
   processTable,
 } from '../../src/persistence/process.js';
 import type { ProcessRow } from '../../src/persistence/process.js';
-import { holdPs, pauseProbe } from '../fixtures/processes.js';
+import { preloaded } from '../fixtures/perl.js';
+import {
+  holdPs,
+  pauseProbe,
+  unparseableTableRow,
+} from '../fixtures/processes.js';
 import { scratch } from '../fixtures/scratch.js';
 import { within } from '../fixtures/within.js';
 
@@ -179,6 +185,49 @@ test.runIf(darwin && process.getuid!() !== 0)(
   'the commands read names a process whose arguments the kernel refuses in parentheses',
   async () => {
     assert.deepEqual(await processCommands([1]), ['1 (launchd)']);
+  },
+);
+
+test.runIf(darwin)(
+  'the kernel arguments reads skip a process tearing down, which returns EIO',
+  async (t) => {
+    const tearing = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+    const other = spawn('/bin/sleep', ['31'], { stdio: 'ignore' });
+
+    t.onTestFinished(() => {
+      tearing.kill('SIGKILL');
+      other.kill('SIGKILL');
+    });
+
+    await Promise.all([once(tearing, 'spawn'), once(other, 'spawn')]);
+    const pids = [tearing.pid!, other.pid!];
+    const directory = await scratch('witch-process-eio-');
+
+    await writeFile(
+      join(directory, 'TearingDown.pm'),
+      `package TearingDown;
+BEGIN {
+  *CORE::GLOBAL::syscall = sub {
+    # the KERN_PROCARGS2 read of the chosen pid fails; every other sysctl runs
+    my @mib = unpack('i*', $_[1]);
+    if ($_[2] == 3 && $mib[1] == 49 && $mib[2] == $ENV{WITCH_TEARING_PID}) { $! = 5; return -1 }
+    return CORE::syscall($_[0], $_[1], $_[2], $_[3], $_[4], $_[5], $_[6]);
+  };
+}
+1;
+`,
+    );
+
+    const [commands, args] = await preloaded(
+      directory,
+      'TearingDown',
+      () => Promise.all([processCommands(pids), processArguments(pids)]),
+      { WITCH_TEARING_PID: String(pids[0]) },
+    );
+
+    assert.equal(commands[0], `${pids[0]} (sleep)`);
+    assert.match(commands[1]!, new RegExp(`^${pids[1]} /bin/sleep 31`));
+    assert.deepEqual(args, new Map([[pids[1], ['/bin/sleep', '31']]]));
   },
 );
 
@@ -517,5 +566,20 @@ test.runIf(process.platform === 'linux')(
     );
 
     assert.equal(row?.name, '');
+  },
+);
+
+test.runIf(process.platform === 'linux')(
+  'the table refuses a ps row it cannot parse',
+  async () => {
+    const injected = unparseableTableRow();
+
+    try {
+      await assert.rejects(processTable(), {
+        message: 'Incomplete process observation.',
+      });
+    } finally {
+      injected.release();
+    }
   },
 );
