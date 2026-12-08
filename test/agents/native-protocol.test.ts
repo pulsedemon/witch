@@ -26,7 +26,7 @@ import type {
   UserRequest,
   UserResponse,
 } from '../../src/agents/types.js';
-import { until, within } from '../fixtures/within.js';
+import { appears, until, within } from '../fixtures/within.js';
 import { untimed } from '../fixtures/limits.js';
 import {
   peerAnswerOutputSchema,
@@ -543,6 +543,34 @@ test('a compaction window change unsubscribes and resumes through the generated 
       'thread/unsubscribe',
       'thread/resume',
     ]);
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});
+
+test('a choice during a Codex turn reads the feature and updates the turn through the generated native contract', async () => {
+  const contract = new CodexSchema(schema);
+  const sent: string[] = [];
+
+  const f = await fixture(undefined, {
+    mode: 'brews',
+    onClient(message) {
+      if (!message.method) return;
+
+      contract.client(message);
+      requests.push(message);
+      sent.push(message.method);
+    },
+  });
+
+  try {
+    await writeFile(join(f.cwd, 'step-switching'), 'yes');
+    void f.session.send('turn');
+    await appears(join(f.cwd, 'turn-1.json'));
+    await f.session.prepareModelChange!();
+    sent.length = 0;
+    await f.session.selectModel('model-b', 'high');
+    assert.deepEqual(sent, ['turn/settings/update', 'thread/settings/update']);
   } finally {
     await close(f.session, f.cwd);
   }

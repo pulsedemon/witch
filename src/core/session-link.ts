@@ -225,6 +225,40 @@ export class SessionLink {
     );
   }
 
+  /** guards `takesModel`'s read, so a second choice can't start beside it. */
+  preparingModel?: Promise<boolean>;
+
+  /** whether the running session takes the choice during its turn; a promise while the session reads what that needs. */
+  takesModel(selection: ModelSelection): boolean | Promise<boolean> {
+    const session = this.session;
+    const state = this.host.snapshot();
+
+    if (
+      !session ||
+      selection.agent !== state.conversation?.agent ||
+      state.phase !== 'running'
+    )
+      return false;
+
+    const takes = () =>
+      session === this.session &&
+      this.host.snapshot().phase === 'running' &&
+      session.takesModel &&
+      session.canSelectModel(selection.id, selection.contextWindow);
+
+    const reading = session.prepareModelChange?.();
+
+    if (!reading) return takes();
+
+    const deciding = reading.then(takes).finally(() => {
+      this.preparingModel = undefined;
+    });
+
+    this.preparingModel = deciding;
+
+    return deciding;
+  }
+
   modelReady(selection: ModelSelection): boolean {
     const state = this.host.snapshot();
     const session = this.session;

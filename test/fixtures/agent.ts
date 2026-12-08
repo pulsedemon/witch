@@ -128,6 +128,10 @@ export class FixtureAgent implements AgentAdapter {
   /** the turn in flight has replied and a familiar holds it open, as Claude's does. */
   replied = false;
   takesModel = false;
+  /** models a turn can't take, as Codex can't reload its compaction window mid-turn. */
+  readonly reloads = new Set<string>();
+  /** the session's read before a choice during a turn is decided, as Codex reads its step switching feature. */
+  prepareModelChange?: () => Promise<void>;
   /** what each session's `skills()` returns. */
   skills: Skill[] = [];
   failSkills = false;
@@ -268,6 +272,8 @@ export class FixtureAgent implements AgentAdapter {
     const takesModel = () =>
       !closed && !!turn && !shell && (this.takesModel || replied());
 
+    const prepare = () => this.prepareModelChange;
+
     const session: AgentSession = {
       get info() {
         return info;
@@ -284,9 +290,14 @@ export class FixtureAgent implements AgentAdapter {
       get takesModel() {
         return takesModel();
       },
+      get prepareModelChange() {
+        return prepare();
+      },
       backgroundActive: false,
-      canSelectModel: () =>
-        !closed && !shell && (!turn || this.takesModel || replied()),
+      canSelectModel: (model) =>
+        !closed &&
+        !shell &&
+        (!turn || ((this.takesModel || replied()) && !this.reloads.has(model))),
       contextUsage: async () => usage.context,
       compact: async () => {
         if (closed) throw new Error('Session closed');

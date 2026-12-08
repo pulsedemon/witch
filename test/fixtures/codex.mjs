@@ -7,6 +7,7 @@ import {
   firstTurnReroute,
   reviewAnswer,
   turns,
+  modelSettings,
 } from './codex-turns.mjs';
 import { peerAnswer } from './peer-answer.mjs';
 import { clearInterval, setInterval, setTimeout } from 'node:timers';
@@ -842,6 +843,8 @@ for await (const line of lines) {
             : { model: run.model, effort },
       });
   }
+
+  if (modelSettings(request, { reply, reject, file })) continue;
 
   if (request.method === 'thread/read') {
     if (mode === 'identity') {

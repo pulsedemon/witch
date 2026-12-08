@@ -9,6 +9,7 @@ import {
 import type { CommandPrefixes, ToolTitle } from '../tool-title.js';
 import type { AgentEvent, FileDiff, TurnResult } from '../types.js';
 import { checkReviewTurn } from './review-turn.js';
+import type { Notification } from './commands.js';
 
 export function turnErrorCodes(
   info: unknown,
@@ -72,6 +73,49 @@ export const fileChangeIdentity = z.object({
   turnId: z.string(),
   itemId: z.string(),
 });
+
+/** diffs of the file changes Codex started in an open turn, which its approval requests show; a completed turn drops its own. */
+export class FileChangeProposals extends Map<
+  string,
+  { threadId: string; turnId: string; diff: FileDiff[] }
+> {
+  /** the diff a file-change notification carries. */
+  observe(message: Notification): FileDiff[] | undefined {
+    const { params: data, item } = message;
+
+    if (message.method === 'turn/completed') {
+      const completed = turnId.safeParse(data).data?.turn.id;
+
+      if (completed === undefined) return;
+
+      for (const [key, proposal] of this)
+        if (
+          proposal.threadId === data.threadId &&
+          proposal.turnId === completed
+        )
+          this.delete(key);
+
+      return;
+    }
+
+    if (item?.type !== 'fileChange') return;
+
+    const changes = fileChanges.safeParse(item.changes);
+    const diff = changes.success ? fileDiffs(changes.data) : undefined;
+    const identity = fileChangeIdentity.safeParse({ ...data, itemId: item.id });
+
+    if (identity.success) {
+      const { threadId, turnId, itemId } = identity.data;
+      const key = fileChangeKey(threadId, turnId, itemId);
+
+      if (message.method === 'item/started' && diff)
+        this.set(key, { threadId, turnId, diff });
+      else this.delete(key);
+    }
+
+    return diff;
+  }
+}
 
 const mcpCall = z.object({
   server: z.string(),

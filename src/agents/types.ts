@@ -523,6 +523,9 @@ export interface AgentSession {
    */
   onBackgroundSettled?(listener: () => undefined): () => void;
 
+  /** reads what `takesModel` needs to answer for a choice made during a turn; it never rejects. */
+  prepareModelChange?(): Promise<void>;
+
   /** whether the selection can apply without interrupting native execution or discarding background work. */
   canSelectModel(model: string, contextWindow?: ContextWindowChoice): boolean;
 

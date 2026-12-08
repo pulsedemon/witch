@@ -1,5 +1,5 @@
 import process from 'node:process';
-import { existsSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 
 /** a schema-valid reroute of the main thread's first turn. */
@@ -1142,4 +1142,54 @@ export function scriptedQuestion(familiar, turn, notify, file) {
       },
     });
   }
+}
+
+/**
+ * answers the feature list and turn settings updates, recording each request. `step-switching` turns the native feature on,
+ * `feature-pages` lists it on a second page and `feature-fail` refuses the read; `turn-settings-refused` refuses as a
+ * model-safety check does and `turn-settings-ended` answers as for an ended turn.
+ */
+export function modelSettings(request, { reply, reject, file }) {
+  if (request.method === 'experimentalFeature/list') {
+    appendFileSync(file('features.jsonl'), `${JSON.stringify(request)}\n`);
+
+    if (existsSync(file('feature-fail'))) {
+      reject(-32600, 'feature list failed');
+
+      return true;
+    }
+
+    const later = existsSync(file('feature-pages')) && !request.params.cursor;
+
+    reply({
+      data: later
+        ? [{ name: 'other_feature', enabled: true }]
+        : [
+            {
+              name: 'step_model_switching',
+              stage: 'underDevelopment',
+              enabled: existsSync(file('step-switching')),
+              defaultEnabled: false,
+            },
+          ],
+      nextCursor: later ? 'page-2' : null,
+    });
+
+    return true;
+  }
+
+  if (request.method !== 'turn/settings/update') return false;
+
+  appendFileSync(file('turn-settings.jsonl'), `${JSON.stringify(request)}\n`);
+
+  if (existsSync(file('turn-settings-refused')))
+    reject(-32600, 'the destination changes the admitted safety settings');
+  else
+    reply({
+      status: existsSync(file('turn-settings-ended'))
+        ? 'targetUnavailable'
+        : 'applied',
+    });
+
+  return true;
 }
