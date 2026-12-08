@@ -610,21 +610,24 @@ test('declining the native approval prevents the requested write', async () => {
 });
 
 for (const when of ['after', 'during'] as const)
-  test(`an async question answered ${when} the native turn reaches Codex before the familiar completes`, async () => {
+  test(`an async question answered ${when} the native turn reaches Codex before the familiar completes`, async ({
+    signal,
+  }) => {
     const f = await fixture({
       mode: `question-${when}`,
       waitForResponse: true,
     });
 
     try {
-      await until('question forwarded', () =>
+      await eventually(signal, 'question forwarded', () =>
         f.requests.some(
           (request) => request.action.kind === 'familiar-request',
         ),
       );
 
       if (when === 'after')
-        await until(
+        await eventually(
+          signal,
           'first turn report saved',
           async () => (await readFile(f.report, 'utf8')) === 'Which target?',
         );
@@ -637,7 +640,7 @@ for (const when of ['after', 'during'] as const)
       );
 
       f.answer({ decision: 'accept', answers: { '0': ['preview'] } });
-      assert.equal(await within(f.closed, 8000, 'answered task'), 0);
+      assert.equal(await f.closed, 0);
 
       const delivered = JSON.parse(
         await readFile(join(f.root, 'question-answer.json'), 'utf8'),

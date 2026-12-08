@@ -428,7 +428,9 @@ test('a Claude familiar whose prompt write never finishes fails at the startup d
   }
 });
 
-test('a Claude familiar whose prompt was sent keeps running past the startup deadline', async () => {
+test('a Claude familiar whose prompt was sent keeps running past the startup deadline', async ({
+  signal,
+}) => {
   const f = await claudeFamiliar(
     'claude-effort-gated',
     undefined,
@@ -442,7 +444,7 @@ test('a Claude familiar whose prompt was sent keeps running past the startup dea
   try {
     await writeFile(join(f.root, 'report'), '');
 
-    await until('a running update after the prompt was sent', () =>
+    await eventually(signal, 'a running update after the prompt was sent', () =>
       f
         .updates()
         .some(
@@ -452,15 +454,13 @@ test('a Claude familiar whose prompt was sent keeps running past the startup dea
     );
 
     await writeFile(join(f.root, 'go'), '');
-    await appears(join(f.root, 'fired'), 'the send deadline');
-    await writeFile(join(f.root, 'release'), 'yes');
 
-    assert.equal(
-      await within(f.closed, 10_000, 'the released child'),
-      0,
-      f.output().stderr,
+    await eventually(signal, 'the send deadline', () =>
+      exists(join(f.root, 'fired')),
     );
 
+    await writeFile(join(f.root, 'release'), 'yes');
+    assert.equal(await f.closed, 0, f.output().stderr);
     assert.equal(f.updates().at(-1)!.progress.status, 'completed');
   } finally {
     await f.close();

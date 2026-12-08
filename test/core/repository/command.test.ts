@@ -3,7 +3,11 @@ import { readFileSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
-import { NativeStop, NativeStopTimeout } from '../../../src/agents/shutdown.js';
+import {
+  NativeStop,
+  NativeStopTimeout,
+  signalGroup,
+} from '../../../src/agents/shutdown.js';
 import { runCommand } from '../../../src/core/repository/command.js';
 import { processTable, ps } from '../../../src/persistence/process.js';
 import type { ProcessRow } from '../../../src/persistence/process.js';
@@ -341,7 +345,7 @@ test("an abort after the command's exit still kills what stayed in its group", a
     assert.equal(await running(member), true);
     command.abort();
 
-    await assert.rejects(within(command.run, 15_000, 'the stopped command'), {
+    await assert.rejects(command.run, {
       name: 'AbortError',
     });
 
@@ -394,7 +398,7 @@ test('a stopped command returns while its killed member is unreaped', async () =
     assert.equal(await running(member), true);
     command.abort();
 
-    await assert.rejects(within(command.run, 15_000, 'the stopped command'), {
+    await assert.rejects(command.run, {
       name: 'AbortError',
     });
 
@@ -495,13 +499,14 @@ function failListing(during: () => Promise<void> = async () => {}) {
 test('a stopped command whose group listing fails returns once its killed member is reaped', async () => {
   const command = await left(unreaped());
 
-  // the member's parent exits during the listing, so the kernel reaps the member before the listing fails
+  // the member's parent exits during the listing, so the kernel reaps the member before the listing fails. the group
+  // answers for a moment after its member leaves `ps`, so this waits on the signal the stop reads
   const listings = failListing(async () => {
     process.kill(command.pid('outside')!, 'SIGKILL');
 
     await until(
       'the member to be reaped',
-      async () => !(await actual.ps('pid=', [command.pid('member')!])).length,
+      () => !signalGroup(command.pid('leader')!, 0),
     );
   });
 

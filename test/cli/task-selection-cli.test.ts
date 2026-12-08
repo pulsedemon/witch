@@ -27,7 +27,7 @@ function invoke(
   prefix: string,
   cwd: string,
   args: string,
-  timeout = 45_000,
+  timeout?: number,
   preload?: string,
 ) {
   const env = { ...process.env };
@@ -74,10 +74,21 @@ function invoke(
         };
       },
     )
-    .then((result) => ({
-      ...result,
-      outcome: JSON.parse(result.stdout) as ControlOutcome,
-    }));
+    .then((result) => {
+      try {
+        return {
+          ...result,
+          outcome: JSON.parse(result.stdout) as ControlOutcome,
+        };
+      } catch {
+        throw new Error(
+          `unparsable control output (exit ${result.code}): ${JSON.stringify(result)}`,
+        );
+      }
+    });
+
+  // a test that fails before awaiting the result would otherwise report its parse failure against a later test
+  result.catch(() => {});
 
   return { result, child };
 }
@@ -400,7 +411,14 @@ for (const [failure, signal] of [
       `--select-next ${second.turn}`,
     );
 
-    await within(entered.promise, 5000, 'status request');
+    const early = await Promise.race([entered.promise, waiting.result]);
+
+    assert.equal(
+      early,
+      undefined,
+      `helper ended before its status request: ${JSON.stringify(early)}`,
+    );
+
     const queued = (await f.registry.state()).selections[1]!;
     const inbox = join(binding.directory, 'inbox');
     let request = '';
@@ -419,7 +437,8 @@ for (const [failure, signal] of [
     waiting.child.kill(signal);
 
     // the helper renotifies a waiting request every 100 ms, so two touches after the signal mean its loop has handled it
-    await until(
+    await eventually(
+      t.signal,
       'the helper to wait on, and turn after, the signal',
       async () => {
         const latest = (await stat(request)).mtimeMs;
@@ -434,7 +453,7 @@ for (const [failure, signal] of [
     );
 
     release.resolve();
-    const result = await within(waiting.result, 5000, 'helper cancellation');
+    const result = await waiting.result;
     assert.equal(result.code, 130);
     assert.equal(result.outcome.kind, 'selection-cancelled');
 
