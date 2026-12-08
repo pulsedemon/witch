@@ -801,3 +801,45 @@ test('preview CLI reads a quoted file locally and sends validated frame data thr
     await host.close();
   }
 });
+
+test('--review sends its file argument through the bound mailbox and prints the admission', async () => {
+  const directory = await scratch('witch-review-cli-');
+
+  const binding = {
+    directory: join(directory, 'control'),
+    conversation: 'review',
+    activation: randomUUID(),
+  };
+
+  const seen: unknown[] = [];
+
+  const host = await ControlHost.open(
+    binding.directory,
+    async (request) => {
+      seen.push(request.action);
+
+      return { kind: 'review', admitted: true };
+    },
+    (error) => {
+      throw error;
+    },
+  );
+
+  const prefix = controlPrefix(binding, await compiledCli());
+
+  try {
+    const json = await run(`${prefix} --review ${quote('a b.md c.md')} --json`);
+    assert.equal(json.code, 0, json.stderr);
+    assert.equal(JSON.parse(json.stdout).admitted, true);
+    const text = await run(`${prefix} --review c.md`);
+    assert.equal(text.code, 0, text.stderr);
+    assert.match(text.stdout, /Review admitted/);
+
+    assert.deepEqual(seen, [
+      { kind: 'review', files: 'a b.md c.md' },
+      { kind: 'review', files: 'c.md' },
+    ]);
+  } finally {
+    await host.close();
+  }
+});
