@@ -364,6 +364,19 @@ test.runIf(process.platform === 'linux')(
   },
 );
 
+test.runIf(process.platform === 'linux')(
+  'scratch cleanup waits for a boot when the process listing fails',
+  async () => {
+    const injected = unparseableTableRow();
+
+    try {
+      assert.equal(await scratchRequiresBoot(), true);
+    } finally {
+      injected.release();
+    }
+  },
+);
+
 test.runIf(process.platform === 'darwin')(
   'scratch inspection classifies a held file and reads the boot requirement while every ps is stopped',
   async () => {
