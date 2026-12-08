@@ -317,3 +317,33 @@ for (const flag of ['--with-claim', '--pr-work'] as const)
     assert.ok(claimed.claim.references.includes('github:acme/queue#17'));
     assert.equal((await a.query()).ownSuggestion, undefined);
   });
+
+test('--pr-work accepts the task reference a claim prints', async (t) => {
+  const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
+  const a = await f.start();
+  const binding = await a.binding();
+
+  const task = await callControl(binding, {
+    kind: 'claim',
+    input: { reference: 'task:alert', summary: 'Alert fix' },
+  });
+
+  if (task.kind !== 'claimed') assert.fail(JSON.stringify(task));
+
+  const opened = await callControl(binding, {
+    kind: 'claim',
+    openedPr: true,
+    prWork: task.claim.references[0],
+    input: {
+      reference: 'https://github.com/acme/queue/pull/8',
+      summary: 'Alert fix pull request',
+    },
+  });
+
+  if (opened.kind !== 'claimed') assert.fail(JSON.stringify(opened));
+
+  assert.deepEqual(opened.claim.references, [
+    `task:${task.claim.owner.project}:alert`,
+    'github:acme/queue#8',
+  ]);
+});

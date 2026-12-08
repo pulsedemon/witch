@@ -388,8 +388,14 @@ export function claimReference(
 
   if (value.startsWith('task:')) {
     const name = value.slice(5).trim().replace(/\s+/g, ' ').toLowerCase();
+    // accepts the stored form `--claim` and `--peers` print back without qualifying it twice
+    const qualified = `${project.toLowerCase()}:`;
 
-    if (name) return `task:${project}:${name}`;
+    const own = name.startsWith(qualified)
+      ? name.slice(qualified.length)
+      : name;
+
+    if (own) return `task:${project}:${own}`;
   } else {
     try {
       const url = new URL(value);
