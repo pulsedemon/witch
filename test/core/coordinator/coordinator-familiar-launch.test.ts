@@ -189,6 +189,10 @@ test('launch requires protocol version 2, a current user turn and an affirmative
   assert.match(absent.message, /requires the current user turn/);
   const { sending, turn } = await f.userTurn();
 
+  assert.ok(
+    f.a.inputs[0]!.context!.includes(`--launch-familiar ${turn} --message`),
+  );
+
   const legacy = await callControl(f.bound, {
     kind: 'launch-familiar',
     turn,

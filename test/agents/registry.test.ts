@@ -3,7 +3,10 @@ import type { ChildProcess } from 'node:child_process';
 import { chmod, mkdir, realpath, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
-import { nativeExecutable } from '../../src/agents/executable.js';
+import {
+  nativeExecutable,
+  workspaceFamiliarExecutable,
+} from '../../src/agents/executable.js';
 import { nativeLaunch } from '../../src/agents/native-launch.js';
 import { installedAgents } from '../../src/agents/registry.js';
 import { scratch } from '../fixtures/scratch.js';
@@ -104,6 +107,32 @@ test('a set override wins without falling back to the pin, and counts only as an
   assert.equal(resolve(plain), undefined);
   assert.equal(resolve(join(fakes, 'directory')), undefined);
   assert.equal(resolve(join(fakes, 'missing')), undefined);
+});
+
+test('workspace familiars launch the pinned Claude only when opted in, past an executable override', async () => {
+  const { root } = await pinnedRoot();
+  const fakes = await scratch('witch-override-');
+  const override = join(fakes, 'claude');
+  await writeFile(override, '#!/bin/sh\n');
+  await chmod(override, 0o755);
+
+  const resolve = (environment: NodeJS.ProcessEnv) =>
+    workspaceFamiliarExecutable({
+      environment: { WITCH_CLAUDE_EXECUTABLE: override, ...environment },
+      root,
+    });
+
+  assert.equal(
+    resolve({ WITCH_EXPERIMENTAL_FAMILIAR_LAUNCH: '1' }),
+    `${root}/node_modules/@anthropic-ai/claude-agent-sdk/../claude-agent-sdk-${platform}/claude`,
+  );
+
+  assert.equal(resolve({}), undefined);
+
+  assert.equal(
+    resolve({ WITCH_EXPERIMENTAL_FAMILIAR_LAUNCH: 'true' }),
+    undefined,
+  );
 });
 
 test('a native launch starts the real path, since Codex started through the `..` fails its turns', async () => {
