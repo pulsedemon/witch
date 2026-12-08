@@ -125,6 +125,7 @@ Witch uses these experimental or undeclared native interfaces:
 | Runtime | Interface                                                                    | Use                                                                          |
 | ------- | ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
 | Codex   | `thread/settings/update`                                                     | Model and effort changes.                                                    |
+| Codex   | `turn/settings/update`, `experimentalFeature/list`                           | A choice during a turn, when `step_model_switching` is on.                   |
 | Codex   | `debug models`, `thread/unsubscribe`                                         | Resolve compaction capacity and reload idle sessions when its limit changes. |
 | Codex   | `thread/backgroundTerminals/list`, `thread/backgroundTerminals/terminate`    | Background command identity and cleanup.                                     |
 | Codex   | `runtimeWorkspaceRoots` on `thread/start`, `thread/resume` and `thread/fork` | Conversation and memory directory access.                                    |

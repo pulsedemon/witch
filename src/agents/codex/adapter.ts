@@ -6,6 +6,7 @@ import {
   AnswerUsage,
 } from './answer.js';
 import { object, readConfig, withoutMcp } from './config.js';
+import { CodexModelSettings } from './model-settings.js';
 import { readModels } from './models.js';
 import {
   CodexCompactionPolicy,
@@ -40,11 +41,8 @@ import { pendingReportReceipt } from '../familiar-report.js';
 import type { FamiliarAction, FamiliarOutcome } from '../familiar-report.js';
 import { CodexFamiliars } from './familiars.js';
 import {
-  fileChangeIdentity,
+  FileChangeProposals,
   messageQuestions,
-  fileChangeKey,
-  fileChanges,
-  fileDiffs,
   itemTool,
   readTurnStart,
   turnErrorCodes,
@@ -192,7 +190,6 @@ class CodexSession implements AgentSession {
   closed = false;
   /** a turn ends at its own `turn/completed`, which no familiar holds back. */
   readonly replied = false;
-  readonly takesModel = false;
   private reviewed?: ReviewTurn;
   private turn?: ReviewTurn & {
     started: ReturnType<typeof Promise.withResolvers<string>>;
@@ -206,17 +203,14 @@ class CodexSession implements AgentSession {
   private requests = new Map<string, RpcMessage>();
   /** the notice last posted for each failed MCP server, so a repeated report stays quiet. */
   private readonly mcpFailures = new Map<string, string>();
-  private readonly proposals = new Map<
-    string,
-    { threadId: string; turnId: string; diff: FileDiff[] }
-  >();
+  private readonly proposals = new FileChangeProposals();
   private closing = false;
   private closeTask?: Promise<void>;
   private interrupting?: Promise<void>;
   private stopUntil?: number;
   private reportedStopTimeout = false;
   private connected = false;
-  private settings?: ReturnType<typeof Promise.withResolvers<void>>;
+  private readonly settings: CodexModelSettings;
   /** model and effort retain Codex settings across reroutes; Witch's requested window survives failed reloads. */
   private native: CodexSelection = { model: '' };
   private readonly malformed = new Set<string>();
@@ -241,6 +235,7 @@ class CodexSession implements AgentSession {
     private readonly contextCatalog: typeof readContextCatalog,
   ) {
     this.answers = new AnswerTurn(options, connect);
+    this.settings = new CodexModelSettings(rpc, () => this.info.id);
     this.answerUsage = options.answer ? new AnswerUsage() : undefined;
 
     this.info = {
@@ -278,8 +273,8 @@ class CodexSession implements AgentSession {
 
     rpc.onExit = (error) => {
       // a turn or settings change in flight reports the exit itself
-      const reported = !!(this.turn || this.settings);
-      this.settings?.reject(error);
+      const reported = !!this.turn || this.settings.waiting;
+      this.settings.failed(error);
       const verifications = this.commands.stop();
       this.proposals.clear();
       this.closed = true;
@@ -413,59 +408,90 @@ class CodexSession implements AgentSession {
       throw new Error(`Codex has no model ${model}.`);
   }
 
+  /** an ordinary turn Codex can switch at its next model request; a choice's reload check is `canSelectModel`'s. */
+  get takesModel(): boolean {
+    const turn = this.turn;
+
+    return (
+      this.settings.stepSwitching &&
+      !this.closed &&
+      !this.closing &&
+      !this.answers.busy &&
+      !this.compacting &&
+      !!turn?.id &&
+      !turn.compaction &&
+      turn.command === undefined &&
+      !turn.interrupted
+    );
+  }
+
+  prepareModelChange(): Promise<void> {
+    return this.settings.readStepSwitching();
+  }
+
   canSelectModel(
     model: string,
     contextWindow: ContextWindowChoice | undefined = this.native.contextWindow,
   ): boolean {
+    const reload = !!this.automaticCompaction?.requiresReload(
+      model,
+      contextWindow,
+    );
+
     return (
       !this.closed &&
-      !this.turn &&
       !this.answers.busy &&
-      (!this.backgroundActive ||
-        !this.automaticCompaction?.requiresReload(model, contextWindow))
+      (this.turn
+        ? this.takesModel && !reload
+        : !this.backgroundActive || !reload)
     );
   }
 
-  /** Codex can't clear its thread's effort, so `null` only stops requesting one. */
+  /**
+   * Codex can't clear its thread's effort, so `null` only stops requesting one. during an eligible turn the choice
+   * reaches the turn's next model request, then the thread's settings for later turns; a refusal changes neither.
+   */
   async selectModel(
     model: string,
     effort?: string | null,
     contextWindow: ContextWindowChoice | undefined = this.native.contextWindow,
   ): Promise<void> {
-    if (this.turn || this.answers.busy)
+    const turn = this.turn;
+
+    if (
+      this.answers.busy ||
+      (turn && !this.canSelectModel(model, contextWindow))
+    )
       throw new Error('Stop the current turn before changing models');
 
-    this.automaticCompaction?.assertIdle(
-      model,
-      this.backgroundActive,
-      contextWindow,
-    );
+    if (!turn) {
+      this.automaticCompaction?.assertIdle(
+        model,
+        this.backgroundActive,
+        contextWindow,
+      );
 
-    await this.configureCompaction();
-
-    // Codex notifies only when the settings change
-    if (
-      model !== this.native.model ||
-      (effort != null && effort !== this.native.effort)
-    ) {
-      this.settings = Promise.withResolvers<void>();
-
-      try {
-        await Promise.all([
-          this.rpc.request('thread/settings/update', {
-            threadId: this.info.id,
-            model,
-            effort,
-          }),
-          this.settings.promise,
-        ]);
-      } finally {
-        this.settings = undefined;
-      }
+      await this.configureCompaction();
     }
 
+    await this.settings.update(
+      model,
+      effort,
+      () =>
+        model !== this.native.model ||
+        (effort != null && effort !== this.native.effort),
+      turn?.id === undefined
+        ? undefined
+        : {
+            id: turn.id,
+            restore: { model: this.native.model, effort: this.native.effort },
+          },
+    );
+
     this.native.contextWindow = contextWindow;
-    await this.configureCompaction();
+
+    if (turn) this.publishContext();
+    else await this.configureCompaction();
 
     this.setInfo({
       ...this.info,
@@ -528,6 +554,8 @@ class CodexSession implements AgentSession {
     const review = this.options.reviewControlDirectory;
 
     try {
+      await this.settings.saved;
+
       if ((await this.configureCompaction(turn)) && context !== undefined) {
         await injectContext(this.rpc, thread, context);
         this.recordHistory();
@@ -651,6 +679,8 @@ class CodexSession implements AgentSession {
     turn.compaction = { completed: false };
 
     try {
+      await this.settings.saved;
+
       if (!(await this.configureCompaction(turn))) return turn.finished.promise;
 
       await this.rpc.request('thread/compact/start', {
@@ -913,7 +943,8 @@ class CodexSession implements AgentSession {
       )
         checkReviewTurn(params, message.method, this.reviewed?.id);
 
-      const diff = this.fileChangeDiff(notification);
+      // familiar approvals need their proposal even when no main transcript row owns it
+      const diff = this.proposals.observe(notification);
       this.commands.receive(notification);
       this.familiars.cast(notification, child, this.castIndex);
 
@@ -931,47 +962,10 @@ class CodexSession implements AgentSession {
       )
         this.finish('failed', text);
       else if (!child && message.method === 'thread/settings/updated')
-        this.settings?.reject(new Error(text));
+        this.settings.failed(new Error(text));
 
       this.malformedNotice(message.method!, text);
     }
-  }
-
-  /** familiar approvals need their proposal even when no main transcript row owns it. */
-  private fileChangeDiff(message: Notification): FileDiff[] | undefined {
-    const { params: data, item } = message;
-
-    if (message.method === 'turn/completed') {
-      const completed = turnId.safeParse(data).data?.turn.id;
-
-      if (completed === undefined) return;
-
-      for (const [key, proposal] of this.proposals)
-        if (
-          proposal.threadId === data.threadId &&
-          proposal.turnId === completed
-        )
-          this.proposals.delete(key);
-
-      return;
-    }
-
-    if (item?.type !== 'fileChange') return;
-
-    const changes = fileChanges.safeParse(item.changes);
-    const diff = changes.success ? fileDiffs(changes.data) : undefined;
-    const identity = fileChangeIdentity.safeParse({ ...data, itemId: item.id });
-
-    if (identity.success) {
-      const { threadId, turnId, itemId } = identity.data;
-      const key = fileChangeKey(threadId, turnId, itemId);
-
-      if (message.method === 'item/started' && diff)
-        this.proposals.set(key, { threadId, turnId, diff });
-      else this.proposals.delete(key);
-    }
-
-    return diff;
   }
 
   /** Codex sends a spawned thread's notifications to every connection, under that thread's id. */
@@ -1016,7 +1010,7 @@ class CodexSession implements AgentSession {
           ),
         });
 
-        this.settings?.resolve();
+        this.settings.notified();
 
         break;
       }

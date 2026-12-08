@@ -272,6 +272,59 @@ test('a turn that takes model changes applies a same-runtime choice before its r
   }
 });
 
+test('a choice during a turn is decided after the session reads, applies only without a reload, and refuses a second choice meanwhile', async () => {
+  const { coordinator, a } = await unitFixture();
+  const gate = new TurnGate();
+  const read = Promise.withResolvers<void>();
+  let reads = 0;
+
+  try {
+    a.gate = gate;
+    a.takesModel = true;
+    a.reloads.add('a-big');
+
+    a.prepareModelChange = () => {
+      reads++;
+
+      return read.promise;
+    };
+
+    const sending = coordinator.send('Start');
+    await within(gate.entered, 2000, 'the gated turn');
+    const before = a.selections.length;
+    const applying = coordinator.selectModel({ agent: 'a', id: 'a-model' });
+    assert.equal(reads, 1);
+
+    await assert.rejects(
+      coordinator.selectModel({ agent: 'a', id: 'a-big', effort: 'high' }),
+      /Stop the current operation first/,
+    );
+
+    assert.equal(a.selections.length, before);
+    read.resolve();
+    await within(applying, 2000, 'the choice');
+    assert.equal(coordinator.snapshot.phase, 'running');
+    assert.deepEqual(a.selections.at(-1), ['a-model', null]);
+    const selection = { agent: 'a', id: 'a-big', effort: 'high' };
+    const waiting = coordinator.selectModel(selection);
+
+    await until(
+      'the pending choice',
+      () => !!coordinator.snapshot.pendingModel,
+    );
+
+    assert.deepEqual(coordinator.snapshot.pendingModel, selection);
+    assert.equal(a.selections.length, before + 1);
+    gate.open();
+    await within(sending, 2000, 'the turn');
+    await within(waiting, 2000, 'the waiting choice');
+    assert.deepEqual(a.selections.at(-1), ['a-big', 'high']);
+  } finally {
+    gate.open();
+    await coordinator.close();
+  }
+});
+
 test('a model choice waits for a turn that cannot take it and applies before queued input', async () => {
   const { coordinator, a } = await unitFixture();
   const gate = new TurnGate();

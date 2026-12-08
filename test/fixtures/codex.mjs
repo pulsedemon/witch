@@ -7,6 +7,8 @@ import {
   firstTurnReroute,
   reviewAnswer,
   turns,
+  modelSettings,
+  exitWithScratch,
 } from './codex-turns.mjs';
 import { peerAnswer } from './peer-answer.mjs';
 import { clearInterval, setInterval, setTimeout } from 'node:timers';
@@ -61,6 +63,7 @@ let threadStarts = 0;
 const run = { model: 'model-a', skillAdded: false };
 let effort = 'low';
 const lines = readline.createInterface({ input: process.stdin });
+exitWithScratch();
 const send = (message) => process.stdout.write(JSON.stringify(message) + '\n');
 let answering = false;
 let reviewMode;
@@ -814,6 +817,8 @@ for await (const line of lines) {
 
     reply(session());
   }
+
+  if (await modelSettings(request, { reply, reject, file })) continue;
 
   if (request.method === 'thread/settings/update') {
     if (mode === 'identity') {

@@ -1,5 +1,6 @@
 import process from 'node:process';
 import { existsSync, readFileSync } from 'node:fs';
+import { setInterval } from 'node:timers';
 import { setTimeout as delay } from 'node:timers/promises';
 
 /** a schema-valid reroute of the main thread's first turn. */
@@ -1142,4 +1143,83 @@ export function scriptedQuestion(familiar, turn, notify, file) {
       },
     });
   }
+}
+
+let turnUpdates = 0;
+
+/**
+ * answers the feature list and turn settings updates. `step-switching` turns the native feature on, `feature-pages`
+ * lists it on a second page and `feature-fail` refuses the read; `turn-settings-refused` refuses as a model-safety
+ * check does, `turn-settings-ended` answers as for an ended turn, `hold-turn-settings` answers after `release`,
+ * `turn-restore-refused` refuses every turn update after the first and `thread-settings-refused` refuses the thread
+ * update.
+ */
+export async function modelSettings(request, { reply, reject, file }) {
+  if (
+    request.method === 'thread/settings/update' &&
+    existsSync(file('thread-settings-refused'))
+  ) {
+    reject(-32600, 'thread settings refused');
+
+    return true;
+  }
+
+  if (request.method === 'experimentalFeature/list') {
+    if (existsSync(file('feature-fail'))) {
+      reject(-32600, 'feature list failed');
+
+      return true;
+    }
+
+    const later = existsSync(file('feature-pages')) && !request.params.cursor;
+
+    reply({
+      data: later
+        ? [{ name: 'other_feature', enabled: true }]
+        : [
+            {
+              name: 'step_model_switching',
+              stage: 'underDevelopment',
+              enabled: existsSync(file('step-switching')),
+              defaultEnabled: false,
+            },
+          ],
+      nextCursor: later ? 'page-2' : null,
+    });
+
+    return true;
+  }
+
+  if (request.method !== 'turn/settings/update') return false;
+
+  turnUpdates++;
+
+  if (existsSync(file('hold-turn-settings')))
+    while (!existsSync(file('release'))) await delay(5);
+
+  if (turnUpdates > 1 && existsSync(file('turn-restore-refused'))) {
+    reject(-32600, 'the turn can no longer change');
+
+    return true;
+  }
+
+  if (existsSync(file('turn-settings-refused')))
+    reject(-32600, 'the destination changes the admitted safety settings');
+  else
+    reply({
+      status: existsSync(file('turn-settings-ended'))
+        ? 'targetUnavailable'
+        : 'applied',
+    });
+
+  return true;
+}
+
+/** a timed-out test can lose the fixture; once its scratch is removed the test is over, so stop polling for frames. */
+export function exitWithScratch() {
+  setInterval(
+    (directory) => existsSync(directory) || process.exit(0),
+    1000,
+    process.cwd(),
+  ).unref();
 }
