@@ -99,6 +99,8 @@ export function Sidebar({
       : restAngle;
 
   const [now, setNow] = useState(Date.now);
+  // one that started since the last tick shows 0S, not -1S
+  const since = (startedAt: number) => elapsed(Math.max(0, now - startedAt));
 
   const familiars = lineage(
     subagents.filter(({ status }) => status === 'running'),
@@ -131,14 +133,17 @@ export function Sidebar({
   }).familiars;
 
   const usage = usageText.length > 0;
+  const timed = running || brews.length > 0;
 
   useEffect(() => {
-    if (!running) return;
+    if (!timed) return;
 
+    // the first timed entry must not read the time left from the last idle period
+    setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 1000);
 
     return () => clearInterval(timer);
-  }, [running]);
+  }, [timed]);
 
   const lines = useMemo(() => pentacle(angle, columns, rows), [angle]);
   const below = rows + (usage ? 1 + usageText.length : 0);
@@ -218,7 +223,8 @@ export function Sidebar({
             )}
             {listedBrews.shown.map((brew) => (
               <Text key={brew.id} wrap="truncate-end">
-                <Text color={accent}>●</Text> {oneLine(brew.description)}
+                <Text color={accent}>●</Text>{' '}
+                {piped([since(brew.startedAt), oneLine(brew.description)])}
               </Text>
             ))}
           </>
@@ -244,8 +250,7 @@ export function Sidebar({
                 <Text wrap="truncate-end" dimColor>
                   {'  '.repeat(depth + 1)}
                   {piped([
-                    // one that started since the last tick shows 0S, not -1S
-                    elapsed(Math.max(0, now - subagent.startedAt)),
+                    since(subagent.startedAt),
                     `${subagent.tools ?? 0} TOOL${subagent.tools === 1 ? '' : 'S'}`,
                   ])}
                 </Text>

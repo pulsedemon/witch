@@ -1182,6 +1182,7 @@ test('a familiar that exits while close is listing it is left for the parent to 
 });
 
 test('registration transfers an existing brew and leaves an unrelated background command visible', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
   const f = await reportedFixture();
 
   try {
@@ -1235,16 +1236,19 @@ test('registration transfers an existing brew and leaves an unrelated background
           id: 'native-thread/review-command',
           description: 'review',
           status: 'running',
+          startedAt: Date.now(),
         },
         {
           id: 'native-thread/unrelated',
           description: 'server',
           status: 'running',
+          startedAt: Date.now(),
         },
         {
           id: 'native-thread/review-command',
           description: 'review',
           status: 'running',
+          startedAt: Date.now(),
           familiar: `claude-familiar/${f.run}`,
         },
       ],

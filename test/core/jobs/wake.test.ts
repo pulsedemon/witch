@@ -166,7 +166,12 @@ async function fixture(
     brew(status: 'running' | 'completed') {
       emit({
         type: 'command',
-        command: { id: 'server', description: 'dev server', status },
+        command: {
+          id: 'server',
+          description: 'dev server',
+          status,
+          startedAt: 0,
+        },
       });
     },
     start() {

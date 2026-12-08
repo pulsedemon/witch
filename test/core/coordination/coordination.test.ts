@@ -819,7 +819,12 @@ test('waiting and idle background work stay visible and retain ownership through
 
   emit({
     type: 'command',
-    command: { id: 'brew', description: 'Work', status: 'running' },
+    command: {
+      id: 'brew',
+      description: 'Work',
+      status: 'running',
+      startedAt: 0,
+    },
   });
 
   await until(
@@ -833,7 +838,12 @@ test('waiting and idle background work stay visible and retain ownership through
 
   emit({
     type: 'command',
-    command: { id: 'brew', description: 'Work', status: 'completed' },
+    command: {
+      id: 'brew',
+      description: 'Work',
+      status: 'completed',
+      startedAt: 0,
+    },
   });
 
   emit({
@@ -895,7 +905,7 @@ test('task counts, pentacle and release follow running work', async (t) => {
   const brew = (id: string, status: TaskStatus) =>
     emit({
       type: 'command',
-      command: { id, description: id, status },
+      command: { id, description: id, status, startedAt: 0 },
     });
 
   familiar('first', 'running');

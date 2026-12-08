@@ -191,7 +191,12 @@ test('switch revokes old authority before native close and releases the departed
 
   native.options.onEvent({
     type: 'command',
-    command: { id: 'brew', description: 'Work', status: 'running' },
+    command: {
+      id: 'brew',
+      description: 'Work',
+      status: 'running',
+      startedAt: 0,
+    },
   });
 
   const entered = Promise.withResolvers<void>(),

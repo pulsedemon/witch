@@ -26,6 +26,7 @@ test('interrupting inactive model discovery keeps the connected session', async 
       id: 'brew',
       description: 'Watch output',
       status: 'running',
+      startedAt: 10_000,
     };
 
     options.onEvent({ type: 'command', command });

@@ -369,6 +369,7 @@ for (const cause of [
           command: {
             id: 'earlier',
             status: 'running',
+            startedAt: 0,
             description: 'background write',
           },
         });
@@ -379,7 +380,7 @@ for (const cause of [
         if (cause === 'finished brew')
           options.onEvent({
             type: 'command',
-            command: { ...command, status: 'running' },
+            command: { ...command, status: 'running', startedAt: 0 },
           });
 
         await writeFile(
@@ -390,7 +391,7 @@ for (const cause of [
         if (cause === 'finished brew')
           options.onEvent({
             type: 'command',
-            command: { ...command, status: 'completed' },
+            command: { ...command, status: 'completed', startedAt: 0 },
           });
 
         return {
