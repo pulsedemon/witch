@@ -2,6 +2,7 @@
 export type Fault =
   | 'malformed'
   | 'drifted-keys'
+  | 'empty-reply'
   | 'edited'
   | 'stale'
   | 'model'

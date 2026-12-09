@@ -273,37 +273,45 @@ export async function launch(
   const replyText =
     fault === 'malformed'
       ? 'No structured findings.'
-      : fault === 'drifted-keys'
-        ? `Full review.\n${block([{ file: finding.file, line: finding.line, blocking: true, issue: finding.summary, evidence: 'plan.md:1', suggestion: finding.correction }])}`
-        : [
-            '```json',
-            JSON.stringify({
-              findings:
-                fault === 'past-end'
-                  ? [
-                      { ...finding, line: 3 },
-                      { ...finding, line: 4 },
-                    ]
-                  : fault === 'extra-key'
-                    ? [finding, { field: 'x', ...finding, line: 2 }]
-                    : [
-                        fault === 'foreign-file'
-                          ? {
-                              ...finding,
-                              file: 'docs/plans/probe.md',
-                              line: 999,
-                            }
-                          : fault === 'whole-plan' ||
-                              fault === 'trailing-failure'
-                            ? { ...finding, line: 0 }
-                            : finding,
-                      ],
-            }),
-            '```',
-          ].join('\n');
+      : fault === 'empty-reply'
+        ? ''
+        : fault === 'drifted-keys'
+          ? `Full review.\n${block([{ file: finding.file, line: finding.line, blocking: true, issue: finding.summary, evidence: 'plan.md:1', suggestion: finding.correction }])}`
+          : [
+              '```json',
+              JSON.stringify({
+                findings:
+                  fault === 'past-end'
+                    ? [
+                        { ...finding, line: 3 },
+                        { ...finding, line: 4 },
+                      ]
+                    : fault === 'extra-key'
+                      ? [finding, { field: 'x', ...finding, line: 2 }]
+                      : [
+                          fault === 'foreign-file'
+                            ? {
+                                ...finding,
+                                file: 'docs/plans/probe.md',
+                                line: 999,
+                              }
+                            : fault === 'whole-plan' ||
+                                fault === 'trailing-failure'
+                              ? { ...finding, line: 0 }
+                              : finding,
+                        ],
+              }),
+              '```',
+            ].join('\n');
 
   if (fault === 'drifted-keys')
     await writeFile(join(checkout, 'review-resend.txt'), block([finding]));
+
+  if (fault === 'malformed')
+    await writeFile(
+      join(checkout, 'review-resend.txt'),
+      'Still no structured findings.',
+    );
 
   await writeFile(
     join(checkout, 'review-reply.txt'),

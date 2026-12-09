@@ -141,6 +141,7 @@ export async function runClaudeFamiliar(
   let unsent: ReturnType<typeof setTimeout> | undefined;
   let sending: ReturnType<typeof setTimeout> | undefined;
   let written = false;
+  let sent = review ? 'the plan draft' : 'the prompt';
   /** a plan review keeps stdin open until its first result, which can need one resend request. */
   let awaitingResult = !!review;
   let startup: ReturnType<typeof setTimeout> | undefined;
@@ -289,6 +290,8 @@ export async function runClaudeFamiliar(
       const resend =
         !task.hasFailure && latest && review!.resend(latest.model, latest.text);
 
+      if (resend) sent = 'the findings resend request';
+
       child!.stdin!.end(resend ? taskInput(resend, false) : undefined);
     });
 
@@ -297,10 +300,7 @@ export async function runClaudeFamiliar(
     );
 
     const sendFailed = (reason: string) => {
-      task.failed(
-        `Could not send ${review ? 'the plan draft' : 'the prompt'}: ${reason}`,
-      );
-
+      task.failed(`Could not send ${sent}: ${reason}`);
       terminate('SIGTERM');
     };
 

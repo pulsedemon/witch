@@ -164,19 +164,48 @@ for (const runtime of ['claude', 'codex', 'opencode'] as const) {
   });
 }
 
-for (const [fault, reason, resent] of [
-  [
-    'malformed',
-    /^after one request to resend the findings block: no closed json block$/,
-    true,
-  ],
-  [
-    'trailing-failure',
-    /^after one request to resend the findings block: the findings block must end the final answer$/,
-    true,
-  ],
-  ['model', /expected other-model/, false],
-  ['lost-report', /host did not reply before the deadline/, false],
+for (const runtime of ['claude', 'codex', 'opencode'] as const) {
+  for (const [fault, reason] of [
+    [
+      'malformed',
+      /^after one request to resend the findings block: no closed json block$/,
+    ],
+    [
+      'trailing-failure',
+      /^after one request to resend the findings block: the findings block must end the final answer$/,
+    ],
+  ] as const) {
+    test(`a ${runtime} ${fault} review whose resend is invalid too keeps both answers in a failed receipt`, async (t) => {
+      const { checkout, outcome } = await launch(t, runtime, fault);
+      const result = await outcome(1);
+      assert.equal(result.planSha256, planSha256);
+      assert.equal(result.status, 'failed');
+      assert.equal(result.findings, undefined);
+      assert.match(result.reason, reason);
+      const reply = await readFile(join(checkout, 'review-reply.txt'), 'utf8');
+
+      // the malformed reviewer resends other text; the trailing one repeats its reply, which shows once
+      assert.equal(
+        result.answer,
+        fault === 'malformed'
+          ? `${reply}\n\nStill no structured findings.`
+          : reply,
+      );
+
+      assert.equal((await followUps(runtime, checkout)).length, 1);
+    });
+  }
+
+  test(`a ${runtime} reviewer with an empty answer gets no resend request`, async (t) => {
+    const { checkout, outcome } = await launch(t, runtime, 'empty-reply');
+    assert.equal((await outcome(1)).status, 'failed');
+    assert.deepEqual(await followUps(runtime, checkout), []);
+  });
+}
+
+for (const [fault, reason] of [
+  ['model', /expected other-model/],
+  ['lost-report', /host did not reply before the deadline/],
 ] as const) {
   test(`a ${fault} review leaves no completed receipt`, async (t) => {
     const { checkout, outcome } = await launch(t, 'codex', fault);
@@ -185,9 +214,13 @@ for (const [fault, reason, resent] of [
     assert.equal(result.status, 'failed');
     assert.equal(result.findings, undefined);
     assert.match(result.reason, reason);
-    const reply = await readFile(join(checkout, 'review-reply.txt'), 'utf8');
-    assert.equal(result.answer, resent ? `${reply}\n\n${reply}` : reply);
-    assert.equal((await followUps('codex', checkout)).length, resent ? 1 : 0);
+
+    assert.equal(
+      result.answer,
+      await readFile(join(checkout, 'review-reply.txt'), 'utf8'),
+    );
+
+    assert.deepEqual(await followUps('codex', checkout), []);
 
     if (fault === 'model') {
       const launched = JSON.parse(

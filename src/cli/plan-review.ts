@@ -151,7 +151,7 @@ export function createPlanReview(
     },
     /** the one follow-up prompt for a routed-model answer whose findings block fails validation; resending can't fix any other failure. */
     resend(model: string | undefined, answer: string) {
-      if (first !== undefined || model !== input.model) return;
+      if (first !== undefined || !answer || model !== input.model) return;
 
       const findings = parse(answer);
 
@@ -177,7 +177,8 @@ export function createPlanReview(
           ? 'failed'
           : progress.status;
 
-      const shown = [first, answer].filter(Boolean).join('\n\n');
+      // a reply that repeats the first answer, or a resend turn that left it the latest, shows it once
+      const shown = [...new Set([first, answer])].filter(Boolean).join('\n\n');
 
       const result = {
         planSha256,
