@@ -786,7 +786,7 @@ function placement({
     const compared = automatic
       ? candidates
       : onFamiliar
-        ? [own]
+        ? [own, ...candidates]
         : [own, selected];
 
     const explanation = [

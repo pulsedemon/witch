@@ -329,6 +329,12 @@ test("a review on both at a tier opencode lacks runs one opencode familiar inste
   );
 
   assert.equal(result.routes.length, 1);
+
+  // Codex's share names the reserved Claude allowance it passed over
+  assert.match(
+    result.folded![0]!.reason,
+    /claude \(7D 93%, resets in 3d0h\); claude: 1 active coordinator/,
+  );
 });
 
 test("a stale Claude reading over the level keeps its coordinator's reserve until the window resets", () => {
