@@ -16,6 +16,7 @@ import type {
   AgentEvent,
   AgentSession,
   SessionOptions,
+  Usage,
 } from '../../../src/agents/types.js';
 import { Coordinator } from '../../../src/core/coordinator.js';
 import { StateStore } from '../../../src/persistence/store.js';
@@ -1072,11 +1073,36 @@ test(
     const f = await launcher('background');
     const helpers: Endpoint[] = [];
     let session: AgentSession | undefined;
+
+    let reading:
+      { matches: (usage: Usage) => boolean; resolve: () => void } | undefined;
+
+    // the render checks below poll real time, so each first awaits the coordinator's handling of the helper's reply
+    const handled = (sevenDay: number | undefined) => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+
+      reading = {
+        matches: ({ account }) =>
+          !!account &&
+          account.limits.find((limit) => limit.window === '7D')?.percent ===
+            sevenDay,
+        resolve,
+      };
+
+      return promise;
+    };
+
     const connect = f.adapter.connect.bind(f.adapter);
 
     f.adapter.connect = async (options) =>
       (session = await connect({
         ...options,
+        onEvent: (event) => {
+          options.onEvent?.(event);
+
+          if (event.type === 'usage' && reading?.matches(event.usage))
+            reading.resolve();
+        },
         onUsageProcess: async (pid) => {
           if (pid !== undefined) {
             const helper = f.sideChildren.find(
@@ -1128,7 +1154,9 @@ test(
       vi.advanceTimersByTime(60_000);
       await until('usage helper', () => !!helpers[0]);
       const helper = helpers[0]!;
+      const first = handled(61);
       let id = await helper.reply();
+      await first;
 
       await until('first rendered limits', () => {
         vi.advanceTimersByTime(40);
@@ -1137,7 +1165,9 @@ test(
       });
 
       vi.advanceTimersByTime(60_000);
+      const held = handled(72);
       id = await helper.reply(report(true), id);
+      await held;
 
       await until('changed held limits', () => {
         vi.advanceTimersByTime(40);
@@ -1190,7 +1220,9 @@ test(
       const idleReport = report(true);
       idleReport.rate_limits!.seven_day!.utilization = 73;
       vi.advanceTimersByTime(60_000);
+      const idleLimits = handled(73);
       id = await helper.reply(idleReport, id);
+      await idleLimits;
 
       await until('changed idle limits', () => {
         vi.advanceTimersByTime(40);
@@ -1203,7 +1235,9 @@ test(
       unavailable.rate_limits_available = false;
       unavailable.rate_limits = null;
       vi.advanceTimersByTime(60_000);
+      const cleared = handled(undefined);
       await helper.reply(unavailable, id);
+      await cleared;
 
       await until('unavailable windows cleared', () => {
         vi.advanceTimersByTime(40);
