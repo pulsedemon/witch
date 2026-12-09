@@ -597,7 +597,12 @@ test('brief carries the diff for a diff round and asks for the full text in a fu
 
   assert.match(
     diffed,
-    /Do not file them again:\n- plan\.md:6: summary 6\n {2}Declined: line 6 already does it$/m,
+    /^A finding must show that the reviewed text would mislead or slow a reader[^\n]* is not a finding\.\nMark a finding blocking only when the text would mislead or act wrongly\./m,
+  );
+
+  assert.match(
+    diffed,
+    /^Earlier corrections declined these blockers as false or failing the bar\. Do not file them again:\n- plan\.md:6: summary 6\n {2}Declined: line 6 already does it$/m,
   );
 
   const full = brief({
@@ -621,7 +626,7 @@ test('the correction prompt lists blockers and non-blocking findings with what t
 
   assert.match(
     prompt,
-    /verify it is false\.\n1\. plan\.md:3: summary 3\n {2}Correction: correction 3/,
+    /verify it is false or fails this bar: A finding must show that the reviewed text would mislead or slow a reader[^\n]* is not a finding\.\n1\. plan\.md:3: summary 3\n {2}Correction: correction 3/,
   );
 
   assert.match(
@@ -629,9 +634,19 @@ test('the correction prompt lists blockers and non-blocking findings with what t
     /\{"declined":\[\{"blocker":1,"reason":"[^"]+"\}\]\}\n```$/,
   );
 
-  assert.doesNotMatch(
-    correctionPrompt({ findings: [finding(8, false)] }),
-    /declined/,
+  assert.match(prompt, /the evidence that it is false or fails the bar/);
+
+  assert.match(
+    prompt,
+    /^Non-blocking\. Decline in one line each one that fails the bar above\. Fix each other one whose change is small\./m,
+  );
+
+  const nonBlockingOnly = correctionPrompt({ findings: [finding(8, false)] });
+  assert.doesNotMatch(nonBlockingOnly, /declined/);
+
+  assert.match(
+    nonBlockingOnly,
+    /^Non-blocking\. Decline in one line each one that fails this bar: A finding must show that the reviewed text would mislead or slow a reader[^\n]* is not a finding\. Fix each other one whose change is small\./m,
   );
 
   assert.match(

@@ -925,6 +925,7 @@ test('the instruction hands undone finding work to issues and resolves only sett
   const prompt = reviewInstruction(fixture().batch);
 
   for (const direction of [
+    /Fix valid findings, verify them, and commit and push before replying with the full commit link\. A finding that fails this bar is not valid: A finding must show that the reviewed text would mislead or slow a reader[^\n]* is not a finding\. Decline it in one line and hand nothing from it to an issue, even when it names remaining work outside this pull request\./,
     /When a declined, acknowledged or partly fixed finding names concrete remaining work outside this pull request, hand it to an issue/,
     /search open and closed issues before creating one/,
     /File it in the pull request's repository, or in pulsedemon\/witch [^.]*defect of Witch itself\./,

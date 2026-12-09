@@ -44,6 +44,10 @@ export function readCompletedReceipt(report: string | undefined) {
   }
 }
 
+/** what counts as a finding, for reviewers and for the turns that decline findings failing it. */
+export const findingBar =
+  'A finding must show that the reviewed text would mislead or slow a reader, act wrongly, or leave a concrete defect such as a typo, dead code or a stale comment. A preference, such as wording, naming or ordering, with no such effect is not a finding.';
+
 export const findingLines =
   'In each finding, line is a line of the file named in file, never of a file it cites. Use line 0 for a finding about that file as a whole or something it leaves out.';
 
@@ -181,7 +185,7 @@ const declinesSchema = z.object({
   ),
 });
 
-/** a blocking finding a correction turn verified false, with its reason. */
+/** a blocking finding a correction turn declined as false or failing `findingBar`, with its reason. */
 export interface Declined {
   finding: Finding;
   reason: string;
@@ -394,14 +398,14 @@ export function correctionPrompt(
     ...(blockers.length
       ? [
           '',
-          'Blocking. Verify each one against the code it cites and apply it. Decline one only when you verify it is false.',
+          `Blocking. Verify each one against the code it cites and apply it. Decline one only when you verify it is false or fails this bar: ${findingBar}`,
           ...blockers.map((finding, index) => item(finding, `${index + 1}.`)),
         ]
       : []),
     ...(others.length
       ? [
           '',
-          'Non-blocking. Fix each one whose change is small. For any other, search open and closed issues in this repository first and reuse a match; otherwise create one issue naming the location, the finding and a checkable completion condition.',
+          `Non-blocking. Decline in one line each one that fails ${blockers.length ? 'the bar above.' : `this bar: ${findingBar}`} Fix each other one whose change is small. For any other, search open and closed issues in this repository first and reuse a match; otherwise create one issue naming the location, the finding and a checkable completion condition.`,
           ...others.map((finding) => item(finding)),
         ]
       : []),
@@ -409,9 +413,9 @@ export function correctionPrompt(
     'Reply with one line per changed file and one per issue reused or created.',
     ...(blockers.length
       ? [
-          'End the reply with a fenced json block naming each blocker you declined by its number and the evidence that it is false, or an empty list:',
+          'End the reply with a fenced json block naming each blocker you declined by its number and the evidence that it is false or fails the bar, or an empty list:',
           '```json',
-          '{"declined":[{"blocker":1,"reason":"why it is false"}]}',
+          '{"declined":[{"blocker":1,"reason":"why it is declined"}]}',
           '```',
         ]
       : []),
@@ -459,6 +463,7 @@ export function brief({
       ? `Review the changes since the last round, below. Verify every changed passage completely and spot-check the rest.\n\n${fenced(diff, 'diff')}`
       : 'Review the full text of every file.',
     '',
+    findingBar,
     'Mark a finding blocking only when the text would mislead or act wrongly. File a finding about cited code on the target line that cites it. Change no file.',
     ...(known.length
       ? [
@@ -472,7 +477,7 @@ export function brief({
     ...(declined.length
       ? [
           '',
-          'Earlier corrections verified these blockers false. Do not file them again:',
+          'Earlier corrections declined these blockers as false or failing the bar. Do not file them again:',
           ...declined.map(
             ({ finding, reason }) =>
               `- ${located(finding)}: ${finding.summary}\n  Declined: ${reason}`,
