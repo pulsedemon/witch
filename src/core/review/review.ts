@@ -180,7 +180,7 @@ const declinesSchema = z.object({
   declined: z.array(
     z.object({
       blocker: z.number().int().positive(),
-      reason: z.string().min(1),
+      reason: z.string().trim().min(1),
     }),
   ),
 });
@@ -477,7 +477,7 @@ export function brief({
     ...(declined.length
       ? [
           '',
-          'Earlier corrections declined these blockers as false or failing the bar. Do not file them again:',
+          'Earlier corrections declined these blockers as false or failing the bar. Do not file one again unless a later change makes its recorded reason no longer hold:',
           ...declined.map(
             ({ finding, reason }) =>
               `- ${located(finding)}: ${finding.summary}\n  Declined: ${reason}`,

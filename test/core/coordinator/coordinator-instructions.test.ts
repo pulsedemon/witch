@@ -753,7 +753,7 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
 
     assert.match(
       rule,
-      /concrete bug in the current repository's code, including a failing test outside your original change, fix it in the current task instead of only filing an issue/,
+      /concrete bug in the current repository's code, including a failing test outside your original change, fix it in the current task instead of only filing an issue\. A bug in a pull request you were asked only to review goes in that review instead, and none of this rule's fix or filing steps apply to it\./,
     );
 
     assert.match(

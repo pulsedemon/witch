@@ -457,6 +457,14 @@ test('parseDeclines maps numbers to the blockers sent and ignores anything else'
     parseDeclines(json({ declined: [{ blocker: 1, reason: '' }] }), blockers),
     [],
   );
+
+  assert.deepEqual(
+    parseDeclines(
+      json({ declined: [{ blocker: 1, reason: ' \n' }] }),
+      blockers,
+    ),
+    [],
+  );
 });
 
 test('unapplied blockers stop the loop', () => {
@@ -602,7 +610,7 @@ test('brief carries the diff for a diff round and asks for the full text in a fu
 
   assert.match(
     diffed,
-    /^Earlier corrections declined these blockers as false or failing the bar\. Do not file them again:\n- plan\.md:6: summary 6\n {2}Declined: line 6 already does it$/m,
+    /^Earlier corrections declined these blockers as false or failing the bar\. Do not file one again unless a later change makes its recorded reason no longer hold:\n- plan\.md:6: summary 6\n {2}Declined: line 6 already does it$/m,
   );
 
   const full = brief({
