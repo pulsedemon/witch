@@ -84,9 +84,9 @@ test('a single-harness change brings the quiet harness back', async (t) => {
 
   const [first, second, ...rest] = h.correctionPrompts();
   assert.deepEqual(rest, []);
-  assert.match(first!, /Blocking[^\n]*\n- plan\.md:5: remember-port five/);
+  assert.match(first!, /Blocking[^\n]*\n1\. plan\.md:5: remember-port five/);
   assert.match(first!, /Non-blocking[^\n]*\n- plan\.md:25: issue on line 25/);
-  assert.match(second!, /- plan\.md:15: issue on line 15/);
+  assert.match(second!, /^1\. plan\.md:15: issue on line 15$/m);
   assert.doesNotMatch(second!, /plan\.md:5:/);
   assert.match(h.notice('Review round 1')!, /claude · Opus 5\.5/);
   assert.match(h.notice('Review round 1')!, /codex · gpt-6\.1-sol/);
@@ -721,16 +721,6 @@ test('targets changed while reviewers ran stop the review', async (t) => {
   );
 
   assert.equal(h.correctionPrompts().length, 0);
-});
-
-test('unapplied blockers stop the review', async (t) => {
-  const h = await harness(t);
-
-  h.state.outcome = (_round, { runtime }) =>
-    runtime === 'claude' ? { findings: [{ line: 5, blocking: true }] } : {};
-
-  assert.equal(await h.coordinator.review('plan.md'), false);
-  assert.ok(h.notice('Review stopped: the blockers were not applied'));
 });
 
 test('failed mechanical checks get one correction turn before any reviewer', async (t) => {

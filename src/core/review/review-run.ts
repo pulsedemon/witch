@@ -24,11 +24,12 @@ import {
   changes,
   correctionPrompt,
   decide,
+  parseDeclines,
   parseFindings,
   reviewerCommand,
   scopeFor,
 } from './review.js';
-import type { Finding, Review, SitOut, Texts } from './review.js';
+import type { Declined, Finding, Review, SitOut, Texts } from './review.js';
 import { checkTargets, reviewRoot } from './review-checks.js';
 import type { CheckFailure } from './review-checks.js';
 import type { Reviewer, ReviewerResult, Reviewers } from './reviewers.js';
@@ -76,8 +77,8 @@ interface ReviewHost {
     review: RetainedReview,
   ): Promise<void>;
 
-  /** runs a silent correction turn; false when it or its memory publication didn't settle. */
-  turn(prompt: string): Promise<boolean>;
+  /** runs a silent correction turn and returns its reply; undefined when it or its memory publication didn't settle. */
+  turn(prompt: string): Promise<string | undefined>;
 
   /** runs the rounds as one operation in the running phase. */
   operate(rounds: () => Promise<void>): Promise<void>;
@@ -207,6 +208,8 @@ interface ReviewOutcome {
   stop: string;
   /** true for a settled review or a regression stop. */
   ok: boolean;
+  /** the blockers correction turns declined over the whole review. */
+  declined: number;
   /** the non-blocking findings correction turns received over the whole review. */
   nonBlocking: number;
   /** the mechanical failures at the last check. */
@@ -240,10 +243,10 @@ async function runReviewCommand(
   if (!outcome?.ok || host.lifetime.signal.aborted || !host.idle())
     return false;
 
-  const { stop, nonBlocking, remaining, directory } = outcome;
+  const { stop, declined, nonBlocking, remaining, directory } = outcome;
 
   host.notice(
-    `Review finished: ${stop} · ${nonBlocking} non-blocking findings sent · ${remaining} mechanical failures remain · reports in ${directory}`,
+    `Review finished: ${stop}${declined ? ` · ${declined} blockers declined` : ''} · ${nonBlocking} non-blocking findings sent · ${remaining} mechanical failures remain · reports in ${directory}`,
   );
 
   return true;
@@ -698,6 +701,8 @@ async function runReview(
   let sittingOut: SitOut[] = [];
   let rounds = 0;
   let blockers = 0;
+  /** every blocker a correction turn declined, which later reviewers are told not to file again. */
+  const declined: Declined[] = [];
   let nonBlocking = 0;
 
   const outcome = (
@@ -706,10 +711,17 @@ async function runReview(
     remaining = known.length,
   ): ReviewOutcome => {
     host.retain(
-      `Witch ran /review ${argument}: ${stop} · ${rounds} rounds · ${blockers} blockers sent for correction · ${nonBlocking} non-blocking findings sent · ${remaining} mechanical failures remain · reports in ${directory}`,
+      `Witch ran /review ${argument}: ${stop} · ${rounds} rounds · ${blockers} blockers sent for correction · ${declined.length} declined · ${nonBlocking} non-blocking findings sent · ${remaining} mechanical failures remain · reports in ${directory}`,
     );
 
-    return { stop, ok, nonBlocking, remaining, directory };
+    return {
+      stop,
+      ok,
+      declined: declined.length,
+      nonBlocking,
+      remaining,
+      directory,
+    };
   };
 
   const stopped = (reason: string): ReviewOutcome => {
@@ -734,7 +746,9 @@ async function runReview(
 
       for (const identity of unsent) sent.add(identity);
 
-      if (!(await host.turn(correctionPrompt({ failures: fresh }))))
+      if (
+        (await host.turn(correctionPrompt({ failures: fresh }))) === undefined
+      )
         return stopped(incomplete);
 
       snapshot = await read();
@@ -849,6 +863,7 @@ async function runReview(
               scope,
               ...(scope === 'diff' && delta ? { diff: delta.diff } : {}),
               known: reported,
+              declined,
             });
 
             // exclusive, so a link already at the path is never followed
@@ -905,10 +920,16 @@ async function runReview(
 
     const findings: Finding[] = reviews.flatMap(({ findings }) => findings);
 
-    if (findings.length && !(await host.turn(correctionPrompt({ findings }))))
-      return stopped(incomplete);
+    const answer = findings.length
+      ? await host.turn(correctionPrompt({ findings }))
+      : '';
 
-    blockers += findings.filter(({ blocking }) => blocking).length;
+    if (answer === undefined) return stopped(incomplete);
+
+    const sentBlockers = findings.filter(({ blocking }) => blocking);
+    const declinedNow = parseDeclines(answer, sentBlockers);
+    declined.push(...declinedNow);
+    blockers += sentBlockers.length;
     nonBlocking += findings.filter(({ blocking }) => !blocking).length;
     // read before settling, so a correction that removed a target fails the review
     const corrected = await read();
@@ -922,6 +943,7 @@ async function runReview(
     const after = afterCorrection({
       round,
       blockers: decided.blockers.length,
+      declined: declinedNow.length,
       sittingOut: decided.sittingOut,
       ...(decided.stopAfter ? { stopAfter: decided.stopAfter } : {}),
       changedDuring: !same(corrected.texts, texts),

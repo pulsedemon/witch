@@ -7,6 +7,7 @@ import {
   changes,
   correctionPrompt,
   decide,
+  parseDeclines,
   parseFindings,
   readCompletedReceipt,
   reviewerCommand,
@@ -230,6 +231,7 @@ test('a quiet harness sits out the next round', () => {
     afterCorrection({
       round: both,
       blockers: decided.blockers.length,
+      declined: 0,
       sittingOut: decided.sittingOut,
       changedDuring: true,
     }),
@@ -260,6 +262,7 @@ test('a change in a single-harness round brings every harness back', () => {
     afterCorrection({
       round,
       blockers: 1,
+      declined: 0,
       sittingOut: decided.sittingOut,
       changedDuring: true,
     }),
@@ -276,6 +279,7 @@ test('a quiet diff round runs one closing pass with everyone', () => {
     afterCorrection({
       round,
       blockers: 0,
+      declined: 0,
       sittingOut: [],
       changedDuring: false,
     }),
@@ -300,6 +304,7 @@ test('a single routed runtime settles on its own', () => {
     afterCorrection({
       round: second,
       blockers: 0,
+      declined: 0,
       sittingOut: [],
       changedDuring: false,
     }),
@@ -335,6 +340,7 @@ test('blockers in the previous corrections stop after their correction', () => {
     afterCorrection({
       round,
       blockers: 1,
+      declined: 0,
       sittingOut: decided.sittingOut,
       stopAfter: decided.stopAfter,
       changedDuring: true,
@@ -391,6 +397,7 @@ test('a regression stop wins over the recall', () => {
     afterCorrection({
       round,
       blockers: 1,
+      declined: 0,
       sittingOut: decided.sittingOut,
       stopAfter: decided.stopAfter,
       changedDuring: true,
@@ -402,12 +409,63 @@ test('a regression stop wins over the recall', () => {
   );
 });
 
+test('blockers all declined without a change lead to a closing pass with everyone', () => {
+  assert.deepEqual(
+    afterCorrection({
+      round: both,
+      blockers: 2,
+      declined: 2,
+      sittingOut: [{ runtime: 'codex', why: 'quiet' }],
+      changedDuring: false,
+    }),
+    { next: { number: 2, closing: true }, sittingOut: [] },
+  );
+});
+
+test('a blocker neither declined nor applied stops the loop', () => {
+  assert.deepEqual(
+    afterCorrection({
+      round: both,
+      blockers: 2,
+      declined: 1,
+      sittingOut: [],
+      changedDuring: false,
+    }),
+    { stop: 'the blockers were not applied', ok: false },
+  );
+});
+
+test('parseDeclines maps numbers to the blockers sent and ignores anything else', () => {
+  const blockers = [finding(3, true), finding(7, true)];
+
+  assert.deepEqual(
+    parseDeclines(
+      `Changed nothing.\n\n${json({
+        declined: [
+          { blocker: 2, reason: 'line 7 is right' },
+          { blocker: 3, reason: 'no such blocker' },
+        ],
+      })}`,
+      blockers,
+    ),
+    [{ finding: finding(7, true), reason: 'line 7 is right' }],
+  );
+
+  assert.deepEqual(parseDeclines('Changed plan.md.', blockers), []);
+
+  assert.deepEqual(
+    parseDeclines(json({ declined: [{ blocker: 1, reason: '' }] }), blockers),
+    [],
+  );
+});
+
 test('unapplied blockers stop the loop', () => {
   for (const stopAfter of [undefined, 'regression'])
     assert.deepEqual(
       afterCorrection({
         round: both,
         blockers: 1,
+        declined: 0,
         sittingOut: [],
         ...(stopAfter ? { stopAfter } : {}),
         changedDuring: false,
@@ -520,6 +578,7 @@ test('brief carries the diff for a diff round and asks for the full text in a fu
     scope: 'diff',
     diff: '@@ -1 +1 @@\n-a\n+b\n',
     known,
+    declined: [{ finding: finding(6, true), reason: 'line 6 already does it' }],
   });
 
   assert.match(diffed, /^- plan\.md$/m);
@@ -529,16 +588,23 @@ test('brief carries the diff for a diff round and asks for the full text in a fu
   assert.match(diffed, /Target snapshots: .*\/scratch\/target-a/);
   assert.match(diffed, /^- plan\.md:4: em dash in prose$/m);
 
+  assert.match(
+    diffed,
+    /Do not file them again:\n- plan\.md:6: summary 6\n {2}Declined: line 6 already does it$/m,
+  );
+
   const full = brief({
     snapshots: { 'plan.md': '/scratch/target-a' },
     scope: 'full',
     known: [],
+    declined: [],
   });
 
   assert.match(full, /full text of every file/);
   assert.match(full, /Use line 0 for a finding about that file as a whole/);
   assert.doesNotMatch(full, /changes since the last round/);
   assert.doesNotMatch(full, /already reported/);
+  assert.doesNotMatch(full, /verified these blockers false/);
 });
 
 test('the correction prompt lists blockers and non-blocking findings with what to do for each', () => {
@@ -548,7 +614,17 @@ test('the correction prompt lists blockers and non-blocking findings with what t
 
   assert.match(
     prompt,
-    /Apply every one:\n- plan\.md:3: summary 3\n {2}Correction: correction 3/,
+    /verify it is false\.\n1\. plan\.md:3: summary 3\n {2}Correction: correction 3/,
+  );
+
+  assert.match(
+    prompt,
+    /\{"declined":\[\{"blocker":1,"reason":"[^"]+"\}\]\}\n```$/,
+  );
+
+  assert.doesNotMatch(
+    correctionPrompt({ findings: [finding(8, false)] }),
+    /declined/,
   );
 
   assert.match(

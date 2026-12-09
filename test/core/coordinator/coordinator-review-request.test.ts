@@ -98,7 +98,7 @@ test('a request runs after its turn and the queued prompt, as the /review operat
 
   assert.match(
     followUps(h)[0]!.context!,
-    /Witch ran \/review plan\.md: settled: round 1 found no blockers in a full pass · 1 rounds · 0 blockers sent for correction · 0 non-blocking findings sent · 0 mechanical failures remain · reports in /,
+    /Witch ran \/review plan\.md: settled: round 1 found no blockers in a full pass · 1 rounds · 0 blockers sent for correction · 0 declined · 0 non-blocking findings sent · 0 mechanical failures remain · reports in /,
   );
 });
 
@@ -257,6 +257,6 @@ test('the outcome line counts rounds, blockers and non-blocking findings sent fo
 
   assert.match(
     h.claude.inputs.at(-1)!.context!,
-    /Witch ran \/review plan\.md: [^\n]* · 3 rounds · 2 blockers sent for correction · 1 non-blocking findings sent · 0 mechanical failures remain · reports in /,
+    /Witch ran \/review plan\.md: [^\n]* · 3 rounds · 2 blockers sent for correction · 0 declined · 1 non-blocking findings sent · 0 mechanical failures remain · reports in /,
   );
 });
