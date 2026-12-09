@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { setImmediate } from 'node:timers/promises';
 import { test } from 'vitest';
 import { Refusal } from '../../../src/errors.js';
 import { callControl } from '../../../src/persistence/control.js';
@@ -49,7 +50,7 @@ async function requesting(
   return { h, binding, gate, working, reply: () => reply };
 }
 
-test('a request runs after its turn and the queued prompt, as the /review operation, and one follow-up turn carries the outcome', async (t) => {
+test('a request runs after its turn and the queued prompt, as the /review operation, and one Witch follow-up turn carries the outcome', async (t) => {
   const { h, gate, reply } = await requesting(t, 'plan.md');
   const outcome = reply();
   assert.equal(outcome?.kind, 'review');
@@ -74,17 +75,21 @@ test('a request runs after its turn and the queued prompt, as the /review operat
   assert.equal(rows(h, '/review plan.md').length, 1);
 
   assert.deepEqual(
-    h.claude.inputs.map(({ prompt }) => prompt),
-    ['Work', 'queued', `${follow} plan.md, using its outcome.`],
+    h.claude.inputs.map(({ prompt }) => prompt.split('\n')[0]),
+    ['Work', 'queued', `${follow} plan.md, using its outcome:`],
   );
 
   assert.deepEqual(
-    h.claude.inputs.map(({ typed }) => typed),
-    [true, true, undefined],
+    h.claude.inputs.map(({ typed, author }) => [typed, author]),
+    [
+      [true, undefined],
+      [true, undefined],
+      [undefined, 'witch'],
+    ],
   );
 
   assert.match(
-    followUps(h)[0]!.context!,
+    followUps(h)[0]!.prompt,
     /Witch ran \/review plan\.md: settled: round 1 found no blockers in a full pass · 1 rounds · 0 blockers sent for correction · 0 declined · 0 non-blocking findings sent · 0 mechanical failures remain · reports in /,
   );
 });
@@ -99,7 +104,7 @@ test('a request the review refuses at run time still starts the follow-up turn, 
   assert.equal(followUps(h).length, 1);
 
   assert.match(
-    followUps(h)[0]!.context!,
+    followUps(h)[0]!.prompt,
     /Witch did not run \/review \.\.\/outside\.md: Review refused: \.\.\/outside\.md is not a file in /,
   );
 });
@@ -130,7 +135,7 @@ test('a request whose operation is refused still starts the follow-up turn, with
   assert.equal(followUps(h).length, 1);
 
   assert.match(
-    followUps(h)[0]!.context!,
+    followUps(h)[0]!.prompt,
     /Witch did not run \/review plan\.md: Stop the current operation first/,
   );
 });
@@ -148,6 +153,22 @@ test('Escape before the request starts drops it with a notice and a line for the
   await idle(h);
   assert.equal(h.rounds.length, 0);
   assert.ok(h.claude.inputs.at(-1)!.context!.includes(dropped));
+});
+
+test('a reported error drops a waiting request with a notice that stays on screen', async (t) => {
+  const { h, gate } = await requesting(t, 'plan.md');
+  h.coordinator.report(new Error('boom'));
+  await setImmediate();
+
+  assert.ok(
+    h
+      .notices()
+      .includes('Witch did not run /review plan.md: an error was reported'),
+  );
+
+  gate.open();
+  await h.coordinator.send('next');
+  assert.equal(h.rounds.length, 0);
 });
 
 test('Escape during the requested review starts no follow-up turn', async (t) => {

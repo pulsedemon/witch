@@ -280,9 +280,8 @@ test('the fixed instructions require an agent-requested /review before every pus
       /only changes are deletions or a merge of the base branch without conflict edits needs none/,
       /a conflict repair reviews the files whose conflicts it resolved/,
       /request the review with --review, end the turn, and push only from the turn that holds the outcome/,
-      /when the review settled, or stopped with every blocker corrected/,
-      /push once the outgoing commits hold the contents the review read/,
-      /Any other change made after the outcome needs another review/,
+      /once the review settled and the outgoing commits hold exactly the contents its last round read/,
+      /A change its reviewers didn't read, including one from the review's final correction turn or from a stop after correcting blockers, and any other change made after the outcome, needs another review first/,
       /When Witch refuses the request, or the review stops for any other reason, don't push: report why and leave the commits unpushed/,
     ])
       assert.match(rule, direction);

@@ -57,7 +57,14 @@ import {
   defaultCompactionPercent,
 } from './compaction-policy.js';
 
-type TurnKind = 'turn' | 'handoff' | 'answer' | 'review' | 'repair' | 'merge';
+type TurnKind =
+  | 'turn'
+  | 'handoff'
+  | 'answer'
+  | 'review'
+  | 'repair'
+  | 'merge'
+  | 'continuation';
 
 const purposes = {
   turn: 'user',
@@ -66,6 +73,7 @@ const purposes = {
   review: 'pr-review',
   repair: 'pr-repair',
   merge: 'pr-merge',
+  continuation: 'review-continuation',
 } as const satisfies Record<TurnKind, TurnPurpose>;
 
 interface TurnOptions {
@@ -443,6 +451,33 @@ export class TurnRunner {
 
     await this.steerableTurn(async () => {
       result = await this.run(mergeInstruction(merge), 'merge', { merge });
+    });
+
+    return result;
+  }
+
+  /**
+   * the turn after an agent-requested /review. a repair's or review-feedback batch's continuation runs as that work's
+   * turn, so its binding is rechecked before native input.
+   */
+  async continueReview(
+    prompt: string,
+    owner: {
+      review?: ReviewBatch;
+      repair?: Repair;
+      refused: (error: string) => void;
+    },
+  ): Promise<TurnResult | undefined> {
+    const kind = owner.repair
+      ? 'repair'
+      : owner.review
+        ? 'review'
+        : 'continuation';
+
+    let result: TurnResult | undefined;
+
+    await this.steerableTurn(async () => {
+      result = await this.run(prompt, kind, { ...owner, silent: 'correction' });
     });
 
     return result;

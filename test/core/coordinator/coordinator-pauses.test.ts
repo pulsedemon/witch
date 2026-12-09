@@ -972,3 +972,39 @@ test('automatic work after /clear waits for the new activation to read its pause
   assert.equal(answering(), false);
   assert.deepEqual(answerTurns(a), []);
 });
+
+test('a pause drops the /review its stopped turn requested, so the resume runs no review', async (t) => {
+  const { f } = await arrange(t);
+  await f.checkout('I');
+  const i = await f.start('I');
+  const a = await f.start('A');
+  const reviewed = vi.spyOn(a.coordinator, 'review');
+  const gate = new TurnGate();
+  a.a.gate = gate;
+  const working = a.coordinator.send('working');
+  await gate.entered;
+  const requested = await control(a, { kind: 'review', files: 'plan.md' });
+  assert.equal(requested.kind === 'review' && requested.admitted, true);
+  await confirmed(f, a, await pause(i));
+  await working;
+
+  assert.ok(
+    a.coordinator.snapshot.items.some(
+      ({ text }) =>
+        text === 'Witch did not run /review plan.md: the session was paused',
+    ),
+  );
+
+  a.a.gate = undefined;
+  await a.coordinator.send('resume');
+
+  await until(
+    'resumed',
+    () =>
+      prompts(a).includes('resume') &&
+      a.coordinator.snapshot.phase === 'idle' &&
+      !a.coordinator.snapshot.automatic,
+  );
+
+  assert.equal(reviewed.mock.calls.length, 0);
+});

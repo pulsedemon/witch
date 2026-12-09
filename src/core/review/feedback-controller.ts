@@ -102,7 +102,8 @@ export class FeedbackController {
   }
 
   checkBinding(): void {
-    const batch = this.executing ?? this.awaiting;
+    // the pending owner covers the handoff, after its turn ends and before it awaits its review
+    const batch = this.executing ?? this.awaiting ?? this.review.pending;
 
     if (!batch || this.revoked === batch.id || this.abort.signal.aborted)
       return;
@@ -145,6 +146,19 @@ export class FeedbackController {
     this.review.take();
   }
 
+  reviewParked(): void {
+    this.review.park();
+  }
+
+  reviewResumed(): void {
+    this.review.resume();
+  }
+
+  /** the batch whose review waits, runs or awaits its continuation. */
+  reviewBinding(): ReviewBatch | undefined {
+    return this.review.followed ?? this.review.pending;
+  }
+
   /** settles an awaiting batch once its review's continuation turn returns, unless that turn wrote no result and requested another review. */
   async reviewEnded(result: TurnResult | undefined): Promise<void> {
     const batch = this.review.end();
@@ -162,11 +176,11 @@ export class FeedbackController {
     await this.settleAwaiting(batch, result);
   }
 
-  /** a dropped request settles its awaiting batch at once, unless the continuation that made it is still running. */
+  /** a dropped request settles its awaiting batch at once, unless the continuation that made it hasn't ended. */
   async reviewDropped(): Promise<void> {
     const batch = this.review.drop();
 
-    if (batch && this.awaiting === batch && this.review.active !== batch)
+    if (batch && this.awaiting === batch && this.review.followed !== batch)
       await this.settleAwaiting(batch, undefined);
   }
 
@@ -284,7 +298,7 @@ export class FeedbackController {
         if (state) {
           state.pullRequest = source.pullRequest;
           await this.host.save();
-          const batch = this.executing ?? this.awaiting;
+          const batch = this.executing ?? this.awaiting ?? this.review.pending;
 
           if (batch) {
             this.revoked = batch.id;

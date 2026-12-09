@@ -601,6 +601,52 @@ test('an existing thread response can be acknowledged without another post', asy
   assert.equal(result.items[1]!.receipts[0]!.disposition, 'already-addressed');
 });
 
+test('a reply settles a finding only when it links every issue its disposition records', async () => {
+  const f = fixture();
+  // GitHub links a URL glued to text, and an autolink inside bold text
+  const glued = 'https://github.com/team/project/issues/70';
+  const bold = 'https://github.com/team/project/issues/71';
+  const markdown = 'https://github.com/team/project/issues/72';
+  const unlinked = 'https://github.com/team/project/issues/8';
+  // these appear only as the prefix of a longer path, inside another link's destination, as another link's label or in code
+  const prefixed = 'https://github.com/team/project/issues/7';
+  const nested = 'https://github.com/team/project/issues/9';
+  const label = 'https://github.com/team/project/issues/10';
+  const code = 'https://github.com/team/project/issues/11';
+  f.response.body += ` and the rest is in fixed:${glued}, **${bold}**, [#72](${markdown}), ${glued}abc, [a search](https://example.com/?u=${nested}), [${label}](https://example.com) and \`${code}\`.`;
+
+  for (const [issues, status] of [
+    [[glued, bold, markdown], 'handled'],
+    [[glued, unlinked], 'blocked'],
+    [[prefixed], 'blocked'],
+    [[nested], 'blocked'],
+    [[label], 'blocked'],
+    [[code], 'blocked'],
+  ] as const) {
+    const result = await reconcileReviews(
+      structuredClone(f.state),
+      f.batch,
+      {
+        ...f.result,
+        items: [
+          f.result.items[0]!,
+          {
+            ...f.batch.items[1]!,
+            disposition: 'fixed',
+            reply: f.response.url,
+            commit: f.commit,
+            issues: [...issues],
+          },
+        ],
+      },
+      f.source,
+      async () => true,
+    );
+
+    assert.equal(result.items[1]!.status, status, issues.join(' '));
+  }
+});
+
 test('a summary response must link its own source, even when the reply is on the same PR', async () => {
   const f = fixture();
 

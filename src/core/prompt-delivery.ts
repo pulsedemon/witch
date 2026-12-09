@@ -1,4 +1,5 @@
 import type { ReportDelivery, TurnResult } from '../agents/types.js';
+import { errorMessage } from '../errors.js';
 import type { ConversationStore } from '../persistence/store.js';
 import type { Attachments } from './attachments.js';
 import type { Compaction } from './compaction.js';
@@ -61,9 +62,18 @@ interface DeliveryHost {
 
   reviews: Pick<FileReviews, 'request' | 'requested' | 'takeRequest'>;
 
-  /** `/review` for the agent's request, whose outcome the agent hears even when it never ran. */
-  review(argument: string): Promise<boolean>;
+  /** `/review` for the agent's request, whose outcome, given to `retain`, the agent hears even when it never ran. */
+  review(argument: string, retain: (text: string) => void): Promise<boolean>;
 }
+
+/** a finished review whose continuation waits for delivery to reopen. it holds the outcome, which its prompt carries. */
+interface Continuation {
+  argument: string;
+  outcome: string[];
+}
+
+const unbound =
+  "its pull request no longer holds this checkout's branch or task";
 
 export class PromptDelivery {
   /** prompts taken from the queue's head whose user row isn't saved yet. */
@@ -85,6 +95,9 @@ export class PromptDelivery {
   private relinquished = false;
   /** the halt count of an idle submission waiting for an older drain to settle before it drains again. */
   private waiting?: number;
+  private continuing?: Continuation;
+  /** bumped by every drop, so a continuation that a stop or /clear overtook during its checks never dispatches. */
+  private reviewEpoch = 0;
 
   constructor(
     private readonly host: DeliveryHost,
@@ -175,6 +188,7 @@ export class PromptDelivery {
 
     this.dropReviewRequest(
       reported ? 'an error was reported' : 'a turn failed',
+      reported,
     );
   }
 
@@ -199,58 +213,222 @@ export class PromptDelivery {
     this.drainAfter();
   }
 
+  /** a pause stops work as Escape does, so the waiting /review it would restart goes too; its delivery hold stays the pause's. */
+  pauseStop(stop: () => Promise<void>): Promise<void> {
+    this.dropReviewRequest('the session was paused');
+
+    return stop();
+  }
+
   /** a request that hasn't started doesn't outlive the work that asked for it, so it can't run after an unrelated prompt. */
-  dropReviewRequest(why: string): void {
+  dropReviewRequest(why: string, reporting = false): void {
+    this.reviewEpoch++;
+    const continuing = this.continuing;
+    this.continuing = undefined;
     const argument = this.host.reviews.takeRequest();
+
+    if (continuing !== undefined)
+      this.endReview(undefined).catch((error: unknown) =>
+        this.host.report(error),
+      );
+
+    if (argument !== undefined) {
+      this.repair.reviewDropped();
+
+      this.feedback
+        .reviewDropped()
+        .catch((error: unknown) => this.host.report(error));
+    }
+
     const record = this.host.record();
 
-    if (argument === undefined) return;
+    const texts = [
+      ...(continuing
+        ? [
+            `Witch did not continue after /review ${continuing.argument}: ${why}`,
+          ]
+        : []),
+      ...(argument === undefined
+        ? []
+        : [`Witch did not run /review ${argument}: ${why}`]),
+    ];
 
-    this.repair.reviewDropped();
+    if (!texts.length || !record || this.host.closed()) return;
 
-    this.feedback
-      .reviewDropped()
-      .catch((error: unknown) => this.host.report(error));
+    this.turns.retain(record.id, [...(continuing?.outcome ?? []), ...texts]);
 
-    if (!record || this.host.closed()) return;
+    const notify = () => {
+      for (const text of texts) this.host.notice(text);
+    };
 
-    const text = `Witch did not run /review ${argument}: ${why}`;
-    this.turns.retain(record.id, [text]);
-
-    // a reported error is already on screen, and publishing it again here would run inside its publish
-    if (!this.host.snapshot().error) this.host.notice(text);
+    // a report drops the request inside its own publish, which would replace a notice published here
+    if (reporting)
+      queueMicrotask(() => {
+        if (!this.host.closed()) notify();
+      });
+    else notify();
   }
 
   private async runReviewRequest(): Promise<boolean> {
-    if (!this.automaticReady() || this.host.snapshot().queue.length)
-      return false;
+    if (this.continuing !== undefined)
+      return this.continueReview(this.continuing);
 
-    const argument = this.host.reviews.takeRequest();
+    const ready = () =>
+      this.automaticReady() && !this.host.snapshot().queue.length;
 
-    if (argument === undefined) return false;
+    const argument = this.host.reviews.requested;
 
+    if (argument === undefined || !ready()) return false;
+
+    const record = this.host.record();
+    // the request stays pending through this read, so a stop, a pause or a prompt meanwhile still finds it
+    const lost = await this.bindingLost();
+
+    if (
+      this.host.record() !== record ||
+      this.host.reviews.requested !== argument ||
+      !ready()
+    )
+      return true;
+
+    if (lost) {
+      this.dropReviewRequest(lost);
+
+      return true;
+    }
+
+    this.host.reviews.takeRequest();
     this.feedback.reviewTaken();
     this.repair.reviewTaken();
+    const epoch = this.reviewEpoch;
+    const outcome: string[] = [];
+
+    const keep = () => {
+      if (record && this.host.record() === record)
+        this.turns.retain(record.id, outcome);
+    };
+
+    try {
+      await this.host.review(argument, (text) => outcome.push(text));
+    } catch (error) {
+      keep();
+      await this.endReview(undefined);
+
+      throw error;
+    }
+
+    if (
+      this.host.cancelled() ||
+      this.host.halted() ||
+      epoch !== this.reviewEpoch
+    ) {
+      keep();
+      await this.endReview(undefined);
+
+      return true;
+    }
+
+    this.feedback.reviewParked();
+    this.repair.reviewParked();
+    this.continuing = { argument, outcome };
+
+    return this.continueReview(this.continuing);
+  }
+
+  /**
+   * the continuation of a finished review waits out a delivery hold, such as a /compact, and rechecks its automatic
+   * turn's binding before dispatch. a drop meanwhile, from a stop or /clear, ends it instead.
+   */
+  private async continueReview(continuation: Continuation): Promise<boolean> {
+    if (!this.automaticReady()) return false;
+
+    const lost = await this.bindingLost();
+
+    if (this.continuing !== continuation) return true;
+
+    if (lost || this.host.cancelled() || this.host.halted()) {
+      this.continuing = undefined;
+      this.stopContinuation(continuation, lost);
+      await this.endReview(undefined);
+
+      return true;
+    }
+
+    if (!this.automaticReady()) return false;
+
+    this.continuing = undefined;
+    this.feedback.reviewResumed();
+    this.repair.reviewResumed();
+    const review = this.feedback.reviewBinding();
     let result: TurnResult | undefined;
 
     try {
-      await this.host.review(argument);
-
-      if (this.host.cancelled() || this.host.halted()) return true;
-
-      await this.host.operate(async () => {
-        result = await this.turns.run(
-          `Continue the task that requested /review ${argument}, using its outcome.`,
-          'turn',
-          { silent: 'correction' },
-        );
-      });
+      result = await this.turns.continueReview(
+        [
+          `Continue the task that requested /review ${continuation.argument}, using its outcome:`,
+          ...continuation.outcome,
+        ].join('\n\n'),
+        {
+          review,
+          repair: review ? undefined : this.repair.reviewBinding(),
+          refused: (error) =>
+            this.stopContinuation(continuation, error || unbound),
+        },
+      );
     } finally {
-      this.repair.reviewEnded();
-      await this.feedback.reviewEnded(result);
+      // a prompt the agent never read leaves the outcome to the next turn
+      if (!result || result.inputUnsent) this.stopContinuation(continuation);
+
+      await this.endReview(result);
     }
 
     return true;
+  }
+
+  /** a continuation that won't run leaves its outcome to the next turn, beside a notice naming why when there is one. */
+  private stopContinuation({ argument, outcome }: Continuation, why?: string) {
+    const record = this.host.record();
+
+    const text =
+      why &&
+      `Witch stopped /review ${argument} before its continuation: ${why}`;
+
+    if (record)
+      this.turns.retain(record.id, text ? [...outcome, text] : outcome);
+
+    if (text) this.host.notice(text);
+  }
+
+  private async endReview(result: TurnResult | undefined): Promise<void> {
+    this.repair.reviewEnded();
+    await this.feedback.reviewEnded(result);
+  }
+
+  /** a request waits to run, or a finished review's continuation waits for delivery. */
+  private get reviewWaiting(): boolean {
+    return (
+      this.host.reviews.requested !== undefined || this.continuing !== undefined
+    );
+  }
+
+  /**
+   * why a review an automatic turn requested, or its continuation, can't go on: that turn's claim or checked-out
+   * branch changed, which a queued prompt can do before a repository read catches up, or the check itself failed.
+   */
+  private async bindingLost(): Promise<string | undefined> {
+    const bound = this.feedback.reviewBinding() ?? this.repair.reviewBinding();
+    const record = this.host.record();
+
+    if (!bound || !record) return;
+
+    try {
+      return bound.owner === record.id &&
+        (await this.coordination?.reviews.owns(bound.claim, bound.pullRequest))
+        ? undefined
+        : unbound;
+    } catch (error) {
+      return `its ownership check failed: ${errorMessage(error)}`;
+    }
   }
 
   /** an interrupt leaves a queue a native run held to the composer, including a prompt still being admitted into it. */
@@ -702,7 +880,7 @@ export class PromptDelivery {
         this.automaticReady() &&
         (this.turns.pendingFamiliarReports.length > 0 ||
           this.answerReady() ||
-          this.host.reviews.requested !== undefined ||
+          this.reviewWaiting ||
           this.repair.ready() ||
           this.feedback.ready() ||
           this.merges.ready())
@@ -788,10 +966,7 @@ export class PromptDelivery {
           } else if (this.answerReady() && !tried.has(answers)) {
             tried.add(answers);
             ran = await this.runAutomatic(() => this.turns.answerPeers());
-          } else if (
-            !tried.has('review') &&
-            this.host.reviews.requested !== undefined
-          ) {
+          } else if (!tried.has('review') && this.reviewWaiting) {
             tried.add('review');
             ran = await this.runAutomatic(() => this.runReviewRequest());
           } else if (this.repair.ready())
@@ -873,7 +1048,7 @@ export class PromptDelivery {
 
       // a repair or merge that became ready while this drain ran had its wake dropped
       if (
-        (this.host.reviews.requested !== undefined &&
+        (this.reviewWaiting &&
           this.automaticReady() &&
           !this.host.snapshot().queue.length) ||
         this.repair.ready() ||

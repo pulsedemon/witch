@@ -1,12 +1,13 @@
 /**
  * the `/review` an automatic turn requested before pushing, from admission through the continuation turn Witch starts
  * after it. a request belongs to the owner whose turn was running when it was admitted, or to the owner whose review's
- * continuation asked for another one.
+ * continuation asked for another one. between the review and its continuation the owner is parked: unrelated work
+ * may run then, so it neither inherits the owner's requests nor counts as the owner's turn.
  */
 export class FollowedReview<T> {
   private owner?: T;
   private requested = false;
-  private running = false;
+  private stage?: 'running' | 'parked';
 
   /** the owner whose request waits to run. */
   get pending(): T | undefined {
@@ -15,7 +16,12 @@ export class FollowedReview<T> {
 
   /** the owner whose review, or its continuation turn, is running. */
   get active(): T | undefined {
-    return this.running ? this.owner : undefined;
+    return this.stage === 'running' ? this.owner : undefined;
+  }
+
+  /** the owner whose review has started and whose continuation hasn't ended, for revalidating its binding. */
+  get followed(): T | undefined {
+    return this.stage ? this.owner : undefined;
   }
 
   /** records an admitted request for the owner whose turn is running, if any. */
@@ -33,14 +39,24 @@ export class FollowedReview<T> {
     if (!this.requested) return;
 
     this.requested = false;
-    this.running = true;
+    this.stage = 'running';
+  }
+
+  /** the review ended and its continuation waits for delivery. */
+  park(): void {
+    if (this.stage === 'running') this.stage = 'parked';
+  }
+
+  /** the parked continuation dispatches. */
+  resume(): void {
+    if (this.stage === 'parked') this.stage = 'running';
   }
 
   /** the owner whose review just ended, continuation included. */
   end(): T | undefined {
-    if (!this.running) return;
+    if (!this.stage) return;
 
-    this.running = false;
+    this.stage = undefined;
 
     return this.owner;
   }
@@ -57,6 +73,6 @@ export class FollowedReview<T> {
   clear(): void {
     this.owner = undefined;
     this.requested = false;
-    this.running = false;
+    this.stage = undefined;
   }
 }

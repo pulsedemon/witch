@@ -328,6 +328,19 @@ export class PullRequestRepair {
     this.review.take();
   }
 
+  reviewParked(): void {
+    this.review.park();
+  }
+
+  reviewResumed(): void {
+    this.review.resume();
+  }
+
+  /** the repair whose review waits, runs or awaits its continuation. */
+  reviewBinding(): Repair | undefined {
+    return this.review.followed ?? this.review.pending;
+  }
+
   reviewEnded(): void {
     this.review.end();
   }
