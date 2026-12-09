@@ -39,6 +39,8 @@ const pinned: Readonly<
       ? `${vendor}/${triples[0]}/bin/codex`
       : undefined;
   },
+  opencode: (root, platform) =>
+    `${root}/node_modules/@opencode/cli/../cli-${platform}/bin/opencode`,
 };
 
 /**
