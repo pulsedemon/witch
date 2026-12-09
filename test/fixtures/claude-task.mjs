@@ -274,6 +274,11 @@ if (mode === 'claude-effort-gated')
   while (!existsSync('release'))
     await new Promise((resolve) => setTimeout(resolve, 10));
 
+// a plan review's send deadline fires while its result is still pending
+if (mode === 'send-deadline')
+  while (!existsSync('send-deadline-fired'))
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
 emit(result);
 
 if (mode === 'claude-denied-then-result')

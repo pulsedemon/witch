@@ -244,7 +244,9 @@ export async function launch(
     ? 'draft-check'
     : fault === 'stalled-receipt-check' || fault === 'held-receipt-handle'
       ? 'receipt-check'
-      : undefined;
+      : fault === 'send-deadline'
+        ? 'send-deadline'
+        : undefined;
 
   if (fault === 'aliased-receipt')
     await symlink(checkout, join(root, 'receipt-link'));
@@ -307,10 +309,10 @@ export async function launch(
   if (fault === 'drifted-keys')
     await writeFile(join(checkout, 'review-resend.txt'), block([finding]));
 
-  if (fault === 'malformed')
+  if (fault === 'trailing-failure')
     await writeFile(
       join(checkout, 'review-resend.txt'),
-      'Still no structured findings.',
+      `${replyText}\nI still could not complete the review.`,
     );
 
   await writeFile(
@@ -472,7 +474,7 @@ export async function launch(
 
   // the successful reviews stay on the compiled CLI end to end, as do cases that patch or signal its process
   const child: Wrapper =
-    fault && !probe && fault !== 'stopped'
+    fault && !probe && !deadline && fault !== 'stopped'
       ? reviewInProcess(args, cwd, env)
       : spawn(
           process.execPath,

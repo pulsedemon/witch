@@ -175,7 +175,7 @@ for (const runtime of ['claude', 'codex', 'opencode'] as const) {
       /^after one request to resend the findings block: the findings block must end the final answer$/,
     ],
   ] as const) {
-    test(`a ${runtime} ${fault} review whose resend is invalid too keeps both answers in a failed receipt`, async (t) => {
+    test(`a ${runtime} ${fault} review whose resend is invalid too keeps each distinct answer in a failed receipt`, async (t) => {
       const { checkout, outcome } = await launch(t, runtime, fault);
       const result = await outcome(1);
       assert.equal(result.planSha256, planSha256);
@@ -184,12 +184,15 @@ for (const runtime of ['claude', 'codex', 'opencode'] as const) {
       assert.match(result.reason, reason);
       const reply = await readFile(join(checkout, 'review-reply.txt'), 'utf8');
 
-      // the malformed reviewer resends other text; the trailing one repeats its reply, which shows once
+      // the trailing reviewer resends other text; the malformed one repeats its reply, which shows once
+      const resent = await readFile(
+        join(checkout, 'review-resend.txt'),
+        'utf8',
+      ).catch(() => reply);
+
       assert.equal(
         result.answer,
-        fault === 'malformed'
-          ? `${reply}\n\nStill no structured findings.`
-          : reply,
+        resent === reply ? reply : `${reply}\n\n${resent}`,
       );
 
       assert.equal((await followUps(runtime, checkout)).length, 1);
@@ -202,6 +205,12 @@ for (const runtime of ['claude', 'codex', 'opencode'] as const) {
     assert.deepEqual(await followUps(runtime, checkout), []);
   });
 }
+
+test('a Claude plan review keeps its input open past the send deadline for its first result', async (t) => {
+  const { checkout, outcome } = await launch(t, 'claude', 'send-deadline');
+  assert.equal((await outcome(0)).status, 'completed');
+  await access(join(checkout, 'send-deadline-fired'));
+});
 
 for (const [fault, reason] of [
   ['model', /expected other-model/],

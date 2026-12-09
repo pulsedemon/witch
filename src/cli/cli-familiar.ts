@@ -287,8 +287,13 @@ export async function runClaudeFamiliar(
       awaitingResult = false;
       const latest = task.latestAnswer;
 
+      // a stop, a denied tool or a failed result ends the review whatever the reply would say
       const resend =
-        !task.hasFailure && latest && review!.resend(latest.model, latest.text);
+        !stopped &&
+        !task.hasFailure &&
+        !task.permissionDenials.length &&
+        latest &&
+        review!.resend(latest.model, latest.text);
 
       if (resend) sent = 'the findings resend request';
 

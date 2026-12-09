@@ -3,6 +3,7 @@ export type Fault =
   | 'malformed'
   | 'drifted-keys'
   | 'empty-reply'
+  | 'send-deadline'
   | 'edited'
   | 'stale'
   | 'model'
