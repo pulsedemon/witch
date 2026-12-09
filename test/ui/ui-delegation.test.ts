@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { createElement } from 'react';
 import { test } from 'vitest';
+import { routingView } from '../../src/core/runtime/familiar-only.js';
 import { defaultPolicy } from '../../src/core/runtime/routing.js';
 import type { Catalog } from '../../src/core/runtime/routing.js';
 import { DelegationStore } from '../../src/persistence/delegation.js';
@@ -46,7 +47,7 @@ test('each /delegation change round-trips through the policy file', async () => 
       'family claude sonnet',
       {
         ...policy,
-        families: { claude: 'sonnet', codex: 'sol' },
+        families: { ...policy.families, claude: 'sonnet' },
         work: { implementation: 'codex:astra' },
       },
     ],
@@ -55,7 +56,7 @@ test('each /delegation change round-trips through the policy file', async () => 
       {
         ...policy,
         shiftAt: 75,
-        families: { claude: 'sonnet', codex: 'sol' },
+        families: { ...policy.families, claude: 'sonnet' },
         work: { implementation: 'codex:astra' },
       },
     ],
@@ -64,7 +65,7 @@ test('each /delegation change round-trips through the policy file', async () => 
       {
         ...policy,
         shiftAt: null,
-        families: { claude: 'sonnet', codex: 'sol' },
+        families: { ...policy.families, claude: 'sonnet' },
         work: { implementation: 'codex:astra' },
       },
     ],
@@ -73,9 +74,9 @@ test('each /delegation change round-trips through the policy file', async () => 
       {
         ...policy,
         shiftAt: null,
-        families: { claude: 'sonnet', codex: 'sol' },
+        families: { ...policy.families, claude: 'sonnet' },
         work: { implementation: 'codex:astra' },
-        efforts: { claude: 'high', codex: 'medium' },
+        efforts: { ...policy.efforts, codex: 'medium' },
       },
     ],
   ] as const) {
@@ -112,7 +113,58 @@ test('a stored policy keeps the default review effort of each runtime it does no
   assert.deepEqual((await store.read()).efforts, {
     claude: 'high',
     codex: 'low',
+    opencode: 'high',
   });
+});
+
+test('a stored policy from before opencode routes opencode work on the deepseek family', async () => {
+  const directory = `${await scratch('witch-delegation-')}/delegation`;
+  const store = await DelegationStore.open(directory);
+
+  await writeFile(
+    `${directory}/policy.json`,
+    JSON.stringify({
+      ...defaultPolicy,
+      families: { claude: 'sonnet', codex: 'sol' },
+    }),
+  );
+
+  assert.deepEqual((await store.read()).families, {
+    claude: 'sonnet',
+    codex: 'sol',
+    opencode: 'deepseek',
+  });
+});
+
+test('/delegation refuses an implementation rule naming opencode and accepts it for review', () => {
+  const view = routingView(
+    {
+      agents: installed.map((id) => ({ id, label: id, installed: true })),
+      models: catalog.models,
+      latest: catalog.latest,
+    },
+    () => true,
+  );
+
+  assert.equal(
+    changeDelegation(
+      'implementation opencode',
+      defaultPolicy,
+      view.catalog,
+      view.installed,
+    ),
+    "opencode runs only read-only familiars, so it can't take implementation.",
+  );
+
+  assert.deepEqual(
+    changeDelegation(
+      'review opencode:hy',
+      defaultPolicy,
+      view.catalog,
+      view.installed,
+    ),
+    { ...defaultPolicy, work: { review: 'opencode:hy' } },
+  );
 });
 
 test('automatic placement accepts single work and review keeps its coverage rule', () => {
