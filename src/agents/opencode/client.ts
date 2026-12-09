@@ -27,7 +27,14 @@ const eventSchema = z.discriminatedUnion('type', [
   }),
   sessionEvent('session.execution.succeeded', {}),
   sessionEvent('session.execution.failed', {
-    error: z.object({ message: z.string() }),
+    error: z.object({
+      /** opencode's classification, such as `provider.quota` or `provider.rate-limit`. */
+      type: z.string(),
+      message: z.string(),
+      /** the provider's HTTP status, when the failure came from a response. */
+      status: z.number().optional(),
+      retryAfterMs: z.number().optional(),
+    }),
   }),
   sessionEvent('session.execution.interrupted', { reason: z.string() }),
 ]);

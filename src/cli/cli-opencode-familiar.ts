@@ -9,7 +9,7 @@ import { startServer } from '../agents/opencode/server.js';
 import type { OpencodeServer } from '../agents/opencode/server.js';
 import { withTail } from '../agents/stderr.js';
 import { toolTitle } from '../agents/tool-title.js';
-import type { TaskStatus } from '../agents/types.js';
+import type { ExhaustedLimit, TaskStatus } from '../agents/types.js';
 import { gitIn, topLevel } from '../core/repository/checkout-git.js';
 import {
   insideDirectory,
@@ -92,6 +92,8 @@ export async function runOpencodeFamiliar(
   let progress: FamiliarProgress = { status: 'running', tools: 0 };
   let status = 'failed' as TaskStatus;
   let outcome: string | undefined;
+  /** set when opencode reported the account out of credits. */
+  let refusal: ExhaustedLimit | undefined;
   /** the texts of the latest assistant message, which carries the final answer once the run ends. */
   let answer: { message?: string; texts: string[] } = { texts: [] };
 
@@ -271,11 +273,21 @@ export async function runOpencodeFamiliar(
 
           return;
 
-        case 'session.execution.failed':
-          outcome = event.data.error.message;
+        case 'session.execution.failed': {
+          const { message, type, status, retryAfterMs } = event.data.error;
+          outcome = message;
+
+          // OpenRouter answers 402 when credits run out; opencode also types an upstream 429 quota answer `provider.quota`
+          if (type === 'provider.quota' && status === 402)
+            refusal =
+              retryAfterMs === undefined
+                ? {}
+                : { resetsAt: Math.ceil((Date.now() + retryAfterMs) / 1000) };
+
           ended.resolve();
 
           return;
+        }
 
         case 'session.execution.interrupted':
           outcome = `opencode interrupted the run: ${event.data.reason}`;
@@ -342,6 +354,7 @@ export async function runOpencodeFamiliar(
     const terminal: FamiliarProgress = {
       ...progress,
       status,
+      ...(status === 'failed' && refusal && { exhausted: refusal }),
       report: [
         text,
         outcome,

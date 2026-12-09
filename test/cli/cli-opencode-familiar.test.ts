@@ -243,8 +243,38 @@ test('an opencode familiar runs its prompt on a read-only agent at the routed mo
 test("a failed opencode run fails the familiar with opencode's error", async () => {
   const f = await fixture({ mode: 'failed' });
   assert.equal(await f.exit(), 1);
-  assert.match(f.output(), /Free usage exceeded/);
-  assert.equal(f.actions('familiar-update').at(-1)!.progress.status, 'failed');
+  assert.match(f.output(), /Rate limited by the provider/);
+  const { progress } = f.actions('familiar-update').at(-1)!;
+  assert.equal(progress.status, 'failed');
+  assert.equal(progress.exhausted, undefined);
+});
+
+test('out of credits marks all of opencode until the reset opencode gave', async () => {
+  const before = Date.now();
+  const f = await fixture({ mode: 'quota-reset' });
+  assert.equal(await f.exit(), 1);
+  const after = Date.now();
+  const { progress } = f.actions('familiar-update').at(-1)!;
+  assert.equal(progress.status, 'failed');
+  assert.equal(progress.exhausted?.model, undefined);
+  const resetsAt = progress.exhausted?.resetsAt ?? 0;
+  assert.ok(resetsAt >= Math.ceil((before + 3_600_000) / 1000), `${resetsAt}`);
+  assert.ok(resetsAt <= Math.ceil((after + 3_600_000) / 1000), `${resetsAt}`);
+});
+
+test('out of credits without a retry time marks opencode with no reset', async () => {
+  const f = await fixture({ mode: 'quota' });
+  assert.equal(await f.exit(), 1);
+  const { progress } = f.actions('familiar-update').at(-1)!;
+  assert.deepEqual(progress.exhausted, {});
+});
+
+test('an upstream quota answer relayed as 429 marks nothing', async () => {
+  const f = await fixture({ mode: 'quota-429' });
+  assert.equal(await f.exit(), 1);
+  const { progress } = f.actions('familiar-update').at(-1)!;
+  assert.equal(progress.status, 'failed');
+  assert.equal(progress.exhausted, undefined);
 });
 
 test('a run that ends before its prompt request returns still completes', async () => {
