@@ -1,4 +1,5 @@
 import type { ReportDelivery, TurnResult } from '../agents/types.js';
+import { errorMessage } from '../errors.js';
 import type { ConversationStore } from '../persistence/store.js';
 import type { Attachments } from './attachments.js';
 import type { Compaction } from './compaction.js';
@@ -76,6 +77,10 @@ export class PromptDelivery {
   private readonly deliveryHolds = new Set<{ compacting?: () => boolean }>();
   private admissions = 0;
   private admitting: Promise<unknown> = Promise.resolve();
+  /** the native run start whose end was last reported or seen. */
+  private settledStart = 0;
+  /** the files of a requested review that ran, whose follow-up turn waits for the drain. */
+  private continuation?: string;
   /** a wake a native run outside a turn deferred. `submission` is the halt count when the user submitted into it: that submission runs past an earlier halt, as `send` would, and a later halt leaves it for the composer. */
   private deferred?: { submission?: number };
   private halts = 0;
@@ -171,14 +176,21 @@ export class PromptDelivery {
   haltRaised(reported = false): void {
     this.halts++;
 
+    // a reported error drops the request once its own publish has shown it
     if (reported) this.reports++;
-
-    this.dropReviewRequest(
-      reported ? 'an error was reported' : 'a turn failed',
-    );
+    else this.dropReviewRequest('a turn failed');
   }
 
-  /** records the session agent's `--review` request, which runs after its turn and the queued prompts. */
+  /** a native run's reported end, or with no outcome `nativeRunning` going false. `start` counts native run starts, so a run outside a turn that ended unfinished, or never reported its end, drops the request as a failed turn does. */
+  nativeRunEnded(start: number, outcome?: 'completed' | 'unfinished'): void {
+    const unreported = !outcome && this.settledStart !== start;
+    this.settledStart = start;
+
+    if ((outcome === 'unfinished' || unreported) && !this.turns.turnOpen)
+      this.dropReviewRequest('a native run did not finish');
+  }
+
+  /** records the session agent's `--review` request, from a turn or a native run outside one, which runs after that work and the queued prompts. */
   requestReview(argument: string): void {
     const { phase } = this.host.snapshot();
 
@@ -187,9 +199,21 @@ export class PromptDelivery {
         `Witch can't take a /review request while ${this.host.opening() ? 'a conversation opens' : phase}.`,
       );
 
-    if (!this.turns.turnOpen || this.automaticHeld)
+    // a source reservation alone holds delivery but runs no agent that could ask
+    if (!this.turns.turnOpen && !this.host.snapshot().nativeRunning)
       throw new Error(
-        'Request a /review during a turn. Witch drops requests that outlive one.',
+        'Request a /review during a turn or a native run. Witch drops requests that outlive one.',
+      );
+
+    if (this.pauses.held)
+      throw new Error(
+        "A peer paused this conversation, so Witch can't take a /review request until it resumes.",
+      );
+
+    // a request taken now would run only after the user's next, unrelated prompt
+    if (this.automaticHeld || this.host.halted())
+      throw new Error(
+        "Witch holds automatic work until your user's next prompt, so it can't take a /review request now.",
       );
 
     this.host.reviews.request(argument);
@@ -197,18 +221,41 @@ export class PromptDelivery {
     this.drainAfter();
   }
 
-  /** a request that hasn't started doesn't outlive the work that asked for it, so it can't run after an unrelated prompt. */
-  dropReviewRequest(why: string): void {
-    const argument = this.host.reviews.takeRequest();
+  /** a request that hasn't started, or the follow-up of one that ran, doesn't outlive the work that asked for it, so it can't run after an unrelated prompt. */
+  dropReviewRequest(
+    why: string,
+    argument = this.host.reviews.takeRequest(),
+  ): void {
+    this.continuation = undefined;
     const record = this.host.record();
 
     if (argument === undefined || !record || this.host.closed()) return;
 
     const text = `Witch did not run /review ${argument}: ${why}`;
     this.turns.retain(record.id, [text]);
+    this.host.notice(text);
+  }
 
-    // a reported error is already on screen, and publishing it again here would run inside its publish
-    if (!this.host.snapshot().error) this.host.notice(text);
+  /** takes a waiting request before `clear` disconnects, which would drop it, and drops it once `clear` has forgotten conversation `id`'s old context, so its line reaches the fresh session; a clear that ends before forgetting gives its own reason. */
+  async clearing(
+    id: string,
+    clear: (forget: () => void) => Promise<void>,
+  ): Promise<void> {
+    const argument = this.host.reviews.takeRequest();
+    let why: string | undefined;
+
+    try {
+      await clear(() => {
+        this.turns.forget(id);
+        why = 'the context was cleared';
+      });
+    } catch (error) {
+      why ??= errorMessage(error);
+
+      throw error;
+    } finally {
+      this.dropReviewRequest(why ?? 'the work was stopped', argument);
+    }
   }
 
   private async runReviewRequest(): Promise<boolean> {
@@ -221,7 +268,24 @@ export class PromptDelivery {
 
     await this.host.review(argument);
 
-    if (this.host.cancelled() || this.host.halted()) return true;
+    if (!this.host.cancelled() && !this.host.halted())
+      this.continuation = argument;
+
+    return true;
+  }
+
+  /** the follow-up turn of a requested review, admitted as other automatic work is, after the prompts queued meanwhile. */
+  private async continueReview(): Promise<boolean> {
+    const argument = this.continuation;
+
+    if (
+      argument === undefined ||
+      !this.automaticReady() ||
+      this.host.snapshot().queue.length
+    )
+      return false;
+
+    this.continuation = undefined;
 
     await this.host.operate(async () => {
       await this.turns.run(
@@ -234,8 +298,15 @@ export class PromptDelivery {
     return true;
   }
 
+  /** Escape drops a waiting request, holds automatic work until the next prompt and gives a queue a native run held back to the composer. */
+  interrupted(): void {
+    this.dropReviewRequest('the work was stopped');
+    this.automaticHeld = true;
+    this.relinquish();
+  }
+
   /** an interrupt leaves a queue a native run held to the composer, including a prompt still being admitted into it. */
-  relinquish(): void {
+  private relinquish(): void {
     if (!this.deferred && !(this.admissions && this.holdsForNativeRun()))
       return;
 
@@ -684,6 +755,7 @@ export class PromptDelivery {
         (this.turns.pendingFamiliarReports.length > 0 ||
           this.answerReady() ||
           this.host.reviews.requested !== undefined ||
+          this.continuation !== undefined ||
           this.repair.ready() ||
           this.feedback.ready() ||
           this.merges.ready())
@@ -770,6 +842,12 @@ export class PromptDelivery {
             tried.add(answers);
             ran = await this.runAutomatic(() => this.turns.answerPeers());
           } else if (
+            !tried.has('continue') &&
+            this.continuation !== undefined
+          ) {
+            tried.add('continue');
+            ran = await this.runAutomatic(() => this.continueReview());
+          } else if (
             !tried.has('review') &&
             this.host.reviews.requested !== undefined
           ) {
@@ -854,7 +932,8 @@ export class PromptDelivery {
 
       // a repair or merge that became ready while this drain ran had its wake dropped
       if (
-        (this.host.reviews.requested !== undefined &&
+        ((this.host.reviews.requested !== undefined ||
+          this.continuation !== undefined) &&
           this.automaticReady() &&
           !this.host.snapshot().queue.length) ||
         this.repair.ready() ||

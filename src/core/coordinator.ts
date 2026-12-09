@@ -148,7 +148,11 @@ export class Coordinator {
     task: () => this.task,
     draining: () => this.delivery.drained,
     holdDelivery: () => this.holdPromptDelivery(),
-    stop: () => this.stopCurrent(),
+    stop: () => {
+      this.delivery.dropReviewRequest('a peer paused the work');
+
+      return this.stopCurrent();
+    },
     changed: () => this.delivery.drainAfter(),
     notice: (text) => this.notice(text, { save: false }),
   });
@@ -512,7 +516,6 @@ export class Coordinator {
         'Wait for the file reviewers before changing conversations',
       );
 
-    this.delivery.dropReviewRequest('the conversation changed');
     this.opening = true;
 
     try {
@@ -538,6 +541,7 @@ export class Coordinator {
         throw error;
       }
 
+      this.delivery.dropReviewRequest('the conversation changed');
       let failure: unknown;
 
       try {
@@ -596,13 +600,11 @@ export class Coordinator {
     }
   }
 
-  send(prompt: string, options: { composer?: boolean } = {}): Promise<void> {
-    return this.delivery.send(prompt, options);
-  }
+  send = (prompt: string, options: { composer?: boolean } = {}) =>
+    this.delivery.send(prompt, options);
 
-  unqueue(id: string, draft: string): string[] {
-    return this.delivery.unqueue(id, draft);
-  }
+  unqueue = (id: string, draft: string): string[] =>
+    this.delivery.unqueue(id, draft);
 
   draft = (id: string, text: string): void => this.delivery.draft(id, text);
 
@@ -634,9 +636,8 @@ export class Coordinator {
   giveBack = (id: string, draft: string): boolean =>
     this.delivery.giveBack(id, draft);
 
-  holdPromptDelivery(compacting?: () => boolean): () => void {
-    return this.delivery.holdPromptDelivery(compacting);
-  }
+  holdPromptDelivery = (compacting?: () => boolean): (() => void) =>
+    this.delivery.holdPromptDelivery(compacting);
 
   paste = (text: string, before: string): string | undefined =>
     this.attachments.paste(text, before);
@@ -674,13 +675,15 @@ export class Coordinator {
   async clear(): Promise<void> {
     await this.operate('starting', async () => {
       await this.refuseQueued();
-      this.delivery.dropReviewRequest('the context was cleared');
       const conversation = this.current();
       await this.fileReviews.close(new NativeStop({}));
       await this.familiarLaunches?.close(stopDeadline());
       const scope = await this.memory.scopePaths(conversation.cwd);
       this.reviewers.forget();
-      await this.link.clear(scope, () => this.turns.forget(conversation.id));
+
+      await this.delivery.clearing(conversation.id, (forget) =>
+        this.link.clear(scope, forget),
+      );
     });
   }
 
@@ -830,9 +833,7 @@ export class Coordinator {
   }
 
   interrupt(options: AgentStopOptions = {}): Promise<void> {
-    this.delivery.dropReviewRequest('the work was stopped');
-    this.delivery.automaticHeld = true;
-    this.delivery.relinquish();
+    this.delivery.interrupted();
 
     if (!this.closed) {
       if (this.runtimes.reviewSwitchPending) return Promise.resolve();
@@ -1035,8 +1036,8 @@ export class Coordinator {
       retainedReport: (...report) =>
         this.delivery.familiarReport(conversation, ...report),
       retain: (text) => this.turns.retain(conversation.id, [text]),
-      turn: (prompt) =>
-        this.turns.reviewCorrection(prompt, () => this.halted()),
+      turn: (prompt, delivered) =>
+        this.turns.reviewCorrection(prompt, () => this.halted(), delivered),
       operate: (rounds) => this.operate('running', rounds),
       idle: () => !this.snapshot.error && this.snapshot.phase === 'idle',
     });
@@ -1149,9 +1150,7 @@ export class Coordinator {
     await this.coordination.takeTask(reference);
   }
 
-  compact(): Promise<boolean> {
-    return this.compaction.start();
-  }
+  compact = (): Promise<boolean> => this.compaction.start();
 
   private requireFreeSource(): void {
     if (this.snapshot.sourceReserved)
@@ -1381,8 +1380,9 @@ export class Coordinator {
     }
   }
 
-  /** commits a no-turn run's notes as a completed turn's when it succeeded with nothing else holding the conversation; otherwise recovery keeps them. */
+  /** commits a no-turn run's notes as a completed turn's when it succeeded with nothing else holding the conversation; otherwise recovery keeps them. an unfinished one drops a waiting /review request, as a failed turn does. */
   private runEnded(outcome: 'completed' | 'unfinished'): void {
+    this.delivery.nativeRunEnded(this.nativeStarts, outcome);
     const run = this.runs.ended();
 
     if (!run || this.closed) return;
@@ -1471,6 +1471,8 @@ export class Coordinator {
 
     this.snapshot = { ...next, queueOwned: this.delivery.queueOwned(next) };
 
+    if (update.error) this.delivery.dropReviewRequest('an error was reported');
+
     if ('queue' in update) this.delivery.saveQueue();
 
     this.pentacle.set(localActivity, witchWorking(this.snapshot));
@@ -1484,8 +1486,9 @@ export class Coordinator {
     }
 
     if ('nativeRunning' in update && !update.nativeRunning) {
-      // takes a run that ended without reporting, such as on process exit, so the next one starts fresh
+      // takes a run that ended without reporting, such as on process exit, so the next one starts fresh; it didn't finish
       this.runs.ended();
+      this.delivery.nativeRunEnded(this.nativeStarts);
       this.pauses.confirm();
 
       if (this.runtimes.backgroundPending) this.delivery.drainAfter();
