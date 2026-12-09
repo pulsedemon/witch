@@ -57,7 +57,7 @@ export function TooltipLayer({ children }: { children: ReactNode }) {
   );
 }
 
-/** below its box when it fits there, otherwise above, and moved left to end inside the screen. */
+/** below its box when it fits there, otherwise above, or from the screen's top over the box when neither fits, and moved left to end inside the screen. */
 function Bubble({
   tip,
   columns,
