@@ -452,7 +452,7 @@ function placement({
     };
   }
 
-  // automatic placement, `other`, `both` and capacity shifts choose among the runtimes that drive conversations
+  // automatic placement, `other` and `both` choose among the runtimes that drive conversations; a capacity shift can also move read-only work onto a familiar-only runtime
   const conversational = installed.filter((id) => !familiarOnly.includes(id));
   const base = work === 'review' && of ? of.runtime : caller;
   const subject = `${work}${work === 'review' && of ? ` of ${of.runtime} work` : ''}`;
@@ -674,7 +674,28 @@ function placement({
         right.capacity.score - left.capacity.score,
     );
 
-    const selected = candidates[0];
+    // free models take read-only work before credits or reserved allowance; a tier with no family there names a capability they lack
+    let free: { runtime: string; model: string; note?: string } | undefined;
+
+    for (const id of work === 'implementation' ? [] : familiarOnly) {
+      if (
+        !installed.includes(id) ||
+        id === producer ||
+        (tier && !pinned && !tiers[tier][id])
+      )
+        continue;
+
+      const shifted = choose(id);
+
+      if ('model' in shifted) {
+        free = { runtime: id, ...shifted };
+
+        break;
+      }
+    }
+
+    const ranked = candidates[0];
+    const selected = ranked?.capacity.priority === 0 || !free ? ranked : free;
 
     // describe() already says a refused runtime ran out
     const protection = state.out
@@ -700,18 +721,24 @@ function placement({
         : keep(`${protection}; ${reasons}`);
     }
 
-    const compared = automatic ? candidates : [own, selected];
+    const compared = automatic
+      ? candidates
+      : selected === free
+        ? [own]
+        : [own, selected];
 
     const explanation = [
       automatic ? `automatic ${work}` : `${subject} prefers ${runtime}`,
       ...compared.map(({ runtime: id, model }) => describe(id, model)),
       ...(protection ? [protection] : []),
       ...blocked,
-      selected.capacity.priority === 1
-        ? `${selected.runtime} has usable credits for its full window`
-        : automatic || state.comparableLoad
-          ? `${selected.runtime} has the most remaining allowance per worker among runtimes with the same coordinator protection, accounting for known reset times`
-          : `${selected.runtime} has included usage left`,
+      selected === free
+        ? `no runtime has unreserved included usage, and ${selected.runtime} reports no usage limits`
+        : ranked?.capacity.priority === 1
+          ? `${selected.runtime} has usable credits for its full window`
+          : automatic || state.comparableLoad
+            ? `${selected.runtime} has the most remaining allowance per worker among runtimes with the same coordinator protection, accounting for known reset times`
+            : `${selected.runtime} has included usage left`,
       ...(pinned && selected.runtime !== runtime
         ? [
             `${modelName(catalog, selected.runtime, selected.model)} is comparable to ${pinned}`,
