@@ -1,15 +1,9 @@
 import { isUtf8 } from 'node:buffer';
 import { constants } from 'node:fs';
-import { mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, realpath, rm, stat } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import {
-  beforeDeadline,
-  NativeStopTimeout,
-  stopDeadline,
-  stopOptions,
-} from '../../agents/shutdown.js';
 import { identify, sameIdentity } from '../../persistence/directories.js';
 import type { Identity } from '../../persistence/directories.js';
 import { openWithoutSymlinks } from '../../persistence/open-file.js';
@@ -264,59 +258,4 @@ export async function interruptibleDirectory(
 
     throw error;
   });
-}
-
-export async function withTargetSnapshots<T>(
-  directory: string,
-  texts: TargetSnapshot['texts'],
-  run: (files: Readonly<Record<string, string>>) => Promise<T>,
-  signal?: AbortSignal,
-) {
-  signal?.throwIfAborted();
-
-  const staged = await interruptibleDirectory(
-    join(directory, 'targets-'),
-    signal,
-  );
-
-  try {
-    const files: [string, string][] = [];
-    const copies = new Map<string, string>();
-
-    for (const [name, text] of Object.entries(texts)) {
-      signal?.throwIfAborted();
-      let path = copies.get(text);
-
-      if (!path) {
-        path = join(staged, `target-${copies.size}.txt`);
-        const copy = path;
-
-        await interruptibleRead(
-          // exclusive, so a link already at the path is never followed
-          () => writeFile(copy, text, { mode: 0o600, flag: 'wx', signal }),
-          signal,
-        );
-
-        copies.set(text, path);
-      }
-
-      files.push([name, path]);
-    }
-
-    signal?.throwIfAborted();
-
-    return await run(Object.fromEntries(files));
-  } finally {
-    const removing = rm(staged, { recursive: true, force: true });
-
-    // cancellation still cleans up, but a stalled removal is left running after Escape or the stop deadline
-    if (signal?.aborted)
-      await beforeDeadline(
-        removing,
-        stopDeadline(stopOptions(signal)?.deadline),
-      ).catch((error: unknown) => {
-        if (!(error instanceof NativeStopTimeout)) throw error;
-      });
-    else await interruptibleRead(() => removing, signal);
-  }
 }

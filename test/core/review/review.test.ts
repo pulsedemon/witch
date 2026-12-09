@@ -571,21 +571,28 @@ test('brief carries the diff for a diff round and asks for the full text in a fu
   const known = [{ file: 'plan.md', line: 4, message: 'em dash in prose' }];
 
   const diffed = brief({
-    snapshots: {
-      'plan.md': '/scratch/target-a',
-      'docs/b.md': '/scratch/target-b',
+    texts: {
+      'plan.md': '# Plan\nalpha\n',
+      'docs/b.md': 'run of ``` inside\n```\nstill b\n',
     },
     scope: 'diff',
-    diff: '@@ -1 +1 @@\n-a\n+b\n',
+    diff: '@@ -1 +1,2 @@\n-a\n+b\n+```\n',
     known,
     declined: [{ finding: finding(6, true), reason: 'line 6 already does it' }],
   });
 
   assert.match(diffed, /^- plan\.md$/m);
   assert.match(diffed, /^- docs\/b\.md$/m);
-  assert.match(diffed, /^\+b$/m);
+  assert.match(diffed, /^````diff\n@@ -1 \+1,2 @@\n-a\n\+b\n\+```\n````$/m);
   assert.match(diffed, /changes since the last round/);
-  assert.match(diffed, /Target snapshots: .*\/scratch\/target-a/);
+  assert.match(diffed, /^plan\.md\n```\n# Plan\nalpha\n```$/m);
+
+  // the longest backtick run in the text is three, so its fence is four
+  assert.match(
+    diffed,
+    /^docs\/b\.md\n````\nrun of ``` inside\n```\nstill b\n````$/m,
+  );
+
   assert.match(diffed, /^- plan\.md:4: em dash in prose$/m);
 
   assert.match(
@@ -594,7 +601,7 @@ test('brief carries the diff for a diff round and asks for the full text in a fu
   );
 
   const full = brief({
-    snapshots: { 'plan.md': '/scratch/target-a' },
+    texts: { 'plan.md': '# Plan\n' },
     scope: 'full',
     known: [],
     declined: [],
