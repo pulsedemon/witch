@@ -1,11 +1,19 @@
 import assert from 'node:assert/strict';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import { Refusal } from '../../../src/errors.js';
 import { callControl } from '../../../src/persistence/control.js';
 import type { ControlOutcome } from '../../../src/persistence/control.js';
 import type { Coordinator } from '../../../src/core/coordinator.js';
 import { TurnGate } from '../../fixtures/agent.js';
+import { orderedCleanup } from '../../fixtures/cleanup.js';
+import {
+  fixedProjectScopes,
+  pauseDiscovery,
+  unitCoordinationFixture,
+} from '../../fixtures/coordination.js';
+import { refreshed } from '../../fixtures/coordinator-peer-requests.js';
 import { harness } from '../../fixtures/review-harness.js';
+import { until } from '../../fixtures/within.js';
 
 const follow = 'Continue the task that requested /review';
 
@@ -29,6 +37,21 @@ const idle = (h: Awaited<ReturnType<typeof harness>>) =>
       h.coordinator.snapshot.phase === 'idle' &&
       !h.coordinator.snapshot.automatic,
   );
+
+/** waits until no drain runs, since one can start its next step after the phase reads idle. */
+async function settled(h: Awaited<ReturnType<typeof harness>>) {
+  const { delivery } = h.coordinator as unknown as {
+    delivery: { drained?: Promise<void> };
+  };
+
+  for (;;) {
+    await idle(h);
+
+    if (!delivery.drained) return;
+
+    await delivery.drained;
+  }
+}
 
 const followUps = (h: Awaited<ReturnType<typeof harness>>) =>
   h.claude.inputs.filter(({ prompt }) => prompt.startsWith(follow));
@@ -185,7 +208,7 @@ test('Escape during the requested review starts no follow-up turn', async (t) =>
   assert.equal(followUps(h).length, 0);
 });
 
-test('a second request is refused while one waits, and an empty or late one is refused', async (t) => {
+test('a second request is refused while one waits, and a late one is refused', async (t) => {
   const { h, binding, gate } = await requesting(t, 'plan.md');
 
   const files = (files: string) =>
@@ -199,8 +222,6 @@ test('a second request is refused while one waits, and an empty or late one is r
     'A /review of plan.md is already waiting to run. That request stands.',
   );
 
-  const empty = await files('');
-  assert.equal(empty.kind, 'error');
   gate.open();
   await when(h.coordinator, () => followUps(h).length > 0);
   await idle(h);
@@ -210,6 +231,118 @@ test('a second request is refused while one waits, and an empty or late one is r
   assert.equal(
     late.kind === 'error' && late.message,
     'Request a /review during a turn or a native run. Witch drops requests that outlive one.',
+  );
+});
+
+test('a request that names no file is refused', async (t) => {
+  const { gate, reply } = await requesting(t, '');
+  const outcome = reply();
+
+  assert.equal(
+    outcome?.kind === 'error' && outcome.message,
+    'Name the files to review.',
+  );
+
+  gate.open();
+});
+
+/** a turn requests a review that stays pending, behind a delivery hold, until the test releases it. */
+async function pendingRequest(t: Parameters<typeof harness>[0]) {
+  const { h, gate, working } = await requesting(t, 'plan.md');
+  const release = h.coordinator.holdPromptDelivery();
+  gate.open();
+  await working;
+  await idle(h);
+
+  return { h, release };
+}
+
+test('a prompt queued during the requested review runs before its follow-up turn', async (t) => {
+  const { h, gate } = await requesting(t, 'plan.md');
+
+  h.state.during = () => {
+    void h.coordinator.send('during');
+
+    return Promise.resolve();
+  };
+
+  gate.open();
+  await when(h.coordinator, () => followUps(h).length > 0);
+  await idle(h);
+
+  assert.deepEqual(
+    h.claude.inputs.map(({ prompt }) => prompt),
+    ['Work', 'during', `${follow} plan.md, using its outcome.`],
+  );
+});
+
+test('Escape after the requested review and before its follow-up turn cancels that turn', async (t) => {
+  const { h, gate } = await requesting(t, 'plan.md');
+  const later = new TurnGate();
+
+  h.state.during = () => {
+    h.claude.gate = later;
+    void h.coordinator.send('during');
+
+    return Promise.resolve();
+  };
+
+  gate.open();
+  await later.entered;
+  await h.coordinator.interrupt();
+  later.open();
+  await settled(h);
+  await h.coordinator.send('next');
+  await settled(h);
+  assert.equal(h.rounds.length, 1);
+  assert.equal(followUps(h).length, 0);
+  assert.equal(h.claude.inputs.at(-1)!.prompt, 'next');
+});
+
+test('a reported error drops a pending request with a notice that stays shown', async (t) => {
+  const { h } = await pendingRequest(t);
+
+  (h.coordinator as unknown as { report: (error: unknown) => void }).report(
+    new Error('boom'),
+  );
+
+  assert.ok(
+    h
+      .notices()
+      .includes('Witch did not run /review plan.md: an error was reported'),
+  );
+});
+
+test('/clear drops a pending request and its line reaches the fresh session', async (t) => {
+  const { h, release } = await pendingRequest(t);
+  await h.coordinator.clear();
+  release();
+  const dropped = 'Witch did not run /review plan.md: the context was cleared';
+  assert.ok(h.notices().includes(dropped));
+  await h.coordinator.send('next');
+  await idle(h);
+  assert.equal(h.rounds.length, 0);
+  assert.ok(h.claude.inputs.at(-1)!.context!.includes(dropped));
+});
+
+test('a switch whose claim fails drops a pending request for its error, not for a change', async (t) => {
+  const { h } = await pendingRequest(t);
+  await assert.rejects(h.coordinator.selectConversation('missing'));
+
+  assert.deepEqual(
+    h.notices().filter((text) => text.startsWith('Witch did not run')),
+    ['Witch did not run /review plan.md: an error was reported'],
+  );
+});
+
+test('a conversation switch refused for queued prompts drops a pending request for its error, not for a change', async (t) => {
+  const { h } = await pendingRequest(t);
+  await h.coordinator.send('queued');
+  await assert.rejects(h.coordinator.newConversation(), /still queued/);
+
+  assert.deepEqual(
+    h.notices().filter((text) => text.startsWith('Witch did not run')),
+    ['Witch did not run /review plan.md: an error was reported'],
   );
 });
 
@@ -247,18 +380,119 @@ test('a request from a native run outside a turn runs once that run ends, and on
   assert.match(followUps(h)[0]!.context!, /Witch ran \/review plan\.md: /);
 });
 
-test('a native run outside a turn that ends unfinished drops its request, as a failed turn does', async (t) => {
+test.for([
+  ['ends unfinished', 'unfinished'],
+  ['exits without reporting its end', undefined],
+] as const)(
+  'a native run outside a turn that %s drops its request, as a failed turn does',
+  async ([, run], t) => {
+    const { h, enter, reply } = await runRequesting(t);
+    assert.equal(reply.kind === 'review' && reply.admitted, true);
+    enter({ type: 'running', running: false, ...(run && { run }) });
+    await idle(h);
+
+    const dropped =
+      'Witch did not run /review plan.md: a native run did not finish';
+
+    assert.ok(h.notices().includes(dropped));
+    assert.equal(h.rounds.length, 0);
+    assert.equal(followUps(h).length, 0);
+  },
+);
+
+test('a native run that exits without reporting while the source is reserved drops its request', async (t) => {
   const { h, enter, reply } = await runRequesting(t);
   assert.equal(reply.kind === 'review' && reply.admitted, true);
-  enter({ type: 'running', running: false, run: 'unfinished' });
+  const release = h.coordinator.reserveSource();
+  enter({ type: 'running', running: false });
+
+  assert.ok(
+    h
+      .notices()
+      .includes(
+        'Witch did not run /review plan.md: a native run did not finish',
+      ),
+  );
+
+  release();
   await idle(h);
-
-  const dropped =
-    'Witch did not run /review plan.md: a native run did not finish';
-
-  assert.ok(h.notices().includes(dropped));
   assert.equal(h.rounds.length, 0);
-  assert.equal(followUps(h).length, 0);
+});
+
+test('/clear drops a request from a native run outside a turn and its line reaches the fresh session', async (t) => {
+  const { h, reply } = await runRequesting(t);
+  assert.equal(reply.kind === 'review' && reply.admitted, true);
+  await h.coordinator.clear();
+  const dropped = 'Witch did not run /review plan.md: the context was cleared';
+
+  assert.deepEqual(
+    h.notices().filter((text) => text.startsWith('Witch did not run')),
+    [dropped],
+  );
+
+  await h.coordinator.send('next');
+  await settled(h);
+  assert.equal(h.rounds.length, 0);
+  assert.ok(h.claude.inputs.at(-1)!.context!.includes(dropped));
+});
+
+test('a /clear that fails before forgetting the context drops a pending request for its failure', async (t) => {
+  const { h, release } = await pendingRequest(t);
+  h.claude.failClose = true;
+  await assert.rejects(h.coordinator.clear(), /Close failed/);
+  release();
+
+  assert.deepEqual(
+    h.notices().filter((text) => text.startsWith('Witch did not run')),
+    ['Witch did not run /review plan.md: Close failed'],
+  );
+});
+
+test('a native run that starts while an operation holds the running phase can request a review', async (t) => {
+  const h = await harness(t);
+  const binding = await h.binding();
+  await h.coordinator.send('first');
+  await idle(h);
+  const held = Promise.withResolvers<void>();
+  t.onTestFinished(() => held.resolve());
+
+  const { operate } = h.coordinator as unknown as {
+    operate: (phase: 'running', run: () => Promise<void>) => Promise<void>;
+  };
+
+  const operating = operate.call(h.coordinator, 'running', () => held.promise);
+  const enter = h.claude.sessions.at(-1)!.options.onEvent;
+  enter({ type: 'running', running: true });
+
+  const reply = await callControl(binding, {
+    kind: 'review',
+    files: 'plan.md',
+  });
+
+  assert.equal(reply.kind === 'review' && reply.admitted, true);
+  held.resolve();
+  await operating;
+  enter({ type: 'running', running: false, run: 'completed' });
+  await when(h.coordinator, () => followUps(h).length > 0);
+  await settled(h);
+  assert.equal(h.rounds.length, 1);
+});
+
+test('a source reservation with no turn or native run is refused', async (t) => {
+  const h = await harness(t);
+  const binding = await h.binding();
+  const release = h.coordinator.reserveSource();
+  t.onTestFinished(release);
+
+  const reply = await callControl(binding, {
+    kind: 'review',
+    files: 'plan.md',
+  });
+
+  assert.equal(
+    reply.kind === 'error' && reply.message,
+    'Request a /review during a turn or a native run. Witch drops requests that outlive one.',
+  );
 });
 
 test('a native run after a failed turn is refused, since its request would run only after the next prompt', async (t) => {
@@ -316,5 +550,48 @@ test('the outcome line counts rounds, blockers and non-blocking findings sent fo
   assert.match(
     h.claude.inputs.at(-1)!.context!,
     /Witch ran \/review plan\.md: [^\n]* · 3 rounds · 2 blockers sent for correction · 0 declined · 1 non-blocking findings sent · 0 mechanical failures remain · reports in /,
+  );
+});
+
+test('a peer pause that stops a native run outside a turn drops the /review it requested and refuses another', async (t) => {
+  pauseDiscovery(vi.spyOn);
+
+  const f = await unitCoordinationFixture(
+    orderedCleanup(t.onTestFinished),
+    undefined,
+    {
+      nativeProcesses: false,
+    },
+  );
+
+  fixedProjectScopes(f, 'A', 'I');
+  await f.checkout('I');
+  const i = await f.start('I');
+  const a = await f.start('A');
+  a.a.sessions.at(-1)!.options.onEvent({ type: 'running', running: true });
+
+  const control = (
+    client: typeof a,
+    action: Parameters<typeof callControl>[1],
+  ) => client.binding().then((binding) => callControl(binding, action));
+
+  const requested = await control(a, { kind: 'review', files: 'plan.md' });
+  assert.equal(requested.kind, 'review', JSON.stringify(requested));
+  const paused = await control(i, { kind: 'pause' });
+  assert.equal(paused.kind, 'pause', JSON.stringify(paused));
+  await refreshed(a);
+  const dropped = 'Witch did not run /review plan.md: a peer paused the work';
+
+  await until('request dropped', () =>
+    a.coordinator.snapshot.items.some(
+      (item) => item.kind === 'notice' && item.text === dropped,
+    ),
+  );
+
+  const again = await control(a, { kind: 'review', files: 'plan.md' });
+
+  assert.equal(
+    again.kind === 'error' && again.message,
+    "A peer paused this conversation, so Witch can't take a /review request until it resumes.",
   );
 });
