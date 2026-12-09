@@ -162,13 +162,17 @@ export async function runOpencodeFamiliar(
       () => undefined,
     );
 
-    const holder = [cwd, repository].find(
-      (root) => root && (root === control || insideDirectory(root, control)),
+    const overlap = [cwd, repository].find(
+      (root) =>
+        root &&
+        (root === control ||
+          insideDirectory(root, control) ||
+          insideDirectory(control, root)),
     );
 
-    if (holder)
+    if (overlap)
       throw new Error(
-        `opencode can't keep grep and glob out of Witch's control directory inside ${holder}; launch the familiar from a checkout.`,
+        `opencode can't keep grep and glob out of Witch's control directory, which overlaps ${overlap}; launch the familiar from a checkout.`,
       );
 
     abort.signal.throwIfAborted();
