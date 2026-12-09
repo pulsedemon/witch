@@ -762,11 +762,12 @@ for (const [fault, reason] of [
   ['claude-closed-input', /Could not send the plan draft/],
 ] as const) {
   test(`${fault} prevents a Claude review from completing`, async (t) => {
-    const { outcome, status } = await launch(t, 'claude', fault);
+    const { checkout, outcome, status } = await launch(t, 'claude', fault);
     const result = await outcome(1);
     assert.equal(result.status, 'failed');
     assert.equal(status(), result.status);
     assert.match(result.reason, reason);
+    assert.deepEqual(await followUps('claude', checkout), []);
   });
 }
 

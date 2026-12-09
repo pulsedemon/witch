@@ -277,7 +277,8 @@ export async function launch(
       ? 'No structured findings.'
       : fault === 'empty-reply'
         ? ''
-        : fault === 'drifted-keys'
+        : // a denied first turn would otherwise get a resend request for these keys
+          fault === 'drifted-keys' || fault === 'claude-denied'
           ? `Full review.\n${block([{ file: finding.file, line: finding.line, blocking: true, issue: finding.summary, evidence: 'plan.md:1', suggestion: finding.correction }])}`
           : [
               '```json',
