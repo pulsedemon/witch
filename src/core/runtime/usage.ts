@@ -75,6 +75,18 @@ export function over(
   );
 }
 
+/** a window at or over `level` whose known reset is still ahead, current or not, since a window's usage only rises until it resets. */
+export function overUntilReset(
+  limits: readonly Limit[],
+  level: number,
+  now: number,
+): Limit | undefined {
+  return limits.find(
+    ({ percent, resetsAt }) =>
+      percent >= level && resetsAt !== undefined && resetsAt * 1000 > now,
+  );
+}
+
 function words(text: string): string {
   return text
     .toLowerCase()

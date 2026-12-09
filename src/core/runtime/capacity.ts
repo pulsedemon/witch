@@ -6,6 +6,7 @@ import {
   headroom,
   limitsFor,
   over,
+  overUntilReset,
   refused,
 } from './usage.js';
 
@@ -46,7 +47,14 @@ export function capacity(
   const allowed = ordinary && current(ordinary, now) ? ordinary.allowed : null;
   const included = !out && (allowed ?? headroom(limits, 100, now));
   const spent = out || (allowed === null ? over(limits, 100, now) : !allowed);
-  const high = spent || over(limits, shiftAt, now);
+  const pressed = spent || over(limits, shiftAt, now);
+
+  // a stale window keeps the reserve its last reading set until it resets, but never counts as room
+  const lastReading = pressed
+    ? undefined
+    : overUntilReset(limits, shiftAt, now);
+
+  const high = pressed || !!lastReading;
 
   const reserved =
     high &&
@@ -68,6 +76,8 @@ export function capacity(
     included,
     spent,
     high,
+    /** the stale window that alone makes the runtime high. */
+    lastReading,
     reserved,
     comparableLoad,
     // destination credits cannot attract new work until its included window is full

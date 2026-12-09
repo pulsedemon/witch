@@ -6,6 +6,7 @@ import { routingView } from '../../../src/core/runtime/familiar-only.js';
 import type { Route, Tier, Work } from '../../../src/core/runtime/routing.js';
 import { defaultPolicy, route } from '../../../src/core/runtime/routing.js';
 import type { Policy } from '../../../src/core/runtime/routing.js';
+import { USAGE_CURRENT_MS } from '../../../src/core/runtime/usage.js';
 
 const now = 2_000_000_000_000;
 
@@ -301,7 +302,81 @@ test('a review on both runs one opencode familiar for the shares that shift ther
   assert.equal(result.routes.length, 1);
 });
 
-test('unreserved room on a conversational runtime outranks opencode, and opencode outranks destination credits', () => {
+/** a review of Claude work on both runtimes, as `--route review --of claude:<model>` asks. */
+const review = (tier: Tier, accounts: Record<string, AccountReading>) =>
+  route({
+    work: 'review',
+    caller: 'claude',
+    of: { runtime: 'claude', model: 'claude-opus-5-5' },
+    tier,
+    policy: { ...defaultPolicy, efforts: {} },
+    installed,
+    catalog,
+    accounts,
+    demand: pressure.demand,
+    now,
+  });
+
+test("a review on both at a tier opencode lacks runs one opencode familiar instead of spending Claude's reserve", () => {
+  const result = review('standard', pressure.accounts);
+  assert.ok('routes' in result);
+
+  assert.deepEqual(
+    [...result.routes, ...(result.folded ?? [])].map(
+      ({ runtime, model, from }) => ({ runtime, model, from }),
+    ),
+    [shifted, { ...shifted, from: 'codex' }],
+  );
+
+  assert.equal(result.routes.length, 1);
+
+  // Codex's share names the reserved Claude allowance it passed over
+  assert.match(
+    result.folded![0]!.reason,
+    /claude \(7D 93%, resets in 3d0h\); claude: 1 active coordinator/,
+  );
+});
+
+test("a stale Claude reading over the level keeps its coordinator's reserve until the window resets", () => {
+  const stale = (resetsAt: number): AccountReading => ({
+    limits: [
+      {
+        window: '7D',
+        percent: 95,
+        observedAt: now - USAGE_CURRENT_MS - 1,
+        resetsAt,
+      },
+    ],
+  });
+
+  const held = review('cheap', {
+    ...pressure.accounts,
+    claude: stale(now / 1000 + 3600),
+  });
+
+  assert.ok('routes' in held);
+
+  assert.deepEqual(
+    held.routes.map(({ runtime }) => runtime),
+    ['opencode'],
+  );
+
+  assert.match(
+    held.routes[0]!.reason,
+    /claude needs a capacity reserve for its active coordinator per its last 7D reading of 95%/,
+  );
+
+  // past its reset the last reading says nothing about the new window
+  const reset = review('cheap', {
+    ...pressure.accounts,
+    claude: stale(now / 1000),
+  });
+
+  assert.ok('routes' in reset);
+  assert.ok(reset.routes.some(({ runtime }) => runtime === 'claude'));
+});
+
+test('unreserved room on a conversational runtime outranks opencode, and opencode outranks destination credits unless the tier has no family there', () => {
   assert.deepEqual(
     placed(
       ask({
@@ -335,13 +410,33 @@ test('unreserved room on a conversational runtime outranks opencode, and opencod
     ),
     shifted,
   );
+
+  // a tier opencode has no family for would run a weaker model, so credits that run the tier keep it
+  assert.deepEqual(
+    placed(
+      ask({
+        ...pressure,
+        work: 'planning',
+        tier: 'standard',
+        accounts: { ...pressure.accounts, codex: credits },
+      }),
+    ),
+    { runtime: 'codex', model: 'gpt-6.1-sol', from: 'claude' },
+  );
 });
 
-test('a shift reaches opencode only for a cheap capability and only while movement is on', () => {
-  assert.equal(
-    placed(ask({ ...pressure, work: 'planning', tier: 'strong' })).runtime,
-    'claude',
-  );
+test("a shift reaches opencode at any unpinned tier, falling back to its cheap family, a pinned rule's only for a comparable model, and only while movement is on", () => {
+  for (const work of ['planning', 'investigation'] as const)
+    for (const tier of ['standard', 'strong'] as const) {
+      const result = ask({ ...pressure, work, tier });
+      assert.deepEqual(placed(result), shifted, `${work} ${tier}`);
+      assert.ok('reason' in result);
+
+      assert.match(
+        result.reason,
+        new RegExp(`; opencode has no ${tier} family; using its cheap family$`),
+      );
+    }
 
   // a pinned rule keeps its model's capability whatever tier the request names
   for (const tier of [undefined, 'strong'] as const)
