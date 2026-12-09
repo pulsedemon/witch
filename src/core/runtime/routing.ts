@@ -93,7 +93,7 @@ export function ruleFor(policy: Policy, kind: Work): string {
   return policy.work[kind] ?? (kind === 'review' ? 'both' : 'auto');
 }
 
-/** families of comparable capability, per each catalog's own descriptions; a shift lands on a runtime's first listed family, and `--tier` tries a row in order. */
+/** families of comparable capability, per each catalog's own descriptions; a shift lands on a runtime's first listed family, and `--tier` tries a row in order, then the weaker rows on a runtime the tier leaves out. */
 const tiers: Readonly<
   Record<Tier, Readonly<Record<string, readonly string[]>>>
 > = {
@@ -547,15 +547,15 @@ function placement({
       if (tier) {
         const row = tiers[tier][id];
 
-        if (row) {
-          const ordered =
-            policyFamily && row.includes(policyFamily)
-              ? [policyFamily, ...row.filter((name) => name !== policyFamily)]
-              : row;
+        const ordered = (names: readonly string[]) =>
+          policyFamily && names.includes(policyFamily)
+            ? [policyFamily, ...names.filter((name) => name !== policyFamily)]
+            : names;
 
+        if (row) {
           let refusal = '';
 
-          for (const name of ordered) {
+          for (const name of ordered(row)) {
             const resolved = family(id, name, catalog);
 
             if ('model' in resolved) return resolved;
@@ -564,7 +564,22 @@ function placement({
           }
 
           note = `${id} has no ${tier} family it can run: ${refusal}; using its policy family`;
-        } else note = `${id} has no ${tier} family; using its policy family`;
+        } else {
+          const order = Object.keys(tiers) as Tier[];
+
+          for (const below of order.slice(order.indexOf(tier) + 1))
+            for (const name of ordered(tiers[below][id] ?? [])) {
+              const resolved = family(id, name, catalog);
+
+              if ('model' in resolved)
+                return {
+                  ...resolved,
+                  note: `${id} has no ${tier} family; using its ${below} family`,
+                };
+            }
+
+          note = `${id} has no ${tier} family; using its policy family`;
+        }
       }
 
       if (!policyFamily) return { refused: `no family is set for ${id}` };
@@ -702,20 +717,22 @@ function placement({
     );
 
     const ranked = candidates[0];
-    // cheap familiar-only models take read-only work before conversational credits or reserved allowance; a tier with no family there names a capability they lack
+    // cheap familiar-only models take read-only work before conversational credits or reserved allowance; at a tier with no family there they run a weaker one, so they take it only from reserved allowance or nowhere
     let cheaper: { runtime: string; model: string; note?: string } | undefined;
+    let weaker: typeof cheaper;
 
     for (const id of work === 'implementation' ? [] : familiarOnly) {
-      if (
-        !installed.includes(id) ||
-        id === producer ||
-        (tier && !pinned && !tiers[tier][id])
-      )
-        continue;
+      if (!installed.includes(id) || id === producer) continue;
 
       const shifted = choose(id);
 
       if ('model' in shifted) {
+        if (tier && !pinned && !tiers[tier][id]) {
+          weaker ??= { runtime: id, ...shifted };
+
+          continue;
+        }
+
         cheaper = { runtime: id, ...shifted };
 
         break;
@@ -731,9 +748,14 @@ function placement({
     }
 
     const selected =
-      ranked?.capacity.priority === 0 || !cheaper ? ranked : cheaper;
+      ranked?.capacity.priority === 0
+        ? ranked
+        : (cheaper ??
+          (ranked?.capacity.priority === 1 ? ranked : (weaker ?? ranked)));
 
-    // describe() already says a refused runtime ran out
+    const last = state.lastReading;
+
+    // describe() already says a refused runtime ran out, and shows a stale window only as not current
     const protection = state.out
       ? ''
       : state.spent
@@ -741,9 +763,11 @@ function placement({
           ? `${runtime} allows no included usage`
           : `${runtime} has a full applicable usage window`
         : state.reserved
-          ? !demand || demand.unknown.includes(runtime)
-            ? `${runtime} needs a capacity reserve while coordinator activity is unknown`
-            : `${runtime} needs a capacity reserve for its active coordinator${(demand.coordinators[runtime] ?? 0) === 1 ? '' : 's'}`
+          ? `${
+              !demand || demand.unknown.includes(runtime)
+                ? `${runtime} needs a capacity reserve while coordinator activity is unknown`
+                : `${runtime} needs a capacity reserve for its active coordinator${(demand.coordinators[runtime] ?? 0) === 1 ? '' : 's'}`
+            }${last ? ` per its last ${last.window} reading of ${Math.round(last.percent)}%` : ''}`
           : '';
 
     if (!selected) {
@@ -757,9 +781,11 @@ function placement({
         : keep(`${protection}; ${reasons}`);
     }
 
+    const onFamiliar = familiarOnly.includes(selected.runtime);
+
     const compared = automatic
       ? candidates
-      : selected === cheaper
+      : onFamiliar
         ? [own]
         : [own, selected];
 
@@ -768,7 +794,7 @@ function placement({
       ...compared.map(({ runtime: id, model }) => describe(id, model)),
       ...(protection ? [protection] : []),
       ...blocked,
-      selected === cheaper
+      onFamiliar
         ? `no runtime has unreserved included usage, and ${paid(selected.runtime)}`
         : ranked?.capacity.priority === 1
           ? `${selected.runtime} has usable credits for its full window`
