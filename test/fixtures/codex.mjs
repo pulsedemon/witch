@@ -6,6 +6,7 @@ import {
   scriptedQuestion,
   firstTurnReroute,
   reviewAnswer,
+  resendTurn,
   turns,
   modelSettings,
   exitWithScratch,
@@ -1096,6 +1097,8 @@ for await (const line of lines) {
 
       continue;
     }
+
+    if (resendTurn(mainThreadId, reply, notify, file)) continue;
 
     const started = (id) => ({
       method: 'turn/started',

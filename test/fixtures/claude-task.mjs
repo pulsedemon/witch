@@ -8,6 +8,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import process from 'node:process';
+import { createInterface } from 'node:readline';
 import { clearInterval, setInterval, setTimeout } from 'node:timers';
 import { execFileSync, spawn } from 'node:child_process';
 
@@ -61,15 +62,28 @@ if (mode === 'claude-signaled' || mode === 'claude-exit-mid-prompt') {
 
 const emit = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const session_id = 'native-review';
-// a synchronous read of stdin fails with EAGAIN when the pipe is non-blocking and momentarily empty
-let stdin = '';
+// a plan review keeps stdin open after its task input, so the input is its frame count: the prompt, plus a lean launch's settings request
+const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
 
-for await (const chunk of process.stdin.setEncoding('utf8')) stdin += chunk;
+const nextFrame = async () => {
+  for (;;) {
+    const { value, done } = await lines.next();
 
-const input = stdin
-  .split('\n')
-  .filter(Boolean)
-  .map((line) => JSON.parse(line));
+    if (done) return;
+
+    if (value) return JSON.parse(value);
+  }
+};
+
+const input = [];
+
+while (input.length < (process.argv.includes('--strict-mcp-config') ? 2 : 1)) {
+  const frame = await nextFrame();
+
+  if (!frame) break;
+
+  input.push(frame);
+}
 
 // a later empty turn on the response model, optionally after a failed settings lookup
 const laterModel =
@@ -260,6 +274,11 @@ if (mode === 'claude-effort-gated')
   while (!existsSync('release'))
     await new Promise((resolve) => setTimeout(resolve, 10));
 
+// a plan review's send deadline fires while its result is still pending
+if (mode === 'send-deadline')
+  while (!existsSync('send-deadline-fired'))
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
 emit(result);
 
 if (mode === 'claude-denied-then-result')
@@ -358,4 +377,23 @@ else if (mode === 'held-pipe') {
         permission_denials: [],
       });
   }, 10);
+}
+
+// a plan review's resend request gets review-resend.txt, or the first reply again
+const resend = await nextFrame();
+
+if (resend?.type === 'user') {
+  writeFileSync('resend.json', JSON.stringify(resend.message.content));
+
+  const text = existsSync('review-resend.txt')
+    ? readFileSync('review-resend.txt', 'utf8')
+    : result.result;
+
+  emit({
+    type: 'assistant',
+    session_id,
+    message: { model: responseModel, content: [{ type: 'text', text }] },
+  });
+
+  emit({ ...result, result: text, permission_denials: [] });
 }

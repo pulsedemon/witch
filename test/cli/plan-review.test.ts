@@ -16,6 +16,7 @@ import {
   assertTerminalAnswer,
   draft,
   finding,
+  followUps,
   launch,
   model,
   planSha256,
@@ -43,6 +44,7 @@ for (const runtime of ['claude', 'codex', 'opencode'] as const) {
       .findLast((line) => line.startsWith('{'));
 
     assert.equal(terminal, await readFile(receipt, 'utf8'));
+    assert.deepEqual(await followUps(runtime, checkout), []);
 
     const launched = () =>
       readFile(join(checkout, 'launched.json'), 'utf8').then(JSON.parse);
@@ -143,9 +145,74 @@ for (const runtime of ['claude', 'codex', 'opencode'] as const) {
   });
 }
 
+for (const runtime of ['claude', 'codex', 'opencode'] as const) {
+  test(`a ${runtime} reviewer that drifts from the finding keys completes after one resend request`, async (t) => {
+    const { checkout, outcome } = await launch(t, runtime, 'drifted-keys');
+
+    assert.deepEqual(await outcome(0), {
+      planSha256,
+      runtime,
+      model: model[runtime],
+      status: 'completed',
+      findings: [finding],
+    });
+
+    const [request, ...more] = await followUps(runtime, checkout);
+    assert.deepEqual(more, []);
+    assert.match(request!, /findings\.0\.summary/);
+    assert.match(request!, /"summary":"what is wrong"/);
+  });
+}
+
+for (const runtime of ['claude', 'codex', 'opencode'] as const) {
+  for (const [fault, reason] of [
+    [
+      'malformed',
+      /^after one request to resend the findings block: no closed json block$/,
+    ],
+    [
+      'trailing-failure',
+      /^after one request to resend the findings block: the findings block must end the final answer$/,
+    ],
+  ] as const) {
+    test(`a ${runtime} ${fault} review whose resend is invalid too keeps each distinct answer in a failed receipt`, async (t) => {
+      const { checkout, outcome } = await launch(t, runtime, fault);
+      const result = await outcome(1);
+      assert.equal(result.planSha256, planSha256);
+      assert.equal(result.status, 'failed');
+      assert.equal(result.findings, undefined);
+      assert.match(result.reason, reason);
+      const reply = await readFile(join(checkout, 'review-reply.txt'), 'utf8');
+
+      // the trailing reviewer resends other text; the malformed one repeats its reply, which shows once
+      const resent = await readFile(
+        join(checkout, 'review-resend.txt'),
+        'utf8',
+      ).catch(() => reply);
+
+      assert.equal(
+        result.answer,
+        resent === reply ? reply : `${reply}\n\n${resent}`,
+      );
+
+      assert.equal((await followUps(runtime, checkout)).length, 1);
+    });
+  }
+
+  test(`a ${runtime} reviewer with an empty answer gets no resend request`, async (t) => {
+    const { checkout, outcome } = await launch(t, runtime, 'empty-reply');
+    assert.equal((await outcome(1)).status, 'failed');
+    assert.deepEqual(await followUps(runtime, checkout), []);
+  });
+}
+
+test('a Claude plan review keeps its input open past the send deadline for its first result', async (t) => {
+  const { checkout, outcome } = await launch(t, 'claude', 'send-deadline');
+  assert.equal((await outcome(0)).status, 'completed');
+  await access(join(checkout, 'send-deadline-fired'));
+});
+
 for (const [fault, reason] of [
-  ['malformed', /no closed json block/],
-  ['trailing-failure', /findings block must end the final answer/],
   ['model', /expected other-model/],
   ['lost-report', /host did not reply before the deadline/],
 ] as const) {
@@ -161,6 +228,8 @@ for (const [fault, reason] of [
       result.answer,
       await readFile(join(checkout, 'review-reply.txt'), 'utf8'),
     );
+
+    assert.deepEqual(await followUps('codex', checkout), []);
 
     if (fault === 'model') {
       const launched = JSON.parse(
@@ -693,11 +762,12 @@ for (const [fault, reason] of [
   ['claude-closed-input', /Could not send the plan draft/],
 ] as const) {
   test(`${fault} prevents a Claude review from completing`, async (t) => {
-    const { outcome, status } = await launch(t, 'claude', fault);
+    const { checkout, outcome, status } = await launch(t, 'claude', fault);
     const result = await outcome(1);
     assert.equal(result.status, 'failed');
     assert.equal(status(), result.status);
     assert.match(result.reason, reason);
+    assert.deepEqual(await followUps('claude', checkout), []);
   });
 }
 

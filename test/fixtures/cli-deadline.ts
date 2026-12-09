@@ -65,6 +65,13 @@ const patches = {
       replacement: '$1 if (timer._destroyed) MARK',
     },
   },
+  // the send deadline fires once the native has read its input, then writes `send-deadline-fired` in the cwd
+  'send-deadline': {
+    file: 'cli/cli-familiar',
+    match: /sending = setTimeout\(/,
+    replacement:
+      "sending = ((callback) => { const fs = process.getBuiltinModule('node:fs'); const gate = setInterval(() => { if (!fs.existsSync('launched.json')) return; clearInterval(gate); callback(); fs.writeFileSync('send-deadline-fired', ''); }, 10); return gate; })(",
+  },
   // marks only: the terminal snapshot is pushed once this point is passed
   'terminal-report': {
     file: 'cli/cli-familiar',

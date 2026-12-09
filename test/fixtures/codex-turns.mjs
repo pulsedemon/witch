@@ -1223,3 +1223,39 @@ export function exitWithScratch() {
     process.cwd(),
   ).unref();
 }
+
+/** a plan review's resend request, any turn after its first, gets review-resend.txt or the first reply again. */
+export function resendTurn(threadId, reply, notify, file) {
+  if (
+    process.env.WITCH_CODEX_FAMILIAR_FIXTURE !== 'plan-review' ||
+    readFileSync(file('prompts.jsonl'), 'utf8').trim().split('\n').length < 2
+  )
+    return false;
+
+  const turn = { id: 'turn-2', status: 'inProgress' };
+
+  const item = {
+    type: 'agentMessage',
+    id: 'review-resend',
+    text: readFileSync(
+      file(
+        existsSync(file('review-resend.txt'))
+          ? 'review-resend.txt'
+          : 'review-reply.txt',
+      ),
+      'utf8',
+    ),
+    phase: 'final_answer',
+  };
+
+  reply({ turn });
+  notify('turn/started', { threadId, turn });
+  notify('item/completed', { threadId, turnId: turn.id, item });
+
+  notify('turn/completed', {
+    threadId,
+    turn: { ...turn, status: 'completed', error: null, items: [item] },
+  });
+
+  return true;
+}

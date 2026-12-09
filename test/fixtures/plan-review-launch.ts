@@ -52,6 +52,33 @@ export const model = {
   opencode: 'z-ai/glm-5.3-flash',
 };
 
+/** the prompts each runtime's stand-in received after the review prompt. */
+export async function followUps(runtime: Runtime, checkout: string) {
+  const lines = (name: string) =>
+    readFile(join(checkout, name), 'utf8').then((text) =>
+      text
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line)),
+    );
+
+  if (runtime === 'claude')
+    return readFile(join(checkout, 'resend.json'), 'utf8').then(
+      (text) => [JSON.parse(text) as string],
+      () => [],
+    );
+
+  if (runtime === 'codex')
+    return (await lines('prompts.jsonl'))
+      .slice(1)
+      .map((input: { text: string }[]) => input[0]!.text);
+
+  return (await lines('opencode-requests.jsonl'))
+    .filter(({ path }: { path: string }) => path.endsWith('/prompt'))
+    .slice(1)
+    .map(({ body }: { body: { text: string } }) => body.text);
+}
+
 /** the wrapper's last JSON line on stdout keeps the reviewer's scripted reply. */
 export async function assertTerminalAnswer(stdout: string, checkout: string) {
   const terminal = stdout.split('\n').findLast((line) => line.startsWith('{'));
@@ -217,7 +244,9 @@ export async function launch(
     ? 'draft-check'
     : fault === 'stalled-receipt-check' || fault === 'held-receipt-handle'
       ? 'receipt-check'
-      : undefined;
+      : fault === 'send-deadline'
+        ? 'send-deadline'
+        : undefined;
 
   if (fault === 'aliased-receipt')
     await symlink(checkout, join(root, 'receipt-link'));
@@ -240,30 +269,52 @@ export async function launch(
       ]),
     );
 
+  const block = (findings: unknown[]) =>
+    ['```json', JSON.stringify({ findings }), '```'].join('\n');
+
   const replyText =
     fault === 'malformed'
       ? 'No structured findings.'
-      : [
-          '```json',
-          JSON.stringify({
-            findings:
-              fault === 'past-end'
-                ? [
-                    { ...finding, line: 3 },
-                    { ...finding, line: 4 },
-                  ]
-                : fault === 'extra-key'
-                  ? [finding, { field: 'x', ...finding, line: 2 }]
-                  : [
-                      fault === 'foreign-file'
-                        ? { ...finding, file: 'docs/plans/probe.md', line: 999 }
-                        : fault === 'whole-plan' || fault === 'trailing-failure'
-                          ? { ...finding, line: 0 }
-                          : finding,
-                    ],
-          }),
-          '```',
-        ].join('\n');
+      : fault === 'empty-reply'
+        ? ''
+        : // a denied first turn would otherwise get a resend request for these keys
+          fault === 'drifted-keys' || fault === 'claude-denied'
+          ? `Full review.\n${block([{ file: finding.file, line: finding.line, blocking: true, issue: finding.summary, evidence: 'plan.md:1', suggestion: finding.correction }])}`
+          : [
+              '```json',
+              JSON.stringify({
+                findings:
+                  fault === 'past-end'
+                    ? [
+                        { ...finding, line: 3 },
+                        { ...finding, line: 4 },
+                      ]
+                    : fault === 'extra-key'
+                      ? [finding, { field: 'x', ...finding, line: 2 }]
+                      : [
+                          fault === 'foreign-file'
+                            ? {
+                                ...finding,
+                                file: 'docs/plans/probe.md',
+                                line: 999,
+                              }
+                            : fault === 'whole-plan' ||
+                                fault === 'trailing-failure'
+                              ? { ...finding, line: 0 }
+                              : finding,
+                        ],
+              }),
+              '```',
+            ].join('\n');
+
+  if (fault === 'drifted-keys')
+    await writeFile(join(checkout, 'review-resend.txt'), block([finding]));
+
+  if (fault === 'trailing-failure')
+    await writeFile(
+      join(checkout, 'review-resend.txt'),
+      `${replyText}\nI still could not complete the review.`,
+    );
 
   await writeFile(
     join(checkout, 'review-reply.txt'),
@@ -424,7 +475,7 @@ export async function launch(
 
   // the successful reviews stay on the compiled CLI end to end, as do cases that patch or signal its process
   const child: Wrapper =
-    fault && !probe && fault !== 'stopped'
+    fault && !probe && !deadline && fault !== 'stopped'
       ? reviewInProcess(args, cwd, env)
       : spawn(
           process.execPath,
