@@ -129,9 +129,16 @@ if (familiar) {
     const planReview =
       review && createPlanReview(runtime, review, binding.directory);
 
-    process.exitCode = await (
-      runtime === 'codex' ? runCodexFamiliar : runClaudeFamiliar
-    )(binding, name, reportFile, args, lean, planReview);
+    const runners = { claude: runClaudeFamiliar, codex: runCodexFamiliar };
+
+    process.exitCode = await runners[runtime](
+      binding,
+      name,
+      reportFile,
+      args,
+      lean,
+      planReview,
+    );
   } catch (error) {
     process.stderr.write(`witch: ${errorMessage(error)}\n`);
     process.exitCode = 1;

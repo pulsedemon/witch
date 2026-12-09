@@ -9,6 +9,12 @@ import { previewBytes } from '../core/preview.js';
 import { aborted, errorMessage } from '../errors.js';
 import { claudeArguments } from './cli-familiar.js';
 import { codexArguments } from './cli-codex-familiar.js';
+import {
+  familiarOption,
+  familiarRuntimeLabels,
+  familiarRuntimes,
+  type FamiliarRuntime,
+} from '../agents/familiar-runtime.js';
 import { reviewerArguments } from '../core/review/review.js';
 import {
   coordinationActionSchema,
@@ -80,17 +86,24 @@ const reviewOptions = [
   'review-effort',
 ] as const;
 
+/** each runtime's check of the native arguments after `--`. */
+const nativeArguments: Readonly<
+  Record<FamiliarRuntime, (args: readonly string[]) => unknown>
+> = { claude: claudeArguments, codex: codexArguments };
+
 function familiarMode(
   values: CommandValues,
   positionals: string[],
   args: string[],
   separator: number,
 ) {
-  const runtime: 'codex' | 'claude' =
-    values['familiar-codex'] !== undefined ? 'codex' : 'claude';
+  const runtime =
+    familiarRuntimes.find(
+      (candidate) => values[familiarOption(candidate)] !== undefined,
+    ) ?? 'claude';
 
-  const option = runtime === 'codex' ? 'familiar-codex' : 'familiar-claude';
-  const label = runtime === 'codex' ? 'Codex' : 'Claude';
+  const option = familiarOption(runtime);
+  const label = familiarRuntimeLabels[runtime];
   const plan = values['review-plan'];
   const brief = values['review-brief'];
   const model = values['review-model']?.trim();
@@ -140,7 +153,7 @@ function familiarMode(
     reviewInput = { plan: resolve(plan), brief: resolve(brief), model };
     native = reviewerArguments(runtime, model, effort);
   } else {
-    (runtime === 'codex' ? codexArguments : claudeArguments)(positionals);
+    nativeArguments[runtime](positionals);
   }
 
   return {
@@ -273,8 +286,9 @@ export function parseCommand(args = process.argv.slice(2)) {
   const { values, positionals } = parsed;
 
   const reporting =
-    values['familiar-claude'] !== undefined ||
-    values['familiar-codex'] !== undefined ||
+    familiarRuntimes.some(
+      (runtime) => values[familiarOption(runtime)] !== undefined,
+    ) ||
     values['report-file'] !== undefined ||
     values.lean !== undefined ||
     reviewOptions.some((key) => values[key] !== undefined);

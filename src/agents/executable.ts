@@ -19,6 +19,28 @@ const witchRoot = fileURLToPath(new URL('../..', import.meta.url)).replace(
   '',
 );
 
+/** each runtime's binary inside its pinned package for a `platform` such as `darwin-arm64`, before the launchable check. */
+const pinned: Readonly<
+  Record<string, (root: string, platform: string) => string | undefined>
+> = {
+  claude: (root, platform) =>
+    `${root}/node_modules/@anthropic-ai/claude-agent-sdk/../claude-agent-sdk-${platform}/claude`,
+  codex: (root, platform) => {
+    const vendor = `${root}/node_modules/@openai/codex/../codex-${platform}/vendor`;
+    let triples: string[];
+
+    try {
+      triples = readdirSync(vendor);
+    } catch {
+      return undefined;
+    }
+
+    return triples.length === 1
+      ? `${vendor}/${triples[0]}/bin/codex`
+      : undefined;
+  },
+};
+
 /**
  * the native binary bundled with Witch's pinned dependency, or the `WITCH_<RUNTIME>_EXECUTABLE` override when set.
  * the path keeps `..` after pnpm's package link so it names the installed version at each launch; launch its
@@ -36,27 +58,9 @@ export function nativeExecutable(
   if (override !== undefined)
     return launchable(override) ? override : undefined;
 
-  const platform = `${process.platform}-${process.arch}`;
-  let path: string;
+  const path = pinned[runtime]?.(root, `${process.platform}-${process.arch}`);
 
-  if (runtime === 'claude')
-    path = `${root}/node_modules/@anthropic-ai/claude-agent-sdk/../claude-agent-sdk-${platform}/claude`;
-  else if (runtime === 'codex') {
-    const vendor = `${root}/node_modules/@openai/codex/../codex-${platform}/vendor`;
-    let triples: string[];
-
-    try {
-      triples = readdirSync(vendor);
-    } catch {
-      return undefined;
-    }
-
-    if (triples.length !== 1) return undefined;
-
-    path = `${vendor}/${triples[0]}/bin/codex`;
-  } else return undefined;
-
-  return launchable(path) ? path : undefined;
+  return path && launchable(path) ? path : undefined;
 }
 
 /** the pinned Claude binary for workspace familiars, only while `WITCH_EXPERIMENTAL_FAMILIAR_LAUNCH=1` opts in; ignores the executable override. */

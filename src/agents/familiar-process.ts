@@ -11,6 +11,12 @@ import {
   settleBefore,
   terminateBefore,
 } from '../persistence/process.js';
+import {
+  familiarOption,
+  familiarRuntimeLabels,
+  familiarRuntimes,
+  type FamiliarRuntime,
+} from './familiar-runtime.js';
 import { shellWords } from './tool-title.js';
 
 /** a wrapper's own pid and its native child's, as the wrapper reports them. */
@@ -30,8 +36,7 @@ const cleanupMs = 5000;
 /** the binding and modes a wrapper's Witch options select, or undefined when one isn't a Witch option. */
 function witchOptions(words: readonly string[]) {
   const binding: Partial<Record<(typeof bindingOptions)[number], string>> = {};
-  let claude = false;
-  let codex = false;
+  const modes: FamiliarRuntime[] = [];
 
   for (let at = 0; at < words.length; at++) {
     const word = words[at]!;
@@ -61,22 +66,25 @@ function witchOptions(words: readonly string[]) {
     if ((bindingOptions as readonly string[]).includes(name))
       binding[name as (typeof bindingOptions)[number]] = value;
 
-    if (name === 'familiar-claude') claude = true;
+    const mode = familiarRuntimes.find(
+      (runtime) => familiarOption(runtime) === name,
+    );
 
-    if (name === 'familiar-codex') codex = true;
+    if (mode) modes.push(mode);
   }
 
-  return { binding, claude, codex };
+  return { binding, modes };
 }
 
 /**
- * true when `argv` runs `prefix`'s launch words, through its CLI entry, with Witch options that select Claude familiar mode
- * and the prefix's binding however they are spelled. the control directory must be absolute, since Witch doesn't know the
+ * true when `argv` runs `prefix`'s launch words, through its CLI entry, with Witch options that select `runtime`'s familiar
+ * mode and the prefix's binding however they are spelled. the control directory must be absolute, since Witch doesn't know the
  * wrapper's cwd.
  */
-export function claudeFamiliarArgv(
+export function familiarArgv(
   argv: readonly string[],
   prefix: string,
+  runtime: FamiliarRuntime,
 ): boolean {
   let words = shellWords(prefix)?.words ?? [];
 
@@ -120,18 +128,23 @@ export function claudeFamiliarArgv(
       : value === expected;
   };
 
-  // the CLI refuses a wrapper given both modes, so it never runs as this session's Claude familiar
-  return wrapper.claude && !wrapper.codex && bindingOptions.every(same);
+  // the CLI refuses a wrapper given more than one mode, so it never runs as this session's familiar
+  return (
+    wrapper.modes.length === 1 &&
+    wrapper.modes[0] === runtime &&
+    bindingOptions.every(same)
+  );
 }
 
 /**
  * Witch's own identities for a reported pair, accepted only when the child's parent is the wrapper and the wrapper runs as
- * this session's Claude familiar. throws the reason it refuses, including a lookup outlasting its control window. the
+ * this session's familiar on `runtime`. throws the reason it refuses, including a lookup outlasting its control window. the
  * wrapper polls while this runs, so each lookup gets its own window rather than sharing one.
  */
 export async function inspectFamiliarProcesses(
   reported: ReportedProcesses,
   prefix: string,
+  runtime: FamiliarRuntime,
 ): Promise<FamiliarProcesses> {
   const options = { timeout: controlWindow };
 
@@ -182,9 +195,9 @@ export async function inspectFamiliarProcesses(
     )
   ).get(reported.wrapper);
 
-  if (!argv || !claudeFamiliarArgv(argv, prefix))
+  if (!argv || !familiarArgv(argv, prefix, runtime))
     throw new Error(
-      'The reported wrapper is not a Claude familiar of this session.',
+      `The reported wrapper is not a ${familiarRuntimeLabels[runtime]} familiar of this session.`,
     );
 
   const identity = { pid: reported.wrapper, started: wrapper.started };

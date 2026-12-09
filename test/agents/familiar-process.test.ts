@@ -11,7 +11,7 @@ import type { TestContext } from 'vitest';
 import { ClaudeCommands } from '../../src/agents/claude/commands.js';
 import {
   FamiliarCleanup,
-  claudeFamiliarArgv,
+  familiarArgv,
   inspectFamiliarProcesses,
   stopOrphan,
 } from '../../src/agents/familiar-process.js';
@@ -49,7 +49,7 @@ test('a Claude familiar argv must start with the session prefix, select Claude m
   const base = ['/bin/node', '/witch/cli.js'];
 
   const accepts = (argv: string[], from = prefix) =>
-    claudeFamiliarArgv(argv, from);
+    familiarArgv(argv, from, 'claude');
 
   assert.ok(accepts([...base, '--familiar-claude', 'review', '--', 'claude']));
   assert.ok(accepts([...base, '--lean', '--familiar-claude=review', '--']));
@@ -241,13 +241,20 @@ setInterval(() => {}, 1000);
 test('Witch accepts a reported pair only when the child is the wrapper’s and the wrapper runs this session’s Claude familiar', async () => {
   await using w = await wrapper();
 
-  assert.deepEqual(await inspectFamiliarProcesses(w.reported, w.prefix), {
-    wrapper: await identifyProcess(w.reported.wrapper),
-    child: w.child,
-  });
+  assert.deepEqual(
+    await inspectFamiliarProcesses(w.reported, w.prefix, 'claude'),
+    {
+      wrapper: await identifyProcess(w.reported.wrapper),
+      child: w.child,
+    },
+  );
 
   await assert.rejects(
-    inspectFamiliarProcesses({ ...w.reported, child: process.pid }, w.prefix),
+    inspectFamiliarProcesses(
+      { ...w.reported, child: process.pid },
+      w.prefix,
+      'claude',
+    ),
     /not the wrapper’s child/,
   );
 
@@ -255,6 +262,7 @@ test('Witch accepts a reported pair only when the child is the wrapper’s and t
     inspectFamiliarProcesses(
       w.reported,
       `${quote(process.execPath)} /other/cli.js`,
+      'claude',
     ),
     /not a Claude familiar of this session/,
   );
@@ -632,7 +640,9 @@ test('the inspection reads the wrapper and its child one pid per ps call, since 
   const expected = await identifyProcess(w.reported.wrapper);
 
   assert.deepEqual(
-    await countProbes(() => inspectFamiliarProcesses(w.reported, w.prefix)),
+    await countProbes(() =>
+      inspectFamiliarProcesses(w.reported, w.prefix, 'claude'),
+    ),
     {
       value: { wrapper: expected, child: w.child },
       // one ps each for the wrapper and the child, and one to recheck the wrapper
@@ -657,7 +667,7 @@ test('lookups that each answer within the control window are accepted even when 
     identity: 20_000,
   });
 
-  const inspection = inspectFamiliarProcesses(w.reported, w.prefix);
+  const inspection = inspectFamiliarProcesses(w.reported, w.prefix, 'claude');
   await vi.advanceTimersByTimeAsync(60_000);
   assert.deepEqual(await inspection, { wrapper: expected, child: w.child });
 });
@@ -677,7 +687,7 @@ for (const [lookup, held] of [
     await heldLookups(onTestFinished, w, held);
 
     const refused = assert.rejects(
-      inspectFamiliarProcesses(w.reported, w.prefix),
+      inspectFamiliarProcesses(w.reported, w.prefix, 'claude'),
       { message: `The familiar process inspection timed out ${lookup}.` },
     );
 

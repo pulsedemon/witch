@@ -4,6 +4,7 @@ import type { ControlBinding } from '../persistence/control.js';
 import { checkDeadline } from '../persistence/coordination.js';
 import { identitySchema } from '../persistence/directories.js';
 import { FamiliarRun } from './familiar-requests.js';
+import { familiarRuntimeSchema } from './familiar-runtime.js';
 import type { Cast, SendOptions, TurnResult, UserResponse } from './types.js';
 import {
   exhaustedLimitSchema,
@@ -57,7 +58,7 @@ export const familiarActionSchema = z.discriminatedUnion('kind', [
     run: z.string().uuid(),
     name: z.string().trim().min(1),
     /** the wrapper's runtime, since either runtime's session can launch either wrapper. */
-    runtime: z.enum(['claude', 'codex']),
+    runtime: familiarRuntimeSchema,
     planReview: z.literal(true).optional(),
     /** the wrapper's pid, so a pending registration can tell a stdout redirected away from the native command's output. */
     pid: z.number().int().positive().optional(),
