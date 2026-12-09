@@ -18,7 +18,7 @@ import {
 import { orderedCleanup } from '../fixtures/cleanup.js';
 import { turns } from '../fixtures/coordinator.js';
 import { selectionTurn } from '../fixtures/task-selection.js';
-import { fake, forgedLink, show } from '../fixtures/ui.js';
+import { fake, forgedLink, show, sidebarTerminal } from '../fixtures/ui.js';
 import { until, within } from '../fixtures/within.js';
 
 function peer(index: number): CoordinationSnapshot['peers'][number] {
@@ -102,7 +102,7 @@ test('peer sidebar uses the task, agent, actual status and linked checkout on tw
 
   const ui = show(
     createElement(App, { coordinator: fixture.app, onExit() {} }),
-    115,
+    sidebarTerminal,
     30,
   );
 
@@ -184,7 +184,7 @@ for (const [height, expected] of [
 
     const ui = show(
       createElement(SidebarView, { coordinator: fixture.app, height }),
-      115,
+      sidebarTerminal,
       height,
     );
 
@@ -214,7 +214,7 @@ test('peer labels cannot insert extra rows or forged terminal links', async () =
 
   const ui = show(
     createElement(App, { coordinator: fixture.app, onExit() {} }),
-    115,
+    sidebarTerminal,
     25,
   );
 
@@ -308,7 +308,7 @@ test('a real peer updates its summary and keeps its reservation across an origin
 
   const ui = show(
     createElement(App, { coordinator: b.coordinator, onExit() {} }),
-    115,
+    sidebarTerminal,
     30,
   );
 
@@ -538,7 +538,7 @@ test('queue and suggestion rows preserve task links and detailed activity status
 
   const ui = show(
     createElement(App, { coordinator: fixture.app, onExit() {} }),
-    115,
+    sidebarTerminal,
     40,
   );
 
@@ -592,7 +592,7 @@ test('task selection advances live and suggested ownership stays visible at narr
 
   const ui = show(
     createElement(App, { coordinator: b.coordinator, onExit() {} }),
-    115,
+    sidebarTerminal,
     40,
   );
 

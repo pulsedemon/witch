@@ -5,12 +5,16 @@ import { agentDisplay, applyDisplayUpdate } from '../../src/core/state.js';
 import { boundCommandTitle } from '../../src/agents/tool-title.js';
 import { claudeTitle } from '../../src/agents/claude/tool-title.js';
 import { App } from '../../src/ui/App.js';
+import { sidebarWidth } from '../../src/ui/status/sidebar-layout.js';
 import { show, fake, drag, TAB, ENTER } from '../fixtures/ui.js';
 import { until } from '../fixtures/within.js';
 import { CMD_C } from '../fixtures/ui-transcript.js';
 
+// an 85-cell main column beside the sidebar
+const columns = 85 + sidebarWidth;
+
 for (const runtime of ['Codex', 'Claude']) {
-  test(`${runtime} control calls use one row at 120 columns and copy the full command only when expanded`, async () => {
+  test(`${runtime} control calls use one row at ${columns} columns and copy the full command only when expanded`, async () => {
     const prefixes = {
       control:
         "'/node' '/witch' '--control-dir' '/task/control' '--control-conversation' 'conversation' '--control-activation' 'activation'",
@@ -67,7 +71,7 @@ for (const runtime of ['Codex', 'Claude']) {
         onExit: () => {},
         copy: (text) => copied.push(text),
       }),
-      120,
+      columns,
       30,
     );
 

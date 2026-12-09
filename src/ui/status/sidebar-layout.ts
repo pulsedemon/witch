@@ -3,8 +3,8 @@ import { accountRows } from './status-rows.js';
 import type { Account, Status } from './status-rows.js';
 import { wrapLines } from '../wrap.js';
 
-/** the text's width; the pentacle centers in it, sized by `rows`, its shorter side. */
-export const columns = 32;
+/** the text's width, which fits `  opencode · deepseek v4.1 flash · high` on one row; the pentacle centers in it, sized by `rows`, its shorter side. */
+export const columns = 39;
 export const rows = 11;
 /** the text with the sidebar's border and padding. */
 export const sidebarWidth = columns + 3;

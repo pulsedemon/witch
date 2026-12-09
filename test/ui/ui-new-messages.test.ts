@@ -13,6 +13,7 @@ import {
   openCommand,
   SHIFT_ENTER,
   show,
+  sidebarTerminal,
   TAB,
 } from '../fixtures/ui.js';
 import { until } from '../fixtures/within.js';
@@ -571,7 +572,7 @@ for (const [columns, rows] of [
       assert.equal(ui.text().split('\n').length, rows);
 
       if (columns! > 30) {
-        for (const width of [114, 115, 45]) {
+        for (const width of [sidebarTerminal - 1, sidebarTerminal, 45]) {
           const before = ui.frame();
           ui.resize(width);
           await until('resized frame', () => ui.frame() !== before);
