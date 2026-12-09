@@ -76,8 +76,8 @@ interface ReviewHost {
     review: RetainedReview,
   ): Promise<void>;
 
-  /** runs a silent correction turn and returns its reply; undefined when it or its memory publication didn't settle. */
-  turn(prompt: string): Promise<string | undefined>;
+  /** runs a silent correction turn and returns its reply; undefined when it or its memory publication didn't settle. `delivered` runs once the agent has the prompt. */
+  turn(prompt: string, delivered?: () => void): Promise<string | undefined>;
 
   /** runs the rounds as one operation in the running phase. */
   operate(rounds: () => Promise<void>): Promise<void>;
@@ -195,9 +195,10 @@ export class FileReviews {
     } finally {
       if (this.current === lifetime) this.current = undefined;
 
+      // this can follow reviewers or a correction turn, so it doesn't say the review never ran
       if (host.requested && !retained)
         host.retain(
-          `Witch did not run /review ${argument}: ${lifetime.signal.aborted ? 'it was stopped' : (reasons.at(-1) ?? 'it did not start')}`,
+          `Witch could not complete /review ${argument}: ${lifetime.signal.aborted ? 'it was stopped' : (reasons.at(-1) ?? 'it did not start')}`,
         );
     }
   }
@@ -205,7 +206,7 @@ export class FileReviews {
 
 interface ReviewOutcome {
   stop: string;
-  /** true for a settled review or a regression stop. */
+  /** true for a settled review. */
   ok: boolean;
   /** the blockers correction turns declined over the whole review. */
   declined: number;
@@ -224,7 +225,7 @@ function isReviewAbort(error: unknown, signal: AbortSignal): boolean {
   );
 }
 
-/** `/review`'s rounds as one operation; true once they settle or stop at a regression and the operation settles cleanly. */
+/** `/review`'s rounds as one operation; true once they settle and the operation settles cleanly. */
 async function runReviewCommand(
   argument: string,
   host: ReviewHost,
@@ -710,7 +711,7 @@ async function runReview(
     remaining = known.length,
   ): ReviewOutcome => {
     host.retain(
-      `Witch ran /review ${argument}: ${stop} · ${rounds} rounds · ${blockers} blockers sent for correction · ${declined.length} declined · ${nonBlocking} non-blocking findings sent · ${remaining} mechanical failures remain · reports in ${directory}`,
+      `Witch ran /review ${argument}: ${stop} · ${rounds} rounds · ${blockers} blockers sent for correction · ${declined.length} declined · ${nonBlocking} non-blocking findings sent · ${remaining} mechanical failures ${ok ? 'remain' : 'at the last completed check'} · reports in ${directory}`,
     );
 
     return {
@@ -734,6 +735,8 @@ async function runReview(
     const incomplete = `round ${number} did not complete`;
     let snapshot = await read();
     let failures = await check(snapshot);
+    // before each correction, so one that doesn't settle still reports what the check found
+    known = failures;
 
     // a second pass sends failures the first correction introduced
     for (let pass = 0; pass < 2; pass++) {
@@ -752,9 +755,9 @@ async function runReview(
 
       snapshot = await read();
       failures = await check(snapshot);
+      known = failures;
     }
 
-    known = failures;
     const { texts } = snapshot;
     const current = identities(failures, texts);
     sent = new Set(current.filter((identity) => sent.has(identity)));
@@ -909,18 +912,24 @@ async function runReview(
     });
 
     const findings: Finding[] = reviews.flatMap(({ findings }) => findings);
+    let received = false;
 
     const answer = findings.length
-      ? await host.turn(correctionPrompt({ findings }))
+      ? await host.turn(correctionPrompt({ findings }), () => (received = true))
       : '';
+
+    const sentBlockers = findings.filter(({ blocking }) => blocking);
+
+    // findings the agent received count as sent even when its turn then doesn't settle
+    if (received) {
+      blockers += sentBlockers.length;
+      nonBlocking += findings.length - sentBlockers.length;
+    }
 
     if (answer === undefined) return stopped(incomplete);
 
-    const sentBlockers = findings.filter(({ blocking }) => blocking);
     const declinedNow = parseDeclines(answer, sentBlockers);
     declined.push(...declinedNow);
-    blockers += sentBlockers.length;
-    nonBlocking += findings.filter(({ blocking }) => !blocking).length;
     // read before settling, so a correction that removed a target fails the review
     const corrected = await read();
 
