@@ -257,6 +257,40 @@ test('the fixed instructions leave settled decisions to the agent outside the bl
   }
 });
 
+test('the fixed instructions require an agent-requested /review before every push', async () => {
+  const f = await unitFixture();
+
+  try {
+    await f.coordinator.send('Initial task');
+    assert.ok(f.a.inputs.at(-1), f.coordinator.snapshot.error);
+    const context = f.a.inputs.at(-1)!.context!;
+
+    const rule = context
+      .split('\n\n')
+      .find((paragraph) =>
+        paragraph.startsWith('Before every push to a remote'),
+      );
+
+    assert.ok(rule, context);
+
+    for (const direction of [
+      /including a new pull request's first push, pushes of review fixes and pushes from turns Witch starts on its own/,
+      /request a \/review of the files the push changes that still exist in the working tree, without waiting to be asked/,
+      /A spell that already reviewed the exact outgoing change, even one that has ended, replaces that request/,
+      /only changes are deletions or a merge of the base branch without conflict edits needs none/,
+      /a conflict repair reviews the files whose conflicts it resolved/,
+      /request the review with --review, end the turn, and push only from the turn that holds the outcome/,
+      /when the review settled, or stopped with every blocker corrected/,
+      /push once the outgoing commits hold the contents the review read/,
+      /Any other change made after the outcome needs another review/,
+      /When Witch refuses the request, or the review stops for any other reason, don't push: report why and leave the commits unpushed/,
+    ])
+      assert.match(rule, direction);
+  } finally {
+    await f.coordinator.close();
+  }
+});
+
 test('the fixed instructions waive extra confirmation only for already-authorized pull request work', async () => {
   const f = await unitFixture();
 

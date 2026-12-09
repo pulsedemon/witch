@@ -50,6 +50,24 @@ test('solo context retains PR claims and selection without requiring other task 
   assert.equal(selection.position, 1);
 });
 
+test('the control instructions let the agent request /review before a push', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const { start } = await unitCoordinationFixture(cleanup);
+  const a = await start();
+  await a.coordinator.send('Initial task');
+  const context = a.a.inputs.at(-1)!.context!;
+
+  assert.doesNotMatch(
+    context,
+    /Only when your user, or a skill you are running, asks for a file review/,
+  );
+
+  assert.match(
+    context,
+    /When your user or a spell you are running asks for a file review, or before a push as the push review rule requires, run --review '<files>' --json/,
+  );
+});
+
 test('a solo suggestion beside an active claim keeps the promotion text, and selection no longer requires releasing', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
   const { start } = await unitCoordinationFixture(cleanup);
