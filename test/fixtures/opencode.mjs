@@ -71,7 +71,25 @@ const failures = {
   },
 };
 
+let prompts = 0;
+
 function run() {
+  // a plan review's resend request gets review-resend.txt, or the first reply again
+  if (prompts > 1) {
+    emit('session.execution.started');
+
+    emit('session.text.ended', {
+      assistantMessageID: 'msg_3',
+      text: existsSync('review-resend.txt')
+        ? readFileSync('review-resend.txt', 'utf8')
+        : answer(),
+    });
+
+    emit('session.execution.succeeded');
+
+    return;
+  }
+
   if (failures[mode]) {
     emit('session.execution.failed', { error: failures[mode] });
 
@@ -151,6 +169,8 @@ const server = createServer((request, response) => {
     }
 
     if (request.url === `/api/session/${session}/prompt`) {
+      prompts++;
+
       // a run can end before the prompt request returns
       if (mode === 'instant') run();
 

@@ -213,7 +213,7 @@ export async function runOpencodeFamiliar(
 
     const names = new Map<string, string>();
     const connected = Promise.withResolvers<void>();
-    const ended = Promise.withResolvers<void>();
+    let ended = Promise.withResolvers<void>();
 
     const receive = (event: OpencodeEvent) => {
       if (event.type === 'server.connected') {
@@ -336,6 +336,18 @@ export async function runOpencodeFamiliar(
     clearTimeout(startup);
     reports.push(progress);
     await Promise.race([ended.promise, listening, closed, aborted]);
+
+    const resend =
+      status === 'completed' &&
+      review?.resend(progress.model, answer.texts.join('\n\n'));
+
+    if (resend) {
+      status = 'failed';
+      answer = { texts: [] };
+      ended = Promise.withResolvers<void>();
+      await client.prompt(session, resend, abort.signal);
+      await Promise.race([ended.promise, listening, closed, aborted]);
+    }
   } catch (error) {
     if (!stopped) failure ??= errorMessage(error);
   } finally {

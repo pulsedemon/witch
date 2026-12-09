@@ -140,6 +140,9 @@ export async function runClaudeFamiliar(
   let drain: ReturnType<typeof setTimeout> | undefined;
   let unsent: ReturnType<typeof setTimeout> | undefined;
   let sending: ReturnType<typeof setTimeout> | undefined;
+  let written = false;
+  /** a plan review keeps stdin open until its first result, which can need one resend request. */
+  let awaitingResult = !!review;
   let startup: ReturnType<typeof setTimeout> | undefined;
   let expired: Error | undefined;
   /** signals the wrapper sent after a failure; a child that exits on one before any stop arrived failed rather than stopped. */
@@ -277,6 +280,16 @@ export async function runClaudeFamiliar(
       }
 
       if (reviewing && task.hasFailure) terminate('SIGTERM');
+
+      if (!awaitingResult || !task.hasResult) return;
+
+      awaitingResult = false;
+      const latest = task.latestAnswer;
+
+      const resend =
+        !task.hasFailure && latest && review!.resend(latest.model, latest.text);
+
+      child!.stdin!.end(resend ? taskInput(resend, false) : undefined);
     });
 
     child.once('error', (error) =>
@@ -341,11 +354,21 @@ export async function runClaudeFamiliar(
     };
 
     if (childPid === undefined || (await reportProcesses(childPid))) {
-      child.stdin!.end(input);
+      child.stdin!.write(input, (error) => {
+        written = !error;
+      });
 
-      // a finished or failed write leaves stdin destroyed; destroying without an error keeps the child's later close from failing the send twice
+      if (!awaitingResult) child.stdin!.end();
+
+      // a failed write leaves stdin destroyed; destroying without an error keeps the child's later close from failing the send twice
       sending = setTimeout(() => {
-        if (child!.stdin!.destroyed || escalation || !running(child!)) return;
+        if (
+          written ||
+          child!.stdin!.destroyed ||
+          escalation ||
+          !running(child!)
+        )
+          return;
 
         child!.stdin!.destroy();
 

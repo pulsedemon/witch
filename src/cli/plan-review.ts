@@ -65,6 +65,8 @@ export function createPlanReview(
   let planSha256: string | null = null;
   let roots: string[] = [];
   let lines = 0;
+  /** the answer whose invalid findings block a resend request replaced. */
+  let first: string | undefined;
   let directory: Awaited<ReturnType<typeof reviewDirectory>> | undefined;
   let receipt: ReviewReceiptFile | undefined;
   const file = basename(input.plan);
@@ -147,6 +149,23 @@ export function createPlanReview(
     verifyReceipt(expected: string) {
       return verifyReviewReceipt(receipt!, expected, scratch);
     },
+    /** the one follow-up prompt for a routed-model answer whose findings block fails validation; resending can't fix any other failure. */
+    resend(model: string | undefined, answer: string) {
+      if (first !== undefined || model !== input.model) return;
+
+      const findings = parse(answer);
+
+      if (!('invalid' in findings)) return;
+
+      first = answer;
+
+      return [
+        'Witch could not read your findings block:',
+        findings.invalid,
+        'Resend the same findings in exactly this shape, with what is wrong in summary and the minimal fix in correction. Read and change nothing, and reply with only the fenced block.',
+        findingsFormat,
+      ].join('\n');
+    },
     finish(progress: FamiliarProgress, answer: string) {
       const findings =
         progress.status === 'completed'
@@ -158,6 +177,8 @@ export function createPlanReview(
           ? 'failed'
           : progress.status;
 
+      const shown = [first, answer].filter(Boolean).join('\n\n');
+
       const result = {
         planSha256,
         runtime,
@@ -166,7 +187,7 @@ export function createPlanReview(
         ...('invalid' in findings
           ? { reason: findings.invalid }
           : { findings }),
-        ...(status === 'failed' && answer && { answer }),
+        ...(status === 'failed' && shown && { answer: shown }),
         ...(status === 'failed' && progress.exhausted
           ? { exhausted: progress.exhausted }
           : {}),
@@ -262,6 +283,16 @@ export function createPlanReview(
         invalid: `Reviewer ran on ${actual ?? 'an unreported model'}, expected ${input.model}.`,
       };
 
+    const findings = parse(answer);
+
+    return first !== undefined && 'invalid' in findings
+      ? {
+          invalid: `after one request to resend the findings block: ${findings.invalid}`,
+        }
+      : findings;
+  }
+
+  function parse(answer: string) {
     return parseFindings(answer, process.cwd(), [file], {
       requireEnd: true,
       anchorLines: lines,

@@ -435,7 +435,17 @@ export async function runCodexFamiliar(
               'Codex did not identify the model that returned the review.';
         }
 
-        break;
+        const resend =
+          status === 'completed' &&
+          !failure &&
+          !stopped &&
+          review?.resend(answerModel, answer);
+
+        if (!resend) break;
+
+        prompt = resend;
+
+        continue;
       }
 
       answer = result.final ?? '';

@@ -402,6 +402,11 @@ export class ClaudeTask {
     return this.open ? undefined : this.latest;
   }
 
+  /** whether this task's session has returned a result. */
+  get hasResult(): boolean {
+    return this.receivedResult;
+  }
+
   get pendingExhaustion() {
     return this.open ? this.rejection() : undefined;
   }

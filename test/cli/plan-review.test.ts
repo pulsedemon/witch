@@ -16,6 +16,7 @@ import {
   assertTerminalAnswer,
   draft,
   finding,
+  followUps,
   launch,
   model,
   planSha256,
@@ -43,6 +44,7 @@ for (const runtime of ['claude', 'codex', 'opencode'] as const) {
       .findLast((line) => line.startsWith('{'));
 
     assert.equal(terminal, await readFile(receipt, 'utf8'));
+    assert.deepEqual(await followUps(runtime, checkout), []);
 
     const launched = () =>
       readFile(join(checkout, 'launched.json'), 'utf8').then(JSON.parse);
@@ -143,11 +145,38 @@ for (const runtime of ['claude', 'codex', 'opencode'] as const) {
   });
 }
 
-for (const [fault, reason] of [
-  ['malformed', /no closed json block/],
-  ['trailing-failure', /findings block must end the final answer/],
-  ['model', /expected other-model/],
-  ['lost-report', /host did not reply before the deadline/],
+for (const runtime of ['claude', 'codex', 'opencode'] as const) {
+  test(`a ${runtime} reviewer that drifts from the finding keys completes after one resend request`, async (t) => {
+    const { checkout, outcome } = await launch(t, runtime, 'drifted-keys');
+
+    assert.deepEqual(await outcome(0), {
+      planSha256,
+      runtime,
+      model: model[runtime],
+      status: 'completed',
+      findings: [finding],
+    });
+
+    const [request, ...more] = await followUps(runtime, checkout);
+    assert.deepEqual(more, []);
+    assert.match(request!, /findings\.0\.summary/);
+    assert.match(request!, /"summary":"what is wrong"/);
+  });
+}
+
+for (const [fault, reason, resent] of [
+  [
+    'malformed',
+    /^after one request to resend the findings block: no closed json block$/,
+    true,
+  ],
+  [
+    'trailing-failure',
+    /^after one request to resend the findings block: the findings block must end the final answer$/,
+    true,
+  ],
+  ['model', /expected other-model/, false],
+  ['lost-report', /host did not reply before the deadline/, false],
 ] as const) {
   test(`a ${fault} review leaves no completed receipt`, async (t) => {
     const { checkout, outcome } = await launch(t, 'codex', fault);
@@ -156,11 +185,9 @@ for (const [fault, reason] of [
     assert.equal(result.status, 'failed');
     assert.equal(result.findings, undefined);
     assert.match(result.reason, reason);
-
-    assert.equal(
-      result.answer,
-      await readFile(join(checkout, 'review-reply.txt'), 'utf8'),
-    );
+    const reply = await readFile(join(checkout, 'review-reply.txt'), 'utf8');
+    assert.equal(result.answer, resent ? `${reply}\n\n${reply}` : reply);
+    assert.equal((await followUps('codex', checkout)).length, resent ? 1 : 0);
 
     if (fault === 'model') {
       const launched = JSON.parse(
