@@ -195,9 +195,10 @@ export class FileReviews {
     } finally {
       if (this.current === lifetime) this.current = undefined;
 
+      // this can follow reviewers or a correction turn, so it doesn't say the review never ran
       if (host.requested && !retained)
         host.retain(
-          `Witch did not run /review ${argument}: ${lifetime.signal.aborted ? 'it was stopped' : (reasons.at(-1) ?? 'it did not start')}`,
+          `Witch could not complete /review ${argument}: ${lifetime.signal.aborted ? 'it was stopped' : (reasons.at(-1) ?? 'it did not start')}`,
         );
     }
   }
@@ -205,7 +206,7 @@ export class FileReviews {
 
 interface ReviewOutcome {
   stop: string;
-  /** true for a settled review or a regression stop. */
+  /** true for a settled review. */
   ok: boolean;
   /** the blockers correction turns declined over the whole review. */
   declined: number;
@@ -224,7 +225,7 @@ function isReviewAbort(error: unknown, signal: AbortSignal): boolean {
   );
 }
 
-/** `/review`'s rounds as one operation; true once they settle or stop at a regression and the operation settles cleanly. */
+/** `/review`'s rounds as one operation; true once they settle and the operation settles cleanly. */
 async function runReviewCommand(
   argument: string,
   host: ReviewHost,
@@ -710,7 +711,7 @@ async function runReview(
     remaining = known.length,
   ): ReviewOutcome => {
     host.retain(
-      `Witch ran /review ${argument}: ${stop} · ${rounds} rounds · ${blockers} blockers sent for correction · ${declined.length} declined · ${nonBlocking} non-blocking findings sent · ${remaining} mechanical failures remain · reports in ${directory}`,
+      `Witch ran /review ${argument}: ${stop} · ${rounds} rounds · ${blockers} blockers sent for correction · ${declined.length} declined · ${nonBlocking} non-blocking findings sent · ${remaining} mechanical failures ${ok ? 'remain' : 'at the last completed check'} · reports in ${directory}`,
     );
 
     return {
@@ -734,6 +735,8 @@ async function runReview(
     const incomplete = `round ${number} did not complete`;
     let snapshot = await read();
     let failures = await check(snapshot);
+    // before each correction, so one that doesn't settle still reports what the check found
+    known = failures;
 
     // a second pass sends failures the first correction introduced
     for (let pass = 0; pass < 2; pass++) {
@@ -752,9 +755,9 @@ async function runReview(
 
       snapshot = await read();
       failures = await check(snapshot);
+      known = failures;
     }
 
-    known = failures;
     const { texts } = snapshot;
     const current = identities(failures, texts);
     sent = new Set(current.filter((identity) => sent.has(identity)));

@@ -12,7 +12,7 @@ import {
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
 import { refreshed } from '../../fixtures/coordinator-peer-requests.js';
-import { harness } from '../../fixtures/review-harness.js';
+import { harness, target } from '../../fixtures/review-harness.js';
 import { until } from '../../fixtures/within.js';
 
 const follow = 'Continue the task that requested /review';
@@ -136,7 +136,7 @@ test('a request the review refuses at run time still starts the follow-up turn, 
 
   assert.match(
     followUps(h)[0]!.context!,
-    /Witch did not run \/review \.\.\/outside\.md: Review refused: \.\.\/outside\.md is not a file in /,
+    /Witch could not complete \/review \.\.\/outside\.md: Review refused: \.\.\/outside\.md is not a file in /,
   );
 });
 
@@ -167,7 +167,7 @@ test('a request whose operation is refused still starts the follow-up turn, with
 
   assert.match(
     followUps(h)[0]!.context!,
-    /Witch did not run \/review plan\.md: Stop the current operation first/,
+    /Witch could not complete \/review plan\.md: Stop the current operation first/,
   );
 });
 
@@ -579,6 +579,47 @@ test('findings a correction turn received count as sent when that turn fails', a
     h.claude.inputs.at(-1)!.context!,
     /Witch ran \/review plan\.md: round 1 did not complete · 1 rounds · 1 blockers sent for correction · 0 declined · 1 non-blocking findings sent · /,
   );
+});
+
+test('a mechanical correction that fails reports the failures its last check found', async (t) => {
+  const h = await harness(t, {
+    plan: `${['one', 'two — dash', ...target.slice(2)].join('\n')}\n`,
+  });
+
+  h.corrections.push(() => {
+    h.claude.failNext = true;
+
+    return Promise.resolve();
+  });
+
+  await h.coordinator.review('plan.md');
+  await h.coordinator.send('after');
+
+  assert.match(
+    h.claude.inputs.at(-1)!.context!,
+    / · 1 mechanical failures at the last completed check · /,
+  );
+});
+
+test('a prompt stopped as its row shows, before it is sent, goes back to the queue', async (t) => {
+  const h = await harness(t);
+  let stopped = false;
+  let stopping: Promise<void> | undefined;
+
+  // the interrupt publishes before it returns, so the flag goes first
+  const off = h.coordinator.subscribe(() => {
+    if (stopped || !rows(h, 'x').length) return;
+
+    stopped = true;
+    stopping = h.coordinator.interrupt();
+  });
+
+  t.onTestFinished(off);
+  await h.coordinator.send('x');
+  await stopping;
+  await settled(h);
+  assert.ok(!h.claude.inputs.some(({ prompt }) => prompt === 'x'));
+  assert.deepEqual(h.coordinator.snapshot.queue, ['x']);
 });
 
 test('a peer pause that stops a native run outside a turn drops the /review it requested and refuses another', async (t) => {
