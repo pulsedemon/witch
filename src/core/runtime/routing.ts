@@ -250,7 +250,7 @@ function standing(
 function outOfUsage(
   runtime: string,
   account: AccountReading | undefined,
-  model: string,
+  model: string | undefined,
   now: number,
 ): string {
   if (!refused(account, model, now)) return '';
@@ -441,6 +441,12 @@ function placement({
 
   const familiarOnly = catalog.familiarOnly ?? [];
 
+  /** a familiar-only runtime's refusal covers every model it runs, so it holds the runtime out until it resets. */
+  const spent = (id: string) =>
+    familiarOnly.includes(id)
+      ? outOfUsage(id, accounts[id], undefined, now)
+      : '';
+
   if (named) {
     if (!installed.includes(named.runtime))
       return { refused: missing(named.runtime, catalog) };
@@ -457,7 +463,7 @@ function placement({
         {
           runtime: named.runtime,
           model: resolved.model,
-          reason: `named explicitly${familiarOnly.includes(named.runtime) ? '' : evidence(named.runtime, resolved.model)}`,
+          reason: `named explicitly${familiarOnly.includes(named.runtime) ? spent(named.runtime) && `; ${spent(named.runtime)}` : evidence(named.runtime, resolved.model)}`,
         },
       ],
     };
@@ -467,6 +473,16 @@ function placement({
   const conversational = installed.filter((id) => !familiarOnly.includes(id));
   const base = work === 'review' && of ? of.runtime : caller;
   const subject = `${work}${work === 'review' && of ? ` of ${of.runtime} work` : ''}`;
+
+  // read-only automatic work at the cheap tier goes to a familiar-only runtime that has a cheap family, unless it ran out
+  const cheapest =
+    tier === 'cheap' && work !== 'implementation'
+      ? familiarOnly.find(
+          (id) => installed.includes(id) && tiers.cheap[id]?.length,
+        )
+      : undefined;
+
+  const cheapOut = cheapest ? spent(cheapest) : '';
 
   const place = (
     rule: string,
@@ -481,13 +497,7 @@ function placement({
           'auto is for planning, implementation and investigation; use both for review',
       };
 
-    // read-only work at the cheap tier goes to a familiar-only runtime that has a cheap family
-    const cheap =
-      kind === 'auto' && tier === 'cheap' && work !== 'implementation'
-        ? familiarOnly.find(
-            (id) => installed.includes(id) && tiers.cheap[id]?.length,
-          )
-        : undefined;
+    const cheap = kind === 'auto' && !cheapOut ? cheapest : undefined;
 
     const runtime =
       cheap ??
@@ -509,6 +519,10 @@ function placement({
     const choose = (
       id: string,
     ): { model: string; note?: string } | { refused: string } => {
+      const out = spent(id);
+
+      if (out) return { refused: out };
+
       if (pinned) {
         const match = id === runtime ? pinned : comparable(runtime, pinned, id);
 
@@ -685,6 +699,7 @@ function placement({
         right.capacity.score - left.capacity.score,
     );
 
+    const ranked = candidates[0];
     // cheap familiar-only models take read-only work before conversational credits or reserved allowance; a tier with no family there names a capability they lack
     let cheaper: { runtime: string; model: string; note?: string } | undefined;
 
@@ -703,9 +718,15 @@ function placement({
 
         break;
       }
-    }
 
-    const ranked = candidates[0];
+      // says so once: not when included room outranks it anyway, nor when the cheap tier's fallback already does
+      if (
+        spent(id) &&
+        ranked?.capacity.priority !== 0 &&
+        !(kind === 'auto' && cheapOut)
+      )
+        blocked.push(shifted.refused);
+    }
 
     const selected =
       ranked?.capacity.priority === 0 || !cheaper ? ranked : cheaper;
@@ -818,8 +839,9 @@ function placement({
       : `the policy sends ${subject} to ${rule}`;
 
   const placed = place(rule, why);
+  const fallback = rule === 'auto' && cheapOut ? `; ${cheapOut}` : '';
 
   return 'refused' in placed
-    ? { refused: placed.refused }
-    : { routes: [placed] };
+    ? { refused: `${placed.refused}${fallback}` }
+    : { routes: [{ ...placed, reason: `${placed.reason}${fallback}` }] };
 }

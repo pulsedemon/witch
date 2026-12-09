@@ -375,3 +375,154 @@ test('a shift reaches opencode only for a cheap capability and only while moveme
     'claude',
   );
 });
+
+/** opencode out of OpenRouter credits, with the hour opencode gave before it retries. */
+const outOfCredits = (resetsAt = now / 1000 + 3600): AccountReading => ({
+  limits: [],
+  exhausted: { at: now - 60_000, limit: { resetsAt }, balance: null },
+});
+
+const ranOut = 'opencode ran out of usage, resets in 1h0m';
+const occurrences = (text: string) => text.split(ranOut).length - 1;
+
+test('a shift skips opencode while it is out of credits and keeps the work on its runtime', () => {
+  const result = ask({
+    ...pressure,
+    work: 'planning',
+    accounts: { ...pressure.accounts, opencode: outOfCredits() },
+  });
+
+  assert.equal(placed(result).runtime, 'claude');
+  assert.ok('reason' in result);
+  assert.equal(occurrences(result.reason), 1, result.reason);
+});
+
+test("a pinned rule's shift skips a refused opencode", () => {
+  const result = ask({
+    ...pressure,
+    work: 'planning',
+    policy: { work: { planning: 'claude:haiku' } },
+    accounts: { ...pressure.accounts, opencode: outOfCredits() },
+  });
+
+  assert.deepEqual(placed(result), {
+    runtime: 'claude',
+    model: 'claude-haiku-5-5',
+    from: undefined,
+  });
+
+  assert.ok('reason' in result);
+  assert.equal(occurrences(result.reason), 1, result.reason);
+});
+
+test('a shift reaches opencode again once its refusal resets', () => {
+  assert.deepEqual(
+    placed(
+      ask({
+        ...pressure,
+        work: 'planning',
+        accounts: { ...pressure.accounts, opencode: outOfCredits(now / 1000) },
+      }),
+    ),
+    shifted,
+  );
+});
+
+test('the cheap tier keeps automatic work on its runtime while opencode is refused, and says why', () => {
+  const quiet = ask({
+    work: 'investigation',
+    tier: 'cheap',
+    accounts: { opencode: outOfCredits() },
+  });
+
+  assert.deepEqual(placed(quiet), {
+    runtime: 'claude',
+    model: 'claude-haiku-5-5',
+    from: undefined,
+  });
+
+  assert.ok('reason' in quiet);
+  assert.ok(quiet.reason.endsWith(`; ${ranOut}`), quiet.reason);
+
+  const pressed = ask({
+    ...pressure,
+    work: 'investigation',
+    tier: 'cheap',
+    accounts: { ...pressure.accounts, opencode: outOfCredits() },
+  });
+
+  assert.equal(placed(pressed).runtime, 'claude');
+  assert.ok('reason' in pressed);
+  assert.equal(occurrences(pressed.reason), 1, pressed.reason);
+
+  const refusal = ask({
+    work: 'investigation',
+    tier: 'cheap',
+    policy: { shiftAt: null },
+    accounts: {
+      claude: {
+        ...weekly(100),
+        exhausted: { at: now - 60_000, balance: null },
+      },
+      opencode: outOfCredits(),
+    },
+  });
+
+  assert.ok('refused' in refusal, JSON.stringify(refusal));
+  assert.ok(refusal.refused.endsWith(`; ${ranOut}`), refusal.refused);
+});
+
+test('a review on both whose opencode destination is refused keeps each share routable', () => {
+  const result = route({
+    work: 'review',
+    caller: 'claude',
+    of: { runtime: 'claude', model: 'claude-opus-5-5' },
+    policy: { ...defaultPolicy, efforts: {} },
+    installed,
+    catalog,
+    accounts: { ...pressure.accounts, opencode: outOfCredits() },
+    demand: pressure.demand,
+    now,
+  });
+
+  assert.ok('routes' in result, JSON.stringify(result));
+  assert.equal(result.dropped, undefined);
+  const placements = [...result.routes, ...(result.folded ?? [])];
+
+  assert.deepEqual(
+    placements.map(({ runtime, from }) => ({ runtime, from })),
+    [
+      { runtime: 'claude', from: undefined },
+      { runtime: 'claude', from: 'codex' },
+    ],
+  );
+
+  assert.equal(occurrences(placements[0]!.reason), 1, placements[0]!.reason);
+});
+
+test('a policy rule that sends review to a refused opencode refuses with its reset', () => {
+  assert.deepEqual(
+    ask({
+      work: 'review',
+      of: { runtime: 'claude', model: 'opus' },
+      policy: { work: { review: 'opencode' } },
+      accounts: { opencode: outOfCredits() },
+    }),
+    { refused: ranOut },
+  );
+});
+
+test('a named opencode model runs as named and its reason says it ran out', () => {
+  assert.deepEqual(
+    ask({
+      work: 'investigation',
+      named: { runtime: 'opencode', model: 'glm' },
+      accounts: { opencode: outOfCredits() },
+    }),
+    {
+      runtime: 'opencode',
+      model: 'z-ai/glm-5.3-flash',
+      reason: `named explicitly; ${ranOut}`,
+    },
+  );
+});
