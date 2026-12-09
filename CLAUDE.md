@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-Witch is a full-screen Ink terminal app that drives pinned Codex and Claude Code CLIs and shares a Git-backed memory between them. It is a personal macOS app. Scope, lifecycle, recovery rules and module ownership live in [docs/rules.md](docs/rules.md). [package.json](package.json) pins the native versions; setup and the steps for adding an agent live in [README.md](README.md).
+Witch is a full-screen Ink terminal app that drives pinned Codex and Claude Code CLIs, shares a Git-backed memory between them and runs read-only familiars on a pinned opencode. It is a personal macOS app. Scope, lifecycle, recovery rules and module ownership live in [docs/rules.md](docs/rules.md). [package.json](package.json) pins the native versions; setup and the steps for adding an agent live in [README.md](README.md).
 
 ## Commands
 
