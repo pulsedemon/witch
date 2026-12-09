@@ -38,7 +38,7 @@ test('a blocker the correction declines leads to a closing pass that is told not
 
   assert.match(
     h.rounds[1]!.brief,
-    /Do not file them again:\n- plan\.md:5: issue on line 5\n {2}Declined: line 5 is already right$/m,
+    /Do not file one again unless a later change makes its recorded reason no longer hold:\n- plan\.md:5: issue on line 5\n {2}Declined: line 5 is already right$/m,
   );
 
   assert.match(
