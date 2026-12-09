@@ -203,7 +203,11 @@ test('Escape during the requested review starts no follow-up turn', async (t) =>
   const stopping = h.coordinator.interrupt();
   held.resolve();
   await stopping;
-  await idle(h);
+  await settled(h);
+  // Escape holds automatic work, so only the next prompt would reveal a follow-up left waiting
+  await h.coordinator.send('next');
+  await settled(h);
+  assert.equal(h.claude.inputs.at(-1)!.prompt, 'next');
   assert.equal(h.rounds.length, 1);
   assert.equal(followUps(h).length, 0);
 });
@@ -581,6 +585,51 @@ test('findings a correction turn received count as sent when that turn fails', a
   );
 });
 
+test('a correction turn stopped before its prompt is sent counts no findings as sent', async (t) => {
+  const h = await harness(t);
+
+  h.state.outcome = (round, { runtime }) =>
+    round === 1 && runtime === 'claude'
+      ? {
+          findings: [
+            { line: 5, blocking: true },
+            { line: 25, blocking: false },
+          ],
+        }
+      : {};
+
+  const context = h.coordination.context.bind(h.coordination);
+  const reached = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
+  t.onTestFinished(() => held.resolve());
+  let armed = true;
+
+  // the correction turn reads the coordination context before it sends
+  vi.spyOn(h.coordination, 'context').mockImplementation(async (...args) => {
+    if (armed && h.rounds.length === 1) {
+      armed = false;
+      reached.resolve();
+      await held.promise;
+    }
+
+    return context(...args);
+  });
+
+  const reviewing = h.coordinator.review('plan.md');
+  await reached.promise;
+  const stopping = h.coordinator.interrupt();
+  held.resolve();
+  await stopping;
+  await reviewing;
+  assert.equal(h.correctionPrompts().length, 0);
+  await h.coordinator.send('after');
+
+  assert.match(
+    h.claude.inputs.at(-1)!.context!,
+    / · 0 blockers sent for correction · 0 declined · 0 non-blocking findings sent · /,
+  );
+});
+
 test('a mechanical correction that fails reports the failures its last check found', async (t) => {
   const h = await harness(t, {
     plan: `${['one', 'two — dash', ...target.slice(2)].join('\n')}\n`,
@@ -622,7 +671,7 @@ test('a prompt stopped as its row shows, before it is sent, goes back to the que
   assert.deepEqual(h.coordinator.snapshot.queue, ['x']);
 });
 
-test('a peer pause that stops a native run outside a turn drops the /review it requested and refuses another', async (t) => {
+test('a peer pause drops the /review a native run outside a turn requested, and refuses another while that run is still active', async (t) => {
   pauseDiscovery(vi.spyOn);
 
   const f = await unitCoordinationFixture(
