@@ -24,6 +24,7 @@ import {
   findingLines,
   findingsFormat,
   parseFindings,
+  resendRequest,
 } from '../core/review/review.js';
 import { errorMessage } from '../errors.js';
 import { openWithoutSymlinks } from '../persistence/open-file.js';
@@ -149,7 +150,7 @@ export function createPlanReview(
     verifyReceipt(expected: string) {
       return verifyReviewReceipt(receipt!, expected, scratch);
     },
-    /** the one follow-up prompt for a routed-model answer whose findings block fails validation; resending can't fix any other failure. */
+    /** the `resendRequest` for the routed model's first answer. */
     resend(model: string | undefined, answer: string) {
       if (first !== undefined || !answer || model !== input.model) return;
 
@@ -159,12 +160,7 @@ export function createPlanReview(
 
       first = answer;
 
-      return [
-        'Witch could not read your findings block:',
-        findings.invalid,
-        'Resend the same findings in exactly this shape, with what is wrong in summary and the minimal fix in correction. Read and change nothing, and reply with only the fenced block.',
-        findingsFormat,
-      ].join('\n');
+      return resendRequest(findings.invalid);
     },
     finish(progress: FamiliarProgress, answer: string) {
       const findings =

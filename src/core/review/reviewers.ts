@@ -47,7 +47,12 @@ export class Reviewers {
   /** reviewer names awaiting or holding a registration, with the run that registered. */
   private readonly expected = new Map<
     string,
-    { run?: string; retired?: true; stop?: () => void }
+    {
+      run?: string;
+      retired?: true;
+      stop?: () => void;
+      targets?: readonly string[];
+    }
   >();
   private readonly runs = new Map<
     string,
@@ -81,6 +86,14 @@ export class Reviewers {
           'A Witch-launched file reviewer cannot register as a plan reviewer.',
         );
 
+      const admitted: FamiliarOutcome = {
+        kind: 'familiar-registered',
+        readOnlyReview: true,
+        ...(expected.targets && {
+          reviewTargets: [...expected.targets],
+        }),
+      };
+
       const registered = this.runs.get(action.run);
 
       if (
@@ -88,7 +101,7 @@ export class Reviewers {
         registered?.origin.conversation === origin.conversation &&
         registered.origin.activation === origin.activation
       )
-        return { kind: 'familiar-registered', readOnlyReview: true };
+        return admitted;
 
       if (expected.run || registered)
         throw new Error('This reviewer has already registered.');
@@ -105,7 +118,7 @@ export class Reviewers {
         }),
       });
 
-      return { kind: 'familiar-registered', readOnlyReview: true };
+      return admitted;
     }
 
     const run = this.runs.get(action.run);
@@ -170,18 +183,21 @@ export class Reviewers {
   async run({
     cwd,
     reviewers,
+    targets,
     signal,
     settled,
   }: {
     cwd: string;
     reviewers: readonly Reviewer[];
+    /** the files whose findings each registered reviewer reports. */
+    targets?: readonly string[];
     signal: AbortSignal;
     settled?(index: number, result: ReviewerResult): void;
   }): Promise<ReviewerResult[]> {
     if (signal.aborted)
       return reviewers.map(() => ({ code: null, report: '' }));
 
-    for (const { name } of reviewers) this.expected.set(name, {});
+    for (const { name } of reviewers) this.expected.set(name, { targets });
 
     const live = new Set<number>();
     const failures = new Map<number, unknown>();

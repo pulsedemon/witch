@@ -66,7 +66,7 @@ for my $record (@records) {
   my $pid = unpack('i', substr($record, 40, 4));
   my $text;
   if (my ($count, @fields) = arguments($pid)) {
-    # the environment ends at the first empty string, before the kernel's own strings
+    # the environment ends at the first empty string. like ps -E, a process still starting can run on into the kernel's own strings
     my $end = $count;
     $end++ while $end < @fields && $fields[$end] ne '';
     $text = join(' ', @fields[0 .. $end - 1]);

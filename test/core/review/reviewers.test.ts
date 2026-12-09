@@ -34,6 +34,7 @@ import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { compiledCli } from '../../fixtures/compiled-cli.js';
 import { unitCoordinationFixture } from '../../fixtures/coordination.js';
 import { unitFixture } from '../../fixtures/coordinator.js';
+import { followUps } from '../../fixtures/plan-review-launch.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { until, within } from '../../fixtures/within.js';
 
@@ -352,6 +353,53 @@ for (const [runtime, fault, reason] of [
       assert.notEqual(result!.code, 0);
       assert.equal(result!.status, 'failed');
       assert.match(result!.report, reason);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+for (const runtime of ['claude', 'codex'] as const)
+  test(`a Witch-launched ${runtime} reviewer that drifts from the finding keys reports valid findings after one resend request`, async (t) => {
+    const { coordinator, root, reviewer } = await setup(t.onTestFinished);
+    const routed = await reviewer(`review-drifted-${runtime}`, runtime);
+
+    const block = (finding: object) =>
+      ['```json', JSON.stringify({ findings: [finding] }), '```'].join('\n');
+
+    const valid = block({
+      file: 'plan.md',
+      line: 1,
+      blocking: true,
+      summary: 'what is wrong',
+      correction: 'the minimal fix',
+    });
+
+    await writeFile(join(routed.directory, 'review-mode'), 'ok');
+
+    await writeFile(
+      join(routed.directory, 'review-reply.txt'),
+      `Full review.\n${block({ file: 'plan.md', line: 1, blocking: true, issue: 'what is wrong', suggestion: 'the minimal fix' })}`,
+    );
+
+    await writeFile(join(routed.directory, 'review-resend.txt'), valid);
+
+    if (runtime === 'codex')
+      vi.stubEnv('WITCH_CODEX_FAMILIAR_FIXTURE', 'plan-review');
+
+    try {
+      const [result] = await coordinator.reviewers.run({
+        cwd: root,
+        reviewers: [routed],
+        targets: ['plan.md'],
+        signal: new AbortController().signal,
+      });
+
+      assert.equal(result!.code, 0);
+      assert.equal(result!.status, 'completed');
+      assert.equal(result!.report, valid);
+      const [request, ...more] = await followUps(runtime, routed.directory);
+      assert.deepEqual(more, []);
+      assert.match(request!, /findings\.0\.summary/);
     } finally {
       vi.unstubAllEnvs();
     }

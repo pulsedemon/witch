@@ -412,15 +412,24 @@ test.runIf(darwin)(
 
     const child = spawn(
       process.execPath,
-      ['-e', 'setInterval(() => {}, 1000)', '--', 'one\ntwo\tthree'],
-      { stdio: 'ignore', env: { ...process.env, WITCH_KERNEL_MARK: 'marked' } },
+      [
+        '-e',
+        "process.stdout.write('ready'); setInterval(() => {}, 1000)",
+        '--',
+        'one\ntwo\tthree',
+      ],
+      {
+        stdio: ['ignore', 'pipe', 'ignore'],
+        env: { ...process.env, WITCH_KERNEL_MARK: 'marked' },
+      },
     );
 
     t.onTestFinished(() => {
       child.kill('SIGKILL');
     });
 
-    await once(child, 'spawn');
+    // until startup clears some of the kernel's own strings, an environment ending on an 8-byte boundary runs into them in both reads
+    await once(child.stdout, 'data');
     const lines = await processCommands([child.pid!, f.zombie]);
 
     assert.deepEqual(lines, [

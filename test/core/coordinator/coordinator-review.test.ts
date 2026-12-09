@@ -71,6 +71,8 @@ test('a single-harness change brings the quiet harness back', async (t) => {
     ['claude', 'codex'],
   ]);
 
+  for (const round of h.rounds) assert.deepEqual(round.targets, ['plan.md']);
+
   h.actions.forEach((action, index) =>
     assert.deepEqual(action, {
       kind: 'route',
