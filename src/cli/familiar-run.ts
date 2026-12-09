@@ -1,5 +1,7 @@
 import { fstatSync, statSync } from 'node:fs';
+import { realpath } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { familiarMarker } from '../agents/familiar-report.js';
 import type {
@@ -12,6 +14,7 @@ import {
   NativeStopTimeout,
   stopDeadline,
 } from '../agents/shutdown.js';
+import { interruptibleRead } from '../core/review/review-files.js';
 import { errorMessage } from '../errors.js';
 import { callControl, ControlTimeoutError } from '../persistence/control.js';
 import { controlWindow } from '../persistence/control-window.js';
@@ -489,4 +492,115 @@ export function watchSuspension(): () => string | undefined {
       ? `This run was suspended for ${elapsed(suspended)} of its ${elapsed(Date.now() - started)}, as when the Mac sleeps, so its elapsed time overstates its work.`
       : undefined;
   };
+}
+
+/** the prompt piped to a familiar on stdin; a terminal, an empty prompt or a pipe left open past the startup deadline is refused. */
+export async function stdinPrompt(
+  label: string,
+  stopped: () => boolean,
+): Promise<string> {
+  const missing = `Supply the ${label} familiar prompt on stdin.`;
+
+  if (process.stdin.isTTY) throw new Error(missing);
+
+  let prompt = '';
+
+  // a pipe left open, as a positional-prompt launch leaves it, would otherwise hold the admitted familiar
+  const deadline = setTimeout(
+    () =>
+      process.stdin.destroy(
+        new Error(
+          `${missing} Its input did not end within ${elapsed(startupDeadlineMs)}.`,
+        ),
+      ),
+    startupDeadlineMs,
+  );
+
+  try {
+    process.stdin.setEncoding('utf8');
+
+    for await (const chunk of process.stdin) prompt += chunk as string;
+  } catch (error) {
+    // a stop destroys stdin to end the read, which rejects it as a premature close
+    if (stopped())
+      throw new Error('Familiar stopped before launch.', { cause: error });
+
+    throw error;
+  } finally {
+    clearTimeout(deadline);
+  }
+
+  if (!prompt.trim()) throw new Error(missing);
+
+  return prompt;
+}
+
+/** the directory holding Witch's control directory, which a read-only familiar keeps out of its native reads. */
+export async function controlRoot(
+  binding: ControlBinding,
+  signal: AbortSignal,
+): Promise<string> {
+  return dirname(
+    await interruptibleRead(() => realpath(binding.directory), signal),
+  );
+}
+
+async function reportOrdinaryResult(
+  file: FileHandle,
+  result: FamiliarProgress,
+  answer: string,
+  stopped: boolean,
+  reports?: FamiliarReports,
+) {
+  await saveFinalReport(file, result, answer);
+
+  try {
+    await reports?.finish(result);
+
+    return result;
+  } catch (error) {
+    const failed: FamiliarProgress = {
+      ...result,
+      status: stopped ? 'stopped' : 'failed',
+      report: [result.report, errorMessage(error)].filter(Boolean).join('\n\n'),
+    };
+
+    await saveFinalReport(file, failed, answer);
+
+    return failed;
+  }
+}
+
+/** settles a familiar's terminal progress as a plan review or an ordinary report, prints it and returns the exit code. */
+export async function finishFamiliar({
+  file,
+  review,
+  reportFile,
+  terminal,
+  answer,
+  stopped,
+  reports,
+}: {
+  file: FileHandle | undefined;
+  review: PlanReview | undefined;
+  reportFile: string;
+  terminal: FamiliarProgress;
+  answer: string;
+  stopped: () => boolean;
+  /** absent when the familiar never registered. */
+  reports: FamiliarReports | undefined;
+}): Promise<number> {
+  const result = review
+    ? await settlePlanReview(file, review, terminal, answer, stopped, reports)
+    : await reportOrdinaryResult(file!, terminal, answer, stopped(), reports);
+
+  const savedPath =
+    !review || ('receiptAvailable' in result && result.receiptAvailable)
+      ? `\n\nSaved report: ${reportFile}`
+      : '';
+
+  if (file) process.stdout.write(`${result.report ?? ''}${savedPath}\n`);
+  else process.stderr.write(`${result.report ?? ''}\n`);
+
+  return exitCode(result.status);
 }

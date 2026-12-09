@@ -1,7 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { open, realpath } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { open } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { familiarEnvironment } from '../agents/claude/familiar-environment.js';
 import { ClaudeTask, taskInput } from '../agents/claude/task.js';
@@ -15,12 +14,14 @@ import { readLines } from '../agents/stderr.js';
 import {
   callFamiliar,
   closeReport,
+  controlRoot,
   exitCode,
   FamiliarReports,
   registerFamiliar,
   saveFinalReport,
   settlePlanReview,
   startupDeadlineMs,
+  stdinPrompt,
   watchSuspension,
 } from './familiar-run.js';
 import type { PlanReview } from './plan-review.js';
@@ -74,43 +75,6 @@ export const repeatAnswerInstruction =
   'Your last reply is saved as your final answer. If a background task notification starts a turn after you have answered, end that turn by repeating your complete answer exactly, with nothing else.';
 
 /** stream-json input ignores a positional prompt, so the task prompt comes only from stdin. */
-async function stdinPrompt(stopped: () => boolean): Promise<string> {
-  const missing = 'Supply the Claude familiar prompt on stdin.';
-
-  if (process.stdin.isTTY) throw new Error(missing);
-
-  let prompt = '';
-
-  // a pipe left open, as a positional-prompt launch leaves it, would otherwise hold the admitted familiar
-  const deadline = setTimeout(
-    () =>
-      process.stdin.destroy(
-        new Error(
-          `${missing} Its input did not end within ${elapsed(startupDeadlineMs)}.`,
-        ),
-      ),
-    startupDeadlineMs,
-  );
-
-  try {
-    process.stdin.setEncoding('utf8');
-
-    for await (const chunk of process.stdin) prompt += chunk as string;
-  } catch (error) {
-    // a stop destroys stdin to end the read, which rejects it as a premature close
-    if (stopped())
-      throw new Error('Familiar stopped before launch.', { cause: error });
-
-    throw error;
-  } finally {
-    clearTimeout(deadline);
-  }
-
-  if (!prompt.trim()) throw new Error(missing);
-
-  return prompt;
-}
-
 /** the wrapper owns the stream protocol and model settings; the native model and permissions remain caller arguments. */
 export function claudeArguments(
   args: readonly string[],
@@ -251,12 +215,7 @@ export async function runClaudeFamiliar(
     if (reviewing)
       argv[argv.indexOf('--settings') + 1] = settings(
         lean,
-        dirname(
-          await interruptibleRead(
-            () => realpath(binding.directory),
-            preparation.signal,
-          ),
-        ),
+        await controlRoot(binding, preparation.signal),
         marker,
       );
 
@@ -271,7 +230,7 @@ export async function runClaudeFamiliar(
     if (stopped) throw new Error('Familiar stopped before launch.');
 
     const input = taskInput(
-      prepared?.prompt ?? (await stdinPrompt(() => !!stopped)),
+      prepared?.prompt ?? (await stdinPrompt('Claude', () => !!stopped)),
       lean,
     );
 
