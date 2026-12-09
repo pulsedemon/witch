@@ -30,6 +30,7 @@ import {
   watchSuspension,
 } from './familiar-run.js';
 import type { PlanReview } from './plan-review.js';
+import { findingsResend } from '../core/review/review.js';
 
 /** the wrapper owns the server, agent and permissions; a familiar chooses only an allowlisted model and one of its variants. */
 export function opencodeArguments(args: readonly string[]): {
@@ -124,6 +125,10 @@ export async function runOpencodeFamiliar(
     );
 
     registered = true;
+
+    const resendFindings =
+      registration.reviewTargets &&
+      findingsResend(registration.reviewTargets, process.cwd());
 
     startup = setTimeout(
       () =>
@@ -336,10 +341,11 @@ export async function runOpencodeFamiliar(
     clearTimeout(startup);
     reports.push(progress);
     await Promise.race([ended.promise, listening, closed, aborted]);
+    const text = answer.texts.join('\n\n');
 
     const resend =
       status === 'completed' &&
-      review?.resend(progress.model, answer.texts.join('\n\n'));
+      (review ? review.resend(progress.model, text) : resendFindings?.(text));
 
     if (resend) {
       status = 'failed';

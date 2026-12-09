@@ -53,6 +53,33 @@ export const findingsFormat = [
   '```',
 ].join('\n');
 
+/** the one follow-up prompt for an answer whose findings block fails validation; resending can't fix any other failure. */
+export function resendRequest(invalid: string): string {
+  return [
+    'Witch could not read your findings block:',
+    invalid,
+    'Resend the same findings in exactly this shape, with what is wrong in summary and the minimal fix in correction. Read and change nothing, and reply with only the fenced block.',
+    findingsFormat,
+  ].join('\n');
+}
+
+/** a file reviewer's `resendRequest` for its first answer that fails the findings check /review applies to its report. */
+export function findingsResend(files: readonly string[], cwd: string) {
+  let asked = false;
+
+  return (answer: string) => {
+    if (asked || !answer) return;
+
+    const findings = parseFindings(answer, cwd, files);
+
+    if (!('invalid' in findings)) return;
+
+    asked = true;
+
+    return resendRequest(findings.invalid);
+  };
+}
+
 /**
  * reads the last fenced json block unless a later json fence remains open. `requireEnd` permits only whitespace after it.
  * `anchorLines`, the line count of a single target, moves a finding outside it or past that line onto it at line 0, its citation prefixed to the summary.

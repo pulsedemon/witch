@@ -135,6 +135,7 @@ export async function harness(
 
   const rounds: {
     reviewers: Reviewer[];
+    targets?: readonly string[];
     brief: string;
     signal: AbortSignal;
     collected: Set<number>;
@@ -143,13 +144,14 @@ export async function harness(
   const run = coordinator.reviewers.run.bind(coordinator.reviewers);
 
   coordinator.reviewers.run = async (input) => {
-    const { reviewers, signal } = input;
+    const { reviewers, targets, signal } = input;
     const briefFile = /< '([^']+)'$/.exec(reviewers[0]!.command)![1]!;
     const collected = new Set<number>();
 
     rounds.push({
       collected,
       reviewers: [...reviewers],
+      targets,
       brief: await readFile(briefFile, 'utf8'),
       signal,
     });

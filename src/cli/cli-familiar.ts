@@ -25,6 +25,7 @@ import {
 } from './familiar-run.js';
 import type { PlanReview } from './plan-review.js';
 import { interruptibleRead } from '../core/review/review-files.js';
+import { findingsResend } from '../core/review/review.js';
 import type { ControlBinding } from '../persistence/control.js';
 import { elapsed } from '../ui/status/elapsed.js';
 
@@ -142,7 +143,7 @@ export async function runClaudeFamiliar(
   let sending: ReturnType<typeof setTimeout> | undefined;
   let written = false;
   let sent = review ? 'the plan draft' : 'the prompt';
-  /** a plan review keeps stdin open until its first result, which can need one resend request. */
+  /** a plan or file review keeps stdin open until its first result, which can need one resend request. */
   let awaitingResult = !!review;
   let startup: ReturnType<typeof setTimeout> | undefined;
   let expired: Error | undefined;
@@ -188,7 +189,7 @@ export async function runClaudeFamiliar(
   });
 
   try {
-    const { reviewScope, readOnlyReview, processReport } =
+    const { reviewScope, readOnlyReview, reviewTargets, processReport } =
       await registerFamiliar(
         binding,
         run,
@@ -200,6 +201,11 @@ export async function runClaudeFamiliar(
 
     registered = true;
     const reviewing = !!review || readOnlyReview === true;
+
+    const resendFindings =
+      reviewTargets && findingsResend(reviewTargets, process.cwd());
+
+    awaitingResult ||= !!resendFindings;
 
     if (review)
       startup = setTimeout(() => {
@@ -291,7 +297,9 @@ export async function runClaudeFamiliar(
       const resend =
         !task.permissionDenials.length &&
         latest &&
-        review!.resend(latest.model, latest.text);
+        (review
+          ? review.resend(latest.model, latest.text)
+          : resendFindings!(latest.text));
 
       if (resend) sent = 'the findings resend request';
 

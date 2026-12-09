@@ -27,12 +27,19 @@ async function fixture(
     startupDeadline?: boolean;
     /** runs the familiar from the directory holding Witch's control directory. */
     inControl?: boolean;
+    /** registers it as a Witch-launched file reviewer of these targets. */
+    reviewTargets?: string[];
+    /** files written into the working directory before launch. */
+    files?: Record<string, string>;
   } = {},
 ) {
   const root = await scratch('opencode-familiar-');
   const work = join(root, 'work');
   await mkdir(work);
   await writeFile(join(work, 'notes.txt'), 'the probe word is ember\n');
+
+  for (const [name, text] of Object.entries(options.files ?? {}))
+    await writeFile(join(work, name), text);
 
   await copyFile(
     fileURLToPath(new URL('../fixtures/opencode.mjs', import.meta.url)),
@@ -93,6 +100,10 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => {
         ? {
             kind: 'familiar-registered',
             ...(options.processReport && { processReport: true as const }),
+            ...(options.reviewTargets && {
+              readOnlyReview: true as const,
+              reviewTargets: options.reviewTargets,
+            }),
           }
         : { kind: 'familiar-updated' };
     },
@@ -242,6 +253,37 @@ test('an opencode familiar runs its prompt on a read-only agent at the routed mo
     activity: 'read  ./notes.txt',
     report: 'The probe word is ember.',
   });
+});
+
+test('an opencode file reviewer that drifts from the finding keys saves valid findings after one resend request', async () => {
+  const block = (finding: object) =>
+    ['```json', JSON.stringify({ findings: [finding] }), '```'].join('\n');
+
+  const valid = block({
+    file: 'plan.md',
+    line: 1,
+    blocking: true,
+    summary: 'what is wrong',
+    correction: 'the minimal fix',
+  });
+
+  const f = await fixture({
+    reviewTargets: ['plan.md'],
+    files: {
+      'review-reply.txt': `Full review.\n${block({ file: 'plan.md', line: 1, blocking: true, issue: 'what is wrong', suggestion: 'the minimal fix' })}`,
+      'review-resend.txt': valid,
+    },
+  });
+
+  assert.equal(await f.exit(), 0, f.output());
+  assert.equal(await readFile(f.report, 'utf8'), valid);
+
+  const [, request, ...more] = (await f.served())
+    .filter(({ path }) => path.endsWith('/prompt'))
+    .map(({ body }) => (body as { text: string }).text);
+
+  assert.deepEqual(more, []);
+  assert.match(request!, /findings\.0\.summary/);
 });
 
 test("a failed opencode run fails the familiar with opencode's error", async () => {

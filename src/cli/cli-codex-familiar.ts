@@ -34,6 +34,7 @@ import { questionReply } from '../core/prompts.js';
 import type { ControlBinding } from '../persistence/control.js';
 import { elapsed } from '../ui/status/elapsed.js';
 import type { PlanReview } from './plan-review.js';
+import { findingsResend } from '../core/review/review.js';
 
 /** the wrapper owns transport and input; native configuration remains Codex's. */
 export function codexArguments(args: readonly string[]): string[] {
@@ -300,6 +301,10 @@ export async function runCodexFamiliar(
     registered = true;
     readOnlyReview ||= registration.readOnlyReview === true;
 
+    const resendFindings =
+      registration.reviewTargets &&
+      findingsResend(registration.reviewTargets, process.cwd());
+
     // expiry cancels report setup and startup and prevents dispatch
     startup = setTimeout(() => {
       if (failure || stopped) return;
@@ -439,7 +444,9 @@ export async function runCodexFamiliar(
           status === 'completed' &&
           !failure &&
           !stopped &&
-          review?.resend(answerModel, answer);
+          (review
+            ? review.resend(answerModel, answer)
+            : resendFindings?.(answer));
 
         if (!resend) break;
 

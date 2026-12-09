@@ -861,6 +861,7 @@ async function runReview(
             return host.reviewers.run({
               cwd,
               reviewers,
+              targets: files,
               signal: workerSignal,
               settled,
             });
