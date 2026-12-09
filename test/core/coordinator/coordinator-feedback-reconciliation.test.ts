@@ -402,7 +402,7 @@ test('review turns on a second PR settle its own receipts without changing the f
     thread.receipts.map((receipt) =>
       receipt.disposition === 'fixed' ? receipt.reply : receipt.disposition,
     ),
-    [`${second.pullRequest.url}#discussion_response_thread-13`],
+    [`${second.pullRequest.url}#discussion_r9000`],
   );
 
   assert.equal(x.reviews().length, 2);

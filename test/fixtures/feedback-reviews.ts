@@ -130,7 +130,8 @@ export async function reply(f: Fixture, client: Client, source: GitHubReviews) {
     }
 
     const thread = source.threads.find(({ id }) => id === item.id)!;
-    const url = `${source.pullRequest.url}#discussion_response_${item.id}`;
+    // GitHub's numeric reply anchor, clear of the findings' own `discussion_r` numbers
+    const url = `${source.pullRequest.url}#discussion_r${9000 + source.threads.indexOf(thread)}`;
 
     if (!thread.comments.some((comment) => comment.url === url))
       thread.comments.push({
