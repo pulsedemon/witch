@@ -375,10 +375,11 @@ export class TurnRunner {
     private readonly coordination?: SessionCoordination,
   ) {}
 
+  /** the turn's final answer once it and its memory publication settle. */
   async reviewCorrection(
     prompt: string,
     halted: () => boolean,
-  ): Promise<boolean> {
+  ): Promise<string | undefined> {
     const conversation = this.host.conversation();
     const done = await this.run(prompt, 'turn', { silent: 'correction' });
 
@@ -388,13 +389,13 @@ export class TurnRunner {
       halted() ||
       conversation.activity
     )
-      return false;
+      return;
 
     const { recovery, failure } = await settleMemory(this.host.workspace());
 
     if (failure) this.host.notice(`Memory publication failed: ${failure}`);
 
-    return !recovery && !failure;
+    if (!recovery && !failure) return done.final ?? done.text;
   }
 
   /** a turn that never delivered its input returns its batch unsent, so the batch waits for a later attempt. */

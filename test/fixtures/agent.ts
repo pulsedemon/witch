@@ -166,6 +166,8 @@ export class FixtureAgent implements AgentAdapter {
   /** the next compaction fails once its gate opens, with confirmed usage exhaustion. */
   exhaustCompaction = false;
   peerReply?: (requests: PeerRequest[]) => string;
+  /** a completed turn's answer in place of the default, when it returns one. */
+  reply?: (prompt: string) => string | undefined;
   gate?: TurnGate;
   /** what a session reports as its usage when it connects. */
   connectUsage?: Usage;
@@ -546,9 +548,11 @@ export class FixtureAgent implements AgentAdapter {
           };
 
         if (!result) {
-          let text = prompt.includes('handoff summary')
-            ? `${this.id}: finish the migration`
-            : 'Done.';
+          let text =
+            this.reply?.(prompt) ??
+            (prompt.includes('handoff summary')
+              ? `${this.id}: finish the migration`
+              : 'Done.');
 
           if (purpose === 'peer-answer') {
             const path = /Read their messages from ("(?:[^"\\]|\\.)*")/.exec(

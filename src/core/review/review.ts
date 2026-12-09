@@ -80,19 +80,11 @@ export function findingsResend(files: readonly string[], cwd: string) {
   };
 }
 
-/**
- * reads the last fenced json block unless a later json fence remains open. `requireEnd` permits only whitespace after it.
- * `anchorLines`, the line count of a single target, moves a finding outside it or past that line onto it at line 0, its citation prefixed to the summary.
- */
-export function parseFindings(
+/** the parsed last fenced json block, unless a later json fence remains open. `requireEnd` permits only whitespace after it. */
+function lastJsonBlock(
   report: string,
-  cwd: string,
-  files: readonly string[],
-  {
-    requireEnd = false,
-    anchorLines,
-  }: { requireEnd?: boolean; anchorLines?: number } = {},
-): Finding[] | { invalid: string } {
+  requireEnd: boolean,
+): { json: unknown } | { invalid: string } {
   let open:
     { start: number; marker: string; size: number; json: boolean } | undefined;
 
@@ -130,15 +122,28 @@ export function parseFindings(
   if (requireEnd && report.slice(last.after).trim())
     return { invalid: 'the findings block must end the final answer' };
 
-  let parsed: unknown;
-
   try {
-    parsed = JSON.parse(report.slice(last.start, last.end));
+    return { json: JSON.parse(report.slice(last.start, last.end)) };
   } catch (error) {
     return { invalid: errorMessage(error) };
   }
+}
 
-  const result = findingsSchema.safeParse(parsed);
+/** `anchorLines`, the line count of a single target, moves a finding outside it or past that line onto it at line 0, its citation prefixed to the summary. */
+export function parseFindings(
+  report: string,
+  cwd: string,
+  files: readonly string[],
+  {
+    requireEnd = false,
+    anchorLines,
+  }: { requireEnd?: boolean; anchorLines?: number } = {},
+): Finding[] | { invalid: string } {
+  const block = lastJsonBlock(report, requireEnd);
+
+  if ('invalid' in block) return block;
+
+  const result = findingsSchema.safeParse(block.json);
 
   if (!result.success)
     return {
@@ -165,6 +170,42 @@ export function parseFindings(
   }
 
   return findings;
+}
+
+const declinesSchema = z.object({
+  declined: z.array(
+    z.object({
+      blocker: z.number().int().positive(),
+      reason: z.string().min(1),
+    }),
+  ),
+});
+
+/** a blocking finding a correction turn verified false, with its reason. */
+export interface Declined {
+  finding: Finding;
+  reason: string;
+}
+
+/** the blockers, numbered from 1 as `correctionPrompt` lists them, that a correction turn's reply declines; none when its block is missing or invalid. */
+export function parseDeclines(
+  reply: string,
+  blockers: readonly Finding[],
+): Declined[] {
+  const block = lastJsonBlock(reply, false);
+
+  const result =
+    'json' in block ? declinesSchema.safeParse(block.json) : undefined;
+
+  const declined = new Map<number, string>();
+
+  for (const { blocker, reason } of result?.data?.declined ?? [])
+    if (blocker <= blockers.length) declined.set(blocker, reason);
+
+  return [...declined].map(([blocker, reason]) => ({
+    finding: blockers[blocker - 1]!,
+    reason,
+  }));
 }
 
 /** the targets' contents by cwd-relative path. */
@@ -285,26 +326,31 @@ export function decide({
   };
 }
 
-/** after `decide` keeps going, once its findings, if any, reached the correction turn: stop, or the next round. */
+/**
+ * after `decide` keeps going, once its findings, if any, reached the correction turn: stop, or the next round.
+ * when the turn declined every blocker and changed nothing, there is no diff to review, so a closing pass follows.
+ */
 export function afterCorrection({
   round,
   blockers,
+  declined,
   sittingOut,
   stopAfter,
   changedDuring,
 }: {
   round: Round;
   blockers: number;
+  declined: number;
   sittingOut: readonly SitOut[];
   stopAfter?: string;
   changedDuring: boolean;
 }): { stop: string; ok: boolean } | { next: NextRound; sittingOut: SitOut[] } {
-  if (blockers && !changedDuring)
+  if (blockers > declined && !changedDuring)
     return { stop: 'the blockers were not applied', ok: false };
 
   if (stopAfter) return { stop: stopAfter, ok: true };
 
-  return blockers
+  return blockers && changedDuring
     ? {
         next: { number: round.number + 1, closing: false },
         sittingOut: [...sittingOut],
@@ -337,8 +383,8 @@ export function correctionPrompt(
       'Reply with one line per changed file.',
     ].join('\n');
 
-  const item = (finding: Finding) =>
-    `- ${located(finding)}: ${finding.summary}\n  Correction: ${finding.correction}`;
+  const item = (finding: Finding, marker = '-') =>
+    `${marker} ${located(finding)}: ${finding.summary}\n  Correction: ${finding.correction}`;
 
   const blockers = input.findings.filter(({ blocking }) => blocking);
   const others = input.findings.filter(({ blocking }) => !blocking);
@@ -346,17 +392,29 @@ export function correctionPrompt(
   return [
     "Witch review: this round's reviewers reported the findings below. Edit only the review targets, and start no review of your own.",
     ...(blockers.length
-      ? ['', 'Blocking. Apply every one:', ...blockers.map(item)]
+      ? [
+          '',
+          'Blocking. Verify each one against the code it cites and apply it. Decline one only when you verify it is false.',
+          ...blockers.map((finding, index) => item(finding, `${index + 1}.`)),
+        ]
       : []),
     ...(others.length
       ? [
           '',
           'Non-blocking. Fix each one whose change is small. For any other, search open and closed issues in this repository first and reuse a match; otherwise create one issue naming the location, the finding and a checkable completion condition.',
-          ...others.map(item),
+          ...others.map((finding) => item(finding)),
         ]
       : []),
     '',
     'Reply with one line per changed file and one per issue reused or created.',
+    ...(blockers.length
+      ? [
+          'End the reply with a fenced json block naming each blocker you declined by its number and the evidence that it is false, or an empty list:',
+          '```json',
+          '{"declined":[{"blocker":1,"reason":"why it is false"}]}',
+          '```',
+        ]
+      : []),
   ].join('\n');
 }
 
@@ -366,11 +424,13 @@ export function brief({
   scope,
   diff,
   known,
+  declined,
 }: {
   snapshots: Readonly<Record<string, string>>;
   scope: Scope;
   diff?: string;
   known: readonly CheckFailure[];
+  declined: readonly Declined[];
 }): string {
   return [
     'You are reviewing these files for Witch:',
@@ -390,6 +450,16 @@ export function brief({
           'These mechanical failures are already reported. Do not file them again:',
           ...known.map(
             (failure) => `- ${located(failure)}: ${failure.message}`,
+          ),
+        ]
+      : []),
+    ...(declined.length
+      ? [
+          '',
+          'Earlier corrections verified these blockers false. Do not file them again:',
+          ...declined.map(
+            ({ finding, reason }) =>
+              `- ${located(finding)}: ${finding.summary}\n  Declined: ${reason}`,
           ),
         ]
       : []),
