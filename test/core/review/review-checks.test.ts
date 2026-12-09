@@ -11,25 +11,23 @@ import {
   readFile,
   realpath,
   rename,
-  rm,
   symlink,
   stat,
   unlink,
   writeFile,
 } from 'node:fs/promises';
 import type * as NativeFiles from 'node:fs/promises';
-import { dirname, join, relative } from 'node:path';
+import { join, relative } from 'node:path';
 import { promisify } from 'node:util';
 import { test, vi } from 'vitest';
-import { NativeStop } from '../../../src/agents/shutdown.js';
 import { runCommand } from '../../../src/core/repository/command.js';
 import {
   checkTargets,
   reviewRoot,
 } from '../../../src/core/review/review-checks.js';
 import {
+  interruptibleDirectory,
   snapshotTargets,
-  withTargetSnapshots,
   receiptFile,
   verifyReviewReceipt,
 } from '../../../src/core/review/review-files.js';
@@ -316,20 +314,6 @@ test('a timed out checkout lookup does not hide its process failure', async () =
   await assert.rejects(reviewRoot(root), failure);
 });
 
-test('reviewers share one staged copy for targets with the same text', async () => {
-  const root = await scratch('witch-review-');
-
-  await withTargetSnapshots(
-    root,
-    { 'target.md': '# Shared', 'alias.md': '# Shared', 'other.md': '# Other' },
-    async (paths) => {
-      assert.equal(paths['target.md'], paths['alias.md']);
-      assert.equal(await readFile(paths['target.md']!, 'utf8'), '# Shared');
-      assert.equal(await readFile(paths['other.md']!, 'utf8'), '# Other');
-    },
-  );
-});
-
 test.each(['during a read', 'before the next read'])(
   'cancellation %s closes the target and skips the next one',
   async (when) => {
@@ -426,40 +410,15 @@ test('a receipt in the private control directory fails host verification', async
   }
 });
 
-test('a reviewer dispatch failure removes its staged target', async () => {
-  const root = await scratch('witch-review-');
-  const failed = new Error('Reviewer dispatch failed.');
-  let staged: string | undefined;
-
-  await assert.rejects(
-    withTargetSnapshots(root, { 'target.md': '# Selected' }, async (paths) => {
-      staged = paths['target.md'];
-      assert.equal(await readFile(staged!, 'utf8'), '# Selected');
-
-      throw failed;
-    }),
-    failed,
-  );
-
-  await assert.rejects(access(staged!), { code: 'ENOENT' });
-});
-
-test('Escape releases a stalled staging directory creation and removes the late directory', async () => {
+test('Escape releases a stalled review directory creation and removes the late directory', async () => {
   const root = await scratch('witch-review-');
   const abort = new AbortController();
   const created = Promise.withResolvers<string>();
   vi.mocked(mkdtemp).mockImplementationOnce(() => created.promise);
-
-  const staging = withTargetSnapshots(
-    root,
-    { 'target.md': '# Selected' },
-    async () => {},
-    abort.signal,
-  );
-
+  const staging = interruptibleDirectory(join(root, 'review-'), abort.signal);
   abort.abort();
   await assert.rejects(staging, { name: 'AbortError' });
-  const late = join(root, 'targets-late');
+  const late = join(root, 'review-late');
   await mkdir(late);
   created.resolve(late);
 
@@ -469,132 +428,6 @@ test('Escape releases a stalled staging directory creation and removes the late 
       () => true,
     ),
   );
-});
-
-for (const [when, deadline] of [
-  ['during', false],
-  ['before', false],
-  ['before', true],
-] as const)
-  test(`Escape releases a staging removal stalled ${when} it${deadline ? ' by the stop deadline' : ''}`, async () => {
-    const root = await scratch('witch-review-');
-    const abort = new AbortController();
-    let removing = false;
-
-    vi.mocked(rm).mockImplementationOnce(() => {
-      removing = true;
-
-      return new Promise(() => {});
-    });
-
-    // the removal deadline must run on the fake clock, so the wait polls on setImmediate
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
-
-    try {
-      const staging = withTargetSnapshots(
-        root,
-        { 'target.md': '# Selected' },
-        async () => {
-          if (when === 'before')
-            abort.abort(
-              deadline
-                ? new NativeStop({ deadline: performance.now() + 1000 })
-                : undefined,
-            );
-        },
-        abort.signal,
-      );
-
-      while (!removing) await new Promise((resolve) => setImmediate(resolve));
-
-      if (when === 'during') abort.abort();
-
-      const settled = staging.then(
-        () => 'resolved',
-        (error: unknown) => error,
-      );
-
-      await vi.advanceTimersByTimeAsync(deadline ? 1000 : 10_000);
-      const result = await Promise.race([settled, Promise.resolve('pending')]);
-      assert.notEqual(result, 'pending');
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-test('a staged copy never writes through a link planted in its directory', async () => {
-  const root = await scratch('witch-review-');
-  const outside = join(root, 'outside.txt');
-  const staging = join(root, 'targets-planted');
-  await writeFile(outside, 'untouched');
-  await mkdir(staging);
-  await symlink(outside, join(staging, 'target-0.txt'));
-  vi.mocked(mkdtemp).mockResolvedValueOnce(staging);
-
-  await assert.rejects(
-    withTargetSnapshots(root, { 'target.md': '# Selected' }, async () => {}),
-    { code: 'EEXIST' },
-  );
-
-  assert.equal(await readFile(outside, 'utf8'), 'untouched');
-});
-
-test('Escape releases a stalled target copy', async () => {
-  const root = await scratch('witch-review-');
-  const abort = new AbortController();
-  let copying = false;
-
-  vi.mocked(writeFile).mockImplementationOnce(() => {
-    copying = true;
-
-    return new Promise(() => {});
-  });
-
-  const staging = withTargetSnapshots(
-    root,
-    { 'target.md': '# Selected' },
-    async () => {},
-    abort.signal,
-  );
-
-  await until('the stalled copy', () => copying);
-  abort.abort();
-
-  await assert.rejects(within(staging, 3000, 'the staging'), {
-    name: 'AbortError',
-  });
-});
-
-test('cancellation interrupts target staging between copies and cleans up', async () => {
-  const root = await scratch('witch-review-');
-  const abort = new AbortController();
-  const native = await vi.importActual<typeof NativeFiles>('node:fs/promises');
-  const writer = vi.mocked(writeFile);
-  const dispatch = vi.fn(async () => []);
-  let staged: string | undefined;
-  writer.mockClear();
-
-  writer.mockImplementationOnce(async (path, data, options) => {
-    assert.ok(options && typeof options === 'object');
-    assert.equal(options.signal, abort.signal);
-    await native.writeFile(path, data, options);
-    staged = dirname(String(path));
-    abort.abort();
-  });
-
-  await assert.rejects(
-    withTargetSnapshots(
-      root,
-      { 'first.md': 'first', 'second.md': 'second' },
-      dispatch,
-      abort.signal,
-    ),
-    { name: 'AbortError' },
-  );
-
-  assert.equal(writer.mock.calls.length, 1);
-  assert.equal(dispatch.mock.calls.length, 0);
-  await assert.rejects(access(staged!), { code: 'ENOENT' });
 });
 
 test('mechanical checks use the selected snapshot instead of rereading their target', async () => {

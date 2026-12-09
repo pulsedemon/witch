@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import {
-  access,
   chmod,
   link,
   mkdir,
@@ -114,12 +113,11 @@ test('a single-harness change brings the quiet harness back', async (t) => {
   );
 });
 
-test('reviewers read the brief and targets Witch wrote, and get report paths outside TMPDIR, after a writer replaces each entry in it', async (t) => {
+test('reviewers read the brief Witch wrote with the target text inline, and get report paths outside TMPDIR, after a writer replaces each entry in it', async (t) => {
   const h = await harness(t);
   const tmp = process.env.TMPDIR!;
   assert.match(basename(tmp), /^witch-review-tmp-/);
   const run = h.coordinator.reviewers.run.bind(h.coordinator.reviewers);
-  const targets: string[] = [];
   await mkdir(join(tmp, 'planted'));
   let replaced = 0;
 
@@ -134,20 +132,12 @@ test('reviewers read the brief and targets Witch wrote, and get report paths out
     return run(input);
   };
 
-  h.state.during = async () => {
-    const snapshots = JSON.parse(
-      /^Target snapshots: (.+)$/m.exec(h.rounds.at(-1)!.brief)![1]!,
-    ) as Record<string, string>;
-
-    targets.push(await readFile(snapshots['plan.md']!, 'utf8'));
-  };
-
   assert.equal(await h.coordinator.review('plan.md'), true);
   assert.ok(replaced);
-  assert.ok(targets.length);
-  assert.ok(targets.every((text) => text === `${target.join('\n')}\n`));
 
-  for (const { reviewers } of h.rounds) {
+  for (const { brief, reviewers } of h.rounds) {
+    assert.ok(brief.includes(`\`\`\`\n${target.join('\n')}\n\`\`\``), brief);
+
     // the harness reads the first reviewer's brief, so every reviewer must name that file
     const briefs = reviewers.map(
       ({ command }) => /< '([^']+)'$/.exec(command)![1]!,
@@ -451,15 +441,12 @@ test('reviewers receive the checked snapshot even when a target is redirected du
   const h = await harness(t);
   const outside = join(h.cwd, '..', 'outside.md');
   await writeFile(outside, 'Outside the checkout.\n');
-  let staged: string | undefined;
 
   h.state.during = async () => {
     await unlink(join(h.cwd, 'plan.md'));
     await symlink(outside, join(h.cwd, 'plan.md'));
-    const [, json] = /^Target snapshots: (.+)$/m.exec(h.rounds[0]!.brief)!;
-    const paths = JSON.parse(json!) as Record<string, string>;
-    staged = paths['plan.md']!;
-    assert.equal(await readFile(staged, 'utf8'), `${target.join('\n')}\n`);
+    assert.ok(h.rounds[0]!.brief.includes(`${target.join('\n')}\n`));
+    assert.ok(!h.rounds[0]!.brief.includes('Outside the checkout.'));
   };
 
   await assert.rejects(
@@ -468,11 +455,15 @@ test('reviewers receive the checked snapshot even when a target is redirected du
   );
 
   assert.equal(h.correctionPrompts().length, 0);
-  await assert.rejects(access(staged!), { code: 'ENOENT' });
 });
 
-test('manual review checks the same target text it dispatches after a disk edit', async (t) => {
+test('an opencode reviewer receives the snapshot text in its brief after a disk edit', async (t) => {
   const h = await harness(t);
+
+  h.state.routes = () => [
+    { runtime: 'opencode', model: 'opencode-model', reason: 'test' },
+  ];
+
   const original = checks.checkTargets;
   const plan = join(h.cwd, 'plan.md');
   const content = await readFile(plan, 'utf8');
@@ -487,10 +478,11 @@ test('manual review checks the same target text it dispatches after a disk edit'
     });
 
   h.state.during = async () => {
-    const [, json] = /^Target snapshots: (.+)$/m.exec(h.rounds[0]!.brief)!;
-    const paths = JSON.parse(json!) as Record<string, string>;
+    const { brief, reviewers } = h.rounds[0]!;
+    assert.match(reviewers[0]!.command, /--familiar-opencode /);
     assert.equal(await readFile(plan, 'utf8'), edited);
-    assert.equal(await readFile(paths['plan.md']!, 'utf8'), content);
+    assert.ok(brief.includes(content));
+    assert.ok(!brief.includes(edited));
     await writeFile(plan, content);
   };
 

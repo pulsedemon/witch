@@ -16,7 +16,6 @@ import {
   reviewDirectory,
   ReviewInputError,
   snapshotTargets,
-  withTargetSnapshots,
 } from './review-files.js';
 import {
   afterCorrection,
@@ -54,7 +53,7 @@ interface ReviewHost {
     | undefined;
   reviewers: Pick<Reviewers, 'run'>;
 
-  /** where the brief, target copies and reports go; app startup passes one outside agent scratch. */
+  /** where the brief and reports go; app startup passes one outside agent scratch. */
   staging: string;
 
   agents: Snapshot['agents'];
@@ -348,7 +347,7 @@ async function verifyReviewDirectories(
   if (directory.path !== checkout.path) await checkout.verify();
 }
 
-/** staged copies are removed when the batch settles. keep one digest per target for later delivery attempts. */
+/** keep one digest per target for later delivery attempts. */
 async function retainedTargetCheck(
   directory: ReviewDirectory,
   checkout: ReviewDirectory,
@@ -853,36 +852,27 @@ async function runReview(
       files,
       reviewers,
       targets,
-      (settled) =>
-        withTargetSnapshots(
-          directory,
+      async (settled) => {
+        const text = brief({
           texts,
-          async (snapshots) => {
-            const text = brief({
-              snapshots,
-              scope,
-              ...(scope === 'diff' && delta ? { diff: delta.diff } : {}),
-              known: reported,
-              declined,
-            });
+          scope,
+          ...(scope === 'diff' && delta ? { diff: delta.diff } : {}),
+          known: reported,
+          declined,
+        });
 
-            // exclusive, so a link already at the path is never followed
-            await bounded(() =>
-              writeFile(briefFile, text, { flag: 'wx', signal }),
-            );
+        // exclusive, so a link already at the path is never followed
+        await bounded(() => writeFile(briefFile, text, { flag: 'wx', signal }));
+        await verifyDirectories();
 
-            await verifyDirectories();
-
-            return host.reviewers.run({
-              cwd,
-              reviewers,
-              targets: files,
-              signal: workerSignal,
-              settled,
-            });
-          },
-          workerSignal,
-        ),
+        return host.reviewers.run({
+          cwd,
+          reviewers,
+          targets: files,
+          signal: workerSignal,
+          settled,
+        });
+      },
     );
 
     if (!results || signal.aborted) return stopped(incomplete);
