@@ -13,7 +13,7 @@ import { parsePullRequest } from '../../../src/core/repository/pull-requests.js'
 import { callControl } from '../../../src/persistence/control.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { reviewSource } from '../../fixtures/github-reviews.js';
-import { unitFixture } from '../../fixtures/coordinator.js';
+import { unitFixture, when } from '../../fixtures/coordinator.js';
 import { git, unitCoordinationFixture } from '../../fixtures/coordination.js';
 import { until, within } from '../../fixtures/within.js';
 import {
@@ -1318,5 +1318,48 @@ test('a prompt queued during a check repair stays queued when a compaction ends 
 
   await until('queued prompt ran', () =>
     s.x.a.inputs.some(({ prompt }) => prompt === 'refused while preparing'),
+  );
+});
+
+test("losing the claim during a repair's pre-push review stops it before its continuation", async (t) => {
+  const s = await setup(t);
+  const reviewed = Promise.withResolvers<void>();
+  let followUps = 0;
+
+  vi.spyOn(s.x.coordinator, 'review').mockImplementation(async () => {
+    await s.x.coordination.releaseTask();
+
+    await when(s.x.coordinator, () =>
+      s.notices().some((text) => text.startsWith('Conflict repair stopped')),
+    );
+
+    reviewed.resolve();
+
+    return true;
+  });
+
+  s.x.a.onSend = async (prompt) => {
+    if (prompt.startsWith(repairPrefix))
+      s.x.coordination.requestReview!('plan.md');
+    else if (prompt.startsWith('Continue the task that requested /review'))
+      followUps++;
+  };
+
+  s.observe(s.read());
+  await reviewed.promise;
+
+  await until(
+    'review settled',
+    () =>
+      s.x.coordinator.snapshot.phase === 'idle' &&
+      !s.x.coordinator.snapshot.automatic,
+  );
+
+  assert.equal(followUps, 0);
+
+  assert.equal(
+    s.notices().filter((text) => text.startsWith('Conflict repair stopped'))
+      .length,
+    1,
   );
 });

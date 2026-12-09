@@ -193,6 +193,8 @@ export class PromptDelivery {
       );
 
     this.host.reviews.request(argument);
+    this.feedback.reviewRequested();
+    this.repair.reviewRequested();
     this.host.notice(`Pending: /review ${argument}`);
     this.drainAfter();
   }
@@ -202,7 +204,15 @@ export class PromptDelivery {
     const argument = this.host.reviews.takeRequest();
     const record = this.host.record();
 
-    if (argument === undefined || !record || this.host.closed()) return;
+    if (argument === undefined) return;
+
+    this.repair.reviewDropped();
+
+    this.feedback
+      .reviewDropped()
+      .catch((error: unknown) => this.host.report(error));
+
+    if (!record || this.host.closed()) return;
 
     const text = `Witch did not run /review ${argument}: ${why}`;
     this.turns.retain(record.id, [text]);
@@ -219,17 +229,26 @@ export class PromptDelivery {
 
     if (argument === undefined) return false;
 
-    await this.host.review(argument);
+    this.feedback.reviewTaken();
+    this.repair.reviewTaken();
+    let result: TurnResult | undefined;
 
-    if (this.host.cancelled() || this.host.halted()) return true;
+    try {
+      await this.host.review(argument);
 
-    await this.host.operate(async () => {
-      await this.turns.run(
-        `Continue the task that requested /review ${argument}, using its outcome.`,
-        'turn',
-        { silent: 'correction' },
-      );
-    });
+      if (this.host.cancelled() || this.host.halted()) return true;
+
+      await this.host.operate(async () => {
+        result = await this.turns.run(
+          `Continue the task that requested /review ${argument}, using its outcome.`,
+          'turn',
+          { silent: 'correction' },
+        );
+      });
+    } finally {
+      this.repair.reviewEnded();
+      await this.feedback.reviewEnded(result);
+    }
 
     return true;
   }

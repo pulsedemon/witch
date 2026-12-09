@@ -165,6 +165,7 @@ export class Coordinator {
     changed: () => this.delivery.drainAfter(),
     run: (batch) => this.turns.handleFeedback(batch),
     interrupt: () => this.stopCurrent(),
+    dropReview: (why) => this.delivery.dropReviewRequest(why),
   });
   readonly repair = new PullRequestRepair({
     record: () => this.record,
@@ -175,6 +176,7 @@ export class Coordinator {
     changed: () => this.delivery.drainAfter(),
     run: (repair, refused) => this.turns.repairPullRequest(repair, refused),
     interrupt: () => this.stopCurrent(),
+    dropReview: (why) => this.delivery.dropReviewRequest(why),
   });
   readonly merges = new MergeContinuation({
     record: () => this.record,

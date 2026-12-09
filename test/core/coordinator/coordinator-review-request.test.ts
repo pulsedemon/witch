@@ -3,24 +3,11 @@ import { test } from 'vitest';
 import { Refusal } from '../../../src/errors.js';
 import { callControl } from '../../../src/persistence/control.js';
 import type { ControlOutcome } from '../../../src/persistence/control.js';
-import type { Coordinator } from '../../../src/core/coordinator.js';
 import { TurnGate } from '../../fixtures/agent.js';
+import { when } from '../../fixtures/coordinator.js';
 import { harness } from '../../fixtures/review-harness.js';
 
 const follow = 'Continue the task that requested /review';
-
-const when = (coordinator: Coordinator, ready: () => boolean) =>
-  new Promise<void>((resolve) => {
-    const check = () => {
-      if (!ready()) return;
-
-      off();
-      resolve();
-    };
-
-    const off = coordinator.subscribe(check);
-    check();
-  });
 
 const idle = (h: Awaited<ReturnType<typeof harness>>) =>
   when(

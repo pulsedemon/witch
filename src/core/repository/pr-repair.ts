@@ -11,6 +11,7 @@ import {
   type PullRequestBinding,
 } from './review-ownership.js';
 import type { ConversationRecord } from '../state.js';
+import { FollowedReview } from '../review/followed-review.js';
 
 function conflictNotice(conflict: Conflict): string {
   const { number, url, commit, base } = conflict.pullRequest;
@@ -123,6 +124,9 @@ interface RepairHost {
   ): Promise<TurnResult | undefined>;
 
   interrupt(): Promise<void>;
+
+  /** drops the session agent's waiting /review request, telling it why. */
+  dropReview(why: string): void;
 }
 
 /**
@@ -137,6 +141,8 @@ export class PullRequestRepair {
   private readonly noticed = new Set<string>();
   private executing?: Repair;
   private revoked?: Repair;
+  /** the repair's pre-push /review, which its binding guard follows through the continuation turn. */
+  private readonly review = new FollowedReview<Repair>();
 
   constructor(private readonly host: RepairHost) {}
 
@@ -306,9 +312,33 @@ export class PullRequestRepair {
       });
     } finally {
       this.executing = undefined;
+
+      if (this.revoked === repair) this.dropRequest(repair);
     }
 
     return true;
+  }
+
+  /** delivery admitted a /review request, which belongs to a repair whose turn or review continuation is running. */
+  reviewRequested(): void {
+    this.review.request(this.executing);
+  }
+
+  reviewTaken(): void {
+    this.review.take();
+  }
+
+  reviewEnded(): void {
+    this.review.end();
+  }
+
+  reviewDropped(): void {
+    this.review.drop();
+  }
+
+  private dropRequest(repair: Repair): void {
+    if (this.review.pending === repair)
+      this.host.dropReview('its repair lost its branch, base or task');
   }
 
   /** the user's next prompt or another conversation lets a declined head be tried again. */
@@ -318,7 +348,7 @@ export class PullRequestRepair {
 
   /** a repair stops once, without undoing its checkout, when its conversation, branch, base or claim changes. */
   checkBinding(): void {
-    const repair = this.executing;
+    const repair = this.executing ?? this.review.active ?? this.review.pending;
 
     if (!repair || this.revoked === repair) return;
 
@@ -336,6 +366,10 @@ export class PullRequestRepair {
       return;
 
     this.revoked = repair;
+    this.dropRequest(repair);
+
+    // a waiting request is all there is to stop while an unrelated turn runs
+    if (this.executing !== repair && this.review.active !== repair) return;
 
     revoke(
       this.host,

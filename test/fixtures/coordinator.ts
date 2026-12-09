@@ -260,6 +260,20 @@ export async function quiescent(coordinator: Coordinator): Promise<boolean> {
   return idle();
 }
 
+/** resolves once a published snapshot satisfies `ready`, without a polling cap a loaded run can outlast. */
+export const when = (coordinator: Coordinator, ready: () => boolean) =>
+  new Promise<void>((resolve) => {
+    const check = () => {
+      if (!ready()) return;
+
+      off();
+      resolve();
+    };
+
+    const off = coordinator.subscribe(check);
+    check();
+  });
+
 export const notices = (coordinator: Coordinator) =>
   coordinator.snapshot.items
     .filter(({ kind }) => kind === 'notice')
