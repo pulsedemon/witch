@@ -178,7 +178,7 @@ export class PromptDelivery {
     );
   }
 
-  /** records the session agent's `--review` request, which runs after its turn and the queued prompts. */
+  /** records the session agent's `--review` request, from a turn or a native run outside one, which runs after that work and the queued prompts. */
   requestReview(argument: string): void {
     const { phase } = this.host.snapshot();
 
@@ -187,9 +187,15 @@ export class PromptDelivery {
         `Witch can't take a /review request while ${this.host.opening() ? 'a conversation opens' : phase}.`,
       );
 
-    if (!this.turns.turnOpen || this.automaticHeld)
+    if (!this.turns.turnOpen && !this.holdsForNativeRun())
       throw new Error(
-        'Request a /review during a turn. Witch drops requests that outlive one.',
+        'Request a /review during a turn or a native run. Witch drops requests that outlive one.',
+      );
+
+    // a request taken now would run only after the user's next, unrelated prompt
+    if (this.automaticHeld || this.host.halted())
+      throw new Error(
+        "Witch holds automatic work until your user's next prompt, so it can't take a /review request now.",
       );
 
     this.host.reviews.request(argument);

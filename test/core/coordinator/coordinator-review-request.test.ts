@@ -209,7 +209,65 @@ test('a second request is refused while one waits, and an empty or late one is r
 
   assert.equal(
     late.kind === 'error' && late.message,
-    'Request a /review during a turn. Witch drops requests that outlive one.',
+    'Request a /review during a turn or a native run. Witch drops requests that outlive one.',
+  );
+});
+
+/** a run Claude Code starts with no turn open, such as after a background notification, that requests a review. */
+async function runRequesting(
+  t: Parameters<typeof harness>[0],
+  { failFirst = false } = {},
+) {
+  const h = await harness(t);
+  const binding = await h.binding();
+  h.claude.failNext = failFirst;
+  await h.coordinator.send('first');
+  await idle(h);
+  const enter = h.claude.sessions.at(-1)!.options.onEvent;
+  enter({ type: 'running', running: true });
+
+  const reply = await callControl(binding, {
+    kind: 'review',
+    files: 'plan.md',
+  });
+
+  return { h, enter, reply };
+}
+
+test('a request from a native run outside a turn runs once that run ends, and one follow-up turn carries the outcome', async (t) => {
+  const { h, enter, reply } = await runRequesting(t);
+  assert.equal(reply.kind === 'review' && reply.admitted, true);
+  assert.ok(h.notices().includes('Pending: /review plan.md'));
+  assert.equal(h.rounds.length, 0);
+  enter({ type: 'running', running: false, run: 'completed' });
+  await when(h.coordinator, () => followUps(h).length > 0);
+  await idle(h);
+  assert.equal(h.rounds.length, 1);
+  assert.equal(followUps(h).length, 1);
+  assert.match(followUps(h)[0]!.context!, /Witch ran \/review plan\.md: /);
+});
+
+test('a native run outside a turn that ends unfinished drops its request, as a failed turn does', async (t) => {
+  const { h, enter, reply } = await runRequesting(t);
+  assert.equal(reply.kind === 'review' && reply.admitted, true);
+  enter({ type: 'running', running: false, run: 'unfinished' });
+  await idle(h);
+
+  const dropped =
+    'Witch did not run /review plan.md: a native run did not finish';
+
+  assert.ok(h.notices().includes(dropped));
+  assert.equal(h.rounds.length, 0);
+  assert.equal(followUps(h).length, 0);
+});
+
+test('a native run after a failed turn is refused, since its request would run only after the next prompt', async (t) => {
+  const { reply } = await runRequesting(t, { failFirst: true });
+  assert.equal(reply.kind, 'error');
+
+  assert.equal(
+    reply.kind === 'error' && reply.message,
+    "Witch holds automatic work until your user's next prompt, so it can't take a /review request now.",
   );
 });
 

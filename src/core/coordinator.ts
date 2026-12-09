@@ -1381,8 +1381,11 @@ export class Coordinator {
     }
   }
 
-  /** commits a no-turn run's notes as a completed turn's when it succeeded with nothing else holding the conversation; otherwise recovery keeps them. */
+  /** commits a no-turn run's notes as a completed turn's when it succeeded with nothing else holding the conversation; otherwise recovery keeps them. an unfinished one drops a waiting /review request, as a failed turn does. */
   private runEnded(outcome: 'completed' | 'unfinished'): void {
+    if (outcome === 'unfinished' && !this.turns.turnOpen)
+      this.delivery.dropReviewRequest('a native run did not finish');
+
     const run = this.runs.ended();
 
     if (!run || this.closed) return;
