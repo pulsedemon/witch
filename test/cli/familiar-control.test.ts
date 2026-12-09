@@ -367,11 +367,16 @@ test('only a supporting session receives familiar instructions and the exact use
     /--familiar-codex <task-name> --report-file <new-file-under-task-scratch> -- -c model="<model>" \[-c model_reasoning_effort="<routed-effort>"\]/,
   );
 
+  assert.match(
+    input.context!,
+    /--familiar-opencode <task-name> --report-file <new-file-under-task-scratch> -- --model <model> \[--effort <routed-effort>\], with no other native arguments/,
+  );
+
   assert.match(input.context!, /--permission-prompts none/);
 
   assert.match(
     input.context!,
-    /Add --lean before -- on either runtime for a read-only review or investigation/,
+    /Add --lean before -- on Claude or Codex for a read-only review or investigation/,
   );
 
   assert.match(

@@ -42,6 +42,7 @@ export const cliOptions = {
   json: { type: 'boolean' },
   'familiar-claude': { type: 'string' },
   'familiar-codex': { type: 'string' },
+  'familiar-opencode': { type: 'string' },
   'report-file': { type: 'string' },
   'review-plan': { type: 'string' },
   'review-brief': { type: 'string' },

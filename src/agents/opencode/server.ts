@@ -1,0 +1,147 @@
+import { spawn } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { nativeLaunch } from '../native-launch.js';
+import { stopDeadline, terminateChild } from '../shutdown.js';
+import { readLines, watchChild, withTail } from '../stderr.js';
+import type { ChildExit } from '../stderr.js';
+import { OpencodeClient } from './client.js';
+
+/** the agent Witch defines for familiars; opencode's built-in agents allow its shell. */
+const agent = 'witch';
+/** the launching environment the server keeps; an inherited `OPENCODE_*` value could add MCP servers, plugins or agents. */
+const inherited = ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE'];
+
+/**
+ * a read-only agent on `model`. denying everything else denies `external_directory`, which keeps out every path beyond
+ * the working directory and its repository; grep and glob check only their pattern inside them.
+ */
+export function familiarConfig(model: string) {
+  const reference = `opencode/${model}`;
+
+  return {
+    model: reference,
+    default_agent: agent,
+    update: 'disable',
+    share: 'disabled',
+    agents: {
+      [agent]: {
+        mode: 'primary',
+        model: reference,
+        permissions: [
+          { action: '*', resource: '*', effect: 'deny' },
+          ...['read', 'grep', 'glob'].map((action) => ({
+            action,
+            resource: '*',
+            effect: 'allow',
+          })),
+        ],
+      },
+    },
+  };
+}
+
+export interface OpencodeServer {
+  child: ChildProcess;
+  exit: ChildExit;
+  client: OpencodeClient;
+  /** stops the server and removes the config directory it was given. */
+  stop(): Promise<void>;
+}
+
+/** starts `opencode serve` on a free local port behind a per-launch password, resolving once it is listening. */
+export async function startServer({
+  executable,
+  cwd,
+  model,
+  signal,
+}: {
+  executable: string;
+  cwd: string;
+  model: string;
+  signal: AbortSignal;
+}): Promise<OpencodeServer> {
+  // an empty config home keeps the user's global opencode config out
+  const configHome = await mkdtemp(join(tmpdir(), 'witch-opencode-'));
+  const password = randomBytes(24).toString('base64url');
+  let child: ChildProcess;
+
+  try {
+    child = nativeLaunch(executable, (command) =>
+      spawn(command, ['serve', '--hostname', '127.0.0.1', '--port', '0'], {
+        cwd,
+        env: {
+          ...Object.fromEntries(
+            inherited.flatMap((name) =>
+              process.env[name] === undefined
+                ? []
+                : [[name, process.env[name]]],
+            ),
+          ),
+          XDG_CONFIG_HOME: configHome,
+          OPENCODE_PASSWORD: password,
+          OPENCODE_CONFIG_CONTENT: JSON.stringify(familiarConfig(model)),
+          OPENCODE_DISABLE_PROJECT_CONFIG: '1',
+          OPENCODE_DISABLE_AUTOUPDATE: '1',
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        detached: false,
+      }),
+    );
+  } catch (error) {
+    await rm(configHome, { recursive: true, force: true });
+
+    throw error;
+  }
+
+  const exit = watchChild(child);
+
+  const stop = async () => {
+    try {
+      await terminateChild(child, exit.closed, stopDeadline());
+    } finally {
+      await rm(configHome, { recursive: true, force: true });
+    }
+  };
+
+  try {
+    const url = await new Promise<string>((resolve, reject) => {
+      const ready = (line: string) => {
+        const match = /listening on (http:\/\/127\.0\.0\.1:\d+)/.exec(line);
+
+        if (match) resolve(match[1]!);
+      };
+
+      readLines(child.stdout!, ready);
+      readLines(child.stderr!, ready);
+
+      void exit.closed.then(() =>
+        reject(
+          new Error(
+            withTail('opencode exited before it listened', exit.tail()),
+          ),
+        ),
+      );
+
+      if (signal.aborted) reject(signal.reason);
+
+      signal.addEventListener('abort', () => reject(signal.reason), {
+        once: true,
+      });
+    });
+
+    return {
+      child,
+      exit,
+      client: new OpencodeClient(url, password, agent),
+      stop,
+    };
+  } catch (error) {
+    await stop();
+
+    throw error;
+  }
+}

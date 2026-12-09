@@ -14,6 +14,7 @@ const { parseCommand, runControl, writeControl } =
 
 const { runClaudeFamiliar } = await import('./cli/cli-familiar.js');
 const { runCodexFamiliar } = await import('./cli/cli-codex-familiar.js');
+const { runOpencodeFamiliar } = await import('./cli/cli-opencode-familiar.js');
 const { createPlanReview } = await import('./cli/plan-review.js');
 const defaultState = join(homedir(), '.witch');
 
@@ -73,9 +74,11 @@ Delegated tasks (use the familiar prefix supplied in the current Witch context):
                       report a native Claude task as a familiar; read its prompt from stdin
   --familiar-codex <name> --report-file <file> [--lean] -- <native app-server options>
                       report a Codex task as a familiar; read its prompt from stdin
+  --familiar-opencode <name> --report-file <file> [--lean] -- --model <model> [--effort <effort>]
+                      report a read-only opencode task on a free model as a familiar; read its prompt from stdin
   --familiar-codex <name> --report-file <file> --review-plan <file>
       --review-brief <file> --review-model <model> --review-effort <effort>
-                      use the read-only preset; --familiar-claude also accepts this form
+                      use the read-only preset; --familiar-claude and --familiar-opencode also accept this form
                       --lean starts either familiar without MCP servers or the spell catalog, on Codex with every spell disabled, and on Claude without hooks
 
 Every word that starts with - is read as an option, so quote a prompt that
@@ -129,7 +132,11 @@ if (familiar) {
     const planReview =
       review && createPlanReview(runtime, review, binding.directory);
 
-    const runners = { claude: runClaudeFamiliar, codex: runCodexFamiliar };
+    const runners = {
+      claude: runClaudeFamiliar,
+      codex: runCodexFamiliar,
+      opencode: runOpencodeFamiliar,
+    };
 
     process.exitCode = await runners[runtime](
       binding,

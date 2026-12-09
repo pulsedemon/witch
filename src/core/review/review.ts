@@ -410,6 +410,12 @@ const reviewers: Readonly<
     '-c',
     'notify=[]',
   ],
+  // the wrapper supplies opencode's read-only agent
+  opencode: (model, effort) => [
+    '--model',
+    model,
+    ...(effort ? ['--effort', effort] : []),
+  ],
 };
 
 export function reviewerArguments(

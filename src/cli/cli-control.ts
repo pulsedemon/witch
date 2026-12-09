@@ -9,6 +9,7 @@ import { previewBytes } from '../core/preview.js';
 import { aborted, errorMessage } from '../errors.js';
 import { claudeArguments } from './cli-familiar.js';
 import { codexArguments } from './cli-codex-familiar.js';
+import { opencodeArguments } from './cli-opencode-familiar.js';
 import {
   familiarOption,
   familiarRuntimeLabels,
@@ -89,7 +90,11 @@ const reviewOptions = [
 /** each runtime's check of the native arguments after `--`. */
 const nativeArguments: Readonly<
   Record<FamiliarRuntime, (args: readonly string[]) => unknown>
-> = { claude: claudeArguments, codex: codexArguments };
+> = {
+  claude: claudeArguments,
+  codex: codexArguments,
+  opencode: opencodeArguments,
+};
 
 function familiarMode(
   values: CommandValues,
