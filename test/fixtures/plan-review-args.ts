@@ -1,5 +1,7 @@
+import type { FamiliarRuntime } from '../../src/agents/familiar-runtime.js';
+
 /** the plan review preset's arguments, naming the files a test maps to its staged paths. */
-export function reviewArgs(runtime: 'claude' | 'codex', model: string) {
+export function reviewArgs(runtime: FamiliarRuntime, model: string) {
   return [
     `--familiar-${runtime}`,
     'plan review',
@@ -12,6 +14,7 @@ export function reviewArgs(runtime: 'claude' | 'codex', model: string) {
     '--review-model',
     model,
     '--review-effort',
-    'medium',
+    // opencode's models list no medium variant
+    runtime === 'opencode' ? 'high' : 'medium',
   ];
 }

@@ -23,7 +23,7 @@ import {
 import { scratch } from '../fixtures/scratch.js';
 import { appears, exists, until, within } from '../fixtures/within.js';
 
-for (const runtime of ['claude', 'codex'] as const) {
+for (const runtime of ['claude', 'codex', 'opencode'] as const) {
   test(`${runtime} reviews the frozen draft with read-only settings and reports validated findings`, async (t) => {
     const { checkout, outcome, receipt, stdout, root } = await launch(
       t,
@@ -44,30 +44,18 @@ for (const runtime of ['claude', 'codex'] as const) {
 
     assert.equal(terminal, await readFile(receipt, 'utf8'));
 
-    const launched = JSON.parse(
-      await readFile(join(checkout, 'launched.json'), 'utf8'),
-    );
+    const launched = () =>
+      readFile(join(checkout, 'launched.json'), 'utf8').then(JSON.parse);
 
     let prompt: string;
 
     if (runtime === 'claude') {
-      assert.equal(
-        launched.argv[launched.argv.indexOf('--model') + 1],
-        model[runtime],
-      );
-
-      assert.equal(
-        launched.argv[launched.argv.indexOf('--effort') + 1],
-        'medium',
-      );
-
-      assert.ok(launched.argv.includes('--strict-mcp-config'));
-      assert.ok(launched.argv.includes('dontAsk'));
-
-      const settings = JSON.parse(
-        launched.argv[launched.argv.indexOf('--settings') + 1],
-      );
-
+      const { argv, prompt: sent } = await launched();
+      assert.equal(argv[argv.indexOf('--model') + 1], model[runtime]);
+      assert.equal(argv[argv.indexOf('--effort') + 1], 'medium');
+      assert.ok(argv.includes('--strict-mcp-config'));
+      assert.ok(argv.includes('dontAsk'));
+      const settings = JSON.parse(argv[argv.indexOf('--settings') + 1]);
       const control = await realpath(join(root, 'control'));
 
       assert.deepEqual(settings.permissions.deny, [
@@ -76,22 +64,20 @@ for (const runtime of ['claude', 'codex'] as const) {
       ]);
 
       assert.deepEqual(
-        launched.argv.slice(
-          launched.argv.indexOf('--tools') + 1,
-          launched.argv.indexOf('--allowedTools'),
-        ),
+        argv.slice(argv.indexOf('--tools') + 1, argv.indexOf('--allowedTools')),
         ['Read', 'Grep', 'Glob'],
       );
 
-      prompt = launched.prompt;
-    } else {
-      assert.ok(launched.argv.includes(`model="${model[runtime]}"`));
-      assert.ok(launched.argv.includes('model_reasoning_effort="medium"'));
-      assert.ok(launched.argv.includes('sandbox_mode="read-only"'));
-      assert.ok(launched.argv.includes('approval_policy="never"'));
-      assert.ok(launched.argv.includes('skills.include_instructions=false'));
-      assert.ok(launched.argv.includes('features.hooks=false'));
-      assert.ok(launched.argv.includes('notify=[]'));
+      prompt = sent;
+    } else if (runtime === 'codex') {
+      const { argv } = await launched();
+      assert.ok(argv.includes(`model="${model[runtime]}"`));
+      assert.ok(argv.includes('model_reasoning_effort="medium"'));
+      assert.ok(argv.includes('sandbox_mode="read-only"'));
+      assert.ok(argv.includes('approval_policy="never"'));
+      assert.ok(argv.includes('skills.include_instructions=false'));
+      assert.ok(argv.includes('features.hooks=false'));
+      assert.ok(argv.includes('notify=[]'));
 
       const { params } = JSON.parse(
         await readFile(join(checkout, 'connect.json'), 'utf8'),
@@ -116,6 +102,31 @@ for (const runtime of ['claude', 'codex'] as const) {
       await assert.rejects(access(join(checkout, 'skills-after-start.json')), {
         code: 'ENOENT',
       });
+    } else {
+      const served = (
+        await readFile(join(checkout, 'opencode-requests.jsonl'), 'utf8')
+      )
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line));
+
+      assert.deepEqual(served[1].body, {
+        model: { id: model[runtime], providerID: 'opencode', variant: 'high' },
+      });
+
+      const { env } = JSON.parse(
+        await readFile(join(checkout, 'opencode-launch.json'), 'utf8'),
+      );
+
+      assert.deepEqual(
+        JSON.parse(env.OPENCODE_CONFIG_CONTENT).agents.witch.permissions.map(
+          ({ action, effect }: { action: string; effect: string }) =>
+            `${effect} ${action}`,
+        ),
+        ['deny *', 'allow read', 'allow grep', 'allow glob'],
+      );
+
+      prompt = served[2].body.text;
     }
 
     assert.match(prompt, /Use only the authorized files/);

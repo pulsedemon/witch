@@ -1,0 +1,154 @@
+// a scripted stand-in for `opencode serve`: the routes and events the familiar wrapper reads, as opencode 2.4.6 sends them.
+// the first argument is the mode, which the launcher script supplies since the wrapper passes the server no Witch variables.
+import {
+  appendFileSync,
+  existsSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
+import { Buffer } from 'node:buffer';
+import { createServer } from 'node:http';
+import process from 'node:process';
+import { setTimeout } from 'node:timers';
+
+const [mode] = process.argv.slice(2);
+const authorization = `Basic ${Buffer.from(`opencode:${process.env.OPENCODE_PASSWORD}`).toString('base64')}`;
+const streams = new Set();
+const session = 'ses_fixture';
+
+writeFileSync(
+  'opencode-launch.json',
+  JSON.stringify({
+    pid: process.pid,
+    argv: process.argv.slice(3),
+    env: process.env,
+    cwd: process.cwd(),
+  }),
+);
+
+process.once('SIGTERM', () => {
+  writeFileSync('opencode-stopped', '');
+  process.exit(0);
+});
+
+const emit = (type, data = {}) => {
+  for (const stream of streams)
+    stream.write(
+      `data: ${JSON.stringify({ type, data: { sessionID: session, ...data } })}\n\n`,
+    );
+};
+
+const answer = () =>
+  existsSync('review-reply.txt')
+    ? readFileSync('review-reply.txt', 'utf8')
+    : 'The probe word is ember.';
+
+function run() {
+  if (mode === 'failed') {
+    emit('session.execution.failed', {
+      error: { type: 'provider', message: 'Free usage exceeded' },
+    });
+
+    return;
+  }
+
+  if (mode === 'hang') return;
+
+  emit('session.execution.started');
+  emit('session.tool.input.started', { id: 'call_1', name: 'read' });
+
+  emit('session.tool.called', {
+    id: 'call_1',
+    input: { path: `${process.cwd()}/notes.txt` },
+  });
+
+  emit('session.text.ended', {
+    assistantMessageID: 'msg_1',
+    text: 'Reading notes.',
+  });
+
+  emit('session.text.ended', { assistantMessageID: 'msg_2', text: answer() });
+  emit('session.execution.succeeded');
+}
+
+const server = createServer((request, response) => {
+  if (request.headers.authorization !== authorization) {
+    response.writeHead(401).end();
+
+    return;
+  }
+
+  if (request.method === 'GET' && request.url === '/api/event') {
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+
+    response.write(
+      `data: ${JSON.stringify({ type: 'server.connected', data: { stream: 'fixture' } })}\n\n`,
+    );
+
+    streams.add(response);
+    request.once('close', () => streams.delete(response));
+
+    return;
+  }
+
+  let text = '';
+  request.setEncoding('utf8');
+  request.on('data', (chunk) => (text += chunk));
+
+  request.on('end', () => {
+    const body = text ? JSON.parse(text) : undefined;
+
+    appendFileSync(
+      'opencode-requests.jsonl',
+      `${JSON.stringify({ path: request.url, body })}\n`,
+    );
+
+    if (request.url === '/api/session') {
+      response
+        .writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ data: { id: session } }));
+
+      return;
+    }
+
+    if (request.url === `/api/session/${session}/model`) {
+      emit('session.model.selected', {
+        model:
+          mode === 'other-model'
+            ? { id: 'subq-savant-1.4-free', providerID: 'opencode' }
+            : body.model,
+      });
+
+      response.writeHead(204).end();
+
+      return;
+    }
+
+    if (request.url === `/api/session/${session}/prompt`) {
+      // a run can end before the prompt request returns
+      if (mode === 'instant') run();
+
+      response
+        .writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ data: { type: 'user' } }));
+
+      if (mode !== 'instant') setTimeout(run, 20);
+
+      return;
+    }
+
+    response.writeHead(404).end();
+  });
+});
+
+server.listen(0, '127.0.0.1', () => {
+  if (mode === 'silent') {
+    writeFileSync('startup-stalled', '');
+
+    return;
+  }
+
+  process.stdout.write(
+    `server listening on http://127.0.0.1:${server.address().port}\n`,
+  );
+});

@@ -1,3 +1,4 @@
+import type { FamiliarRuntime } from '../../src/agents/familiar-runtime.js';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -324,7 +325,7 @@ function claude(
     is_backgrounded: true,
   });
 
-  const register = async (runtime: 'claude' | 'codex' = 'claude') => {
+  const register = async (runtime: FamiliarRuntime = 'claude') => {
     let outcome;
 
     await eventually(signal, 'registration', async () => {
@@ -706,6 +707,24 @@ test('a Codex familiar is offered no process report and has one refused', async 
   });
 
   await assert.rejects(f.report(w.reported), /takes no process report/);
+});
+
+test('an opencode familiar is offered a process report for its server', async ({
+  signal,
+}) => {
+  await using w = await wrapper();
+  const f = claude(w.prefix, { signal });
+
+  assert.deepEqual(await f.register('opencode'), {
+    kind: 'familiar-registered',
+    processReport: true,
+  });
+});
+
+test('an opencode familiar argv selects opencode mode', () => {
+  const argv = ['/bin/node', '/witch/cli.js', '--familiar-opencode', 'r', '--'];
+  assert.ok(familiarArgv(argv, '/bin/node /witch/cli.js', 'opencode'));
+  assert.equal(familiarArgv(argv, '/bin/node /witch/cli.js', 'claude'), false);
 });
 
 test('a relayed Claude familiar whose wrapper is lost while the outer command runs has its native child stopped', async ({

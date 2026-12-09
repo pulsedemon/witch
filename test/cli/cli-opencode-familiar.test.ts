@@ -1,0 +1,341 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import type { ChildProcessByStdio } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { chmod, copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { Readable, Writable } from 'node:stream';
+import { fileURLToPath } from 'node:url';
+import { test } from 'vitest';
+import type { FamiliarAction } from '../../src/agents/familiar-report.js';
+import { parseCommand } from '../../src/cli/cli-control.js';
+import { startupDeadlineMs } from '../../src/cli/familiar-run.js';
+import { ControlHost } from '../../src/persistence/control.js';
+import type { ControlRequest } from '../../src/persistence/control.js';
+import { quote } from '../../src/shell.js';
+import { compiledCli } from '../fixtures/compiled-cli.js';
+import { scratch } from '../fixtures/scratch.js';
+import { eventually, exists } from '../fixtures/within.js';
+
+const model = 'deepseek-v4.1-flash-free';
+
+/** a wrapper launched beside a host that registers it, with the stand-in server and a working directory apart from Witch's control directory. */
+async function fixture(
+  options: {
+    mode?: string;
+    processReport?: boolean;
+    startupDeadline?: boolean;
+    /** runs the familiar from the directory holding Witch's control directory. */
+    inControl?: boolean;
+  } = {},
+) {
+  const root = await scratch('opencode-familiar-');
+  const work = join(root, 'work');
+  await mkdir(work);
+  await writeFile(join(work, 'notes.txt'), 'the probe word is ember\n');
+
+  await copyFile(
+    fileURLToPath(new URL('../fixtures/opencode.mjs', import.meta.url)),
+    join(root, 'opencode.mjs'),
+  );
+
+  const executable = join(root, 'opencode');
+
+  await writeFile(
+    executable,
+    `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(join(root, 'opencode.mjs'))} ${options.mode ?? 'success'} "$@"\n`,
+  );
+
+  await chmod(executable, 0o700);
+  const preload: string[] = [];
+
+  if (options.startupDeadline) {
+    const hook = join(root, 'startup-deadline.mjs');
+
+    await writeFile(
+      hook,
+      `import { existsSync } from 'node:fs';
+const timeout = globalThis.setTimeout;
+globalThis.setTimeout = (callback, milliseconds, ...rest) => {
+  if (milliseconds !== ${startupDeadlineMs}) return timeout(callback, milliseconds, ...rest);
+  const gate = setInterval(() => {
+    if (!existsSync('startup-stalled')) return;
+    clearInterval(gate);
+    callback(...rest);
+  }, 20);
+  return gate;
+};
+`,
+    );
+
+    preload.push('--import', hook);
+  }
+
+  const decoy = join(root, 'decoy.json');
+  await writeFile(decoy, JSON.stringify({ mcp: {} }));
+  const report = join(root, 'report.txt');
+
+  const binding = {
+    directory: join(root, 'control', 'familiars'),
+    conversation: 'owner',
+    activation: randomUUID(),
+  };
+
+  const requests: ControlRequest[] = [];
+  const errors: unknown[] = [];
+
+  const host = await ControlHost.open(
+    binding.directory,
+    async (request) => {
+      requests.push(request);
+
+      return request.action.kind === 'familiar-register'
+        ? {
+            kind: 'familiar-registered',
+            ...(options.processReport && { processReport: true as const }),
+          }
+        : { kind: 'familiar-updated' };
+    },
+    (error) => errors.push(error),
+  );
+
+  const cwd = options.inControl ? join(root, 'control') : work;
+
+  const child = spawn(
+    process.execPath,
+    [
+      ...preload,
+      await compiledCli(),
+      '--control-dir',
+      binding.directory,
+      '--control-conversation',
+      binding.conversation,
+      '--control-activation',
+      binding.activation,
+      '--familiar-opencode',
+      'investigation',
+      '--report-file',
+      report,
+      '--',
+      '--model',
+      model,
+      '--effort',
+      'high',
+    ],
+    {
+      cwd,
+      env: {
+        ...process.env,
+        WITCH_OPENCODE_EXECUTABLE: executable,
+        OPENCODE_CONFIG: decoy,
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    },
+  ) as ChildProcessByStdio<Writable, Readable, Readable>;
+
+  let output = '';
+
+  for (const stream of [child.stdout, child.stderr])
+    stream.on('data', (chunk: Buffer) => (output += chunk.toString()));
+
+  const closed = new Promise<number | null>((resolve) =>
+    child.once('close', resolve),
+  );
+
+  child.stdin.end('Find the probe word.');
+
+  const actions = <K extends FamiliarAction['kind']>(kind: K) =>
+    requests.flatMap((request) =>
+      request.action.kind === kind
+        ? [request.action as Extract<FamiliarAction, { kind: K }>]
+        : [],
+    );
+
+  return {
+    root,
+    work,
+    report,
+    child,
+    actions,
+    output: () => output,
+    exit: async () => {
+      const code = await closed;
+      await host.close();
+      assert.deepEqual(errors, []);
+
+      return code;
+    },
+    launch: async () =>
+      JSON.parse(
+        await readFile(join(work, 'opencode-launch.json'), 'utf8'),
+      ) as {
+        pid: number;
+        env: Record<string, string>;
+      },
+    served: async () =>
+      (await readFile(join(work, 'opencode-requests.jsonl'), 'utf8'))
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as { path: string; body: unknown }),
+  };
+}
+
+test('an opencode familiar runs its prompt on a read-only agent at the routed model and variant and saves the final answer', async () => {
+  const f = await fixture();
+  assert.equal(await f.exit(), 0, f.output());
+  assert.equal(await readFile(f.report, 'utf8'), 'The probe word is ember.');
+  assert.equal(f.actions('familiar-register')[0]!.runtime, 'opencode');
+
+  assert.deepEqual(await f.served(), [
+    { path: '/api/session', body: { agent: 'witch' } },
+    {
+      path: '/api/session/ses_fixture/model',
+      body: { model: { id: model, providerID: 'opencode', variant: 'high' } },
+    },
+    {
+      path: '/api/session/ses_fixture/prompt',
+      body: { text: 'Find the probe word.' },
+    },
+  ]);
+
+  const { env } = await f.launch();
+
+  assert.deepEqual(
+    Object.keys(env)
+      .filter(
+        (name) => name.startsWith('OPENCODE_') || name === 'XDG_CONFIG_HOME',
+      )
+      .sort(),
+    [
+      'OPENCODE_CONFIG_CONTENT',
+      'OPENCODE_DISABLE_AUTOUPDATE',
+      'OPENCODE_DISABLE_PROJECT_CONFIG',
+      'OPENCODE_PASSWORD',
+      'XDG_CONFIG_HOME',
+    ],
+  );
+
+  assert.equal(env.WITCH_OPENCODE_EXECUTABLE, undefined);
+
+  assert.deepEqual(
+    JSON.parse(env.OPENCODE_CONFIG_CONTENT!).agents.witch.permissions,
+    [
+      { action: '*', resource: '*', effect: 'deny' },
+      { action: 'read', resource: '*', effect: 'allow' },
+      { action: 'grep', resource: '*', effect: 'allow' },
+      { action: 'glob', resource: '*', effect: 'allow' },
+    ],
+  );
+
+  assert.ok(await exists(join(f.work, 'opencode-stopped')));
+  assert.equal(await exists(env.XDG_CONFIG_HOME!), false);
+
+  assert.deepEqual(f.actions('familiar-update').at(-1)!.progress, {
+    status: 'completed',
+    model,
+    effort: 'high',
+    tools: 1,
+    activity: 'read  ./notes.txt',
+    report: 'The probe word is ember.',
+  });
+});
+
+test("a failed opencode run fails the familiar with opencode's error", async () => {
+  const f = await fixture({ mode: 'failed' });
+  assert.equal(await f.exit(), 1);
+  assert.match(f.output(), /Free usage exceeded/);
+  assert.equal(f.actions('familiar-update').at(-1)!.progress.status, 'failed');
+});
+
+test('a run that ends before its prompt request returns still completes', async () => {
+  const f = await fixture({ mode: 'instant' });
+  assert.equal(await f.exit(), 0, f.output());
+  assert.equal(await readFile(f.report, 'utf8'), 'The probe word is ember.');
+});
+
+test('stopping an opencode familiar stops its server', async ({ signal }) => {
+  const f = await fixture({ mode: 'hang' });
+
+  await eventually(signal, 'the prompt', async () =>
+    (await exists(join(f.work, 'opencode-requests.jsonl')))
+      ? (await f.served()).some(({ path }) => path.endsWith('/prompt'))
+      : false,
+  );
+
+  f.child.kill('SIGTERM');
+  assert.equal(await f.exit(), 130);
+  assert.ok(await exists(join(f.work, 'opencode-stopped')));
+  assert.equal(f.actions('familiar-update').at(-1)!.progress.status, 'stopped');
+});
+
+test('a server that never listens fails the familiar at the startup deadline and is stopped', async () => {
+  const f = await fixture({ mode: 'silent', startupDeadline: true });
+  assert.equal(await f.exit(), 1);
+  assert.match(f.output(), /did not send its prompt within/);
+  assert.ok(await exists(join(f.work, 'opencode-stopped')));
+});
+
+test("a familiar whose working directory holds Witch's control directory is refused before opencode starts", async () => {
+  const f = await fixture({ inControl: true });
+  assert.equal(await f.exit(), 1);
+
+  assert.match(
+    f.output(),
+    /can't keep grep and glob out of Witch's control directory/,
+  );
+
+  assert.equal(await exists(join(f.work, 'opencode-launch.json')), false);
+});
+
+test('opencode selecting a model other than the one set fails the familiar', async () => {
+  const f = await fixture({ mode: 'other-model' });
+  assert.equal(await f.exit(), 1);
+
+  assert.match(
+    f.output(),
+    new RegExp(`selected subq-savant-1.4-free in place of ${model}`),
+  );
+});
+
+test('the server is reported as the native child when Witch offers a process report', async () => {
+  const f = await fixture({ processReport: true });
+  assert.equal(await f.exit(), 0, f.output());
+  const [reported] = f.actions('familiar-process');
+  assert.equal(reported!.child, (await f.launch()).pid);
+  assert.equal(reported!.wrapper, f.child.pid);
+});
+
+test('opencode familiar mode takes only an allowlisted model and one of its variants', () => {
+  const parse = (...native: string[]) =>
+    parseCommand([
+      '--control-dir',
+      '/tmp/control',
+      '--control-conversation',
+      'owner',
+      '--control-activation',
+      randomUUID(),
+      '--familiar-opencode',
+      'review',
+      '--report-file',
+      'report.txt',
+      '--',
+      ...native,
+    ]).familiar;
+
+  assert.deepEqual(parse('--model', model, '--effort=max')?.args, [
+    '--model',
+    model,
+    '--effort=max',
+  ]);
+
+  for (const [native, refusal] of [
+    [
+      ['--model', 'subq-savant-1.4-free'],
+      /runs only deepseek-v4.1-flash-free and hy4-flash-free/,
+    ],
+    [['--effort', 'high'], /requires --model/],
+    [['--model', model, '--effort', 'medium'], /lists no medium effort/],
+    [['--model', model, '--agent', 'build'], /cannot include --agent/],
+  ] as const)
+    assert.throws(() => parse(...native), { message: refusal });
+});
