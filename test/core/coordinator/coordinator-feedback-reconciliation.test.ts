@@ -614,15 +614,16 @@ test('a failed post-turn GitHub read retains the result and recovers without ano
 });
 
 for (const retry of [false, true])
-  test(`an ordinary turn can reconcile a missing reply receipt ${retry ? 'that the same prompt retries' : 'before later feedback runs'}`, async (t) => {
+  test(`an ordinary turn can record a missing GitHub reply as blocked ${retry ? 'so the next observation retries it without another user prompt' : 'and later feedback still runs'}`, async (t) => {
     const x = await setup(t);
     const session = x.a.a.sessions.at(-1)!.session;
     const send = session.send;
+    let deleted: string | undefined;
 
     session.send = async (...args) => {
       if (args[1]?.purpose === 'pr-review') {
         await reply(x.f, x.a, x.source);
-        x.source.threads[0]!.comments.pop();
+        deleted = x.source.threads[0]!.comments.pop()!.url;
       }
 
       return send(...args);
@@ -678,6 +679,12 @@ for (const retry of [false, true])
     if (retry) {
       await x.handled();
       assert.equal(x.reviews().length, 2);
+
+      const receipt = (await record(x.f, x.a))
+        .copilotReviews![0]!.items.find(({ kind }) => kind === 'thread')!
+        .receipts.at(-1)!;
+
+      assert.ok('reply' in receipt && receipt.reply !== deleted);
 
       return;
     }

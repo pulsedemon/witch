@@ -98,44 +98,41 @@ export async function reply(f: Fixture, client: Client, source: GitHubReviews) {
   const batch = state.batch!;
   assert.ok(batch, 'the admission receipt was saved before native input');
 
+  // the native agent takes its item ids, versions and links from the packet
   const packet = JSON.parse(await readFile(batch.packet, 'utf8')) as {
-    source: GitHubReviews;
+    batch: unknown;
   };
 
-  assert.equal(
-    packet.source.threads[0]!.comments[0]!.body,
-    'The retry crosses the deadline.',
-  );
-
+  assert.deepEqual(packet.batch, batch);
   const items: ReviewResult['items'] = [];
 
   for (const expected of batch.items) {
     const item = state.items.find(({ id }) => id === expected.id)!;
 
     if (item.kind === 'review') {
+      const threads = (expected.links ?? []).map(({ id }) => id);
+
       items.push({
         ...expected,
         disposition: 'covered',
-        threads: source.threads
-          .filter(({ comments }) =>
-            comments.some(
-              ({ pullRequestReview }) => pullRequestReview?.id === item.id,
-            ),
-          )
-          .map(({ id }) => id),
-        reason: 'the inline findings cover the summary',
+        threads,
+        reason: threads.length
+          ? 'the inline findings cover the summary'
+          : 'the summary has no inline findings',
       });
 
       continue;
     }
 
     const thread = source.threads.find(({ id }) => id === item.id)!;
-    // GitHub's numeric reply anchor, clear of the findings' own `discussion_r` numbers
-    const url = `${source.pullRequest.url}#discussion_r${9000 + source.threads.indexOf(thread)}`;
+    const id = `response-${item.id}`;
+    let url = thread.comments.find((comment) => comment.id === id)?.url;
 
-    if (!thread.comments.some((comment) => comment.url === url))
+    if (!url) {
+      url = `${source.pullRequest.url}#discussion_r${nextAnchor(source)}`;
+
       thread.comments.push({
-        id: `response-${item.id}`,
+        id,
         url,
         body: `fixed in https://github.com/team/project/commit/${'b'.repeat(40)}`,
         author: { __typename: 'User', login: 'owner' },
@@ -145,6 +142,7 @@ export async function reply(f: Fixture, client: Client, source: GitHubReviews) {
         state: 'SUBMITTED',
         pullRequestReview: null,
       });
+    }
 
     source.pullRequest.commit = 'b'.repeat(40);
 
@@ -157,6 +155,28 @@ export async function reply(f: Fixture, client: Client, source: GitHubReviews) {
   }
 
   await writeFile(batch.result, JSON.stringify({ batch: batch.id, items }));
+}
+
+/** the last reply anchor allocated per source and pull request, so a deleted reply's anchor is never reused. */
+const allocated = new WeakMap<GitHubReviews, Map<string, number>>();
+
+/** a GitHub-style numeric reply anchor this pull request has never used, above the findings' own. */
+function nextAnchor(source: GitHubReviews): number {
+  const pullRequests = allocated.get(source) ?? new Map<string, number>();
+  allocated.set(source, pullRequests);
+
+  const used = source.threads.flatMap(({ comments }) =>
+    comments.map(({ url }) =>
+      Number(/#discussion_r(\d+)$/.exec(url)?.[1] ?? 0),
+    ),
+  );
+
+  const next =
+    Math.max(8999, pullRequests.get(source.pullRequest.url) ?? 0, ...used) + 1;
+
+  pullRequests.set(source.pullRequest.url, next);
+
+  return next;
 }
 
 export function autoReply(
@@ -181,7 +201,6 @@ export function autoReply(
     )
       await reply(f, client, source);
 
-    // the fixture never sent images, so it keeps dropping them
-    return send(prompt, { ...options, images: undefined });
+    return send(prompt, options);
   });
 }
