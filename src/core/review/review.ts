@@ -3,6 +3,11 @@ import { formatPatch, structuredPatch } from 'diff';
 import { z } from 'zod';
 import { errorMessage, issuesText } from '../../errors.js';
 import { quote } from '../../shell.js';
+import {
+  familiarOption,
+  familiarRuntimeSchema,
+  type FamiliarRuntime,
+} from '../../agents/familiar-runtime.js';
 import type { CheckFailure } from './review-checks.js';
 import type { Routed } from '../runtime/routing.js';
 
@@ -24,7 +29,7 @@ export type Finding = z.infer<typeof findingsSchema>['findings'][number];
 const completedReceipt = z.strictObject({
   findings: z.array(z.strictObject(finding)),
   status: z.literal('completed'),
-  runtime: z.enum(['claude', 'codex']),
+  runtime: familiarRuntimeSchema,
   model: z.string().min(1),
   planSha256: z.string().regex(/^[a-f0-9]{64}$/),
 });
@@ -369,44 +374,56 @@ export function brief({
   ].join('\n');
 }
 
+/** each runtime's native arguments for a lean read-only reviewer. */
+const reviewers: Readonly<
+  Record<FamiliarRuntime, (model: string, effort?: string) => string[]>
+> = {
+  claude: (model, effort) => [
+    '--model',
+    model,
+    ...(effort ? ['--effort', effort] : []),
+    '--tools',
+    'Read',
+    'Grep',
+    'Glob',
+    '--allowedTools',
+    'Read',
+    'Grep',
+    'Glob',
+    '--permission-prompts',
+    'none',
+    '--permission-mode',
+    'dontAsk',
+  ],
+  codex: (model, effort) => [
+    '-c',
+    `model=${JSON.stringify(model)}`,
+    ...(effort
+      ? ['-c', `model_reasoning_effort=${JSON.stringify(effort)}`]
+      : []),
+    '-c',
+    'sandbox_mode="read-only"',
+    '-c',
+    'approval_policy="never"',
+    '-c',
+    'features.hooks=false',
+    '-c',
+    'notify=[]',
+  ],
+  // the wrapper supplies opencode's read-only agent
+  opencode: (model, effort) => [
+    '--model',
+    model,
+    ...(effort ? ['--effort', effort] : []),
+  ],
+};
+
 export function reviewerArguments(
-  runtime: Routed['runtime'],
+  runtime: FamiliarRuntime,
   model: string,
   effort?: string,
 ): string[] {
-  return runtime === 'claude'
-    ? [
-        '--model',
-        model,
-        ...(effort ? ['--effort', effort] : []),
-        '--tools',
-        'Read',
-        'Grep',
-        'Glob',
-        '--allowedTools',
-        'Read',
-        'Grep',
-        'Glob',
-        '--permission-prompts',
-        'none',
-        '--permission-mode',
-        'dontAsk',
-      ]
-    : [
-        '-c',
-        `model=${JSON.stringify(model)}`,
-        ...(effort
-          ? ['-c', `model_reasoning_effort=${JSON.stringify(effort)}`]
-          : []),
-        '-c',
-        'sandbox_mode="read-only"',
-        '-c',
-        'approval_policy="never"',
-        '-c',
-        'features.hooks=false',
-        '-c',
-        'notify=[]',
-      ];
+  return reviewers[runtime](model, effort);
 }
 
 /** the familiar wrapper command for one routed reviewer, read-only and lean: no MCP server or spell catalog, every spell disabled on Codex, and no hooks on Claude. */
@@ -423,15 +440,17 @@ export function reviewerCommand({
   reportFile: string;
   briefFile: string;
 }): string {
+  const runtime = familiarRuntimeSchema.parse(route.runtime);
+
   return [
     prefix,
-    `--familiar-${route.runtime}`,
+    `--${familiarOption(runtime)}`,
     quote(name),
     '--report-file',
     quote(reportFile),
     '--lean',
     '--',
-    ...reviewerArguments(route.runtime, route.model, route.effort).map(quote),
+    ...reviewerArguments(runtime, route.model, route.effort).map(quote),
     '<',
     quote(briefFile),
   ].join(' ');

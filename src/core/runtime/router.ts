@@ -6,6 +6,7 @@ import type { ControlOutcome } from '../../persistence/control.js';
 import type { RouteAction } from '../coordination/coordination-state.js';
 import type { Coordinator } from '../coordinator.js';
 import { agentLabel } from '../snapshot.js';
+import { routingView } from './familiar-only.js';
 import { modelName } from './models.js';
 import { route } from './routing.js';
 import type { Demand } from './demand.js';
@@ -103,15 +104,14 @@ export function router(
 
     if (readingDemand) timeOut();
 
+    const view = routingView(coordinator.snapshot);
+
     const decision = route({
       ...action,
       caller,
       policy: current,
-      installed,
-      catalog: {
-        models: coordinator.snapshot.models,
-        latest: coordinator.snapshot.latest,
-      },
+      installed: view.installed,
+      catalog: view.catalog,
       accounts: coordinator.snapshot.accounts,
       demand,
       now: Date.now(),
@@ -123,14 +123,12 @@ export function router(
       ? `${action.work} at the ${action.tier} tier`
       : action.work;
 
-    const fresh = coordinator.snapshot;
-
     for (const { runtime, model, reason, from, effort } of decision.routes) {
-      const text = `Routed ${work} to ${agentLabel(snapshot.agents, runtime)} · ${modelName(fresh, runtime, model)}${effort ? ` at ${effort} effort` : ''}`;
+      const text = `Routed ${work} to ${agentLabel(view.agents, runtime)} · ${modelName(view.catalog, runtime, model)}${effort ? ` at ${effort} effort` : ''}`;
 
       if (from)
         coordinator.notice(
-          `${text}, passing over ${agentLabel(snapshot.agents, from)} for capacity: ${reason}`,
+          `${text}, passing over ${agentLabel(view.agents, from)} for capacity: ${reason}`,
           { warning: true },
         );
       else coordinator.notice(`${text}: ${reason}`);
@@ -138,19 +136,19 @@ export function router(
 
     for (const { runtime, model, reason, from } of decision.folded ?? [])
       coordinator.notice(
-        `Passed over ${agentLabel(snapshot.agents, from!)} for ${work} for capacity; ${agentLabel(snapshot.agents, runtime)} · ${modelName(fresh, runtime, model)} already has it: ${reason}`,
+        `Passed over ${agentLabel(view.agents, from!)} for ${work} for capacity; ${agentLabel(view.agents, runtime)} · ${modelName(view.catalog, runtime, model)} already has it: ${reason}`,
         { warning: true },
       );
 
     for (const { runtime, reason } of decision.dropped ?? [])
       coordinator.notice(
-        `Left ${agentLabel(snapshot.agents, runtime)} out of ${work}: ${reason}`,
+        `Left ${agentLabel(view.agents, runtime)} out of ${work}: ${reason}`,
         { warning: true },
       );
 
     for (const { runtime, reason } of decision.sittingOut ?? [])
       coordinator.notice(
-        `Left ${agentLabel(snapshot.agents, runtime)} out of ${work}: ${reason}`,
+        `Left ${agentLabel(view.agents, runtime)} out of ${work}: ${reason}`,
       );
 
     return { kind: 'route', ...decision };

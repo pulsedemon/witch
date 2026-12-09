@@ -12,6 +12,10 @@ import {
 import type { ReviewReceiptFile } from '../core/review/review-files.js';
 import { errorMessage } from '../errors.js';
 import { inspectFamiliarProcesses } from './familiar-process.js';
+import {
+  familiarRuntimeSchema,
+  reportsNativeChild,
+} from './familiar-runtime.js';
 import type { FamiliarCleanup, FamiliarProcesses } from './familiar-process.js';
 import {
   beforeDeadline,
@@ -164,7 +168,7 @@ export class FamiliarRun {
   };
   private accepted = false;
 
-  /** `processes` lets a Claude wrapper report its native child: the session's familiar prefix and the cleanup that watches it. */
+  /** `processes` lets a wrapper whose runtime reports its native child do so: the session's familiar prefix and the cleanup that watches it. */
   constructor(
     action: Extract<FamiliarAction, { kind: 'familiar-register' }>,
     private readonly emit: (event: AgentEvent) => void,
@@ -194,7 +198,9 @@ export class FamiliarRun {
   }
 
   get takesProcessReport(): boolean {
-    return !!this.processes && this.subagent.runtime === 'claude';
+    return (
+      !!this.processes && reportsNativeChild.has(this.subagent.runtime ?? '')
+    );
   }
 
   report(
@@ -382,7 +388,11 @@ export class FamiliarRun {
       const started: NonNullable<typeof this.inspection> = { wrapper, child };
       this.inspection = started;
 
-      inspectFamiliarProcesses({ wrapper, child }, this.processes!.prefix).then(
+      inspectFamiliarProcesses(
+        { wrapper, child },
+        this.processes!.prefix,
+        familiarRuntimeSchema.parse(this.subagent.runtime),
+      ).then(
         (processes) => {
           started.result = { processes };
         },

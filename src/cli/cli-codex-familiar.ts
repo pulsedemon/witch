@@ -1,8 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { open, realpath } from 'node:fs/promises';
-import type { FileHandle } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { open } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CodexAdapter } from '../agents/codex/adapter.js';
 import { matchingEffort, withEffort } from '../agents/familiar-requests.js';
@@ -24,17 +22,15 @@ import type { AgentEvent, AgentSession, UserRequest } from '../agents/types.js';
 import {
   callFamiliar,
   closeReport,
-  exitCode,
+  controlRoot,
   FamiliarReports,
+  finishFamiliar,
   registerFamiliar,
-  saveFinalReport,
   saveReport,
-  settlePlanReview,
   startupDeadlineMs,
   watchSuspension,
 } from './familiar-run.js';
 import { questionReply } from '../core/prompts.js';
-import { interruptibleRead } from '../core/review/review-files.js';
 import type { ControlBinding } from '../persistence/control.js';
 import { elapsed } from '../ui/status/elapsed.js';
 import type { PlanReview } from './plan-review.js';
@@ -380,12 +376,7 @@ export async function runCodexFamiliar(
     });
 
     const reviewControlDirectory = readOnlyReview
-      ? dirname(
-          await interruptibleRead(
-            () => realpath(binding.directory),
-            abort.signal,
-          ),
-        )
+      ? await controlRoot(binding, abort.signal)
       : undefined;
 
     const verifyDirectory = async () => {
@@ -530,57 +521,18 @@ export async function runCodexFamiliar(
       ...(exhausted && status === 'failed' && { exhausted: {} }),
     };
 
-    const reporting = registered ? reports : undefined;
-
-    const result = review
-      ? await settlePlanReview(
-          file,
-          review,
-          terminal,
-          answer,
-          () => stopped,
-          reporting,
-        )
-      : await reportOrdinaryResult(file!, terminal, answer, stopped, reporting);
-
-    const savedPath =
-      !review || ('receiptAvailable' in result && result.receiptAvailable)
-        ? `\n\nSaved report: ${reportFile}`
-        : '';
-
-    if (file) process.stdout.write(`${result.report ?? ''}${savedPath}\n`);
-    else process.stderr.write(`${result.report ?? ''}\n`);
-
-    return exitCode(result.status);
+    return await finishFamiliar({
+      file,
+      review,
+      reportFile,
+      terminal,
+      answer,
+      stopped: () => stopped,
+      reports: registered ? reports : undefined,
+    });
   } finally {
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);
     await closeReport(file);
-  }
-}
-
-async function reportOrdinaryResult(
-  file: FileHandle,
-  result: FamiliarProgress,
-  answer: string,
-  stopped: boolean,
-  reports?: FamiliarReports,
-) {
-  await saveFinalReport(file, result, answer);
-
-  try {
-    await reports?.finish(result);
-
-    return result;
-  } catch (error) {
-    const failed: FamiliarProgress = {
-      ...result,
-      status: stopped ? 'stopped' : 'failed',
-      report: [result.report, errorMessage(error)].filter(Boolean).join('\n\n'),
-    };
-
-    await saveFinalReport(file, failed, answer);
-
-    return failed;
   }
 }

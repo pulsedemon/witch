@@ -1,0 +1,154 @@
+import { z } from 'zod';
+
+function sessionEvent<T extends string, S extends z.ZodRawShape>(
+  type: T,
+  shape: S,
+) {
+  return z.object({
+    type: z.literal(type),
+    data: z.object(shape),
+  });
+}
+
+/** the events a familiar reads; opencode emits many more, which the client skips. */
+const eventSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('server.connected') }),
+  sessionEvent('session.model.selected', {
+    model: z.object({ id: z.string(), variant: z.string().optional() }),
+  }),
+  sessionEvent('session.tool.input.started', {
+    id: z.string(),
+    name: z.string(),
+  }),
+  sessionEvent('session.tool.called', { id: z.string(), input: z.unknown() }),
+  sessionEvent('session.text.ended', {
+    assistantMessageID: z.string(),
+    text: z.string(),
+  }),
+  sessionEvent('session.execution.succeeded', {}),
+  sessionEvent('session.execution.failed', {
+    error: z.object({ message: z.string() }),
+  }),
+  sessionEvent('session.execution.interrupted', { reason: z.string() }),
+]);
+
+export type OpencodeEvent = z.infer<typeof eventSchema>;
+
+const read = new Set<string>(
+  eventSchema.options.map((option) => option.shape.type.value),
+);
+
+const createdSchema = z.object({ data: z.object({ id: z.string() }) });
+
+/** one opencode server's HTTP API, behind its Basic auth. */
+export class OpencodeClient {
+  private readonly authorization: string;
+
+  constructor(
+    private readonly url: string,
+    password: string,
+    private readonly agent: string,
+  ) {
+    this.authorization = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
+  }
+
+  async createSession(signal: AbortSignal): Promise<string> {
+    return createdSchema.parse(
+      await this.post('/api/session', { agent: this.agent }, signal),
+    ).data.id;
+  }
+
+  /** a session without a model runs opencode's default, which retains requests. */
+  async setModel(
+    session: string,
+    model: string,
+    variant: string | undefined,
+    signal: AbortSignal,
+  ): Promise<void> {
+    await this.post(
+      `/api/session/${session}/model`,
+      {
+        model: {
+          id: model,
+          providerID: 'opencode',
+          ...(variant && { variant }),
+        },
+      },
+      signal,
+    );
+  }
+
+  async prompt(session: string, text: string, signal: AbortSignal) {
+    await this.post(`/api/session/${session}/prompt`, { text }, signal);
+  }
+
+  /** reads the event stream until it ends or `signal` aborts, passing each event a familiar reads to `receive`. */
+  async listen(
+    receive: (event: OpencodeEvent) => void,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const response = await fetch(`${this.url}/api/event`, {
+      headers: { authorization: this.authorization },
+      signal,
+    });
+
+    if (!response.ok || !response.body)
+      throw new Error(
+        `opencode refused its event stream: ${response.status} ${await response.text()}`,
+      );
+
+    let pending = '';
+    let data: string[] = [];
+
+    const reader = response.body
+      .pipeThrough(new TextDecoderStream())
+      .getReader();
+
+    for (;;) {
+      const { done, value: chunk } = await reader.read();
+
+      if (done) return;
+
+      const lines = (pending + chunk).split('\n');
+      pending = lines.pop()!;
+
+      for (const raw of lines) {
+        const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+
+        if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
+        else if (!line && data.length) {
+          const event = JSON.parse(data.join('\n')) as { type?: unknown };
+          data = [];
+
+          if (typeof event.type === 'string' && read.has(event.type))
+            receive(eventSchema.parse(event));
+        }
+      }
+    }
+  }
+
+  private async post(
+    path: string,
+    body: unknown,
+    signal: AbortSignal,
+  ): Promise<unknown> {
+    const response = await fetch(`${this.url}${path}`, {
+      method: 'POST',
+      headers: {
+        authorization: this.authorization,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(body),
+      signal,
+    });
+
+    const text = await response.text();
+
+    if (!response.ok)
+      throw new Error(
+        `opencode answered ${path} with ${response.status}: ${text}`,
+      );
+
+    return text ? JSON.parse(text) : undefined;
+  }
+}

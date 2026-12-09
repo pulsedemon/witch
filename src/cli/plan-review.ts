@@ -8,6 +8,7 @@ import type {
   FamiliarProgress,
   ReviewScope,
 } from '../agents/familiar-report.js';
+import type { FamiliarRuntime } from '../agents/familiar-runtime.js';
 import { reviewRoot } from '../core/review/review-checks.js';
 import {
   insideDirectory,
@@ -55,7 +56,7 @@ async function readInput(
 }
 
 export function createPlanReview(
-  runtime: 'claude' | 'codex',
+  runtime: FamiliarRuntime,
   input: { plan: string; brief: string; model: string },
   mailbox: string,
 ) {

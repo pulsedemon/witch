@@ -22,6 +22,7 @@ import { ControlHost } from '../../src/persistence/control.js';
 import { parseCommand } from '../../src/cli/cli-control.js';
 import { runCodexFamiliar } from '../../src/cli/cli-codex-familiar.js';
 import { runClaudeFamiliar } from '../../src/cli/cli-familiar.js';
+import { runOpencodeFamiliar } from '../../src/cli/cli-opencode-familiar.js';
 import { createPlanReview } from '../../src/cli/plan-review.js';
 import { errorMessage } from '../../src/errors.js';
 import { cliDeadlineHook } from './cli-deadline.js';
@@ -45,7 +46,11 @@ export const finding = {
   correction: 'Add a check',
 };
 
-export const model = { claude: 'claude-response', codex: 'model-a' };
+export const model = {
+  claude: 'claude-response',
+  codex: 'model-a',
+  opencode: 'deepseek-v4.1-flash-free',
+};
 
 /** the wrapper's last JSON line on stdout keeps the reviewer's scripted reply. */
 export async function assertTerminalAnswer(stdout: string, checkout: string) {
@@ -170,6 +175,13 @@ export async function launch(
     await writeFile(
       native,
       `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(join(root, 'codex.mjs'))} "$@"\n`,
+    );
+  } else if (runtime === 'opencode') {
+    await copyFile(fixture('opencode.mjs'), join(root, 'opencode.mjs'));
+
+    await writeFile(
+      native,
+      `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(join(root, 'opencode.mjs'))} success "$@"\n`,
     );
   } else {
     await copyFile(fixture('claude-task.mjs'), native);
@@ -556,7 +568,13 @@ function reviewInProcess(
       review,
     } = parseCommand(args).familiar!;
 
-    return (runtime === 'codex' ? runCodexFamiliar : runClaudeFamiliar)(
+    const runners = {
+      claude: runClaudeFamiliar,
+      codex: runCodexFamiliar,
+      opencode: runOpencodeFamiliar,
+    };
+
+    return runners[runtime](
       binding,
       name,
       reportFile,

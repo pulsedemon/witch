@@ -6,11 +6,11 @@ A personal terminal app for Codex and Claude Code, with Git-backed shared memory
 
 Witch is my personal tool, published as is. You are welcome to use it, read it and send changes. I make no promises: no support, no roadmap, and no guarantee that an issue or pull request gets a reply.
 
-Witch drives the Codex and Claude Code versions it pins, signed in under your own accounts and each vendor's terms. It relies on experimental native interfaces, listed under [Development](#development), so it moves to a new native release only through a checked version bump.
+Witch drives the Codex and Claude Code versions it pins, signed in under your own accounts and each vendor's terms, and runs read-only familiars on the opencode version it pins, on Zen's free models. It relies on experimental native interfaces, listed under [Development](#development), so it moves to a new native release only through a checked version bump.
 
 ## Install
 
-Install Node.js (the version in `package.json` `engines`), pnpm and Git 2.43 or newer. `pnpm install` brings the pinned Claude Code and Codex. Sign in once with `pnpm exec codex login` and `node_modules/@anthropic-ai/claude-agent-sdk/../claude-agent-sdk-<platform>/claude auth login`, where `<platform>` is like `darwin-arm64`. Native installs share these logins. VS Code handles file links other than images and memory editing, and a signed-in `gh` adds the branch's pull request to the status line, or one whose branch the checkout left while the checked-out branch has none, and lets Witch clean up after it merges.
+Install Node.js (the version in `package.json` `engines`), pnpm and Git 2.43 or newer. `pnpm install` brings the pinned Claude Code, Codex and opencode. Sign in once with `pnpm exec codex login` and `node_modules/@anthropic-ai/claude-agent-sdk/../claude-agent-sdk-<platform>/claude auth login`, where `<platform>` is like `darwin-arm64`. Native installs share these logins. opencode's free models need no sign-in. VS Code handles file links other than images and memory editing, and a signed-in `gh` adds the branch's pull request to the status line, or one whose branch the checkout left while the checked-out branch has none, and lets Witch clean up after it merges.
 
 Lock observation requires macOS's `/usr/bin/perl` with its core `Fcntl` module. Installing the native dependency requires Python 3 and Xcode Command Line Tools.
 
@@ -34,7 +34,7 @@ Flags and the state default are in `witch --help`. Use `/help` for keyboard cont
 
 Other Witch sessions and exclusive task claims are described under [session coordination](docs/rules.md#session-coordination).
 
-Agents delegate work through the [familiar reporting path](docs/rules.md#native-adapters-and-execution) on either runtime, with native identity, activity and a saved report. `/delegation` configures work placement, model families, review familiars' effort and the coordinator reserve threshold.
+Agents delegate work through the [familiar reporting path](docs/rules.md#native-adapters-and-execution) on Claude, Codex or opencode, with native identity, activity and a saved report. `/delegation` configures work placement, model families, review familiars' effort and the coordinator reserve threshold.
 
 Using Witch means accepting that its agents fix small flaws they find in the same pull request, even outside the request's scope. [nativePrompt](src/core/prompts.ts) owns that rule and the precedence of Witch's rules over conflicting ones.
 
@@ -116,26 +116,30 @@ python3 scripts/check-scratch-lifetime.py "$PWD/dist/cli.js"
 
 To add another installed agent, implement [AgentAdapter](src/agents/types.ts), register it in [registry.ts](src/agents/registry.ts), pin its package in [nativeExecutable](src/agents/executable.ts), and add protocol tests that prove its observable turn, approval, cancellation and resume behavior. The coordinator and UI consume the existing contract. What an adapter owns is in the [rules](docs/rules.md).
 
-[package.json](package.json) pins the Claude Code (through `@anthropic-ai/claude-agent-sdk`) and Codex versions Witch runs, and its lockfile owns the rest. The [native protocol manifest](test/fixtures/native/manifest.json) records the CLI version, model and launch arguments each capture used. A scenario recaptured on a later pin carries its own `version`, and `sdk` for Claude, over its runtime's.
+[package.json](package.json) pins the Claude Code (through `@anthropic-ai/claude-agent-sdk`), Codex and opencode (through `@opencode/cli`) versions Witch runs, and its lockfile owns the rest. The [native protocol manifest](test/fixtures/native/manifest.json) records the CLI version, model and launch arguments each capture used. A scenario recaptured on a later pin carries its own `version`, and `sdk` for Claude, over its runtime's.
 
 `pnpm native:check --runtime <runtime> --out <new directory>` ([check-native-runtime.ts](scripts/check-native-runtime.ts)) checks the pinned binary, or `--executable`. Without `--allow-account-usage` it checks startup and discovery only. Full qualification also requires `--previous-root <checkout>`, whose pinned binary creates an isolated old-version conversation, and spends native account usage. `--model` selects an available model; failed and incomplete checks retain diagnostics in the output directory.
 
 Witch uses these experimental or undeclared native interfaces:
 
-| Runtime | Interface                                                                    | Use                                                                          |
-| ------- | ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| Codex   | `thread/settings/update`                                                     | Model and effort changes.                                                    |
-| Codex   | `turn/settings/update`, `experimentalFeature/list`                           | A choice during a turn, when `step_model_switching` is on.                   |
-| Codex   | `debug models`, `thread/unsubscribe`                                         | Resolve compaction capacity and reload idle sessions when its limit changes. |
-| Codex   | `thread/backgroundTerminals/list`, `thread/backgroundTerminals/terminate`    | Background command identity and cleanup.                                     |
-| Codex   | `runtimeWorkspaceRoots` on `thread/start`, `thread/resume` and `thread/fork` | Conversation and memory directory access.                                    |
-| Claude  | `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS`                                      | Native idle and turn completion.                                             |
-| Claude  | `usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET`                  | Session and account usage.                                                   |
-| Claude  | `command_lifecycle`                                                          | Input consumption acknowledgements, outside the SDK message union.           |
-| Claude  | `getTaskOutput`                                                              | Background output, implemented but undeclared by the SDK.                    |
-| Claude  | `getSettings`, `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`                             | Preserve session flags while applying the automatic compaction limit.        |
-| Claude  | `get_settings` on a familiar's stream-json input                             | A lean familiar's launch effort.                                             |
-| Claude  | A hook's `agent_id` as the task subagent's `task_id`                         | Native task subagent effort.                                                 |
+| Runtime  | Interface                                                                    | Use                                                                          |
+| -------- | ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Codex    | `thread/settings/update`                                                     | Model and effort changes.                                                    |
+| Codex    | `turn/settings/update`, `experimentalFeature/list`                           | A choice during a turn, when `step_model_switching` is on.                   |
+| Codex    | `debug models`, `thread/unsubscribe`                                         | Resolve compaction capacity and reload idle sessions when its limit changes. |
+| Codex    | `thread/backgroundTerminals/list`, `thread/backgroundTerminals/terminate`    | Background command identity and cleanup.                                     |
+| Codex    | `runtimeWorkspaceRoots` on `thread/start`, `thread/resume` and `thread/fork` | Conversation and memory directory access.                                    |
+| Claude   | `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS`                                      | Native idle and turn completion.                                             |
+| Claude   | `usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET`                  | Session and account usage.                                                   |
+| Claude   | `command_lifecycle`                                                          | Input consumption acknowledgements, outside the SDK message union.           |
+| Claude   | `getTaskOutput`                                                              | Background output, implemented but undeclared by the SDK.                    |
+| Claude   | `getSettings`, `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`                             | Preserve session flags while applying the automatic compaction limit.        |
+| Claude   | `get_settings` on a familiar's stream-json input                             | A lean familiar's launch effort.                                             |
+| Claude   | A hook's `agent_id` as the task subagent's `task_id`                         | Native task subagent effort.                                                 |
+| opencode | `serve` with `OPENCODE_PASSWORD` Basic auth                                  | A familiar's private server.                                                 |
+| opencode | `OPENCODE_CONFIG_CONTENT` agents, `permissions` and `share`                  | The read-only familiar agent.                                                |
+| opencode | `POST /api/session`, `/api/session/:id/model`, `/api/session/:id/prompt`     | A familiar's session, model, variant and prompt.                             |
+| opencode | `GET /api/event` `session.*` events                                          | A familiar's progress, answer and end.                                       |
 
 ### Native protocol fixtures
 
@@ -143,7 +147,7 @@ Witch uses these experimental or undeclared native interfaces:
 
 The Claude recording verifies that a result waits for native idle. Its result also acknowledges the original and steered inputs, so scripted fixtures remain responsible for isolating pending-input lifecycle acknowledgements.
 
-Dependabot opens one weekly pull request that bumps both pins. To take it:
+Dependabot opens one weekly pull request that bumps the Claude and Codex pins, and a separate one for `@opencode/cli`, which `native:check` doesn't cover: take that one after a live opencode familiar passes on it. To take the native-runtimes pull request:
 
 1. ci runs typecheck, the replays and the schema guard in [native-pins.test.ts](test/agents/native-pins.test.ts). When the guard fails, `pnpm native:schema` writes the pinned Codex's experimental schema over `codex/protocol.schema.json`; compare the diff with the interface table above.
 2. From a checkout of the bump branch, run `pnpm native:check --runtime <runtime> --previous-root <a checkout on main> --out "$(mktemp -d -p "$TMPDIR")/check" --allow-account-usage` for each runtime. The two checkouts must differ, or both sides resolve to the same binary.

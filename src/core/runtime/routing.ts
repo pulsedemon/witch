@@ -31,13 +31,21 @@ const target = z.string().regex(/^[a-z][\w-]*(:.+)?$/);
 const reviewEfforts: Readonly<Record<string, string>> = {
   claude: 'high',
   codex: 'high',
+  opencode: 'high',
+};
+
+/** a family for each familiar-only runtime, which a stored policy from before that runtime existed lacks. */
+const familiarOnlyFamilies: Readonly<Record<string, string>> = {
+  opencode: 'deepseek',
 };
 
 export const policySchema = z.object({
   /** reserve included allowance for active coordinators at this usage percent; `null` disables automatic movement. */
   shiftAt: z.number().int().min(1).max(100).nullable(),
   /** each runtime's family for work that names no model or tier. */
-  families: z.record(z.string(), z.string()),
+  families: z
+    .record(z.string(), z.string())
+    .transform((stored) => ({ ...familiarOnlyFamilies, ...stored })),
   work: z.partialRecord(work, target),
   /** each runtime's reasoning effort for review familiars, in place of its native config; a stored policy keeps the defaults it doesn't override. */
   efforts: z
@@ -50,7 +58,7 @@ export type Policy = z.infer<typeof policySchema>;
 
 export const defaultPolicy: Policy = {
   shiftAt: 90,
-  families: { claude: 'opus', codex: 'sol' },
+  families: { claude: 'opus', codex: 'sol', ...familiarOnlyFamilies },
   work: {},
   efforts: { ...reviewEfforts },
 };
@@ -91,7 +99,7 @@ const tiers: Readonly<
 > = {
   strong: { claude: ['opus', 'fable'], codex: ['astra'] },
   standard: { claude: ['sonnet'], codex: ['sol', 'terra'] },
-  cheap: { claude: ['haiku'], codex: ['luna'] },
+  cheap: { claude: ['haiku'], codex: ['luna'], opencode: ['deepseek', 'hy'] },
 };
 
 /** the family on `to` comparable to a model or family on `from`, matched by a name segment such as `astra` in `gpt-6-astra`. */
@@ -111,6 +119,8 @@ export interface Catalog {
   models: readonly ModelChoice[];
   /** each runtime's family aliases and the concrete model each names; a runtime with aliases resolves every unversioned name through them. */
   latest: Readonly<Record<string, Readonly<Record<string, string>>>>;
+  /** runtimes that run only read-only familiars, only on the models they list, and that automatic placement leaves out. */
+  familiarOnly?: readonly string[];
 }
 
 /** a name with a version names one model, as does an unversioned id listed by a runtime without aliases; any other name is a family, which resolves to its newest model. */
@@ -174,7 +184,16 @@ export function resolve(
   if (name === 'default')
     return { refused: `name a ${runtime} family or model, not default` };
 
-  if (exact(runtime, name, catalog)) return { model: name };
+  if (exact(runtime, name, catalog)) {
+    const listed = catalog.models.filter(({ agent }) => agent === runtime);
+
+    return catalog.familiarOnly?.includes(runtime) &&
+      !listed.some(({ id }) => id === name)
+      ? {
+          refused: `${runtime} runs only ${listed.map(({ id }) => id).join(' and ')}, the models known to keep no data`,
+        }
+      : { model: name };
+  }
 
   const model = newest(runtime, name, catalog);
 
@@ -298,6 +317,10 @@ function reviewEffort(
       };
 }
 
+export function readOnlyRefusal(runtime: string): string {
+  return `${runtime} runs only read-only familiars, so it can't take implementation`;
+}
+
 /** a review's routes each carry the policy effort of the runtime they landed on, after any capacity shift, lowered to one the routed model lists. Runtimes in `sitOut` lose their routes unless that would leave none. */
 export function route(
   input: Parameters<typeof placement>[0] & { sitOut?: readonly string[] },
@@ -405,9 +428,14 @@ function placement({
       : `; ${state}`;
   };
 
+  const familiarOnly = catalog.familiarOnly ?? [];
+
   if (named) {
     if (!installed.includes(named.runtime))
       return { refused: `${named.runtime} is not installed` };
+
+    if (work === 'implementation' && familiarOnly.includes(named.runtime))
+      return { refused: readOnlyRefusal(named.runtime) };
 
     const resolved = resolve(named.runtime, named.model, catalog);
 
@@ -418,12 +446,14 @@ function placement({
         {
           runtime: named.runtime,
           model: resolved.model,
-          reason: `named explicitly${evidence(named.runtime, resolved.model)}`,
+          reason: `named explicitly${familiarOnly.includes(named.runtime) ? '' : evidence(named.runtime, resolved.model)}`,
         },
       ],
     };
   }
 
+  // automatic placement, `other`, `both` and capacity shifts choose among the runtimes that drive conversations
+  const conversational = installed.filter((id) => !familiarOnly.includes(id));
   const base = work === 'review' && of ? of.runtime : caller;
   const subject = `${work}${work === 'review' && of ? ` of ${of.runtime} work` : ''}`;
 
@@ -440,12 +470,21 @@ function placement({
           'auto is for planning, implementation and investigation; use both for review',
       };
 
+    // read-only work at the cheap tier goes to a familiar-only runtime that has a cheap family
+    const cheap =
+      kind === 'auto' && tier === 'cheap' && work !== 'implementation'
+        ? familiarOnly.find(
+            (id) => installed.includes(id) && tiers.cheap[id]?.length,
+          )
+        : undefined;
+
     const runtime =
-      kind === 'same' || kind === 'auto'
+      cheap ??
+      (kind === 'same' || kind === 'auto'
         ? base
         : kind === 'other'
-          ? installed.find((id) => id !== base)
-          : kind;
+          ? conversational.find((id) => id !== base)
+          : kind);
 
     if (!runtime || !installed.includes(runtime))
       return {
@@ -508,9 +547,26 @@ function placement({
       return note && 'model' in resolved ? { ...resolved, note } : resolved;
     };
 
+    if (work === 'implementation' && familiarOnly.includes(runtime))
+      return { refused: readOnlyRefusal(runtime) };
+
     const chosen = choose(runtime);
 
     if ('refused' in chosen) return chosen;
+
+    // free models report no usage, so there is no capacity to weigh or shift
+    if (familiarOnly.includes(runtime))
+      return {
+        runtime,
+        model: chosen.model,
+        reason: [
+          cheap ? `${work} at the cheap tier goes to ${runtime}` : why,
+          `${runtime} reports no usage limits`,
+          chosen.note,
+        ]
+          .filter(Boolean)
+          .join('; '),
+      };
 
     const { shiftAt } = policy;
 
@@ -578,7 +634,7 @@ function placement({
         ? of?.runtime
         : undefined;
 
-    for (const id of installed) {
+    for (const id of conversational) {
       if (id === runtime) continue;
 
       if (id === producer) {
@@ -678,7 +734,7 @@ function placement({
     const placements: Routed[] = [];
     const dropped: { runtime: string; reason: string }[] = [];
 
-    for (const runtime of installed) {
+    for (const runtime of conversational) {
       const placed = place(
         runtime,
         `${subject} requests a familiar on each runtime`,

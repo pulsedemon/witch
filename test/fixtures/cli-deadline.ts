@@ -55,7 +55,7 @@ const patches = {
   },
   // a process report's reply validates just before its cutoff, however long the host took
   'validated-cutoff': {
-    file: 'cli/cli-familiar',
+    file: 'cli/familiar-run',
     match: /validatedAt = performance\.now\(\);/,
     replacement: 'validatedAt = performance.now(); cutoff = validatedAt + 1;',
     // `_destroyed` is Node's own flag on a cleared timer; the mark shows validation cleared the window timer

@@ -1,5 +1,8 @@
+import type { ChildProcess } from 'node:child_process';
 import { fstatSync, statSync } from 'node:fs';
+import { realpath } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { familiarMarker } from '../agents/familiar-report.js';
 import type {
@@ -10,10 +13,16 @@ import type { TaskStatus } from '../agents/types.js';
 import {
   beforeDeadline,
   NativeStopTimeout,
+  running,
   stopDeadline,
 } from '../agents/shutdown.js';
+import { interruptibleRead } from '../core/review/review-files.js';
 import { errorMessage } from '../errors.js';
-import { callControl, ControlTimeoutError } from '../persistence/control.js';
+import {
+  callControl,
+  ControlTimeoutError,
+  ControlWithdrawn,
+} from '../persistence/control.js';
 import { controlWindow } from '../persistence/control-window.js';
 import type { ControlBinding, ControlResult } from '../persistence/control.js';
 import { elapsed } from '../ui/status/elapsed.js';
@@ -489,4 +498,233 @@ export function watchSuspension(): () => string | undefined {
       ? `This run was suspended for ${elapsed(suspended)} of its ${elapsed(Date.now() - started)}, as when the Mac sleeps, so its elapsed time overstates its work.`
       : undefined;
   };
+}
+
+/** the prompt piped to a familiar on stdin; a terminal, an empty prompt or a pipe left open past the startup deadline is refused. */
+export async function stdinPrompt(
+  label: string,
+  stopped: () => boolean,
+): Promise<string> {
+  const missing = `Supply the ${label} familiar prompt on stdin.`;
+
+  if (process.stdin.isTTY) throw new Error(missing);
+
+  let prompt = '';
+
+  // a pipe left open, as a positional-prompt launch leaves it, would otherwise hold the admitted familiar
+  const deadline = setTimeout(
+    () =>
+      process.stdin.destroy(
+        new Error(
+          `${missing} Its input did not end within ${elapsed(startupDeadlineMs)}.`,
+        ),
+      ),
+    startupDeadlineMs,
+  );
+
+  try {
+    process.stdin.setEncoding('utf8');
+
+    for await (const chunk of process.stdin) prompt += chunk as string;
+  } catch (error) {
+    // a stop destroys stdin to end the read, which rejects it as a premature close
+    if (stopped())
+      throw new Error('Familiar stopped before launch.', { cause: error });
+
+    throw error;
+  } finally {
+    clearTimeout(deadline);
+  }
+
+  if (!prompt.trim()) throw new Error(missing);
+
+  return prompt;
+}
+
+/** the directory holding Witch's control directory, which a read-only familiar keeps out of its native reads. */
+export async function controlRoot(
+  binding: ControlBinding,
+  signal: AbortSignal,
+): Promise<string> {
+  return dirname(
+    await interruptibleRead(() => realpath(binding.directory), signal),
+  );
+}
+
+async function reportOrdinaryResult(
+  file: FileHandle,
+  result: FamiliarProgress,
+  answer: string,
+  stopped: boolean,
+  reports?: FamiliarReports,
+) {
+  await saveFinalReport(file, result, answer);
+
+  try {
+    await reports?.finish(result);
+
+    return result;
+  } catch (error) {
+    const failed: FamiliarProgress = {
+      ...result,
+      status: stopped ? 'stopped' : 'failed',
+      report: [result.report, errorMessage(error)].filter(Boolean).join('\n\n'),
+    };
+
+    await saveFinalReport(file, failed, answer);
+
+    return failed;
+  }
+}
+
+/** settles a familiar's terminal progress as a plan review or an ordinary report, prints it and returns the exit code. */
+export async function finishFamiliar({
+  file,
+  review,
+  reportFile,
+  terminal,
+  answer,
+  stopped,
+  reports,
+}: {
+  file: FileHandle | undefined;
+  review: PlanReview | undefined;
+  reportFile: string;
+  terminal: FamiliarProgress;
+  answer: string;
+  stopped: () => boolean;
+  /** absent when the familiar never registered. */
+  reports: FamiliarReports | undefined;
+}): Promise<number> {
+  const result = review
+    ? await settlePlanReview(file, review, terminal, answer, stopped, reports)
+    : await reportOrdinaryResult(file!, terminal, answer, stopped(), reports);
+
+  const savedPath =
+    !review || ('receiptAvailable' in result && result.receiptAvailable)
+      ? `\n\nSaved report: ${reportFile}`
+      : '';
+
+  if (file) process.stdout.write(`${result.report ?? ''}${savedPath}\n`);
+  else process.stderr.write(`${result.report ?? ''}\n`);
+
+  return exitCode(result.status);
+}
+
+/**
+ * reports this wrapper's and its native child's pids so Witch can stop the child if the wrapper dies, holding progress
+ * until Witch answers. true once accepted in time for the prompt to go out, false when the child exits or `signal` aborts
+ * first, and the reason when Witch refuses or answers late. each poll gets its own control window.
+ */
+export async function reportNativeChild({
+  binding,
+  run,
+  pid,
+  child,
+  signal,
+  reports,
+  ended,
+}: {
+  binding: ControlBinding;
+  run: string;
+  pid: number;
+  child: ChildProcess;
+  signal: AbortSignal;
+  reports: FamiliarReports;
+  /** the wrapper stopped or began escalating its child's stop. */
+  ended: () => boolean;
+}): Promise<boolean | { refused: string }> {
+  const exchange = new AbortController();
+  const abandon = () => exchange.abort();
+  child.once('exit', abandon);
+  child.once('close', abandon);
+  signal.addEventListener('abort', abandon, { once: true });
+
+  const abandoned = new Promise<undefined>((resolve) =>
+    exchange.signal.addEventListener('abort', () => resolve(undefined), {
+      once: true,
+    }),
+  );
+
+  const late = () =>
+    new Error(`Witch did not accept it within ${elapsed(controlWindow)}.`);
+
+  let timer: NodeJS.Timeout | undefined;
+  let cutoff: number;
+  // mailbox cleanup after a validated reply can run past the cutoff, so the reply's validation time decides
+  let validatedAt: number;
+
+  try {
+    for (;;) {
+      // the mailbox request carries a wall-clock deadline for the host; the wrapper's own cutoff is elapsed time
+      const deadline = Date.now() + controlWindow;
+      cutoff = performance.now() + controlWindow;
+      validatedAt = Infinity;
+
+      // a stalled mailbox operation never reaches callControl's own deadline checks
+      const expired = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(late()), controlWindow);
+      });
+
+      const call = callFamiliar(
+        binding,
+        { kind: 'familiar-process', run, wrapper: process.pid, child: pid },
+        {
+          deadline,
+          signal: exchange.signal,
+          validated: () => {
+            validatedAt = performance.now();
+            clearTimeout(timer);
+          },
+        },
+      );
+
+      const outcome = await Promise.race([call, abandoned, expired]);
+      clearTimeout(timer);
+
+      if (!outcome) return false;
+
+      if (outcome.kind === 'familiar-updated') break;
+
+      if (outcome.kind !== 'familiar-pending')
+        throw new Error(`Unexpected familiar reply: ${outcome.kind}`);
+
+      // a late pending reply must not open another window
+      if (validatedAt >= cutoff) throw late();
+
+      await Promise.race([delay(100), abandoned]);
+
+      if (exchange.signal.aborted) return false;
+    }
+  } catch (error) {
+    if (exchange.signal.aborted) return false;
+
+    // under load the mailbox deadline can beat the window timer; both mean the window lapsed
+    const lapsed =
+      error instanceof ControlTimeoutError &&
+      !(error instanceof ControlWithdrawn);
+
+    return {
+      refused: `Witch did not accept the familiar's process report: ${errorMessage(lapsed ? late() : error)}`,
+    };
+  } finally {
+    clearTimeout(timer);
+    exchange.abort();
+    child.off('exit', abandon);
+    child.off('close', abandon);
+    signal.removeEventListener('abort', abandon);
+  }
+
+  if (ended() || !running(child)) return false;
+
+  // a reply validated after the cutoff can cancel a timer that hasn't run yet
+  if (validatedAt >= cutoff)
+    return {
+      refused:
+        "Witch accepted the familiar's process report after its deadline.",
+    };
+
+  reports.release();
+
+  return true;
 }

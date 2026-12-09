@@ -32,9 +32,10 @@ import type { Finding, Review, SitOut, Texts } from './review.js';
 import { checkTargets, reviewRoot } from './review-checks.js';
 import type { CheckFailure } from './review-checks.js';
 import type { Reviewer, ReviewerResult, Reviewers } from './reviewers.js';
+import { routingView } from '../runtime/familiar-only.js';
 import { modelName, type ModelChoice } from '../runtime/models.js';
 import type { Routed } from '../runtime/routing.js';
-import { agentLabel } from '../snapshot.js';
+import { agentLabel, type Snapshot } from '../snapshot.js';
 import { untitled } from '../state.js';
 import type { ConversationRecord, DisplayUpdate } from '../state.js';
 
@@ -55,7 +56,7 @@ interface ReviewHost {
   /** where the brief, target copies and reports go; app startup passes one outside agent scratch. */
   staging: string;
 
-  agents: readonly { id: string; label: string }[];
+  agents: Snapshot['agents'];
 
   /** read at each notice, since a refresh can replace the catalog mid-review. */
   models(): readonly ModelChoice[];
@@ -781,18 +782,22 @@ async function runReview(
       reply.sittingOut?.some((out) => out.runtime === runtime),
     );
 
-    const catalog = { models: host.models() };
+    const { agents, catalog } = routingView({
+      agents: host.agents,
+      models: host.models(),
+      latest: {},
+    });
 
     host.notice(
       `Review round ${number} · ${scope}: ${routes
         .map(
           ({ runtime, model }) =>
-            `${agentLabel(host.agents, runtime)} · ${modelName(catalog, runtime, model)}`,
+            `${agentLabel(agents, runtime)} · ${modelName(catalog, runtime, model)}`,
         )
         .join(', ')}${dropped
         .map(
           ({ runtime, why }) =>
-            `; ${agentLabel(host.agents, runtime)} sits out: ${why}`,
+            `; ${agentLabel(agents, runtime)} sits out: ${why}`,
         )
         .join('')}`,
     );

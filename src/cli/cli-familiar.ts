@@ -1,8 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { open, realpath } from 'node:fs/promises';
-import { dirname } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
+import { open } from 'node:fs/promises';
 import { familiarEnvironment } from '../agents/claude/familiar-environment.js';
 import { ClaudeTask, taskInput } from '../agents/claude/task.js';
 import type { FamiliarProgress } from '../agents/familiar-report.js';
@@ -13,24 +11,21 @@ import { running, terminateGraceMs } from '../agents/shutdown.js';
 import { errorMessage } from '../errors.js';
 import { readLines } from '../agents/stderr.js';
 import {
-  callFamiliar,
   closeReport,
+  controlRoot,
   exitCode,
   FamiliarReports,
   registerFamiliar,
+  reportNativeChild,
   saveFinalReport,
   settlePlanReview,
   startupDeadlineMs,
+  stdinPrompt,
   watchSuspension,
 } from './familiar-run.js';
 import type { PlanReview } from './plan-review.js';
 import { interruptibleRead } from '../core/review/review-files.js';
-import { controlWindow } from '../persistence/control-window.js';
-import {
-  ControlTimeoutError,
-  ControlWithdrawn,
-  type ControlBinding,
-} from '../persistence/control.js';
+import type { ControlBinding } from '../persistence/control.js';
 import { elapsed } from '../ui/status/elapsed.js';
 
 /**
@@ -74,43 +69,6 @@ export const repeatAnswerInstruction =
   'Your last reply is saved as your final answer. If a background task notification starts a turn after you have answered, end that turn by repeating your complete answer exactly, with nothing else.';
 
 /** stream-json input ignores a positional prompt, so the task prompt comes only from stdin. */
-async function stdinPrompt(stopped: () => boolean): Promise<string> {
-  const missing = 'Supply the Claude familiar prompt on stdin.';
-
-  if (process.stdin.isTTY) throw new Error(missing);
-
-  let prompt = '';
-
-  // a pipe left open, as a positional-prompt launch leaves it, would otherwise hold the admitted familiar
-  const deadline = setTimeout(
-    () =>
-      process.stdin.destroy(
-        new Error(
-          `${missing} Its input did not end within ${elapsed(startupDeadlineMs)}.`,
-        ),
-      ),
-    startupDeadlineMs,
-  );
-
-  try {
-    process.stdin.setEncoding('utf8');
-
-    for await (const chunk of process.stdin) prompt += chunk as string;
-  } catch (error) {
-    // a stop destroys stdin to end the read, which rejects it as a premature close
-    if (stopped())
-      throw new Error('Familiar stopped before launch.', { cause: error });
-
-    throw error;
-  } finally {
-    clearTimeout(deadline);
-  }
-
-  if (!prompt.trim()) throw new Error(missing);
-
-  return prompt;
-}
-
 /** the wrapper owns the stream protocol and model settings; the native model and permissions remain caller arguments. */
 export function claudeArguments(
   args: readonly string[],
@@ -251,12 +209,7 @@ export async function runClaudeFamiliar(
     if (reviewing)
       argv[argv.indexOf('--settings') + 1] = settings(
         lean,
-        dirname(
-          await interruptibleRead(
-            () => realpath(binding.directory),
-            preparation.signal,
-          ),
-        ),
+        await controlRoot(binding, preparation.signal),
         marker,
       );
 
@@ -271,7 +224,7 @@ export async function runClaudeFamiliar(
     if (stopped) throw new Error('Familiar stopped before launch.');
 
     const input = taskInput(
-      prepared?.prompt ?? (await stdinPrompt(() => !!stopped)),
+      prepared?.prompt ?? (await stdinPrompt('Claude', () => !!stopped)),
       lean,
     );
 
@@ -367,109 +320,24 @@ export async function runClaudeFamiliar(
       child!.once('close', (code, signal) => resolve({ code, signal }));
     });
 
-    /** whether Witch accepted this wrapper's and its child's pids in time for the prompt to go out. each poll gets its own window. */
+    /** whether Witch accepted the child's report in time for the prompt to go out; a refusal fails the task and stops the child. */
     const reportProcesses = async (pid: number): Promise<boolean> => {
-      const exchange = new AbortController();
-      const abandon = () => exchange.abort();
-      child!.once('exit', abandon);
-      child!.once('close', abandon);
-      preparation.signal.addEventListener('abort', abandon, { once: true });
+      const outcome = await reportNativeChild({
+        binding,
+        run,
+        pid,
+        child: child!,
+        signal: preparation.signal,
+        reports,
+        ended: () => !!stopped || !!escalation,
+      });
 
-      const abandoned = new Promise<undefined>((resolve) =>
-        exchange.signal.addEventListener('abort', () => resolve(undefined), {
-          once: true,
-        }),
-      );
+      if (typeof outcome === 'boolean') return outcome;
 
-      const late = () =>
-        new Error(`Witch did not accept it within ${elapsed(controlWindow)}.`);
+      task.failed(outcome.refused);
+      terminate('SIGTERM');
 
-      let timer: NodeJS.Timeout | undefined;
-      let cutoff: number;
-      // mailbox cleanup after a validated reply can run past the cutoff, so the reply's validation time decides
-      let validatedAt: number;
-
-      try {
-        for (;;) {
-          // the mailbox request carries a wall-clock deadline for the host; the wrapper's own cutoff is elapsed time
-          const deadline = Date.now() + controlWindow;
-          cutoff = performance.now() + controlWindow;
-          validatedAt = Infinity;
-
-          // a stalled mailbox operation never reaches callControl's own deadline checks
-          const expired = new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(late()), controlWindow);
-          });
-
-          const call = callFamiliar(
-            binding,
-            { kind: 'familiar-process', run, wrapper: process.pid, child: pid },
-            {
-              deadline,
-              signal: exchange.signal,
-              validated: () => {
-                validatedAt = performance.now();
-                clearTimeout(timer);
-              },
-            },
-          );
-
-          const outcome = await Promise.race([call, abandoned, expired]);
-          clearTimeout(timer);
-
-          if (!outcome) return false;
-
-          if (outcome.kind === 'familiar-updated') break;
-
-          if (outcome.kind !== 'familiar-pending')
-            throw new Error(`Unexpected familiar reply: ${outcome.kind}`);
-
-          // a late pending reply must not open another window
-          if (validatedAt >= cutoff) throw late();
-
-          await Promise.race([delay(100), abandoned]);
-
-          if (exchange.signal.aborted) return false;
-        }
-      } catch (error) {
-        if (exchange.signal.aborted) return false;
-
-        // under load the mailbox deadline can beat the window timer; both mean the window lapsed
-        const lapsed =
-          error instanceof ControlTimeoutError &&
-          !(error instanceof ControlWithdrawn);
-
-        task.failed(
-          `Witch did not accept the familiar's process report: ${errorMessage(lapsed ? late() : error)}`,
-        );
-
-        terminate('SIGTERM');
-
-        return false;
-      } finally {
-        clearTimeout(timer);
-        exchange.abort();
-        child!.off('exit', abandon);
-        child!.off('close', abandon);
-        preparation.signal.removeEventListener('abort', abandon);
-      }
-
-      if (stopped || escalation || !running(child!)) return false;
-
-      // a reply validated after the cutoff can cancel a timer that hasn't run yet
-      if (validatedAt >= cutoff) {
-        task.failed(
-          "Witch accepted the familiar's process report after its deadline.",
-        );
-
-        terminate('SIGTERM');
-
-        return false;
-      }
-
-      reports.release();
-
-      return true;
+      return false;
     };
 
     if (childPid === undefined || (await reportProcesses(childPid))) {

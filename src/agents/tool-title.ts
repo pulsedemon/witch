@@ -1,5 +1,10 @@
 import { cliOptions, bindingOptions } from '../cli-options.js';
 import { basename } from 'node:path';
+import {
+  familiarOption,
+  familiarRuntimeLabels,
+  familiarRuntimes,
+} from './familiar-runtime.js';
 
 /** input fields that say what a call acts on, most telling first. */
 const subjects = [
@@ -105,6 +110,14 @@ function inputOnly(rest: string): boolean {
   return input?.words.length === 1 && !input.rest.trim();
 }
 
+/** a familiar wrapper's option, such as `familiar-claude`, to its transcript title. */
+const familiarTitles = new Map<string, string>(
+  familiarRuntimes.map((runtime) => [
+    familiarOption(runtime),
+    `Familiar ${familiarRuntimeLabels[runtime]}`,
+  ]),
+);
+
 const controlActions = new Set([
   'preview',
   'preview-status',
@@ -196,11 +209,7 @@ export function boundCommandTitle(
       const action =
         kind === 'control'
           ? controlActions.has(name) && name
-          : name === 'familiar-claude'
-            ? 'Familiar Claude'
-            : name === 'familiar-codex'
-              ? 'Familiar Codex'
-              : undefined;
+          : familiarTitles.get(name);
 
       if (kind === 'control' && name === 'reference' && value)
         references.push(value);

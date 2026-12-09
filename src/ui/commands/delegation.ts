@@ -2,10 +2,12 @@ import type { AccountReading } from '../../agents/types.js';
 import {
   defaultPolicy,
   family,
+  readOnlyRefusal,
   resolve,
   ruleFor,
   work,
 } from '../../core/runtime/routing.js';
+import { routingView } from '../../core/runtime/familiar-only.js';
 import { modelName } from '../../core/runtime/models.js';
 import type { Catalog, Policy } from '../../core/runtime/routing.js';
 import type { Coordinator } from '../../core/coordinator.js';
@@ -78,6 +80,12 @@ export function changeDelegation(
 
     if (!installed.includes(runtime)) return `${runtime} is not installed.`;
 
+    if (
+      kind.data === 'implementation' &&
+      catalog.familiarOnly?.includes(runtime)
+    )
+      return `${readOnlyRefusal(runtime)}.`;
+
     const resolved = model
       ? resolve(runtime, model, catalog)
       : policy.families[runtime]
@@ -145,12 +153,7 @@ export async function delegation(
   coordinator: Pick<Coordinator, 'snapshot' | 'notice'>,
 ): Promise<string | undefined> {
   const { snapshot } = coordinator;
-
-  const installed = snapshot.agents
-    .filter((agent) => agent.installed)
-    .map(({ id }) => id);
-
-  const catalog = { models: snapshot.models, latest: snapshot.latest };
+  const { installed, catalog } = routingView(snapshot);
   let current = (await policy?.read()) ?? defaultPolicy;
 
   if (argument) {
