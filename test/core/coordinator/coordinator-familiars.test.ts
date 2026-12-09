@@ -485,6 +485,41 @@ test('each familiar notice posts once, before its end row', async () => {
   }
 });
 
+test("an opencode familiar's transcript rows name its model from opencode's catalog, which the conversation's models leave out", async () => {
+  const { coordinator, a } = await unitFixture();
+  const emit = a.sessions[0]!.options.onEvent;
+
+  const worker = {
+    id: 'glm',
+    name: 'review',
+    kind: '',
+    runtime: 'opencode',
+    model: 'z-ai/glm-5.3-flash',
+    run: 'one',
+  };
+
+  try {
+    emit({ type: 'subagent', subagent: { ...worker, status: 'running' } });
+
+    emit({
+      type: 'subagent',
+      subagent: { ...worker, status: 'completed', report: 'Done.' },
+    });
+
+    assert.deepEqual(
+      coordinator.snapshot.items.flatMap((item) =>
+        item.title?.startsWith('Familiar') ? [item.title] : [],
+      ),
+      [
+        'Familiar started  review  opencode · GLM 5.3 Flash',
+        'Familiar completed  review  opencode · GLM 5.3 Flash',
+      ],
+    );
+  } finally {
+    await coordinator.close();
+  }
+});
+
 test('a running familiar keeps the job watch active until it ends', async () => {
   const { coordinator, a, active } = await unitFixture();
   const emit = a.sessions[0]!.options.onEvent;

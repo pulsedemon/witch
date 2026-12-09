@@ -6,6 +6,7 @@ import {
 } from '../../agents/opencode/models.js';
 import type { Model } from '../../agents/types.js';
 import type { Snapshot } from '../snapshot.js';
+import type { ModelChoice } from './models.js';
 import type { Catalog } from './routing.js';
 
 /** a runtime that runs only read-only familiars on the models it lists, and never drives a conversation. */
@@ -29,6 +30,12 @@ const familiarOnlyRuntimes: readonly FamiliarOnlyRuntime[] = [
   },
 ];
 
+/** every familiar-only model, connected or not, since a running familiar names its model whatever the provider's state is now. */
+export const familiarOnlyModels: readonly ModelChoice[] =
+  familiarOnlyRuntimes.flatMap(({ id, models }) =>
+    models.map((model) => ({ ...model, agent: id })),
+  );
+
 /**
  * the runtimes and catalog routing reads: the snapshot's conversation runtimes, which `/model` also reads, plus each
  * familiar-only runtime whose pinned binary resolves and whose provider is connected.
@@ -45,8 +52,8 @@ export function routingView(
   const catalog: Catalog = {
     models: [
       ...snapshot.models,
-      ...familiarOnly.flatMap(({ id, models }) =>
-        models.map((model) => ({ ...model, agent: id })),
+      ...familiarOnlyModels.filter(({ agent }) =>
+        familiarOnly.some(({ id }) => id === agent),
       ),
     ],
     latest: {
