@@ -1,4 +1,5 @@
 import { nativeExecutable } from '../../agents/executable.js';
+import { opencodeConnected } from '../../agents/opencode/connection.js';
 import {
   opencodeFamilies,
   opencodeModels,
@@ -13,6 +14,8 @@ interface FamiliarOnlyRuntime {
   label: string;
   models: readonly Model[];
   latest: Readonly<Record<string, string>>;
+  /** why routing leaves it out while its provider isn't connected, and how to connect it. */
+  unconnected: string;
 }
 
 const familiarOnlyRuntimes: readonly FamiliarOnlyRuntime[] = [
@@ -21,19 +24,23 @@ const familiarOnlyRuntimes: readonly FamiliarOnlyRuntime[] = [
     label: 'opencode',
     models: opencodeModels,
     latest: opencodeFamilies,
+    unconnected:
+      'OpenRouter is not connected; run `pnpm exec opencode auth login`',
   },
 ];
 
 /**
  * the runtimes and catalog routing reads: the snapshot's conversation runtimes, which `/model` also reads, plus each
- * familiar-only runtime whose pinned binary resolves.
+ * familiar-only runtime whose pinned binary resolves and whose provider is connected.
  */
 export function routingView(
   snapshot: Pick<Snapshot, 'agents' | 'models' | 'latest'>,
+  connected: boolean = opencodeConnected(),
   installed: (runtime: string) => boolean = (runtime) =>
     !!nativeExecutable(runtime),
 ) {
-  const familiarOnly = familiarOnlyRuntimes.filter(({ id }) => installed(id));
+  const pinned = familiarOnlyRuntimes.filter(({ id }) => installed(id));
+  const familiarOnly = connected ? pinned : [];
 
   const catalog: Catalog = {
     models: [
@@ -47,6 +54,9 @@ export function routingView(
       ...Object.fromEntries(familiarOnly.map(({ id, latest }) => [id, latest])),
     },
     familiarOnly: familiarOnly.map(({ id }) => id),
+    unavailable: Object.fromEntries(
+      connected ? [] : pinned.map(({ id, unconnected }) => [id, unconnected]),
+    ),
   };
 
   return {

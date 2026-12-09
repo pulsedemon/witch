@@ -53,6 +53,7 @@ async function start(
     session.coordinator,
     { read: async () => current },
     (deadline) => session.coordination.routingDemand(deadline),
+    async () => true,
   );
 
   const route = async (action: Record<string, unknown> = {}) =>
@@ -624,6 +625,7 @@ test('a policy that cannot be read refuses the route in the transcript as well a
       },
     },
     (deadline) => f.coordination.routingDemand(deadline),
+    async () => true,
   );
 
   const reply = await f.route();

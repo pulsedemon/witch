@@ -1,0 +1,74 @@
+import { execFile } from 'node:child_process';
+import { rm } from 'node:fs/promises';
+import { promisify } from 'node:util';
+import { z } from 'zod';
+import { nativeExecutable } from '../executable.js';
+import { nativeLaunch } from '../native-launch.js';
+import { opencodeProvider } from './models.js';
+import { emptyConfigHome, launchEnvironment } from './server.js';
+
+const run = promisify(execFile);
+
+const integrationsSchema = z.array(
+  z.object({ id: z.string(), connections: z.array(z.unknown()) }),
+);
+
+/** `opencode auth list --format json`'s output, which names each integration and how it connects but never its secret. */
+export type ListIntegrations = (signal: AbortSignal) => Promise<string>;
+
+/** runs the pinned opencode in the environment its familiar servers get, so it sees exactly the credentials they will. */
+const listIntegrations: ListIntegrations = async (signal) => {
+  const executable = nativeExecutable('opencode');
+
+  if (!executable) throw new Error('Native executable not found: opencode');
+
+  const configHome = await emptyConfigHome();
+
+  try {
+    const child = nativeLaunch(executable, (command) => {
+      const started = run(
+        command,
+        ['auth', 'list', '--format', 'json', '--standalone'],
+        { env: launchEnvironment(configHome), signal },
+      );
+
+      return Object.assign(started.child, { output: started });
+    });
+
+    return (await child.output).stdout;
+  } finally {
+    await rm(configHome, { recursive: true, force: true });
+  }
+};
+
+let connected = false;
+
+/** whether this process has seen opencode's provider connected; synchronous readers take this. */
+export function opencodeConnected(): boolean {
+  return connected;
+}
+
+/**
+ * whether opencode's provider has a stored connection. a positive answer holds for the process; a negative or failed
+ * read is asked again next time.
+ */
+export async function checkOpencodeConnection(
+  signal: AbortSignal,
+  list: ListIntegrations = listIntegrations,
+): Promise<boolean> {
+  if (connected) return true;
+
+  try {
+    const integrations = integrationsSchema.parse(
+      JSON.parse(await list(signal)),
+    );
+
+    connected = integrations.some(
+      ({ id, connections }) => id === opencodeProvider && connections.length,
+    );
+  } catch {
+    return false;
+  }
+
+  return connected;
+}

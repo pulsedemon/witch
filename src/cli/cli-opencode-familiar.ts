@@ -4,7 +4,7 @@ import type { FamiliarProgress } from '../agents/familiar-report.js';
 import { withEffort } from '../agents/familiar-requests.js';
 import { nativeExecutable } from '../agents/executable.js';
 import type { OpencodeEvent } from '../agents/opencode/client.js';
-import { opencodeModels } from '../agents/opencode/models.js';
+import { opencodeModels, opencodeProvider } from '../agents/opencode/models.js';
 import { startServer } from '../agents/opencode/server.js';
 import type { OpencodeServer } from '../agents/opencode/server.js';
 import { withTail } from '../agents/stderr.js';
@@ -61,7 +61,7 @@ export function opencodeArguments(args: readonly string[]): {
 
   if (!listed)
     throw new Error(
-      `opencode runs only ${opencodeModels.map(({ id }) => id).join(' and ')}, the models known to keep no data; ${model} is not one.`,
+      `opencode runs only ${opencodeModels.map(({ id }) => id).join(' and ')}, the models it can run with zero retention; ${model} is not one.`,
     );
 
   if (effort && !listed.efforts.includes(effort))
@@ -223,20 +223,24 @@ export async function runOpencodeFamiliar(
       }
 
       switch (event.type) {
-        case 'session.model.selected':
-          if (event.data.model.id !== model)
+        case 'session.model.selected': {
+          const { id, providerID } = event.data.model;
+
+          // another provider's copy of the model would run without OpenRouter's zero-retention request
+          if (id !== model || providerID !== opencodeProvider)
             fail(
               new Error(
-                `opencode selected ${event.data.model.id} in place of ${model}.`,
+                `opencode selected ${providerID}/${id} in place of ${opencodeProvider}/${model}.`,
               ),
             );
 
           progress = withEffort(
-            { ...progress, model: event.data.model.id },
+            { ...progress, model: id },
             event.data.model.variant,
           );
 
           break;
+        }
 
         case 'session.tool.input.started':
           names.set(event.data.id, event.data.name);

@@ -9,6 +9,7 @@ import { DelegationStore } from '../../src/persistence/delegation.js';
 import { App } from '../../src/ui/App.js';
 import {
   changeDelegation,
+  delegation,
   delegationPage,
 } from '../../src/ui/commands/delegation.js';
 import { scratch } from '../fixtures/scratch.js';
@@ -138,7 +139,7 @@ test('a stored policy keeps the default review effort of each runtime it does no
   });
 });
 
-test('a stored policy from before opencode routes opencode work on the deepseek family', async () => {
+test('a stored policy from before opencode routes opencode work on the glm family', async () => {
   const directory = `${await scratch('witch-delegation-')}/delegation`;
   const store = await DelegationStore.open(directory);
 
@@ -153,7 +154,7 @@ test('a stored policy from before opencode routes opencode work on the deepseek 
   assert.deepEqual((await store.read()).families, {
     claude: 'sonnet',
     codex: 'sol',
-    opencode: 'deepseek',
+    opencode: 'glm',
   });
 });
 
@@ -164,6 +165,7 @@ test('/delegation refuses an implementation rule naming opencode and accepts it 
       models: catalog.models,
       latest: catalog.latest,
     },
+    true,
     () => true,
   );
 
@@ -179,12 +181,12 @@ test('/delegation refuses an implementation rule naming opencode and accepts it 
 
   assert.deepEqual(
     changeDelegation(
-      'review opencode:hy',
+      'review opencode:deepseek',
       defaultPolicy,
       view.catalog,
       view.installed,
     ),
-    { ...defaultPolicy, work: { review: 'opencode:hy' } },
+    { ...defaultPolicy, work: { review: 'opencode:deepseek' } },
   );
 });
 
@@ -213,6 +215,28 @@ test('automatic placement accepts single work and review keeps its coverage rule
     ) as string,
     /Use both for automatic review coverage/,
   );
+});
+
+test('/delegation names the missing OpenRouter connection when it refuses opencode and on its page', async () => {
+  const notices: string[] = [];
+  const policy = { read: async () => defaultPolicy, write: async () => {} };
+
+  const coordinator = {
+    snapshot: fake({ agents: [], models: [], latest: {} }).app.snapshot,
+    notice: (text: string) => void notices.push(text),
+  };
+
+  const connect =
+    'OpenRouter is not connected; run `pnpm exec opencode auth login`';
+
+  assert.equal(
+    await delegation('review opencode', policy, coordinator, async () => false),
+    undefined,
+  );
+
+  assert.deepEqual(notices, [`${connect}.`]);
+  const page = await delegation('', policy, coordinator, async () => false);
+  assert.ok(page?.split('\n').includes(`opencode  ${connect}`), page);
 });
 
 test('the policy page names a weekly window that blocks only some models', () => {
@@ -282,7 +306,12 @@ test('/delegation shows the policy and saves a change before showing it again', 
   );
 
   const ui = show(
-    createElement(App, { coordinator: app, policy, onExit: () => {} }),
+    createElement(App, {
+      coordinator: app,
+      policy,
+      checkConnection: async () => true,
+      onExit: () => {},
+    }),
   );
 
   try {
@@ -297,6 +326,7 @@ test('/delegation shows the policy and saves a change before showing it again', 
     assert.match(ui.text(), /review +other/);
     assert.match(ui.text(), /claude {2}opus → Opus 5\.5/);
     assert.match(ui.text(), /codex {2}sol → gpt-6\.1-sol/);
+    assert.match(ui.text(), /opencode {2}glm → GLM 5\.3 Flash/);
   } finally {
     ui.unmount();
   }
@@ -318,7 +348,12 @@ test('a refused /delegation change cancels the commands after it', async () => {
   );
 
   const ui = show(
-    createElement(App, { coordinator: app, policy, onExit: () => {} }),
+    createElement(App, {
+      coordinator: app,
+      policy,
+      checkConnection: async () => true,
+      onExit: () => {},
+    }),
   );
 
   try {

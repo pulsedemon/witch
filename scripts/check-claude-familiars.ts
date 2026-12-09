@@ -21,6 +21,7 @@ import { SessionCoordination } from '../src/core/coordination/coordination.js';
 import { Coordinator } from '../src/core/coordinator.js';
 import { JobWatch } from '../src/core/jobs/jobs.js';
 import { router } from '../src/core/runtime/router.js';
+import { checkOpencodeConnection } from '../src/agents/opencode/connection.js';
 import type { ProcessIdentity } from '../src/core/state.js';
 import { Memory } from '../src/memory/memory.js';
 import { callControl } from '../src/persistence/control.js';
@@ -224,6 +225,7 @@ coordination.router = router(
   coordinator,
   await DelegationStore.open(join(root, 'state/delegation')),
   (deadline) => coordination.routingDemand(deadline),
+  checkOpencodeConnection,
 );
 
 const application = render(

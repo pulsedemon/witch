@@ -141,7 +141,7 @@ const server = createServer((request, response) => {
       emit('session.model.selected', {
         model:
           mode === 'other-model'
-            ? { id: 'subq-savant-1.4-free', providerID: 'opencode' }
+            ? { id: body.model.id, providerID: 'opencode' }
             : body.model,
       });
 

@@ -11,14 +11,15 @@ import { modelName } from './models.js';
 import { route } from './routing.js';
 import type { Demand } from './demand.js';
 
-/** bounded reads keep a route responsive when a usage probe or session inspection stalls. */
-const refreshWait = 3000;
+/** bounded reads keep a route responsive when a usage probe, session inspection or connection check stalls. */
+export const refreshWait = 3000;
 
 /** cancellation suppresses late notices that would land in another conversation. */
 export function router(
   coordinator: Pick<Coordinator, 'snapshot' | 'accountUsage' | 'notice'>,
   policy: Pick<DelegationStore, 'read'>,
   readDemand: (deadline: number) => Promise<Demand>,
+  checkConnection: (signal: AbortSignal) => Promise<boolean>,
 ) {
   return async (
     action: RouteAction,
@@ -59,6 +60,7 @@ export function router(
       .map(({ id }) => id);
 
     let demand: Demand | undefined;
+    let connected = false;
     let readingDemand = true;
     let timedOut = false;
 
@@ -77,6 +79,9 @@ export function router(
     await Promise.race([
       Promise.all([
         ...installed.map((id) => coordinator.accountUsage.refresh(id, cwd)),
+        checkConnection(AbortSignal.timeout(refreshWait)).then((value) => {
+          connected = value;
+        }),
         readDemand(Date.now() + refreshWait)
           .then(
             (value) => {
@@ -104,7 +109,7 @@ export function router(
 
     if (readingDemand) timeOut();
 
-    const view = routingView(coordinator.snapshot);
+    const view = routingView(coordinator.snapshot, connected);
 
     const decision = route({
       ...action,

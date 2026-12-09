@@ -49,7 +49,7 @@ export const finding = {
 export const model = {
   claude: 'claude-response',
   codex: 'model-a',
-  opencode: 'deepseek-v4.1-flash-free',
+  opencode: 'z-ai/glm-5.3-flash',
 };
 
 /** the wrapper's last JSON line on stdout keeps the reviewer's scripted reply. */

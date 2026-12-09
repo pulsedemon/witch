@@ -49,6 +49,7 @@ async function setup(
     session.coordinator,
     { read: async () => policy },
     (deadline) => session.coordination.routingDemand(deadline),
+    async () => true,
   );
 
   const report = (a = 93, b = 70, aHours = 67, bHours = 141) => {
@@ -378,6 +379,7 @@ test('failed and slow workload reads retain diagnostics and protection through t
     async () => {
       throw new Error('workload read failed');
     },
+    async () => true,
   );
 
   assert.deepEqual(
@@ -397,6 +399,7 @@ test('failed and slow workload reads retain diagnostics and protection through t
     f.session.coordinator,
     { read: async () => f.policy },
     () => demand.promise,
+    async () => true,
   );
 
   const started = performance.now();
@@ -453,6 +456,7 @@ test('a workload probe killed at its deadline reports the routing timeout', asyn
       (read = routing.run(true, () =>
         f.session.coordination.routingDemand(deadline),
       )),
+    async () => true,
   );
 
   // every fixture session shares this process's pid, so discovery skips ps and its lock probe stands in.
@@ -482,6 +486,7 @@ test('a workload read that expires reports the routing timeout once, before or a
     async () => {
       throw new DeadlineExpired();
     },
+    async () => true,
   );
 
   await f.route();
@@ -492,6 +497,7 @@ test('a workload read that expires reports the routing timeout once, before or a
     f.session.coordinator,
     { read: async () => f.policy },
     () => demand.promise,
+    async () => true,
   );
 
   await f.route();
@@ -508,6 +514,7 @@ test('a workload failure after timeout stays out of another conversation', async
     f.session.coordinator,
     { read: async () => f.policy },
     () => demand.promise,
+    async () => true,
   );
 
   await f.route();

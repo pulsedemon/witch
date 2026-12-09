@@ -111,7 +111,11 @@ for (const runtime of ['claude', 'codex', 'opencode'] as const) {
         .map((line) => JSON.parse(line));
 
       assert.deepEqual(served[1].body, {
-        model: { id: model[runtime], providerID: 'opencode', variant: 'high' },
+        model: {
+          id: model[runtime],
+          providerID: 'openrouter',
+          variant: 'high',
+        },
       });
 
       const { env } = JSON.parse(

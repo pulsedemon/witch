@@ -1,7 +1,10 @@
+import { checkOpencodeConnection } from '../../agents/opencode/connection.js';
 import type { AccountReading } from '../../agents/types.js';
+import { refreshWait } from '../../core/runtime/router.js';
 import {
   defaultPolicy,
   family,
+  missing,
   readOnlyRefusal,
   resolve,
   ruleFor,
@@ -39,7 +42,7 @@ export function changeDelegation(
   }
 
   if (first === 'family' && second && third) {
-    if (!installed.includes(second)) return `${second} is not installed.`;
+    if (!installed.includes(second)) return `${missing(second, catalog)}.`;
 
     const resolved = family(second, third, catalog);
 
@@ -49,7 +52,7 @@ export function changeDelegation(
   }
 
   if (first === 'effort' && second && third) {
-    if (!installed.includes(second)) return `${second} is not installed.`;
+    if (!installed.includes(second)) return `${missing(second, catalog)}.`;
 
     return catalog.models.some(
       ({ agent, efforts }) => agent === second && efforts.includes(third),
@@ -78,7 +81,7 @@ export function changeDelegation(
 
     if (!runtime || model === '') return `Use ${delegationUsage}.`;
 
-    if (!installed.includes(runtime)) return `${runtime} is not installed.`;
+    if (!installed.includes(runtime)) return `${missing(runtime, catalog)}.`;
 
     if (
       kind.data === 'implementation' &&
@@ -129,6 +132,9 @@ export function delegationPage(
     '',
     'Families, each at its newest model',
     ...families,
+    ...Object.entries(catalog.unavailable ?? {}).map(
+      ([runtime, reason]) => `${runtime}  ${reason}`,
+    ),
     '',
     policy.shiftAt === null
       ? 'Automatic movement is off; auto keeps work on the runtime asking.'
@@ -151,9 +157,17 @@ export async function delegation(
   argument: string,
   policy: Pick<DelegationStore, 'read' | 'write'> | undefined,
   coordinator: Pick<Coordinator, 'snapshot' | 'notice'>,
+  checkConnection: (
+    signal: AbortSignal,
+  ) => Promise<boolean> = checkOpencodeConnection,
 ): Promise<string | undefined> {
   const { snapshot } = coordinator;
-  const { installed, catalog } = routingView(snapshot);
+
+  const { installed, catalog } = routingView(
+    snapshot,
+    await checkConnection(AbortSignal.timeout(refreshWait)),
+  );
+
   let current = (await policy?.read()) ?? defaultPolicy;
 
   if (argument) {

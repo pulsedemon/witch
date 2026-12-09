@@ -23,6 +23,7 @@ const { catalog, installed } = routingView(
     ],
     latest: { claude: { opus: 'claude-opus-5-5', haiku: 'claude-haiku-5-5' } },
   },
+  true,
   () => true,
 );
 
@@ -59,18 +60,49 @@ function ask(fields: {
 test('a familiar-only runtime is installed only when its pinned binary resolves', () => {
   const view = routingView(
     { agents: [], models: [], latest: {} },
+    true,
     (runtime) => runtime !== 'opencode',
   );
 
   assert.deepEqual(view.installed, []);
   assert.deepEqual(view.catalog.familiarOnly, []);
+  assert.deepEqual(view.catalog.unavailable, {});
   assert.deepEqual(installed, ['claude', 'codex', 'opencode']);
+});
+
+test('opencode is left out until OpenRouter is connected, and a route to it says how to connect', () => {
+  const view = routingView(
+    { agents: [], models: [], latest: {} },
+    false,
+    () => true,
+  );
+
+  const connect =
+    'OpenRouter is not connected; run `pnpm exec opencode auth login`';
+
+  assert.deepEqual(view.installed, []);
+  assert.deepEqual(view.catalog.familiarOnly, []);
+  assert.deepEqual(view.catalog.unavailable, { opencode: connect });
+
+  assert.deepEqual(
+    route({
+      work: 'review',
+      caller: 'claude',
+      named: { runtime: 'opencode', model: 'glm' },
+      policy: defaultPolicy,
+      installed: view.installed,
+      catalog: view.catalog,
+      accounts: {},
+      now,
+    }),
+    { refused: connect },
+  );
 });
 
 test('opencode runs a named allowlisted model or family and refuses every other model', () => {
   for (const [model, expected] of [
-    ['hy4-flash-free', 'hy4-flash-free'],
-    ['deepseek', 'deepseek-v4.1-flash-free'],
+    ['deepseek/deepseek-v4.1-flash', 'deepseek/deepseek-v4.1-flash'],
+    ['glm', 'z-ai/glm-5.3-flash'],
   ] as const) {
     assert.deepEqual(
       ask({
@@ -84,11 +116,11 @@ test('opencode runs a named allowlisted model or family and refuses every other 
   assert.deepEqual(
     ask({
       work: 'investigation',
-      named: { runtime: 'opencode', model: 'subq-savant-1.4-free' },
+      named: { runtime: 'opencode', model: 'qwen/qwen3.8-flash' },
     }),
     {
       refused:
-        'opencode runs only deepseek-v4.1-flash-free and hy4-flash-free, the models known to keep no data',
+        'opencode runs only z-ai/glm-5.3-flash and deepseek/deepseek-v4.1-flash, the models it can run with zero retention',
     },
   );
 });
@@ -113,9 +145,9 @@ test('opencode never takes implementation, named or by rule', () => {
 test('the cheap tier sends read-only automatic work to opencode and keeps implementation on a conversational runtime', () => {
   assert.deepEqual(ask({ work: 'investigation', tier: 'cheap' }), {
     runtime: 'opencode',
-    model: 'deepseek-v4.1-flash-free',
+    model: 'z-ai/glm-5.3-flash',
     reason:
-      'investigation at the cheap tier goes to opencode; opencode reports no usage limits',
+      'investigation at the cheap tier goes to opencode; opencode runs cheap models on OpenRouter credits',
   });
 
   const implementation = ask({ tier: 'cheap' });
@@ -168,10 +200,10 @@ test("a review on opencode takes its default effort and refuses one the routed m
       routes: [
         {
           runtime: 'opencode',
-          model: 'deepseek-v4.1-flash-free',
+          model: 'z-ai/glm-5.3-flash',
           effort: 'high',
           reason:
-            'the policy sends review of claude work to opencode; opencode reports no usage limits',
+            'the policy sends review of claude work to opencode; opencode runs cheap models on OpenRouter credits',
         },
       ],
     },
@@ -184,8 +216,8 @@ test("a review on opencode takes its default effort and refuses one the routed m
       of,
       policy: {
         ...defaultPolicy,
-        work: { review: 'opencode:hy' },
-        efforts: { ...defaultPolicy.efforts, opencode: 'low' },
+        work: { review: 'opencode' },
+        efforts: { ...defaultPolicy.efforts, opencode: 'none' },
       },
       installed,
       catalog,
@@ -194,7 +226,7 @@ test("a review on opencode takes its default effort and refuses one the routed m
     }),
     {
       refused:
-        'Hy4 Flash Free lists no low effort or a lower one; change it with /delegation effort opencode <effort>',
+        'GLM 5.3 Flash lists no none effort or a lower one; change it with /delegation effort opencode <effort>',
     },
   );
 });
@@ -225,7 +257,7 @@ function placed(result: ReturnType<typeof ask>) {
 
 const shifted = {
   runtime: 'opencode',
-  model: 'deepseek-v4.1-flash-free',
+  model: 'z-ai/glm-5.3-flash',
   from: 'claude',
 };
 
@@ -237,7 +269,7 @@ test('read-only work moves onto opencode when its runtime needs to shift and no 
 
     assert.match(
       result.reason,
-      /claude needs a capacity reserve for its active coordinator; .*no runtime has unreserved included usage, and opencode reports no usage limits$/,
+      /claude needs a capacity reserve for its active coordinator; .*no runtime has unreserved included usage, and opencode runs cheap models on OpenRouter credits$/,
     );
   }
 

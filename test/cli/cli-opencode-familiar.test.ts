@@ -17,7 +17,7 @@ import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
 import { eventually, exists } from '../fixtures/within.js';
 
-const model = 'deepseek-v4.1-flash-free';
+const model = 'z-ai/glm-5.3-flash';
 
 /** a wrapper launched beside a host that registers it, with the stand-in server and a working directory apart from Witch's control directory. */
 async function fixture(
@@ -190,7 +190,7 @@ test('an opencode familiar runs its prompt on a read-only agent at the routed mo
     { path: '/api/session', body: { agent: 'witch' } },
     {
       path: '/api/session/ses_fixture/model',
-      body: { model: { id: model, providerID: 'opencode', variant: 'high' } },
+      body: { model: { id: model, providerID: 'openrouter', variant: 'high' } },
     },
     {
       path: '/api/session/ses_fixture/prompt',
@@ -216,16 +216,20 @@ test('an opencode familiar runs its prompt on a read-only agent at the routed mo
   );
 
   assert.equal(env.WITCH_OPENCODE_EXECUTABLE, undefined);
+  const config = JSON.parse(env.OPENCODE_CONFIG_CONTENT!);
+  assert.equal(config.model, `openrouter/${model}`);
+  assert.deepEqual(config.agents.title, { model: `openrouter/${model}` });
 
-  assert.deepEqual(
-    JSON.parse(env.OPENCODE_CONFIG_CONTENT!).agents.witch.permissions,
-    [
-      { action: '*', resource: '*', effect: 'deny' },
-      { action: 'read', resource: '*', effect: 'allow' },
-      { action: 'grep', resource: '*', effect: 'allow' },
-      { action: 'glob', resource: '*', effect: 'allow' },
-    ],
-  );
+  assert.deepEqual(config.providers, {
+    openrouter: { body: { provider: { zdr: true, data_collection: 'deny' } } },
+  });
+
+  assert.deepEqual(config.agents.witch.permissions, [
+    { action: '*', resource: '*', effect: 'deny' },
+    { action: 'read', resource: '*', effect: 'allow' },
+    { action: 'grep', resource: '*', effect: 'allow' },
+    { action: 'glob', resource: '*', effect: 'allow' },
+  ]);
 
   assert.ok(await exists(join(f.work, 'opencode-stopped')));
   assert.equal(await exists(env.XDG_CONFIG_HOME!), false);
@@ -317,13 +321,15 @@ test("a familiar whose working directory holds Witch's control directory is refu
   assert.equal(await exists(join(f.work, 'opencode-launch.json')), false);
 });
 
-test('opencode selecting a model other than the one set fails the familiar', async () => {
+test('opencode selecting the model on a provider other than OpenRouter fails the familiar', async () => {
   const f = await fixture({ mode: 'other-model' });
   assert.equal(await f.exit(), 1);
 
-  assert.match(
+  assert.ok(
+    f
+      .output()
+      .includes(`selected opencode/${model} in place of openrouter/${model}`),
     f.output(),
-    new RegExp(`selected subq-savant-1.4-free in place of ${model}`),
   );
 });
 
@@ -360,8 +366,8 @@ test('opencode familiar mode takes only an allowlisted model and one of its vari
 
   for (const [native, refusal] of [
     [
-      ['--model', 'subq-savant-1.4-free'],
-      /runs only deepseek-v4.1-flash-free and hy4-flash-free/,
+      ['--model', 'qwen/qwen3.8-flash'],
+      /runs only z-ai\/glm-5\.3-flash and deepseek\/deepseek-v4\.1-flash/,
     ],
     [['--effort', 'high'], /requires --model/],
     [['--model', model, '--effort', 'medium'], /lists no medium effort/],

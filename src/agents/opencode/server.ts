@@ -9,6 +9,7 @@ import { stopDeadline, terminateChild } from '../shutdown.js';
 import { readLines, watchChild, withTail } from '../stderr.js';
 import type { ChildExit } from '../stderr.js';
 import { OpencodeClient } from './client.js';
+import { opencodeProvider } from './models.js';
 
 /** the agent Witch defines for familiars; opencode's built-in agents allow its shell. */
 const agent = 'witch';
@@ -20,13 +21,19 @@ const inherited = ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE'];
  * the working directory and its repository; grep and glob check only their pattern inside them.
  */
 export function familiarConfig(model: string) {
-  const reference = `opencode/${model}`;
+  const reference = `${opencodeProvider}/${model}`;
 
   return {
     model: reference,
     default_agent: agent,
     update: 'disable',
     share: 'disabled',
+    providers: {
+      // every request, titles included, goes only to endpoints that keep no data and don't collect it for training
+      [opencodeProvider]: {
+        body: { provider: { zdr: true, data_collection: 'deny' } },
+      },
+    },
     agents: {
       [agent]: {
         mode: 'primary',
@@ -40,8 +47,29 @@ export function familiarConfig(model: string) {
           })),
         ],
       },
+      // without a model, opencode titles the session with the provider's small model, which the allowlist doesn't name
+      title: { model: reference },
     },
   };
+}
+
+/** the environment every opencode Witch runs gets: the allowlisted launch variables, an empty config home and no project config. */
+export function launchEnvironment(configHome: string): NodeJS.ProcessEnv {
+  return {
+    ...Object.fromEntries(
+      inherited.flatMap((name) =>
+        process.env[name] === undefined ? [] : [[name, process.env[name]]],
+      ),
+    ),
+    XDG_CONFIG_HOME: configHome,
+    OPENCODE_DISABLE_PROJECT_CONFIG: '1',
+    OPENCODE_DISABLE_AUTOUPDATE: '1',
+  };
+}
+
+/** a fresh empty config home, which keeps the user's global opencode config out. */
+export function emptyConfigHome(): Promise<string> {
+  return mkdtemp(join(tmpdir(), 'witch-opencode-'));
 }
 
 export interface OpencodeServer {
@@ -64,8 +92,7 @@ export async function startServer({
   model: string;
   signal: AbortSignal;
 }): Promise<OpencodeServer> {
-  // an empty config home keeps the user's global opencode config out
-  const configHome = await mkdtemp(join(tmpdir(), 'witch-opencode-'));
+  const configHome = await emptyConfigHome();
   const password = randomBytes(24).toString('base64url');
   let child: ChildProcess;
 
@@ -74,18 +101,9 @@ export async function startServer({
       spawn(command, ['serve', '--hostname', '127.0.0.1', '--port', '0'], {
         cwd,
         env: {
-          ...Object.fromEntries(
-            inherited.flatMap((name) =>
-              process.env[name] === undefined
-                ? []
-                : [[name, process.env[name]]],
-            ),
-          ),
-          XDG_CONFIG_HOME: configHome,
+          ...launchEnvironment(configHome),
           OPENCODE_PASSWORD: password,
           OPENCODE_CONFIG_CONTENT: JSON.stringify(familiarConfig(model)),
-          OPENCODE_DISABLE_PROJECT_CONFIG: '1',
-          OPENCODE_DISABLE_AUTOUPDATE: '1',
         },
         stdio: ['ignore', 'pipe', 'pipe'],
         detached: false,

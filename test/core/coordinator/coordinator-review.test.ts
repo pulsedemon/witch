@@ -1130,7 +1130,7 @@ async function cancelHeldRoute(
   readDemand: (deadline: number) => Promise<Demand> = (deadline) =>
     h.coordination.routingDemand(deadline),
 ) {
-  const route = router(h.coordinator, { read }, readDemand);
+  const route = router(h.coordinator, { read }, readDemand, async () => true);
   let routed: ReturnType<typeof route> | undefined;
   h.coordination.router = (action, signal) => (routed = route(action, signal));
   const reviewing = h.coordinator.review('plan.md');

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { opencodeProvider } from './models.js';
 
 function sessionEvent<T extends string, S extends z.ZodRawShape>(
   type: T,
@@ -14,7 +15,11 @@ function sessionEvent<T extends string, S extends z.ZodRawShape>(
 const eventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('server.connected') }),
   sessionEvent('session.model.selected', {
-    model: z.object({ id: z.string(), variant: z.string().optional() }),
+    model: z.object({
+      id: z.string(),
+      providerID: z.string(),
+      variant: z.string().optional(),
+    }),
   }),
   sessionEvent('session.tool.input.started', {
     id: z.string(),
@@ -65,7 +70,7 @@ export class OpencodeClient {
     ).data.id;
   }
 
-  /** a session without a model runs opencode's default, which retains requests. */
+  /** a session without a model runs opencode's default model, which the allowlist doesn't name. */
   async setModel(
     session: string,
     model: string,
@@ -77,7 +82,7 @@ export class OpencodeClient {
       {
         model: {
           id: model,
-          providerID: 'opencode',
+          providerID: opencodeProvider,
           ...(variant && { variant }),
         },
       },

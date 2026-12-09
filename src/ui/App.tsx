@@ -96,6 +96,7 @@ export function App({
   jobs,
   store,
   policy,
+  checkConnection,
   copy,
 }: {
   coordinator: Coordinator;
@@ -111,6 +112,8 @@ export function App({
   store?: Pick<StateStore, 'prompts' | 'addPrompt'>;
   /** where /delegation reads and saves the routing policy; without it, /delegation shows the default and refuses a change. */
   policy?: Parameters<typeof delegation>[1];
+  /** whether opencode's provider is connected, which /delegation asks the pinned opencode without it. */
+  checkConnection?: Parameters<typeof delegation>[3];
   onExit(): void;
 
   /** replaces Witch with a fresh one on this conversation; /restart does nothing without it. */
@@ -205,6 +208,7 @@ export function App({
     coordinator,
     jobs,
     policy,
+    checkConnection,
     onExit,
     onRestart,
     toEnd: () => setTop(null),

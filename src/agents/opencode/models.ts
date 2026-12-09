@@ -1,20 +1,29 @@
 import type { Model } from '../types.js';
 
 /**
- * Zen's free models that Zen documents as zero retention with no training use; familiar prompts carry the user's memory,
- * so opencode runs no other model. efforts are each model's variants.
+ * OpenRouter models with zero-retention endpoints that answer tool calls, billed to the user's OpenRouter credits;
+ * familiar prompts carry the user's memory, so opencode runs no other model, and every request asks for zero retention
+ * (`server.ts`). OpenRouter lists each model's ZDR endpoints at https://openrouter.ai/api/v1/endpoints/zdr. efforts are
+ * each model's variants in opencode's catalog, and each lists one at or below the default review effort.
  */
 export const opencodeModels: readonly Model[] = [
   {
-    id: 'deepseek-v4.1-flash-free',
-    label: 'DeepSeek V4.1 Flash Free',
+    id: 'z-ai/glm-5.3-flash',
+    label: 'GLM 5.3 Flash',
     efforts: ['low', 'high', 'max'],
   },
-  { id: 'hy4-flash-free', label: 'Hy4 Flash Free', efforts: ['none', 'high'] },
+  {
+    id: 'deepseek/deepseek-v4.1-flash',
+    label: 'DeepSeek V4.1 Flash',
+    efforts: ['none', 'low', 'high', 'max'],
+  },
 ];
 
 /** family names without a digit, since routing reads a name with a version as one model. */
 export const opencodeFamilies: Readonly<Record<string, string>> = {
-  deepseek: 'deepseek-v4.1-flash-free',
-  hy: 'hy4-flash-free',
+  glm: 'z-ai/glm-5.3-flash',
+  deepseek: 'deepseek/deepseek-v4.1-flash',
 };
+
+/** the opencode provider that serves every allowlisted model. */
+export const opencodeProvider = 'openrouter';
