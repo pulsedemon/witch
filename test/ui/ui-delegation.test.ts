@@ -98,6 +98,27 @@ test('the policy page shows the rule each kind of work follows when it has none'
   assert.match(page, /^codex {2}high$/m);
 });
 
+test('the policy page names a familiar-only runtime as a shift destination only when one is installed', () => {
+  const destination =
+    /Work other than implementation moves to opencode before credits or protected allowance when no runtime has unprotected allowance\./;
+
+  assert.doesNotMatch(
+    delegationPage(defaultPolicy, catalog, {}, installed, 0),
+    destination,
+  );
+
+  assert.match(
+    delegationPage(
+      defaultPolicy,
+      { ...catalog, familiarOnly: ['opencode'] },
+      {},
+      [...installed, 'opencode'],
+      0,
+    ),
+    destination,
+  );
+});
+
 test('a stored policy keeps the default review effort of each runtime it does not set', async () => {
   const directory = `${await scratch('witch-delegation-')}/delegation`;
   const store = await DelegationStore.open(directory);
