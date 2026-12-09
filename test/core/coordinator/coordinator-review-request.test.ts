@@ -553,6 +553,34 @@ test('the outcome line counts rounds, blockers and non-blocking findings sent fo
   );
 });
 
+test('findings a correction turn received count as sent when that turn fails', async (t) => {
+  const h = await harness(t);
+
+  h.state.outcome = (round, { runtime }) =>
+    round === 1 && runtime === 'claude'
+      ? {
+          findings: [
+            { line: 5, blocking: true },
+            { line: 25, blocking: false },
+          ],
+        }
+      : {};
+
+  h.corrections.push(() => {
+    h.claude.failNext = true;
+
+    return Promise.resolve();
+  });
+
+  await h.coordinator.review('plan.md');
+  await h.coordinator.send('after');
+
+  assert.match(
+    h.claude.inputs.at(-1)!.context!,
+    /Witch ran \/review plan\.md: round 1 did not complete · 1 rounds · 1 blockers sent for correction · 0 declined · 1 non-blocking findings sent · /,
+  );
+});
+
 test('a peer pause that stops a native run outside a turn drops the /review it requested and refuses another', async (t) => {
   pauseDiscovery(vi.spyOn);
 

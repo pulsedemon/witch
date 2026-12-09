@@ -379,9 +379,14 @@ export class TurnRunner {
   async reviewCorrection(
     prompt: string,
     halted: () => boolean,
+    delivered?: () => void,
   ): Promise<string | undefined> {
     const conversation = this.host.conversation();
-    const done = await this.run(prompt, 'turn', { silent: 'correction' });
+
+    const done = await this.run(prompt, 'turn', {
+      silent: 'correction',
+      delivered,
+    });
 
     if (
       done?.status !== 'completed' ||

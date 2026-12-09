@@ -76,8 +76,8 @@ interface ReviewHost {
     review: RetainedReview,
   ): Promise<void>;
 
-  /** runs a silent correction turn and returns its reply; undefined when it or its memory publication didn't settle. */
-  turn(prompt: string): Promise<string | undefined>;
+  /** runs a silent correction turn and returns its reply; undefined when it or its memory publication didn't settle. `delivered` runs once the agent has the prompt. */
+  turn(prompt: string, delivered?: () => void): Promise<string | undefined>;
 
   /** runs the rounds as one operation in the running phase. */
   operate(rounds: () => Promise<void>): Promise<void>;
@@ -909,18 +909,24 @@ async function runReview(
     });
 
     const findings: Finding[] = reviews.flatMap(({ findings }) => findings);
+    let received = false;
 
     const answer = findings.length
-      ? await host.turn(correctionPrompt({ findings }))
+      ? await host.turn(correctionPrompt({ findings }), () => (received = true))
       : '';
+
+    const sentBlockers = findings.filter(({ blocking }) => blocking);
+
+    // findings the agent received count as sent even when its turn then doesn't settle
+    if (received) {
+      blockers += sentBlockers.length;
+      nonBlocking += findings.length - sentBlockers.length;
+    }
 
     if (answer === undefined) return stopped(incomplete);
 
-    const sentBlockers = findings.filter(({ blocking }) => blocking);
     const declinedNow = parseDeclines(answer, sentBlockers);
     declined.push(...declinedNow);
-    blockers += sentBlockers.length;
-    nonBlocking += findings.filter(({ blocking }) => !blocking).length;
     // read before settling, so a correction that removed a target fails the review
     const corrected = await read();
 
