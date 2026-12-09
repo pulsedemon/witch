@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import type { PromiseWithChild } from 'node:child_process';
 import { rm } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { z } from 'zod';
@@ -25,17 +26,22 @@ const listIntegrations: ListIntegrations = async (signal) => {
   const configHome = await emptyConfigHome();
 
   try {
-    const child = nativeLaunch(executable, (command) => {
-      const started = run(
+    let output!: PromiseWithChild<{ stdout: string }>;
+
+    nativeLaunch(executable, (command) => {
+      output = run(
         command,
         ['auth', 'list', '--format', 'json', '--standalone'],
-        { env: launchEnvironment(configHome), signal },
+        {
+          env: launchEnvironment(configHome),
+          signal,
+        },
       );
 
-      return Object.assign(started.child, { output: started });
+      return output.child;
     });
 
-    return (await child.output).stdout;
+    return (await output).stdout;
   } finally {
     await rm(configHome, { recursive: true, force: true });
   }

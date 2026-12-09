@@ -458,12 +458,14 @@ function placement({
 
     if ('refused' in resolved) return resolved;
 
+    const out = spent(named.runtime);
+
     return {
       routes: [
         {
           runtime: named.runtime,
           model: resolved.model,
-          reason: `named explicitly${familiarOnly.includes(named.runtime) ? spent(named.runtime) && `; ${spent(named.runtime)}` : evidence(named.runtime, resolved.model)}`,
+          reason: `named explicitly${familiarOnly.includes(named.runtime) ? out && `; ${out}` : evidence(named.runtime, resolved.model)}`,
         },
       ],
     };
