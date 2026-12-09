@@ -38,8 +38,11 @@ async function pinnedRoot() {
     join(store, `@anthropic-ai/claude-agent-sdk-${platform}/claude`),
   );
 
+  await mkdir(join(store, '@opencode/cli'), { recursive: true });
+  await binary(join(store, `@opencode/cli-${platform}/bin/opencode`));
   await mkdir(join(root, 'node_modules/@openai'), { recursive: true });
   await mkdir(join(root, 'node_modules/@anthropic-ai'), { recursive: true });
+  await mkdir(join(root, 'node_modules/@opencode'), { recursive: true });
 
   await symlink(
     join(store, '@openai/codex'),
@@ -49,6 +52,11 @@ async function pinnedRoot() {
   await symlink(
     join(store, '@anthropic-ai/claude-agent-sdk'),
     join(root, 'node_modules/@anthropic-ai/claude-agent-sdk'),
+  );
+
+  await symlink(
+    join(store, '@opencode/cli'),
+    join(root, 'node_modules/@opencode/cli'),
   );
 
   return { root, store };
@@ -67,13 +75,22 @@ test('a pinned runtime resolves through its package link, keeping the `..` that 
     `${root}/node_modules/@anthropic-ai/claude-agent-sdk/../claude-agent-sdk-${platform}/claude`,
   );
 
+  assert.equal(
+    nativeExecutable('opencode', { environment: {}, root }),
+    `${root}/node_modules/@opencode/cli/../cli-${platform}/bin/opencode`,
+  );
+
   assert.equal(nativeExecutable('other', { environment: {}, root }), undefined);
 });
 
 test('a runtime whose platform package is missing is not installed', async () => {
   const root = await scratch('witch-pinned-');
 
-  for (const name of ['@openai/codex', '@anthropic-ai/claude-agent-sdk']) {
+  for (const name of [
+    '@openai/codex',
+    '@anthropic-ai/claude-agent-sdk',
+    '@opencode/cli',
+  ]) {
     await mkdir(join(root, 'store', name), { recursive: true });
     await mkdir(join(root, 'node_modules', name, '..'), { recursive: true });
     await symlink(join(root, 'store', name), join(root, 'node_modules', name));
@@ -83,6 +100,11 @@ test('a runtime whose platform package is missing is not installed', async () =>
 
   assert.equal(
     nativeExecutable('claude', { environment: {}, root }),
+    undefined,
+  );
+
+  assert.equal(
+    nativeExecutable('opencode', { environment: {}, root }),
     undefined,
   );
 });
