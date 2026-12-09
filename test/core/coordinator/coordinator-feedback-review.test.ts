@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict';
+import { promises as files } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { setImmediate } from 'node:timers/promises';
-import { test, vi } from 'vitest';
+import { onTestFinished, test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
 import { callControl } from '../../../src/persistence/control.js';
 import { record, reply, setup } from '../../fixtures/feedback-reviews.js';
 import { git } from '../../fixtures/coordination.js';
 import { when } from '../../fixtures/coordinator.js';
 import { until } from '../../fixtures/within.js';
+import type { TurnRunner } from '../../../src/core/turn-runner.js';
 
 const feedbackTurn = 'Witch started this turn to handle review feedback';
-const followUp = 'Continue the task that requested /review plan.md';
+const followUp = 'Continue the task that requested /review,';
 const uncertain = 'The previous review outcome is uncertain';
 
 interface Script {
@@ -518,7 +521,7 @@ test('a prompt queued while a compaction holds the continuation leaves the revie
   const sent = (start: string) => {
     const input = r.x.a.a.inputs.find(({ prompt }) => prompt.startsWith(start));
 
-    return `${input?.prompt}${input?.context}`;
+    return `${input?.prompt}${input?.context}${input?.familiarReports?.join('\n')}`;
   };
 
   assert.equal(r.x.a.a.compactions.length, 1);
@@ -604,4 +607,312 @@ test('losing the claim as the feedback turn hands its batch to the review drops 
   assert.ok(r.noticed('Witch did not run /review plan.md'));
   assert.deepEqual(r.reviewed, []);
   assert.equal(r.followUps(), 0);
+});
+
+/** holds the first ownership read after the scripted review until `answer` settles it. */
+function heldAfterReview(r: Awaited<ReturnType<typeof requesting>>) {
+  const reviews = r.x.a.coordination.reviews;
+  const owns = reviews.owns.bind(reviews);
+  const entered = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<void>();
+  let reviewed = false;
+  let held = false;
+
+  r.script.review = async () => {
+    reviewed = true;
+  };
+
+  vi.spyOn(reviews, 'owns').mockImplementation(async (...args) => {
+    if (reviewed && !held) {
+      held = true;
+      entered.resolve();
+      await answer.promise;
+    }
+
+    return owns(...args);
+  });
+
+  return { entered: entered.promise, answer: () => answer.resolve() };
+}
+
+test('a prompt queued during the read before a continuation runs first', async (t) => {
+  const r = await requesting(t);
+  r.x.a.a.refuseSteer = true;
+  const held = heldAfterReview(r);
+  await r.x.observe();
+  await held.entered;
+  await r.x.c.send('queued');
+  held.answer();
+  await r.settled('handled');
+
+  assert.deepEqual(
+    r.prompts.map((prompt) => prompt.slice(0, 20)),
+    [feedbackTurn, 'queued', followUp].map((prompt) => prompt.slice(0, 20)),
+  );
+});
+
+test('a pull request closed while the continuation is parked stops it without an interrupt', async (t) => {
+  const r = await requesting(t);
+  const held = heldAfterReview(r);
+  await r.x.observe();
+  await held.entered;
+  r.x.source.pullRequest.state = 'CLOSED';
+  await r.x.c.feedback.observe(structuredClone(r.x.source));
+  held.answer();
+
+  await until(
+    'settled batch',
+    async () =>
+      r.x.c.snapshot.phase === 'idle' &&
+      !r.x.c.snapshot.automatic &&
+      (await r.saved()).items.every(({ status }) => status !== 'attempted'),
+  );
+
+  assert.equal(r.followUps(), 0);
+  assert.ok(!r.noticed('the work was stopped'));
+
+  assert.ok(
+    r.noticed(
+      'Witch stopped /review plan.md before its continuation: its review handling was revoked',
+    ),
+  );
+});
+
+/** holds reads of review result files while holding, until released; `reached(n)` settles at the nth held read. */
+function holdResultReads() {
+  const read = files.readFile;
+  const released = Promise.withResolvers<void>();
+  const reads: PromiseWithResolvers<void>[] = [];
+  let holding = false;
+  let held = 0;
+
+  const at = (count: number) =>
+    (reads[count - 1] ??= Promise.withResolvers<void>());
+
+  const reading = vi
+    .spyOn(files, 'readFile')
+    .mockImplementation(async (...args) => {
+      if (holding && String(args[0]).endsWith('-result.json')) {
+        at(++held).resolve();
+        await released.promise;
+      }
+
+      return read(...args);
+    });
+
+  syncBuiltinESMExports();
+
+  onTestFinished(() => {
+    reading.mockRestore();
+    syncBuiltinESMExports();
+  });
+
+  return {
+    hold: () => (holding = true),
+    reached: (count: number) => at(count).promise,
+    held: () => held,
+    release: () => {
+      holding = false;
+      released.resolve();
+    },
+  };
+}
+
+test('a poll while the feedback turn hands its batch to the review leaves the batch to it', async (t) => {
+  const r = await requesting(t);
+  const results = holdResultReads();
+
+  const controller = r.x.c.feedback as unknown as {
+    awaitReview(batch: unknown): Promise<boolean>;
+  };
+
+  const awaitReview = controller.awaitReview.bind(controller);
+
+  // the handoff's own read of the result file, and a poll's recovery read of it, wait until the poll settles
+  vi.spyOn(controller, 'awaitReview').mockImplementation(async (batch) => {
+    results.hold();
+    const awaiting = awaitReview(batch);
+    const observing = r.x.observe();
+    await Promise.race([observing, results.reached(2)]);
+    results.release();
+    await observing;
+
+    return awaiting;
+  });
+
+  await r.x.observe();
+  await r.settled('handled');
+  assert.equal(results.held(), 1);
+  assert.ok(!r.noticed(uncertain));
+  assert.deepEqual(r.reviewed, ['plan.md']);
+  assert.equal(r.followUps(), 1);
+});
+
+test("a user's retry waits for a batch reconciling after its continuation", async (t) => {
+  const r = await requesting(t);
+  const results = holdResultReads();
+
+  r.script.continuation = async () => {
+    await reply(r.x.f, r.x.a, r.x.source);
+    results.hold();
+  };
+
+  await r.x.observe();
+  await results.reached(1);
+  r.x.c.feedback.resume();
+  const ready = r.x.c.feedback.ready();
+  results.release();
+  await r.settled('handled');
+  assert.equal(ready, false);
+});
+
+test('a pull request observed closing stops a parked continuation before its save finishes', async (t) => {
+  const r = await requesting(t);
+  const held = heldAfterReview(r);
+
+  const { host } = r.x.c.feedback as unknown as {
+    host: { save(): Promise<void> };
+  };
+
+  const save = host.save.bind(host);
+  const saving = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await r.x.observe();
+  await held.entered;
+
+  vi.spyOn(host, 'save').mockImplementationOnce(async () => {
+    saving.resolve();
+    await release.promise;
+
+    return save();
+  });
+
+  r.x.source.pullRequest.state = 'CLOSED';
+  const observing = r.x.c.feedback.observe(structuredClone(r.x.source));
+  await saving.promise;
+  held.answer();
+
+  await when(
+    r.x.c,
+    () =>
+      r.noticed('Witch stopped /review plan.md before its continuation') ||
+      r.followUps() > 0,
+  );
+
+  release.resolve();
+  await observing;
+  assert.equal(r.followUps(), 0);
+});
+
+test("a user's prompt while an escaped batch reconciles retries it once it settles", async (t) => {
+  const r = await requesting(t);
+  const held = heldAfterReview(r);
+  const results = holdResultReads();
+  let feedbackTurns = 0;
+
+  r.script.feedback = async () => {
+    if (++feedbackTurns === 1) r.requestReview();
+    else await reply(r.x.f, r.x.a, r.x.source);
+  };
+
+  await r.x.observe();
+  await held.entered;
+  results.hold();
+  await r.x.c.interrupt();
+  held.answer();
+  await results.reached(1);
+  await r.x.c.send('ordinary');
+
+  await when(
+    r.x.c,
+    () => r.prompts.includes('ordinary') && r.x.c.snapshot.phase === 'idle',
+  );
+
+  assert.equal(feedbackTurns, 1);
+  results.release();
+  await r.settled('handled');
+  assert.equal(feedbackTurns, 2);
+});
+
+test('a pull request observed closing during the final ownership read sends no continuation input', async (t) => {
+  const r = await requesting(t);
+  const reviews = r.x.a.coordination.reviews;
+  const owns = reviews.owns.bind(reviews);
+  const entered = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<void>();
+  let reviewed = false;
+  let reads = 0;
+
+  r.script.review = async () => {
+    reviewed = true;
+  };
+
+  // the second read after the review is TurnRunner's, just before native input
+  vi.spyOn(reviews, 'owns').mockImplementation(async (...args) => {
+    if (reviewed && ++reads === 2) {
+      entered.resolve();
+      await answer.promise;
+    }
+
+    return owns(...args);
+  });
+
+  const { host } = r.x.c.feedback as unknown as {
+    host: { save(): Promise<void> };
+  };
+
+  const { turns } = r.x.c as unknown as { turns: TurnRunner };
+  const continuing = vi.spyOn(turns, 'continueReview');
+  const save = host.save.bind(host);
+  const saving = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await r.x.observe();
+  await entered.promise;
+
+  vi.spyOn(host, 'save').mockImplementationOnce(async () => {
+    saving.resolve();
+    await release.promise;
+
+    return save();
+  });
+
+  r.x.source.pullRequest.state = 'CLOSED';
+  const observing = r.x.c.feedback.observe(structuredClone(r.x.source));
+  await saving.promise;
+  answer.resolve();
+  await continuing.mock.results[0]!.value;
+  release.resolve();
+  await observing;
+  assert.equal(r.followUps(), 0);
+});
+
+test('a continuation that read its outcome and then failed leaves no copy to send again', async (t) => {
+  const r = await requesting(t);
+
+  const { turns } = r.x.c as unknown as {
+    turns: Pick<TurnRunner, 'continueReview' | 'pendingFamiliarReports'> & {
+      finishActivity(): Promise<void>;
+    };
+  };
+
+  const continuing = vi.spyOn(turns, 'continueReview');
+
+  r.script.continuation = async () => {
+    await reply(r.x.f, r.x.a, r.x.source);
+
+    vi.spyOn(turns, 'finishActivity').mockRejectedValueOnce(
+      new Error('memory publication failed'),
+    );
+  };
+
+  await r.x.observe();
+  await when(r.x.c, () => continuing.mock.results.length > 0);
+  await continuing.mock.results[0]!.value;
+  assert.ok(r.x.c.snapshot.error);
+
+  assert.ok(
+    !turns.pendingFamiliarReports.some(({ text }) =>
+      text.startsWith('Outcome of /review plan.md:'),
+    ),
+  );
 });

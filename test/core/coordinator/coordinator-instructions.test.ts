@@ -275,7 +275,7 @@ test('the fixed instructions require an agent-requested /review before every pus
 
     for (const direction of [
       /including a new pull request's first push, pushes of review fixes and pushes from turns Witch starts on its own/,
-      /request a \/review of the files the push changes that still exist in the working tree, without waiting to be asked/,
+      /request a \/review of every file the outgoing commits change, except files they delete, without waiting to be asked, once each of those files in the working tree matches the version the push sends/,
       /A spell that already reviewed the exact outgoing change, even one that has ended, replaces that request/,
       /only changes are deletions or a merge of the base branch without conflict edits needs none/,
       /a conflict repair reviews the files whose conflicts it resolved/,

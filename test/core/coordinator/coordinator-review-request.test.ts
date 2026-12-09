@@ -5,7 +5,7 @@ import { Refusal } from '../../../src/errors.js';
 import { callControl } from '../../../src/persistence/control.js';
 import type { ControlOutcome } from '../../../src/persistence/control.js';
 import { TurnGate } from '../../fixtures/agent.js';
-import { when } from '../../fixtures/coordinator.js';
+import { readRecord, when } from '../../fixtures/coordinator.js';
 import { harness } from '../../fixtures/review-harness.js';
 
 const follow = 'Continue the task that requested /review';
@@ -20,6 +20,10 @@ const idle = (h: Awaited<ReturnType<typeof harness>>) =>
 
 const followUps = (h: Awaited<ReturnType<typeof harness>>) =>
   h.claude.inputs.filter(({ prompt }) => prompt.startsWith(follow));
+
+/** the follow-up's outcome, sent as an untrusted report since it quotes reviewer output. */
+const reported = (h: Awaited<ReturnType<typeof harness>>) =>
+  followUps(h)[0]!.familiarReports!.join('\n');
 
 const rows = (h: Awaited<ReturnType<typeof harness>>, text: string) =>
   h.coordinator.snapshot.items.filter(
@@ -75,8 +79,8 @@ test('a request runs after its turn and the queued prompt, as the /review operat
   assert.equal(rows(h, '/review plan.md').length, 1);
 
   assert.deepEqual(
-    h.claude.inputs.map(({ prompt }) => prompt.split('\n')[0]),
-    ['Work', 'queued', `${follow} plan.md, using its outcome:`],
+    h.claude.inputs.map(({ prompt }) => prompt),
+    ['Work', 'queued', `${follow}, using its outcome in the attached report.`],
   );
 
   assert.deepEqual(
@@ -89,7 +93,7 @@ test('a request runs after its turn and the queued prompt, as the /review operat
   );
 
   assert.match(
-    followUps(h)[0]!.prompt,
+    reported(h),
     /Witch ran \/review plan\.md: settled: round 1 found no blockers in a full pass · 1 rounds · 0 blockers sent for correction · 0 declined · 0 non-blocking findings sent · 0 mechanical failures remain · reports in /,
   );
 });
@@ -104,7 +108,7 @@ test('a request the review refuses at run time still starts the follow-up turn, 
   assert.equal(followUps(h).length, 1);
 
   assert.match(
-    followUps(h)[0]!.prompt,
+    reported(h),
     /Witch did not run \/review \.\.\/outside\.md: Review refused: \.\.\/outside\.md is not a file in /,
   );
 });
@@ -135,7 +139,7 @@ test('a request whose operation is refused still starts the follow-up turn, with
   assert.equal(followUps(h).length, 1);
 
   assert.match(
-    followUps(h)[0]!.prompt,
+    reported(h),
     /Witch did not run \/review plan\.md: Stop the current operation first/,
   );
 });
@@ -145,14 +149,27 @@ test('Escape before the request starts drops it with a notice and a line for the
   await h.coordinator.interrupt();
   gate.open();
   await idle(h);
-  const dropped = 'Witch did not run /review plan.md: the work was stopped';
-  assert.ok(h.notices().includes(dropped));
+
+  assert.ok(
+    h
+      .notices()
+      .includes('Witch did not run /review plan.md: the work was stopped'),
+  );
+
   assert.equal(h.rounds.length, 0);
   assert.equal(followUps(h).length, 0);
   await h.coordinator.send('next');
   await idle(h);
   assert.equal(h.rounds.length, 0);
-  assert.ok(h.claude.inputs.at(-1)!.context!.includes(dropped));
+
+  // the agent's argument stays out of what Witch tells the agent in its own voice
+  assert.ok(
+    h.claude.inputs
+      .at(-1)!
+      .context!.includes(
+        'Witch did not run the requested /review: the work was stopped',
+      ),
+  );
 });
 
 test('a reported error drops a waiting request with a notice that stays on screen', async (t) => {
@@ -266,5 +283,93 @@ test('the outcome line counts rounds, blockers and non-blocking findings sent fo
   assert.match(
     h.claude.inputs.at(-1)!.context!,
     /Witch ran \/review plan\.md: [^\n]* · 3 rounds · 2 blockers sent for correction · 0 declined · 1 non-blocking findings sent · 0 mechanical failures remain · reports in /,
+  );
+});
+
+test("a correction turn leaves the user's last turn and its completion in place", async (t) => {
+  const h = await harness(t);
+  await h.coordinator.send('hello');
+
+  await when(
+    h.coordinator,
+    () =>
+      h.coordinator.snapshot.phase === 'idle' &&
+      !!h.coordinator.snapshot.completedTurn,
+  );
+
+  const id = h.coordinator.snapshot.conversation!.id;
+  const { lastTurn } = await readRecord(h.f.root, id);
+  assert.equal(h.coordinator.snapshot.completedTurn, lastTurn!.id);
+
+  h.state.outcome = (round, { runtime }) =>
+    round === 1 && runtime === 'claude'
+      ? { findings: [{ line: 5, blocking: true }] }
+      : {};
+
+  h.claude.reply = (prompt) =>
+    prompt.includes('Witch review')
+      ? `Changed nothing.\n\n\`\`\`json\n${JSON.stringify({
+          declined: [{ blocker: 1, reason: 'line 5 is already right' }],
+        })}\n\`\`\``
+      : undefined;
+
+  assert.equal(await h.coordinator.review('plan.md'), true);
+  assert.equal(h.correctionPrompts().length, 1);
+  assert.equal(h.coordinator.snapshot.completedTurn, lastTurn!.id);
+  assert.deepEqual((await readRecord(h.f.root, id)).lastTurn, lastTurn);
+});
+
+test("a stopped review's outcome reaches the next turn only as a report", async (t) => {
+  const { h, gate } = await requesting(t, 'plan.md');
+  const held = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  h.state.hold = held.promise;
+
+  h.state.during = () => {
+    entered.resolve();
+
+    return Promise.resolve();
+  };
+
+  gate.open();
+  await entered.promise;
+  const stopping = h.coordinator.interrupt();
+  held.resolve();
+  await stopping;
+  await idle(h);
+  await h.coordinator.send('next');
+  await when(h.coordinator, () => h.claude.inputs.at(-1)?.prompt === 'next');
+  await idle(h);
+  const next = h.claude.inputs.at(-1)!;
+
+  assert.match(
+    next.familiarReports!.join('\n'),
+    /^Outcome of \/review plan\.md:\nWitch ran \/review plan\.md: round 1 did not complete · /,
+  );
+
+  assert.doesNotMatch(next.context ?? '', /Witch (ran|did not run) \/review/);
+});
+
+test("a continuation whose report delivery can't be confirmed shows the outcome in a notice", async (t) => {
+  const { h, gate } = await requesting(t, 'plan.md');
+
+  h.claude.onSend = (prompt) => {
+    if (prompt.startsWith(follow)) h.claude.interruptNext = true;
+
+    return Promise.resolve();
+  };
+
+  gate.open();
+  await when(h.coordinator, () => followUps(h).length > 0);
+  await idle(h);
+
+  assert.ok(
+    h
+      .notices()
+      .some((text) =>
+        text.startsWith(
+          'Could not confirm delivery of the completed familiar reports.\nOutcome of /review plan.md:\nWitch ran /review plan.md: settled: round 1 found no blockers in a full pass · ',
+        ),
+      ),
   );
 });

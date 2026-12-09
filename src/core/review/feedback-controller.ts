@@ -67,6 +67,8 @@ export class FeedbackController {
   private executing?: ReviewBatch;
   /** a batch whose turn requested its pre-push /review and wrote no result reconciles after that review's continuation turn. */
   private awaiting?: ReviewBatch;
+  /** an awaiting batch whose reconciliation is running, which a new batch waits for. */
+  private settling?: ReviewBatch;
   private readonly review = new FollowedReview<ReviewBatch>();
   private revoked?: string;
   private retry?: string;
@@ -93,6 +95,7 @@ export class FeedbackController {
     this.revoked = undefined;
     this.head = undefined;
     this.awaiting = undefined;
+    this.settling = undefined;
     this.review.clear();
   }
 
@@ -159,6 +162,13 @@ export class FeedbackController {
     return this.review.followed ?? this.review.pending;
   }
 
+  /** the followed batch was revoked, as by its pull request closing, so its continuation must not run. */
+  reviewRevoked(): boolean {
+    const batch = this.reviewBinding();
+
+    return !!batch && this.revoked === batch.id;
+  }
+
   /** settles an awaiting batch once its review's continuation turn returns, unless that turn wrote no result and requested another review. */
   async reviewEnded(result: TurnResult | undefined): Promise<void> {
     const batch = this.review.end();
@@ -193,13 +203,22 @@ export class FeedbackController {
 
     this.awaiting = undefined;
     this.review.clear();
+    this.settling = batch;
     const record = this.host.record();
 
-    // another conversation, or a close, leaves the saved batch to recover
-    if (record?.id === batch.owner && !this.abort.signal.aborted)
-      await this.reconcile(record, batch, result).catch((error: unknown) =>
-        this.failed(record, batch, error),
-      );
+    try {
+      // another conversation, or a close, leaves the saved batch to recover
+      if (record?.id === batch.owner && !this.abort.signal.aborted)
+        await this.reconcile(record, batch, result).catch((error: unknown) =>
+          this.failed(record, batch, error),
+        );
+    } finally {
+      // a retry held while the batch settled runs once delivery looks again
+      if (this.settling === batch) {
+        this.settling = undefined;
+        this.host.changed();
+      }
+    }
   }
 
   resume(): void {
@@ -297,16 +316,19 @@ export class FeedbackController {
 
         if (state) {
           state.pullRequest = source.pullRequest;
-          await this.host.save();
           const batch = this.executing ?? this.awaiting ?? this.review.pending;
+          let interrupting: Promise<void> | undefined;
 
+          // revoked and interrupted before the save, so a continuation checking ownership meanwhile can't reach input
           if (batch) {
             this.revoked = batch.id;
             this.dropRequest(batch, 'its pull request is no longer open');
 
-            if (this.running(batch)) await this.host.interrupt();
+            if (this.running(batch)) interrupting = this.host.interrupt();
           }
 
+          await this.host.save();
+          await interrupting;
           this.show(record);
         }
 
@@ -429,6 +451,7 @@ export class FeedbackController {
       !this.executing &&
       // a user prompt's retry would otherwise restart a batch that awaits its review
       !this.awaiting &&
+      !this.settling &&
       this.sourceOwner === record?.id &&
       !!state &&
       state.pullRequest.state === 'OPEN' &&
@@ -606,17 +629,22 @@ export class FeedbackController {
 
   /** waits for the batch's own pre-push /review when its turn requested one and wrote no result; a revoked batch drops it instead. */
   private async awaitReview(batch: ReviewBatch): Promise<boolean> {
-    const unwritten = this.review.pending === batch && !(await written(batch));
-
-    // a drop or revocation can land while the result is read
-    if (
-      unwritten &&
-      this.review.pending === batch &&
-      this.revoked !== batch.id
-    ) {
+    if (this.review.pending === batch) {
+      // awaiting before the read keeps a poll from recovering the batch as abandoned meanwhile
       this.awaiting = batch;
+      const unwritten = !(await written(batch));
 
-      return true;
+      // a drop or revocation during the read settled it already
+      if (this.awaiting !== batch) return true;
+
+      if (
+        unwritten &&
+        this.review.pending === batch &&
+        this.revoked !== batch.id
+      )
+        return true;
+
+      this.awaiting = undefined;
     }
 
     if (this.revoked === batch.id)
@@ -649,7 +677,12 @@ export class FeedbackController {
 
       state = retireResolved(await this.recover(state, after, record.cwd));
 
-      if (result?.status !== 'completed' && state.batch && !state.batch.reason)
+      // a batch admitted since this one ended isn't this turn's to block
+      if (
+        result?.status !== 'completed' &&
+        state.batch?.id === batch.id &&
+        !state.batch.reason
+      )
         state = blockReviewBatch(
           state,
           result?.error ??
@@ -679,7 +712,7 @@ export class FeedbackController {
 
       const state = batch && this.state(record, batch.pullRequest.url);
 
-      if (state)
+      if (state && state.batch?.id === batch?.id)
         this.setState(record, blockReviewBatch(state, errorMessage(error)));
 
       await this.host.save();

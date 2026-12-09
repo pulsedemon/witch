@@ -1008,3 +1008,29 @@ test('a pause drops the /review its stopped turn requested, so the resume runs n
 
   assert.equal(reviewed.mock.calls.length, 0);
 });
+
+test('a /review requested while a paused turn settles is refused', async (t) => {
+  const { f, cleanup } = await arrange(t);
+  await f.checkout('I');
+  const i = await f.start('I');
+  const a = await f.start('A');
+  const settlement = holdSettlement(a.a.sessions[0]!.session);
+  cleanup(() => settlement.restore());
+  const gate = new TurnGate();
+  a.a.gate = gate;
+  const working = a.coordinator.send('working');
+  await gate.entered;
+  await pause(i);
+  await refreshed(a);
+  await settlement.entered;
+  const requested = await control(a, { kind: 'review', files: 'plan.md' });
+  settlement.release();
+  await working;
+
+  assert.deepEqual(requested, {
+    ...requested,
+    kind: 'error',
+    message:
+      'Request a /review during a turn. Witch drops requests that outlive one.',
+  });
+});

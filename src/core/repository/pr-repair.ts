@@ -336,6 +336,13 @@ export class PullRequestRepair {
     this.review.resume();
   }
 
+  /** the followed repair was revoked, as by its base changing, so its continuation must not run. */
+  reviewRevoked(): boolean {
+    const repair = this.reviewBinding();
+
+    return !!repair && this.revoked === repair;
+  }
+
   /** the repair whose review waits, runs or awaits its continuation. */
   reviewBinding(): Repair | undefined {
     return this.review.followed ?? this.review.pending;
@@ -361,7 +368,8 @@ export class PullRequestRepair {
 
   /** a repair stops once, without undoing its checkout, when its conversation, branch, base or claim changes. */
   checkBinding(): void {
-    const repair = this.executing ?? this.review.active ?? this.review.pending;
+    const repair =
+      this.executing ?? this.review.followed ?? this.review.pending;
 
     if (!repair || this.revoked === repair) return;
 
@@ -381,7 +389,7 @@ export class PullRequestRepair {
     this.revoked = repair;
     this.dropRequest(repair);
 
-    // a waiting request is all there is to stop while an unrelated turn runs
+    // a waiting request or parked continuation is all there is to stop while an unrelated turn runs
     if (this.executing !== repair && this.review.active !== repair) return;
 
     revoke(

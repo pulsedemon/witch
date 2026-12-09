@@ -66,7 +66,7 @@ interface DeliveryHost {
   review(argument: string, retain: (text: string) => void): Promise<boolean>;
 }
 
-/** a finished review whose continuation waits for delivery to reopen. it holds the outcome, which its prompt carries. */
+/** a finished review whose continuation waits for delivery to reopen. it holds the outcome, which goes with that turn. */
 interface Continuation {
   argument: string;
   outcome: string[];
@@ -74,6 +74,10 @@ interface Continuation {
 
 const unbound =
   "its pull request no longer holds this checkout's branch or task";
+
+/** the outcome quotes reviewer output, so it reaches the agent only as an untrusted report. */
+const reviewReport = ({ argument, outcome }: Continuation) =>
+  [`Outcome of /review ${argument}:`, ...outcome].join('\n');
 
 export class PromptDelivery {
   /** prompts taken from the queue's head whose user row isn't saved yet. */
@@ -201,7 +205,13 @@ export class PromptDelivery {
         `Witch can't take a /review request while ${this.host.opening() ? 'a conversation opens' : phase}.`,
       );
 
-    if (!this.turns.turnOpen || this.automaticHeld)
+    // a stop or failure ends the turn's work, a pause's before its turn settles, so a request then would outlive it
+    if (
+      !this.turns.turnOpen ||
+      this.automaticHeld ||
+      this.host.cancelled() ||
+      this.host.halted()
+    )
       throw new Error(
         'Request a /review during a turn. Witch drops requests that outlive one.',
       );
@@ -242,23 +252,38 @@ export class PromptDelivery {
 
     const record = this.host.record();
 
-    const texts = [
+    // the agent's argument shows only in the transcript; the agent hears which request through its own context
+    const dropped = [
       ...(continuing
         ? [
-            `Witch did not continue after /review ${continuing.argument}: ${why}`,
+            {
+              shown: `Witch did not continue after /review ${continuing.argument}: ${why}`,
+              retained: `Witch did not continue after the requested /review: ${why}`,
+            },
           ]
         : []),
       ...(argument === undefined
         ? []
-        : [`Witch did not run /review ${argument}: ${why}`]),
+        : [
+            {
+              shown: `Witch did not run /review ${argument}: ${why}`,
+              retained: `Witch did not run the requested /review: ${why}`,
+            },
+          ]),
     ];
 
-    if (!texts.length || !record || this.host.closed()) return;
+    if (!dropped.length || !record || this.host.closed()) return;
 
-    this.turns.retain(record.id, [...(continuing?.outcome ?? []), ...texts]);
+    if (continuing)
+      this.turns.retainReport(record.id, reviewReport(continuing));
+
+    this.turns.retain(
+      record.id,
+      dropped.map(({ retained }) => retained),
+    );
 
     const notify = () => {
-      for (const text of texts) this.host.notice(text);
+      for (const { shown } of dropped) this.host.notice(shown);
     };
 
     // a report drops the request inside its own publish, which would replace a notice published here
@@ -303,9 +328,10 @@ export class PromptDelivery {
     const epoch = this.reviewEpoch;
     const outcome: string[] = [];
 
+    // a review that ends without its continuation leaves its outcome for a later turn, still as a report
     const keep = () => {
       if (record && this.host.record() === record)
-        this.turns.retain(record.id, outcome);
+        this.turns.retainReport(record.id, reviewReport({ argument, outcome }));
     };
 
     try {
@@ -354,7 +380,9 @@ export class PromptDelivery {
       return true;
     }
 
-    if (!this.automaticReady()) return false;
+    // a prompt queued during the read goes first, as queued prompts went before the review
+    if (!this.automaticReady() || this.host.snapshot().queue.length)
+      return false;
 
     this.continuing = undefined;
     this.feedback.reviewResumed();
@@ -363,40 +391,44 @@ export class PromptDelivery {
     let result: TurnResult | undefined;
 
     try {
+      // the outcome quotes reviewer output, so it goes as an untrusted report beside Witch's own instruction
       result = await this.turns.continueReview(
-        [
-          `Continue the task that requested /review ${continuation.argument}, using its outcome:`,
-          ...continuation.outcome,
-        ].join('\n\n'),
+        'Continue the task that requested /review, using its outcome in the attached report.',
         {
+          report: reviewReport(continuation),
           review,
           repair: review ? undefined : this.repair.reviewBinding(),
           refused: (error) =>
-            this.stopContinuation(continuation, error || unbound),
+            this.stopNotice(continuation.argument, error || unbound),
         },
       );
     } finally {
-      // a prompt the agent never read leaves the outcome to the next turn
-      if (!result || result.inputUnsent) this.stopContinuation(continuation);
-
       await this.endReview(result);
     }
 
     return true;
   }
 
-  /** a continuation that won't run leaves its outcome to the next turn, beside a notice naming why when there is one. */
-  private stopContinuation({ argument, outcome }: Continuation, why?: string) {
+  /** a continuation that won't run leaves its outcome as a report for a later turn, beside a notice naming why when there is one. */
+  private stopContinuation(continuation: Continuation, why?: string) {
     const record = this.host.record();
 
-    const text =
-      why &&
-      `Witch stopped /review ${argument} before its continuation: ${why}`;
+    if (record) this.turns.retainReport(record.id, reviewReport(continuation));
+
+    if (why) this.stopNotice(continuation.argument, why);
+  }
+
+  private stopNotice(argument: string, why: string): void {
+    const record = this.host.record();
 
     if (record)
-      this.turns.retain(record.id, text ? [...outcome, text] : outcome);
+      this.turns.retain(record.id, [
+        `Witch stopped the requested /review before its continuation: ${why}`,
+      ]);
 
-    if (text) this.host.notice(text);
+    this.host.notice(
+      `Witch stopped /review ${argument} before its continuation: ${why}`,
+    );
   }
 
   private async endReview(result: TurnResult | undefined): Promise<void> {
@@ -422,13 +454,18 @@ export class PromptDelivery {
     if (!bound || !record) return;
 
     try {
-      return bound.owner === record.id &&
-        (await this.coordination?.reviews.owns(bound.claim, bound.pullRequest))
-        ? undefined
-        : unbound;
+      if (
+        bound.owner !== record.id ||
+        !(await this.coordination?.reviews.owns(bound.claim, bound.pullRequest))
+      )
+        return unbound;
     } catch (error) {
       return `its ownership check failed: ${errorMessage(error)}`;
     }
+
+    // read after the ownership check, so a revocation during it still stops the continuation
+    if (this.feedback.reviewRevoked() || this.repair.reviewRevoked())
+      return 'its review handling was revoked';
   }
 
   /** an interrupt leaves a queue a native run held to the composer, including a prompt still being admitted into it. */

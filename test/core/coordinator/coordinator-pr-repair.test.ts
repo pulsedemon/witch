@@ -1363,3 +1363,68 @@ test("losing the claim during a repair's pre-push review stops it before its con
     1,
   );
 });
+
+test("a base change while a repair's continuation is parked stops only that continuation", async (t) => {
+  const s = await setup(t);
+  const reviews = s.x.coordination.reviews;
+  const owns = reviews.owns.bind(reviews);
+  const entered = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<void>();
+  let reviewed = false;
+  let requested = false;
+  let followUps = 0;
+
+  vi.spyOn(s.x.coordinator, 'review').mockImplementation(async () => {
+    reviewed = true;
+
+    return true;
+  });
+
+  // the first ownership read after the review, which a parked continuation makes, waits for the base change
+  vi.spyOn(reviews, 'owns').mockImplementation(async (...args) => {
+    if (reviewed) {
+      reviewed = false;
+      entered.resolve();
+      await answer.promise;
+    }
+
+    return owns(...args);
+  });
+
+  s.x.a.onSend = async (prompt) => {
+    // the repair the base change starts requests nothing, so any continuation is the parked one's
+    if (prompt.startsWith(repairPrefix) && !requested) {
+      requested = true;
+      s.x.coordination.requestReview!('plan.md');
+    } else if (prompt.startsWith('Continue the task that requested /review'))
+      followUps++;
+  };
+
+  s.observe(s.read());
+  await entered.promise;
+  s.observe(s.read({ base: 'release' }));
+  answer.resolve();
+
+  await when(s.x.coordinator, () =>
+    s
+      .notices()
+      .some((text) =>
+        text.startsWith(
+          'Witch stopped /review plan.md before its continuation: its review handling was revoked',
+        ),
+      ),
+  );
+
+  await until(
+    'review settled',
+    () =>
+      s.x.coordinator.snapshot.phase === 'idle' &&
+      !s.x.coordinator.snapshot.automatic,
+  );
+
+  assert.equal(followUps, 0);
+
+  assert.ok(
+    !s.notices().some((text) => text.startsWith('Conflict repair stopped')),
+  );
+});
