@@ -17,8 +17,16 @@ import {
 import { App } from '../../../src/ui/App.js';
 import { accountRows } from '../../../src/ui/status/status-rows.js';
 import { close, controlledFixture } from '../../fixtures/codex-adapter.js';
-import { ENTER, fake, show } from '../../fixtures/ui.js';
+import { ENTER, fake, show, sidebarTerminal } from '../../fixtures/ui.js';
 import { appears, until } from '../../fixtures/within.js';
+
+/** the sidebar's column read as one line, since its usage rows wrap where the sidebar's width puts the breaks. */
+const sidebarText = (text: string) =>
+  text
+    .split('\n')
+    .map((line) => line.slice(line.lastIndexOf('┃') + 1))
+    .join(' ')
+    .replace(/\s+/g, ' ');
 
 test('native Codex credit states reach both rendered layouts beside a full weekly window', async () => {
   const f = await controlledFixture();
@@ -64,7 +72,7 @@ test('native Codex credit states reach both rendered layouts beside a full weekl
 
   const ui = show(
     createElement(App, { coordinator: app, onExit() {} }),
-    115,
+    sidebarTerminal,
     40,
   );
 
@@ -129,29 +137,28 @@ test('native Codex credit states reach both rendered layouts beside a full weekl
       assert.equal(creditCapacity(account, Date.now()), capacity);
       assert.equal(fundingText(account.funding!), expected);
 
-      for (const width of [115, 80]) {
+      for (const width of [sidebarTerminal, 80]) {
         ui.resize(width);
+
+        const accountText = () =>
+          width === sidebarTerminal
+            ? sidebarText(ui.text())
+            : ui.text().replace(/\s+/g, ' ');
 
         await until(
           expected,
           () =>
-            expected.split('; ').every((part) => ui.text().includes(part)) &&
-            ui.text().split('\n')[0]!.includes('┃') === (width === 115),
+            expected
+              .split('; ')
+              .every((part) => accountText().includes(part)) &&
+            ui.text().split('\n')[0]!.includes('┃') ===
+              (width === sidebarTerminal),
         );
 
         assert.match(ui.text(), /7D 100%/);
 
-        const accountText = ui
-          .text()
-          .split('\n')
-          .map((line) =>
-            width === 115 ? line.slice(line.lastIndexOf('┃') + 1) : line,
-          )
-          .join(' ')
-          .replace(/\s+/g, ' ');
-
         assert.match(
-          accountText,
+          accountText(),
           /CLAUDE extra off: USD 6.51 spent \/ USD 100.00 cap/,
         );
 
@@ -705,9 +712,9 @@ test('credit-only stale readings retain the full amount and age at wide, narrow 
   });
 
   for (const [width, height] of [
-    [115, 40],
+    [sidebarTerminal, 40],
     [80, 40],
-    [115, 24],
+    [sidebarTerminal, 24],
     [30, 24],
   ] as const) {
     const ui = show(
@@ -717,12 +724,14 @@ test('credit-only stale readings retain the full amount and age at wide, narrow 
     );
 
     try {
-      await until(
-        'complete stale credits',
-        () =>
-          ui.text().includes('42886.6046410000 credits') &&
-          /11M\s+OLD/.test(ui.text()),
-      );
+      await until('complete stale credits', () => {
+        const text =
+          width === sidebarTerminal ? sidebarText(ui.text()) : ui.text();
+
+        return (
+          text.includes('42886.6046410000 credits') && /11M\s+OLD/.test(text)
+        );
+      });
 
       assert.equal(ui.text().split('\n').length, height);
       assert.match(ui.text(), /CTX/);

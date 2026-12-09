@@ -20,6 +20,7 @@ import {
   composerReady,
   settle,
   draft,
+  sidebarTerminal,
 } from '../fixtures/ui.js';
 import { until } from '../fixtures/within.js';
 import { unitFixture as coordinatorFixture } from '../fixtures/coordinator.js';
@@ -283,7 +284,7 @@ test('the pentacle follows independent activity across sidebar visibility change
 
   const narrow = show(
     createElement(App, { coordinator: fake({}).app, onExit: () => {} }),
-    114,
+    sidebarTerminal - 1,
   );
 
   try {
@@ -300,7 +301,7 @@ test('the pentacle follows independent activity across sidebar visibility change
 
   const ui = show(
     createElement(App, { coordinator: app, onExit: () => {} }),
-    115,
+    sidebarTerminal,
   );
 
   try {
@@ -316,18 +317,18 @@ test('the pentacle follows independent activity across sidebar visibility change
     assert.equal(inSidebar(ui.text()), rest);
     coordinator.pentacle.set(source, true);
     await until('another turn', () => step() && inSidebar(ui.text()) !== rest);
-    ui.resize(114);
+    ui.resize(sidebarTerminal - 1);
     await until('the hidden sidebar', () => !braille(ui.text()));
     coordinator.pentacle.set(source, false);
-    ui.resize(115);
+    ui.resize(sidebarTerminal);
     await until('the restored rest', () => inSidebar(ui.text()) === rest);
     vi.advanceTimersByTime(200);
     await settle();
     assert.equal(inSidebar(ui.text()), rest);
-    ui.resize(114);
+    ui.resize(sidebarTerminal - 1);
     await until('the hidden sidebar again', () => !braille(ui.text()));
     coordinator.pentacle.set(source, true);
-    ui.resize(115);
+    ui.resize(sidebarTerminal);
 
     await until(
       'activity started while hidden',
@@ -376,7 +377,7 @@ for (const height of [20, 19, 15])
 
     const ui = show(
       createElement(SidebarView, { coordinator: app, height }),
-      115,
+      sidebarTerminal,
       height,
     );
 
@@ -453,7 +454,7 @@ test("a running familiar's identity row ends with the effort its runtime reporte
 
   const ui = show(
     createElement(SidebarView, { coordinator: app, height: 20 }),
-    115,
+    sidebarTerminal,
     20,
   );
 
@@ -472,41 +473,75 @@ test("a running familiar's identity row ends with the effort its runtime reporte
   }
 });
 
-for (const height of [21, 20, 16])
-  test(`nested model wrapping preserves complete entries at height ${height}`, async () => {
-    const subagents: Snapshot['subagents'] = [
+test("an opencode familiar's identity names its model from opencode's catalog on one row", async () => {
+  const { app } = fake({
+    subagents: [
       {
-        id: 'codex',
-        name: 'inspect source',
+        id: 'deepseek',
+        name: 'review',
         kind: '',
-        runtime: 'codex',
-        model: 'gpt-6-astra',
+        runtime: 'opencode',
+        model: 'deepseek/deepseek-v4.1-flash',
+        effort: 'high',
         status: 'running',
         startedAt: Date.now(),
         rows: { start: 'a' },
-        tools: 2,
-        activity: 'Read source',
       },
-      {
-        id: 'claude',
-        parent: 'codex',
-        name: 'inspect tests',
-        kind: '',
-        runtime: 'claude',
-        model: 'claude-3-5-haiku-20241022',
-        status: 'running',
-        startedAt: Date.now(),
-        rows: { start: 'b' },
-        tools: 3,
-        activity: 'Read tests',
-      },
-    ];
+    ],
+  });
 
-    const { app, coordinator } = fake({ subagents });
+  const ui = show(
+    createElement(SidebarView, { coordinator: app, height: 20 }),
+    sidebarTerminal,
+    20,
+  );
+
+  try {
+    await until('familiars', () => ui.text().includes('FAMILIARS'));
+    const rows = sidebarRows(ui.text());
+    const index = rows.indexOf('● review');
+    assert.equal(rows[index + 1], '  opencode · deepseek v4.1 flash · high');
+    assert.match(rows[index + 2]!, /^ {2}\d+S \| 0 TOOLS$/);
+  } finally {
+    ui.unmount();
+  }
+});
+
+for (const height of [20, 19, 16])
+  test(`a nested identity wider than its row truncates to one row and keeps entries whole at height ${height}`, async () => {
+    const { app } = fake({
+      subagents: [
+        {
+          id: 'codex',
+          name: 'inspect source',
+          kind: '',
+          runtime: 'codex',
+          model: 'gpt-6-astra',
+          status: 'running',
+          startedAt: Date.now(),
+          rows: { start: 'a' },
+          tools: 2,
+          activity: 'Read source',
+        },
+        {
+          id: 'claude',
+          parent: 'codex',
+          name: 'inspect tests',
+          kind: '',
+          runtime: 'claude',
+          model: 'claude-3-5-haiku-20241022-long-context',
+          status: 'running',
+          startedAt: Date.now(),
+          rows: { start: 'b' },
+          tools: 3,
+          activity: 'Read tests',
+        },
+      ],
+    });
 
     const ui = show(
       createElement(SidebarView, { coordinator: app, height }),
-      115,
+      sidebarTerminal,
       height,
     );
 
@@ -524,36 +559,11 @@ for (const height of [21, 20, 16])
       } else {
         const index = rows.indexOf('  ● inspect tests');
         assert.ok(index > 0);
-
-        assert.deepEqual(rows.slice(index + 1, index + 3), [
-          '    claude ·',
-          '    claude-3-5-haiku-20241022',
-        ]);
-
-        assert.match(rows[index + 3]!, /^ {4}\d+S \| 3 TOOLS$/);
-        assert.equal(rows[index + 4], '    Read tests');
-        assert.equal(rows.includes('● inspect source'), height === 21);
-
-        if (height === 20) {
-          assert.equal(rows[1], '+1 MORE');
-
-          coordinator.publish({
-            subagents: subagents.map((subagent) =>
-              subagent.id === 'claude'
-                ? { ...subagent, model: 'claude-opus-5-5' }
-                : subagent,
-            ),
-          });
-
-          await until('shorter identity', () =>
-            ui.text().includes('claude · opus 5.5'),
-          );
-
-          const updated = sidebarRows(ui.text());
-          assert.equal(updated.includes('+1 MORE'), false);
-          assert.ok(updated.includes('● inspect source'));
-          assert.equal(updated.filter((row) => row.includes('●')).length, 2);
-        }
+        assert.match(rows[index + 1]!, /^ {4}claude · claude-3-5-haiku-\S*…$/);
+        assert.match(rows[index + 2]!, /^ {4}\d+S \| 3 TOOLS$/);
+        assert.equal(rows[index + 3], '    Read tests');
+        assert.equal(rows.includes('● inspect source'), height === 20);
+        assert.equal(rows[1] === '+1 MORE', height === 19);
       }
 
       assert.equal(
@@ -580,7 +590,7 @@ test('a long task name does not consume the observed model row and late model id
 
   const ui = show(
     createElement(SidebarView, { coordinator: app, height: 20 }),
-    115,
+    sidebarTerminal,
     20,
   );
 
@@ -661,7 +671,7 @@ test('the sidebar lists only running familiars, depth first under the familiar t
 
   const ui = show(
     createElement(App, { coordinator: app, onExit: () => {} }),
-    115,
+    sidebarTerminal,
   );
 
   try {
@@ -714,7 +724,7 @@ test("a familiar's name and kind with line breaks stay on its sidebar row", asyn
 
   const ui = show(
     createElement(App, { coordinator: app, onExit: () => {} }),
-    115,
+    sidebarTerminal,
   );
 
   try {
@@ -736,7 +746,7 @@ test("a running familiar's time ticks once a second, also when it starts after t
 
   const ui = show(
     createElement(App, { coordinator: app, onExit: () => {} }),
-    115,
+    sidebarTerminal,
   );
 
   const seconds = () =>
@@ -825,7 +835,7 @@ test('familiars that overflow the sidebar show the last whole familiars in tree 
 
   const ui = show(
     createElement(SidebarView, { coordinator: app, height: 19 }),
-    115,
+    sidebarTerminal,
     19,
   );
 
@@ -881,7 +891,7 @@ test('the sidebar lists running brews above the familiars, each with its time an
 
   const ui = show(
     createElement(App, { coordinator: app, onExit: () => {} }),
-    115,
+    sidebarTerminal,
   );
 
   try {
@@ -890,7 +900,7 @@ test('the sidebar lists running brews above the familiars, each with its time an
     // a description that wrapped would push FAMILIARS down
     assert.deepEqual(sidebarRows(ui.text()).slice(0, 4), [
       'BREWS',
-      '● 0S | start the documentation …',
+      '● 0S | start the documentation develop…',
       'FAMILIARS [1]',
       '● map code',
     ]);
@@ -912,7 +922,7 @@ test('a brew row shows how long the brew has run and counts up on the sidebar ti
 
   const ui = show(
     createElement(SidebarView, { coordinator: app, height: 19 }),
-    115,
+    sidebarTerminal,
     19,
   );
 
@@ -938,7 +948,7 @@ test("the first brew listed after an idle stretch shows its time at once, not th
 
   const ui = show(
     createElement(SidebarView, { coordinator: app, height: 19 }),
-    115,
+    sidebarTerminal,
     19,
   );
 
@@ -967,7 +977,7 @@ test('brews take the sidebar rows first and show their last whole brews under a 
 
   const ui = show(
     createElement(SidebarView, { coordinator: app, height: 19 }),
-    115,
+    sidebarTerminal,
     19,
   );
 
@@ -1304,7 +1314,7 @@ test("the sidebar lists every runtime's usage under the pentacle, and the status
 
   const ui = show(
     createElement(App, { coordinator: app, onExit: () => {} }),
-    115,
+    sidebarTerminal,
     40,
   );
 
@@ -1360,7 +1370,7 @@ test('a terminal too short for the usage block leaves usage to the status line',
 
   const ui = show(
     createElement(App, { coordinator: app, onExit: () => {} }),
-    115,
+    sidebarTerminal,
     24,
   );
 
@@ -1389,7 +1399,7 @@ test('a usage window turns dim with its age once it stops being current, without
 
   const ui = show(
     createElement(App, { coordinator: app, onExit: () => {} }),
-    115,
+    sidebarTerminal,
     40,
   );
 

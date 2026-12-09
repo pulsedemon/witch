@@ -14,8 +14,8 @@ import { peerStatus, peerTitle } from '../commands/peers.js';
 import { pentacle } from './pentacle.js';
 import { columns, rows, sidebarWidth } from './sidebar-layout.js';
 import { accent, accentDim, piped } from '../theme.js';
+import { Tooltip } from '../Tooltip.js';
 import { useTick } from '../useTick.js';
-import { wrapLines } from '../wrap.js';
 
 /** turned a little, so the pentacle shows its depth at rest. */
 const restAngle = 0.45;
@@ -104,26 +104,16 @@ export function Sidebar({
 
   const familiars = lineage(
     subagents.filter(({ status }) => status === 'running'),
-  ).map(({ subagent, depth }) => {
-    const indent = '  '.repeat(Math.min(depth + 1, 2));
-
-    const identity = oneLine(
+  ).map(({ subagent, depth }) => ({
+    subagent,
+    depth,
+    identity: oneLine(
       [familiarTitle(subagent, { models }), subagent.effort]
         .filter(Boolean)
         .join(' · ')
         .toLowerCase(),
-    );
-
-    return {
-      subagent,
-      depth,
-      identity: identity
-        ? wrapLines(identity, columns - indent.length, true).map(
-            (line) => indent + line,
-          )
-        : [],
-    };
-  });
+    ),
+  }));
 
   const running = familiars.length > 0;
 
@@ -175,7 +165,7 @@ export function Sidebar({
 
   const { shown, hidden } = fit(
     familiars,
-    ({ identity }) => 3 + identity.length,
+    ({ identity }) => (identity ? 4 : 3),
     room,
   );
 
@@ -242,11 +232,15 @@ export function Sidebar({
                     <Text dimColor> {oneLine(subagent.kind)}</Text>
                   )}
                 </Text>
-                {identity.map((line, index) => (
-                  <Text key={index} dimColor>
-                    {line}
-                  </Text>
-                ))}
+                {identity && (
+                  <Box paddingLeft={2 * Math.min(depth + 1, 2)}>
+                    <Tooltip text={identity}>
+                      <Text wrap="truncate-end" dimColor>
+                        {identity}
+                      </Text>
+                    </Tooltip>
+                  </Box>
+                )}
                 <Text wrap="truncate-end" dimColor>
                   {'  '.repeat(depth + 1)}
                   {piped([

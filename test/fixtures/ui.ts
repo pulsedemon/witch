@@ -11,6 +11,7 @@ import { initialSnapshot } from '../../src/core/snapshot.js';
 import { PentacleActivity } from '../../src/core/pentacle-activity.js';
 import { MouseInput } from '../../src/ui/terminal/mouse.js';
 import { Sidebar } from '../../src/ui/status/Sidebar.js';
+import { sidebarWidth } from '../../src/ui/status/sidebar-layout.js';
 import { until } from './within.js';
 
 /** not a TTY, so every write is a whole frame. */
@@ -80,6 +81,9 @@ export function show(element: ReactElement, columns = 100, rows = 40) {
   };
 }
 
+/** the narrowest terminal that shows the sidebar, beside the main column's 80 cells. */
+export const sidebarTerminal = 80 + sidebarWidth;
+
 /** renders sidebar overflow independently of the main column. */
 export function SidebarView({
   coordinator,
@@ -100,7 +104,7 @@ export function SidebarView({
 
   return createElement(
     Box,
-    { width: 115, height },
+    { width: sidebarTerminal, height },
     createElement(Box, { width: 80 }),
     createElement(Sidebar, {
       height,

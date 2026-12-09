@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { beforeEach, test, vi } from 'vitest';
 import { createElement } from 'react';
 import { App } from '../../src/ui/App.js';
+import { sidebarWidth } from '../../src/ui/status/sidebar-layout.js';
 import type { UserRequest } from '../../src/agents/types.js';
 import {
   show,
@@ -409,9 +410,10 @@ test('two questions answered in one read each get their own option', async () =>
   }
 });
 
+// the second has an 85-cell main column beside the sidebar
 for (const [columns, body] of [
   [100, 98],
-  [120, 83],
+  [85 + sidebarWidth, 83],
 ] as const)
   test(`a request wraps at the body width at ${columns} columns`, async () => {
     const { app } = fake({

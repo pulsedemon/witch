@@ -190,7 +190,7 @@ export function useClick(handler: () => void): void {
 }
 
 /** runs `handler` for each report that is not the left button's or a vertical wheel step, such as motion with no button held. */
-export function useHover(handler: () => void): void {
+export function useHover(handler: (cell: Cell) => void): void {
   useMouse('hover', handler);
 }
 

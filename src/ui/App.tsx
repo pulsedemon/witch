@@ -59,6 +59,7 @@ import { useCasting } from './status/cast.js';
 import { elapsed } from './status/elapsed.js';
 import { Sidebar } from './status/Sidebar.js';
 import { sidebarWidth, usagePlacement } from './status/sidebar-layout.js';
+import { TooltipLayer } from './Tooltip.js';
 import type { delegation } from './commands/delegation.js';
 import { StatusLine, useStatusTime } from './status/StatusLine.js';
 import { statusFooter } from './status/status-rows.js';
@@ -1082,52 +1083,54 @@ export function App({
 
   return (
     <Box width={size.columns} height={size.rows} overflow="hidden">
-      <Box width={columns} height={height}>
-        <Box flexDirection="column" width={width} height={height}>
-          <Box
-            height={phaseRows}
-            flexShrink={0}
-            paddingX={padding}
-            overflow="hidden"
-          >
-            <PhaseRow
-              state={state}
-              reading={top !== null && view.kind === 'chat'}
-              counts={!sidebar}
-              exitArmed={exit.armed}
-              copied={copied}
-              update={update}
-              width={bodyWidth}
-            />
-          </Box>
-          <Box
-            flexDirection="column"
-            height={bodyHeight}
-            flexShrink={0}
-            paddingX={padding}
-            overflow="hidden"
-          >
-            {body}
-          </Box>
-          {errorRows.length > 0 && (
-            <Box height={errorRows.length} paddingX={1} overflow="hidden">
-              <Text color="red">{errorRows.join('\n')}</Text>
+      <TooltipLayer>
+        <Box width={columns} height={height}>
+          <Box flexDirection="column" width={width} height={height}>
+            <Box
+              height={phaseRows}
+              flexShrink={0}
+              paddingX={padding}
+              overflow="hidden"
+            >
+              <PhaseRow
+                state={state}
+                reading={top !== null && view.kind === 'chat'}
+                counts={!sidebar}
+                exitArmed={exit.armed}
+                copied={copied}
+                update={update}
+                width={bodyWidth}
+              />
             </Box>
+            <Box
+              flexDirection="column"
+              height={bodyHeight}
+              flexShrink={0}
+              paddingX={padding}
+              overflow="hidden"
+            >
+              {body}
+            </Box>
+            {errorRows.length > 0 && (
+              <Box height={errorRows.length} paddingX={1} overflow="hidden">
+                <Text color="red">{errorRows.join('\n')}</Text>
+              </Box>
+            )}
+            <StatusLine lines={status} />
+          </Box>
+          {sidebar && (
+            <Sidebar
+              height={height}
+              activity={coordinator.pentacle}
+              brews={state.backgroundCommands}
+              subagents={state.subagents}
+              models={state.models}
+              peers={coordination?.peers}
+              usage={usage.sidebar}
+            />
           )}
-          <StatusLine lines={status} />
         </Box>
-        {sidebar && (
-          <Sidebar
-            height={height}
-            activity={coordinator.pentacle}
-            brews={state.backgroundCommands}
-            subagents={state.subagents}
-            models={state.models}
-            peers={coordination?.peers}
-            usage={usage.sidebar}
-          />
-        )}
-      </Box>
+      </TooltipLayer>
     </Box>
   );
 }

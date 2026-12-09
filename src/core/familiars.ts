@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Subagent } from '../agents/types.js';
+import { familiarOnlyModels } from './runtime/familiar-only.js';
 import { modelName, type ModelChoice } from './runtime/models.js';
 import type { TimedSubagent } from './snapshot.js';
 
@@ -16,7 +17,13 @@ export function familiarTitle(
 
   return [
     runtime,
-    runtime && model ? modelName(catalog, runtime, model) : model,
+    runtime && model
+      ? modelName(
+          { models: [...catalog.models, ...familiarOnlyModels] },
+          runtime,
+          model,
+        )
+      : model,
   ]
     .filter(Boolean)
     .join(' · ');
