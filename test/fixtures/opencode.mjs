@@ -43,11 +43,37 @@ const answer = () =>
     ? readFileSync('review-reply.txt', 'utf8')
     : 'The probe word is ember.';
 
+/** each failing mode's error, in the shape opencode's `Session.StructuredError` takes. */
+const failures = {
+  failed: {
+    type: 'provider.rate-limit',
+    message: 'Rate limited by the provider',
+    status: 429,
+    retryAfterMs: 30_000,
+  },
+  quota: {
+    type: 'provider.quota',
+    message: 'Insufficient credits',
+    status: 402,
+  },
+  'quota-reset': {
+    type: 'provider.quota',
+    message: 'Insufficient credits',
+    status: 402,
+    retryAfterMs: 3_600_000,
+  },
+  // an upstream's quota answer that OpenRouter relays as 429
+  'quota-429': {
+    type: 'provider.quota',
+    message: 'Quota exceeded',
+    status: 429,
+    retryAfterMs: 60_000,
+  },
+};
+
 function run() {
-  if (mode === 'failed') {
-    emit('session.execution.failed', {
-      error: { type: 'provider', message: 'Free usage exceeded' },
-    });
+  if (failures[mode]) {
+    emit('session.execution.failed', { error: failures[mode] });
 
     return;
   }
@@ -115,7 +141,7 @@ const server = createServer((request, response) => {
       emit('session.model.selected', {
         model:
           mode === 'other-model'
-            ? { id: 'subq-savant-1.4-free', providerID: 'opencode' }
+            ? { id: body.model.id, providerID: 'opencode' }
             : body.model,
       });
 

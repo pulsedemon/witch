@@ -18,6 +18,7 @@ import { Coordinator } from '../src/core/coordinator.js';
 import { SessionCoordination } from '../src/core/coordination/coordination.js';
 import { JobWatch } from '../src/core/jobs/jobs.js';
 import { router } from '../src/core/runtime/router.js';
+import { checkOpencodeConnection } from '../src/agents/opencode/connection.js';
 import { Memory } from '../src/memory/memory.js';
 import { DelegationStore } from '../src/persistence/delegation.js';
 import { StateStore } from '../src/persistence/store.js';
@@ -167,6 +168,7 @@ const route = router(
   coordinator,
   await DelegationStore.open(join(store.root, 'delegation')),
   (deadline) => coordination.routingDemand(deadline),
+  checkOpencodeConnection,
 );
 
 let routed: number | undefined;

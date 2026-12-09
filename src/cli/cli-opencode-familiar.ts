@@ -4,12 +4,12 @@ import type { FamiliarProgress } from '../agents/familiar-report.js';
 import { withEffort } from '../agents/familiar-requests.js';
 import { nativeExecutable } from '../agents/executable.js';
 import type { OpencodeEvent } from '../agents/opencode/client.js';
-import { opencodeModels } from '../agents/opencode/models.js';
+import { opencodeModels, opencodeProvider } from '../agents/opencode/models.js';
 import { startServer } from '../agents/opencode/server.js';
 import type { OpencodeServer } from '../agents/opencode/server.js';
 import { withTail } from '../agents/stderr.js';
 import { toolTitle } from '../agents/tool-title.js';
-import type { TaskStatus } from '../agents/types.js';
+import type { ExhaustedLimit, TaskStatus } from '../agents/types.js';
 import { gitIn, topLevel } from '../core/repository/checkout-git.js';
 import {
   insideDirectory,
@@ -61,7 +61,7 @@ export function opencodeArguments(args: readonly string[]): {
 
   if (!listed)
     throw new Error(
-      `opencode runs only ${opencodeModels.map(({ id }) => id).join(' and ')}, the models known to keep no data; ${model} is not one.`,
+      `opencode runs only ${opencodeModels.map(({ id }) => id).join(' and ')}, the models it can run with zero retention; ${model} is not one.`,
     );
 
   if (effort && !listed.efforts.includes(effort))
@@ -92,6 +92,8 @@ export async function runOpencodeFamiliar(
   let progress: FamiliarProgress = { status: 'running', tools: 0 };
   let status = 'failed' as TaskStatus;
   let outcome: string | undefined;
+  /** set when opencode reported the account out of credits. */
+  let refusal: ExhaustedLimit | undefined;
   /** the texts of the latest assistant message, which carries the final answer once the run ends. */
   let answer: { message?: string; texts: string[] } = { texts: [] };
 
@@ -221,20 +223,24 @@ export async function runOpencodeFamiliar(
       }
 
       switch (event.type) {
-        case 'session.model.selected':
-          if (event.data.model.id !== model)
+        case 'session.model.selected': {
+          const { id, providerID } = event.data.model;
+
+          // another provider's copy of the model would run without OpenRouter's zero-retention request
+          if (id !== model || providerID !== opencodeProvider)
             fail(
               new Error(
-                `opencode selected ${event.data.model.id} in place of ${model}.`,
+                `opencode selected ${providerID}/${id} in place of ${opencodeProvider}/${model}.`,
               ),
             );
 
           progress = withEffort(
-            { ...progress, model: event.data.model.id },
+            { ...progress, model: id },
             event.data.model.variant,
           );
 
           break;
+        }
 
         case 'session.tool.input.started':
           names.set(event.data.id, event.data.name);
@@ -271,11 +277,21 @@ export async function runOpencodeFamiliar(
 
           return;
 
-        case 'session.execution.failed':
-          outcome = event.data.error.message;
+        case 'session.execution.failed': {
+          const { message, type, status, retryAfterMs } = event.data.error;
+          outcome = message;
+
+          // OpenRouter answers 402 when credits run out; opencode also types an upstream 429 quota answer `provider.quota`
+          if (type === 'provider.quota' && status === 402)
+            refusal =
+              retryAfterMs === undefined
+                ? {}
+                : { resetsAt: Math.ceil((Date.now() + retryAfterMs) / 1000) };
+
           ended.resolve();
 
           return;
+        }
 
         case 'session.execution.interrupted':
           outcome = `opencode interrupted the run: ${event.data.reason}`;
@@ -342,6 +358,7 @@ export async function runOpencodeFamiliar(
     const terminal: FamiliarProgress = {
       ...progress,
       status,
+      ...(status === 'failed' && refusal && { exhausted: refusal }),
       report: [
         text,
         outcome,

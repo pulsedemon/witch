@@ -75,7 +75,7 @@ Delegated tasks (use the familiar prefix supplied in the current Witch context):
   --familiar-codex <name> --report-file <file> [--lean] -- <native app-server options>
                       report a Codex task as a familiar; read its prompt from stdin
   --familiar-opencode <name> --report-file <file> [--lean] -- --model <model> [--effort <effort>]
-                      report a read-only opencode task on a free model as a familiar; read its prompt from stdin
+                      report a read-only opencode task on an OpenRouter model as a familiar; read its prompt from stdin
   --familiar-codex <name> --report-file <file> --review-plan <file>
       --review-brief <file> --review-model <model> --review-effort <effort>
                       use the read-only preset; --familiar-claude and --familiar-opencode also accept this form

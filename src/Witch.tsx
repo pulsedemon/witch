@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { render } from 'ink';
 import { installedAgents } from './agents/registry.js';
 import { workspaceFamiliarExecutable } from './agents/executable.js';
+import { checkOpencodeConnection } from './agents/opencode/connection.js';
 import { errorMessage } from './errors.js';
 import { controlPrefix } from './cli/cli-control.js';
 import type { parseCommand } from './cli/cli-control.js';
@@ -188,8 +189,11 @@ export async function runWitch(
   const policy = await DelegationStore.open(join(store.root, 'delegation'));
   timing.mark('delegation');
 
-  coordination.router = router(coordinator, policy, (deadline) =>
-    coordination.routingDemand(deadline),
+  coordination.router = router(
+    coordinator,
+    policy,
+    (deadline) => coordination.routingDemand(deadline),
+    checkOpencodeConnection,
   );
 
   coordination.ownFamiliars = coordinator.reviewers;

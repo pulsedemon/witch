@@ -33,6 +33,7 @@ export function useCommandViews({
   coordinator,
   jobs,
   policy,
+  checkConnection,
   onExit,
   onRestart,
   toEnd,
@@ -40,6 +41,7 @@ export function useCommandViews({
   coordinator: Coordinator;
   jobs?: Pick<JobWatch, 'list' | 'stop'>;
   policy?: Parameters<typeof delegation>[1];
+  checkConnection?: Parameters<typeof delegation>[3];
   onExit(): void;
 
   onRestart?(): void;
@@ -315,7 +317,12 @@ export function useCommandViews({
       }
 
       case 'delegation': {
-        const text = await delegation(argument, policy, coordinator);
+        const text = await delegation(
+          argument,
+          policy,
+          coordinator,
+          checkConnection,
+        );
 
         if (!text) return false;
 
