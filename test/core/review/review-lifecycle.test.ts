@@ -16,7 +16,7 @@ import {
   harness,
   target,
 } from '../../fixtures/review-harness.js';
-import { exists, until, within } from '../../fixtures/within.js';
+import { until, within } from '../../fixtures/within.js';
 
 vi.mock('../../../src/core/review/review-files.js', { spy: true });
 
@@ -116,17 +116,11 @@ test.for(['before', 'after'] as const)(
         : /leave corrections and further file review to the user/i,
     );
 
-    const snapshots = JSON.parse(
-      /^Target snapshots: (.+)$/m.exec(brief)![1]!,
-    ) as Record<string, string>;
-
-    const staged = snapshots['plan.md']!;
-    assert.equal(await readFile(staged, 'utf8'), `${target.join('\n')}\n`);
+    assert.ok(brief.includes(`\`\`\`\n${target.join('\n')}\n\`\`\``), brief);
     await sibling.publish('stopped', '');
     process.kill(sibling.pid, 'SIGTERM');
     const failure = `Review stopped: ${sibling.name} ended stopped: killed by SIGTERM · report ${sibling.reportFile}`;
     await until('stopped sibling notice', () => h.notices().includes(failure));
-    await until('staged target cleanup', async () => !(await exists(staged)));
 
     await until(
       'report turn settles',

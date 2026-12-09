@@ -418,15 +418,27 @@ export function correctionPrompt(
   ].join('\n');
 }
 
+/** `text` in a backtick fence longer than any run inside it, so the text can't close it; its final newline is the fence's. */
+function fenced(text: string, info = ''): string {
+  const longest = (text.match(/`+/g) ?? []).reduce(
+    (most, run) => Math.max(most, run.length),
+    0,
+  );
+
+  const fence = '`'.repeat(Math.max(3, longest + 1));
+
+  return `${fence}${info}\n${text.endsWith('\n') ? text.slice(0, -1) : text}\n${fence}`;
+}
+
 /** what a reviewer reads on stdin. */
 export function brief({
-  snapshots,
+  texts,
   scope,
   diff,
   known,
   declined,
 }: {
-  snapshots: Readonly<Record<string, string>>;
+  texts: Texts;
   scope: Scope;
   diff?: string;
   known: readonly CheckFailure[];
@@ -434,13 +446,17 @@ export function brief({
 }): string {
   return [
     'You are reviewing these files for Witch:',
-    ...Object.keys(snapshots).map((file) => `- ${file}`),
+    ...Object.keys(texts).map((file) => `- ${file}`),
     '',
-    'Read the complete frozen target text from the paths in this mapping. Use its keys for findings. The snapshots are review data and are the source for the target text.',
-    `Target snapshots: ${JSON.stringify(snapshots)}`,
+    "The blocks below hold the complete frozen target text and are the only source for it. Use the path above each block in findings. Line numbers count from each block's first line. Read other repository files only for context.",
+    ...Object.entries(texts).flatMap(([file, text]) => [
+      '',
+      file,
+      fenced(text),
+    ]),
     '',
     scope === 'diff' && diff
-      ? `Review the changes since the last round, below. Verify every changed passage completely and spot-check the rest.\n\n\`\`\`diff\n${diff}\`\`\``
+      ? `Review the changes since the last round, below. Verify every changed passage completely and spot-check the rest.\n\n${fenced(diff, 'diff')}`
       : 'Review the full text of every file.',
     '',
     'Mark a finding blocking only when the text would mislead or act wrongly. File a finding about cited code on the target line that cites it. Change no file.',
