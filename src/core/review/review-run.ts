@@ -24,6 +24,7 @@ import {
   changes,
   correctionPrompt,
   decide,
+  lineCount,
   parseDeclines,
   parseFindings,
   reviewerCommand,
@@ -305,11 +306,13 @@ async function reviewTargets(
   return files;
 }
 
+/** a retained report passes no `lines`: its findings reach the agent as raw text, never a correction turn. */
 function reviewerFindings(
   result: ReviewerResult,
   route: Routed,
   cwd: string,
   files: readonly string[],
+  lines?: ReadonlyMap<string, number>,
 ): Review | { failure: string } {
   let reason: string;
 
@@ -326,7 +329,7 @@ function reviewerFindings(
   else if (result.model !== route.model)
     reason = `ran on ${result.model ?? 'an unreported model'}, not ${route.model}`;
   else {
-    const findings = parseFindings(result.report, cwd, files);
+    const findings = parseFindings(result.report, cwd, files, { lines });
 
     if (!('invalid' in findings)) return { runtime: route.runtime, findings };
 
@@ -706,8 +709,35 @@ async function runReview(
   };
 
   let known: CheckFailure[] = [];
-  /** the failures a correction turn received, so each gets one attempt. */
-  let sent = new Set<string>();
+  /** how many copies of each failure a correction turn received, so each gets one attempt. */
+  let sent = new Map<string, number>();
+
+  /**
+   * the failures with more copies than a correction received, every copy, since which one is new can't be told apart.
+   * copies that are gone are forgotten first, so one that comes back counts as new.
+   */
+  const unsent = (failures: CheckFailure[], texts: Texts) => {
+    const seen = identities(failures, texts);
+    const counts = new Map<string, number>();
+
+    for (const identity of seen)
+      counts.set(identity, (counts.get(identity) ?? 0) + 1);
+
+    sent = new Map(
+      [...counts].map(([identity, count]) => [
+        identity,
+        Math.min(count, sent.get(identity) ?? 0),
+      ]),
+    );
+
+    return {
+      counts,
+      failures: failures.filter(
+        (_, index) => counts.get(seen[index]!)! > sent.get(seen[index]!)!,
+      ),
+    };
+  };
+
   let reviewed: Texts | undefined;
   let next = { number: 1, closing: false };
   let sittingOut: SitOut[] = [];
@@ -736,8 +766,8 @@ async function runReview(
     };
   };
 
-  const stopped = (reason: string): ReviewOutcome => {
-    if (!signal.aborted) host.notice(`Review stopped: ${reason}`);
+  const stopped = (reason: string, notice = reason): ReviewOutcome => {
+    if (!signal.aborted) host.notice(`Review stopped: ${notice}`);
 
     return outcome(reason, false);
   };
@@ -752,13 +782,11 @@ async function runReview(
 
     // a second pass sends failures the first correction introduced
     for (let pass = 0; pass < 2; pass++) {
-      const seen = identities(failures, snapshot.texts);
-      const unsent = seen.filter((identity) => !sent.has(identity));
-      const fresh = failures.filter((_, index) => !sent.has(seen[index]!));
+      const { counts, failures: fresh } = unsent(failures, snapshot.texts);
 
       if (!fresh.length) break;
 
-      for (const identity of unsent) sent.add(identity);
+      sent = counts;
 
       if (
         (await host.turn(correctionPrompt({ failures: fresh }))) === undefined
@@ -771,9 +799,8 @@ async function runReview(
     }
 
     const { texts } = snapshot;
-    const current = identities(failures, texts);
-    sent = new Set(current.filter((identity) => sent.has(identity)));
-    const reported = failures.filter((_, index) => sent.has(current[index]!));
+    const unreported = new Set(unsent(failures, texts).failures);
+    const reported = failures.filter((failure) => !unreported.has(failure));
     const delta = reviewed ? changes(reviewed, texts) : undefined;
     const scope = scopeFor(next, delta?.ratio ?? 0);
 
@@ -896,20 +923,45 @@ async function runReview(
     if (!results || signal.aborted) return stopped(incomplete);
 
     const reviews: Review[] = [];
-    const failed: string[] = [];
+    const failed: { reviewer: Reviewer; failure: string }[] = [];
+    const lines = new Map(files.map((file) => [file, lineCount(texts[file]!)]));
 
     for (const [index, result] of results.entries()) {
       const reviewer = reviewers[index]!;
-      const review = reviewerFindings(result, reviewer.route, cwd, files);
+
+      const review = reviewerFindings(
+        result,
+        reviewer.route,
+        cwd,
+        files,
+        lines,
+      );
 
       if ('failure' in review)
-        failed.push(reviewerProblem(reviewer, review.failure));
+        failed.push({ reviewer, failure: review.failure });
       else reviews.push(review);
     }
 
-    if (failed.length) return stopped(failed.join('; '));
+    if (failed.length) {
+      const diagnostics = failed
+        .map(({ reviewer, failure }) => reviewerProblem(reviewer, failure))
+        .join('; ');
 
-    if (!same((await read()).texts, texts))
+      // only requested outcomes travel as reports. manual outcomes join the next turn's instruction context
+      const reason = host.requested
+        ? diagnostics
+        : failed
+            .map(({ reviewer }) =>
+              reviewerProblem(reviewer, 'did not complete successfully'),
+            )
+            .join('; ');
+
+      return stopped(reason, diagnostics);
+    }
+
+    const afterReviewers = await read();
+
+    if (!same(afterReviewers.texts, texts))
       return stopped('the targets changed while reviewers read them');
 
     rounds++;
@@ -945,8 +997,9 @@ async function runReview(
 
     const declinedNow = parseDeclines(answer, sentBlockers);
     declined.push(...declinedNow);
-    // read before settling, so a correction that removed a target fails the review
-    const corrected = await read();
+    // read before settling, so a correction that removed a target fails the review. with no correction, the text
+    // just compared is what settles, so an edit landing after that compare can't pass unreviewed
+    const corrected = findings.length ? await read() : afterReviewers;
 
     const remaining = async () =>
       findings.length ? (await check(corrected)).length : known.length;
@@ -954,17 +1007,20 @@ async function runReview(
     if ('stop' in decided)
       return outcome(decided.stop, true, await remaining());
 
+    const left = untouched(
+      decided.blockers.filter(
+        (blocker) => !declinedNow.some(({ finding }) => finding === blocker),
+      ),
+      texts,
+      corrected.texts,
+    );
+
     const after = afterCorrection({
       round,
       blockers: decided.blockers.length,
       declined: declinedNow.length,
-      untouched: untouched(
-        decided.blockers.filter(
-          (blocker) => !declinedNow.some(({ finding }) => finding === blocker),
-        ),
-        texts,
-        corrected.texts,
-      ).length,
+      untouched: left.untouched.length,
+      uncertain: left.uncertain.length,
       sittingOut: decided.sittingOut,
       ...(decided.stopAfter ? { stopAfter: decided.stopAfter } : {}),
       changedDuring: !same(corrected.texts, texts),

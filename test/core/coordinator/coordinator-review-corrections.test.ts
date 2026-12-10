@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
-import { harness, names } from '../../fixtures/review-harness.js';
+import { harness, names, target } from '../../fixtures/review-harness.js';
 
 test('unapplied blockers stop the review', async (t) => {
   const h = await harness(t);
@@ -73,4 +73,65 @@ test('a blocker the correction declines leads to a closing pass that is told not
     h.notice('Review finished')!,
     /^Review finished: settled: round 2 found no blockers in a full pass · 1 blockers declined · /,
   );
+});
+
+test('a blocker cited past the end of its target reaches the correction at line 0 with its citation, and a line 0 blocker unchanged', async (t) => {
+  const h = await harness(t);
+
+  h.state.outcome = (round, { runtime }) =>
+    round === 1 && runtime === 'claude'
+      ? {
+          findings: [
+            { line: 31, blocking: true },
+            { line: 0, blocking: true },
+          ],
+        }
+      : {};
+
+  h.corrections.push(() => h.setLines({ 1: 'fixed one' }));
+  await h.coordinator.review('plan.md');
+
+  assert.match(
+    h.correctionReports()[0]!,
+    /Blocking:\n1\. plan\.md: plan\.md:31: issue on line 31\n(?:.*\n)*2\. plan\.md: issue on line 0$/m,
+  );
+});
+
+test('a copy of a sent mechanical failure that the correction adds above it reaches the next correction', async (t) => {
+  const h = await harness(t, {
+    plan: `${['one', 'two — dash', ...target.slice(2)].join('\n')}\n`,
+  });
+
+  h.corrections.push(
+    () => h.setLines({ 1: 'two — dash' }),
+    () => h.setLines({ 1: 'one', 2: 'two' }),
+  );
+
+  assert.equal(await h.coordinator.review('plan.md'), true);
+  const [first, copy, ...others] = h.correctionReports();
+  assert.match(first!, /plan\.md:2: em dash in prose/);
+
+  // which copy is new can't be told apart, so both go
+  assert.match(
+    copy!,
+    /plan\.md:1: em dash in prose\n- plan\.md:2: em dash in prose/,
+  );
+
+  assert.deepEqual(others, []);
+});
+
+test('a copy of a sent mechanical failure that a later correction brings back is not listed as already reported', async (t) => {
+  const plan = [...target];
+  plan[1] = 'two — dash';
+  plan[3] = 'two — dash';
+  const h = await harness(t, { plan: `${plan.join('\n')}\n` });
+
+  h.corrections.push(
+    () => h.setLines({ 4: 'four', 6: 'six, see [x](missing.md)' }),
+    () => h.setLines({ 4: 'two — dash', 6: 'six' }),
+  );
+
+  assert.equal(await h.coordinator.review('plan.md'), true);
+  assert.equal(h.correctionReports().length, 2);
+  assert.doesNotMatch(h.rounds[0]!.brief, /already reported/);
 });

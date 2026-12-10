@@ -40,13 +40,13 @@ const review = (runtime: string, ...findings: Finding[]): Review => ({
 const both: Round = { number: 1, scope: 'full', runtimes: ['claude', 'codex'] };
 const json = (value: unknown) => `\`\`\`json\n${JSON.stringify(value)}\n\`\`\``;
 
-test('anchorLines keeps a target finding within its lines and moves any other onto the target', () => {
+test('anchorOthers with lines keeps a target finding within its lines and moves any other onto the target', () => {
   const anchored = (file: string, line = 3) =>
     parseFindings(
       json({ findings: [{ ...finding(line, true), file }] }),
       '/w/repo',
       ['plan.md'],
-      { anchorLines: 3 },
+      { lines: new Map([['plan.md', 3]]), anchorOthers: true },
     );
 
   assert.deepEqual(anchored('/w/repo/plan.md'), [finding(3, true)]);
@@ -71,6 +71,35 @@ test('anchorLines keeps a target finding within its lines and moves any other on
       correction: 'correction 3',
     },
   ]);
+});
+
+test('lines anchors a finding past the end of its own target, and a file outside the targets still fails without anchorOthers', () => {
+  const parsed = (...findings: Finding[]) =>
+    parseFindings(json({ findings }), '/w/repo', ['a.md', 'b.md'], {
+      lines: new Map([
+        ['a.md', 9],
+        ['b.md', 3],
+      ]),
+    });
+
+  assert.deepEqual(parsed(finding(5, true, 'a.md'), finding(0, true, 'b.md')), [
+    finding(5, true, 'a.md'),
+    finding(0, true, 'b.md'),
+  ]);
+
+  assert.deepEqual(parsed(finding(5, true, 'b.md')), [
+    {
+      file: 'b.md',
+      line: 0,
+      blocking: true,
+      summary: 'b.md:5: summary 5',
+      correction: 'correction 5',
+    },
+  ]);
+
+  assert.deepEqual(parsed(finding(5, true, 'c.md')), {
+    invalid: 'c.md is not a review target',
+  });
 });
 
 test('parseFindings reads only the last json block and normalizes paths, and says why it read none', () => {
@@ -236,6 +265,7 @@ test('a quiet harness sits out the next round', () => {
       blockers: decided.blockers.length,
       declined: 0,
       untouched: 0,
+      uncertain: 0,
       sittingOut: decided.sittingOut,
       changedDuring: true,
     }),
@@ -268,6 +298,7 @@ test('a change in a single-harness round brings every harness back', () => {
       blockers: 1,
       declined: 0,
       untouched: 0,
+      uncertain: 0,
       sittingOut: decided.sittingOut,
       changedDuring: true,
     }),
@@ -286,6 +317,7 @@ test('a quiet diff round runs one closing pass with everyone', () => {
       blockers: 0,
       declined: 0,
       untouched: 0,
+      uncertain: 0,
       sittingOut: [],
       changedDuring: false,
     }),
@@ -312,6 +344,7 @@ test('a single routed runtime settles on its own', () => {
       blockers: 0,
       declined: 0,
       untouched: 0,
+      uncertain: 0,
       sittingOut: [],
       changedDuring: false,
     }),
@@ -328,11 +361,11 @@ test('a single routed runtime settles on its own', () => {
 });
 
 test('blockers in the previous corrections stop after their correction', () => {
-  const round: Round = { number: 2, scope: 'full', runtimes: ['claude'] };
+  const round: Round = { ...both, number: 2 };
 
   const decided = decide({
     round,
-    reviews: [review('claude', finding(3, true))],
+    reviews: [review('claude', finding(3, true)), review('codex')],
     previousChanges: new Map([['plan.md', new Set([3])]]),
   });
 
@@ -343,12 +376,16 @@ test('blockers in the previous corrections stop after their correction', () => {
     'every blocker sat on lines corrected since the last round',
   );
 
+  // the round an uncertain blocker forces runs with every runtime because of this
+  assert.deepEqual(decided.sittingOut, []);
+
   assert.deepEqual(
     afterCorrection({
       round,
       blockers: 1,
       declined: 0,
       untouched: 0,
+      uncertain: 0,
       sittingOut: decided.sittingOut,
       stopAfter: decided.stopAfter,
       changedDuring: true,
@@ -400,13 +437,26 @@ test('untouched keeps only blockers whose line the correction left alone', () =>
       [2, 3, 4, 5, 6, 7, 0].map((line) => finding(line, true)),
       before,
       after,
-    ).map(({ line }) => line),
-    [3, 7],
+    ),
+    { untouched: [finding(3, true), finding(7, true)], uncertain: [] },
   );
 
-  assert.deepEqual(untouched([finding(0, true, 'other.md')], before, after), [
-    finding(0, true, 'other.md'),
-  ]);
+  assert.deepEqual(untouched([finding(0, true, 'other.md')], before, after), {
+    untouched: [finding(0, true, 'other.md')],
+    uncertain: [],
+  });
+
+  // one hunk replaces 2 with two lines, which may sit on either side of the replacement
+  assert.deepEqual(
+    untouched([finding(1, true), finding(3, true), finding(4, true)], before, {
+      ...before,
+      'plan.md': 'a\nB\nguard\nc\nd\ne\nf\ng\n',
+    }),
+    {
+      untouched: [finding(4, true)],
+      uncertain: [finding(1, true), finding(3, true)],
+    },
+  );
 });
 
 test('a regression stop wins over the recall', () => {
@@ -426,6 +476,7 @@ test('a regression stop wins over the recall', () => {
       blockers: 1,
       declined: 0,
       untouched: 0,
+      uncertain: 0,
       sittingOut: decided.sittingOut,
       stopAfter: decided.stopAfter,
       changedDuring: true,
@@ -437,6 +488,22 @@ test('a regression stop wins over the recall', () => {
   );
 });
 
+test('a regression stop with an uncertain blocker goes to another round with everyone', () => {
+  assert.deepEqual(
+    afterCorrection({
+      round: { number: 2, scope: 'diff', runtimes: ['claude'] },
+      blockers: 1,
+      declined: 0,
+      untouched: 0,
+      uncertain: 1,
+      sittingOut: [],
+      stopAfter: 'every blocker sat on lines corrected since the last round',
+      changedDuring: true,
+    }),
+    { next: { number: 3, closing: false }, sittingOut: [] },
+  );
+});
+
 test('blockers all declined without a change lead to a closing pass with everyone', () => {
   assert.deepEqual(
     afterCorrection({
@@ -444,6 +511,7 @@ test('blockers all declined without a change lead to a closing pass with everyon
       blockers: 2,
       declined: 2,
       untouched: 0,
+      uncertain: 0,
       sittingOut: [{ runtime: 'codex', why: 'quiet' }],
       changedDuring: false,
     }),
@@ -458,6 +526,7 @@ test('a blocker neither declined nor applied stops the loop', () => {
       blockers: 2,
       declined: 1,
       untouched: 1,
+      uncertain: 0,
       sittingOut: [],
       changedDuring: false,
     }),
@@ -484,6 +553,14 @@ test('parseDeclines maps numbers to the blockers sent and ignores anything else'
   assert.deepEqual(parseDeclines('Changed plan.md.', blockers), []);
 
   assert.deepEqual(
+    parseDeclines(
+      `${json({ declined: [{ blocker: 1, reason: 'line 3 is right' }] })}\n\nOn reflection I applied it.`,
+      blockers,
+    ),
+    [],
+  );
+
+  assert.deepEqual(
     parseDeclines(json({ declined: [{ blocker: 1, reason: '' }] }), blockers),
     [],
   );
@@ -505,6 +582,7 @@ test('unapplied blockers stop the loop', () => {
         blockers: 1,
         declined: 0,
         untouched: 1,
+        uncertain: 0,
         sittingOut: [],
         ...(stopAfter ? { stopAfter } : {}),
         changedDuring: false,
@@ -655,7 +733,7 @@ test('brief carries the diff for a diff round and asks for the full text in a fu
   assert.match(full, /Use line 0 for a finding about that file as a whole/);
   assert.doesNotMatch(full, /changes since the last round/);
   assert.doesNotMatch(full, /already reported/);
-  assert.doesNotMatch(full, /verified these blockers false/);
+  assert.doesNotMatch(full, /Earlier corrections declined these blockers/);
 });
 
 test('the correction instruction carries the rules and the report carries the findings', () => {
@@ -715,6 +793,6 @@ test('the correction instruction carries the rules and the report carries the fi
     failures: [{ file: 'plan.md', line: 2, message: 'em dash in prose' }],
   });
 
-  assert.match(mechanical.instruction, /^- plan\.md:2: em dash in prose$/m);
-  assert.equal(mechanical.report, undefined);
+  assert.doesNotMatch(mechanical.instruction, /em dash/);
+  assert.equal(mechanical.report, '- plan.md:2: em dash in prose');
 });

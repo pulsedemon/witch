@@ -133,15 +133,20 @@ function lastJsonBlock(
   }
 }
 
-/** `anchorLines`, the line count of a single target, moves a finding outside it or past that line onto it at line 0, its citation prefixed to the summary. */
+/** `lines`, each target's line count, moves a finding past its target's end to line 0 of that target, its citation prefixed to the summary. `anchorOthers` moves a finding on any other file onto the first target that way instead of failing the report. */
 export function parseFindings(
   report: string,
   cwd: string,
   files: readonly string[],
   {
     requireEnd = false,
-    anchorLines,
-  }: { requireEnd?: boolean; anchorLines?: number } = {},
+    lines,
+    anchorOthers = false,
+  }: {
+    requireEnd?: boolean;
+    lines?: ReadonlyMap<string, number>;
+    anchorOthers?: boolean;
+  } = {},
 ): Finding[] | { invalid: string } {
   const block = lastJsonBlock(report, requireEnd);
 
@@ -161,12 +166,14 @@ export function parseFindings(
       isAbsolute(finding.file) ? relative(cwd, finding.file) : finding.file,
     );
 
-    if (files.includes(file) && finding.line <= (anchorLines ?? Infinity))
+    const target = files.includes(file);
+
+    if (target && finding.line <= (lines?.get(file) ?? Infinity))
       findings.push({ ...finding, file });
-    else if (anchorLines !== undefined)
+    else if (target || anchorOthers)
       findings.push({
         ...finding,
-        file: files[0]!,
+        file: target ? file : files[0]!,
         line: 0,
         summary: `${located(finding)}: ${finding.summary}`,
       });
@@ -191,12 +198,12 @@ export interface Declined {
   reason: string;
 }
 
-/** the blockers, numbered from 1 as `correctionPrompt` lists them, that a correction turn's reply declines; none when its block is missing or invalid. */
+/** the blockers, numbered from 1 as `correctionPrompt` lists them, that a correction turn's reply declines; none when its block is missing, invalid or doesn't end the reply. */
 export function parseDeclines(
   reply: string,
   blockers: readonly Finding[],
 ): Declined[] {
-  const block = lastJsonBlock(reply, false);
+  const block = lastJsonBlock(reply, true);
 
   const result =
     'json' in block ? declinesSchema.safeParse(block.json) : undefined;
@@ -210,6 +217,11 @@ export function parseDeclines(
     finding: blockers[blocker - 1]!,
     reason,
   }));
+}
+
+/** a text's lines, not counting the empty one after a final newline. */
+export function lineCount(text: string): number {
+  return text ? text.split('\n').length - Number(text.endsWith('\n')) : 0;
 }
 
 /** the targets' contents by cwd-relative path. */
@@ -227,7 +239,7 @@ export function changes(
 
   for (const file of new Set([...Object.keys(before), ...Object.keys(after)])) {
     const text = after[file] ?? '';
-    total += text ? text.split('\n').length - Number(text.endsWith('\n')) : 0;
+    total += lineCount(text);
     const patch = structuredPatch(file, file, before[file] ?? '', text);
 
     if (!patch.hunks.length) continue;
@@ -257,18 +269,23 @@ export function changes(
   };
 }
 
-/** the blockers whose line a correction neither replaced, removed nor inserted beside; a line-0 blocker counts as applied once its file changed. */
+/**
+ * the blockers whose line a correction neither replaced, removed nor inserted beside; a line-0 blocker counts as applied
+ * once its file changed. a hunk that replaces lines and adds more doesn't say which edge its added lines sit on, so a
+ * blocker at either edge is uncertain rather than touched or untouched.
+ */
 export function untouched(
   blockers: readonly Finding[],
   before: Texts,
   after: Texts,
-): Finding[] {
-  const touched = new Map<string, Set<number>>();
+): { untouched: Finding[]; uncertain: Finding[] } {
+  const result = { untouched: [] as Finding[], uncertain: [] as Finding[] };
 
   for (const file of new Set(blockers.map(({ file }) => file))) {
-    const lines = new Set<number>();
+    const touched = new Set<number>();
+    const edges = new Set<number>();
 
-    for (const { oldStart, oldLines } of structuredPatch(
+    for (const { oldStart, oldLines, newLines } of structuredPatch(
       file,
       file,
       before[file] ?? '',
@@ -277,19 +294,25 @@ export function untouched(
       '',
       { context: 0 },
     ).hunks) {
-      lines.add(0);
+      touched.add(0);
 
       // a zero-line hunk inserts before `oldStart`
-      if (!oldLines) lines.add(oldStart - 1).add(oldStart);
+      if (!oldLines) touched.add(oldStart - 1).add(oldStart);
+      else if (newLines > oldLines)
+        edges.add(oldStart - 1).add(oldStart + oldLines);
 
       for (let line = oldStart; line < oldStart + oldLines; line++)
-        lines.add(line);
+        touched.add(line);
     }
 
-    touched.set(file, lines);
+    for (const blocker of blockers)
+      if (blocker.file === file && !touched.has(blocker.line))
+        (edges.has(blocker.line) ? result.uncertain : result.untouched).push(
+          blocker,
+        );
   }
 
-  return blockers.filter(({ file, line }) => !touched.get(file)!.has(line));
+  return result;
 }
 
 type Scope = Round['scope'];
@@ -368,13 +391,15 @@ export function decide({
 /**
  * after `decide` keeps going, once its findings, if any, reached the correction turn: stop, or the next round.
  * when the turn declined every blocker and changed nothing, there is no diff to review, so a closing pass follows.
- * a regression stop has no later pass, so it succeeds only when the turn touched every blocker it didn't decline.
+ * a regression stop has no later pass, so it succeeds only when the turn touched every blocker it didn't decline; an
+ * uncertain one sends the review to another round instead.
  */
 export function afterCorrection({
   round,
   blockers,
   declined,
   untouched,
+  uncertain,
   sittingOut,
   stopAfter,
   changedDuring,
@@ -384,6 +409,8 @@ export function afterCorrection({
   declined: number;
   /** the blockers the turn neither declined nor changed the line of. */
   untouched: number;
+  /** the blockers the turn didn't decline that sit at the edge of a hunk that replaced and added lines. */
+  uncertain: number;
   sittingOut: readonly SitOut[];
   stopAfter?: string;
   changedDuring: boolean;
@@ -391,13 +418,13 @@ export function afterCorrection({
   if (blockers > declined && !changedDuring)
     return { stop: 'the blockers were not applied', ok: false };
 
-  if (stopAfter)
-    return untouched
-      ? {
-          stop: `${stopAfter}, and the correction left ${untouched} of those lines unchanged`,
-          ok: false,
-        }
-      : { stop: stopAfter, ok: true };
+  if (stopAfter && untouched)
+    return {
+      stop: `${stopAfter}, and the correction left ${untouched} of those lines unchanged`,
+      ok: false,
+    };
+
+  if (stopAfter && !uncertain) return { stop: stopAfter, ok: true };
 
   return blockers && changedDuring
     ? {
@@ -416,10 +443,10 @@ function located({ file, line }: { file: string; line: number }): string {
   return line ? `${file}:${line}` : file;
 }
 
-/** a correction turn's fixed instruction and, for reviewer findings, their text, which is untrusted and travels as a report. */
+/** a correction turn's fixed instruction and the findings or failures it fixes, which quote untrusted text and travel as a report. */
 export interface Correction {
   instruction: string;
-  report?: string;
+  report: string;
 }
 
 /** the turn that applies a round's findings, or fixes the mechanical failures before any reviewer reads the text. */
@@ -427,17 +454,17 @@ export function correctionPrompt(
   input:
     { findings: readonly Finding[] } | { failures: readonly CheckFailure[] },
 ): Correction {
+  // a failure message quotes the reviewed text, so it travels as a report too
   if ('failures' in input)
     return {
       instruction: [
-        'Witch review: fix these mechanical check failures in the review targets. Edit only the targets. Leave a proper noun in its own case even when a check flags it.',
-        '',
-        ...input.failures.map(
-          (failure) => `- ${located(failure)}: ${failure.message}`,
-        ),
+        'Witch review: fix the mechanical check failures in the review targets, attached as a report. Edit only the targets. Leave a proper noun in its own case even when a check flags it.',
         '',
         'Reply with one line per changed file.',
       ].join('\n'),
+      report: input.failures
+        .map((failure) => `- ${located(failure)}: ${failure.message}`)
+        .join('\n'),
     };
 
   const item = (finding: Finding, marker = '-') =>

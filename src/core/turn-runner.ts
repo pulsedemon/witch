@@ -411,7 +411,7 @@ export class TurnRunner {
     const done = await this.run(instruction, 'correction', {
       silent: 'correction',
       delivered,
-      report: report === undefined ? undefined : { text: report },
+      report: { text: report },
     });
 
     if (

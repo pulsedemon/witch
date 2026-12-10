@@ -553,6 +553,32 @@ test('a setext heading has a slug', async () => {
   );
 });
 
+test('a setext heading spans its paragraph lines and starts after a rule or indented code', async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md':
+        '[a](#two-line-title) [b](#ruled) [c](#spaced) [d](#tabbed) [e](#title)\n\nTwo line\ntitle\n=====\n\n***\nRuled\n=====\n\n    code\nSpaced\n======\n\n \tcode\nTabbed\n======\n',
+    }),
+    ['1: no heading in plan.md has the anchor #title'],
+  );
+});
+
+test('a heading in a blockquote, opening a list item or indented under one has an anchor, and a setext run stays within one quote depth', async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md':
+        '[a](r.md#quoted) [b](r.md#listed) [c](r.md#setext-quoted) [d](r.md#code) [e](r.md#mixed) [f](r.md#deep) [g](r.md#nested) [h](r.md#item-code)\n',
+      'r.md':
+        '> ## Quoted\n\n- ## Listed\n\n> Setext\n> quoted\n> ---\n\n    # code\n\nMixed\n> ---\n\n- a\n\n    ## Deep\n  - c\n    ## Nested\n\n        # item code\n',
+    }),
+    [
+      '1: no heading in r.md has the anchor #code',
+      '1: no heading in r.md has the anchor #mixed',
+      '1: no heading in r.md has the anchor #item-code',
+    ],
+  );
+});
+
 test('a heading inside fenced code is not an anchor', async () => {
   assert.deepEqual(
     await check({ 'plan.md': '[a](#hidden)\n\n```\n# Hidden\n```\n' }),
@@ -631,6 +657,19 @@ test("a tag's id counts with a quoted > before it or in single quotes", async ()
   );
 });
 
+test("an id= quoted inside another attribute's value is not an anchor, and a name is one only on an <a>", async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md':
+        '<a title=\'example id="ghost"\'></a><span NAME="spanned"></span><A name="real"></A><div ID="box"></div>\n\n[g](#ghost) [s](#spanned) [r](#real) [b](#box)\n',
+    }),
+    [
+      '3: no heading in plan.md has the anchor #ghost',
+      '3: no heading in plan.md has the anchor #spanned',
+    ],
+  );
+});
+
 test('an escaped backtick opens no code span', async () => {
   assert.deepEqual(await check({ 'plan.md': '\\` [a](missing.md) `ok`\n' }), [
     '1: link target missing.md does not exist',
@@ -654,6 +693,45 @@ test('an escaped opening bracket starts no link, and an escaped backslash before
   );
 });
 
+test("a link's text may hold balanced brackets, and a link inside it is the link while the outer brackets are text", async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md':
+        'see [the [draft]](gone.md)\nsee [a [b](gone.md)](plan.md) [a [b][r]](gone.md)\n\n[r]: plan.md\n',
+    }),
+    [
+      '1: link target gone.md does not exist',
+      '2: link target gone.md does not exist',
+    ],
+  );
+});
+
+test('reference links are checked where they are used, through the first definition of their label, which is not prose', async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md':
+        'see [guide][Ref] and [ref][]\nand [REF] but not [other]\nsee [guide][PR] and [x][CI]\nsee [outer [inner][i]][o]\nand [z]\ntext\n[z]: gone.md\n\n[ref]: gone.md "t"\n[ref]: rules.md\n[pr]: plan.md\n[unused]: docs/PR.md\n[i]: gone.md\n[o]: plan.md\n',
+    }),
+    [
+      '1: link target gone.md does not exist',
+      '1: link target gone.md does not exist',
+      '2: link target gone.md does not exist',
+      '3: uppercase CI in prose',
+      '4: link target gone.md does not exist',
+    ],
+  );
+});
+
+test('a code span runs across the lines of its paragraph but not into the next block', async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md':
+        'run `a\nPR\n[y]: gone.md\nplan.md:9\nb` now\n# head `x\nPR `y\n',
+    }),
+    ['7: uppercase PR in prose'],
+  );
+});
+
 test('an angle-bracketed link destination is read as the path inside it', async () => {
   assert.deepEqual(
     await check({
@@ -661,6 +739,21 @@ test('an angle-bracketed link destination is read as the path inside it', async 
       LICENSE: 'x\n',
     }),
     ['1: link target GONE does not exist'],
+  );
+});
+
+test('an angle-bracketed destination may hold spaces and a closing parenthesis, in links and writing rules', async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md':
+        '[a](<my guide.md#gone>) [b](<guide) PR.md>) [c](<missing draft.md>)\n',
+      'my guide.md': '# Guide\n',
+      'guide) PR.md': 'x\n',
+    }),
+    [
+      '1: no heading in my guide.md has the anchor #gone',
+      '1: link target missing draft.md does not exist',
+    ],
   );
 });
 
@@ -775,12 +868,14 @@ test('an id quoted in a code span is not an anchor, and one in a tag is', async 
   );
 });
 
-test('a git failure other than a missing repository or origin stops the checks', async () => {
+test('a git failure other than a missing repository or origin stops the checks, which no target but markdown reach', async () => {
   const root = await scratch('witch-review-checks-');
   await execute('git', ['init', '-q'], { cwd: root });
   await writeFile(join(root, '.git', 'config'), '[core\n');
   await writeFile(join(root, 'plan.md'), 'x\n');
+  await writeFile(join(root, 'plan.ts'), 'x\n');
   await assert.rejects(checkFiles(root, ['plan.md']), /bad config/);
+  assert.deepEqual(await checkFiles(root, ['plan.ts']), []);
 });
 
 test('a checkout whose Git directory is unusable stops the checks', async () => {
@@ -795,6 +890,23 @@ test('a target that is not markdown gets no checks', async () => {
   assert.deepEqual(
     await check({ 'plan.ts': '// a — PR, see [b](missing.md)\n' }, 'plan.ts'),
     [],
+  );
+});
+
+test('extensions match in any case', async () => {
+  assert.deepEqual(
+    await check(
+      {
+        'P.MD': '[a](G.MD#nope)\n`S.MTS:1-2`\n',
+        'G.MD': '# Yes\n',
+        'S.MTS': 'f(\n  1,\n);\n',
+      },
+      'P.MD',
+    ),
+    [
+      '1: no heading in G.MD has the anchor #nope',
+      '2: range ends at line 2, but a block it opens closes at line 3',
+    ],
   );
 });
 
@@ -818,6 +930,58 @@ test('a link title and an encoded space are handled', async () => {
       'my file.md': 'text\n',
     }),
     [],
+  );
+});
+
+test('a link title may be single-quoted or parenthesized and escape its delimiter, in links and writing rules', async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md':
+        "[a](gone.md 'the author\\'s guide') [b](lost.md (draft)) [c](<x.md> \"version (draft) — archive\")\n",
+      'x.md': 'x\n',
+    }),
+    [
+      '1: link target gone.md does not exist',
+      '1: link target lost.md does not exist',
+    ],
+  );
+});
+
+test('link checks read escaped parentheses both alone and inside a balanced pair', async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md':
+        '[a](x.md "draft) CI notes") [b](docs/guide\\(draft\\).md) [c](docs/gone\\(x\\).md) [d](docs/draft\\).md) [e](docs/(a\\)b)/CI.md#missing) [f](docs/a\\ b.md)\n',
+      'x.md': 'x\n',
+      'docs/guide(draft).md': 'x\n',
+      'docs/draft).md': 'x\n',
+      'docs/(a)b)/CI.md': 'x\n',
+    }),
+    [
+      '1: link target docs/gone(x).md does not exist',
+      '1: no heading in docs/(a)b)/CI.md has the anchor #missing',
+    ],
+  );
+});
+
+test('bare link destinations keep literal backslashes and greater-than signs', async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md': '[a](docs/a\\b.md#missing) [b](docs/v>CI.md)\n',
+      'docs/a\\b.md': '# Guide\n',
+      'docs/v>CI.md': '# Guide\n',
+    }),
+    ['1: no heading in docs/a\\b.md has the anchor #missing'],
+  );
+});
+
+test('a heading slug omits link titles and nested destinations', async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md':
+        '# Read [this](docs/(one(two(three)))/CI.md "draft) CI notes")\n\n[heading](#read-this)\n',
+    }),
+    ['1: link target docs/(one(two(three)))/CI.md does not exist'],
   );
 });
 
@@ -905,21 +1069,25 @@ async function committed(
   return { root, commit: (await git('rev-parse', 'HEAD')).stdout.trim() };
 }
 
-test('a blob link to a missing path fails and an unreadable revision is skipped', async () => {
+test('a blob link to a missing path fails, an unreadable revision is skipped, and one without a line or heading fragment needs only the path to exist, however large its file', async () => {
   const { root, commit } = await committed('git@github.com:owner/repo.git', {
     'x.ts': 'one\n',
+    'big.txt': 'x'.repeat(65 * 1024 * 1024),
   });
 
   await writeFile(
     join(root, 'plan.md'),
-    `[a](https://github.com/owner/repo/blob/${commit}/gone.ts#L1)\n[b](https://github.com/owner/repo/blob/0000000/x.ts#L1)\n[c](https://github.com/other/repo/blob/${commit}/gone.ts)\n`,
+    `[a](https://github.com/owner/repo/blob/${commit}/gone.ts#L1)\n[b](https://github.com/owner/repo/blob/0000000/x.ts#L1)\n[c](https://github.com/other/repo/blob/${commit}/gone.ts)\n[d](https://github.com/owner/repo/blob/${commit}/big.txt)\n[e](https://github.com/owner/repo/blob/${commit}/gone.txt#top)\n`,
   );
 
   assert.deepEqual(
     (await checkFiles(root, ['plan.md'])).map(
       ({ line, message }) => `${line}: ${message}`,
     ),
-    ['1: link target gone.ts does not exist'],
+    [
+      '1: link target gone.ts does not exist',
+      '5: link target gone.txt does not exist',
+    ],
   );
 });
 
@@ -1069,6 +1237,38 @@ test("comments and escapes don't count", async () => {
   );
 });
 
+test("a template literal inside a template's interpolation keeps its braces out of the count", async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md': '`src/c.js:1-3`\n',
+      'src/c.js': 'function f() {\n  return `a${`{`}b${{ c: 1 }.c}`;\n}\n',
+    }),
+    [],
+  );
+});
+
+test("a regex at the start of a template's interpolation keeps its brace out of the count", async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md': '`src/c.js:2-3`\n',
+      'src/c.js':
+        'function f(value) {\n  return `${1}${/\\}/u.test(value) && (() => {\n    return 1;\n  })()}`;\n}\n',
+    }),
+    ['1: range ends at line 3, but a block it opens closes at line 4'],
+  );
+});
+
+test('a string continued past an escaped line ending keeps its braces out of the count', async () => {
+  for (const ending of ['\n', '\r\n'])
+    assert.deepEqual(
+      await check({
+        'plan.md': '`src/c.js:1-2`\n',
+        'src/c.js': `const a = "x\\${ending}{";${ending}const b = 1;${ending}`,
+      }),
+      [],
+    );
+});
+
 test("a URL in a string doesn't hide a closer", async () => {
   assert.deepEqual(
     await check({
@@ -1087,6 +1287,24 @@ test('a JSX closing tag is not a regex', async () => {
         'const j = (\n  <Box>{x && <Text>y</Text>}{z.map((r) => <Row key={r} />)}</Box>\n);\n',
     }),
     [],
+  );
+});
+
+test("JSX text and attribute strings keep their brackets out of the count, an element's expressions don't, and a TS type assertion or TSX type parameter list opens no element", async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md':
+        '`src/j.jsx:1-5`\n`src/j.jsx:6-7`\n`src/a.ts:1-3`\n`src/b.tsx:1-3`\n`src/b.tsx:4-5`\n',
+      'src/j.jsx':
+        'const j = (\n  <a title=")" c={<b></b>}>\n    <b>(</b>{"("}\n  </a>\n);\nconst k = <a>{f(\n  1,\n)}</a>;\n',
+      'src/a.ts': 'const a = <A>(\n  b\n);\n',
+      'src/b.tsx':
+        'const f = <T,>(x: T) => {\n  return x;\n};\nconst g = <T = unknown>(x: T) => {\n  return x;\n};\n',
+    }),
+    [
+      '2: range ends at line 7, but a block it opens closes at line 8',
+      '5: range ends at line 5, but a block it opens closes at line 6',
+    ],
   );
 });
 
@@ -1258,8 +1476,21 @@ test('a leading rule with no closing one is not front matter', async () => {
 });
 
 test('front matter is not prose', async () => {
-  assert.deepEqual(
-    await check({ 'plan.md': '---\ntitle: a — b\n---\n\nx\n\n---\n— here\n' }),
-    ['8: em dash in prose'],
-  );
+  for (const ending of ['\n', '\r\n'])
+    assert.deepEqual(
+      await check({
+        'plan.md': [
+          '---',
+          'title: a — b',
+          '---',
+          '',
+          'x',
+          '',
+          '---',
+          '— here',
+          '',
+        ].join(ending),
+      }),
+      ['8: em dash in prose'],
+    );
 });
