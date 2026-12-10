@@ -695,7 +695,8 @@ test('an escaped opening bracket starts no link, and an escaped backslash before
 test("a link's text may hold balanced brackets, and a link inside it is the link while the outer brackets are text", async () => {
   assert.deepEqual(
     await check({
-      'plan.md': 'see [the [draft]](gone.md)\nsee [a [b](gone.md)](plan.md)\n',
+      'plan.md':
+        'see [the [draft]](gone.md)\nsee [a [b](gone.md)](plan.md) [a [b][r]](gone.md)\n\n[r]: plan.md\n',
     }),
     [
       '1: link target gone.md does not exist',
@@ -721,8 +722,10 @@ test('reference links are checked where they are used, through the first definit
 
 test('a code span runs across the lines of its paragraph but not into the next block', async () => {
   assert.deepEqual(
-    await check({ 'plan.md': 'run `a\nPR\nb` now\n# head `x\nPR `y\n' }),
-    ['5: uppercase PR in prose'],
+    await check({
+      'plan.md': 'run `a\nPR\nplan.md:9\nb` now\n# head `x\nPR `y\n',
+    }),
+    ['6: uppercase PR in prose'],
   );
 });
 
@@ -1063,39 +1066,25 @@ async function committed(
   return { root, commit: (await git('rev-parse', 'HEAD')).stdout.trim() };
 }
 
-test('a blob link to a missing path fails and an unreadable revision is skipped', async () => {
+test('a blob link to a missing path fails, an unreadable revision is skipped, and one without a line or heading fragment needs only the path to exist, however large its file', async () => {
   const { root, commit } = await committed('git@github.com:owner/repo.git', {
     'x.ts': 'one\n',
-  });
-
-  await writeFile(
-    join(root, 'plan.md'),
-    `[a](https://github.com/owner/repo/blob/${commit}/gone.ts#L1)\n[b](https://github.com/owner/repo/blob/0000000/x.ts#L1)\n[c](https://github.com/other/repo/blob/${commit}/gone.ts)\n`,
-  );
-
-  assert.deepEqual(
-    (await checkFiles(root, ['plan.md'])).map(
-      ({ line, message }) => `${line}: ${message}`,
-    ),
-    ['1: link target gone.ts does not exist'],
-  );
-});
-
-test('a blob link without a line or heading fragment needs only the path to exist, however large its file', async () => {
-  const { root, commit } = await committed('git@github.com:owner/repo.git', {
     'big.txt': 'x'.repeat(65 * 1024 * 1024),
   });
 
   await writeFile(
     join(root, 'plan.md'),
-    `[a](https://github.com/owner/repo/blob/${commit}/big.txt)\n[b](https://github.com/owner/repo/blob/${commit}/gone.txt#top)\n`,
+    `[a](https://github.com/owner/repo/blob/${commit}/gone.ts#L1)\n[b](https://github.com/owner/repo/blob/0000000/x.ts#L1)\n[c](https://github.com/other/repo/blob/${commit}/gone.ts)\n[d](https://github.com/owner/repo/blob/${commit}/big.txt)\n[e](https://github.com/owner/repo/blob/${commit}/gone.txt#top)\n`,
   );
 
   assert.deepEqual(
     (await checkFiles(root, ['plan.md'])).map(
       ({ line, message }) => `${line}: ${message}`,
     ),
-    ['2: link target gone.txt does not exist'],
+    [
+      '1: link target gone.ts does not exist',
+      '5: link target gone.txt does not exist',
+    ],
   );
 });
 
@@ -1302,13 +1291,17 @@ test("JSX text and attribute strings keep their brackets out of the count, an el
   assert.deepEqual(
     await check({
       'plan.md':
-        '`src/j.jsx:1-5`\n`src/j.jsx:6-7`\n`src/a.ts:1-3`\n`src/b.tsx:1-3`\n',
+        '`src/j.jsx:1-5`\n`src/j.jsx:6-7`\n`src/a.ts:1-3`\n`src/b.tsx:1-3`\n`src/b.tsx:4-5`\n',
       'src/j.jsx':
-        'const j = (\n  <a title=")">\n    <b>(</b>{"("}\n  </a>\n);\nconst k = <a>{f(\n  1,\n)}</a>;\n',
+        'const j = (\n  <a title=")" c={<b></b>}>\n    <b>(</b>{"("}\n  </a>\n);\nconst k = <a>{f(\n  1,\n)}</a>;\n',
       'src/a.ts': 'const a = <A>(\n  b\n);\n',
-      'src/b.tsx': 'const f = <T,>(x: T) => {\n  return x;\n};\n',
+      'src/b.tsx':
+        'const f = <T,>(x: T) => {\n  return x;\n};\nconst g = <T = unknown>(x: T) => {\n  return x;\n};\n',
     }),
-    ['2: range ends at line 7, but a block it opens closes at line 8'],
+    [
+      '2: range ends at line 7, but a block it opens closes at line 8',
+      '5: range ends at line 5, but a block it opens closes at line 6',
+    ],
   );
 });
 

@@ -383,9 +383,12 @@ function markdownLines(lines: readonly string[]): MarkdownLine[] {
         if (position) split.push([]);
 
         if (raw)
-          split
-            .at(-1)!
-            .push(pieces.length === 1 ? part : { ...part, raw, text: raw });
+          split.at(-1)!.push(
+            // a code span keeps its whole text, so no one line of it reads as a citation
+            pieces.length === 1 || part.code
+              ? { ...part, raw }
+              : { ...part, raw, text: raw },
+          );
       }
     }
 
@@ -591,13 +594,20 @@ function links(
     });
   };
 
+  const reference = (match: RegExpMatchArray) =>
+    definitions.get(normalizeLabel(match[2] || match[1]!));
+
+  // a link's text holds no link, so an inner one is the link and the outer brackets are text
+  const holdsLink = (label: string) =>
+    nestedLink.test(label) ||
+    [...label.matchAll(referenceLink)].some((match) => reference(match));
+
   linkMatch.lastIndex = 0;
 
   for (let match; (match = linkMatch.exec(masked));) {
     if (escaped(masked, match.index)) continue;
 
-    // a link's text holds no link, so the inner one is the link and the outer brackets are text
-    if (nestedLink.test(match[1]!)) {
+    if (holdsLink(match[1]!)) {
       linkMatch.lastIndex = match.index + 1;
 
       continue;
@@ -614,11 +624,23 @@ function links(
       masked.slice(match.index + match[0].length);
   }
 
-  for (const match of masked.matchAll(referenceLink)) {
-    const written = definitions.get(normalizeLabel(match[2] || match[1]!));
+  referenceLink.lastIndex = 0;
 
-    if (written !== undefined && !escaped(masked, match.index))
-      add(match.index + 1, match[1]!, written);
+  for (let match; (match = referenceLink.exec(masked));) {
+    const written = reference(match);
+
+    // brackets that make no link may hold one
+    if (
+      written === undefined ||
+      escaped(masked, match.index) ||
+      holdsLink(match[1]!)
+    ) {
+      referenceLink.lastIndex = match.index + 1;
+
+      continue;
+    }
+
+    add(match.index + 1, match[1]!, written);
   }
 
   return found;
@@ -803,10 +825,11 @@ function openBlock(
     braces: number;
     state: '`' | 'tag' | 'text';
     elements: number;
+    closing: boolean;
   }[] = [];
 
   const expression = (from: '`' | 'tag' | 'text') => {
-    returns.push({ braces, state: from, elements });
+    returns.push({ braces, state: from, elements, closing });
     state = 'code';
     // an expression starts where a `/` opens a regex
     previous = '{';
@@ -931,7 +954,7 @@ function openBlock(
     }
 
     if (char === '}' && returns.at(-1)?.braces === braces) {
-      ({ state, elements } = returns.pop()!);
+      ({ state, elements, closing } = returns.pop()!);
 
       continue;
     }
@@ -1007,8 +1030,8 @@ function openBlock(
   return done || 'never';
 }
 
-/** a tag opening an element or fragment, unlike a `<T,>` or `<T extends U>` type parameter list. */
-const element = /<(?:>|[A-Za-z](?![\w$]*\s*(?:,|extends\s)))/y;
+/** a tag opening an element or fragment, unlike a `<T,>`, `<T = U>` or `<T extends U>` type parameter list. */
+const element = /<(?:>|[A-Za-z](?![\w$]*\s*(?:,|=|extends\s)))/y;
 
 /** the index of the last non-space character before `index`. */
 function before(text: string, index: number): number {
