@@ -88,6 +88,25 @@ async function setup(
   return { session, peer, registry: f.registry, report, route, policy };
 }
 
+/** a demand read that never settles, and a wait the test ends once the router has asked for it, in place of the router's timer. */
+function stalledRead() {
+  const demand = Promise.withResolvers<never>();
+  const requested = Promise.withResolvers<void>();
+  const expired = Promise.withResolvers<void>();
+
+  return {
+    demand,
+    requested: requested.promise,
+    expire: () => expired.resolve(),
+    read: () => {
+      requested.resolve();
+
+      return demand.promise;
+    },
+    wait: () => expired.promise,
+  };
+}
+
 test('a coordinator in another project protects its runtime only while active and under pressure', async (t) => {
   const f = await setup(t.onTestFinished);
   const peerId = f.peer.coordinator.snapshot.conversation!.id;
@@ -393,24 +412,27 @@ test('failed and slow workload reads retain diagnostics and protection through t
     ),
   );
 
-  const demand = Promise.withResolvers<never>();
+  const stall = stalledRead();
+  const { demand } = stall;
 
   f.session.coordination.router = router(
     f.session.coordinator,
     { read: async () => f.policy },
-    () => demand.promise,
+    stall.read,
     async () => true,
+    stall.wait,
   );
 
-  const started = performance.now();
-  const slow = await f.route();
+  const routing = f.route();
+  await stall.requested;
+  stall.expire();
+  const slow = await routing;
 
   assert.deepEqual(
     slow.routes.map(({ runtime }) => runtime),
     ['b'],
   );
 
-  assert.ok(performance.now() - started >= 2900);
   assert.match(slow.folded![0]!.reason, /coordinator activity is unknown/);
 
   assert.ok(
@@ -491,16 +513,21 @@ test('a workload read that expires reports the routing timeout once, before or a
 
   await f.route();
   assert.deepEqual(workloadWarnings(f), [timedOut]);
-  const demand = Promise.withResolvers<never>();
+  const stall = stalledRead();
+  const { demand } = stall;
 
   f.session.coordination.router = router(
     f.session.coordinator,
     { read: async () => f.policy },
-    () => demand.promise,
+    stall.read,
     async () => true,
+    stall.wait,
   );
 
-  await f.route();
+  const routing = f.route();
+  await stall.requested;
+  stall.expire();
+  await routing;
   demand.reject(new DeadlineExpired());
   await demand.promise.catch(() => {});
   assert.deepEqual(workloadWarnings(f), [timedOut, timedOut]);
@@ -508,16 +535,21 @@ test('a workload read that expires reports the routing timeout once, before or a
 
 test('a workload failure after timeout stays out of another conversation', async (t) => {
   const f = await setup(t.onTestFinished);
-  const demand = Promise.withResolvers<never>();
+  const stall = stalledRead();
+  const { demand } = stall;
 
   f.session.coordination.router = router(
     f.session.coordinator,
     { read: async () => f.policy },
-    () => demand.promise,
+    stall.read,
     async () => true,
+    stall.wait,
   );
 
-  await f.route();
+  const routing = f.route();
+  await stall.requested;
+  stall.expire();
+  await routing;
   const before = f.session.coordinator.snapshot.conversation!.id;
   await f.session.coordinator.newConversation();
   assert.notEqual(f.session.coordinator.snapshot.conversation!.id, before);

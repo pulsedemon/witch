@@ -185,11 +185,14 @@ export async function runWitch(
     new SharedUsageStore(join(store.root, 'usage.json')),
   );
 
-  if (nativeExecutable('opencode'))
+  if (nativeExecutable('opencode')) {
     coordinator.accountUsage.register({
       id: 'opencode',
       read: readOpencodeAccount,
     });
+
+    void checkOpencodeConnection();
+  }
 
   /** a desktop action that failed; nothing in the conversation depends on it. */
   const warn = (error: unknown) =>

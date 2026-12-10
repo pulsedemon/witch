@@ -1,5 +1,4 @@
 import { nativeExecutable } from '../../agents/executable.js';
-import { opencodeConnected } from '../../agents/opencode/connection.js';
 import {
   opencodeFamilies,
   opencodeModels,
@@ -17,6 +16,8 @@ interface FamiliarOnlyRuntime {
   latest: Readonly<Record<string, string>>;
   /** why routing leaves it out while its provider isn't connected, and how to connect it. */
   unconnected: string;
+  /** why routing leaves it out while the connection check hasn't answered. */
+  checking: string;
 }
 
 const familiarOnlyRuntimes: readonly FamiliarOnlyRuntime[] = [
@@ -27,6 +28,8 @@ const familiarOnlyRuntimes: readonly FamiliarOnlyRuntime[] = [
     latest: opencodeFamilies,
     unconnected:
       'OpenRouter is not connected; run `pnpm exec opencode auth login`',
+    checking:
+      'the OpenRouter connection check has not finished; route again shortly',
   },
 ];
 
@@ -44,7 +47,7 @@ export const familiarOnlyModels: readonly ModelChoice[] =
  */
 export function routingView(
   snapshot: Pick<Snapshot, 'agents' | 'models' | 'latest'>,
-  connected: boolean = opencodeConnected(),
+  connected: boolean | undefined,
   installed: (runtime: string) => boolean = (runtime) =>
     !!nativeExecutable(runtime),
 ) {
@@ -64,7 +67,12 @@ export function routingView(
     },
     familiarOnly: familiarOnly.map(({ id }) => id),
     unavailable: Object.fromEntries(
-      connected ? [] : pinned.map(({ id, unconnected }) => [id, unconnected]),
+      connected
+        ? []
+        : pinned.map(({ id, unconnected, checking }) => [
+            id,
+            connected === undefined ? checking : unconnected,
+          ]),
     ),
   };
 

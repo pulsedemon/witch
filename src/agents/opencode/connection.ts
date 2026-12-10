@@ -56,19 +56,14 @@ export function opencodeConnected(): boolean {
   return connected;
 }
 
-/**
- * whether opencode's provider has a stored connection. a positive answer holds for the process; a negative or failed
- * read is asked again next time.
- */
-export async function checkOpencodeConnection(
-  signal: AbortSignal,
-  list: ListIntegrations = listIntegrations,
-): Promise<boolean> {
-  if (connected) return true;
+/** a read's own bound, since a caller giving up must not kill a read another caller is waiting on. */
+const readDeadline = 10_000;
+let reading: Promise<boolean> | undefined;
 
+async function read(list: ListIntegrations): Promise<boolean> {
   try {
     const integrations = integrationsSchema.parse(
-      JSON.parse(await list(signal)),
+      JSON.parse(await list(AbortSignal.timeout(readDeadline))),
     );
 
     connected = integrations.some(
@@ -79,4 +74,32 @@ export async function checkOpencodeConnection(
   }
 
   return connected;
+}
+
+/**
+ * whether opencode's provider has a stored connection, or `undefined` when the caller's signal ended its wait first.
+ * a positive answer holds for the process; callers share the one read in flight, and a negative or failed read is
+ * asked again next time.
+ */
+export async function checkOpencodeConnection(
+  signal?: AbortSignal,
+  list: ListIntegrations = listIntegrations,
+): Promise<boolean | undefined> {
+  if (connected) return true;
+
+  reading ??= read(list).finally(() => {
+    reading = undefined;
+  });
+
+  if (!signal) return reading;
+
+  const givenUp = new Promise<undefined>((resolve) => {
+    if (signal.aborted) resolve(undefined);
+    else
+      signal.addEventListener('abort', () => resolve(undefined), {
+        once: true,
+      });
+  });
+
+  return Promise.race([reading, givenUp]);
 }

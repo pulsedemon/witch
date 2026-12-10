@@ -159,7 +159,7 @@ export async function delegation(
   coordinator: Pick<Coordinator, 'snapshot' | 'notice'>,
   checkConnection: (
     signal: AbortSignal,
-  ) => Promise<boolean> = checkOpencodeConnection,
+  ) => Promise<boolean | undefined> = checkOpencodeConnection,
 ): Promise<string | undefined> {
   const { snapshot } = coordinator;
 

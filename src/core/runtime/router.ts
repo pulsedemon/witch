@@ -19,7 +19,9 @@ export function router(
   coordinator: Pick<Coordinator, 'snapshot' | 'accountUsage' | 'notice'>,
   policy: Pick<DelegationStore, 'read'>,
   readDemand: (deadline: number) => Promise<Demand>,
-  checkConnection: (signal: AbortSignal) => Promise<boolean>,
+  checkConnection: () => Promise<boolean | undefined>,
+  wait: () => Promise<unknown> = () =>
+    delay(refreshWait, undefined, { ref: false }),
 ) {
   return async (
     action: RouteAction,
@@ -60,7 +62,7 @@ export function router(
       .map(({ id }) => id);
 
     let demand: Demand | undefined;
-    let connected = false;
+    let connected: boolean | undefined;
     let readingDemand = true;
     let timedOut = false;
 
@@ -89,7 +91,7 @@ export function router(
             mark && { force: true, after: mark.at },
           );
         }),
-        checkConnection(AbortSignal.timeout(refreshWait)).then((value) => {
+        checkConnection().then((value) => {
           connected = value;
         }),
         readDemand(Date.now() + refreshWait)
@@ -112,7 +114,7 @@ export function router(
             readingDemand = false;
           }),
       ]),
-      delay(refreshWait, undefined, { ref: false }),
+      wait(),
     ]);
 
     if (!active()) return cancelled;
