@@ -52,7 +52,7 @@ interface DeliveryHost {
 
   save(): Promise<void>;
 
-  userRow(text: string, images?: string[]): void;
+  userRow(text: string, images?: string[]): () => void;
 
   report(error: unknown): void;
 
@@ -126,7 +126,7 @@ export class PromptDelivery {
     return this.admitting;
   }
 
-  /** a stop holds automatic work and interrupts target checks until the next user prompt. a conversation switch restores the selected inbox’s hold. */
+  /** a stop holds automatic work and interrupts target checks until the next user prompt. a conversation switch restores the selected inbox's hold. */
   get automaticHeld(): boolean {
     return this.turns.reportSignal.aborted;
   }
@@ -794,10 +794,15 @@ export class PromptDelivery {
     if (command !== undefined) {
       if (!this.host.replied()) return false;
 
-      // shown first, since a command's output streams as soon as it starts
-      this.host.userRow(prompt);
+      // shown first, since a command's output streams as soon as it starts. a refused command stays queued and its own turn shows it
+      const retract = this.host.userRow(prompt);
 
-      return session.steer(`${prompt}\n\n${ranCommand}`, { command });
+      if (await session.steer(`${prompt}\n\n${ranCommand}`, { command }))
+        return true;
+
+      retract();
+
+      return false;
     }
 
     const ids = this.attachments.resolve(prompt);

@@ -172,6 +172,36 @@ test('after the reply, while a familiar holds the turn, a ! prompt runs at once 
   }
 });
 
+test('a refused ! steer leaves no row, and its queued turn shows the prompt once', async () => {
+  const { coordinator, a } = await unitFixture();
+  const gate = new TurnGate();
+
+  const rows = () =>
+    coordinator.snapshot.items
+      .filter(({ kind }) => kind === 'user')
+      .map(({ text }) => text);
+
+  try {
+    a.gate = gate;
+    const sending = coordinator.send('Start');
+    await within(gate.entered, 2000, 'the gated turn');
+    a.replied = true;
+    a.refuseSteer = true;
+    await coordinator.send('!git status');
+    assert.deepEqual(a.shells, []);
+    assert.deepEqual(coordinator.snapshot.queue, ['!git status']);
+    assert.deepEqual(rows(), ['Start']);
+    a.gate = undefined;
+    gate.open();
+    await within(sending, 2000, 'the queued turn');
+    assert.deepEqual(a.shells, ['git status']);
+    assert.deepEqual(rows(), ['Start', '!git status']);
+  } finally {
+    gate.open();
+    await coordinator.close();
+  }
+});
+
 test('after the reply, a listed spell steers trimmed with its call, and an unlisted slash command steers as a prompt', async () => {
   const { coordinator, a } = await unitFixture(undefined, (a) => {
     a.skills = [{ name: 'review', description: 'Review changes' }];

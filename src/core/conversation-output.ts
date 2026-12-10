@@ -86,14 +86,18 @@ export class ConversationOutput {
     if (save) this.host.persist(stamped);
   };
 
-  readonly userRow = (text: string, images?: string[]): void => {
-    this.display({
+  /** returns a function that takes the row back out of the transcript. */
+  readonly userRow = (text: string, images?: string[]): (() => void) => {
+    const row = {
       id: randomUUID(),
-      kind: 'user',
+      kind: 'user' as const,
       text,
       cwd: this.cwd(),
-      ...(images && { images }),
-    });
+    };
+
+    this.display({ ...row, ...(images && { images }) });
+
+    return () => this.display({ ...row, text: '', retracted: true });
   };
 
   /** transient notices must not make an unused conversation resumable. */
