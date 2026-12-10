@@ -3,13 +3,14 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { test, vi } from 'vitest';
 import type { Work, Policy } from '../../../src/core/runtime/routing.js';
 import { defaultPolicy } from '../../../src/core/runtime/routing.js';
-import { router } from '../../../src/core/runtime/router.js';
+import { refreshWait, router } from '../../../src/core/runtime/router.js';
 import type { Coordinator } from '../../../src/core/coordinator.js';
 import { callControl } from '../../../src/persistence/control.js';
 import {
   CoordinationStore,
   DeadlineExpired,
 } from '../../../src/persistence/coordination.js';
+import { StateStore } from '../../../src/persistence/store.js';
 import {
   coordinationFixture,
   unitCoordinationFixture,
@@ -26,6 +27,7 @@ import { until, within } from '../../fixtures/within.js';
 async function setup(
   register: RegisterCleanup,
   fixture = unitCoordinationFixture,
+  { idle = true } = {},
 ) {
   const f = await fixture(orderedCleanup(register));
   const session = await f.start('A');
@@ -36,9 +38,10 @@ async function setup(
   await session.coordinator.selectModel({ agent: 'b', id: 'b-3-model' });
   assert.equal(session.coordinator.snapshot.native!.agent, 'b');
 
-  await until('initialized peers are idle', async () =>
-    (await f.registry.presences()).every(({ phase }) => phase === 'idle'),
-  );
+  if (idle)
+    await until('initialized peers are idle', async () =>
+      (await f.registry.presences()).every(({ phase }) => phase === 'idle'),
+    );
 
   const policy: Policy = {
     ...defaultPolicy,
@@ -467,35 +470,76 @@ const workloadWarnings = (f: Awaited<ReturnType<typeof setup>>) =>
     .map(({ text }) => text);
 
 test('a workload probe killed at its deadline reports the routing timeout', async (t) => {
-  const f = await setup(t.onTestFinished);
+  // the routing read fails before any presence phase is counted
+  const f = await setup(t.onTestFinished, unitCoordinationFixture, {
+    idle: false,
+  });
+
   const routing = new AsyncLocalStorage<true>();
+  const elapsed = 250;
+  const timeouts: (number | undefined)[] = [];
   let read: Promise<unknown> | undefined;
+  let requested: { deadline: number; at: number } | undefined;
+  const open = StateStore.prototype.openConversations;
+
+  const opening = vi
+    .spyOn(StateStore.prototype, 'openConversations')
+    .mockImplementation(function (
+      this: StateStore,
+      ...args: Parameters<typeof open>
+    ) {
+      if (routing.getStore()) timeouts.push(args[1]?.timeout);
+
+      return open.apply(this, args);
+    });
+
+  // execFile's kill timer can't be faked, so the test moves the clock to the deadline and kills the probe itself
+  vi.useFakeTimers({ toFake: ['Date'] });
 
   f.session.coordination.router = router(
     f.session.coordinator,
     { read: async () => f.policy },
-    (deadline) =>
-      (read = routing.run(true, () =>
+    (deadline) => {
+      requested = { deadline, at: Date.now() };
+      vi.setSystemTime(Date.now() + elapsed);
+
+      return (read = routing.run(true, () =>
         f.session.coordination.routingDemand(deadline),
-      )),
+      ));
+    },
     async () => true,
+    () => new Promise(() => {}),
   );
 
-  // every fixture session shares this process's pid, so discovery skips ps and its lock probe stands in.
-  // background coordination reads spawn the same probe, so only the routing read's is paused
+  // background coordination reads spawn the same lock probe, so only the routing read's is paused
   const paused = pauseProbe(
     (child) => routing.getStore() === true && isLockProbe(child),
   );
 
   try {
-    await f.route();
+    const routed = f.session.coordination.router({
+      kind: 'route',
+      work: 'review',
+      of: { runtime: 'b', model: 'b-3-model' },
+    });
+
     const child = await within(paused.started, 5000, 'lock probe started');
+    vi.setSystemTime(requested!.deadline);
+    child.kill('SIGKILL');
+    const outcome = await routed;
+
+    if (outcome.kind !== 'route') assert.fail(JSON.stringify(outcome));
+
     await assert.rejects(read!, DeadlineExpired);
     assert.equal(child.signalCode, 'SIGKILL');
   } finally {
     await paused.close();
+    opening.mockRestore();
+    vi.useRealTimers();
   }
 
+  assert.equal(requested!.deadline - requested!.at, refreshWait);
+  assert.deepEqual(timeouts, [refreshWait - elapsed]);
   assert.deepEqual(workloadWarnings(f), [timedOut]);
 });
 
