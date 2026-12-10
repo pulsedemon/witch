@@ -56,7 +56,7 @@ export async function checkTargets(
   const { signal } = scope;
 
   const targets = Object.entries(snapshot.texts).filter(
-    ([file]) => extname(file) === '.md',
+    ([file]) => extname(file).toLowerCase() === '.md',
   );
 
   signal?.throwIfAborted();
@@ -159,7 +159,10 @@ export async function checkTargets(
         // an empty fragment and #top go to the top of any page
         const anchor = link.anchor?.toLowerCase() === 'top' ? '' : link.anchor;
         const range = anchor && /^L(\d+)(?:-L(\d+))?$/.exec(anchor);
-        const heading = !!anchor && !range && extname(target.path) === '.md';
+
+        const heading =
+          !!anchor && !range && extname(target.path).toLowerCase() === '.md';
+
         const readContent = !!range || heading;
         let content: string;
 
@@ -402,7 +405,7 @@ function quoteDepth(line: string): number {
 }
 
 function unquoted(line: string): string {
-  return line.replace(/^(?:\s*>)*\s?/, '');
+  return line.replace(/^(?:\s*>\s?)*/, '');
 }
 
 interface Segment {
@@ -537,6 +540,7 @@ const linkSuffix = String.raw`\]\(\s*${destination}${linkTitle}\s*\)`;
 const labelText = String.raw`(?:\\[^]|[^[\]\\]|\[(?:\\[^]|[^[\]\\])*\])*`;
 const inlineLink = String.raw`\[(${labelText})${linkSuffix}`;
 const linkMatch = new RegExp(inlineLink, 'dg');
+const nestedLink = new RegExp(inlineLink);
 
 const referenceLink = new RegExp(
   String.raw`\[(${labelText})\](?:\[(${labelText})\])?`,
@@ -587,8 +591,17 @@ function links(
     });
   };
 
-  for (const match of masked.matchAll(linkMatch)) {
+  linkMatch.lastIndex = 0;
+
+  for (let match; (match = linkMatch.exec(masked));) {
     if (escaped(masked, match.index)) continue;
+
+    // a link's text holds no link, so the inner one is the link and the outer brackets are text
+    if (nestedLink.test(match[1]!)) {
+      linkMatch.lastIndex = match.index + 1;
+
+      continue;
+    }
 
     // masking hides an angle-bracketed destination that reads as a tag, so it comes from the line
     const [from, to] = match.indices![2]!;
@@ -731,10 +744,10 @@ function checkRange(
     return false;
   }
 
-  if (start === end || !scripts.has(extname(shown))) return true;
+  if (start === end || !scripts.has(extname(shown).toLowerCase())) return true;
 
   // only TypeScript reads `<T>` as a type assertion, so elsewhere a `<` that starts an operand opens JSX
-  const open = openBlock(text, start, end, !/\.[mc]?ts$/.test(shown));
+  const open = openBlock(text, start, end, !/\.[mc]?ts$/i.test(shown));
 
   if (open !== undefined)
     fail(
@@ -1008,7 +1021,10 @@ function before(text: string, index: number): number {
 
 /** GitHub's heading anchors, plus HTML id attributes and <a> name attributes, from a markdown file's prose. */
 function anchors(text: string): Set<string> {
-  const prose = proseLines(text.split('\n'));
+  const lines = proseLines(text.split('\n'));
+  // a heading in a blockquote gets an anchor too, and a setext heading's lines share one quote depth
+  const prose = lines.map((line) => line && unquoted(line));
+  const depths = lines.map((line) => line && quoteDepth(line));
   const headings = new Set<string>();
   const ids = new Set<string>();
   const counts = new Map<string, number>();
@@ -1032,21 +1048,29 @@ function anchors(text: string): Set<string> {
   for (const [index, line] of prose.entries()) {
     if (line === undefined) continue;
 
-    const atx = /^ {0,3}#{1,6}\s+(.*?)(?:\s+#+)?\s*$/.exec(line);
+    // a list item can open with a heading
+    const atx =
+      /^ {0,3}(?:(?:[-*+]|\d+[.)])\s+)?#{1,6}\s+(.*?)(?:\s+#+)?\s*$/.exec(line);
 
     if (atx) add(atx[1]!);
 
-    const paragraph = (text: string | undefined) =>
-      text?.trim() &&
-      !/^ {0,3}(#|[-*+]\s|\d+[.)]\s|>)/.test(text) &&
-      !/^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/.test(text) &&
-      !underline.test(text);
+    const paragraph = (at: number) => {
+      const text = prose[at];
 
-    if (underline.test(line) && paragraph(prose[index - 1])) {
+      return (
+        depths[at] === depths[index] &&
+        text?.trim() &&
+        !/^ {0,3}(#|[-*+]\s|\d+[.)]\s|>)/.test(text) &&
+        !/^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/.test(text) &&
+        !underline.test(text)
+      );
+    };
+
+    if (underline.test(line) && paragraph(index - 1)) {
       // a setext heading's text is every paragraph line above its underline
       let first = index - 1;
 
-      while (paragraph(prose[first - 1])) first--;
+      while (paragraph(first - 1)) first--;
 
       // indented lines that open the run are code, since no paragraph line comes before them
       while (first < index && /^(?: {4}| {0,3}\t)/.test(prose[first]!)) first++;

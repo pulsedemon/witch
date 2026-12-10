@@ -563,6 +563,21 @@ test('a setext heading spans its paragraph lines and starts after a rule or inde
   );
 });
 
+test('a heading in a blockquote or opening a list item has an anchor, and a setext run stays within one quote depth', async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md':
+        '[a](r.md#quoted) [b](r.md#listed) [c](r.md#setext-quoted) [d](r.md#code) [e](r.md#mixed)\n',
+      'r.md':
+        '> ## Quoted\n\n- ## Listed\n\n> Setext\n> quoted\n> ---\n\n    # code\n\nMixed\n> ---\n',
+    }),
+    [
+      '1: no heading in r.md has the anchor #code',
+      '1: no heading in r.md has the anchor #mixed',
+    ],
+  );
+});
+
 test('a heading inside fenced code is not an anchor', async () => {
   assert.deepEqual(
     await check({ 'plan.md': '[a](#hidden)\n\n```\n# Hidden\n```\n' }),
@@ -677,32 +692,29 @@ test('an escaped opening bracket starts no link, and an escaped backslash before
   );
 });
 
-test("a link's text may hold balanced brackets", async () => {
-  assert.deepEqual(await check({ 'plan.md': 'see [the [draft]](gone.md)\n' }), [
-    '1: link target gone.md does not exist',
-  ]);
-});
-
-test('a defined reference label is not prose, and an undefined one is', async () => {
+test("a link's text may hold balanced brackets, and a link inside it is the link while the outer brackets are text", async () => {
   assert.deepEqual(
     await check({
-      'plan.md': 'see [the guide][PR] and [x][CI]\n\n[pr]: rules.md\n',
-      'rules.md': '# Rules\n',
+      'plan.md': 'see [the [draft]](gone.md)\nsee [a [b](gone.md)](plan.md)\n',
     }),
-    ['1: uppercase CI in prose'],
+    [
+      '1: link target gone.md does not exist',
+      '2: link target gone.md does not exist',
+    ],
   );
 });
 
-test('reference links are checked where they are used, through the first definition of their label', async () => {
+test('reference links are checked where they are used, through the first definition of their label, which is not prose', async () => {
   assert.deepEqual(
     await check({
       'plan.md':
-        'see [guide][Ref] and [ref][]\nand [REF] but not [other]\n\n[ref]: gone.md "t"\n[ref]: rules.md\n[unused]: docs/PR.md\n',
+        'see [guide][Ref] and [ref][]\nand [REF] but not [other]\nsee [guide][PR] and [x][CI]\n\n[ref]: gone.md "t"\n[ref]: rules.md\n[pr]: plan.md\n[unused]: docs/PR.md\n',
     }),
     [
       '1: link target gone.md does not exist',
       '1: link target gone.md does not exist',
       '2: link target gone.md does not exist',
+      '3: uppercase CI in prose',
     ],
   );
 });
@@ -850,12 +862,14 @@ test('an id quoted in a code span is not an anchor, and one in a tag is', async 
   );
 });
 
-test('a git failure other than a missing repository or origin stops the checks', async () => {
+test('a git failure other than a missing repository or origin stops the checks, which no target but markdown reach', async () => {
   const root = await scratch('witch-review-checks-');
   await execute('git', ['init', '-q'], { cwd: root });
   await writeFile(join(root, '.git', 'config'), '[core\n');
   await writeFile(join(root, 'plan.md'), 'x\n');
+  await writeFile(join(root, 'plan.ts'), 'x\n');
   await assert.rejects(checkFiles(root, ['plan.md']), /bad config/);
+  assert.deepEqual(await checkFiles(root, ['plan.ts']), []);
 });
 
 test('a checkout whose Git directory is unusable stops the checks', async () => {
@@ -873,12 +887,21 @@ test('a target that is not markdown gets no checks', async () => {
   );
 });
 
-test('a review with no markdown target reads no Git configuration', async () => {
-  const root = await scratch('witch-review-checks-');
-  await execute('git', ['init', '-q'], { cwd: root });
-  await writeFile(join(root, '.git', 'config'), '[core\n');
-  await writeFile(join(root, 'plan.ts'), 'x\n');
-  assert.deepEqual(await checkFiles(root, ['plan.ts']), []);
+test('extensions match in any case', async () => {
+  assert.deepEqual(
+    await check(
+      {
+        'P.MD': '[a](G.MD#nope)\n`S.MTS:1-2`\n',
+        'G.MD': '# Yes\n',
+        'S.MTS': 'f(\n  1,\n);\n',
+      },
+      'P.MD',
+    ),
+    [
+      '1: no heading in G.MD has the anchor #nope',
+      '2: range ends at line 2, but a block it opens closes at line 3',
+    ],
+  );
 });
 
 test("a relative link resolves from the target's directory", async () => {
@@ -1275,25 +1298,17 @@ test('a JSX closing tag is not a regex', async () => {
   );
 });
 
-test("JSX text and attribute strings keep their brackets out of the count, and an element's expressions don't", async () => {
+test("JSX text and attribute strings keep their brackets out of the count, an element's expressions don't, and a TS type assertion or TSX type parameter list opens no element", async () => {
   assert.deepEqual(
     await check({
-      'plan.md': '`src/j.jsx:1-5`\n`src/j.jsx:6-7`\n',
+      'plan.md':
+        '`src/j.jsx:1-5`\n`src/j.jsx:6-7`\n`src/a.ts:1-3`\n`src/b.tsx:1-3`\n',
       'src/j.jsx':
         'const j = (\n  <a title=")">\n    <b>(</b>{"("}\n  </a>\n);\nconst k = <a>{f(\n  1,\n)}</a>;\n',
-    }),
-    ['2: range ends at line 7, but a block it opens closes at line 8'],
-  );
-});
-
-test('a TypeScript type assertion or a TSX type parameter list opens no element', async () => {
-  assert.deepEqual(
-    await check({
-      'plan.md': '`src/a.ts:1-3`\n`src/b.tsx:1-3`\n',
       'src/a.ts': 'const a = <A>(\n  b\n);\n',
       'src/b.tsx': 'const f = <T,>(x: T) => {\n  return x;\n};\n',
     }),
-    [],
+    ['2: range ends at line 7, but a block it opens closes at line 8'],
   );
 });
 
