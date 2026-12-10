@@ -608,17 +608,19 @@ test('a reply settles a finding only when it links every issue its disposition r
   const bold = 'https://github.com/team/project/issues/71';
   const markdown = 'https://github.com/team/project/issues/72';
   const unlinked = 'https://github.com/team/project/issues/8';
-  // these appear only as the prefix of a longer path, inside another link's destination, as another link's label or in code
+  // these appear only as the prefix of a longer path, inside another link's destination, as another link's label, in code or in an image's alt text
   const prefixed = 'https://github.com/team/project/issues/7';
   const nested = 'https://github.com/team/project/issues/9';
   const label = 'https://github.com/team/project/issues/10';
   const code = 'https://github.com/team/project/issues/11';
-  f.response.body += ` and the rest is in fixed:${glued}, **${bold}**, [#72](${markdown}), ${glued}abc, [a search](https://example.com/?u=${nested}), [${label}](https://example.com) and \`${code}\`.`;
+  const alt = 'https://github.com/team/project/issues/13';
+  f.response.body += ` and the rest is in fixed:${glued}, **${bold}**, [#72](${markdown}), ${glued}abc, [a search](https://example.com/?u=${nested}), [${label}](https://example.com), \`${code}\` and ![see [the issue](${alt})](image.png).`;
 
   for (const [issues, status] of [
     [[glued, bold, markdown], 'handled'],
     [[glued, unlinked], 'blocked'],
     [[prefixed], 'blocked'],
+    [[alt], 'blocked'],
     [[nested], 'blocked'],
     [[label], 'blocked'],
     [[code], 'blocked'],
