@@ -221,13 +221,16 @@ export async function launch(
       ? cwd
       : fault === 'checkout-input'
         ? checkout
-        : fault === 'private-input'
-          ? join(root, 'control')
-          : root,
+        : fault === 'nested-draft'
+          ? join(checkout, 'docs', 'plans')
+          : fault === 'private-input'
+            ? join(root, 'control')
+            : root,
     'plan.md',
   );
 
-  if (fault === 'private-input') await mkdir(dirname(draftFile));
+  if (fault === 'private-input' || fault === 'nested-draft')
+    await mkdir(dirname(draftFile), { recursive: true });
 
   await stageInputs(root, draftFile, fault);
 
@@ -298,10 +301,12 @@ export async function launch(
                                 file: 'docs/plans/probe.md',
                                 line: 999,
                               }
-                            : fault === 'whole-plan' ||
-                                fault === 'trailing-failure'
-                              ? { ...finding, line: 0 }
-                              : finding,
+                            : fault === 'nested-draft'
+                              ? { ...finding, file: draftFile }
+                              : fault === 'whole-plan' ||
+                                  fault === 'trailing-failure'
+                                ? { ...finding, line: 0 }
+                                : finding,
                         ],
               }),
               '```',
