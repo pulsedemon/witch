@@ -3,13 +3,14 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { test, vi } from 'vitest';
 import type { Work, Policy } from '../../../src/core/runtime/routing.js';
 import { defaultPolicy } from '../../../src/core/runtime/routing.js';
-import { router } from '../../../src/core/runtime/router.js';
+import { refreshWait, router } from '../../../src/core/runtime/router.js';
 import type { Coordinator } from '../../../src/core/coordinator.js';
 import { callControl } from '../../../src/persistence/control.js';
 import {
   CoordinationStore,
   DeadlineExpired,
 } from '../../../src/persistence/coordination.js';
+import { StateStore } from '../../../src/persistence/store.js';
 import {
   coordinationFixture,
   unitCoordinationFixture,
@@ -26,6 +27,7 @@ import { until, within } from '../../fixtures/within.js';
 async function setup(
   register: RegisterCleanup,
   fixture = unitCoordinationFixture,
+  { idle = true } = {},
 ) {
   const f = await fixture(orderedCleanup(register));
   const session = await f.start('A');
@@ -36,9 +38,10 @@ async function setup(
   await session.coordinator.selectModel({ agent: 'b', id: 'b-3-model' });
   assert.equal(session.coordinator.snapshot.native!.agent, 'b');
 
-  await until('initialized peers are idle', async () =>
-    (await f.registry.presences()).every(({ phase }) => phase === 'idle'),
-  );
+  if (idle)
+    await until('initialized peers are idle', async () =>
+      (await f.registry.presences()).every(({ phase }) => phase === 'idle'),
+    );
 
   const policy: Policy = {
     ...defaultPolicy,
@@ -88,7 +91,19 @@ async function setup(
   return { session, peer, registry: f.registry, report, route, policy };
 }
 
-/** a demand read that never settles, and a wait the test ends once the router has asked for it, in place of the router's timer. */
+/** the turn `sending` started has reached `gate`; a send that ends or rejects first fails here at once. */
+function entered(gate: TurnGate, sending: Promise<unknown>) {
+  return within(
+    Promise.race([
+      gate.entered,
+      sending.then(() => assert.fail('the send ended before its turn entered')),
+    ]),
+    3000,
+    'turn entered',
+  );
+}
+
+/** a demand read left pending until the test settles it, and a wait the test ends in place of the router's timer. */
 function stalledRead() {
   const demand = Promise.withResolvers<never>();
   const requested = Promise.withResolvers<void>();
@@ -96,7 +111,14 @@ function stalledRead() {
 
   return {
     demand,
-    requested: requested.promise,
+    /** resolves once `routing` asks for the read; a route that settles or rejects first fails here instead of at the test timeout. */
+    requested: (routing: Promise<unknown>) =>
+      Promise.race([
+        requested.promise,
+        routing.then(() =>
+          assert.fail('the route settled before reading workload'),
+        ),
+      ]),
     expire: () => expired.resolve(),
     read: () => {
       requested.resolve();
@@ -119,9 +141,10 @@ test('a coordinator in another project protects its runtime only while active an
   const gate = new TurnGate();
   f.peer.a.gate = gate;
   const sending = f.peer.coordinator.send('Work');
-  await gate.entered;
 
   try {
+    await entered(gate, sending);
+
     await until('active peer', async () =>
       (await f.registry.presences()).some(
         (p) => p.id === peerId && p.phase === 'running',
@@ -192,9 +215,9 @@ test('the current caller counts once and observed familiar runtime load changes 
   const gate = new TurnGate();
   f.session.b.gate = gate;
   const sending = f.session.coordinator.send('Work');
-  await gate.entered;
 
   try {
+    await entered(gate, sending);
     await within(writing.promise, 3000, 'held caller presence write');
 
     assert.equal(
@@ -230,14 +253,16 @@ test('the current caller counts once and observed familiar runtime load changes 
 
   f.report(80, 60, 24, 144);
 
-  const concurrent = await Promise.all([
+  const placements = await Promise.all([
     f.route('implementation'),
     f.route('implementation'),
   ]);
 
-  assert.ok(concurrent.every(({ routes }) => routes[0]!.runtime === 'a'));
+  assert.ok(placements.every(({ routes }) => routes[0]!.runtime === 'a'));
   const emit = f.peer.a.sessions.at(-1)!.options.onEvent;
   const peerId = f.peer.coordinator.snapshot.conversation!.id;
+  // runtime b familiars from the runtime a peer, so placement moves to a only if they count against b
+  f.report(70, 80, 48, 24);
 
   for (const status of ['running', 'completed'] as const) {
     for (let i = 0; i < 3; i++)
@@ -247,8 +272,8 @@ test('the current caller counts once and observed familiar runtime load changes 
           id: `load-${i}`,
           name: 'load',
           kind: 'review',
-          runtime: 'a',
-          model: 'a-2-model',
+          runtime: 'b',
+          model: 'b-3-model',
           status,
         },
       });
@@ -261,12 +286,12 @@ test('the current caller counts once and observed familiar runtime load changes 
     );
 
     const result = await f.route('implementation');
-    assert.equal(result.routes[0]!.runtime, status === 'running' ? 'b' : 'a');
+    assert.equal(result.routes[0]!.runtime, status === 'running' ? 'a' : 'b');
 
     if (status === 'running')
       assert.match(
         result.routes[0]!.reason,
-        /a: 1 active coordinator, 3 running familiars/,
+        /b: 0 active coordinators, 3 running familiars/,
       );
   }
 });
@@ -282,11 +307,16 @@ test('native background work retains its reserve while a memory edit holds the o
   };
 
   Object.defineProperty(f.peer.coordinator, 'editFile', { value: editFile });
-  const editing = f.peer.coordinator.editMemory();
-  void editing.catch(opened.reject);
-  await opened.promise;
+  // the fake editor ignores cancellation, so a timed-out test releases it before the fixture closes
+  t.onTestFinished(() => closed.resolve());
   const emit = f.peer.a.sessions.at(-1)!.options.onEvent;
   const id = f.peer.coordinator.snapshot.conversation!.id;
+  const editing = f.peer.coordinator.editMemory();
+
+  await Promise.race([
+    opened.promise,
+    editing.then(() => assert.fail('the edit ended before opening the editor')),
+  ]);
 
   try {
     for (const running of [false, true, false]) {
@@ -310,8 +340,8 @@ test('native background work retains its reserve while a memory edit holds the o
         assert.match(result.folded![0]!.reason, /a: 1 active coordinator/);
     }
   } finally {
-    emit({ type: 'running', running: false });
     closed.resolve();
+    emit({ type: 'running', running: false });
     await editing;
   }
 });
@@ -342,6 +372,23 @@ test('routing distinguishes active, idle and unknown coordinator demand', async 
   );
 
   assert.match(idle.routes[0]!.reason, /a: 0 active coordinators/);
+  // removed while idle, so routing that reused the stale record would still route both runtimes
+  await f.registry.removePresence(id, presence.activation);
+  assert.ok(!(await f.registry.presences()).some((p) => p.id === id));
+  const unknown = await f.route();
+
+  assert.deepEqual(
+    unknown.routes.map(({ runtime }) => runtime),
+    ['b'],
+  );
+
+  assert.match(unknown.folded![0]!.reason, /a workload unknown/);
+  await f.registry.publish({ ...presence, nativeRunning: undefined });
+
+  assert.deepEqual(
+    (await f.route()).routes.map(({ runtime }) => runtime),
+    ['a', 'b'],
+  );
 
   await f.registry.publish({
     ...presence,
@@ -372,21 +419,6 @@ test('routing distinguishes active, idle and unknown coordinator demand', async 
   );
 
   assert.match(unknownNative.folded![0]!.reason, /a workload unknown/);
-  await f.registry.removePresence(id, presence.activation);
-  const unknown = await f.route();
-
-  assert.deepEqual(
-    unknown.routes.map(({ runtime }) => runtime),
-    ['b'],
-  );
-
-  assert.match(unknown.folded![0]!.reason, /a workload unknown/);
-  await f.registry.publish(presence);
-
-  assert.deepEqual(
-    (await f.route()).routes.map(({ runtime }) => runtime),
-    ['a', 'b'],
-  );
 });
 
 test('failed and slow workload reads retain diagnostics and protection through the control mailbox', async (t) => {
@@ -407,8 +439,10 @@ test('failed and slow workload reads retain diagnostics and protection through t
   );
 
   assert.ok(
-    f.session.coordinator.snapshot.items.some(({ text }) =>
-      text.includes('Routing workload unavailable: workload read failed'),
+    f.session.coordinator.snapshot.items.some(
+      ({ text, warning }) =>
+        warning &&
+        text === 'Routing workload unavailable: workload read failed',
     ),
   );
 
@@ -424,26 +458,29 @@ test('failed and slow workload reads retain diagnostics and protection through t
   );
 
   const routing = f.route();
-  await stall.requested;
-  stall.expire();
-  const slow = await routing;
 
-  assert.deepEqual(
-    slow.routes.map(({ runtime }) => runtime),
-    ['b'],
-  );
+  try {
+    await stall.requested(routing);
+    stall.expire();
+    const slow = await routing;
 
-  assert.match(slow.folded![0]!.reason, /coordinator activity is unknown/);
+    assert.deepEqual(
+      slow.routes.map(({ runtime }) => runtime),
+      ['b'],
+    );
 
-  assert.ok(
-    f.session.coordinator.snapshot.items.some(
-      ({ text, warning }) =>
-        warning && /Routing workload unavailable: .*timed out/.test(text),
-    ),
-  );
+    assert.match(slow.folded![0]!.reason, /coordinator activity is unknown/);
 
-  demand.reject(new Error('workload failed after timeout'));
-  await demand.promise.catch(() => {});
+    assert.ok(
+      f.session.coordinator.snapshot.items.some(
+        ({ text, warning }) =>
+          warning && /Routing workload unavailable: .*timed out/.test(text),
+      ),
+    );
+  } finally {
+    demand.reject(new Error('workload failed after timeout'));
+    await demand.promise.catch(() => {});
+  }
 
   assert.equal(
     f.session.coordinator.snapshot.items.filter(
@@ -455,8 +492,7 @@ test('failed and slow workload reads retain diagnostics and protection through t
   );
 });
 
-const timedOut =
-  'Routing workload unavailable: the read timed out after 3000 ms.';
+const timedOut = `Routing workload unavailable: the read timed out after ${refreshWait} ms.`;
 
 const workloadWarnings = (f: Awaited<ReturnType<typeof setup>>) =>
   f.session.coordinator.snapshot.items
@@ -467,35 +503,86 @@ const workloadWarnings = (f: Awaited<ReturnType<typeof setup>>) =>
     .map(({ text }) => text);
 
 test('a workload probe killed at its deadline reports the routing timeout', async (t) => {
-  const f = await setup(t.onTestFinished);
+  // the routing read fails before any presence phase is counted
+  const f = await setup(t.onTestFinished, unitCoordinationFixture, {
+    idle: false,
+  });
+
   const routing = new AsyncLocalStorage<true>();
+  const elapsed = 250;
+  const timeouts: (number | undefined)[] = [];
   let read: Promise<unknown> | undefined;
+  let requested: { deadline: number; at: number } | undefined;
+  const open = StateStore.prototype.openConversations;
+
+  const opening = vi
+    .spyOn(StateStore.prototype, 'openConversations')
+    .mockImplementation(function (
+      this: StateStore,
+      ...args: Parameters<typeof open>
+    ) {
+      if (routing.getStore()) timeouts.push(args[1]?.timeout);
+
+      return open.apply(this, args);
+    });
+
+  // execFile's kill timer can't be faked, so the test moves the clock to the deadline and kills the probe itself
+  vi.useFakeTimers({ toFake: ['Date'] });
 
   f.session.coordination.router = router(
     f.session.coordinator,
     { read: async () => f.policy },
-    (deadline) =>
-      (read = routing.run(true, () =>
+    (deadline) => {
+      requested = { deadline, at: Date.now() };
+      vi.setSystemTime(Date.now() + elapsed);
+
+      return (read = routing.run(true, () =>
         f.session.coordination.routingDemand(deadline),
-      )),
+      ));
+    },
     async () => true,
+    () => new Promise(() => {}),
   );
 
-  // every fixture session shares this process's pid, so discovery skips ps and its lock probe stands in.
-  // background coordination reads spawn the same probe, so only the routing read's is paused
+  // background coordination reads spawn the same lock probe, so only the routing read's is paused
   const paused = pauseProbe(
     (child) => routing.getStore() === true && isLockProbe(child),
   );
 
   try {
-    await f.route();
-    const child = await within(paused.started, 5000, 'lock probe started');
+    const routed = f.session.coordination.router({
+      kind: 'route',
+      work: 'review',
+      of: { runtime: 'b', model: 'b-3-model' },
+    });
+
+    const child = await within(
+      Promise.race([
+        paused.started,
+        routed.then((outcome) =>
+          assert.fail(`route settled first: ${JSON.stringify(outcome)}`),
+        ),
+      ]),
+      5000,
+      'lock probe started',
+    );
+
+    vi.setSystemTime(requested!.deadline);
+    child.kill('SIGKILL');
+    const outcome = await within(routed, 5000, 'route returned');
+
+    if (outcome.kind !== 'route') assert.fail(JSON.stringify(outcome));
+
     await assert.rejects(read!, DeadlineExpired);
     assert.equal(child.signalCode, 'SIGKILL');
   } finally {
     await paused.close();
+    opening.mockRestore();
+    vi.useRealTimers();
   }
 
+  assert.equal(requested!.deadline - requested!.at, refreshWait);
+  assert.deepEqual(timeouts, [refreshWait - elapsed]);
   assert.deepEqual(workloadWarnings(f), [timedOut]);
 });
 
@@ -525,11 +612,17 @@ test('a workload read that expires reports the routing timeout once, before or a
   );
 
   const routing = f.route();
-  await stall.requested;
-  stall.expire();
-  await routing;
-  demand.reject(new DeadlineExpired());
-  await demand.promise.catch(() => {});
+
+  try {
+    await stall.requested(routing);
+    stall.expire();
+    await routing;
+    assert.deepEqual(workloadWarnings(f), [timedOut, timedOut]);
+  } finally {
+    demand.reject(new DeadlineExpired());
+    await demand.promise.catch(() => {});
+  }
+
   assert.deepEqual(workloadWarnings(f), [timedOut, timedOut]);
 });
 
@@ -547,14 +640,18 @@ test('a workload failure after timeout stays out of another conversation', async
   );
 
   const routing = f.route();
-  await stall.requested;
-  stall.expire();
-  await routing;
-  const before = f.session.coordinator.snapshot.conversation!.id;
-  await f.session.coordinator.newConversation();
-  assert.notEqual(f.session.coordinator.snapshot.conversation!.id, before);
-  demand.reject(new Error('failure from previous conversation'));
-  await demand.promise.catch(() => {});
+
+  try {
+    await stall.requested(routing);
+    stall.expire();
+    await routing;
+    const before = f.session.coordinator.snapshot.conversation!.id;
+    await f.session.coordinator.newConversation();
+    assert.notEqual(f.session.coordinator.snapshot.conversation!.id, before);
+  } finally {
+    demand.reject(new Error('failure from previous conversation'));
+    await demand.promise.catch(() => {});
+  }
 
   assert.ok(
     !f.session.coordinator.snapshot.items.some(({ text }) =>
