@@ -67,7 +67,7 @@ export function resendRequest(invalid: string): string {
   ].join('\n');
 }
 
-/** a file reviewer's `resendRequest` for its first answer that fails the findings check /review applies to its report. */
+/** a file reviewer's `resendRequest` for its first answer that fails the findings check `/review` applies to its report. */
 export function findingsResend(files: readonly string[], cwd: string) {
   let asked = false;
 
@@ -227,7 +227,7 @@ export function changes(
 
   for (const file of new Set([...Object.keys(before), ...Object.keys(after)])) {
     const text = after[file] ?? '';
-    total += text.split('\n').length - (text.endsWith('\n') ? 1 : 0);
+    total += text ? text.split('\n').length - Number(text.endsWith('\n')) : 0;
     const patch = structuredPatch(file, file, before[file] ?? '', text);
 
     if (!patch.hunks.length) continue;

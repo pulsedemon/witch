@@ -206,6 +206,8 @@ test('changes counts deletions', () => {
   const middle = changes({ 'plan.md': 'a\nb\nc\n' }, { 'plan.md': 'a\nc\n' });
   assert.equal(middle.ratio, 1 / 2);
   assert.equal(middle.changed.get('plan.md'), undefined);
+  const emptied = changes({ 'plan.md': 'a\n' }, { 'plan.md': '' });
+  assert.equal(emptied.ratio, Infinity);
 });
 
 test('changes maps a replacement to its added line', () => {
