@@ -394,7 +394,12 @@ export interface AnswerTokens {
 }
 
 export type TurnPurpose =
-  'user' | 'peer-answer' | 'pr-review' | 'pr-repair' | 'pr-merge';
+  | 'user'
+  | 'peer-answer'
+  | 'pr-review'
+  | 'pr-repair'
+  | 'pr-merge'
+  | 'review-continuation';
 
 export interface SendOptions {
   skill?: SkillCall;

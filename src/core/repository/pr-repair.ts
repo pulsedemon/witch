@@ -11,6 +11,7 @@ import {
   type PullRequestBinding,
 } from './review-ownership.js';
 import type { ConversationRecord } from '../state.js';
+import { FollowedReview } from '../review/followed-review.js';
 
 function conflictNotice(conflict: Conflict): string {
   const { number, url, commit, base } = conflict.pullRequest;
@@ -37,6 +38,18 @@ export function repairInstruction(repair: Repair): string {
   const { baseTip } = repair;
 
   return `Witch started this turn to repair the merge conflict on your existing task's pull request ${url}: head ${commit} conflicts with ${base}${baseTip ? `, whose tip was ${baseTip}` : ''}. This is not a new user request. First run gh pr view and stop if the pull request is no longer open, its head commit or base branch changed, or GitHub reports it MERGEABLE, or if the local branch isn't at ${commit}. Leave uncommitted changes not made in this turn untouched; if they would block the merge, or the project's rules for checks before publication require a clean checkout, stop and report them before merging. Without switching branches, fetch ${base} and merge it into the pull request branch without rebasing. Resolve each conflict so both sides' changes survive; stop on one that needs a product decision. Run the checks the project requires before publishing, following its pre-publication procedure where it has one and substituting ${base} for main in its fetch, merge and freshness commands; whenever ${base} has advanced again, merge it the same way and refresh the affected checks before pushing. Push without force. Don't merge or edit the pull request, and don't release the task. Stop and report anything that needs new authorization, within native permissions. When the repair can't finish, keep the merge and its resolution in the checkout unpushed and report the specific blocker. Report the merge commit and check results.`;
+}
+
+/** the repair's turn after its requested /review: it pushes the change already prepared in place of the initial head guard. */
+export function repairContinuation(repair: Repair): string {
+  const { url, commit, base } = repair.pullRequest;
+  const conflict = !repair.failed;
+
+  const work = conflict
+    ? `the conflict repair on your existing task's pull request ${url}, whose merge of ${base} the repair turn already prepared in the checkout`
+    : `the check repair on your existing task's pull request ${url}, for ${(repair.failed ?? []).map((check) => checkLabel(check, check.url)).join(', ')}, whose change the repair turn already prepared in the checkout`;
+
+  return `Witch started this turn to finish ${work}, after the /review it requested. This is not a new user request. First run gh pr view and stop if the pull request is no longer open, its head commit is no longer ${commit} or its base branch is no longer ${base}. Push only the repair: when an outgoing commit isn't part of it, such as one a queued prompt added, stop and leave the branch unpushed. Follow the push review rule's scope and exemptions${conflict ? ', reviewing the files whose conflicts the repair resolved' : ''}. When the outcome is a refused or incomplete review, report it and leave the repair unpushed; when a settled review's last round no longer matches what the repair would push, request another /review and end this turn. Leave uncommitted changes not made by the repair untouched. ${conflict ? `Whenever ${base} has advanced again, merge it without rebasing, refresh the affected checks and review any conflict resolutions that merge adds before pushing.` : `Before settling a failed check the change does not fix, confirm its latest run on ${commit} still fails, then settle it as the repair turn would: rerun a transient failure, and for another cause outside the change fix it here or match it to an issue before rerunning.`} Run the checks the project requires before publishing, following its pre-publication procedure where it has one, and push without force. Don't merge or edit the pull request, and don't release the task. Stop and report anything that needs new authorization, within native permissions. When the repair can't finish, keep its change in the checkout unpushed and report the specific blocker. Report the ${conflict ? 'merge commit' : 'commit, issue or rerun that settles each check'} and the check results.`;
 }
 
 /** names a failed check as GitHub's checks page does, marking a commit status apart from a same-named check run. */
@@ -123,6 +136,9 @@ interface RepairHost {
   ): Promise<TurnResult | undefined>;
 
   interrupt(): Promise<void>;
+
+  /** drops the session agent's waiting /review request, telling it why. */
+  dropReview(why: string): void;
 }
 
 /**
@@ -137,6 +153,8 @@ export class PullRequestRepair {
   private readonly noticed = new Set<string>();
   private executing?: Repair;
   private revoked?: Repair;
+  /** the repair's pre-push /review, which its binding guard follows through the continuation turn. */
+  private readonly review = new FollowedReview<Repair>();
 
   constructor(private readonly host: RepairHost) {}
 
@@ -306,9 +324,53 @@ export class PullRequestRepair {
       });
     } finally {
       this.executing = undefined;
+
+      if (this.revoked === repair) this.dropRequest(repair);
     }
 
     return true;
+  }
+
+  /** delivery admitted a /review request, which belongs to a repair whose turn or review continuation is running. */
+  reviewRequested(): void {
+    this.review.request(this.executing);
+  }
+
+  reviewTaken(): void {
+    this.review.take();
+  }
+
+  reviewParked(): void {
+    this.review.park();
+  }
+
+  reviewResumed(): void {
+    this.review.resume();
+  }
+
+  /** the followed repair was revoked, as by its base changing, so its continuation must not run. */
+  reviewRevoked(): boolean {
+    const repair = this.reviewBinding();
+
+    return !!repair && this.revoked === repair;
+  }
+
+  /** the repair whose review waits, runs or awaits its continuation. */
+  reviewBinding(): Repair | undefined {
+    return this.review.followed ?? this.review.pending;
+  }
+
+  reviewEnded(): void {
+    this.review.end();
+  }
+
+  reviewDropped(): void {
+    this.review.drop();
+  }
+
+  private dropRequest(repair: Repair): void {
+    if (this.review.pending === repair)
+      this.host.dropReview('its repair lost its branch, base or task');
   }
 
   /** the user's next prompt or another conversation lets a declined head be tried again. */
@@ -318,7 +380,8 @@ export class PullRequestRepair {
 
   /** a repair stops once, without undoing its checkout, when its conversation, branch, base or claim changes. */
   checkBinding(): void {
-    const repair = this.executing;
+    const repair =
+      this.executing ?? this.review.followed ?? this.review.pending;
 
     if (!repair || this.revoked === repair) return;
 
@@ -336,6 +399,10 @@ export class PullRequestRepair {
       return;
 
     this.revoked = repair;
+    this.dropRequest(repair);
+
+    // a waiting request or parked continuation is all there is to stop while an unrelated turn runs
+    if (this.executing !== repair && this.review.active !== repair) return;
 
     revoke(
       this.host,

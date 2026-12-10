@@ -148,11 +148,7 @@ export class Coordinator {
     task: () => this.task,
     draining: () => this.delivery.drained,
     holdDelivery: () => this.holdPromptDelivery(),
-    stop: () => {
-      this.delivery.dropReviewRequest('a peer paused the work');
-
-      return this.stopCurrent();
-    },
+    stop: () => this.delivery.pauseStop(() => this.stopCurrent()),
     changed: () => this.delivery.drainAfter(),
     notice: (text) => this.notice(text, { save: false }),
   });
@@ -169,6 +165,7 @@ export class Coordinator {
     changed: () => this.delivery.drainAfter(),
     run: (batch) => this.turns.handleFeedback(batch),
     interrupt: () => this.stopCurrent(),
+    dropReview: (why) => this.delivery.dropReviewRequest(why),
   });
   readonly repair = new PullRequestRepair({
     record: () => this.record,
@@ -179,6 +176,7 @@ export class Coordinator {
     changed: () => this.delivery.drainAfter(),
     run: (repair, refused) => this.turns.repairPullRequest(repair, refused),
     interrupt: () => this.stopCurrent(),
+    dropReview: (why) => this.delivery.dropReviewRequest(why),
   });
   readonly merges = new MergeContinuation({
     record: () => this.record,
@@ -408,7 +406,7 @@ export class Coordinator {
         operate: (operation) => this.operate('running', operation),
         notice: this.notice,
         reviews: this.fileReviews,
-        review: (argument) => this.review(argument, true),
+        review: (argument, retain) => this.review(argument, retain),
       },
       this.attachments,
       this.link,
@@ -1020,12 +1018,12 @@ export class Coordinator {
   }
 
   /** `/review`'s rounds as one operation; true once they settle or stop at a regression and the operation settles cleanly. */
-  async review(argument: string, requested = false): Promise<boolean> {
+  async review(argument: string, retain?: (text: string) => void) {
     const conversation = this.current();
 
     return this.fileReviews.run(argument, {
       conversation,
-      requested,
+      requested: retain !== undefined,
       coordination: this.coordination,
       reviewers: this.reviewers,
       staging: this.staging,
@@ -1035,7 +1033,7 @@ export class Coordinator {
       display: this.output.display,
       retainedReport: (...report) =>
         this.delivery.familiarReport(conversation, ...report),
-      retain: (text) => this.turns.retain(conversation.id, [text]),
+      retain: retain ?? ((text) => this.turns.retain(conversation.id, [text])),
       turn: (prompt, delivered) =>
         this.turns.reviewCorrection(prompt, () => this.halted(), delivered),
       operate: (rounds) => this.operate('running', rounds),

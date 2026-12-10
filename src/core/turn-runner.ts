@@ -38,6 +38,7 @@ import {
 } from './repository/merge-continuation.js';
 import {
   checkLabel,
+  repairContinuation,
   repairInstruction,
   type Repair,
 } from './repository/pr-repair.js';
@@ -57,7 +58,14 @@ import {
   defaultCompactionPercent,
 } from './compaction-policy.js';
 
-type TurnKind = 'turn' | 'handoff' | 'answer' | 'review' | 'repair' | 'merge';
+type TurnKind =
+  | 'turn'
+  | 'handoff'
+  | 'answer'
+  | 'review'
+  | 'repair'
+  | 'merge'
+  | 'continuation';
 
 const purposes = {
   turn: 'user',
@@ -66,6 +74,7 @@ const purposes = {
   review: 'pr-review',
   repair: 'pr-repair',
   merge: 'pr-merge',
+  continuation: 'review-continuation',
 } as const satisfies Record<TurnKind, TurnPurpose>;
 
 interface TurnOptions {
@@ -80,9 +89,11 @@ interface TurnOptions {
   silent?: 'correction' | 'reports';
   review?: ReviewBatch;
   repair?: Repair;
-  /** a repair refused before native input, with the ownership check's error when it threw. */
+  /** a repair or /review continuation refused before native input, with the ownership check's error when it threw. */
   refused?: (error: string) => void;
   merge?: MergeFollowup;
+  /** untrusted text sent through the familiar-report channel, as a /review continuation's outcome, marked once sent. */
+  report?: { text: string; sent?: true };
   /** saved images the turn sends as they are, as a handoff's continuation resends its unfinished turn's. */
   images?: readonly string[];
 }
@@ -180,6 +191,17 @@ async function settleSteers(turn: TurnRunner['steerable']): Promise<void> {
   const pending = turn?.pending ?? [];
 
   for (let index = 0; index < pending.length; index++) await pending[index];
+}
+
+/** repeats the parked feedback turn's instruction, or gives a repair its pre-push steps, so a handoff meanwhile can't lose its pull request, batch or publication rules. */
+function resumed(
+  prompt: string,
+  { review, repair }: { review?: ReviewBatch; repair?: Repair },
+): string {
+  if (review)
+    return `${prompt}\n\nThe review-feedback turn this continues had this instruction:\n${reviewInstruction(review)}`;
+
+  return repair ? `${prompt}\n\n${repairContinuation(repair)}` : prompt;
 }
 
 /** runs the open conversation's turns and compactions, and holds the Witch context they have yet to deliver. */
@@ -453,6 +475,63 @@ export class TurnRunner {
     return result;
   }
 
+  /**
+   * the turn after an agent-requested /review. a repair's or review-feedback batch's continuation runs as that work's
+   * turn, so its binding is rechecked before native input.
+   */
+  async continueReview(
+    prompt: string,
+    owner: {
+      report: string;
+      review?: ReviewBatch;
+      repair?: Repair;
+      refused: (error: string) => void;
+    },
+  ): Promise<TurnResult | undefined> {
+    const kind = owner.repair
+      ? 'repair'
+      : owner.review
+        ? 'review'
+        : 'continuation';
+
+    const conversation = this.host.conversation().id;
+    const report: NonNullable<TurnOptions['report']> = { text: owner.report };
+    let result: TurnResult | undefined;
+
+    try {
+      await this.steerableTurn(async () => {
+        result = await this.run(resumed(prompt, owner), kind, {
+          ...owner,
+          report,
+          silent: 'correction',
+        });
+      });
+    } finally {
+      // a sent report settles with the native result; one never sent waits for a later turn
+      if (!report.sent) this.retainReport(conversation, report.text);
+    }
+
+    return result;
+  }
+
+  /** settled as inbox reports are: unread waits for a later turn, unconfirmed shows in a notice. */
+  private settleReport(id: string, text: string, result: TurnResult): void {
+    const inbox = this.beginReport(id);
+
+    try {
+      this.settleFamiliarReports(inbox, [{ text, name: '/review' }], result);
+    } finally {
+      this.endReport(inbox);
+    }
+  }
+
+  /** untrusted text, such as a /review outcome, that waits in the report inbox for a later turn. */
+  retainReport(id: string, text: string): void {
+    const inbox = this.beginReport(id);
+    inbox.pending.push({ text, name: '/review' });
+    this.endReport(inbox);
+  }
+
   /** a steer into the steerable turn in flight; the first one taken clears an earlier turn's completion, as a user turn's start does. */
   steered(steer: Promise<boolean>): void {
     const turn = this.steerable;
@@ -596,6 +675,7 @@ export class TurnRunner {
       repair,
       refused,
       merge,
+      report,
       ...options
     }: TurnOptions,
     read?: MemoryScope,
@@ -604,8 +684,10 @@ export class TurnRunner {
     const answer = kind === 'answer';
     const automatic = purposes[kind] !== 'user';
     const steerable = this.steerable;
+    // a /review correction is Witch's turn, so it neither announces completion nor becomes the turn a handoff resends
+    const ordinary = kind === 'turn' && silent !== 'correction';
 
-    if (kind === 'turn') this.host.publish({ completedTurn: undefined });
+    if (ordinary) this.host.publish({ completedTurn: undefined });
 
     const ownsWrites =
       queued && kind === 'turn' ? this.link.memoryOwner() : undefined;
@@ -729,7 +811,7 @@ export class TurnRunner {
           )
             refusal = '';
         } catch (error) {
-          if (!repair) throw error;
+          if (!refused) throw error;
 
           refusal = errorMessage(error);
         }
@@ -846,10 +928,14 @@ export class TurnRunner {
                 silent === 'reports',
               );
 
+            if (report && !reports) report.sent = true;
+
             const sending = session.send(input.prompt, {
               skill: skillCall(prompt, this.host.snapshot().skills),
               context: input.context,
-              ...(reports && { familiarReports: reports.prepare }),
+              ...(reports
+                ? { familiarReports: reports.prepare }
+                : report && { familiarReports: [report.text] }),
               purpose: purposes[kind],
               answer: batch && {
                 outputSchema: peerAnswerOutputSchema,
@@ -888,6 +974,9 @@ export class TurnRunner {
       }
 
       reports?.settle(result);
+
+      if (report?.sent) this.settleReport(conversation.id, report.text, result);
+
       // first, so the prompts the turn left unread go ahead of those a refused steer gives back
       await steering;
       await settleSteers(steerable);
@@ -926,7 +1015,7 @@ export class TurnRunner {
 
       this.retain(conversation.id, result.unreadContext);
 
-      if (kind === 'turn') {
+      if (ordinary) {
         const { items } = this.host.snapshot();
         // the turn's own row and the steers accepted after it; an unread row's images were cleared above
         const start = items.findIndex(({ id }) => id === row);
@@ -965,7 +1054,7 @@ export class TurnRunner {
 
       await this.host.save();
 
-      if (kind === 'turn' && conversation.lastTurn?.status === 'completed')
+      if (ordinary && conversation.lastTurn?.status === 'completed')
         this.host.publish({ completedTurn: conversation.lastTurn.id });
       // lastTurn stays the last user turn's, which a handoff reads
       else if (steerable?.taken && result.status === 'completed')

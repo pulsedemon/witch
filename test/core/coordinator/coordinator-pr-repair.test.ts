@@ -13,7 +13,7 @@ import { parsePullRequest } from '../../../src/core/repository/pull-requests.js'
 import { callControl } from '../../../src/persistence/control.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { reviewSource } from '../../fixtures/github-reviews.js';
-import { unitFixture } from '../../fixtures/coordinator.js';
+import { unitFixture, when } from '../../fixtures/coordinator.js';
 import { git, unitCoordinationFixture } from '../../fixtures/coordination.js';
 import { until, within } from '../../fixtures/within.js';
 import {
@@ -1318,5 +1318,163 @@ test('a prompt queued during a check repair stays queued when a compaction ends 
 
   await until('queued prompt ran', () =>
     s.x.a.inputs.some(({ prompt }) => prompt === 'refused while preparing'),
+  );
+});
+
+test("losing the claim during a repair's pre-push review stops it before its continuation", async (t) => {
+  const s = await setup(t);
+  const reviewed = Promise.withResolvers<void>();
+  let followUps = 0;
+
+  vi.spyOn(s.x.coordinator, 'review').mockImplementation(async () => {
+    await s.x.coordination.releaseTask();
+
+    await when(s.x.coordinator, () =>
+      s.notices().some((text) => text.startsWith('Conflict repair stopped')),
+    );
+
+    reviewed.resolve();
+
+    return true;
+  });
+
+  s.x.a.onSend = async (prompt) => {
+    if (prompt.startsWith(repairPrefix))
+      s.x.coordination.requestReview!('plan.md');
+    else if (prompt.startsWith('Continue the task that requested /review'))
+      followUps++;
+  };
+
+  s.observe(s.read());
+  await reviewed.promise;
+
+  await until(
+    'review settled',
+    () =>
+      s.x.coordinator.snapshot.phase === 'idle' &&
+      !s.x.coordinator.snapshot.automatic,
+  );
+
+  assert.equal(followUps, 0);
+
+  assert.equal(
+    s.notices().filter((text) => text.startsWith('Conflict repair stopped'))
+      .length,
+    1,
+  );
+});
+
+test.for([
+  [
+    'conflict',
+    "Follow the push review rule's scope and exemptions, reviewing the files whose conflicts the repair resolved.",
+  ],
+  [
+    'check',
+    `Before settling a failed check the change does not fix, confirm its latest run on ${head(1)} still fails,`,
+  ],
+] as const)(
+  "a %s repair's continuation rechecks the pull request and pushes only the reviewed repair, without the initial head guard",
+  async ([kind, rule], t) => {
+    const s = await setup(t);
+    const prompts: string[] = [];
+    const follow = 'Continue the task that requested /review';
+    vi.spyOn(s.x.coordinator, 'review').mockResolvedValue(true);
+
+    s.x.a.onSend = async (prompt) => {
+      prompts.push(prompt);
+
+      if (prompt.startsWith(kind === 'check' ? checkPrefix : repairPrefix))
+        s.x.coordination.requestReview!('plan.md');
+    };
+
+    s.observe(kind === 'check' ? failing(s) : s.read());
+
+    await until(
+      'continuation settled',
+      () =>
+        prompts.some((prompt) => prompt.startsWith(follow)) &&
+        s.x.coordinator.snapshot.phase === 'idle' &&
+        !s.x.coordinator.snapshot.automatic,
+    );
+
+    const continuation = prompts.find((prompt) => prompt.startsWith(follow))!;
+
+    for (const expected of [
+      `${kind} repair on your existing task's pull request https://github.com/o/r/pull/7`,
+      `stop if the pull request is no longer open, its head commit is no longer ${head(1)} or its base branch is no longer main.`,
+      "Push only the repair: when an outgoing commit isn't part of it, such as one a queued prompt added, stop and leave the branch unpushed.",
+      'When the outcome is a refused or incomplete review, report it and leave the repair unpushed;',
+      'push without force',
+      rule,
+    ])
+      assert.ok(continuation.includes(expected), expected);
+
+    assert.ok(!continuation.includes("if the local branch isn't at"));
+  },
+);
+
+test("a base change while a repair's continuation is parked stops only that continuation", async (t) => {
+  const s = await setup(t);
+  const reviews = s.x.coordination.reviews;
+  const owns = reviews.owns.bind(reviews);
+  const entered = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<void>();
+  let reviewed = false;
+  let requested = false;
+  let followUps = 0;
+
+  vi.spyOn(s.x.coordinator, 'review').mockImplementation(async () => {
+    reviewed = true;
+
+    return true;
+  });
+
+  // the first ownership read after the review, which a parked continuation makes, waits for the base change
+  vi.spyOn(reviews, 'owns').mockImplementation(async (...args) => {
+    if (reviewed) {
+      reviewed = false;
+      entered.resolve();
+      await answer.promise;
+    }
+
+    return owns(...args);
+  });
+
+  s.x.a.onSend = async (prompt) => {
+    // the repair the base change starts requests nothing, so any continuation is the parked one's
+    if (prompt.startsWith(repairPrefix) && !requested) {
+      requested = true;
+      s.x.coordination.requestReview!('plan.md');
+    } else if (prompt.startsWith('Continue the task that requested /review'))
+      followUps++;
+  };
+
+  s.observe(s.read());
+  await entered.promise;
+  s.observe(s.read({ base: 'release' }));
+  answer.resolve();
+
+  await when(s.x.coordinator, () =>
+    s
+      .notices()
+      .some((text) =>
+        text.startsWith(
+          'Witch stopped /review plan.md before its continuation: its review handling was revoked',
+        ),
+      ),
+  );
+
+  await until(
+    'review settled',
+    () =>
+      s.x.coordinator.snapshot.phase === 'idle' &&
+      !s.x.coordinator.snapshot.automatic,
+  );
+
+  assert.equal(followUps, 0);
+
+  assert.ok(
+    !s.notices().some((text) => text.startsWith('Conflict repair stopped')),
   );
 });

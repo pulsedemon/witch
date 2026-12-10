@@ -601,55 +601,52 @@ test('an existing thread response can be acknowledged without another post', asy
   assert.equal(result.items[1]!.receipts[0]!.disposition, 'already-addressed');
 });
 
-test('a reply must link every issue its disposition reports', async () => {
+test('a reply settles a finding only when it links every issue its disposition records', async () => {
   const f = fixture();
-  const issue = 'https://github.com/team/project/issues/12';
+  // GitHub links a URL glued to text, and an autolink inside bold text
+  const glued = 'https://github.com/team/project/issues/70';
+  const bold = 'https://github.com/team/project/issues/71';
+  const markdown = 'https://github.com/team/project/issues/72';
+  const unlinked = 'https://github.com/team/project/issues/8';
+  // these appear only as the prefix of a longer path, inside another link's destination, as another link's label, in code or in an image's alt text
+  const prefixed = 'https://github.com/team/project/issues/7';
+  const nested = 'https://github.com/team/project/issues/9';
+  const label = 'https://github.com/team/project/issues/10';
+  const code = 'https://github.com/team/project/issues/11';
+  const alt = 'https://github.com/team/project/issues/13';
+  f.response.body += ` and the rest is in fixed:${glued}, **${bold}**, [#72](${markdown}), ${glued}abc, [a search](https://example.com/?u=${nested}), [${label}](https://example.com), \`${code}\` and ![see [the issue](${alt})](image.png).`;
 
-  f.result.items[1] = {
-    ...f.batch.items[1]!,
-    disposition: 'fixed',
-    reply: f.response.url,
-    commit: f.commit,
-    issues: [issue],
-  };
+  for (const [issues, status] of [
+    [[glued, bold, markdown], 'handled'],
+    [[glued, unlinked], 'blocked'],
+    [[prefixed], 'blocked'],
+    [[alt], 'blocked'],
+    [[nested], 'blocked'],
+    [[label], 'blocked'],
+    [[code], 'blocked'],
+  ] as const) {
+    const result = await reconcileReviews(
+      structuredClone(f.state),
+      f.batch,
+      {
+        ...f.result,
+        items: [
+          f.result.items[0]!,
+          {
+            ...f.batch.items[1]!,
+            disposition: 'fixed',
+            reply: f.response.url,
+            commit: f.commit,
+            issues: [...issues],
+          },
+        ],
+      },
+      f.source,
+      async () => true,
+    );
 
-  let result = await reconcileReviews(
-    f.state,
-    f.batch,
-    f.result,
-    f.source,
-    async () => true,
-  );
-
-  assert.equal(result.items[1]!.status, 'blocked');
-
-  assert.equal(
-    result.items[1]!.reason,
-    'The reply does not link every reported issue.',
-  );
-
-  f.response.body += ` and the rest in ${issue}0`;
-
-  result = await reconcileReviews(
-    f.state,
-    f.batch,
-    f.result,
-    f.source,
-    async () => true,
-  );
-
-  assert.equal(result.items[1]!.status, 'blocked');
-  f.response.body += ` and ${issue}`;
-
-  result = await reconcileReviews(
-    f.state,
-    f.batch,
-    f.result,
-    f.source,
-    async () => true,
-  );
-
-  assert.equal(result.items[1]!.status, 'handled');
+    assert.equal(result.items[1]!.status, status, issues.join(' '));
+  }
 });
 
 test('a reply url whose anchor names no reply blocks instead of waiting to appear', async () => {
@@ -1037,6 +1034,17 @@ test('the result schema and instruction keep source bodies out of native input',
 
   assert.ok(!prompt.includes(f.source.reviews[0]!.body));
   assert.ok(!prompt.includes(f.source.threads[0]!.comments[0]!.body));
+});
+
+test('the instruction defers the push and result to the outcome of a required /review', () => {
+  const prompt = reviewInstruction(fixture().batch);
+
+  for (const direction of [
+    /When the push review rule needs a \/review first, request it and end this turn without writing the result file\./,
+    /from the turn that holds the outcome, re-check that the pull request is open, its branch is checked out and your claim still holds it, and push, reply and write the result there\./,
+    /A refused or incomplete review records the affected findings as blocked\./,
+  ])
+    assert.match(prompt, direction);
 });
 
 test('the instruction hands undone finding work to issues and resolves only settled threads', () => {
