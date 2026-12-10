@@ -198,12 +198,12 @@ export interface Declined {
   reason: string;
 }
 
-/** the blockers, numbered from 1 as `correctionPrompt` lists them, that a correction turn's reply declines; none when its block is missing or invalid. */
+/** the blockers, numbered from 1 as `correctionPrompt` lists them, that a correction turn's reply declines; none when its block is missing, invalid or doesn't end the reply. */
 export function parseDeclines(
   reply: string,
   blockers: readonly Finding[],
 ): Declined[] {
-  const block = lastJsonBlock(reply, false);
+  const block = lastJsonBlock(reply, true);
 
   const result =
     'json' in block ? declinesSchema.safeParse(block.json) : undefined;
@@ -269,18 +269,23 @@ export function changes(
   };
 }
 
-/** the blockers whose line a correction neither replaced, removed nor inserted beside; a line-0 blocker counts as applied once its file changed. */
+/**
+ * the blockers whose line a correction neither replaced, removed nor inserted beside; a line-0 blocker counts as applied
+ * once its file changed. a hunk that replaces lines and adds more doesn't say which edge its added lines sit on, so a
+ * blocker at either edge is uncertain rather than touched or untouched.
+ */
 export function untouched(
   blockers: readonly Finding[],
   before: Texts,
   after: Texts,
-): Finding[] {
-  const touched = new Map<string, Set<number>>();
+): { untouched: Finding[]; uncertain: Finding[] } {
+  const result = { untouched: [] as Finding[], uncertain: [] as Finding[] };
 
   for (const file of new Set(blockers.map(({ file }) => file))) {
-    const lines = new Set<number>();
+    const touched = new Set<number>();
+    const edges = new Set<number>();
 
-    for (const { oldStart, oldLines } of structuredPatch(
+    for (const { oldStart, oldLines, newLines } of structuredPatch(
       file,
       file,
       before[file] ?? '',
@@ -289,19 +294,25 @@ export function untouched(
       '',
       { context: 0 },
     ).hunks) {
-      lines.add(0);
+      touched.add(0);
 
       // a zero-line hunk inserts before `oldStart`
-      if (!oldLines) lines.add(oldStart - 1).add(oldStart);
+      if (!oldLines) touched.add(oldStart - 1).add(oldStart);
+      else if (newLines > oldLines)
+        edges.add(oldStart - 1).add(oldStart + oldLines);
 
       for (let line = oldStart; line < oldStart + oldLines; line++)
-        lines.add(line);
+        touched.add(line);
     }
 
-    touched.set(file, lines);
+    for (const blocker of blockers)
+      if (blocker.file === file && !touched.has(blocker.line))
+        (edges.has(blocker.line) ? result.uncertain : result.untouched).push(
+          blocker,
+        );
   }
 
-  return blockers.filter(({ file, line }) => !touched.get(file)!.has(line));
+  return result;
 }
 
 type Scope = Round['scope'];
@@ -380,13 +391,15 @@ export function decide({
 /**
  * after `decide` keeps going, once its findings, if any, reached the correction turn: stop, or the next round.
  * when the turn declined every blocker and changed nothing, there is no diff to review, so a closing pass follows.
- * a regression stop has no later pass, so it succeeds only when the turn touched every blocker it didn't decline.
+ * a regression stop has no later pass, so it succeeds only when the turn touched every blocker it didn't decline; an
+ * uncertain one sends the review to another round instead.
  */
 export function afterCorrection({
   round,
   blockers,
   declined,
   untouched,
+  uncertain,
   sittingOut,
   stopAfter,
   changedDuring,
@@ -396,6 +409,8 @@ export function afterCorrection({
   declined: number;
   /** the blockers the turn neither declined nor changed the line of. */
   untouched: number;
+  /** the blockers the turn didn't decline that sit at the edge of a hunk that replaced and added lines. */
+  uncertain: number;
   sittingOut: readonly SitOut[];
   stopAfter?: string;
   changedDuring: boolean;
@@ -403,13 +418,13 @@ export function afterCorrection({
   if (blockers > declined && !changedDuring)
     return { stop: 'the blockers were not applied', ok: false };
 
-  if (stopAfter)
-    return untouched
-      ? {
-          stop: `${stopAfter}, and the correction left ${untouched} of those lines unchanged`,
-          ok: false,
-        }
-      : { stop: stopAfter, ok: true };
+  if (stopAfter && untouched)
+    return {
+      stop: `${stopAfter}, and the correction left ${untouched} of those lines unchanged`,
+      ok: false,
+    };
+
+  if (stopAfter && !uncertain) return { stop: stopAfter, ok: true };
 
   return blockers && changedDuring
     ? {

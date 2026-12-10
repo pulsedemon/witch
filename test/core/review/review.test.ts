@@ -265,6 +265,7 @@ test('a quiet harness sits out the next round', () => {
       blockers: decided.blockers.length,
       declined: 0,
       untouched: 0,
+      uncertain: 0,
       sittingOut: decided.sittingOut,
       changedDuring: true,
     }),
@@ -297,6 +298,7 @@ test('a change in a single-harness round brings every harness back', () => {
       blockers: 1,
       declined: 0,
       untouched: 0,
+      uncertain: 0,
       sittingOut: decided.sittingOut,
       changedDuring: true,
     }),
@@ -315,6 +317,7 @@ test('a quiet diff round runs one closing pass with everyone', () => {
       blockers: 0,
       declined: 0,
       untouched: 0,
+      uncertain: 0,
       sittingOut: [],
       changedDuring: false,
     }),
@@ -341,6 +344,7 @@ test('a single routed runtime settles on its own', () => {
       blockers: 0,
       declined: 0,
       untouched: 0,
+      uncertain: 0,
       sittingOut: [],
       changedDuring: false,
     }),
@@ -378,6 +382,7 @@ test('blockers in the previous corrections stop after their correction', () => {
       blockers: 1,
       declined: 0,
       untouched: 0,
+      uncertain: 0,
       sittingOut: decided.sittingOut,
       stopAfter: decided.stopAfter,
       changedDuring: true,
@@ -429,13 +434,26 @@ test('untouched keeps only blockers whose line the correction left alone', () =>
       [2, 3, 4, 5, 6, 7, 0].map((line) => finding(line, true)),
       before,
       after,
-    ).map(({ line }) => line),
-    [3, 7],
+    ),
+    { untouched: [finding(3, true), finding(7, true)], uncertain: [] },
   );
 
-  assert.deepEqual(untouched([finding(0, true, 'other.md')], before, after), [
-    finding(0, true, 'other.md'),
-  ]);
+  assert.deepEqual(untouched([finding(0, true, 'other.md')], before, after), {
+    untouched: [finding(0, true, 'other.md')],
+    uncertain: [],
+  });
+
+  // one hunk replaces 2 with two lines, which may sit on either side of the replacement
+  assert.deepEqual(
+    untouched([finding(1, true), finding(3, true), finding(4, true)], before, {
+      ...before,
+      'plan.md': 'a\nB\nguard\nc\nd\ne\nf\ng\n',
+    }),
+    {
+      untouched: [finding(4, true)],
+      uncertain: [finding(1, true), finding(3, true)],
+    },
+  );
 });
 
 test('a regression stop wins over the recall', () => {
@@ -455,6 +473,7 @@ test('a regression stop wins over the recall', () => {
       blockers: 1,
       declined: 0,
       untouched: 0,
+      uncertain: 0,
       sittingOut: decided.sittingOut,
       stopAfter: decided.stopAfter,
       changedDuring: true,
@@ -466,6 +485,22 @@ test('a regression stop wins over the recall', () => {
   );
 });
 
+test('a regression stop with an uncertain blocker goes to another round with everyone', () => {
+  assert.deepEqual(
+    afterCorrection({
+      round: { number: 2, scope: 'diff', runtimes: ['claude'] },
+      blockers: 1,
+      declined: 0,
+      untouched: 0,
+      uncertain: 1,
+      sittingOut: [],
+      stopAfter: 'every blocker sat on lines corrected since the last round',
+      changedDuring: true,
+    }),
+    { next: { number: 3, closing: false }, sittingOut: [] },
+  );
+});
+
 test('blockers all declined without a change lead to a closing pass with everyone', () => {
   assert.deepEqual(
     afterCorrection({
@@ -473,6 +508,7 @@ test('blockers all declined without a change lead to a closing pass with everyon
       blockers: 2,
       declined: 2,
       untouched: 0,
+      uncertain: 0,
       sittingOut: [{ runtime: 'codex', why: 'quiet' }],
       changedDuring: false,
     }),
@@ -487,6 +523,7 @@ test('a blocker neither declined nor applied stops the loop', () => {
       blockers: 2,
       declined: 1,
       untouched: 1,
+      uncertain: 0,
       sittingOut: [],
       changedDuring: false,
     }),
@@ -513,6 +550,14 @@ test('parseDeclines maps numbers to the blockers sent and ignores anything else'
   assert.deepEqual(parseDeclines('Changed plan.md.', blockers), []);
 
   assert.deepEqual(
+    parseDeclines(
+      `${json({ declined: [{ blocker: 1, reason: 'line 3 is right' }] })}\n\nOn reflection I applied it.`,
+      blockers,
+    ),
+    [],
+  );
+
+  assert.deepEqual(
     parseDeclines(json({ declined: [{ blocker: 1, reason: '' }] }), blockers),
     [],
   );
@@ -534,6 +579,7 @@ test('unapplied blockers stop the loop', () => {
         blockers: 1,
         declined: 0,
         untouched: 1,
+        uncertain: 0,
         sittingOut: [],
         ...(stopAfter ? { stopAfter } : {}),
         changedDuring: false,

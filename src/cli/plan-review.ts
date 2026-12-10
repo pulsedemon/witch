@@ -68,7 +68,7 @@ export function createPlanReview(
   let planSha256: string | null = null;
   let roots: string[] = [];
   let lines = 0;
-  /** the answer whose invalid findings block a resend request replaced. */
+  /** the first answer, whose invalid findings block drew the resend request. */
   let first: string | undefined;
   let directory: Awaited<ReturnType<typeof reviewDirectory>> | undefined;
   let receipt: ReviewReceiptFile | undefined;

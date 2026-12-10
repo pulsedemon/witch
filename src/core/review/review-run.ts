@@ -708,8 +708,25 @@ async function runReview(
   };
 
   let known: CheckFailure[] = [];
-  /** the failures a correction turn received, so each gets one attempt. */
-  let sent = new Set<string>();
+  /** how many copies of each failure a correction turn received, so each gets one attempt. */
+  let sent = new Map<string, number>();
+
+  /** every copy of a failure with more copies than were sent, since which copy is new can't be told apart. */
+  const unsent = (failures: CheckFailure[], texts: Texts) => {
+    const seen = identities(failures, texts);
+    const counts = new Map<string, number>();
+
+    for (const identity of seen)
+      counts.set(identity, (counts.get(identity) ?? 0) + 1);
+
+    return {
+      counts,
+      failures: failures.filter(
+        (_, index) => counts.get(seen[index]!)! > (sent.get(seen[index]!) ?? 0),
+      ),
+    };
+  };
+
   let reviewed: Texts | undefined;
   let next = { number: 1, closing: false };
   let sittingOut: SitOut[] = [];
@@ -754,13 +771,12 @@ async function runReview(
 
     // a second pass sends failures the first correction introduced
     for (let pass = 0; pass < 2; pass++) {
-      const seen = identities(failures, snapshot.texts);
-      const unsent = seen.filter((identity) => !sent.has(identity));
-      const fresh = failures.filter((_, index) => !sent.has(seen[index]!));
+      const { counts, failures: fresh } = unsent(failures, snapshot.texts);
 
       if (!fresh.length) break;
 
-      for (const identity of unsent) sent.add(identity);
+      for (const [identity, count] of counts)
+        sent.set(identity, Math.max(count, sent.get(identity) ?? 0));
 
       if (
         (await host.turn(correctionPrompt({ failures: fresh }))) === undefined
@@ -773,9 +789,17 @@ async function runReview(
     }
 
     const { texts } = snapshot;
-    const current = identities(failures, texts);
-    sent = new Set(current.filter((identity) => sent.has(identity)));
-    const reported = failures.filter((_, index) => sent.has(current[index]!));
+    const { counts, failures: fresh } = unsent(failures, texts);
+    const unreported = new Set(fresh);
+
+    sent = new Map(
+      [...counts].map(([identity, count]) => [
+        identity,
+        Math.min(count, sent.get(identity) ?? 0),
+      ]),
+    );
+
+    const reported = failures.filter((failure) => !unreported.has(failure));
     const delta = reviewed ? changes(reviewed, texts) : undefined;
     const scope = scopeFor(next, delta?.ratio ?? 0);
 
@@ -961,17 +985,20 @@ async function runReview(
     if ('stop' in decided)
       return outcome(decided.stop, true, await remaining());
 
+    const left = untouched(
+      decided.blockers.filter(
+        (blocker) => !declinedNow.some(({ finding }) => finding === blocker),
+      ),
+      texts,
+      corrected.texts,
+    );
+
     const after = afterCorrection({
       round,
       blockers: decided.blockers.length,
       declined: declinedNow.length,
-      untouched: untouched(
-        decided.blockers.filter(
-          (blocker) => !declinedNow.some(({ finding }) => finding === blocker),
-        ),
-        texts,
-        corrected.texts,
-      ).length,
+      untouched: left.untouched.length,
+      uncertain: left.uncertain.length,
       sittingOut: decided.sittingOut,
       ...(decided.stopAfter ? { stopAfter: decided.stopAfter } : {}),
       changedDuring: !same(corrected.texts, texts),

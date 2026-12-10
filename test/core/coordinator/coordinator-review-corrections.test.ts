@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
-import { harness, names } from '../../fixtures/review-harness.js';
+import { harness, names, target } from '../../fixtures/review-harness.js';
 
 test('unapplied blockers stop the review', async (t) => {
   const h = await harness(t);
@@ -95,4 +95,27 @@ test('a blocker cited past the end of its target reaches the correction at line 
     h.correctionReports()[0]!,
     /Blocking:\n1\. plan\.md: plan\.md:31: issue on line 31\n(?:.*\n)*2\. plan\.md: issue on line 0$/m,
   );
+});
+
+test('a copy of a sent mechanical failure that the correction adds above it reaches the next correction', async (t) => {
+  const h = await harness(t, {
+    plan: `${['one', 'two — dash', ...target.slice(2)].join('\n')}\n`,
+  });
+
+  h.corrections.push(
+    () => h.setLines({ 1: 'two — dash' }),
+    () => h.setLines({ 1: 'one', 2: 'two' }),
+  );
+
+  assert.equal(await h.coordinator.review('plan.md'), true);
+  const [first, copy, ...others] = h.correctionPrompts();
+  assert.match(first!, /plan\.md:2: em dash in prose/);
+
+  // which copy is new can't be told apart, so both go
+  assert.match(
+    copy!,
+    /plan\.md:1: em dash in prose\n- plan\.md:2: em dash in prose/,
+  );
+
+  assert.deepEqual(others, []);
 });
