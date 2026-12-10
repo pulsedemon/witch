@@ -425,6 +425,22 @@ interface Link {
 
 /** an inline link's optional title, in double or single quotes or parentheses, which may escape its delimiter. */
 const linkTitle = String.raw`(?:\s+(?:"(?:[^"\\]|\\[^])*"|'(?:[^'\\]|\\[^])*'|\((?:[^()\\]|\\[^])*\)))?`;
+const punctuation = /[!-/:-@[-`{-~]/.source;
+const bareCharacter = String.raw`(?:\\(?:${punctuation}|(?!${punctuation}))|[^()\x00-\x20\x7f\\])`;
+
+// CommonMark allows a nesting limit of three balanced pairs
+const bareDestination = [1, 2, 3].reduce(
+  (inner) => String.raw`(?:${bareCharacter}|\(${inner}\))*`,
+  `${bareCharacter}*`,
+);
+
+const angleDestination = String.raw`<(?:\\[<>\\]|\\(?![<>\\])|[^<>\\\r\n])*>`;
+const linkSuffix = String.raw`\]\(\s*(${angleDestination}|(?!<)${bareDestination})${linkTitle}\s*\)`;
+const inlineLink = String.raw`\[([^\]]*)${linkSuffix}`;
+const linkMatch = new RegExp(inlineLink, 'dg');
+const linkMarkup = new RegExp(`!?${inlineLink}`, 'g');
+const linkMetadata = new RegExp(linkSuffix, 'g');
+const linkEscape = new RegExp(String.raw`\\(${punctuation})`, 'g');
 
 /** inline links in prose outside code spans; a link's text may hold a code span. */
 function links(parts: readonly Segment[]): Link[] {
@@ -438,20 +454,18 @@ function links(parts: readonly Segment[]): Link[] {
   const raw = parts.map((part) => part.raw).join('');
   const found: Link[] = [];
 
-  for (const match of masked.matchAll(
-    new RegExp(
-      String.raw`\[([^\]]*)\]\(\s*(?:(<[^<>\n]*>)|<?((?:[^()\s>]|\([^()\s]*\))*)>?)${linkTitle}\s*\)`,
-      'dg',
-    ),
-  )) {
+  for (const match of masked.matchAll(linkMatch)) {
     if (escaped(masked, match.index)) continue;
 
     const start = match.index + 1;
     // masking hides an angle-bracketed destination that reads as a tag, so it comes from the line
-    const [from, to] = match.indices![2] ?? match.indices![3]!;
+    const [from, to] = match.indices![2]!;
 
     const whole = decodeHTMLStrict(
-      raw.slice(from, to).replace(/^<(.*)>$/, '$1'),
+      raw
+        .slice(from, to)
+        .replace(/^<(.*)>$/, '$1')
+        .replace(linkEscape, '$1'),
     );
 
     const hash = whole.indexOf('#');
@@ -620,6 +634,9 @@ function openBlock(
   let gap = false;
   // a backslash before a line ending, LF or CRLF, continues a string onto the next line
   let continued = false;
+  // every brace in code, and the count each open template interpolation started at, so its `}` returns to the template
+  let braces = 0;
+  const templates: number[] = [];
 
   const settled = () =>
     line < end ? false : depth === 0 ? (line === end ? 'ok' : line) : false;
@@ -677,10 +694,24 @@ function openBlock(
 
         if (next === '\r') index++;
       } else if (char === '\\') index++;
-      else if (char === state) {
+      else if (state === '`' && char === '$' && next === '{') {
+        templates.push(braces);
+        state = 'code';
+        // an interpolation starts an expression, where a `/` opens a regex
+        previous = '{';
+        word = '';
+        index++;
+      } else if (char === state) {
         state = 'code';
         previous = 'x';
       }
+
+      continue;
+    }
+
+    if (char === '}' && templates.at(-1) === braces) {
+      templates.pop();
+      state = '`';
 
       continue;
     }
@@ -734,6 +765,9 @@ function openBlock(
     gap = false;
     previous = char;
 
+    if (char === '{') braces++;
+    else if (char === '}') braces--;
+
     if (line < start) continue;
 
     if (char === '{' || char === '(' || char === '[') depth++;
@@ -757,7 +791,7 @@ function before(text: string, index: number): number {
   return at;
 }
 
-/** GitHub's heading anchors, plus HTML id and name attributes, from a markdown file's prose. */
+/** GitHub's heading anchors, plus HTML id attributes and <a> name attributes, from a markdown file's prose. */
 function anchors(text: string): Set<string> {
   const prose = proseLines(text.split('\n'));
   const headings = new Set<string>();
@@ -813,10 +847,20 @@ function anchors(text: string): Set<string> {
 
     for (const part of segments(line))
       if (part.html)
-        for (const match of part.raw.matchAll(
-          /\s(?:id|name)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g,
-        ))
-          ids.add(decodeHTMLStrict(match[1] ?? match[2] ?? match[3]!));
+        // every attribute is matched whole, so an id= quoted inside another attribute's value isn't read as one
+        for (const [, name, double, single, bare] of part.raw.matchAll(
+          /\s([^\s"'=<>`/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g,
+        )) {
+          const value = double ?? single ?? bare;
+
+          // fragments navigate to any element's id, but to a name only on an <a>
+          if (
+            value !== undefined &&
+            (/^id$/i.test(name!) ||
+              (/^name$/i.test(name!) && /^<a[\s>]/i.test(part.raw)))
+          )
+            ids.add(decodeHTMLStrict(value));
+        }
   }
 
   return new Set([...headings, ...ids]);
@@ -832,7 +876,7 @@ function slug(heading: string): string {
     )
     .join('')
     .trim()
-    .replace(/!?\[([^\]]*)\]\((?:[^()]|\([^()]*\))*\)/g, '$1')
+    .replace(linkMarkup, '$1')
     .replace(/<\/?[a-z][^>]*>/gi, '')
     .replace(/\*/g, '')
     .replace(
@@ -852,13 +896,7 @@ function writable(parts: readonly Segment[]): string {
     .map((part) => (part.code || part.html ? ' ' : part.text))
     .join('')
     .replace(/<[a-z][\w+.-]*:[^>\s]*>/gi, ' ')
-    .replace(
-      new RegExp(
-        String.raw`\]\((?:\s*<[^<>\n]*>${linkTitle}\s*|(?:[^()]|\([^()]*\))*)\)`,
-        'g',
-      ),
-      ']',
-    )
+    .replace(linkMetadata, ']')
     .replace(/\b[a-z][\w+.-]*:\/\/\S+/gi, ' ');
 }
 

@@ -641,6 +641,19 @@ test("a tag's id counts with a quoted > before it or in single quotes", async ()
   );
 });
 
+test("an id= quoted inside another attribute's value is not an anchor, and a name is one only on an <a>", async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md':
+        '<a title=\'example id="ghost"\'></a><span NAME="spanned"></span><A name="real"></A><div ID="box"></div>\n\n[g](#ghost) [s](#spanned) [r](#real) [b](#box)\n',
+    }),
+    [
+      '3: no heading in plan.md has the anchor #ghost',
+      '3: no heading in plan.md has the anchor #spanned',
+    ],
+  );
+});
+
 test('an escaped backtick opens no code span', async () => {
   assert.deepEqual(await check({ 'plan.md': '\\` [a](missing.md) `ok`\n' }), [
     '1: link target missing.md does not exist',
@@ -857,6 +870,44 @@ test('a link title may be single-quoted or parenthesized and escape its delimite
       '1: link target gone.md does not exist',
       '1: link target lost.md does not exist',
     ],
+  );
+});
+
+test('link checks read escaped parentheses both alone and inside a balanced pair', async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md':
+        '[a](x.md "draft) CI notes") [b](docs/guide\\(draft\\).md) [c](docs/gone\\(x\\).md) [d](docs/draft\\).md) [e](docs/(a\\)b)/CI.md#missing) [f](docs/a\\ b.md)\n',
+      'x.md': 'x\n',
+      'docs/guide(draft).md': 'x\n',
+      'docs/draft).md': 'x\n',
+      'docs/(a)b)/CI.md': 'x\n',
+    }),
+    [
+      '1: link target docs/gone(x).md does not exist',
+      '1: no heading in docs/(a)b)/CI.md has the anchor #missing',
+    ],
+  );
+});
+
+test('bare link destinations keep literal backslashes and greater-than signs', async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md': '[a](docs/a\\b.md#missing) [b](docs/v>CI.md)\n',
+      'docs/a\\b.md': '# Guide\n',
+      'docs/v>CI.md': '# Guide\n',
+    }),
+    ['1: no heading in docs/a\\b.md has the anchor #missing'],
+  );
+});
+
+test('a heading slug omits link titles and nested destinations', async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md':
+        '# Read [this](docs/(one(two(three)))/CI.md "draft) CI notes")\n\n[heading](#read-this)\n',
+    }),
+    ['1: link target docs/(one(two(three)))/CI.md does not exist'],
   );
 });
 
@@ -1105,6 +1156,27 @@ test("comments and escapes don't count", async () => {
         "function c() { // (\n  const s = 'it\\'s {';\n  const t = `a\n  { b`;\n  return s;\n}\n",
     }),
     [],
+  );
+});
+
+test("a template literal inside a template's interpolation keeps its braces out of the count", async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md': '`src/c.js:1-3`\n',
+      'src/c.js': 'function f() {\n  return `a${`{`}b${{ c: 1 }.c}`;\n}\n',
+    }),
+    [],
+  );
+});
+
+test("a regex at the start of a template's interpolation keeps its brace out of the count", async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md': '`src/c.js:2-3`\n',
+      'src/c.js':
+        'function f(value) {\n  return `${1}${/\\}/u.test(value) && (() => {\n    return 1;\n  })()}`;\n}\n',
+    }),
+    ['1: range ends at line 3, but a block it opens closes at line 4'],
   );
 });
 
