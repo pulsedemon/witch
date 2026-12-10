@@ -132,7 +132,7 @@ test('answer turns keep pending context, handoffs, merges and answers, and the c
   const paragraphs = [
     'Avoid waiting on gh pr checks --watch',
     'Pending task context from',
-    'These commands already ran before an interrupt',
+    'Context retained from before an interrupt',
     'Witch observed these project merges',
     'These peer requests have recorded answers',
   ];
