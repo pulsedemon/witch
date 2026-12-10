@@ -60,9 +60,9 @@ export const findingsFormat = [
 /** the one follow-up prompt for an answer whose findings block fails validation; resending can't fix any other failure. */
 export function resendRequest(invalid: string): string {
   return [
-    'Witch could not read your findings block:',
+    'Witch could not use your findings block:',
     invalid,
-    'Resend the same findings in exactly this shape, with what is wrong in summary and the minimal fix in correction. Read and change nothing, and reply with only the fenced block.',
+    'Resend your findings in exactly this shape, with a review target in each file, what is wrong in summary and the minimal fix in correction. Read and change nothing, and reply with only the fenced block.',
     findingsFormat,
   ].join('\n');
 }
