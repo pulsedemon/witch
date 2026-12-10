@@ -99,7 +99,14 @@ function stalledRead() {
 
   return {
     demand,
-    requested: requested.promise,
+    /** resolves once `routing` asks for the read; a route that settles or rejects first fails here instead of at the test timeout. */
+    requested: (routing: Promise<unknown>) =>
+      Promise.race([
+        requested.promise,
+        routing.then(() =>
+          assert.fail('the route settled before reading workload'),
+        ),
+      ]),
     expire: () => expired.resolve(),
     read: () => {
       requested.resolve();
@@ -195,9 +202,9 @@ test('the current caller counts once and observed familiar runtime load changes 
   const gate = new TurnGate();
   f.session.b.gate = gate;
   const sending = f.session.coordinator.send('Work');
-  await gate.entered;
 
   try {
+    await within(gate.entered, 3000, 'turn entered');
     await within(writing.promise, 3000, 'held caller presence write');
 
     assert.equal(
@@ -241,6 +248,8 @@ test('the current caller counts once and observed familiar runtime load changes 
   assert.ok(concurrent.every(({ routes }) => routes[0]!.runtime === 'a'));
   const emit = f.peer.a.sessions.at(-1)!.options.onEvent;
   const peerId = f.peer.coordinator.snapshot.conversation!.id;
+  // runtime b familiars from the runtime a peer, so placement moves to a only if they count against b
+  f.report(60, 80, 48, 24);
 
   for (const status of ['running', 'completed'] as const) {
     for (let i = 0; i < 3; i++)
@@ -250,8 +259,8 @@ test('the current caller counts once and observed familiar runtime load changes 
           id: `load-${i}`,
           name: 'load',
           kind: 'review',
-          runtime: 'a',
-          model: 'a-2-model',
+          runtime: 'b',
+          model: 'b-3-model',
           status,
         },
       });
@@ -264,12 +273,12 @@ test('the current caller counts once and observed familiar runtime load changes 
     );
 
     const result = await f.route('implementation');
-    assert.equal(result.routes[0]!.runtime, status === 'running' ? 'b' : 'a');
+    assert.equal(result.routes[0]!.runtime, status === 'running' ? 'a' : 'b');
 
     if (status === 'running')
       assert.match(
         result.routes[0]!.reason,
-        /a: 1 active coordinator, 3 running familiars/,
+        /b: 0 active coordinators, 3 running familiars/,
       );
   }
 });
@@ -376,6 +385,7 @@ test('routing distinguishes active, idle and unknown coordinator demand', async 
 
   assert.match(unknownNative.folded![0]!.reason, /a workload unknown/);
   await f.registry.removePresence(id, presence.activation);
+  assert.ok(!(await f.registry.presences()).some((p) => p.id === id));
   const unknown = await f.route();
 
   assert.deepEqual(
@@ -427,7 +437,7 @@ test('failed and slow workload reads retain diagnostics and protection through t
   );
 
   const routing = f.route();
-  await stall.requested;
+  await stall.requested(routing);
   stall.expire();
   const slow = await routing;
 
@@ -569,7 +579,7 @@ test('a workload read that expires reports the routing timeout once, before or a
   );
 
   const routing = f.route();
-  await stall.requested;
+  await stall.requested(routing);
   stall.expire();
   await routing;
   demand.reject(new DeadlineExpired());
@@ -591,7 +601,7 @@ test('a workload failure after timeout stays out of another conversation', async
   );
 
   const routing = f.route();
-  await stall.requested;
+  await stall.requested(routing);
   stall.expire();
   await routing;
   const before = f.session.coordinator.snapshot.conversation!.id;
