@@ -5,7 +5,11 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { render } from 'ink';
 import { installedAgents } from './agents/registry.js';
-import { workspaceFamiliarExecutable } from './agents/executable.js';
+import {
+  nativeExecutable,
+  workspaceFamiliarExecutable,
+} from './agents/executable.js';
+import { readOpencodeAccount } from './agents/opencode/account.js';
 import { checkOpencodeConnection } from './agents/opencode/connection.js';
 import { errorMessage } from './errors.js';
 import { controlPrefix } from './cli/cli-control.js';
@@ -180,6 +184,12 @@ export async function runWitch(
   coordinator.accountUsage.share(
     new SharedUsageStore(join(store.root, 'usage.json')),
   );
+
+  if (nativeExecutable('opencode'))
+    coordinator.accountUsage.register({
+      id: 'opencode',
+      read: readOpencodeAccount,
+    });
 
   /** a desktop action that failed; nothing in the conversation depends on it. */
   const warn = (error: unknown) =>

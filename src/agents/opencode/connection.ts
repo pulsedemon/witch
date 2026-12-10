@@ -17,8 +17,11 @@ const integrationsSchema = z.array(
 /** `opencode auth list --format json`'s output, which names each integration and how it connects but never its secret. */
 export type ListIntegrations = (signal: AbortSignal) => Promise<string>;
 
-/** runs the pinned opencode in the environment its familiar servers get, so it sees exactly the credentials they will. */
-const listIntegrations: ListIntegrations = async (signal) => {
+/** runs a pinned `opencode auth` command in the environment its familiar servers get, so it sees exactly the credentials they will. */
+export async function opencodeAuth(
+  args: readonly string[],
+  signal: AbortSignal,
+): Promise<string> {
   const executable = nativeExecutable('opencode');
 
   if (!executable) throw new Error('Native executable not found: opencode');
@@ -29,14 +32,10 @@ const listIntegrations: ListIntegrations = async (signal) => {
     let output!: PromiseWithChild<{ stdout: string }>;
 
     nativeLaunch(executable, (command) => {
-      output = run(
-        command,
-        ['auth', 'list', '--format', 'json', '--standalone'],
-        {
-          env: launchEnvironment(configHome),
-          signal,
-        },
-      );
+      output = run(command, ['auth', ...args, '--standalone'], {
+        env: launchEnvironment(configHome),
+        signal,
+      });
 
       return output.child;
     });
@@ -45,7 +44,10 @@ const listIntegrations: ListIntegrations = async (signal) => {
   } finally {
     await rm(configHome, { recursive: true, force: true });
   }
-};
+}
+
+const listIntegrations: ListIntegrations = (signal) =>
+  opencodeAuth(['list', '--format', 'json'], signal);
 
 let connected = false;
 

@@ -844,3 +844,74 @@ test('a refusal rereads its runtime past the throttle, so a top-up before the ne
   usage.report('b', reading('30'));
   assert.equal(latest().exhausted, undefined);
 });
+
+/** a familiar-only runtime's source that answers with `balance` and counts its reads. */
+function balanceSource(at: () => number) {
+  const source = {
+    balance: '0.00',
+    reads: 0,
+    read: async (): Promise<AccountReading> => {
+      source.reads++;
+
+      return {
+        limits: [],
+        funding: {
+          kind: 'credits',
+          balance: source.balance,
+          unlimited: false,
+          available: true,
+          observedAt: at(),
+        },
+        creditAccess: { state: 'available', observedAt: at() },
+      };
+    },
+  };
+
+  return source;
+}
+
+test('a registered source is read after a connect and on a refresh, under the attempt throttle', async () => {
+  const published: Record<string, AccountReading>[] = [];
+  const usage = new AccountUsage([], (accounts) => published.push(accounts));
+  const source = balanceSource(Date.now);
+  source.balance = '21.87';
+  usage.register({ id: 'opencode', read: source.read });
+  usage.connected(live('a'), '/w');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(source.reads, 1);
+
+  assert.equal(
+    describeReading('opencode', published.at(-1)!.opencode, Date.now()),
+    'opencode 21.87 credits',
+  );
+
+  await usage.refresh('opencode', '/w');
+  assert.equal(source.reads, 1);
+});
+
+test('a source runtime refused for its credits stays out at the same balance and comes back once the balance rises', async (t) => {
+  let at = now;
+  vi.spyOn(Date, 'now').mockImplementation(() => at);
+
+  t.onTestFinished(() => {
+    vi.restoreAllMocks();
+  });
+
+  const published: Record<string, AccountReading>[] = [];
+  const usage = new AccountUsage([], (accounts) => published.push(accounts));
+  const source = balanceSource(() => at);
+  usage.register({ id: 'opencode', read: source.read });
+  const latest = () => published.at(-1)!.opencode;
+  usage.exhausted('opencode', '/w');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(source.reads, 1);
+  assert.equal(refused(latest(), undefined, at), true);
+  at += 1000;
+  await usage.refresh('opencode', '/w', { force: true });
+  assert.equal(refused(latest(), undefined, at), true);
+  at += 1000;
+  source.balance = '20.00';
+  await usage.refresh('opencode', '/w', { force: true });
+  assert.equal(source.reads, 3);
+  assert.equal(refused(latest(), undefined, at), false);
+});

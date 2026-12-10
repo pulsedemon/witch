@@ -373,9 +373,16 @@ function sameMark(a: Exhaustion | undefined, b: Exhaustion | undefined) {
   return a === b || (a?.at === b?.at && a?.balance === b?.balance);
 }
 
+/** an account read for a runtime that has no adapter, such as a familiar-only one. */
+export interface AccountSource {
+  id: string;
+  read(signal: AbortSignal): Promise<AccountReading>;
+}
+
 /** each runtime's latest reading, and the reads Witch starts for it; one read per runtime runs at a time. */
 export class AccountUsage {
   private accounts: Record<string, AccountReading> = {};
+  private readonly sources = new Map<string, AccountSource['read']>();
   private readonly attempts = new Map<string, number>();
   private readonly reads = new Map<string, Promise<void>>();
   private readonly probes = new Map<AbortController, Promise<void>>();
@@ -399,6 +406,11 @@ export class AccountUsage {
       adopt: (readings) => this.adopt(readings),
       closed: () => this.closed,
     });
+  }
+
+  /** reads `source`'s account alongside the adapters', on the same triggers and throttle. */
+  register({ id, read }: AccountSource): void {
+    this.sources.set(id, read);
   }
 
   /** omitted account fields retain their observation; an empty window list clears windows. */
@@ -572,6 +584,8 @@ export class AccountUsage {
   others(live: string, cwd: string): void {
     for (const { adapter } of this.agents)
       if (adapter.id !== live) void this.refresh(adapter.id, cwd);
+
+    for (const id of this.sources.keys()) void this.refresh(id, cwd);
   }
 
   /** `force` skips only the attempt throttle, for a decision that can't wait for it. `after` also rereads a reading with an observation from before it. */
@@ -639,7 +653,17 @@ export class AccountUsage {
       ({ adapter, executable }) => adapter.id === agent && executable,
     );
 
-    if (!registration) return;
+    const previous = this.accounts[agent];
+
+    const read: AccountSource['read'] | undefined = registration
+      ? (signal) =>
+          registration.adapter.accountUsage(
+            { cwd, executable: registration.executable!, signal },
+            previous ?? { limits: [] },
+          )
+      : this.sources.get(agent);
+
+    if (!read) return;
 
     const abort = new AbortController();
 
@@ -649,13 +673,8 @@ export class AccountUsage {
     );
 
     timer.unref();
-    const previous = this.accounts[agent];
 
-    const probe = registration.adapter
-      .accountUsage(
-        { cwd, executable: registration.executable!, signal: abort.signal },
-        previous ?? { limits: [] },
-      )
+    const probe = read(abort.signal)
       .then((reading) => {
         if (this.closed) return;
 

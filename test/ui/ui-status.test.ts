@@ -1344,6 +1344,49 @@ test("the sidebar lists every runtime's usage under the pentacle, and the status
   }
 });
 
+test("a familiar-only runtime's balance gets its own sidebar row, and the label column widens to keep it apart", async () => {
+  const now = Date.now();
+
+  const { app } = fake({
+    accounts: {
+      a: { limits: [{ window: '5H', percent: 20, observedAt: now }] },
+      opencode: {
+        limits: [],
+        funding: {
+          kind: 'credits',
+          balance: '21.87',
+          unlimited: false,
+          available: true,
+          observedAt: now,
+        },
+      },
+    },
+  });
+
+  const ui = show(
+    createElement(App, { coordinator: app, onExit: () => {} }),
+    sidebarTerminal,
+    40,
+  );
+
+  try {
+    await until('the usage block', () =>
+      sidebarRows(ui.text()).includes('USAGE'),
+    );
+
+    const rows = sidebarRows(ui.text());
+
+    assert.deepEqual(rows.slice(rows.indexOf('USAGE')).filter(Boolean), [
+      'USAGE',
+      'A        5H 20%',
+      'B        ?',
+      'OPENCODE 21.87 credits',
+    ]);
+  } finally {
+    ui.unmount();
+  }
+});
+
 test('a terminal too short for the usage block leaves usage to the status line', async () => {
   const now = Date.now();
 

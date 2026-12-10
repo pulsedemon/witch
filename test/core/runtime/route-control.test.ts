@@ -502,6 +502,60 @@ test('a read slower than the wait still gets a reply, routed on what is current'
   }
 });
 
+test('a route right after opencode ran out of credits reads its balance again, and a top-up lets it back', async (t) => {
+  // any launchable path installs opencode for routing, which never runs it here
+  vi.stubEnv('WITCH_OPENCODE_EXECUTABLE', process.execPath);
+
+  t.onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const f = await start(t.onTestFinished);
+  const source = { balance: '0.00', reads: 0 };
+
+  f.coordinator.accountUsage.register({
+    id: 'opencode',
+    read: async () => {
+      // each read is observed after the refusal it may lift
+      const observedAt = Date.now() + ++source.reads;
+
+      return {
+        limits: [],
+        funding: {
+          kind: 'credits',
+          balance: source.balance,
+          unlimited: false,
+          available: true,
+          observedAt,
+        },
+        creditAccess: { state: 'available', observedAt },
+      };
+    },
+  });
+
+  f.coordinator.accountUsage.exhausted(
+    'opencode',
+    f.coordinator.snapshot.conversation!.cwd,
+  );
+
+  await until('the refusal floor', () => source.reads === 1);
+
+  const action = {
+    work: 'review',
+    named: { runtime: 'opencode', model: 'glm' },
+  };
+
+  const reason = async () =>
+    ((await f.route(action)) as { routes: { reason: string }[] }).routes[0]!
+      .reason;
+
+  assert.match(await reason(), /opencode ran out of usage/);
+  assert.equal(source.reads, 2);
+  source.balance = '20.00';
+  assert.equal(await reason(), 'named explicitly');
+  assert.equal(source.reads, 3);
+});
+
 test('--route takes the kind of work, the producer, a named model and a tier', () => {
   const prefix = [
     '--control-dir',

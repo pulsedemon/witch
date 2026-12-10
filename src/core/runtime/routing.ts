@@ -596,7 +596,7 @@ function placement({
 
     if ('refused' in chosen) return chosen;
 
-    // a familiar-only runtime reports no usage, so there is no capacity to weigh or shift
+    // a familiar-only runtime reports at most a credit balance, with no windows, so there is no capacity to weigh or shift
     if (familiarOnly.includes(runtime))
       return {
         runtime,
