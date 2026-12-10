@@ -91,7 +91,19 @@ async function setup(
   return { session, peer, registry: f.registry, report, route, policy };
 }
 
-/** a demand read that never settles, and a wait the test ends once the router has asked for it, in place of the router's timer. */
+/** the turn `sending` started has reached `gate`; a send that ends or rejects first fails here at once. */
+function entered(gate: TurnGate, sending: Promise<unknown>) {
+  return within(
+    Promise.race([
+      gate.entered,
+      sending.then(() => assert.fail('the send ended before its turn entered')),
+    ]),
+    3000,
+    'turn entered',
+  );
+}
+
+/** a demand read left pending until the test settles it, and a wait the test ends in place of the router's timer. */
 function stalledRead() {
   const demand = Promise.withResolvers<never>();
   const requested = Promise.withResolvers<void>();
@@ -129,9 +141,10 @@ test('a coordinator in another project protects its runtime only while active an
   const gate = new TurnGate();
   f.peer.a.gate = gate;
   const sending = f.peer.coordinator.send('Work');
-  await gate.entered;
 
   try {
+    await entered(gate, sending);
+
     await until('active peer', async () =>
       (await f.registry.presences()).some(
         (p) => p.id === peerId && p.phase === 'running',
@@ -204,7 +217,7 @@ test('the current caller counts once and observed familiar runtime load changes 
   const sending = f.session.coordinator.send('Work');
 
   try {
-    await within(gate.entered, 3000, 'turn entered');
+    await entered(gate, sending);
     await within(writing.promise, 3000, 'held caller presence write');
 
     assert.equal(
@@ -249,7 +262,7 @@ test('the current caller counts once and observed familiar runtime load changes 
   const emit = f.peer.a.sessions.at(-1)!.options.onEvent;
   const peerId = f.peer.coordinator.snapshot.conversation!.id;
   // runtime b familiars from the runtime a peer, so placement moves to a only if they count against b
-  f.report(60, 80, 48, 24);
+  f.report(70, 80, 48, 24);
 
   for (const status of ['running', 'completed'] as const) {
     for (let i = 0; i < 3; i++)
