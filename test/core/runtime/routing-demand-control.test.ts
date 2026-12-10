@@ -253,12 +253,12 @@ test('the current caller counts once and observed familiar runtime load changes 
 
   f.report(80, 60, 24, 144);
 
-  const concurrent = await Promise.all([
+  const placements = await Promise.all([
     f.route('implementation'),
     f.route('implementation'),
   ]);
 
-  assert.ok(concurrent.every(({ routes }) => routes[0]!.runtime === 'a'));
+  assert.ok(placements.every(({ routes }) => routes[0]!.runtime === 'a'));
   const emit = f.peer.a.sessions.at(-1)!.options.onEvent;
   const peerId = f.peer.coordinator.snapshot.conversation!.id;
   // runtime b familiars from the runtime a peer, so placement moves to a only if they count against b
@@ -308,8 +308,12 @@ test('native background work retains its reserve while a memory edit holds the o
 
   Object.defineProperty(f.peer.coordinator, 'editFile', { value: editFile });
   const editing = f.peer.coordinator.editMemory();
-  void editing.catch(opened.reject);
-  await opened.promise;
+
+  await Promise.race([
+    opened.promise,
+    editing.then(() => assert.fail('the edit ended before opening the editor')),
+  ]);
+
   const emit = f.peer.a.sessions.at(-1)!.options.onEvent;
   const id = f.peer.coordinator.snapshot.conversation!.id;
 
@@ -335,8 +339,8 @@ test('native background work retains its reserve while a memory edit holds the o
         assert.match(result.folded![0]!.reason, /a: 1 active coordinator/);
     }
   } finally {
-    emit({ type: 'running', running: false });
     closed.resolve();
+    emit({ type: 'running', running: false });
     await editing;
   }
 });
@@ -433,8 +437,10 @@ test('failed and slow workload reads retain diagnostics and protection through t
   );
 
   assert.ok(
-    f.session.coordinator.snapshot.items.some(({ text }) =>
-      text.includes('Routing workload unavailable: workload read failed'),
+    f.session.coordinator.snapshot.items.some(
+      ({ text, warning }) =>
+        warning &&
+        text === 'Routing workload unavailable: workload read failed',
     ),
   );
 
