@@ -780,7 +780,7 @@ test('failed mechanical checks get one correction turn before any reviewer', asy
   const [mechanical, ...others] = h.correctionPrompts();
   assert.equal(reviewersBeforeFirst, 0);
   assert.match(mechanical!, /mechanical check failures/);
-  assert.match(mechanical!, /plan\.md:2: em dash in prose/);
+  assert.equal(h.correctionReports()[0], '- plan.md:2: em dash in prose');
   assert.ok(others.every((prompt) => !/mechanical check/.test(prompt)));
   assert.match(h.rounds[0]!.brief, /already reported[^]*plan\.md:2: em dash/);
   assert.match(h.notice('Review finished')!, /1 mechanical failures remain/);
@@ -797,9 +797,9 @@ test('a failure the mechanical correction introduces gets its own correction', a
   );
 
   assert.equal(await h.coordinator.review('plan.md'), true);
-  const [dash, link, ...others] = h.correctionPrompts();
-  assert.match(dash!, /plan\.md:2: em dash in prose/);
-  assert.match(link!, /plan\.md:2: link target missing\.md does not exist/);
+  const [dash, link, ...others] = h.correctionReports();
+  assert.equal(dash, '- plan.md:2: em dash in prose');
+  assert.equal(link, '- plan.md:2: link target missing.md does not exist');
   assert.deepEqual(others, []);
   assert.equal(h.rounds.length, 1);
   assert.match(h.notice('Review finished')!, /0 mechanical failures remain/);

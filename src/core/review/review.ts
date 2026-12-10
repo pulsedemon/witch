@@ -443,10 +443,10 @@ function located({ file, line }: { file: string; line: number }): string {
   return line ? `${file}:${line}` : file;
 }
 
-/** a correction turn's fixed instruction and, for reviewer findings, their text, which is untrusted and travels as a report. */
+/** a correction turn's fixed instruction and the findings or failures it fixes, which quote untrusted text and travel as a report. */
 export interface Correction {
   instruction: string;
-  report?: string;
+  report: string;
 }
 
 /** the turn that applies a round's findings, or fixes the mechanical failures before any reviewer reads the text. */
@@ -454,17 +454,17 @@ export function correctionPrompt(
   input:
     { findings: readonly Finding[] } | { failures: readonly CheckFailure[] },
 ): Correction {
+  // a failure message quotes the reviewed text, so it travels as a report too
   if ('failures' in input)
     return {
       instruction: [
-        'Witch review: fix these mechanical check failures in the review targets. Edit only the targets. Leave a proper noun in its own case even when a check flags it.',
-        '',
-        ...input.failures.map(
-          (failure) => `- ${located(failure)}: ${failure.message}`,
-        ),
+        'Witch review: fix the mechanical check failures in the review targets, attached as a report. Edit only the targets. Leave a proper noun in its own case even when a check flags it.',
         '',
         'Reply with one line per changed file.',
       ].join('\n'),
+      report: input.failures
+        .map((failure) => `- ${located(failure)}: ${failure.message}`)
+        .join('\n'),
     };
 
   const item = (finding: Finding, marker = '-') =>

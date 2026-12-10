@@ -711,7 +711,10 @@ async function runReview(
   /** how many copies of each failure a correction turn received, so each gets one attempt. */
   let sent = new Map<string, number>();
 
-  /** every copy of a failure with more copies than were sent, since which copy is new can't be told apart. */
+  /**
+   * the failures with more copies than a correction received, every copy, since which one is new can't be told apart.
+   * copies that are gone are forgotten first, so one that comes back counts as new.
+   */
   const unsent = (failures: CheckFailure[], texts: Texts) => {
     const seen = identities(failures, texts);
     const counts = new Map<string, number>();
@@ -719,10 +722,17 @@ async function runReview(
     for (const identity of seen)
       counts.set(identity, (counts.get(identity) ?? 0) + 1);
 
+    sent = new Map(
+      [...counts].map(([identity, count]) => [
+        identity,
+        Math.min(count, sent.get(identity) ?? 0),
+      ]),
+    );
+
     return {
       counts,
       failures: failures.filter(
-        (_, index) => counts.get(seen[index]!)! > (sent.get(seen[index]!) ?? 0),
+        (_, index) => counts.get(seen[index]!)! > sent.get(seen[index]!)!,
       ),
     };
   };
@@ -775,8 +785,7 @@ async function runReview(
 
       if (!fresh.length) break;
 
-      for (const [identity, count] of counts)
-        sent.set(identity, Math.max(count, sent.get(identity) ?? 0));
+      sent = counts;
 
       if (
         (await host.turn(correctionPrompt({ failures: fresh }))) === undefined
@@ -789,16 +798,7 @@ async function runReview(
     }
 
     const { texts } = snapshot;
-    const { counts, failures: fresh } = unsent(failures, texts);
-    const unreported = new Set(fresh);
-
-    sent = new Map(
-      [...counts].map(([identity, count]) => [
-        identity,
-        Math.min(count, sent.get(identity) ?? 0),
-      ]),
-    );
-
+    const unreported = new Set(unsent(failures, texts).failures);
     const reported = failures.filter((failure) => !unreported.has(failure));
     const delta = reviewed ? changes(reviewed, texts) : undefined;
     const scope = scopeFor(next, delta?.ratio ?? 0);
@@ -940,7 +940,9 @@ async function runReview(
 
     if (failed.length) return stopped(failed.join('; '));
 
-    if (!same((await read()).texts, texts))
+    const afterReviewers = await read();
+
+    if (!same(afterReviewers.texts, texts))
       return stopped('the targets changed while reviewers read them');
 
     rounds++;
@@ -976,8 +978,9 @@ async function runReview(
 
     const declinedNow = parseDeclines(answer, sentBlockers);
     declined.push(...declinedNow);
-    // read before settling, so a correction that removed a target fails the review
-    const corrected = await read();
+    // read before settling, so a correction that removed a target fails the review. with no correction, the text
+    // just compared is what settles, so an edit landing after that compare can't pass unreviewed
+    const corrected = findings.length ? await read() : afterReviewers;
 
     const remaining = async () =>
       findings.length ? (await check(corrected)).length : known.length;

@@ -108,7 +108,7 @@ test('a copy of a sent mechanical failure that the correction adds above it reac
   );
 
   assert.equal(await h.coordinator.review('plan.md'), true);
-  const [first, copy, ...others] = h.correctionPrompts();
+  const [first, copy, ...others] = h.correctionReports();
   assert.match(first!, /plan\.md:2: em dash in prose/);
 
   // which copy is new can't be told apart, so both go
@@ -118,4 +118,20 @@ test('a copy of a sent mechanical failure that the correction adds above it reac
   );
 
   assert.deepEqual(others, []);
+});
+
+test('a copy of a sent mechanical failure that a later correction brings back is not listed as already reported', async (t) => {
+  const plan = [...target];
+  plan[1] = 'two — dash';
+  plan[3] = 'two — dash';
+  const h = await harness(t, { plan: `${plan.join('\n')}\n` });
+
+  h.corrections.push(
+    () => h.setLines({ 4: 'four', 6: 'six, see [x](missing.md)' }),
+    () => h.setLines({ 4: 'two — dash', 6: 'six' }),
+  );
+
+  assert.equal(await h.coordinator.review('plan.md'), true);
+  assert.equal(h.correctionReports().length, 2);
+  assert.doesNotMatch(h.rounds[0]!.brief, /already reported/);
 });

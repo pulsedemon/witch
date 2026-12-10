@@ -361,11 +361,11 @@ test('a single routed runtime settles on its own', () => {
 });
 
 test('blockers in the previous corrections stop after their correction', () => {
-  const round: Round = { number: 2, scope: 'full', runtimes: ['claude'] };
+  const round: Round = { ...both, number: 2 };
 
   const decided = decide({
     round,
-    reviews: [review('claude', finding(3, true))],
+    reviews: [review('claude', finding(3, true)), review('codex')],
     previousChanges: new Map([['plan.md', new Set([3])]]),
   });
 
@@ -375,6 +375,9 @@ test('blockers in the previous corrections stop after their correction', () => {
     decided.stopAfter,
     'every blocker sat on lines corrected since the last round',
   );
+
+  // the round an uncertain blocker forces runs with every runtime because of this
+  assert.deepEqual(decided.sittingOut, []);
 
   assert.deepEqual(
     afterCorrection({
@@ -730,7 +733,7 @@ test('brief carries the diff for a diff round and asks for the full text in a fu
   assert.match(full, /Use line 0 for a finding about that file as a whole/);
   assert.doesNotMatch(full, /changes since the last round/);
   assert.doesNotMatch(full, /already reported/);
-  assert.doesNotMatch(full, /verified these blockers false/);
+  assert.doesNotMatch(full, /Earlier corrections declined these blockers/);
 });
 
 test('the correction instruction carries the rules and the report carries the findings', () => {
@@ -790,6 +793,6 @@ test('the correction instruction carries the rules and the report carries the fi
     failures: [{ file: 'plan.md', line: 2, message: 'em dash in prose' }],
   });
 
-  assert.match(mechanical.instruction, /^- plan\.md:2: em dash in prose$/m);
-  assert.equal(mechanical.report, undefined);
+  assert.doesNotMatch(mechanical.instruction, /em dash/);
+  assert.equal(mechanical.report, '- plan.md:2: em dash in prose');
 });
