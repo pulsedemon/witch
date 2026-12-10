@@ -431,6 +431,24 @@ test('a failed ownership check stops the awaited review and names the failure', 
   assert.deepEqual(r.reviewed, []);
 });
 
+test('a request admitted again while a dropped one awaits its ownership check is not judged by that check', async (t) => {
+  const r = await requesting(t);
+  const held = heldOwnership(r);
+  r.script.continuation = async () => {};
+  await r.x.observe();
+  await held.entered;
+  await r.releaseClaim();
+  await when(r.x.c, () => r.noticed('Witch did not run /review plan.md'));
+  const enter = r.x.a.a.sessions.at(-1)!.options.onEvent;
+  enter({ type: 'running', running: true });
+  r.requestReview();
+  enter({ type: 'running', running: false, run: 'completed' });
+  held.answer(() => Promise.resolve(false));
+  await until('replacement review', () => r.reviewed.length > 0);
+  assert.deepEqual(r.reviewed, ['plan.md']);
+  await when(r.x.c, () => r.x.c.snapshot.phase === 'idle');
+});
+
 test('escape during the ownership check still finds the request to drop', async (t) => {
   const r = await requesting(t);
   const held = heldOwnership(r);
@@ -502,6 +520,54 @@ test('clearing the context during the read before a continuation stops it', asyn
   await when(r.x.c, () => r.x.c.snapshot.phase === 'idle');
   assert.deepEqual(r.reviewed, ['plan.md']);
   assert.equal(r.followUps(), 0);
+});
+
+test('a /clear begun during the read before a continuation leaves its outcome to the fresh session', async (t) => {
+  const r = await requesting(t);
+  const reviews = r.x.a.coordination.reviews;
+  const owns = reviews.owns.bind(reviews);
+  const entered = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<void>();
+  const outcome = 'File review of plan.md settled with no findings.';
+  let reviewed = false;
+
+  r.script.review = async (_count, retain) => {
+    retain?.(outcome);
+    reviewed = true;
+  };
+
+  // the read refuses once the clear has begun, as coordination can while the session disconnects
+  vi.spyOn(reviews, 'owns').mockImplementation(async (...args) => {
+    if (!reviewed) return owns(...args);
+
+    reviewed = false;
+    entered.resolve();
+    await answer.promise;
+
+    return false;
+  });
+
+  await r.x.observe();
+  await entered.promise;
+  const clearing = r.x.c.clear();
+  answer.resolve();
+  await clearing;
+
+  await until(
+    'outcome delivered',
+    () =>
+      r.x.a.a.inputs.some(({ familiarReports }) =>
+        familiarReports?.join('\n').includes(outcome),
+      ) && r.x.c.snapshot.phase === 'idle',
+  );
+
+  assert.equal(r.followUps(), 0);
+
+  assert.ok(
+    r.noticed(
+      'Witch did not continue after /review plan.md: the context was cleared',
+    ),
+  );
 });
 
 test('a prompt queued while a compaction holds the continuation leaves the review outcome to it', async (t) => {
@@ -585,6 +651,49 @@ test("a continuation runs as its batch's Witch turn, whose own ownership read be
       "Witch stopped /review plan.md before its continuation: its pull request no longer holds this checkout's branch or task",
     ),
   );
+});
+
+test('a continuation whose own ownership read fails stops with the failure instead of halting delivery', async (t) => {
+  const r = await requesting(t);
+  const reviews = r.x.a.coordination.reviews;
+  const owns = reviews.owns.bind(reviews);
+  let reviewed = false;
+  let reads = 0;
+
+  r.script.review = async () => {
+    reviewed = true;
+  };
+
+  vi.spyOn(reviews, 'owns').mockImplementation(async (...args) =>
+    reviewed && ++reads === 2
+      ? Promise.reject(new Error('ledger timed out'))
+      : owns(...args),
+  );
+
+  await r.x.observe();
+  await r.settled('blocked');
+  assert.equal(r.followUps(), 0);
+  assert.equal(r.x.c.snapshot.error, undefined);
+
+  assert.ok(
+    r.noticed(
+      'Witch stopped /review plan.md before its continuation: ledger timed out',
+    ),
+  );
+});
+
+test("a feedback continuation repeats its batch's instruction beside the outcome", async (t) => {
+  const r = await requesting(t);
+  await r.x.observe();
+  await r.settled('handled');
+
+  const instruction = r.prompts.find((prompt) =>
+    prompt.startsWith(feedbackTurn),
+  );
+
+  const continuation = r.prompts.find((prompt) => prompt.startsWith(followUp));
+  assert.ok(instruction);
+  assert.ok(continuation?.endsWith(`\n${instruction}`));
 });
 
 test('losing the claim as the feedback turn hands its batch to the review drops the request', async (t) => {
@@ -802,6 +911,61 @@ test('a pull request observed closing stops a parked continuation before its sav
   release.resolve();
   await observing;
   assert.equal(r.followUps(), 0);
+});
+
+test('an interrupt that fails as the pull request closes rejects the observation once its save settles', async (t) => {
+  const r = await requesting(t);
+
+  const { host } = r.x.c.feedback as unknown as {
+    host: Record<'save' | 'interrupt', () => Promise<void>>;
+  };
+
+  const { interrupt } = host;
+  const save = host.save.bind(host);
+  const unhandled: unknown[] = [];
+  const listener = (reason: unknown) => unhandled.push(reason);
+  let observing: Promise<boolean> | undefined;
+  let interrupts = 0;
+  let pendingWhileSaving = false;
+  process.on('unhandledRejection', listener);
+  t.onTestFinished(() => void process.off('unhandledRejection', listener));
+
+  r.script.continuation = async () => {
+    const saving = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+
+    // a plain function, since a spy attaches its own handler to the rejection
+    host.interrupt = () => {
+      interrupts++;
+      host.interrupt = interrupt;
+
+      return Promise.reject(new Error('stop failed'));
+    };
+
+    vi.spyOn(host, 'save').mockImplementationOnce(async () => {
+      saving.resolve();
+      await release.promise;
+
+      return save();
+    });
+
+    r.x.source.pullRequest.state = 'CLOSED';
+    observing = r.x.c.feedback.observe(structuredClone(r.x.source));
+    let done = false;
+    void observing.catch(() => {}).finally(() => (done = true));
+    await saving.promise;
+    await setImmediate();
+    pendingWhileSaving = !done;
+    release.resolve();
+  };
+
+  await r.x.observe();
+  await until('closed observation', () => observing !== undefined);
+  await assert.rejects(observing!, /stop failed/);
+  assert.ok(pendingWhileSaving);
+  assert.equal(interrupts, 1);
+  assert.deepEqual(unhandled, []);
+  await when(r.x.c, () => r.x.c.snapshot.phase === 'idle');
 });
 
 test("a user's prompt while an escaped batch reconciles retries it once it settles", async (t) => {

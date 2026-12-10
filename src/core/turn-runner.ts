@@ -38,6 +38,7 @@ import {
 } from './repository/merge-continuation.js';
 import {
   checkLabel,
+  repairContinuation,
   repairInstruction,
   type Repair,
 } from './repository/pr-repair.js';
@@ -88,7 +89,7 @@ interface TurnOptions {
   silent?: 'correction' | 'reports';
   review?: ReviewBatch;
   repair?: Repair;
-  /** a repair refused before native input, with the ownership check's error when it threw. */
+  /** a repair or /review continuation refused before native input, with the ownership check's error when it threw. */
   refused?: (error: string) => void;
   merge?: MergeFollowup;
   /** untrusted text sent through the familiar-report channel, as a /review continuation's outcome, marked once sent. */
@@ -190,6 +191,17 @@ async function settleSteers(turn: TurnRunner['steerable']): Promise<void> {
   const pending = turn?.pending ?? [];
 
   for (let index = 0; index < pending.length; index++) await pending[index];
+}
+
+/** repeats the parked feedback turn's instruction, or gives a repair its pre-push steps, so a handoff meanwhile can't lose its pull request, batch or publication rules. */
+function resumed(
+  prompt: string,
+  { review, repair }: { review?: ReviewBatch; repair?: Repair },
+): string {
+  if (review)
+    return `${prompt}\n\nThe review-feedback turn this continues had this instruction:\n${reviewInstruction(review)}`;
+
+  return repair ? `${prompt}\n\n${repairContinuation(repair)}` : prompt;
 }
 
 /** runs the open conversation's turns and compactions, and holds the Witch context they have yet to deliver. */
@@ -488,7 +500,7 @@ export class TurnRunner {
 
     try {
       await this.steerableTurn(async () => {
-        result = await this.run(prompt, kind, {
+        result = await this.run(resumed(prompt, owner), kind, {
           ...owner,
           report,
           silent: 'correction',
@@ -799,7 +811,7 @@ export class TurnRunner {
           )
             refusal = '';
         } catch (error) {
-          if (!repair) throw error;
+          if (!refused) throw error;
 
           refusal = errorMessage(error);
         }

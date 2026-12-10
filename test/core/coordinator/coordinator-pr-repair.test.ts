@@ -1364,6 +1364,56 @@ test("losing the claim during a repair's pre-push review stops it before its con
   );
 });
 
+test.for([
+  [
+    'conflict',
+    "Follow the push review rule's scope and exemptions, reviewing the files whose conflicts the repair resolved.",
+  ],
+  [
+    'check',
+    `Before settling a failed check the change does not fix, confirm its latest run on ${head(1)} still fails,`,
+  ],
+] as const)(
+  "a %s repair's continuation rechecks the pull request and pushes only the reviewed repair, without the initial head guard",
+  async ([kind, rule], t) => {
+    const s = await setup(t);
+    const prompts: string[] = [];
+    const follow = 'Continue the task that requested /review';
+    vi.spyOn(s.x.coordinator, 'review').mockResolvedValue(true);
+
+    s.x.a.onSend = async (prompt) => {
+      prompts.push(prompt);
+
+      if (prompt.startsWith(kind === 'check' ? checkPrefix : repairPrefix))
+        s.x.coordination.requestReview!('plan.md');
+    };
+
+    s.observe(kind === 'check' ? failing(s) : s.read());
+
+    await until(
+      'continuation settled',
+      () =>
+        prompts.some((prompt) => prompt.startsWith(follow)) &&
+        s.x.coordinator.snapshot.phase === 'idle' &&
+        !s.x.coordinator.snapshot.automatic,
+    );
+
+    const continuation = prompts.find((prompt) => prompt.startsWith(follow))!;
+
+    for (const expected of [
+      `${kind} repair on your existing task's pull request https://github.com/o/r/pull/7`,
+      `stop if the pull request is no longer open, its head commit is no longer ${head(1)} or its base branch is no longer main.`,
+      "Push only the repair: when an outgoing commit isn't part of it, such as one a queued prompt added, stop and leave the branch unpushed.",
+      'When the outcome is a refused or incomplete review, report it and leave the repair unpushed;',
+      'push without force',
+      rule,
+    ])
+      assert.ok(continuation.includes(expected), expected);
+
+    assert.ok(!continuation.includes("if the local branch isn't at"));
+  },
+);
+
 test("a base change while a repair's continuation is parked stops only that continuation", async (t) => {
   const s = await setup(t);
   const reviews = s.x.coordination.reviews;

@@ -327,8 +327,15 @@ export class FeedbackController {
             if (this.running(batch)) interrupting = this.host.interrupt();
           }
 
-          await this.host.save();
-          await interrupting;
+          // settles both before throwing, so a failed interrupt isn't left unhandled while the save runs
+          const settled = await Promise.allSettled([
+            this.host.save(),
+            interrupting,
+          ]);
+
+          for (const result of settled)
+            if (result.status === 'rejected') throw result.reason;
+
           this.show(record);
         }
 

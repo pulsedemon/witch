@@ -335,12 +335,15 @@ export class PromptDelivery {
     if (argument === undefined || !ready()) return false;
 
     const record = this.host.record();
+    const epoch = this.reviewEpoch;
     // the request stays pending through this read, so a stop, a pause or a prompt meanwhile still finds it
     const lost = await this.bindingLost();
 
+    // a drop meanwhile bumps the epoch, so an identical request admitted after it isn't judged by this read
     if (
       this.host.record() !== record ||
       this.host.reviews.requested !== argument ||
+      epoch !== this.reviewEpoch ||
       !ready()
     )
       return true;
@@ -354,7 +357,6 @@ export class PromptDelivery {
     this.host.reviews.takeRequest();
     this.feedback.reviewTaken();
     this.repair.reviewTaken();
-    const epoch = this.reviewEpoch;
     const outcome: string[] = [];
 
     // a review that ends without its continuation leaves its outcome for a later turn, still as a report
@@ -401,6 +403,9 @@ export class PromptDelivery {
 
     if (this.continuing !== continuation) return true;
 
+    // an operation begun during the read, such as /clear, drops the continuation itself once it has forgotten the old inbox
+    if (!this.automaticReady()) return false;
+
     if (lost || this.host.cancelled() || this.host.halted()) {
       this.continuing = undefined;
       this.stopContinuation(continuation, lost);
@@ -410,8 +415,7 @@ export class PromptDelivery {
     }
 
     // a prompt queued during the read goes first, as queued prompts went before the review
-    if (!this.automaticReady() || this.host.snapshot().queue.length)
-      return false;
+    if (this.host.snapshot().queue.length) return false;
 
     this.continuing = undefined;
     this.feedback.reviewResumed();
