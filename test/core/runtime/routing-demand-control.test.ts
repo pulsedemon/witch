@@ -307,15 +307,14 @@ test('native background work retains its reserve while a memory edit holds the o
   };
 
   Object.defineProperty(f.peer.coordinator, 'editFile', { value: editFile });
+  const emit = f.peer.a.sessions.at(-1)!.options.onEvent;
+  const id = f.peer.coordinator.snapshot.conversation!.id;
   const editing = f.peer.coordinator.editMemory();
 
   await Promise.race([
     opened.promise,
     editing.then(() => assert.fail('the edit ended before opening the editor')),
   ]);
-
-  const emit = f.peer.a.sessions.at(-1)!.options.onEvent;
-  const id = f.peer.coordinator.snapshot.conversation!.id;
 
   try {
     for (const running of [false, true, false]) {
