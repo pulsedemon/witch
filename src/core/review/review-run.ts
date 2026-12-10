@@ -3,6 +3,7 @@ import type { BigIntStats } from 'node:fs';
 import { realpath, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { setImmediate as yieldToEvents } from 'node:timers/promises';
+import { opencodeConnected } from '../../agents/opencode/connection.js';
 import { joinStops } from '../../agents/shutdown.js';
 import { ReviewLifetime } from './review-lifetime.js';
 import { errorMessage } from '../../errors.js';
@@ -836,11 +837,14 @@ async function runReview(
       reply.sittingOut?.some((out) => out.runtime === runtime),
     );
 
-    const { agents, catalog } = routingView({
-      agents: host.agents,
-      models: host.models(),
-      latest: {},
-    });
+    const { agents, catalog } = routingView(
+      {
+        agents: host.agents,
+        models: host.models(),
+        latest: {},
+      },
+      opencodeConnected(),
+    );
 
     host.notice(
       `Review round ${number} · ${scope}: ${routes

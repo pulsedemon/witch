@@ -484,7 +484,15 @@ function placement({
         )
       : undefined;
 
-  const cheapOut = cheapest ? spent(cheapest) : '';
+  const unavailable = Object.entries(catalog.unavailable ?? {});
+
+  // a runtime the cheap tier would have preferred, left out of the catalog, says why
+  const cheapLeftOut =
+    tier === 'cheap' && work !== 'implementation'
+      ? unavailable.find(([id]) => tiers.cheap[id]?.length)?.[1]
+      : undefined;
+
+  const cheapOut = cheapest ? spent(cheapest) : (cheapLeftOut ?? '');
 
   const place = (
     rule: string,
@@ -746,6 +754,14 @@ function placement({
       )
         blocked.push(shifted.refused);
     }
+
+    // says so once, as above, for a familiar-only runtime the catalog left out
+    if (
+      work !== 'implementation' &&
+      ranked?.capacity.priority !== 0 &&
+      !(kind === 'auto' && cheapOut)
+    )
+      blocked.push(...unavailable.map(([, reason]) => reason));
 
     const selected =
       ranked?.capacity.priority === 0

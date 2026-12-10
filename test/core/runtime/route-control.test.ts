@@ -483,17 +483,32 @@ test('a read slower than the wait still gets a reply, routed on what is current'
     limits: [window(10, now - USAGE_CURRENT_MS - 1)],
   });
 
+  const reading = Promise.withResolvers<void>();
+  const expired = Promise.withResolvers<void>();
+
   // like a native probe, it ends only when aborted
-  f.b.accountRead = ({ signal }) =>
-    new Promise((_, reject) =>
+  f.b.accountRead = ({ signal }) => {
+    reading.resolve();
+
+    return new Promise((_, reject) =>
       signal!.addEventListener('abort', () => reject(signal!.reason)),
     );
+  };
 
-  const started = performance.now();
-  const reply = await f.route();
+  f.coordination.router = router(
+    f.coordinator,
+    { read: async () => policy },
+    (deadline) => f.coordination.routingDemand(deadline),
+    async () => true,
+    () => expired.promise,
+  );
+
+  const routing = f.route();
+  await reading.promise;
+  expired.resolve();
+  const reply = await routing;
   vi.restoreAllMocks();
   assert.equal(f.b.accountReads.length, 2);
-  assert.ok(performance.now() - started >= 2900);
   assert.equal(reply.kind, 'route');
 
   if (reply.kind === 'route') {
@@ -554,6 +569,55 @@ test('a route right after opencode ran out of credits reads its balance again, a
   source.balance = '20.00';
   assert.equal(await reason(), 'named explicitly');
   assert.equal(source.reads, 3);
+});
+
+test('a route that gives up on a slow connection check says it is still running, and the next route offers opencode', async (t) => {
+  vi.stubEnv('WITCH_OPENCODE_EXECUTABLE', process.execPath);
+
+  t.onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const f = await start(t.onTestFinished);
+  const check = Promise.withResolvers<boolean>();
+  const asked = Promise.withResolvers<void>();
+  const expired = Promise.withResolvers<void>();
+  let waits = 0;
+
+  f.coordination.router = router(
+    f.coordinator,
+    { read: async () => policy },
+    (deadline) => f.coordination.routingDemand(deadline),
+    () => {
+      asked.resolve();
+
+      return check.promise;
+    },
+    // only the first route's wait ends, so the second waits for its own reads
+    () => (waits++ ? new Promise<never>(() => {}) : expired.promise),
+  );
+
+  const action = {
+    work: 'review',
+    named: { runtime: 'opencode', model: 'glm' },
+  };
+
+  const first = f.route(action);
+  await asked.promise;
+  expired.resolve();
+
+  assert.partialDeepStrictEqual(await first, {
+    kind: 'error',
+    message:
+      'the OpenRouter connection check has not finished; route again shortly',
+  });
+
+  check.resolve(true);
+  const second = await f.route(action);
+  assert.equal(second.kind, 'route');
+
+  if (second.kind === 'route')
+    assert.equal(second.routes[0]!.runtime, 'opencode');
 });
 
 test('--route takes the kind of work, the producer, a named model and a tier', () => {
