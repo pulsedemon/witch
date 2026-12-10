@@ -307,6 +307,8 @@ test('native background work retains its reserve while a memory edit holds the o
   };
 
   Object.defineProperty(f.peer.coordinator, 'editFile', { value: editFile });
+  // the fake editor ignores cancellation, so a timed-out test releases it before the fixture closes
+  t.onTestFinished(() => closed.resolve());
   const emit = f.peer.a.sessions.at(-1)!.options.onEvent;
   const id = f.peer.coordinator.snapshot.conversation!.id;
   const editing = f.peer.coordinator.editMemory();
@@ -370,6 +372,23 @@ test('routing distinguishes active, idle and unknown coordinator demand', async 
   );
 
   assert.match(idle.routes[0]!.reason, /a: 0 active coordinators/);
+  // removed while idle, so routing that reused the stale record would still route both runtimes
+  await f.registry.removePresence(id, presence.activation);
+  assert.ok(!(await f.registry.presences()).some((p) => p.id === id));
+  const unknown = await f.route();
+
+  assert.deepEqual(
+    unknown.routes.map(({ runtime }) => runtime),
+    ['b'],
+  );
+
+  assert.match(unknown.folded![0]!.reason, /a workload unknown/);
+  await f.registry.publish({ ...presence, nativeRunning: undefined });
+
+  assert.deepEqual(
+    (await f.route()).routes.map(({ runtime }) => runtime),
+    ['a', 'b'],
+  );
 
   await f.registry.publish({
     ...presence,
@@ -400,22 +419,6 @@ test('routing distinguishes active, idle and unknown coordinator demand', async 
   );
 
   assert.match(unknownNative.folded![0]!.reason, /a workload unknown/);
-  await f.registry.removePresence(id, presence.activation);
-  assert.ok(!(await f.registry.presences()).some((p) => p.id === id));
-  const unknown = await f.route();
-
-  assert.deepEqual(
-    unknown.routes.map(({ runtime }) => runtime),
-    ['b'],
-  );
-
-  assert.match(unknown.folded![0]!.reason, /a workload unknown/);
-  await f.registry.publish(presence);
-
-  assert.deepEqual(
-    (await f.route()).routes.map(({ runtime }) => runtime),
-    ['a', 'b'],
-  );
 });
 
 test('failed and slow workload reads retain diagnostics and protection through the control mailbox', async (t) => {
