@@ -677,6 +677,33 @@ test('an escaped opening bracket starts no link, and an escaped backslash before
   );
 });
 
+test("a link's text may hold balanced brackets", async () => {
+  assert.deepEqual(await check({ 'plan.md': 'see [the [draft]](gone.md)\n' }), [
+    '1: link target gone.md does not exist',
+  ]);
+});
+
+test('reference links are checked where they are used, through the first definition of their label', async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md':
+        'see [guide][Ref] and [ref][]\nand [REF] but not [other]\n\n[ref]: gone.md "t"\n[ref]: rules.md\n[unused]: docs/PR.md\n',
+    }),
+    [
+      '1: link target gone.md does not exist',
+      '1: link target gone.md does not exist',
+      '2: link target gone.md does not exist',
+    ],
+  );
+});
+
+test('a code span runs across the lines of its paragraph but not into the next block', async () => {
+  assert.deepEqual(
+    await check({ 'plan.md': 'run `a\nPR\nb` now\n# head `x\nPR `y\n' }),
+    ['5: uppercase PR in prose'],
+  );
+});
+
 test('an angle-bracketed link destination is read as the path inside it', async () => {
   assert.deepEqual(
     await check({
@@ -834,6 +861,14 @@ test('a target that is not markdown gets no checks', async () => {
     await check({ 'plan.ts': '// a — PR, see [b](missing.md)\n' }, 'plan.ts'),
     [],
   );
+});
+
+test('a review with no markdown target reads no Git configuration', async () => {
+  const root = await scratch('witch-review-checks-');
+  await execute('git', ['init', '-q'], { cwd: root });
+  await writeFile(join(root, '.git', 'config'), '[core\n');
+  await writeFile(join(root, 'plan.ts'), 'x\n');
+  assert.deepEqual(await checkFiles(root, ['plan.ts']), []);
 });
 
 test("a relative link resolves from the target's directory", async () => {
@@ -1010,6 +1045,24 @@ test('a blob link to a missing path fails and an unreadable revision is skipped'
       ({ line, message }) => `${line}: ${message}`,
     ),
     ['1: link target gone.ts does not exist'],
+  );
+});
+
+test('a blob link without a line or heading fragment needs only the path to exist, however large its file', async () => {
+  const { root, commit } = await committed('git@github.com:owner/repo.git', {
+    'big.txt': 'x'.repeat(65 * 1024 * 1024),
+  });
+
+  await writeFile(
+    join(root, 'plan.md'),
+    `[a](https://github.com/owner/repo/blob/${commit}/big.txt)\n[b](https://github.com/owner/repo/blob/${commit}/gone.txt#top)\n`,
+  );
+
+  assert.deepEqual(
+    (await checkFiles(root, ['plan.md'])).map(
+      ({ line, message }) => `${line}: ${message}`,
+    ),
+    ['2: link target gone.txt does not exist'],
   );
 });
 
@@ -1207,6 +1260,28 @@ test('a JSX closing tag is not a regex', async () => {
       'plan.md': '`src/j.tsx:1-3`\n',
       'src/j.tsx':
         'const j = (\n  <Box>{x && <Text>y</Text>}{z.map((r) => <Row key={r} />)}</Box>\n);\n',
+    }),
+    [],
+  );
+});
+
+test("JSX text and attribute strings keep their brackets out of the count, and an element's expressions don't", async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md': '`src/j.jsx:1-5`\n`src/j.jsx:6-7`\n',
+      'src/j.jsx':
+        'const j = (\n  <a title=")">\n    <b>(</b>{"("}\n  </a>\n);\nconst k = <a>{f(\n  1,\n)}</a>;\n',
+    }),
+    ['2: range ends at line 7, but a block it opens closes at line 8'],
+  );
+});
+
+test('a TypeScript type assertion or a TSX type parameter list opens no element', async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md': '`src/a.ts:1-3`\n`src/b.tsx:1-3`\n',
+      'src/a.ts': 'const a = <A>(\n  b\n);\n',
+      'src/b.tsx': 'const f = <T,>(x: T) => {\n  return x;\n};\n',
     }),
     [],
   );

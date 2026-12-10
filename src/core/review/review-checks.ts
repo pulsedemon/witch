@@ -54,6 +54,15 @@ export async function checkTargets(
   scope: { root?: string; signal?: AbortSignal; control?: string } = {},
 ): Promise<CheckFailure[]> {
   const { signal } = scope;
+
+  const targets = Object.entries(snapshot.texts).filter(
+    ([file]) => extname(file) === '.md',
+  );
+
+  signal?.throwIfAborted();
+
+  if (!targets.length) return [];
+
   const repository = await repositoryOf(cwd, scope);
 
   const root =
@@ -72,11 +81,14 @@ export async function checkTargets(
   for (const [file, text] of Object.entries(snapshot.texts))
     cache.set(resolve(cwd, file), Promise.resolve(text));
 
-  const local = (path: string) => {
-    let text = cache.get(path);
+  const local = (path: string, readContent = true) => {
+    const cached = cache.get(path);
 
-    if (!text)
-      cache.set(path, (text = readText(path, root, signal, scope.control)));
+    if (cached) return cached;
+
+    const text = readText(path, { ...scope, root }, readContent);
+
+    if (readContent) cache.set(path, text);
 
     return text;
   };
@@ -108,25 +120,19 @@ export async function checkTargets(
 
   const failures: CheckFailure[] = [];
 
-  for (const [file, text] of Object.entries(snapshot.texts)) {
+  for (const [file, text] of targets) {
     signal?.throwIfAborted();
-
-    if (extname(file) !== '.md') continue;
-
     const path = resolve(cwd, file);
     const lines = text.split('\n');
-    const prose = proseLines(lines);
+    const parsed = markdownLines(lines);
 
     for (const [index, line] of lines.entries()) {
-      const visible = prose[index];
-
-      if (visible === undefined) continue;
+      const { parts, links } = parsed[index]!;
 
       const fail: Fail = (number, message) =>
         failures.push({ file, line: number, message });
 
       const number = index + 1;
-      const parts = segments(visible);
 
       const cite = (
         shown: string,
@@ -141,7 +147,7 @@ export async function checkTargets(
           checkIdentifier(name, shown, content, start, end, fail, number);
       };
 
-      for (const link of links(parts)) {
+      for (const link of links) {
         signal?.throwIfAborted();
         const target = resolveLink(link.target, path, repository);
 
@@ -150,13 +156,19 @@ export async function checkTargets(
         const shown =
           'revision' in target ? target.path : relative(cwd, target.path);
 
+        // an empty fragment and #top go to the top of any page
+        const anchor = link.anchor?.toLowerCase() === 'top' ? '' : link.anchor;
+        const range = anchor && /^L(\d+)(?:-L(\d+))?$/.exec(anchor);
+        const heading = !!anchor && !range && extname(target.path) === '.md';
+        const readContent = !!range || heading;
         let content: string;
 
         if ('revision' in target) {
-          const read = await show(
+          const read = await blob(
             repository.root,
             target.revision,
             target.path,
+            readContent,
             signal,
           );
 
@@ -174,7 +186,7 @@ export async function checkTargets(
 
           if (!path) continue;
 
-          const read = await local(path);
+          const read = await local(path, readContent);
 
           if (read == null) {
             if (read === undefined)
@@ -186,20 +198,12 @@ export async function checkTargets(
           content = read;
         }
 
-        // an empty fragment and #top go to the top of any page
-        if (!link.anchor || link.anchor.toLowerCase() === 'top') continue;
-
-        const range = /^L(\d+)(?:-L(\d+))?$/.exec(link.anchor);
-
         if (range) {
           const start = Number(range[1]);
           const end = Number(range[2] ?? range[1]);
           cite(shown, content, start, end, quoted(link.text));
-        } else if (
-          extname(target.path) === '.md' &&
-          !anchors(content).has(link.anchor)
-        )
-          fail(number, `no heading in ${shown} has the anchor #${link.anchor}`);
+        } else if (heading && !anchors(content).has(anchor!))
+          fail(number, `no heading in ${shown} has the anchor #${anchor}`);
       }
 
       for (const [position, part] of parts.entries()) {
@@ -234,15 +238,18 @@ export async function checkTargets(
 function proseLines(lines: readonly string[]): (string | undefined)[] {
   const prose: (string | undefined)[] = [];
   let fence: { mark: string; length: number; depth: number } | undefined;
-  const delimiter = (line: string | undefined) => line?.trimEnd() === '---';
-  let front = delimiter(lines[0]) && lines.slice(1).some(delimiter);
+
+  // the last line of leading front matter, or -1 when there is none
+  const front =
+    lines[0]?.trimEnd() === '---'
+      ? lines.findIndex((line, index) => index > 0 && line.trimEnd() === '---')
+      : -1;
+
   let comment = false;
 
   for (const [index, line] of lines.entries()) {
-    if (front) {
+    if (index <= front) {
       prose.push(undefined);
-
-      if (index > 0 && delimiter(line)) front = false;
 
       continue;
     }
@@ -307,6 +314,88 @@ function proseLines(lines: readonly string[]): (string | undefined)[] {
   }
 
   return prose;
+}
+
+interface MarkdownLine {
+  parts: Segment[];
+  links: Link[];
+}
+
+/** lines that form a block of their own: ATX headings, thematic breaks and setext underlines. */
+const singleLineBlock =
+  /^ {0,3}(?:#{1,6}(?:\s|$)|([-*_])(?:[ \t]*\1){2,}[ \t]*$|[-=]+[ \t]*$)/;
+
+const listItem = /^ {0,3}(?:[-*+]|\d+[.)])(?:\s|$)/;
+
+/** each prose line's segments and links. a code span runs across the lines of its block, and a reference link resolves through its definition, which renders nothing. */
+function markdownLines(lines: readonly string[]): MarkdownLine[] {
+  const definitions = new Map<string, string>();
+
+  const prose = proseLines(lines).map((line) => {
+    const definition = line && linkDefinition.exec(line);
+
+    if (!definition) return line;
+
+    const label = normalizeLabel(definition[1]!);
+
+    // the first definition of a label wins
+    if (!definitions.has(label)) definitions.set(label, definition[2]!);
+
+    return undefined;
+  });
+
+  const blocks: number[][] = [];
+
+  for (const [index, line] of prose.entries()) {
+    if (line === undefined) continue;
+
+    const previous = prose[index - 1];
+
+    if (
+      previous === undefined ||
+      quoteDepth(line) !== quoteDepth(previous) ||
+      [line, previous].some((text) => singleLineBlock.test(unquoted(text))) ||
+      listItem.test(unquoted(line))
+    )
+      blocks.push([index]);
+    else blocks.at(-1)!.push(index);
+  }
+
+  const parsed = lines.map((): MarkdownLine => ({ parts: [], links: [] }));
+
+  for (const block of blocks) {
+    const joined = segments(block.map((index) => prose[index]!).join('\n'));
+    const split: Segment[][] = [[]];
+
+    for (const part of joined) {
+      const pieces = part.raw.split('\n');
+
+      for (const [position, raw] of pieces.entries()) {
+        if (position) split.push([]);
+
+        if (raw)
+          split
+            .at(-1)!
+            .push(pieces.length === 1 ? part : { ...part, raw, text: raw });
+      }
+    }
+
+    for (const [position, index] of block.entries())
+      parsed[index] = {
+        parts: split[position]!,
+        links: links(split[position]!, definitions),
+      };
+  }
+
+  return parsed;
+}
+
+function quoteDepth(line: string): number {
+  return /^(?:\s*>)*/.exec(line)![0].split('>').length - 1;
+}
+
+function unquoted(line: string): string {
+  return line.replace(/^(?:\s*>)*\s?/, '');
 }
 
 interface Segment {
@@ -435,17 +524,38 @@ const bareDestination = [1, 2, 3].reduce(
 );
 
 const angleDestination = String.raw`<(?:\\[<>\\]|\\(?![<>\\])|[^<>\\\r\n])*>`;
-const linkSuffix = String.raw`\]\(\s*(${angleDestination}|(?!<)${bareDestination})${linkTitle}\s*\)`;
-const inlineLink = String.raw`\[([^\]]*)${linkSuffix}`;
+const destination = String.raw`(${angleDestination}|(?!<)${bareDestination})`;
+const linkSuffix = String.raw`\]\(\s*${destination}${linkTitle}\s*\)`;
+// a label may hold one level of balanced brackets
+const labelText = String.raw`(?:\\[^]|[^[\]\\]|\[(?:\\[^]|[^[\]\\])*\])*`;
+const inlineLink = String.raw`\[(${labelText})${linkSuffix}`;
 const linkMatch = new RegExp(inlineLink, 'dg');
+
+const referenceLink = new RegExp(
+  String.raw`\[(${labelText})\](?:\[(${labelText})\])?`,
+  'g',
+);
+
+const linkDefinition = new RegExp(
+  String.raw`^ {0,3}\[(${labelText})\]:\s*(?=\S)${destination}${linkTitle}\s*$`,
+);
+
 const linkMarkup = new RegExp(`!?${inlineLink}`, 'g');
 const linkMetadata = new RegExp(linkSuffix, 'g');
 const linkEscape = new RegExp(String.raw`\\(${punctuation})`, 'g');
 
-/** inline links in prose outside code spans; a link's text may hold a code span. */
-function links(parts: readonly Segment[]): Link[] {
+/** CommonMark matches reference labels case-insensitively with whitespace collapsed. */
+function normalizeLabel(label: string): string {
+  return label.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+/** inline and reference links in prose outside code spans; a link's text may hold a code span. */
+function links(
+  parts: readonly Segment[],
+  definitions: ReadonlyMap<string, string>,
+): Link[] {
   // code spans and HTML tags are masked so brackets in them start no link, and offsets still map onto the line
-  const masked = parts
+  let masked = parts
     .map((part) =>
       part.code || part.html ? part.raw.replace(/[^`]/g, 'x') : part.raw,
     )
@@ -454,27 +564,39 @@ function links(parts: readonly Segment[]): Link[] {
   const raw = parts.map((part) => part.raw).join('');
   const found: Link[] = [];
 
-  for (const match of masked.matchAll(linkMatch)) {
-    if (escaped(masked, match.index)) continue;
-
-    const start = match.index + 1;
-    // masking hides an angle-bracketed destination that reads as a tag, so it comes from the line
-    const [from, to] = match.indices![2]!;
-
+  const add = (start: number, label: string, written: string) => {
     const whole = decodeHTMLStrict(
-      raw
-        .slice(from, to)
-        .replace(/^<(.*)>$/, '$1')
-        .replace(linkEscape, '$1'),
+      written.replace(/^<(.*)>$/, '$1').replace(linkEscape, '$1'),
     );
 
     const hash = whole.indexOf('#');
 
     found.push({
-      text: raw.slice(start, start + match[1]!.length),
+      text: raw.slice(start, start + label.length),
       target: hash === -1 ? whole : whole.slice(0, hash),
       ...(hash === -1 ? {} : { anchor: decode(whole.slice(hash + 1)) }),
     });
+  };
+
+  for (const match of masked.matchAll(linkMatch)) {
+    if (escaped(masked, match.index)) continue;
+
+    // masking hides an angle-bracketed destination that reads as a tag, so it comes from the line
+    const [from, to] = match.indices![2]!;
+    add(match.index + 1, match[1]!, raw.slice(from, to));
+
+    // so its brackets aren't read again as a reference
+    masked =
+      masked.slice(0, match.index) +
+      'x'.repeat(match[0].length) +
+      masked.slice(match.index + match[0].length);
+  }
+
+  for (const match of masked.matchAll(referenceLink)) {
+    const written = definitions.get(normalizeLabel(match[2] || match[1]!));
+
+    if (written !== undefined && !escaped(masked, match.index))
+      add(match.index + 1, match[1]!, written);
   }
 
   return found;
@@ -602,7 +724,8 @@ function checkRange(
 
   if (start === end || !scripts.has(extname(shown))) return true;
 
-  const open = openBlock(text, start, end);
+  // only TypeScript reads `<T>` as a type assertion, so elsewhere a `<` that starts an operand opens JSX
+  const open = openBlock(text, start, end, !/\.[mc]?ts$/.test(shown));
 
   if (open !== undefined)
     fail(
@@ -623,10 +746,23 @@ function openBlock(
   text: string,
   start: number,
   end: number,
+  jsx: boolean,
 ): number | 'never' | undefined {
   let depth = 0;
   let line = 1;
-  let state: 'code' | 'line' | 'block' | 'regex' | "'" | '"' | '`' = 'code';
+
+  let state:
+    | 'code'
+    | 'line'
+    | 'block'
+    | 'regex'
+    | "'"
+    | '"'
+    | '`'
+    | 'tag'
+    | 'attribute'
+    | 'text' = 'code';
+
   let klass = false;
   // the last significant character and word in code, which decide whether a `/` starts a regex
   let previous = '';
@@ -634,9 +770,32 @@ function openBlock(
   let gap = false;
   // a backslash before a line ending, LF or CRLF, continues a string onto the next line
   let continued = false;
-  // every brace in code, and the count each open template interpolation started at, so its `}` returns to the template
+  // a JSX attribute's quote, whether the tag closes an element, and the elements open in the current JSX tree
+  let quote = '';
+  let closing = false;
+  let elements = 0;
+  // every brace in code, and the count each open template interpolation or JSX expression started at, so its `}` returns
   let braces = 0;
-  const templates: number[] = [];
+
+  const returns: {
+    braces: number;
+    state: '`' | 'tag' | 'text';
+    elements: number;
+  }[] = [];
+
+  const expression = (from: '`' | 'tag' | 'text') => {
+    returns.push({ braces, state: from, elements });
+    state = 'code';
+    // an expression starts where a `/` opens a regex
+    previous = '{';
+    word = '';
+  };
+
+  const operand = (index: number) =>
+    previous === '' ||
+    '(,=:[!&|?{};'.includes(previous) ||
+    (previous === '>' && text[before(text, index) - 1] === '=') ||
+    word === 'return';
 
   const settled = () =>
     line < end ? false : depth === 0 ? (line === end ? 'ok' : line) : false;
@@ -652,7 +811,14 @@ function openBlock(
 
       if (done) return done;
 
-      if (state !== 'block' && state !== '`' && !continued) state = 'code';
+      if (
+        !continued &&
+        (state === 'line' ||
+          state === 'regex' ||
+          state === "'" ||
+          state === '"')
+      )
+        state = 'code';
 
       continued = false;
       klass = false;
@@ -685,6 +851,43 @@ function openBlock(
       continue;
     }
 
+    if (state === 'attribute') {
+      if (char === quote) state = 'tag';
+
+      continue;
+    }
+
+    if (state === 'tag') {
+      if (char === '"' || char === "'") {
+        state = 'attribute';
+        quote = char;
+      } else if (char === '{') expression('tag');
+      else if (char === '>') {
+        if (closing) elements--;
+        else if (text[before(text, index)] !== '/') elements++;
+
+        if (elements > 0) state = 'text';
+        else {
+          state = 'code';
+          previous = 'x';
+          word = '';
+        }
+      }
+
+      continue;
+    }
+
+    // JSX text holds no delimiters, only tags and expressions
+    if (state === 'text') {
+      if (char === '{') expression('text');
+      else if (char === '<') {
+        state = 'tag';
+        closing = next === '/';
+      }
+
+      continue;
+    }
+
     if (state !== 'code') {
       if (
         char === '\\' &&
@@ -695,11 +898,7 @@ function openBlock(
         if (next === '\r') index++;
       } else if (char === '\\') index++;
       else if (state === '`' && char === '$' && next === '{') {
-        templates.push(braces);
-        state = 'code';
-        // an interpolation starts an expression, where a `/` opens a regex
-        previous = '{';
-        word = '';
+        expression('`');
         index++;
       } else if (char === state) {
         state = 'code';
@@ -709,9 +908,8 @@ function openBlock(
       continue;
     }
 
-    if (char === '}' && templates.at(-1) === braces) {
-      templates.pop();
-      state = '`';
+    if (char === '}' && returns.at(-1)?.braces === braces) {
+      ({ state, elements } = returns.pop()!);
 
       continue;
     }
@@ -736,14 +934,19 @@ function openBlock(
     }
 
     if (
-      char === '/' &&
-      next !== '>' &&
-      previous !== '<' &&
-      (previous === '' ||
-        '(,=:[!&|?{};'.includes(previous) ||
-        (previous === '>' && text[before(text, index) - 1] === '=') ||
-        word === 'return')
+      jsx &&
+      char === '<' &&
+      operand(index) &&
+      ((element.lastIndex = index), element.test(text))
     ) {
+      state = 'tag';
+      closing = false;
+      elements = 0;
+
+      continue;
+    }
+
+    if (char === '/' && next !== '>' && previous !== '<' && operand(index)) {
       state = 'regex';
       klass = false;
 
@@ -781,6 +984,9 @@ function openBlock(
 
   return done || 'never';
 }
+
+/** a tag opening an element or fragment, unlike a `<T,>` or `<T extends U>` type parameter list. */
+const element = /<(?:>|[A-Za-z](?![\w$]*\s*(?:,|extends\s)))/y;
 
 /** the index of the last non-space character before `index`. */
 function before(text: string, index: number): number {
@@ -963,16 +1169,21 @@ async function repositoryOf(
 }
 
 /** missing paths produce a finding. an unavailable revision has no local content to check. */
-async function show(
+async function blob(
   cwd: string,
   revision: string,
   path: string,
+  readContent: boolean,
   signal?: AbortSignal,
 ): Promise<{ text: string } | { missing: true } | undefined> {
   try {
     const { stdout } = await runCommand(
       'git',
-      ['show', '--end-of-options', `${revision}:${path}`],
+      [
+        ...(readContent ? ['show'] : ['cat-file', '-t']),
+        '--end-of-options',
+        `${revision}:${path}`,
+      ],
       {
         cwd,
         signal,
@@ -982,7 +1193,7 @@ async function show(
       },
     );
 
-    return { text: stdout };
+    return { text: readContent ? stdout : '' };
   } catch (error) {
     // after Escape the caller gets the raw rejection, so a Git process group that failed to stop stays visible
     if (signal?.aborted) throw error;
@@ -1022,9 +1233,12 @@ async function show(
 /** an absent file is undefined; null skips nonregular and out-of-scope references. */
 async function readText(
   path: string,
-  root: string,
-  signal?: AbortSignal,
-  control?: string,
+  {
+    root,
+    signal,
+    control,
+  }: { root: string; signal?: AbortSignal; control?: string },
+  readContent: boolean,
 ): Promise<string | null | undefined> {
   try {
     // Escape releases a stalled open, which still closes its own file
@@ -1034,7 +1248,9 @@ async function readText(
       });
 
       try {
-        return await opened.file.readFile({ encoding: 'utf8', signal });
+        return readContent
+          ? await opened.file.readFile({ encoding: 'utf8', signal })
+          : '';
       } finally {
         await opened.file.close();
       }
