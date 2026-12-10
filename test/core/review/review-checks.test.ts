@@ -563,17 +563,18 @@ test('a setext heading spans its paragraph lines and starts after a rule or inde
   );
 });
 
-test('a heading in a blockquote or opening a list item has an anchor, and a setext run stays within one quote depth', async () => {
+test('a heading in a blockquote, opening a list item or indented under one has an anchor, and a setext run stays within one quote depth', async () => {
   assert.deepEqual(
     await check({
       'plan.md':
-        '[a](r.md#quoted) [b](r.md#listed) [c](r.md#setext-quoted) [d](r.md#code) [e](r.md#mixed)\n',
+        '[a](r.md#quoted) [b](r.md#listed) [c](r.md#setext-quoted) [d](r.md#code) [e](r.md#mixed) [f](r.md#deep) [g](r.md#nested) [h](r.md#item-code)\n',
       'r.md':
-        '> ## Quoted\n\n- ## Listed\n\n> Setext\n> quoted\n> ---\n\n    # code\n\nMixed\n> ---\n',
+        '> ## Quoted\n\n- ## Listed\n\n> Setext\n> quoted\n> ---\n\n    # code\n\nMixed\n> ---\n\n- a\n\n    ## Deep\n  - c\n    ## Nested\n\n        # item code\n',
     }),
     [
       '1: no heading in r.md has the anchor #code',
       '1: no heading in r.md has the anchor #mixed',
+      '1: no heading in r.md has the anchor #item-code',
     ],
   );
 });

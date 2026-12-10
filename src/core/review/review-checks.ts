@@ -1075,13 +1075,21 @@ function anchors(text: string): Set<string> {
   };
 
   const underline = /^ {0,3}(=+|-+)\s*$/;
+  // the content column of the list item the lines are in, -1 outside one
+  let column = -1;
 
   for (const [index, line] of prose.entries()) {
     if (line === undefined) continue;
 
-    // a list item can open with a heading
-    const atx =
-      /^ {0,3}(?:(?:[-*+]|\d+[.)])\s+)?#{1,6}\s+(.*?)(?:\s+#+)?\s*$/.exec(line);
+    // a heading can open a list item or sit indented under one
+    const item = /^\s*(?:[-*+]|\d+[.)])(?:[ \t]+|$)/.exec(line);
+
+    if (item) column = item[0].length;
+    else if (/^\s*/.exec(line)![0].length < column) column = -1;
+
+    const atx = /^ {0,3}#{1,6}\s+(.*?)(?:\s+#+)?\s*$/.exec(
+      line.slice(item ? item[0].length : Math.max(column, 0)),
+    );
 
     if (atx) add(atx[1]!);
 
