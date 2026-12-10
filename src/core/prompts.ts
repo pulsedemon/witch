@@ -248,7 +248,7 @@ export async function nativePrompt({
     ...(conflict ? [conflictContext(conflict)] : []),
     ...(pendingContext
       ? [
-          'These commands already ran before an interrupt. Use their output as context without running them again:',
+          'Context retained from before an interrupt. Shell commands in it already ran, so use their output instead of running them again:',
           ...pendingContext,
         ]
       : []),
