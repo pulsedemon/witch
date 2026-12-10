@@ -25,7 +25,12 @@ import { spawn } from 'node:child_process';
 import { nativeLaunch } from '../native-launch.js';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { z } from 'zod';
-import { initializeRpc, JsonRpc, type RpcMessage } from './json-rpc.js';
+import {
+  initializeRpc,
+  JsonRpc,
+  RpcResponseError,
+  type RpcMessage,
+} from './json-rpc.js';
 import {
   injectContext,
   reportContext,
@@ -612,6 +617,9 @@ class CodexSession implements AgentSession {
 
       this.recordHistory();
     } catch (error) {
+      // an explicit refusal of turn/start proves the input never reached the thread
+      if (error instanceof RpcResponseError && error.refused) submitted = false;
+
       if (receipt.familiarReportDelivery === 'unconfirmed')
         receipt.familiarReportDelivery = reportErrorDelivery(error);
 
