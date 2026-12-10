@@ -189,7 +189,8 @@ function fixture(
           scope,
         }),
       steerQueued: done,
-      prepareImages: () => Promise.resolve([]),
+      prepareImages: (prompt) =>
+        Promise.resolve(prompt.includes('[Image #1]') ? ['image-1.png'] : []),
       failed: (value) => (halted = value),
       acceptMemory: () => true,
     },
@@ -228,6 +229,7 @@ function fixture(
   );
 
   return {
+    conversation,
     delivery,
     turns,
     inputs,
@@ -248,6 +250,25 @@ function fixture(
     },
   };
 }
+
+test('a completed report turn leaves the interrupted user turn a handoff continues, and announces its own completion', async () => {
+  const results = [interrupted, completed];
+  const f = fixture(() => Promise.resolve(results.shift()!));
+  await f.delivery.send('Rename the column in [Image #1].');
+  const userTurn = f.conversation.lastTurn;
+
+  assert.deepEqual(userTurn, {
+    id: '1',
+    status: 'interrupted',
+    images: ['image-1.png'],
+  });
+
+  await f.report();
+  await f.delivery.drained;
+  assert.deepEqual(f.inputs.at(-1)?.options?.familiarReports, [attributed]);
+  assert.deepEqual(f.conversation.lastTurn, userTurn);
+  assert.equal(f.snapshot().completedTurn, '2');
+});
 
 test('a failed report turn holds the user queue and retries the unread report with the next submission', async () => {
   const started = Promise.withResolvers<void>();

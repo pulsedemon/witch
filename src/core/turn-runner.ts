@@ -688,10 +688,10 @@ export class TurnRunner {
     const answer = kind === 'answer';
     const automatic = purposes[kind] !== 'user';
     const steerable = this.steerable;
-    // a /review correction is Witch's turn, so it neither announces completion nor becomes the turn a handoff resends
-    const ordinary = kind === 'turn' && silent !== 'correction';
+    // a familiar-report turn announces its completion, but only the user's own turn becomes the one a handoff resends
+    const ordinary = kind === 'turn' && !silent;
 
-    if (ordinary) this.host.publish({ completedTurn: undefined });
+    if (kind === 'turn') this.host.publish({ completedTurn: undefined });
 
     const ownsWrites =
       queued && kind === 'turn' ? this.link.memoryOwner() : undefined;
@@ -888,10 +888,7 @@ export class TurnRunner {
           const checking = this.reportSignal;
 
           const eligible =
-            kind === 'turn' &&
-            silent !== 'correction' &&
-            !!inbox?.pending.length &&
-            !checking.aborted;
+            kind === 'turn' && !!inbox?.pending.length && !checking.aborted;
 
           if (silent === 'reports' && !eligible)
             return { status: 'interrupted', text: '', inputUnsent: true };
@@ -1016,8 +1013,8 @@ export class TurnRunner {
       const shown =
         kind === 'turn' && !silent && command === undefined ? [prompt] : [];
 
-      for (const row of unreadRows(this.host.snapshot().items, shown, result))
-        this.host.display({ ...row, text: '', images: [], unread: true });
+      for (const item of unreadRows(this.host.snapshot().items, shown, result))
+        this.host.display({ ...item, text: '', images: [], unread: true });
 
       if (result.inputUnsent) this.retain(conversation.id, sentContext);
 
@@ -1062,10 +1059,10 @@ export class TurnRunner {
 
       await this.host.save();
 
-      if (ordinary && conversation.lastTurn?.status === 'completed')
-        this.host.publish({ completedTurn: conversation.lastTurn.id });
-      // lastTurn stays the last user turn's, which a handoff reads
-      else if (steerable?.taken && result.status === 'completed')
+      if (
+        (kind === 'turn' || steerable?.taken) &&
+        result.status === 'completed'
+      )
         this.host.publish({ completedTurn: activity.id });
 
       return result;
