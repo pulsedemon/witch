@@ -551,10 +551,20 @@ test('a workload probe killed at its deadline reports the routing timeout', asyn
       of: { runtime: 'b', model: 'b-3-model' },
     });
 
-    const child = await within(paused.started, 5000, 'lock probe started');
+    const child = await within(
+      Promise.race([
+        paused.started,
+        routed.then((outcome) =>
+          assert.fail(`route settled first: ${JSON.stringify(outcome)}`),
+        ),
+      ]),
+      5000,
+      'lock probe started',
+    );
+
     vi.setSystemTime(requested!.deadline);
     child.kill('SIGKILL');
-    const outcome = await routed;
+    const outcome = await within(routed, 5000, 'route returned');
 
     if (outcome.kind !== 'route') assert.fail(JSON.stringify(outcome));
 
@@ -600,6 +610,7 @@ test('a workload read that expires reports the routing timeout once, before or a
   await stall.requested(routing);
   stall.expire();
   await routing;
+  assert.deepEqual(workloadWarnings(f), [timedOut, timedOut]);
   demand.reject(new DeadlineExpired());
   await demand.promise.catch(() => {});
   assert.deepEqual(workloadWarnings(f), [timedOut, timedOut]);
