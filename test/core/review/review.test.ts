@@ -12,6 +12,7 @@ import {
   readCompletedReceipt,
   reviewerCommand,
   scopeFor,
+  untouched,
 } from '../../../src/core/review/review.js';
 import type {
   Finding,
@@ -205,6 +206,8 @@ test('changes counts deletions', () => {
   const middle = changes({ 'plan.md': 'a\nb\nc\n' }, { 'plan.md': 'a\nc\n' });
   assert.equal(middle.ratio, 1 / 2);
   assert.equal(middle.changed.get('plan.md'), undefined);
+  const emptied = changes({ 'plan.md': 'a\n' }, { 'plan.md': '' });
+  assert.equal(emptied.ratio, Infinity);
 });
 
 test('changes maps a replacement to its added line', () => {
@@ -232,6 +235,7 @@ test('a quiet harness sits out the next round', () => {
       round: both,
       blockers: decided.blockers.length,
       declined: 0,
+      untouched: 0,
       sittingOut: decided.sittingOut,
       changedDuring: true,
     }),
@@ -263,6 +267,7 @@ test('a change in a single-harness round brings every harness back', () => {
       round,
       blockers: 1,
       declined: 0,
+      untouched: 0,
       sittingOut: decided.sittingOut,
       changedDuring: true,
     }),
@@ -280,6 +285,7 @@ test('a quiet diff round runs one closing pass with everyone', () => {
       round,
       blockers: 0,
       declined: 0,
+      untouched: 0,
       sittingOut: [],
       changedDuring: false,
     }),
@@ -305,6 +311,7 @@ test('a single routed runtime settles on its own', () => {
       round: second,
       blockers: 0,
       declined: 0,
+      untouched: 0,
       sittingOut: [],
       changedDuring: false,
     }),
@@ -341,6 +348,7 @@ test('blockers in the previous corrections stop after their correction', () => {
       round,
       blockers: 1,
       declined: 0,
+      untouched: 0,
       sittingOut: decided.sittingOut,
       stopAfter: decided.stopAfter,
       changedDuring: true,
@@ -382,6 +390,25 @@ test('deleting the line before a blocker is not a regression', () => {
   assert.equal(decided.stopAfter, undefined);
 });
 
+test('untouched keeps only blockers whose line the correction left alone', () => {
+  const before = { 'plan.md': 'a\nb\nc\nd\ne\nf\ng\n', 'other.md': 'x\n' };
+  // replaces 2, removes 4, inserts between 5 and 6
+  const after = { 'plan.md': 'a\nB\nc\ne\nnew\nf\ng\n', 'other.md': 'x\n' };
+
+  assert.deepEqual(
+    untouched(
+      [2, 3, 4, 5, 6, 7, 0].map((line) => finding(line, true)),
+      before,
+      after,
+    ).map(({ line }) => line),
+    [3, 7],
+  );
+
+  assert.deepEqual(untouched([finding(0, true, 'other.md')], before, after), [
+    finding(0, true, 'other.md'),
+  ]);
+});
+
 test('a regression stop wins over the recall', () => {
   const round: Round = { number: 2, scope: 'diff', runtimes: ['claude'] };
 
@@ -398,6 +425,7 @@ test('a regression stop wins over the recall', () => {
       round,
       blockers: 1,
       declined: 0,
+      untouched: 0,
       sittingOut: decided.sittingOut,
       stopAfter: decided.stopAfter,
       changedDuring: true,
@@ -415,6 +443,7 @@ test('blockers all declined without a change lead to a closing pass with everyon
       round: both,
       blockers: 2,
       declined: 2,
+      untouched: 0,
       sittingOut: [{ runtime: 'codex', why: 'quiet' }],
       changedDuring: false,
     }),
@@ -428,6 +457,7 @@ test('a blocker neither declined nor applied stops the loop', () => {
       round: both,
       blockers: 2,
       declined: 1,
+      untouched: 1,
       sittingOut: [],
       changedDuring: false,
     }),
@@ -474,6 +504,7 @@ test('unapplied blockers stop the loop', () => {
         round: both,
         blockers: 1,
         declined: 0,
+        untouched: 1,
         sittingOut: [],
         ...(stopAfter ? { stopAfter } : {}),
         changedDuring: false,

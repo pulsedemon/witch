@@ -27,6 +27,7 @@ import {
   parseFindings,
   reviewerCommand,
   scopeFor,
+  untouched,
 } from './review.js';
 import type {
   Correction,
@@ -953,6 +954,13 @@ async function runReview(
       round,
       blockers: decided.blockers.length,
       declined: declinedNow.length,
+      untouched: untouched(
+        decided.blockers.filter(
+          (blocker) => !declinedNow.some(({ finding }) => finding === blocker),
+        ),
+        texts,
+        corrected.texts,
+      ).length,
       sittingOut: decided.sittingOut,
       ...(decided.stopAfter ? { stopAfter: decided.stopAfter } : {}),
       changedDuring: !same(corrected.texts, texts),

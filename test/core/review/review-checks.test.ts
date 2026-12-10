@@ -856,12 +856,14 @@ test('a reversed or zero-start range is not a line range', async () => {
 test('line anchor past the end fails, and so does a citation', async () => {
   assert.deepEqual(
     await check({
-      'plan.md': '[a](src/a.ts#L9) and `src/a.ts:99`\n',
+      'plan.md': '[a](src/a.ts#L9) and `src/a.ts:99` and `src/empty.ts:1`\n',
       'src/a.ts': a,
+      'src/empty.ts': '',
     }),
     [
       '1: src/a.ts:9 is past the end of src/a.ts (4 lines)',
       '1: src/a.ts:99 is past the end of src/a.ts (4 lines)',
+      '1: src/empty.ts:1 is past the end of src/empty.ts (0 lines)',
     ],
   );
 });

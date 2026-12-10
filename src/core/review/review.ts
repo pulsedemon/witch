@@ -60,14 +60,14 @@ export const findingsFormat = [
 /** the one follow-up prompt for an answer whose findings block fails validation; resending can't fix any other failure. */
 export function resendRequest(invalid: string): string {
   return [
-    'Witch could not read your findings block:',
+    'Witch could not use your findings block:',
     invalid,
-    'Resend the same findings in exactly this shape, with what is wrong in summary and the minimal fix in correction. Read and change nothing, and reply with only the fenced block.',
+    'Resend your findings in exactly this shape, with a review target in each file, what is wrong in summary and the minimal fix in correction. Read and change nothing, and reply with only the fenced block.',
     findingsFormat,
   ].join('\n');
 }
 
-/** a file reviewer's `resendRequest` for its first answer that fails the findings check /review applies to its report. */
+/** a file reviewer's `resendRequest` for its first answer that fails the findings check `/review` applies to its report. */
 export function findingsResend(files: readonly string[], cwd: string) {
   let asked = false;
 
@@ -227,7 +227,7 @@ export function changes(
 
   for (const file of new Set([...Object.keys(before), ...Object.keys(after)])) {
     const text = after[file] ?? '';
-    total += text.split('\n').length - (text.endsWith('\n') ? 1 : 0);
+    total += text ? text.split('\n').length - Number(text.endsWith('\n')) : 0;
     const patch = structuredPatch(file, file, before[file] ?? '', text);
 
     if (!patch.hunks.length) continue;
@@ -255,6 +255,41 @@ export function changes(
     changed,
     ratio: total ? touched / total : touched ? Infinity : 0,
   };
+}
+
+/** the blockers whose line a correction neither replaced, removed nor inserted beside; a line-0 blocker counts as applied once its file changed. */
+export function untouched(
+  blockers: readonly Finding[],
+  before: Texts,
+  after: Texts,
+): Finding[] {
+  const touched = new Map<string, Set<number>>();
+
+  for (const file of new Set(blockers.map(({ file }) => file))) {
+    const lines = new Set<number>();
+
+    for (const { oldStart, oldLines } of structuredPatch(
+      file,
+      file,
+      before[file] ?? '',
+      after[file] ?? '',
+      '',
+      '',
+      { context: 0 },
+    ).hunks) {
+      lines.add(0);
+
+      // a zero-line hunk inserts before `oldStart`
+      if (!oldLines) lines.add(oldStart - 1).add(oldStart);
+
+      for (let line = oldStart; line < oldStart + oldLines; line++)
+        lines.add(line);
+    }
+
+    touched.set(file, lines);
+  }
+
+  return blockers.filter(({ file, line }) => !touched.get(file)!.has(line));
 }
 
 type Scope = Round['scope'];
@@ -333,11 +368,13 @@ export function decide({
 /**
  * after `decide` keeps going, once its findings, if any, reached the correction turn: stop, or the next round.
  * when the turn declined every blocker and changed nothing, there is no diff to review, so a closing pass follows.
+ * a regression stop has no later pass, so it succeeds only when the turn touched every blocker it didn't decline.
  */
 export function afterCorrection({
   round,
   blockers,
   declined,
+  untouched,
   sittingOut,
   stopAfter,
   changedDuring,
@@ -345,6 +382,8 @@ export function afterCorrection({
   round: Round;
   blockers: number;
   declined: number;
+  /** the blockers the turn neither declined nor changed the line of. */
+  untouched: number;
   sittingOut: readonly SitOut[];
   stopAfter?: string;
   changedDuring: boolean;
@@ -352,7 +391,13 @@ export function afterCorrection({
   if (blockers > declined && !changedDuring)
     return { stop: 'the blockers were not applied', ok: false };
 
-  if (stopAfter) return { stop: stopAfter, ok: true };
+  if (stopAfter)
+    return untouched
+      ? {
+          stop: `${stopAfter}, and the correction left ${untouched} of those lines unchanged`,
+          ok: false,
+        }
+      : { stop: stopAfter, ok: true };
 
   return blockers && changedDuring
     ? {

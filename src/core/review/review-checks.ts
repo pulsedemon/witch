@@ -561,7 +561,9 @@ function checkRange(
   fail: Fail,
   line: number,
 ): boolean {
-  const count = text.split('\n').length - (text.endsWith('\n') ? 1 : 0);
+  const count = text
+    ? text.split('\n').length - Number(text.endsWith('\n'))
+    : 0;
 
   if (start < 1 || end < start) {
     fail(line, `${shown}:${span(start, end)} is not a line range`);

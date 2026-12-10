@@ -12,6 +12,34 @@ test('unapplied blockers stop the review', async (t) => {
   assert.ok(h.notice('Review stopped: the blockers were not applied'));
 });
 
+test('a regression stop fails when its correction leaves a blocker unapplied', async (t) => {
+  const h = await harness(t);
+
+  h.state.outcome = (_round, { runtime }) =>
+    runtime === 'claude'
+      ? {
+          findings: [
+            { line: 5, blocking: true },
+            { line: 15, blocking: true },
+          ],
+        }
+      : {};
+
+  h.corrections.push(
+    () => h.setLines({ 5: 'fixed five', 15: 'fixed fifteen' }),
+    () => h.setLines({ 5: 'fixed five again' }),
+  );
+
+  assert.equal(await h.coordinator.review('plan.md'), false);
+  assert.deepEqual(h.rounds.map(names), [['claude', 'codex'], ['claude']]);
+  assert.equal(h.notice('Review finished'), undefined);
+
+  assert.equal(
+    h.notice('Review stopped'),
+    'Review stopped: every blocker sat on lines corrected since the last round, and the correction left 1 of those lines unchanged',
+  );
+});
+
 test('a blocker the correction declines leads to a closing pass that is told not to file it again', async (t) => {
   const h = await harness(t);
 
