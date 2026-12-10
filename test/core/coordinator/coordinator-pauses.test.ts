@@ -991,7 +991,7 @@ test('a pause drops the /review its stopped turn requested, so the resume runs n
   assert.ok(
     a.coordinator.snapshot.items.some(
       ({ text }) =>
-        text === 'Witch did not run /review plan.md: the session was paused',
+        text === 'Witch did not run /review plan.md: a peer paused the work',
     ),
   );
 
@@ -1031,6 +1031,6 @@ test('a /review requested while a paused turn settles is refused', async (t) => 
     ...requested,
     kind: 'error',
     message:
-      'Request a /review during a turn. Witch drops requests that outlive one.',
+      "A peer paused this conversation, so Witch can't take a /review request until it resumes.",
   });
 });

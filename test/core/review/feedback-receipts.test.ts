@@ -647,6 +647,73 @@ test('a reply settles a finding only when it links every issue its disposition r
   }
 });
 
+test('a reply url whose anchor names no reply blocks instead of waiting to appear', async () => {
+  const reply = async (url: string) => {
+    const f = fixture();
+
+    f.result.items[0] = {
+      ...f.batch.items[0]!,
+      disposition: 'declined',
+      reply: url,
+      reason: 'current code already guards this path',
+    };
+
+    return reconcileReviews(
+      f.state,
+      f.batch,
+      f.result,
+      f.source,
+      async () => true,
+    );
+  };
+
+  const pr = fixture().source.pullRequest.url;
+  const pending = await reply(`${pr}#issuecomment-9`);
+  assert.equal(pending.batch?.verifying, true);
+  assert.equal(pending.items[0]!.status, 'attempted');
+
+  for (const anchor of ['#', '#conversation']) {
+    const unnamed = await reply(`${pr}${anchor}`);
+    assert.equal(unnamed.batch, undefined);
+    assert.equal(unnamed.items[0]!.status, 'blocked');
+  }
+});
+
+test('only a review summary can be marked covered', async () => {
+  const f = fixture();
+  const thread = f.batch.items[1]!;
+
+  // a block that needs the user must not stop the turn from correcting its disposition
+  f.state.items.find(({ id }) => id === thread.id)!.receipts = [
+    { ...thread, disposition: 'blocked', reason: 'needs a product decision' },
+  ];
+
+  f.result.items[1] = {
+    ...thread,
+    disposition: 'covered',
+    threads: [thread.id],
+    reason: 'repeats another finding',
+  };
+
+  const result = await reconcileReviews(
+    f.state,
+    f.batch,
+    f.result,
+    f.source,
+    async () => true,
+  );
+
+  assert.equal(result.items[1]!.status, 'blocked');
+  assert.equal(result.items[1]!.reason, "A thread can't be marked covered.");
+
+  assert.deepEqual(result.items[1]!.receipts.at(-1), {
+    ...thread,
+    disposition: 'blocked',
+    reason: "A thread can't be marked covered.",
+    retry: true,
+  });
+});
+
 test('a summary response must link its own source, even when the reply is on the same PR', async () => {
   const f = fixture();
 
@@ -982,6 +1049,8 @@ test('the instruction hands undone finding work to issues and resolves only sett
   const prompt = reviewInstruction(fixture().batch);
 
   for (const direction of [
+    /Fix valid findings, verify them, and commit and push before replying with the full commit link\. A finding that fails this bar is not valid: A finding must show that the reviewed text would mislead or slow a reader[^\n]* is not a finding\. Decline it in one line and hand nothing from it to an issue, even when it names remaining work outside this pull request\./,
+    /A summary containing only its inline findings is covered by those thread dispositions, naming the summary's inline thread ids from the packet in threads; a summary with no findings needs only a covered disposition, a reason and an empty threads array\./,
     /When a declined, acknowledged or partly fixed finding names concrete remaining work outside this pull request, hand it to an issue/,
     /search open and closed issues before creating one/,
     /File it in the pull request's repository, or in pulsedemon\/witch [^.]*defect of Witch itself\./,

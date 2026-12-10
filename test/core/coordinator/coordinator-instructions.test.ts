@@ -733,6 +733,11 @@ test('the fixed instructions audit follow-ups before handing back or releasing a
 
     assert.match(
       audit,
+      /keep blockers belonging to the current pull request in that work\. A suggestion that fails this bar is not valid: A finding must show that the reviewed text would mislead or slow a reader[^\n]* is not a finding\. Decline it in one line and file nothing for it\./,
+    );
+
+    assert.match(
+      audit,
       /Fix each other valid suggestion the work leaves unfixed in the current change while it is open, when the rule above on leaving the codebase better would have you fix it and the user hasn't stopped, released or transferred the work/,
     );
 
@@ -781,7 +786,7 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
 
     assert.match(
       rule,
-      /concrete bug in the current repository's code, including a failing test outside your original change, fix it in the current task instead of only filing an issue/,
+      /concrete bug in the current repository's code, including a failing test outside your original change, fix it in the current task instead of only filing an issue\. A bug in a pull request you were asked only to review goes in that review instead, and none of this rule's fix or filing steps apply to it\./,
     );
 
     assert.match(

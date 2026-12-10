@@ -389,9 +389,14 @@ export class TurnRunner {
   async reviewCorrection(
     prompt: string,
     halted: () => boolean,
+    delivered?: () => void,
   ): Promise<string | undefined> {
     const conversation = this.host.conversation();
-    const done = await this.run(prompt, 'turn', { silent: 'correction' });
+
+    const done = await this.run(prompt, 'turn', {
+      silent: 'correction',
+      delivered,
+    });
 
     if (
       done?.status !== 'completed' ||
@@ -847,6 +852,7 @@ export class TurnRunner {
       let steering: Promise<void> | undefined;
       let generation = this.link.generation;
       let sentContext: readonly string[] | undefined;
+      let inputSent = false;
       let reports: ReturnType<TurnRunner['reserveFamiliarReports']> | undefined;
 
       try {
@@ -927,6 +933,8 @@ export class TurnRunner {
               ...(queued && command === undefined && { typed: true as const }),
             });
 
+            inputSent = true;
+
             watch = watchClaimPolicy(
               this.coordination,
               kind === 'turn' || steerable ? coordination?.snapshot : undefined,
@@ -967,6 +975,10 @@ export class TurnRunner {
       if (result.inputUnread && command === undefined)
         result = { ...result, inputUnsent: true };
 
+      // a stop or failure before the send leaves input the agent never saw
+      if (command === undefined && !inputSent)
+        result = { ...result, inputUnsent: true };
+
       if (command === undefined && !result.inputUnsent) delivered?.();
 
       // a `!` command was delivered before it ran
@@ -980,7 +992,9 @@ export class TurnRunner {
           queue: [...(result.unread ?? []), ...this.host.snapshot().queue],
         });
 
-      const shown = kind === 'turn' && !silent ? [prompt] : [];
+      // a `!` command ran, so only its reply can go unread
+      const shown =
+        kind === 'turn' && !silent && command === undefined ? [prompt] : [];
 
       for (const row of unreadRows(this.host.snapshot().items, shown, result))
         this.host.display({ ...row, text: '', images: [], unread: true });

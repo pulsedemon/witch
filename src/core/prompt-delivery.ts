@@ -90,6 +90,8 @@ export class PromptDelivery {
   private readonly deliveryHolds = new Set<{ compacting?: () => boolean }>();
   private admissions = 0;
   private admitting: Promise<unknown> = Promise.resolve();
+  /** the native run start whose end was last reported or seen. */
+  private settledStart = 0;
   /** a wake a native run outside a turn deferred. `submission` is the halt count when the user submitted into it: that submission runs past an earlier halt, as `send` would, and a later halt leaves it for the composer. */
   private deferred?: { submission?: number };
   private halts = 0;
@@ -188,15 +190,21 @@ export class PromptDelivery {
   haltRaised(reported = false): void {
     this.halts++;
 
+    // a reported error drops the request once its own publish has shown it
     if (reported) this.reports++;
-
-    this.dropReviewRequest(
-      reported ? 'an error was reported' : 'a turn failed',
-      reported,
-    );
+    else this.dropReviewRequest('a turn failed');
   }
 
-  /** records the session agent's `--review` request, which runs after its turn and the queued prompts. */
+  /** a native run's reported end, or with no outcome `nativeRunning` going false. `start` counts native run starts, so a run outside a turn that ended unfinished, or never reported its end, drops the request as a failed turn does. */
+  nativeRunEnded(start: number, outcome?: 'completed' | 'unfinished'): void {
+    const unreported = !outcome && this.settledStart !== start;
+    this.settledStart = start;
+
+    if ((outcome === 'unfinished' || unreported) && !this.turns.turnOpen)
+      this.dropReviewRequest('a native run did not finish');
+  }
+
+  /** records the session agent's `--review` request, from a turn or a native run outside one, which runs after that work and the queued prompts. */
   requestReview(argument: string): void {
     const { phase } = this.host.snapshot();
 
@@ -205,15 +213,21 @@ export class PromptDelivery {
         `Witch can't take a /review request while ${this.host.opening() ? 'a conversation opens' : phase}.`,
       );
 
-    // a stop or failure ends the turn's work, a pause's before its turn settles, so a request then would outlive it
-    if (
-      !this.turns.turnOpen ||
-      this.automaticHeld ||
-      this.host.cancelled() ||
-      this.host.halted()
-    )
+    // a source reservation alone holds delivery but runs no agent that could ask
+    if (!this.turns.turnOpen && !this.host.snapshot().nativeRunning)
       throw new Error(
-        'Request a /review during a turn. Witch drops requests that outlive one.',
+        'Request a /review during a turn or a native run. Witch drops requests that outlive one.',
+      );
+
+    if (this.pauses.held)
+      throw new Error(
+        "A peer paused this conversation, so Witch can't take a /review request until it resumes.",
+      );
+
+    // a request taken now would run only after the user's next, unrelated prompt
+    if (this.automaticHeld || this.host.cancelled() || this.host.halted())
+      throw new Error(
+        "Witch holds automatic work until your user's next prompt, so it can't take a /review request now.",
       );
 
     this.host.reviews.request(argument);
@@ -225,17 +239,19 @@ export class PromptDelivery {
 
   /** a pause stops work as Escape does, so the waiting /review it would restart goes too; its delivery hold stays the pause's. */
   pauseStop(stop: () => Promise<void>): Promise<void> {
-    this.dropReviewRequest('the session was paused');
+    this.dropReviewRequest('a peer paused the work');
 
     return stop();
   }
 
-  /** a request that hasn't started doesn't outlive the work that asked for it, so it can't run after an unrelated prompt. */
-  dropReviewRequest(why: string, reporting = false): void {
+  /** a request that hasn't started, or a finished review's continuation, doesn't outlive the work that asked for it, so it can't run after an unrelated prompt. */
+  dropReviewRequest(
+    why: string,
+    argument = this.host.reviews.takeRequest(),
+  ): void {
     this.reviewEpoch++;
     const continuing = this.continuing;
     this.continuing = undefined;
-    const argument = this.host.reviews.takeRequest();
 
     if (continuing !== undefined)
       this.endReview(undefined).catch((error: unknown) =>
@@ -282,16 +298,29 @@ export class PromptDelivery {
       dropped.map(({ retained }) => retained),
     );
 
-    const notify = () => {
-      for (const { shown } of dropped) this.host.notice(shown);
-    };
+    for (const { shown } of dropped) this.host.notice(shown);
+  }
 
-    // a report drops the request inside its own publish, which would replace a notice published here
-    if (reporting)
-      queueMicrotask(() => {
-        if (!this.host.closed()) notify();
+  /** takes a waiting request before `clear` disconnects, which would drop it, and drops it once `clear` has forgotten conversation `id`'s old context, so its line reaches the fresh session; a clear that ends before forgetting gives its own reason. */
+  async clearing(
+    id: string,
+    clear: (forget: () => void) => Promise<void>,
+  ): Promise<void> {
+    const argument = this.host.reviews.takeRequest();
+    let why: string | undefined;
+
+    try {
+      await clear(() => {
+        this.turns.forget(id);
+        why = 'the context was cleared';
       });
-    else notify();
+    } catch (error) {
+      why ??= errorMessage(error);
+
+      throw error;
+    } finally {
+      this.dropReviewRequest(why ?? 'the work was stopped', argument);
+    }
   }
 
   private async runReviewRequest(): Promise<boolean> {
@@ -468,8 +497,15 @@ export class PromptDelivery {
       return 'its review handling was revoked';
   }
 
+  /** Escape drops a waiting request, holds automatic work until the next prompt and gives a queue a native run held back to the composer. */
+  interrupted(): void {
+    this.dropReviewRequest('the work was stopped');
+    this.automaticHeld = true;
+    this.relinquish();
+  }
+
   /** an interrupt leaves a queue a native run held to the composer, including a prompt still being admitted into it. */
-  relinquish(): void {
+  private relinquish(): void {
     if (!this.deferred && !(this.admissions && this.holdsForNativeRun()))
       return;
 
