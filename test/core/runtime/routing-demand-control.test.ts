@@ -492,8 +492,7 @@ test('failed and slow workload reads retain diagnostics and protection through t
   );
 });
 
-const timedOut =
-  'Routing workload unavailable: the read timed out after 3000 ms.';
+const timedOut = `Routing workload unavailable: the read timed out after ${refreshWait} ms.`;
 
 const workloadWarnings = (f: Awaited<ReturnType<typeof setup>>) =>
   f.session.coordinator.snapshot.items
