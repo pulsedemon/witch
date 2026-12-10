@@ -32,6 +32,7 @@
   },
   "pnpm": {
     "onlyBuiltDependencies": [
+      "@opencode/cli",
       "esbuild",
       "fs-ext"
     ],
