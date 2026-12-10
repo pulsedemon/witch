@@ -553,6 +553,16 @@ test('a setext heading has a slug', async () => {
   );
 });
 
+test('a setext heading spans its paragraph lines and starts after a rule or indented code', async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md':
+        '[a](#two-line-title) [b](#ruled) [c](#spaced) [d](#tabbed) [e](#title)\n\nTwo line\ntitle\n=====\n\n***\nRuled\n=====\n\n    code\nSpaced\n======\n\n \tcode\nTabbed\n======\n',
+    }),
+    ['1: no heading in plan.md has the anchor #title'],
+  );
+});
+
 test('a heading inside fenced code is not an anchor', async () => {
   assert.deepEqual(
     await check({ 'plan.md': '[a](#hidden)\n\n```\n# Hidden\n```\n' }),
@@ -661,6 +671,21 @@ test('an angle-bracketed link destination is read as the path inside it', async 
       LICENSE: 'x\n',
     }),
     ['1: link target GONE does not exist'],
+  );
+});
+
+test('an angle-bracketed destination may hold spaces and a closing parenthesis, in links and writing rules', async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md':
+        '[a](<my guide.md#gone>) [b](<guide) PR.md>) [c](<missing draft.md>)\n',
+      'my guide.md': '# Guide\n',
+      'guide) PR.md': 'x\n',
+    }),
+    [
+      '1: no heading in my guide.md has the anchor #gone',
+      '1: link target missing draft.md does not exist',
+    ],
   );
 });
 
@@ -818,6 +843,20 @@ test('a link title and an encoded space are handled', async () => {
       'my file.md': 'text\n',
     }),
     [],
+  );
+});
+
+test('a link title may be single-quoted or parenthesized and escape its delimiter, in links and writing rules', async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md':
+        "[a](gone.md 'the author\\'s guide') [b](lost.md (draft)) [c](<x.md> \"version (draft) — archive\")\n",
+      'x.md': 'x\n',
+    }),
+    [
+      '1: link target gone.md does not exist',
+      '1: link target lost.md does not exist',
+    ],
   );
 });
 
@@ -1069,6 +1108,17 @@ test("comments and escapes don't count", async () => {
   );
 });
 
+test('a string continued past an escaped line ending keeps its braces out of the count', async () => {
+  for (const ending of ['\n', '\r\n'])
+    assert.deepEqual(
+      await check({
+        'plan.md': '`src/c.js:1-2`\n',
+        'src/c.js': `const a = "x\\${ending}{";${ending}const b = 1;${ending}`,
+      }),
+      [],
+    );
+});
+
 test("a URL in a string doesn't hide a closer", async () => {
   assert.deepEqual(
     await check({
@@ -1258,8 +1308,21 @@ test('a leading rule with no closing one is not front matter', async () => {
 });
 
 test('front matter is not prose', async () => {
-  assert.deepEqual(
-    await check({ 'plan.md': '---\ntitle: a — b\n---\n\nx\n\n---\n— here\n' }),
-    ['8: em dash in prose'],
-  );
+  for (const ending of ['\n', '\r\n'])
+    assert.deepEqual(
+      await check({
+        'plan.md': [
+          '---',
+          'title: a — b',
+          '---',
+          '',
+          'x',
+          '',
+          '---',
+          '— here',
+          '',
+        ].join(ending),
+      }),
+      ['8: em dash in prose'],
+    );
 });

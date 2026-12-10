@@ -234,14 +234,15 @@ export async function checkTargets(
 function proseLines(lines: readonly string[]): (string | undefined)[] {
   const prose: (string | undefined)[] = [];
   let fence: { mark: string; length: number; depth: number } | undefined;
-  let front = lines[0] === '---' && lines.indexOf('---', 1) !== -1;
+  const delimiter = (line: string | undefined) => line?.trimEnd() === '---';
+  let front = delimiter(lines[0]) && lines.slice(1).some(delimiter);
   let comment = false;
 
   for (const [index, line] of lines.entries()) {
     if (front) {
       prose.push(undefined);
 
-      if (index > 0 && line === '---') front = false;
+      if (index > 0 && delimiter(line)) front = false;
 
       continue;
     }
@@ -422,6 +423,9 @@ interface Link {
   anchor?: string;
 }
 
+/** an inline link's optional title, in double or single quotes or parentheses, which may escape its delimiter. */
+const linkTitle = String.raw`(?:\s+(?:"(?:[^"\\]|\\[^])*"|'(?:[^'\\]|\\[^])*'|\((?:[^()\\]|\\[^])*\)))?`;
+
 /** inline links in prose outside code spans; a link's text may hold a code span. */
 function links(parts: readonly Segment[]): Link[] {
   // code spans and HTML tags are masked so brackets in them start no link, and offsets still map onto the line
@@ -435,13 +439,16 @@ function links(parts: readonly Segment[]): Link[] {
   const found: Link[] = [];
 
   for (const match of masked.matchAll(
-    /\[([^\]]*)\]\(\s*<?((?:[^()\s>]|\([^()\s]*\))*)>?(?:\s+"[^"]*")?\s*\)/dg,
+    new RegExp(
+      String.raw`\[([^\]]*)\]\(\s*(?:(<[^<>\n]*>)|<?((?:[^()\s>]|\([^()\s]*\))*)>?)${linkTitle}\s*\)`,
+      'dg',
+    ),
   )) {
     if (escaped(masked, match.index)) continue;
 
     const start = match.index + 1;
-    // masking hides an angle-bracketed destination, which reads as a tag, so it comes from the line
-    const [from, to] = match.indices![2]!;
+    // masking hides an angle-bracketed destination that reads as a tag, so it comes from the line
+    const [from, to] = match.indices![2] ?? match.indices![3]!;
 
     const whole = decodeHTMLStrict(
       raw.slice(from, to).replace(/^<(.*)>$/, '$1'),
@@ -611,6 +618,8 @@ function openBlock(
   let previous = '';
   let word = '';
   let gap = false;
+  // a backslash before a line ending, LF or CRLF, continues a string onto the next line
+  let continued = false;
 
   const settled = () =>
     line < end ? false : depth === 0 ? (line === end ? 'ok' : line) : false;
@@ -626,8 +635,9 @@ function openBlock(
 
       if (done) return done;
 
-      if (state !== 'block' && state !== '`') state = 'code';
+      if (state !== 'block' && state !== '`' && !continued) state = 'code';
 
+      continued = false;
       klass = false;
       gap = true;
       line++;
@@ -659,7 +669,14 @@ function openBlock(
     }
 
     if (state !== 'code') {
-      if (char === '\\') index++;
+      if (
+        char === '\\' &&
+        (next === '\n' || `${next}${text[index + 2]}` === '\r\n')
+      ) {
+        continued = true;
+
+        if (next === '\r') index++;
+      } else if (char === '\\') index++;
       else if (char === state) {
         state = 'code';
         previous = 'x';
@@ -761,6 +778,8 @@ function anchors(text: string): Set<string> {
     headings.add(anchor);
   };
 
+  const underline = /^ {0,3}(=+|-+)\s*$/;
+
   for (const [index, line] of prose.entries()) {
     if (line === undefined) continue;
 
@@ -768,14 +787,29 @@ function anchors(text: string): Set<string> {
 
     if (atx) add(atx[1]!);
 
-    const above = prose[index - 1];
+    const paragraph = (text: string | undefined) =>
+      text?.trim() &&
+      !/^ {0,3}(#|[-*+]\s|\d+[.)]\s|>)/.test(text) &&
+      !/^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/.test(text) &&
+      !underline.test(text);
 
-    if (
-      /^ {0,3}(=+|-+)\s*$/.test(line) &&
-      above &&
-      !/^ {0,3}(#|[-*+]\s|\d+[.)]\s|>)/.test(above)
-    )
-      add(above.trim());
+    if (underline.test(line) && paragraph(prose[index - 1])) {
+      // a setext heading's text is every paragraph line above its underline
+      let first = index - 1;
+
+      while (paragraph(prose[first - 1])) first--;
+
+      // indented lines that open the run are code, since no paragraph line comes before them
+      while (first < index && /^(?: {4}| {0,3}\t)/.test(prose[first]!)) first++;
+
+      if (first < index)
+        add(
+          prose
+            .slice(first, index)
+            .map((text) => text!.trim())
+            .join(' '),
+        );
+    }
 
     for (const part of segments(line))
       if (part.html)
@@ -818,7 +852,13 @@ function writable(parts: readonly Segment[]): string {
     .map((part) => (part.code || part.html ? ' ' : part.text))
     .join('')
     .replace(/<[a-z][\w+.-]*:[^>\s]*>/gi, ' ')
-    .replace(/\]\((?:[^()]|\([^()]*\))*\)/g, ']')
+    .replace(
+      new RegExp(
+        String.raw`\]\((?:\s*<[^<>\n]*>${linkTitle}\s*|(?:[^()]|\([^()]*\))*)\)`,
+        'g',
+      ),
+      ']',
+    )
     .replace(/\b[a-z][\w+.-]*:\/\/\S+/gi, ' ');
 }
 
