@@ -126,7 +126,7 @@ export class PromptDelivery {
     return this.admitting;
   }
 
-  /** a stop holds automatic work and interrupts target checks until the next user prompt. a conversation switch restores the selected inbox’s hold. */
+  /** a stop holds automatic work and interrupts target checks until the next user prompt. a conversation switch restores the selected inbox's hold. */
   get automaticHeld(): boolean {
     return this.turns.reportSignal.aborted;
   }
