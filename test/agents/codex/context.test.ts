@@ -259,7 +259,7 @@ test('a failed turn-start response does not prove the input was unwritten', asyn
   }
 });
 
-test('Codex returns an unread report when turn start is explicitly refused', async () => {
+test('Codex returns unsent input and an unread report when turn start is explicitly refused', async () => {
   const { session, cwd, emit } = await controlledFixture();
 
   try {
@@ -271,6 +271,7 @@ test('Codex returns an unread report when turn start is explicitly refused', asy
     await emit({ id, error: { code: -32602, message: 'Invalid parameters' } });
     const result = await sending;
     assert.equal(result.status, 'failed');
+    assert.equal(result.inputUnsent, true);
     assert.equal(result.familiarReportDelivery, 'unread');
   } finally {
     await close(session, cwd);
