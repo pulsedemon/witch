@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { realpath } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import type {
   FamiliarProgress,
   ReviewScope,
@@ -292,7 +292,7 @@ export function createPlanReview(
   }
 
   function parse(answer: string) {
-    return parseFindings(answer, process.cwd(), [file], {
+    return parseFindings(answer, dirname(resolve(input.plan)), [file], {
       requireEnd: true,
       anchorLines: lines,
     });

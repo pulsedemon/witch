@@ -268,6 +268,18 @@ test("a finding past the plan's last line completes at line 0 with its citation"
   });
 });
 
+test('an absolute citation of a draft below the working directory keeps its line', async (t) => {
+  const { outcome } = await launch(t, 'codex', 'nested-draft');
+
+  assert.deepEqual(await outcome(0), {
+    planSha256,
+    runtime: 'codex',
+    model: model.codex,
+    status: 'completed',
+    findings: [finding],
+  });
+});
+
 test('a finding with an extra key completes with only the schema keys', async (t) => {
   const { outcome } = await launch(t, 'codex', 'extra-key');
 
