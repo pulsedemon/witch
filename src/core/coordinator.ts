@@ -1034,8 +1034,8 @@ export class Coordinator {
       retainedReport: (...report) =>
         this.delivery.familiarReport(conversation, ...report),
       retain: retain ?? ((text) => this.turns.retain(conversation.id, [text])),
-      turn: (prompt, delivered) =>
-        this.turns.reviewCorrection(prompt, () => this.halted(), delivered),
+      turn: (correction, delivered) =>
+        this.turns.reviewCorrection(correction, () => this.halted(), delivered),
       operate: (rounds) => this.operate('running', rounds),
       idle: () => !this.snapshot.error && this.snapshot.phase === 'idle',
     });

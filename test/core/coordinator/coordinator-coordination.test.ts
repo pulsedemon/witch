@@ -30,6 +30,7 @@ import {
 } from '../../fixtures/coordination.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { record } from '../../fixtures/store.js';
+import { harness } from '../../fixtures/review-harness.js';
 import { appears, until, within } from '../../fixtures/within.js';
 
 test('a peer joining and leaving updates ongoing work without adding user input', async (t) => {
@@ -150,6 +151,65 @@ test('a refused policy steer waits for fresh context on the next user turn', asy
 
   assert.match(a.a.inputs[1]!.context!, /Claim coordination is required/);
   assert.match(a.a.inputs[1]!.context!, /--claim/);
+});
+
+test('a claim policy change during a /review correction turn is steered into it', async (t) => {
+  const h = await harness(t);
+
+  h.state.outcome = (round, { runtime }) =>
+    round === 1 && runtime === 'claude'
+      ? { findings: [{ line: 5, blocking: true }] }
+      : {};
+
+  const gate = new TurnGate();
+  h.claude.gate = gate;
+  const reviewing = h.coordinator.review('plan.md');
+
+  try {
+    await within(gate.entered, 5000, 'the correction turn');
+    await h.f.start('B');
+    await until('required policy', () => h.claude.contextSteers.length === 1);
+    assert.match(h.claude.contextSteers[0]!, /--claim/);
+  } finally {
+    gate.open();
+    await reviewing;
+  }
+});
+
+test('a correction stopped before its input leaves its findings out of the report inbox', async (t) => {
+  const h = await harness(t);
+
+  h.state.outcome = (round, { runtime }) =>
+    round === 1 && runtime === 'claude'
+      ? { findings: [{ line: 5, blocking: true, summary: 'unsent finding' }] }
+      : {};
+
+  const context = h.coordination.context.bind(h.coordination);
+  const reached = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
+  t.onTestFinished(() => held.resolve());
+  let armed = true;
+
+  // the correction turn reads the coordination context before it sends
+  vi.spyOn(h.coordination, 'context').mockImplementation(async (...args) => {
+    if (armed && h.rounds.length === 1) {
+      armed = false;
+      reached.resolve();
+      await held.promise;
+    }
+
+    return context(...args);
+  });
+
+  const reviewing = h.coordinator.review('plan.md');
+  await reached.promise;
+  const stopping = h.coordinator.interrupt();
+  held.resolve();
+  await stopping;
+  await reviewing;
+  assert.equal(h.correctionInputs().length, 0);
+  await h.coordinator.send('after');
+  assert.equal(h.claude.inputs.at(-1)!.familiarReports, undefined);
 });
 
 for (const finishFirst of [false, true]) {

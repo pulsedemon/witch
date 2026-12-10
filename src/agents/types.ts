@@ -399,7 +399,8 @@ export type TurnPurpose =
   | 'pr-review'
   | 'pr-repair'
   | 'pr-merge'
-  | 'review-continuation';
+  | 'review-continuation'
+  | 'review-correction';
 
 export interface SendOptions {
   skill?: SkillCall;

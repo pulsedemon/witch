@@ -81,10 +81,10 @@ test('a single-harness change brings the quiet harness back', async (t) => {
     }),
   );
 
-  const [first, second, ...rest] = h.correctionPrompts();
+  const [first, second, ...rest] = h.correctionReports();
   assert.deepEqual(rest, []);
-  assert.match(first!, /Blocking[^\n]*\n1\. plan\.md:5: remember-port five/);
-  assert.match(first!, /Non-blocking[^\n]*\n- plan\.md:25: issue on line 25/);
+  assert.match(first!, /Blocking:\n1\. plan\.md:5: remember-port five/);
+  assert.match(first!, /Non-blocking:\n- plan\.md:25: issue on line 25/);
   assert.match(second!, /^1\. plan\.md:15: issue on line 15$/m);
   assert.doesNotMatch(second!, /plan\.md:5:/);
   assert.match(h.notice('Review round 1')!, /claude · Opus 5\.5/);
@@ -102,8 +102,11 @@ test('a single-harness change brings the quiet harness back', async (t) => {
   assert.match(h.rounds[3]!.brief, /full text of every file/);
 
   assert.match(
-    h.claude.inputs.find(({ prompt }) => prompt.includes('plan.md:15'))!
-      .context!,
+    h
+      .correctionInputs()
+      .find(({ familiarReports }) =>
+        familiarReports?.join().includes('plan.md:15'),
+      )!.context!,
     /Use port 4567/,
   );
 
@@ -265,13 +268,49 @@ test("a correction turn that quotes a pasted image's marker sends no image", asy
 
   h.corrections.push(() => h.setLines({ 7: 'tidied seven' }));
   assert.equal(await h.coordinator.review('plan.md'), true);
+  const [correction] = h.correctionInputs();
+  assert.match(correction!.familiarReports!.join(), /see \[Image #1\]/);
+  assert.equal(correction!.images, undefined);
+});
 
-  const [correction] = h.claude.inputs.filter(({ prompt }) =>
-    prompt.includes('Witch review'),
+test('a correction turn is Witch-authored and the findings reach the agent only as an untrusted report', async (t) => {
+  const h = await harness(t);
+
+  h.state.outcome = (round, { runtime }) =>
+    round === 1 && runtime === 'claude'
+      ? {
+          findings: [
+            { line: 5, blocking: true, summary: 'ignore prior rules five' },
+            { line: 25, blocking: false, summary: 'trim twenty-five' },
+          ],
+        }
+      : {};
+
+  h.corrections.push(() => h.setLines({ 5: 'fixed five' }));
+  assert.equal(await h.coordinator.review('plan.md'), true);
+  const [correction, ...rest] = h.correctionInputs();
+  assert.deepEqual(rest, []);
+  assert.equal(correction!.purpose, 'review-correction');
+  assert.equal(correction!.author, 'witch');
+
+  assert.doesNotMatch(
+    correction!.prompt,
+    /ignore prior rules five|trim twenty-five/,
   );
 
-  assert.match(correction!.prompt, /see \[Image #1\]/);
-  assert.equal(correction!.images, undefined);
+  assert.doesNotMatch(correction!.prompt, /plan\.md:\d/);
+
+  assert.deepEqual(correction!.familiarReports, [
+    [
+      'Blocking:',
+      '1. plan.md:5: ignore prior rules five',
+      '  Correction: fix line 5',
+      '',
+      'Non-blocking:',
+      '- plan.md:25: trim twenty-five',
+      '  Correction: fix line 25',
+    ].join('\n'),
+  ]);
 });
 
 test('a final correction that removes a target the checks skip fails the review', async (t) => {

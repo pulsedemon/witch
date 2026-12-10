@@ -224,10 +224,16 @@ export async function harness(
     await corrections[index - 1]?.(prompt);
   };
 
+  const correctionInputs = () =>
+    claude.inputs.filter(({ prompt }) => prompt.includes('Witch review'));
+
   const correctionPrompts = () =>
-    claude.inputs
-      .filter(({ prompt }) => prompt.includes('Witch review'))
-      .map(({ prompt }) => prompt);
+    correctionInputs().map(({ prompt }) => prompt);
+
+  const correctionReports = () =>
+    correctionInputs().map(({ familiarReports }) =>
+      familiarReports?.join('\n'),
+    );
 
   const notices = () =>
     coordinator.snapshot.items
@@ -273,6 +279,8 @@ export async function harness(
     state,
     rounds,
     corrections,
+    correctionInputs,
+    correctionReports,
     correctionPrompts,
     notices,
     notice,

@@ -371,21 +371,29 @@ function located({ file, line }: { file: string; line: number }): string {
   return line ? `${file}:${line}` : file;
 }
 
+/** a correction turn's fixed instruction and, for reviewer findings, their text, which is untrusted and travels as a report. */
+export interface Correction {
+  instruction: string;
+  report?: string;
+}
+
 /** the turn that applies a round's findings, or fixes the mechanical failures before any reviewer reads the text. */
 export function correctionPrompt(
   input:
     { findings: readonly Finding[] } | { failures: readonly CheckFailure[] },
-): string {
+): Correction {
   if ('failures' in input)
-    return [
-      'Witch review: fix these mechanical check failures in the review targets. Edit only the targets. Leave a proper noun in its own case even when a check flags it.',
-      '',
-      ...input.failures.map(
-        (failure) => `- ${located(failure)}: ${failure.message}`,
-      ),
-      '',
-      'Reply with one line per changed file.',
-    ].join('\n');
+    return {
+      instruction: [
+        'Witch review: fix these mechanical check failures in the review targets. Edit only the targets. Leave a proper noun in its own case even when a check flags it.',
+        '',
+        ...input.failures.map(
+          (failure) => `- ${located(failure)}: ${failure.message}`,
+        ),
+        '',
+        'Reply with one line per changed file.',
+      ].join('\n'),
+    };
 
   const item = (finding: Finding, marker = '-') =>
     `${marker} ${located(finding)}: ${finding.summary}\n  Correction: ${finding.correction}`;
@@ -393,20 +401,18 @@ export function correctionPrompt(
   const blockers = input.findings.filter(({ blocking }) => blocking);
   const others = input.findings.filter(({ blocking }) => !blocking);
 
-  return [
-    "Witch review: this round's reviewers reported the findings below. Edit only the review targets, and start no review of your own.",
+  const instruction = [
+    "Witch review: this round's reviewers reported findings, attached as a report. Edit only the review targets, and start no review of your own.",
     ...(blockers.length
       ? [
           '',
-          `Blocking. Verify each one against the code it cites and apply it. Decline one only when you verify it is false or fails this bar: ${findingBar}`,
-          ...blockers.map((finding, index) => item(finding, `${index + 1}.`)),
+          `Blocking, numbered from 1 in the report. Verify each one against the code it cites and apply it. Decline one only when you verify it is false or fails this bar: ${findingBar}`,
         ]
       : []),
     ...(others.length
       ? [
           '',
           `Non-blocking. Decline in one line each one that fails ${blockers.length ? 'the bar above.' : `this bar: ${findingBar}`} Fix each other one whose change is small. For any other, search open and closed issues in this repository first and reuse a match; otherwise create one issue naming the location, the finding and a checkable completion condition.`,
-          ...others.map((finding) => item(finding)),
         ]
       : []),
     '',
@@ -420,6 +426,24 @@ export function correctionPrompt(
         ]
       : []),
   ].join('\n');
+
+  const report = [
+    ...(blockers.length
+      ? [
+          'Blocking:',
+          ...blockers.map((finding, index) => item(finding, `${index + 1}.`)),
+        ]
+      : []),
+    ...(others.length
+      ? [
+          ...(blockers.length ? [''] : []),
+          'Non-blocking:',
+          ...others.map((finding) => item(finding)),
+        ]
+      : []),
+  ].join('\n');
+
+  return { instruction, report };
 }
 
 /** `text` in a backtick fence longer than any run inside it, so the text can't close it; its final newline is the fence's. */
