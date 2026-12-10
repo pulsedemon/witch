@@ -455,26 +455,29 @@ test('failed and slow workload reads retain diagnostics and protection through t
   );
 
   const routing = f.route();
-  await stall.requested(routing);
-  stall.expire();
-  const slow = await routing;
 
-  assert.deepEqual(
-    slow.routes.map(({ runtime }) => runtime),
-    ['b'],
-  );
+  try {
+    await stall.requested(routing);
+    stall.expire();
+    const slow = await routing;
 
-  assert.match(slow.folded![0]!.reason, /coordinator activity is unknown/);
+    assert.deepEqual(
+      slow.routes.map(({ runtime }) => runtime),
+      ['b'],
+    );
 
-  assert.ok(
-    f.session.coordinator.snapshot.items.some(
-      ({ text, warning }) =>
-        warning && /Routing workload unavailable: .*timed out/.test(text),
-    ),
-  );
+    assert.match(slow.folded![0]!.reason, /coordinator activity is unknown/);
 
-  demand.reject(new Error('workload failed after timeout'));
-  await demand.promise.catch(() => {});
+    assert.ok(
+      f.session.coordinator.snapshot.items.some(
+        ({ text, warning }) =>
+          warning && /Routing workload unavailable: .*timed out/.test(text),
+      ),
+    );
+  } finally {
+    demand.reject(new Error('workload failed after timeout'));
+    await demand.promise.catch(() => {});
+  }
 
   assert.equal(
     f.session.coordinator.snapshot.items.filter(
@@ -607,12 +610,17 @@ test('a workload read that expires reports the routing timeout once, before or a
   );
 
   const routing = f.route();
-  await stall.requested(routing);
-  stall.expire();
-  await routing;
-  assert.deepEqual(workloadWarnings(f), [timedOut, timedOut]);
-  demand.reject(new DeadlineExpired());
-  await demand.promise.catch(() => {});
+
+  try {
+    await stall.requested(routing);
+    stall.expire();
+    await routing;
+    assert.deepEqual(workloadWarnings(f), [timedOut, timedOut]);
+  } finally {
+    demand.reject(new DeadlineExpired());
+    await demand.promise.catch(() => {});
+  }
+
   assert.deepEqual(workloadWarnings(f), [timedOut, timedOut]);
 });
 
@@ -630,14 +638,18 @@ test('a workload failure after timeout stays out of another conversation', async
   );
 
   const routing = f.route();
-  await stall.requested(routing);
-  stall.expire();
-  await routing;
-  const before = f.session.coordinator.snapshot.conversation!.id;
-  await f.session.coordinator.newConversation();
-  assert.notEqual(f.session.coordinator.snapshot.conversation!.id, before);
-  demand.reject(new Error('failure from previous conversation'));
-  await demand.promise.catch(() => {});
+
+  try {
+    await stall.requested(routing);
+    stall.expire();
+    await routing;
+    const before = f.session.coordinator.snapshot.conversation!.id;
+    await f.session.coordinator.newConversation();
+    assert.notEqual(f.session.coordinator.snapshot.conversation!.id, before);
+  } finally {
+    demand.reject(new Error('failure from previous conversation'));
+    await demand.promise.catch(() => {});
+  }
 
   assert.ok(
     !f.session.coordinator.snapshot.items.some(({ text }) =>
