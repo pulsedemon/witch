@@ -585,7 +585,7 @@ test('quotes or a backslash keep a space inside a target name', async (t) => {
   assert.match(h.rounds[0]!.brief, /^- a b\.md\n- c d\.md\n- e f\.md$/m);
 });
 
-test('a name quoted as file completion inserts it is reviewed', async (t) => {
+test('a name quoted as file completion inserts it and is reviewed', async (t) => {
   const h = await harness(t);
 
   for (const name of [

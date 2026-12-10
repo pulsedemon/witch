@@ -683,6 +683,16 @@ test("a link's text may hold balanced brackets", async () => {
   ]);
 });
 
+test('a defined reference label is not prose, and an undefined one is', async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md': 'see [the guide][PR] and [x][CI]\n\n[pr]: rules.md\n',
+      'rules.md': '# Rules\n',
+    }),
+    ['1: uppercase CI in prose'],
+  );
+});
+
 test('reference links are checked where they are used, through the first definition of their label', async () => {
   assert.deepEqual(
     await check({

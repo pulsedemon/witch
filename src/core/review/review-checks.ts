@@ -127,7 +127,7 @@ export async function checkTargets(
     const parsed = markdownLines(lines);
 
     for (const [index, line] of lines.entries()) {
-      const { parts, links } = parsed[index]!;
+      const { parts, links, prose } = parsed[index]!;
 
       const fail: Fail = (number, message) =>
         failures.push({ file, line: number, message });
@@ -227,7 +227,7 @@ export async function checkTargets(
         cite(shown, content, start, end, citedName(parts, position));
       }
 
-      if (!/^\s*>/.test(line)) checkWriting(writable(parts), fail, number);
+      if (!/^\s*>/.test(line)) checkWriting(prose, fail, number);
     }
   }
 
@@ -319,6 +319,8 @@ function proseLines(lines: readonly string[]): (string | undefined)[] {
 interface MarkdownLine {
   parts: Segment[];
   links: Link[];
+  /** the text writing rules read. */
+  prose: string;
 }
 
 /** lines that form a block of their own: ATX headings, thematic breaks and setext underlines. */
@@ -361,7 +363,11 @@ function markdownLines(lines: readonly string[]): MarkdownLine[] {
     else blocks.at(-1)!.push(index);
   }
 
-  const parsed = lines.map((): MarkdownLine => ({ parts: [], links: [] }));
+  const parsed = lines.map((): MarkdownLine => ({
+    parts: [],
+    links: [],
+    prose: '',
+  }));
 
   for (const block of blocks) {
     const joined = segments(block.map((index) => prose[index]!).join('\n'));
@@ -384,6 +390,7 @@ function markdownLines(lines: readonly string[]): MarkdownLine[] {
       parsed[index] = {
         parts: split[position]!,
         links: links(split[position]!, definitions),
+        prose: writable(split[position]!, definitions),
       };
   }
 
@@ -535,6 +542,8 @@ const referenceLink = new RegExp(
   String.raw`\[(${labelText})\](?:\[(${labelText})\])?`,
   'g',
 );
+
+const referenceLabel = new RegExp(String.raw`\]\[(${labelText})\]`, 'g');
 
 const linkDefinition = new RegExp(
   String.raw`^ {0,3}\[(${labelText})\]:\s*(?=\S)${destination}${linkTitle}\s*$`,
@@ -1096,13 +1105,19 @@ function slug(heading: string): string {
     .replace(/\s/g, '-');
 }
 
-/** the prose a writing rule reads: no code spans, HTML tags, link targets, bare URLs or autolinks. */
-function writable(parts: readonly Segment[]): string {
+/** the prose a writing rule reads: no code spans, HTML tags, link targets, reference labels, bare URLs or autolinks. */
+function writable(
+  parts: readonly Segment[],
+  definitions: ReadonlyMap<string, string>,
+): string {
   return parts
     .map((part) => (part.code || part.html ? ' ' : part.text))
     .join('')
     .replace(/<[a-z][\w+.-]*:[^>\s]*>/gi, ' ')
     .replace(linkMetadata, ']')
+    .replace(referenceLabel, (whole, label: string) =>
+      definitions.has(normalizeLabel(label)) ? ']' : whole,
+    )
     .replace(/\b[a-z][\w+.-]*:\/\/\S+/gi, ' ');
 }
 
