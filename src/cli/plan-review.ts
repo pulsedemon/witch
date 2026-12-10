@@ -24,6 +24,7 @@ import {
   findingBar,
   findingLines,
   findingsFormat,
+  lineCount,
   parseFindings,
   resendRequest,
 } from '../core/review/review.js';
@@ -245,7 +246,7 @@ export function createPlanReview(
       throw new Error('The plan draft and brief must use UTF-8.');
 
     const text = draft.toString('utf8');
-    lines = text ? text.split('\n').length - Number(text.endsWith('\n')) : 0;
+    lines = lineCount(text);
 
     const prompt = [
       `Review the complete frozen plan below. Refer to it as ${JSON.stringify(file)} and cite its draft line numbers.`,
@@ -294,7 +295,8 @@ export function createPlanReview(
   function parse(answer: string) {
     return parseFindings(answer, dirname(resolve(input.plan)), [file], {
       requireEnd: true,
-      anchorLines: lines,
+      lines: new Map([[file, lines]]),
+      anchorOthers: true,
     });
   }
 }

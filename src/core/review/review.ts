@@ -133,15 +133,20 @@ function lastJsonBlock(
   }
 }
 
-/** `anchorLines`, the line count of a single target, moves a finding outside it or past that line onto it at line 0, its citation prefixed to the summary. */
+/** `lines`, each target's line count, moves a finding past its target's end to line 0 of that target, its citation prefixed to the summary. `anchorOthers` moves a finding on any other file onto the first target that way instead of failing the report. */
 export function parseFindings(
   report: string,
   cwd: string,
   files: readonly string[],
   {
     requireEnd = false,
-    anchorLines,
-  }: { requireEnd?: boolean; anchorLines?: number } = {},
+    lines,
+    anchorOthers = false,
+  }: {
+    requireEnd?: boolean;
+    lines?: ReadonlyMap<string, number>;
+    anchorOthers?: boolean;
+  } = {},
 ): Finding[] | { invalid: string } {
   const block = lastJsonBlock(report, requireEnd);
 
@@ -161,12 +166,14 @@ export function parseFindings(
       isAbsolute(finding.file) ? relative(cwd, finding.file) : finding.file,
     );
 
-    if (files.includes(file) && finding.line <= (anchorLines ?? Infinity))
+    const target = files.includes(file);
+
+    if (target && finding.line <= (lines?.get(file) ?? Infinity))
       findings.push({ ...finding, file });
-    else if (anchorLines !== undefined)
+    else if (target || anchorOthers)
       findings.push({
         ...finding,
-        file: files[0]!,
+        file: target ? file : files[0]!,
         line: 0,
         summary: `${located(finding)}: ${finding.summary}`,
       });
@@ -212,6 +219,11 @@ export function parseDeclines(
   }));
 }
 
+/** a text's lines, not counting the empty one after a final newline. */
+export function lineCount(text: string): number {
+  return text ? text.split('\n').length - Number(text.endsWith('\n')) : 0;
+}
+
 /** the targets' contents by cwd-relative path. */
 export type Texts = Readonly<Record<string, string>>;
 
@@ -227,7 +239,7 @@ export function changes(
 
   for (const file of new Set([...Object.keys(before), ...Object.keys(after)])) {
     const text = after[file] ?? '';
-    total += text ? text.split('\n').length - Number(text.endsWith('\n')) : 0;
+    total += lineCount(text);
     const patch = structuredPatch(file, file, before[file] ?? '', text);
 
     if (!patch.hunks.length) continue;

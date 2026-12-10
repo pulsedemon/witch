@@ -23,6 +23,7 @@ import {
   changes,
   correctionPrompt,
   decide,
+  lineCount,
   parseDeclines,
   parseFindings,
   reviewerCommand,
@@ -304,11 +305,13 @@ async function reviewTargets(
   return files;
 }
 
+/** a retained report passes no `lines`: its findings reach the agent as raw text, never a correction turn. */
 function reviewerFindings(
   result: ReviewerResult,
   route: Routed,
   cwd: string,
   files: readonly string[],
+  lines?: ReadonlyMap<string, number>,
 ): Review | { failure: string } {
   let reason: string;
 
@@ -325,7 +328,7 @@ function reviewerFindings(
   else if (result.model !== route.model)
     reason = `ran on ${result.model ?? 'an unreported model'}, not ${route.model}`;
   else {
-    const findings = parseFindings(result.report, cwd, files);
+    const findings = parseFindings(result.report, cwd, files, { lines });
 
     if (!('invalid' in findings)) return { runtime: route.runtime, findings };
 
@@ -893,10 +896,18 @@ async function runReview(
 
     const reviews: Review[] = [];
     const failed: string[] = [];
+    const lines = new Map(files.map((file) => [file, lineCount(texts[file]!)]));
 
     for (const [index, result] of results.entries()) {
       const reviewer = reviewers[index]!;
-      const review = reviewerFindings(result, reviewer.route, cwd, files);
+
+      const review = reviewerFindings(
+        result,
+        reviewer.route,
+        cwd,
+        files,
+        lines,
+      );
 
       if ('failure' in review)
         failed.push(reviewerProblem(reviewer, review.failure));

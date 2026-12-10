@@ -11,6 +11,7 @@ import {
   ReviewInputError,
 } from './review-files.js';
 import type { TargetSnapshot } from './review-files.js';
+import { lineCount } from './review.js';
 
 export interface CheckFailure {
   file: string;
@@ -561,9 +562,7 @@ function checkRange(
   fail: Fail,
   line: number,
 ): boolean {
-  const count = text
-    ? text.split('\n').length - Number(text.endsWith('\n'))
-    : 0;
+  const count = lineCount(text);
 
   if (start < 1 || end < start) {
     fail(line, `${shown}:${span(start, end)} is not a line range`);

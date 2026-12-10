@@ -74,3 +74,25 @@ test('a blocker the correction declines leads to a closing pass that is told not
     /^Review finished: settled: round 2 found no blockers in a full pass · 1 blockers declined · /,
   );
 });
+
+test('a blocker cited past the end of its target reaches the correction at line 0 with its citation, and a line 0 blocker unchanged', async (t) => {
+  const h = await harness(t);
+
+  h.state.outcome = (round, { runtime }) =>
+    round === 1 && runtime === 'claude'
+      ? {
+          findings: [
+            { line: 31, blocking: true },
+            { line: 0, blocking: true },
+          ],
+        }
+      : {};
+
+  h.corrections.push(() => h.setLines({ 1: 'fixed one' }));
+  await h.coordinator.review('plan.md');
+
+  assert.match(
+    h.correctionReports()[0]!,
+    /Blocking:\n1\. plan\.md: plan\.md:31: issue on line 31\n(?:.*\n)*2\. plan\.md: issue on line 0$/m,
+  );
+});

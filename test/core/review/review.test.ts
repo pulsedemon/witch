@@ -40,13 +40,13 @@ const review = (runtime: string, ...findings: Finding[]): Review => ({
 const both: Round = { number: 1, scope: 'full', runtimes: ['claude', 'codex'] };
 const json = (value: unknown) => `\`\`\`json\n${JSON.stringify(value)}\n\`\`\``;
 
-test('anchorLines keeps a target finding within its lines and moves any other onto the target', () => {
+test('anchorOthers with lines keeps a target finding within its lines and moves any other onto the target', () => {
   const anchored = (file: string, line = 3) =>
     parseFindings(
       json({ findings: [{ ...finding(line, true), file }] }),
       '/w/repo',
       ['plan.md'],
-      { anchorLines: 3 },
+      { lines: new Map([['plan.md', 3]]), anchorOthers: true },
     );
 
   assert.deepEqual(anchored('/w/repo/plan.md'), [finding(3, true)]);
@@ -71,6 +71,35 @@ test('anchorLines keeps a target finding within its lines and moves any other on
       correction: 'correction 3',
     },
   ]);
+});
+
+test('lines anchors a finding past the end of its own target, and a file outside the targets still fails without anchorOthers', () => {
+  const parsed = (...findings: Finding[]) =>
+    parseFindings(json({ findings }), '/w/repo', ['a.md', 'b.md'], {
+      lines: new Map([
+        ['a.md', 9],
+        ['b.md', 3],
+      ]),
+    });
+
+  assert.deepEqual(parsed(finding(5, true, 'a.md'), finding(0, true, 'b.md')), [
+    finding(5, true, 'a.md'),
+    finding(0, true, 'b.md'),
+  ]);
+
+  assert.deepEqual(parsed(finding(5, true, 'b.md')), [
+    {
+      file: 'b.md',
+      line: 0,
+      blocking: true,
+      summary: 'b.md:5: summary 5',
+      correction: 'correction 5',
+    },
+  ]);
+
+  assert.deepEqual(parsed(finding(5, true, 'c.md')), {
+    invalid: 'c.md is not a review target',
+  });
 });
 
 test('parseFindings reads only the last json block and normalizes paths, and says why it read none', () => {
