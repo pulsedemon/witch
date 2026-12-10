@@ -208,7 +208,7 @@ function fixture(
       opening: no,
       closed: no,
       replied: no,
-      userRow: noop,
+      userRow: () => noop,
       notice: noop,
       reviews: {
         request: noop,
