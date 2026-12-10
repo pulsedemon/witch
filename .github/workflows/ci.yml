@@ -43,6 +43,8 @@ jobs:
           mkdir "$RUNNER_TEMP/cores"
           sudo sysctl --write "kernel.core_pattern=$RUNNER_TEMP/cores/%p.%E"
       - run: pnpm install --frozen-lockfile
+      # the README's OpenRouter connect step; it fails when pnpm skips @opencode/cli's postinstall
+      - run: pnpm exec opencode auth --help
       # vitest starts the files that took longest last time first, so the slowest ones don't run alone at the end
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
