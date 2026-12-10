@@ -765,8 +765,8 @@ async function runReview(
     };
   };
 
-  const stopped = (reason: string): ReviewOutcome => {
-    if (!signal.aborted) host.notice(`Review stopped: ${reason}`);
+  const stopped = (reason: string, notice = reason): ReviewOutcome => {
+    if (!signal.aborted) host.notice(`Review stopped: ${notice}`);
 
     return outcome(reason, false);
   };
@@ -919,7 +919,7 @@ async function runReview(
     if (!results || signal.aborted) return stopped(incomplete);
 
     const reviews: Review[] = [];
-    const failed: string[] = [];
+    const failed: { reviewer: Reviewer; failure: string }[] = [];
     const lines = new Map(files.map((file) => [file, lineCount(texts[file]!)]));
 
     for (const [index, result] of results.entries()) {
@@ -934,11 +934,26 @@ async function runReview(
       );
 
       if ('failure' in review)
-        failed.push(reviewerProblem(reviewer, review.failure));
+        failed.push({ reviewer, failure: review.failure });
       else reviews.push(review);
     }
 
-    if (failed.length) return stopped(failed.join('; '));
+    if (failed.length) {
+      const diagnostics = failed
+        .map(({ reviewer, failure }) => reviewerProblem(reviewer, failure))
+        .join('; ');
+
+      // only requested outcomes travel as reports. manual outcomes join the next turn's instruction context
+      const reason = host.requested
+        ? diagnostics
+        : failed
+            .map(({ reviewer }) =>
+              reviewerProblem(reviewer, 'did not complete successfully'),
+            )
+            .join('; ');
+
+      return stopped(reason, diagnostics);
+    }
 
     const afterReviewers = await read();
 
