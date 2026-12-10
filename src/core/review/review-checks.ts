@@ -335,11 +335,17 @@ const listItem = /^ {0,3}(?:[-*+]|\d+[.)])(?:\s|$)/;
 /** each prose line's segments and links. a code span runs across the lines of its block, and a reference link resolves through its definition, which renders nothing. */
 function markdownLines(lines: readonly string[]): MarkdownLine[] {
   const definitions = new Map<string, string>();
+  // a definition can't interrupt a paragraph, so a code span running across lines holds none either
+  let opens = true;
 
   const prose = proseLines(lines).map((line) => {
-    const definition = line && linkDefinition.exec(line);
+    const definition = opens && line && linkDefinition.exec(line);
 
-    if (!definition) return line;
+    if (!definition) {
+      opens = line === undefined || singleLineBlock.test(unquoted(line));
+
+      return line;
+    }
 
     const label = normalizeLabel(definition[1]!);
 
@@ -550,6 +556,8 @@ const referenceLink = new RegExp(
   'g',
 );
 
+// matchAll starts a copy at its regex's lastIndex, so a label scanned inside the reference loop needs its own
+const labelReference = new RegExp(referenceLink);
 const referenceLabel = new RegExp(String.raw`\]\[(${labelText})\]`, 'g');
 
 const linkDefinition = new RegExp(
@@ -600,7 +608,7 @@ function links(
   // a link's text holds no link, so an inner one is the link and the outer brackets are text
   const holdsLink = (label: string) =>
     nestedLink.test(label) ||
-    [...label.matchAll(referenceLink)].some((match) => reference(match));
+    [...label.matchAll(labelReference)].some((match) => reference(match));
 
   linkMatch.lastIndex = 0;
 

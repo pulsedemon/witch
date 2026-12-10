@@ -709,13 +709,14 @@ test('reference links are checked where they are used, through the first definit
   assert.deepEqual(
     await check({
       'plan.md':
-        'see [guide][Ref] and [ref][]\nand [REF] but not [other]\nsee [guide][PR] and [x][CI]\n\n[ref]: gone.md "t"\n[ref]: rules.md\n[pr]: plan.md\n[unused]: docs/PR.md\n',
+        'see [guide][Ref] and [ref][]\nand [REF] but not [other]\nsee [guide][PR] and [x][CI]\nsee [outer [inner][i]][o]\nand [z]\ntext\n[z]: gone.md\n\n[ref]: gone.md "t"\n[ref]: rules.md\n[pr]: plan.md\n[unused]: docs/PR.md\n[i]: gone.md\n[o]: plan.md\n',
     }),
     [
       '1: link target gone.md does not exist',
       '1: link target gone.md does not exist',
       '2: link target gone.md does not exist',
       '3: uppercase CI in prose',
+      '4: link target gone.md does not exist',
     ],
   );
 });
@@ -723,9 +724,10 @@ test('reference links are checked where they are used, through the first definit
 test('a code span runs across the lines of its paragraph but not into the next block', async () => {
   assert.deepEqual(
     await check({
-      'plan.md': 'run `a\nPR\nplan.md:9\nb` now\n# head `x\nPR `y\n',
+      'plan.md':
+        'run `a\nPR\n[y]: gone.md\nplan.md:9\nb` now\n# head `x\nPR `y\n',
     }),
-    ['6: uppercase PR in prose'],
+    ['7: uppercase PR in prose'],
   );
 });
 
