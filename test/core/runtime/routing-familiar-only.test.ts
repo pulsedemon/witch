@@ -100,6 +100,81 @@ test('opencode is left out until OpenRouter is connected, and a route to it says
   );
 });
 
+const checking =
+  'the OpenRouter connection check has not finished; route again shortly';
+
+test('opencode left out while the connection check is unfinished says so, apart from not being connected', () => {
+  const view = routingView(
+    { agents: [], models: [], latest: {} },
+    undefined,
+    () => true,
+  );
+
+  assert.deepEqual(view.installed, []);
+  assert.deepEqual(view.catalog.familiarOnly, []);
+  assert.deepEqual(view.catalog.unavailable, { opencode: checking });
+});
+
+/** the same runtimes and demand as the opencode tests, with opencode left out while its connection is still being checked. */
+const unfinished = routingView(
+  {
+    agents: ['claude', 'codex'].map((id) => ({
+      id,
+      label: id,
+      installed: true,
+    })),
+    models: [
+      { agent: 'claude', id: 'opus', label: 'opus', efforts: [] },
+      { agent: 'codex', id: 'gpt-6.1-sol', label: 'gpt-6.1-sol', efforts: [] },
+    ],
+    latest: { claude: { opus: 'claude-opus-5-5', haiku: 'claude-haiku-5-5' } },
+  },
+  undefined,
+  () => true,
+);
+
+function askUnfinished(
+  fields: { work: Work; tier?: Tier } & Partial<Parameters<typeof route>[0]>,
+) {
+  return route({
+    caller: 'claude',
+    policy: { ...defaultPolicy, efforts: {} },
+    installed: unfinished.installed,
+    catalog: unfinished.catalog,
+    accounts: {},
+    now,
+    ...fields,
+  });
+}
+
+test('a capacity shift that would have reached opencode says it was left out, and so does the cheap tier under auto', () => {
+  const shift = askUnfinished({
+    work: 'investigation',
+    accounts: { claude: weekly(93), codex: weekly(100) },
+    demand: { coordinators: { claude: 1 }, familiars: {}, unknown: [] },
+  });
+
+  assert.ok('routes' in shift, JSON.stringify(shift));
+
+  assert.ok(
+    shift.routes[0]!.reason.includes(checking),
+    shift.routes[0]!.reason,
+  );
+
+  const cheap = askUnfinished({ work: 'investigation', tier: 'cheap' });
+  assert.ok('routes' in cheap, JSON.stringify(cheap));
+  assert.equal(cheap.routes[0]!.runtime, 'claude');
+
+  assert.ok(
+    cheap.routes[0]!.reason.includes(checking),
+    cheap.routes[0]!.reason,
+  );
+
+  const unaffected = askUnfinished({ work: 'investigation' });
+  assert.ok('routes' in unaffected, JSON.stringify(unaffected));
+  assert.ok(!unaffected.routes[0]!.reason.includes(checking));
+});
+
 test('opencode runs a named allowlisted model or family and refuses every other model', () => {
   for (const [model, expected] of [
     ['deepseek/deepseek-v4.1-flash', 'deepseek/deepseek-v4.1-flash'],
