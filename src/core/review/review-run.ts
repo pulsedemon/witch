@@ -28,7 +28,14 @@ import {
   reviewerCommand,
   scopeFor,
 } from './review.js';
-import type { Declined, Finding, Review, SitOut, Texts } from './review.js';
+import type {
+  Correction,
+  Declined,
+  Finding,
+  Review,
+  SitOut,
+  Texts,
+} from './review.js';
 import { checkTargets, reviewRoot } from './review-checks.js';
 import type { CheckFailure } from './review-checks.js';
 import type { Reviewer, ReviewerResult, Reviewers } from './reviewers.js';
@@ -77,7 +84,10 @@ interface ReviewHost {
   ): Promise<void>;
 
   /** runs a silent correction turn and returns its reply; undefined when it or its memory publication didn't settle. `delivered` runs once the agent has the prompt. */
-  turn(prompt: string, delivered?: () => void): Promise<string | undefined>;
+  turn(
+    correction: Correction,
+    delivered?: () => void,
+  ): Promise<string | undefined>;
 
   /** runs the rounds as one operation in the running phase. */
   operate(rounds: () => Promise<void>): Promise<void>;

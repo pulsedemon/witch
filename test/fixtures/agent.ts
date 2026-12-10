@@ -16,6 +16,7 @@ import type {
   SessionOptions,
   Skill,
   SkillCall,
+  TurnPurpose,
   TurnResult,
   Usage,
   UserResponse,
@@ -104,6 +105,7 @@ export class FixtureAgent implements AgentAdapter {
     familiarReports?: readonly string[];
     skill?: SkillCall;
     author?: 'witch';
+    purpose?: TurnPurpose;
     answer?: AnswerInput;
     images?: readonly string[];
     typed?: true;
@@ -492,7 +494,7 @@ export class FixtureAgent implements AgentAdapter {
           ...(context === undefined ? {} : { context }),
           ...(familiarReports?.length && { familiarReports }),
           ...(skill ? { skill } : {}),
-          ...(purpose === 'user' ? {} : { author: 'witch' as const }),
+          ...(purpose === 'user' ? {} : { author: 'witch' as const, purpose }),
           ...(answer ? { answer } : {}),
           ...(images.length ? { images } : {}),
           ...(typed ? { typed } : {}),
@@ -501,7 +503,9 @@ export class FixtureAgent implements AgentAdapter {
         if (this.onSend) await this.onSend(prompt);
 
         // MEMORY.md merges both sides, so a note that can conflict goes elsewhere
-        const note = /remember:(\S+)/.exec(prompt)?.[1];
+        // markers can arrive in a report as well as the prompt
+        const sent = [prompt, ...(familiarReports ?? [])].join('\n');
+        const note = /remember:(\S+)/.exec(sent)?.[1];
 
         if (note)
           await writeFile(
@@ -509,13 +513,13 @@ export class FixtureAgent implements AgentAdapter {
             note,
           );
 
-        if (prompt.includes('remember-port'))
+        if (sent.includes('remember-port'))
           await writeFile(
             join(options.memoryDirectories[1]!, 'MEMORY.md'),
             'Use port 4567.',
           );
 
-        if (prompt.includes('symlink-note'))
+        if (sent.includes('symlink-note'))
           await symlink(
             tmpdir(),
             join(options.memoryDirectories[1]!, 'linked.md'),

@@ -16,6 +16,7 @@ import {
 import type { CoordinationSnapshot } from './coordination/coordination-state.js';
 import type { FeedbackController } from './review/feedback-controller.js';
 import type { RetainedReview } from './review/review-run.js';
+import type { Correction } from './review/review.js';
 import {
   reviewInstruction,
   type ReviewBatch,
@@ -65,7 +66,8 @@ type TurnKind =
   | 'review'
   | 'repair'
   | 'merge'
-  | 'continuation';
+  | 'continuation'
+  | 'correction';
 
 const purposes = {
   turn: 'user',
@@ -75,6 +77,7 @@ const purposes = {
   repair: 'pr-repair',
   merge: 'pr-merge',
   continuation: 'review-continuation',
+  correction: 'review-correction',
 } as const satisfies Record<TurnKind, TurnPurpose>;
 
 interface TurnOptions {
@@ -92,7 +95,7 @@ interface TurnOptions {
   /** a repair or /review continuation refused before native input, with the ownership check's error when it threw. */
   refused?: (error: string) => void;
   merge?: MergeFollowup;
-  /** untrusted text sent through the familiar-report channel, as a /review continuation's outcome, marked once sent. */
+  /** untrusted text sent through the familiar-report channel, as a /review continuation's outcome or a correction's findings, marked once sent. */
   report?: { text: string; sent?: true };
   /** saved images the turn sends as they are, as a handoff's continuation resends its unfinished turn's. */
   images?: readonly string[];
@@ -399,15 +402,16 @@ export class TurnRunner {
 
   /** the turn's final answer once it and its memory publication settle. */
   async reviewCorrection(
-    prompt: string,
+    { instruction, report }: Correction,
     halted: () => boolean,
     delivered?: () => void,
   ): Promise<string | undefined> {
     const conversation = this.host.conversation();
 
-    const done = await this.run(prompt, 'turn', {
+    const done = await this.run(instruction, 'correction', {
       silent: 'correction',
       delivered,
+      report: report === undefined ? undefined : { text: report },
     });
 
     if (
@@ -784,7 +788,7 @@ export class TurnRunner {
           merges: this.coordination?.events.mergeEvents(conversation.id),
           requests: batch,
           answers:
-            kind === 'turn'
+            kind === 'turn' || kind === 'correction'
               ? this.coordination?.events.answered(conversation.id)
               : undefined,
           // a conflict repair's instruction carries it, and this context denies authorization to act on it
@@ -949,7 +953,9 @@ export class TurnRunner {
 
             watch = watchClaimPolicy(
               this.coordination,
-              kind === 'turn' || steerable ? coordination?.snapshot : undefined,
+              kind === 'turn' || kind === 'correction' || steerable
+                ? coordination?.snapshot
+                : undefined,
               (text) =>
                 !this.host.cancelled() && this.link.session === session
                   ? session.steer(text, { contextOnly: true })
@@ -975,7 +981,9 @@ export class TurnRunner {
 
       reports?.settle(result);
 
-      if (report?.sent) this.settleReport(conversation.id, report.text, result);
+      // a correction's findings belong to its /review, which counts them on `delivered` and never retains them
+      if (report?.sent && kind !== 'correction')
+        this.settleReport(conversation.id, report.text, result);
 
       // first, so the prompts the turn left unread go ahead of those a refused steer gives back
       await steering;

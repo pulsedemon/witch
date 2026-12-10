@@ -636,7 +636,10 @@ test.for(['send', 'clear', 'reopen'] as const)(
       );
 
       assert.ok(
-        h.codex.inputs.every(({ familiarReports }) => !familiarReports),
+        h.codex.inputs.every(
+          ({ familiarReports }) =>
+            !familiarReports?.some((text) => text.includes(originalReport)),
+        ),
       );
 
       if (action === 'clear') await h.coordinator.clear();
@@ -664,7 +667,10 @@ test.for(['send', 'clear', 'reopen'] as const)(
           assert.deepEqual(h.coordinator.snapshot.queue, ['Next user prompt.']);
 
           assert.ok(
-            h.codex.inputs.every(({ familiarReports }) => !familiarReports),
+            h.codex.inputs.every(
+              ({ familiarReports }) =>
+                !familiarReports?.some((text) => text.includes(originalReport)),
+            ),
           );
         } finally {
           release();

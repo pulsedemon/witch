@@ -627,48 +627,63 @@ test('brief carries the diff for a diff round and asks for the full text in a fu
   assert.doesNotMatch(full, /verified these blockers false/);
 });
 
-test('the correction prompt lists blockers and non-blocking findings with what to do for each', () => {
-  const prompt = correctionPrompt({
+test('the correction instruction carries the rules and the report carries the findings', () => {
+  const { instruction, report } = correctionPrompt({
     findings: [finding(3, true), finding(8, false), finding(0, false)],
   });
 
   assert.match(
-    prompt,
-    /verify it is false or fails this bar: A finding must show that the reviewed text would mislead or slow a reader[^\n]* is not a finding\.\n1\. plan\.md:3: summary 3\n {2}Correction: correction 3/,
+    instruction,
+    /Blocking, numbered from 1 in the report\. Verify each one against the code it cites and apply it\. Decline one only when you verify it is false or fails this bar: A finding must show that the reviewed text would mislead or slow a reader[^\n]* is not a finding\./,
   );
 
   assert.match(
-    prompt,
+    instruction,
     /\{"declined":\[\{"blocker":1,"reason":"[^"]+"\}\]\}\n```$/,
   );
 
-  assert.match(prompt, /the evidence that it is false or fails the bar/);
+  assert.match(instruction, /the evidence that it is false or fails the bar/);
 
   assert.match(
-    prompt,
+    instruction,
     /^Non-blocking\. Decline in one line each one that fails the bar above\. Fix each other one whose change is small\./m,
   );
 
+  assert.match(instruction, /search open and closed issues/);
+  assert.doesNotMatch(instruction, /summary \d|correction \d|plan\.md/);
+
+  assert.equal(
+    report,
+    [
+      'Blocking:',
+      '1. plan.md:3: summary 3',
+      '  Correction: correction 3',
+      '',
+      'Non-blocking:',
+      '- plan.md:8: summary 8',
+      '  Correction: correction 8',
+      '- plan.md: summary 0',
+      '  Correction: correction 0',
+    ].join('\n'),
+  );
+
   const nonBlockingOnly = correctionPrompt({ findings: [finding(8, false)] });
-  assert.doesNotMatch(nonBlockingOnly, /declined/);
+  assert.doesNotMatch(nonBlockingOnly.instruction, /declined/);
 
   assert.match(
-    nonBlockingOnly,
+    nonBlockingOnly.instruction,
     /^Non-blocking\. Decline in one line each one that fails this bar: A finding must show that the reviewed text would mislead or slow a reader[^\n]* is not a finding\. Fix each other one whose change is small\./m,
   );
 
-  assert.match(
-    prompt,
-    /search open and closed issues[^\n]*\n- plan\.md:8: summary 8/,
+  assert.equal(
+    nonBlockingOnly.report,
+    'Non-blocking:\n- plan.md:8: summary 8\n  Correction: correction 8',
   );
 
-  assert.match(prompt, /^- plan\.md: summary 0$/m);
-  assert.doesNotMatch(prompt, /--familiar-/);
+  const mechanical = correctionPrompt({
+    failures: [{ file: 'plan.md', line: 2, message: 'em dash in prose' }],
+  });
 
-  assert.match(
-    correctionPrompt({
-      failures: [{ file: 'plan.md', line: 2, message: 'em dash in prose' }],
-    }),
-    /^- plan\.md:2: em dash in prose$/m,
-  );
+  assert.match(mechanical.instruction, /^- plan\.md:2: em dash in prose$/m);
+  assert.equal(mechanical.report, undefined);
 });
