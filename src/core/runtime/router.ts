@@ -6,7 +6,7 @@ import type { ControlOutcome } from '../../persistence/control.js';
 import type { RouteAction } from '../coordination/coordination-state.js';
 import type { Coordinator } from '../coordinator.js';
 import { agentLabel } from '../snapshot.js';
-import { routingView } from './familiar-only.js';
+import { familiarOnlyIds, routingView } from './familiar-only.js';
 import { modelName } from './models.js';
 import { route } from './routing.js';
 import type { Demand } from './demand.js';
@@ -79,6 +79,16 @@ export function router(
     await Promise.race([
       Promise.all([
         ...installed.map((id) => coordinator.accountUsage.refresh(id, cwd)),
+        ...familiarOnlyIds.map((id) => {
+          const mark = snapshot.accounts[id]?.exhausted;
+
+          // the mark's own read spent the attempt, so a top-up since then would otherwise wait out the throttle
+          return coordinator.accountUsage.refresh(
+            id,
+            cwd,
+            mark && { force: true, after: mark.at },
+          );
+        }),
         checkConnection(AbortSignal.timeout(refreshWait)).then((value) => {
           connected = value;
         }),

@@ -1,0 +1,83 @@
+import { z } from 'zod';
+import type { AccountReading } from '../types.js';
+import { opencodeAuth } from './connection.js';
+import { opencodeProvider } from './models.js';
+
+/** `opencode auth export`'s output, which holds every stored secret. */
+type ExportCredentials = (signal: AbortSignal) => Promise<string>;
+
+const credentialsSchema = z.array(
+  z.object({
+    integrationID: z.string(),
+    active: z.boolean(),
+    value: z.object({ key: z.string() }).partial(),
+  }),
+);
+
+// OpenRouter documents /credits as needing a management key, but it answers the ordinary key opencode stores
+const creditsSchema = z.object({
+  data: z.object({ total_credits: z.number(), total_usage: z.number() }),
+});
+
+const keySchema = z.object({
+  data: z.object({
+    limit_remaining: z.number().nullable(),
+    effective_budget: z.object({ remaining_usd: z.number() }).nullable(),
+  }),
+});
+
+const exportCredentials: ExportCredentials = (signal) =>
+  opencodeAuth(['export'], signal);
+
+/**
+ * the OpenRouter account balance opencode's familiars bill, and whether the stored key may still spend it. the key
+ * stays in this call; any failure rejects, so no reading replaces the last one.
+ */
+export async function readOpencodeAccount(
+  signal: AbortSignal,
+  credentials: ExportCredentials = exportCredentials,
+  request: typeof fetch = fetch,
+): Promise<AccountReading> {
+  const key = credentialsSchema
+    .parse(JSON.parse(await credentials(signal)))
+    .find(
+      ({ integrationID, active }) =>
+        integrationID === opencodeProvider && active,
+    )?.value.key;
+
+  if (!key) throw new Error('OpenRouter has no active stored key');
+
+  const get = async (path: string): Promise<unknown> => {
+    const response = await request(`https://openrouter.ai/api/v1/${path}`, {
+      headers: { Authorization: `Bearer ${key}` },
+      signal,
+    });
+
+    if (!response.ok)
+      throw new Error(`OpenRouter ${path} answered ${response.status}`);
+
+    return response.json();
+  };
+
+  const [credits, limits] = await Promise.all([get('credits'), get('key')]);
+  const { total_credits, total_usage } = creditsSchema.parse(credits).data;
+  const { limit_remaining, effective_budget } = keySchema.parse(limits).data;
+  const left = total_credits - total_usage;
+  const observedAt = Date.now();
+
+  const spent = [limit_remaining, effective_budget?.remaining_usd].some(
+    (remaining) => typeof remaining === 'number' && remaining <= 0,
+  );
+
+  return {
+    limits: [],
+    funding: {
+      kind: 'credits',
+      balance: left.toFixed(2),
+      unlimited: false,
+      available: left > 0,
+      observedAt,
+    },
+    creditAccess: { state: spent ? 'unavailable' : 'available', observedAt },
+  };
+}

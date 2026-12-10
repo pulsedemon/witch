@@ -30,6 +30,8 @@ const familiarOnlyRuntimes: readonly FamiliarOnlyRuntime[] = [
   },
 ];
 
+export const familiarOnlyIds = familiarOnlyRuntimes.map(({ id }) => id);
+
 /** every familiar-only model, connected or not, since a running familiar names its model whatever the provider's state is now. */
 export const familiarOnlyModels: readonly ModelChoice[] =
   familiarOnlyRuntimes.flatMap(({ id, models }) =>

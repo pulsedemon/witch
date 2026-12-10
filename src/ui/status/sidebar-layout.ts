@@ -1,3 +1,4 @@
+import { familiarOnlyIds } from '../../core/runtime/familiar-only.js';
 import type { Snapshot } from '../../core/snapshot.js';
 import { accountRows } from './status-rows.js';
 import type { Account, Status } from './status-rows.js';
@@ -11,17 +12,19 @@ export const sidebarWidth = columns + 3;
 
 /** render once so sidebar placement and its height budget use identical rows. */
 function usageLines(accounts: readonly Account[], now: number): string[] {
+  const label = Math.max(8, ...accounts.map(({ id }) => id.length + 1));
+
   return accounts.flatMap(({ id, reading }) =>
     accountRows(reading, now, true).flatMap((line, index) =>
-      wrapLines(line, columns - 8, true).map(
+      wrapLines(line, columns - label, true).map(
         (part, continuation) =>
-          `${(index || continuation ? '' : id.toUpperCase()).padEnd(8)}${part}`,
+          `${(index || continuation ? '' : id.toUpperCase()).padEnd(label)}${part}`,
       ),
     ),
   );
 }
 
-/** every installed runtime's usage once any has reported, under the pentacle when it fits there and otherwise on the status line. */
+/** every installed runtime's usage, and each familiar-only runtime's that has a reading, once any has reported, under the pentacle when it fits there and otherwise on the status line. */
 export function usagePlacement(
   snapshot: Pick<Snapshot, 'agents' | 'accounts' | 'native' | 'conversation'>,
   sidebar: boolean,
@@ -31,9 +34,16 @@ export function usagePlacement(
   sidebar: readonly string[];
   status: Pick<Status, 'account' | 'others'>;
 } {
-  const readings = snapshot.agents
-    .filter(({ installed }) => installed)
-    .map(({ id }) => ({ id, reading: snapshot.accounts[id] }));
+  const readings = [
+    ...snapshot.agents
+      .filter(({ installed }) => installed)
+      .map(({ id }) => ({ id, reading: snapshot.accounts[id] })),
+    ...familiarOnlyIds.flatMap((id) => {
+      const reading = snapshot.accounts[id];
+
+      return reading ? [{ id, reading }] : [];
+    }),
+  ];
 
   const accounts = readings.some(({ reading }) => reading) ? readings : [];
   const lines = usageLines(accounts, now);
