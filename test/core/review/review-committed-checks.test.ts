@@ -513,3 +513,31 @@ test('a quoted blank line lets the next reference definition open a block', asyn
     },
   ]);
 });
+
+test('quoted HTML ends at the container boundary and quote markers separate inline paragraphs', async () => {
+  const { root, commit } = await committed({
+    'plan.md': [
+      '> <div>Quoted content</div>',
+      'Own CI text.',
+      '',
+      '> unmatched `',
+      '>',
+      '> [guide](missing.md) `',
+      '',
+      '[![Badge [nightly]](badge.svg)](build.md)',
+    ].join('\n'),
+  });
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+  const failures = await checkTargets(root, snapshot, { root, commit });
+
+  assert.deepEqual(
+    failures.map(({ line, message }) => [line, message]),
+    [
+      [2, 'uppercase CI in prose'],
+      [6, 'link target missing.md does not exist'],
+      [8, 'link target badge.svg does not exist'],
+      [8, 'link target build.md does not exist'],
+    ],
+  );
+});

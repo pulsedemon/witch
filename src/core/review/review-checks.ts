@@ -1,3 +1,10 @@
+import {
+  inlineSuffix,
+  labelEnds,
+  linkDefinition,
+  linkEscape,
+  normalizeLabel,
+} from './review-link-labels.js';
 import { realpath } from 'node:fs/promises';
 import { dirname, extname, join, relative, resolve } from 'node:path';
 import { decodeHTMLStrict } from 'entities';
@@ -314,8 +321,13 @@ function proseLines(lines: readonly string[], quoted?: Set<number>) {
       let depth = markedDepth;
       const indent = leadingSpaces(rest);
 
-      if (raw && (depth !== raw.depth || (rest.trim() && indent < raw.indent)))
+      if (
+        raw &&
+        (depth !== raw.depth || (rest.trim() && indent < raw.indent))
+      ) {
         raw = undefined;
+        blockStart = true;
+      }
 
       const enclosed = !!raw;
 
@@ -474,7 +486,7 @@ function proseLines(lines: readonly string[], quoted?: Set<number>) {
     }
 
     containers.set(index, { content: visible.slice(offset), starts });
-    prose.push(visible.trim() ? visible : undefined);
+    prose.push(visible.slice(offset).trim() ? visible : undefined);
   }
 
   return { prose, containers };
@@ -721,40 +733,6 @@ interface Link {
   anchor?: string;
 }
 
-/** an inline link's optional title, in double or single quotes or parentheses, which may escape its delimiter. */
-const linkTitle = String.raw`(?:\s+(?:"(?:[^"\\]|\\[^])*"|'(?:[^'\\]|\\[^])*'|\((?:[^()\\]|\\[^])*\)))?`;
-const punctuation = /[!-/:-@[-`{-~]/.source;
-const bareCharacter = String.raw`(?:\\(?:${punctuation}|(?!${punctuation}))|[^()\x00-\x20\x7f\\])`;
-
-// CommonMark allows a nesting limit of three balanced pairs
-const bareDestination = [1, 2, 3].reduce(
-  (inner) => String.raw`(?:${bareCharacter}|\(${inner}\))*`,
-  `${bareCharacter}*`,
-);
-
-const angleDestination = String.raw`<(?:\\[<>\\]|\\(?![<>\\])|[^<>\\\r\n])*>`;
-const destination = String.raw`(${angleDestination}|(?!<)${bareDestination})`;
-const linkSuffix = String.raw`\]\(\s*${destination}${linkTitle}\s*\)`;
-// a label may hold one level of balanced brackets
-const labelText = String.raw`(?:\\[^]|[^[\]\\]|\[(?:\\[^]|[^[\]\\])*\])*`;
-const inlineLink = String.raw`\[(${labelText})${linkSuffix}`;
-
-const referenceLink = new RegExp(
-  String.raw`\[(${labelText})\](?:\[(${labelText})\])?`,
-  'g',
-);
-
-const linkDefinition = new RegExp(
-  String.raw`^ {0,3}\[(${labelText})\]:\s*(?=\S)${destination}${linkTitle}[ \t]*(?=\r?(?:\n|$))`,
-);
-
-const linkEscape = new RegExp(String.raw`\\(${punctuation})`, 'g');
-
-/** CommonMark matches reference labels case-insensitively with whitespace collapsed. */
-function normalizeLabel(label: string): string {
-  return label.trim().replace(/\s+/g, ' ').toLowerCase();
-}
-
 /** inline and reference links in prose outside code spans; a link's text may hold a code span. */
 function links(
   parts: readonly Segment[],
@@ -770,32 +748,28 @@ function links(
   const raw = parts.map((part) => part.raw).join('');
   const found = new Map<number, Link>();
 
-  const add = (match: RegExpExecArray, written: string) => {
+  const add = (index: number, close: number, end: number, written: string) => {
     const whole = decodeHTMLStrict(
       written.replace(/^<(.*)>$/, '$1').replace(linkEscape, '$1'),
     );
 
     const hash = whole.indexOf('#');
-    const { index } = match;
 
     found.set(index, {
       offset: index,
-      end: index + match[0].length,
-      text: raw.slice(index + 1, index + 1 + match[1]!.length),
+      end,
+      text: raw.slice(index + 1, close),
       target: hash === -1 ? whole : whole.slice(0, hash),
       ...(hash === -1 ? {} : { anchor: decode(whole.slice(hash + 1)) }),
     });
   };
 
-  const reference = (match: RegExpMatchArray) =>
-    definitions.get(normalizeLabel(match[2] || match[1]!));
+  const acceptsLabel = (index: number, close: number) => {
+    const start = index + 1;
 
-  // an image may sit inside a link, but an inner hyperlink takes precedence over its enclosing brackets
-  const acceptsLabel = (match: RegExpExecArray) => {
-    if (!match[1]!.includes('[')) return true;
+    if (!masked.slice(start, close).includes('[')) return true;
 
-    const start = match.index + 1;
-    const label = raw.slice(start, start + match[1]!.length);
+    const label = raw.slice(start, close);
     const inner = links(segments(label), definitions);
 
     if (
@@ -815,44 +789,54 @@ function links(
     return true;
   };
 
-  const inline = new RegExp(inlineLink, 'dg');
-  const references = new RegExp(referenceLink);
+  const suffix = inlineSuffix();
 
-  for (let match; (match = inline.exec(masked));) {
-    if (escaped(masked, match.index)) continue;
+  for (const inline of [true, false]) {
+    const ends = labelEnds(masked);
 
-    if (!acceptsLabel(match)) {
-      inline.lastIndex = match.index + 1;
-
-      continue;
-    }
-
-    // masking hides an angle-bracketed destination that reads as a tag, so it comes from the line
-    const [from, to] = match.indices![2]!;
-    add(match, raw.slice(from, to));
-
-    // so its brackets aren't read again as a reference
-    masked =
-      masked.slice(0, match.index) +
-      'x'.repeat(match[0].length) +
-      masked.slice(match.index + match[0].length);
-  }
-
-  for (let match; (match = references.exec(masked));) {
-    const written = reference(match);
-
-    // brackets that make no link may hold one
-    if (
-      written === undefined ||
-      escaped(masked, match.index) ||
-      !acceptsLabel(match)
+    for (
+      let i = masked.indexOf('[');
+      i !== -1;
+      i = masked.indexOf('[', i + 1)
     ) {
-      references.lastIndex = match.index + 1;
+      const close = ends.get(i);
 
-      continue;
+      if (close === undefined) continue;
+
+      let end = close + 1;
+      let written: string | undefined;
+
+      if (inline) {
+        suffix.lastIndex = close;
+        const match = suffix.exec(masked);
+
+        if (!match) continue;
+
+        const [from, to] = match.indices![1]!;
+        written = raw.slice(from, to);
+        end = suffix.lastIndex;
+      } else {
+        const referenceEnd = ends.get(end);
+
+        const label =
+          referenceEnd === undefined ? '' : masked.slice(end + 1, referenceEnd);
+
+        written = definitions.get(
+          normalizeLabel(label || masked.slice(i + 1, close)),
+        );
+
+        if (referenceEnd !== undefined) end = referenceEnd + 1;
+      }
+
+      if (written === undefined || !acceptsLabel(i, close)) continue;
+
+      add(i, close, end, written);
+
+      if (inline)
+        masked = masked.slice(0, i) + 'x'.repeat(end - i) + masked.slice(end);
+
+      i = end - 1;
     }
-
-    add(match, written);
   }
 
   return [...found.values()];
