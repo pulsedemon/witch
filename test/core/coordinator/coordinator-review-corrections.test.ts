@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
+import { unlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { test } from 'vitest';
-import { harness, names, target } from '../../fixtures/review-harness.js';
+import {
+  harness,
+  names,
+  resolved,
+  target,
+} from '../../fixtures/review-harness.js';
 
 test('unapplied blockers stop the review', async (t) => {
   const h = await harness(t);
@@ -56,6 +63,41 @@ test('verification checks a recorded decline against unchanged targets', async (
     /^Review finished: settled: round 2 found no blockers in a verification pass · 1 blocker declined · /,
   );
 });
+
+test.for([
+  ['deleted', /ENOENT: .*plan\.md/],
+  ['invalid UTF-8', /Review target must use UTF-8: plan\.md/],
+] as const)(
+  'a manual verification with a failed reviewer reports a %s target',
+  async ([damage, reason], t) => {
+    const h = await harness(t);
+    const plan = join(h.cwd, 'plan.md');
+    h.corrections.push(() => h.setLines({ 4: 'corrected value' }));
+
+    h.state.outcome = (round, { runtime }) => {
+      if (round === 1)
+        return runtime === 'claude'
+          ? { findings: [{ line: 4, blocking: true }] }
+          : {};
+
+      return runtime === 'claude'
+        ? { status: 'failed' }
+        : resolved('line 4 contains the corrected value');
+    };
+
+    h.state.during = async () => {
+      if (h.rounds.length !== 2) return;
+
+      if (damage === 'deleted') await unlink(plan);
+      else await writeFile(plan, Buffer.from([0xff]));
+    };
+
+    await assert.rejects(h.coordinator.review('plan.md'), reason);
+    assert.match(h.coordinator.snapshot.error!, reason);
+    assert.equal(h.rounds.length, 2);
+    assert.equal(h.correctionPrompts().length, 1);
+  },
+);
 
 test('a blocker cited past the end of its target reaches the correction at line 0 with its citation, and a line 0 blocker unchanged', async (t) => {
   const h = await harness(t);

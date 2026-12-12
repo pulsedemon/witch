@@ -1023,10 +1023,9 @@ async function runReview(
 
       if (!verification) return stopped(reason, diagnostics);
 
-      const stale =
-        host.requested && !same((await read()).texts, texts)
-          ? 'the targets changed during verification'
-          : undefined;
+      const stale = same((await read()).texts, texts)
+        ? undefined
+        : 'the targets changed during verification';
 
       const details = stale ? `${diagnostics} · ${stale}` : diagnostics;
 
