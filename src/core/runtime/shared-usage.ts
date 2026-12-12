@@ -14,7 +14,7 @@ import type {
 import { repairAccountClock } from '../../persistence/account-usage.js';
 
 /** the latest observation among `entries`, or -Infinity without one. */
-export function newest(
+function newest(
   entries: readonly ({ observedAt: number } | undefined)[],
 ): number {
   return Math.max(

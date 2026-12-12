@@ -549,7 +549,7 @@ test("a shift reaches opencode at any unpinned tier, falling back to its cheap f
 /** opencode out of OpenRouter credits, with the hour opencode gave before it retries. */
 const outOfCredits = (resetsAt = now / 1000 + 3600): AccountReading => ({
   limits: [],
-  exhausted: { at: now - 60_000, limit: { resetsAt }, balance: null },
+  exhausted: [{ at: now - 60_000, limit: { resetsAt }, balance: null }],
 });
 
 const ranOut = 'opencode ran out of usage, resets in 1h0m';
@@ -632,7 +632,7 @@ test('the cheap tier keeps automatic work on its runtime while opencode is refus
     accounts: {
       claude: {
         ...weekly(100),
-        exhausted: { at: now - 60_000, balance: null },
+        exhausted: [{ at: now - 60_000, balance: null }],
       },
       opencode: outOfCredits(),
     },

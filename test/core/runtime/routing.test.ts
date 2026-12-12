@@ -1160,7 +1160,7 @@ test('a rule that pins a model keeps it under a tier, and says the tier did not 
 /** refused for usage after `credited`'s reading, which still says credits are usable at the same balance. */
 const refusedAt = (account: AccountReading): AccountReading => ({
   ...account,
-  exhausted: { at: now - 500, balance: '25966.049947' },
+  exhausted: [{ at: now - 500, balance: '25966.049947' }],
 });
 
 test('a runtime refused for usage leaves a review to the other runtime even while its reading says credits are usable', () => {
@@ -1275,7 +1275,7 @@ test('credits do not keep work on a model a model-scoped refusal blocks', () => 
       claude: { limits: [window('7D', 40)] },
       codex: {
         ...credited(100),
-        exhausted: { at: now - 500, limit: { model: 'Sol' }, balance: null },
+        exhausted: [{ at: now - 500, limit: { model: 'Sol' }, balance: null }],
       },
     },
   });
@@ -1291,7 +1291,7 @@ test('a named model on a refused runtime still runs, and its reason says the run
     accounts: {
       codex: {
         limits: [window('7D', 49)],
-        exhausted: { at: now - 500, balance: null },
+        exhausted: [{ at: now - 500, balance: null }],
       },
     },
   });

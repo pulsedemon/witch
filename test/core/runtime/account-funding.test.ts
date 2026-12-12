@@ -1038,7 +1038,7 @@ test('a runtime refused for usage does not show its usable credits as a spending
           observedAt: now,
         },
         creditAccess: { state: 'available', observedAt: now },
-        exhausted: { at: now - 1000, balance: '20.58' },
+        exhausted: [{ at: now - 1000, balance: '20.58' }],
       },
       now,
       false,

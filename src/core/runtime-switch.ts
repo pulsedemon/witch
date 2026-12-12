@@ -775,7 +775,7 @@ export class RuntimeSwitch {
         others.map((id) =>
           host.usage().refresh(id, cwd, {
             force: true,
-            after: host.snapshot().accounts[id]?.exhausted?.at,
+            after: host.snapshot().accounts[id]?.exhausted?.[0]?.at,
           }),
         ),
       ),
@@ -858,7 +858,9 @@ export class RuntimeSwitch {
 
       const unseen =
         out &&
-        limits.some(({ observedAt }) => observedAt <= account!.exhausted!.at);
+        limits.some(
+          ({ observedAt }) => observedAt <= account!.exhausted![0]!.at,
+        );
 
       if (!currentLimits(limits, now) || unseen)
         return {

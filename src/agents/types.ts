@@ -174,14 +174,15 @@ export interface AccountReading {
   identity?: string;
   /** the native observation that identified the account, independent of its quota windows. */
   identityObservation?: AccountObservation;
-  /** the usage refusal recorded by AccountUsage. adapters carry it over with the previous reading. */
-  exhausted?: Exhaustion;
+  /** usage refusals from AccountUsage, newest first. adapters carry them over with the previous reading. */
+  exhausted?: readonly Exhaustion[];
 }
 
 export interface Exhaustion {
-  windowRecovery?: false;
   at: number;
   limit?: ExhaustedLimit;
+  /** window readings and reset times cannot establish recovery. */
+  windowRecovery?: false;
   /** the lowest credit balance observed since `at`, `null` until one is. */
   balance: string | null;
 }

@@ -169,6 +169,91 @@ test('per-model windows come from the side with the newer one, and an absent lis
   );
 });
 
+test('a newer explicit model-list clear reaches a peer and survives replay of the old list', async () => {
+  const dir = await scratch('shared-usage-');
+  const old = Date.now() - 1000;
+  const first = await session(dir);
+  const second = await session(dir);
+
+  const reading = {
+    limits: [],
+    modelLimits: [{ ...limit('7D', 100, old), model: 'Sonnet' }],
+    modelLimitsObservedAt: old,
+  };
+
+  try {
+    first.usage.report('b', reading);
+    await tick(first, second);
+    await tick(first, second);
+    assert.deepEqual(second.latest()?.modelLimits, reading.modelLimits);
+
+    first.usage.report('b', {
+      limits: [],
+      modelLimits: [],
+      modelLimitsObservedAt: old + 500,
+    });
+
+    await tick(first, second);
+    await tick(first, second);
+    assert.deepEqual(second.latest()?.modelLimits, []);
+    second.usage.report('b', reading);
+    assert.deepEqual(second.latest()?.modelLimits, []);
+  } finally {
+    await Promise.all([first.usage.close({}), second.usage.close({})]);
+  }
+});
+
+test.each([true, false])(
+  'a probe begun under an old account only applies to the shared new account when identified (%s)',
+  async (identified) => {
+    const dir = await scratch('shared-usage-');
+    const reader = await session(dir);
+    const now = Date.now();
+    const old = { requestStartedAt: now - 4000, observedAt: now - 3000 };
+    const other = { requestStartedAt: now - 2000, observedAt: now - 1000 };
+    const fresh = { requestStartedAt: now - 1500, observedAt: now };
+    const reply = Promise.withResolvers<AccountReading>();
+
+    reader.usage.report('b', {
+      limits: [],
+      identity: 'old',
+      identityObservation: old,
+    });
+
+    await tick(reader);
+    reader.agent.accountRead = () => reply.promise;
+    const refreshing = reader.usage.refresh('b', '/w', { force: true });
+    const file = new SharedUsageStore(join(dir, 'usage.json'));
+
+    try {
+      await file.update(() => ({
+        b: {
+          limits: [],
+          identity: 'new',
+          identityObservation: other,
+          ordinaryUsage: { allowed: true, ...other },
+        },
+      }));
+
+      await tick(reader);
+      assert.equal(reader.latest()?.identity, 'new');
+
+      reply.resolve({
+        limits: [],
+        identity: identified ? 'new' : 'old',
+        identityObservation: identified ? fresh : old,
+        ordinaryUsage: { allowed: false, ...fresh },
+      });
+
+      await refreshing;
+      assert.equal(reader.latest()?.ordinaryUsage?.allowed, !identified);
+    } finally {
+      reply.resolve({ limits: [] });
+      await reader.usage.close({});
+    }
+  },
+);
+
 test('a reading without an identity merges into an identified one, and another identity replaces it only when not older', () => {
   const base = { identity: 'first', limits: [limit('7D', 20, 100)] };
   const anonymous = mergeShared(base, { limits: [limit('7D', 30, 200)] });
@@ -186,6 +271,41 @@ test('a reading without an identity merges into an identified one, and another i
     mergeShared(base, { ...other, limits: [limit('5H', 70, 99)] }),
     base,
   );
+});
+
+test('an older account request cannot replace a newer identity even if it finishes later', async () => {
+  const dir = await scratch('shared-usage-');
+  const store = new SharedUsageStore(join(dir, 'usage.json'));
+  const now = Date.now();
+
+  const current = {
+    limits: [],
+    identity: 'current',
+    identityObservation: {
+      requestStartedAt: now - 2000,
+      observedAt: now - 1000,
+    },
+  };
+
+  const old = {
+    limits: [limit('7D', 20, now)],
+    identity: 'old',
+    identityObservation: { requestStartedAt: now - 3000, observedAt: now },
+  };
+
+  await store.update(() => ({ b: current }));
+  const reader = await session(dir);
+
+  try {
+    reader.usage.exhausted('b', '/w');
+    reader.usage.report('b', old);
+    assert.equal(reader.latest()?.identity, current.identity);
+    assert.equal(reader.latest()?.exhausted?.length, 1);
+    await store.update((readings) => ({ b: mergeShared(readings.b, old) }));
+    assert.deepEqual((await store.read()).readings.b, current);
+  } finally {
+    await reader.usage.close({});
+  }
 });
 
 test("a reading one session records reaches another's accounts after a tick, without its refusal mark", async () => {
@@ -239,6 +359,91 @@ test('a reading already shared is published before the first refresh decides to 
   await usage.close({});
 });
 
+test('replaying a local model window keeps membership from a newer shared list', async () => {
+  const dir = await scratch('shared-usage-');
+  const now = Date.now();
+  const fable = { ...limit('7D', 20, now - 5000), model: 'Fable' };
+  const sonnet = { ...limit('7D', 100, now - 1000), model: 'Sonnet' };
+  const local = { ...fable, percent: 30, observedAt: now - 3000 };
+
+  await new SharedUsageStore(join(dir, 'usage.json')).update(() => ({
+    b: { limits: [], modelLimits: [fable, sonnet] },
+  }));
+
+  const reader = await session(dir);
+  const report = { limits: [], modelLimits: [local] };
+
+  try {
+    reader.usage.report('b', report);
+    assert.deepEqual(reader.latest()?.modelLimits, [local, sonnet]);
+    reader.usage.report('b', report);
+    assert.deepEqual(reader.latest()?.modelLimits, [local, sonnet]);
+  } finally {
+    await reader.usage.close({});
+  }
+});
+
+test('a delayed account reply cannot supersede a later native request through shared usage', async () => {
+  const dir = await scratch('shared-usage-');
+  const store = new SharedUsageStore(join(dir, 'usage.json'));
+  const now = Date.now();
+
+  const deniedAt = {
+    requestStartedAt: now - 2000,
+    observedAt: now - 1000,
+  };
+
+  const delayedAt = {
+    requestStartedAt: now - 3000,
+    observedAt: now,
+  };
+
+  const denial: AccountReading = {
+    limits: [],
+    ordinaryUsage: { allowed: false, ...deniedAt },
+    funding: { kind: 'unavailable', ...deniedAt },
+    creditAccess: { state: 'unavailable', ...deniedAt },
+  };
+
+  const stale: AccountReading = {
+    limits: [],
+    ordinaryUsage: { allowed: true, ...delayedAt },
+    funding: {
+      kind: 'credits',
+      balance: '50',
+      available: true,
+      unlimited: false,
+      ...delayedAt,
+    },
+    creditAccess: { state: 'available', ...delayedAt },
+  };
+
+  await store.update(() => ({ b: denial }));
+
+  await store.update((current) => ({
+    b: mergeShared(current.b, stale),
+  }));
+
+  const reader = await session(dir);
+
+  try {
+    assert.deepEqual(reader.latest(), denial);
+    reader.usage.report('b', stale);
+    assert.deepEqual(reader.latest(), denial);
+
+    const later = {
+      allowed: true,
+      requestStartedAt: now - 500,
+      observedAt: now,
+    };
+
+    reader.usage.report('b', { limits: [], ordinaryUsage: later });
+    assert.deepEqual(reader.latest()?.ordinaryUsage, later);
+  } finally {
+    await reader.usage.close({});
+  }
+});
+
 test('a future shared observation is repaired once and does not beat a fresh denial', async () => {
   const dir = await scratch('shared-usage-');
   const file = join(dir, 'usage.json');
@@ -279,6 +484,33 @@ test('a future shared observation is repaired once and does not beat a fresh den
   }
 });
 
+test('an explicit account-wide window clear persists across sessions and sparse reads', async () => {
+  const dir = await scratch('shared-usage-');
+  const first = await session(dir);
+  const second = await session(dir);
+  const at = Date.now() - 3000;
+  const old = { limits: [limit('7D', 20, at)] };
+
+  try {
+    first.usage.report('b', old);
+    await tick(first, second);
+    await tick(first, second);
+    assert.deepEqual(percents(second.latest()), ['7D 20']);
+    first.usage.report('b', { limits: [], limitsClearedAt: at + 1000 });
+    await tick(first, second);
+    await tick(first, second);
+    assert.deepEqual(second.latest()?.limits, []);
+    second.usage.report('b', old);
+    assert.deepEqual(second.latest()?.limits, []);
+    second.usage.report('b', { limits: [limit('7D', 35, at + 2000)] });
+    await tick(second, first);
+    await tick(second, first);
+    assert.deepEqual(percents(first.latest()), ['7D 35']);
+  } finally {
+    await Promise.all([first.usage.close({}), second.usage.close({})]);
+  }
+});
+
 test('an older local report leaves a newer shared reading in place', async () => {
   const dir = await scratch('shared-usage-');
   const first = await session(dir);
@@ -312,7 +544,7 @@ test('a probe result newer than a reading shared during the probe replaces it', 
   const dir = await scratch('shared-usage-');
   const first = await session(dir);
   const second = await session(dir);
-  const observedAt = Date.now();
+  const observedAt = Date.now() - 2000;
   const read = Promise.withResolvers<AccountReading>();
   second.agent.accountRead = () => read.promise;
   const probe = second.usage.refresh('b', '/w');
@@ -354,7 +586,7 @@ test('writes of different runtimes from two sessions both survive', async () => 
 test('close sends the last queued reading, and a failed write lands on a later tick', async () => {
   const dir = await scratch('shared-usage-');
   const first = await session(dir);
-  const observedAt = Date.now();
+  const observedAt = Date.now() - 1000;
   first.failures.push(new Error('disk full'));
   first.usage.report('b', { limits: [limit('7D', 11, observedAt)] });
   await tick(first);
@@ -502,4 +734,31 @@ test('clock repair keeps a window clear effective and intake returns while the f
     (await shared(dir)).b!.limitsClearedAt,
     repaired.limitsClearedAt,
   );
+});
+
+test('a local read after clock rollback can replace a future spending permission', async () => {
+  const reader = await session(await scratch('shared-usage-'));
+  const clock = vi.spyOn(Date, 'now');
+  const now = Date.now();
+
+  try {
+    clock.mockReturnValue(now + 60000);
+
+    reader.usage.report('b', {
+      limits: [],
+      ordinaryUsage: { allowed: true, observedAt: Date.now() },
+    });
+
+    clock.mockReturnValue(now);
+
+    reader.usage.report('b', {
+      limits: [],
+      ordinaryUsage: { allowed: false, observedAt: now },
+    });
+
+    assert.equal(reader.latest()?.ordinaryUsage?.allowed, false);
+  } finally {
+    clock.mockRestore();
+    await reader.usage.close({});
+  }
 });

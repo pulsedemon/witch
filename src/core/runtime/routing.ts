@@ -4,6 +4,7 @@ import { modelName, row, type ModelChoice } from './models.js';
 import { capacity } from './capacity.js';
 import { demandText, type Demand } from './demand.js';
 import {
+  activeRefusals,
   current,
   currentLimits,
   fundingText,
@@ -253,9 +254,14 @@ function outOfUsage(
   model: string | undefined,
   now: number,
 ): string {
-  if (!refused(account, model, now)) return '';
+  const marks = activeRefusals(account, model, now);
 
-  const left = untilReset(account!.exhausted!.limit?.resetsAt, now);
+  if (!marks.length) return '';
+
+  const resets = marks.flatMap(({ limit }) => limit?.resetsAt ?? []);
+
+  const left =
+    resets.length === marks.length ? untilReset(Math.max(...resets), now) : '';
 
   return `${runtime} ran out of usage${left && `, resets in ${left}`}`;
 }
