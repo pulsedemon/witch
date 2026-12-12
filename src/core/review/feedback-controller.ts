@@ -389,7 +389,7 @@ export class FeedbackController {
     });
   }
 
-  /** a base branch rule asks Copilot within seconds of an open, ready for review or covered push, unless the account's credits ran out. */
+  /** allows time for Copilot activity to appear after a head enters the watch. */
   private track(source: GitHubReviews): void {
     const { url, commit } = source.pullRequest;
 
@@ -744,7 +744,7 @@ export class FeedbackController {
       ...new Set(
         [
           this.unrequested(state) &&
-            "GitHub hasn't asked Copilot to review the latest push, likely because the account's Copilot credits ran out.",
+            'Witch has not observed a Copilot review request for the current head.',
           state.batch?.verifying &&
             'Waiting for GitHub to verify the previous review replies. Send a prompt to reconcile the recorded result if that evidence stays missing.',
           state.batch?.reason,

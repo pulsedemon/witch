@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'vitest';
 import { CodexAdapter } from '../../../src/agents/codex/adapter.js';
+import { quote } from '../../../src/shell.js';
 import {
   launcher as claudeLauncher,
   typedSend,
@@ -117,7 +119,15 @@ test("the fixed instructions use Witch's names for native skills, subagents and 
 
     assert.ok(context.includes(mapping), context);
     assert.ok(context.includes('source=<file or spell>'), context);
-    assert.doesNotMatch(context.replace(mapping, ''), /skill|subagent/i);
+    const scratch = tmpdir();
+
+    const instructions = context
+      .replace(mapping, '')
+      .replaceAll(quote(scratch), '')
+      .replaceAll(f.root, '')
+      .replaceAll(scratch, '');
+
+    assert.doesNotMatch(instructions, /skill|subagent/i);
   } finally {
     await f.coordinator.close();
   }
@@ -490,7 +500,7 @@ test("the fixed instructions keep the checkout on an open pull request's branch"
 
     assert.match(
       rule,
-      /The cleanup also removes a gitignored plan in docs\/superpowers\/plans or docs\/plans written for that branch alone: one whose branch-creating git commands, with the name unquoted as in `git switch -c fix\/x`, and \*\*Branch:\*\* `fix\/x` lines name only that branch\. Its notice names a gitignored plan that mentions the branch but stays\./,
+      /The cleanup also removes a gitignored plan in docs\/superpowers\/plans or docs\/plans when its branch-creating git commands and branch declarations name only that branch\. Use an unquoted branch name in commands such as `git switch -c fix\/x`\. In prose, use a declaration such as \*\*Branch:\*\* `fix\/x` or Create branch `fix\/x`\. Cleanup first removes gitignored ledger directories whose `plan-path` names that plan\. Its notice names a gitignored plan that mentions the branch but stays\./,
     );
   } finally {
     await f.coordinator.close();
@@ -725,7 +735,7 @@ test('the fixed instructions audit follow-ups before handing back or releasing a
 
     assert.match(
       audit,
-      /Findings from a pull request you were asked only to review go in that review, not in issues/,
+      /Findings in material you were asked only to review, including local files and pull requests, go in that review without filing issues/,
     );
 
     assert.match(
@@ -808,7 +818,7 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
 
     assert.match(
       rule,
-      /^When you find a concrete bug in a pull request you were asked only to review, put it in that review\. None of this rule's fix or filing steps apply to it\./,
+      /^When you find a concrete bug in material you were asked only to review, including local files and pull requests, put it in that review\. None of this rule's fix or filing steps apply to it\./,
     );
 
     assert.match(
@@ -865,7 +875,7 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
 
     assert.match(
       rule,
-      /A test is slow when it waits on real time, such as a production timeout, a sleep or a poll interval, instead of a fake clock or an awaited event, or when it takes a large share of its file's run time in the test runner's per-test durations/,
+      /A test is slow when it waits on real time, such as a production timeout, a sleep or a poll interval, instead of a fake clock or an awaited event, or when the test runner's per-test durations show materially slow execution\. Use a large share of a file's run time to find candidates and verify that they are slow/,
     );
 
     assert.match(

@@ -50,21 +50,21 @@ test('solo context retains PR claims and selection without requiring other task 
   assert.equal(selection.position, 1);
 });
 
-test('the control instructions let the agent request /review before a push', async (t) => {
+test('the control instructions keep report-only reviews separate from correcting reviews', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
   const { start } = await unitCoordinationFixture(cleanup);
   const a = await start();
   await a.coordinator.send('Initial task');
   const context = a.a.inputs.at(-1)!.context!;
 
-  assert.doesNotMatch(
+  assert.match(
     context,
-    /Only when your user, or a skill you are running, asks for a file review/,
+    /When the user asks only for review findings, review the files read-only or delegate a read-only review, then report the findings\./,
   );
 
   assert.match(
     context,
-    /When your user or a spell you are running asks for a file review, or before a push as the push review rule requires, run --review '<files>' --json/,
+    /Use --review '<files>' --json when the task authorizes review corrections or when the push review rule requires it\./,
   );
 });
 
