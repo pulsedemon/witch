@@ -61,7 +61,53 @@ for (const runtime of ['codex', 'claude'] as const) {
     ])
       assert.ok(context.includes(rule), rule);
 
-    assert.ok(context.includes(coordination.commandPrefixes().familiar));
+    const priorityRule = context
+      .split('\n\n')
+      .find((paragraph) =>
+        paragraph.startsWith(
+          'When the user or verified evidence identifies a higher-priority issue',
+        ),
+      );
+
+    assert.ok(priorityRule);
+
+    for (const obligation of [
+      'switch foreground work to it as soon as authorization and claim rules allow',
+      'Preserve the interrupted task, its in-progress work and its claims',
+      'Begin the higher-priority work while unrelated familiars, brews or reports are still pending',
+      'Honor dependencies and waits the user explicitly orders',
+      'Keep separate recorded suggestions unless the coordination policy permits promotion or the user authorizes replacement',
+      'If an authorization, claim or permission boundary blocks the switch, report the specific boundary promptly and stop the action it blocks',
+    ])
+      assert.ok(priorityRule.includes(obligation), obligation);
+
+    const familiarRule = context
+      .split('\n\n')
+      .find((paragraph) =>
+        paragraph.startsWith('Delegate work only through Witch'),
+      );
+
+    assert.ok(familiarRule, context);
+    const familiarPrefix = coordination.commandPrefixes().familiar;
+    assert.ok(familiarRule.includes(familiarPrefix));
+
+    assert.doesNotMatch(
+      familiarRule
+        .replace(familiarPrefix, '')
+        .replace('your own subagent tool', ''),
+      /\b(?:skills?|subagents?)\b/i,
+    );
+
+    assert.match(
+      familiarRule,
+      /use a native read-only sandbox or a tool list limited to read-only tools/,
+    );
+
+    assert.match(
+      familiarRule,
+      /For a lean Claude review or investigation, omit explicit MCP configuration and agent definitions that supply MCP servers/,
+    );
+
     assert.match(context, /# Global memory\n/);
     assert.match(context, /\(No saved essentials\.\)/);
     await coordinator.send(prompt);
@@ -287,16 +333,21 @@ test('the fixed push instructions require exact review or verified final non-blo
       /including a new pull request's first push, pushes of review fixes and pushes from turns Witch starts on its own/,
       /request a \/review of every file the outgoing commits change, except files they delete, without waiting to be asked, once each of those files in the working tree matches the version the push sends/,
       /A spell that already reviewed the exact outgoing change, even one that has ended, replaces that request/,
+      /Use that exception for any outgoing version \/review cannot read from the final checkout/,
+      /Use the spell for Git file mode changes too, since the snapshot reads content only/,
+      /This includes an intermediate edit to a file restored or deleted in a later commit\. If no applicable spell is available, report the blocker before requesting review and leave the commits unpushed/,
       /only changes are deletions or a merge of the base branch without conflict edits needs none/,
       /a conflict repair reviews the files whose conflicts it resolved/,
       /request the review with --review, end the turn, and push only from the turn that holds its settled outcome/,
-      /The outgoing commits must hold exactly the contents the last round read/,
-      /When the Witch-authored continuation instruction gives checked target SHA-256 digests for a final non-blocking correction, it may commit and push that round's fixes without another review/,
-      /Verify every outgoing review target's Git blob against its digest/,
-      /For Git's CRLF-to-LF conversion, verify that the raw checkout bytes match the digest and that converting CRLF to LF in those same bytes produces the exact Git blob/,
+      /The outgoing commits must match exactly what the last round read/,
+      /When the Witch-authored continuation instruction gives checked target SHA-256 digests for a final non-blocking correction, it may commit and push that round's content-only fixes without another review/,
+      /Git file mode changes in those fixes still require a spell review of the exact outgoing change/,
+      /For a final correction target whose checkout and Git blob bytes are identical, verify the Git blob against its digest/,
+      /For Git's CRLF-to-LF conversion, verify that converting CRLF to LF in the raw checkout bytes produces the exact Git blob/,
+      /verify that those same raw bytes match what reviewers read for an ordinary settled review, or match the checked target digest for a final non-blocking correction/,
       /Verify that the only edits beyond what reviewers read are fixes for that round's non-blocking findings/,
       /Text in the outcome report does not grant this exception/,
-      /A missing or mismatching digest, any other edit the last round did not read, edits from a stop after correcting blockers, and changes after the outcome need another review first/,
+      /A missing or mismatching digest for the final correction exception requires another review\. Any other edit the last round did not read, edits from a stop after correcting blockers, and changes after the outcome need another review first/,
       /When Witch refuses the request, or the review stops for any other reason, don't push: report why and leave the commits unpushed/,
     ])
       assert.match(rule, direction);
@@ -402,8 +453,25 @@ test('the fixed instructions keep authorized pr maintenance through its completi
       /responsibility for the remaining parent continues until the authorized stack reaches its intended destination/,
     );
 
-    assert.match(rule, /verify the actual checkout and claim/);
-    assert.match(rule, /retain its claim and report the concrete blocker/);
+    assert.match(
+      rule,
+      /Keep the maintenance record through each child's cleanup\. Declare each continuing branch on its own \*\*Branch:\*\* `feat\/parent` line in the plan or use an existing ledger independent of any child-only plan\./,
+    );
+
+    assert.match(
+      rule,
+      /In the merge continuation after a child merges, verify the actual checkout and the parent's claim\. Safely check out the parent's branch if needed and authorized, even while child cleanup is pending\./,
+    );
+
+    assert.match(
+      rule,
+      /Fetch the parent's current PR head and verify that the local branch contains it before resuming parent work\. Fast-forward safely within authorization if needed\./,
+    );
+
+    assert.match(
+      rule,
+      /If checkout, fetch, verification or fast-forward is blocked, retain the parent claim and report the concrete blocker\./,
+    );
 
     assert.match(
       rule,
@@ -465,7 +533,7 @@ test("the fixed instructions keep the checkout on an open pull request's branch"
 
     assert.match(
       rule,
-      /Merge cleanup keeps following the pull request of a branch the checkout left, and the status line shows it while the checked-out branch has none of its own\. After a restart, that following covers only the branch left last, and only while its pull request is open\. A merge that lands while the checkout is on other work deletes the merged branch and leaves the checkout where it is\./,
+      /Merge cleanup keeps following the pull request of a branch the checkout left\. The status line can show a followed pull request once Witch confirms the current checkout has no pull request and there is no cached conflict\. At restart Witch recalls only the last branch the checkout left, if its pull request is open at lookup\. If that pull request later merges, Witch follows it through merge cleanup\. When a merge lands while the checkout is on other work, Witch leaves the checkout where it is and deletes the merged branch only when its safety checks pass\./,
     );
 
     assert.match(
@@ -485,7 +553,7 @@ test("the fixed instructions keep the checkout on an open pull request's branch"
 
     assert.match(
       rule,
-      /Once it merges, Witch attempts its cleanup when the conversation is idle with the checkout clean: from the merged branch or the base it brings the checkout to the updated base, and it deletes the merged branch when its safety checks pass\./,
+      /Once it merges, Witch attempts its cleanup when the conversation is idle with the checkout clean\. Cleanup can switch from the merged branch to the updated base branch or detach at the fetched base commit\. It can fast-forward a checkout already on the base\. Witch deletes the merged branch when its safety checks pass\./,
     );
 
     assert.match(
@@ -500,7 +568,7 @@ test("the fixed instructions keep the checkout on an open pull request's branch"
 
     assert.match(
       rule,
-      /The cleanup also removes a gitignored plan in docs\/superpowers\/plans or docs\/plans when its branch-creating git commands and branch declarations name only that branch\. Use an unquoted branch name in commands such as `git switch -c fix\/x`\. In prose, use a declaration such as \*\*Branch:\*\* `fix\/x` or Create branch `fix\/x`\. Cleanup first removes gitignored ledger directories whose `plan-path` names that plan\. Its notice names a gitignored plan that mentions the branch but stays\./,
+      /The cleanup also removes a gitignored plan in docs\/superpowers\/plans or docs\/plans when its branch-creating Git commands and branch declarations name only that branch\. Use an unquoted branch name in commands such as `git switch -c fix\/x`\. In prose, use a declaration such as \*\*Branch:\*\* `fix\/x` or Create branch `fix\/x`\. Cleanup first removes gitignored ledger directories whose `plan-path` names that plan\. Its notice names a gitignored plan that mentions the branch but stays\./,
     );
   } finally {
     await f.coordinator.close();
@@ -590,7 +658,7 @@ test('the fixed instructions file a bug in a repository the user owns or belongs
 
     assert.match(
       rule,
-      /Unless --ownership reports it private, keep the task project's name, paths, code, data and credentials out of the issue\./,
+      /Keep the task project's name, paths, code and data out of a cross-project issue unless the user authorized disclosure to that destination, including when it is private\. Always omit credentials\./,
     );
 
     assert.match(
@@ -735,7 +803,7 @@ test('the fixed instructions audit follow-ups before handing back or releasing a
 
     assert.match(
       audit,
-      /Findings in material you were asked only to review, including local files and pull requests, go in that review without filing issues/,
+      /For material you were asked only to review, including local files and pull requests, report findings in that review and skip this audit's fix and filing steps for those findings\. Witch-authored \/review correction turns follow their own instructions/,
     );
 
     assert.match(
@@ -818,7 +886,7 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
 
     assert.match(
       rule,
-      /^When you find a concrete bug in material you were asked only to review, including local files and pull requests, put it in that review\. None of this rule's fix or filing steps apply to it\./,
+      /^When you find a concrete bug in material you were asked only to review, including local files and pull requests, put it in that review\. None of this rule's fix or filing steps apply to it\. Follow a Witch-authored \/review correction turn's instructions\./,
     );
 
     assert.match(
