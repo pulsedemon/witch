@@ -14,6 +14,7 @@ import {
   type ClaimPolicyWatch,
 } from './coordination/coordination-policy.js';
 import type { CoordinationSnapshot } from './coordination/coordination-state.js';
+import { reviewTip } from './review/expanded-review.js';
 import type { FeedbackController } from './review/feedback-controller.js';
 import type { RetainedReview } from './review/review-run.js';
 import type { Correction } from './review/review.js';
@@ -94,6 +95,7 @@ interface TurnOptions {
   repair?: Repair;
   /** a repair or /review continuation refused before native input, with the ownership check's error when it threw. */
   refused?: (error: string) => void;
+  preparedTip?: string;
   merge?: MergeFollowup;
   /** untrusted text sent through the familiar-report channel, as a /review continuation's outcome or a correction's findings, marked once sent. */
   report?: { text: string; sent?: true };
@@ -501,6 +503,7 @@ export class TurnRunner {
     prompt: string,
     owner: {
       report: string;
+      preparedTip?: string;
       review?: ReviewBatch;
       repair?: Repair;
       refused: (error: string) => void;
@@ -907,7 +910,28 @@ export class TurnRunner {
           if (silent === 'reports' && !eligible)
             return { status: 'interrupted', text: '', inputUnsent: true };
 
-          if (over() || held())
+          let refusal: string | undefined;
+
+          if (options.preparedTip && !over() && !checking.aborted) {
+            try {
+              if (
+                (await reviewTip(conversation.cwd, checking)) !==
+                options.preparedTip
+              )
+                refusal = 'the prepared review commit changed';
+            } catch (error) {
+              refusal = errorMessage(error);
+            }
+
+            if (refusal && !over() && !checking.aborted) refused?.(refusal);
+          }
+
+          if (
+            over() ||
+            held() ||
+            refusal !== undefined ||
+            (options.preparedTip && checking.aborted)
+          )
             result = {
               status: 'interrupted',
               text: '',

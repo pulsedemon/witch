@@ -17,7 +17,10 @@ import {
   expandedTargets,
 } from '../../../src/core/review/expanded-review.js';
 import { setup } from '../../fixtures/feedback-reviews.js';
-import { committedReference } from '../../../src/core/review/review.js';
+import {
+  committedReference,
+  parseExpansion,
+} from '../../../src/core/review/review.js';
 import { snapshotTargets } from '../../../src/core/review/review-files.js';
 import { git } from '../../fixtures/git.js';
 import { scratch } from '../../fixtures/scratch.js';
@@ -643,5 +646,15 @@ test('nested hyperlink candidates preserve the innermost link and its adjacent i
     ['inner.md', 'icon.png', 'guide.md'].map(
       (path) => `link target ${path} does not exist`,
     ),
+  );
+});
+
+test('expansion selection uses the final parsed object rather than a quotation', () => {
+  assert.deepEqual(
+    parseExpansion(
+      'The field `"expand": []` is empty.\n```json\n{"declined": []}\n```',
+      [],
+    ),
+    [],
   );
 });

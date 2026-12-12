@@ -623,6 +623,7 @@ export class PromptDelivery {
           : instruction,
         {
           report: reviewReport(continuation),
+          preparedTip: (verification?.base ? verification : expansion)?.tip,
           review,
           repair: review ? undefined : this.repair.reviewBinding(),
           refused: (error) =>

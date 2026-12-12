@@ -19,7 +19,6 @@ import {
   readPublishedRefs,
   reviewCommitPushed,
 } from '../../../src/core/review/github-reviews.js';
-import { parseExpansion } from '../../../src/core/review/review.js';
 import { quote } from '../../../src/shell.js';
 import { when } from '../../fixtures/coordinator.js';
 import { git } from '../../fixtures/coordination.js';
@@ -57,6 +56,7 @@ type Fault =
   | 'remote moved'
   | 'closed during expanded preflight'
   | 'closed after expanded preflight'
+  | 'HEAD moved at dispatch'
   | 'base moved after verification'
   | 'base unavailable locally'
   | 'interrupted preflight'
@@ -460,6 +460,21 @@ async function expanding(
       fault === 'closed after expanded preflight'
     )
       closeAtPreflight(x, fault === 'closed after expanded preflight');
+
+    if (fault === 'HEAD moved at dispatch') {
+      const check = expandedReview.checkExpandedReviewBinding;
+
+      vi.spyOn(
+        expandedReview,
+        'checkExpandedReviewBinding',
+      ).mockImplementationOnce(async (...args) => {
+        const lost = await check(...args);
+        assert.equal(lost, undefined);
+        await at('commit', '--allow-empty', '-m', 'advance after preflight');
+
+        return lost;
+      });
+    }
 
     if (fault === 'base moved after verification')
       x.source.baseCommit = prepared;
@@ -969,19 +984,12 @@ async function expanding(
       x.c.snapshot.items.filter(({ text }) => finished(text)).at(-1)?.text,
   );
 
-  if (
-    fault === 'closed during expanded preflight' ||
-    fault === 'closed after expanded preflight'
-  )
+  if (!blocked)
     blocked =
-      x.c.snapshot.items.find(({ text }) =>
-        text.includes('its review handling was revoked'),
-      )?.text ?? '';
-
-  if (fault === 'base moved after verification')
-    blocked =
-      x.c.snapshot.items.find(({ text }) =>
-        text.includes('the published base changed after verification'),
+      x.c.snapshot.items.findLast(
+        ({ text }) =>
+          text.includes('before its continuation:') ||
+          text.includes('its review handling was revoked'),
       )?.text ?? '';
 
   if (fault === 'final correction adds a bad link') {
@@ -1152,6 +1160,7 @@ test.for([
   ['commit before discovery', 0, /prepared review commit changed/],
   ['commit before verification', 1, /prepared review commit changed/],
   ['working edit before verification', 1, /reviewed bytes do not match/],
+  ['HEAD moved at dispatch', 2, /prepared review commit changed/],
   ['remote moved', 1, /published pull request head changed/],
   [
     'base unavailable locally',
@@ -1195,16 +1204,6 @@ test.for([
     assert.equal(await run.published(), run.initial);
   },
 );
-
-test('expansion selection uses the final parsed object rather than a quotation', () => {
-  assert.deepEqual(
-    parseExpansion(
-      'The field `"expand": []` is empty.\n' + fenced({ declined: [] }),
-      [],
-    ),
-    [],
-  );
-});
 
 test('expanded merge coverage compares committed entries without invoking a merge driver', async (t) => {
   const { cwd, source } = await setup(t);
