@@ -363,6 +363,56 @@ export function checkWriting(
       fail(line, `banned phrase "${phrase}"`);
 }
 
+export const leadingSpaces = (text: string, column = 0) => {
+  for (const char of /^[ \t]*/.exec(text)![0])
+    column += char === '\t' ? 4 - (column % 4) : 1;
+
+  return column;
+};
+
+export function quotePrefix(
+  line: string,
+  lists: readonly (readonly number[])[],
+  limit = Infinity,
+) {
+  let depth = 0;
+  let rest = line;
+  let marker = /^[ \t]*>[ \t]?/.exec(rest)?.[0];
+
+  while (
+    depth < limit &&
+    marker &&
+    leadingSpaces(marker) < (lists[depth]?.at(-1) ?? 0) + 4
+  ) {
+    depth++;
+    rest = rest.slice(marker.length);
+    marker = /^[ \t]*>[ \t]?/.exec(rest)?.[0];
+  }
+
+  return { depth, rest };
+}
+
+export const blankHtmlEnd = /^\s*$/;
+
+export function htmlBlockEnd(text: string, starts: boolean) {
+  if (!text.startsWith('<')) return;
+
+  if (/^<(?:pre|script|style|textarea)(?:[ \t>]|$)/i.test(text))
+    return /<\/(?:pre|script|style|textarea)>/i;
+
+  if (text.startsWith('<?')) return /\?>/;
+
+  if (text.startsWith('<![CDATA[')) return /\]\]>/;
+
+  if (/^<![A-Z]/.test(text)) return />/;
+
+  if (
+    /^<\/?[a-z]/i.test(text) &&
+    (starts ? marked.lexer(text)[0]?.type === 'html' : interruptsWithHtml(text))
+  )
+    return blankHtmlEnd;
+}
+
 /** a standalone inline tag stays in its paragraph; an HTML block can end the paragraph. */
 export function interruptsWithHtml(line: string): boolean {
   const trimmed = line.trimStart();

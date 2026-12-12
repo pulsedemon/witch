@@ -278,3 +278,40 @@ export function reviewGit(
       signal,
     });
 }
+
+export function closeAtPreflight(
+  x: Awaited<ReturnType<typeof setup>>,
+  after: boolean,
+) {
+  const close = async () => {
+    const closed = structuredClone(x.source);
+    closed.pullRequest.state = 'CLOSED';
+    await x.c.feedback.observe(closed);
+  };
+
+  if (after) {
+    const { delivery } = x.c as unknown as {
+      delivery: {
+        checkReviewBinding(continuation?: unknown): Promise<string | undefined>;
+      };
+    };
+
+    const check = delivery.checkReviewBinding.bind(delivery);
+
+    vi.spyOn(delivery, 'checkReviewBinding').mockImplementationOnce(
+      async (continuation) => {
+        const result = await check(continuation);
+        assert.equal(result, undefined);
+        await close();
+
+        return result;
+      },
+    );
+  } else
+    vi.mocked(github.readGitHubReviews).mockImplementationOnce(async () => {
+      const stale = structuredClone(x.source);
+      await close();
+
+      return stale;
+    });
+}

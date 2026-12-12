@@ -466,11 +466,18 @@ async function addChangedPaths(
   args: readonly string[],
   paths: Set<string>,
   signal: AbortSignal,
+  include?: ReadonlySet<string>,
 ): Promise<void> {
   let modes: string[] | undefined;
 
   for await (const record of gitRecords(root, args, signal)) {
     if (modes) {
+      if (include && !include.has(record)) {
+        modes = undefined;
+
+        continue;
+      }
+
       if (modes.includes('160000'))
         throw new ExpandedReviewRefusal(
           `Expanded review cannot represent a changed submodule: ${record}`,
@@ -762,6 +769,36 @@ export async function expandedTargets(
       signal,
     );
 
+  if (pr.commit !== base) {
+    const publishedPaths = new Set<string>();
+    const bases = await git('merge-base', '--all', base, pr.commit);
+
+    for (const ancestor of bases.split('\n'))
+      for await (const path of gitRecords(
+        root,
+        [
+          'diff',
+          '--name-only',
+          '-z',
+          '--no-renames',
+          '--ignore-submodules=none',
+          ancestor,
+          pr.commit,
+          '--',
+        ],
+        signal,
+      ))
+        publishedPaths.add(path);
+
+    await addChangedPaths(
+      root,
+      ['diff', ...names, pr.commit, tip, '--'],
+      touched,
+      signal,
+      publishedPaths,
+    );
+  }
+
   const paths = [...touched];
   const tree = await committedEntries(root, tip, touched, signal);
   const live = paths.filter((path) => tree.has(path));
@@ -805,7 +842,7 @@ export async function expandedTargets(
       ]),
     );
 
-    for (const ancestor of ancestors)
+    for (const ancestor of new Set([...ancestors, pr.commit]))
       removals.add(await forDeleted(['diff', ...patch, ancestor, tip]));
   }
 

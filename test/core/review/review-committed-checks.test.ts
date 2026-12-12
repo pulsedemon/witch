@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { runCommand } from '../../../src/core/repository/command.js';
 import { checkTargets } from '../../../src/core/review/review-checks.js';
+import { expandedTargets } from '../../../src/core/review/expanded-review.js';
+import { setup } from '../../fixtures/feedback-reviews.js';
 import { committedReference } from '../../../src/core/review/review.js';
 import { snapshotTargets } from '../../../src/core/review/review-files.js';
 import { git } from '../../fixtures/git.js';
@@ -203,4 +205,134 @@ test('a branch move after mode lookup preserves the verified blob', async () => 
   assert.deepEqual(await committedReference(root, 'moving', 'guide.md', true), {
     text: '# Original\n',
   });
+});
+
+test('a merge dropping a published addition supplies its deletion patch', async (t) => {
+  const { cwd, source } = await setup(t);
+  const at = (...args: string[]) => git(cwd, ...args);
+  const base = await at('rev-parse', 'HEAD');
+  await at('switch', '-c', 'base');
+  await at('commit', '--allow-empty', '-m', 'advance base');
+  source.baseCommit = await at('rev-parse', 'HEAD');
+  await at('switch', 'feat/reviews');
+  await writeFile(join(cwd, 'published.md'), 'published evidence\n');
+  await at('add', 'published.md');
+  await at('commit', '-m', 'publish addition');
+  const published = (source.pullRequest.commit = await at('rev-parse', 'HEAD'));
+
+  const tip = await at(
+    'commit-tree',
+    await at('rev-parse', base + '^{tree}'),
+    '-p',
+    published,
+    '-p',
+    source.baseCommit,
+    '-m',
+    'take base tree',
+  );
+
+  await at('update-ref', 'HEAD', tip);
+
+  const coverage = await expandedTargets(
+    cwd,
+    source.pullRequest,
+    published,
+    tip,
+    [],
+    new AbortController().signal,
+  );
+
+  assert.deepEqual(coverage.deleted, ['published.md']);
+  assert.match(coverage.removals, /^-published evidence$/m);
+});
+
+test('literal HTML hides examples and container definitions resolve at their use lines', async () => {
+  const text = [
+    '<pre class="sample">',
+    '> # False heading',
+    '[example](absent.md) CI',
+    '</pre>',
+    '',
+    '[quoted][q]',
+    '[listed][l]',
+    '[heading](#false-heading)',
+    '',
+    '> [q]: missing-q.md',
+    '',
+    '- [l]: missing-l.md',
+  ].join('\n');
+
+  const { root, commit } = await committed({ 'plan.md': text });
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+
+  assert.deepEqual(
+    (await checkTargets(root, snapshot, { root, commit })).map(
+      ({ line, message }) => [line, message],
+    ),
+    [
+      [6, 'link target missing-q.md does not exist'],
+      [7, 'link target missing-l.md does not exist'],
+      [8, 'no heading in plan.md has the anchor #false-heading'],
+    ],
+  );
+});
+
+test('expanded verification shows removed text from a deletion on the published pull request', async (t) => {
+  const { cwd, source } = await setup(t);
+  const at = (...args: string[]) => git(cwd, ...args);
+  const head = () => at('rev-parse', 'HEAD');
+  await writeFile(join(cwd, 'old.md'), 'old evidence\n');
+  await at('add', 'old.md');
+  await at('commit', '-m', 'base evidence');
+  source.baseCommit = await head();
+  await at('rm', 'old.md');
+  await at('commit', '-m', 'remove evidence on the published branch');
+  source.pullRequest.commit = await head();
+  await at('commit', '--allow-empty', '-m', 'prepare feedback');
+  const prepared = await head();
+  await at('commit', '--allow-empty', '-m', 'prepare the successor');
+
+  const expanded = await expandedTargets(
+    cwd,
+    source.pullRequest,
+    prepared,
+    await head(),
+    [],
+    new AbortController().signal,
+  );
+
+  assert.deepEqual(expanded.deleted, ['old.md']);
+  assert.match(expanded.removals, /^-old evidence$/m);
+});
+
+test('a blank line ends the table block even after a nested pre opener', async () => {
+  const { root, commit } = await committed({
+    'plan.md': '<table><tr><td>\n<pre>\n\n[guide](missing.md)\n</pre>\n',
+  });
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+
+  assert.deepEqual(await checkTargets(root, snapshot, { root, commit }), [
+    {
+      file: 'plan.md',
+      line: 4,
+      message: 'link target missing.md does not exist',
+    },
+  ]);
+});
+
+test('a quoted blank line lets the next reference definition open a block', async () => {
+  const { root, commit } = await committed({
+    'plan.md': '> Intro\n>\n> [guide]: missing.md\n>\n> [guide]\n',
+  });
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+
+  assert.deepEqual(await checkTargets(root, snapshot, { root, commit }), [
+    {
+      file: 'plan.md',
+      line: 5,
+      message: 'link target missing.md does not exist',
+    },
+  ]);
 });

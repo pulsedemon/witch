@@ -1110,10 +1110,8 @@ test('a blob revision that looks like an option reads nothing and writes nothing
   command.mockClear();
   assert.deepEqual(await checkFiles(root, ['plan.md']), []);
 
-  assert.equal(
-    command.mock.calls.some(([, args]) => args[0] === 'show'),
-    false,
-  );
+  for (const [, args] of command.mock.calls)
+    assert.ok(!args.includes('cat-file') && !args.includes('ls-tree'));
 
   await assert.rejects(readFile(join(root, 'written:x.ts')), {
     code: 'ENOENT',

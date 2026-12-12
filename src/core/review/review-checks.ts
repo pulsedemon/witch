@@ -14,7 +14,11 @@ import {
   checkWriting,
   committedReference,
   interruptsWithHtml,
+  htmlBlockEnd,
+  blankHtmlEnd,
+  quotePrefix,
   lineCount,
+  leadingSpaces,
 } from './review.js';
 
 export interface CheckFailure {
@@ -257,29 +261,9 @@ export async function checkTargets(
   return failures;
 }
 
-const leadingSpaces = (text: string, column = 0) => {
-  for (const char of /^[ \t]*/.exec(text)![0])
-    column += char === '\t' ? 4 - (column % 4) : 1;
-
-  return column;
-};
-
-function quotePrefix(line: string, lists: readonly (readonly number[])[]) {
-  let depth = 0;
-  let rest = line;
-  let marker = /^[ \t]*>[ \t]?/.exec(rest)?.[0];
-
-  while (marker && leadingSpaces(marker) < (lists[depth]?.at(-1) ?? 0) + 4) {
-    depth++;
-    rest = rest.slice(marker.length);
-    marker = /^[ \t]*>[ \t]?/.exec(rest)?.[0];
-  }
-
-  return { depth, rest };
-}
-
-/** visible prose after removing code blocks, front matter and HTML comments. */
+/** visible prose after removing code blocks, front matter and literal HTML. */
 function proseLines(lines: readonly string[], quoted?: Set<number>) {
+  const containers = new Map<number, { content: string; starts: boolean }>();
   const prose: (string | undefined)[] = [];
 
   let fence:
@@ -291,6 +275,7 @@ function proseLines(lines: readonly string[], quoted?: Set<number>) {
       ? lines.findIndex((line, index) => index > 0 && line.trimEnd() === '---')
       : -1;
 
+  let raw: { depth: number; indent: number; end: RegExp } | undefined;
   let comment = false;
   const lists: number[][] = [[]];
   let blockStart = true;
@@ -306,6 +291,8 @@ function proseLines(lines: readonly string[], quoted?: Set<number>) {
     }
 
     let text = line;
+    let offset = 0;
+    let starts = false;
 
     if (comment) {
       if (/^\s*>/.test(line)) quoted?.add(index);
@@ -322,9 +309,27 @@ function proseLines(lines: readonly string[], quoted?: Set<number>) {
       text = ' '.repeat(close + 3) + line.slice(close + 3);
     } else {
       // a fence can sit in a blockquote, and ends when its quote does
-      const { depth: markedDepth, rest } = quotePrefix(line, lists);
+      const { depth: markedDepth, rest } = quotePrefix(line, lists, raw?.depth);
       let depth = markedDepth;
       const indent = leadingSpaces(rest);
+
+      if (raw && (depth !== raw.depth || (rest.trim() && indent < raw.indent)))
+        raw = undefined;
+
+      const enclosed = !!raw;
+
+      if (raw && raw.end !== blankHtmlEnd) {
+        if (raw.end.test(rest)) raw = undefined;
+
+        prose.push(undefined);
+        blockStart = true;
+
+        continue;
+      }
+
+      if (raw?.end.test(rest)) raw = undefined;
+
+      const paragraphStart = blockStart;
       const singleLine = singleLineBlock.test(rest.trimStart());
       let item = listItem.exec(rest);
       const opensFence = fenceStart.test(rest);
@@ -367,6 +372,8 @@ function proseLines(lines: readonly string[], quoted?: Set<number>) {
       }
 
       if (depth !== lists.length - 1) {
+        starts = true;
+
         if (depth < lists.length) lists.length = depth + 1;
 
         while (depth >= lists.length) lists.push([]);
@@ -407,6 +414,33 @@ function proseLines(lines: readonly string[], quoted?: Set<number>) {
         blockStart = singleLine;
       } else blockStart = true;
 
+      starts ||= content !== rest;
+      offset = line.length - content.length;
+
+      if (content === rest) {
+        let col = 0;
+
+        while (col < containerIndent && /[ \t]/.test(line[offset] ?? '')) {
+          col += line[offset++] === '\t' ? 4 - (col % 4) : 1;
+        }
+      }
+
+      const end =
+        !enclosed &&
+        (content !== rest || indent <= containerIndent + 3) &&
+        htmlBlockEnd(content.trimStart(), starts || paragraphStart);
+
+      if (end) {
+        if (!end.test(content)) raw = { depth, indent: containerIndent, end };
+
+        if (end !== blankHtmlEnd) {
+          prose.push(undefined);
+          blockStart = true;
+
+          continue;
+        }
+      }
+
       const opening =
         (content !== rest || indent <= containerIndent + 3) &&
         fenceStart.exec(content);
@@ -437,10 +471,11 @@ function proseLines(lines: readonly string[], quoted?: Set<number>) {
       }
     }
 
+    containers.set(index, { content: visible.slice(offset), starts });
     prose.push(visible.trim() ? visible : undefined);
   }
 
-  return prose;
+  return { prose, containers };
 }
 
 interface MarkdownLine {
@@ -456,16 +491,20 @@ const listItem = /^ {0,3}(?:[-*+]|\d+[.)])(?:\s|$)/;
 
 function markdownProse(lines: readonly string[], quoted?: Set<number>) {
   const definitions = new Map<string, string>();
-  const prose = proseLines(lines, quoted);
+  const { prose, containers } = proseLines(lines, quoted);
   // a definition can't interrupt a paragraph, so a code span running across lines holds none either
   let opens = true;
 
   for (const [index, line] of prose.entries()) {
-    const probe = `${line}\n${prose[index + 1] ?? ''}`;
-    const definition = opens && line && linkDefinition.exec(probe);
+    const current = containers.get(index);
+    const next = containers.get(index + 1);
+    const probe = `${current?.content ?? ''}\n${next?.starts ? '' : (next?.content ?? '')}`;
+
+    const definition =
+      (opens || current?.starts) && line && linkDefinition.exec(probe);
 
     if (!definition) {
-      opens = line === undefined || singleLineBlock.test(unquoted(line));
+      opens = !current?.content.trim() || singleLineBlock.test(current.content);
 
       continue;
     }

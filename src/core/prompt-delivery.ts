@@ -135,10 +135,13 @@ export class PromptDelivery {
   /** the halt count of an idle submission waiting for an older drain to settle before it drains again. */
   private waiting?: number;
   private continuing?: Continuation;
-  private reviewPreflight?: {
-    stop: AbortController;
-    checked: Promise<string | undefined>;
-  };
+  private readonly reviewPreflights = new Map<
+    string | undefined,
+    {
+      stop: AbortController;
+      checked: Promise<string | undefined>;
+    }
+  >();
   private pendingFeedbackReview?: PendingFeedbackReview;
   private readonly reviewCaptures = new ReviewCaptures();
   private expansionTurn?: { batch: ReviewBatch; expansion: ReviewExpansion };
@@ -358,14 +361,10 @@ export class PromptDelivery {
 
   /** a pause stops work as Escape does, so the waiting /review it would restart goes too; its delivery hold stays the pause's. */
   pauseStop(stop: (options: AgentStopOptions) => Promise<void>): Promise<void> {
-    const checked = this.reviewPreflight?.checked;
+    const owner = this.host.record()?.id;
+    const checked = this.reviewPreflights.get(owner)?.checked;
     const deadline = stopDeadline();
-
-    const captures = this.reviewCaptures.stopping(
-      this.host.record()?.id,
-      deadline,
-    );
-
+    const captures = this.reviewCaptures.stopping(owner, deadline);
     this.dropReviewRequest('a peer paused the work', undefined, { deadline });
 
     return joinStops([checked, captures, stop({ deadline })]);
@@ -386,7 +385,7 @@ export class PromptDelivery {
       deadline: stopDeadline(options.deadline),
     });
 
-    this.reviewPreflight?.stop.abort(stop);
+    this.reviewPreflights.get(this.host.record()?.id)?.stop.abort(stop);
 
     if (continuing !== undefined)
       this.endReview(undefined).catch((error: unknown) =>
@@ -475,7 +474,7 @@ export class PromptDelivery {
     const epoch = this.reviewEpoch;
     const pending = this.pendingFeedbackReview;
     // the request stays pending through this read, so a stop, a pause or a prompt meanwhile still finds it
-    const lost = await this.checkReviewBinding();
+    const binding = await this.checkReviewBinding();
     const tip = await pending?.tip;
 
     if (
@@ -485,6 +484,8 @@ export class PromptDelivery {
       !ready()
     )
       return true;
+
+    const lost = binding ?? this.revokedReview();
 
     if (lost) {
       this.dropReviewRequest(lost);
@@ -575,14 +576,12 @@ export class PromptDelivery {
     return this.continueReview(this.continuing);
   }
 
-  /**
-   * the continuation of a finished review waits out a delivery hold, such as a /compact, and rechecks its automatic
-   * turn's binding before dispatch. a drop meanwhile, from a stop or /clear, ends it instead.
-   */
+  /** recheck the binding after delivery holds, since a stop or /clear can drop the continuation. */
   private async continueReview(continuation: Continuation): Promise<boolean> {
     if (!this.automaticReady()) return false;
 
-    const lost = await this.checkReviewBinding(continuation);
+    const lost =
+      (await this.checkReviewBinding(continuation)) ?? this.revokedReview();
 
     if (this.continuing !== continuation) return true;
 
@@ -610,7 +609,7 @@ export class PromptDelivery {
 
     if (expansion && review) {
       this.expansionTurn = { batch: review, expansion };
-      instruction += `\n\nWitch requires expanded verification for this batch. This outcome does not authorize a push. Recheck the numbered blockers and the authority for each fix. Finish the authorized fixes, verify them, and commit only this batch's changes on ${expansion.tip}. Request /review from the checkout root. Cover the union of paths changed by outgoing commits outside the published base's history and paths changed from each merge base of the published base and prepared tip to that tip. Outgoing merge commits contribute paths that differ from all parents. Name every path in that union still present at the tip, including paths changed on the published pull request before this batch. Use --review '' only when the union contains deletions and no paths still present at the tip. End this turn after admission without pushing, posting fix replies, or writing the receipt. If you cannot make the required fix or the request is refused, record the affected findings as blocked and give the reason.`;
+      instruction += `\n\nWitch requires expanded verification for this batch. This outcome does not authorize a push. Recheck the numbered blockers and the authority for each fix. Finish the authorized fixes, verify them, and commit only this batch's changes on ${expansion.tip}. Request /review from the checkout root. Cover the union of paths changed by outgoing commits outside the published base's history and paths changed from each merge base of the published base and prepared tip to that tip. Include paths in the published pull request's diff whose entries changed between its published head and the prepared tip. Outgoing merge commits contribute paths that differ from all parents. Name every path in that union still present at the tip, including paths changed on the published pull request before this batch. Use --review '' only when the union contains deletions and no paths still present at the tip. End this turn after admission without pushing, posting fix replies, or writing the receipt. If you cannot make the required fix or the request is refused, record the affected findings as blocked and give the reason.`;
     } else if (verification)
       instruction += `\n\n${verificationInstruction(verification)}`;
 
@@ -686,18 +685,15 @@ export class PromptDelivery {
     );
   }
 
-  /** a request waits to run, or a finished review's continuation waits for delivery. */
   private get reviewWaiting(): boolean {
     return (
       this.host.reviews.requested !== undefined || this.continuing !== undefined
     );
   }
 
-  /**
-   * why a review an automatic turn requested, or its continuation, can't go on: that turn's claim or checked-out
-   * branch changed, which a queued prompt can do before a repository read catches up, or the check itself failed.
-   */
+  /** a queued prompt can change the branch or claim before the repository watcher catches up. */
   private checkReviewBinding(continuation?: Continuation) {
+    const owner = this.host.record()?.id;
     const stop = new AbortController();
 
     const checked = this.bindingLost(stop.signal).then(
@@ -706,11 +702,17 @@ export class PromptDelivery {
         (continuation && this.expandedReviewLost(continuation, stop.signal)),
     );
 
-    this.reviewPreflight = { stop, checked };
+    this.reviewPreflights.set(owner, { stop, checked });
 
     return checked.finally(() => {
-      if (this.reviewPreflight?.stop === stop) this.reviewPreflight = undefined;
+      if (this.reviewPreflights.get(owner)?.stop === stop)
+        this.reviewPreflights.delete(owner);
     });
+  }
+
+  private revokedReview() {
+    if (this.feedback.reviewRevoked() || this.repair.reviewRevoked())
+      return 'its review handling was revoked';
   }
 
   private async bindingLost(signal: AbortSignal): Promise<string | undefined> {
@@ -740,17 +742,14 @@ export class PromptDelivery {
 
       return `its ownership check failed: ${errorMessage(error)}`;
     }
-
-    // read after the ownership check, so a revocation during it still stops the continuation
-    if (this.feedback.reviewRevoked() || this.repair.reviewRevoked())
-      return 'its review handling was revoked';
   }
 
   interrupted(options: AgentStopOptions): Promise<void> {
-    const checked = this.reviewPreflight?.checked;
+    const owner = this.host.record()?.id;
+    const checked = this.reviewPreflights.get(owner)?.checked;
 
     const captures = this.reviewCaptures.stopping(
-      this.host.record()?.id,
+      owner,
       stopDeadline(options.deadline),
     );
 

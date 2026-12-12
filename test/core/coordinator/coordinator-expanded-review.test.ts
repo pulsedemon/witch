@@ -25,6 +25,7 @@ import { when } from '../../fixtures/coordinator.js';
 import { git } from '../../fixtures/coordination.js';
 import {
   blockedWriter,
+  closeAtPreflight,
   isCleanupTimeout,
   receiptPath,
   reviewGit,
@@ -54,6 +55,8 @@ type Fault =
   | 'commit before verification'
   | 'working edit before verification'
   | 'remote moved'
+  | 'closed during expanded preflight'
+  | 'closed after expanded preflight'
   | 'base moved after verification'
   | 'base unavailable locally'
   | 'interrupted preflight'
@@ -447,6 +450,12 @@ async function expanding(
 
       assert.match(brief, /guide\.md:1: link target absent\.md does not exist/);
     }
+
+    if (
+      fault === 'closed during expanded preflight' ||
+      fault === 'closed after expanded preflight'
+    )
+      closeAtPreflight(x, fault === 'closed after expanded preflight');
 
     if (fault === 'base moved after verification')
       x.source.baseCommit = prepared;
@@ -955,6 +964,15 @@ async function expanding(
       x.c.snapshot.items.filter(({ text }) => finished(text)).at(-1)?.text,
   );
 
+  if (
+    fault === 'closed during expanded preflight' ||
+    fault === 'closed after expanded preflight'
+  )
+    blocked =
+      x.c.snapshot.items.find(({ text }) =>
+        text.includes('its review handling was revoked'),
+      )?.text ?? '';
+
   if (fault === 'base moved after verification')
     blocked =
       x.c.snapshot.items.find(({ text }) =>
@@ -1140,6 +1158,8 @@ test.for([
     2,
     /published base changed after verification/,
   ],
+  ['closed during expanded preflight', 2, /its review handling was revoked/],
+  ['closed after expanded preflight', 2, /its review handling was revoked/],
   ['octopus merge', 1, /outgoing merge with more than two parents/],
   [
     'renamed merge result omitted',
@@ -1377,34 +1397,6 @@ test('a CRLF checkout does not match an LF commit for a path marked -text', asyn
     ),
     /reviewed bytes do not match the prepared commit: example.md/,
   );
-});
-
-test('expanded verification shows removed text from a deletion on the published pull request', async (t) => {
-  const { cwd, source } = await setup(t);
-  const at = (...args: string[]) => git('-C', cwd, ...args);
-  const head = async () => (await at('rev-parse', 'HEAD')).stdout.trim();
-  await writeFile(join(cwd, 'old.md'), 'old evidence\n');
-  await at('add', 'old.md');
-  await at('commit', '-m', 'base evidence');
-  source.baseCommit = await head();
-  await at('rm', 'old.md');
-  await at('commit', '-m', 'remove evidence on the published branch');
-  source.pullRequest.commit = await head();
-  await at('commit', '--allow-empty', '-m', 'prepare feedback');
-  const prepared = await head();
-  await at('commit', '--allow-empty', '-m', 'prepare the successor');
-
-  const expanded = await expandedReview.expandedTargets(
-    cwd,
-    source.pullRequest,
-    prepared,
-    await head(),
-    [],
-    new AbortController().signal,
-  );
-
-  assert.deepEqual(expanded.deleted, ['old.md']);
-  assert.match(expanded.removals, /^-old evidence$/m);
 });
 
 test.for(['gitlink', 'invalid UTF-8'] as const)(
