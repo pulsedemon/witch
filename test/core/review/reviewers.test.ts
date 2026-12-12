@@ -3,15 +3,7 @@ import processes, { execFileSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import {
-  closeSync,
-  constants,
-  openSync,
-  promises as files,
-  readFileSync,
-  watch,
-  writeSync,
-} from 'node:fs';
+import { constants, promises as files, readFileSync, watch } from 'node:fs';
 import {
   access,
   chmod,
@@ -25,7 +17,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
 import timers, { setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { test, vi } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import type { FamiliarAction } from '../../../src/agents/familiar-report.js';
 import {
   NativeStop,
@@ -43,7 +35,12 @@ import { unitCoordinationFixture } from '../../fixtures/coordination.js';
 import { unitFixture } from '../../fixtures/coordinator.js';
 import { followUps } from '../../fixtures/plan-review-launch.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { until, within } from '../../fixtures/within.js';
+import {
+  settled,
+  unlessAborted,
+  until,
+  within,
+} from '../../fixtures/within.js';
 
 const origin = { conversation: 'fixture', activation: randomUUID() };
 
@@ -72,9 +69,9 @@ async function setup(register: Parameters<typeof orderedCleanup>[0]) {
   await writeFile(
     join(bin, 'codex'),
     `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fileURLToPath(new URL('../../fixtures/codex.mjs', import.meta.url)))} "$@"\n`,
+    { mode: 0o700 },
   );
 
-  await chmod(join(bin, 'codex'), 0o700);
   const prefix = coordination.commandPrefixes().familiar;
 
   /** a reviewer that runs in its own directory, so its fixture's `launched.json` names its native pid. */
@@ -139,6 +136,27 @@ function alive(pid: number): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+async function killIfPresent(pid: number) {
+  const deadline = performance.now() + 1000;
+
+  for (;;) {
+    try {
+      process.kill(pid, 'SIGKILL');
+
+      return;
+    } catch (error) {
+      const { code } = error as NodeJS.ErrnoException;
+
+      if (code === 'ESRCH') return;
+
+      if (pid >= 0 || code !== 'EPERM' || performance.now() >= deadline)
+        throw error;
+    }
+
+    await setImmediate();
   }
 }
 
@@ -258,7 +276,6 @@ test('an unexpected name falls through to the live session', async (t) => {
 test('a familiar request fails the reviewer', async (t) => {
   const { coordinator, root, reviewer } = await setup(t.onTestFinished);
   const asking = await reviewer('review-a1-1-codex-0', 'codex');
-  await writeFile(join(asking.directory, 'release'), '');
 
   const [result] = await within(
     coordinator.reviewers.run({
@@ -301,7 +318,7 @@ test('a Witch-launched Codex reviewer refuses a writable native policy before di
 
 test('a Witch-launched Codex reviewer reports the model that finished its answer', async (t) => {
   const { coordinator, root, reviewer } = await setup(t.onTestFinished);
-  const routed = await reviewer('review-model-codex', 'codex');
+  const routed = await reviewer('model-review', 'codex', 'success', 'other');
   vi.stubEnv('WITCH_CODEX_FAMILIAR_FIXTURE', 'review-model-after-answer');
 
   try {
@@ -316,7 +333,6 @@ test('a Witch-launched Codex reviewer reports the model that finished its answer
     assert.equal(result!.report, 'Reviewed.');
     assert.equal(result!.model, 'model-a');
 
-    // the reroute after the answer leaves the answer model's own effort
     const entry = coordinator.snapshot.subagents.find(
       ({ name }) => name === routed.name,
     );
@@ -572,7 +588,7 @@ test('an abort releases a stalled report read', async () => {
   const reportFile = join(root, 'report.md');
   const controller = new AbortController();
   const actual = files.readFile;
-  let reading = false;
+  const reading = Promise.withResolvers<void>();
 
   const spy = vi.spyOn(files, 'readFile').mockImplementation(((
     path: string,
@@ -580,7 +596,7 @@ test('an abort releases a stalled report read', async () => {
   ) => {
     if (path !== reportFile) return actual(path, ...rest);
 
-    reading = true;
+    reading.resolve();
 
     return new Promise(() => {});
   }) as never);
@@ -594,7 +610,7 @@ test('an abort releases a stalled report read', async () => {
       signal: controller.signal,
     });
 
-    await until('the report read', () => reading, 5000);
+    await within(reading.promise, 5000, 'the report read');
     controller.abort();
 
     assert.deepEqual(await within(running, 3000, 'the run'), [
@@ -607,28 +623,27 @@ test('an abort releases a stalled report read', async () => {
 });
 
 test('an aborted signal spawns nothing', async () => {
-  const root = await scratch('witch-reviewers-');
   const controller = new AbortController();
   controller.abort();
+  const spawn = vi.spyOn(processes, 'spawn');
+  syncBuiltinESMExports();
 
-  const results = await new Reviewers(() => {}).run({
-    cwd: root,
-    reviewers: [
-      {
-        name: 'r',
-        command: 'touch started',
-        reportFile: join(root, 'report.md'),
-      },
-    ],
-    signal: controller.signal,
-  });
+  try {
+    const results = await new Reviewers(() => {}).run({
+      cwd: '/',
+      reviewers: [{ name: 'r', command: 'true', reportFile: '/dev/null' }],
+      signal: controller.signal,
+    });
 
-  assert.deepEqual(results, [{ code: null, report: '' }]);
-  await assert.rejects(readFile(join(root, 'started')), { code: 'ENOENT' });
+    assert.deepEqual(results, [{ code: null, report: '' }]);
+    assert.equal(spawn.mock.calls.length, 0);
+  } finally {
+    spawn.mockRestore();
+    syncBuiltinESMExports();
+  }
 });
 
 test('cleanup waits while macOS answers EPERM for an exiting group', async () => {
-  const root = await scratch('witch-reviewers-');
   const kill = process.kill.bind(process);
   const sent: (string | number | undefined)[] = [];
   let probes = 0;
@@ -650,14 +665,8 @@ test('cleanup waits while macOS answers EPERM for an exiting group', async () =>
 
   try {
     const [result] = await new Reviewers(() => {}).run({
-      cwd: root,
-      reviewers: [
-        {
-          name: 'r',
-          command: 'true',
-          reportFile: join(root, 'report.md'),
-        },
-      ],
+      cwd: '/',
+      reviewers: [{ name: 'r', command: 'true', reportFile: '/dev/null' }],
       signal: new AbortController().signal,
     });
 
@@ -668,8 +677,23 @@ test('cleanup waits while macOS answers EPERM for an exiting group', async () =>
   }
 });
 
+async function assertStopTimeout(running: Promise<unknown>, ms: number) {
+  const ended = settled(running);
+  await vi.advanceTimersByTimeAsync(ms - 1);
+  assert.equal(ended(), false);
+  await vi.advanceTimersByTimeAsync(1);
+  assert.equal(ended(), true);
+  await assert.rejects(running, NativeStopTimeout);
+}
+
+function registerClaude(reviewers: Reviewers, name: string) {
+  reviewers.report(
+    { kind: 'familiar-register', run: randomUUID(), name, runtime: 'claude' },
+    origin,
+  );
+}
+
 test('a reviewer that outlives the stop deadline ends the run at the deadline', async () => {
-  const root = await scratch('witch-reviewers-');
   const kill = process.kill.bind(process);
   const groups = new Set<number>();
 
@@ -693,38 +717,23 @@ test('a reviewer that outlives the stop deadline ends the run at the deadline', 
     );
 
     const running = reviewers.run({
-      cwd: root,
+      cwd: '/',
       reviewers: [
-        {
-          name: 'r',
-          command: 'exec sleep 30',
-          reportFile: join(root, 'report.md'),
-        },
+        { name: 'r', command: 'exec sleep 30', reportFile: '/dev/null' },
       ],
       signal: controller.signal,
     });
 
-    reviewers.report(
-      {
-        kind: 'familiar-register',
-        run: randomUUID(),
-        name: 'r',
-        runtime: 'claude',
-      },
-      origin,
-    );
-
+    registerClaude(reviewers, 'r');
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
-    const missed = assert.rejects(running, NativeStopTimeout);
     controller.abort(new NativeStop({ deadline: performance.now() + 1500 }));
-    await vi.advanceTimersByTimeAsync(1500);
-    await missed;
+    await assertStopTimeout(running, 1500);
     assert.deepEqual(events, ['running', 'stopped']);
   } finally {
     vi.useRealTimers();
     spy.mockRestore();
 
-    for (const group of groups) kill(-group, 'SIGKILL');
+    for (const group of groups) await killIfPresent(-group);
   }
 });
 
@@ -777,28 +786,32 @@ setInterval(() => {}, 1000);
   spawned.mockRestore();
   syncBuiltinESMExports();
   let pid: number | undefined;
+  let completed = false;
 
   try {
-    await ready.promise;
+    const deadline = AbortSignal.timeout(5000);
+    await unlessAborted(ready.promise, deadline);
     pid = Number(await readFile(join(root, 'ready'), 'utf8'));
     assert.ok(pid > 0);
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
     controller.abort();
-    await Promise.all([exited, signalled.promise]);
+    await unlessAborted(Promise.all([exited, signalled.promise]), deadline);
     process.kill(pid, 'SIGUSR1');
-    await running;
+    await unlessAborted(running, deadline);
+    completed = true;
     assert.equal(await readFile(join(root, 'stopped'), 'utf8'), 'yes');
   } finally {
     vi.useRealTimers();
     watcher.close();
 
-    if (shell.pid && alive(shell.pid)) process.kill(-shell.pid, 'SIGKILL');
-    else if (pid && alive(pid)) process.kill(pid, 'SIGKILL');
+    if (!completed) {
+      if (shell.pid && alive(shell.pid)) await killIfPresent(-shell.pid);
+      else if (pid) await killIfPresent(pid);
+    }
   }
 });
 
 test('an abort after the commands exit ends cleanup at its own deadline and stops probing', async () => {
-  const root = await scratch('witch-reviewers-');
   const kill = process.kill.bind(process);
   const sent: (string | number | undefined)[] = [];
 
@@ -825,25 +838,20 @@ test('an abort after the commands exit ends cleanup at its own deadline and stop
     );
 
   syncBuiltinESMExports();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
 
   try {
     const controller = new AbortController();
 
     const running = new Reviewers(() => {}).run({
-      cwd: root,
-      reviewers: [
-        { name: 'r', command: 'true', reportFile: join(root, 'report.md') },
-      ],
+      cwd: '/',
+      reviewers: [{ name: 'r', command: 'true', reportFile: '/dev/null' }],
       signal: controller.signal,
     });
 
     await until('the cleanup wait', () => sent.includes(0));
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
     controller.abort(new NativeStop({ deadline: performance.now() + 500 }));
-    const missed = assert.rejects(running, NativeStopTimeout);
-    // each poll probes once more as it wakes past the deadline
-    await vi.advanceTimersByTimeAsync(1000);
-    await missed;
+    await assertStopTimeout(running, 500);
     const probes = sent.length;
     await vi.advanceTimersByTimeAsync(1000);
     assert.equal(sent.length, probes);
@@ -876,16 +884,7 @@ test('retaining a registered reviewer stops its unregistered sibling', async () 
   });
 
   try {
-    reviewers.report(
-      {
-        kind: 'familiar-register',
-        run: randomUUID(),
-        name: 'admitted',
-        runtime: 'claude',
-      },
-      origin,
-    );
-
+    registerClaude(reviewers, 'admitted');
     assert.equal(reviewers.retain(origin.conversation), true);
     await until('unregistered sibling exits', () => !alive(groups[1]!));
     assert.ok(alive(groups[0]!));
@@ -933,16 +932,7 @@ test('a wrapper already in cleanup reports a missed retirement deadline while it
   });
 
   try {
-    reviewers.report(
-      {
-        kind: 'familiar-register',
-        run: randomUUID(),
-        name: 'admitted',
-        runtime: 'claude',
-      },
-      origin,
-    );
-
+    registerClaude(reviewers, 'admitted');
     await cleaning.promise;
     const normalDeadline = stopDeadline();
     await vi.advanceTimersByTimeAsync(normalDeadline - performance.now() - 1);
@@ -991,15 +981,14 @@ test('abort stops every reviewer', async (t) => {
   );
 });
 
+const processGroup = (pid: number) =>
+  execFileSync('ps', ['-o', 'pgid=', '-p', String(pid)], {
+    encoding: 'utf8',
+  }).trim();
+
 test('abort stops a native reviewer that ignores SIGTERM', async (t) => {
   const { coordinator, root, reviewer } = await setup(t.onTestFinished);
-
-  const stubborn = await reviewer(
-    'review-a1-1-claude-0',
-    'claude',
-    'ignore-term',
-  );
-
+  const stubborn = await reviewer('stubborn', 'claude', 'ignore-term');
   const controller = new AbortController();
 
   const running = coordinator.reviewers.run({
@@ -1008,16 +997,32 @@ test('abort stops a native reviewer that ignores SIGTERM', async (t) => {
     signal: controller.signal,
   });
 
-  const pid = await nativePid(stubborn.directory);
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  const kill = vi.spyOn(process, 'kill');
 
   try {
+    const pid = await nativePid(stubborn.directory);
+    const group = Number(processGroup(pid));
+
+    await until('the native model', () =>
+      coordinator.snapshot.subagents.some(
+        ({ name, model }) =>
+          name === stubborn.name && model === 'claude-observed',
+      ),
+    );
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
     controller.abort(new NativeStop({ deadline: performance.now() + 1500 }));
-    await vi.advanceTimersByTimeAsync(500);
-    await running;
+    await vi.advanceTimersByTimeAsync(499);
+    expect(kill).not.toHaveBeenCalledWith(-group, 'SIGKILL');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(kill).toHaveBeenCalledWith(-group, 'SIGKILL');
+    await unlessAborted(running, t.signal);
     assert.equal(alive(pid), false);
   } finally {
     vi.useRealTimers();
+    kill.mockRestore();
+
+    if (!controller.signal.aborted) controller.abort();
   }
 });
 
@@ -1042,12 +1047,8 @@ test('a killed reviewer gets a terminal event and no survivor', async (t) => {
     500,
   );
 
-  const group = execFileSync('ps', ['-o', 'pgid=', '-p', String(pid)], {
-    encoding: 'utf8',
-  }).trim();
-
   // the shell and the wrapper die outright, leaving the native CLI behind in their group
-  for (const member of execFileSync('pgrep', ['-g', group], {
+  for (const member of execFileSync('pgrep', ['-g', processGroup(pid)], {
     encoding: 'utf8',
   })
     .trim()
@@ -1106,6 +1107,23 @@ test("a native session closing leaves Witch's reviewers running", async (t) => {
 
   assert.equal(end?.text, 'Full review.\n'.repeat(7000));
 });
+
+const fifoFlags = constants.O_WRONLY | constants.O_NONBLOCK;
+
+const releaseFifo = (path: string, text: string, deadline?: AbortSignal) =>
+  until('the fifo reader', async () => {
+    assert.ok(!deadline?.aborted, 'timed out waiting for the fifo reader');
+
+    try {
+      await writeFile(path, text, { flag: fifoFlags });
+
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENXIO') throw error;
+
+      return false;
+    }
+  });
 
 test.for(['drain', 'abort', 'deadline'] as const)(
   'stderr held by a detached writer handles %s after the wrapper exits',
@@ -1168,10 +1186,11 @@ test.for(['drain', 'abort', 'deadline'] as const)(
     let released = false;
 
     try {
-      await cleaned.promise;
+      const deadline = AbortSignal.timeout(5000);
+      await unlessAborted(cleaned.promise, deadline);
 
       if (mode === 'drain') {
-        await writeFile(release, 'late\n');
+        await releaseFifo(release, 'late\n', deadline);
         released = true;
       } else if (mode === 'abort') {
         controller.abort();
@@ -1179,7 +1198,7 @@ test.for(['drain', 'abort', 'deadline'] as const)(
         await vi.advanceTimersByTimeAsync(stopDeadline() - performance.now());
       }
 
-      const [result] = await running;
+      const [result] = await unlessAborted(running, deadline);
       const missing = `ENOENT: no such file or directory, open '${reportFile}'`;
 
       assert.deepEqual(result, {
@@ -1195,22 +1214,18 @@ test.for(['drain', 'abort', 'deadline'] as const)(
       signals.mockRestore();
       const pid = Number(await readFile(ready, 'utf8').catch(() => ''));
 
-      if (!released && pid) kill(pid, 'SIGKILL');
+      if (!released && pid) await killIfPresent(pid);
     }
   },
 );
 
-/**
- * a reviewer that exits at once beside one that waits on a fifo, with every group signal recorded. while `held`, the
- * first reviewer's group answers every signal as if it still had a member.
- */
+/** while held, the first reviewer's group answers signals as if it still had a member. */
 async function outlived({ held = false } = {}) {
   const root = await scratch('witch-reviewers-');
   const gate = join(root, 'gate');
   execFileSync('mkfifo', [gate]);
   const kill = process.kill.bind(process);
   const sent: [group: number, signal: string | number | undefined][] = [];
-  let settled = false;
 
   const group = (file: string): number | undefined => {
     try {
@@ -1250,31 +1265,39 @@ async function outlived({ held = false } = {}) {
     signal: controller.signal,
   });
 
-  void running.then(
-    () => (settled = true),
-    () => (settled = true),
-  );
+  const ended = settled(running);
 
-  await until('both reviewers to start', () =>
-    Boolean(group('first.pid') && group('slow.pid')),
-  );
+  const close = async () => {
+    vi.useRealTimers();
+    held = false;
+    await writeFile(gate, 'go\n', { flag: fifoFlags }).catch(() => {});
+    controller.abort(new NativeStop({ deadline: performance.now() + 1000 }));
+    await running.catch(() => {});
+    spy.mockRestore();
+  };
 
-  const first = group('first.pid')!;
-  const slow = group('slow.pid')!;
+  try {
+    await until('both reviewers to start', () =>
+      Boolean(group('first.pid') && group('slow.pid')),
+    );
+  } catch (error) {
+    await close();
+
+    throw error;
+  }
 
   return {
     running,
-    first,
-    slow,
+    first: group('first.pid')!,
+    slow: group('slow.pid')!,
     sent,
-    settled: () => settled,
-    /** the signals sent to a group from `mark` on. */
+    settled: ended,
     to: (target: number, mark = 0) =>
       sent
         .slice(mark)
         .filter(([named]) => named === target)
         .map(([, signal]) => signal),
-    release: () => writeFile(gate, 'go\n'),
+    release: () => releaseFifo(gate, 'go\n'),
     stop: (deadline: number) =>
       controller.abort(
         new NativeStop({ deadline: performance.now() + deadline }),
@@ -1282,27 +1305,7 @@ async function outlived({ held = false } = {}) {
     letGo: () => {
       held = false;
     },
-    async close() {
-      vi.useRealTimers();
-      held = false;
-
-      // releases the slow reviewer only while it still reads the fifo, which a failed test can leave it doing
-      try {
-        const writer = openSync(
-          gate,
-          constants.O_WRONLY | constants.O_NONBLOCK,
-        );
-
-        writeSync(writer, 'go\n');
-        closeSync(writer);
-      } catch {
-        // no reader is left
-      }
-
-      controller.abort(new NativeStop({ deadline: performance.now() + 1000 }));
-      await running.catch(() => {});
-      spy.mockRestore();
-    },
+    close,
   };
 }
 
@@ -1481,6 +1484,7 @@ test('an admitted file reviewer finishes on its original binding after a model s
     });
 
     assert.equal(retired.kind, 'error');
+    assert.match(retired.message, /activation is no longer current/);
     await writeFile(join(one.directory, 'release'), '');
     const [result] = await within(running, 10000, 'reviewer report');
     assert.equal(result!.code, 0);
