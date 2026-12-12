@@ -18,7 +18,6 @@ const actor = z.object({ __typename: z.string(), login: z.string() });
 const comment = z.object({
   id: z.string(),
   body: z.string(),
-  bodyHTML: z.string().optional(),
   url: z.string(),
   author: actor.nullable(),
   authorAssociation: z.string(),
@@ -136,7 +135,7 @@ export function copilotRequested(source: GitHubReviews): boolean {
 }
 
 const commentFields =
-  'id body bodyHTML url author { __typename login } authorAssociation createdAt updatedAt';
+  'id body url author { __typename login } authorAssociation createdAt updatedAt';
 
 const reviewCommentFields = `${commentFields} state pullRequestReview { id }`;
 
@@ -144,7 +143,7 @@ const threadFields = `id isResolved isOutdated path line
   comments(first:100) { nodes { ${reviewCommentFields} } pageInfo { hasNextPage endCursor } }`;
 
 const reviewFields =
-  'id body bodyHTML url author { __typename login } authorAssociation state submittedAt commit { oid }';
+  'id body url author { __typename login } authorAssociation state submittedAt commit { oid }';
 
 const requestedFields =
   'requestedReviewer { __typename ... on Bot { login } ... on User { login } }';
@@ -232,6 +231,34 @@ function client(pr: PullRequest, cwd: string, signal: AbortSignal, run: Run) {
   };
 
   return { api, graphql, owner, name, number };
+}
+
+/** reads only the rendered reply selected for receipt verification. */
+export async function readReplyHtml(
+  pr: PullRequest,
+  cwd: string,
+  signal: AbortSignal,
+  reply: { id: string; body: string },
+  run: Run = runCommand,
+): Promise<string> {
+  const { graphql } = client(pr, cwd, signal, run);
+
+  const { node } = await graphql(
+    'query($id:ID!) { node(id:$id) { ... on Comment { body bodyHTML } } }',
+    { id: reply.id },
+  );
+
+  const current = z
+    .object({ body: z.string(), bodyHTML: z.string() })
+    .nullable()
+    .parse(node);
+
+  if (!current || current.body !== reply.body)
+    throw new Error(
+      'The reply changed while its rendered links were being read.',
+    );
+
+  return current.bodyHTML;
 }
 
 export async function readPublishedRefs(

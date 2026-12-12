@@ -29,7 +29,7 @@ import {
 } from '../../fixtures/feedback-reviews.js';
 import { git, pauseDiscovery } from '../../fixtures/coordination.js';
 import { when } from '../../fixtures/coordinator.js';
-import { reviewSource } from '../../fixtures/github-reviews.js';
+import { renderReply, reviewSource } from '../../fixtures/github-reviews.js';
 import { unlessAborted, until } from '../../fixtures/within.js';
 import type { TurnRunner } from '../../../src/core/turn-runner.js';
 import type { PromptDelivery } from '../../../src/core/prompt-delivery.js';
@@ -1220,6 +1220,7 @@ test.for(['source', 'commit', 'html', 'html-comment', undefined])(
     const commit = 'b'.repeat(40);
     const commitUrl = `https://github.com/team/project/commit/${commit}`;
     const replyUrl = `${source.pullRequest.url}#issuecomment-2`;
+    const check = vi.fn(async () => true);
 
     const batch = {
       id: randomUUID(),
@@ -1249,8 +1250,6 @@ test.for(['source', 'commit', 'html', 'html-comment', undefined])(
       body: `fixed ${hidden === 'source' ? `\`${original.url}\`` : sourceLink} in ${hidden === 'commit' ? `\`${commitUrl}\`` : hidden === 'html-comment' ? `<!-- ${commitLink} -->` : commitLink}`,
     });
 
-    const check = vi.fn(async () => true);
-
     const reconciled = await reconcileReviews(
       state,
       batch,
@@ -1268,6 +1267,7 @@ test.for(['source', 'commit', 'html', 'html-comment', undefined])(
       },
       source,
       check,
+      renderReply,
     );
 
     const expected =

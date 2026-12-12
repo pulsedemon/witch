@@ -3,6 +3,7 @@ import { test } from 'vitest';
 import {
   isCopilot,
   readPublishedRefs,
+  readReplyHtml,
   reviewCommitPushed,
 } from '../../../src/core/review/github-reviews.js';
 import type { Run } from '../../../src/core/repository/repository.js';
@@ -55,6 +56,31 @@ test('published refs require a single metadata read', async () => {
     pullRequest: { ...scriptedPr, commit: 'fresh-head' },
     baseCommit: base,
   });
+});
+
+test('receipt verification fetches the selected reply and rejects a concurrent edit', async () => {
+  const reply = { id: 'reply-id', body: 'original' };
+
+  const fetch = (body: string) =>
+    readReplyHtml(
+      scriptedPr,
+      '/checkout',
+      new AbortController().signal,
+      reply,
+      async (_command, args) => {
+        assert.ok(args.includes('id=reply-id'));
+        assert.match(args.join(' '), /node\(id:\$id\).*bodyHTML/);
+
+        return {
+          stdout: JSON.stringify({
+            data: { node: { body, bodyHTML: '<p>original</p>' } },
+          }),
+        };
+      },
+    );
+
+  assert.equal(await fetch('original'), '<p>original</p>');
+  await assert.rejects(fetch('edited'), /reply changed/);
 });
 
 test('submitted feedback survives removal of the request and preserves source relationships', async () => {
@@ -189,6 +215,8 @@ test('every root page and nested thread-comment page reaches the snapshot', asyn
     result.threads[0]!.comments.map(({ state }) => state),
     ['SUBMITTED', 'PENDING'],
   );
+
+  assert.ok(f.queries.every((query) => !query.includes('bodyHTML')));
 
   // the stub answers any selection, so the queries themselves must ask for publication state
   for (const query of [

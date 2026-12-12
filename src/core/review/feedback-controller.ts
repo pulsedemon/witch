@@ -22,6 +22,7 @@ import {
   copilotRequested,
   isCopilot,
   readGitHubReviews,
+  readReplyHtml,
   reviewCommitPushed,
 } from './github-reviews.js';
 import type { GitHubReviews } from './github-reviews.js';
@@ -325,13 +326,20 @@ export class FeedbackController {
       const result = await readJson(batch.result, reviewResultSchema);
 
       if (result)
-        return await reconcileReviews(state, batch, result, source, (commit) =>
-          reviewCommitPushed(
-            source.pullRequest,
-            commit,
-            cwd,
-            this.abort.signal,
-          ),
+        return await reconcileReviews(
+          state,
+          batch,
+          result,
+          source,
+          (commit) =>
+            reviewCommitPushed(
+              source.pullRequest,
+              commit,
+              cwd,
+              this.abort.signal,
+            ),
+          (reply) =>
+            readReplyHtml(source.pullRequest, cwd, this.abort.signal, reply),
         );
 
       return blockReviewBatch(

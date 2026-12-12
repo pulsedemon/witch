@@ -13,7 +13,7 @@ import type {
 import { conversationRecordSchema } from '../../src/core/state.js';
 import { orderedCleanup } from './cleanup.js';
 import { unitCoordinationFixture, git } from './coordination.js';
-import { reviewSource } from './github-reviews.js';
+import { renderReply, reviewSource } from './github-reviews.js';
 import { scratch } from './scratch.js';
 import { until } from './within.js';
 import { repositoryRead } from './repository.js';
@@ -44,6 +44,10 @@ export async function setup(t: TestContext, subdirectory = '') {
 
     return structuredClone(source);
   });
+
+  vi.spyOn(github, 'readReplyHtml').mockImplementation(
+    (_pr, _cwd, _signal, reply) => renderReply(reply),
+  );
 
   vi.spyOn(github, 'readPublishedRefs').mockImplementation(async () => ({
     pullRequest: structuredClone(source.pullRequest),

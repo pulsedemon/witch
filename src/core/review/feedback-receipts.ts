@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 import { parseFragment } from 'parse5';
-import { marked } from 'marked';
 import { z } from 'zod';
 import { isCopilot, isViewer, trusted } from './github-reviews.js';
 import type { GitHubReviews } from './github-reviews.js';
@@ -343,6 +342,7 @@ export async function reconcileReviews(
   result: ReviewResult,
   source: GitHubReviews,
   commitPushed: (commit: string) => Promise<boolean>,
+  renderReply: (reply: { id: string; body: string }) => Promise<string>,
 ): Promise<FeedbackState> {
   const state = structuredClone(current);
 
@@ -547,9 +547,7 @@ export async function reconcileReviews(
         continue;
       }
 
-      const links =
-        reply &&
-        linkedUrls(reply.bodyHTML ?? marked.parser(marked.lexer(reply.body)));
+      const links = reply && linkedUrls(await renderReply(reply));
 
       if (!links || (item.kind !== 'thread' && !links.has(item.url)))
         failure =
