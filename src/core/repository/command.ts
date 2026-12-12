@@ -1,5 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import type { ExecFileException } from 'node:child_process';
+import type { Readable, Writable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
@@ -15,16 +16,28 @@ import type { Run } from './repository.js';
 
 const execute = promisify(execFile);
 
+type CommandInput = (stdin: Writable, stdout: Readable) => Promise<void>;
+
 export async function runCommand(
   command: string,
   args: string[],
   options: Parameters<Run>[2],
+  input?: CommandInput,
 ): ReturnType<Run> {
-  if (options.signal)
-    return cancellable(command, args, options.signal, options);
+  if (options.signal || input)
+    return cancellable(
+      command,
+      args,
+      options.signal ?? new AbortController().signal,
+      options,
+      input,
+    );
 
   try {
-    return await execute(command, args, options);
+    return await execute(command, args, {
+      ...options,
+      killSignal: options.killSignal ?? 'SIGKILL',
+    });
   } catch (error) {
     const failure = error as ExecFileException;
 
@@ -41,13 +54,14 @@ async function cancellable(
   args: string[],
   signal: AbortSignal,
   options: Parameters<Run>[2],
+  input?: CommandInput,
 ): ReturnType<Run> {
   const { child, finished, interrupt } = cancellableProcess(
     command,
     args,
     signal,
     options,
-    false,
+    input ? 'input' : 'buffered',
   );
 
   const output = { stdout: '', stderr: '' };
@@ -78,6 +92,14 @@ async function cancellable(
     child[name]!.once('end', () => (output[name] += decoder.end()));
   }
 
+  let inputFailure: unknown;
+
+  if (input) child.stdin!.on('error', () => {});
+
+  const sent = input?.(child.stdin!, child.stdout!)
+    .catch((error: unknown) => (inputFailure = error))
+    .finally(() => child.stdin!.end());
+
   const { result, timedOut, stopped, error } = await finished;
   const failed = error ?? failure;
 
@@ -95,6 +117,10 @@ async function cancellable(
       },
     );
 
+  await sent;
+
+  if (inputFailure) throw inputFailure;
+
   return output;
 }
 
@@ -108,7 +134,7 @@ export function streamCommand(
     args,
     options.signal,
     options,
-    true,
+    'streaming',
   );
 
   let diagnostic = '';
@@ -160,7 +186,7 @@ function cancellableProcess(
   args: string[],
   signal: AbortSignal,
   options: Parameters<Run>[2],
-  streaming: boolean,
+  mode: 'buffered' | 'input' | 'streaming',
 ) {
   signal.throwIfAborted();
 
@@ -168,7 +194,7 @@ function cancellableProcess(
     cwd: options.cwd,
     env: options.env,
     detached: true,
-    stdio: [streaming ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    stdio: [mode === 'buffered' ? 'ignore' : 'pipe', 'pipe', 'pipe'],
   });
 
   let error: Error | undefined;
@@ -177,6 +203,7 @@ function cancellableProcess(
   /** the command's group, until a signal finds it without a member, since an empty group's id can be reused. */
   let group = child.pid;
   let watch: ReturnType<typeof setInterval> | undefined;
+  let escalate: ReturnType<typeof setTimeout> | undefined;
 
   const signalOwned = (sent: NodeJS.Signals | 0) => {
     if (group === undefined || signalGroup(group, sent)) return;
@@ -198,6 +225,10 @@ function cancellableProcess(
   const interrupt = () => {
     stopped = true;
     signalOwned(stopSignal);
+
+    if (mode === 'input' && group !== undefined)
+      escalate ??= setTimeout(() => signalOwned('SIGKILL'), 250);
+
     release();
   };
 
@@ -211,7 +242,7 @@ function cancellableProcess(
           timedOut = true;
           interrupt();
 
-          if (streaming) expire(stopDeadline());
+          if (mode === 'streaming') expire(stopDeadline());
         }, options.timeout)
       : undefined;
 
@@ -238,7 +269,7 @@ function cancellableProcess(
 
     overdueTimer = setTimeout(
       () => {
-        if (streaming) {
+        if (mode === 'streaming') {
           child.stdin?.destroy();
           child.stdout?.destroy();
           child.stderr?.destroy();
@@ -252,7 +283,8 @@ function cancellableProcess(
 
   const stop = () => {
     const deadline =
-      stopOptions(signal)?.deadline ?? (streaming ? stopDeadline() : undefined);
+      stopOptions(signal)?.deadline ??
+      (mode === 'streaming' ? stopDeadline() : undefined);
 
     if (deadline !== undefined) expire(deadline);
   };
@@ -310,6 +342,7 @@ function cancellableProcess(
     .catch(() => {})
     .finally(() => {
       clearTimeout(timer);
+      clearTimeout(escalate);
       clearInterval(watch);
       signal.removeEventListener('abort', interrupt);
       child.off('exit', exited);

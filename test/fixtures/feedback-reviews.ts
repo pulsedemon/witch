@@ -264,3 +264,17 @@ export function autoReply(
     return send(prompt, options);
   });
 }
+
+export function reviewGit(
+  read: (
+    cwd: string,
+    signal: AbortSignal | undefined,
+    ...args: string[]
+  ) => Promise<string>,
+) {
+  return (cwd: string, signal?: AbortSignal) =>
+    Object.assign((...args: string[]) => read(cwd, signal, ...args), {
+      cwd,
+      signal,
+    });
+}

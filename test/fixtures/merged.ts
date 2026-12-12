@@ -46,6 +46,7 @@ export async function freshMerged(
   files: Record<string, string> = {},
   ignore: string[] = [],
   worktree = false,
+  trackBase = false,
 ) {
   const paths = await mergedPaths();
   const { root, origin, launcher, checkout, other } = paths;
@@ -65,14 +66,49 @@ export async function freshMerged(
   await git(main, 'commit', '-m', 'base');
   await git(main, 'push', '-u', 'origin', 'main');
 
+  if (trackBase) {
+    const ssh = join(root, 'ssh');
+
+    await write(
+      ssh,
+      `#!/bin/sh
+case "$*" in
+  *git-upload-pack*) exec git upload-pack ${quote(origin)} ;;
+  *git-receive-pack*) exec git receive-pack ${quote(origin)} ;;
+  *) exit 1 ;;
+esac
+`,
+    );
+
+    await chmod(ssh, 0o755);
+    await git(main, 'config', 'core.sshCommand', quote(ssh));
+    await git(main, 'config', 'ssh.variant', 'simple');
+    await git(main, 'remote', 'set-url', 'origin', 'git@github.test:o/r.git');
+  }
+
   if (worktree)
-    await git(launcher, 'worktree', 'add', '-b', 'feat/x', checkout);
-  else await git(checkout, 'switch', '-c', 'feat/x');
+    await git(
+      launcher,
+      'worktree',
+      'add',
+      '-b',
+      'feat/x',
+      checkout,
+      ...(trackBase ? ['origin/main'] : []),
+    );
+  else
+    await git(
+      checkout,
+      'switch',
+      '-c',
+      'feat/x',
+      ...(trackBase ? ['origin/main'] : []),
+    );
 
   await write(join(checkout, 'x.txt'), 'x\n');
   await git(checkout, 'add', '.');
   await git(checkout, 'commit', '-m', 'x');
-  await git(checkout, 'push', '-u', 'origin', 'feat/x');
+  await git(checkout, 'push', ...(trackBase ? [] : ['-u']), 'origin', 'feat/x');
   await git(root, 'clone', origin, other);
 
   return {
@@ -80,6 +116,8 @@ export async function freshMerged(
     tip: await git(checkout, 'rev-parse', 'HEAD'),
   };
 }
+
+export const baseTrackingMerge = () => freshMerged({}, [], false, true);
 
 export async function merge(other: string, branch: string, keep = false) {
   await git(other, 'pull');
@@ -244,6 +282,18 @@ const lookup = [
 /** a `gh` script that prints `settings`, the lines of deleteBranchOnMerge, the default branch and isCrossRepository. */
 export const answering = (settings: string) =>
   `[ "$*" = ${quote(lookup)} ] || exit 1\nprintf ${quote(settings)}`;
+
+export function answeringHead(
+  origin: string,
+  settings = 'true\nmain\nfalse\n',
+) {
+  return `case "$*" in
+  *'ref(qualifiedName: $head)'*' -f head=refs/heads/feat/x '*) ;;
+  *) exit 1 ;;
+esac
+printf ${quote(settings)}
+git --git-dir ${quote(origin)} rev-parse --verify refs/heads/feat/x 2>/dev/null || printf 'absent\\n'`;
+}
 
 /** runs `body` with `script` as the `gh` on PATH. */
 export async function withGh<T>(

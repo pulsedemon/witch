@@ -21,7 +21,12 @@ import {
   reconcileReviews,
 } from '../../../src/core/review/feedback-receipts.js';
 import { callControl } from '../../../src/persistence/control.js';
-import { record, reply, setup } from '../../fixtures/feedback-reviews.js';
+import {
+  record,
+  reply,
+  reviewGit,
+  setup,
+} from '../../fixtures/feedback-reviews.js';
 import { git, pauseDiscovery } from '../../fixtures/coordination.js';
 import { when } from '../../fixtures/coordinator.js';
 import { reviewSource } from '../../fixtures/github-reviews.js';
@@ -1289,7 +1294,11 @@ test('an initial HEAD capture timeout reports late cleanup failure and reaches t
 
   r.script.feedback = async () => {
     vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal);
-    vi.spyOn(checkoutGit, 'gitIn').mockReturnValueOnce(() => cleanup.promise);
+
+    vi.spyOn(checkoutGit, 'gitIn').mockImplementationOnce(
+      reviewGit(() => cleanup.promise),
+    );
+
     const admission = r.requestReview();
     deadline.abort(new DOMException('HEAD deadline', 'TimeoutError'));
     await admission;
@@ -1343,12 +1352,12 @@ test.for(['escape', 'peer pause'] as const)(
 
     r.script.feedback = async () => {
       vi.spyOn(checkoutGit, 'gitIn').mockImplementationOnce(
-        (_cwd, signal) => async () => {
+        reviewGit(async (_cwd, signal) => {
           assert.ok(signal);
           entered.resolve(signal);
 
           return cleanup.promise;
-        },
+        }),
       );
 
       await assert.rejects(async () => r.requestReview(), NativeStop);

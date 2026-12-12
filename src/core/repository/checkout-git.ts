@@ -1,29 +1,35 @@
 import { constants } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
+import { createInterface } from 'node:readline';
 import { tryOpenLocked } from '../../persistence/lock.js';
 import { escapeRegExp } from '../../regexp.js';
 import { parseStatus, statusArgs } from './repository.js';
 import type { Repository } from './repository.js';
+import { branchInOperation } from './branch-operations.js';
 import { runCommand } from './command.js';
 
 /** a password prompt would draw over the TUI, and nothing could answer it. */
-export const gitIn =
-  (cwd: string, signal?: AbortSignal, locale?: string) =>
-  async (...args: string[]) =>
-    (
-      await runCommand('git', args, {
-        cwd,
-        timeout: 60_000,
-        env: {
-          ...process.env,
-          GIT_TERMINAL_PROMPT: '0',
-          ...(locale && { LC_ALL: locale }),
-        },
-        ...(signal ? { signal } : {}),
-      })
-    ).stdout.replace(/\n$/, '');
+export const gitIn = (cwd: string, signal?: AbortSignal, locale?: string) =>
+  Object.assign(
+    async (...args: string[]) =>
+      (
+        await runCommand('git', args, {
+          cwd,
+          timeout: 60_000,
+          env: {
+            ...process.env,
+            GIT_TERMINAL_PROMPT: '0',
+            ...(locale && { LC_ALL: locale }),
+          },
+          signal,
+        })
+      ).stdout.replace(/\n$/, ''),
+    { cwd, signal },
+  );
 
 export type Git = ReturnType<typeof gitIn>;
+
+type GitRead = (...args: string[]) => Promise<string>;
 
 export const unlessExit1 = <T>(promise: Promise<T>, absent: T): Promise<T> =>
   promise.catch((error: unknown) => {
@@ -72,10 +78,10 @@ export const fetchRemote = async (git: Git, ...args: string[]) => {
       diagnostics.length &&
       diagnostics.every(
         (line) =>
-          /^error: cannot lock ref 'refs\/remotes\/[^']+': is at [0-9a-f]+ but expected [0-9a-f]+$/.test(
+          /^error: cannot lock ref 'refs\/remotes\/[^\r\n]+': is at [0-9a-f]+ but expected [0-9a-f]+$/.test(
             line,
           ) ||
-          /^error: fetching ref refs\/remotes\/\S+ failed: incorrect old value provided$/.test(
+          /^error: fetching ref refs\/remotes\/[^\r\n]+ failed: incorrect old value provided$/.test(
             line,
           ),
       )
@@ -106,18 +112,8 @@ export const topLevel = (git: Git) => git('rev-parse', '--show-toplevel');
  * the commit `ref` names. --end-of-options keeps a ref named like an option from being read as a flag, and --verify
  * keeps rev-parse from echoing that separator ahead of the commit.
  */
-export const commitAt = (git: Git, ref: string) =>
+export const commitAt = (git: GitRead, ref: string) =>
   git('rev-parse', '--verify', '--end-of-options', ref);
-
-export const succeeds = (promise: Promise<unknown>, signal?: AbortSignal) =>
-  promise.then(
-    () => true,
-    (error: unknown) => {
-      if (error === signal?.reason) throw error;
-
-      return false;
-    },
-  );
 
 export const read = async (git: Git) => parseStatus(await git(...statusArgs));
 
@@ -168,7 +164,7 @@ export async function fastForward(
 }
 
 /** git answers no with exit 1; any other failure throws. */
-export const isAncestor = (git: Git, ancestor: string, commit: string) =>
+export const isAncestor = (git: GitRead, ancestor: string, commit: string) =>
   unlessExit1(
     git('merge-base', '--is-ancestor', ancestor, commit).then(() => true),
     false,
@@ -200,6 +196,124 @@ export async function refHead(
   );
 }
 
+export async function branchHeld(git: Git, branch: string): Promise<boolean> {
+  const common = await git(
+    'rev-parse',
+    '--path-format=absolute',
+    '--git-common-dir',
+  );
+
+  if (await branchInOperation(common, branch)) return true;
+
+  const ref = `refs/heads/${branch}`;
+
+  const refs = await git(
+    'for-each-ref',
+    '--format=%(refname)%09%(worktreepath)',
+    ref,
+  );
+
+  const holder = refs.split('\n').find((line) => line.startsWith(`${ref}	`));
+
+  return (
+    !!holder?.slice(ref.length + 1) || (await branchInOperation(common, branch))
+  );
+}
+
+export async function branchPresent(
+  git: Git,
+  branch: string,
+): Promise<boolean> {
+  return !!(
+    (await refHead(git, branch)) || (await symbolicTarget(git, branch))
+  );
+}
+
+/** once prepared, git holds the ref locks until it acknowledges commit or abort. */
+async function transactRefs(
+  git: Git,
+  commands: string[],
+  approve: () => Promise<boolean>,
+): Promise<boolean> {
+  let approved = false;
+
+  await runCommand(
+    'git',
+    ['update-ref', '--stdin'],
+    {
+      cwd: git.cwd,
+      timeout: 60_000,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      killSignal: 'SIGTERM',
+      signal: git.signal,
+    },
+    async (stdin, stdout) => {
+      const lines = createInterface({ input: stdout });
+      let action: 'commit' | 'abort' | undefined;
+
+      try {
+        stdin.write(['start', ...commands, 'prepare', ''].join('\n'));
+
+        for await (const line of lines) {
+          if (action && line === `${action}: ok`) return;
+
+          if (line !== 'prepare: ok' || action) continue;
+
+          approved = await approve();
+          action = approved ? 'commit' : 'abort';
+          stdin.write(`${action}\n`);
+        }
+
+        throw new Error('Git did not confirm the ref transaction');
+      } finally {
+        lines.close();
+      }
+    },
+  );
+
+  return approved;
+}
+
+export async function deleteDirectBranch(
+  git: Git,
+  branch: string,
+  commit: string,
+  checks?: { upstream: string; tip?: string } | (() => Promise<boolean>),
+): Promise<boolean> {
+  const ref = `refs/heads/${branch}`;
+  await git('check-ref-format', ref);
+
+  if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(commit))
+    throw new Error('the branch tip was not a Git object ID');
+
+  const commands = [];
+
+  if (checks && typeof checks !== 'function') {
+    await git('check-ref-format', checks.upstream);
+    const expected = checks.tip ?? '0'.repeat(commit.length);
+    commands.push('option no-deref', `verify ${checks.upstream} ${expected}`);
+  }
+
+  commands.push('option no-deref', `delete ${ref} ${commit}`);
+
+  return transactRefs(git, commands, async () => {
+    if (await symbolicTarget(git, branch)) return false;
+
+    if (await branchHeld(git, branch))
+      throw new Error(`branch ${branch} is held by a worktree`);
+
+    if (!checks) return true;
+
+    if (typeof checks === 'function') return checks();
+
+    const upstream = await git('for-each-ref', '--format=%(upstream)', ref);
+
+    if (upstream !== checks.upstream) return false;
+
+    return !(await unlessExit1(git('symbolic-ref', '--quiet', upstream), ''));
+  });
+}
+
 export async function hasBranchConfig(
   git: Git,
   branch: string,
@@ -218,3 +332,31 @@ export function reconcilePull(progress: CheckoutProgress, head: string): void {
     progress.done = true;
   }
 }
+
+export const mergedBranches = async (
+  git: Git,
+  base: string,
+  head: string,
+  pruned: string[],
+) =>
+  (
+    await git(
+      'for-each-ref',
+      '--merged',
+      head,
+      // :short would print heads/<name> for a branch a tag shares a name with
+      '--format=%(refname:lstrip=2)%09%(upstream:track)%09%(worktreepath)%09%(objectname)%09%(upstream)%09%(upstream:remotename)%09%(upstream:remoteref)',
+      'refs/heads',
+    )
+  )
+    .split('\n')
+    .map((line) => {
+      const [name, track, worktree, head, upstream, remote, merges] =
+        line.split('\t');
+
+      return { name, track, worktree, head, upstream, remote, merges };
+    })
+    .filter(
+      ({ name, head, worktree }) =>
+        name && head && name !== base && !worktree && !pruned.includes(name),
+    );

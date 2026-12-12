@@ -27,6 +27,7 @@ import {
   blockedWriter,
   isCleanupTimeout,
   receiptPath,
+  reviewGit,
   record,
   reply,
   setup,
@@ -476,22 +477,22 @@ async function expanding(
         unsubscribe();
         const gitIn = checkoutGit.gitIn;
 
-        const mock = vi
-          .spyOn(checkoutGit, 'gitIn')
-          .mockImplementation((cwd, signal, locale) => async (...args) => {
+        const mock = vi.spyOn(checkoutGit, 'gitIn').mockImplementation(
+          reviewGit(async (cwd, signal, ...args) => {
             if (
               args[0] !== '--no-replace-objects' ||
               args[1] !== 'rev-parse' ||
               args.at(-1) !== 'HEAD'
             )
-              return gitIn(cwd, signal, locale)(...args);
+              return gitIn(cwd, signal, 'C')(...args);
 
             mock.mockRestore();
             assert.ok(signal);
             preflight.resolve(signal);
 
             return gitCleanup.promise;
-          });
+          }),
+        );
       });
 
       t.onTestFinished(unsubscribe);
@@ -701,13 +702,13 @@ async function expanding(
           .spyOn(AbortSignal, 'timeout')
           .mockReturnValueOnce(deadline.signal);
 
-        const tip = vi
-          .spyOn(checkoutGit, 'gitIn')
-          .mockReturnValueOnce(async () => {
+        const tip = vi.spyOn(checkoutGit, 'gitIn').mockImplementationOnce(
+          reviewGit(async () => {
             entered.resolve();
 
             return head.promise;
-          });
+          }),
+        );
 
         try {
           const refused = assert.rejects(
