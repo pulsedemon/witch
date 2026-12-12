@@ -199,8 +199,8 @@ export class Coordinator {
     session: () => this.link.session,
     retainReviewers: () => this.reviewers.retain(this.current().id),
     subscribe: this.subscribe,
-    send: (prompt, kind, images) =>
-      this.turns.perform(prompt, kind, { images }),
+    send: (prompt, kind, options) =>
+      this.turns.perform(prompt, kind, options ?? {}),
     connect: (choice, ready = () => true, pendingMemory) =>
       this.link.connect(choice.agent, undefined, choice, ready, pendingMemory),
     disconnect: () => this.link.disconnect({ keepQuestions: true }),

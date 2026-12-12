@@ -17,6 +17,7 @@ import type {
   ModelDiscoveryOptions,
 } from '../../../src/agents/types.js';
 import {
+  activeRefusals,
   AccountUsage,
   creditCapacity,
   current,
@@ -33,6 +34,7 @@ import {
 } from '../../../src/core/runtime/usage.js';
 import { SharedUsageStore } from '../../../src/persistence/account-usage.js';
 import { FixtureAgent } from '../../fixtures/agent.js';
+import { exhaustion as switchFixture } from '../../fixtures/coordinator-exhaustion.js';
 import { scratch } from '../../fixtures/scratch.js';
 
 const now = Date.now();
@@ -186,6 +188,45 @@ test('model windows trigger a refresh when stale, reset, or observed before a re
     usage.report('claude', account);
     await usage.refresh('claude', '/w', { force: true, after });
     assert.deepEqual(published.at(-1)?.claude?.modelLimits, [fresh]);
+  }
+});
+
+test('a pending background switch records a second, independently scoped refusal', async () => {
+  const { coordinator, claude, codex } = await switchFixture();
+  const emit = claude.sessions.at(-1)!.options.onEvent;
+
+  try {
+    await coordinator.send('Start the task');
+    emit({ type: 'running', running: true });
+    emit({ type: 'exhausted', limit: { window: '7D', model: 'Fable' } });
+
+    assert.equal(
+      refused(
+        coordinator.snapshot.accounts.claude,
+        'claude-opus-5-5',
+        Date.now(),
+      ),
+      false,
+    );
+
+    emit({ type: 'exhausted', limit: { window: '5H' } });
+    const account = coordinator.snapshot.accounts.claude;
+    const at = Date.now();
+
+    assert.deepEqual(
+      activeRefusals(account, 'claude-fable-5-2', at).map(({ limit }) => limit),
+      [{ window: '5H' }, { window: '7D', model: 'Fable' }],
+    );
+
+    assert.deepEqual(
+      activeRefusals(account, 'claude-opus-5-5', at).map(({ limit }) => limit),
+      [{ window: '5H' }],
+    );
+
+    assert.equal(codex.inputs.length, 0);
+  } finally {
+    emit({ type: 'running', running: false });
+    await coordinator.close();
   }
 });
 

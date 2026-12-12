@@ -398,6 +398,13 @@ export interface TurnResult {
   limit?: ExhaustedLimit;
 }
 
+/** Claude reported the background refusal separately before returning unread input. */
+export function unreadAfterBackgroundExhaustion(
+  result: Pick<TurnResult, 'exhausted' | 'inputUnread' | 'limit'>,
+): boolean {
+  return !!result.exhausted && !!result.inputUnread && !result.limit;
+}
+
 export interface AgentStopOptions {
   /** absolute performance.now() deadline, shared by interruption and closure. */
   deadline?: number;

@@ -15,6 +15,7 @@ import {
   usageContext,
   USAGE_CURRENT_MS,
 } from '../../../src/core/runtime/usage.js';
+import type { ConversationRecord } from '../../../src/core/state.js';
 import { transferRefusal } from '../../../src/core/coordination/task-transfer.js';
 import { App } from '../../../src/ui/App.js';
 import {
@@ -22,7 +23,13 @@ import {
   statusFooter,
 } from '../../../src/ui/status/status-rows.js';
 import { close, controlledFixture } from '../../fixtures/codex-adapter.js';
+import {
+  continuation,
+  exhaustion,
+} from '../../fixtures/coordinator-exhaustion.js';
 import { ENTER, fake, show, sidebarTerminal } from '../../fixtures/ui.js';
+import { png } from '../../fixtures/png.js';
+import { scratch } from '../../fixtures/scratch.js';
 import { appears, until } from '../../fixtures/within.js';
 
 /** the sidebar's column read as one line, since its usage rows wrap where the sidebar's width puts the breaks. */
@@ -593,6 +600,73 @@ test('a delayed account reply preserves newer native fields and accepts untouche
     await close(f.session, f.cwd);
   }
 });
+
+test.each(['failed', 'completed'] as const)(
+  'a destination refusal holds the queue after a %s continuation even when the source regains usage',
+  async (status) => {
+    const { coordinator, claude, codex } = await exhaustion();
+
+    try {
+      await coordinator.selectModel({ agent: 'codex', id: 'gpt-6.1-astra' });
+      const connect = claude.connect.bind(claude);
+
+      vi.spyOn(claude, 'connect').mockImplementationOnce(async (options) => {
+        const session = await connect(options);
+        const send = session.send.bind(session);
+
+        session.send = async (prompt, opts) => {
+          if (prompt !== continuation) return send(prompt, opts);
+
+          await coordinator.send('Keep queued');
+
+          if (status === 'completed')
+            await writeFile(
+              join(options.memoryDirectories[1]!, 'MEMORY.md'),
+              'Destination note.',
+            );
+
+          options.onEvent({ type: 'exhausted' });
+
+          codex.accountRead = async () => ({
+            limits: [],
+            ordinaryUsage: { allowed: true, observedAt: Date.now() },
+          });
+
+          if (status === 'completed') return { status, text: 'Done' };
+
+          return {
+            status,
+            text: '',
+            error: 'Input consumption could not be verified',
+          };
+        };
+
+        return session;
+      });
+
+      codex.exhaust = (prompt) => prompt === 'Start';
+      await coordinator.send('Start');
+
+      if (status === 'completed') {
+        assert.equal(coordinator.snapshot.phase, 'recovery');
+        assert.match(coordinator.snapshot.recovery!.diff, /Destination note/);
+        await coordinator.recoverMemory('accept');
+      }
+
+      assert.equal(coordinator.snapshot.phase, 'idle');
+      assert.equal(coordinator.snapshot.conversation?.agent, 'claude');
+      assert.deepEqual(coordinator.snapshot.queue, ['Keep queued']);
+      assert.equal(coordinator.snapshot.queueOwned, false);
+
+      assert.deepEqual(
+        codex.inputs.map(({ prompt }) => prompt),
+        ['Start'],
+      );
+    } finally {
+      await coordinator.close();
+    }
+  },
+);
 
 for (const [name, limitId, accountId, minutes, denial, expectedPercent] of [
   ['ignores another quota', 'codex_other', 'one', 60, null, 10],
@@ -1302,4 +1376,45 @@ test('a per-model window shows as its own labelled row', () => {
     accountRows(account, now, false).map(stripVTControlCharacters),
     ['7D 47%', '7D FABLE 100%'],
   );
+});
+
+test('an unsent continuation preserves the original turn and images', async () => {
+  const { coordinator, claude, codex, store } = await exhaustion();
+  const connect = codex.connect.bind(codex);
+  let original: ConversationRecord['lastTurn'];
+
+  vi.spyOn(codex, 'connect').mockImplementationOnce(async (options) => {
+    const native = await connect(options);
+
+    native.send = async (_, opts) => {
+      original = (await store.records()).records[0]!.lastTurn;
+
+      options.onEvent({
+        type: 'usage',
+        usage: {
+          account: {
+            limits: [],
+            ordinaryUsage: { allowed: false, observedAt: Date.now() },
+          },
+        },
+      });
+
+      assert.equal(opts?.canDispatch?.(), false);
+
+      return { status: 'interrupted', text: '', inputUnsent: true };
+    };
+
+    return native;
+  });
+
+  try {
+    const image = join(await scratch('continuation-image-'), 'image.png');
+    await writeFile(image, png(2, 2));
+    claude.exhaust = () => true;
+    await coordinator.send('Inspect ' + coordinator.paste(image, ''));
+    assert.equal(original?.images?.length, 1);
+    assert.deepEqual((await store.records()).records[0]!.lastTurn, original);
+  } finally {
+    await coordinator.close();
+  }
 });

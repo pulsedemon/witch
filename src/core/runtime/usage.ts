@@ -370,10 +370,13 @@ export function describeExhaustion(
   name: string,
   limit: ExhaustedLimit | undefined,
   now: number,
+  also = false,
 ): string {
+  const emphasis = also ? 'also ' : '';
+
   const subject = limit?.window
-    ? `${name}'s ${limit.model ? `${limit.model} ` : ''}${limit.window} limit is used up`
-    : `${name} is out of usage`;
+    ? `${name}'s ${limit.model ? `${limit.model} ` : ''}${limit.window} limit is ${emphasis}used up`
+    : `${name} is ${emphasis}out of usage`;
 
   const left = untilReset(limit?.resetsAt, now);
 

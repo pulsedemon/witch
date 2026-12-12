@@ -3,8 +3,10 @@ import type {
   ExhaustedLimit,
   TurnResult,
 } from '../agents/types.js';
+import { unreadAfterBackgroundExhaustion } from '../agents/types.js';
 import { errorMessage, Refusal } from '../errors.js';
 import type { Memory } from '../memory/memory.js';
+import type { Activity } from './activity.js';
 import type { SessionCoordination } from './coordination/coordination.js';
 import { taskActivity } from './coordination/coordination-state.js';
 import {
@@ -22,13 +24,14 @@ import { comparable, resolve } from './runtime/routing.js';
 import { agentLabel, waitWhile, type Snapshot } from './snapshot.js';
 import type { ConversationRecord } from './state.js';
 import {
+  activeRefusals,
   creditCapacity,
   currentLimits,
   describeExhaustion,
   describeReading,
   headroom,
+  includedPermission,
   limitsFor,
-  refused,
   type AccountUsage,
 } from './runtime/usage.js';
 
@@ -59,7 +62,11 @@ export interface SwitchHost {
   send(
     prompt: string,
     kind: 'turn' | 'handoff',
-    images?: readonly string[],
+    options?: {
+      continuation?: true;
+      images?: readonly string[];
+      canDispatch?: () => boolean;
+    },
   ): Promise<TurnResult>;
 
   connect(
@@ -93,11 +100,14 @@ export interface SwitchHost {
 
 interface PendingSwitch {
   conversation: ConversationRecord;
+  sourceAgent: string;
   prepared?: PreparedSummary;
   source: AgentSession | undefined;
+  stopWatchingBackground?: () => void;
   background: boolean;
   recovering: boolean;
   moving: boolean;
+  destinationRefusal?: { limit?: ExhaustedLimit };
   waiting: boolean;
   revision: number;
   finished: PromiseWithResolvers<void>;
@@ -105,8 +115,7 @@ interface PendingSwitch {
   limit?: ExhaustedLimit;
 }
 
-type Destination =
-  { selection: ModelSelection; notice: string } | { reason: string };
+type Destination = { selection: ModelSelection } | { reason: string };
 
 /** moves the conversation between runtimes: a `/model` handoff, or a continuation after the runtime runs out of usage. */
 export class RuntimeSwitch {
@@ -124,6 +133,7 @@ export class RuntimeSwitch {
   };
   /** each manual choice in flight, by the selection its route passes along. */
   private readonly choices = new Map<ModelSelection, ChoiceRecord>();
+  private readonly refusedMemory = new WeakSet<Activity>();
   private pending?: PendingSwitch;
   private continuation?: TurnResult;
   private stopping?: PromiseWithResolvers<void>;
@@ -219,16 +229,38 @@ export class RuntimeSwitch {
 
   /** ends the forced usage refresh at once; the probe finishes under its own timeout. */
   stop(): void {
+    const request = this.pending;
     this.manualRecovery?.record?.canceled('stopped before it applied');
     this.manualRecovery = undefined;
     this.stopping?.resolve();
     this.clearPending();
+
+    if (request && request.conversation === this.host.conversation())
+      this.host.failed(true);
   }
 
   backgroundExhausted(source: AgentSession, limit?: ExhaustedLimit): void {
     if (this.host.session() !== source || this.host.cancelled()) return;
 
-    if (!this.backgroundPending) this.request(true, limit);
+    const { activity, agent, cwd } = this.host.conversation();
+
+    if (activity?.agent === source.info.agent) this.refusedMemory.add(activity);
+
+    const request = this.pending;
+
+    if (request?.moving && request.sourceAgent !== source.info.agent)
+      request.destinationRefusal = { limit };
+    else if (!this.host.snapshot().error) this.request(true, limit);
+
+    this.host.usage().exhausted(agent, cwd, limit);
+  }
+
+  /** a rejected memory decision leaves recovery open to another choice. */
+  haltExhaustion(): void {
+    if (!this.pending || this.pending.recovering) return;
+
+    this.stopping?.resolve();
+    this.clearPending();
   }
 
   get backgroundPending(): boolean {
@@ -259,8 +291,13 @@ export class RuntimeSwitch {
 
   get backgroundBusy(): boolean {
     const snapshot = this.host.snapshot();
+    const session = this.host.session();
 
-    return snapshot.nativeRunning || taskActivity(snapshot).running;
+    return (
+      snapshot.nativeRunning ||
+      (!session?.closed && session?.backgroundActive === true) ||
+      taskActivity(snapshot).running
+    );
   }
 
   observe(update: Partial<Snapshot>): void {
@@ -272,6 +309,16 @@ export class RuntimeSwitch {
         update.backgroundCommands)
     )
       this.activityRevision++;
+
+    const request = this.pending;
+
+    if (
+      request?.background &&
+      update.phase === 'recovery' &&
+      request.conversation === this.host.conversation() &&
+      request.conversation.agent === request.sourceAgent
+    )
+      request.recovering = true;
   }
 
   private deferBackground(request: PendingSwitch): boolean {
@@ -287,8 +334,11 @@ export class RuntimeSwitch {
   }
 
   acceptMemory(agent: string): boolean {
+    const { activity } = this.host.conversation();
+
     return (
-      !this.pending?.background || this.pending.source?.info.agent !== agent
+      !(activity?.agent === agent && this.refusedMemory.has(activity)) &&
+      (!this.pending?.background || this.pending.source?.info.agent !== agent)
     );
   }
 
@@ -307,7 +357,11 @@ export class RuntimeSwitch {
       throw error;
     }
 
-    if (this.pending !== request || this.host.cancelled()) return false;
+    if (this.pending !== request || this.host.cancelled()) {
+      if (!this.pending || this.host.cancelled()) this.holdSourceQueue(request);
+
+      return false;
+    }
 
     if (this.host.snapshot().phase === 'idle' && this.deferBackground(request))
       return false;
@@ -316,25 +370,36 @@ export class RuntimeSwitch {
   }
 
   private request(background: boolean, limit?: ExhaustedLimit): PendingSwitch {
-    this.clearPending();
+    let request = this.backgroundPending ? this.pending : undefined;
 
-    const request = {
-      conversation: this.host.conversation(),
-      source: this.host.session(),
-      background,
-      recovering: false,
-      moving: false,
-      waiting: false,
-      revision: this.activityRevision,
-      finished: Promise.withResolvers<void>(),
-      ...(limit && { limit }),
-    };
+    if (!request) {
+      this.clearPending();
+      const conversation = this.host.conversation();
 
-    this.pending = request;
+      request = {
+        conversation,
+        sourceAgent: conversation.agent,
+        source: this.host.session(),
+        background,
+        recovering: false,
+        moving: false,
+        waiting: false,
+        revision: this.activityRevision,
+        finished: Promise.withResolvers<void>(),
+        ...(limit && { limit }),
+      };
 
-    this.host
-      .usage()
-      .exhausted(request.conversation.agent, request.conversation.cwd, limit);
+      this.pending = request;
+
+      if (background)
+        request.stopWatchingBackground = request.source?.onBackgroundSettled?.(
+          () => {
+            if (this.pending === request) this.host.changed();
+          },
+        );
+    } else if (request.limit?.model || (limit && !limit.model)) {
+      request.limit = limit;
+    }
 
     return request;
   }
@@ -342,7 +407,18 @@ export class RuntimeSwitch {
   private clearPending(): void {
     const request = this.pending;
     this.pending = undefined;
+    request?.stopWatchingBackground?.();
     request?.finished.resolve();
+  }
+
+  private holdSourceQueue(request: PendingSwitch): void {
+    const conversation = this.host.conversation();
+
+    if (
+      conversation === request.conversation &&
+      conversation.agent === request.sourceAgent
+    )
+      this.host.failed(true);
   }
 
   private async run(request: PendingSwitch): Promise<boolean> {
@@ -353,9 +429,7 @@ export class RuntimeSwitch {
         request.recovering = true;
 
       if (this.pending === request && !request.recovering && !request.waiting) {
-        if (this.host.conversation().agent === request.source?.info.agent)
-          this.host.failed(true);
-
+        this.holdSourceQueue(request);
         this.clearPending();
       }
     }
@@ -500,7 +574,7 @@ export class RuntimeSwitch {
           return;
 
         await host.operate(() =>
-          this.handoff(selection, undefined, undefined, continuation),
+          this.handoff(selection, undefined, continuation),
         );
 
         retrying = true;
@@ -514,11 +588,10 @@ export class RuntimeSwitch {
     }
   }
 
-  /** an automatic switch passes the notice it posts once activated, and never asks the exhausted source to summarize. */
+  /** an automatic switch rechecks capacity and skips summarizing on the exhausted source. */
   handoff(
     selection: ModelSelection,
-    notice?: string,
-    continueTask?: true,
+    request?: PendingSwitch,
     workers?: WorkerContinuation,
   ): Promise<void> {
     const manual = this.manualRecovery;
@@ -535,14 +608,50 @@ export class RuntimeSwitch {
 
     this.manualRecovery = undefined;
 
-    if (notice === undefined) {
+    if (!request) {
       this.clearPending();
       this.host.retainReviewers();
     }
 
     const host = this.host;
     this.continuation = undefined;
-    const request = this.pending;
+    let unavailable: string | undefined;
+    let capacity: string | undefined;
+    let commandBlocked = false;
+
+    const stillRequested = request
+      ? () => {
+          if (
+            this.pending !== request ||
+            host.snapshot().error ||
+            unavailable ||
+            commandBlocked
+          )
+            return false;
+
+          if (this.commandsBlock(request)) {
+            commandBlocked = true;
+            host.failed(true);
+
+            return false;
+          }
+
+          const current = this.destinationCapacity(
+            selection.agent,
+            selection.id,
+          );
+
+          if ('reason' in current) {
+            unavailable = current.reason;
+
+            return false;
+          }
+
+          capacity = current.capacity;
+
+          return true;
+        }
+      : undefined;
 
     return handoff(
       {
@@ -553,6 +662,8 @@ export class RuntimeSwitch {
 
             if (request) {
               request.prepared = prepared;
+              request.stopWatchingBackground?.();
+              delete request.stopWatchingBackground;
               request.source = undefined;
               request.recovering = true;
             } else
@@ -563,7 +674,7 @@ export class RuntimeSwitch {
                 record,
               };
           }),
-        send: async (prompt, kind, images) => {
+        send: async (prompt, kind, options) => {
           const continuing = kind === 'turn';
 
           if (continuing && host.snapshot().sourceReserved) {
@@ -572,7 +683,8 @@ export class RuntimeSwitch {
               () =>
                 !!host.snapshot().sourceReserved &&
                 !host.closed() &&
-                !host.cancelled(),
+                !host.cancelled() &&
+                stillRequested?.() !== false,
             );
 
             if (host.closed() || host.cancelled())
@@ -580,34 +692,39 @@ export class RuntimeSwitch {
           }
 
           // the switch ends once the destination resumes the task; a cancelled one may already be closing
-          if (continuing && !host.cancelled()) {
+          if (continuing && !host.cancelled() && stillRequested?.() !== false) {
             this.continuing =
               workers?.continuation === 'review' ? 'review' : 'task';
 
             host.publish({ phase: 'running' });
           }
 
-          const result = await host
-            .send(prompt, kind, images)
-            .finally(() => (this.continuing = undefined));
+          try {
+            if (continuing && stillRequested?.() === false)
+              return { status: 'interrupted', text: '' };
 
-          // a `/model` summary can exhaust its source too, and returning there needs later evidence
-          if (result.status === 'failed' && result.exhausted) {
-            const { agent, cwd } = host.conversation();
-            host.usage().exhausted(agent, cwd, result.limit);
+            const result = await host.send(prompt, kind, options);
+
+            if (continuing) this.continuation = result;
+
+            return result;
+          } finally {
+            this.continuing = undefined;
           }
-
-          if (continuing) this.continuation = result;
-
-          return result;
         },
         select: (session, choice) => this.applyModel(session, choice),
         // a failed summary must not hold prompts sent during the handoff from the destination
-        activated: () => {
+        activated: (readyToContinue) => {
           if (workers) this.selectedReviewChoice(selection);
 
           record?.applied();
-          host.failed(false);
+
+          if (
+            readyToContinue &&
+            !host.cancelled() &&
+            (!request || this.pending === request)
+          )
+            host.failed(false);
 
           // the destination never asked the source's questions; a failed switch keeps them
           host.publish({
@@ -616,31 +733,63 @@ export class RuntimeSwitch {
               .requests.filter((request) => !request.replyAsPrompt),
           });
 
-          if (notice === undefined) return;
+          if (!request) return;
 
+          const { agents, models } = host.snapshot();
+          const from = agentLabel(agents, request.sourceAgent);
+          const destination = agentLabel(agents, selection.agent);
           this.hopped = true;
-          host.notice(notice);
+
+          if (!readyToContinue) {
+            if (!unavailable)
+              host.notice(
+                `The conversation is active on ${destination}. Continuation stopped.`,
+              );
+
+            return;
+          }
+
+          host.notice(
+            `${describeExhaustion(from, request.limit, Date.now())}. Continuing on ${destination} · ${modelName({ models }, selection.agent, selection.id)}: ${capacity}`,
+          );
         },
       },
       selection,
       {
-        summarize:
-          !workers && notice === undefined && !host.snapshot().sourceReserved,
+        summarize: !workers && !request && !host.snapshot().sourceReserved,
         workers,
         prepared: prepared ?? request?.prepared,
-        continueTask,
-        ready: continueTask
-          ? () => !!this.pending && !this.deferBackground(this.pending)
+        continueTask: request?.background ? true : undefined,
+        ready: request
+          ? () => stillRequested?.() === true && !this.deferBackground(request)
           : undefined,
+        stillRequested,
       },
-    );
+    ).finally(() => {
+      if (!unavailable) return;
+
+      const current = agentLabel(
+        host.snapshot().agents,
+        host.conversation().agent,
+      );
+
+      host.failed(true);
+
+      host.notice(
+        `Witch could not continue the handoff because ${unavailable}. The conversation stays on ${current}.`,
+      );
+    });
   }
 
   /** after an ordinary turn, or the compaction before it, fails exhausted; true when the conversation continues on another runtime. */
-  continueAfterExhaustion(limit?: ExhaustedLimit): Promise<boolean> {
-    return this.run(
-      this.backgroundPending ? this.pending! : this.request(false, limit),
-    );
+  continueAfterExhaustion(result: TurnResult): Promise<boolean> {
+    const request = unreadAfterBackgroundExhaustion(result)
+      ? this.backgroundPending
+        ? this.pending
+        : undefined
+      : this.request(false, result.limit);
+
+    return request ? this.run(request) : Promise.resolve(false);
   }
 
   /** runs a switch the memory decision held once `recovering` succeeds and leaves the conversation idle. */
@@ -709,31 +858,38 @@ export class RuntimeSwitch {
     else await this.run(request);
   }
 
+  private commandsBlock(request: PendingSwitch): boolean {
+    const host = this.host;
+    const { agents, commandsPending } = host.snapshot();
+
+    if (!commandsPending || host.compactionOnly()) return false;
+
+    const from = agentLabel(agents, request.sourceAgent);
+
+    host.notice(
+      `${describeExhaustion(from, request.limit, Date.now())}. Witch won't switch while commands are pending.`,
+    );
+
+    return true;
+  }
+
   private async attempt(request: PendingSwitch): Promise<boolean> {
     const host = this.host;
-    const { phase, error, commandsPending } = host.snapshot();
+    const { phase, error } = host.snapshot();
     const { agent } = host.conversation();
     const from = agentLabel(this.host.snapshot().agents, agent);
 
     if (host.closed() || error) return false;
 
     if (this.hopped) {
-      this.alsoExhausted(from);
+      this.alsoExhausted(from, request.limit);
 
       return false;
     }
 
     if (phase === 'recovery') request.recovering = true;
 
-    if (phase !== 'idle') return false;
-
-    if (commandsPending && !(request.background && host.compactionOnly())) {
-      host.notice(
-        `${describeExhaustion(from, request.limit, Date.now())}. Witch won't switch while commands are pending.`,
-      );
-
-      return false;
-    }
+    if (phase !== 'idle' || this.commandsBlock(request)) return false;
 
     // entered before any await, so the queue is never shown idle and handed back to the composer
     request.moving = true;
@@ -748,8 +904,7 @@ export class RuntimeSwitch {
           this.stopping = undefined;
           request.moving = false;
 
-          if (!request.waiting && host.conversation().agent === agent)
-            host.failed(true);
+          if (!request.waiting) this.holdSourceQueue(request);
         }
       })
       .catch(() => {});
@@ -784,6 +939,7 @@ export class RuntimeSwitch {
 
     if (
       host.cancelled() ||
+      host.snapshot().error ||
       this.pending !== request ||
       host.session() !== request.source
     )
@@ -791,10 +947,7 @@ export class RuntimeSwitch {
 
     if (this.deferBackground(request)) return;
 
-    const destinations = others.map((id) =>
-      this.destination(agent, id, request.limit),
-    );
-
+    const destinations = others.map((id) => this.destination(agent, id));
     const chosen = destinations.find((choice) => 'selection' in choice);
     const from = agentLabel(this.host.snapshot().agents, agent);
 
@@ -810,61 +963,59 @@ export class RuntimeSwitch {
       return;
     }
 
-    await this.handoff(
-      chosen.selection,
-      chosen.notice,
-      request.background ? true : undefined,
-    );
+    await this.handoff(chosen.selection, request);
 
-    if (this.continuation?.status === 'failed' && this.continuation.exhausted) {
-      this.alsoExhausted(
-        agentLabel(this.host.snapshot().agents, chosen.selection.agent),
-      );
+    if (request.destinationRefusal) {
+      this.stop();
+      host.failed(true);
     }
+
+    if (
+      request.destinationRefusal ||
+      (this.continuation?.status === 'failed' && this.continuation.exhausted)
+    )
+      this.alsoExhausted(
+        agentLabel(host.snapshot().agents, chosen.selection.agent),
+        this.continuation?.limit ?? request.destinationRefusal?.limit,
+      );
   }
 
-  private alsoExhausted(label: string): void {
+  private alsoExhausted(label: string, limit?: ExhaustedLimit): void {
     this.host.notice(
-      `${label} is also out of usage. The conversation stays on ${label}.`,
+      `${describeExhaustion(label, limit, Date.now(), true)}. The conversation stays on ${label}.`,
     );
   }
 
-  /** `to` qualifies on room or usable credits, unless a refusal still blocks it, with a model comparable to the one `from` ran. */
-  private destination(
-    from: string,
+  /** the selected model must have included usage or credit capacity each time it could take over. */
+  private destinationCapacity(
     to: string,
-    limit: ExhaustedLimit | undefined,
-  ): Destination {
-    const { accounts, models, latest } = this.host.snapshot();
+    target: string | undefined,
+  ): { capacity: string } | { reason: string } {
+    const { accounts, agents } = this.host.snapshot();
     const now = Date.now();
-    const name = agentLabel(this.host.snapshot().agents, to);
+    const name = agentLabel(agents, to);
     const account = accounts[to];
-    const model = this.host.conversation().sessions[from]?.model;
-    const family = model && comparable(from, model, to);
-
-    const resolved = family
-      ? resolve(to, family, { models, latest })
-      : undefined;
-
-    const target = resolved && 'model' in resolved ? resolved.model : undefined;
     const limits = limitsFor(account, target);
-    const out = refused(account, target, now);
-    const room = !out && headroom(limits, 100, now);
+    const mark = activeRefusals(account, target, now)[0];
+    const allowed = includedPermission(account, now);
+    const room = !mark && (allowed ?? headroom(limits, 100, now));
     const credits = creditCapacity(account, now);
 
-    if (!room && (out || credits !== 'available')) {
+    if (!room && (mark || credits !== 'available')) {
+      if (allowed === false && !mark)
+        return {
+          reason: `${name} allows no included usage and has no verified usable credits`,
+        };
+
       if (!limits.length && account?.funding?.kind === 'unavailable')
         return { reason: `${name} reports no usage limits` };
 
       const unseen =
-        out &&
-        limits.some(
-          ({ observedAt }) => observedAt <= account!.exhausted![0]!.at,
-        );
+        mark && limits.some(({ observedAt }) => observedAt <= mark.at);
 
       if (!currentLimits(limits, now) || unseen)
         return {
-          reason: account?.exhausted
+          reason: mark
             ? `${name} has no reading since it ran out`
             : `${name} has no current reading`,
         };
@@ -873,9 +1024,33 @@ export class RuntimeSwitch {
         return { reason: `${name}'s credits can't be verified` };
 
       return {
-        reason: `${describeReading(name, account, now, limits)} has no room${out ? ' since it ran out' : ''}`,
+        reason: `${describeReading(name, account, now, limits)} has no room${mark ? ' since it ran out' : ''}`,
       };
     }
+
+    return {
+      capacity:
+        allowed === true
+          ? `${name} allows included usage`
+          : `${describeReading(name, account, now, limits)} has ${room ? 'room' : 'usable credits'}`,
+    };
+  }
+
+  /** match the source model after checking the destination account. */
+  private destination(from: string, to: string): Destination {
+    const { agents, models, latest } = this.host.snapshot();
+    const name = agentLabel(agents, to);
+    const model = this.host.conversation().sessions[from]?.model;
+    const family = model && comparable(from, model, to);
+
+    const resolved = family
+      ? resolve(to, family, { models, latest })
+      : undefined;
+
+    const target = resolved && 'model' in resolved ? resolved.model : undefined;
+    const capacity = this.destinationCapacity(to, target);
+
+    if ('reason' in capacity) return capacity;
 
     if (!models.some(({ agent }) => agent === to))
       return { reason: `${name} lists no models` };
@@ -887,9 +1062,6 @@ export class RuntimeSwitch {
 
     if ('refused' in resolved) return { reason: resolved.refused };
 
-    return {
-      selection: { agent: to, id: resolved.model },
-      notice: `${describeExhaustion(agentLabel(this.host.snapshot().agents, from), limit, now)}. Continuing on ${name} · ${modelName({ models }, to, resolved.model)}: ${describeReading(name, account, now, limits)} has ${room ? 'room' : 'usable credits'}`,
-    };
+    return { selection: { agent: to, id: resolved.model } };
   }
 }
