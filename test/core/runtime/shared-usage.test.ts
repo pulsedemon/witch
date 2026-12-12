@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { constants } from 'node:fs';
+import { openLocked } from '../../../src/persistence/lock.js';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, beforeEach, test, vi } from 'vitest';
@@ -237,22 +239,44 @@ test('a reading already shared is published before the first refresh decides to 
   await usage.close({});
 });
 
-test('a shared observation dated in the future is taken as observed now', async () => {
+test('a future shared observation is repaired once and does not beat a fresh denial', async () => {
   const dir = await scratch('shared-usage-');
-  const ahead = Date.now() + USAGE_CURRENT_MS;
+  const file = join(dir, 'usage.json');
+  const now = Date.now();
+  const ahead = now + USAGE_CURRENT_MS;
 
-  await new SharedUsageStore(join(dir, 'usage.json')).update(() => ({
-    b: {
-      limits: [limit('7D', 64, ahead)],
-      funding: { kind: 'unavailable', observedAt: ahead },
-    },
-  }));
+  const future: AccountReading = {
+    limits: [limit('7D', 64, ahead)],
+    ordinaryUsage: { allowed: true, observedAt: ahead },
+  };
 
+  const denial: AccountReading = {
+    limits: [],
+    ordinaryUsage: { allowed: false, observedAt: now },
+  };
+
+  await writeFile(file, JSON.stringify({ b: future }));
   const late = await session(dir);
-  assert.deepEqual(percents(late.latest()), ['7D 64']);
-  assert.ok(late.latest()!.limits[0]!.observedAt < ahead);
-  assert.ok(late.latest()!.funding!.observedAt < ahead);
-  await late.usage.close({});
+
+  try {
+    assert.deepEqual(late.latest()?.ordinaryUsage, {
+      allowed: true,
+      observedAt: 0,
+    });
+
+    assert.equal((await shared(dir)).b?.ordinaryUsage?.observedAt, 0);
+    // recreate a clock jump after intake, so the write must repair under its own lock too
+    await writeFile(file, JSON.stringify({ b: future }));
+    late.usage.report('b', denial);
+    await tick(late);
+
+    assert.deepEqual(
+      (await shared(dir)).b?.ordinaryUsage,
+      denial.ordinaryUsage,
+    );
+  } finally {
+    await late.usage.close({});
+  }
 });
 
 test('an older local report leaves a newer shared reading in place', async () => {
@@ -419,5 +443,63 @@ test('sharing and reopening replaces a changed slot while retaining its omitted 
       .limits.map((x) => x.window)
       .sort(),
     ['1H', '7D'],
+  );
+});
+
+test('a newer model list keeps a newer matching window without restoring its removed models', () => {
+  const full = { ...limit('7D', 100, 2000), model: 'Fable' };
+  const opus = { ...limit('7D', 15, 2000), model: 'Opus' };
+  const stale = { ...limit('7D', 30, 1000), model: 'Fable' };
+  const sonnet = { ...limit('7D', 15, 3000), model: 'Sonnet' };
+  const base = { limits: [], modelLimits: [full, opus] };
+  const next = { limits: [], modelLimits: [stale, sonnet] };
+  assert.deepEqual(mergeShared(base, next).modelLimits, [full, sonnet]);
+  assert.deepEqual(mergeShared(next, base).modelLimits, [full, sonnet]);
+});
+
+test('an older Codex request arriving later cannot restore room in a full shared window', () => {
+  const full = { ...limit('7D', 100, 20), requestStartedAt: 15 };
+  const older = { ...limit('7D', 40, 30), requestStartedAt: 10 };
+
+  assert.deepEqual(
+    mergeShared({ limits: [full] }, { limits: [older] }).limits,
+    [full],
+  );
+});
+
+test('clock repair keeps a window clear effective and intake returns while the file is locked', async () => {
+  const dir = await scratch('shared-usage-');
+  const file = join(dir, 'usage.json');
+  const store = new SharedUsageStore(file);
+  const now = Date.now();
+
+  await writeFile(
+    file,
+    JSON.stringify({ b: { limits: [], limitsClearedAt: now + 60000 } }),
+  );
+
+  const lock = await openLocked(
+    file + '.lock',
+    constants.O_CREAT | constants.O_RDWR,
+  );
+
+  try {
+    const snapshot = await store.read();
+    const cleared = snapshot.readings.b!;
+    assert.ok(cleared.limitsClearedAt! >= now);
+
+    assert.deepEqual(
+      mergeShared(cleared, { limits: [limit('7D', 50, now - 1)] }).limits,
+      [],
+    );
+  } finally {
+    await lock.close();
+  }
+
+  const repaired = (await store.read()).readings.b!;
+
+  assert.equal(
+    (await shared(dir)).b!.limitsClearedAt,
+    repaired.limitsClearedAt,
   );
 });

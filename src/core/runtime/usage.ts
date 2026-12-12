@@ -5,6 +5,7 @@ import type {
   SharedUsageStore,
 } from '../../persistence/account-usage.js';
 import { currentSlots, sameWindow } from '../../agents/types.js';
+import { repairAccountClock } from '../../persistence/account-usage.js';
 import { NativeStop } from '../../agents/shutdown.js';
 import type {
   AccountReading,
@@ -16,7 +17,7 @@ import type {
   Limit,
   ModelLimit,
 } from '../../agents/types.js';
-import { mergeShared, newest, untilNow, UsageSharing } from './shared-usage.js';
+import { mergeShared, newest, UsageSharing } from './shared-usage.js';
 
 /** older account observations cannot establish current capacity. */
 export const USAGE_CURRENT_MS = 10 * 60_000;
@@ -510,7 +511,11 @@ export class AccountUsage {
   private adopt(readings: SharedReadings): void {
     for (const [agent, reading] of Object.entries(readings)) {
       const stored = this.accounts[agent];
-      const merged = mergeShared(stored, untilNow(reading, Date.now()));
+
+      const merged = mergeShared(
+        stored && repairAccountClock(stored, Date.now()),
+        reading,
+      );
 
       if (merged === stored) continue;
 
