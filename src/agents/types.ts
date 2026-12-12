@@ -426,6 +426,8 @@ export interface SendOptions {
   /** read once after native setup. false cancels dispatch when a stop or an empty report-only batch overtakes it. */
   familiarReports?:
     readonly string[] | (() => Promise<readonly string[] | false>);
+  /** runs after native setup, immediately before writing the turn's input. false leaves it unsent. */
+  canDispatch?: () => boolean;
   purpose?: TurnPurpose;
   answer?: AnswerInput;
   images?: readonly string[];

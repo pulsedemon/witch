@@ -10,6 +10,33 @@ import {
 } from '../../fixtures/codex-adapter.js';
 import { appears, within } from '../../fixtures/within.js';
 
+test('a continuation that loses dispatch permission during context setup stays unsent', async () => {
+  let allowed = true;
+  let starts = 0;
+
+  const f = await fixture(undefined, {
+    onClient({ method }) {
+      if (method === 'thread/inject_items') allowed = false;
+
+      if (method === 'turn/start') starts++;
+    },
+  });
+
+  try {
+    const result = await f.session.send('Continue', {
+      context: 'Prior work',
+      canDispatch: () => allowed,
+    });
+
+    assert.equal(allowed, false);
+    assert.equal(starts, 0);
+    assert.equal(result.status, 'interrupted');
+    assert.equal(result.inputUnsent, true);
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});
+
 async function turnReports(cwd: string): Promise<string[]> {
   const { params } = JSON.parse(
     await readFile(join(cwd, 'prompt.json'), 'utf8'),

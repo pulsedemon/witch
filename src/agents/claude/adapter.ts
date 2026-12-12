@@ -406,7 +406,7 @@ class ClaudeSession implements AgentSession {
 
   async models(refresh = false): Promise<Model[]> {
     if (this.turn)
-      throw new Error('Stop the current turn before refreshing models');
+      throw new Error('Stop the current turn before listing models');
 
     const models = refresh
       ? (await this.query.reinitialize()).models
@@ -528,12 +528,9 @@ class ClaudeSession implements AgentSession {
       return { ...(await turn.finished.promise), inputUnsent: true };
     }
 
-    if (
-      reports === false ||
-      turn.interrupted ||
-      this.turn !== turn ||
-      this.closed
-    ) {
+    const active = this.turn === turn && !this.closed && !turn.interrupted;
+
+    if (reports === false || !active || options.canDispatch?.() === false) {
       this.finish(turn, { status: 'interrupted', text: '' });
 
       return { ...(await turn.finished.promise), inputUnsent: true };

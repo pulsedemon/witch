@@ -569,7 +569,9 @@ class CodexSession implements AgentSession {
           ? await pendingReports()
           : (pendingReports ?? []);
 
-      if (reports === false || this.turn !== turn || turn.interrupted) {
+      const active = this.turn === turn && !turn.interrupted;
+
+      if (reports === false || !active || options.canDispatch?.() === false) {
         if (this.turn === turn) this.finish('interrupted');
 
         return {
