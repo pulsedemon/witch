@@ -42,6 +42,27 @@ const literalGit = (cwd: string, signal?: AbortSignal) => {
 export const reviewTip = (cwd: string, signal?: AbortSignal) =>
   commitAt(literalGit(cwd, signal), 'HEAD');
 
+export async function checkReviewTip(
+  cwd: string,
+  expected: string,
+  signal: AbortSignal,
+) {
+  try {
+    if ((await reviewTip(cwd, signal)) !== expected)
+      return 'the prepared review commit changed';
+  } catch (error) {
+    if (!signal.aborted) return errorMessage(error);
+
+    if (
+      error !== signal.reason &&
+      !(error instanceof Error && error.cause === signal.reason)
+    )
+      throw error;
+  }
+
+  if (signal.aborted) return 'the prepared commit check was stopped';
+}
+
 /** let admission expire independently of Git, whose stop must still report cleanup failures. */
 export function captureTip(
   cwd: string,

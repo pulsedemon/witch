@@ -28,6 +28,7 @@ import {
   isCleanupTimeout,
   receiptPath,
   reviewGit,
+  stallHeadRead,
   record,
   reply,
   setup,
@@ -61,6 +62,7 @@ type Fault =
   | 'base unavailable locally'
   | 'interrupted preflight'
   | 'interrupted Git preflight'
+  | 'interrupted dispatch read'
   | 'interrupted context staging'
   | 'interrupted Git context staging'
   | 'interrupted context removal'
@@ -497,30 +499,25 @@ async function expanding(
         },
       );
 
+    if (fault === 'interrupted dispatch read') {
+      const read = expandedReview.checkReviewTip;
+
+      vi.spyOn(expandedReview, 'checkReviewTip').mockImplementationOnce(
+        (...args) => {
+          stallHeadRead(preflight, gitCleanup.promise);
+
+          return read(...args);
+        },
+      );
+    }
+
     if (fault === 'interrupted Git preflight') {
       const unsubscribe = x.c.subscribe(() => {
         if (!x.c.snapshot.items.at(-1)?.text.startsWith('Review finished:'))
           return;
 
         unsubscribe();
-        const gitIn = checkoutGit.gitIn;
-
-        const mock = vi.spyOn(checkoutGit, 'gitIn').mockImplementation(
-          reviewGit(async (cwd, signal, ...args) => {
-            if (
-              args[0] !== '--no-replace-objects' ||
-              args[1] !== 'rev-parse' ||
-              args.at(-1) !== 'HEAD'
-            )
-              return gitIn(cwd, signal, 'C')(...args);
-
-            mock.mockRestore();
-            assert.ok(signal);
-            preflight.resolve(signal);
-
-            return gitCleanup.promise;
-          }),
-        );
+        stallHeadRead(preflight, gitCleanup.promise);
       });
 
       t.onTestFinished(unsubscribe);
@@ -916,6 +913,7 @@ async function expanding(
   }
 
   if (
+    fault === 'interrupted dispatch read' ||
     fault === 'interrupted Git preflight' ||
     fault === 'interrupted Git context staging'
   ) {
@@ -1069,6 +1067,7 @@ test('interrupting the expanded verification preflight stops the GitHub read and
 
 test.for([
   ['interrupted Git preflight', false, 2],
+  ['interrupted dispatch read', false, 2],
   ['interrupted Git context staging', false, 1],
   ['interrupted Git context staging', true, 1],
 ] as const)(

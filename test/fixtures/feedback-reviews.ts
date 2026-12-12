@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { vi } from 'vitest';
 import type { TestContext } from 'vitest';
 import { NativeStopTimeout } from '../../src/agents/shutdown.js';
+import * as checkoutGit from '../../src/core/repository/checkout-git.js';
 import * as github from '../../src/core/review/github-reviews.js';
 import type { GitHubReviews } from '../../src/core/review/github-reviews.js';
 import type {
@@ -334,4 +335,28 @@ export function closeAtPreflight(
 
       return { pullRequest: stale.pullRequest, baseCommit: stale.baseCommit };
     });
+}
+
+export function stallHeadRead(
+  preflight: Pick<PromiseWithResolvers<AbortSignal>, 'resolve'>,
+  cleanup: Promise<never>,
+) {
+  const gitIn = checkoutGit.gitIn;
+
+  const mock = vi.spyOn(checkoutGit, 'gitIn').mockImplementation(
+    reviewGit(async (cwd, signal, ...args) => {
+      if (
+        args[0] !== '--no-replace-objects' ||
+        args[1] !== 'rev-parse' ||
+        args.at(-1) !== 'HEAD'
+      )
+        return gitIn(cwd, signal, 'C')(...args);
+
+      mock.mockRestore();
+      assert.ok(signal);
+      preflight.resolve(signal);
+
+      return cleanup;
+    }),
+  );
 }

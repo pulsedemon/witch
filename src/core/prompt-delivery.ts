@@ -10,13 +10,14 @@ import { replyMargin } from '../persistence/control.js';
 import { controlWindow } from '../persistence/control-window.js';
 import {
   captureTip,
+  checkReviewTip,
   checkExpandedReviewBinding,
   verificationInstruction,
   type ReviewExpansion,
   type ReviewVerification,
 } from './review/expanded-review.js';
 import type { ReviewBatch } from './review/feedback-receipts.js';
-import { ReviewCaptures } from './review/review-lifetime.js';
+import { ReviewCaptures, ReviewPreflights } from './review/review-lifetime.js';
 import { interruptibleRead } from './review/review-files.js';
 import type { ConversationStore } from '../persistence/store.js';
 import type { Attachments } from './attachments.js';
@@ -135,13 +136,7 @@ export class PromptDelivery {
   /** the halt count of an idle submission waiting for an older drain to settle before it drains again. */
   private waiting?: number;
   private continuing?: Continuation;
-  private readonly reviewPreflights = new Map<
-    string | undefined,
-    {
-      stop: AbortController;
-      checked: Promise<string | undefined>;
-    }
-  >();
+  private readonly reviewPreflights = new ReviewPreflights();
   private pendingFeedbackReview?: PendingFeedbackReview;
   private readonly reviewCaptures = new ReviewCaptures();
   private expansionTurn?: { batch: ReviewBatch; expansion: ReviewExpansion };
@@ -603,6 +598,8 @@ export class PromptDelivery {
     this.repair.reviewResumed();
     const review = this.feedback.reviewBinding();
     const { correctionDigests, expansion, verification } = continuation;
+    const tip = (verification?.base ? verification : expansion)?.tip;
+    const { id, cwd } = this.host.current();
 
     let instruction =
       'Continue the task that requested /review, using its outcome in the attached report.';
@@ -623,7 +620,12 @@ export class PromptDelivery {
           : instruction,
         {
           report: reviewReport(continuation),
-          preparedTip: (verification?.base ? verification : expansion)?.tip,
+          checkTip: tip
+            ? () =>
+                this.reviewPreflights.run(id, (signal) =>
+                  checkReviewTip(cwd, tip, signal),
+                )
+            : undefined,
           review,
           repair: review ? undefined : this.repair.reviewBinding(),
           refused: (error) =>
@@ -694,21 +696,12 @@ export class PromptDelivery {
 
   /** a queued prompt can change the branch or claim before the repository watcher catches up. */
   private checkReviewBinding(continuation?: Continuation) {
-    const owner = this.host.record()?.id;
-    const stop = new AbortController();
-
-    const checked = this.bindingLost(stop.signal).then(
-      (lost) =>
-        lost ??
-        (continuation && this.expandedReviewLost(continuation, stop.signal)),
+    return this.reviewPreflights.run(
+      this.host.record()?.id,
+      async (signal) =>
+        (await this.bindingLost(signal)) ??
+        (continuation && this.expandedReviewLost(continuation, signal)),
     );
-
-    this.reviewPreflights.set(owner, { stop, checked });
-
-    return checked.finally(() => {
-      if (this.reviewPreflights.get(owner)?.stop === stop)
-        this.reviewPreflights.delete(owner);
-    });
   }
 
   private revokedReview() {

@@ -1,5 +1,23 @@
 import { beforeDeadline, joinStops } from '../../agents/shutdown.js';
 
+export class ReviewPreflights extends Map<
+  string | undefined,
+  { stop: AbortController; checked: Promise<string | undefined> }
+> {
+  run(
+    owner: string | undefined,
+    check: (signal: AbortSignal) => Promise<string | undefined>,
+  ) {
+    const stop = new AbortController();
+    const checked = check(stop.signal);
+    this.set(owner, { stop, checked });
+
+    return checked.finally(() => {
+      if (this.get(owner)?.stop === stop) this.delete(owner);
+    });
+  }
+}
+
 export class ReviewCaptures {
   private readonly owners = new Map<Promise<void>, string>();
 
