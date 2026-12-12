@@ -24,6 +24,7 @@ import {
   NativeStopTimeout,
   stopDeadline,
 } from '../../../src/agents/shutdown.js';
+import { SessionCoordination } from '../../../src/core/coordination/coordination.js';
 import { reviewerCommand } from '../../../src/core/review/review.js';
 import { Reviewers } from '../../../src/core/review/reviewers.js';
 import type { Reviewer } from '../../../src/core/review/reviewers.js';
@@ -194,22 +195,22 @@ test('the coordinator tracks each reviewer by its own process group', async () =
 });
 
 test('a Witch-launched reviewer registers, reports and exits', async (t) => {
+  const open = SessionCoordination.open;
+
+  using openWithBrackets = vi
+    .spyOn(SessionCoordination, 'open')
+    .mockImplementationOnce((store, memory, directory, ...options) =>
+      open(store, memory, `${directory}[0]`, ...options),
+    );
+
   const { coordinator, coordination, root, reviewer } = await setup(
     t.onTestFinished,
   );
 
+  expect(openWithBrackets).toHaveBeenCalledOnce();
   const one = await reviewer('review-a1-1-claude-0');
-
-  const [result] = await within(
-    coordinator.reviewers.run({
-      cwd: root,
-      reviewers: [one],
-      signal: new AbortController().signal,
-    }),
-    30_000,
-    'the reviewer',
-  );
-
+  await using run = runWithCleanup(coordinator.reviewers, root, [one]);
+  const [result] = await within(run.running, 30_000, 'the reviewer');
   assert.equal(result!.code, 0);
   assert.equal(result!.status, 'completed');
   assert.equal(result!.model, 'claude-response');
@@ -220,14 +221,17 @@ test('a Witch-launched reviewer registers, reports and exits', async (t) => {
   );
 
   const settings = JSON.parse(argv[argv.indexOf('--settings') + 1]);
+  const directory = coordination.familiarBinding().directory;
+  const control = dirname(await realpath(directory));
 
-  const control = dirname(
-    await realpath(coordination.familiarBinding().directory),
+  const escaped = ['\\', '*', '?', '[', ']'].reduce(
+    (path, character) => path.replaceAll(character, `\\${character}`),
+    control,
   );
 
   assert.deepEqual(settings.permissions.deny, [
-    `Read(/${control})`,
-    `Read(/${control}/**)`,
+    `Read(/${escaped})`,
+    `Read(/${escaped}/**)`,
   ]);
 
   const entry = coordinator.snapshot.subagents.find(
@@ -236,11 +240,15 @@ test('a Witch-launched reviewer registers, reports and exits', async (t) => {
 
   assert.equal(entry?.status, 'completed');
 
-  const rows = coordinator.snapshot.items.filter(
-    (item) => item.kind === 'tool' && item.title?.includes(one.name),
-  );
-
-  assert.ok(rows.length >= 2, 'start and end rows');
+  for (const title of ['Familiar started', 'Familiar completed'])
+    assert.equal(
+      coordinator.snapshot.items.filter(
+        (row) =>
+          row.kind === 'tool' &&
+          row.title?.startsWith(`${title}  ${one.name}  `),
+      ).length,
+      1,
+    );
 });
 
 test('an unexpected name falls through to the live session', async (t) => {
@@ -458,20 +466,16 @@ test('a reviewer that cannot spawn ends the run with its launch error', async ()
   assert.match(result!.diagnostics ?? '', /spawn \/bin\/sh ENOENT/);
 });
 
-test('late updates never reopen a finished reviewer', () => {
+test('late updates never reopen a finished reviewer', async () => {
   const events: string[] = [];
 
   const reviewers = new Reviewers(({ subagent }) =>
     events.push(subagent.status),
   );
 
-  const controller = new AbortController();
-
-  const running = reviewers.run({
-    cwd: '/',
-    reviewers: [{ name: 'r', command: 'sleep 5', reportFile: '/x' }],
-    signal: controller.signal,
-  });
+  await using review = runWithCleanup(reviewers, '/', [
+    { name: 'r', command: 'sleep 5', reportFile: '/x' },
+  ]);
 
   const run = randomUUID();
 
@@ -508,9 +512,8 @@ test('late updates never reopen a finished reviewer', () => {
   assert.deepEqual(update(0, 'running'), { kind: 'familiar-updated' });
   assert.throws(() => update(2, 'running'), /already ended/);
   assert.deepEqual(events, ['running', 'completed']);
-  controller.abort();
-
-  return running;
+  review.controller.abort();
+  await review.running;
 });
 
 test('a repeated registration from the same binding is acknowledged again and published once', async () => {
@@ -520,13 +523,9 @@ test('a repeated registration from the same binding is acknowledged again and pu
     events.push(`${subagent.run} ${subagent.status}`),
   );
 
-  const controller = new AbortController();
-
-  const running = reviewers.run({
-    cwd: '/',
-    reviewers: [{ name: 'r', command: 'sleep 5', reportFile: '/x' }],
-    signal: controller.signal,
-  });
+  await using review = runWithCleanup(reviewers, '/', [
+    { name: 'r', command: 'sleep 5', reportFile: '/x' },
+  ]);
 
   const run = randomUUID();
 
@@ -549,17 +548,18 @@ test('a repeated registration from the same binding is acknowledged again and pu
   const other = randomUUID();
   assert.throws(() => register(other), /already registered/);
 
-  assert.throws(
-    () => register(run, { ...origin, conversation: 'another conversation' }),
-    /already registered/,
-  );
+  for (const binding of [
+    { ...origin, conversation: 'another conversation' },
+    { ...origin, activation: randomUUID() },
+  ])
+    assert.throws(() => register(run, binding), /already registered/);
 
   assert.deepEqual(events, [`${run} running`]);
   assert.ok(reviewers.owns(`claude-familiar/${run}`));
   assert.ok(!reviewers.owns(`codex-familiar/${run}`));
   assert.ok(!reviewers.owns(`claude-familiar/${other}`));
-  controller.abort();
-  await running;
+  review.controller.abort();
+  await review.running;
   assert.ok(!reviewers.owns(`claude-familiar/${run}`));
 });
 
@@ -954,7 +954,7 @@ test('a wrapper already in cleanup reports a missed retirement deadline while it
   assert.equal(alive(groups[1]!), false);
 });
 
-function runGated(review: Reviewers, cwd: string, reviewers: Reviewer[]) {
+function runWithCleanup(review: Reviewers, cwd: string, reviewers: Reviewer[]) {
   const controller = new AbortController();
   const running = review.run({ cwd, reviewers, signal: controller.signal });
   const done = running.catch(() => {});
@@ -973,7 +973,11 @@ test('abort stops every reviewer', async (t) => {
   const { coordinator, root, reviewer } = await setup(t.onTestFinished);
   const first = await reviewer('first', 'claude', 'gated');
   const second = await reviewer('second', 'claude', 'gated');
-  await using run = runGated(coordinator.reviewers, root, [first, second]);
+
+  await using run = runWithCleanup(coordinator.reviewers, root, [
+    first,
+    second,
+  ]);
 
   const pids = [
     await nativePid(first.directory),
@@ -1000,7 +1004,7 @@ const processGroup = (pid: number) =>
 test('abort stops a native reviewer that ignores SIGTERM', async (t) => {
   const { coordinator, root, reviewer } = await setup(t.onTestFinished);
   const stubborn = await reviewer('stubborn', 'claude', 'ignore-term');
-  await using run = runGated(coordinator.reviewers, root, [stubborn]);
+  await using run = runWithCleanup(coordinator.reviewers, root, [stubborn]);
   const kill = vi.spyOn(process, 'kill');
   let pid: number | undefined;
   let group: number | undefined;
@@ -1039,7 +1043,7 @@ test('abort stops a native reviewer that ignores SIGTERM', async (t) => {
 test('a killed reviewer gets a terminal event and no survivor', async (t) => {
   const { coordinator, root, reviewer } = await setup(t.onTestFinished);
   const killed = await reviewer('killed', 'claude', 'gated');
-  await using run = runGated(coordinator.reviewers, root, [killed]);
+  await using run = runWithCleanup(coordinator.reviewers, root, [killed]);
   const pid = await nativePid(killed.directory);
 
   await until(
@@ -1083,7 +1087,7 @@ test('a killed reviewer gets a terminal event and no survivor', async (t) => {
 test("a native session closing leaves Witch's reviewers running", async (t) => {
   const { coordinator, a, root, reviewer } = await setup(t.onTestFinished);
   const held = await reviewer('held', 'claude', 'gated');
-  await using run = runGated(coordinator.reviewers, root, [held]);
+  await using run = runWithCleanup(coordinator.reviewers, root, [held]);
   await nativePid(held.directory);
 
   const entry = () =>
