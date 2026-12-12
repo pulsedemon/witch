@@ -130,3 +130,25 @@ test.for([' ', '\n  '])(
     ]);
   },
 );
+
+test('lazy quote continuations skip writing rules while checking links and citations', async () => {
+  const { root, commit } = await committed({
+    'plan.md':
+      '> quoted text\nmore — [here](missing.md) and `example.ts:9`\ncontinued — here\n    - quoted — text\n<span>Quoted CI text.</span>\n<div>Own CI text.</div>\n> # Heading\nOwn — text.\n',
+    'example.ts': 'export {}\n',
+  });
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+
+  assert.deepEqual(
+    (await checkTargets(root, snapshot, { root, commit })).map(
+      ({ line, message }) => [line, message],
+    ),
+    [
+      [2, 'link target missing.md does not exist'],
+      [2, 'example.ts:9 is past the end of example.ts (1 lines)'],
+      [6, 'uppercase CI in prose'],
+      [8, 'em dash in prose'],
+    ],
+  );
+});

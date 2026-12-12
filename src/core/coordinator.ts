@@ -148,7 +148,7 @@ export class Coordinator {
     task: () => this.task,
     draining: () => this.delivery.drained,
     holdDelivery: () => this.holdPromptDelivery(),
-    stop: () => this.delivery.pauseStop(() => this.stopCurrent()),
+    stop: () => this.delivery.pauseStop((options) => this.stopCurrent(options)),
     changed: () => this.delivery.drainAfter(),
     notice: (text) => this.notice(text, { save: false }),
   });

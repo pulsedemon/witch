@@ -716,8 +716,8 @@ async function expanding(
           .mockReturnValueOnce(deadline.signal);
 
         const tip = vi
-          .spyOn(expandedReview, 'reviewTip')
-          .mockImplementationOnce(async () => {
+          .spyOn(checkoutGit, 'gitIn')
+          .mockReturnValueOnce(async () => {
             entered.resolve();
 
             return head.promise;

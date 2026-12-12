@@ -1,16 +1,33 @@
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
 import { promises as files } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
+import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { onTestFinished, test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
+import {
+  NativeStop,
+  NativeStopTimeout,
+  stopOptions,
+} from '../../../src/agents/shutdown.js';
+import * as checkoutGit from '../../../src/core/repository/checkout-git.js';
+import * as repositoryCommand from '../../../src/core/repository/command.js';
+import { expandedTargets } from '../../../src/core/review/expanded-review.js';
+import {
+  admit,
+  observeReviews,
+  reconcileReviews,
+} from '../../../src/core/review/feedback-receipts.js';
 import { callControl } from '../../../src/persistence/control.js';
 import { record, reply, setup } from '../../fixtures/feedback-reviews.js';
 import { git, pauseDiscovery } from '../../fixtures/coordination.js';
 import { when } from '../../fixtures/coordinator.js';
+import { reviewSource } from '../../fixtures/github-reviews.js';
 import { unlessAborted, until } from '../../fixtures/within.js';
 import type { TurnRunner } from '../../../src/core/turn-runner.js';
+import type { PromptDelivery } from '../../../src/core/prompt-delivery.js';
 
 const feedbackTurn = 'Witch started this turn to handle review feedback';
 const followUp = 'Continue the task that requested /review,';
@@ -1125,4 +1142,280 @@ test('a continuation that read its outcome and then failed leaves no copy to sen
       text.startsWith('Outcome of /review plan.md:'),
     ),
   );
+});
+
+test('expanded preflight waits for sibling Git cleanup when another binding read aborts', async (t) => {
+  const { cwd, source } = await setup(t);
+  const stop = new AbortController();
+  const pending = Promise.withResolvers<string>();
+
+  vi.spyOn(checkoutGit, 'gitIn').mockImplementation(
+    () => async (_literal, action) => {
+      if (action === 'merge-base') return pending.promise;
+
+      return new Promise((_, reject) =>
+        stop.signal.addEventListener(
+          'abort',
+          () => reject(stop.signal.reason),
+          { once: true },
+        ),
+      );
+    },
+  );
+
+  const stopped = assert.rejects(
+    expandedTargets(
+      cwd,
+      source.pullRequest,
+      'b'.repeat(40),
+      'c'.repeat(40),
+      [],
+      stop.signal,
+    ),
+    NativeStopTimeout,
+  );
+
+  stop.abort(new NativeStop({}));
+  await setImmediate();
+  pending.reject(new NativeStopTimeout());
+  await stopped;
+});
+
+test('Escape surfaces Git cleanup failure from the ownership branch read', async (t) => {
+  const r = await requesting(t);
+  const started = Promise.withResolvers<AbortSignal>();
+  const stoppingGit = Promise.withResolvers<never>();
+  const run = repositoryCommand.runCommand;
+
+  vi.spyOn(repositoryCommand, 'runCommand').mockImplementation((...args) => {
+    if (args[0] !== 'git' || args[1][0] !== 'symbolic-ref' || !args[2].signal)
+      return run(...args);
+
+    started.resolve(args[2].signal);
+
+    return stoppingGit.promise;
+  });
+
+  await r.x.observe();
+  const signal = await started.promise;
+  const deadline = performance.now();
+
+  const stopped = assert.rejects(
+    r.x.c.interrupt({ deadline }),
+    NativeStopTimeout,
+  );
+
+  try {
+    assert.equal(stopOptions(signal)?.deadline, deadline);
+  } finally {
+    stoppingGit.reject(new NativeStopTimeout());
+  }
+
+  await stopped;
+  assert.deepEqual(r.reviewed, []);
+});
+
+test.for(['source', 'commit', 'html', 'html-comment', undefined])(
+  'feedback receipts check rendered links in %s',
+  async (hidden) => {
+    const source = reviewSource();
+    const state = observeReviews(undefined, source);
+    const original = state.items.find(({ kind }) => kind === 'review')!;
+    const commit = 'b'.repeat(40);
+    const commitUrl = `https://github.com/team/project/commit/${commit}`;
+    const replyUrl = `${source.pullRequest.url}#issuecomment-2`;
+
+    const batch = {
+      id: randomUUID(),
+      claim: randomUUID(),
+      owner: randomUUID(),
+      pullRequest: source.pullRequest,
+      items: admit(state, [original], source),
+      packet: 'packet.json',
+      result: 'result.json',
+    };
+
+    const commitLink =
+      hidden === 'html' || hidden === 'html-comment'
+        ? `<A title='href="wrong"' HREF="${commitUrl.replace('/commit/', '/comm&#105;t/')}">the commit</A>`
+        : `[the commit](${commitUrl})`;
+
+    const sourceLink =
+      hidden === 'html'
+        ? `<a href='${original.url}'>the finding</a>`
+        : `[the finding](${original.url})`;
+
+    source.comments.push({
+      ...source.threads[0]!.comments[0]!,
+      id: 'reply-2',
+      url: replyUrl,
+      author: { __typename: 'User', login: source.viewer },
+      body: `fixed ${hidden === 'source' ? `\`${original.url}\`` : sourceLink} in ${hidden === 'commit' ? `\`${commitUrl}\`` : hidden === 'html-comment' ? `<!-- ${commitLink} -->` : commitLink}`,
+    });
+
+    const check = vi.fn(async () => true);
+
+    const reconciled = await reconcileReviews(
+      state,
+      batch,
+      {
+        batch: batch.id,
+        items: [
+          {
+            id: original.id,
+            version: original.version,
+            disposition: 'fixed',
+            reply: replyUrl,
+            commit,
+          },
+        ],
+      },
+      source,
+      check,
+    );
+
+    const expected =
+      hidden === 'source'
+        ? 'The reply was not found on the finding under the signed-in user.'
+        : hidden === 'commit' || hidden === 'html-comment'
+          ? 'The fix reply does not link the reported commit.'
+          : undefined;
+
+    const item = reconciled.items.find(({ id }) => id === original.id)!;
+    assert.equal(item.reason, expected);
+    assert.equal(item.status, expected ? 'blocked' : 'handled');
+    assert.deepEqual(check.mock.calls, expected ? [] : [[commit]]);
+  },
+);
+
+test('an initial HEAD capture timeout reaches the missing-commit continuation', async (t) => {
+  const r = await requesting(t);
+  const deadline = new AbortController();
+
+  r.script.feedback = async () => {
+    vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal);
+
+    vi.spyOn(checkoutGit, 'gitIn').mockImplementationOnce(
+      (_cwd, signal) => async () => {
+        assert.ok(signal);
+
+        return new Promise((_, reject) =>
+          signal.addEventListener('abort', () => reject(signal.reason), {
+            once: true,
+          }),
+        );
+      },
+    );
+
+    const admission = r.requestReview();
+    deadline.abort(new DOMException('HEAD deadline', 'TimeoutError'));
+    await admission;
+  };
+
+  r.script.continuation = async () => {
+    assert.match(
+      r.x.a.a.inputs.at(-1)?.familiarReports?.join('\n') ?? '',
+      /could not capture the prepared commit/,
+    );
+  };
+
+  await r.x.observe();
+  await r.settled('blocked');
+  assert.equal(r.followUps(), 1);
+  assert.deepEqual(r.reviewed, []);
+});
+
+test.for(['escape', 'peer pause'] as const)(
+  '%s awaits HEAD cleanup after canceling review admission',
+  async (how, t) => {
+    const r = await requesting(t);
+    const entered = Promise.withResolvers<AbortSignal>();
+    const cleanup = Promise.withResolvers<never>();
+
+    r.script.feedback = async () => {
+      vi.spyOn(checkoutGit, 'gitIn').mockImplementationOnce(
+        (_cwd, signal) => async () => {
+          assert.ok(signal);
+          entered.resolve(signal);
+
+          return cleanup.promise;
+        },
+      );
+
+      await assert.rejects(async () => r.requestReview(), NativeStop);
+    };
+
+    await r.x.observe();
+    const signal = await entered.promise;
+    const { delivery } = r.x.c as unknown as { delivery: PromptDelivery };
+
+    const stopped = assert.rejects(
+      how === 'escape'
+        ? r.x.c.interrupt()
+        : delivery.pauseStop(async ({ deadline }) => {
+            assert.equal(stopOptions(signal)?.deadline, deadline);
+          }),
+      NativeStopTimeout,
+    );
+
+    try {
+      assert.ok(stopOptions(signal)?.deadline);
+    } finally {
+      cleanup.reject(new NativeStopTimeout());
+    }
+
+    await stopped;
+    assert.deepEqual(r.reviewed, []);
+    assert.equal(r.followUps(), 0);
+  },
+);
+
+test('coverage includes a path introduced only by an outgoing unrelated root', async (t) => {
+  const { cwd, source } = await setup(t);
+
+  const at = async (...args: string[]) =>
+    (await git('-C', cwd, ...args)).stdout.trim();
+
+  const published = await at('rev-parse', 'HEAD');
+  source.pullRequest.commit = source.baseCommit = published;
+  await at('config', 'log.showRoot', 'false');
+  await files.writeFile(join(cwd, 'review.md'), 'reviewed\n');
+  await at('add', 'review.md');
+  await at('commit', '-m', 'prepare');
+  const original = await at('rev-parse', 'HEAD');
+  const tree = await at('write-tree');
+  await at('read-tree', '--empty');
+  await files.writeFile(join(cwd, 'root-only.md'), 'discarded\n');
+  await at('add', 'root-only.md');
+
+  const root = await at(
+    'commit-tree',
+    await at('write-tree'),
+    '-m',
+    'unrelated root',
+  );
+
+  const tip = await at(
+    'commit-tree',
+    tree,
+    '-p',
+    original,
+    '-p',
+    root,
+    '-m',
+    'discard the root file',
+  );
+
+  await at('update-ref', 'HEAD', tip);
+
+  const coverage = await expandedTargets(
+    cwd,
+    source.pullRequest,
+    original,
+    tip,
+    ['review.md'],
+    new AbortController().signal,
+  );
+
+  assert.deepEqual(coverage.deleted, ['root-only.md']);
 });

@@ -1,5 +1,6 @@
 import { isAbsolute, normalize, relative } from 'node:path';
 import { Worker } from 'node:worker_threads';
+import { marked } from 'marked';
 import { z } from 'zod';
 import { errorMessage, issuesText } from '../../errors.js';
 import { quote } from '../../shell.js';
@@ -331,6 +332,45 @@ export function parseDeclines(
     finding: blockers[blocker - 1]!,
     reason,
   }));
+}
+
+const banned = [
+  'great point',
+  'good catch',
+  'happy to',
+  'clever trick',
+  'might be worth considering',
+  'the interesting part is',
+  "it's worth noting that",
+  'let me know if',
+];
+
+export function checkWriting(
+  text: string,
+  fail: (line: number, message: string) => void,
+  line: number,
+): void {
+  if (text.includes('—')) fail(line, 'em dash in prose');
+
+  for (const match of text.matchAll(/(?<![\w-])(PRs?|CI|AI)(?![\w-])/g))
+    fail(line, `uppercase ${match[1]} in prose`);
+
+  const lower = text.replace(/’/g, "'").toLowerCase();
+
+  for (const phrase of banned)
+    if (new RegExp(`(?<![\\w'])${phrase}(?![\\w'])`).test(lower))
+      fail(line, `banned phrase "${phrase}"`);
+}
+
+/** a standalone inline tag stays in its paragraph; an HTML block can end the paragraph. */
+export function interruptsWithHtml(line: string): boolean {
+  const trimmed = line.trimStart();
+
+  return (
+    trimmed.startsWith('<') &&
+    (/^<(?:\?|![A-Z]|!\[CDATA\[)/.test(trimmed) ||
+      marked.lexer(`text\n${trimmed}`)[1]?.type === 'html')
+  );
 }
 
 /** a text's lines, not counting the empty one after a final newline. */

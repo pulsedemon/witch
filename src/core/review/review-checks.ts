@@ -11,7 +11,7 @@ import {
   ReviewInputError,
 } from './review-files.js';
 import type { TargetSnapshot } from './review-files.js';
-import { lineCount } from './review.js';
+import { checkWriting, interruptsWithHtml, lineCount } from './review.js';
 
 export interface CheckFailure {
   file: string;
@@ -30,17 +30,6 @@ const scripts = new Set([
   '.mjs',
   '.cjs',
 ]);
-
-const banned = [
-  'great point',
-  'good catch',
-  'happy to',
-  'clever trick',
-  'might be worth considering',
-  'the interesting part is',
-  "it's worth noting that",
-  'let me know if',
-];
 
 const identifier = /^[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)*(\(\))?$/;
 const citation = /^([^\s:`]+):(\d+)(?:-(\d+))?$/;
@@ -140,11 +129,10 @@ export async function checkTargets(
     signal?.throwIfAborted();
     const path = resolve(cwd, file);
     const lines = text.split('\n');
-    const parsed = markdownLines(lines);
+    const quotedLines = new Set<number>();
+    const parsed = markdownLines(lines, quotedLines);
 
-    for (const [index, line] of lines.entries()) {
-      const { parts, links, prose } = parsed[index]!;
-
+    for (const [index, { parts, links, prose }] of parsed.entries()) {
       const fail: Fail = (number, message) =>
         failures.push({ file, line: number, message });
 
@@ -246,7 +234,7 @@ export async function checkTargets(
         cite(shown, content, start, end, citedName(parts, position));
       }
 
-      if (!/^\s*>/.test(line)) checkWriting(prose, fail, number);
+      if (!quotedLines.has(index)) checkWriting(prose, fail, number);
     }
   }
 
@@ -275,7 +263,7 @@ function quotePrefix(line: string, lists: readonly (readonly number[])[]) {
 }
 
 /** visible prose after removing code blocks, front matter and HTML comments. */
-function proseLines(lines: readonly string[]): (string | undefined)[] {
+function proseLines(lines: readonly string[], quoted?: Set<number>) {
   const prose: (string | undefined)[] = [];
 
   let fence:
@@ -304,6 +292,8 @@ function proseLines(lines: readonly string[]): (string | undefined)[] {
     let text = line;
 
     if (comment) {
+      if (/^\s*>/.test(line)) quoted?.add(index);
+
       const close = line.indexOf('-->');
 
       if (close === -1) {
@@ -316,8 +306,25 @@ function proseLines(lines: readonly string[]): (string | undefined)[] {
       text = ' '.repeat(close + 3) + line.slice(close + 3);
     } else {
       // a fence can sit in a blockquote, and ends when its quote does
-      const { depth, rest } = quotePrefix(line, lists);
+      const { depth: markedDepth, rest } = quotePrefix(line, lists);
+      let depth = markedDepth;
       const indent = leadingSpaces(rest);
+      const singleLine = singleLineBlock.test(rest.trimStart());
+      let item = listItem.exec(rest);
+      const opensFence = fenceStart.test(rest);
+      const codeIndent = (lists.at(-1)?.at(-1) ?? 0) + 4;
+
+      if (
+        depth < lists.length - 1 &&
+        !fence &&
+        !blockStart &&
+        rest.trim() &&
+        (indent >= codeIndent ||
+          (!singleLine && !item && !opensFence && !interruptsWithHtml(rest)))
+      )
+        depth = lists.length - 1;
+
+      if (depth) quoted?.add(index);
 
       if (
         fence &&
@@ -356,10 +363,8 @@ function proseLines(lines: readonly string[]): (string | undefined)[] {
 
       if (rest.trim()) {
         const listColumns = lists[depth]!;
-        let item = listItem.exec(rest);
-        const singleLine = singleLineBlock.test(rest.trimStart());
 
-        if (blockStart || item || singleLine || fenceStart.test(rest))
+        if (blockStart || item || singleLine || opensFence)
           while (listColumns.length && indent < listColumns.at(-1)!)
             listColumns.pop();
 
@@ -425,7 +430,6 @@ function proseLines(lines: readonly string[]): (string | undefined)[] {
 interface MarkdownLine {
   parts: Segment[];
   links: Link[];
-  /** the text writing rules read. */
   prose: string;
 }
 
@@ -434,9 +438,9 @@ const singleLineBlock =
 
 const listItem = /^ {0,3}(?:[-*+]|\d+[.)])(?:\s|$)/;
 
-function markdownProse(lines: readonly string[]) {
+function markdownProse(lines: readonly string[], quoted?: Set<number>) {
   const definitions = new Map<string, string>();
-  const prose = proseLines(lines);
+  const prose = proseLines(lines, quoted);
   // a definition can't interrupt a paragraph, so a code span running across lines holds none either
   let opens = true;
 
@@ -463,8 +467,11 @@ function markdownProse(lines: readonly string[]) {
 }
 
 /** each prose line's segments and links. a code span runs across the lines of its block. */
-function markdownLines(lines: readonly string[]): MarkdownLine[] {
-  const { prose, definitions } = markdownProse(lines);
+function markdownLines(
+  lines: readonly string[],
+  quoted: Set<number>,
+): MarkdownLine[] {
+  const { prose, definitions } = markdownProse(lines, quoted);
   const blocks: number[][] = [];
 
   for (const [index, line] of prose.entries()) {
@@ -1335,19 +1342,6 @@ function writable(parts: readonly Segment[], links: readonly Link[]): string {
   return (visible + raw.slice(cursor))
     .replace(/<[a-z][\w+.-]*:[^>\s]*>/gi, ' ')
     .replace(/\b[a-z][\w+.-]*:\/\/\S+/gi, ' ');
-}
-
-function checkWriting(text: string, fail: Fail, line: number): void {
-  if (text.includes('—')) fail(line, 'em dash in prose');
-
-  for (const match of text.matchAll(/(?<![\w-])(PRs?|CI|AI)(?![\w-])/g))
-    fail(line, `uppercase ${match[1]} in prose`);
-
-  const lower = text.replace(/’/g, "'").toLowerCase();
-
-  for (const phrase of banned)
-    if (new RegExp(`(?<![\\w'])${phrase}(?![\\w'])`).test(lower))
-      fail(line, `banned phrase "${phrase}"`);
 }
 
 interface Repository {

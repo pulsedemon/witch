@@ -1,7 +1,7 @@
 import { isUtf8 } from 'node:buffer';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
-import { NativeStop, stopDeadline } from '../../agents/shutdown.js';
+import { joinStops, NativeStop, stopDeadline } from '../../agents/shutdown.js';
 import { errorMessage } from '../../errors.js';
 import {
   commitAt,
@@ -33,6 +33,42 @@ const literalGit = (cwd: string, signal?: AbortSignal) => {
 
 export const reviewTip = (cwd: string, signal?: AbortSignal) =>
   commitAt(literalGit(cwd, signal), 'HEAD');
+
+/** let admission expire independently of Git, whose stop must still report cleanup failures. */
+export function captureTip(
+  cwd: string,
+  timeout: AbortSignal,
+  stop: AbortSignal,
+) {
+  const signal = AbortSignal.any([stop, timeout]);
+  const git = new AbortController();
+
+  const cancel = () =>
+    git.abort(
+      stop.aborted ? stop.reason : new NativeStop({ deadline: stopDeadline() }),
+    );
+
+  signal.addEventListener('abort', cancel, { once: true });
+
+  const tip = reviewTip(cwd, git.signal).finally(() =>
+    signal.removeEventListener('abort', cancel),
+  );
+
+  return {
+    signal,
+    tip,
+    cleanup: tip
+      .then(() => {})
+      .catch((error: unknown) => {
+        if (
+          git.signal.aborted &&
+          error !== git.signal.reason &&
+          !(error instanceof Error && error.cause === git.signal.reason)
+        )
+          throw error;
+      }),
+  };
+}
 
 export async function checkPublishedHead(
   pr: PullRequest,
@@ -586,13 +622,30 @@ export async function expandedTargets(
 ) {
   const git = literalGit(root, signal);
 
+  const reads = [
+    reviewTip(root, signal),
+    isAncestor(git, originalTip, tip),
+    isAncestor(git, pr.commit, originalTip),
+    checkPublishedHead(pr, root, signal),
+  ] as const;
+
   const [current, extendsOriginal, extendsPublished, publishedBase] =
-    await Promise.all([
-      reviewTip(root, signal),
-      isAncestor(git, originalTip, tip),
-      isAncestor(git, pr.commit, originalTip),
-      checkPublishedHead(pr, root, signal),
-    ]);
+    await Promise.all(reads).catch(async (error: unknown) => {
+      await joinStops(
+        reads.map((read) =>
+          read.catch((failure: unknown) => {
+            if (
+              signal.aborted &&
+              failure !== signal.reason &&
+              !(failure instanceof Error && failure.cause === signal.reason)
+            )
+              throw failure;
+          }),
+        ),
+      );
+
+      throw error;
+    });
 
   if (current !== tip)
     throw new ExpandedReviewRefusal('The prepared review commit changed.');
@@ -645,6 +698,7 @@ export async function expandedTargets(
     root,
     [
       'log',
+      '--root',
       '--diff-merges=combined',
       '--no-show-signature',
       '--format=',

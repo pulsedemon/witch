@@ -1,5 +1,10 @@
 import { dirname } from 'node:path';
-import { joinStops, NativeStop, stopDeadline } from '../agents/shutdown.js';
+import {
+  beforeDeadline,
+  joinStops,
+  NativeStop,
+  stopDeadline,
+} from '../agents/shutdown.js';
 import type {
   AgentStopOptions,
   ReportDelivery,
@@ -9,8 +14,8 @@ import { errorMessage } from '../errors.js';
 import { replyMargin } from '../persistence/control.js';
 import { controlWindow } from '../persistence/control-window.js';
 import {
+  captureTip,
   checkExpandedReviewBinding,
-  reviewTip,
 } from './review/expanded-review.js';
 import type {
   ReviewExpansion,
@@ -140,6 +145,7 @@ export class PromptDelivery {
     checked: Promise<string | undefined>;
   };
   private pendingFeedbackReview?: PendingFeedbackReview;
+  private readonly reviewCaptures = new Set<Promise<void>>();
   private expansionTurn?: { batch: ReviewBatch; expansion: ReviewExpansion };
   /** bumped by every drop, so a continuation that a stop or /clear overtook during its checks never dispatches. */
   private reviewEpoch = 0;
@@ -304,28 +310,34 @@ export class PromptDelivery {
     expansion: ReviewExpansion | undefined,
     deadline: number,
   ) {
-    const capture = new AbortController();
+    const { cwd } = this.host.current();
+    const stop = new AbortController();
 
-    const signal = AbortSignal.any([
-      capture.signal,
-      AbortSignal.timeout(Math.max(0, deadline - Date.now() - replyMargin)),
-    ]);
+    const timeout = AbortSignal.timeout(
+      Math.max(0, deadline - Date.now() - replyMargin),
+    );
 
-    const cwd = this.host.current().cwd;
+    const { signal, tip, cleanup } = captureTip(cwd, timeout, stop.signal);
+    this.reviewCaptures.add(cleanup);
+    const forget = () => this.reviewCaptures.delete(cleanup);
+    void cleanup.then(forget, forget);
 
     const admitted = interruptibleRead(async () => {
-      const reading = reviewTip(cwd, signal);
-      const tip = await (expansion ? reading : reading.catch(() => undefined));
+      const bound = await (expansion ? tip : tip.catch(() => undefined));
       signal.throwIfAborted();
 
       if (expansion) await this.feedback.prepareVerification(batch, signal);
 
-      return tip;
+      return bound;
     }, signal).catch((error: unknown) => {
-      if (this.pendingFeedbackReview?.capture === capture)
+      if (this.pendingFeedbackReview?.capture === stop) {
+        if (!expansion && timeout.aborted && !stop.signal.aborted)
+          return undefined;
+
         this.dropReviewRequest(
           `its prepared commit could not be bound: ${errorMessage(error)}`,
         );
+      }
 
       throw error;
     });
@@ -333,7 +345,7 @@ export class PromptDelivery {
     this.pendingFeedbackReview = {
       batch,
       expansion,
-      capture,
+      capture: stop,
       tip: admitted.catch(() => undefined),
     };
 
@@ -341,11 +353,18 @@ export class PromptDelivery {
   }
 
   /** a pause stops work as Escape does, so the waiting /review it would restart goes too; its delivery hold stays the pause's. */
-  pauseStop(stop: () => Promise<void>): Promise<void> {
+  pauseStop(stop: (options: AgentStopOptions) => Promise<void>): Promise<void> {
     const checked = this.reviewPreflight?.checked;
-    this.dropReviewRequest('a peer paused the work');
+    const deadline = stopDeadline();
+    const captures = this.stopReviewCaptures(deadline);
+    this.dropReviewRequest('a peer paused the work', undefined, { deadline });
 
-    return joinStops([checked, stop()]);
+    return joinStops([checked, captures, stop({ deadline })]);
+  }
+
+  private stopReviewCaptures(deadline: number) {
+    if (this.reviewCaptures.size)
+      return beforeDeadline(joinStops(this.reviewCaptures), deadline);
   }
 
   /** a request that hasn't started, or a finished review's continuation, doesn't outlive the work that asked for it, so it can't run after an unrelated prompt. */
@@ -714,6 +733,13 @@ export class PromptDelivery {
       )
         return unbound;
     } catch (error) {
+      if (
+        signal.aborted &&
+        error !== signal.reason &&
+        !(error instanceof Error && error.cause === signal.reason)
+      )
+        throw error;
+
       return `its ownership check failed: ${errorMessage(error)}`;
     }
 
@@ -723,13 +749,14 @@ export class PromptDelivery {
   }
 
   /** Escape drops a waiting request, holds automatic work until the next prompt and gives a queue a native run held back to the composer. */
-  interrupted(options: AgentStopOptions): Promise<void> | undefined {
+  interrupted(options: AgentStopOptions): Promise<void> {
     const checked = this.reviewPreflight?.checked;
+    const captures = this.stopReviewCaptures(stopDeadline(options.deadline));
     this.dropReviewRequest('the work was stopped', undefined, options);
     this.automaticHeld = true;
     this.relinquish();
 
-    return checked?.then(() => {});
+    return joinStops([checked, captures]);
   }
 
   /** an interrupt leaves a queue a native run held to the composer, including a prompt still being admitted into it. */
