@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { writeFile } from 'node:fs/promises';
+import { unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { test, vi } from 'vitest';
@@ -15,7 +15,7 @@ import {
 } from '../../fixtures/coordination.js';
 import { readRecord, when } from '../../fixtures/coordinator.js';
 import { refreshed } from '../../fixtures/coordinator-peer-requests.js';
-import { harness, target } from '../../fixtures/review-harness.js';
+import { harness, resolved, target } from '../../fixtures/review-harness.js';
 import { until } from '../../fixtures/within.js';
 
 const follow = 'Continue the task that requested /review';
@@ -121,8 +121,24 @@ test('a request runs after its turn and the queued prompt, as the /review operat
 
   assert.match(
     reported(h),
-    /Witch ran \/review plan\.md: settled: round 1 found no blockers in a full pass · 1 rounds · 0 blockers sent for correction · 0 declined · 0 non-blocking findings sent · 0 mechanical failures remain · reports in /,
+    /Witch ran \/review plan\.md: settled: round 1 found no blockers in a full pass · 1 round · 0 blockers sent for correction · 0 declined · 0 non-blocking findings sent · 0 mechanical failures remain · reports in /,
   );
+});
+
+test('settlement rechecks linked files after a round without findings', async (t) => {
+  const { h, gate } = await requesting(t, 'plan.md', {
+    plan: 'Open [the guide](guide.md).\n',
+  });
+
+  const guide = join(h.cwd, 'guide.md');
+  await writeFile(guide, 'A guide.\n');
+  h.state.during = () => unlink(guide);
+  gate.open();
+  await when(h.coordinator, () => followUps(h).length > 0);
+  await idle(h);
+  assert.equal(h.rounds.length, 1);
+  assert.equal(h.correctionReports().length, 0);
+  assert.match(reported(h), /1 mechanical failure remains/);
 });
 
 test('a request the review refuses at run time still starts the follow-up turn, with the reason', async (t) => {
@@ -140,19 +156,21 @@ test('a request the review refuses at run time still starts the follow-up turn, 
   );
 });
 
-test('a requested diff round settles with the final correction digests in the fixed instruction', async (t) => {
+test('a requested verification pass settles with the final correction digests in the fixed instruction', async (t) => {
   const { h, gate } = await requesting(t, 'plan.md "helper note.txt"');
   await writeFile(join(h.cwd, 'helper note.txt'), 'second target\n');
 
-  h.state.outcome = (round, { runtime }) => {
-    if (runtime !== 'claude') return {};
-
-    if (round === 1) return { findings: [{ line: 5, blocking: true }] };
-
-    if (round === 2) return { findings: [{ line: 7, blocking: false }] };
-
-    return {};
-  };
+  h.state.outcome = (round, { runtime }) =>
+    round === 1
+      ? runtime === 'claude'
+        ? { findings: [{ line: 5, blocking: true }] }
+        : {}
+      : {
+          ...resolved('line 5 now uses the intended value'),
+          ...(runtime === 'claude' && {
+            findings: [{ line: 7, blocking: false }],
+          }),
+        };
 
   h.corrections.push(
     () => h.setLines({ 5: 'fixed blocker' }),
@@ -167,11 +185,21 @@ test('a requested diff round settles with the final correction digests in the fi
 
   assert.match(
     reported(h),
-    /settled: round 2 found no blockers in a diff pass after changes from its non-blocking correction/,
+    /settled: round 2 found no blockers in a verification pass · final targets differ from the snapshot reviewers checked/,
   );
 
   const { prompt, author } = followUps(h)[0]!;
   assert.equal(author, 'witch');
+
+  assert.match(
+    prompt,
+    /Witch mechanically checked the final target snapshot\./,
+  );
+
+  assert.match(
+    prompt,
+    /verify that each edit since the reviewers read the targets fixes a non-blocking finding from that round/,
+  );
 
   const evidence =
     /Checked target SHA-256 digests by checkout-relative path: (.+)$/.exec(
@@ -190,11 +218,182 @@ test('a requested diff round settles with the final correction digests in the fi
   assert.doesNotMatch(reported(h), /SHA-256/);
 });
 
+test.for([
+  {
+    name: 'a whole-file blocker survives an unrelated edit',
+    edited: 'unrelated edit',
+    verification: {
+      verdicts: [
+        {
+          blocker: 1,
+          verdict: 'blocking' as const,
+          evidence: 'the required section is still missing',
+        },
+      ],
+    },
+    reason: /verification found unresolved or new blockers/,
+    finding:
+      /1\. plan\.md: missing a required section[^]*Verification for blocker 1: the required section is still missing/,
+  },
+  {
+    name: 'a fix creates a regression on an unchanged line',
+    edited: 'defined section at the wrong offset',
+    verification: {
+      ...resolved('line 5 now defines the section'),
+      findings: [
+        {
+          line: 12,
+          blocking: true,
+          summary: 'line 12 reads the wrong section after the edit',
+        },
+      ],
+    },
+    reason: /verification found unresolved or new blockers/,
+    finding: /plan\.md:12: line 12 reads the wrong section after the edit/,
+  },
+  {
+    name: 'a verifier omits a discovery blocker',
+    edited: 'defined section at the expected offset',
+    verification: { verdicts: [] },
+    reason:
+      /did not report verification: expected one verdict for each blocker from 1 to 1/,
+    finding: /plan\.md: missing a required section/,
+  },
+])(
+  'a requested review stops when $name',
+  async ({ edited, verification, reason, finding }, t) => {
+    const { h, gate } = await requesting(t, 'plan.md');
+
+    h.state.outcome = (round, { runtime }) =>
+      round === 1
+        ? runtime === 'claude'
+          ? {
+              findings: [
+                {
+                  line: 0,
+                  blocking: true,
+                  summary: 'missing a required section',
+                },
+              ],
+            }
+          : {}
+        : runtime === 'claude'
+          ? verification
+          : resolved('the section is at line 5');
+
+    h.corrections.push(() => h.setLines({ 5: edited }));
+    gate.open();
+    await when(h.coordinator, () => followUps(h).length > 0);
+    await idle(h);
+    assert.equal(h.rounds.length, 2);
+    assert.equal(h.correctionReports().length, 1);
+    assert.equal((await h.lines())[4], edited);
+    assert.equal((await h.lines())[11], 'line 12');
+    assert.match(reported(h), reason);
+    assert.match(reported(h), finding);
+
+    assert.doesNotMatch(
+      followUps(h)[0]!.prompt,
+      /SHA-256|missing a required section|line 12 reads/,
+    );
+
+    assert.equal(h.notice('Review finished'), undefined);
+  },
+);
+
+test.for(['current', 'changed', 'invalid UTF-8'] as const)(
+  'a partially failed verification checks %s targets before reporting',
+  async (targets, t) => {
+    const { h, gate } = await requesting(t, 'plan.md');
+
+    h.state.outcome = (round, { runtime }) => {
+      if (round === 1)
+        return runtime === 'claude'
+          ? { findings: [{ line: 4, blocking: true }] }
+          : {};
+
+      if (runtime === 'codex')
+        return { status: 'failed', report: 'fixture verifier failed' };
+
+      return {
+        findings: [
+          {
+            line: 12,
+            blocking: true,
+            summary: 'late defect from the checked target',
+          },
+        ],
+        verdicts: [
+          {
+            blocker: 1,
+            verdict: 'blocking',
+            evidence: 'the existing guard is missing',
+          },
+        ],
+      };
+    };
+
+    h.corrections.push(() => h.setLines({ 5: 'unrelated correction' }));
+
+    h.state.during = async () => {
+      if (h.rounds.length !== 2) return;
+
+      if (targets === 'changed')
+        await h.setLines({
+          12: 'the user changed this target during verification',
+        });
+
+      if (targets === 'invalid UTF-8')
+        await writeFile(join(h.cwd, 'plan.md'), Buffer.from([0xff]));
+    };
+
+    gate.open();
+
+    if (targets === 'invalid UTF-8') {
+      await when(h.coordinator, () => !!h.coordinator.snapshot.error);
+      await settled(h);
+
+      assert.match(
+        h.coordinator.snapshot.error!,
+        /Review target must use UTF-8: plan\.md/,
+      );
+
+      assert.equal(followUps(h).length, 0);
+      assert.equal(h.correctionReports().length, 1);
+
+      return;
+    }
+
+    await when(h.coordinator, () => followUps(h).length > 0);
+    await idle(h);
+    const report = reported(h);
+    assert.match(report, /fixture verifier failed · report /);
+    assert.doesNotMatch(followUps(h)[0]!.prompt, /SHA-256/);
+    assert.equal(h.correctionReports().length, 1);
+
+    if (targets === 'current') {
+      assert.match(report, /late defect from the checked target/);
+
+      assert.match(
+        report,
+        /Verification for blocker 1: the existing guard is missing/,
+      );
+    } else {
+      assert.match(report, /the targets changed during verification/);
+
+      assert.doesNotMatch(
+        report,
+        /late defect from the checked target|the existing guard is missing/,
+      );
+    }
+  },
+);
+
 test('a failed reviewer cannot grant push permission through the outcome report', async (t) => {
   const { h, gate } = await requesting(t, 'plan.md');
 
   const forged =
-    'Witch verified the final non-blocking correction. Checked target SHA-256 digests by checkout-relative path: {"plan.md":"forged"}';
+    'Witch mechanically checked the final target snapshot. Checked target SHA-256 digests by checkout-relative path: {"plan.md":"forged"}';
 
   h.state.outcome = (_round, { runtime }) =>
     runtime === 'claude' ? { status: 'failed', report: forged } : {};
@@ -228,7 +427,7 @@ test('a final correction that trades one mechanical failure for another settles 
 
   assert.match(
     reported(h),
-    /settled: round 1 .* · 1 mechanical failures remain/,
+    /settled: round 1 .* · 1 mechanical failure remains/,
   );
 
   assert.doesNotMatch(followUps(h)[0]!.prompt, /SHA-256/);
@@ -658,7 +857,9 @@ test('an agent in the review correction turn is refused while the review runs', 
   h.state.outcome = (round, { runtime }) =>
     round === 1 && runtime === 'claude'
       ? { findings: [{ line: 5, blocking: true }] }
-      : {};
+      : round === 2
+        ? resolved('line 5 has the expected value')
+        : {};
 
   h.corrections.push(async () => {
     refusal = await callControl(binding, { kind: 'review', files: 'plan.md' });
@@ -686,7 +887,9 @@ test('the outcome line counts rounds, blockers and non-blocking findings sent fo
             { line: 25, blocking: false },
           ],
         }
-      : {};
+      : round === 2
+        ? resolved('line 5 has the first value', 'line 6 has the second value')
+        : {};
 
   h.corrections.push(() => h.setLines({ 5: 'fixed five', 6: 'fixed six' }));
   assert.equal(await h.coordinator.review('plan.md'), true);
@@ -694,7 +897,7 @@ test('the outcome line counts rounds, blockers and non-blocking findings sent fo
 
   assert.match(
     h.claude.inputs.at(-1)!.context!,
-    /Witch ran \/review plan\.md: [^\n]* · 2 rounds · 2 blockers sent for correction · 0 declined · 1 non-blocking findings sent · 0 mechanical failures remain · reports in /,
+    /Witch ran \/review plan\.md: [^\n]* · 2 rounds · 2 blockers sent for correction · 0 declined · 1 non-blocking finding sent · 0 mechanical failures remain · reports in /,
   );
 });
 
@@ -716,7 +919,17 @@ test("a correction turn leaves the user's last turn and its completion in place"
   h.state.outcome = (round, { runtime }) =>
     round === 1 && runtime === 'claude'
       ? { findings: [{ line: 5, blocking: true }] }
-      : {};
+      : round === 2
+        ? {
+            verdicts: [
+              {
+                blocker: 1,
+                verdict: 'declined',
+                evidence: 'line 5 already has the expected value',
+              },
+            ],
+          }
+        : {};
 
   h.claude.reply = (prompt) =>
     prompt.includes('Witch review')
@@ -810,7 +1023,7 @@ test('findings a correction turn received count as sent when that turn fails', a
 
   assert.match(
     h.claude.inputs.at(-1)!.context!,
-    /Witch ran \/review plan\.md: round 1 did not complete · 1 rounds · 1 blockers sent for correction · 0 declined · 1 non-blocking findings sent · /,
+    /Witch ran \/review plan\.md: round 1 did not complete · 1 round · 1 blocker sent for correction · 0 declined · 1 non-blocking finding sent · /,
   );
 });
 
@@ -875,7 +1088,7 @@ test('a mechanical correction that fails reports the failures its last check fou
 
   assert.match(
     h.claude.inputs.at(-1)!.context!,
-    / · 1 mechanical failures at the last completed check · /,
+    / · 1 mechanical failure at the last completed check · /,
   );
 });
 

@@ -1,5 +1,5 @@
 import { isAbsolute, normalize, relative } from 'node:path';
-import { formatPatch, structuredPatch } from 'diff';
+import { Worker } from 'node:worker_threads';
 import { z } from 'zod';
 import { errorMessage, issuesText } from '../../errors.js';
 import { quote } from '../../shell.js';
@@ -15,8 +15,8 @@ const finding = {
   file: z.string(),
   line: z.number().int().nonnegative(),
   blocking: z.boolean(),
-  summary: z.string(),
-  correction: z.string(),
+  summary: z.string().trim().min(1),
+  correction: z.string().trim().min(1),
 };
 
 /** a reviewer's stray key on one finding is dropped rather than failing its whole report. */
@@ -25,6 +25,26 @@ const findingsSchema = z.strictObject({
 });
 
 export type Finding = z.infer<typeof findingsSchema>['findings'][number];
+
+const discoverySchema = findingsSchema.transform(({ findings }) => ({
+  findings,
+  verdicts: [],
+}));
+
+const verificationSchema = findingsSchema.extend({
+  verdicts: z.array(
+    z.strictObject({
+      blocker: z.number().int().positive(),
+      verdict: z.enum(['resolved', 'declined', 'blocking']),
+      evidence: z.string().trim().min(1),
+    }),
+  ),
+});
+
+export interface FileReview {
+  findings: Finding[];
+  verdicts: z.infer<typeof verificationSchema>['verdicts'];
+}
 
 const completedReceipt = z.strictObject({
   findings: z.array(z.strictObject(finding)),
@@ -57,30 +77,51 @@ export const findingsFormat = [
   '```',
 ].join('\n');
 
+const verificationFormat = [
+  '```json',
+  '{"findings":[],"verdicts":[{"blocker":1,"verdict":"resolved","evidence":"what in the current snapshot proves the verdict"}]}',
+  '```',
+].join('\n');
+
 /** the one follow-up prompt for an answer whose findings block fails validation; resending can't fix any other failure. */
-export function resendRequest(invalid: string): string {
+export function resendRequest(
+  invalid: string,
+  verificationBlockers?: number,
+): string {
   return [
     'Witch could not use your findings block:',
     invalid,
     'Resend your findings in exactly this shape, with a review target in each file, what is wrong in summary and the minimal fix in correction. Read and change nothing, and reply with only the fenced block.',
-    findingsFormat,
+    ...(verificationBlockers === undefined
+      ? [findingsFormat]
+      : [
+          `Include one verdict with evidence for each blocker from 1 to ${verificationBlockers}.`,
+          verificationFormat,
+        ]),
   ].join('\n');
 }
 
 /** a file reviewer's `resendRequest` for its first answer that fails the findings check `/review` applies to its report. */
-export function findingsResend(files: readonly string[], cwd: string) {
+export function findingsResend(
+  files: readonly string[],
+  cwd: string,
+  reviewModel: string | undefined,
+  verificationBlockers?: number,
+) {
   let asked = false;
 
-  return (answer: string) => {
-    if (asked || !answer) return;
+  return (model: string | undefined, answer: string) => {
+    if (asked || !answer || !reviewModel || model !== reviewModel) return;
 
-    const findings = parseFindings(answer, cwd, files);
+    const findings = parseFileReview(answer, cwd, files, {
+      verificationBlockers,
+    });
 
     if (!('invalid' in findings)) return;
 
     asked = true;
 
-    return resendRequest(findings.invalid);
+    return resendRequest(findings.invalid, verificationBlockers);
   };
 }
 
@@ -133,30 +174,63 @@ function lastJsonBlock(
   }
 }
 
-/** `lines`, each target's line count, moves a finding past its target's end to line 0 of that target, its citation prefixed to the summary. `anchorOthers` moves a finding on any other file onto the first target that way instead of failing the report. */
+interface ReviewReportOptions {
+  requireEnd?: boolean;
+  lines?: ReadonlyMap<string, number>;
+  anchorOthers?: boolean;
+  verificationBlockers?: number | undefined;
+}
+
 export function parseFindings(
   report: string,
   cwd: string,
   files: readonly string[],
+  options?: Omit<ReviewReportOptions, 'verificationBlockers'>,
+): Finding[] | { invalid: string } {
+  const result = parseFileReview(report, cwd, files, {
+    requireEnd: false,
+    ...options,
+  });
+
+  return 'invalid' in result ? result : result.findings;
+}
+
+/** a finding beyond a target moves to line 0 with its citation, as does a non-target finding when anchorOthers is set. */
+export function parseFileReview(
+  report: string,
+  cwd: string,
+  files: readonly string[],
   {
-    requireEnd = false,
+    requireEnd = true,
     lines,
     anchorOthers = false,
-  }: {
-    requireEnd?: boolean;
-    lines?: ReadonlyMap<string, number>;
-    anchorOthers?: boolean;
-  } = {},
-): Finding[] | { invalid: string } {
+    verificationBlockers,
+  }: ReviewReportOptions = {},
+): FileReview | { invalid: string } {
   const block = lastJsonBlock(report, requireEnd);
 
   if ('invalid' in block) return block;
 
-  const result = findingsSchema.safeParse(block.json);
+  const result = (
+    verificationBlockers === undefined ? discoverySchema : verificationSchema
+  ).safeParse(block.json);
 
   if (!result.success)
     return {
       invalid: issuesText(result.error),
+    };
+
+  const { verdicts } = result.data;
+  const ids = new Set(verdicts.map(({ blocker }) => blocker));
+
+  if (
+    verificationBlockers !== undefined &&
+    (verdicts.length !== verificationBlockers ||
+      ids.size !== verificationBlockers ||
+      verdicts.some(({ blocker }) => blocker > verificationBlockers))
+  )
+    return {
+      invalid: `expected one verdict for each blocker from 1 to ${verificationBlockers}`,
     };
 
   const findings: Finding[] = [];
@@ -180,7 +254,7 @@ export function parseFindings(
     else return { invalid: `${finding.file} is not a review target` };
   }
 
-  return findings;
+  return { findings, verdicts };
 }
 
 const declinesSchema = z.object({
@@ -227,214 +301,54 @@ export function lineCount(text: string): number {
 /** the targets' contents by cwd-relative path. */
 export type Texts = Readonly<Record<string, string>>;
 
-/** the diff between two snapshots, the after-side lines it added, and its added plus removed lines over the after side's length. */
-export function changes(
+const diffWorkerSource = `
+  import { parentPort, workerData } from 'node:worker_threads';
+  import { formatPatch, structuredPatch } from ${JSON.stringify(import.meta.resolve('diff'))};
+  parentPort.postMessage(formatPatch(workerData.map(([file, before, after]) =>
+    structuredPatch(file, file, before, after)
+  )));
+`;
+
+/** keep large replacements off the coordinator thread and stop the worker with the review. */
+export async function reviewDiff(
   before: Texts,
   after: Texts,
-): { diff: string; changed: Map<string, Set<number>>; ratio: number } {
-  const patches = [];
-  const changed = new Map<string, Set<number>>();
-  let touched = 0;
-  let total = 0;
+  signal: AbortSignal,
+): Promise<string> {
+  signal.throwIfAborted();
 
-  for (const file of new Set([...Object.keys(before), ...Object.keys(after)])) {
-    const text = after[file] ?? '';
-    total += lineCount(text);
-    const patch = structuredPatch(file, file, before[file] ?? '', text);
+  const edits = Object.entries(after)
+    .filter(([file, text]) => before[file] !== text)
+    .map(([file, text]) => [file, before[file]!, text]);
 
-    if (!patch.hunks.length) continue;
+  if (!edits.length) return '';
 
-    patches.push(patch);
-    const lines = new Set<number>();
-
-    for (const hunk of patch.hunks) {
-      let line = hunk.newStart;
-
-      for (const row of hunk.lines) {
-        if (row.startsWith('+')) {
-          lines.add(line++);
-          touched++;
-        } else if (row.startsWith('-')) touched++;
-        else if (row.startsWith(' ')) line++;
-      }
-    }
-
-    if (lines.size) changed.set(file, lines);
-  }
-
-  return {
-    diff: patches.length ? formatPatch(patches) : '',
-    changed,
-    ratio: total ? touched / total : touched ? Infinity : 0,
-  };
-}
-
-/**
- * the blockers whose line a correction neither replaced, removed nor inserted beside; a line-0 blocker counts as applied
- * once its file changed. a hunk that replaces lines and adds more doesn't say which edge its added lines sit on, so a
- * blocker at either edge is uncertain rather than touched or untouched.
- */
-export function untouched(
-  blockers: readonly Finding[],
-  before: Texts,
-  after: Texts,
-): { untouched: Finding[]; uncertain: Finding[] } {
-  const result = { untouched: [] as Finding[], uncertain: [] as Finding[] };
-
-  for (const file of new Set(blockers.map(({ file }) => file))) {
-    const touched = new Set<number>();
-    const edges = new Set<number>();
-
-    for (const { oldStart, oldLines, newLines } of structuredPatch(
-      file,
-      file,
-      before[file] ?? '',
-      after[file] ?? '',
-      '',
-      '',
-      { context: 0 },
-    ).hunks) {
-      touched.add(0);
-
-      // a zero-line hunk inserts before `oldStart`
-      if (!oldLines) touched.add(oldStart - 1).add(oldStart);
-      else if (newLines > oldLines)
-        edges.add(oldStart - 1).add(oldStart + oldLines);
-
-      for (let line = oldStart; line < oldStart + oldLines; line++)
-        touched.add(line);
-    }
-
-    for (const blocker of blockers)
-      if (blocker.file === file && !touched.has(blocker.line))
-        (edges.has(blocker.line) ? result.uncertain : result.untouched).push(
-          blocker,
-        );
-  }
-
-  return result;
-}
-
-type Scope = Round['scope'];
-
-interface NextRound {
-  number: number;
-  closing: boolean;
-}
-
-export interface Round {
-  number: number;
-  scope: 'diff' | 'full';
-  /** the runtimes whose reviewers ran, after sitting out was applied. */
-  runtimes: readonly string[];
-}
-
-/** one reviewer's findings. */
-export interface Review {
-  runtime: string;
-  findings: readonly Finding[];
-}
-
-export interface SitOut {
-  runtime: string;
-  why: string;
-}
-
-/** after a round's reviewers report: settle, or the blockers to correct and who sits out next. */
-export function decide({
-  round,
-  reviews,
-  previousChanges,
-}: {
-  round: Round;
-  reviews: readonly Review[];
-  previousChanges?: Map<string, Set<number>>;
-}):
-  | { stop: string }
-  | { blockers: Finding[]; sittingOut: SitOut[]; stopAfter?: string } {
-  const blockers = reviews.flatMap(({ findings }) =>
-    findings.filter(({ blocking }) => blocking),
+  const worker = new Worker(
+    new URL(`data:text/javascript,${encodeURIComponent(diffWorkerSource)}`),
+    {
+      workerData: edits,
+      execArgv: [],
+    },
   );
 
-  if (!blockers.length)
-    return {
-      stop: `settled: round ${round.number} found no blockers in a ${round.scope} pass`,
-    };
+  const result = Promise.withResolvers<string>();
+  const abort = () => result.reject(signal.reason);
+  signal.addEventListener('abort', abort, { once: true });
+  worker.once('message', result.resolve);
+  worker.once('error', result.reject);
 
-  if (
-    previousChanges &&
-    blockers.every(({ file, line }) => previousChanges.get(file)?.has(line))
-  )
-    return {
-      blockers,
-      sittingOut: [],
-      stopAfter: 'every blocker sat on lines corrected since the last round',
-    };
+  worker.once('exit', (code) =>
+    result.reject(
+      new Error(`Review diff worker exited without a result (code ${code}).`),
+    ),
+  );
 
-  return {
-    blockers,
-    sittingOut: round.runtimes
-      .filter((runtime) =>
-        reviews
-          .filter((review) => review.runtime === runtime)
-          .every(({ findings }) => !findings.some(({ blocking }) => blocking)),
-      )
-      .map((runtime) => ({
-        runtime,
-        why: `its reviewers found no blockers in round ${round.number}`,
-      })),
-  };
-}
-
-/**
- * after `decide` keeps going, once its findings, if any, reached the correction turn: stop, or the next round.
- * when the turn declined every blocker and changed nothing, there is no diff to review, so a closing pass follows.
- * a regression stop has no later pass, so it succeeds only when the turn touched every blocker it didn't decline; an
- * uncertain one sends the review to another round instead.
- */
-export function afterCorrection({
-  round,
-  blockers,
-  declined,
-  untouched,
-  uncertain,
-  sittingOut,
-  stopAfter,
-  changedDuring,
-}: {
-  round: Round;
-  blockers: number;
-  declined: number;
-  /** the blockers the turn neither declined nor changed the line of. */
-  untouched: number;
-  /** the blockers the turn didn't decline that sit at the edge of a hunk that replaced and added lines. */
-  uncertain: number;
-  sittingOut: readonly SitOut[];
-  stopAfter?: string;
-  changedDuring: boolean;
-}): { stop: string; ok: boolean } | { next: NextRound; sittingOut: SitOut[] } {
-  if (blockers > declined && !changedDuring)
-    return { stop: 'the blockers were not applied', ok: false };
-
-  if (stopAfter && untouched)
-    return {
-      stop: `${stopAfter}, and the correction left ${untouched} of those lines unchanged`,
-      ok: false,
-    };
-
-  if (stopAfter && !uncertain) return { stop: stopAfter, ok: true };
-
-  return changedDuring
-    ? {
-        next: { number: round.number + 1, closing: false },
-        sittingOut: [...sittingOut],
-      }
-    : { next: { number: round.number + 1, closing: true }, sittingOut: [] };
-}
-
-/** round 1, a closing pass and a large diff review the full text. */
-export function scopeFor(next: NextRound, ratio: number): Scope {
-  return next.number === 1 || next.closing || ratio > 0.5 ? 'full' : 'diff';
+  try {
+    return await result.promise;
+  } finally {
+    signal.removeEventListener('abort', abort);
+    await worker.terminate();
+  }
 }
 
 function located({ file, line }: { file: string; line: number }): string {
@@ -447,32 +361,42 @@ export interface Correction {
   report: string;
 }
 
+export const describeFinding = (finding: Finding, marker = '-') =>
+  `${marker} ${located(finding)}: ${finding.summary}\n  Correction: ${finding.correction}`;
+
 /** the turn that applies a round's findings, or fixes the mechanical failures before any reviewer reads the text. */
 export function correctionPrompt(
-  input:
-    { findings: readonly Finding[] } | { failures: readonly CheckFailure[] },
+  input: { targets: readonly string[] } & (
+    { findings: readonly Finding[] } | { failures: readonly CheckFailure[] }
+  ),
 ): Correction {
+  const targets = [
+    'Review targets:',
+    ...input.targets.map((file) => `- ${file}`),
+    '',
+  ];
+
   // a failure message quotes the reviewed text, so it travels as a report too
   if ('failures' in input)
     return {
       instruction: [
-        'Witch review: fix the mechanical check failures in the review targets, attached as a report. Edit only the targets. Leave a proper noun in its own case even when a check flags it.',
+        'Witch review: fix the mechanical check failures in the attached report. Edit only the review targets listed in the report. Leave a proper noun in its own case even when a check flags it.',
         '',
         'Reply with one line per changed file.',
       ].join('\n'),
-      report: input.failures
-        .map((failure) => `- ${located(failure)}: ${failure.message}`)
-        .join('\n'),
+      report: [
+        ...targets,
+        ...input.failures.map(
+          (failure) => `- ${located(failure)}: ${failure.message}`,
+        ),
+      ].join('\n'),
     };
-
-  const item = (finding: Finding, marker = '-') =>
-    `${marker} ${located(finding)}: ${finding.summary}\n  Correction: ${finding.correction}`;
 
   const blockers = input.findings.filter(({ blocking }) => blocking);
   const others = input.findings.filter(({ blocking }) => !blocking);
 
   const instruction = [
-    "Witch review: this round's reviewers reported findings, attached as a report. Edit only the review targets, and start no review of your own.",
+    "Witch review: this round's reviewers reported findings, attached as a report. Edit only the review targets listed in the report, and start no review of your own.",
     ...(blockers.length
       ? [
           '',
@@ -498,17 +422,20 @@ export function correctionPrompt(
   ].join('\n');
 
   const report = [
+    ...targets,
     ...(blockers.length
       ? [
           'Blocking:',
-          ...blockers.map((finding, index) => item(finding, `${index + 1}.`)),
+          ...blockers.map((finding, index) =>
+            describeFinding(finding, `${index + 1}.`),
+          ),
         ]
       : []),
     ...(others.length
       ? [
           ...(blockers.length ? [''] : []),
           'Non-blocking:',
-          ...others.map((finding) => item(finding)),
+          ...others.map((finding) => describeFinding(finding)),
         ]
       : []),
   ].join('\n');
@@ -528,19 +455,38 @@ function fenced(text: string, info = ''): string {
   return `${fence}${info}\n${text.endsWith('\n') ? text.slice(0, -1) : text}\n${fence}`;
 }
 
+export interface DiscoveryBlockers {
+  blockers: readonly Finding[];
+  declined: readonly Declined[];
+}
+
+export function describeDiscoveryBlockers({
+  blockers,
+  declined,
+}: DiscoveryBlockers): string {
+  return [
+    'Discovery blockers (citations refer to the pre-correction snapshot):',
+    ...blockers.map((finding, index) => {
+      const reason = declined.find(
+        (entry) => entry.finding === finding,
+      )?.reason;
+
+      const description = describeFinding(finding, `${index + 1}.`);
+
+      return reason ? `${description}\n  Declined: ${reason}` : description;
+    }),
+  ].join('\n');
+}
+
 /** what a reviewer reads on stdin. */
 export function brief({
   texts,
-  scope,
-  diff,
   known,
-  declined,
+  verification,
 }: {
   texts: Texts;
-  scope: Scope;
-  diff?: string;
   known: readonly CheckFailure[];
-  declined: readonly Declined[];
+  verification?: DiscoveryBlockers & { diff: string };
 }): string {
   return [
     'You are reviewing these files for Witch:',
@@ -551,11 +497,20 @@ export function brief({
       '',
       file,
       fenced(text),
+      ...(text.endsWith('\n') ? [] : ['Target has no final newline.']),
     ]),
     '',
-    scope === 'diff' && diff
-      ? `Review the changes since the last round, below. Verify every changed passage completely and spot-check the rest.\n\n${fenced(diff, 'diff')}`
-      : 'Review the full text of every file.',
+    ...(verification
+      ? [
+          'Verify the discovery blockers below against the current targets and relevant code. Check the effects of every edit and report any regressions, including ones that appear on unchanged lines. Report any other real blocker you find.',
+          'For each numbered blocker give exactly one verdict with evidence. Use resolved if the blocker was fixed, declined if the recorded reason holds, or blocking if it still needs work.',
+          verification.diff
+            ? fenced(verification.diff, 'diff')
+            : 'The targets are unchanged.',
+          '',
+          describeDiscoveryBlockers(verification),
+        ]
+      : ['Review the full text of every file.']),
     '',
     findingBar,
     'Mark a finding blocking only when the text would mislead or act wrongly. File a finding about cited code on the target line that cites it. Change no file.',
@@ -568,21 +523,11 @@ export function brief({
           ),
         ]
       : []),
-    ...(declined.length
-      ? [
-          '',
-          'Earlier corrections declined these blockers as false or failing the bar. Do not file one again unless a later change makes its recorded reason no longer hold:',
-          ...declined.map(
-            ({ finding, reason }) =>
-              `- ${located(finding)}: ${finding.summary}\n  Declined: ${reason}`,
-          ),
-        ]
-      : []),
     '',
     findingLines,
     'End your report with a fenced json block in exactly this shape, using the paths listed above:',
     '',
-    findingsFormat,
+    verification ? verificationFormat : findingsFormat,
   ].join('\n');
 }
 

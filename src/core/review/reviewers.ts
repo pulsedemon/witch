@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process';
+import type { ChildProcessByStdio } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
+import type { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import type {
   FamiliarAction,
@@ -11,21 +13,26 @@ import {
   graceDeadline,
   NativeStop,
   NativeStopTimeout,
+  running,
   signalGroup,
   stopDeadline,
 } from '../../agents/shutdown.js';
 import { errorMessage } from '../../errors.js';
 import type { ControlBinding } from '../../persistence/control.js';
+import type { Routed } from '../runtime/routing.js';
 import { interruptibleRead } from './review-files.js';
 import type { AgentEvent, TaskStatus } from '../../agents/types.js';
 
 type Origin = Pick<ControlBinding, 'conversation' | 'activation'>;
+
+type ReviewerChild = ChildProcessByStdio<null, null, Readable>;
 
 export interface Reviewer {
   name: string;
   /** the familiar wrapper's shell command, which reads its brief on stdin. */
   command: string;
   reportFile: string;
+  route?: Pick<Routed, 'model'>;
 }
 
 export interface ReviewerResult {
@@ -49,9 +56,11 @@ export class Reviewers {
     string,
     {
       run?: string;
-      retired?: true;
-      stop?: () => void;
+      retireDeadline?: number;
+      stop?: (deadline: number) => void;
       targets?: readonly string[];
+      model?: string | undefined;
+      verificationBlockers?: number | undefined;
     }
   >();
   private readonly runs = new Map<
@@ -78,7 +87,7 @@ export class Reviewers {
 
       if (!expected) return;
 
-      if (expected.retired)
+      if (expected.retireDeadline !== undefined)
         throw new Error('This review is no longer admitting workers.');
 
       if (action.planReview)
@@ -91,6 +100,10 @@ export class Reviewers {
         readOnlyReview: true,
         ...(expected.targets && {
           reviewTargets: [...expected.targets],
+          ...(expected.model !== undefined && { reviewModel: expected.model }),
+          ...(expected.verificationBlockers !== undefined && {
+            verificationBlockers: expected.verificationBlockers,
+          }),
         }),
       };
 
@@ -140,11 +153,11 @@ export class Reviewers {
   }
 
   /** only newly retained registrations belong to the active review, including terminal reviewers awaiting exit. */
-  retain(conversation: string): boolean {
+  retain(conversation: string, deadline = stopDeadline()): boolean {
     for (const expected of this.expected.values())
-      if (!expected.run && !expected.retired) {
-        expected.retired = true;
-        expected.stop?.();
+      if (!expected.run && expected.retireDeadline === undefined) {
+        expected.retireDeadline = deadline;
+        expected.stop?.(deadline);
       }
 
     let admitted = false;
@@ -179,11 +192,12 @@ export class Reviewers {
       return owned.run.report(action);
   }
 
-  /** runs each reviewer's command in its own process group and resolves once every group is gone. */
+  /** collects each reviewer's exit or missed retirement deadline from its own process group. */
   async run({
     cwd,
     reviewers,
     targets,
+    verificationBlockers,
     signal,
     settled,
   }: {
@@ -191,38 +205,64 @@ export class Reviewers {
     reviewers: readonly Reviewer[];
     /** the files whose findings each registered reviewer reports. */
     targets?: readonly string[];
+    verificationBlockers?: number;
     signal: AbortSignal;
     settled?(index: number, result: ReviewerResult): void;
   }): Promise<ReviewerResult[]> {
     if (signal.aborted)
       return reviewers.map(() => ({ code: null, report: '' }));
 
-    for (const { name } of reviewers) this.expected.set(name, { targets });
+    for (const { name, route } of reviewers)
+      this.expected.set(name, {
+        targets,
+        verificationBlockers,
+        model: route?.model,
+      });
 
     const live = new Set<number>();
-    const failures = new Map<number, unknown>();
+    const retirements = new Set<number>();
+
+    const failures = new Map<
+      number,
+      { error: unknown; source: 'cleanup' | 'retirement' }
+    >();
+
     const diagnostics = reviewers.map(() => '');
-    const drained: Promise<void>[] = [];
+    const children: { child: ReviewerChild; drained: Promise<void> }[] = [];
     // a signal name, kept apart from the stream's text
     const killed: (NodeJS.Signals | null)[] = reviewers.map(() => null);
     let stopping: Promise<void> | undefined;
 
+    const release = (child: ReviewerChild) => {
+      child.stderr.destroy();
+
+      if (running(child)) child.unref();
+    };
+
     /** kills what an exited wrapper left in its group, such as a native CLI whose wrapper was killed outright. */
-    const cleanUp = async (group: number, index: number) => {
+    const cleanUp = async (
+      group: number,
+      index: number,
+      retiring: AbortSignal,
+    ) => {
       // after an abort the stop owns escalation, since a shell that forked its command exits on SIGTERM while the
       // command still has its grace period
-      if (stopping) return;
+      if (stopping || retiring.aborted) return;
 
       try {
         signalLive(live, group, 'SIGKILL');
         const deadline = stopDeadline();
-        await beforeDeadline(gone(live, [group], deadline, signal), deadline);
+
+        await beforeDeadline(
+          gone(live, [group], deadline, AbortSignal.any([signal, retiring])),
+          deadline,
+        );
       } catch (error) {
         // this deadline can fire before the wait wakes to an abort, and the stop watches the group from then on
-        if (stopping) return;
+        if (stopping || retiring.aborted) return;
 
         live.delete(group);
-        failures.set(index, error);
+        failures.set(index, { error, source: 'cleanup' });
       }
     };
 
@@ -236,31 +276,43 @@ export class Reviewers {
           });
 
           let retiring: Promise<void> | undefined;
+          const retirement = new AbortController();
           const group = child.pid;
 
           if (group) {
             live.add(group);
             const expected = this.expected.get(name)!;
 
-            expected.stop = () => {
-              retiring = stopGroups(live, stopDeadline(), [group]).catch(
-                (error: unknown) => {
-                  failures.set(index, error);
+            expected.stop = (deadline) => {
+              if (stopping) return;
+
+              retirement.abort();
+              retirements.add(group);
+
+              retiring = stopGroups(live, deadline, [group])
+                .catch((error: unknown) => {
+                  failures.set(index, { error, source: 'retirement' });
                   resolve(null);
-                },
-              );
+
+                  if (stopping) missed.reject(error);
+                })
+                .finally(() => {
+                  retirements.delete(group);
+                });
             };
 
-            if (expected.retired) expected.stop();
+            if (expected.retireDeadline !== undefined)
+              expected.stop(expected.retireDeadline);
 
             this.track?.(group);
           }
 
           child.stderr.setEncoding('utf8');
 
-          drained.push(
-            new Promise((drain) => child.stderr.once('close', () => drain())),
-          );
+          children.push({
+            child,
+            drained: new Promise((drain) => child.stderr.once('close', drain)),
+          });
 
           child.stderr.on('data', (chunk: string) => {
             diagnostics[index] = (diagnostics[index] + chunk).slice(-2000);
@@ -274,9 +326,11 @@ export class Reviewers {
           child.once('exit', (code, ended) => {
             killed[index] = ended;
 
-            // a failure here would mark the reviewers still running as failed, so the run throws it once all have exited
-            void (retiring ?? cleanUp(child.pid!, index)).then(() =>
-              resolve(code),
+            void cleanUp(child.pid!, index, retirement.signal).then(
+              async () => {
+                await retiring;
+                resolve(code);
+              },
             );
           });
         }),
@@ -292,6 +346,7 @@ export class Reviewers {
         signal.reason instanceof NativeStop
           ? stopDeadline(signal.reason.options.deadline)
           : stopDeadline(),
+        [...live].filter((group) => !retirements.has(group)),
       );
 
       stopping.catch(missed.reject);
@@ -312,13 +367,36 @@ export class Reviewers {
       const collecting = Promise.all(
         reviewers.map(async ({ name, reportFile }, index) => {
           const code = await exits[index]!;
+          const failure = failures.get(index);
+          const { child, drained } = children[index]!;
 
-          await beforeDeadline(
-            Promise.race([drained[index]!, aborted.promise]),
-            stopDeadline(),
-          ).catch(() => {});
+          if (!failure)
+            await beforeDeadline(
+              Promise.race([drained, aborted.promise]),
+              stopDeadline(),
+            ).catch(() => {});
 
-          const run = finish(name);
+          release(child);
+          const reviewer = finish(name)?.subagent;
+
+          const registration = reviewer && {
+            status: reviewer.status,
+            ...(reviewer.model ? { model: reviewer.model } : {}),
+          };
+
+          if (failure) {
+            const result = {
+              code,
+              ...registration,
+              diagnostics: errorMessage(failure.error),
+              report: '',
+            };
+
+            settled?.(index, result);
+
+            return result;
+          }
+
           let unread: string | undefined;
 
           // a retained reviewer still needs this read after Escape stops the loop
@@ -342,16 +420,11 @@ export class Reviewers {
           const result: ReviewerResult = {
             code,
             ...(diagnosis ? { diagnostics: diagnosis } : {}),
-            ...(run
-              ? {
-                  status: run.subagent.status,
-                  ...(run.subagent.model ? { model: run.subagent.model } : {}),
-                }
-              : {}),
+            ...registration,
             report,
           };
 
-          if (!failures.has(index)) settled?.(index, result);
+          settled?.(index, result);
 
           return result;
         }),
@@ -361,11 +434,14 @@ export class Reviewers {
 
       if (stopping) await stopping;
 
-      if (failures.size) throw failures.values().next().value;
+      for (const { error, source } of failures.values())
+        if (source === 'cleanup') throw error;
 
       return results;
     } finally {
       signal.removeEventListener('abort', abort);
+
+      for (const { child } of children) release(child);
 
       for (const { name } of reviewers) {
         finish(name);

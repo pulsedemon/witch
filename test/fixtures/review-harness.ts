@@ -9,6 +9,7 @@ import type {
   Reviewer,
   ReviewerResult,
 } from '../../src/core/review/reviewers.js';
+import type { FileReview } from '../../src/core/review/review.js';
 import type { Routed } from '../../src/core/runtime/routing.js';
 import { callControl } from '../../src/persistence/control.js';
 import { quote } from '../../src/shell.js';
@@ -43,12 +44,23 @@ interface Finding {
 /** what one scripted reviewer reports. */
 export interface Outcome {
   findings?: Finding[];
+  verdicts?: FileReview['verdicts'];
   /** null for a reviewer that never registered. */
   status?: ReviewerResult['status'] | null;
   diagnostics?: string;
   code?: number | null;
   model?: string;
   report?: string;
+}
+
+export function resolved(...evidence: string[]): Pick<Outcome, 'verdicts'> {
+  return {
+    verdicts: evidence.map((proof, index) => ({
+      blocker: index + 1,
+      verdict: 'resolved',
+      evidence: proof,
+    })),
+  };
 }
 
 export const target = Array.from(
@@ -118,20 +130,8 @@ export async function harness(
   coordination.router = async (action) => {
     actions.push(action);
     const routes = state.routes(actions.length);
-    const sitOut = action.kind === 'route' ? (action.sitOut ?? []) : [];
-    const standing = routes.filter(({ runtime }) => !sitOut.includes(runtime));
 
-    return standing.length === routes.length || !standing.length
-      ? { kind: 'route', routes }
-      : {
-          kind: 'route',
-          routes: standing,
-          sittingOut: sitOut
-            .filter((runtime) =>
-              routes.some((route) => route.runtime === runtime),
-            )
-            .map((runtime) => ({ runtime, reason: 'asked to sit out' })),
-        };
+    return { kind: 'route', routes };
   };
 
   const rounds: {
@@ -194,6 +194,7 @@ export async function harness(
         report:
           outcome.report ??
           `Report.\n\n\`\`\`json\n${JSON.stringify({
+            ...(outcome.verdicts && { verdicts: outcome.verdicts }),
             findings: (outcome.findings ?? []).map(
               ({ line, blocking, summary }) => ({
                 file: 'plan.md',
@@ -306,62 +307,70 @@ read -r _ <&3`;
   h.coordination.ownFamiliars = h.coordinator.reviewers;
   const binding = h.coordination.familiarBinding();
   const reviewing = h.coordinator.review('plan.md');
-  await until('reviewer dispatch', () => h.rounds.length === 1);
-  const { reviewers, brief } = h.rounds[0]!;
 
-  const workers = await Promise.all(
-    reviewers.map(async ({ name, reportFile }, index) => {
-      const { runtime, model } = routes[index]!;
-      const run = randomUUID();
-      let pid = 0;
+  const registerRound = async (number: number) => {
+    await until('reviewer dispatch', () => !!h.rounds[number - 1]);
+    const { reviewers, brief } = h.rounds[number - 1]!;
 
-      await until(`${name} started`, async () => {
-        pid = Number(
-          await readFile(join(h.cwd, name + '.pid'), 'utf8').catch(() => ''),
-        );
+    const workers = await Promise.all(
+      reviewers.map(async ({ name, reportFile }, index) => {
+        const { runtime, model } = routes[index]!;
+        const run = randomUUID();
+        let pid = 0;
 
-        return pid > 0;
-      });
+        await until(`${name} started`, async () => {
+          pid = Number(
+            await readFile(join(h.cwd, name + '.pid'), 'utf8').catch(() => ''),
+          );
 
-      const registration = await callControl(binding, {
-        kind: 'familiar-register',
-        run,
-        name,
-        runtime,
-      });
-
-      assert.equal(registration.kind, 'familiar-registered');
-
-      const publish = async (
-        status: 'completed' | 'stopped',
-        report: string,
-      ) => {
-        await writeFile(reportFile, report);
-
-        const reply = await callControl(binding, {
-          kind: 'familiar-update',
-          run,
-          sequence: 1,
-          progress: { status, model, report },
+          return pid > 0;
         });
 
-        assert.equal(reply.kind, 'familiar-updated');
-      };
+        const registration = await callControl(binding, {
+          kind: 'familiar-register',
+          run,
+          name,
+          runtime,
+        });
 
-      return {
-        name,
-        pid,
-        reportFile,
-        publish,
-        exit: () =>
-          writeFile(join(h.cwd, name + '.exit'), '\n', {
-            flag: constants.O_WRONLY | constants.O_NONBLOCK,
-          }),
-      };
-    }),
-  );
+        assert.equal(registration.kind, 'familiar-registered');
 
-  return { h, reviewing, workers, brief };
+        const publish = async (
+          status: 'completed' | 'stopped',
+          report: string,
+        ) => {
+          await writeFile(reportFile, report);
+
+          const reply = await callControl(binding, {
+            kind: 'familiar-update',
+            run,
+            sequence: 1,
+            progress: { status, model, report },
+          });
+
+          assert.equal(reply.kind, 'familiar-updated');
+        };
+
+        return {
+          name,
+          registration,
+          pid,
+          reportFile,
+          publish,
+          exit: () =>
+            writeFile(join(h.cwd, name + '.exit'), '\n', {
+              flag: constants.O_WRONLY | constants.O_NONBLOCK,
+            }),
+        };
+      }),
+    );
+
+    return { workers, brief };
+  };
+
+  const { workers, brief } = await registerRound(1);
+
+  return { h, reviewing, workers, brief, registerRound };
 }
 
 /** runs commands as the UI's batches do, recording the ones that ran. */

@@ -1,14 +1,25 @@
 import assert from 'node:assert/strict';
+import processes from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
 import { promises as files } from 'node:fs';
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { basename, join } from 'node:path';
 import { test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
+import {
+  NativeStop,
+  NativeStopTimeout,
+  stopDeadline,
+} from '../../../src/agents/shutdown.js';
 import type { AgentSession } from '../../../src/agents/types.js';
 import { openReviewFile } from '../../../src/core/review/review-files.js';
 import { ReviewLifetime } from '../../../src/core/review/review-lifetime.js';
+import { Reviewers } from '../../../src/core/review/reviewers.js';
+import type { ReviewerResult } from '../../../src/core/review/reviewers.js';
 import { TurnGate } from '../../fixtures/agent.js';
+import { when } from '../../fixtures/coordinator.js';
 import {
   claudeRoute,
   codexRoute,
@@ -158,6 +169,252 @@ test('Escape after the last terminal update keeps the report through wrapper exi
     h.claude.inputs.map(({ familiarReports }) => familiarReports),
     [[`File review from ${worker.name}:\n${fileReviewReport}`], undefined],
   );
+});
+
+test('a stop deadline releases Witch’s handles for a wrapper that has not exited', async () => {
+  const kill = process.kill.bind(process);
+  const spawned = vi.spyOn(processes, 'spawn');
+  syncBuiltinESMExports();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  const controller = new AbortController();
+
+  const running = new Reviewers(() => {}).run({
+    cwd: '/',
+    reviewers: [
+      { name: 'reviewer', command: 'exec sleep 60', reportFile: '/dev/null' },
+    ],
+    signal: controller.signal,
+  });
+
+  const child = spawned.mock.results[0]!.value as ChildProcess;
+  const exited = once(child, 'exit');
+
+  const processHandles = () =>
+    process.getActiveResourcesInfo().filter((type) => type === 'ProcessWrap')
+      .length;
+
+  const before = processHandles();
+
+  const signals = vi
+    .spyOn(process, 'kill')
+    .mockImplementation(
+      (pid, signal) => pid === -child.pid! || kill(pid, signal),
+    );
+
+  try {
+    const missed = assert.rejects(running, NativeStopTimeout);
+    controller.abort(new NativeStop({ deadline: performance.now() + 1 }));
+    await vi.advanceTimersByTimeAsync(2);
+    await missed;
+    assert.equal(kill(child.pid!, 0), true);
+    assert.equal(child.stderr!.destroyed, true);
+    assert.equal(processHandles(), before - 1);
+  } finally {
+    signals.mockRestore();
+    spawned.mockRestore();
+    syncBuiltinESMExports();
+    vi.useRealTimers();
+    kill(-child.pid!, 'SIGKILL');
+    await exited;
+  }
+});
+
+test.for([
+  'earlier cleanup',
+  'registered cleanup',
+  'running retirement',
+] as const)(
+  'a timeout during %s is reported while the sibling still runs',
+  async (scenario) => {
+    const registered = scenario === 'registered cleanup';
+    const staysAlive = scenario === 'running retirement';
+    const origin = { conversation: 'fixture', activation: 'fixture' };
+    const groups: number[] = [];
+    const cleaning = Promise.withResolvers<void>();
+    const controller = new AbortController();
+    let result: ReviewerResult | undefined;
+    let status: string | undefined;
+    let error: unknown;
+
+    const reviewers = new Reviewers(
+      ({ subagent }) => {
+        if (subagent.name === 'subject') status = subagent.status;
+      },
+      (group) => groups.push(group),
+    );
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const kill = process.kill.bind(process);
+
+    const spy = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (pid !== -groups[0]!) return kill(pid, signal);
+
+      if (signal === 'SIGKILL') cleaning.resolve();
+
+      return true;
+    });
+
+    const running = reviewers.run({
+      cwd: '/',
+      reviewers: ['subject', 'sibling'].map((name) => ({
+        name,
+        command: name === 'sibling' || staysAlive ? 'exec sleep 60' : 'true',
+        reportFile: '/dev/null',
+      })),
+      signal: controller.signal,
+      settled: (index, outcome) => {
+        if (index === 0) result = outcome;
+      },
+    });
+
+    const completion = running.then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    const register = (name: string) => {
+      reviewers.report(
+        { kind: 'familiar-register', name, runtime: 'claude', run: name },
+        origin,
+      );
+
+      reviewers.report(
+        {
+          kind: 'familiar-update',
+          run: name,
+          sequence: 1,
+          progress: { status: 'running', model: 'fixture-model' },
+        },
+        origin,
+      );
+    };
+
+    try {
+      if (registered) register('subject');
+
+      if (registered || staysAlive) register('sibling');
+
+      if (staysAlive) {
+        assert.ok(reviewers.retain(origin.conversation, performance.now() + 1));
+        await vi.advanceTimersByTimeAsync(2);
+        assert.ok(kill(groups[0]!, 0));
+      } else {
+        await cleaning.promise;
+
+        if (registered) assert.ok(reviewers.retain(origin.conversation));
+
+        await vi.advanceTimersByTimeAsync(stopDeadline() - performance.now());
+
+        if (!registered)
+          assert.equal(reviewers.retain(origin.conversation), false);
+      }
+
+      assert.ok(kill(groups[1]!, 0));
+
+      assert.match(
+        result?.diagnostics ?? '',
+        /Native agent shutdown timed out/,
+      );
+
+      if (registered) {
+        assert.equal(result?.status, 'failed');
+        assert.equal(result?.model, 'fixture-model');
+        assert.equal(status, 'failed');
+      }
+    } finally {
+      spy.mockRestore();
+      vi.useRealTimers();
+      controller.abort(new NativeStop({ deadline: performance.now() + 1000 }));
+      error = await completion;
+    }
+
+    if (staysAlive) assert.equal(error, undefined);
+    else assert.ok(error instanceof NativeStopTimeout);
+  },
+);
+
+test('Escape retains a verifier report without settling the review', async (t) => {
+  const { h, reviewing, workers, registerRound } = await gatedReview(t, [
+    claudeRoute,
+  ]);
+
+  const discoverer = workers[0]!;
+  h.corrections.push(() => h.setLines({ 4: 'corrected value' }));
+
+  const discovery = [
+    '```json',
+    '{"findings":[{"file":"plan.md","line":4,"blocking":true,"summary":"wrong value","correction":"replace line 4"},{"file":"plan.md","line":7,"blocking":true,"summary":"missing check","correction":"add the check"}]}',
+    '```',
+  ].join('\n');
+
+  h.claude.reply = (prompt) =>
+    prompt.includes('Witch review')
+      ? '```json\n{"declined":[{"blocker":2,"reason":"line 7 already checks the value"}]}\n```'
+      : undefined;
+
+  await discoverer.publish('completed', discovery);
+  await discoverer.exit();
+
+  const {
+    workers: [verifier],
+  } = await registerRound(2);
+
+  assert.equal(verifier!.registration.verificationBlockers, 2);
+  assert.equal(verifier!.registration.reviewModel, claudeRoute.model);
+
+  const report = [
+    '```json',
+    JSON.stringify({
+      findings: [],
+      verdicts: [
+        {
+          blocker: 1,
+          verdict: 'resolved',
+          evidence: 'line 4 is the corrected value',
+        },
+        {
+          blocker: 2,
+          verdict: 'declined',
+          evidence: 'line 7 already checks the value',
+        },
+      ],
+    }),
+    '```',
+  ].join('\n');
+
+  await verifier!.publish('completed', report);
+  await h.coordinator.interrupt();
+  assert.equal(await reviewing, false);
+  await verifier!.exit();
+
+  await when(h.coordinator, () =>
+    h.notices().includes(`File review received from ${verifier!.name}`),
+  );
+
+  assert.equal(h.notice('Review finished'), undefined);
+  assert.equal(h.correctionReports().length, 1);
+  await h.coordinator.send('Read the held verification.');
+
+  await when(h.coordinator, () =>
+    h.claude.inputs.some(
+      ({ prompt }) => prompt === 'Read the held verification.',
+    ),
+  );
+
+  assert.deepEqual(h.claude.inputs.at(-1)!.familiarReports, [
+    [
+      `File review from ${verifier!.name}:`,
+      'Discovery blockers (citations refer to the pre-correction snapshot):',
+      '1. plan.md:4: wrong value',
+      '  Correction: replace line 4',
+      '2. plan.md:7: missing check',
+      '  Correction: add the check',
+      '  Declined: line 7 already checks the value',
+      '',
+      'Verification report:',
+      report,
+    ].join('\n'),
+  ]);
 });
 
 test.for([
@@ -414,11 +671,12 @@ test('Escape during source settlement keeps the committed model choice and holds
   const worker = workers[0]!;
   const source = h.claude.sessions.at(-1)!.session;
   const interrupt = source.interrupt.bind(source);
-  const entered = Promise.withResolvers<void>();
+  const retain = vi.spyOn(h.coordinator.reviewers, 'retain');
+  const entered = Promise.withResolvers<number | undefined>();
   const release = Promise.withResolvers<void>();
 
   source.interrupt = async (options) => {
-    entered.resolve();
+    entered.resolve(options?.deadline);
     await release.promise;
 
     return interrupt(options);
@@ -428,7 +686,10 @@ test('Escape during source settlement keeps the committed model choice and holds
   const switching = h.coordinator.selectModel(choice);
 
   try {
-    await within(entered.promise, 5000, 'source interruption');
+    const deadline = await within(entered.promise, 5000, 'source interruption');
+    assert.equal(retain.mock.calls.length, 1);
+    assert.ok(deadline);
+    assert.equal(retain.mock.calls[0]![1], deadline);
     assert.deepEqual(h.coordinator.snapshot.pendingModel, choice);
 
     await within(
@@ -438,6 +699,7 @@ test('Escape during source settlement keeps the committed model choice and holds
     );
   } finally {
     release.resolve();
+    retain.mockRestore();
     await switching;
   }
 

@@ -189,21 +189,33 @@ export async function runClaudeFamiliar(
   });
 
   try {
-    const { reviewScope, readOnlyReview, reviewTargets, processReport } =
-      await registerFamiliar(
-        binding,
-        run,
-        name,
-        'claude',
-        () => !!stopped,
-        !!review,
-      );
+    const {
+      reviewScope,
+      readOnlyReview,
+      reviewTargets,
+      reviewModel,
+      verificationBlockers,
+      processReport,
+    } = await registerFamiliar(
+      binding,
+      run,
+      name,
+      'claude',
+      () => !!stopped,
+      !!review,
+    );
 
     registered = true;
     const reviewing = !!review || readOnlyReview === true;
 
     const resendFindings =
-      reviewTargets && findingsResend(reviewTargets, process.cwd());
+      reviewTargets &&
+      findingsResend(
+        reviewTargets,
+        process.cwd(),
+        reviewModel,
+        verificationBlockers,
+      );
 
     awaitingResult ||= !!resendFindings;
 
@@ -299,7 +311,7 @@ export async function runClaudeFamiliar(
         latest &&
         (review
           ? review.resend(latest.model, latest.text)
-          : resendFindings!(latest.text));
+          : resendFindings!(latest.model, latest.text));
 
       if (resend) sent = 'the findings resend request';
 

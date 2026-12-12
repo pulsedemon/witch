@@ -303,7 +303,12 @@ export async function runCodexFamiliar(
 
     const resendFindings =
       registration.reviewTargets &&
-      findingsResend(registration.reviewTargets, process.cwd());
+      findingsResend(
+        registration.reviewTargets,
+        process.cwd(),
+        registration.reviewModel,
+        registration.verificationBlockers,
+      );
 
     // expiry cancels report setup and startup and prevents dispatch
     startup = setTimeout(() => {
@@ -446,7 +451,7 @@ export async function runCodexFamiliar(
           !stopped &&
           (review
             ? review.resend(answerModel, answer)
-            : resendFindings?.(answer));
+            : resendFindings?.(answerModel, answer));
 
         if (!resend) break;
 

@@ -1,24 +1,20 @@
 import assert from 'node:assert/strict';
-import { test } from 'vitest';
+import { setImmediate } from 'node:timers/promises';
+import { Worker } from 'node:worker_threads';
+import { test, vi } from 'vitest';
 import { shellWords } from '../../../src/agents/tool-title.js';
 import {
-  afterCorrection,
   brief,
-  changes,
   correctionPrompt,
-  decide,
+  findingsResend,
+  parseFileReview,
   parseDeclines,
   parseFindings,
   readCompletedReceipt,
   reviewerCommand,
-  scopeFor,
-  untouched,
+  reviewDiff,
 } from '../../../src/core/review/review.js';
-import type {
-  Finding,
-  Review,
-  Round,
-} from '../../../src/core/review/review.js';
+import type { Finding } from '../../../src/core/review/review.js';
 
 const finding = (
   line: number,
@@ -32,12 +28,6 @@ const finding = (
   correction: `correction ${line}`,
 });
 
-const review = (runtime: string, ...findings: Finding[]): Review => ({
-  runtime,
-  findings,
-});
-
-const both: Round = { number: 1, scope: 'full', runtimes: ['claude', 'codex'] };
 const json = (value: unknown) => `\`\`\`json\n${JSON.stringify(value)}\n\`\`\``;
 
 test('anchorOthers with lines keeps a target finding within its lines and moves any other onto the target', () => {
@@ -228,283 +218,140 @@ test('a completed receipt rejects a finding key outside the schema', () => {
   );
 });
 
-test('changes counts deletions', () => {
-  const tail = changes({ 'plan.md': 'a\nb\nc\nd\n' }, { 'plan.md': 'a\n' });
-  assert.equal(tail.ratio, 3);
-  assert.equal(tail.changed.get('plan.md'), undefined);
-  const middle = changes({ 'plan.md': 'a\nb\nc\n' }, { 'plan.md': 'a\nc\n' });
-  assert.equal(middle.ratio, 1 / 2);
-  assert.equal(middle.changed.get('plan.md'), undefined);
-  const emptied = changes({ 'plan.md': 'a\n' }, { 'plan.md': '' });
-  assert.equal(emptied.ratio, Infinity);
+test('the verification diff includes deletions and leaves unchanged targets out', async (t) => {
+  const before = { 'plan.md': 'first\ndeleted\nlast\n', 'other.md': 'same\n' };
+  const after = { ...before, 'plan.md': 'first\nlast\n' };
+  const diff = await reviewDiff(before, after, t.signal);
+  assert.match(diff, /^-deleted$/m);
+  assert.doesNotMatch(diff, /other\.md/);
+  assert.equal(await reviewDiff(before, before, t.signal), '');
 });
 
-test('changes maps a replacement to its added line', () => {
-  const replaced = changes(
-    { 'plan.md': 'a\nb\nc\n' },
-    { 'plan.md': 'a\nB\nc\n' },
+test('an interrupted large replacement stops the verification diff', async (t) => {
+  const text = (prefix: string) =>
+    Array.from({ length: 4000 }, (_, index) => `${prefix} ${index}\n`).join('');
+
+  const abort = new AbortController();
+  const reason = new Error('review interrupted');
+  const terminate = vi.spyOn(Worker.prototype, 'terminate');
+  t.onTestFinished(() => terminate.mockRestore());
+
+  const diff = reviewDiff(
+    { 'plan.md': text('old') },
+    { 'plan.md': text('new') },
+    AbortSignal.any([t.signal, abort.signal]),
   );
 
-  assert.deepEqual(replaced.changed.get('plan.md'), new Set([2]));
-  assert.equal(replaced.ratio, 2 / 3);
-  assert.match(replaced.diff, /^-b$/m);
-  assert.match(replaced.diff, /^\+B$/m);
+  const rejected = assert.rejects(diff, (error) => error === reason);
+  await setImmediate();
+  abort.abort(reason);
+  await rejected;
+  const [worker] = terminate.mock.contexts;
+  assert.ok(worker instanceof Worker);
+  assert.equal(worker.threadId, -1);
 });
 
-test('a quiet harness sits out the next round', () => {
-  const decided = decide({
-    round: both,
-    reviews: [review('claude', finding(3, true)), review('codex')],
-  });
-
-  assert.ok('blockers' in decided);
+test('a file review rejects trailing prose and blank findings', () => {
+  const findingReport = (summary: string, correction: string) =>
+    json({ findings: [{ ...finding(0, true), summary, correction }] });
 
   assert.deepEqual(
-    afterCorrection({
-      round: both,
-      blockers: decided.blockers.length,
-      declined: 0,
-      untouched: 0,
-      uncertain: 0,
-      sittingOut: decided.sittingOut,
-      changedDuring: true,
-    }),
+    parseFileReview(
+      json({ findings: [] }) + '\nI retract that verdict.',
+      '/w/repo',
+      ['plan.md'],
+    ),
     {
-      next: { number: 2, closing: false },
-      sittingOut: [
-        {
-          runtime: 'codex',
-          why: 'its reviewers found no blockers in round 1',
-        },
-      ],
+      invalid: 'the findings block must end the final answer',
     },
   );
+
+  for (const report of [
+    findingReport(' ', 'fix this'),
+    findingReport('a defect', ' '),
+  ])
+    assert.ok('invalid' in parseFileReview(report, '/w/repo', ['plan.md']));
 });
 
-test('a change in a single-harness round brings every harness back', () => {
-  const round: Round = { number: 2, scope: 'diff', runtimes: ['claude'] };
+test('verification reports account for each blocker exactly once', () => {
+  const first = {
+    blocker: 1,
+    verdict: 'resolved',
+    evidence: 'the corrected read uses the requested file',
+  };
 
-  const decided = decide({
-    round,
-    reviews: [review('claude', finding(9, true))],
-    previousChanges: new Map([['plan.md', new Set([3])]]),
+  const second = {
+    blocker: 2,
+    verdict: 'declined',
+    evidence: 'the fallback was already covered',
+  };
+
+  const findings = [finding(3, true)];
+
+  const parse = (verdicts?: unknown[]) =>
+    parseFileReview(json({ findings, verdicts }), '/w/repo', ['plan.md'], {
+      verificationBlockers: 2,
+    });
+
+  assert.deepEqual(parse([second, first]), {
+    findings,
+    verdicts: [second, first],
   });
 
-  assert.ok('blockers' in decided);
+  for (const verdicts of [
+    undefined,
+    [first],
+    [first, first],
+    [first, { ...second, blocker: 3 }],
+    [first, { ...second, evidence: ' ' }],
+  ])
+    assert.ok('invalid' in parse(verdicts), JSON.stringify(verdicts));
 
-  assert.deepEqual(
-    afterCorrection({
-      round,
-      blockers: 1,
-      declined: 0,
-      untouched: 0,
-      uncertain: 0,
-      sittingOut: decided.sittingOut,
-      changedDuring: true,
-    }),
-    { next: { number: 3, closing: false }, sittingOut: [] },
+  assert.ok(
+    'invalid' in
+      parseFindings(json({ findings, verdicts: [first, second] }), '/w/repo', [
+        'plan.md',
+      ]),
   );
 });
 
-test('a quiet diff round settles while a runtime sits out', () => {
-  const round: Round = { number: 2, scope: 'diff', runtimes: ['claude'] };
+test('the verifier requests a resend when a findings-only reply omits its verdict', () => {
+  const resend = findingsResend(['plan.md'], '/w/repo', 'routed', 1);
+  const reply = json({ findings: [] });
 
-  assert.deepEqual(decide({ round, reviews: [review('claude')] }), {
-    stop: 'settled: round 2 found no blockers in a diff pass',
-  });
-});
-
-test('a quiet full pass settles', () => {
-  assert.deepEqual(
-    decide({
-      round: both,
-      reviews: [review('claude', finding(3, false)), review('codex')],
-    }),
-    { stop: 'settled: round 1 found no blockers in a full pass' },
-  );
-});
-
-test('a full pass with a single routed runtime settles', () => {
-  assert.deepEqual(
-    decide({
-      round: { number: 3, scope: 'full', runtimes: ['claude'] },
-      reviews: [review('claude')],
-    }),
-    { stop: 'settled: round 3 found no blockers in a full pass' },
-  );
-});
-
-test('blockers in the previous corrections stop after their correction', () => {
-  const round: Round = { ...both, number: 2 };
-
-  const decided = decide({
-    round,
-    reviews: [review('claude', finding(3, true)), review('codex')],
-    previousChanges: new Map([['plan.md', new Set([3])]]),
+  const valid = json({
+    findings: [],
+    verdicts: [
+      {
+        blocker: 1,
+        verdict: 'resolved',
+        evidence: 'the guard is in the branch that writes',
+      },
+    ],
   });
 
-  assert.ok('blockers' in decided);
+  assert.equal(resend('other', reply), undefined);
+  assert.equal(resend(undefined, reply), undefined);
+  assert.match(resend('routed', reply)!, /"verdicts"/);
+  assert.equal(resend('routed', reply), undefined);
 
   assert.equal(
-    decided.stopAfter,
-    'every blocker sat on lines corrected since the last round',
+    findingsResend(['plan.md'], '/w/repo', 'routed', 1)('routed', valid),
+    undefined,
   );
 
-  // the round an uncertain blocker forces runs with every runtime because of this
-  assert.deepEqual(decided.sittingOut, []);
-
-  assert.deepEqual(
-    afterCorrection({
-      round,
-      blockers: 1,
-      declined: 0,
-      untouched: 0,
-      uncertain: 0,
-      sittingOut: decided.sittingOut,
-      stopAfter: decided.stopAfter,
-      changedDuring: true,
-    }),
-    {
-      stop: 'every blocker sat on lines corrected since the last round',
-      ok: true,
-    },
-  );
-});
-
-test('the regression stop needs every blocker', () => {
-  const decided = decide({
-    round: both,
-    reviews: [
-      review('claude', finding(3, true), finding(3, true, 'other.md')),
-      review('codex'),
-    ],
-    previousChanges: new Map([['plan.md', new Set([3])]]),
-  });
-
-  assert.ok('blockers' in decided);
-  assert.equal(decided.stopAfter, undefined);
-});
-
-test('deleting the line before a blocker is not a regression', () => {
-  const { changed } = changes(
-    { 'plan.md': 'a\nb\nc\n' },
-    { 'plan.md': 'a\nc\n' },
+  assert.equal(
+    findingsResend(['plan.md'], '/w/repo', 'routed')('routed', reply),
+    undefined,
   );
 
-  const decided = decide({
-    round: both,
-    reviews: [review('claude', finding(2, true)), review('codex')],
-    previousChanges: changed,
-  });
-
-  assert.ok('blockers' in decided);
-  assert.equal(decided.stopAfter, undefined);
-});
-
-test('untouched keeps only blockers whose line the correction left alone', () => {
-  const before = { 'plan.md': 'a\nb\nc\nd\ne\nf\ng\n', 'other.md': 'x\n' };
-  // replaces 2, removes 4, inserts between 5 and 6
-  const after = { 'plan.md': 'a\nB\nc\ne\nnew\nf\ng\n', 'other.md': 'x\n' };
-
-  assert.deepEqual(
-    untouched(
-      [2, 3, 4, 5, 6, 7, 0].map((line) => finding(line, true)),
-      before,
-      after,
-    ),
-    { untouched: [finding(3, true), finding(7, true)], uncertain: [] },
-  );
-
-  assert.deepEqual(untouched([finding(0, true, 'other.md')], before, after), {
-    untouched: [finding(0, true, 'other.md')],
-    uncertain: [],
-  });
-
-  // one hunk replaces 2 with two lines, which may sit on either side of the replacement
-  assert.deepEqual(
-    untouched([finding(1, true), finding(3, true), finding(4, true)], before, {
-      ...before,
-      'plan.md': 'a\nB\nguard\nc\nd\ne\nf\ng\n',
-    }),
-    {
-      untouched: [finding(4, true)],
-      uncertain: [finding(1, true), finding(3, true)],
-    },
-  );
-});
-
-test('a regression stop wins over the recall', () => {
-  const round: Round = { number: 2, scope: 'diff', runtimes: ['claude'] };
-
-  const decided = decide({
-    round,
-    reviews: [review('claude', finding(3, true))],
-    previousChanges: new Map([['plan.md', new Set([3])]]),
-  });
-
-  assert.ok('blockers' in decided);
-
-  assert.deepEqual(
-    afterCorrection({
-      round,
-      blockers: 1,
-      declined: 0,
-      untouched: 0,
-      uncertain: 0,
-      sittingOut: decided.sittingOut,
-      stopAfter: decided.stopAfter,
-      changedDuring: true,
-    }),
-    {
-      stop: 'every blocker sat on lines corrected since the last round',
-      ok: true,
-    },
-  );
-});
-
-test('a regression stop with an uncertain blocker goes to another round with everyone', () => {
-  assert.deepEqual(
-    afterCorrection({
-      round: { number: 2, scope: 'diff', runtimes: ['claude'] },
-      blockers: 1,
-      declined: 0,
-      untouched: 0,
-      uncertain: 1,
-      sittingOut: [],
-      stopAfter: 'every blocker sat on lines corrected since the last round',
-      changedDuring: true,
-    }),
-    { next: { number: 3, closing: false }, sittingOut: [] },
-  );
-});
-
-test('blockers all declined without a change lead to a closing pass with everyone', () => {
-  assert.deepEqual(
-    afterCorrection({
-      round: both,
-      blockers: 2,
-      declined: 2,
-      untouched: 0,
-      uncertain: 0,
-      sittingOut: [{ runtime: 'codex', why: 'quiet' }],
-      changedDuring: false,
-    }),
-    { next: { number: 2, closing: true }, sittingOut: [] },
-  );
-});
-
-test('a blocker neither declined nor applied stops the loop', () => {
-  assert.deepEqual(
-    afterCorrection({
-      round: both,
-      blockers: 2,
-      declined: 1,
-      untouched: 1,
-      uncertain: 0,
-      sittingOut: [],
-      changedDuring: false,
-    }),
-    { stop: 'the blockers were not applied', ok: false },
+  assert.match(
+    findingsResend(
+      ['plan.md'],
+      '/w/repo',
+      'routed',
+    )('routed', reply + '\nI retract the report.')!,
+    /the findings block must end/,
   );
 });
 
@@ -546,30 +393,6 @@ test('parseDeclines maps numbers to the blockers sent and ignores anything else'
     ),
     [],
   );
-});
-
-test('unapplied blockers stop the loop', () => {
-  for (const stopAfter of [undefined, 'regression'])
-    assert.deepEqual(
-      afterCorrection({
-        round: both,
-        blockers: 1,
-        declined: 0,
-        untouched: 1,
-        uncertain: 0,
-        sittingOut: [],
-        ...(stopAfter ? { stopAfter } : {}),
-        changedDuring: false,
-      }),
-      { stop: 'the blockers were not applied', ok: false },
-    );
-});
-
-test('scopeFor gives round 1, closing passes and large diffs a full pass', () => {
-  assert.equal(scopeFor({ number: 1, closing: false }, 0), 'full');
-  assert.equal(scopeFor({ number: 4, closing: true }, 0), 'full');
-  assert.equal(scopeFor({ number: 4, closing: false }, 0.6), 'full');
-  assert.equal(scopeFor({ number: 4, closing: false }, 0.5), 'diff');
 });
 
 test("reviewerCommand builds each wrapper's command", () => {
@@ -658,30 +481,38 @@ test("reviewerCommand builds each wrapper's command", () => {
   ]);
 });
 
-test('brief carries the diff for a diff round and asks for the full text in a full pass', () => {
+test('verification brief carries the checked text, correction diff, blockers and decline evidence', () => {
   const known = [{ file: 'plan.md', line: 4, message: 'em dash in prose' }];
+  const blocker = finding(6, true);
 
   const diffed = brief({
     texts: {
       'plan.md': '# Plan\nalpha\n',
-      'docs/b.md': 'run of ``` inside\n```\nstill b\n',
+      'docs/b.md': 'run of ``` inside\n```\nstill b',
     },
-    scope: 'diff',
-    diff: '@@ -1 +1,2 @@\n-a\n+b\n+```\n',
     known,
-    declined: [{ finding: finding(6, true), reason: 'line 6 already does it' }],
+    verification: {
+      diff: '@@ -1 +1,2 @@\n-a\n+b\n+```\n',
+      blockers: [blocker, finding(2, true)],
+      declined: [{ finding: blocker, reason: 'line 6 already does it' }],
+    },
   });
 
   assert.match(diffed, /^- plan\.md$/m);
   assert.match(diffed, /^- docs\/b\.md$/m);
   assert.match(diffed, /^````diff\n@@ -1 \+1,2 @@\n-a\n\+b\n\+```\n````$/m);
-  assert.match(diffed, /changes since the last round/);
+
+  assert.match(
+    diffed,
+    /regressions, including ones that appear on unchanged lines/,
+  );
+
   assert.match(diffed, /^plan\.md\n```\n# Plan\nalpha\n```$/m);
 
   // the longest backtick run in the text is three, so its fence is four
   assert.match(
     diffed,
-    /^docs\/b\.md\n````\nrun of ``` inside\n```\nstill b\n````$/m,
+    /^docs\/b\.md\n````\nrun of ``` inside\n```\nstill b\n````\nTarget has no final newline\.$/m,
   );
 
   assert.match(diffed, /^- plan\.md:4: em dash in prose$/m);
@@ -693,25 +524,27 @@ test('brief carries the diff for a diff round and asks for the full text in a fu
 
   assert.match(
     diffed,
-    /^Earlier corrections declined these blockers as false or failing the bar\. Do not file one again unless a later change makes its recorded reason no longer hold:\n- plan\.md:6: summary 6\n {2}Declined: line 6 already does it$/m,
+    /^Discovery blockers \(citations refer to the pre-correction snapshot\):\n1\. plan\.md:6: summary 6\n {2}Correction: correction 6\n {2}Declined: line 6 already does it\n2\. plan\.md:2: summary 2$/m,
   );
 
   const full = brief({
     texts: { 'plan.md': '# Plan\n' },
-    scope: 'full',
     known: [],
-    declined: [],
   });
 
   assert.match(full, /full text of every file/);
   assert.match(full, /Use line 0 for a finding about that file as a whole/);
-  assert.doesNotMatch(full, /changes since the last round/);
+  assert.doesNotMatch(full, /"verdicts"/);
   assert.doesNotMatch(full, /already reported/);
-  assert.doesNotMatch(full, /Earlier corrections declined these blockers/);
+  assert.doesNotMatch(full, /Discovery blockers/);
 });
 
 test('the correction instruction carries the rules and the report carries the findings', () => {
+  const targets = ['plan.md', 'helper note.txt'];
+  const listed = 'Review targets:\n- plan.md\n- helper note.txt\n\n';
+
   const { instruction, report } = correctionPrompt({
+    targets,
     findings: [finding(3, true), finding(8, false), finding(0, false)],
   });
 
@@ -733,24 +566,38 @@ test('the correction instruction carries the rules and the report carries the fi
   );
 
   assert.match(instruction, /search open and closed issues/);
-  assert.doesNotMatch(instruction, /summary \d|correction \d|plan\.md/);
+
+  assert.match(
+    instruction,
+    /Edit only the review targets listed in the report/,
+  );
+
+  assert.doesNotMatch(
+    instruction,
+    /summary \d|correction \d|plan\.md|helper note/,
+  );
 
   assert.equal(
     report,
-    [
-      'Blocking:',
-      '1. plan.md:3: summary 3',
-      '  Correction: correction 3',
-      '',
-      'Non-blocking:',
-      '- plan.md:8: summary 8',
-      '  Correction: correction 8',
-      '- plan.md: summary 0',
-      '  Correction: correction 0',
-    ].join('\n'),
+    listed +
+      [
+        'Blocking:',
+        '1. plan.md:3: summary 3',
+        '  Correction: correction 3',
+        '',
+        'Non-blocking:',
+        '- plan.md:8: summary 8',
+        '  Correction: correction 8',
+        '- plan.md: summary 0',
+        '  Correction: correction 0',
+      ].join('\n'),
   );
 
-  const nonBlockingOnly = correctionPrompt({ findings: [finding(8, false)] });
+  const nonBlockingOnly = correctionPrompt({
+    targets,
+    findings: [finding(8, false)],
+  });
+
   assert.doesNotMatch(nonBlockingOnly.instruction, /declined/);
 
   assert.match(
@@ -760,13 +607,20 @@ test('the correction instruction carries the rules and the report carries the fi
 
   assert.equal(
     nonBlockingOnly.report,
-    'Non-blocking:\n- plan.md:8: summary 8\n  Correction: correction 8',
+    listed +
+      'Non-blocking:\n- plan.md:8: summary 8\n  Correction: correction 8',
   );
 
   const mechanical = correctionPrompt({
+    targets,
     failures: [{ file: 'plan.md', line: 2, message: 'em dash in prose' }],
   });
 
-  assert.doesNotMatch(mechanical.instruction, /em dash/);
-  assert.equal(mechanical.report, '- plan.md:2: em dash in prose');
+  assert.match(
+    mechanical.instruction,
+    /Edit only the review targets listed in the report/,
+  );
+
+  assert.doesNotMatch(mechanical.instruction, /em dash|plan\.md|helper note/);
+  assert.equal(mechanical.report, listed + '- plan.md:2: em dash in prose');
 });
