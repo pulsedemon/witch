@@ -72,7 +72,7 @@ for (const runtime of ['codex', 'claude'] as const) {
 }
 
 for (const outcome of ['interrupted', 'failed'] as const) {
-  test(`a ${outcome} first turn retries fixed instructions before recording delivery`, async () => {
+  test(`retries fixed instructions before recording delivery after a first turn (${outcome})`, async () => {
     const f = await unitFixture();
 
     try {
@@ -511,9 +511,26 @@ test("the fixed instructions file a Witch defect in Witch's tracker, including w
 
     assert.ok(rule, context);
 
+    const filing =
+      /When you have evidence of a Witch defect your current task will not fix, search open and closed issues in Witch's tracker, pulsedemon\/witch, before resuming the original work or its workaround\./.exec(
+        rule,
+      );
+
+    assert.ok(filing);
+
+    assert.ok(
+      filing.index <
+        rule.indexOf("Fix a concrete bug in the current repository's code"),
+    );
+
     assert.match(
       rule,
-      /Unless your current task fixes it, file it at once in Witch's own tracker, pulsedemon\/witch, without asking, with the evidence that shows it, whatever project the task is in and also when you work around it and continue\./,
+      /Reuse a match or file one issue with the evidence without asking, following the issue workflow below\. Report the clickable issue link or the specific blocked search or write before continuing independent work\. This applies in any project\./,
+    );
+
+    assert.match(
+      rule,
+      /A routine native approval denial without separate evidence of a Witch defect ends the denied action and calls for no filing\./,
     );
 
     assert.match(
@@ -791,7 +808,12 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
 
     assert.match(
       rule,
-      /concrete bug in the current repository's code, including a failing test outside your original change, fix it in the current task instead of only filing an issue\. A bug in a pull request you were asked only to review goes in that review instead, and none of this rule's fix or filing steps apply to it\./,
+      /^When you find a concrete bug in a pull request you were asked only to review, put it in that review\. None of this rule's fix or filing steps apply to it\./,
+    );
+
+    assert.match(
+      rule,
+      /Fix a concrete bug in the current repository's code in the current task, including a failing test outside your original change\./,
     );
 
     assert.match(
@@ -833,7 +855,7 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
 
     assert.match(
       rule,
-      /Tell the user about a bug in another project's code instead of filing it in that project's tracker, except in the two cases below/,
+      /Tell the user about a bug in another project's code unless it is a Witch defect or --ownership reports the repository as owned or member/,
     );
 
     assert.match(
