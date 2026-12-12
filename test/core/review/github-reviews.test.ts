@@ -319,6 +319,27 @@ test('a push during collection is read again from the new head', async () => {
   );
 });
 
+test('an advancing base tip does not restart feedback collection', async () => {
+  const f = scriptedReviews();
+  const baseCommit = 'b'.repeat(40);
+  Object.assign(f.first, { baseRef: { target: { oid: 'a'.repeat(40) } } });
+
+  const latest = {
+    ...scriptedMetadata,
+    baseRef: { target: { oid: baseCommit } },
+  };
+
+  f.final(latest);
+  let reads = 0;
+
+  f.onRoot((attempt) => {
+    reads = attempt;
+  });
+
+  assert.equal((await f.read()).baseCommit, baseCommit);
+  assert.equal(reads, 1);
+});
+
 test('a retarget during collection reads the rules of the new base', async () => {
   const f = scriptedReviews();
   f.final({ ...scriptedMetadata, baseRefName: 'release' });

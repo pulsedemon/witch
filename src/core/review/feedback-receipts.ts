@@ -358,6 +358,7 @@ export async function reconcileReviews(
       'The review result belongs to another batch or pull request.',
     );
 
+  const itemsById = new Map(state.items.map((item) => [item.id, item]));
   const seen = new Set<string>();
   const admitted = new Map(batch.items.map(({ id, version }) => [id, version]));
   const recorded = new Map(batch.items.map((item) => [item.id, item]));
@@ -390,15 +391,12 @@ export async function reconcileReviews(
 
   // a covered summary reads its threads' receipts, so every thread entry settles first
   const summary = ({ id, disposition }: ReviewResult['items'][number]) =>
-    Number(
-      disposition === 'covered' &&
-        state.items.find((item) => item.id === id)?.kind === 'review',
-    );
+    Number(disposition === 'covered' && itemsById.get(id)?.kind === 'review');
 
   items.sort((a, b) => summary(a) - summary(b));
 
   for (const entry of items) {
-    const item = state.items.find(({ id }) => id === entry.id);
+    const item = itemsById.get(entry.id);
 
     if (!item) continue;
 
@@ -440,15 +438,14 @@ export async function reconcileReviews(
 
       const settled = (id: string, expected: string | undefined) =>
         expected
-          ? !!state.items
-              .find((thread) => thread.id === id)
+          ? !!itemsById
+              .get(id)
               ?.receipts.some(
                 (receipt) =>
                   receipt.version === expected &&
                   receipt.disposition !== 'blocked',
               )
-          : state.items.find((thread) => thread.id === id)?.status ===
-            'handled';
+          : itemsById.get(id)?.status === 'handled';
 
       const optional = (link: NonNullable<typeof links>[number]) =>
         link.resolved && !admitted.has(link.id);

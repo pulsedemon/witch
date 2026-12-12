@@ -494,7 +494,6 @@ async function collect({
     current.state !== found.state ||
     current.headRefName !== found.headRefName ||
     current.baseRefName !== found.baseRefName ||
-    current.baseRef?.target.oid !== found.baseRef?.target.oid ||
     current.isDraft !== found.isDraft
   )
     return;
