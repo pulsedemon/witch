@@ -4,7 +4,8 @@ import { realpath, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { setImmediate as yieldToEvents } from 'node:timers/promises';
 import { opencodeConnected } from '../../agents/opencode/connection.js';
-import { joinStops } from '../../agents/shutdown.js';
+import { joinStops, stopDeadline } from '../../agents/shutdown.js';
+import type { AgentStopOptions } from '../../agents/types.js';
 import { ReviewLifetime } from './review-lifetime.js';
 import { errorMessage } from '../../errors.js';
 import { gone } from '../../persistence/json.js';
@@ -122,26 +123,39 @@ export class FileReviews {
   private retained = new Set<ReviewLifetime>();
   private pending?: string;
 
-  constructor(private readonly failed: (error: unknown) => void) {}
+  constructor(
+    private readonly failed: (error: unknown) => void,
+    private readonly retainReviewers: (deadline: number) => boolean,
+  ) {}
 
   get active(): boolean {
     return !!this.current;
   }
 
-  preserve(): boolean {
+  /** closes reviewer admission before preserving the batch, under the caller's stop deadline. */
+  prepareStop(options: AgentStopOptions, switching = false): AgentStopOptions {
+    const stop = { ...options, deadline: stopDeadline(options.deadline) };
     const review = this.current;
-    const batch = review?.preserve();
 
-    if (!review || !batch) return this.carrying;
+    if (!review || (!this.retainReviewers(stop.deadline) && !switching))
+      return stop;
+
+    const batch = review.preserve();
+
+    if (!batch) return stop;
 
     this.retained.add(review);
     void batch.catch(this.failed).finally(() => this.retained.delete(review));
 
-    return true;
+    return stop;
   }
 
   get carrying(): boolean {
     return this.retained.size > 0;
+  }
+
+  get busy(): boolean {
+    return this.active || this.carrying;
   }
 
   /** the files of the agent's request that hasn't started. */
@@ -151,7 +165,7 @@ export class FileReviews {
 
   /** records the agent's request, or refuses with the reason. */
   request(argument: string): void {
-    if (this.active || this.carrying)
+    if (this.busy)
       throw new Error(
         'A /review is already running. Request another once it ends.',
       );
@@ -952,6 +966,42 @@ async function runReview(
       else reviews.push(review);
     }
 
+    const findings = reviews.flatMap((review) => review.findings);
+    const sentBlockers = findings.filter(({ blocking }) => blocking);
+    const discovery = verification;
+
+    const outstanding = discovery
+      ? reviews
+          .flatMap((review) => review.verdicts)
+          .filter(
+            ({ blocker, verdict }) =>
+              verdict === 'blocking' ||
+              (verdict === 'declined' &&
+                !discovery.declined.some(
+                  ({ finding }) => finding === discovery.blockers[blocker - 1],
+                )),
+          )
+      : [];
+
+    const retainVerification = (
+      discovery: DiscoveryBlockers,
+      incomplete: boolean,
+    ) => {
+      if (!host.requested) return;
+
+      for (const finding of findings) host.retain(describeFinding(finding));
+
+      if (incomplete || outstanding.length)
+        host.retain(describeDiscoveryBlockers(discovery));
+
+      for (const { blocker, verdict, evidence } of outstanding) {
+        const detail =
+          verdict === 'declined' ? 'no decline was recorded' : evidence;
+
+        host.retain(`Verification for blocker ${blocker}: ${detail}`);
+      }
+    };
+
     if (failed.length) {
       const diagnostics = failed
         .map(({ reviewer, failure }) => reviewerProblem(reviewer, failure))
@@ -968,18 +1018,19 @@ async function runReview(
 
       if (!verification) return stopped(reason, diagnostics);
 
+      const stale =
+        host.requested && !same((await read()).texts, texts)
+          ? 'the targets changed during verification'
+          : undefined;
+
+      const details = stale ? `${diagnostics} · ${stale}` : diagnostics;
+
       const outcome = stopped(
-        reason,
-        `${diagnostics} · reports in ${directory}`,
+        stale ? `${reason} · ${stale}` : reason,
+        `${details} · reports in ${directory}`,
       );
 
-      if (host.requested) {
-        host.retain(describeDiscoveryBlockers(verification));
-
-        for (const review of reviews)
-          for (const finding of review.findings)
-            host.retain(describeFinding(finding));
-      }
+      if (!stale && !signal.aborted) retainVerification(verification, true);
 
       return outcome;
     }
@@ -990,45 +1041,13 @@ async function runReview(
       return stopped('the targets changed while reviewers read them');
 
     rounds++;
-    const findings = reviews.flatMap((review) => review.findings);
-    const sentBlockers = findings.filter(({ blocking }) => blocking);
 
-    if (verification) {
-      const discoveryBlockers = verification.blockers;
+    if (verification && (sentBlockers.length || outstanding.length)) {
+      const reason = 'verification found unresolved or new blockers';
+      const outcome = stopped(reason, `${reason} · reports in ${directory}`);
+      retainVerification(verification, false);
 
-      const declinedFindings = new Set(
-        verification.declined.map(({ finding }) => finding),
-      );
-
-      const unresolved = reviews
-        .flatMap((review) => review.verdicts)
-        .filter(
-          ({ blocker, verdict }) =>
-            verdict === 'blocking' ||
-            (verdict === 'declined' &&
-              !declinedFindings.has(discoveryBlockers[blocker - 1]!)),
-        );
-
-      if (sentBlockers.length || unresolved.length) {
-        const reason = 'verification found unresolved or new blockers';
-        const outcome = stopped(reason, `${reason} · reports in ${directory}`);
-
-        if (host.requested) {
-          for (const finding of findings) host.retain(describeFinding(finding));
-
-          if (unresolved.length)
-            host.retain(describeDiscoveryBlockers(verification));
-
-          for (const { blocker, verdict, evidence } of unresolved) {
-            const detail =
-              verdict === 'declined' ? 'no decline was recorded' : evidence;
-
-            host.retain(`Verification for blocker ${blocker}: ${detail}`);
-          }
-        }
-
-        return outcome;
-      }
+      return outcome;
     }
 
     let received = false;

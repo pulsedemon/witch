@@ -24,7 +24,11 @@ import timers, { setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { test, vi } from 'vitest';
 import type { FamiliarAction } from '../../../src/agents/familiar-report.js';
-import { NativeStop, NativeStopTimeout } from '../../../src/agents/shutdown.js';
+import {
+  NativeStop,
+  NativeStopTimeout,
+  stopDeadline,
+} from '../../../src/agents/shutdown.js';
 import { reviewerCommand } from '../../../src/core/review/review.js';
 import { Reviewers } from '../../../src/core/review/reviewers.js';
 import type { Reviewer } from '../../../src/core/review/reviewers.js';
@@ -861,6 +865,73 @@ test('retaining a registered reviewer stops its unregistered sibling', async () 
     controller.abort();
     await running;
   }
+});
+
+test('a wrapper already in cleanup reports a missed retirement deadline while its retained sibling is alive', async () => {
+  const groups: number[] = [];
+
+  const reviewers = new Reviewers(
+    () => {},
+    (group) => groups.push(group),
+  );
+
+  const names = ['admitted', 'unregistered'] as const;
+  const controller = new AbortController();
+  const cleaning = Promise.withResolvers<void>();
+  let failure: string | undefined;
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+
+  const running = reviewers.run({
+    cwd: '/',
+    reviewers: names.map((name) => ({
+      name,
+      command: name === 'admitted' ? 'exec sleep 60' : 'true',
+      reportFile: '/dev/null',
+    })),
+    signal: controller.signal,
+    settled: (index, result) => {
+      if (index === 1) failure = result.diagnostics;
+    },
+  });
+
+  const kill = process.kill.bind(process);
+
+  const spy = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+    if (pid !== -groups[1]!) return kill(pid, signal);
+
+    if (signal === 'SIGKILL') cleaning.resolve();
+
+    return true;
+  });
+
+  try {
+    reviewers.report(
+      {
+        kind: 'familiar-register',
+        run: randomUUID(),
+        name: 'admitted',
+        runtime: 'claude',
+      },
+      origin,
+    );
+
+    await cleaning.promise;
+    const normalDeadline = stopDeadline();
+    await vi.advanceTimersByTimeAsync(normalDeadline - performance.now() - 1);
+    assert.ok(reviewers.retain(origin.conversation, normalDeadline + 2));
+    await vi.advanceTimersByTimeAsync(1);
+    assert.equal(failure, undefined);
+    await vi.advanceTimersByTimeAsync(2);
+    assert.match(failure ?? '', /Native agent shutdown timed out/);
+    assert.ok(alive(groups[0]!));
+  } finally {
+    vi.useRealTimers();
+    spy.mockRestore();
+    controller.abort(new NativeStop({ deadline: performance.now() + 1000 }));
+    await running;
+  }
+
+  assert.equal(alive(groups[1]!), false);
 });
 
 test('abort stops every reviewer', async (t) => {

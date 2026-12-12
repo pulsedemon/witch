@@ -250,7 +250,10 @@ export class Coordinator {
   private opening = false;
   private editorCancellation?: AbortController;
   private cleanupCancellation?: AbortController;
-  private readonly fileReviews = new FileReviews((error) => this.report(error));
+  private readonly fileReviews = new FileReviews(
+    (error) => this.report(error),
+    (deadline) => this.reviewers.retain(this.current().id, deadline),
+  );
   constructor(
     private readonly store: StateStore,
     readonly memory: Memory,
@@ -763,14 +766,13 @@ export class Coordinator {
     if (
       selection.agent !== this.current().agent &&
       this.link.onlyOwnedFamiliarsWorking() &&
-      (this.fileReviews.preserve() ||
-        this.fileReviews.active ||
+      (this.fileReviews.busy ||
         this.delivery.pausedReport ||
         this.familiarLaunches?.running ||
         (this.snapshot.phase === 'running' && this.turns.turnOpen))
     )
       return this.runtimes.reviewHandoff(selection, {
-        stop: () => this.stopCurrent(),
+        stop: () => this.stopCurrent(this.fileReviews.prepareStop({}, true)),
         reviewing: this.fileReviews.active,
         settling: this.task,
         release: this.holdPromptDelivery(),
@@ -833,14 +835,11 @@ export class Coordinator {
   interrupt(options: AgentStopOptions = {}): Promise<void> {
     this.delivery.interrupted();
 
-    if (!this.closed) {
-      if (this.runtimes.reviewSwitchPending) return Promise.resolve();
+    if (this.closed) return this.stopCurrent(options);
 
-      if (this.fileReviews.active && this.reviewers.retain(this.current().id))
-        this.fileReviews.preserve();
-    }
+    if (this.runtimes.reviewSwitchPending) return Promise.resolve();
 
-    return this.stopCurrent(options);
+    return this.stopCurrent(this.fileReviews.prepareStop(options));
   }
 
   /** register the wait before stopping publishes state, so a new choice waits for the native reply too. */
@@ -1017,7 +1016,6 @@ export class Coordinator {
     return acted;
   }
 
-  /** `/review`'s rounds as one operation; true once they settle and the operation ends cleanly. */
   async review(argument: string, request?: ReviewRequest) {
     const record = this.current();
 

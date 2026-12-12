@@ -5,9 +5,16 @@ import { syncBuiltinESMExports } from 'node:module';
 import { basename, join } from 'node:path';
 import { test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
+import {
+  NativeStop,
+  NativeStopTimeout,
+  stopDeadline,
+} from '../../../src/agents/shutdown.js';
 import type { AgentSession } from '../../../src/agents/types.js';
 import { openReviewFile } from '../../../src/core/review/review-files.js';
 import { ReviewLifetime } from '../../../src/core/review/review-lifetime.js';
+import { Reviewers } from '../../../src/core/review/reviewers.js';
+import type { ReviewerResult } from '../../../src/core/review/reviewers.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { when } from '../../fixtures/coordinator.js';
 import {
@@ -160,6 +167,120 @@ test('Escape after the last terminal update keeps the report through wrapper exi
     [[`File review from ${worker.name}:\n${fileReviewReport}`], undefined],
   );
 });
+
+test.for([
+  'earlier cleanup',
+  'registered cleanup',
+  'running retirement',
+] as const)(
+  'a timeout during %s is reported while the sibling still runs',
+  async (scenario) => {
+    const registered = scenario === 'registered cleanup';
+    const staysAlive = scenario === 'running retirement';
+    const origin = { conversation: 'fixture', activation: 'fixture' };
+    const groups: number[] = [];
+    const cleaning = Promise.withResolvers<void>();
+    const controller = new AbortController();
+    let result: ReviewerResult | undefined;
+    let status: string | undefined;
+    let error: unknown;
+
+    const reviewers = new Reviewers(
+      ({ subagent }) => {
+        if (subagent.name === 'subject') status = subagent.status;
+      },
+      (group) => groups.push(group),
+    );
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const kill = process.kill.bind(process);
+
+    const spy = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (pid !== -groups[0]!) return kill(pid, signal);
+
+      if (signal === 'SIGKILL') cleaning.resolve();
+
+      return true;
+    });
+
+    const running = reviewers.run({
+      cwd: '/',
+      reviewers: ['subject', 'sibling'].map((name) => ({
+        name,
+        command: name === 'sibling' || staysAlive ? 'exec sleep 60' : 'true',
+        reportFile: '/dev/null',
+      })),
+      signal: controller.signal,
+      settled: (index, outcome) => {
+        if (index === 0) result = outcome;
+      },
+    });
+
+    const completion = running.then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    const register = (name: string) => {
+      reviewers.report(
+        { kind: 'familiar-register', name, runtime: 'claude', run: name },
+        origin,
+      );
+
+      reviewers.report(
+        {
+          kind: 'familiar-update',
+          run: name,
+          sequence: 1,
+          progress: { status: 'running', model: 'fixture-model' },
+        },
+        origin,
+      );
+    };
+
+    try {
+      if (registered) register('subject');
+
+      if (registered || staysAlive) register('sibling');
+
+      if (staysAlive) {
+        assert.ok(reviewers.retain(origin.conversation, performance.now() + 1));
+        await vi.advanceTimersByTimeAsync(2);
+        assert.ok(kill(groups[0]!, 0));
+      } else {
+        await cleaning.promise;
+
+        if (registered) assert.ok(reviewers.retain(origin.conversation));
+
+        await vi.advanceTimersByTimeAsync(stopDeadline() - performance.now());
+
+        if (!registered)
+          assert.equal(reviewers.retain(origin.conversation), false);
+      }
+
+      assert.ok(kill(groups[1]!, 0));
+
+      assert.match(
+        result?.diagnostics ?? '',
+        /Native agent shutdown timed out/,
+      );
+
+      if (registered) {
+        assert.equal(result?.status, 'failed');
+        assert.equal(result?.model, 'fixture-model');
+        assert.equal(status, 'failed');
+      }
+    } finally {
+      spy.mockRestore();
+      vi.useRealTimers();
+      controller.abort(new NativeStop({ deadline: performance.now() + 1000 }));
+      error = await completion;
+    }
+
+    if (staysAlive) assert.equal(error, undefined);
+    else assert.ok(error instanceof NativeStopTimeout);
+  },
+);
 
 test('Escape retains a verifier report without settling the review', async (t) => {
   const { h, reviewing, workers, registerRound } = await gatedReview(t, [
@@ -499,11 +620,12 @@ test('Escape during source settlement keeps the committed model choice and holds
   const worker = workers[0]!;
   const source = h.claude.sessions.at(-1)!.session;
   const interrupt = source.interrupt.bind(source);
-  const entered = Promise.withResolvers<void>();
+  const retain = vi.spyOn(h.coordinator.reviewers, 'retain');
+  const entered = Promise.withResolvers<number | undefined>();
   const release = Promise.withResolvers<void>();
 
   source.interrupt = async (options) => {
-    entered.resolve();
+    entered.resolve(options?.deadline);
     await release.promise;
 
     return interrupt(options);
@@ -513,7 +635,10 @@ test('Escape during source settlement keeps the committed model choice and holds
   const switching = h.coordinator.selectModel(choice);
 
   try {
-    await within(entered.promise, 5000, 'source interruption');
+    const deadline = await within(entered.promise, 5000, 'source interruption');
+    assert.equal(retain.mock.calls.length, 1);
+    assert.ok(deadline);
+    assert.equal(retain.mock.calls[0]![1], deadline);
     assert.deepEqual(h.coordinator.snapshot.pendingModel, choice);
 
     await within(
@@ -523,6 +648,7 @@ test('Escape during source settlement keeps the committed model choice and holds
     );
   } finally {
     release.resolve();
+    retain.mockRestore();
     await switching;
   }
 

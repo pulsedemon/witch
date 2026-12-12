@@ -275,6 +275,94 @@ test.for([
   },
 );
 
+test.for(['current', 'changed', 'invalid UTF-8'] as const)(
+  'a partially failed verification checks %s targets before reporting',
+  async (targets, t) => {
+    const { h, gate } = await requesting(t, 'plan.md');
+
+    h.state.outcome = (round, { runtime }) => {
+      if (round === 1)
+        return runtime === 'claude'
+          ? { findings: [{ line: 4, blocking: true }] }
+          : {};
+
+      if (runtime === 'codex')
+        return { status: 'failed', report: 'fixture verifier failed' };
+
+      return {
+        findings: [
+          {
+            line: 12,
+            blocking: true,
+            summary: 'late defect from the checked target',
+          },
+        ],
+        verdicts: [
+          {
+            blocker: 1,
+            verdict: 'blocking',
+            evidence: 'the existing guard is missing',
+          },
+        ],
+      };
+    };
+
+    h.corrections.push(() => h.setLines({ 5: 'unrelated correction' }));
+
+    h.state.during = async () => {
+      if (h.rounds.length !== 2) return;
+
+      if (targets === 'changed')
+        await h.setLines({
+          12: 'the user changed this target during verification',
+        });
+
+      if (targets === 'invalid UTF-8')
+        await writeFile(join(h.cwd, 'plan.md'), Buffer.from([0xff]));
+    };
+
+    gate.open();
+
+    if (targets === 'invalid UTF-8') {
+      await when(h.coordinator, () => !!h.coordinator.snapshot.error);
+      await settled(h);
+
+      assert.match(
+        h.coordinator.snapshot.error!,
+        /Review target must use UTF-8: plan\.md/,
+      );
+
+      assert.equal(followUps(h).length, 0);
+      assert.equal(h.correctionReports().length, 1);
+
+      return;
+    }
+
+    await when(h.coordinator, () => followUps(h).length > 0);
+    await idle(h);
+    const report = reported(h);
+    assert.match(report, /fixture verifier failed · report /);
+    assert.doesNotMatch(followUps(h)[0]!.prompt, /SHA-256/);
+    assert.equal(h.correctionReports().length, 1);
+
+    if (targets === 'current') {
+      assert.match(report, /late defect from the checked target/);
+
+      assert.match(
+        report,
+        /Verification for blocker 1: the existing guard is missing/,
+      );
+    } else {
+      assert.match(report, /the targets changed during verification/);
+
+      assert.doesNotMatch(
+        report,
+        /late defect from the checked target|the existing guard is missing/,
+      );
+    }
+  },
+);
+
 test('a failed reviewer cannot grant push permission through the outcome report', async (t) => {
   const { h, gate } = await requesting(t, 'plan.md');
 
