@@ -168,7 +168,7 @@ test('a cancellable command counts bytes before decoding malformed UTF-8', async
   assert.equal(stdout, '�'.repeat(16));
 });
 
-for (const killSignal of [undefined, 'SIGKILL'] as const) {
+for (const killSignal of [undefined, 'SIGTERM'] as const) {
   test(`native timeout failures retain their output and metadata (${killSignal ?? 'default signal'})`, async () => {
     const cwd = await scratch('witch-command-');
     nativeTimeout();
@@ -186,7 +186,7 @@ for (const killSignal of [undefined, 'SIGKILL'] as const) {
         message: /^Timed out after 1500 ms: Command failed:/,
         killed: true,
         code: null,
-        signal: killSignal ?? 'SIGTERM',
+        signal: killSignal ?? 'SIGKILL',
         stdout: 'stdout marker',
         stderr: 'stderr marker',
       },
@@ -205,7 +205,7 @@ test('timeout failures remain labeled when the child handles SIGTERM', async () 
         '-e',
         "process.on('SIGTERM', () => process.exit(23)); process.stdout.write('ready'); process.stderr.write('handled stderr'); setTimeout(() => process.exit(29), 10000)",
       ],
-      { cwd, timeout: 1500 },
+      { cwd, timeout: 1500, killSignal: 'SIGTERM' },
     ),
     {
       message: /^Timed out after 1500 ms: Command failed:/,

@@ -531,14 +531,12 @@ test('a failed deletion off the merged branch says the branch stays, and leaves 
   await git(checkout, 'switch', '-c', 'feat/y', 'main');
 
   await assert.rejects(
-    withGit(
-      root,
-      ['update-ref'],
-      failing(`update-ref -d refs/heads/feat/x ${tip}`),
-      () => cleanUpMerge(checkout, pullRequest(tip), idle),
+    withGit(root, ['update-ref'], failing('update-ref --stdin'), () =>
+      cleanUpMerge(checkout, pullRequest(tip), idle),
     ),
     {
-      message: `#7 merged: left feat/y checked out, but feat/x wasn't deleted: Command failed: git update-ref -d refs/heads/feat/x ${tip}\nfatal: injected\n`,
+      message:
+        "#7 merged: left feat/y checked out, but feat/x wasn't deleted: Command failed: git update-ref --stdin\nfatal: injected\n",
     },
   );
 
