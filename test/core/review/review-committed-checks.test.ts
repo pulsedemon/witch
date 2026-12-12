@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { writeFile } from 'node:fs/promises';
+import { rename, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { runCommand } from '../../../src/core/repository/command.js';
@@ -64,14 +64,15 @@ test('a blob link checks existence without reading content unless it cites a lin
   );
 });
 
-test('committed mechanical checks ignore an untracked copy of a deleted link target', async () => {
+test('committed mechanical checks ignore the untracked alias of a reviewed file', async () => {
   const text = '[obsolete](obsolete.md)\n';
 
   const { root, commit } = await committed({
     'plan.md': text,
   });
 
-  await writeFile(join(root, 'obsolete.md'), '# Obsolete\n');
+  await rename(join(root, 'plan.md'), join(root, 'obsolete.md'));
+  await symlink('obsolete.md', join(root, 'plan.md'));
   const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
 
   assert.deepEqual(await checkTargets(root, snapshot, { root, commit }), [

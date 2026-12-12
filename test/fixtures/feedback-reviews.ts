@@ -63,6 +63,7 @@ export async function setup(t: TestContext, subdirectory = '') {
   const c = a.coordinator;
   const cwd = c.snapshot.conversation!.cwd;
   await git('-C', cwd, 'symbolic-ref', 'HEAD', 'refs/heads/feat/reviews');
+  await git('-C', cwd, 'commit', '--allow-empty', '-m', 'feedback fixture');
 
   const repository = repositoryRead({
     branch: 'feat/reviews',
@@ -90,7 +91,12 @@ export async function setup(t: TestContext, subdirectory = '') {
   return { f, a, c, source, repository, observe, reviews, handled, cwd };
 }
 
-export async function reply(f: Fixture, client: Client, source: GitHubReviews) {
+export async function reply(
+  f: Fixture,
+  client: Client,
+  source: GitHubReviews,
+  commit = 'b'.repeat(40),
+) {
   const saved = await record(f, client);
 
   const state = saved.copilotReviews!.find(
@@ -136,7 +142,7 @@ export async function reply(f: Fixture, client: Client, source: GitHubReviews) {
       thread.comments.push({
         id,
         url,
-        body: `fixed in https://github.com/team/project/commit/${'b'.repeat(40)}`,
+        body: `fixed in https://github.com/team/project/commit/${commit}`,
         author: { __typename: 'User', login: 'owner' },
         authorAssociation: 'OWNER',
         createdAt: '2026-10-30T23:01:00Z',
@@ -146,13 +152,13 @@ export async function reply(f: Fixture, client: Client, source: GitHubReviews) {
       });
     }
 
-    source.pullRequest.commit = 'b'.repeat(40);
+    source.pullRequest.commit = commit;
 
     items.push({
       ...expected,
       disposition: 'fixed',
       reply: url,
-      commit: 'b'.repeat(40),
+      commit,
     });
   }
 

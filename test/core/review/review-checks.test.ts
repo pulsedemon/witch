@@ -1413,6 +1413,29 @@ test('a nested list item is prose', async () => {
   ]);
 });
 
+test('indented code skips link checks while indented list prose keeps them', async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md':
+        '    [code](missing.md)\n\n1. list\n\n   [prose](missing.md)\n\n       [code](missing.md)\n',
+    }),
+    ['5: link target missing.md does not exist'],
+  );
+});
+
+test('an indented quote is code and a lazy continuation keeps its list column', async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md':
+        '    > [code](missing.md)\n\n1.  item\nlazy continuation\n\n    [prose](missing.md)\n\n- item\n  > quote\n\n    [list](missing.md)\n',
+    }),
+    [
+      '6: link target missing.md does not exist',
+      '11: link target missing.md does not exist',
+    ],
+  );
+});
+
 test('banned phrases match whole words', async () => {
   assert.deepEqual(await check({ 'plan.md': 'unhappy today\n' }), []);
 });

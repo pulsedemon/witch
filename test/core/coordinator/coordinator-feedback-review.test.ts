@@ -105,7 +105,7 @@ test('a feedback turn that requests /review reconciles from its continuation tur
   let whileQueued: string[] | undefined;
 
   r.script.feedback = async () => {
-    r.requestReview();
+    await r.requestReview();
     void r.x.c.send('queued');
   };
 
@@ -126,27 +126,19 @@ test('a feedback turn that requests /review reconciles from its continuation tur
   assert.equal((await r.saved()).batch, undefined);
 });
 
-test('a batch that wrote its result settles at once and leaves its review, which a lost claim does not stop', async (t) => {
+test('a batch that writes its result before verification drops its waiting review', async (t) => {
   const r = await requesting(t);
-  let atReview: string[] | undefined;
 
   r.script.feedback = async () => {
     await reply(r.x.f, r.x.a, r.x.source);
-    r.requestReview();
+    await r.requestReview();
   };
 
-  r.script.review = async () => {
-    atReview = (await r.saved()).items.map(({ status }) => status);
-    await r.releaseClaim();
-    await setImmediate();
-  };
-
-  r.script.continuation = async () => {};
   await r.x.observe();
-  await until('continuation turn', () => r.followUps() === 1);
-  await until('idle', () => r.x.c.snapshot.phase === 'idle');
-  assert.deepEqual(atReview, ['handled', 'handled']);
-  assert.equal(r.noticed('ownership changed'), false);
+  await when(r.x.c, () => r.noticed('2 handled, 0 pending, 0 blocked'));
+  assert.deepEqual(r.reviewed, []);
+  assert.equal(r.followUps(), 0);
+  assert.ok(r.noticed('its feedback turn wrote a result before verification'));
 });
 
 test('a continuation that requests another review keeps its batch awaiting until the next one', async (t) => {
@@ -158,7 +150,7 @@ test('a continuation that requests another review keeps its batch awaiting until
   };
 
   r.script.continuation = async (count) => {
-    if (count === 1) r.requestReview();
+    if (count === 1) await r.requestReview();
     else await reply(r.x.f, r.x.a, r.x.source);
   };
 
@@ -181,7 +173,7 @@ test('a review request dropped before it runs settles the awaiting batch at once
   const release = Promise.withResolvers<void>();
 
   r.script.feedback = async () => {
-    r.requestReview();
+    await r.requestReview();
     void r.x.c.send('queued');
   };
 
@@ -226,7 +218,7 @@ test('escape during a continuation that requested another review waits for its r
   const r = await requesting(t);
 
   r.script.continuation = async () => {
-    r.requestReview();
+    await r.requestReview();
     void r.x.c.interrupt();
     // the receipt lands after the drop, as one still being written does
     await setImmediate();
@@ -261,7 +253,7 @@ test('losing the claim before the awaited review starts drops only that request'
   const release = Promise.withResolvers<void>();
 
   r.script.feedback = async () => {
-    r.requestReview();
+    await r.requestReview();
     void r.x.c.send('queued');
   };
 
@@ -288,7 +280,7 @@ test('revoking the feedback turn after its request drops the review', async (t) 
   const release = Promise.withResolvers<void>();
 
   r.script.feedback = async () => {
-    r.requestReview();
+    await r.requestReview();
     entered.resolve();
     await release.promise;
   };
@@ -309,7 +301,7 @@ test('a successor review drops when the pull request closes during its continuat
 
   r.script.continuation = async () => {
     await reply(r.x.f, r.x.a, r.x.source);
-    r.requestReview();
+    await r.requestReview();
     r.x.source.pullRequest.state = 'CLOSED';
     void r.x.c.feedback.observe(structuredClone(r.x.source));
     await when(r.x.c, () => r.noticed('its pull request is no longer open'));
@@ -367,7 +359,7 @@ test('a branch switched before the awaited review stops it and its continuation'
   r.x.a.a.refuseSteer = true;
 
   r.script.feedback = async () => {
-    r.requestReview();
+    await r.requestReview();
     void r.x.c.send('queued');
   };
 
@@ -399,7 +391,7 @@ function heldOwnership(r: Awaited<ReturnType<typeof requesting>>) {
   let requested = false;
 
   r.script.feedback = async () => {
-    r.requestReview();
+    await r.requestReview();
     requested = true;
   };
 
@@ -441,7 +433,7 @@ test('a request admitted again while a dropped one awaits its ownership check is
   await when(r.x.c, () => r.noticed('Witch did not run /review plan.md'));
   const enter = r.x.a.a.sessions.at(-1)!.options.onEvent;
   enter({ type: 'running', running: true });
-  r.requestReview();
+  await r.requestReview();
   enter({ type: 'running', running: false, run: 'completed' });
   held.answer(() => Promise.resolve(false));
   await until('replacement review', () => r.reviewed.length > 0);
@@ -975,7 +967,7 @@ test("a user's prompt while an escaped batch reconciles retries it once it settl
   let feedbackTurns = 0;
 
   r.script.feedback = async () => {
-    if (++feedbackTurns === 1) r.requestReview();
+    if (++feedbackTurns === 1) await r.requestReview();
     else await reply(r.x.f, r.x.a, r.x.source);
   };
 

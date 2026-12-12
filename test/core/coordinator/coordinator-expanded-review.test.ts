@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
+import { reviewCommitPushed } from '../../../src/core/review/github-reviews.js';
+import { parseExpansion } from '../../../src/core/review/review.js';
 import { quote } from '../../../src/shell.js';
 import { when } from '../../fixtures/coordinator.js';
 import { git } from '../../fixtures/coordination.js';
@@ -19,9 +21,11 @@ const fenced = (value: unknown) =>
 const correction = fenced({
   declined: [],
   expand: [{ blocker: 1, reason: 'test/check.ts also needs the new value' }],
-});
+}).replace('"expand"', '"\\u0065xpand"');
 
 type Fault =
+  | 'missing initial commit'
+  | 'working edit before discovery'
   | 'commit before discovery'
   | 'commit before verification'
   | 'working edit before verification'
@@ -54,6 +58,11 @@ async function expanding(
   const published = async () =>
     (await git('--git-dir', remote, 'rev-parse', ref)).stdout.trim();
 
+  vi.mocked(reviewCommitPushed).mockImplementation(
+    async (pr, commit) =>
+      pr.commit === commit && (await published()) === commit,
+  );
+
   const commit = async (message: string, ...paths: string[]) => {
     if (paths.length) await at('add', '--', ...paths);
 
@@ -72,7 +81,16 @@ async function expanding(
   await mkdir(join(root, 'test'));
   await write(behavior, 'export const limit = 1;\n');
   await write('test/check.ts', 'export const expected = 1;\n');
-  const initial = await commit('base', behavior, 'test/check.ts');
+
+  if (subdirectory) await write('upstream.ts', 'export const oldBase = 3;\n');
+
+  const initial = await commit(
+    'base',
+    behavior,
+    'test/check.ts',
+    ...(subdirectory ? ['upstream.ts'] : []),
+  );
+
   await at('push', remote, initial + ':' + ref);
 
   const publishFixtureHead = (head: string) => {
@@ -88,6 +106,20 @@ async function expanding(
   };
 
   publishFixtureHead(initial);
+
+  if (subdirectory) {
+    await at('switch', '-c', 'published-base');
+    await at('rm', 'upstream.ts');
+    await write('main-only.ts', 'export const fromBase = 4;\n');
+    x.source.baseCommit = await commit('published base change', 'main-only.ts');
+    await at('switch', 'feat/reviews');
+    await write('upstream.ts', 'export const oldBase = 30;\n');
+    await commit('edit inherited file', 'upstream.ts');
+    await write('upstream.ts', 'export const oldBase = 3;\n');
+    await commit('restore inherited file', 'upstream.ts');
+    await at('merge', '--no-ff', '--no-edit', 'published-base');
+  }
+
   let phase = 0;
   let prepared = '';
   let receipt = '';
@@ -139,7 +171,12 @@ async function expanding(
       ];
     }
 
-    assert.deepEqual(targets, [behavior, 'test/check.ts']);
+    assert.deepEqual(targets, [
+      behavior,
+      'test/check.ts',
+      ...(subdirectory ? ['upstream.ts'] : []),
+    ]);
+
     assert.equal(verificationBlockers, 1);
     assert.match(brief, /update the checker together with the behavior/);
 
@@ -162,7 +199,9 @@ async function expanding(
 
     if (deletions) {
       assert.match(brief, /deleted by the outgoing commits/);
-      assert.doesNotMatch(brief, /export const/);
+      assert.match(brief, /^-export const limit = 2;/m);
+      assert.match(brief, /^-export const expected = 1;/m);
+      assert.doesNotMatch(brief, /The targets are unchanged/);
       const binding = x.a.coordination.familiarBinding();
 
       const script = `
@@ -198,6 +237,8 @@ async function expanding(
 
     assert.match(brief, /export const limit = 2;/);
     assert.match(brief, /export const expected = 2;/);
+
+    if (subdirectory) assert.match(brief, /^-export const oldBase = 3;/m);
 
     return [
       {
@@ -246,13 +287,29 @@ async function expanding(
     ) {
       await write(behavior, 'export const limit = 2;\n');
       prepared = await commit('feedback fix', behavior);
+
+      if (fault === 'missing initial commit') {
+        await at('symbolic-ref', 'HEAD', 'refs/heads/unborn');
+        await request('behavior.ts');
+        await at('symbolic-ref', 'HEAD', ref);
+
+        return;
+      }
+
       await request('behavior.ts');
 
-      if (fault === 'commit before discovery') void x.c.send('queued edit');
+      if (
+        fault === 'commit before discovery' ||
+        fault === 'working edit before discovery'
+      )
+        void x.c.send('queued edit');
     } else if (prompt === 'queued edit') {
       await write(behavior, 'export const limit = 3;\n');
 
-      if (fault !== 'working edit before verification')
+      if (
+        fault !== 'working edit before discovery' &&
+        fault !== 'working edit before verification'
+      )
         await commit('unrelated queued work', behavior);
     } else if (
       prompt.includes('Witch requires expanded verification for this batch')
@@ -260,6 +317,20 @@ async function expanding(
       if (deletions) {
         await at('rm', behavior, 'test/check.ts');
         prepared = await commit('remove obsolete behavior');
+      } else if (subdirectory) {
+        await at('switch', '-c', 'side-fix');
+        await write('test/check.ts', 'export const expected = 2;\n');
+        await commit('expand feedback fix', 'test/check.ts');
+
+        await at(
+          'update-ref',
+          `refs/remotes/origin/${x.source.pullRequest.base}`,
+          'side-fix',
+        );
+
+        await at('switch', 'feat/reviews');
+        await at('merge', '--no-ff', '--no-edit', 'side-fix');
+        prepared = (await at('rev-parse', 'HEAD')).stdout.trim();
       } else {
         await write('test/check.ts', 'export const expected = 2;\n');
         prepared = await commit('expand feedback fix', 'test/check.ts');
@@ -291,7 +362,7 @@ async function expanding(
         prepared + ':' + ref,
       );
 
-      await reply(x.f, x.a, x.source);
+      await reply(x.f, x.a, x.source, prepared);
       receipt = prepared;
     } else if (prompt.startsWith(followUp)) {
       blocked = x.a.a.inputs.at(-1)?.familiarReports?.join('\n') ?? '';
@@ -320,7 +391,7 @@ async function expanding(
   return { initial, prepared, receipt, blocked, phase, published, remote };
 }
 
-test('an expanded review holds its feedback batch and pushes verified files across checkout directories', async (t) => {
+test('an expanded review holds its batch and verifies a merged fix outside the conversation directory', async (t) => {
   const run = await expanding(t, { earlyReceipt: true, subdirectory: 'src' });
   assert.equal(run.receipt, run.prepared);
   assert.equal(await run.published(), run.prepared);
@@ -349,6 +420,8 @@ test('deletion-only verification registers a reviewer without live review target
 });
 
 test.for([
+  ['missing initial commit', 0, /could not capture the prepared commit/],
+  ['working edit before discovery', 0, /reviewed bytes do not match/],
   ['commit before discovery', 0, /prepared review commit changed/],
   ['commit before verification', 1, /prepared review commit changed/],
   ['working edit before verification', 1, /reviewed bytes do not match/],
@@ -366,3 +439,13 @@ test.for([
     assert.equal(await run.published(), run.initial);
   },
 );
+
+test('expansion selection uses the final parsed object rather than a quotation', () => {
+  assert.deepEqual(
+    parseExpansion(
+      'The field `"expand": []` is empty.\n' + fenced({ declined: [] }),
+      [],
+    ),
+    [],
+  );
+});
