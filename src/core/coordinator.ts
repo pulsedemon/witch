@@ -47,7 +47,7 @@ import {
   startActivity,
   type Activity,
 } from './activity.js';
-import { FileReviews } from './review/review-run.js';
+import { FileReviews, type ReviewRequest } from './review/review-run.js';
 import { Reviewers } from './review/reviewers.js';
 import { FamiliarLaunches } from './familiar-launches.js';
 import { ModelCatalog, type ModelSelection } from './runtime/models.js';
@@ -406,7 +406,7 @@ export class Coordinator {
         operate: (operation) => this.operate('running', operation),
         notice: this.notice,
         reviews: this.fileReviews,
-        review: (argument, retain) => this.review(argument, retain),
+        review: (argument, request) => this.review(argument, request),
       },
       this.attachments,
       this.link,
@@ -1018,12 +1018,12 @@ export class Coordinator {
   }
 
   /** `/review`'s rounds as one operation; true once they settle or stop at a regression and the operation settles cleanly. */
-  async review(argument: string, retain?: (text: string) => void) {
-    const conversation = this.current();
+  async review(argument: string, request?: ReviewRequest) {
+    const record = this.current();
 
     return this.fileReviews.run(argument, {
-      conversation,
-      requested: retain !== undefined,
+      conversation: record,
+      requested: request !== undefined,
       coordination: this.coordination,
       reviewers: this.reviewers,
       staging: this.staging,
@@ -1032,8 +1032,10 @@ export class Coordinator {
       notice: this.notice,
       display: this.output.display,
       retainedReport: (...report) =>
-        this.delivery.familiarReport(conversation, ...report),
-      retain: retain ?? ((text) => this.turns.retain(conversation.id, [text])),
+        this.delivery.familiarReport(record, ...report),
+      retain:
+        request?.retain ?? ((text) => this.turns.retain(record.id, [text])),
+      finalCorrection: request?.finalCorrection,
       turn: (correction, delivered) =>
         this.turns.reviewCorrection(correction, () => this.halted(), delivered),
       operate: (rounds) => this.operate('running', rounds),

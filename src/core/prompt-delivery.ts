@@ -6,7 +6,12 @@ import type { Compaction } from './compaction.js';
 import type { SessionCoordination } from './coordination/coordination.js';
 import type { ConversationPauses } from './coordination/conversation-pauses.js';
 import type { FeedbackController } from './review/feedback-controller.js';
-import type { FileReviews, RetainedReview } from './review/review-run.js';
+import type {
+  FileReviews,
+  RetainedReview,
+  ReviewCorrectionDigests,
+  ReviewRequest,
+} from './review/review-run.js';
 import type { MergeContinuation } from './repository/merge-continuation.js';
 import type { PullRequestRepair } from './repository/pr-repair.js';
 import { shellCommand, skillCall, ranCommand } from './prompts.js';
@@ -62,14 +67,15 @@ interface DeliveryHost {
 
   reviews: Pick<FileReviews, 'request' | 'requested' | 'takeRequest'>;
 
-  /** `/review` for the agent's request, whose outcome, given to `retain`, the agent hears even when it never ran. */
-  review(argument: string, retain: (text: string) => void): Promise<boolean>;
+  /** the requested review reports its outcome even when it never ran. */
+  review(argument: string, request: ReviewRequest): Promise<boolean>;
 }
 
 /** a finished review whose continuation waits for delivery to reopen. it holds the outcome, which goes with that turn. */
 interface Continuation {
   argument: string;
   outcome: string[];
+  correctionDigests?: ReviewCorrectionDigests;
 }
 
 const unbound =
@@ -358,6 +364,7 @@ export class PromptDelivery {
     this.feedback.reviewTaken();
     this.repair.reviewTaken();
     const outcome: string[] = [];
+    let correctionDigests: ReviewCorrectionDigests | undefined;
 
     // a review that ends without its continuation leaves its outcome for a later turn, still as a report
     const keep = () => {
@@ -366,7 +373,10 @@ export class PromptDelivery {
     };
 
     try {
-      await this.host.review(argument, (text) => outcome.push(text));
+      await this.host.review(argument, {
+        retain: (text) => outcome.push(text),
+        finalCorrection: (digests) => (correctionDigests = digests),
+      });
     } catch (error) {
       keep();
       await this.endReview(undefined);
@@ -387,7 +397,12 @@ export class PromptDelivery {
 
     this.feedback.reviewParked();
     this.repair.reviewParked();
-    this.continuing = { argument, outcome };
+
+    this.continuing = {
+      argument,
+      outcome,
+      ...(correctionDigests && { correctionDigests }),
+    };
 
     return this.continueReview(this.continuing);
   }
@@ -421,12 +436,19 @@ export class PromptDelivery {
     this.feedback.reviewResumed();
     this.repair.reviewResumed();
     const review = this.feedback.reviewBinding();
+    const { correctionDigests } = continuation;
+
+    const instruction =
+      'Continue the task that requested /review, using its outcome in the attached report.';
+
     let result: TurnResult | undefined;
 
     try {
       // the outcome quotes reviewer output, so it goes as an untrusted report beside Witch's own instruction
       result = await this.turns.continueReview(
-        'Continue the task that requested /review, using its outcome in the attached report.',
+        correctionDigests
+          ? `${instruction}\n\nWitch verified the final non-blocking correction. Checked target SHA-256 digests by checkout-relative path: ${JSON.stringify(correctionDigests)}`
+          : instruction,
         {
           report: reviewReport(continuation),
           review,

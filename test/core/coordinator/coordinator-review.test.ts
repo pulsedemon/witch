@@ -67,7 +67,6 @@ test('a single-harness change brings the quiet harness back', async (t) => {
     ['claude', 'codex'],
     ['claude'],
     ['claude', 'codex'],
-    ['claude', 'codex'],
   ]);
 
   for (const round of h.rounds) assert.deepEqual(round.targets, ['plan.md']);
@@ -99,7 +98,6 @@ test('a single-harness change brings the quiet harness back', async (t) => {
   assert.match(h.rounds[1]!.brief, /^\+fixed five$/m);
   assert.match(h.rounds[2]!.brief, /^\+fixed fifteen$/m);
   assert.doesNotMatch(h.rounds[2]!.brief, /^\+fixed five$/m);
-  assert.match(h.rounds[3]!.brief, /full text of every file/);
 
   assert.match(
     h
@@ -112,7 +110,7 @@ test('a single-harness change brings the quiet harness back', async (t) => {
 
   assert.match(
     h.notice('Review finished')!,
-    /^Review finished: settled: round 4 found no blockers in a full pass · 1 non-blocking findings sent · 0 mechanical failures remain/,
+    /^Review finished: settled: round 3 found no blockers in a diff pass · 1 non-blocking findings sent · 0 mechanical failures remain/,
   );
 });
 
@@ -188,7 +186,7 @@ test("each round's reviewers use the familiar prefix current when it starts", as
     h.rounds.map(({ reviewers }) =>
       reviewers.map(({ command }) => command.split(' ')[0]),
     ),
-    [['/before', '/before'], ['/after'], ['/after', '/after']],
+    [['/before', '/before'], ['/after']],
   );
 });
 
@@ -352,18 +350,12 @@ test('sitting out never empties a round', async (t) => {
 
   h.corrections.push(() => h.setLines({ 5: 'fixed five' }));
   assert.equal(await h.coordinator.review('plan.md'), true);
-
-  assert.deepEqual(h.rounds.map(names), [
-    ['claude', 'codex'],
-    ['codex'],
-    ['codex'],
-  ]);
-
+  assert.deepEqual(h.rounds.map(names), [['claude', 'codex'], ['codex']]);
   assert.doesNotMatch(h.notice('Review round 2')!, /sits out/);
 
   assert.match(
     h.notice('Review finished')!,
-    /settled: round 3 found no blockers in a full pass/,
+    /settled: round 2 found no blockers in a diff pass/,
   );
 });
 

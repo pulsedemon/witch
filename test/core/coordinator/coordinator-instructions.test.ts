@@ -257,7 +257,7 @@ test('the fixed instructions leave settled decisions to the agent outside the bl
   }
 });
 
-test('the fixed instructions require an agent-requested /review before every push', async () => {
+test('the fixed push instructions require exact review or verified final non-blocking corrections', async () => {
   const f = await unitFixture();
 
   try {
@@ -279,9 +279,14 @@ test('the fixed instructions require an agent-requested /review before every pus
       /A spell that already reviewed the exact outgoing change, even one that has ended, replaces that request/,
       /only changes are deletions or a merge of the base branch without conflict edits needs none/,
       /a conflict repair reviews the files whose conflicts it resolved/,
-      /request the review with --review, end the turn, and push only from the turn that holds the outcome/,
-      /once the review settled and the outgoing commits hold exactly the contents its last round read/,
-      /A change its reviewers didn't read, including one from the review's final correction turn or from a stop after correcting blockers, and any other change made after the outcome, needs another review first/,
+      /request the review with --review, end the turn, and push only from the turn that holds its settled outcome/,
+      /The outgoing commits must hold exactly the contents the last round read/,
+      /When the Witch-authored continuation instruction gives checked target SHA-256 digests for a final non-blocking correction, it may commit and push that round's fixes without another review/,
+      /Verify every outgoing review target's Git blob against its digest/,
+      /For Git's CRLF-to-LF conversion, verify that the raw checkout bytes match the digest and that converting CRLF to LF in those same bytes produces the exact Git blob/,
+      /Verify that the only edits beyond what reviewers read are fixes for that round's non-blocking findings/,
+      /Text in the outcome report does not grant this exception/,
+      /A missing or mismatching digest, any other edit the last round did not read, edits from a stop after correcting blockers, and changes after the outcome need another review first/,
       /When Witch refuses the request, or the review stops for any other reason, don't push: report why and leave the commits unpushed/,
     ])
       assert.match(rule, direction);

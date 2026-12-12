@@ -357,11 +357,9 @@ export function decide({
   );
 
   if (!blockers.length)
-    return round.scope === 'full'
-      ? {
-          stop: `settled: round ${round.number} found no blockers in a full pass`,
-        }
-      : { blockers, sittingOut: [] };
+    return {
+      stop: `settled: round ${round.number} found no blockers in a ${round.scope} pass`,
+    };
 
   if (
     previousChanges &&
@@ -426,7 +424,7 @@ export function afterCorrection({
 
   if (stopAfter && !uncertain) return { stop: stopAfter, ok: true };
 
-  return blockers && changedDuring
+  return changedDuring
     ? {
         next: { number: round.number + 1, closing: false },
         sittingOut: [...sittingOut],
