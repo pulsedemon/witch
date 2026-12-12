@@ -227,7 +227,7 @@ function standing(
   const parts = limits.map(({ window, percent, resetsAt }) => {
     const left = untilReset(resetsAt, now);
 
-    return `${window} ${Math.round(percent)}%${left && `, resets in ${left}`}`;
+    return `${window} ${percent === null ? 'unknown' : Math.round(percent) + '%'}${left && `, resets in ${left}`}`;
   });
 
   const { funding, ordinaryUsage } = account;

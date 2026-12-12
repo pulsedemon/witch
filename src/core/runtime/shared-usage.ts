@@ -107,6 +107,10 @@ export function mergeModelLimits(
       ({ model, window }) => model === limit.model && window === limit.window,
     );
 
+    if (!match || match.percent === null) return limit;
+
+    if (limit.percent === null) return match;
+
     return later(limit, match)!;
   });
 

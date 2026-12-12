@@ -61,8 +61,14 @@ export function untilReset(resetsAt: number | undefined, now: number): string {
 }
 
 /** whether there are limits and every window is current. */
-export function currentLimits(limits: readonly Limit[], now: number): boolean {
-  return limits.length > 0 && limits.every((limit) => current(limit, now));
+export function currentLimits(
+  limits: readonly Limit[],
+  now: number,
+): limits is readonly (Limit & { percent: number })[] {
+  return (
+    limits.length > 0 &&
+    limits.every((limit) => limit.percent !== null && current(limit, now))
+  );
 }
 
 /** a missing, empty, stale or reset window never counts as room to work. */
@@ -83,7 +89,8 @@ export function over(
   now: number,
 ): boolean {
   return limits.some(
-    (limit) => current(limit, now) && limit.percent >= shiftAt,
+    (limit) =>
+      current(limit, now) && limit.percent !== null && limit.percent >= shiftAt,
   );
 }
 
@@ -95,7 +102,10 @@ export function overUntilReset(
 ): Limit | undefined {
   return limits.find(
     ({ percent, resetsAt }) =>
-      percent >= level && resetsAt !== undefined && resetsAt * 1000 > now,
+      percent !== null &&
+      percent >= level &&
+      resetsAt !== undefined &&
+      resetsAt * 1000 > now,
   );
 }
 
@@ -139,7 +149,9 @@ export function due(
   return (
     !account ||
     !currentLimits(account.limits, now) ||
-    !!account.modelLimits?.some((limit) => !current(limit, now)) ||
+    !!account.modelLimits?.some(
+      (limit) => limit.percent === null || !current(limit, now),
+    ) ||
     !account.funding ||
     !current(account.funding, now) ||
     (account.funding.kind === 'credits' && !account.creditAccess) ||
@@ -320,7 +332,10 @@ export function describeReading(
     return;
 
   const windows = reading
-    .map(({ window, percent }) => `${window} ${Math.round(percent)}%`)
+    .map(
+      ({ window, percent }) =>
+        `${window} ${percent === null ? 'unknown' : Math.round(percent) + '%'}`,
+    )
     .join(', ');
 
   const parts: string[] = [];

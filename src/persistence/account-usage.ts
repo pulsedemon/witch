@@ -16,7 +16,7 @@ const observation = { observedAt, requestStartedAt: z.number().optional() };
 const limit = z.object({
   slot: z.enum(['primary', 'secondary']).optional(),
   window: z.string(),
-  percent: z.number(),
+  percent: z.number().nullable(),
   resetsAt: z.number().optional(),
   ...observation,
 });

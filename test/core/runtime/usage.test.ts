@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
+import { accountRows } from '../../../src/ui/status/status-rows.js';
+import { accountReading } from '../../../src/agents/claude/usage.js';
+import { mergeShared } from '../../../src/core/runtime/shared-usage.js';
 import { NativeStop } from '../../../src/agents/shutdown.js';
 import type { JsonRpc } from '../../../src/agents/codex/json-rpc.js';
 import {
@@ -1334,5 +1337,93 @@ test('Codex window headroom cannot clear a refusal without positive included per
   } finally {
     await usage.close({});
     vi.restoreAllMocks();
+  }
+});
+
+test('a recovered Claude report restores quota and preserves sparse weekly model windows', ({
+  onTestFinished,
+}) => {
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+  onTestFinished(() => clock.mockRestore());
+
+  const clear = accountReading(
+    { rate_limits_available: false, rate_limits: null },
+    { limits: [] },
+  )!;
+
+  clock.mockReturnValue(now + 50);
+  const meter = (utilization: number) => ({ utilization, resets_at: null });
+
+  const report = (fields: object) => ({
+    rate_limits_available: true,
+    rate_limits: { limits: [], ...fields },
+  });
+
+  const restored = accountReading(
+    report({
+      seven_day: meter(35),
+      seven_day_sonnet: meter(100),
+      seven_day_opus: meter(22),
+      model_scoped: [{ ...meter(100), display_name: 'Sonnet' }],
+    }),
+    clear,
+  )!;
+
+  const reading = mergeShared(clear, restored);
+
+  assert.deepEqual(
+    reading.limits.map(({ percent, observedAt }) => [percent, observedAt]),
+    [[35, now + 50 - 60_000]],
+  );
+
+  assert.deepEqual(
+    reading.modelLimits?.map(({ model, percent }) => [model, percent]),
+    [
+      ['Sonnet', 100],
+      ['Opus', 22],
+    ],
+  );
+
+  assert.equal(
+    headroom(limitsFor(restored, 'claude-sonnet-5'), 100, Date.now()),
+    false,
+  );
+
+  clock.mockReturnValue(now + 100);
+
+  const sparse = accountReading(
+    report({ seven_day_opus: meter(41), model_scoped: [] }),
+    restored,
+  )!;
+
+  assert.equal(
+    sparse.modelLimits?.find((row) => row.model === 'Sonnet'),
+    restored.modelLimits?.[0],
+  );
+
+  assert.equal(
+    sparse.modelLimits?.find((row) => row.model === 'Opus')?.percent,
+    41,
+  );
+});
+
+test('the account rows show current included permission with or without a meter', () => {
+  for (const reset of [false, true]) {
+    const account: AccountReading = {
+      limits: [],
+      ordinaryUsage: { allowed: true, observedAt: now },
+    };
+
+    assert.deepEqual(accountRows(account, now, reset), [
+      'included usage allowed',
+    ]);
+
+    const full = {
+      limits: [window('7D', 100)],
+      ordinaryUsage: { allowed: false, observedAt: now },
+    };
+
+    assert.ok(accountRows(full, now, reset).includes('included usage denied'));
+    assert.deepEqual(accountRows(account, now - 1, reset), ['?']);
   }
 });

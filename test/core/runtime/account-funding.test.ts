@@ -11,11 +11,15 @@ import {
   creditCapacity,
   fundingText,
   headroom,
+  limitsFor,
   usageContext,
   USAGE_CURRENT_MS,
 } from '../../../src/core/runtime/usage.js';
 import { App } from '../../../src/ui/App.js';
-import { accountRows } from '../../../src/ui/status/status-rows.js';
+import {
+  accountRows,
+  statusFooter,
+} from '../../../src/ui/status/status-rows.js';
 import { close, controlledFixture } from '../../fixtures/codex-adapter.js';
 import { ENTER, fake, show, sidebarTerminal } from '../../fixtures/ui.js';
 import { appears, until } from '../../fixtures/within.js';
@@ -27,6 +31,39 @@ const sidebarText = (text: string) =>
     .map((line) => line.slice(line.lastIndexOf('┃') + 1))
     .join(' ')
     .replace(/\s+/g, ' ');
+
+test('a single footer row shows the complete live credit balance', () => {
+  const now = Date.now();
+  const balance = '42886.6046410000';
+
+  const account: AccountReading = {
+    limits: [],
+    funding: {
+      kind: 'credits',
+      balance,
+      unlimited: false,
+      available: true,
+      observedAt: now,
+    },
+  };
+
+  const layout = { width: 28, height: 10, bodyRows: 8 };
+  const status = { cwd: '/work', usage: {}, account };
+
+  assert.deepEqual(statusFooter(status, now, layout).lines, [
+    balance + ' credits',
+  ]);
+
+  account.creditAccess = { state: 'unavailable', observedAt: now };
+
+  assert.deepEqual(statusFooter(status, now, layout).lines, [
+    balance + ' credits',
+  ]);
+
+  assert.deepEqual(statusFooter(status, now, { ...layout, width: 34 }).lines, [
+    balance + ' credits BLOCKED',
+  ]);
+});
 
 test('native Codex credit states reach both rendered layouts beside a full weekly window', async () => {
   const f = await controlledFixture();
@@ -1069,6 +1106,45 @@ const weekly = (
   },
 });
 
+test('an unmeasured model window requires a sample before routing to that model', ({
+  onTestFinished,
+}) => {
+  const clock = vi
+    .spyOn(Date, 'now')
+    .mockReturnValue(Date.parse('2026-11-10T00:00:00Z'));
+
+  onTestFinished(() => clock.mockRestore());
+  const missing = accountReading(weekly(40, [fable(null)]), { limits: [] })!;
+  assert.equal(missing.modelLimits?.[0]?.percent, null);
+
+  assert.equal(
+    headroom(limitsFor(missing, 'claude-fable-5'), 100, Date.now()),
+    false,
+  );
+
+  assert.equal(
+    headroom(limitsFor(missing, 'claude-sonnet-5'), 100, Date.now()),
+    true,
+  );
+
+  const measured = accountReading(weekly(40, [fable(50)]), missing)!;
+
+  assert.equal(
+    headroom(limitsFor(measured, 'claude-fable-5'), 100, Date.now()),
+    true,
+  );
+});
+
+test('malformed Claude reset dates leave both window percentages usable', () => {
+  const report = weekly(42, [fable(87, 'bad reset')]);
+  report.rate_limits.seven_day.resets_at = 'bad date';
+  const reading = accountReading(report, { limits: [] })!;
+  assert.equal(reading.limits[0]?.percent, 42);
+  assert.equal(reading.modelLimits?.[0]?.percent, 87);
+  assert.equal(reading.limits[0]?.resetsAt, undefined);
+  assert.equal(reading.modelLimits?.[0]?.resetsAt, undefined);
+});
+
 test('a per-model weekly window is read apart from the windows that block every model', () => {
   const now = Date.parse('2026-11-10T00:00:00Z');
   vi.spyOn(Date, 'now').mockReturnValue(now);
@@ -1098,13 +1174,24 @@ test('a per-model weekly window is read apart from the windows that block every 
 });
 
 test('a report that omits per-model windows keeps the earlier ones', () => {
-  const first = accountReading(weekly(47, [fable(100)]), { limits: [] })!;
-  const omitted = accountReading(weekly(50), first)!;
-  assert.equal(omitted.limits[0]!.percent, 50);
-  assert.equal(omitted.modelLimits, first.modelLimits);
-  const unknown = accountReading(weekly(51, [fable(null)]), omitted)!;
-  assert.deepEqual(unknown.modelLimits, first.modelLimits);
-  assert.deepEqual(accountReading(weekly(52, []), unknown)!.modelLimits, []);
+  const now = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+
+  try {
+    const first = accountReading(weekly(47, [fable(100)]), { limits: [] })!;
+    clock.mockReturnValue(now + 1000);
+    const omitted = accountReading(weekly(50), first)!;
+    assert.equal(omitted.limits[0]!.percent, 50);
+    assert.equal(omitted.modelLimits, first.modelLimits);
+    assert.equal(omitted.modelLimitsObservedAt, now);
+    const unknown = accountReading(weekly(51, [fable(null)]), omitted)!;
+    assert.deepEqual(unknown.modelLimits, first.modelLimits);
+    const cleared = accountReading(weekly(52, []), unknown)!;
+    assert.deepEqual(cleared.modelLimits, []);
+    assert.equal(cleared.modelLimitsObservedAt, now + 1000);
+  } finally {
+    clock.mockRestore();
+  }
 });
 
 test('a report without plan limits clears the per-model windows too', () => {
