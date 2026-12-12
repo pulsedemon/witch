@@ -738,15 +738,11 @@ const linkSuffix = String.raw`\]\(\s*${destination}${linkTitle}\s*\)`;
 const labelText = String.raw`(?:\\[^]|[^[\]\\]|\[(?:\\[^]|[^[\]\\])*\])*`;
 const inlineLink = String.raw`\[(${labelText})${linkSuffix}`;
 const linkMatch = new RegExp(inlineLink, 'dg');
-const nestedLink = new RegExp(inlineLink);
 
 const referenceLink = new RegExp(
   String.raw`\[(${labelText})\](?:\[(${labelText})\])?`,
   'g',
 );
-
-// matchAll starts a copy at its regex's lastIndex, so a label scanned inside the reference loop needs its own
-const labelReference = new RegExp(referenceLink);
 
 const linkDefinition = new RegExp(
   String.raw`^ {0,3}\[(${labelText})\]:\s*(?=\S)${destination}${linkTitle}[ \t]*(?=\r?(?:\n|$))`,
@@ -794,18 +790,39 @@ function links(
   const reference = (match: RegExpMatchArray) =>
     definitions.get(normalizeLabel(match[2] || match[1]!));
 
-  // a link's text holds no link, so an inner one is the link and the outer brackets are text
-  const holdsLink = (label: string) =>
-    nestedLink.test(label) ||
-    [...label.matchAll(labelReference)].some((match) => reference(match));
+  // an image may sit inside a link, but an inner hyperlink takes precedence over its enclosing brackets
+  const acceptsLabel = (match: RegExpExecArray) => {
+    if (!match[1]!.includes('[')) return true;
 
-  linkMatch.lastIndex = 0;
+    const start = match.index + 1;
+    const label = raw.slice(start, start + match[1]!.length);
+    const inner = links(segments(label), definitions);
 
-  for (let match; (match = linkMatch.exec(masked));) {
+    if (
+      inner.some(
+        ({ offset }) => label[offset - 1] !== '!' || escaped(label, offset - 1),
+      )
+    )
+      return false;
+
+    for (const link of inner)
+      found.push({
+        ...link,
+        offset: start + link.offset,
+        end: start + link.end,
+      });
+
+    return true;
+  };
+
+  const inline = new RegExp(linkMatch);
+  const references = new RegExp(referenceLink);
+
+  for (let match; (match = inline.exec(masked));) {
     if (escaped(masked, match.index)) continue;
 
-    if (holdsLink(match[1]!)) {
-      linkMatch.lastIndex = match.index + 1;
+    if (!acceptsLabel(match)) {
+      inline.lastIndex = match.index + 1;
 
       continue;
     }
@@ -821,18 +838,16 @@ function links(
       masked.slice(match.index + match[0].length);
   }
 
-  referenceLink.lastIndex = 0;
-
-  for (let match; (match = referenceLink.exec(masked));) {
+  for (let match; (match = references.exec(masked));) {
     const written = reference(match);
 
     // brackets that make no link may hold one
     if (
       written === undefined ||
       escaped(masked, match.index) ||
-      holdsLink(match[1]!)
+      !acceptsLabel(match)
     ) {
-      referenceLink.lastIndex = match.index + 1;
+      references.lastIndex = match.index + 1;
 
       continue;
     }
@@ -1340,10 +1355,14 @@ function slug(
 ): string {
   const code: string[] = [];
   const resolved = links(segments(heading), definitions);
-  resolved.sort((left, right) => right.offset - left.offset);
 
-  for (const { offset, end, text } of resolved)
-    heading = heading.slice(0, offset) + text + heading.slice(end);
+  const markup = resolved.flatMap(({ offset, end, text }) => [
+    [offset, offset + 1] as const,
+    [offset + 1 + text.length, end] as const,
+  ]);
+
+  for (const [start, end] of markup.sort(([left], [right]) => right - left))
+    heading = heading.slice(0, start) + heading.slice(end);
 
   return segments(heading)
     .map((part) =>

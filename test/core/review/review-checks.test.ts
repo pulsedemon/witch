@@ -980,9 +980,11 @@ test('a heading slug omits link titles and nested destinations', async () => {
   assert.deepEqual(
     await check({
       'plan.md':
-        '# Read [this](docs/(one(two(three)))/CI.md "draft) CI notes")\n\n[heading](#read-this)\n',
+        '# Read [this](docs/(one(two(three)))/CI.md "draft) CI notes") [![alt](x.png)](y.md)\n\n[heading](#read-this-alt)\n',
     }),
-    ['1: link target docs/(one(two(three)))/CI.md does not exist'],
+    ['docs/(one(two(three)))/CI.md', 'x.png', 'y.md'].map(
+      (path) => `1: link target ${path} does not exist`,
+    ),
   );
 });
 
