@@ -1073,135 +1073,98 @@ test("a native session closing leaves Witch's reviewers running", async (t) => {
   assert.equal(end?.text, 'Full review.\n'.repeat(7000));
 });
 
-/** a writer that leaves the reviewer's group, so the kill after the exit can't reach it, and runs `after` once its shell is gone. */
-const detached = (ready: string, after: string) =>
-  `perl -MPOSIX -e 'setsid; open my $f, ">", $ARGV[0]; print $f $$; close $f; select undef, undef, undef, 0.05 while kill 0, $ARGV[1]; ${after}' ${quote(ready)} $$ & until [ -s ${quote(ready)} ]; do sleep 0.05; done; exit 3`;
+test.for(['drain', 'abort', 'deadline'] as const)(
+  'stderr held by a detached writer handles %s after the wrapper exits',
+  async (mode) => {
+    const root = await scratch('witch-reviewers-');
+    const release = join(root, 'release');
+    const ready = join(root, 'writer-pid');
+    execFileSync('mkfifo', [release]);
 
-/** tells when a signal to the run's reviewer group first answers ESRCH, which is right before the run waits on stderr. */
-function watchCleanup() {
-  const kill = process.kill.bind(process);
-  let done = false;
+    const writer =
+      "process.stderr.write(require('node:fs').readFileSync(process.argv[1]))";
 
-  const spy = vi
-    .spyOn(process, 'kill')
-    .mockImplementation((pid: number, signal?: string | number) => {
-      try {
-        return kill(pid, signal);
-      } catch (error) {
-        if (pid < 0 && (error as NodeJS.ErrnoException).code === 'ESRCH')
-          done = true;
+    const wrapper = `
+      const child = require('node:child_process').spawn(
+        process.execPath,
+        ['-e', ${JSON.stringify(writer)}, ${JSON.stringify(release)}],
+        { detached: true, stdio: ['ignore', 'ignore', 2] },
+      );
+      require('node:fs').writeFileSync(${JSON.stringify(ready)}, String(child.pid));
+      child.unref();
+      process.exitCode = 3;
+    `;
 
-        throw error;
-      }
-    });
+    const controller = new AbortController();
+    const cleaned = Promise.withResolvers<void>();
+    const kill = process.kill.bind(process);
 
-  return { done: () => done, restore: () => spy.mockRestore() };
-}
+    const signals = vi
+      .spyOn(process, 'kill')
+      .mockImplementation((pid, signal) => {
+        try {
+          return kill(pid, signal);
+        } catch (error) {
+          if (pid < 0 && (error as NodeJS.ErrnoException).code === 'ESRCH')
+            cleaned.resolve();
 
-test('stderr written after a command exits still reaches its diagnostics', async () => {
-  const root = await scratch('witch-reviewers-');
+          throw error;
+        }
+      });
 
-  const [result] = await new Reviewers(() => {}).run({
-    cwd: root,
-    reviewers: [
-      {
-        name: 'r',
-        command: detached(
-          join(root, 'ready'),
-          'select undef, undef, undef, 0.3; print STDERR "late\\n"',
-        ),
-        reportFile: join(root, 'report.md'),
-      },
-    ],
-    signal: new AbortController().signal,
-  });
+    if (mode === 'deadline')
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      });
 
-  assert.deepEqual(result, {
-    code: 3,
-    diagnostics: `late\nENOENT: no such file or directory, open '${join(root, 'report.md')}'`,
-    report: '',
-  });
-});
+    const reportFile = join(root, 'report.md');
 
-test('a stop ends the wait for stderr a descendant holds open', async () => {
-  const root = await scratch('witch-reviewers-');
-  const ready = join(root, 'ready');
-  const controller = new AbortController();
-  const cleanup = watchCleanup();
-
-  try {
     const running = new Reviewers(() => {}).run({
       cwd: root,
       reviewers: [
         {
           name: 'r',
-          command: detached(ready, 'select undef, undef, undef, 6'),
-          reportFile: join(root, 'report.md'),
+          command: `exec ${quote(process.execPath)} -e ${quote(wrapper)}`,
+          reportFile,
         },
       ],
       signal: controller.signal,
     });
 
-    let ended = false;
+    let released = false;
 
-    void running.then(
-      () => (ended = true),
-      () => {},
-    );
+    try {
+      await cleaned.promise;
 
-    await until("the group's cleanup", cleanup.done);
-    assert.equal(ended, false);
-    controller.abort(new NativeStop({ deadline: performance.now() + 500 }));
-    await within(running, 2000, 'the stopped run');
-  } finally {
-    cleanup.restore();
-    const writer = Number(await readFile(ready, 'utf8').catch(() => ''));
+      if (mode === 'drain') {
+        await writeFile(release, 'late\n');
+        released = true;
+      } else if (mode === 'abort') {
+        controller.abort();
+      } else {
+        await vi.advanceTimersByTimeAsync(stopDeadline() - performance.now());
+      }
 
-    if (writer) process.kill(writer, 'SIGKILL');
-  }
-});
+      const [result] = await running;
+      const missing = `ENOENT: no such file or directory, open '${reportFile}'`;
 
-test('the wait for stderr a descendant holds open ends at its deadline', async () => {
-  const root = await scratch('witch-reviewers-');
-  const ready = join(root, 'ready');
-  const cleanup = watchCleanup();
-  // only the deadline's timer, so the reviewer and this test's waits run in real time
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      assert.deepEqual(result, {
+        code: 3,
+        ...(mode === 'drain' && { diagnostics: `late\n${missing}` }),
+        ...(mode === 'deadline' && { diagnostics: missing }),
+        report: '',
+      });
 
-  try {
-    const running = new Reviewers(() => {}).run({
-      cwd: root,
-      reviewers: [
-        {
-          name: 'r',
-          command: detached(ready, 'select undef, undef, undef, 6'),
-          reportFile: join(root, 'report.md'),
-        },
-      ],
-      signal: new AbortController().signal,
-    });
+      if (!released) assert.ok(kill(Number(await readFile(ready, 'utf8')), 0));
+    } finally {
+      vi.useRealTimers();
+      signals.mockRestore();
+      const pid = Number(await readFile(ready, 'utf8').catch(() => ''));
 
-    await until("the group's cleanup", cleanup.done);
-    vi.advanceTimersByTime(8000);
-    vi.useRealTimers();
-    const [result] = await within(running, 2000, 'the run past its deadline');
-
-    assert.deepEqual(result, {
-      code: 3,
-      diagnostics: `ENOENT: no such file or directory, open '${join(root, 'report.md')}'`,
-      report: '',
-    });
-
-    // the writer still holds stderr open
-    assert.ok(process.kill(Number(await readFile(ready, 'utf8')), 0));
-  } finally {
-    vi.useRealTimers();
-    cleanup.restore();
-    const writer = Number(await readFile(ready, 'utf8').catch(() => ''));
-
-    if (writer) process.kill(writer, 'SIGKILL');
-  }
-});
+      if (!released && pid) kill(pid, 'SIGKILL');
+    }
+  },
+);
 
 /**
  * a reviewer that exits at once beside one that waits on a fifo, with every group signal recorded. while `held`, the

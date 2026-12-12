@@ -74,7 +74,7 @@ export const familiarActionSchema = z.discriminatedUnion('kind', [
     run: z.string().uuid(),
     request: userRequestSchema,
   }),
-  /** a Claude wrapper's own pid and its native child's, sent before the prompt when registration offered `processReport`. */
+  /** the wrapper's own pid and its native child's, sent before the prompt when registration offered `processReport`. */
   z.object({
     kind: z.literal('familiar-process'),
     run: z.string().uuid(),

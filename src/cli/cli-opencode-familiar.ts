@@ -338,14 +338,18 @@ export async function runOpencodeFamiliar(
     });
 
     void listening.catch(() => {});
+
+    const duringRun = <T>(work: Promise<T>) =>
+      Promise.race([work, listening, closed, aborted]);
+
     // events from the prompt on arrive only on a stream connected before it; the server runs only this session
-    await Promise.race([connected.promise, listening, closed, aborted]);
-    const session = await client.createSession(abort.signal);
-    await client.setModel(session, model, effort, abort.signal);
-    await client.prompt(session, prompt, abort.signal);
+    await duringRun(connected.promise);
+    const session = await duringRun(client.createSession(abort.signal));
+    await duringRun(client.setModel(session, model, effort, abort.signal));
+    await duringRun(client.prompt(session, prompt, abort.signal));
     clearTimeout(startup);
     reports.push(progress);
-    await Promise.race([ended.promise, listening, closed, aborted]);
+    await duringRun(ended.promise);
     const text = answer.texts.join('\n\n');
 
     const resend =
@@ -358,8 +362,8 @@ export async function runOpencodeFamiliar(
       status = 'failed';
       answer = { texts: [] };
       ended = Promise.withResolvers<void>();
-      await client.prompt(session, resend, abort.signal);
-      await Promise.race([ended.promise, listening, closed, aborted]);
+      await duringRun(client.prompt(session, resend, abort.signal));
+      await duringRun(ended.promise);
     }
   } catch (error) {
     if (!stopped) failure ??= errorMessage(error);

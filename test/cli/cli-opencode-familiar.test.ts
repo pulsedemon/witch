@@ -2,10 +2,9 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import type { ChildProcessByStdio } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmod, copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
-import { fileURLToPath } from 'node:url';
 import { test } from 'vitest';
 import type { FamiliarAction } from '../../src/agents/familiar-report.js';
 import { parseCommand } from '../../src/cli/cli-control.js';
@@ -15,9 +14,16 @@ import type { ControlRequest } from '../../src/persistence/control.js';
 import { quote } from '../../src/shell.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
-import { eventually, exists } from '../fixtures/within.js';
+import { eventually, exists, within } from '../fixtures/within.js';
 
 const model = 'z-ai/glm-5.3-flash';
+
+const pendingResponse = {
+  session: "request.url === '/api/session'",
+  model: "request.url.endsWith('/model')",
+  prompt: "request.url.endsWith('/prompt') && prompts === 0",
+  resend: "request.url.endsWith('/prompt') && prompts === 1",
+};
 
 /** a wrapper launched beside a host that registers it, with the stand-in server and a working directory apart from Witch's control directory. */
 async function fixture(
@@ -25,6 +31,7 @@ async function fixture(
     mode?: string;
     processReport?: boolean;
     startupDeadline?: boolean;
+    stallResponse?: keyof typeof pendingResponse;
     /** runs the familiar from the directory holding Witch's control directory. */
     inControl?: boolean;
     /** registers it as a Witch-launched file reviewer of these targets. */
@@ -42,11 +49,26 @@ async function fixture(
   for (const [name, text] of Object.entries(options.files ?? {}))
     await writeFile(join(work, name), text);
 
-  await copyFile(
-    fileURLToPath(new URL('../fixtures/opencode.mjs', import.meta.url)),
-    join(root, 'opencode.mjs'),
+  const script = await readFile(
+    new URL('../fixtures/opencode.mjs', import.meta.url),
+    'utf8',
   );
 
+  const server = options.stallResponse
+    ? script.replace(
+        "    if (request.url === '/api/session') {",
+        `    if (${pendingResponse[options.stallResponse]}) {
+      for (const stream of streams) stream.end();
+      return;
+    }
+
+    if (request.url === '/api/session') {`,
+      )
+    : script;
+
+  if (options.stallResponse) assert.notEqual(server, script);
+
+  await writeFile(join(root, 'opencode.mjs'), server);
   const executable = join(root, 'opencode');
 
   await writeFile(
@@ -339,6 +361,46 @@ test("a failed opencode run fails the familiar with opencode's error", async () 
   assert.equal(progress.status, 'failed');
   assert.equal(progress.exhausted, undefined);
 });
+
+test.for([
+  ['session', '/session', 0],
+  ['model', '/model', 0],
+  ['prompt', '/prompt', 1],
+  ['resend', '/prompt', 2],
+] as const)(
+  'a pending %s response fails when opencode closes its event stream',
+  async ([stallResponse, endpoint, prompts]) => {
+    const f = await fixture({
+      reviewTargets: ['plan.md'],
+      files: { 'review-reply.txt': 'no findings block' },
+      stallResponse,
+    });
+
+    const exited = f.exit();
+
+    try {
+      assert.equal(await within(exited, 5000, 'the familiar exit'), 1);
+
+      assert.match(
+        await readFile(f.report, 'utf8'),
+        /opencode closed its event stream during the run/,
+      );
+
+      const requests = await f.served();
+      assert.ok(requests.at(-1)?.path.endsWith(endpoint));
+
+      assert.equal(
+        requests.filter(({ path }) => path.endsWith('/prompt')).length,
+        prompts,
+      );
+    } finally {
+      if (f.child.exitCode === null && f.child.signalCode === null)
+        f.child.kill('SIGTERM');
+
+      await exited;
+    }
+  },
+);
 
 test('out of credits marks all of opencode until the reset opencode gave', async () => {
   const before = Date.now();

@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import processes from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
 import { promises as files } from 'node:fs';
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
@@ -166,6 +169,54 @@ test('Escape after the last terminal update keeps the report through wrapper exi
     h.claude.inputs.map(({ familiarReports }) => familiarReports),
     [[`File review from ${worker.name}:\n${fileReviewReport}`], undefined],
   );
+});
+
+test('a stop deadline releases Witch’s handles for a wrapper that has not exited', async () => {
+  const kill = process.kill.bind(process);
+  const spawned = vi.spyOn(processes, 'spawn');
+  syncBuiltinESMExports();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  const controller = new AbortController();
+
+  const running = new Reviewers(() => {}).run({
+    cwd: '/',
+    reviewers: [
+      { name: 'reviewer', command: 'exec sleep 60', reportFile: '/dev/null' },
+    ],
+    signal: controller.signal,
+  });
+
+  const child = spawned.mock.results[0]!.value as ChildProcess;
+  const exited = once(child, 'exit');
+
+  const processHandles = () =>
+    process.getActiveResourcesInfo().filter((type) => type === 'ProcessWrap')
+      .length;
+
+  const before = processHandles();
+
+  const signals = vi
+    .spyOn(process, 'kill')
+    .mockImplementation(
+      (pid, signal) => pid === -child.pid! || kill(pid, signal),
+    );
+
+  try {
+    const missed = assert.rejects(running, NativeStopTimeout);
+    controller.abort(new NativeStop({ deadline: performance.now() + 1 }));
+    await vi.advanceTimersByTimeAsync(2);
+    await missed;
+    assert.equal(kill(child.pid!, 0), true);
+    assert.equal(child.stderr!.destroyed, true);
+    assert.equal(processHandles(), before - 1);
+  } finally {
+    signals.mockRestore();
+    spawned.mockRestore();
+    syncBuiltinESMExports();
+    vi.useRealTimers();
+    kill(-child.pid!, 'SIGKILL');
+    await exited;
+  }
 });
 
 test.for([

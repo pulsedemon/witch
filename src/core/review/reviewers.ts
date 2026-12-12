@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process';
+import type { ChildProcessByStdio } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
+import type { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import type {
   FamiliarAction,
@@ -11,6 +13,7 @@ import {
   graceDeadline,
   NativeStop,
   NativeStopTimeout,
+  running,
   signalGroup,
   stopDeadline,
 } from '../../agents/shutdown.js';
@@ -21,6 +24,8 @@ import { interruptibleRead } from './review-files.js';
 import type { AgentEvent, TaskStatus } from '../../agents/types.js';
 
 type Origin = Pick<ControlBinding, 'conversation' | 'activation'>;
+
+type ReviewerChild = ChildProcessByStdio<null, null, Readable>;
 
 export interface Reviewer {
   name: string;
@@ -223,10 +228,16 @@ export class Reviewers {
     >();
 
     const diagnostics = reviewers.map(() => '');
-    const drained: Promise<void>[] = [];
+    const children: { child: ReviewerChild; drained: Promise<void> }[] = [];
     // a signal name, kept apart from the stream's text
     const killed: (NodeJS.Signals | null)[] = reviewers.map(() => null);
     let stopping: Promise<void> | undefined;
+
+    const release = (child: ReviewerChild) => {
+      child.stderr.destroy();
+
+      if (running(child)) child.unref();
+    };
 
     /** kills what an exited wrapper left in its group, such as a native CLI whose wrapper was killed outright. */
     const cleanUp = async (
@@ -298,9 +309,10 @@ export class Reviewers {
 
           child.stderr.setEncoding('utf8');
 
-          drained.push(
-            new Promise((drain) => child.stderr.once('close', () => drain())),
-          );
+          children.push({
+            child,
+            drained: new Promise((drain) => child.stderr.once('close', drain)),
+          });
 
           child.stderr.on('data', (chunk: string) => {
             diagnostics[index] = (diagnostics[index] + chunk).slice(-2000);
@@ -356,13 +368,15 @@ export class Reviewers {
         reviewers.map(async ({ name, reportFile }, index) => {
           const code = await exits[index]!;
           const failure = failures.get(index);
+          const { child, drained } = children[index]!;
 
           if (!failure)
             await beforeDeadline(
-              Promise.race([drained[index]!, aborted.promise]),
+              Promise.race([drained, aborted.promise]),
               stopDeadline(),
             ).catch(() => {});
 
+          release(child);
           const reviewer = finish(name)?.subagent;
 
           const registration = reviewer && {
@@ -426,6 +440,8 @@ export class Reviewers {
       return results;
     } finally {
       signal.removeEventListener('abort', abort);
+
+      for (const { child } of children) release(child);
 
       for (const { name } of reviewers) {
         finish(name);
