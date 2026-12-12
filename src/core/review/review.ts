@@ -276,12 +276,17 @@ export function parseExpansion(
 ): Declined[] | { invalid: string } {
   const block = lastJsonBlock(reply, true);
 
-  if (!/"expand"\s*:/.test(reply)) return [];
+  if (
+    !('json' in block) ||
+    typeof block.json !== 'object' ||
+    block.json === null ||
+    !Object.hasOwn(block.json, 'expand')
+  )
+    return [];
 
-  const parsed =
-    'json' in block ? expansionSchema.safeParse(block.json) : undefined;
+  const parsed = expansionSchema.safeParse(block.json);
 
-  if (!parsed?.success)
+  if (!parsed.success)
     return { invalid: 'the review correction returned an invalid expansion' };
 
   const { expand, declined } = parsed.data;
@@ -438,7 +443,7 @@ export function correctionPrompt(
           `Blocking, numbered from 1 in the report. Verify each one against the code it cites and apply it. Decline one only when you verify it is false or fails this bar: ${findingBar}`,
           ...(input.allowExpansion
             ? [
-                'If a verified blocker needs a fix authorized by the feedback batch outside these targets, record its number and reason under "expand". Leave that fix and any removal of a target to the feedback continuation. Do not put a blocker in both lists or request a review from this turn.',
+                'If a verified blocker requires an authorized edit outside these targets or removal of a target, record its number and reason under "expand". Leave that fix to the feedback continuation. Do not put a blocker in both lists or request a review from this turn.',
               ]
             : []),
         ]
@@ -534,6 +539,7 @@ export function brief({
     added: readonly string[];
     deleted: readonly string[];
     omitted: readonly string[];
+    removals: string;
   };
 }): string {
   return [
@@ -554,6 +560,7 @@ export function brief({
           ...expanded.added.map((file) => `- ${JSON.stringify(file)}`),
           'These paths are deleted by the outgoing commits. Cite them at line 0 for findings about the deletions:',
           ...expanded.deleted.map((file) => `- ${JSON.stringify(file)}`),
+          ...(expanded.removals ? [fenced(expanded.removals, 'diff')] : []),
           'These original targets have no outgoing change requiring a live snapshot:',
           ...expanded.omitted.map((file) => `- ${JSON.stringify(file)}`),
         ]
@@ -565,7 +572,12 @@ export function brief({
           'For each numbered blocker give exactly one verdict with evidence. Use resolved if the blocker was fixed, declined if the recorded reason holds, or blocking if it still needs work.',
           verification.diff
             ? fenced(verification.diff, 'diff')
-            : 'The targets are unchanged.',
+            : expanded &&
+                (expanded.added.length ||
+                  expanded.deleted.length ||
+                  expanded.omitted.length)
+              ? 'No text changed in the overlapping live targets.'
+              : 'The targets are unchanged.',
           '',
           describeDiscoveryBlockers(verification),
         ]

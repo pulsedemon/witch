@@ -661,6 +661,16 @@ export class FeedbackController {
         return true;
 
       this.awaiting = undefined;
+
+      if (
+        !unwritten &&
+        this.review.pending === batch &&
+        this.revoked !== batch.id
+      )
+        this.dropRequest(
+          batch,
+          'its feedback turn wrote a result before verification',
+        );
     }
 
     if (this.revoked === batch.id)

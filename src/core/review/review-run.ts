@@ -11,6 +11,7 @@ import { errorMessage } from '../../errors.js';
 import { gone } from '../../persistence/json.js';
 import type { SessionCoordination } from '../coordination/coordination.js';
 import {
+  checkCommittedTexts,
   checkoutTexts,
   expandedTargets,
   reviewTip,
@@ -781,14 +782,17 @@ async function runReview(
     return snapshot;
   };
 
-  const check = async (snapshot: Awaited<ReturnType<typeof read>>) => {
+  const check = async (
+    snapshot: Awaited<ReturnType<typeof read>>,
+    commit?: string,
+  ) => {
     await verifyDirectories();
 
     const failures = await checkTargets(cwd, snapshot, {
       root,
       signal,
       control,
-      ...(prepared && { commit: feedback.tip }),
+      commit,
     });
 
     await verifyDirectories();
@@ -881,13 +885,31 @@ async function runReview(
   for (const number of prepared ? [2] : [1, 2]) {
     const verificationBlockers = verification?.blockers.length;
     const incomplete = `round ${number} did not complete`;
+
+    const committed =
+      feedback && (!verification || prepared) ? feedback.tip : undefined;
+
     let snapshot = await read();
-    let failures = await check(snapshot);
+
+    if (committed) {
+      await preparedHead(signal);
+
+      if (prepared) prepared.checkTexts(snapshot.texts);
+      else
+        await checkCommittedTexts(
+          root,
+          committed,
+          checkoutTexts(root, cwd, snapshot.texts),
+          signal,
+        );
+    }
+
+    let failures = await check(snapshot, committed);
     // before each correction, so one that doesn't settle still reports what the check found
     known = failures;
 
     // a second pass sends failures the first correction introduced
-    for (let pass = 0; !prepared && pass < 2; pass++) {
+    for (let pass = 0; !committed && pass < 2; pass++) {
       const { counts, failures: fresh } = unsent(failures, snapshot.texts);
 
       if (!fresh.length) break;
@@ -907,15 +929,9 @@ async function runReview(
     }
 
     const { texts } = snapshot;
-
-    if (prepared) {
-      await preparedHead(signal);
-      prepared.checkTexts(texts);
-    }
-
     const unreported = new Set(unsent(failures, texts).failures);
 
-    const reported = prepared
+    const reported = committed
       ? failures
       : failures.filter((failure) => !unreported.has(failure));
 
@@ -1032,6 +1048,7 @@ async function runReview(
                   (file) => !Object.hasOwn(expansion.discovery.texts, file),
                 ),
                 deleted: prepared.deleted,
+                removals: prepared.removals,
                 omitted: Object.keys(expansion.discovery.texts).filter(
                   (file) => !citations.includes(file),
                 ),
@@ -1149,7 +1166,7 @@ async function runReview(
     if (!same(afterReviewers.texts, texts))
       return stopped('the targets changed while reviewers read them');
 
-    if (prepared) await preparedHead(signal);
+    if (committed) await preparedHead(signal);
 
     rounds++;
 
@@ -1188,7 +1205,7 @@ async function runReview(
 
     if (!sentBlockers.length) {
       const settled = `settled: round ${number} found no blockers in a ${scope} pass`;
-      const final = await check(corrected);
+      const final = await check(corrected, committed);
 
       if (same(corrected.texts, texts))
         return outcome(settled, true, final.length);

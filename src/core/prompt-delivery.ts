@@ -394,8 +394,8 @@ export class PromptDelivery {
       return true;
     }
 
-    if (pending?.expansion && this.feedback.reviewBinding() !== pending.batch) {
-      this.dropReviewRequest('the expanded review lost its feedback batch');
+    if (pending && this.feedback.reviewBinding() !== pending.batch) {
+      this.dropReviewRequest('the review lost its feedback batch');
 
       return true;
     }
@@ -416,9 +416,9 @@ export class PromptDelivery {
     };
 
     try {
-      if (pending?.expansion && !tip) {
+      if (pending && !tip) {
         outcome.push(
-          'Witch could not verify the prepared commit for the expanded review.',
+          'Witch could not capture the prepared commit for the feedback review.',
         );
 
         verification = { batch: pending.batch, tip: '', settled: false };
@@ -427,8 +427,7 @@ export class PromptDelivery {
           retain: (text) => outcome.push(text),
           finalCorrection: (digests) => (correctionDigests = digests),
           ...(pending &&
-            tip &&
-            this.feedback.reviewBinding() === pending.batch && {
+            tip && {
               feedback: {
                 batch: pending.batch,
                 tip,

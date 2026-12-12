@@ -77,6 +77,7 @@ const connection = <T extends z.ZodType>(item: T) =>
 
 export interface GitHubReviews {
   pullRequest: PullRequest;
+  baseCommit?: string;
   draft: boolean;
   /** the base branch's rules that ask Copilot to review automatically. */
   copilotRules: z.infer<typeof copilotRule>[];
@@ -150,9 +151,14 @@ const requestedFields =
 const metadata = gitHubPullRequestFields.extend({
   id: z.string(),
   isDraft: z.boolean(),
+  baseRef: z
+    .object({ target: z.object({ oid: z.string().regex(/^[a-f0-9]{40}$/) }) })
+    .nullish(),
 });
 
-const fields = 'id number url state headRefName headRefOid baseRefName isDraft';
+const fields =
+  'id number url state headRefName headRefOid baseRefName isDraft baseRef { target { oid } }';
+
 const pagedThread = thread.extend({ comments: connection(reviewComment) });
 
 const initial = metadata.extend({
@@ -409,6 +415,7 @@ async function collect({
     current.state !== found.state ||
     current.headRefName !== found.headRefName ||
     current.baseRefName !== found.baseRefName ||
+    current.baseRef?.target.oid !== found.baseRef?.target.oid ||
     current.isDraft !== found.isDraft
   )
     return;
@@ -423,6 +430,7 @@ async function collect({
 
   return {
     pullRequest: fromGitHub(current),
+    ...(current.baseRef && { baseCommit: current.baseRef.target.oid }),
     draft: current.isDraft,
     copilotRules: z
       .array(z.array(rule))

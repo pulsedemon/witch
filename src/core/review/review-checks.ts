@@ -77,10 +77,9 @@ export async function checkTargets(
   const references = new Map<string, Promise<string | undefined>>();
 
   const cache = new Map<string, ReturnType<typeof readText>>(
-    Object.entries(snapshot.canonical).map(([path, text]) => [
-      path,
-      Promise.resolve(text),
-    ]),
+    Object.entries(scope.commit ? {} : snapshot.canonical).map(
+      ([path, text]) => [path, Promise.resolve(text)],
+    ),
   );
 
   for (const [file, text] of Object.entries(snapshot.texts))
@@ -254,7 +253,30 @@ export async function checkTargets(
   return failures;
 }
 
-/** each line's prose with its HTML comments blanked; undefined where nothing visible is left: fenced code, front matter, comments and blank lines. indented lines stay prose, since nested list items use them. */
+const leadingSpaces = (text: string) => {
+  let column = 0;
+
+  for (const char of /^[ \t]*/.exec(text)![0])
+    column += char === '\t' ? 4 - (column % 4) : 1;
+
+  return column;
+};
+
+function quotePrefix(line: string, lists: readonly (readonly number[])[]) {
+  let depth = 0;
+  let rest = line;
+  let marker = /^[ \t]*>[ \t]?/.exec(rest)?.[0];
+
+  while (marker && leadingSpaces(marker) < (lists[depth]?.at(-1) ?? 0) + 4) {
+    depth++;
+    rest = rest.slice(marker.length);
+    marker = /^[ \t]*>[ \t]?/.exec(rest)?.[0];
+  }
+
+  return { depth, rest };
+}
+
+/** visible prose after removing code blocks, front matter and HTML comments. */
 function proseLines(lines: readonly string[]): (string | undefined)[] {
   const prose: (string | undefined)[] = [];
   let fence: { mark: string; length: number; depth: number } | undefined;
@@ -266,6 +288,8 @@ function proseLines(lines: readonly string[]): (string | undefined)[] {
       : -1;
 
   let comment = false;
+  const lists: number[][] = [[]];
+  let blockStart = true;
 
   for (const [index, line] of lines.entries()) {
     if (index <= front) {
@@ -289,9 +313,7 @@ function proseLines(lines: readonly string[]): (string | undefined)[] {
       text = ' '.repeat(close + 3) + line.slice(close + 3);
     } else {
       // a fence can sit in a blockquote, and ends when its quote does
-      const quote = /^(?:\s*>)*/.exec(line)![0];
-      const depth = quote.split('>').length - 1;
-      const rest = line.slice(quote.length);
+      const { depth, rest } = quotePrefix(line, lists);
       // a backtick fence's info string has no backticks, so ```x``` is a code span
       const opening = /^\s*(`{3,}(?!.*`)|~{3,})/.exec(rest);
 
@@ -304,11 +326,45 @@ function proseLines(lines: readonly string[]): (string | undefined)[] {
           opening?.[1]![0] === fence.mark &&
           opening[1].length >= fence.length &&
           !rest.slice(opening[0].length).trim()
-        )
+        ) {
           fence = undefined;
+          blockStart = true;
+        }
 
         continue;
       }
+
+      if (depth !== lists.length - 1) {
+        if (depth < lists.length) lists.length = depth + 1;
+
+        while (depth >= lists.length) lists.push([]);
+
+        blockStart = true;
+      }
+
+      if (rest.trim()) {
+        const listColumns = lists[depth]!;
+        const indent = leadingSpaces(rest);
+        const item = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/.exec(rest);
+        const singleLine = singleLineBlock.test(rest.trimStart());
+
+        if (blockStart || item || singleLine)
+          while (listColumns.length && indent < listColumns.at(-1)!)
+            listColumns.pop();
+
+        const offset = listColumns.at(-1) ?? 0;
+
+        if (blockStart && indent >= offset + 4) {
+          prose.push(undefined);
+
+          continue;
+        }
+
+        if (item && indent < offset + 4)
+          listColumns.push(leadingSpaces(item[0].replace(/\S/g, ' ')));
+
+        blockStart = singleLine;
+      } else blockStart = true;
 
       if (opening) {
         fence = { mark: opening[1]![0]!, length: opening[1]!.length, depth };

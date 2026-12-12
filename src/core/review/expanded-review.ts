@@ -1,6 +1,11 @@
 import { createHash } from 'node:crypto';
 import { relative, resolve } from 'node:path';
-import { commitAt, gitIn, isAncestor } from '../repository/checkout-git.js';
+import {
+  commitAt,
+  gitIn,
+  isAncestor,
+  unlessExit1,
+} from '../repository/checkout-git.js';
 import type { PullRequest } from '../repository/pull-requests.js';
 import { readGitHubReviews } from './github-reviews.js';
 import type { DiscoveryBlockers, Texts } from './review.js';
@@ -20,14 +25,17 @@ export async function checkPublishedHead(
   cwd: string,
   signal: AbortSignal,
 ) {
-  const { pullRequest } = await readGitHubReviews(pr, cwd, signal);
+  const { pullRequest, baseCommit } = await readGitHubReviews(pr, cwd, signal);
 
   if (
     pullRequest.state !== 'OPEN' ||
     pullRequest.branch !== pr.branch ||
+    pullRequest.base !== pr.base ||
     pullRequest.commit !== pr.commit
   )
     throw new Error('The published pull request head changed.');
+
+  return baseCommit;
 }
 
 export const checkoutTexts = (root: string, cwd: string, texts: Texts): Texts =>
@@ -57,6 +65,50 @@ function treeEntries(tree: string): Map<string, Entry> {
   );
 }
 
+async function committedEntries(
+  git: ReturnType<typeof gitIn>,
+  tip: string,
+  paths: readonly string[],
+) {
+  return paths.length
+    ? treeEntries(
+        await git('--literal-pathspecs', 'ls-tree', '-rz', tip, '--', ...paths),
+      )
+    : new Map<string, Entry>();
+}
+
+export async function checkCommittedTexts(
+  root: string,
+  tip: string,
+  texts: Texts,
+  signal: AbortSignal,
+) {
+  const git = gitIn(root, signal, 'C');
+  const entries = await committedEntries(git, tip, Object.keys(texts));
+  checkTexts(entries, texts);
+}
+
+function checkTexts(entries: Map<string, Entry>, texts: Texts) {
+  for (const [path, text] of Object.entries(texts)) {
+    const entry = entries.get(path);
+
+    const matches = (value: string) =>
+      createHash(entry?.oid.length === 64 ? 'sha256' : 'sha1')
+        .update(`blob ${Buffer.byteLength(value)}\0`)
+        .update(value)
+        .digest('hex') === entry?.oid;
+
+    if (
+      !entry ||
+      !/^100(?:644|755)$/.test(entry.mode) ||
+      (!matches(text) && !matches(text.replaceAll('\r\n', '\n')))
+    )
+      throw new Error(
+        `The reviewed bytes do not match the prepared commit: ${path}`,
+      );
+  }
+}
+
 /** include a changed path even when a later outgoing commit restores its original blob. */
 export async function expandedTargets(
   root: string,
@@ -68,37 +120,39 @@ export async function expandedTargets(
 ) {
   const git = gitIn(root, signal, 'C');
 
-  const [current, extendsOriginal, extendsPublished] = await Promise.all([
-    reviewTip(root, signal),
-    isAncestor(git, originalTip, tip),
-    isAncestor(git, pr.commit, originalTip),
-    checkPublishedHead(pr, root, signal),
-  ]);
+  const [current, extendsOriginal, extendsPublished, publishedBase] =
+    await Promise.all([
+      reviewTip(root, signal),
+      isAncestor(git, originalTip, tip),
+      isAncestor(git, pr.commit, originalTip),
+      checkPublishedHead(pr, root, signal),
+    ]);
 
   if (current !== tip) throw new Error('The prepared review commit changed.');
 
   if (!extendsOriginal || !extendsPublished || tip === originalTip)
     throw new Error('The expanded fix must extend the original review commit.');
 
+  const base = publishedBase
+    ? await unlessExit1(
+        git('rev-parse', '--verify', '--quiet', `${publishedBase}^{commit}`),
+        '',
+      )
+    : '';
+
   const changes = await git(
     'log',
-    '--first-parent',
     '--diff-merges=remerge',
     '--format=',
     '--name-only',
     '--no-renames',
     '-z',
     `${pr.commit}..${tip}`,
+    ...(base ? ['--not', base] : []),
   );
 
   const paths = [...new Set(changes.split('\0').filter(Boolean))];
-
-  const tree = paths.length
-    ? treeEntries(
-        await git('--literal-pathspecs', 'ls-tree', '-rz', tip, '--', ...paths),
-      )
-    : new Map<string, Entry>();
-
+  const tree = await committedEntries(git, tip, paths);
   const live = paths.filter((path) => tree.has(path));
   const deleted = paths.filter((path) => !tree.has(path));
 
@@ -110,27 +164,29 @@ export async function expandedTargets(
   )
     throw new Error('The successor review must cover every outgoing file.');
 
+  const removals = deleted.length
+    ? await git(
+        '--literal-pathspecs',
+        'log',
+        '--format=',
+        '--full-history',
+        '--diff-merges=separate',
+        '--diff-filter=D',
+        '--patch',
+        '--no-ext-diff',
+        '--no-textconv',
+        '--no-color',
+        '--no-renames',
+        `${pr.commit}..${tip}`,
+        ...(base ? ['--not', base] : []),
+        '--',
+        ...deleted,
+      )
+    : '';
+
   return {
     deleted,
-    checkTexts(texts: Texts) {
-      for (const path of live) {
-        const entry = tree.get(path)!;
-        const text = texts[path]!;
-
-        const matches = (value: string) =>
-          createHash(entry.oid.length === 64 ? 'sha256' : 'sha1')
-            .update(`blob ${Buffer.byteLength(value)}\0`)
-            .update(value)
-            .digest('hex') === entry.oid;
-
-        if (
-          !/^100(?:644|755)$/.test(entry.mode) ||
-          (!matches(text) && !matches(text.replaceAll('\r\n', '\n')))
-        )
-          throw new Error(
-            `The reviewed bytes do not match the prepared commit: ${path}`,
-          );
-      }
-    },
+    removals,
+    checkTexts: (texts: Texts) => checkTexts(tree, texts),
   };
 }
