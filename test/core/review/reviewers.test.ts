@@ -134,8 +134,10 @@ function alive(pid: number): boolean {
     process.kill(pid, 0);
 
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
+
+    throw error;
   }
 }
 
@@ -183,10 +185,9 @@ test('the coordinator tracks each reviewer by its own process group', async () =
       [0, 0],
     );
 
-    assert.deepEqual(
-      tracked.slice(start),
-      results.map(({ report }) => Number(report)),
-    );
+    const groups = results.map(({ report }) => Number(report));
+    assert.notEqual(groups[0], groups[1]);
+    assert.deepEqual(tracked.slice(start), groups);
   } finally {
     await coordinator.close();
   }
@@ -344,6 +345,11 @@ test('a Witch-launched Codex reviewer reports the model that finished its answer
   }
 });
 
+async function useCodexReviewMode(directory: string, mode: string) {
+  await writeFile(join(directory, 'review-mode'), mode);
+  vi.stubEnv('WITCH_CODEX_FAMILIAR_FIXTURE', 'plan-review');
+}
+
 for (const [runtime, fault, reason] of [
   ['codex', 'bad-final', /could not read Codex’s completed agent message/],
   ['codex', 'question', /reviewer cannot request input/],
@@ -359,11 +365,9 @@ for (const [runtime, fault, reason] of [
   test(`a Witch-launched ${runtime} reviewer refuses ${fault}`, async (t) => {
     const { coordinator, root, reviewer } = await setup(t.onTestFinished);
     const routed = await reviewer(`review-${fault}`, runtime, fault);
-    await writeFile(join(routed.directory, 'review-mode'), fault);
     await writeFile(join(routed.directory, 'review-reply.txt'), 'Reviewed.');
 
-    if (runtime === 'codex')
-      vi.stubEnv('WITCH_CODEX_FAMILIAR_FIXTURE', 'plan-review');
+    if (runtime === 'codex') await useCodexReviewMode(routed.directory, fault);
 
     try {
       const [result] = await coordinator.reviewers.run({
@@ -408,13 +412,11 @@ test.for([
       correction: 'the minimal fix',
     });
 
-    await writeFile(join(routed.directory, 'review-mode'), 'ok');
     const invalid = `Full review.\n${block({ file: 'plan.md', line: 1, blocking: true, issue: 'what is wrong', suggestion: 'the minimal fix' })}`;
     await writeFile(join(routed.directory, 'review-reply.txt'), invalid);
     await writeFile(join(routed.directory, 'review-resend.txt'), valid);
 
-    if (runtime === 'codex')
-      vi.stubEnv('WITCH_CODEX_FAMILIAR_FIXTURE', 'plan-review');
+    if (runtime === 'codex') await useCodexReviewMode(routed.directory, 'ok');
 
     try {
       const [result] = await coordinator.reviewers.run({
@@ -933,7 +935,7 @@ test('a wrapper already in cleanup reports a missed retirement deadline while it
 
   try {
     registerClaude(reviewers, 'admitted');
-    await cleaning.promise;
+    await unlessAborted(cleaning.promise, AbortSignal.timeout(5000));
     const normalDeadline = stopDeadline();
     await vi.advanceTimersByTimeAsync(normalDeadline - performance.now() - 1);
     assert.ok(reviewers.retain(origin.conversation, normalDeadline + 2));
@@ -952,25 +954,34 @@ test('a wrapper already in cleanup reports a missed retirement deadline while it
   assert.equal(alive(groups[1]!), false);
 });
 
+function runGated(review: Reviewers, cwd: string, reviewers: Reviewer[]) {
+  const controller = new AbortController();
+  const running = review.run({ cwd, reviewers, signal: controller.signal });
+  const done = running.catch(() => {});
+
+  return {
+    controller,
+    running,
+    async [Symbol.asyncDispose]() {
+      controller.abort();
+      await done;
+    },
+  };
+}
+
 test('abort stops every reviewer', async (t) => {
   const { coordinator, root, reviewer } = await setup(t.onTestFinished);
-  const first = await reviewer('review-a1-1-claude-0', 'claude', 'gated');
-  const second = await reviewer('review-a1-1-claude-1', 'claude', 'gated');
-  const controller = new AbortController();
-
-  const running = coordinator.reviewers.run({
-    cwd: root,
-    reviewers: [first, second],
-    signal: controller.signal,
-  });
+  const first = await reviewer('first', 'claude', 'gated');
+  const second = await reviewer('second', 'claude', 'gated');
+  await using run = runGated(coordinator.reviewers, root, [first, second]);
 
   const pids = [
     await nativePid(first.directory),
     await nativePid(second.directory),
   ];
 
-  controller.abort();
-  const results = await within(running, 10_000, 'the stop');
+  run.controller.abort();
+  const results = await within(run.running, 10_000, 'the stop');
 
   for (const result of results) assert.notEqual(result.code, 0);
 
@@ -989,19 +1000,14 @@ const processGroup = (pid: number) =>
 test('abort stops a native reviewer that ignores SIGTERM', async (t) => {
   const { coordinator, root, reviewer } = await setup(t.onTestFinished);
   const stubborn = await reviewer('stubborn', 'claude', 'ignore-term');
-  const controller = new AbortController();
-
-  const running = coordinator.reviewers.run({
-    cwd: root,
-    reviewers: [stubborn],
-    signal: controller.signal,
-  });
-
+  await using run = runGated(coordinator.reviewers, root, [stubborn]);
   const kill = vi.spyOn(process, 'kill');
+  let pid: number | undefined;
+  let group: number | undefined;
 
   try {
-    const pid = await nativePid(stubborn.directory);
-    const group = Number(processGroup(pid));
+    pid = await nativePid(stubborn.directory);
+    group = Number(processGroup(pid));
 
     await until('the native model', () =>
       coordinator.snapshot.subagents.some(
@@ -1011,31 +1017,29 @@ test('abort stops a native reviewer that ignores SIGTERM', async (t) => {
     );
 
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
-    controller.abort(new NativeStop({ deadline: performance.now() + 1500 }));
+
+    run.controller.abort(
+      new NativeStop({ deadline: performance.now() + 1500 }),
+    );
+
     await vi.advanceTimersByTimeAsync(499);
     expect(kill).not.toHaveBeenCalledWith(-group, 'SIGKILL');
     await vi.advanceTimersByTimeAsync(1);
     expect(kill).toHaveBeenCalledWith(-group, 'SIGKILL');
-    await unlessAborted(running, t.signal);
+    await unlessAborted(run.running, t.signal);
     assert.equal(alive(pid), false);
   } finally {
     vi.useRealTimers();
     kill.mockRestore();
 
-    if (!controller.signal.aborted) controller.abort();
+    if (group && pid && alive(pid)) await killIfPresent(-group);
   }
 });
 
 test('a killed reviewer gets a terminal event and no survivor', async (t) => {
   const { coordinator, root, reviewer } = await setup(t.onTestFinished);
-  const killed = await reviewer('review-a1-1-claude-0', 'claude', 'gated');
-
-  const running = coordinator.reviewers.run({
-    cwd: root,
-    reviewers: [killed],
-    signal: new AbortController().signal,
-  });
-
+  const killed = await reviewer('killed', 'claude', 'gated');
+  await using run = runGated(coordinator.reviewers, root, [killed]);
   const pid = await nativePid(killed.directory);
 
   await until(
@@ -1056,7 +1060,7 @@ test('a killed reviewer gets a terminal event and no survivor', async (t) => {
     .map(Number))
     if (member !== pid) process.kill(member, 'SIGKILL');
 
-  const [result] = await within(running, 10_000, 'the killed reviewer');
+  const [result] = await within(run.running, 10_000, 'the killed reviewer');
   assert.equal(result!.status, 'failed');
   assert.match(result!.diagnostics ?? '', /^killed by SIGKILL$/m);
   assert.equal(alive(pid), false);
@@ -1078,14 +1082,8 @@ test('a killed reviewer gets a terminal event and no survivor', async (t) => {
 
 test("a native session closing leaves Witch's reviewers running", async (t) => {
   const { coordinator, a, root, reviewer } = await setup(t.onTestFinished);
-  const held = await reviewer('review-a1-1-claude-0', 'claude', 'gated');
-
-  const running = coordinator.reviewers.run({
-    cwd: root,
-    reviewers: [held],
-    signal: new AbortController().signal,
-  });
-
+  const held = await reviewer('held', 'claude', 'gated');
+  await using run = runGated(coordinator.reviewers, root, [held]);
   await nativePid(held.directory);
 
   const entry = () =>
@@ -1095,7 +1093,7 @@ test("a native session closing leaves Witch's reviewers running", async (t) => {
   a.sessions[0]!.options.onEvent({ type: 'closed' });
   assert.equal(entry()?.status, 'running');
   await writeFile(join(held.directory, 'exit'), '');
-  const [result] = await within(running, 30_000, 'the held reviewer');
+  const [result] = await within(run.running, 30_000, 'the held reviewer');
   assert.equal(result!.status, 'completed');
   assert.equal(entry()?.status, 'completed');
 
