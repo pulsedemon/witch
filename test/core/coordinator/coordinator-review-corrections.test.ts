@@ -53,7 +53,7 @@ test('verification checks a recorded decline against unchanged targets', async (
 
   assert.match(
     h.notice('Review finished')!,
-    /^Review finished: settled: round 2 found no blockers in a verification pass · 1 blockers declined · /,
+    /^Review finished: settled: round 2 found no blockers in a verification pass · 1 blocker declined · /,
   );
 });
 

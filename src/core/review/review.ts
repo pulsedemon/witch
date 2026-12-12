@@ -366,27 +366,37 @@ export const describeFinding = (finding: Finding, marker = '-') =>
 
 /** the turn that applies a round's findings, or fixes the mechanical failures before any reviewer reads the text. */
 export function correctionPrompt(
-  input:
-    { findings: readonly Finding[] } | { failures: readonly CheckFailure[] },
+  input: { targets: readonly string[] } & (
+    { findings: readonly Finding[] } | { failures: readonly CheckFailure[] }
+  ),
 ): Correction {
+  const targets = [
+    'Review targets:',
+    ...input.targets.map((file) => `- ${file}`),
+    '',
+  ];
+
   // a failure message quotes the reviewed text, so it travels as a report too
   if ('failures' in input)
     return {
       instruction: [
-        'Witch review: fix the mechanical check failures in the review targets, attached as a report. Edit only the targets. Leave a proper noun in its own case even when a check flags it.',
+        'Witch review: fix the mechanical check failures in the attached report. Edit only the review targets listed in the report. Leave a proper noun in its own case even when a check flags it.',
         '',
         'Reply with one line per changed file.',
       ].join('\n'),
-      report: input.failures
-        .map((failure) => `- ${located(failure)}: ${failure.message}`)
-        .join('\n'),
+      report: [
+        ...targets,
+        ...input.failures.map(
+          (failure) => `- ${located(failure)}: ${failure.message}`,
+        ),
+      ].join('\n'),
     };
 
   const blockers = input.findings.filter(({ blocking }) => blocking);
   const others = input.findings.filter(({ blocking }) => !blocking);
 
   const instruction = [
-    "Witch review: this round's reviewers reported findings, attached as a report. Edit only the review targets, and start no review of your own.",
+    "Witch review: this round's reviewers reported findings, attached as a report. Edit only the review targets listed in the report, and start no review of your own.",
     ...(blockers.length
       ? [
           '',
@@ -412,6 +422,7 @@ export function correctionPrompt(
   ].join('\n');
 
   const report = [
+    ...targets,
     ...(blockers.length
       ? [
           'Blocking:',

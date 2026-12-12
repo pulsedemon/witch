@@ -259,6 +259,9 @@ function isReviewAbort(error: unknown, signal: AbortSignal): boolean {
   );
 }
 
+const counted = (count: number, noun: string) =>
+  `${count} ${noun}${count === 1 ? '' : 's'}`;
+
 /** `/review`'s rounds as one operation; true once they settle and the operation settles cleanly. */
 async function runReviewCommand(
   argument: string,
@@ -280,7 +283,7 @@ async function runReviewCommand(
   const { stop, declined, nonBlocking, remaining, directory } = outcome;
 
   host.notice(
-    `Review finished: ${stop}${declined ? ` · ${declined} blockers declined` : ''} · ${nonBlocking} non-blocking findings sent · ${remaining} mechanical failures remain · reports in ${directory}`,
+    `Review finished: ${stop}${declined ? ` · ${counted(declined, 'blocker')} declined` : ''} · ${counted(nonBlocking, 'non-blocking finding')} sent · ${counted(remaining, 'mechanical failure')} remain${remaining === 1 ? 's' : ''} · reports in ${directory}`,
   );
 
   if (outcome.correctionDigests)
@@ -789,7 +792,7 @@ async function runReview(
     correctionDigests?: ReviewCorrectionDigests,
   ): ReviewOutcome => {
     host.retain(
-      `Witch ran /review ${argument}: ${stop} · ${rounds} rounds · ${blockers} blockers sent for correction · ${verification?.declined.length ?? 0} declined · ${nonBlocking} non-blocking findings sent · ${remaining} mechanical failures ${ok ? 'remain' : 'at the last completed check'} · reports in ${directory}`,
+      `Witch ran /review ${argument}: ${stop} · ${counted(rounds, 'round')} · ${counted(blockers, 'blocker')} sent for correction · ${verification?.declined.length ?? 0} declined · ${counted(nonBlocking, 'non-blocking finding')} sent · ${counted(remaining, 'mechanical failure')} ${ok ? (remaining === 1 ? 'remains' : 'remain') : 'at the last completed check'} · reports in ${directory}`,
     );
 
     return {
@@ -826,7 +829,9 @@ async function runReview(
       sent = counts;
 
       if (
-        (await host.turn(correctionPrompt({ failures: fresh }))) === undefined
+        (await host.turn(
+          correctionPrompt({ targets: files, failures: fresh }),
+        )) === undefined
       )
         return stopped(incomplete);
 
@@ -1053,7 +1058,10 @@ async function runReview(
     let received = false;
 
     const answer = findings.length
-      ? await host.turn(correctionPrompt({ findings }), () => (received = true))
+      ? await host.turn(
+          correctionPrompt({ targets: files, findings }),
+          () => (received = true),
+        )
       : '';
 
     // findings the agent received count as sent even when its turn then doesn't settle
@@ -1067,11 +1075,10 @@ async function runReview(
     // read before settling, so a correction that removed a target fails the review. with no correction, the text
     // just compared is what settles, so an edit landing after that compare can't pass unreviewed
     const corrected = findings.length ? await read() : afterReviewers;
-    const finalFailures = () => (findings.length ? check(corrected) : known);
 
     if (!sentBlockers.length) {
       const settled = `settled: round ${number} found no blockers in a ${scope} pass`;
-      const final = await finalFailures();
+      const final = await check(corrected);
 
       if (same(corrected.texts, texts))
         return outcome(settled, true, final.length);

@@ -540,7 +540,11 @@ test('verification brief carries the checked text, correction diff, blockers and
 });
 
 test('the correction instruction carries the rules and the report carries the findings', () => {
+  const targets = ['plan.md', 'helper note.txt'];
+  const listed = 'Review targets:\n- plan.md\n- helper note.txt\n\n';
+
   const { instruction, report } = correctionPrompt({
+    targets,
     findings: [finding(3, true), finding(8, false), finding(0, false)],
   });
 
@@ -562,24 +566,38 @@ test('the correction instruction carries the rules and the report carries the fi
   );
 
   assert.match(instruction, /search open and closed issues/);
-  assert.doesNotMatch(instruction, /summary \d|correction \d|plan\.md/);
+
+  assert.match(
+    instruction,
+    /Edit only the review targets listed in the report/,
+  );
+
+  assert.doesNotMatch(
+    instruction,
+    /summary \d|correction \d|plan\.md|helper note/,
+  );
 
   assert.equal(
     report,
-    [
-      'Blocking:',
-      '1. plan.md:3: summary 3',
-      '  Correction: correction 3',
-      '',
-      'Non-blocking:',
-      '- plan.md:8: summary 8',
-      '  Correction: correction 8',
-      '- plan.md: summary 0',
-      '  Correction: correction 0',
-    ].join('\n'),
+    listed +
+      [
+        'Blocking:',
+        '1. plan.md:3: summary 3',
+        '  Correction: correction 3',
+        '',
+        'Non-blocking:',
+        '- plan.md:8: summary 8',
+        '  Correction: correction 8',
+        '- plan.md: summary 0',
+        '  Correction: correction 0',
+      ].join('\n'),
   );
 
-  const nonBlockingOnly = correctionPrompt({ findings: [finding(8, false)] });
+  const nonBlockingOnly = correctionPrompt({
+    targets,
+    findings: [finding(8, false)],
+  });
+
   assert.doesNotMatch(nonBlockingOnly.instruction, /declined/);
 
   assert.match(
@@ -589,13 +607,20 @@ test('the correction instruction carries the rules and the report carries the fi
 
   assert.equal(
     nonBlockingOnly.report,
-    'Non-blocking:\n- plan.md:8: summary 8\n  Correction: correction 8',
+    listed +
+      'Non-blocking:\n- plan.md:8: summary 8\n  Correction: correction 8',
   );
 
   const mechanical = correctionPrompt({
+    targets,
     failures: [{ file: 'plan.md', line: 2, message: 'em dash in prose' }],
   });
 
-  assert.doesNotMatch(mechanical.instruction, /em dash/);
-  assert.equal(mechanical.report, '- plan.md:2: em dash in prose');
+  assert.match(
+    mechanical.instruction,
+    /Edit only the review targets listed in the report/,
+  );
+
+  assert.doesNotMatch(mechanical.instruction, /em dash|plan\.md|helper note/);
+  assert.equal(mechanical.report, listed + '- plan.md:2: em dash in prose');
 });

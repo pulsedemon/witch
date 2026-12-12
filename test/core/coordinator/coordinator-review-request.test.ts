@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { writeFile } from 'node:fs/promises';
+import { unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { test, vi } from 'vitest';
@@ -121,8 +121,24 @@ test('a request runs after its turn and the queued prompt, as the /review operat
 
   assert.match(
     reported(h),
-    /Witch ran \/review plan\.md: settled: round 1 found no blockers in a full pass · 1 rounds · 0 blockers sent for correction · 0 declined · 0 non-blocking findings sent · 0 mechanical failures remain · reports in /,
+    /Witch ran \/review plan\.md: settled: round 1 found no blockers in a full pass · 1 round · 0 blockers sent for correction · 0 declined · 0 non-blocking findings sent · 0 mechanical failures remain · reports in /,
   );
+});
+
+test('settlement rechecks linked files after a round without findings', async (t) => {
+  const { h, gate } = await requesting(t, 'plan.md', {
+    plan: 'Open [the guide](guide.md).\n',
+  });
+
+  const guide = join(h.cwd, 'guide.md');
+  await writeFile(guide, 'A guide.\n');
+  h.state.during = () => unlink(guide);
+  gate.open();
+  await when(h.coordinator, () => followUps(h).length > 0);
+  await idle(h);
+  assert.equal(h.rounds.length, 1);
+  assert.equal(h.correctionReports().length, 0);
+  assert.match(reported(h), /1 mechanical failure remains/);
 });
 
 test('a request the review refuses at run time still starts the follow-up turn, with the reason', async (t) => {
@@ -401,7 +417,7 @@ test('a final correction that trades one mechanical failure for another settles 
 
   assert.match(
     reported(h),
-    /settled: round 1 .* · 1 mechanical failures remain/,
+    /settled: round 1 .* · 1 mechanical failure remains/,
   );
 
   assert.doesNotMatch(followUps(h)[0]!.prompt, /SHA-256/);
@@ -871,7 +887,7 @@ test('the outcome line counts rounds, blockers and non-blocking findings sent fo
 
   assert.match(
     h.claude.inputs.at(-1)!.context!,
-    /Witch ran \/review plan\.md: [^\n]* · 2 rounds · 2 blockers sent for correction · 0 declined · 1 non-blocking findings sent · 0 mechanical failures remain · reports in /,
+    /Witch ran \/review plan\.md: [^\n]* · 2 rounds · 2 blockers sent for correction · 0 declined · 1 non-blocking finding sent · 0 mechanical failures remain · reports in /,
   );
 });
 
@@ -997,7 +1013,7 @@ test('findings a correction turn received count as sent when that turn fails', a
 
   assert.match(
     h.claude.inputs.at(-1)!.context!,
-    /Witch ran \/review plan\.md: round 1 did not complete · 1 rounds · 1 blockers sent for correction · 0 declined · 1 non-blocking findings sent · /,
+    /Witch ran \/review plan\.md: round 1 did not complete · 1 round · 1 blocker sent for correction · 0 declined · 1 non-blocking finding sent · /,
   );
 });
 
@@ -1062,7 +1078,7 @@ test('a mechanical correction that fails reports the failures its last check fou
 
   assert.match(
     h.claude.inputs.at(-1)!.context!,
-    / · 1 mechanical failures at the last completed check · /,
+    / · 1 mechanical failure at the last completed check · /,
   );
 });
 
