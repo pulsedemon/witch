@@ -16,7 +16,7 @@ import * as repositoryCommand from '../../../src/core/repository/command.js';
 import * as expandedReview from '../../../src/core/review/expanded-review.js';
 import { retryable } from '../../../src/core/review/feedback-receipts.js';
 import {
-  readGitHubReviews,
+  readPublishedRefs,
   reviewCommitPushed,
 } from '../../../src/core/review/github-reviews.js';
 import { parseExpansion } from '../../../src/core/review/review.js';
@@ -465,7 +465,7 @@ async function expanding(
       x.source.baseCommit = prepared;
 
     if (fault === 'interrupted preflight')
-      vi.mocked(readGitHubReviews).mockImplementationOnce(
+      vi.mocked(readPublishedRefs).mockImplementationOnce(
         async (_pr, _cwd, signal) => {
           assert.ok(signal);
           const stopped = Promise.withResolvers<never>();

@@ -495,13 +495,13 @@ function markdownProse(lines: readonly string[], quoted?: Set<number>) {
   // a definition can't interrupt a paragraph, so a code span running across lines holds none either
   let opens = true;
 
-  for (const [index, line] of prose.entries()) {
+  for (let index = 0; index < prose.length; index++) {
     const current = containers.get(index);
     const next = containers.get(index + 1);
     const probe = `${current?.content ?? ''}\n${next?.starts ? '' : (next?.content ?? '')}`;
 
     const definition =
-      (opens || current?.starts) && line && linkDefinition.exec(probe);
+      (opens || current?.starts) && prose[index] && linkDefinition.exec(probe);
 
     if (!definition) {
       opens = !current?.content.trim() || singleLineBlock.test(current.content);
@@ -514,11 +514,12 @@ function markdownProse(lines: readonly string[], quoted?: Set<number>) {
     if (!definitions.has(label)) definitions.set(label, definition[2]!);
 
     prose[index] = undefined;
+    opens = true;
 
-    if (definition[0].includes('\n')) prose[index + 1] = undefined;
+    if (definition[0].includes('\n')) prose[++index] = undefined;
   }
 
-  return { prose, definitions };
+  return { prose, definitions, containers };
 }
 
 /** each prose line's segments and links. a code span runs across the lines of its block. */
@@ -526,7 +527,7 @@ function markdownLines(
   lines: readonly string[],
   quoted: Set<number>,
 ): MarkdownLine[] {
-  const { prose, definitions } = markdownProse(lines, quoted);
+  const { prose, definitions, containers } = markdownProse(lines, quoted);
   const blocks: number[][] = [];
 
   for (const [index, line] of prose.entries()) {
@@ -536,7 +537,7 @@ function markdownLines(
 
     if (
       previous === undefined ||
-      quoteDepth(line) !== quoteDepth(previous) ||
+      containers.get(index)?.starts ||
       [line, previous].some((text) => singleLineBlock.test(unquoted(text))) ||
       listItem.test(unquoted(line))
     )
@@ -737,7 +738,6 @@ const linkSuffix = String.raw`\]\(\s*${destination}${linkTitle}\s*\)`;
 // a label may hold one level of balanced brackets
 const labelText = String.raw`(?:\\[^]|[^[\]\\]|\[(?:\\[^]|[^[\]\\])*\])*`;
 const inlineLink = String.raw`\[(${labelText})${linkSuffix}`;
-const linkMatch = new RegExp(inlineLink, 'dg');
 
 const referenceLink = new RegExp(
   String.raw`\[(${labelText})\](?:\[(${labelText})\])?`,
@@ -768,7 +768,7 @@ function links(
     .join('');
 
   const raw = parts.map((part) => part.raw).join('');
-  const found: Link[] = [];
+  const found = new Map<number, Link>();
 
   const add = (match: RegExpExecArray, written: string) => {
     const whole = decodeHTMLStrict(
@@ -778,7 +778,7 @@ function links(
     const hash = whole.indexOf('#');
     const { index } = match;
 
-    found.push({
+    found.set(index, {
       offset: index,
       end: index + match[0].length,
       text: raw.slice(index + 1, index + 1 + match[1]!.length),
@@ -806,7 +806,7 @@ function links(
       return false;
 
     for (const link of inner)
-      found.push({
+      found.set(start + link.offset, {
         ...link,
         offset: start + link.offset,
         end: start + link.end,
@@ -815,7 +815,7 @@ function links(
     return true;
   };
 
-  const inline = new RegExp(linkMatch);
+  const inline = new RegExp(inlineLink, 'dg');
   const references = new RegExp(referenceLink);
 
   for (let match; (match = inline.exec(masked));) {
@@ -855,7 +855,7 @@ function links(
     add(match, written);
   }
 
-  return found;
+  return [...found.values()];
 }
 
 /** a link's file, or undefined when it isn't one this check reads: another site, another repository, or another scheme. */

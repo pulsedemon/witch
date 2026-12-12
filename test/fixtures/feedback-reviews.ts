@@ -45,6 +45,11 @@ export async function setup(t: TestContext, subdirectory = '') {
     return structuredClone(source);
   });
 
+  vi.spyOn(github, 'readPublishedRefs').mockImplementation(async () => ({
+    pullRequest: structuredClone(source.pullRequest),
+    baseCommit: source.baseCommit,
+  }));
+
   vi.spyOn(github, 'reviewCommitPushed').mockImplementation(
     async (pr, commit) =>
       pr.commit === 'b'.repeat(40) && commit === 'b'.repeat(40),
@@ -308,10 +313,10 @@ export function closeAtPreflight(
       },
     );
   } else
-    vi.mocked(github.readGitHubReviews).mockImplementationOnce(async () => {
+    vi.mocked(github.readPublishedRefs).mockImplementationOnce(async () => {
       const stale = structuredClone(x.source);
       await close();
 
-      return stale;
+      return { pullRequest: stale.pullRequest, baseCommit: stale.baseCommit };
     });
 }

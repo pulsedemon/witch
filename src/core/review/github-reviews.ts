@@ -233,6 +233,31 @@ function client(pr: PullRequest, cwd: string, signal: AbortSignal, run: Run) {
   return { api, graphql, owner, name, number };
 }
 
+export async function readPublishedRefs(
+  pr: PullRequest,
+  cwd: string,
+  signal: AbortSignal,
+  run: Run = runCommand,
+) {
+  const { graphql, owner, name, number } = client(pr, cwd, signal, run);
+
+  const data = await graphql(
+    `query($owner:String!,$name:String!,$number:Int!) {
+      repository(owner:$owner,name:$name) { pullRequest(number:$number) { ${fields} } }
+    }`,
+    { owner, name, number },
+  );
+
+  const { pullRequest } = z
+    .object({ pullRequest: metadata })
+    .parse(data.repository);
+
+  return {
+    pullRequest: fromGitHub(pullRequest),
+    baseCommit: pullRequest.baseRef?.target.oid,
+  };
+}
+
 const readAttempts = 3;
 
 /** every connection must finish before a snapshot can replace the previous one. */

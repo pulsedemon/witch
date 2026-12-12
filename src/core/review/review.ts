@@ -718,6 +718,7 @@ export function brief({
     added: readonly string[];
     deleted: readonly string[];
     omitted: readonly string[];
+    history: string;
     removals: string;
   };
 }): string {
@@ -745,6 +746,8 @@ export function brief({
     ...(expanded
       ? [
           '',
+          'Review the outgoing commits, including intermediate edits and Git mode changes:',
+          fenced(expanded.history, 'diff'),
           'Review the full text of each newly included file:',
           ...expanded.added.map((file) => `- ${JSON.stringify(file)}`),
           'These paths are deleted by the outgoing commits. Cite them at line 0 for findings about the deletions:',

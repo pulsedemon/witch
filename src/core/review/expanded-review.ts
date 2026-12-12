@@ -1,7 +1,6 @@
 import { isUtf8 } from 'node:buffer';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
-import { text } from 'node:stream/consumers';
 import { joinStops, NativeStop, stopDeadline } from '../../agents/shutdown.js';
 import { errorMessage } from '../../errors.js';
 import {
@@ -13,7 +12,7 @@ import {
 import { runCommand, streamCommand } from '../repository/command.js';
 import type { PullRequest } from '../repository/pull-requests.js';
 import type { ReviewBatch } from './feedback-receipts.js';
-import { readGitHubReviews } from './github-reviews.js';
+import { readPublishedRefs } from './github-reviews.js';
 import { interruptibleRead, snapshotTargets } from './review-files.js';
 import type { DiscoveryBlockers, Texts } from './review.js';
 
@@ -84,7 +83,7 @@ export async function checkPublishedHead(
   cwd: string,
   signal: AbortSignal,
 ) {
-  const { pullRequest, baseCommit } = await readGitHubReviews(pr, cwd, signal);
+  const { pullRequest, baseCommit } = await readPublishedRefs(pr, cwd, signal);
 
   if (
     pullRequest.state !== 'OPEN' ||
@@ -817,37 +816,62 @@ export async function expandedTargets(
       'The successor review must cover exactly the changed paths still present at the prepared tip, or cover a deletion-only change.',
     );
 
+  const readPatch = async (args: string[]) => {
+    const { input, output, finished, close } = rawGit(root, args, signal);
+    input.end();
+
+    try {
+      const decoder = new TextDecoder('utf-8', { fatal: true });
+      let patch = '';
+
+      for await (const chunk of output)
+        patch += decoder.decode(chunk, { stream: true });
+
+      patch += decoder.decode();
+      await finished;
+
+      if (patch.includes('\0'))
+        throw new ExpandedReviewRefusal(
+          'Expanded review cannot represent a binary patch.',
+        );
+
+      return patch.replace(/\n$/, '');
+    } catch (error) {
+      if (pipeInterrupted(error, signal)) await finished;
+
+      throw error;
+    } finally {
+      await close();
+    }
+  };
+
+  const patchOptions = [
+    '--patch',
+    '--text',
+    '--no-ext-diff',
+    '--no-textconv',
+    '--no-color',
+    '--no-renames',
+    '--ignore-submodules=none',
+  ];
+
+  const history = await readPatch([
+    'log',
+    '--root',
+    '--format=commit %H',
+    '--no-show-signature',
+    '--diff-merges=combined',
+    ...patchOptions,
+    ...outgoing,
+  ]);
+
   const removals = new Set<string>();
 
   if (deleted.length) {
-    const patch = [
-      '--diff-filter=D',
-      '--ignore-submodules=none',
-      '--patch',
-      '--no-ext-diff',
-      '--no-textconv',
-      '--no-color',
-      '--no-renames',
-    ];
+    const patch = ['--diff-filter=D', ...patchOptions];
 
-    const forDeleted = async (args: string[]) => {
-      const { input, output, finished, close } = rawGit(
-        root,
-        ['--literal-pathspecs', ...args, '--', ...deleted],
-        signal,
-      );
-
-      input.end();
-
-      try {
-        const patch = await text(output);
-        await finished;
-
-        return patch.replace(/\n$/, '');
-      } finally {
-        await close();
-      }
-    };
+    const forDeleted = (args: string[]) =>
+      readPatch(['--literal-pathspecs', ...args, '--', ...deleted]);
 
     removals.add(
       await forDeleted([
@@ -868,6 +892,7 @@ export async function expandedTargets(
   return {
     base,
     deleted,
+    history,
     removals: [...removals].filter(Boolean).join('\n\n'),
     checkTexts: (texts: Texts) => checkTexts(root, tree, texts, signal),
   };

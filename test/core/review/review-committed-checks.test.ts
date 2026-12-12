@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
 import { mkdir, rename, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { Readable, Writable } from 'node:stream';
+import { NativeStopTimeout } from '../../../src/agents/shutdown.js';
 import { test, vi } from 'vitest';
-import { runCommand } from '../../../src/core/repository/command.js';
+import {
+  runCommand,
+  streamCommand,
+} from '../../../src/core/repository/command.js';
 import { checkTargets } from '../../../src/core/review/review-checks.js';
 import { expandedTargets } from '../../../src/core/review/expanded-review.js';
 import { setup } from '../../fixtures/feedback-reviews.js';
@@ -287,7 +292,8 @@ test('expanded verification shows removed text from a deletion on the published 
     'x'.repeat(1024 * 1024) + '\nold evidence\n',
   );
 
-  await at('add', 'old.md');
+  await writeFile(join(cwd, '.gitattributes'), 'old.md -diff\n');
+  await at('add', 'old.md', '.gitattributes');
   await at('commit', '-m', 'base evidence');
   source.baseCommit = await head();
   await at('rm', 'old.md');
@@ -308,6 +314,112 @@ test('expanded verification shows removed text from a deletion on the published 
 
   assert.deepEqual(expanded.deleted, ['old.md']);
   assert.match(expanded.removals, /^-old evidence$/m);
+});
+
+test('a truncated deletion patch surfaces the Git shutdown result', async (t) => {
+  const { cwd, source } = await setup(t);
+  const at = (...args: string[]) => git(cwd, ...args);
+  const file = join(cwd, 'old.md');
+  await writeFile(file, 'obsolete\n');
+  await at('add', 'old.md');
+  await at('commit', '-m', 'base');
+  const published = await at('rev-parse', 'HEAD');
+  source.baseCommit = source.pullRequest.commit = published;
+  await at('commit', '--allow-empty', '-m', 'prepare feedback');
+  const prepared = await at('rev-parse', 'HEAD');
+  await at('rm', 'old.md');
+  await at('commit', '-m', 'delete old file');
+
+  const native = await vi.importActual<{ streamCommand: typeof streamCommand }>(
+    '../../../src/core/repository/command.js',
+  );
+
+  const timeout = new NativeStopTimeout();
+
+  vi.mocked(streamCommand).mockImplementation((command, args, options) => {
+    if (!args.includes('--diff-filter=D'))
+      return native.streamCommand(command, args, options);
+
+    const output = new Readable({
+      read() {
+        this.destroy(
+          Object.assign(new Error('pipe closed'), {
+            code: 'ERR_STREAM_PREMATURE_CLOSE',
+          }),
+        );
+      },
+    });
+
+    const finished = Promise.reject<void>(timeout);
+    void finished.catch(() => {});
+
+    return { input: new Writable(), output, finished, close: async () => {} };
+  });
+
+  try {
+    await assert.rejects(
+      expandedTargets(
+        cwd,
+        source.pullRequest,
+        prepared,
+        await at('rev-parse', 'HEAD'),
+        [],
+        new AbortController().signal,
+      ),
+      (error) => error === timeout,
+    );
+  } finally {
+    vi.mocked(streamCommand).mockImplementation(native.streamCommand);
+  }
+});
+
+test('expanded verification preserves reverted text and executable mode changes in review evidence', async (t) => {
+  const { cwd, source } = await setup(t);
+  const at = (...args: string[]) => git(cwd, ...args);
+  const head = () => at('rev-parse', 'HEAD');
+  const file = join(cwd, 'mode.txt');
+  await writeFile(file, 'original\n');
+  await at('add', 'mode.txt');
+  await at('commit', '-m', 'base');
+  source.baseCommit = source.pullRequest.commit = await head();
+  await writeFile(file, 'intermediate\n');
+  await at('add', 'mode.txt');
+  await at('update-index', '--chmod=+x', 'mode.txt');
+  await at('commit', '-m', 'intermediate change');
+  const prepared = await head();
+  await at('checkout', source.baseCommit, '--', 'mode.txt');
+  await at('commit', '-m', 'restore original');
+
+  const result = await expandedTargets(
+    cwd,
+    source.pullRequest,
+    prepared,
+    await head(),
+    ['mode.txt'],
+    new AbortController().signal,
+  );
+
+  assert.match(result.history, /^\+intermediate$/m);
+  assert.match(result.history, /^-intermediate$/m);
+  assert.match(result.history, /old mode 100644\nnew mode 100755/);
+  assert.match(result.history, /old mode 100755\nnew mode 100644/);
+});
+
+test('continued definitions, lazy blockquotes and linked reference images report each missing target once', async () => {
+  const { root, commit } = await committed({
+    'plan.md':
+      '[one]:\n  one.md\n[two]: two.md\n\n[two]\n\n> [wrap](\nmissing.md)\n\n# [![Alt](missing.png) [note]][guide]\n\n[guide]: guide.md\n',
+  });
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+  const failures = await checkTargets(root, snapshot, { root, commit });
+
+  assert.deepEqual(
+    failures.map(({ message }) => message),
+    ['two.md', 'missing.md', 'missing.png', 'guide.md'].map(
+      (path) => `link target ${path} does not exist`,
+    ),
+  );
 });
 
 test('a blank line ends the table block even after a nested pre opener', async () => {

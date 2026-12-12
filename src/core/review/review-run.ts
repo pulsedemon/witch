@@ -1108,6 +1108,7 @@ async function runReview(
                   (file) => !Object.hasOwn(expansion.discovery.texts, file),
                 ),
                 deleted: prepared.deleted,
+                history: prepared.history,
                 removals: prepared.removals,
                 omitted: Object.keys(expansion.discovery.texts).filter(
                   (file) => !citations.includes(file),

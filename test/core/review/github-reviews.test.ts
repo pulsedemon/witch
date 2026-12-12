@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import {
   isCopilot,
+  readPublishedRefs,
   reviewCommitPushed,
 } from '../../../src/core/review/github-reviews.js';
 import type { Run } from '../../../src/core/repository/repository.js';
@@ -15,6 +16,46 @@ import {
   scriptedReviews,
   thread,
 } from '../../fixtures/github-reviews.js';
+
+test('published refs require a single metadata read', async () => {
+  const base = 'c'.repeat(40);
+  const calls: string[][] = [];
+
+  const refs = await readPublishedRefs(
+    scriptedPr,
+    '/repo',
+    new AbortController().signal,
+    async (_cmd, args) => {
+      calls.push(args);
+
+      return {
+        stdout: JSON.stringify({
+          data: {
+            repository: {
+              pullRequest: {
+                ...scriptedMetadata,
+                baseRef: { target: { oid: base } },
+              },
+            },
+          },
+        }),
+        stderr: '',
+      };
+    },
+  );
+
+  assert.equal(calls.length, 1);
+
+  assert.doesNotMatch(
+    calls[0]!.join(' '),
+    /reviewThreads|reviewRequests|check-runs|rules\/branches/,
+  );
+
+  assert.deepEqual(refs, {
+    pullRequest: { ...scriptedPr, commit: 'fresh-head' },
+    baseCommit: base,
+  });
+});
 
 test('submitted feedback survives removal of the request and preserves source relationships', async () => {
   const f = scriptedReviews();
