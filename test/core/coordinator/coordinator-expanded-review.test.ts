@@ -73,6 +73,7 @@ type Fault =
   | 'restored base deletion omitted'
   | 'stale retained review'
   | 'final correction adds a bad link'
+  | 'commit during failed verification'
   | 'refusal'
   | 'unresolved'
   | 'conflicting reply';
@@ -391,7 +392,10 @@ async function expanding(
       return [outcome];
     }
 
-    if (fault === 'refusal')
+    if (fault === 'commit during failed verification')
+      await at('commit', '--allow-empty', '-m', 'advance during verification');
+
+    if (fault === 'refusal' || fault === 'commit during failed verification')
       return [{ code: 1, status: 'failed', report: 'reviewer refused' }];
 
     if (deletions) {
@@ -1171,6 +1175,7 @@ test.for([
     1,
     /successor review must cover exactly the changed paths/,
   ],
+  ['commit during failed verification', 2, /prepared review commit changed/],
   ['refusal', 2, /reviewer refused/],
   [
     'final correction adds a bad link',

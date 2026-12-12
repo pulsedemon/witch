@@ -1260,6 +1260,8 @@ async function runReview(
         ? undefined
         : 'the targets changed during verification';
 
+      if (!stale && committed) await preparedHead(signal);
+
       const details = stale ? `${diagnostics} · ${stale}` : diagnostics;
 
       const outcome = stopped(
