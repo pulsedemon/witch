@@ -103,7 +103,7 @@ test('verification reads the corrected text, accounts for discovery blockers and
 
   assert.match(
     h.notice('Review finished')!,
-    /^Review finished: settled: round 2 found no blockers in a verification pass after changes from its non-blocking correction · 2 non-blocking findings sent · 0 mechanical failures remain/,
+    /^Review finished: settled: round 2 found no blockers in a verification pass · final targets differ from the snapshot reviewers checked · 2 non-blocking findings sent · 0 mechanical failures remain/,
   );
 });
 

@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
-import { unlink, writeFile } from 'node:fs/promises';
+import { link, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'vitest';
+import { setImmediate } from 'node:timers/promises';
+import { test, vi } from 'vitest';
+import { PromptDelivery } from '../../../src/core/prompt-delivery.js';
 import {
   harness,
   names,
@@ -17,6 +19,17 @@ test('unapplied blockers stop the review', async (t) => {
 
   assert.equal(await h.coordinator.review('plan.md'), false);
   assert.ok(h.notice('Review stopped: the blockers were not applied'));
+});
+
+test('the hard-link refusal reports the actual input restriction', async (t) => {
+  const h = await harness(t);
+  await link(join(h.cwd, 'plan.md'), join(h.cwd, 'alias.md'));
+  assert.equal(await h.coordinator.review('plan.md'), false);
+
+  assert.match(
+    h.notice('Review refused: plan.md')!,
+    /Review refused: plan\.md\. Review input has another hard link/,
+  );
 });
 
 test('verification checks a recorded decline against unchanged targets', async (t) => {
@@ -112,13 +125,117 @@ test('a blocker cited past the end of its target reaches the correction at line 
         }
       : {};
 
-  h.corrections.push(() => h.setLines({ 1: 'fixed one' }));
-  await h.coordinator.review('plan.md');
+  assert.equal(await h.coordinator.review('plan.md'), false);
+  assert.ok(h.notice('Review stopped: the blockers were not applied'));
 
   assert.match(
     h.correctionReports()[0]!,
     /Blocking:\n1\. plan\.md: plan\.md:31: issue on line 31\n(?:.*\n)*2\. plan\.md: issue on line 0$/m,
   );
+});
+
+test('the outcome describes an external edit during a no-op correction', async (t) => {
+  const h = await harness(t);
+  const entered = Promise.withResolvers<void>();
+  const saved = Promise.withResolvers<void>();
+  const reports: string[] = [];
+
+  h.state.outcome = (_round, { runtime }) =>
+    runtime === 'claude' ? { findings: [{ line: 4, blocking: false }] } : {};
+
+  h.corrections.push(() => {
+    entered.resolve();
+
+    return saved.promise;
+  });
+
+  const reviewing = h.coordinator.review('plan.md', {
+    retain: (report) => reports.push(report),
+    finalCorrection: () => {},
+  });
+
+  try {
+    await entered.promise;
+    await h.setLines({ 4: 'saved from the editor' });
+  } finally {
+    saved.resolve();
+  }
+
+  assert.equal(await reviewing, true);
+  const timing = /final targets differ from the snapshot reviewers checked/;
+  assert.match(h.notice('Review finished')!, timing);
+  assert.match(reports.join('\n'), timing);
+
+  assert.doesNotMatch(
+    reports.join('\n'),
+    /changes from its non-blocking correction/,
+  );
+});
+
+test('shutdown still owns an in-flight report after its retained batch fails', async (t) => {
+  const h = await harness(t);
+  const started = Promise.withResolvers<void>();
+  const send = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<AbortSignal>();
+  const hold = Promise.withResolvers<void>();
+  const failed = Promise.withResolvers<void>();
+  const failure = new Error('fixture reviewer cleanup failed');
+
+  const delivery = vi
+    .spyOn(PromptDelivery.prototype, 'familiarReport')
+    .mockImplementation(async (_record, _name, _report, signal) => {
+      entered.resolve(signal);
+      await hold.promise;
+    });
+
+  const retire = vi
+    .spyOn(h.coordinator.reviewers, 'retain')
+    .mockReturnValue(true);
+
+  const run = vi
+    .spyOn(h.coordinator.reviewers, 'run')
+    .mockImplementation(async ({ reviewers, settled }) => {
+      started.resolve();
+      await send.promise;
+
+      settled?.(0, {
+        code: 0,
+        status: 'completed',
+        model: reviewers[0]!.route!.model,
+        report: '```json\n{"findings":[]}\n```',
+      });
+
+      await entered.promise;
+      failed.resolve();
+
+      throw failure;
+    });
+
+  const reviewing = h.coordinator.review('plan.md');
+
+  try {
+    await started.promise;
+    await h.coordinator.interrupt();
+    assert.equal(await reviewing, false);
+    send.resolve();
+    const signal = await entered.promise;
+    await failed.promise;
+    await setImmediate();
+    assert.equal(h.coordinator.snapshot.error, failure.message);
+
+    await assert.rejects(
+      h.coordinator.close(),
+      /fixture reviewer cleanup failed/,
+    );
+
+    assert.equal(signal.aborted, true);
+  } finally {
+    send.resolve();
+    hold.resolve();
+    delivery.mockRestore();
+    retire.mockRestore();
+    run.mockRestore();
+  }
 });
 
 test('a copy of a sent mechanical failure that the correction adds above it reaches the next correction', async (t) => {

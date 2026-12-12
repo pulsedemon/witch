@@ -79,6 +79,8 @@ interface ReviewHost {
   lifetime: ReviewLifetime;
   notice(text: string): void;
 
+  failed(error: unknown): void;
+
   display(update: DisplayUpdate): void;
 
   /** keeps context for the agent's next turn. */
@@ -145,7 +147,8 @@ export class FileReviews {
     if (!batch) return stop;
 
     this.retained.add(review);
-    void batch.catch(this.failed).finally(() => this.retained.delete(review));
+    const forget = () => this.retained.delete(review);
+    void batch.then(forget, forget);
 
     return stop;
   }
@@ -198,7 +201,7 @@ export class FileReviews {
 
   async run(
     argument: string,
-    host: Omit<ReviewHost, 'lifetime'>,
+    host: Omit<ReviewHost, 'lifetime' | 'failed'>,
   ): Promise<boolean> {
     const lifetime = new ReviewLifetime();
     this.current ??= lifetime;
@@ -209,6 +212,7 @@ export class FileReviews {
       return await runReviewCommand(argument, {
         ...host,
         lifetime,
+        failed: this.failed,
         notice: (text) => {
           reasons.push(text);
           host.notice(text);
@@ -320,10 +324,15 @@ async function reviewTargets(
       const opened = await openReviewFile(path, roots, control);
       await opened.file.close();
     } catch (error) {
-      if (!gone(error) && !(error instanceof ReviewInputError)) throw error;
+      if (gone(error))
+        return {
+          refused: `Review refused: ${file} is not a file in ${cwd}. ${errorMessage(error)}`,
+        };
+
+      if (!(error instanceof ReviewInputError)) throw error;
 
       return {
-        refused: `Review refused: ${file} is not a file in ${cwd}. ${errorMessage(error)}`,
+        refused: `Review refused: ${file}. ${errorMessage(error)}`,
       };
     }
 
@@ -593,17 +602,19 @@ async function collectReviewerBatch(
 
   const delivered = lifetime.track(
     batch
-      .finally(() => signal.removeEventListener('abort', deliverFinished))
       .catch((error: unknown) => {
-        if (lifetime.retained && isReviewAbort(error, signal)) return [];
+        if (lifetime.retained) {
+          if (isReviewAbort(error, signal)) return [];
+
+          host.failed(error);
+        }
 
         throw error;
       })
-      .then(async (results) => {
+      .finally(async () => {
+        signal.removeEventListener('abort', deliverFinished);
         deliverFinished();
         await Promise.all(reporting);
-
-        return results;
       }),
   );
 
@@ -1082,7 +1093,7 @@ async function runReview(
       if (same(corrected.texts, texts))
         return outcome(settled, true, final.length);
 
-      const stop = `${settled} after changes from its non-blocking correction`;
+      const stop = `${settled} · final targets differ from the snapshot reviewers checked`;
 
       if (!host.finalCorrection) return outcome(stop, true, final.length);
 

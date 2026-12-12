@@ -447,7 +447,7 @@ export class PromptDelivery {
       // the outcome quotes reviewer output, so it goes as an untrusted report beside Witch's own instruction
       result = await this.turns.continueReview(
         correctionDigests
-          ? `${instruction}\n\nWitch verified the final non-blocking correction. Checked target SHA-256 digests by checkout-relative path: ${JSON.stringify(correctionDigests)}`
+          ? `${instruction}\n\nWitch mechanically checked the final target snapshot. Before pushing without another review, verify that each edit since the reviewers read the targets fixes a non-blocking finding from that round. Checked target SHA-256 digests by checkout-relative path: ${JSON.stringify(correctionDigests)}`
           : instruction,
         {
           report: reviewReport(continuation),
