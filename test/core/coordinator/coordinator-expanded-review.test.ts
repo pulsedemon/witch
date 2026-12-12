@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { promises as files } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
@@ -7,6 +9,7 @@ import {
   NativeStopTimeout,
   stopOptions,
 } from '../../../src/agents/shutdown.js';
+import * as checkoutGit from '../../../src/core/repository/checkout-git.js';
 import * as expandedReview from '../../../src/core/review/expanded-review.js';
 import { retryable } from '../../../src/core/review/feedback-receipts.js';
 import {
@@ -43,9 +46,13 @@ type Fault =
   | 'base unavailable locally'
   | 'interrupted preflight'
   | 'interrupted Git preflight'
+  | 'interrupted context staging'
+  | 'interrupted context removal'
   | 'HEAD capture timed out'
   | 'replacement tip'
   | 'octopus merge'
+  | 'renamed merge result omitted'
+  | 'restored base deletion omitted'
   | 'refusal'
   | 'unresolved'
   | 'conflicting reply';
@@ -98,12 +105,19 @@ async function expanding(
   await write(behavior, 'export const limit = 1;\n');
   await write('test/check.ts', 'export const expected = 1;\n');
 
+  if (deletions) await write('constructor', 'legacy\n');
+
+  if (fault === 'restored base deletion omitted')
+    await write('legacy.ts', 'export const legacy = true;\n');
+
   if (subdirectory) await write('upstream.ts', 'export const oldBase = 3;\n');
 
   const initial = await commit(
     'base',
     behavior,
     'test/check.ts',
+    ...(deletions ? ['constructor'] : []),
+    ...(fault === 'restored base deletion omitted' ? ['legacy.ts'] : []),
     ...(subdirectory ? ['upstream.ts'] : []),
   );
 
@@ -123,6 +137,20 @@ async function expanding(
 
   publishFixtureHead(initial);
   x.source.baseCommit = initial;
+
+  if (
+    fault === 'renamed merge result omitted' ||
+    fault === 'restored base deletion omitted'
+  ) {
+    await at('switch', '-c', 'published-base');
+
+    if (fault === 'renamed merge result omitted')
+      await at('mv', behavior, 'renamed.ts');
+    else await at('rm', 'legacy.ts');
+
+    x.source.baseCommit = await commit('change the published base file');
+    await at('switch', 'feat/reviews');
+  }
 
   if (subdirectory) {
     await at('switch', '-c', 'published-base');
@@ -144,6 +172,49 @@ async function expanding(
   let blocked = '';
   const preflight = Promise.withResolvers<AbortSignal>();
   const gitCleanup = Promise.withResolvers<never>();
+  const contextPaused = Promise.withResolvers<string>();
+  const releaseContext = Promise.withResolvers<void>();
+  const contextRemoved = Promise.withResolvers<void>();
+
+  if (
+    fault === 'interrupted context staging' ||
+    fault === 'interrupted context removal'
+  ) {
+    const stage = expandedReview.committedReviewContext;
+    const remove = files.rm;
+    t.onTestFinished(() => releaseContext.resolve());
+
+    vi.spyOn(expandedReview, 'committedReviewContext').mockImplementationOnce(
+      async (...args) => {
+        const directory = args[2];
+
+        const removal = vi
+          .spyOn(files, 'rm')
+          .mockImplementation(async (path, options) => {
+            if (path !== directory) return remove(path, options);
+
+            if (fault === 'interrupted context removal') {
+              contextPaused.resolve(directory);
+              await releaseContext.promise;
+            }
+
+            await remove(path, options);
+            contextRemoved.resolve();
+            removal.mockRestore();
+            syncBuiltinESMExports();
+          });
+
+        syncBuiltinESMExports();
+
+        if (fault === 'interrupted context staging') {
+          contextPaused.resolve(directory);
+          await releaseContext.promise;
+          await mkdir(directory);
+        } else await stage(...args);
+      },
+    );
+  }
+
   const launch = x.c.reviewers.run.bind(x.c.reviewers);
   x.a.coordination.ownFamiliars = x.c.reviewers;
 
@@ -153,7 +224,7 @@ async function expanding(
   });
 
   x.c.reviewers.run = async (input) => {
-    const { reviewers, targets, verificationBlockers } = input;
+    const { cwd, reviewers, targets, verificationBlockers } = input;
     const first = ++phase === 1;
     const state = await save();
     batchId ||= state.batch!.id;
@@ -190,11 +261,16 @@ async function expanding(
       ];
     }
 
-    assert.deepEqual(targets, [
-      behavior,
-      'test/check.ts',
-      ...(subdirectory ? ['upstream.ts'] : []),
-    ]);
+    assert.deepEqual(
+      targets,
+      deletions
+        ? [behavior, 'constructor', 'test/check.ts']
+        : [
+            behavior,
+            'test/check.ts',
+            ...(subdirectory ? ['guide.md', 'upstream.ts'] : []),
+          ],
+    );
 
     assert.equal(verificationBlockers, 1);
     assert.match(brief, /update the checker together with the behavior/);
@@ -234,7 +310,7 @@ async function expanding(
           kind: 'familiar-register', run, name: ${JSON.stringify(reviewer.name)}, runtime: 'claude',
         });
         assert.equal(response.kind, 'familiar-registered');
-        assert.deepEqual(response.reviewTargets, ['behavior.ts', 'test/check.ts']);
+        assert.deepEqual(response.reviewTargets, ['behavior.ts', 'constructor', 'test/check.ts']);
         assert.equal(response.verificationBlockers, 1);
         await writeFile(${JSON.stringify(reviewer.reportFile)}, ${JSON.stringify(result)});
         await callControl(binding, {
@@ -257,7 +333,21 @@ async function expanding(
     assert.match(brief, /export const limit = 2;/);
     assert.match(brief, /export const expected = 2;/);
 
-    if (subdirectory) assert.match(brief, /^-export const oldBase = 3;/m);
+    if (subdirectory) {
+      assert.match(brief, /^-export const oldBase = 3;/m);
+
+      assert.equal(
+        await readFile(join(root, 'main-only.ts'), 'utf8'),
+        'uncommitted\n',
+      );
+
+      assert.equal(
+        await readFile(join(cwd, 'main-only.ts'), 'utf8'),
+        'export const fromBase = 4;\n',
+      );
+
+      assert.match(brief, /guide\.md:1: link target absent\.md does not exist/);
+    }
 
     if (fault === 'base moved after verification')
       x.source.baseCommit = prepared;
@@ -286,15 +376,24 @@ async function expanding(
           return;
 
         unsubscribe();
+        const gitIn = checkoutGit.gitIn;
 
-        vi.spyOn(expandedReview, 'reviewTip').mockImplementationOnce(
-          async (_cwd, signal) => {
+        const mock = vi
+          .spyOn(checkoutGit, 'gitIn')
+          .mockImplementation((cwd, signal, locale) => async (...args) => {
+            if (
+              args[0] !== '--no-replace-objects' ||
+              args[1] !== 'rev-parse' ||
+              args.at(-1) !== 'HEAD'
+            )
+              return gitIn(cwd, signal, locale)(...args);
+
+            mock.mockRestore();
             assert.ok(signal);
             preflight.resolve(signal);
 
             return gitCleanup.promise;
-          },
-        );
+          });
       });
 
       t.onTestFinished(unsubscribe);
@@ -387,12 +486,13 @@ async function expanding(
       prompt.includes('Witch requires expanded verification for this batch')
     ) {
       if (deletions) {
-        await at('rm', behavior, 'test/check.ts');
+        await at('rm', behavior, 'constructor', 'test/check.ts');
         prepared = await commit('remove obsolete behavior');
       } else if (subdirectory) {
         await at('switch', '-c', 'side-fix');
         await write('test/check.ts', 'export const expected = 2;\n');
-        await commit('expand feedback fix', 'test/check.ts');
+        await write('guide.md', '[guide](absent.md)\n');
+        await commit('expand feedback fix', 'test/check.ts', 'guide.md');
 
         await at(
           'update-ref',
@@ -403,6 +503,38 @@ async function expanding(
         await at('switch', 'feat/reviews');
         await at('merge', '--no-ff', '--no-edit', 'side-fix');
         prepared = (await at('rev-parse', 'HEAD')).stdout.trim();
+        await write('main-only.ts', 'uncommitted\n');
+      } else if (fault === 'renamed merge result omitted') {
+        await at('merge', '--no-ff', '--no-edit', 'published-base');
+        prepared = (await at('rev-parse', 'HEAD')).stdout.trim();
+
+        assert.equal(
+          await readFile(join(root, 'renamed.ts'), 'utf8'),
+          'export const limit = 2;\n',
+        );
+
+        await request('');
+
+        return;
+      } else if (fault === 'restored base deletion omitted') {
+        await write('test/check.ts', 'export const expected = 2;\n');
+        const parent = await commit('expand feedback fix', 'test/check.ts');
+        const tree = (await at('rev-parse', `${parent}^{tree}`)).stdout.trim();
+
+        prepared = (
+          await at(
+            'commit-tree',
+            tree,
+            '-p',
+            parent,
+            '-p',
+            x.source.baseCommit!,
+            '-m',
+            'keep the outgoing tree',
+          )
+        ).stdout.trim();
+
+        await at('update-ref', ref, prepared);
       } else if (fault === 'octopus merge') {
         const output = async (...args: string[]) =>
           (await at(...args)).stdout.trim();
@@ -500,7 +632,11 @@ async function expanding(
         return;
       }
 
-      await request(deletions ? '' : `${behavior} test/check.ts`);
+      await request(
+        deletions
+          ? ''
+          : `${behavior} test/check.ts${subdirectory ? ' guide.md' : ''}`,
+      );
 
       if (earlyReceipt) {
         assert.notEqual((await save()).batch!.result, priorResult);
@@ -525,6 +661,13 @@ async function expanding(
       assert.equal(fault, undefined);
       assert.equal(phase, 2);
       assert.match(prompt, new RegExp(prepared));
+
+      if (subdirectory)
+        assert.match(
+          x.a.a.inputs.at(-1)?.familiarReports?.join('\n') ?? '',
+          /guide\.md:1: link target absent\.md does not exist/,
+        );
+
       assert.equal(await published(), initial);
       await at('merge-base', '--is-ancestor', initial, prepared);
 
@@ -538,6 +681,9 @@ async function expanding(
       await reply(x.f, x.a, x.source, prepared);
       receipt = prepared;
     } else if (prompt.startsWith(followUp)) {
+      if (fault === 'missing initial commit')
+        assert.match(prompt, /Witch could not verify the prepared commit/);
+
       blocked = x.a.a.inputs.at(-1)?.familiarReports?.join('\n') ?? '';
       await writeBlocked(blocked || 'review stopped');
     }
@@ -555,12 +701,34 @@ async function expanding(
     const signal = await preflight.promise;
     const deadline = performance.now();
 
+    const stopping = assert.rejects(
+      x.c.interrupt({ deadline }),
+      NativeStopTimeout,
+    );
+
     try {
-      await x.c.interrupt({ deadline });
       assert.equal(stopOptions(signal)?.deadline, deadline);
     } finally {
       gitCleanup.reject(new NativeStopTimeout());
     }
+
+    await stopping;
+  }
+
+  if (
+    fault === 'interrupted context staging' ||
+    fault === 'interrupted context removal'
+  ) {
+    const directory = await contextPaused.promise;
+
+    try {
+      await x.c.interrupt();
+    } finally {
+      releaseContext.resolve();
+    }
+
+    await contextRemoved.promise;
+    await assert.rejects(files.stat(directory), { code: 'ENOENT' });
   }
 
   const finished = (text: string) =>
@@ -632,12 +800,25 @@ test('interrupting the expanded verification preflight stops the GitHub read and
   assert.equal(await run.published(), run.initial);
 });
 
-test('the expanded verification Git preflight receives the shared stop deadline', async (t) => {
+test('Escape reports when the expanded verification Git preflight misses its cleanup deadline', async (t) => {
   const run = await expanding(t, { fault: 'interrupted Git preflight' });
   assert.equal(run.phase, 2);
   assert.equal(run.receipt, '');
   assert.equal(await run.published(), run.initial);
 });
+
+test.for([
+  ['interrupted context staging', 1],
+  ['interrupted context removal', 2],
+] as const)(
+  '%s releases Escape and removes the context once the filesystem returns',
+  async ([fault, phase], t) => {
+    const run = await expanding(t, { fault });
+    assert.equal(run.phase, phase);
+    assert.equal(run.receipt, '');
+    assert.equal(await run.published(), run.initial);
+  },
+);
 
 test('a HEAD capture timeout preserves the expansion turn receipt and retry flag', async (t) => {
   const run = await expanding(t, { fault: 'HEAD capture timed out' });
@@ -696,6 +877,16 @@ test.for([
     /published base changed after verification/,
   ],
   ['octopus merge', 1, /outgoing merge with more than two parents/],
+  [
+    'renamed merge result omitted',
+    1,
+    /successor review must cover every outgoing file/,
+  ],
+  [
+    'restored base deletion omitted',
+    1,
+    /successor review must cover every outgoing file/,
+  ],
   ['refusal', 2, /reviewer refused/],
   ['unresolved', 2, /unresolved or new blockers/],
   ['conflicting reply', 1, /invalid or conflicting blockers/],
@@ -718,4 +909,62 @@ test('expansion selection uses the final parsed object rather than a quotation',
     ),
     [],
   );
+});
+
+test('expanded merge coverage compares committed entries without invoking a merge driver', async (t) => {
+  const { cwd, source } = await setup(t);
+
+  const run = async (...args: string[]) =>
+    (await git('-C', cwd, ...args)).stdout.trim();
+
+  const write = (path: string, value: string) =>
+    writeFile(join(cwd, path), value);
+
+  const commit = async (message: string) => {
+    await run('add', '.');
+    await run('commit', '-m', message);
+
+    return run('rev-parse', 'HEAD');
+  };
+
+  await write('.gitattributes', 'value.txt merge=probe\n');
+  await write('value.txt', 'original\n');
+  const initial = await commit('initial');
+  await write('value.txt', 'proposed\n');
+  const proposed = await commit('proposed');
+  await run('switch', '-c', 'upstream', initial);
+  await write('value.txt', 'upstream\n');
+  source.baseCommit = await commit('upstream');
+  source.pullRequest.commit = initial;
+  await run('switch', 'feat/reviews');
+  await write('value.txt', 'resolved\n');
+  await run('add', 'value.txt');
+  const tree = await run('write-tree');
+
+  const merge = await run(
+    'commit-tree',
+    tree,
+    '-p',
+    proposed,
+    '-p',
+    source.baseCommit,
+    '-m',
+    'resolved',
+  );
+
+  await run('update-ref', ref, merge);
+  const marker = join(cwd, 'driver-ran');
+  await run('config', 'merge.probe.driver', `touch ${quote(marker)}`);
+
+  const target = await expandedReview.expandedTargets(
+    cwd,
+    source.pullRequest,
+    proposed,
+    merge,
+    ['value.txt'],
+    new AbortController().signal,
+  );
+
+  target.checkTexts({ 'value.txt': 'resolved\n' });
+  await assert.rejects(readFile(marker), { code: 'ENOENT' });
 });
