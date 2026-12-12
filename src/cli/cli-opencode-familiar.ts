@@ -128,7 +128,11 @@ export async function runOpencodeFamiliar(
 
     const resendFindings =
       registration.reviewTargets &&
-      findingsResend(registration.reviewTargets, process.cwd());
+      findingsResend(
+        registration.reviewTargets,
+        process.cwd(),
+        registration.verificationBlockers,
+      );
 
     startup = setTimeout(
       () =>

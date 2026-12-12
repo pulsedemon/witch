@@ -52,6 +52,7 @@ export class Reviewers {
       retired?: true;
       stop?: () => void;
       targets?: readonly string[];
+      verificationBlockers?: number | undefined;
     }
   >();
   private readonly runs = new Map<
@@ -91,6 +92,9 @@ export class Reviewers {
         readOnlyReview: true,
         ...(expected.targets && {
           reviewTargets: [...expected.targets],
+          ...(expected.verificationBlockers !== undefined && {
+            verificationBlockers: expected.verificationBlockers,
+          }),
         }),
       };
 
@@ -184,6 +188,7 @@ export class Reviewers {
     cwd,
     reviewers,
     targets,
+    verificationBlockers,
     signal,
     settled,
   }: {
@@ -191,13 +196,15 @@ export class Reviewers {
     reviewers: readonly Reviewer[];
     /** the files whose findings each registered reviewer reports. */
     targets?: readonly string[];
+    verificationBlockers?: number;
     signal: AbortSignal;
     settled?(index: number, result: ReviewerResult): void;
   }): Promise<ReviewerResult[]> {
     if (signal.aborted)
       return reviewers.map(() => ({ code: null, report: '' }));
 
-    for (const { name } of reviewers) this.expected.set(name, { targets });
+    for (const { name } of reviewers)
+      this.expected.set(name, { targets, verificationBlockers });
 
     const live = new Set<number>();
     const failures = new Map<number, unknown>();

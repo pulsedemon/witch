@@ -29,6 +29,7 @@ async function fixture(
     inControl?: boolean;
     /** registers it as a Witch-launched file reviewer of these targets. */
     reviewTargets?: string[];
+    verificationBlockers?: number;
     /** files written into the working directory before launch. */
     files?: Record<string, string>;
   } = {},
@@ -103,6 +104,9 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => {
             ...(options.reviewTargets && {
               readOnlyReview: true as const,
               reviewTargets: options.reviewTargets,
+              ...(options.verificationBlockers !== undefined && {
+                verificationBlockers: options.verificationBlockers,
+              }),
             }),
           }
         : { kind: 'familiar-updated' };
@@ -284,6 +288,46 @@ test('an opencode file reviewer that drifts from the finding keys saves valid fi
 
   assert.deepEqual(more, []);
   assert.match(request!, /findings\.0\.summary/);
+});
+
+test('an opencode verifier resends when its report has findings but omits verdicts', async () => {
+  const valid = [
+    '```json',
+    JSON.stringify({
+      findings: [],
+      verdicts: [
+        {
+          blocker: 1,
+          verdict: 'resolved',
+          evidence: 'line 4 now uses the requested location',
+        },
+      ],
+    }),
+    '```',
+  ].join('\n');
+
+  const f = await fixture({
+    reviewTargets: ['plan.md'],
+    verificationBlockers: 1,
+    files: {
+      'review-reply.txt': '```json\n{"findings":[]}\n```',
+      'review-resend.txt': valid,
+    },
+  });
+
+  assert.equal(await f.exit(), 0, f.output());
+  assert.equal(await readFile(f.report, 'utf8'), valid);
+
+  const [, request, ...more] = (await f.served())
+    .filter(({ path }) => path.endsWith('/prompt'))
+    .map(({ body }) => (body as { text: string }).text);
+
+  assert.deepEqual(more, []);
+
+  assert.match(
+    request!,
+    /one verdict with evidence for each blocker from 1 to 1/,
+  );
 });
 
 test("a failed opencode run fails the familiar with opencode's error", async () => {

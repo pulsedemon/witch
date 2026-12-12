@@ -1017,7 +1017,7 @@ export class Coordinator {
     return acted;
   }
 
-  /** `/review`'s rounds as one operation; true once they settle or stop at a regression and the operation settles cleanly. */
+  /** `/review`'s rounds as one operation; true once they settle and the operation ends cleanly. */
   async review(argument: string, request?: ReviewRequest) {
     const record = this.current();
 

@@ -19,24 +19,20 @@ import {
   snapshotTargets,
 } from './review-files.js';
 import {
-  afterCorrection,
   brief,
-  changes,
   correctionPrompt,
-  decide,
+  describeFinding,
   lineCount,
   parseDeclines,
-  parseFindings,
+  parseFileReview,
+  reviewDiff,
   reviewerCommand,
-  scopeFor,
-  untouched,
 } from './review.js';
 import type {
   Correction,
   Declined,
+  FileReview,
   Finding,
-  Review,
-  SitOut,
   Texts,
 } from './review.js';
 import { checkTargets, reviewRoot } from './review-checks.js';
@@ -320,14 +316,14 @@ async function reviewTargets(
   return files;
 }
 
-/** a retained report passes no `lines`: its findings reach the agent as raw text, never a correction turn. */
+/** retained reports use the same verdict contract but keep their raw citations. */
 function reviewerFindings(
   result: ReviewerResult,
   route: Routed,
   cwd: string,
   files: readonly string[],
-  lines?: ReadonlyMap<string, number>,
-): Review | { failure: string } {
+  options?: Parameters<typeof parseFileReview>[3],
+): FileReview | { failure: string } {
   let reason: string;
 
   if (result.status !== 'completed') {
@@ -343,11 +339,11 @@ function reviewerFindings(
   else if (result.model !== route.model)
     reason = `ran on ${result.model ?? 'an unreported model'}, not ${route.model}`;
   else {
-    const findings = parseFindings(result.report, cwd, files, { lines });
+    const report = parseFileReview(result.report, cwd, files, options);
 
-    if (!('invalid' in findings)) return { runtime: route.runtime, findings };
+    if (!('invalid' in report)) return report;
 
-    reason = `did not report findings: ${findings.invalid}`;
+    reason = `did not report ${options?.verificationBlockers === undefined ? 'findings' : 'verification'}: ${report.invalid}`;
   }
 
   return {
@@ -498,13 +494,16 @@ async function deliverRetainedReview(
   cwd: string,
   files: readonly string[],
   targets: () => Promise<RetainedReview['checkTargets']>,
+  verificationBlockers: number | undefined,
 ): Promise<void> {
   const signal = host.lifetime.workerSignal;
 
   if (signal.aborted) return;
 
   try {
-    const review = reviewerFindings(result, reviewer.route, cwd, files);
+    const review = reviewerFindings(result, reviewer.route, cwd, files, {
+      verificationBlockers,
+    });
 
     if ('failure' in review) {
       host.notice(
@@ -534,6 +533,7 @@ async function collectReviewerBatch(
   files: readonly string[],
   reviewers: readonly (Reviewer & { route: Routed })[],
   targets: () => Promise<RetainedReview['checkTargets']>,
+  verificationBlockers: number | undefined,
   launch: (
     settled: (index: number, result: ReviewerResult) => void,
   ) => Promise<ReviewerResult[]>,
@@ -555,6 +555,7 @@ async function collectReviewerBatch(
           cwd,
           files,
           targets,
+          verificationBlockers,
         ),
       );
     }
@@ -758,13 +759,16 @@ async function runReview(
     };
   };
 
-  let reviewed: Texts | undefined;
-  let next = { number: 1, closing: false };
-  let sittingOut: SitOut[] = [];
+  let verification:
+    | {
+        texts: Texts;
+        blockers: Finding[];
+      }
+    | undefined;
+
   let rounds = 0;
   let blockers = 0;
-  /** every blocker a correction turn declined, which later reviewers are told not to file again. */
-  const declined: Declined[] = [];
+  let declined: Declined[] = [];
   let nonBlocking = 0;
 
   const outcome = (
@@ -794,8 +798,8 @@ async function runReview(
     return outcome(reason, false);
   };
 
-  for (;;) {
-    const number = next.number;
+  for (const number of [1, 2]) {
+    const verificationBlockers = verification?.blockers.length;
     const incomplete = `round ${number} did not complete`;
     let snapshot = await read();
     let failures = await check(snapshot);
@@ -823,8 +827,7 @@ async function runReview(
     const { texts } = snapshot;
     const unreported = new Set(unsent(failures, texts).failures);
     const reported = failures.filter((failure) => !unreported.has(failure));
-    const delta = reviewed ? changes(reviewed, texts) : undefined;
-    const scope = scopeFor(next, delta?.ratio ?? 0);
+    const scope = verification ? 'verification' : 'full';
 
     if (signal.aborted) return stopped(incomplete);
 
@@ -833,12 +836,7 @@ async function runReview(
     signal.addEventListener('abort', cancel, { once: true });
 
     const reply = await Promise.race([
-      router(
-        sittingOut.length
-          ? { ...action, sitOut: sittingOut.map(({ runtime }) => runtime) }
-          : action,
-        signal,
-      ),
+      router(action, signal),
       cancelled.promise,
     ]).finally(() => signal.removeEventListener('abort', cancel));
 
@@ -855,10 +853,6 @@ async function runReview(
     // read before any notice, whose listeners can close Witch and make the lookup throw; a correction that reconnects gets a new prefix
     const prefix = coordination.commandPrefixes().familiar;
 
-    const dropped = sittingOut.filter(({ runtime }) =>
-      reply.sittingOut?.some((out) => out.runtime === runtime),
-    );
-
     const { agents, catalog } = routingView(
       {
         agents: host.agents,
@@ -874,12 +868,7 @@ async function runReview(
           ({ runtime, model }) =>
             `${agentLabel(agents, runtime)} · ${modelName(catalog, runtime, model)}`,
         )
-        .join(', ')}${dropped
-        .map(
-          ({ runtime, why }) =>
-            `; ${agentLabel(agents, runtime)} sits out: ${why}`,
-        )
-        .join('')}`,
+        .join(', ')}`,
     );
 
     const briefFile = join(directory, `round-${number}-brief.md`);
@@ -919,13 +908,18 @@ async function runReview(
       files,
       reviewers,
       targets,
+      verificationBlockers,
       async (settled) => {
         const text = brief({
           texts,
-          scope,
-          ...(scope === 'diff' && delta ? { diff: delta.diff } : {}),
           known: reported,
-          declined,
+          ...(verification && {
+            verification: {
+              blockers: verification.blockers,
+              declined,
+              diff: reviewDiff(verification.texts, texts),
+            },
+          }),
         });
 
         // exclusive, so a link already at the path is never followed
@@ -936,6 +930,7 @@ async function runReview(
           cwd,
           reviewers,
           targets: files,
+          ...(verificationBlockers !== undefined && { verificationBlockers }),
           signal: workerSignal,
           settled,
         });
@@ -944,20 +939,17 @@ async function runReview(
 
     if (!results || signal.aborted) return stopped(incomplete);
 
-    const reviews: Review[] = [];
+    const reviews: FileReview[] = [];
     const failed: { reviewer: Reviewer; failure: string }[] = [];
     const lines = new Map(files.map((file) => [file, lineCount(texts[file]!)]));
 
     for (const [index, result] of results.entries()) {
       const reviewer = reviewers[index]!;
 
-      const review = reviewerFindings(
-        result,
-        reviewer.route,
-        cwd,
-        files,
+      const review = reviewerFindings(result, reviewer.route, cwd, files, {
         lines,
-      );
+        verificationBlockers,
+      });
 
       if ('failure' in review)
         failed.push({ reviewer, failure: review.failure });
@@ -978,7 +970,23 @@ async function runReview(
             )
             .join('; ');
 
-      return stopped(reason, diagnostics);
+      if (!verification) return stopped(reason, diagnostics);
+
+      const outcome = stopped(
+        reason,
+        `${diagnostics} · reports in ${directory}`,
+      );
+
+      if (host.requested) {
+        for (const finding of verification.blockers)
+          host.retain(describeFinding(finding));
+
+        for (const review of reviews)
+          for (const finding of review.findings)
+            host.retain(describeFinding(finding));
+      }
+
+      return outcome;
     }
 
     const afterReviewers = await read();
@@ -987,27 +995,50 @@ async function runReview(
       return stopped('the targets changed while reviewers read them');
 
     rounds++;
+    const findings = reviews.flatMap((review) => review.findings);
+    const sentBlockers = findings.filter(({ blocking }) => blocking);
 
-    const round = {
-      number,
-      scope,
-      runtimes: routes.map(({ runtime }) => runtime),
-    };
+    if (verification) {
+      const discoveryBlockers = verification.blockers;
+      const declinedFindings = new Set(declined.map(({ finding }) => finding));
 
-    const decided = decide({
-      round,
-      reviews,
-      ...(delta ? { previousChanges: delta.changed } : {}),
-    });
+      const unresolved = reviews
+        .flatMap((review) => review.verdicts)
+        .filter(
+          ({ blocker, verdict }) =>
+            verdict === 'blocking' ||
+            (verdict === 'declined' &&
+              !declinedFindings.has(discoveryBlockers[blocker - 1]!)),
+        );
 
-    const findings: Finding[] = reviews.flatMap(({ findings }) => findings);
+      if (sentBlockers.length || unresolved.length) {
+        const reason = 'verification found unresolved or new blockers';
+        const outcome = stopped(reason, `${reason} · reports in ${directory}`);
+
+        if (host.requested) {
+          for (const finding of findings) host.retain(describeFinding(finding));
+
+          for (const { blocker, verdict, evidence } of unresolved) {
+            const finding = discoveryBlockers[blocker - 1]!;
+
+            const detail =
+              verdict === 'declined' ? 'no decline was recorded' : evidence;
+
+            host.retain(
+              `${describeFinding(finding, `${blocker}.`)}\n  Verification: ${detail}`,
+            );
+          }
+        }
+
+        return outcome;
+      }
+    }
+
     let received = false;
 
     const answer = findings.length
       ? await host.turn(correctionPrompt({ findings }), () => (received = true))
       : '';
-
-    const sentBlockers = findings.filter(({ blocking }) => blocking);
 
     // findings the agent received count as sent even when its turn then doesn't settle
     if (received) {
@@ -1017,20 +1048,19 @@ async function runReview(
 
     if (answer === undefined) return stopped(incomplete);
 
-    const declinedNow = parseDeclines(answer, sentBlockers);
-    declined.push(...declinedNow);
     // read before settling, so a correction that removed a target fails the review. with no correction, the text
     // just compared is what settles, so an edit landing after that compare can't pass unreviewed
     const corrected = findings.length ? await read() : afterReviewers;
     const finalFailures = () => (findings.length ? check(corrected) : known);
 
-    if ('stop' in decided) {
+    if (!sentBlockers.length) {
+      const settled = `settled: round ${number} found no blockers in a ${scope} pass`;
       const final = await finalFailures();
 
       if (same(corrected.texts, texts))
-        return outcome(decided.stop, true, final.length);
+        return outcome(settled, true, final.length);
 
-      const stop = `${decided.stop} after changes from its non-blocking correction`;
+      const stop = `${settled} after changes from its non-blocking correction`;
 
       if (!host.finalCorrection) return outcome(stop, true, final.length);
 
@@ -1052,33 +1082,11 @@ async function runReview(
       return outcome(stop, true, final.length, digests);
     }
 
-    const left = untouched(
-      decided.blockers.filter(
-        (blocker) => !declinedNow.some(({ finding }) => finding === blocker),
-      ),
-      texts,
-      corrected.texts,
-    );
+    declined = parseDeclines(answer, sentBlockers);
 
-    const after = afterCorrection({
-      round,
-      blockers: decided.blockers.length,
-      declined: declinedNow.length,
-      untouched: left.untouched.length,
-      uncertain: left.uncertain.length,
-      sittingOut: decided.sittingOut,
-      ...(decided.stopAfter ? { stopAfter: decided.stopAfter } : {}),
-      changedDuring: !same(corrected.texts, texts),
-    });
+    if (declined.length < sentBlockers.length && same(corrected.texts, texts))
+      return stopped('the blockers were not applied');
 
-    if ('stop' in after) {
-      if (!after.ok) return stopped(after.stop);
-
-      return outcome(after.stop, true, (await finalFailures()).length);
-    }
-
-    reviewed = texts;
-    next = after.next;
-    sittingOut = after.sittingOut;
+    verification = { texts, blockers: sentBlockers };
   }
 }

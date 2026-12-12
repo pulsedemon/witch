@@ -189,21 +189,27 @@ export async function runClaudeFamiliar(
   });
 
   try {
-    const { reviewScope, readOnlyReview, reviewTargets, processReport } =
-      await registerFamiliar(
-        binding,
-        run,
-        name,
-        'claude',
-        () => !!stopped,
-        !!review,
-      );
+    const {
+      reviewScope,
+      readOnlyReview,
+      reviewTargets,
+      verificationBlockers,
+      processReport,
+    } = await registerFamiliar(
+      binding,
+      run,
+      name,
+      'claude',
+      () => !!stopped,
+      !!review,
+    );
 
     registered = true;
     const reviewing = !!review || readOnlyReview === true;
 
     const resendFindings =
-      reviewTargets && findingsResend(reviewTargets, process.cwd());
+      reviewTargets &&
+      findingsResend(reviewTargets, process.cwd(), verificationBlockers);
 
     awaitingResult ||= !!resendFindings;
 

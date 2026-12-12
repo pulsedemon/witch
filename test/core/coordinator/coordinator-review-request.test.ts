@@ -15,7 +15,7 @@ import {
 } from '../../fixtures/coordination.js';
 import { readRecord, when } from '../../fixtures/coordinator.js';
 import { refreshed } from '../../fixtures/coordinator-peer-requests.js';
-import { harness, target } from '../../fixtures/review-harness.js';
+import { harness, resolved, target } from '../../fixtures/review-harness.js';
 import { until } from '../../fixtures/within.js';
 
 const follow = 'Continue the task that requested /review';
@@ -140,19 +140,21 @@ test('a request the review refuses at run time still starts the follow-up turn, 
   );
 });
 
-test('a requested diff round settles with the final correction digests in the fixed instruction', async (t) => {
+test('a requested verification pass settles with the final correction digests in the fixed instruction', async (t) => {
   const { h, gate } = await requesting(t, 'plan.md "helper note.txt"');
   await writeFile(join(h.cwd, 'helper note.txt'), 'second target\n');
 
-  h.state.outcome = (round, { runtime }) => {
-    if (runtime !== 'claude') return {};
-
-    if (round === 1) return { findings: [{ line: 5, blocking: true }] };
-
-    if (round === 2) return { findings: [{ line: 7, blocking: false }] };
-
-    return {};
-  };
+  h.state.outcome = (round, { runtime }) =>
+    round === 1
+      ? runtime === 'claude'
+        ? { findings: [{ line: 5, blocking: true }] }
+        : {}
+      : {
+          ...resolved('line 5 now uses the intended value'),
+          ...(runtime === 'claude' && {
+            findings: [{ line: 7, blocking: false }],
+          }),
+        };
 
   h.corrections.push(
     () => h.setLines({ 5: 'fixed blocker' }),
@@ -167,7 +169,7 @@ test('a requested diff round settles with the final correction digests in the fi
 
   assert.match(
     reported(h),
-    /settled: round 2 found no blockers in a diff pass after changes from its non-blocking correction/,
+    /settled: round 2 found no blockers in a verification pass after changes from its non-blocking correction/,
   );
 
   const { prompt, author } = followUps(h)[0]!;
@@ -189,6 +191,89 @@ test('a requested diff round settles with the final correction digests in the fi
 
   assert.doesNotMatch(reported(h), /SHA-256/);
 });
+
+test.for([
+  {
+    name: 'a whole-file blocker survives an unrelated edit',
+    edited: 'unrelated edit',
+    verification: {
+      verdicts: [
+        {
+          blocker: 1,
+          verdict: 'blocking' as const,
+          evidence: 'the required section is still missing',
+        },
+      ],
+    },
+    reason: /verification found unresolved or new blockers/,
+    finding:
+      /1\. plan\.md: missing a required section[^]*Verification: the required section is still missing/,
+  },
+  {
+    name: 'a fix creates a regression on an unchanged line',
+    edited: 'defined section at the wrong offset',
+    verification: {
+      ...resolved('line 5 now defines the section'),
+      findings: [
+        {
+          line: 12,
+          blocking: true,
+          summary: 'line 12 reads the wrong section after the edit',
+        },
+      ],
+    },
+    reason: /verification found unresolved or new blockers/,
+    finding: /plan\.md:12: line 12 reads the wrong section after the edit/,
+  },
+  {
+    name: 'a verifier omits a discovery blocker',
+    edited: 'defined section at the expected offset',
+    verification: { verdicts: [] },
+    reason:
+      /did not report verification: expected one verdict for each blocker from 1 to 1/,
+    finding: /plan\.md: missing a required section/,
+  },
+])(
+  'a requested review stops when $name',
+  async ({ edited, verification, reason, finding }, t) => {
+    const { h, gate } = await requesting(t, 'plan.md');
+
+    h.state.outcome = (round, { runtime }) =>
+      round === 1
+        ? runtime === 'claude'
+          ? {
+              findings: [
+                {
+                  line: 0,
+                  blocking: true,
+                  summary: 'missing a required section',
+                },
+              ],
+            }
+          : {}
+        : runtime === 'claude'
+          ? verification
+          : resolved('the section is at line 5');
+
+    h.corrections.push(() => h.setLines({ 5: edited }));
+    gate.open();
+    await when(h.coordinator, () => followUps(h).length > 0);
+    await idle(h);
+    assert.equal(h.rounds.length, 2);
+    assert.equal(h.correctionReports().length, 1);
+    assert.equal((await h.lines())[4], edited);
+    assert.equal((await h.lines())[11], 'line 12');
+    assert.match(reported(h), reason);
+    assert.match(reported(h), finding);
+
+    assert.doesNotMatch(
+      followUps(h)[0]!.prompt,
+      /SHA-256|missing a required section|line 12 reads/,
+    );
+
+    assert.equal(h.notice('Review finished'), undefined);
+  },
+);
 
 test('a failed reviewer cannot grant push permission through the outcome report', async (t) => {
   const { h, gate } = await requesting(t, 'plan.md');
@@ -658,7 +743,9 @@ test('an agent in the review correction turn is refused while the review runs', 
   h.state.outcome = (round, { runtime }) =>
     round === 1 && runtime === 'claude'
       ? { findings: [{ line: 5, blocking: true }] }
-      : {};
+      : round === 2
+        ? resolved('line 5 has the expected value')
+        : {};
 
   h.corrections.push(async () => {
     refusal = await callControl(binding, { kind: 'review', files: 'plan.md' });
@@ -686,7 +773,9 @@ test('the outcome line counts rounds, blockers and non-blocking findings sent fo
             { line: 25, blocking: false },
           ],
         }
-      : {};
+      : round === 2
+        ? resolved('line 5 has the first value', 'line 6 has the second value')
+        : {};
 
   h.corrections.push(() => h.setLines({ 5: 'fixed five', 6: 'fixed six' }));
   assert.equal(await h.coordinator.review('plan.md'), true);
@@ -716,7 +805,17 @@ test("a correction turn leaves the user's last turn and its completion in place"
   h.state.outcome = (round, { runtime }) =>
     round === 1 && runtime === 'claude'
       ? { findings: [{ line: 5, blocking: true }] }
-      : {};
+      : round === 2
+        ? {
+            verdicts: [
+              {
+                blocker: 1,
+                verdict: 'declined',
+                evidence: 'line 5 already has the expected value',
+              },
+            ],
+          }
+        : {};
 
   h.claude.reply = (prompt) =>
     prompt.includes('Witch review')

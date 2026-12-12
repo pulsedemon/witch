@@ -9,6 +9,7 @@ import type { AgentSession } from '../../../src/agents/types.js';
 import { openReviewFile } from '../../../src/core/review/review-files.js';
 import { ReviewLifetime } from '../../../src/core/review/review-lifetime.js';
 import { TurnGate } from '../../fixtures/agent.js';
+import { when } from '../../fixtures/coordinator.js';
 import {
   claudeRoute,
   codexRoute,
@@ -158,6 +159,66 @@ test('Escape after the last terminal update keeps the report through wrapper exi
     h.claude.inputs.map(({ familiarReports }) => familiarReports),
     [[`File review from ${worker.name}:\n${fileReviewReport}`], undefined],
   );
+});
+
+test('Escape retains a verifier report without settling the review', async (t) => {
+  const { h, reviewing, workers, registerRound } = await gatedReview(t, [
+    claudeRoute,
+  ]);
+
+  const discoverer = workers[0]!;
+  h.corrections.push(() => h.setLines({ 4: 'corrected value' }));
+
+  await discoverer.publish(
+    'completed',
+    fileReviewReport.replace('"blocking":false', '"blocking":true'),
+  );
+
+  await discoverer.exit();
+
+  const {
+    workers: [verifier],
+  } = await registerRound(2);
+
+  assert.equal(verifier!.registration.verificationBlockers, 1);
+
+  const report = [
+    '```json',
+    JSON.stringify({
+      findings: [],
+      verdicts: [
+        {
+          blocker: 1,
+          verdict: 'resolved',
+          evidence: 'line 4 is the corrected value',
+        },
+      ],
+    }),
+    '```',
+  ].join('\n');
+
+  await verifier!.publish('completed', report);
+  await h.coordinator.interrupt();
+  assert.equal(await reviewing, false);
+  await verifier!.exit();
+
+  await when(h.coordinator, () =>
+    h.notices().includes(`File review received from ${verifier!.name}`),
+  );
+
+  assert.equal(h.notice('Review finished'), undefined);
+  assert.equal(h.correctionReports().length, 1);
+  await h.coordinator.send('Read the held verification.');
+
+  await when(h.coordinator, () =>
+    h.claude.inputs.some(
+      ({ prompt }) => prompt === 'Read the held verification.',
+    ),
+  );
+
+  assert.deepEqual(h.claude.inputs.at(-1)!.familiarReports, [
+    `File review from ${verifier!.name}:\n${report}`,
+  ]);
 });
 
 test.for([
