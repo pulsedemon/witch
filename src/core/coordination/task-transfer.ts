@@ -13,7 +13,11 @@ import type {
   TransferField,
 } from './coordination-state.js';
 import type { Snapshot } from '../snapshot.js';
-import { creditCapacity } from '../runtime/usage.js';
+import {
+  creditCapacity,
+  includedPermission,
+  refused,
+} from '../runtime/usage.js';
 import type { PullRequestWork } from './pull-request-work.js';
 
 /** keeps the previous owner from continuing work after its claim moves. */
@@ -63,6 +67,13 @@ export function transferRefusal(
 
   const runtime = state.native?.agent ?? state.conversation?.agent;
   const account = runtime ? state.accounts[runtime] : undefined;
+
+  if (
+    automatic &&
+    includedPermission(account, now) === true &&
+    !refused(account, undefined, now)
+  )
+    return 'It has current permission for included usage. Use /task take for a manual transfer.';
 
   if (automatic && creditCapacity(account, now) === 'available')
     return 'It has current usable credits. Use /task take for a manual transfer.';
@@ -290,7 +301,10 @@ async function poll<View extends { ledger: Ledger }>(
 
     const transfer = claim[field];
 
-    if (transfer?.activation !== request.activation) break;
+    if (transfer?.activation !== request.activation)
+      throw new TransferUnavailable(
+        `The transfer request for ${reference} is gone. Run /task take again.`,
+      );
 
     if (transfer.refusal)
       throw new TransferUnavailable(
