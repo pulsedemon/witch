@@ -18,6 +18,7 @@ const actor = z.object({ __typename: z.string(), login: z.string() });
 const comment = z.object({
   id: z.string(),
   body: z.string(),
+  bodyHTML: z.string().optional(),
   url: z.string(),
   author: actor.nullable(),
   authorAssociation: z.string(),
@@ -135,7 +136,7 @@ export function copilotRequested(source: GitHubReviews): boolean {
 }
 
 const commentFields =
-  'id body url author { __typename login } authorAssociation createdAt updatedAt';
+  'id body bodyHTML url author { __typename login } authorAssociation createdAt updatedAt';
 
 const reviewCommentFields = `${commentFields} state pullRequestReview { id }`;
 
@@ -143,7 +144,7 @@ const threadFields = `id isResolved isOutdated path line
   comments(first:100) { nodes { ${reviewCommentFields} } pageInfo { hasNextPage endCursor } }`;
 
 const reviewFields =
-  'id body url author { __typename login } authorAssociation state submittedAt commit { oid }';
+  'id body bodyHTML url author { __typename login } authorAssociation state submittedAt commit { oid }';
 
 const requestedFields =
   'requestedReviewer { __typename ... on Bot { login } ... on User { login } }';

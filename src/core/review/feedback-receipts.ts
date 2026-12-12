@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { decodeHTMLAttribute } from 'entities';
+import { parseFragment } from 'parse5';
 import { marked } from 'marked';
 import { z } from 'zod';
 import { isCopilot, isViewer, trusted } from './github-reviews.js';
@@ -547,7 +547,9 @@ export async function reconcileReviews(
         continue;
       }
 
-      const links = reply && linkedUrls(reply.body);
+      const links =
+        reply &&
+        linkedUrls(reply.bodyHTML ?? marked.parser(marked.lexer(reply.body)));
 
       if (!links || (item.kind !== 'thread' && !links.has(item.url)))
         failure =
@@ -719,38 +721,22 @@ export function reviewInstruction(batch: ReviewBatch): string {
 }
 
 /** destinations of links GitHub renders in a reply. */
-function linkedUrls(body: string): Set<string> {
+function linkedUrls(html: string): Set<string> {
   const links = new Set<string>();
-  const html = marked.parser(marked.lexer(body));
+  const nodes = parseFragment(html).childNodes.slice();
 
-  const tags =
-    /<!--[\s\S]*?(?:-->|$)|<(\/?)([a-z][\w:-]*)(?=\s|\/?>)((?:"[^"]*"|'[^']*'|[^<>"'])*)>/gi;
+  while (nodes.length) {
+    const node = nodes.pop()!;
 
-  const attributes =
-    /([^\s"'`=<>/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'`=<>]+)))?/g;
+    if (!('tagName' in node)) continue;
 
-  const hidden =
-    /^(?:script|style|textarea|title|xmp|iframe|noembed|noframes|template|plaintext)$/;
+    if (node.tagName === 'a') {
+      const href = node.attrs.find(({ name }) => name === 'href');
 
-  let hiddenTag: string | undefined;
-
-  for (const [, closing, written, values] of html.matchAll(tags)) {
-    const tag = written?.toLowerCase();
-
-    if (hiddenTag) {
-      if (closing && tag === hiddenTag) hiddenTag = undefined;
-    } else if (!closing && tag && hidden.test(tag)) hiddenTag = tag;
-    else if (!closing && tag === 'a') {
-      for (const [, name, double, single, bare] of values!.matchAll(
-        attributes,
-      )) {
-        if (name!.toLowerCase() !== 'href') continue;
-
-        links.add(decodeHTMLAttribute(double ?? single ?? bare ?? ''));
-
-        break;
-      }
+      if (href) links.add(href.value);
     }
+
+    for (const child of node.childNodes) nodes.push(child);
   }
 
   return links;

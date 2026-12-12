@@ -649,6 +649,29 @@ test('a reply settles a finding only when it links every issue its disposition r
   }
 });
 
+test('a fix receipt requires an anchor in the rendered reply', async () => {
+  const f = fixture();
+  const anchor = `<a href="https://github.com/team/project/commit/${f.commit}">fix</a>`;
+
+  for (const [html, expected] of [
+    [`<?note ${anchor} ?>`, 'blocked'],
+    [`<svg><![CDATA[${anchor}]]></svg>`, 'blocked'],
+    [anchor, 'handled'],
+  ] as const) {
+    Object.assign(f.response, { bodyHTML: html });
+
+    const result = await reconcileReviews(
+      structuredClone(f.state),
+      f.batch,
+      f.result,
+      f.source,
+      async () => true,
+    );
+
+    assert.equal(result.items[1]!.status, expected);
+  }
+});
+
 test('a reply url whose anchor names no reply blocks instead of waiting to appear', async () => {
   const reply = async (url: string) => {
     const f = fixture();
