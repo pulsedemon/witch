@@ -90,6 +90,7 @@ interface TurnOptions {
   requests?: readonly PeerRequest[];
   /** a turn Witch composed, such as a /review correction, adds no user row and doesn't title the conversation. */
   silent?: 'correction' | 'reports';
+  continuation?: 'review' | 'task';
   review?: ReviewBatch;
   repair?: Repair;
   /** a repair or /review continuation refused before native input, with the ownership check's error when it threw. */
@@ -675,6 +676,7 @@ export class TurnRunner {
       queued = false,
       requests,
       silent,
+      continuation,
       review,
       repair,
       refused,
@@ -689,7 +691,7 @@ export class TurnRunner {
     const automatic = purposes[kind] !== 'user';
     const steerable = this.steerable;
     // a familiar-report turn announces its completion, but only the user's own turn becomes the one a handoff resends
-    const ordinary = kind === 'turn' && !silent;
+    const ordinary = kind === 'turn' && !silent && !continuation;
 
     if (kind === 'turn') this.host.publish({ completedTurn: undefined });
 
@@ -1020,7 +1022,7 @@ export class TurnRunner {
 
       this.retain(conversation.id, result.unreadContext);
 
-      if (ordinary) {
+      if (ordinary && !back) {
         const { items } = this.host.snapshot();
         // the turn's own row and the steers accepted after it; an unread row's images were cleared above
         const start = items.findIndex(({ id }) => id === row);
@@ -1037,7 +1039,14 @@ export class TurnRunner {
           status: result.status,
           ...(sent.length ? { images: sent } : {}),
         };
-      }
+      } else if (
+        continuation === 'task' &&
+        !back &&
+        result.status === 'completed' &&
+        conversation.lastTurn &&
+        conversation.lastTurn.status !== 'completed'
+      )
+        conversation.lastTurn.continued = true;
 
       await this.finishActivity(
         activity,
@@ -1053,7 +1062,11 @@ export class TurnRunner {
           recordDelivery(reference, input);
         }
 
-        if (!automatic && pendingHandoff === conversation.handoff)
+        if (
+          kind !== 'handoff' &&
+          !automatic &&
+          pendingHandoff === conversation.handoff
+        )
           delete conversation.handoff;
       }
 

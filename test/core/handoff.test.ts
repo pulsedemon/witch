@@ -101,7 +101,16 @@ test('shutdown context supplied after an empty summary continues the unfinished 
     text: '',
   });
 
-  const context = 'Interrupted review run: check the migration again.';
+  const tail = 'run: last-familiar';
+  const context = 'x'.repeat(transcriptLimit / 2 - tail.length) + tail;
+
+  conversation.handoff = {
+    from: 'codex',
+    to: 'claude',
+    activated: true,
+    summary: 'Older pending work',
+  };
+
   let received: string | undefined;
   const send = host.send;
 
@@ -118,8 +127,11 @@ test('shutdown context supplied after an empty summary continues the unfinished 
   };
 
   await handoff(host, selection);
-  assert.equal(received, context);
-  assert.equal(conversation.handoff?.summary, context);
+  assert.ok(received);
+  assert.ok(received.startsWith(context + '\n\n'));
+  assert.ok(received.includes('[truncated]'));
+  assert.ok(received.includes('User: migrate the store'));
+  assert.equal(conversation.handoff?.summary, received);
   assert.equal(events.filter((event) => event === 'send turn').length, 1);
 });
 
@@ -195,15 +207,15 @@ test('fallback keeps a completed worker visible while its report still awaits se
   assert.doesNotMatch(instruction!, /review loop/);
 });
 
-test('an empty final summary sends no continuation and leaves no handoff', async () => {
+test('an empty summary rebuilds the transcript and continues unfinished work', async () => {
   const { host, conversation, events } = stubHost({
     status: 'completed',
     text: '',
   });
 
   await handoff(host, selection);
-  assert.equal(conversation.handoff, undefined);
-  assert.equal(events.includes('send turn'), false);
+  assert.equal(conversation.handoff?.summary, transcriptContext(items));
+  assert.equal(events.includes('send turn'), true);
 });
 
 test('a deferred handoff restores earlier context without inventing interrupted work', async () => {
@@ -775,3 +787,120 @@ for (const refused of [false, true])
     assert.equal(context.includes('Usage limit reached'), refused);
     assert.ok(!context.includes('Queued request.'));
   });
+
+test('a final answer supplies the native handoff summary without progress', async () => {
+  const { host, conversation } = stubHost({
+    status: 'completed',
+    text: 'Checking.\nDone.',
+    final: 'Done.',
+  });
+
+  await handoff(host, selection);
+  assert.equal(conversation.handoff?.summary, 'Done.');
+});
+
+test('a fallback carries a prior native summary only once', async () => {
+  const previous = 'Apply only in staging?';
+  const rows = [...items];
+
+  const { host, conversation } = stubHost(
+    { status: 'completed', text: previous },
+    false,
+    rows,
+  );
+
+  const send = host.send;
+
+  host.send = (prompt, kind) => {
+    if (kind === 'handoff')
+      rows.push({ ...items[1]!, id: 'summary', text: previous });
+
+    return send(prompt, kind);
+  };
+
+  conversation.lastTurn = { id: 'done', status: 'completed' };
+  await handoff(host, selection);
+
+  rows.push(
+    { ...items[1]!, id: 'independent', text: previous },
+    { ...items[0]!, id: 'approval', text: 'Yes, proceed' },
+  );
+
+  await handoff(host, { agent: 'claude', id: 'opus' }, { summarize: false });
+  const summary = conversation.handoff!.summary!;
+  assert.equal(summary.split(previous).length - 1, 2);
+
+  assert.match(
+    summary,
+    /claude: Apply only in staging\?\n\nUser: Yes, proceed/,
+  );
+});
+
+test('recent results and earlier approval questions survive a fitting older paste', () => {
+  const paste = { ...items[0]!, text: 'x'.repeat(945) };
+  const request = { ...items[0]!, text: 'Check status' };
+  const report = { ...items[2]!, text: 'The migration deleted the index.' };
+  const answer = { ...items[0]!, text: 'Yes, proceed' };
+  const question = { ...items[1]!, text: 'Apply only in staging?' };
+
+  inOrder(
+    transcriptContext([paste, request, report], 1000),
+    request.text,
+    report.text,
+  );
+
+  inOrder(
+    transcriptContext([paste, question, answer, request], 1000),
+    question.text,
+    answer.text,
+    request.text,
+  );
+});
+
+test('recent assistant conclusions and tool results survive an older paste', () => {
+  const rows = [
+    { ...items[0]!, text: 'p'.repeat(480) },
+    { ...items[0]!, text: 'Check status' },
+    { ...items[2]!, text: 'Deleted index. ' + 'x'.repeat(800) },
+    { ...items[1]!, text: 'Conclusion. ' + 'y'.repeat(462) },
+  ];
+
+  inOrder(
+    transcriptContext(rows, 1000),
+    'User: Check status',
+    'Deleted index.',
+    'Conclusion.',
+  );
+
+  inOrder(
+    transcriptContext(
+      rows
+        .slice(1)
+        .map((row, i) =>
+          i === 1 ? { ...row, text: 'Deleted index. ' + 'x'.repeat(942) } : row,
+        ),
+      1000,
+    ),
+    'User: Check status',
+    'Deleted index.',
+    'Conclusion.',
+  );
+});
+
+test('a constrained transcript never retains approval without its question', () => {
+  const context = transcriptContext(
+    [
+      { ...items[0]!, text: 'x'.repeat(12) },
+      { ...items[1]!, text: 'Apply only in staging?' },
+      { ...items[0]!, text: 'Yes, proceed' },
+      { ...items[0]!, text: 'r'.repeat(910) },
+      { ...items[2]!, title: 'Check', path: undefined, text: 't'.repeat(27) },
+    ],
+    1000,
+  );
+
+  assert.ok(context.includes('r'.repeat(910)));
+
+  if (context.includes('Yes, proceed'))
+    inOrder(context, 'Apply only in staging?', 'Yes, proceed');
+});

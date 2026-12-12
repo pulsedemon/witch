@@ -6,6 +6,11 @@ import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { main } from '../../../src/memory/names.js';
 import type { SessionInfo } from '../../../src/agents/types.js';
+import {
+  transcriptContext,
+  transcriptLimit,
+} from '../../../src/core/handoff.js';
+import { waitWhile } from '../../../src/core/snapshot.js';
 import type { ConversationRecord } from '../../../src/core/state.js';
 import { ConversationStore } from '../../../src/persistence/store.js';
 import { holdConnect, TurnGate } from '../../fixtures/agent.js';
@@ -18,6 +23,50 @@ import {
 import { exhaustion } from '../../fixtures/coordinator-exhaustion.js';
 import { record } from '../../fixtures/store.js';
 import { until, within } from '../../fixtures/within.js';
+
+test('a tool row that fits does not displace earlier constraints and their question', () => {
+  const row = (kind: 'user' | 'assistant' | 'tool', text: string) => ({
+    id: kind + text.slice(0, 4),
+    kind,
+    text,
+    cwd: '/w',
+    done: true,
+  });
+
+  const context = transcriptContext([
+    row('user', 'Do not alter production.'),
+    row('assistant', 'Should I use staging?'),
+    row('tool', 'x'.repeat(transcriptLimit - 45)),
+    row('user', 'Proceed.'),
+  ]);
+
+  assert.match(
+    context,
+    /Do not alter production.*Should I use staging.*User: Proceed/s,
+  );
+
+  const approval = transcriptContext([
+    row('user', 'x'.repeat(transcriptLimit - 30)),
+    row('assistant', 'Should I use staging?'),
+    row('user', 'Proceed.'),
+  ]);
+
+  assert.match(approval, /Should I use staging\?.*User: Proceed/s);
+
+  assert.match(
+    transcriptContext([{ ...row('tool', ''), failed: true }]),
+    /Tool \(failed\)/,
+  );
+
+  const standalone = transcriptContext([
+    row('user', 'Do not alter production.'),
+    row('assistant', 'x'.repeat(transcriptLimit - 45)),
+    row('user', 'Add the README.'),
+  ]);
+
+  assert.match(standalone, /Do not alter production.*Add the README/s);
+  assert.match(context, /\[truncated\]/);
+});
 
 test('handoff returns to the original native session with updated context, and a switch to the current or an uninstalled agent sends nothing', async () => {
   const { coordinator, a, b, store } = await unitFixture();
@@ -183,6 +232,112 @@ test('destination startup failure retains the source conversation and session', 
   }
 });
 
+test('a quiet source reservation admits a memory edit after an earlier ordinary run', async () => {
+  const opened: string[] = [];
+
+  const { coordinator, a } = await fixture(async (path) => {
+    opened.push(path);
+  });
+
+  try {
+    a.reply = () => {
+      const emit = a.sessions.at(-1)!.options.onEvent;
+      emit({ type: 'running', running: true });
+      emit({ type: 'running', running: false });
+
+      return 'Done';
+    };
+
+    await coordinator.send('Start');
+    const release = coordinator.reserveSource();
+    const edit = coordinator.editMemory();
+    release();
+    await edit;
+    assert.equal(opened.length, 1);
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('a reservation taken during a native run does not excuse a missing save', async () => {
+  const { coordinator, a } = await unitFixture();
+
+  try {
+    const emit = a.sessions.at(-1)!.options.onEvent;
+    emit({ type: 'running', running: true });
+    const release = coordinator.reserveSource();
+    emit({ type: 'running', running: false });
+
+    const edit = assert.rejects(
+      coordinator.editMemory(),
+      /ended without saving/,
+    );
+
+    release();
+    await edit;
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('fallback on a second switch carries the undelivered first summary', async () => {
+  const { coordinator, a, b, root, store } = await unitFixture();
+
+  try {
+    await coordinator.send('Start');
+    await coordinator.selectModel({ agent: 'b', id: 'b-model' });
+    const prior = coordinator.snapshot.conversation!.handoff!;
+    prior.summary = 'Interrupted familiar run 715.';
+    let interrupted: ConversationRecord | undefined;
+
+    a.beforeConnect = async () => {
+      interrupted = await readRecord(
+        root,
+        coordinator.snapshot.conversation!.id,
+      );
+    };
+
+    const save = ConversationStore.prototype.save;
+
+    const writes = vi
+      .spyOn(ConversationStore.prototype, 'save')
+      .mockImplementation(function (this: ConversationStore, record) {
+        if (record.agent === 'b' && record.handoff?.activated !== false)
+          assert.deepEqual(record.handoff, prior);
+
+        return save.call(this, record);
+      });
+
+    b.reply = () => '   ';
+    await coordinator.selectModel({ agent: 'a', id: 'a-model' });
+    writes.mockRestore();
+    assert.deepEqual(interrupted?.handoff?.previous, prior);
+
+    assert.equal(
+      coordinator.snapshot.conversation!.handoff?.previous,
+      undefined,
+    );
+
+    a.failNext = true;
+    await coordinator.selectModel({ agent: 'b', id: 'b-model' });
+    const fallback = coordinator.snapshot.conversation!.handoff!.summary!;
+    assert.equal(fallback.split(prior.summary).length, 2);
+
+    assert.equal(
+      fallback.split('rebuilt this from the conversation transcript').length,
+      2,
+    );
+
+    assert.ok(interrupted);
+    const copy = await store.create({ ...interrupted, id: randomUUID() });
+    await copy.close();
+    await coordinator.selectConversation(copy.record.id);
+    assert.deepEqual(coordinator.snapshot.conversation!.handoff, prior);
+  } finally {
+    await coordinator.close();
+  }
+});
+
 for (const failure of ['destination', 'summary'] as const)
   test(`a switch that fails at its ${failure} keeps the pending handoff`, async () => {
     const { coordinator, a, b, root } = await unitFixture();
@@ -198,20 +353,26 @@ for (const failure of ['destination', 'summary'] as const)
       assert.equal(pending?.summary, 'a: finish the migration');
 
       // a failed summary falls back to the transcript; an interrupted one stops before replacing anything
-      if (failure === 'destination') b.failNext = true;
-      else b.interruptNext = true;
-
-      a.failConnect = true;
+      if (failure === 'destination') {
+        b.failNext = true;
+        a.failConnect = true;
+      } else b.interruptNext = true;
 
       await assert.rejects(
         coordinator.selectModel({ agent: 'a', id: 'a-model' }),
+        failure === 'destination'
+          ? /Destination unavailable/
+          : /Handoff was interrupted/,
       );
 
       const id = coordinator.snapshot.conversation!.id;
       assert.deepEqual(coordinator.snapshot.conversation!.handoff, pending);
       assert.deepEqual((await readRecord(root, id)).handoff, pending);
+      const count = b.inputs.length;
       await coordinator.send('Continue');
-      assert.ok(b.inputs.at(-1)?.context?.includes('a: finish the migration'));
+      assert.equal(b.inputs.length, count + 1);
+      assert.equal(b.inputs[count]?.prompt, 'Continue');
+      assert.ok(b.inputs[count]?.context?.includes('a: finish the migration'));
     } finally {
       await coordinator.close();
     }
@@ -435,6 +596,7 @@ test('handoff preference and activation are durable together before continuation
     const unactivated = JSON.parse(before);
     assert.equal(unactivated.agent, 'a');
     assert.equal(unactivated.handoff.activated, false);
+    assert.equal(unactivated.sessions.b.model, 'b-old');
     assert.equal(unactivated.sessions.b.requestedModel, 'b-old');
     assert.equal(unactivated.sessions.b.effort, 'low');
     activate.resolve();
@@ -566,12 +728,16 @@ for (const stage of [
         hasHistory: stage === 'continuing' || stage === 'completed',
       };
 
-    conversation.handoff = {
-      from: 'a',
-      to: 'b',
-      activated,
-      summary: stage === 'summarizing' ? undefined : 'Continue the migration',
-    };
+    conversation.handoff =
+      stage === 'completed'
+        ? undefined
+        : {
+            from: 'a',
+            to: 'b',
+            activated,
+            summary:
+              stage === 'summarizing' ? undefined : 'Continue the migration',
+          };
 
     if (stage === 'continuing')
       conversation.activity = {
@@ -617,8 +783,8 @@ for (const stage of [
       assert.ok(active.inputs[0]!.prompt.includes('Resume manually'));
 
       assert.equal(
-        active.inputs[0]!.context!.includes('Continue the migration'),
-        activated,
+        active.inputs[0]!.context?.includes('Continue the migration') ?? false,
+        activated && stage !== 'completed',
       );
 
       assert.equal(restarted.snapshot.conversation!.handoff, undefined);
@@ -1241,6 +1407,89 @@ test('a same-runtime choice that a handoff in flight turns into a stopped handof
     ]);
   } finally {
     gate.open();
+    await coordinator.close();
+  }
+});
+
+test('an unread send leaves the completed turn in place and the request queued', async () => {
+  const { coordinator, root, a, b } = await unitFixture();
+
+  try {
+    await coordinator.send('Completed task');
+    const { id } = coordinator.snapshot.conversation!;
+    const before = (await readRecord(root, id)).lastTurn;
+    assert.equal(before?.status, 'completed');
+
+    vi.spyOn(a.sessions.at(-1)!.session, 'send').mockResolvedValueOnce({
+      status: 'failed',
+      text: '',
+      inputUnread: true,
+    });
+
+    await coordinator.send('Next request');
+    assert.deepEqual((await readRecord(root, id)).lastTurn, before);
+    assert.deepEqual(coordinator.snapshot.queue, ['Next request']);
+    await coordinator.selectModel({ agent: 'b', id: 'b-model' });
+
+    await waitWhile(
+      coordinator.subscribe,
+      () => !b.inputs.length || coordinator.snapshot.phase !== 'idle',
+    );
+
+    assert.deepEqual(
+      b.inputs.map((input) => input.prompt),
+      ['Next request'],
+    );
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('a failed background continuation preserves the completed source turn', async () => {
+  const { coordinator, claude, codex, store } = await exhaustion();
+
+  try {
+    await coordinator.send('Completed task');
+    const { id } = coordinator.snapshot.conversation!;
+    const root = join(store.root, '..');
+    const before = (await readRecord(root, id)).lastTurn;
+    assert.equal(before?.status, 'completed');
+    codex.failNext = true;
+    claude.sessions.at(-1)!.options.onEvent({ type: 'exhausted' });
+
+    await waitWhile(
+      coordinator.subscribe,
+      () => codex.inputs.length === 0 || coordinator.snapshot.phase !== 'idle',
+    );
+
+    await coordinator.close();
+    assert.deepEqual((await readRecord(root, id)).lastTurn, before);
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('a successful task continuation consumes the failed turn across a later switch', async () => {
+  const { coordinator, a, b, root } = await unitFixture();
+
+  try {
+    a.failNext = true;
+    await coordinator.send('Complete the migration');
+    const { id } = coordinator.snapshot.conversation!;
+    const before = (await readRecord(root, id)).lastTurn!;
+    assert.equal(before.status, 'failed');
+    await coordinator.selectModel({ agent: 'b', id: 'b-model' });
+    assert.equal(b.inputs.length, 1);
+
+    assert.deepEqual((await readRecord(root, id)).lastTurn, {
+      ...before,
+      continued: true,
+    });
+
+    const sourceInputs = a.inputs.length;
+    await coordinator.selectModel({ agent: 'a', id: 'a-model' });
+    assert.equal(a.inputs.length, sourceInputs);
+  } finally {
     await coordinator.close();
   }
 });

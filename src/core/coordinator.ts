@@ -111,6 +111,7 @@ export class Coordinator {
   private runSave?: { operation: number; halts: number };
   /** the native start count when a no-turn run's save last began, so a waiting memory request can tell the latest run ended without reaching its save. */
   private savedStart = 0;
+  private reservationStart: number | false = false;
   private closed = false;
   /** a model change accepted during a turn can outlive it. */
   private changingModel?: Promise<void>;
@@ -188,7 +189,7 @@ export class Coordinator {
     changed: () => this.delivery.drainAfter(),
     run: (merge) => this.turns.continueAfterMerge(merge),
   });
-  private readonly runtimes = new RuntimeSwitch({
+  private readonly runtimes: RuntimeSwitch = new RuntimeSwitch({
     conversation: () => this.current(),
     snapshot: () => this.snapshot,
     memory: () => this.memory,
@@ -200,7 +201,10 @@ export class Coordinator {
     retainReviewers: () => this.reviewers.retain(this.current().id),
     subscribe: this.subscribe,
     send: (prompt, kind, images) =>
-      this.turns.perform(prompt, kind, { images }),
+      this.turns.perform(prompt, kind, {
+        images,
+        continuation: this.runtimes.continuing,
+      }),
     connect: (choice, ready = () => true, pendingMemory) =>
       this.link.connect(choice.agent, undefined, choice, ready, pendingMemory),
     disconnect: () => this.link.disconnect({ keepQuestions: true }),
@@ -570,7 +574,8 @@ export class Coordinator {
       this.merges.resume();
       this.workspace = workspace;
 
-      if (!this.record.handoff?.activated) delete this.record.handoff;
+      if (!this.record.handoff?.activated)
+        this.record.handoff = this.record.handoff?.previous;
 
       const queue = (this.record.queue ?? []).map(unnumbered);
       this.delivery.restore(queue);
@@ -618,6 +623,7 @@ export class Coordinator {
     )
       throw new Refusal('The source is busy');
 
+    this.reservationStart = !this.snapshot.nativeRunning && this.nativeStarts;
     this.publish({ sourceReserved: true });
     let released = false;
 
@@ -653,7 +659,6 @@ export class Coordinator {
     if (failed) this.delivery.haltRaised();
   }
 
-  /** a report or failed turn stays on screen, and the composer takes back what is queued; after an interrupt it runs, unless the interrupt stopped a switch after usage exhaustion. */
   private halted(): boolean {
     return !!this.snapshot.error || this.turnFailed;
   }
@@ -1256,13 +1261,12 @@ export class Coordinator {
 
     if (!saving && !running()) return this.operate('editing', operation);
 
+    const quietStart = this.snapshot.sourceReserved && this.reservationStart;
     const { stops } = this;
     let halts = this.delivery.haltCount;
     let { operations } = this;
     let admitted: Promise<void>;
-    // published before the hold's own publish, so a listener can't add a second request
     this.publish({ pendingMemory: pending });
-    // a prompt the run held would otherwise take the phase as its save ends
     const release = this.holdPromptDelivery();
 
     try {
@@ -1276,26 +1280,24 @@ export class Coordinator {
         }
 
         if (
-          // close stops through interrupt, so it counts here too, unless its stop came first
           this.stops !== stops ||
           this.closed ||
-          // a conversation switch is an operation too
           this.operations !== operations ||
           this.delivery.haltCount !== halts ||
-          // admitting the edit would cancel a model choice or compaction waiting for the same idle
           this.snapshot.pendingModel ||
           this.compaction.pending
         )
           throw new Refusal(`Memory ${pending.action} canceled`);
 
         if (!save && !running()) {
-          // a run that never reached its save may have left notes that would send the edit into recovery
-          if (this.savedStart !== this.nativeStarts)
+          if (
+            this.savedStart !== this.nativeStarts &&
+            quietStart !== this.nativeStarts
+          )
             throw new Refusal(
               `Memory ${pending.action} canceled: the agent's run ended without saving its notes`,
             );
 
-          // a save that ended in recovery or an error leaves that on screen
           if (this.snapshot.phase !== 'idle')
             throw new Refusal(`Memory ${pending.action} canceled`);
 
