@@ -94,6 +94,7 @@ interface TurnOptions {
   repair?: Repair;
   /** a repair or /review continuation refused before native input, with the ownership check's error when it threw. */
   refused?: (error: string) => void;
+  checkTip?: () => Promise<string | undefined>;
   merge?: MergeFollowup;
   /** untrusted text sent through the familiar-report channel, as a /review continuation's outcome or a correction's findings, marked once sent. */
   report?: { text: string; sent?: true };
@@ -274,6 +275,20 @@ export class TurnRunner {
       this.familiarReports.get(inbox.conversation) === inbox
     )
       this.familiarReports.delete(inbox.conversation);
+  }
+
+  reviewContextCleanup(id: string) {
+    const inbox = this.beginReport(id);
+
+    return (removing: Promise<void>) =>
+      removing
+        .catch((error: unknown) =>
+          this.reportNotice(
+            inbox,
+            `Could not remove the committed review context: ${errorMessage(error)}`,
+          ),
+        )
+        .finally(() => this.endReport(inbox));
   }
 
   reportNotice(inbox: ReportInbox, notice: string): void {
@@ -487,6 +502,7 @@ export class TurnRunner {
     prompt: string,
     owner: {
       report: string;
+      checkTip?: () => Promise<string | undefined>;
       review?: ReviewBatch;
       repair?: Repair;
       refused: (error: string) => void;
@@ -893,7 +909,20 @@ export class TurnRunner {
           if (silent === 'reports' && !eligible)
             return { status: 'interrupted', text: '', inputUnsent: true };
 
-          if (over() || held())
+          const refusal =
+            options.checkTip && !over() && !checking.aborted
+              ? await options.checkTip()
+              : undefined;
+
+          if (refusal !== undefined && !over() && !checking.aborted)
+            refused?.(refusal);
+
+          if (
+            over() ||
+            held() ||
+            refusal !== undefined ||
+            (options.checkTip && checking.aborted)
+          )
             result = {
               status: 'interrupted',
               text: '',

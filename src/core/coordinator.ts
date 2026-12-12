@@ -105,7 +105,6 @@ export class Coordinator {
     },
     label: (agent) => agentLabel(this.snapshot.agents, agent),
   });
-  /** the native start current at the last stop, even one a peer answer took, since which process a stop reaches isn't known here; kept apart from `runs.current`, which a run starting during a save never gets. */
   private stoppedStart?: number;
   /** a no-turn run's save, set before it takes the phase and cleared once it settles, so a waiting memory request can tell its admission from other work. */
   private runSave?: { operation: number; halts: number };
@@ -148,7 +147,7 @@ export class Coordinator {
     task: () => this.task,
     draining: () => this.delivery.drained,
     holdDelivery: () => this.holdPromptDelivery(),
-    stop: () => this.delivery.pauseStop(() => this.stopCurrent()),
+    stop: () => this.delivery.pauseStop((options) => this.stopCurrent(options)),
     changed: () => this.delivery.drainAfter(),
     notice: (text) => this.notice(text, { save: false }),
   });
@@ -833,13 +832,14 @@ export class Coordinator {
   }
 
   interrupt(options: AgentStopOptions = {}): Promise<void> {
-    this.delivery.interrupted();
+    const stop = { ...options, deadline: stopDeadline(options.deadline) };
+    const pending = [this.delivery.interrupted(stop)];
 
-    if (this.closed) return this.stopCurrent(options);
+    if (this.closed) pending.push(this.stopCurrent(stop));
+    else if (!this.runtimes.reviewSwitchPending)
+      pending.push(this.stopCurrent(this.fileReviews.prepareStop(stop)));
 
-    if (this.runtimes.reviewSwitchPending) return Promise.resolve();
-
-    return this.stopCurrent(this.fileReviews.prepareStop(options));
+    return joinStops(pending);
   }
 
   /** register the wait before stopping publishes state, so a new choice waits for the native reply too. */
@@ -1029,11 +1029,13 @@ export class Coordinator {
       models: () => this.snapshot.models,
       notice: this.notice,
       display: this.output.display,
+      contextCleanup: () => this.turns.reviewContextCleanup(record.id),
       retainedReport: (...report) =>
         this.delivery.familiarReport(record, ...report),
       retain:
         request?.retain ?? ((text) => this.turns.retain(record.id, [text])),
       finalCorrection: request?.finalCorrection,
+      feedback: request?.feedback,
       turn: (correction, delivered) =>
         this.turns.reviewCorrection(correction, () => this.halted(), delivered),
       operate: (rounds) => this.operate('running', rounds),
