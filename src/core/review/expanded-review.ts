@@ -169,12 +169,12 @@ export async function checkExpandedReviewBinding(
         signal,
       );
 
-      if ((await reviewTip(cwd, signal)) !== verification.tip)
-        return 'the prepared review commit changed';
-
       if (currentBase !== verification.base)
         return 'the published base changed after verification';
     }
+
+    if ((await reviewTip(cwd, signal)) !== tip)
+      return 'the prepared review commit changed';
   } catch (error) {
     if (
       stop.aborted &&

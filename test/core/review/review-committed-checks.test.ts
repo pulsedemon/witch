@@ -22,6 +22,7 @@ import { snapshotTargets } from '../../../src/core/review/review-files.js';
 import { git } from '../../fixtures/git.js';
 import { scratch } from '../../fixtures/scratch.js';
 
+vi.mock('../../../src/core/review/review-files.js', { spy: true });
 vi.mock('../../../src/core/repository/command.js', { spy: true });
 
 async function committed(files: Record<string, string>) {
@@ -217,6 +218,37 @@ test('a branch move after mode lookup preserves the verified blob', async () => 
   assert.deepEqual(await committedReference(root, 'moving', 'guide.md', true), {
     text: '# Original\n',
   });
+});
+
+test('an empty commit during the correction snapshot invalidates the expansion handoff', async () => {
+  const corrected = { 'guide.md': 'corrected text\n' };
+  const { root, commit: tip } = await committed(corrected);
+
+  const original = await vi.importActual<{
+    snapshotTargets: typeof snapshotTargets;
+  }>('../../../src/core/review/review-files.js');
+
+  vi.mocked(snapshotTargets).mockImplementationOnce(async (...args) => {
+    const snapshot = await original.snapshotTargets(...args);
+    await git(root, 'commit', '--allow-empty', '-m', 'advance during snapshot');
+
+    return snapshot;
+  });
+
+  const expansion = {
+    root,
+    tip,
+    corrected,
+    discovery: { texts: corrected, blockers: [], declined: [] },
+  };
+
+  assert.equal(
+    await checkExpandedReviewBinding(
+      { cwd: root, expansion },
+      new AbortController().signal,
+    ),
+    'the prepared review commit changed',
+  );
 });
 
 test('a commit during the published ref check invalidates the continuation', async (t) => {
