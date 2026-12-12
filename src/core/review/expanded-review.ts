@@ -1,6 +1,7 @@
 import { isUtf8 } from 'node:buffer';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { text } from 'node:stream/consumers';
 import { joinStops, NativeStop, stopDeadline } from '../../agents/shutdown.js';
 import { errorMessage } from '../../errors.js';
 import {
@@ -280,7 +281,7 @@ function rawGit(root: string, args: readonly string[], signal: AbortSignal) {
     input,
     finished,
     close,
-    stdout: new GitBytes(output[Symbol.asyncIterator]()),
+    output,
   };
 }
 
@@ -301,7 +302,8 @@ async function* gitRecords(
   signal: AbortSignal,
   track?: (finished: Promise<void>) => void,
 ) {
-  const { input, stdout, finished, close } = rawGit(root, args, signal);
+  const { input, output, finished, close } = rawGit(root, args, signal);
+  const stdout = new GitBytes(output[Symbol.asyncIterator]());
   track?.(finished);
   input.end();
 
@@ -402,12 +404,13 @@ async function withGitBlobs<T>(
   ) => Promise<T>,
   track?: (finished: Promise<void>) => void,
 ): Promise<T> {
-  const { input, stdout, finished, close } = rawGit(
+  const { input, output, finished, close } = rawGit(
     root,
     ['cat-file', '--batch'],
     signal,
   );
 
+  const stdout = new GitBytes(output[Symbol.asyncIterator]());
   track?.(finished);
 
   try {
@@ -827,8 +830,24 @@ export async function expandedTargets(
       '--no-renames',
     ];
 
-    const forDeleted = (args: string[]) =>
-      git('--literal-pathspecs', ...args, '--', ...deleted);
+    const forDeleted = async (args: string[]) => {
+      const { input, output, finished, close } = rawGit(
+        root,
+        ['--literal-pathspecs', ...args, '--', ...deleted],
+        signal,
+      );
+
+      input.end();
+
+      try {
+        const patch = await text(output);
+        await finished;
+
+        return patch.replace(/\n$/, '');
+      } finally {
+        await close();
+      }
+    };
 
     removals.add(
       await forDeleted([

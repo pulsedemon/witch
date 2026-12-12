@@ -281,7 +281,12 @@ test('expanded verification shows removed text from a deletion on the published 
   const { cwd, source } = await setup(t);
   const at = (...args: string[]) => git(cwd, ...args);
   const head = () => at('rev-parse', 'HEAD');
-  await writeFile(join(cwd, 'old.md'), 'old evidence\n');
+
+  await writeFile(
+    join(cwd, 'old.md'),
+    'x'.repeat(1024 * 1024) + '\nold evidence\n',
+  );
+
   await at('add', 'old.md');
   await at('commit', '-m', 'base evidence');
   source.baseCommit = await head();
