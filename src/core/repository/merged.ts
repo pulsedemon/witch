@@ -696,8 +696,9 @@ async function clean(
 
   if (!progress.deleted) {
     const stopped = stopping(pullRequest, signal);
+    const binding = progress.baseTracking;
 
-    if (progress.baseTracking) {
+    if (binding) {
       const remote = await checkBaseHead(
         git,
         pullRequest,
@@ -709,6 +710,9 @@ async function clean(
         return keepBranch(pullRequest, remote.reason, progress);
 
       if (await blocked()) return;
+
+      if (!(await keepsBaseTracking(git, pullRequest, binding).catch(stopped)))
+        return keepBranch(pullRequest, 'its base tracking changed', progress);
     }
 
     if (await resumeCheck(git, pullRequest, progress).catch(stopped))
@@ -1153,13 +1157,9 @@ async function cleanLeft(
 
       if (await blocked()) return undefined;
 
-      if (
-        !(await keepsBaseTracking(
-          git,
-          pullRequest,
-          progress.baseTracking!,
-        ).catch(stopped))
-      )
+      const binding = progress.baseTracking!;
+
+      if (!(await keepsBaseTracking(git, pullRequest, binding).catch(stopped)))
         return keepBranch(pullRequest, 'its base tracking changed');
     }
 

@@ -999,6 +999,38 @@ test('a replacement remote cannot authorize removing the original head branch or
   assert.match(result.text, /head remote changed during cleanup/);
 });
 
+test('a base-tracking branch and its plan survive an upstream change during the post-switch peer check', async () => {
+  const { root, origin, checkout, other, tip } = await baseTrackingMerge();
+  const progress: MergeCleanup = {};
+  const plan = join(plans(checkout), 'x.md');
+  await write(plan, 'git switch -c feat/x\n');
+  await merge(other, 'feat/x');
+
+  const result = await withGh(root, answeringHead(origin), () =>
+    cleanUpMerge(
+      checkout,
+      { ...pullRequest(tip), url },
+      async () => {
+        if (progress.moved)
+          await git(
+            checkout,
+            'config',
+            'branch.feat/x.merge',
+            'refs/heads/other',
+          );
+
+        return false;
+      },
+      { progress },
+    ),
+  );
+
+  assert.ok(typeof result === 'object' && !result.cleaned);
+  assert.match(result.text, /base tracking changed/);
+  assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+  assert.ok(await exists(plan));
+});
+
 test('a base-tracking head is checked again after the off-branch peer check', async () => {
   const { root, origin, checkout, other, tip } = await baseTrackingMerge();
   const progress: MergeCleanup = {};
