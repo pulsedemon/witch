@@ -105,7 +105,6 @@ export class Coordinator {
     },
     label: (agent) => agentLabel(this.snapshot.agents, agent),
   });
-  /** the native start current at the last stop, even one a peer answer took, since which process a stop reaches isn't known here; kept apart from `runs.current`, which a run starting during a save never gets. */
   private stoppedStart?: number;
   /** a no-turn run's save, set before it takes the phase and cleared once it settles, so a waiting memory request can tell its admission from other work. */
   private runSave?: { operation: number; halts: number };
@@ -1030,6 +1029,7 @@ export class Coordinator {
       models: () => this.snapshot.models,
       notice: this.notice,
       display: this.output.display,
+      contextCleanup: () => this.turns.reviewContextCleanup(record.id),
       retainedReport: (...report) =>
         this.delivery.familiarReport(record, ...report),
       retain:

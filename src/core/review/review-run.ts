@@ -100,6 +100,8 @@ interface ReviewHost {
   lifetime: ReviewLifetime;
   notice(text: string): void;
 
+  contextCleanup(): (removing: Promise<void>) => Promise<void>;
+
   failed(error: unknown): void;
 
   display(update: DisplayUpdate): void;
@@ -1118,6 +1120,7 @@ async function runReview(
         await bounded(() => writeFile(briefFile, text, { flag: 'wx', signal }));
         await verifyDirectories();
         const processes: Promise<void>[] = [];
+        const finishCleanup = context && host.contextCleanup();
 
         const staging =
           context &&
@@ -1163,14 +1166,7 @@ async function runReview(
             const remove = () =>
               rm(reviewerCwd, { force: true, recursive: true });
 
-            const removing = staging
-              .then(remove, remove)
-              .catch((failure: unknown) =>
-                host.notice(
-                  `Could not remove the committed review context: ${errorMessage(failure)}`,
-                ),
-              );
-
+            const removing = finishCleanup!(staging.then(remove, remove));
             await bounded(() => removing).catch(() => {});
           }
         }

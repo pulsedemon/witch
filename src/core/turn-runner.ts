@@ -276,6 +276,20 @@ export class TurnRunner {
       this.familiarReports.delete(inbox.conversation);
   }
 
+  reviewContextCleanup(id: string) {
+    const inbox = this.beginReport(id);
+
+    return (removing: Promise<void>) =>
+      removing
+        .catch((error: unknown) =>
+          this.reportNotice(
+            inbox,
+            `Could not remove the committed review context: ${errorMessage(error)}`,
+          ),
+        )
+        .finally(() => this.endReport(inbox));
+  }
+
   reportNotice(inbox: ReportInbox, notice: string): void {
     // clear detaches the inbox, including receipts still waiting on the native session.
     if (this.familiarReports.get(inbox.conversation) !== inbox) return;

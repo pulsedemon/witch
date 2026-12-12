@@ -1,10 +1,5 @@
 import { dirname } from 'node:path';
-import {
-  beforeDeadline,
-  joinStops,
-  NativeStop,
-  stopDeadline,
-} from '../agents/shutdown.js';
+import { joinStops, NativeStop, stopDeadline } from '../agents/shutdown.js';
 import type {
   AgentStopOptions,
   ReportDelivery,
@@ -21,6 +16,7 @@ import {
   type ReviewVerification,
 } from './review/expanded-review.js';
 import type { ReviewBatch } from './review/feedback-receipts.js';
+import { ReviewCaptures } from './review/review-lifetime.js';
 import { interruptibleRead } from './review/review-files.js';
 import type { ConversationStore } from '../persistence/store.js';
 import type { Attachments } from './attachments.js';
@@ -144,7 +140,7 @@ export class PromptDelivery {
     checked: Promise<string | undefined>;
   };
   private pendingFeedbackReview?: PendingFeedbackReview;
-  private readonly reviewCaptures = new Set<Promise<void>>();
+  private readonly reviewCaptures = new ReviewCaptures();
   private expansionTurn?: { batch: ReviewBatch; expansion: ReviewExpansion };
   /** bumped by every drop, so a continuation that a stop or /clear overtook during its checks never dispatches. */
   private reviewEpoch = 0;
@@ -316,19 +312,17 @@ export class PromptDelivery {
     );
 
     const { signal, tip, cleanup } = captureTip(cwd, timeout, stop.signal);
-    this.reviewCaptures.add(cleanup);
+    this.reviewCaptures.track(id, cleanup);
     const inbox = this.turns.beginReport(id);
 
     void cleanup
       .catch((error: unknown) => {
-        if (timeout.aborted && signal.reason === timeout.reason)
-          this.turns.reportNotice(
-            inbox,
-            `Review HEAD cleanup failed: ${errorMessage(error)}`,
-          );
+        if (timeout.aborted && signal.reason === timeout.reason) {
+          const text = `Review HEAD cleanup failed: ${errorMessage(error)}`;
+          this.turns.reportNotice(inbox, text);
+        }
       })
       .finally(() => {
-        this.reviewCaptures.delete(cleanup);
         this.turns.endReport(inbox);
       });
 
@@ -366,15 +360,15 @@ export class PromptDelivery {
   pauseStop(stop: (options: AgentStopOptions) => Promise<void>): Promise<void> {
     const checked = this.reviewPreflight?.checked;
     const deadline = stopDeadline();
-    const captures = this.stopReviewCaptures(deadline);
+
+    const captures = this.reviewCaptures.stopping(
+      this.host.record()?.id,
+      deadline,
+    );
+
     this.dropReviewRequest('a peer paused the work', undefined, { deadline });
 
     return joinStops([checked, captures, stop({ deadline })]);
-  }
-
-  private stopReviewCaptures(deadline: number) {
-    if (this.reviewCaptures.size)
-      return beforeDeadline(joinStops(this.reviewCaptures), deadline);
   }
 
   /** a request that hasn't started, or a finished review's continuation, doesn't outlive the work that asked for it, so it can't run after an unrelated prompt. */
@@ -754,7 +748,12 @@ export class PromptDelivery {
 
   interrupted(options: AgentStopOptions): Promise<void> {
     const checked = this.reviewPreflight?.checked;
-    const captures = this.stopReviewCaptures(stopDeadline(options.deadline));
+
+    const captures = this.reviewCaptures.stopping(
+      this.host.record()?.id,
+      stopDeadline(options.deadline),
+    );
+
     this.dropReviewRequest('the work was stopped', undefined, options);
     this.automaticHeld = true;
     this.relinquish();

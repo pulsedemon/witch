@@ -1,3 +1,25 @@
+import { beforeDeadline, joinStops } from '../../agents/shutdown.js';
+
+export class ReviewCaptures {
+  private readonly owners = new Map<Promise<void>, string>();
+
+  track(id: string, cleanup: Promise<void>): void {
+    this.owners.set(cleanup, id);
+    const forget = () => this.owners.delete(cleanup);
+    void cleanup.then(forget, forget);
+  }
+
+  stopping(id: string | undefined, deadline: number) {
+    const captures = [...this.owners].filter(([, owner]) => owner === id);
+
+    if (captures.length)
+      return beforeDeadline(
+        joinStops(captures.map(([cleanup]) => cleanup)),
+        deadline,
+      );
+  }
+}
+
 /** preservation stops the review loop and lets already launched reviewers finish with their staged inputs. */
 export class ReviewLifetime {
   private readonly workers = new AbortController();

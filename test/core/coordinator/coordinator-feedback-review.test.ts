@@ -1302,7 +1302,6 @@ test('an initial HEAD capture timeout reports late cleanup failure and reaches t
     const admission = r.requestReview();
     deadline.abort(new DOMException('HEAD deadline', 'TimeoutError'));
     await admission;
-    cleanup.reject(new NativeStopTimeout());
   };
 
   r.script.continuation = async () => {
@@ -1314,6 +1313,18 @@ test('an initial HEAD capture timeout reports late cleanup failure and reaches t
 
   await r.x.observe();
   await r.settled('blocked');
+  await r.x.c.newConversation('a');
+  const stopping = r.x.c.interrupt();
+  cleanup.reject(new NativeStopTimeout());
+  await stopping;
+
+  assert.ok(
+    !r.x.c.snapshot.items.some(({ text }) =>
+      text.includes('Review HEAD cleanup failed'),
+    ),
+  );
+
+  await r.x.c.selectConversation(owner);
 
   assert.ok(
     r.x.c.snapshot.items.some(({ text }) =>
@@ -1467,3 +1478,23 @@ test.for(['unrelated root', 'grafted tip', 'shallow side'] as const)(
     else assert.deepEqual((await coverage).deleted, ['root-only.md']);
   },
 );
+
+test('a late context removal failure reaches its original conversation', async (t) => {
+  const { c } = await setup(t);
+  const { turns } = c as unknown as { turns: TurnRunner };
+  const owner = c.snapshot.conversation!.id;
+  const remove = Promise.withResolvers<void>();
+  const finished = turns.reviewContextCleanup(owner)(remove.promise);
+  await c.newConversation('a');
+  remove.reject(new Error('context removal fixture'));
+  await finished;
+
+  const reported = () =>
+    c.snapshot.items.some(({ text }) =>
+      text.endsWith('context removal fixture'),
+    );
+
+  assert.equal(reported(), false);
+  await c.selectConversation(owner);
+  assert.equal(reported(), true);
+});
