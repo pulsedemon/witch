@@ -3,6 +3,7 @@ export class ReviewLifetime {
   private readonly workers = new AbortController();
   private readonly loop = new AbortController();
   private batch?: Promise<unknown>;
+  private reviewersStarted = false;
   private isRetained = false;
 
   get retained(): boolean {
@@ -17,19 +18,26 @@ export class ReviewLifetime {
     return this.workers.signal;
   }
 
+  beginReviewerLaunch(): void {
+    this.reviewersStarted = true;
+  }
+
   track<T>(batch: Promise<T>): Promise<T> {
     this.batch = batch;
 
     return batch.finally(() => {
-      if (this.batch === batch) this.batch = undefined;
+      if (this.batch === batch) {
+        this.batch = undefined;
+        this.reviewersStarted = false;
+      }
     });
   }
 
-  preserve(): Promise<unknown> | undefined {
-    if (!this.batch || this.signal.aborted) return;
+  preserve(reason: Error): Promise<unknown> | undefined {
+    if (!this.batch || !this.reviewersStarted || this.signal.aborted) return;
 
     this.isRetained = true;
-    this.loop.abort();
+    this.loop.abort(reason);
 
     return this.batch;
   }

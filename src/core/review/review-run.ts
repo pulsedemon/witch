@@ -4,7 +4,7 @@ import { realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { setImmediate as yieldToEvents } from 'node:timers/promises';
 import { opencodeConnected } from '../../agents/opencode/connection.js';
-import { joinStops, stopDeadline } from '../../agents/shutdown.js';
+import { joinStops, NativeStop, stopDeadline } from '../../agents/shutdown.js';
 import type { AgentStopOptions } from '../../agents/types.js';
 import { ReviewLifetime } from './review-lifetime.js';
 import { errorMessage } from '../../errors.js';
@@ -164,7 +164,7 @@ export class FileReviews {
     if (!review || (!this.retainReviewers(stop.deadline) && !switching))
       return stop;
 
-    const batch = review.preserve();
+    const batch = review.preserve(new NativeStop(stop));
 
     if (!batch) return stop;
 
@@ -814,7 +814,7 @@ async function runReview(
 
   const identities = (failures: CheckFailure[], texts: Texts) => {
     const lines = new Map(
-      files.map((file) => [file, texts[file]!.split('\n')]),
+      files.map((file) => [file, texts[file]!.split(/\r?\n/)]),
     );
 
     return failures.map(
@@ -1117,6 +1117,7 @@ async function runReview(
         // exclusive, so a link already at the path is never followed
         await bounded(() => writeFile(briefFile, text, { flag: 'wx', signal }));
         await verifyDirectories();
+        const processes: Promise<void>[] = [];
 
         const staging =
           context &&
@@ -1124,11 +1125,15 @@ async function runReview(
             root,
             context.tip,
             context.directory,
-            workerSignal,
+            signal,
+            (finished) => processes.push(finished),
           );
 
         try {
-          if (staging) await interruptibleRead(() => staging, workerSignal);
+          if (staging) await bounded(() => staging);
+
+          signal.throwIfAborted();
+          lifetime.beginReviewerLaunch();
 
           return await host.reviewers.run({
             cwd: reviewerCwd,
@@ -1141,6 +1146,17 @@ async function runReview(
             signal: workerSignal,
             settled,
           });
+        } catch (error) {
+          if (isReviewAbort(error, signal))
+            await joinStops(
+              processes.map((finished) =>
+                finished.catch((failure: unknown) => {
+                  if (!isReviewAbort(failure, signal)) throw failure;
+                }),
+              ),
+            );
+
+          throw error;
         } finally {
           if (staging) {
             // the directory may appear after Escape releases a stalled staging operation
@@ -1155,9 +1171,7 @@ async function runReview(
                 ),
               );
 
-            await interruptibleRead(() => removing, workerSignal).catch(
-              () => {},
-            );
+            await bounded(() => removing).catch(() => {});
           }
         }
       },
@@ -1329,16 +1343,30 @@ async function runReview(
       if (unchanged) return outcome(settled, true, final.length);
 
       const stop = `${settled} · final targets differ from the snapshot reviewers checked`;
-
-      if (!host.finalCorrection) return outcome(stop, true, final.length);
-
       const previous = countsFor(identities(before, texts));
 
-      const introduced = [
-        ...countsFor(identities(final, finalSnapshot.texts)),
-      ].some(([identity, count]) => count > (previous.get(identity) ?? 0));
+      const introduced = identities(final, finalSnapshot.texts).findIndex(
+        (identity) => {
+          const remaining = previous.get(identity) ?? 0;
 
-      if (introduced) return outcome(stop, !prepared, final.length);
+          if (!remaining) return true;
+
+          previous.set(identity, remaining - 1);
+
+          return false;
+        },
+      );
+
+      if (prepared && introduced !== -1) {
+        const { file, line, message } = final[introduced]!;
+
+        return stopped(
+          `the final correction introduced a mechanical failure at ${file}:${line}: ${message}`,
+        );
+      }
+
+      if (!host.finalCorrection || introduced !== -1)
+        return outcome(stop, true, final.length);
 
       const digests = Object.fromEntries(
         Object.entries(corrected.texts).map(([name, text]) => [
@@ -1397,7 +1425,10 @@ async function runReview(
 
     verification = { texts, blockers: sentBlockers, declined };
 
-    if (declined.length < sentBlockers.length && same(corrected.texts, texts))
+    if (
+      declined.length < sentBlockers.length &&
+      same(corrected.texts, checkedOut)
+    )
       return stopped('the blockers were not applied');
   }
 }

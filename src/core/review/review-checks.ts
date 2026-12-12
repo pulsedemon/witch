@@ -429,35 +429,42 @@ interface MarkdownLine {
   prose: string;
 }
 
-/** lines that form a block of their own: ATX headings, thematic breaks and setext underlines. */
 const singleLineBlock =
   /^ {0,3}(?:#{1,6}(?:\s|$)|([-*_])(?:[ \t]*\1){2,}[ \t]*$|[-=]+[ \t]*$)/;
 
 const listItem = /^ {0,3}(?:[-*+]|\d+[.)])(?:\s|$)/;
 
-/** each prose line's segments and links. a code span runs across the lines of its block, and a reference link resolves through its definition, which renders nothing. */
-function markdownLines(lines: readonly string[]): MarkdownLine[] {
+function markdownProse(lines: readonly string[]) {
   const definitions = new Map<string, string>();
+  const prose = proseLines(lines);
   // a definition can't interrupt a paragraph, so a code span running across lines holds none either
   let opens = true;
 
-  const prose = proseLines(lines).map((line) => {
-    const definition = opens && line && linkDefinition.exec(line);
+  for (const [index, line] of prose.entries()) {
+    const probe = `${line}\n${prose[index + 1] ?? ''}`;
+    const definition = opens && line && linkDefinition.exec(probe);
 
     if (!definition) {
       opens = line === undefined || singleLineBlock.test(unquoted(line));
 
-      return line;
+      continue;
     }
 
     const label = normalizeLabel(definition[1]!);
 
-    // the first definition of a label wins
     if (!definitions.has(label)) definitions.set(label, definition[2]!);
 
-    return undefined;
-  });
+    prose[index] = undefined;
 
+    if (definition[0].includes('\n')) prose[index + 1] = undefined;
+  }
+
+  return { prose, definitions };
+}
+
+/** each prose line's segments and links. a code span runs across the lines of its block. */
+function markdownLines(lines: readonly string[]): MarkdownLine[] {
+  const { prose, definitions } = markdownProse(lines);
   const blocks: number[][] = [];
 
   for (const [index, line] of prose.entries()) {
@@ -680,10 +687,9 @@ const referenceLink = new RegExp(
 const labelReference = new RegExp(referenceLink);
 
 const linkDefinition = new RegExp(
-  String.raw`^ {0,3}\[(${labelText})\]:\s*(?=\S)${destination}${linkTitle}\s*$`,
+  String.raw`^ {0,3}\[(${labelText})\]:\s*(?=\S)${destination}${linkTitle}[ \t]*(?=\r?(?:\n|$))`,
 );
 
-const linkMarkup = new RegExp(`!?${inlineLink}`, 'g');
 const linkEscape = new RegExp(String.raw`\\(${punctuation})`, 'g');
 
 /** CommonMark matches reference labels case-insensitively with whitespace collapsed. */
@@ -1173,7 +1179,7 @@ function before(text: string, index: number): number {
 
 /** GitHub's heading anchors, plus HTML id attributes and <a> name attributes, from a markdown file's prose. */
 function anchors(text: string): Set<string> {
-  const lines = proseLines(text.split('\n'));
+  const { prose: lines, definitions } = markdownProse(text.split('\n'));
   // a heading in a blockquote gets an anchor too, and a setext heading's lines share one quote depth
   const prose = lines.map((line) => line && unquoted(line));
   const depths = lines.map((line) => line && quoteDepth(line));
@@ -1183,7 +1189,7 @@ function anchors(text: string): Set<string> {
 
   // github-slugger numbers a repeat past every anchor already taken, including a heading that reads like a numbered one
   const add = (heading: string) => {
-    const base = slug(heading);
+    const base = slug(heading, definitions);
     let anchor = base;
 
     while (headings.has(anchor)) {
@@ -1266,8 +1272,16 @@ function anchors(text: string): Set<string> {
 }
 
 /** GitHub's slug of a heading's rendered text, where a code span's markdown syntax and character references stay as text. */
-function slug(heading: string): string {
+function slug(
+  heading: string,
+  definitions: ReadonlyMap<string, string>,
+): string {
   const code: string[] = [];
+  const resolved = links(segments(heading), definitions);
+  resolved.sort((left, right) => right.offset - left.offset);
+
+  for (const { offset, end, text } of resolved)
+    heading = heading.slice(0, offset) + text + heading.slice(end);
 
   return segments(heading)
     .map((part) =>
@@ -1275,7 +1289,6 @@ function slug(heading: string): string {
     )
     .join('')
     .trim()
-    .replace(linkMarkup, '$1')
     .replace(/<\/?[a-z][^>]*>/gi, '')
     .replace(/\*/g, '')
     .replace(

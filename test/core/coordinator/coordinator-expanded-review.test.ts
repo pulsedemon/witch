@@ -12,6 +12,7 @@ import {
   stopOptions,
 } from '../../../src/agents/shutdown.js';
 import * as checkoutGit from '../../../src/core/repository/checkout-git.js';
+import * as repositoryCommand from '../../../src/core/repository/command.js';
 import * as expandedReview from '../../../src/core/review/expanded-review.js';
 import { retryable } from '../../../src/core/review/feedback-receipts.js';
 import {
@@ -40,6 +41,7 @@ const correction = fenced({
 type Fault =
   | 'missing initial commit'
   | 'working edit before discovery'
+  | 'unchanged discovery checkout'
   | 'commit before discovery'
   | 'commit before verification'
   | 'working edit before verification'
@@ -49,7 +51,9 @@ type Fault =
   | 'interrupted preflight'
   | 'interrupted Git preflight'
   | 'interrupted context staging'
+  | 'interrupted Git context staging'
   | 'interrupted context removal'
+  | 'switch during context staging'
   | 'HEAD capture timed out'
   | 'successor HEAD unavailable'
   | 'replacement tip'
@@ -57,6 +61,7 @@ type Fault =
   | 'renamed merge result omitted'
   | 'restored base deletion omitted'
   | 'stale retained review'
+  | 'final correction adds a bad link'
   | 'refusal'
   | 'unresolved'
   | 'conflicting reply';
@@ -67,12 +72,16 @@ async function expanding(
     fault,
     deletions = false,
     earlyReceipt = false,
-    subdirectory = '',
+    subdirectory = fault === 'final correction adds a bad link' ? 'src' : '',
+    editGuide = fault === 'final correction adds a bad link',
+    switchRuntime = false,
   }: {
     fault?: Fault;
     deletions?: boolean;
     earlyReceipt?: boolean;
     subdirectory?: string;
+    editGuide?: boolean;
+    switchRuntime?: boolean;
   } = {},
 ) {
   const x = await setup(t, subdirectory);
@@ -117,7 +126,15 @@ async function expanding(
     await write('legacy.ts', 'export const legacy = true;\n');
 
   const guideCheckout = '[guide](absent.md)\r\n';
+
+  const guideFinal = editGuide
+    ? `${guideCheckout}${fault === 'final correction adds a bad link' ? '[broken](new-absent.md)' : 'Use the inspector.'}\r\n`
+    : guideCheckout;
+
   const correctedCheck = 'export const expectedLimit = 2;\n';
+
+  if (fault === 'unchanged discovery checkout')
+    await write('.gitattributes', 'behavior.ts text eol=crlf\n');
 
   if (subdirectory) {
     await write('.gitattributes', 'guide.md text eol=crlf\n');
@@ -131,6 +148,7 @@ async function expanding(
     ...(deletions ? ['constructor'] : []),
     ...(fault === 'restored base deletion omitted' ? ['legacy.ts'] : []),
     ...(subdirectory ? ['.gitattributes', 'upstream.ts'] : []),
+    ...(fault === 'unchanged discovery checkout' ? ['.gitattributes'] : []),
   );
 
   await at('push', remote, initial + ':' + ref);
@@ -192,7 +210,9 @@ async function expanding(
 
   if (
     fault === 'interrupted context staging' ||
-    fault === 'interrupted context removal'
+    fault === 'interrupted context removal' ||
+    fault === 'switch during context staging' ||
+    fault === 'interrupted Git context staging'
   ) {
     const stage = expandedReview.committedReviewContext;
     const remove = files.rm;
@@ -224,7 +244,23 @@ async function expanding(
 
         syncBuiltinESMExports();
 
-        if (fault === 'interrupted context staging') {
+        if (fault === 'interrupted Git context staging') {
+          const stream = repositoryCommand.streamCommand;
+
+          vi.spyOn(repositoryCommand, 'streamCommand').mockImplementationOnce(
+            (...input) => {
+              const started = stream(...input);
+              preflight.resolve(input[2].signal);
+
+              return { ...started, finished: gitCleanup.promise };
+            },
+          );
+        }
+
+        if (
+          fault === 'interrupted context staging' ||
+          fault === 'switch during context staging'
+        ) {
           contextPaused.resolve(directory);
           await releaseContext.promise;
           await mkdir(directory);
@@ -302,6 +338,17 @@ async function expanding(
               summary: 'The exported name omits what the value measures.',
               correction: 'Rename the export to expectedLimit.',
             },
+            ...(editGuide
+              ? [
+                  {
+                    file: 'guide.md',
+                    line: 1,
+                    blocking: false,
+                    summary: 'The guide omits how to inspect the result.',
+                    correction: 'Add the instruction to use the inspector.',
+                  },
+                ]
+              : []),
           ]
         : [],
       verdicts: [
@@ -480,6 +527,9 @@ async function expanding(
   x.a.a.reply = (prompt) => {
     if (!prompt.includes('outside these targets')) return;
 
+    if (fault === 'unchanged discovery checkout')
+      return fenced({ declined: [] });
+
     return fault === 'conflicting reply'
       ? fenced({
           declined: [{ blocker: 1, reason: 'declined' }],
@@ -494,6 +544,9 @@ async function expanding(
     ) {
       await write(behavior, 'export const limit = 2;\n');
       prepared = await commit('feedback fix', behavior);
+
+      if (fault === 'unchanged discovery checkout')
+        await write(behavior, 'export const limit = 2;\r\n');
 
       if (fault === 'replacement tip') {
         await write(behavior, 'export const limit = 3;\n');
@@ -735,6 +788,8 @@ async function expanding(
         )
     ) {
       await write('test/check.ts', correctedCheck);
+
+      if (editGuide) await write('guide.md', guideFinal);
     } else if (prompt.includes('Witch settled expanded verification')) {
       assert.equal(fault, undefined);
       assert.equal(phase, 2);
@@ -755,12 +810,13 @@ async function expanding(
         const digest = (text: string) =>
           createHash('sha256').update(text).digest('hex');
 
-        assert.equal(digests['guide.md'], digest(guideCheckout));
+        assert.equal(digests['guide.md'], digest(guideFinal));
         assert.equal(digests['test/check.ts'], digest(correctedCheck));
 
         prepared = await commit(
           'clarify the expectation name',
           'test/check.ts',
+          ...(editGuide ? ['guide.md'] : []),
         );
       }
 
@@ -779,6 +835,9 @@ async function expanding(
     } else if (prompt.startsWith(followUp)) {
       if (fault === 'missing initial commit')
         assert.match(prompt, /Witch could not verify the prepared commit/);
+
+      if (fault === 'final correction adds a bad link')
+        assert.doesNotMatch(prompt, /SHA-256 digests/);
 
       blocked = x.a.a.inputs.at(-1)?.familiarReports?.join('\n') ?? '';
       await writeBlocked(blocked || 'review stopped');
@@ -827,32 +886,51 @@ async function expanding(
     assert.equal(signal.aborted, true);
   }
 
-  if (fault === 'interrupted Git preflight') {
+  if (
+    fault === 'interrupted Git preflight' ||
+    fault === 'interrupted Git context staging'
+  ) {
     const signal = await preflight.promise;
     const deadline = performance.now();
+    const aborted = Promise.withResolvers<void>();
+    signal.addEventListener('abort', () => aborted.resolve(), { once: true });
 
     const stopping = assert.rejects(
-      x.c.interrupt({ deadline }),
+      switchRuntime
+        ? x.c.selectModel({ agent: 'b', id: 'b-model' })
+        : x.c.interrupt({ deadline }),
       NativeStopTimeout,
     );
 
     try {
-      assert.equal(stopOptions(signal)?.deadline, deadline);
+      await aborted.promise;
+      const stoppingAt = stopOptions(signal)?.deadline;
+
+      if (switchRuntime) assert.ok(stoppingAt && stoppingAt >= deadline);
+      else assert.equal(stoppingAt, deadline);
     } finally {
       gitCleanup.reject(new NativeStopTimeout());
     }
 
     await stopping;
+    assert.equal(x.c.snapshot.conversation?.agent, 'a');
+
+    if (fault === 'interrupted Git context staging')
+      await contextRemoved.promise;
   }
 
   if (
     fault === 'interrupted context staging' ||
-    fault === 'interrupted context removal'
+    fault === 'interrupted context removal' ||
+    fault === 'switch during context staging'
   ) {
     const directory = await contextPaused.promise;
 
     try {
-      await x.c.interrupt();
+      if (fault === 'switch during context staging') {
+        await x.c.selectModel({ agent: 'b', id: 'b-model' });
+        assert.equal(x.c.snapshot.conversation?.agent, 'b');
+      } else await x.c.interrupt();
     } finally {
       releaseContext.resolve();
     }
@@ -883,6 +961,18 @@ async function expanding(
         text.includes('the published base changed after verification'),
       )?.text ?? '';
 
+  if (fault === 'final correction adds a bad link') {
+    assert.doesNotMatch(blocked, /settled: round 2/);
+
+    assert.ok(
+      x.c.snapshot.items.some(({ text }) =>
+        text.includes(
+          'Review stopped: the final correction introduced a mechanical failure at guide.md:2',
+        ),
+      ),
+    );
+  }
+
   return {
     initial,
     prepared,
@@ -895,27 +985,38 @@ async function expanding(
   };
 }
 
-test('an expanded review holds its batch and verifies a merged fix outside the conversation directory', async (t) => {
-  const run = await expanding(t, { earlyReceipt: true, subdirectory: 'src' });
-  assert.equal(run.receipt, run.prepared);
-  assert.equal(await run.published(), run.prepared);
+test.for([false, true])(
+  'an expanded review verifies a merged fix and preserves its CRLF check with guide correction %s',
+  async (editGuide, t) => {
+    const run = await expanding(t, {
+      earlyReceipt: true,
+      subdirectory: 'src',
+      editGuide,
+    });
 
-  assert.equal(
-    (await git('--git-dir', run.remote, 'show', ref + ':src/behavior.ts'))
-      .stdout,
-    'export const limit = 2;\n',
-  );
+    assert.equal(run.receipt, run.prepared);
+    assert.equal(await run.published(), run.prepared);
 
-  assert.equal(
-    (await git('--git-dir', run.remote, 'show', ref + ':test/check.ts')).stdout,
-    'export const expectedLimit = 2;\n',
-  );
+    assert.equal(
+      (await git('--git-dir', run.remote, 'show', ref + ':src/behavior.ts'))
+        .stdout,
+      'export const limit = 2;\n',
+    );
 
-  assert.equal(
-    (await git('--git-dir', run.remote, 'show', ref + ':guide.md')).stdout,
-    '[guide](absent.md)\n',
-  );
-});
+    assert.equal(
+      (await git('--git-dir', run.remote, 'show', ref + ':test/check.ts'))
+        .stdout,
+      'export const expectedLimit = 2;\n',
+    );
+
+    assert.equal(
+      (await git('--git-dir', run.remote, 'show', ref + ':guide.md')).stdout,
+      editGuide
+        ? '[guide](absent.md)\nUse the inspector.\n'
+        : '[guide](absent.md)\n',
+    );
+  },
+);
 
 test('deletion-only verification registers a reviewer even with Git signature logging enabled', async (t) => {
   const run = await expanding(t, { deletions: true });
@@ -935,12 +1036,19 @@ test('interrupting the expanded verification preflight stops the GitHub read and
   assert.equal(await run.published(), run.initial);
 });
 
-test('Escape reports when the expanded verification Git preflight misses its cleanup deadline', async (t) => {
-  const run = await expanding(t, { fault: 'interrupted Git preflight' });
-  assert.equal(run.phase, 2);
-  assert.equal(run.receipt, '');
-  assert.equal(await run.published(), run.initial);
-});
+test.for([
+  ['interrupted Git preflight', false, 2],
+  ['interrupted Git context staging', false, 1],
+  ['interrupted Git context staging', true, 1],
+] as const)(
+  '%s reports a Git cleanup timeout (runtime switch %s)',
+  async ([fault, switchRuntime, phase], t) => {
+    const run = await expanding(t, { fault, switchRuntime });
+    assert.equal(run.phase, phase);
+    assert.equal(run.receipt, '');
+    assert.equal(await run.published(), run.initial);
+  },
+);
 
 test('a retained expanded review with stale HEAD is discarded without blocking later prompts', async (t) => {
   const run = await expanding(t, { fault: 'stale retained review' });
@@ -951,8 +1059,9 @@ test('a retained expanded review with stale HEAD is discarded without blocking l
 test.for([
   ['interrupted context staging', 1],
   ['interrupted context removal', 2],
+  ['switch during context staging', 1],
 ] as const)(
-  '%s releases Escape and removes the context once the filesystem returns',
+  '%s releases the stop and removes the context once the filesystem returns',
   async ([fault, phase], t) => {
     const run = await expanding(t, { fault });
     assert.equal(run.phase, phase);
@@ -1015,6 +1124,7 @@ test('a feedback review with an expired control deadline never queues', async (t
 test.for([
   ['missing initial commit', 0, /could not capture the prepared commit/],
   ['working edit before discovery', 0, /reviewed bytes do not match/],
+  ['unchanged discovery checkout', 1, /blockers were not applied/],
   ['replacement tip', 0, /reviewed bytes do not match/],
   ['commit before discovery', 0, /prepared review commit changed/],
   ['commit before verification', 1, /prepared review commit changed/],
@@ -1042,6 +1152,11 @@ test.for([
     /successor review must cover exactly the changed paths/,
   ],
   ['refusal', 2, /reviewer refused/],
+  [
+    'final correction adds a bad link',
+    2,
+    /mechanical failure at guide\.md:2: link target new-absent\.md does not exist/,
+  ],
   ['unresolved', 2, /unresolved or new blockers/],
   ['conflicting reply', 1, /invalid or conflicting blockers/],
 ] as const)(

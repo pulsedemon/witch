@@ -110,3 +110,23 @@ test('list-item fences hide example links and leave following prose visible', as
     },
   ]);
 });
+
+test.for([' ', '\n  '])(
+  'heading anchors resolve reference destinations separated by %j',
+  async (separator) => {
+    const { root, commit } = await committed({
+      'plan.md': '[guide](guide.md#guide)\n[bad](guide.md#guideref)\n',
+      'guide.md': `# [Guide][ref]\n\n[ref]:${separator}https://example.com/guide\n`,
+    });
+
+    const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+
+    assert.deepEqual(await checkTargets(root, snapshot, { root, commit }), [
+      {
+        file: 'plan.md',
+        line: 2,
+        message: 'no heading in guide.md has the anchor #guideref',
+      },
+    ]);
+  },
+);

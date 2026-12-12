@@ -250,8 +250,10 @@ async function* gitRecords(
   root: string,
   args: readonly string[],
   signal: AbortSignal,
+  track?: (finished: Promise<void>) => void,
 ) {
   const { input, stdout, finished, close } = rawGit(root, args, signal);
+  track?.(finished);
   input.end();
 
   try {
@@ -276,11 +278,17 @@ async function* gitRecords(
   }
 }
 
-async function* treeEntries(root: string, tip: string, signal: AbortSignal) {
+async function* treeEntries(
+  root: string,
+  tip: string,
+  signal: AbortSignal,
+  track?: (finished: Promise<void>) => void,
+) {
   for await (const record of gitRecords(
     root,
     ['ls-tree', '-rz', tip],
     signal,
+    track,
   )) {
     const tab = record.indexOf('\t');
     const [mode = '', , oid = ''] = record.slice(0, tab).split(' ');
@@ -294,36 +302,47 @@ export async function committedReviewContext(
   tip: string,
   directory: string,
   signal: AbortSignal,
+  track?: (finished: Promise<void>) => void,
 ) {
   signal.throwIfAborted();
   await mkdir(directory, { mode: 0o700 });
 
-  await withGitBlobs(root, signal, async (read) => {
-    for await (const [path, { oid, mode }] of treeEntries(root, tip, signal)) {
-      if (!/^100(?:644|755)$/.test(mode)) continue;
+  await withGitBlobs(
+    root,
+    signal,
+    async (read) => {
+      for await (const [path, { oid, mode }] of treeEntries(
+        root,
+        tip,
+        signal,
+        track,
+      )) {
+        if (!/^100(?:644|755)$/.test(mode)) continue;
 
-      if (
-        isAbsolute(path) ||
-        path
-          .split('/')
-          .some(
-            (part) =>
-              !part ||
-              part === '.' ||
-              part === '..' ||
-              part.toLowerCase() === '.git',
-          )
-      )
-        throw new ExpandedReviewRefusal(
-          `Invalid path in the committed review context: ${path}`,
-        );
+        if (
+          isAbsolute(path) ||
+          path
+            .split('/')
+            .some(
+              (part) =>
+                !part ||
+                part === '.' ||
+                part === '..' ||
+                part.toLowerCase() === '.git',
+            )
+        )
+          throw new ExpandedReviewRefusal(
+            `Invalid path in the committed review context: ${path}`,
+          );
 
-      const blob = await read(oid, path);
-      const file = resolve(directory, path);
-      await mkdir(dirname(file), { recursive: true });
-      await writeFile(file, blob, { flag: 'wx', mode: 0o400, signal });
-    }
-  });
+        const blob = await read(oid, path);
+        const file = resolve(directory, path);
+        await mkdir(dirname(file), { recursive: true });
+        await writeFile(file, blob, { flag: 'wx', mode: 0o400, signal });
+      }
+    },
+    track,
+  );
 }
 
 async function withGitBlobs<T>(
@@ -332,12 +351,15 @@ async function withGitBlobs<T>(
   consume: (
     read: (oid: string, path: string) => Promise<AsyncIterable<Buffer>>,
   ) => Promise<T>,
+  track?: (finished: Promise<void>) => void,
 ): Promise<T> {
   const { input, stdout, finished, close } = rawGit(
     root,
     ['cat-file', '--batch'],
     signal,
   );
+
+  track?.(finished);
 
   try {
     const result = await consume(async (oid, path) => {
