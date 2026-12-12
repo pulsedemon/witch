@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, rename, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, rename, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { Readable, Writable } from 'node:stream';
+import { PassThrough, Readable, Writable } from 'node:stream';
 import { NativeStopTimeout } from '../../../src/agents/shutdown.js';
 import { test, vi } from 'vitest';
 import {
@@ -13,6 +13,7 @@ import { checkTargets } from '../../../src/core/review/review-checks.js';
 import { readPublishedRefs } from '../../../src/core/review/github-reviews.js';
 import {
   checkExpandedReviewBinding,
+  committedReviewContext,
   expandedTargets,
 } from '../../../src/core/review/expanded-review.js';
 import { setup } from '../../fixtures/feedback-reviews.js';
@@ -539,5 +540,76 @@ test('quoted HTML ends at the container boundary and quote markers separate inli
       [8, 'link target badge.svg does not exist'],
       [8, 'link target build.md does not exist'],
     ],
+  );
+});
+
+test('context staging refuses a blob larger than the remaining budget before creating its file', async () => {
+  const { root, commit } = await committed({ a: 'x', b: 'y' });
+  const stage = join(await scratch('review-tree-budget-'), 'stage');
+
+  const native = await vi.importActual<{ streamCommand: typeof streamCommand }>(
+    '../../../src/core/repository/command.js',
+  );
+
+  let requests = 0;
+
+  vi.mocked(streamCommand).mockImplementation((command, args, options) => {
+    if (!args.includes('--batch'))
+      return native.streamCommand(command, args, options);
+
+    const output = new PassThrough();
+
+    const input = new Writable({
+      write(chunk, _encoding, done) {
+        const oid = chunk.toString().trim();
+        requests++;
+
+        output.write(
+          requests === 1
+            ? `${oid} blob 1\nx\n`
+            : `${oid} blob ${256 * 1024 * 1024}\n`,
+        );
+
+        done();
+      },
+    });
+
+    return {
+      input,
+      output,
+      finished: Promise.resolve(),
+      close: async () => {
+        output.destroy();
+        input.destroy();
+      },
+    };
+  });
+
+  try {
+    await assert.rejects(
+      committedReviewContext(root, commit, stage, new AbortController().signal),
+      /256 MiB limit/,
+    );
+
+    assert.deepEqual(await readdir(stage), ['a']);
+  } finally {
+    vi.mocked(streamCommand).mockImplementation(native.streamCommand);
+  }
+});
+
+test('nested hyperlink candidates preserve the innermost link and its adjacent image', async () => {
+  const { root, commit } = await committed({
+    'plan.md':
+      '[outer [middle [inner](inner.md)](middle.md)](outer.md) [![badge](icon.png)](guide.md)',
+  });
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+  const failures = await checkTargets(root, snapshot, { root, commit });
+
+  assert.deepEqual(
+    failures.map(({ message }) => message),
+    ['inner.md', 'icon.png', 'guide.md'].map(
+      (path) => `link target ${path} does not exist`,
+    ),
   );
 });

@@ -359,6 +359,7 @@ export async function committedReviewContext(
 ) {
   signal.throwIfAborted();
   await mkdir(directory, { mode: 0o700 });
+  let remainingBytes = 256 * 1024 * 1024;
 
   await withGitBlobs(
     root,
@@ -388,10 +389,17 @@ export async function committedReviewContext(
             `Invalid path in the committed review context: ${path}`,
           );
 
-        const blob = await read(oid, path);
+        const { size, bytes } = await read(oid, path);
+
+        if (size > remainingBytes)
+          throw new ExpandedReviewRefusal(
+            'The staged review tree exceeds the 256 MiB limit.',
+          );
+
+        remainingBytes -= size;
         const file = resolve(directory, path);
         await mkdir(dirname(file), { recursive: true });
-        await writeFile(file, blob, { flag: 'wx', mode: 0o400, signal });
+        await writeFile(file, bytes, { flag: 'wx', mode: 0o400, signal });
       }
     },
     track,
@@ -402,7 +410,10 @@ async function withGitBlobs<T>(
   root: string,
   signal: AbortSignal,
   consume: (
-    read: (oid: string, path: string) => Promise<AsyncIterable<Buffer>>,
+    read: (
+      oid: string,
+      path: string,
+    ) => Promise<{ size: number; bytes: AsyncIterable<Buffer> }>,
   ) => Promise<T>,
   track?: (finished: Promise<void>) => void,
 ): Promise<T> {
@@ -435,7 +446,7 @@ async function withGitBlobs<T>(
           `The committed review context could not read ${path}.`,
         );
 
-      return stdout.blob(size);
+      return { size, bytes: stdout.blob(size) };
     });
 
     input.end();
@@ -610,15 +621,11 @@ async function checkTexts(
 
       const raw = Buffer.from(text);
       const chunks: Buffer[] = [];
-      let bytes = 0;
+      const blobRead = await read(entry.oid, path);
 
-      for await (const part of await read(entry.oid, path)) {
-        bytes += part.length;
+      if (blobRead.size > raw.length) throw mismatch();
 
-        if (bytes > raw.length) throw mismatch();
-
-        chunks.push(part);
-      }
+      for await (const part of blobRead.bytes) chunks.push(part);
 
       const blob = Buffer.concat(chunks);
 

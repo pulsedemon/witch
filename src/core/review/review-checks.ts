@@ -739,14 +739,14 @@ function links(
   definitions: ReadonlyMap<string, string>,
 ): Link[] {
   // preserve line breaks and offsets while hiding brackets in code and HTML
-  let masked = parts
+  const masked = parts
     .map((part) =>
       part.code || part.html ? part.raw.replace(/[^`\n]/g, 'x') : part.raw,
     )
     .join('');
 
   const raw = parts.map((part) => part.raw).join('');
-  const found = new Map<number, Link>();
+  const found: Link[] = [];
 
   const add = (index: number, close: number, end: number, written: string) => {
     const whole = decodeHTMLStrict(
@@ -755,7 +755,7 @@ function links(
 
     const hash = whole.indexOf('#');
 
-    found.set(index, {
+    found.push({
       offset: index,
       end,
       text: raw.slice(index + 1, close),
@@ -764,82 +764,72 @@ function links(
     });
   };
 
-  const acceptsLabel = (index: number, close: number) => {
-    const start = index + 1;
-
-    if (!masked.slice(start, close).includes('[')) return true;
-
-    const label = raw.slice(start, close);
-    const inner = links(segments(label), definitions);
-
-    if (
-      inner.some(
-        ({ offset }) => label[offset - 1] !== '!' || escaped(label, offset - 1),
-      )
-    )
-      return false;
-
-    for (const link of inner)
-      found.set(start + link.offset, {
-        ...link,
-        offset: start + link.offset,
-        end: start + link.end,
-      });
-
-    return true;
-  };
-
   const suffix = inlineSuffix();
+  const ends = labelEnds(masked);
+  const open: number[] = [];
+  let lastHyperlink = -1;
+  let lastPair = -1;
+  let lastNestedPair = -1;
 
-  for (const inline of [true, false]) {
-    const ends = labelEnds(masked);
+  for (let i = 0; i < masked.length; i++) {
+    const char = masked[i];
 
-    for (
-      let i = masked.indexOf('[');
-      i !== -1;
-      i = masked.indexOf('[', i + 1)
-    ) {
-      const close = ends.get(i);
+    if (char === '\\') {
+      i++;
 
-      if (close === undefined) continue;
-
-      let end = close + 1;
-      let written: string | undefined;
-
-      if (inline) {
-        suffix.lastIndex = close;
-        const match = suffix.exec(masked);
-
-        if (!match) continue;
-
-        const [from, to] = match.indices![1]!;
-        written = raw.slice(from, to);
-        end = suffix.lastIndex;
-      } else {
-        const referenceEnd = ends.get(end);
-
-        const label =
-          referenceEnd === undefined ? '' : masked.slice(end + 1, referenceEnd);
-
-        written = definitions.get(
-          normalizeLabel(label || masked.slice(i + 1, close)),
-        );
-
-        if (referenceEnd !== undefined) end = referenceEnd + 1;
-      }
-
-      if (written === undefined || !acceptsLabel(i, close)) continue;
-
-      add(i, close, end, written);
-
-      if (inline)
-        masked = masked.slice(0, i) + 'x'.repeat(end - i) + masked.slice(end);
-
-      i = end - 1;
+      continue;
     }
+
+    if (char === '[') {
+      open.push(i);
+
+      continue;
+    }
+
+    if (char !== ']' || !open.length) continue;
+
+    const start = open.pop()!;
+    // reference definitions admit one level of bracket pairs in their labels
+    const canBeShortcut = lastNestedPair < start;
+
+    if (lastPair > start) lastNestedPair = start;
+
+    lastPair = start;
+
+    if (lastHyperlink > start) continue;
+
+    let end = i + 1;
+    let written: string | undefined;
+    suffix.lastIndex = i;
+    const match = suffix.exec(masked);
+
+    if (match) {
+      const [from, to] = match.indices![1]!;
+      written = raw.slice(from, to);
+      end = suffix.lastIndex;
+    } else if (definitions.size) {
+      const referenceEnd = ends.get(end);
+      const explicit = referenceEnd !== undefined && referenceEnd > end + 1;
+      const from = explicit ? end + 1 : start + 1;
+      const to = explicit ? referenceEnd : i;
+
+      if (explicit || canBeShortcut)
+        written = definitions.get(normalizeLabel(masked.slice(from, to)));
+
+      if (referenceEnd !== undefined) end = referenceEnd + 1;
+    }
+
+    if (written === undefined) continue;
+
+    add(start, i, end, written);
+
+    if (masked[start - 1] !== '!' || escaped(masked, start - 1))
+      lastHyperlink = start;
+
+    i = end - 1;
   }
 
-  return [...found.values()];
+  return found;
 }
 
 /** a link's file, or undefined when it isn't one this check reads: another site, another repository, or another scheme. */
