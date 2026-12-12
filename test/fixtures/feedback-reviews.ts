@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { vi } from 'vitest';
 import type { TestContext } from 'vitest';
@@ -31,7 +31,7 @@ export async function record(f: Fixture, client: Client) {
   );
 }
 
-export async function setup(t: TestContext) {
+export async function setup(t: TestContext, subdirectory = '') {
   const register = orderedCleanup(t.onTestFinished);
   const source = reviewSource();
 
@@ -57,7 +57,9 @@ export async function setup(t: TestContext) {
     vi.unstubAllEnvs();
   });
 
-  const a = await f.start('A');
+  if (subdirectory) await mkdir(join(f.root, 'A', subdirectory));
+
+  const a = await f.start(join('A', subdirectory));
   const c = a.coordinator;
   const cwd = c.snapshot.conversation!.cwd;
   await git('-C', cwd, 'symbolic-ref', 'HEAD', 'refs/heads/feat/reviews');

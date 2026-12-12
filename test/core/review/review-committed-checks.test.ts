@@ -1,0 +1,84 @@
+import assert from 'node:assert/strict';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { test, vi } from 'vitest';
+import { runCommand } from '../../../src/core/repository/command.js';
+import { checkTargets } from '../../../src/core/review/review-checks.js';
+import { snapshotTargets } from '../../../src/core/review/review-files.js';
+import { git } from '../../fixtures/git.js';
+import { scratch } from '../../fixtures/scratch.js';
+
+vi.mock('../../../src/core/repository/command.js', { spy: true });
+
+async function committed(files: Record<string, string>) {
+  const root = await scratch('witch-committed-review-checks-');
+  await git(root, 'init');
+  await git(root, 'remote', 'add', 'origin', 'git@github.com:owner/repo.git');
+
+  for (const [file, text] of Object.entries(files))
+    await writeFile(join(root, file), text);
+
+  await git(root, 'add', '-A');
+  await git(root, 'commit', '-m', 'files');
+
+  return { root, commit: await git(root, 'rev-parse', 'HEAD') };
+}
+
+test('a blob link checks existence without reading content unless it cites a line or heading', async () => {
+  const { root, commit } = await committed({
+    'x.ts': 'one\n',
+    'metadata-only.txt': 'content\n',
+  });
+
+  await writeFile(
+    join(root, 'plan.md'),
+    `[a](https://github.com/owner/repo/blob/${commit}/gone.ts#L1)\n[b](https://github.com/owner/repo/blob/0000000/x.ts#L1)\n[c](https://github.com/other/repo/blob/${commit}/gone.ts)\n[d](https://github.com/owner/repo/blob/${commit}/metadata-only.txt)\n[e](https://github.com/owner/repo/blob/${commit}/gone.txt#top)\n`,
+  );
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+  const command = vi.mocked(runCommand);
+  command.mockClear();
+
+  assert.deepEqual(
+    (await checkTargets(root, snapshot, { root })).map(
+      ({ line, message }) => `${line}: ${message}`,
+    ),
+    [
+      '1: link target gone.ts does not exist',
+      '5: link target gone.txt does not exist',
+    ],
+  );
+
+  assert.ok(
+    command.mock.calls.some(
+      ([, args]) =>
+        args[0] === 'cat-file' && args.at(-1) === `${commit}:metadata-only.txt`,
+    ),
+  );
+
+  assert.ok(
+    !command.mock.calls.some(
+      ([, args]) =>
+        args[0] === 'show' && args.at(-1) === `${commit}:metadata-only.txt`,
+    ),
+  );
+});
+
+test('committed mechanical checks ignore an untracked copy of a deleted link target', async () => {
+  const text = '[obsolete](obsolete.md)\n';
+
+  const { root, commit } = await committed({
+    'plan.md': text,
+  });
+
+  await writeFile(join(root, 'obsolete.md'), '# Obsolete\n');
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+
+  assert.deepEqual(await checkTargets(root, snapshot, { root, commit }), [
+    {
+      file: 'plan.md',
+      line: 1,
+      message: 'link target obsolete.md does not exist',
+    },
+  ]);
+});

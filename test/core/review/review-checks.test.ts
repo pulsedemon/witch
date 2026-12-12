@@ -1069,28 +1069,6 @@ async function committed(
   return { root, commit: (await git('rev-parse', 'HEAD')).stdout.trim() };
 }
 
-test('a blob link to a missing path fails, an unreadable revision is skipped, and one without a line or heading fragment needs only the path to exist, however large its file', async () => {
-  const { root, commit } = await committed('git@github.com:owner/repo.git', {
-    'x.ts': 'one\n',
-    'big.txt': 'x'.repeat(65 * 1024 * 1024),
-  });
-
-  await writeFile(
-    join(root, 'plan.md'),
-    `[a](https://github.com/owner/repo/blob/${commit}/gone.ts#L1)\n[b](https://github.com/owner/repo/blob/0000000/x.ts#L1)\n[c](https://github.com/other/repo/blob/${commit}/gone.ts)\n[d](https://github.com/owner/repo/blob/${commit}/big.txt)\n[e](https://github.com/owner/repo/blob/${commit}/gone.txt#top)\n`,
-  );
-
-  assert.deepEqual(
-    (await checkFiles(root, ['plan.md'])).map(
-      ({ line, message }) => `${line}: ${message}`,
-    ),
-    [
-      '1: link target gone.ts does not exist',
-      '5: link target gone.txt does not exist',
-    ],
-  );
-});
-
 test('a blob link Git cannot verify for a broken object store stops the checks', async () => {
   const { root, commit } = await committed('git@github.com:owner/repo.git', {
     'x.ts': 'one\n',
