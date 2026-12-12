@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'vitest';
 import { CodexAdapter } from '../../../src/agents/codex/adapter.js';
+import { quote } from '../../../src/shell.js';
 import {
   launcher as claudeLauncher,
   typedSend,
@@ -118,7 +120,7 @@ for (const runtime of ['codex', 'claude'] as const) {
 }
 
 for (const outcome of ['interrupted', 'failed'] as const) {
-  test(`a ${outcome} first turn retries fixed instructions before recording delivery`, async () => {
+  test(`retries fixed instructions before recording delivery after a first turn (${outcome})`, async () => {
     const f = await unitFixture();
 
     try {
@@ -163,7 +165,15 @@ test("the fixed instructions use Witch's names for native skills, subagents and 
 
     assert.ok(context.includes(mapping), context);
     assert.ok(context.includes('source=<file or spell>'), context);
-    assert.doesNotMatch(context.replace(mapping, ''), /skill|subagent/i);
+    const scratch = tmpdir();
+
+    const instructions = context
+      .replace(mapping, '')
+      .replaceAll(quote(scratch), '')
+      .replaceAll(f.root, '')
+      .replaceAll(scratch, '');
+
+    assert.doesNotMatch(instructions, /skill|subagent/i);
   } finally {
     await f.coordinator.close();
   }
@@ -558,7 +568,7 @@ test("the fixed instructions keep the checkout on an open pull request's branch"
 
     assert.match(
       rule,
-      /The cleanup also removes a gitignored plan in docs\/superpowers\/plans or docs\/plans written for that branch alone: one whose branch-creating Git commands and prose declarations, such as \*\*Branch:\*\* `fix\/x` or Create branch `fix\/x`, name only that branch\. Use an unquoted branch name in Git commands such as `git switch -c fix\/x`\. Cleanup also removes gitignored ledgers linked to that plan\. Its notice names a gitignored plan that mentions the branch but stays\./,
+      /The cleanup also removes a gitignored plan in docs\/superpowers\/plans or docs\/plans when its branch-creating Git commands and branch declarations name only that branch\. Use an unquoted branch name in commands such as `git switch -c fix\/x`\. In prose, use a declaration such as \*\*Branch:\*\* `fix\/x` or Create branch `fix\/x`\. Cleanup first removes gitignored ledger directories whose `plan-path` names that plan\. Its notice names a gitignored plan that mentions the branch but stays\./,
     );
   } finally {
     await f.coordinator.close();
@@ -579,9 +589,26 @@ test("the fixed instructions file a Witch defect in Witch's tracker, including w
 
     assert.ok(rule, context);
 
+    const filing =
+      /When you have evidence of a Witch defect your current task will not fix, search open and closed issues in Witch's tracker, pulsedemon\/witch, before resuming the original work or its workaround\./.exec(
+        rule,
+      );
+
+    assert.ok(filing);
+
+    assert.ok(
+      filing.index <
+        rule.indexOf("Fix a concrete bug in the current repository's code"),
+    );
+
     assert.match(
       rule,
-      /Unless your current task fixes it, file it at once in Witch's own tracker, pulsedemon\/witch, without asking, with the evidence that shows it, whatever project the task is in and also when you work around it and continue\./,
+      /Reuse a match or file one issue with the evidence without asking, following the issue workflow below\. Report the clickable issue link or the specific blocked search or write before continuing independent work\. This applies in any project\./,
+    );
+
+    assert.match(
+      rule,
+      /A routine native approval denial without separate evidence of a Witch defect ends the denied action and calls for no filing\./,
     );
 
     assert.match(
@@ -776,7 +803,7 @@ test('the fixed instructions audit follow-ups before handing back or releasing a
 
     assert.match(
       audit,
-      /For a review requested solely for findings, report them in the review response and skip this audit's fix and filing steps for those findings\. Witch-authored \/review correction turns follow their own instructions/,
+      /For material you were asked only to review, including local files and pull requests, report findings in that review and skip this audit's fix and filing steps for those findings\. Witch-authored \/review correction turns follow their own instructions/,
     );
 
     assert.match(
@@ -859,7 +886,12 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
 
     assert.match(
       rule,
-      /concrete bug in the current repository's code, including a failing test outside your original change, fix it in the current task instead of only filing an issue\. When a review was requested solely for findings, report its bugs in the review and skip this rule's fix and filing steps for them\. Follow a Witch-authored \/review correction turn's instructions\./,
+      /^When you find a concrete bug in material you were asked only to review, including local files and pull requests, put it in that review\. None of this rule's fix or filing steps apply to it\. Follow a Witch-authored \/review correction turn's instructions\./,
+    );
+
+    assert.match(
+      rule,
+      /Fix a concrete bug in the current repository's code in the current task, including a failing test outside your original change\./,
     );
 
     assert.match(
@@ -901,7 +933,7 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
 
     assert.match(
       rule,
-      /Tell the user about a bug in another project's code instead of filing it in that project's tracker, except in the two cases below/,
+      /Tell the user about a bug in another project's code unless it is a Witch defect or --ownership reports the repository as owned or member/,
     );
 
     assert.match(
@@ -911,7 +943,7 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
 
     assert.match(
       rule,
-      /A test is slow when it waits on real time, such as a production timeout, a sleep or a poll interval, instead of a fake clock or an awaited event, or when it takes a large share of its file's run time in the test runner's per-test durations/,
+      /A test is slow when it waits on real time, such as a production timeout, a sleep or a poll interval, instead of a fake clock or an awaited event, or when the test runner's per-test durations show materially slow execution\. Use a large share of a file's run time to find candidates and verify that they are slow/,
     );
 
     assert.match(
