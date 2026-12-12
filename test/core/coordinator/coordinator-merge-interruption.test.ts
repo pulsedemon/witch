@@ -84,8 +84,8 @@ if (action === 'reconcile') {
   setInterval(() => {}, 1000);
   return;
 }
-// readiness follows ignoring SIGTERM, except in the build stand-in, since the refresh stops a build with SIGTERM alone
-${stage === 'build' ? '' : "process.on('SIGTERM', () => {});"}
+// the build and ref transaction receive SIGTERM so they can release their locks
+${stage === 'build' || stage === 'delete' ? '' : "process.on('SIGTERM', () => {});"}
 if (action === 'child')
   writeFileSync(${JSON.stringify(ready)}, JSON.stringify([process.ppid, process.pid]));
 else
@@ -128,7 +128,8 @@ reconciling() {
 hold_after() {
   case "$stage:$1" in
     switch:switch|pull:merge) return 0 ;;
-    delete:update-ref|prune:branch) [ "$2" = -d ] ;;
+    delete:update-ref) [ "$2" = --stdin ] ;;
+    prune:branch) [ "$2" = -d ] ;;
     config:config) [ "$2" = --remove-section ] ;;
     report:rev-parse) [ "$2" = --short ] ;;
     *) return 1 ;;
@@ -407,7 +408,7 @@ for (const [stage, worktree] of [
       assert.equal(
         calls.filter(
           ([tool, name, option]) =>
-            tool === 'git' && name === 'update-ref' && option === '-d',
+            tool === 'git' && name === 'update-ref' && option === '--stdin',
         ).length,
         1,
       );
@@ -415,7 +416,7 @@ for (const [stage, worktree] of [
       assert.equal(
         calls.filter(
           ([tool, name, option]) =>
-            tool === 'git' && name === 'update-ref' && option !== '-d',
+            tool === 'git' && name === 'update-ref' && option !== '--stdin',
         ).length,
         worktree ? 0 : 1,
       );
@@ -515,7 +516,7 @@ for (const stage of ['delete', 'install'])
       assert.equal(
         calls.filter(
           ([tool, name, option]) =>
-            tool === 'git' && name === 'update-ref' && option === '-d',
+            tool === 'git' && name === 'update-ref' && option === '--stdin',
         ).length,
         1,
       );
@@ -697,11 +698,12 @@ for (const stage of ['delete', 'prune'])
     );
 
     const command = stage === 'delete' ? 'update-ref' : 'branch';
+    const argument = stage === 'delete' ? '--stdin' : '-d';
 
     assert.equal(
       (await commands()).filter(
         ([tool, name, option]) =>
-          tool === 'git' && name === command && option === '-d',
+          tool === 'git' && name === command && option === argument,
       ).length,
       1,
     );

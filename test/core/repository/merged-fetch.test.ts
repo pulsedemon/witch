@@ -22,6 +22,7 @@ import {
 } from '../../fixtures/merged.js';
 import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
 import { exists, until } from '../../fixtures/within.js';
+import { quote } from '../../../src/shell.js';
 
 configureGitEnvironment();
 
@@ -201,17 +202,29 @@ for (const [phase, format, diagnostic] of [
     const expected = await git(origin, 'rev-parse', 'main');
     const once = join(root, 'once');
     const deleted = join(root, 'deleted');
+    const hook = join(checkout, '.git/hooks/reference-transaction');
+
+    await write(
+      hook,
+      `#!/bin/sh
+[ "$1" = committed ] || exit 0
+while read -r old new ref; do
+  case "$new:$ref" in
+    ${'0'.repeat(40)}:refs/heads/*) printf '%s\\n' "$ref" >> ${quote(deleted)} ;;
+  esac
+done
+`,
+    );
+
+    await chmod(hook, 0o755);
     const operationIn = await operation(root, checkout);
     const progress: MergeCleanup = {};
     const request = { ...pullRequest(tip), url };
 
     await withGit(
       root,
-      ['update-ref', 'fetch'],
+      ['fetch'],
       `
-if (args[0] === 'update-ref' && args[1] === '-d') {
-  writeFileSync(${JSON.stringify(deleted)}, args[2] + '\\n', { flag: 'a' });
-}
 if (args.includes('fetch') && args.at(-1) === ${JSON.stringify(phase === 'retained refresh' ? 'origin' : 'fetch')} && !existsSync(${JSON.stringify(once)})) {
   writeFileSync(${JSON.stringify(once)}, '');
   process.stderr.write(${JSON.stringify(diagnostic)});

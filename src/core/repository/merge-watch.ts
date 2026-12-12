@@ -244,6 +244,8 @@ export function watchMerges(
           deferred(work.progress.deferred);
         } else if (acted === true) settle();
         else if (acted === 'changed') {
+          if (work.progress.baseTracking) merge.continuation = work;
+
           deferred(changedState);
           hold(merge, changedState);
         } else deferred(work.progress.deferred);

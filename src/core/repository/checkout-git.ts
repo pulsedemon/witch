@@ -1,9 +1,11 @@
 import { constants } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
+import { createInterface } from 'node:readline';
 import { tryOpenLocked } from '../../persistence/lock.js';
 import { escapeRegExp } from '../../regexp.js';
 import { parseStatus, statusArgs } from './repository.js';
 import type { Repository } from './repository.js';
+import { branchInOperation } from './branch-operations.js';
 import { runCommand } from './command.js';
 
 /** a password prompt would draw over the TUI, and nothing could answer it. */
@@ -198,6 +200,94 @@ export async function refHead(
     git('rev-parse', '--verify', '--quiet', `refs/heads/${branch}`),
     undefined,
   );
+}
+
+export async function branchHeld(git: Git, branch: string): Promise<boolean> {
+  const common = await git(
+    'rev-parse',
+    '--path-format=absolute',
+    '--git-common-dir',
+  );
+
+  if (await branchInOperation(common, branch)) return true;
+
+  const ref = `refs/heads/${branch}`;
+
+  const refs = await git(
+    'for-each-ref',
+    '--format=%(refname)%09%(worktreepath)',
+    ref,
+  );
+
+  const holder = refs.split('\n').find((line) => line.startsWith(`${ref}	`));
+
+  return (
+    !!holder?.slice(ref.length + 1) || (await branchInOperation(common, branch))
+  );
+}
+
+export async function branchPresent(
+  git: Git,
+  branch: string,
+): Promise<boolean> {
+  return !!(
+    (await refHead(git, branch)) || (await symbolicTarget(git, branch))
+  );
+}
+
+/** a prepared no-deref deletion locks the named ref even if it became symbolic at the expected commit. */
+export async function deleteDirectBranch(
+  git: Git,
+  cwd: string,
+  branch: string,
+  commit: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const ref = `refs/heads/${branch}`;
+  await git('check-ref-format', ref);
+
+  if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(commit))
+    throw new Error('the branch tip was not a Git object ID');
+
+  let direct = false;
+
+  await runCommand(
+    'git',
+    ['update-ref', '--stdin'],
+    {
+      cwd,
+      timeout: 60_000,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      killSignal: 'SIGTERM',
+      signal,
+    },
+    async (stdin, stdout) => {
+      const lines = createInterface({ input: stdout });
+      let action: 'commit' | 'abort' | undefined;
+
+      try {
+        stdin.write(
+          `start\noption no-deref\ndelete ${ref} ${commit}\nprepare\n`,
+        );
+
+        for await (const line of lines) {
+          if (action && line === `${action}: ok`) return;
+
+          if (line !== 'prepare: ok' || action) continue;
+
+          direct = !(await symbolicTarget(git, branch));
+          action = direct ? 'commit' : 'abort';
+          stdin.write(`${action}\n`);
+        }
+
+        throw new Error('Git did not confirm the branch deletion transaction');
+      } finally {
+        lines.close();
+      }
+    },
+  );
+
+  return direct;
 }
 
 export async function hasBranchConfig(

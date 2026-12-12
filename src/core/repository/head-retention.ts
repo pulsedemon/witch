@@ -1,4 +1,7 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { errorMessage } from '../../errors.js';
+import { configValue, unlessExit1 } from './checkout-git.js';
+import type { Git } from './checkout-git.js';
 import { runCommand } from './command.js';
 import { gitHubRepository } from './pull-requests.js';
 import type { PullRequest } from './pull-requests.js';
@@ -8,7 +11,10 @@ export async function headRetention(
   { url, number }: Pick<PullRequest, 'url' | 'number'>,
   cwd: string,
   signal?: AbortSignal,
-): Promise<{ defaultBranch: string; deletes: boolean } | undefined> {
+  headRef?: string,
+): Promise<
+  { defaultBranch: string; deletes: boolean; head?: string | null } | undefined
+> {
   const github = gitHubRepository(url);
 
   if (!github) return undefined;
@@ -23,15 +29,16 @@ export async function headRetention(
       '--hostname',
       github.host,
       '-f',
-      'query=query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { deleteBranchOnMerge defaultBranchRef { name } pullRequest(number: $number) { isCrossRepository } } }',
+      `query=query($owner: String!, $name: String!, $number: Int!${headRef ? ', $head: String!' : ''}) { repository(owner: $owner, name: $name) { deleteBranchOnMerge defaultBranchRef { name } pullRequest(number: $number) { isCrossRepository }${headRef ? ' head: ref(qualifiedName: $head) { target { oid } }' : ''} } }`,
       '-f',
       `owner=${owner}`,
       '-f',
       `name=${name}`,
       '-F',
       `number=${number}`,
+      ...(headRef ? ['-f', `head=${headRef}`] : []),
       '--jq',
-      '.data.repository | .deleteBranchOnMerge, .defaultBranchRef.name, .pullRequest.isCrossRepository',
+      `.data.repository | .deleteBranchOnMerge, .defaultBranchRef.name, .pullRequest.isCrossRepository${headRef ? ', (if has("head") and .head == null then "absent" else .head.target.oid end)' : ''}`,
     ],
     { cwd, timeout: 30_000, ...(signal ? { signal } : {}) },
   ).catch((error: unknown) => {
@@ -55,7 +62,7 @@ export async function headRetention(
     );
   });
 
-  const [deletes, base, fork] = stdout.trim().split('\n');
+  const [deletes, base, fork, head] = stdout.trim().split('\n');
 
   if (deletes !== 'true' && deletes !== 'false')
     throw new Error(`deleteBranchOnMerge was ${deletes || 'empty'}`);
@@ -66,7 +73,123 @@ export async function headRetention(
   if (fork !== 'true' && fork !== 'false')
     throw new Error(`isCrossRepository was ${fork || 'empty'}`);
 
-  return fork === 'false'
-    ? { defaultBranch: base, deletes: deletes === 'true' }
-    : undefined;
+  if (fork === 'true') return undefined;
+
+  if (headRef && head !== 'absent' && !/^[0-9a-f]{40}$/.test(head ?? ''))
+    throw new Error('the head ref was unreadable');
+
+  return {
+    defaultBranch: base,
+    deletes: deletes === 'true',
+    ...(headRef && { head: head === 'absent' ? null : head! }),
+  };
+}
+
+export interface BaseTracking {
+  name: string;
+  url: string;
+}
+
+/** GitHub can report a merge before it deletes the remote head. */
+export const deleting = ({ mergedAt }: PullRequest) =>
+  !!mergedAt && Date.now() - Date.parse(mergedAt) < 15_000;
+
+export const waitForHeadDeletion = (signal?: AbortSignal) =>
+  delay(2000, undefined, { signal }).catch(() => signal?.throwIfAborted());
+
+function matchesGitHub(url: string, request: PullRequest): boolean {
+  const github = gitHubRepository(request.url);
+  const scp = /^(?:[^@/:\s]+@)?([^/:\s]+):([^/][^?#\s]*)$/.exec(url);
+  const address = scp ? `ssh://${scp[1]}/${scp[2]}` : url;
+
+  if (!github || !URL.canParse(address)) return false;
+
+  const { protocol, host, pathname, search, hash } = new URL(address);
+
+  return (
+    (protocol === 'https:' || protocol === 'ssh:') &&
+    !search &&
+    !hash &&
+    host.toLowerCase() === github.host.toLowerCase() &&
+    pathname.replace(/(?:\.git)?\/?$/, '').toLowerCase() ===
+      `/${github.repository.toLowerCase()}`
+  );
+}
+
+export async function baseTracking(
+  git: Git,
+  request: PullRequest,
+): Promise<BaseTracking | undefined> {
+  const { branch, base } = request;
+
+  const merges = await unlessExit1(
+    git('config', '--get-all', `branch.${branch}.merge`),
+    '',
+  );
+
+  if (merges !== `refs/heads/${base}`) return;
+
+  const name = await configValue(git, `branch.${branch}.remote`);
+
+  if (!name || name === '.') return;
+
+  const url = await git('remote', 'get-url', '--', name);
+
+  if (matchesGitHub(url, request)) return { name, url };
+}
+
+export async function keepsBaseTracking(
+  git: Git,
+  request: PullRequest,
+  binding: BaseTracking,
+): Promise<boolean> {
+  const current = await baseTracking(git, request);
+
+  return current?.name === binding.name && current.url === binding.url;
+}
+
+export async function baseHeadProblem(
+  git: Git,
+  request: PullRequest,
+  cwd: string,
+  binding: BaseTracking,
+  signal?: AbortSignal,
+  wait = false,
+): Promise<string | undefined> {
+  const { branch, commit } = request;
+
+  for (;;) {
+    if (!(await keepsBaseTracking(git, request, binding)))
+      return 'its base tracking changed';
+
+    let policy: Awaited<ReturnType<typeof headRetention>>;
+
+    try {
+      policy = await headRetention(
+        request,
+        cwd,
+        signal,
+        `refs/heads/${branch}`,
+      );
+    } catch (error) {
+      if (error === signal?.reason) throw error;
+
+      return `its remote head couldn't be verified: ${errorMessage(error)}`;
+    }
+
+    if (!(await keepsBaseTracking(git, request, binding)))
+      return 'its base tracking changed';
+
+    if (!policy || policy.defaultBranch === branch)
+      return 'its remote head is a fork or the default branch';
+
+    if (policy.head === null) return;
+
+    if (policy.head !== commit)
+      return `${branch}'s remote branch has changed since`;
+
+    if (!wait || !policy.deletes || !deleting(request)) return;
+
+    await waitForHeadDeletion(signal);
+  }
 }
