@@ -34,6 +34,7 @@ import {
   baseHeadProblem,
   baseTracking,
   branchRemote,
+  deletePullRequestBranch,
   deleting,
   headRetention,
   keepsBaseTracking,
@@ -665,7 +666,7 @@ async function clean(
   progress: MergeCleanup,
   signal?: AbortSignal,
 ): Promise<{ text: string; cleaned: boolean } | 'changed' | undefined> {
-  const { number, branch, commit, base } = pullRequest;
+  const { number, branch, base } = pullRequest;
   let retention: ReturnType<typeof headRetention> | undefined;
   const policy = () => (retention ??= headRetention(pullRequest, cwd, signal));
 
@@ -696,9 +697,8 @@ async function clean(
 
   if (!progress.deleted) {
     const stopped = stopping(pullRequest, signal);
-    const binding = progress.baseTracking;
 
-    if (binding) {
+    if (progress.baseTracking) {
       const remote = await checkBaseHead(
         git,
         pullRequest,
@@ -710,9 +710,6 @@ async function clean(
         return keepBranch(pullRequest, remote.reason, progress);
 
       if (await blocked()) return;
-
-      if (!(await keepsBaseTracking(git, pullRequest, binding).catch(stopped)))
-        return keepBranch(pullRequest, 'its base tracking changed', progress);
     }
 
     if (await resumeCheck(git, pullRequest, progress).catch(stopped))
@@ -732,11 +729,15 @@ async function clean(
       if (await symbolicTarget(git, branch))
         return keepBranch(pullRequest, `${branch} is a symbolic ref`, progress);
 
-      if (
-        (await branchPresent(git, branch)) &&
-        !(await deleteDirectBranch(git, branch, commit))
-      )
-        return keepBranch(pullRequest, `${branch} is a symbolic ref`, progress);
+      if (await branchPresent(git, branch)) {
+        const reason = await deletePullRequestBranch(
+          git,
+          pullRequest,
+          progress.baseTracking,
+        );
+
+        if (reason) return keepBranch(pullRequest, reason, progress);
+      }
 
       progress.deleted = [branch];
     } catch (error) {
@@ -1076,7 +1077,7 @@ async function cleanLeft(
   progress: MergeCleanup,
   signal?: AbortSignal,
 ): ReturnType<typeof clean> {
-  const { number, branch, commit, base } = pullRequest;
+  const { number, branch, base } = pullRequest;
 
   // a run that resumes after its deletion can't say the branch is still there
   const stopped = progress.deleted?.includes(branch)
@@ -1156,11 +1157,6 @@ async function cleanLeft(
       );
 
       if (await blocked()) return undefined;
-
-      const binding = progress.baseTracking!;
-
-      if (!(await keepsBaseTracking(git, pullRequest, binding).catch(stopped)))
-        return keepBranch(pullRequest, 'its base tracking changed');
     }
 
     const common = await git(
@@ -1210,8 +1206,13 @@ async function cleanLeft(
         if (await branchInOperation(common, branch).catch(stopped)) return held;
 
         try {
-          if (!(await deleteDirectBranch(git, branch, commit)))
-            return keepBranch(pullRequest, `${branch} is a symbolic ref`);
+          const reason = await deletePullRequestBranch(
+            git,
+            pullRequest,
+            progress.baseTracking,
+          );
+
+          if (reason) return keepBranch(pullRequest, reason);
         } catch (error) {
           if (error !== signal?.reason)
             throw new Error(

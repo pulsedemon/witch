@@ -276,7 +276,7 @@ export async function deleteDirectBranch(
   git: Git,
   branch: string,
   commit: string,
-  checks?: { upstream: string; tip?: string },
+  checks?: { upstream: string; tip?: string } | (() => Promise<boolean>),
 ): Promise<boolean> {
   const ref = `refs/heads/${branch}`;
   await git('check-ref-format', ref);
@@ -286,7 +286,7 @@ export async function deleteDirectBranch(
 
   const commands = [];
 
-  if (checks) {
+  if (checks && typeof checks !== 'function') {
     await git('check-ref-format', checks.upstream);
     const expected = checks.tip ?? '0'.repeat(commit.length);
     commands.push('option no-deref', `verify ${checks.upstream} ${expected}`);
@@ -301,6 +301,8 @@ export async function deleteDirectBranch(
       throw new Error(`branch ${branch} is held by a worktree`);
 
     if (!checks) return true;
+
+    if (typeof checks === 'function') return checks();
 
     const upstream = await git('for-each-ref', '--format=%(upstream)', ref);
 

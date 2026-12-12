@@ -369,7 +369,19 @@ for (const elsewhere of [false, true])
       'origin/main',
     );
 
-    if (elsewhere) await git(checkout, 'switch', 'main');
+    if (elsewhere) {
+      await git(checkout, 'config', 'ssh.variant', 'ssh');
+
+      await git(
+        checkout,
+        'remote',
+        'set-url',
+        'origin',
+        'ssh://git@github.test:22/o/r.git',
+      );
+
+      await git(checkout, 'switch', 'main');
+    }
 
     await merge(other, 'feat/x', true);
     const upstream = await git(origin, 'rev-parse', 'main');
@@ -1030,6 +1042,41 @@ test('a base-tracking branch and its plan survive an upstream change during the 
   assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
   assert.ok(await exists(plan));
 });
+
+for (const elsewhere of [false, true])
+  test(`prepared deletion preserves changed base tracking ${elsewhere ? 'off branch' : 'after switching'}`, async () => {
+    const { root, origin, checkout, other, tip } = await baseTrackingMerge();
+    const plan = join(plans(checkout), 'x.md');
+    await write(plan, 'git switch -c feat/x\n');
+    await merge(other, 'feat/x');
+
+    if (elsewhere) await git(checkout, 'switch', 'main');
+
+    const hook = join(checkout, '.git/hooks/reference-transaction');
+
+    await write(
+      hook,
+      `#!/bin/sh
+[ "$1" = prepared ] || exit 0
+while read -r old new ref; do
+  if [ "$ref" = refs/heads/feat/x ] && [ "$new" = ${'0'.repeat(40)} ]; then
+    git config branch.feat/x.merge refs/heads/other || exit 1
+  fi
+done
+`,
+    );
+
+    await chmod(hook, 0o755);
+
+    const result = await withGh(root, answeringHead(origin), () =>
+      cleanUpMerge(checkout, { ...pullRequest(tip), url }, idle),
+    );
+
+    assert.ok(typeof result === 'object' && !result.cleaned);
+    assert.match(result.text, /base tracking changed/);
+    assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+    assert.ok(await exists(plan));
+  });
 
 test('a base-tracking head is checked again after the off-branch peer check', async () => {
   const { root, origin, checkout, other, tip } = await baseTrackingMerge();

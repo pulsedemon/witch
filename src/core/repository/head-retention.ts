@@ -1,6 +1,10 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { errorMessage } from '../../errors.js';
-import { configValue, unlessExit1 } from './checkout-git.js';
+import {
+  configValue,
+  deleteDirectBranch,
+  unlessExit1,
+} from './checkout-git.js';
 import type { Git } from './checkout-git.js';
 import { runCommand } from './command.js';
 import { gitHubRepository } from './pull-requests.js';
@@ -115,13 +119,17 @@ function matchesGitHub(url: string, request: PullRequest): boolean {
 
   if (!github || !URL.canParse(address)) return false;
 
-  const { protocol, host, pathname, search, hash } = new URL(address);
+  const { protocol, host, hostname, port, pathname, search, hash } = new URL(
+    address,
+  );
+
+  const remoteHost = protocol === 'ssh:' && port === '22' ? hostname : host;
 
   return (
     (protocol === 'https:' || protocol === 'ssh:') &&
     !search &&
     !hash &&
-    host.toLowerCase() === github.host.toLowerCase() &&
+    remoteHost.toLowerCase() === github.host.toLowerCase() &&
     pathname.replace(/(?:\.git)?\/?$/, '').toLowerCase() ===
       `/${github.repository.toLowerCase()}`
   );
@@ -153,6 +161,28 @@ export async function keepsBaseTracking(
   const current = await baseTracking(git, request);
 
   return current?.name === binding.name && current.url === binding.url;
+}
+
+export async function deletePullRequestBranch(
+  git: Git,
+  request: PullRequest,
+  binding?: BaseTracking,
+): Promise<string | undefined> {
+  let reason = `${request.branch} is a symbolic ref`;
+
+  const deleted = await deleteDirectBranch(
+    git,
+    request.branch,
+    request.commit,
+    binding &&
+      (async () => {
+        reason = 'its base tracking changed';
+
+        return keepsBaseTracking(git, request, binding);
+      }),
+  );
+
+  return deleted ? undefined : reason;
 }
 
 export async function baseHeadProblem(
