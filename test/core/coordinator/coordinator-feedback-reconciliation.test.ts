@@ -534,12 +534,14 @@ test('ordinary prompts show present review counts only while the PR is bound', a
   assert.ok(!x.a.a.inputs.at(-1)!.context?.includes('Review watch:'));
 });
 
-test('a head GitHub never asks Copilot to review reports that no review is pending until one arrives', async (t) => {
+test('a head with no observed Copilot activity reports no pending review until one arrives', async (t) => {
   const x = await setup(t);
   const review = x.source.reviews;
   x.source.reviews = [];
   x.source.threads = [];
-  const missing = "GitHub hasn't asked Copilot to review the latest push";
+
+  const missing =
+    'Witch has not observed a Copilot review request for the current head.';
 
   const noticed = () =>
     x.c.snapshot.items.filter(({ text }) => text.includes(missing)).length;
