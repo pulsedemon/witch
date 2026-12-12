@@ -787,6 +787,7 @@ async function expanding(
           report.includes('Rename the export to expectedLimit.'),
         )
     ) {
+      assert.match(prompt, /relative to the checkout root/);
       await write('test/check.ts', correctedCheck);
 
       if (editGuide) await write('guide.md', guideFinal);

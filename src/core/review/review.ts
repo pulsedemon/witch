@@ -586,7 +586,11 @@ export const describeCheckFailure = (failure: CheckFailure) =>
 
 /** the turn that applies a round's findings, or fixes the mechanical failures before any reviewer reads the text. */
 export function correctionPrompt(
-  input: { targets: readonly string[]; allowExpansion?: boolean } & (
+  input: {
+    targets: readonly string[];
+    allowExpansion?: boolean;
+    checkoutRoot?: boolean;
+  } & (
     { findings: readonly Finding[] } | { failures: readonly CheckFailure[] }
   ),
 ): Correction {
@@ -614,6 +618,11 @@ export function correctionPrompt(
 
   const instruction = [
     "Witch review: this round's reviewers reported findings, attached as a report. Edit only the review targets listed in the report, and start no review of your own.",
+    ...(input.checkoutRoot
+      ? [
+          'Resolve all review targets and citations relative to the checkout root.',
+        ]
+      : []),
     ...(blockers.length
       ? [
           '',
@@ -746,7 +755,7 @@ export function brief({
     ...(expanded
       ? [
           '',
-          'Review the outgoing commits, including intermediate edits and Git mode changes:',
+          'Review the outgoing commits and their net changes against the merge bases and published head, including intermediate edits and Git mode changes:',
           fenced(expanded.history, 'diff'),
           'Review the full text of each newly included file:',
           ...expanded.added.map((file) => `- ${JSON.stringify(file)}`),

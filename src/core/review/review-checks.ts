@@ -82,10 +82,11 @@ export async function checkTargets(
   for (const [file, text] of Object.entries(snapshot.texts))
     cache.set(resolve(cwd, file), Promise.resolve(text));
 
-  const local = (path: string, readContent = true) => {
+  const local = async (path: string, readContent = true) => {
     const cached = cache.get(path);
 
-    if (cached) return cached;
+    if (cached && (readContent || !scope.commit || (await cached) !== null))
+      return cached;
 
     const text = scope.commit
       ? committedReference(
@@ -411,7 +412,7 @@ function proseLines(lines: readonly string[], quoted?: Set<number>) {
         }
 
         containerIndent = listColumns.at(-1) ?? 0;
-        blockStart = singleLine;
+        blockStart = singleLine || singleLineBlock.test(content.trimStart());
       } else blockStart = true;
 
       starts ||= content !== rest;
@@ -442,6 +443,7 @@ function proseLines(lines: readonly string[], quoted?: Set<number>) {
       }
 
       const opening =
+        !raw &&
         (content !== rest || indent <= containerIndent + 3) &&
         fenceStart.exec(content);
 
@@ -486,8 +488,6 @@ interface MarkdownLine {
 
 const singleLineBlock =
   /^ {0,3}(?:#{1,6}(?:\s|$)|([-*_])(?:[ \t]*\1){2,}[ \t]*$|[-=]+[ \t]*$)/;
-
-const listItem = /^ {0,3}(?:[-*+]|\d+[.)])(?:\s|$)/;
 
 function markdownProse(lines: readonly string[], quoted?: Set<number>) {
   const definitions = new Map<string, string>();
@@ -538,8 +538,8 @@ function markdownLines(
     if (
       previous === undefined ||
       containers.get(index)?.starts ||
-      [line, previous].some((text) => singleLineBlock.test(unquoted(text))) ||
-      listItem.test(unquoted(line))
+      /^ {0,3}(?:[-*+]|\d+[.)])(?:\s|$)/.test(unquoted(line)) ||
+      [line, previous].some((text) => singleLineBlock.test(unquoted(text)))
     )
       blocks.push([index]);
     else blocks.at(-1)!.push(index);

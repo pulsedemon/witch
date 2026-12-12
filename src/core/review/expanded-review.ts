@@ -169,6 +169,9 @@ export async function checkExpandedReviewBinding(
         signal,
       );
 
+      if ((await reviewTip(cwd, signal)) !== verification.tip)
+        return 'the prepared review commit changed';
+
       if (currentBase !== verification.base)
         return 'the published base changed after verification';
     }
@@ -771,8 +774,9 @@ export async function expandedTargets(
       signal,
     );
 
+  const publishedPaths = new Set<string>();
+
   if (pr.commit !== base) {
-    const publishedPaths = new Set<string>();
     const bases = await git('merge-base', '--all', base, pr.commit);
 
     for (const ancestor of bases.split('\n'))
@@ -816,6 +820,8 @@ export async function expandedTargets(
       'The successor review must cover exactly the changed paths still present at the prepared tip, or cover a deletion-only change.',
     );
 
+  let remainingPatchBytes = 64 * 1024 * 1024;
+
   const readPatch = async (args: string[]) => {
     const { input, output, finished, close } = rawGit(root, args, signal);
     input.end();
@@ -824,8 +830,16 @@ export async function expandedTargets(
       const decoder = new TextDecoder('utf-8', { fatal: true });
       let patch = '';
 
-      for await (const chunk of output)
+      for await (const chunk of output) {
+        remainingPatchBytes -= chunk.byteLength;
+
+        if (remainingPatchBytes < 0)
+          throw new ExpandedReviewRefusal(
+            'Expanded review patches exceed the combined 64 MiB limit.',
+          );
+
         patch += decoder.decode(chunk, { stream: true });
+      }
 
       patch += decoder.decode();
       await finished;
@@ -865,6 +879,28 @@ export async function expandedTargets(
     ...outgoing,
   ]);
 
+  const comparisons = new Set<string>();
+
+  for (const from of new Set([...ancestors, pr.commit])) {
+    const selected = ancestors.includes(from)
+      ? live
+      : live.filter((path) => publishedPaths.has(path));
+
+    if (!selected.length) continue;
+
+    const patch = await readPatch([
+      '--literal-pathspecs',
+      'diff',
+      ...patchOptions,
+      from,
+      tip,
+      '--',
+      ...selected,
+    ]);
+
+    if (patch) comparisons.add(`diff ${from}..${tip}\n${patch}`);
+  }
+
   const removals = new Set<string>();
 
   if (deleted.length) {
@@ -892,8 +928,10 @@ export async function expandedTargets(
   return {
     base,
     deleted,
-    history,
-    removals: [...removals].filter(Boolean).join('\n\n'),
+    history: [history, ...comparisons].filter(Boolean).join('\n\n'),
+    removals: [...removals]
+      .filter((patch) => patch && !history.includes(patch))
+      .join('\n\n'),
     checkTexts: (texts: Texts) => checkTexts(root, tree, texts, signal),
   };
 }

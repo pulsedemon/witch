@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdir, rename, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
@@ -9,7 +10,11 @@ import {
   streamCommand,
 } from '../../../src/core/repository/command.js';
 import { checkTargets } from '../../../src/core/review/review-checks.js';
-import { expandedTargets } from '../../../src/core/review/expanded-review.js';
+import { readPublishedRefs } from '../../../src/core/review/github-reviews.js';
+import {
+  checkExpandedReviewBinding,
+  expandedTargets,
+} from '../../../src/core/review/expanded-review.js';
 import { setup } from '../../fixtures/feedback-reviews.js';
 import { committedReference } from '../../../src/core/review/review.js';
 import { snapshotTargets } from '../../../src/core/review/review-files.js';
@@ -94,7 +99,7 @@ test('committed mechanical checks ignore the untracked alias of a reviewed file'
 test('committed citations require regular files and read executable file content', async () => {
   const { root } = await committed({
     'plan.md':
-      '`folder:1`\n[folder](folder#L1)\n[alias](alias.md#target)\n[script](script.sh#L2)\n',
+      '`folder:1`\n[folder](folder#L1)\n[alias](alias.md#target)\n[script](script.sh#L2)\n[directory](folder)\n',
     'target.md': '# Target\n',
     'script.sh': '#!/bin/sh\necho ready\n',
   });
@@ -170,7 +175,7 @@ test.for([' ', '\n  '])(
 test('lazy quote continuations skip writing rules while checking links and citations', async () => {
   const { root, commit } = await committed({
     'plan.md':
-      '> quoted text\nmore — [here](missing.md) and `example.ts:9`\ncontinued — here\n    - quoted — text\n<span>Quoted CI text.</span>\n<div>Own CI text.</div>\n> # Heading\nOwn — text.\n',
+      '> quoted text\nmore — [here](missing.md) and `example.ts:9`\ncontinued — here\n    - quoted — text\n<span>Quoted CI text.</span>\n<div>Own CI text.</div>\n> # Heading\nOwn — text.\n> - # Heading\nOwn CI text.\n',
     'example.ts': 'export {}\n',
   });
 
@@ -185,6 +190,7 @@ test('lazy quote continuations skip writing rules while checking links and citat
       [2, 'example.ts:9 is past the end of example.ts (1 lines)'],
       [6, 'uppercase CI in prose'],
       [8, 'em dash in prose'],
+      [10, 'uppercase CI in prose'],
     ],
   );
 });
@@ -212,9 +218,47 @@ test('a branch move after mode lookup preserves the verified blob', async () => 
   });
 });
 
+test('a commit during the published ref check invalidates the continuation', async (t) => {
+  const { cwd, source } = await setup(t);
+  const tip = await git(cwd, 'rev-parse', 'HEAD');
+
+  const batch = {
+    id: randomUUID(),
+    claim: randomUUID(),
+    owner: randomUUID(),
+    packet: join(cwd, 'packet'),
+    result: join(cwd, 'result'),
+    items: [],
+    pullRequest: source.pullRequest,
+  };
+
+  vi.mocked(readPublishedRefs).mockImplementationOnce(async () => {
+    await git(
+      cwd,
+      'commit',
+      '--allow-empty',
+      '-m',
+      'advance during published ref check',
+    );
+
+    return { pullRequest: source.pullRequest, baseCommit: tip };
+  });
+
+  assert.equal(
+    await checkExpandedReviewBinding(
+      { cwd, verification: { tip, base: tip, batch } },
+      new AbortController().signal,
+    ),
+    'the prepared review commit changed',
+  );
+});
+
 test('a merge dropping a published addition supplies its deletion patch', async (t) => {
   const { cwd, source } = await setup(t);
   const at = (...args: string[]) => git(cwd, ...args);
+  await writeFile(join(cwd, 'mode.sh'), 'exit 0\n');
+  await at('add', 'mode.sh');
+  await at('commit', '-m', 'add script');
   const base = await at('rev-parse', 'HEAD');
   await at('switch', '-c', 'base');
   await at('commit', '--allow-empty', '-m', 'advance base');
@@ -222,7 +266,8 @@ test('a merge dropping a published addition supplies its deletion patch', async 
   await at('switch', 'feat/reviews');
   await writeFile(join(cwd, 'published.md'), 'published evidence\n');
   await at('add', 'published.md');
-  await at('commit', '-m', 'publish addition');
+  await at('update-index', '--chmod=+x', 'mode.sh');
+  await at('commit', '-m', 'publish addition and make script executable');
   const published = (source.pullRequest.commit = await at('rev-parse', 'HEAD'));
 
   const tip = await at(
@@ -243,11 +288,12 @@ test('a merge dropping a published addition supplies its deletion patch', async 
     source.pullRequest,
     published,
     tip,
-    [],
+    ['mode.sh'],
     new AbortController().signal,
   );
 
   assert.deepEqual(coverage.deleted, ['published.md']);
+  assert.match(coverage.history, /old mode 100755\nnew mode 100644/);
   assert.match(coverage.removals, /^-published evidence$/m);
 });
 
@@ -316,62 +362,76 @@ test('expanded verification shows removed text from a deletion on the published 
   assert.match(expanded.removals, /^-old evidence$/m);
 });
 
-test('a truncated deletion patch surfaces the Git shutdown result', async (t) => {
-  const { cwd, source } = await setup(t);
-  const at = (...args: string[]) => git(cwd, ...args);
-  const file = join(cwd, 'old.md');
-  await writeFile(file, 'obsolete\n');
-  await at('add', 'old.md');
-  await at('commit', '-m', 'base');
-  const published = await at('rev-parse', 'HEAD');
-  source.baseCommit = source.pullRequest.commit = published;
-  await at('commit', '--allow-empty', '-m', 'prepare feedback');
-  const prepared = await at('rev-parse', 'HEAD');
-  await at('rm', 'old.md');
-  await at('commit', '-m', 'delete old file');
+test.for(['shutdown', 'byte limit'] as const)(
+  'deletion patch reader reports %s',
+  async (fault, t) => {
+    const { cwd, source } = await setup(t);
+    const at = (...args: string[]) => git(cwd, ...args);
+    const file = join(cwd, 'old.md');
+    await writeFile(file, 'obsolete\n');
+    await at('add', 'old.md');
+    await at('commit', '-m', 'base');
+    const published = await at('rev-parse', 'HEAD');
+    source.baseCommit = source.pullRequest.commit = published;
+    await at('commit', '--allow-empty', '-m', 'prepare feedback');
+    const prepared = await at('rev-parse', 'HEAD');
+    await at('rm', 'old.md');
+    await at('commit', '-m', 'delete old file');
 
-  const native = await vi.importActual<{ streamCommand: typeof streamCommand }>(
-    '../../../src/core/repository/command.js',
-  );
+    const native = await vi.importActual<{
+      streamCommand: typeof streamCommand;
+    }>('../../../src/core/repository/command.js');
 
-  const timeout = new NativeStopTimeout();
+    const timeout = new NativeStopTimeout();
 
-  vi.mocked(streamCommand).mockImplementation((command, args, options) => {
-    if (!args.includes('--diff-filter=D'))
-      return native.streamCommand(command, args, options);
+    vi.mocked(streamCommand).mockImplementation((command, args, options) => {
+      if (!args.includes('--diff-filter=D'))
+        return native.streamCommand(command, args, options);
 
-    const output = new Readable({
-      read() {
-        this.destroy(
-          Object.assign(new Error('pipe closed'), {
-            code: 'ERR_STREAM_PREMATURE_CLOSE',
-          }),
-        );
-      },
+      const output =
+        fault === 'byte limit'
+          ? Readable.from([Buffer.allocUnsafe(64 * 1024 * 1024 + 1)])
+          : new Readable({
+              read() {
+                this.destroy(
+                  Object.assign(new Error('pipe closed'), {
+                    code: 'ERR_STREAM_PREMATURE_CLOSE',
+                  }),
+                );
+              },
+            });
+
+      const finished =
+        fault === 'shutdown'
+          ? Promise.reject<void>(timeout)
+          : Promise.resolve();
+
+      void finished.catch(() => {});
+
+      return { input: new Writable(), output, finished, close: async () => {} };
     });
 
-    const finished = Promise.reject<void>(timeout);
-    void finished.catch(() => {});
-
-    return { input: new Writable(), output, finished, close: async () => {} };
-  });
-
-  try {
-    await assert.rejects(
-      expandedTargets(
-        cwd,
-        source.pullRequest,
-        prepared,
-        await at('rev-parse', 'HEAD'),
-        [],
-        new AbortController().signal,
-      ),
-      (error) => error === timeout,
-    );
-  } finally {
-    vi.mocked(streamCommand).mockImplementation(native.streamCommand);
-  }
-});
+    try {
+      await assert.rejects(
+        expandedTargets(
+          cwd,
+          source.pullRequest,
+          prepared,
+          await at('rev-parse', 'HEAD'),
+          [],
+          new AbortController().signal,
+        ),
+        (error) =>
+          fault === 'shutdown'
+            ? error === timeout
+            : error instanceof Error &&
+              /combined 64 MiB limit/.test(error.message),
+      );
+    } finally {
+      vi.mocked(streamCommand).mockImplementation(native.streamCommand);
+    }
+  },
+);
 
 test('expanded verification preserves reverted text and executable mode changes in review evidence', async (t) => {
   const { cwd, source } = await setup(t);
@@ -424,7 +484,7 @@ test('continued definitions, lazy blockquotes and linked reference images report
 
 test('a blank line ends the table block even after a nested pre opener', async () => {
   const { root, commit } = await committed({
-    'plan.md': '<table><tr><td>\n<pre>\n\n[guide](missing.md)\n</pre>\n',
+    'plan.md': '<table><tr><td>\n<pre>\n```\n\n[guide](missing.md)\n</pre>\n',
   });
 
   const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
@@ -432,7 +492,7 @@ test('a blank line ends the table block even after a nested pre opener', async (
   assert.deepEqual(await checkTargets(root, snapshot, { root, commit }), [
     {
       file: 'plan.md',
-      line: 4,
+      line: 5,
       message: 'link target missing.md does not exist',
     },
   ]);

@@ -1300,6 +1300,7 @@ async function runReview(
             targets: files,
             findings,
             allowExpansion: allowExpansion && !verification,
+            checkoutRoot: !!prepared,
           }),
           () => (received = true),
         )
