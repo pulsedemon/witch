@@ -1,5 +1,10 @@
+import { dirname } from 'node:path';
 import type { ReportDelivery, TurnResult } from '../agents/types.js';
 import { errorMessage } from '../errors.js';
+import { checkPublishedHead, reviewTip } from './review/expanded-review.js';
+import type { ReviewExpansion } from './review/expanded-review.js';
+import type { ReviewBatch } from './review/feedback-receipts.js';
+import { snapshotTargets } from './review/review-files.js';
 import type { ConversationStore } from '../persistence/store.js';
 import type { Attachments } from './attachments.js';
 import type { Compaction } from './compaction.js';
@@ -76,6 +81,14 @@ interface Continuation {
   argument: string;
   outcome: string[];
   correctionDigests?: ReviewCorrectionDigests;
+  expansion?: ReviewExpansion;
+  verification?: { batch: ReviewBatch; tip: string; settled: boolean };
+}
+
+interface PendingFeedbackReview {
+  batch: ReviewBatch;
+  tip: Promise<string | undefined>;
+  expansion?: ReviewExpansion;
 }
 
 const unbound =
@@ -108,6 +121,8 @@ export class PromptDelivery {
   /** the halt count of an idle submission waiting for an older drain to settle before it drains again. */
   private waiting?: number;
   private continuing?: Continuation;
+  private pendingFeedbackReview?: PendingFeedbackReview;
+  private expansionTurn?: { batch: ReviewBatch; expansion: ReviewExpansion };
   /** bumped by every drop, so a continuation that a stop or /clear overtook during its checks never dispatches. */
   private reviewEpoch = 0;
 
@@ -211,7 +226,7 @@ export class PromptDelivery {
   }
 
   /** records the session agent's `--review` request, from a turn or a native run outside one, which runs after that work and the queued prompts. */
-  requestReview(argument: string): void {
+  requestReview(argument: string): void | Promise<void> {
     const { phase } = this.host.snapshot();
 
     if (this.host.opening() || (phase !== 'idle' && phase !== 'running'))
@@ -236,11 +251,27 @@ export class PromptDelivery {
         "Witch holds automatic work until your user's next prompt, so it can't take a /review request now.",
       );
 
-    this.host.reviews.request(argument);
+    const batch = this.feedback.reviewRequester();
+
+    const expansion =
+      this.expansionTurn?.batch === batch
+        ? this.expansionTurn?.expansion
+        : undefined;
+
+    this.host.reviews.request(argument, expansion !== undefined);
+
+    const tip = batch
+      ? reviewTip(this.host.current().cwd).catch(() => undefined)
+      : undefined;
+
+    if (batch && tip) this.pendingFeedbackReview = { batch, tip, expansion };
+
     this.feedback.reviewRequested();
     this.repair.reviewRequested();
     this.host.notice(`Pending: /review ${argument}`);
     this.drainAfter();
+
+    return tip?.then(() => {});
   }
 
   /** a pause stops work as Escape does, so the waiting /review it would restart goes too; its delivery hold stays the pause's. */
@@ -265,6 +296,7 @@ export class PromptDelivery {
       );
 
     if (argument !== undefined) {
+      this.pendingFeedbackReview = undefined;
       this.repair.reviewDropped();
 
       this.feedback
@@ -342,8 +374,10 @@ export class PromptDelivery {
 
     const record = this.host.record();
     const epoch = this.reviewEpoch;
+    const pending = this.pendingFeedbackReview;
     // the request stays pending through this read, so a stop, a pause or a prompt meanwhile still finds it
     const lost = await this.bindingLost();
+    const tip = await pending?.tip;
 
     // a drop meanwhile bumps the epoch, so an identical request admitted after it isn't judged by this read
     if (
@@ -360,11 +394,20 @@ export class PromptDelivery {
       return true;
     }
 
+    if (pending?.expansion && this.feedback.reviewBinding() !== pending.batch) {
+      this.dropReviewRequest('the expanded review lost its feedback batch');
+
+      return true;
+    }
+
     this.host.reviews.takeRequest();
     this.feedback.reviewTaken();
     this.repair.reviewTaken();
     const outcome: string[] = [];
     let correctionDigests: ReviewCorrectionDigests | undefined;
+    let expansion: ReviewExpansion | undefined;
+    let verification: Continuation['verification'];
+    this.pendingFeedbackReview = undefined;
 
     // a review that ends without its continuation leaves its outcome for a later turn, still as a report
     const keep = () => {
@@ -373,10 +416,31 @@ export class PromptDelivery {
     };
 
     try {
-      await this.host.review(argument, {
-        retain: (text) => outcome.push(text),
-        finalCorrection: (digests) => (correctionDigests = digests),
-      });
+      if (pending?.expansion && !tip) {
+        outcome.push(
+          'Witch could not verify the prepared commit for the expanded review.',
+        );
+
+        verification = { batch: pending.batch, tip: '', settled: false };
+      } else {
+        const settled = await this.host.review(argument, {
+          retain: (text) => outcome.push(text),
+          finalCorrection: (digests) => (correctionDigests = digests),
+          ...(pending &&
+            tip &&
+            this.feedback.reviewBinding() === pending.batch && {
+              feedback: {
+                batch: pending.batch,
+                tip,
+                expansion: pending.expansion,
+                handOff: (value) => (expansion = value),
+              },
+            }),
+        });
+
+        if (pending?.expansion && tip)
+          verification = { batch: pending.batch, tip, settled };
+      }
     } catch (error) {
       keep();
       await this.endReview(undefined);
@@ -402,6 +466,8 @@ export class PromptDelivery {
       argument,
       outcome,
       ...(correctionDigests && { correctionDigests }),
+      ...(expansion && { expansion }),
+      ...(verification && { verification }),
     };
 
     return this.continueReview(this.continuing);
@@ -414,7 +480,9 @@ export class PromptDelivery {
   private async continueReview(continuation: Continuation): Promise<boolean> {
     if (!this.automaticReady()) return false;
 
-    const lost = await this.bindingLost();
+    const lost =
+      (await this.bindingLost()) ??
+      (await this.expandedReviewLost(continuation));
 
     if (this.continuing !== continuation) return true;
 
@@ -436,10 +504,19 @@ export class PromptDelivery {
     this.feedback.reviewResumed();
     this.repair.reviewResumed();
     const review = this.feedback.reviewBinding();
-    const { correctionDigests } = continuation;
+    const { correctionDigests, expansion, verification } = continuation;
 
-    const instruction =
+    let instruction =
       'Continue the task that requested /review, using its outcome in the attached report.';
+
+    if (expansion && review) {
+      this.expansionTurn = { batch: review, expansion };
+      instruction += `\n\nWitch requires expanded verification for this batch. This outcome does not authorize a push. Recheck the numbered blockers and the authority for each fix. Finish the authorized fixes, verify them, and commit only this batch's changes on ${expansion.tip}. Request /review from the checkout root, naming every nondeleted outgoing changed path. For a deletion-only change, use --review ''. End this turn after admission without pushing, posting fix replies, or writing the receipt. If you cannot make the required fix or the request is refused, record the affected findings as blocked and give the reason.`;
+    } else if (verification) {
+      instruction += verification.settled
+        ? `\n\nWitch settled expanded verification of commit ${verification.tip} against published head ${verification.batch.pullRequest.commit}. Recheck authorization, the published head, destination repository and the local tip. Any permitted final non-blocking correction must pass the digest and coverage checks before using its exact commit ID. Use the verified commit ID and the literal ${JSON.stringify(`refs/heads/${verification.batch.pullRequest.branch}`)} as the push refspec. Prove the published head is an ancestor of the exact pushed commit with git merge-base --is-ancestor. Use --force-with-lease=<destination-ref>:<verified-published-head> only as the expected-old-value guard for that proven fast-forward. If any check or the lease fails, leave the push blocked and give the reason.`
+        : '\n\nWitch did not settle expanded verification. Do not push or post fix replies. Record the affected findings as blocked with the reason in the report.';
+    }
 
     let result: TurnResult | undefined;
 
@@ -458,7 +535,8 @@ export class PromptDelivery {
         },
       );
     } finally {
-      await this.endReview(result);
+      this.expansionTurn = undefined;
+      await this.endReview(result, !!this.pendingFeedbackReview?.expansion);
     }
 
     return true;
@@ -486,9 +564,56 @@ export class PromptDelivery {
     );
   }
 
-  private async endReview(result: TurnResult | undefined): Promise<void> {
+  private async endReview(
+    result: TurnResult | undefined,
+    verificationWaiting = false,
+  ): Promise<void> {
     this.repair.reviewEnded();
-    await this.feedback.reviewEnded(result);
+    await this.feedback.reviewEnded(result, verificationWaiting);
+  }
+
+  private async expandedReviewLost({
+    expansion,
+    verification,
+  }: Continuation): Promise<string | undefined> {
+    const record = this.host.record();
+
+    if (!record || (!expansion && !verification?.settled)) return;
+
+    try {
+      const tip = await reviewTip(record.cwd);
+
+      if (tip !== (expansion?.tip ?? verification?.tip))
+        return 'the prepared review commit changed';
+
+      if (expansion) {
+        const { root, corrected } = expansion;
+
+        const current = await snapshotTargets(
+          root,
+          Object.keys(corrected),
+          [root],
+          undefined,
+          this.coordination &&
+            dirname(this.coordination.familiarBinding().directory),
+        );
+
+        if (
+          Object.entries(corrected).some(
+            ([path, text]) => current.texts[path] !== text,
+          )
+        )
+          return 'the correction targets changed before expansion';
+      } else if (verification) {
+        await checkPublishedHead(
+          verification.batch.pullRequest,
+          record.cwd,
+          AbortSignal.timeout(30_000),
+        );
+      }
+    } catch (error) {
+      return `the expanded review binding could not be checked: ${errorMessage(error)}`;
+    }
   }
 
   /** a request waits to run, or a finished review's continuation waits for delivery. */

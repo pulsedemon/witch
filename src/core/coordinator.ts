@@ -1034,6 +1034,7 @@ export class Coordinator {
       retain:
         request?.retain ?? ((text) => this.turns.retain(record.id, [text])),
       finalCorrection: request?.finalCorrection,
+      feedback: request?.feedback,
       turn: (correction, delivered) =>
         this.turns.reviewCorrection(correction, () => this.halted(), delivered),
       operate: (rounds) => this.operate('running', rounds),

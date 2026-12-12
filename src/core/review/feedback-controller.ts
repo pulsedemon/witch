@@ -145,6 +145,10 @@ export class FeedbackController {
     this.review.request(this.executing);
   }
 
+  reviewRequester(): ReviewBatch | undefined {
+    return this.executing ?? this.review.active;
+  }
+
   reviewTaken(): void {
     this.review.take();
   }
@@ -170,14 +174,19 @@ export class FeedbackController {
   }
 
   /** settles an awaiting batch once its review's continuation turn returns, unless that turn wrote no result and requested another review. */
-  async reviewEnded(result: TurnResult | undefined): Promise<void> {
+  async reviewEnded(
+    result: TurnResult | undefined,
+    verificationWaiting = false,
+  ): Promise<void> {
     const batch = this.review.end();
 
     if (!batch || this.awaiting !== batch) return;
 
-    const unwritten = this.review.pending === batch && !(await written(batch));
+    const waiting =
+      this.review.pending === batch &&
+      (verificationWaiting || !(await written(batch)));
 
-    if (unwritten && this.review.pending === batch && this.revoked !== batch.id)
+    if (waiting && this.review.pending === batch && this.revoked !== batch.id)
       return;
 
     if (this.revoked === batch.id)

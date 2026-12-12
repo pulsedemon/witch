@@ -51,7 +51,12 @@ type Fail = (line: number, message: string) => void;
 export async function checkTargets(
   cwd: string,
   snapshot: TargetSnapshot,
-  scope: { root?: string; signal?: AbortSignal; control?: string } = {},
+  scope: {
+    root?: string;
+    signal?: AbortSignal;
+    control?: string;
+    commit?: string;
+  } = {},
 ): Promise<CheckFailure[]> {
   const { signal } = scope;
 
@@ -86,7 +91,17 @@ export async function checkTargets(
 
     if (cached) return cached;
 
-    const text = readText(path, { ...scope, root }, readContent);
+    const text = scope.commit
+      ? blob(
+          root,
+          scope.commit,
+          relative(root, path),
+          readContent,
+          signal,
+        ).then((result) =>
+          result && 'text' in result ? result.text : undefined,
+        )
+      : readText(path, { ...scope, root }, readContent);
 
     if (readContent) cache.set(path, text);
 
@@ -101,6 +116,8 @@ export async function checkTargets(
       !insideDirectory(root, target)
     )
       return;
+
+    if (scope.commit) return target;
 
     let path = references.get(target);
 

@@ -266,6 +266,41 @@ const declinesSchema = z.object({
   ),
 });
 
+const expansionSchema = declinesSchema.extend({
+  expand: declinesSchema.shape.declined,
+});
+
+export function parseExpansion(
+  reply: string,
+  blockers: readonly Finding[],
+): Declined[] | { invalid: string } {
+  const block = lastJsonBlock(reply, true);
+
+  if (!/"expand"\s*:/.test(reply)) return [];
+
+  const parsed =
+    'json' in block ? expansionSchema.safeParse(block.json) : undefined;
+
+  if (!parsed?.success)
+    return { invalid: 'the review correction returned an invalid expansion' };
+
+  const { expand, declined } = parsed.data;
+  const ids = [...declined, ...expand].map(({ blocker }) => blocker);
+
+  if (
+    new Set(ids).size !== ids.length ||
+    ids.some((id) => id > blockers.length)
+  )
+    return {
+      invalid: 'the review correction named invalid or conflicting blockers',
+    };
+
+  return expand.map(({ blocker, reason }) => ({
+    finding: blockers[blocker - 1]!,
+    reason,
+  }));
+}
+
 /** a blocking finding a correction turn declined as false or failing `findingBar`, with its reason. */
 export interface Declined {
   finding: Finding;
@@ -366,7 +401,7 @@ export const describeFinding = (finding: Finding, marker = '-') =>
 
 /** the turn that applies a round's findings, or fixes the mechanical failures before any reviewer reads the text. */
 export function correctionPrompt(
-  input: { targets: readonly string[] } & (
+  input: { targets: readonly string[]; allowExpansion?: boolean } & (
     { findings: readonly Finding[] } | { failures: readonly CheckFailure[] }
   ),
 ): Correction {
@@ -401,6 +436,11 @@ export function correctionPrompt(
       ? [
           '',
           `Blocking, numbered from 1 in the report. Verify each one against the code it cites and apply it. Decline one only when you verify it is false or fails this bar: ${findingBar}`,
+          ...(input.allowExpansion
+            ? [
+                'If a verified blocker needs a fix authorized by the feedback batch outside these targets, record its number and reason under "expand". Leave that fix and any removal of a target to the feedback continuation. Do not put a blocker in both lists or request a review from this turn.',
+              ]
+            : []),
         ]
       : []),
     ...(others.length
@@ -415,7 +455,9 @@ export function correctionPrompt(
       ? [
           'End the reply with a fenced json block naming each blocker you declined by its number and the evidence that it is false or fails the bar, or an empty list:',
           '```json',
-          '{"declined":[{"blocker":1,"reason":"why it is declined"}]}',
+          input.allowExpansion
+            ? '{"declined":[],"expand":[{"blocker":1,"reason":"why an authorized fix needs another file"}]}'
+            : '{"declined":[{"blocker":1,"reason":"why it is declined"}]}',
           '```',
         ]
       : []),
@@ -483,10 +525,16 @@ export function brief({
   texts,
   known,
   verification,
+  expanded,
 }: {
   texts: Texts;
   known: readonly CheckFailure[];
   verification?: DiscoveryBlockers & { diff: string };
+  expanded?: {
+    added: readonly string[];
+    deleted: readonly string[];
+    omitted: readonly string[];
+  };
 }): string {
   return [
     'You are reviewing these files for Witch:',
@@ -499,6 +547,17 @@ export function brief({
       fenced(text),
       ...(text.endsWith('\n') ? [] : ['Target has no final newline.']),
     ]),
+    ...(expanded
+      ? [
+          '',
+          'Review the full text of each newly included file:',
+          ...expanded.added.map((file) => `- ${JSON.stringify(file)}`),
+          'These paths are deleted by the outgoing commits. Cite them at line 0 for findings about the deletions:',
+          ...expanded.deleted.map((file) => `- ${JSON.stringify(file)}`),
+          'These original targets have no outgoing change requiring a live snapshot:',
+          ...expanded.omitted.map((file) => `- ${JSON.stringify(file)}`),
+        ]
+      : []),
     '',
     ...(verification
       ? [
