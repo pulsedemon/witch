@@ -3,11 +3,13 @@ import type { AccountReading, Limit } from '../../agents/types.js';
 import { modelName, row, type ModelChoice } from './models.js';
 import { capacity } from './capacity.js';
 import { demandText, type Demand } from './demand.js';
+import { familiarOnlyIds } from './familiar-only.js';
 import {
   activeRefusals,
   current,
   currentLimits,
   fundingText,
+  includedPermission,
   limitsFor,
   refused,
   untilReset,
@@ -26,7 +28,7 @@ export const tier = z.enum(['strong', 'standard', 'cheap']);
 
 export type Tier = z.infer<typeof tier>;
 
-/** `auto` balances single-runtime work; `same` and `other` use a review's producer when supplied, or the caller otherwise. `both` targets each installed runtime; `<runtime>[:<model-or-family>]` selects a placement. */
+/** `auto` balances single-runtime work; `same` and `other` use a review's producer when supplied, or the caller otherwise. `both` starts with each installed conversation runtime; `<runtime>[:<model-or-family>]` selects a placement. */
 const target = z.string().regex(/^[a-z][\w-]*(:.+)?$/);
 
 const reviewEfforts: Readonly<Record<string, string>> = {
@@ -120,7 +122,7 @@ export interface Catalog {
   models: readonly ModelChoice[];
   /** each runtime's family aliases and the concrete model each names; a runtime with aliases resolves every unversioned name through them. */
   latest: Readonly<Record<string, Readonly<Record<string, string>>>>;
-  /** runtimes that run only read-only familiars, only on the models they list, and that automatic placement leaves out. */
+  /** runtimes that run read-only familiars on their listed models. */
   familiarOnly?: readonly string[];
   /** installed runtimes routing can't offer yet, with what the user has to do. */
   unavailable?: Readonly<Record<string, string>>;
@@ -237,14 +239,18 @@ function standing(
 
   if (funding) {
     const text =
-      funding.kind === 'credits' && funding.balance !== null
+      funding.kind === 'credits' &&
+      !funding.unlimited &&
+      funding.balance !== null
         ? `${Number(funding.balance).toFixed(2)} credits`
         : fundingText(funding);
 
     parts.push(current(funding, now) ? text : `${text}, not current`);
   }
 
-  return `${runtime} (${parts.join(', ')})`;
+  return parts.length
+    ? `${runtime} (${parts.join(', ')})`
+    : `${runtime} has no usage reading`;
 }
 
 /** `''` unless a confirmed refusal still blocks `model`. */
@@ -275,12 +281,11 @@ function reading(
 ): string {
   const stale = limits.filter((limit) => !current(limit, now));
 
-  const state =
-    !account || (!limits.length && !account.funding)
-      ? `${runtime} has no usage reading`
-      : stale.length
-        ? `${runtime}'s ${stale.map(({ window }) => window).join(' and ')} reading is not current`
-        : standing(runtime, account, now, limits);
+  const state = !account
+    ? `${runtime} has no usage reading`
+    : stale.length
+      ? `${runtime}'s ${stale.map(({ window }) => window).join(' and ')} reading is not current`
+      : standing(runtime, account, now, limits);
 
   return [state, outOfUsage(runtime, account, model, now)]
     .filter(Boolean)
@@ -447,7 +452,7 @@ function placement({
 
   const familiarOnly = catalog.familiarOnly ?? [];
 
-  /** a familiar-only runtime's refusal covers every model it runs, so it holds the runtime out until it resets. */
+  /** an active account-wide refusal blocks every model on a familiar-only runtime. */
   const spent = (id: string) =>
     familiarOnly.includes(id)
       ? outOfUsage(id, accounts[id], undefined, now)
@@ -511,6 +516,15 @@ function placement({
       return {
         refused:
           'auto is for planning, implementation and investigation; use both for review',
+      };
+
+    if (
+      kind === 'same' &&
+      (familiarOnly.includes(base) || familiarOnlyIds.includes(base))
+    )
+      return {
+        refused:
+          'same requires a conversational runtime. Choose other, both, or an explicit runtime.',
       };
 
     const cheap = kind === 'auto' && !cheapOut ? cheapest : undefined;
@@ -608,7 +622,12 @@ function placement({
 
     const chosen = choose(runtime);
 
-    if ('refused' in chosen) return chosen;
+    if ('refused' in chosen) {
+      const out =
+        mixed && outOfUsage(runtime, accounts[runtime], undefined, now);
+
+      return out ? { refused: `${out}; ${chosen.refused}`, out: true } : chosen;
+    }
 
     // a familiar-only runtime reports at most a credit balance, with no windows, so there is no capacity to weigh or shift
     if (familiarOnly.includes(runtime))
@@ -646,12 +665,26 @@ function placement({
         .join('; '),
     });
 
+    const account = accounts[runtime];
+    const access = account?.creditAccess;
+
+    const denial =
+      includedPermission(account, now) === false &&
+      access?.state === 'unavailable' &&
+      current(access, now)
+        ? `${runtime} allows no included usage; ${runtime} has no usable credits`
+        : '';
+
+    const unable = (reason: string) => ({
+      refused: `${describe(runtime, chosen.model)}; ${reason}`,
+      out: true as const,
+    });
+
     if (shiftAt === null)
-      return refused(accounts[runtime], chosen.model, now)
-        ? {
-            refused: `${describe(runtime, chosen.model)}; automatic movement is off`,
-            out: true,
-          }
+      return refused(account, chosen.model, now) || denial
+        ? unable(
+            [denial, 'automatic movement is off'].filter(Boolean).join('; '),
+          )
         : keep('automatic movement is off');
 
     const candidate = (
@@ -724,19 +757,18 @@ function placement({
       candidates.push(next);
     }
 
-    const comparableScores = (priority: number) =>
-      candidates.every(
-        (entry) =>
-          entry.capacity.priority !== priority ||
-          entry.capacity.score !== undefined,
-      );
+    const unscoredPriorities = new Set(
+      candidates
+        .filter(({ capacity }) => capacity.score === undefined)
+        .map(({ capacity }) => capacity.priority),
+    );
 
     candidates.sort(
       (left, right) =>
         left.capacity.priority! - right.capacity.priority! ||
-        (comparableScores(left.capacity.priority!)
-          ? right.capacity.score! - left.capacity.score!
-          : 0),
+        (unscoredPriorities.has(left.capacity.priority)
+          ? 0
+          : right.capacity.score! - left.capacity.score!),
     );
 
     const ranked = candidates[0];
@@ -798,17 +830,14 @@ function placement({
               !demand || demand.unknown.includes(runtime)
                 ? `${runtime} needs a capacity reserve while coordinator activity is unknown`
                 : `${runtime} needs a capacity reserve for its active coordinator${(demand.coordinators[runtime] ?? 0) === 1 ? '' : 's'}`
-            }${last ? ` per its last ${last.window} reading of ${Math.round(last.percent)}%` : ''}`
+            }${last && last.percent !== null ? ` per its last ${last.window} reading of ${Math.round(last.percent)}%` : ''}`
           : '';
 
     if (!selected) {
       const reasons = blocked.join(', ') || 'no other runtime is installed';
 
-      return state.out
-        ? {
-            refused: `${describe(runtime, chosen.model)}; ${reasons}`,
-            out: true,
-          }
+      return state.out || denial
+        ? unable([denial, reasons].filter(Boolean).join('; '))
         : keep(`${protection}; ${reasons}`);
     }
 
@@ -826,13 +855,14 @@ function placement({
       ...(protection ? [protection] : []),
       ...blocked,
       onFamiliar
-        ? `no runtime has unreserved included usage, and ${paid(selected.runtime)}`
+        ? `no eligible runtime has verified unreserved included usage, and ${paid(selected.runtime)}`
         : ranked?.capacity.priority === 1
-          ? `${selected.runtime} has usable credits for its full window`
-          : ranked?.capacity.score !== undefined &&
-              comparableScores(ranked.capacity.priority!)
+          ? `${selected.runtime} has usable credits for ${ranked.capacity.allowed === false ? 'the work' : 'its full window'}`
+          : !unscoredPriorities.has(ranked?.capacity.priority)
             ? `${selected.runtime} has the most remaining allowance per worker among runtimes with the same coordinator protection, accounting for known reset times`
-            : `${selected.runtime} has included usage left`,
+            : ranked?.capacity.allowed === true
+              ? `${selected.runtime} allows included usage`
+              : `${selected.runtime} has included usage left`,
       ...(pinned && selected.runtime !== runtime
         ? [
             `${modelName(catalog, selected.runtime, selected.model)} is comparable to ${pinned}`,

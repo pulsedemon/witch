@@ -2,9 +2,9 @@ import type { AccountReading, Limit } from '../../agents/types.js';
 import type { Demand } from './demand.js';
 import {
   creditCapacity,
-  current,
   currentLimits,
   headroom,
+  includedPermission,
   limitsFor,
   over,
   overUntilReset,
@@ -41,12 +41,9 @@ export function capacity(
   now: number,
 ) {
   const limits = limitsFor(account, model);
-  // a refused runtime has no room whatever its windows say until a later reading shows it recovered
   const out = refused(account, model, now);
   const credits = !out && creditCapacity(account, now) === 'available';
-  const ordinary = account?.ordinaryUsage;
-  // Codex admits included work at a full window, and its schema forbids inferring recovery from percentages
-  const allowed = ordinary && current(ordinary, now) ? ordinary.allowed : null;
+  const allowed = includedPermission(account, now);
   const included = !out && (allowed ?? headroom(limits, 100, now));
   const spent = out || (allowed === null ? over(limits, 100, now) : !allowed);
   const pressed = spent || over(limits, shiftAt, now);
@@ -76,16 +73,19 @@ export function capacity(
     credits,
     allowed,
     included,
-    spent,
+    spent: spent || (allowed === null && !!overUntilReset(limits, 100, now)),
     high,
     /** the stale window that alone makes the runtime high. */
     lastReading,
     reserved,
     comparableLoad,
-    // destination credits cannot attract new work until its included window is full
+    // destination credits qualify after a native denial, or a full window when native permission is unavailable
     priority: included ? (reserved ? 2 : 0) : spent && credits ? 1 : undefined,
     score:
-      included && comparableLoad && currentLimits(limits, now)
+      included &&
+      comparableLoad &&
+      currentLimits(limits, now) &&
+      !(allowed === true && over(limits, 100, now))
         ? allowance(limits, now) / workers
         : undefined,
   };

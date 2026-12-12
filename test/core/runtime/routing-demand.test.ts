@@ -5,6 +5,7 @@ import { defaultPolicy, route } from '../../../src/core/runtime/routing.js';
 import type { Work } from '../../../src/core/runtime/routing.js';
 import type { Demand } from '../../../src/core/runtime/demand.js';
 import { capacity } from '../../../src/core/runtime/capacity.js';
+import { routingView } from '../../../src/core/runtime/familiar-only.js';
 import { USAGE_CURRENT_MS } from '../../../src/core/runtime/usage.js';
 
 const now = 2_000_000_000_000;
@@ -340,6 +341,249 @@ test('stale and reset windows do not attract automatic placements', () => {
   }
 });
 
+test('a stale full window moves work from an idle caller until its reset', () => {
+  const full = {
+    ...account(100, 140).limits[0]!,
+    observedAt: now - USAGE_CURRENT_MS - 1,
+  };
+
+  for (const [resetsAt, destination] of [
+    [full.resetsAt, 'codex'],
+    [now / 1000, 'claude'],
+  ] as const) {
+    const result = ask({
+      work: 'implementation',
+      caller: 'claude',
+      accounts: {
+        claude: { limits: [{ ...full, resetsAt }] },
+        codex: account(40, 140),
+      },
+      demand: empty,
+    });
+
+    assert.equal(result.routes[0]?.runtime, destination);
+  }
+});
+
+test('automatic placement keeps the caller when native permission supplies no comparable quota', () => {
+  const claude = account(50, 140);
+
+  const codex = {
+    limits: [],
+    ordinaryUsage: { allowed: true, observedAt: now },
+  };
+
+  const stale = {
+    ...account(1, 1).limits[0]!,
+    observedAt: now - USAGE_CURRENT_MS - 1,
+  };
+
+  const reset = { ...stale, observedAt: now, resetsAt: now / 1000 };
+  const current = { window: '5H', percent: 20, observedAt: now };
+
+  for (const [limits, diagnostic] of [
+    [[], /codex \(included usage allowed\)/],
+    [[stale], /codex's 7D reading is not current/],
+    [[reset], /codex's 7D reading is not current/],
+    [
+      [current, stale],
+      /codex \(5H 20%, included usage allowed\); codex's 7D reading is not current/,
+    ],
+  ] as const) {
+    const {
+      routes: [selected],
+    } = ask({
+      work: 'investigation',
+      caller: 'claude',
+      accounts: { claude, codex: { ...codex, limits } },
+      demand: { ...empty, coordinators: { claude: 1 } },
+    });
+
+    assert.equal(selected?.runtime, 'claude');
+    assert.match(selected.reason, diagnostic);
+    assert.doesNotMatch(selected.reason, /most remaining allowance/);
+  }
+
+  const {
+    routes: [selected],
+  } = ask({
+    work: 'investigation',
+    caller: 'codex',
+    accounts: { claude, codex },
+    demand: empty,
+  });
+
+  assert.equal(selected?.runtime, 'codex');
+  assert.doesNotMatch(selected.reason, /most remaining allowance/);
+});
+
+test('native included-usage permission can take work off a protected caller without a quota score', () => {
+  const result = ask({
+    work: 'investigation',
+    caller: 'claude',
+    accounts: {
+      claude: account(95, 140),
+      codex: { limits: [], ordinaryUsage: { allowed: true, observedAt: now } },
+    },
+    demand: { ...empty, coordinators: { claude: 1 } },
+  });
+
+  const [selected] = result.routes;
+  assert.equal(selected?.runtime, 'codex');
+  assert.equal(selected.from, 'claude');
+
+  assert.match(
+    selected.reason,
+    /claude needs a capacity reserve.*codex allows included usage/,
+  );
+
+  assert.doesNotMatch(selected.reason, /most remaining allowance/);
+});
+
+test('permission beside a full meter leaves allowance unknown at equal protection', () => {
+  const {
+    routes: [selected],
+  } = ask({
+    work: 'investigation',
+    caller: 'codex',
+    accounts: {
+      claude: account(35, 140),
+      codex: {
+        ...account(100, 140),
+        ordinaryUsage: { allowed: true, observedAt: now },
+      },
+    },
+    demand: empty,
+  });
+
+  assert.equal(selected?.runtime, 'codex');
+  assert.doesNotMatch(selected.reason, /most remaining allowance/);
+});
+
+test('denied included usage can shift work to unlimited credits below 100%', () => {
+  const {
+    routes: [selected],
+  } = ask({
+    work: 'implementation',
+    caller: 'claude',
+    accounts: {
+      claude: account(100, 140),
+      codex: {
+        ...account(40, 140),
+        ordinaryUsage: { allowed: false, observedAt: now },
+        funding: {
+          kind: 'credits',
+          available: true,
+          unlimited: true,
+          balance: '0',
+          observedAt: now,
+        },
+        creditAccess: { state: 'available', observedAt: now },
+      },
+    },
+    demand: empty,
+  });
+
+  assert.equal(selected?.runtime, 'codex');
+  assert.equal(selected.from, 'claude');
+
+  assert.match(
+    selected.reason,
+    /7D 40%.*included usage not allowed, unlimited credits/,
+  );
+
+  assert.match(selected.reason, /codex has usable credits for the work$/);
+});
+
+test('explicit included and credit denial refuses a share when no destination qualifies', () => {
+  const codex: AccountReading = {
+    ...account(40, 140),
+    ordinaryUsage: { allowed: false, observedAt: now },
+    creditAccess: { state: 'unavailable', observedAt: now },
+  };
+
+  const accounts = { codex };
+
+  for (const shiftAt of [defaultPolicy.shiftAt, null]) {
+    const options = {
+      accounts,
+      demand: empty,
+      policy: { ...defaultPolicy, shiftAt },
+    };
+
+    const single = route({ ...base, ...options, work: 'implementation' });
+    assert.ok('refused' in single);
+
+    assert.match(
+      single.refused,
+      /codex allows no included usage; codex has no usable credits/,
+    );
+
+    const review = ask(options);
+
+    assert.deepEqual(
+      review.routes.map(({ runtime }) => runtime),
+      ['claude'],
+    );
+
+    assert.equal(review.dropped?.[0]?.runtime, 'codex');
+    assert.match(review.dropped[0].reason, /codex has no usable credits/);
+  }
+});
+
+test('a review on both runtimes keeps the other share when an exhausted runtime has no catalog', () => {
+  const result = ask({
+    catalog: { ...base.catalog, models: [] },
+    accounts: {
+      claude: account(40, 140),
+      codex: {
+        ...account(40, 140),
+        exhausted: [{ at: now - 1000, windowRecovery: false, balance: null }],
+      },
+    },
+  });
+
+  assert.deepEqual(
+    result.routes.map(({ runtime }) => runtime),
+    ['claude'],
+  );
+
+  assert.equal(result.dropped?.[0]?.runtime, 'codex');
+  assert.match(result.dropped[0].reason, /codex ran out of usage/);
+});
+
+test('the paid review fallback excludes the producer from available capacity', () => {
+  const { catalog, installed } = routingView(
+    {
+      agents: base.installed.map((id) => ({ id, label: id, installed: true })),
+      models: base.catalog.models,
+      latest: base.catalog.latest,
+    },
+    true,
+    () => true,
+  );
+
+  const {
+    routes: [selected],
+  } = ask({
+    caller: 'claude',
+    of: { runtime: 'claude', model: 'claude-opus-5-5' },
+    policy: { ...defaultPolicy, work: { review: 'other' } },
+    accounts: { claude: account(40, 140), codex: account(100, 140) },
+    demand: empty,
+    catalog,
+    installed,
+  });
+
+  assert.equal(selected?.runtime, 'opencode');
+  assert.equal(selected.from, 'codex');
+
+  assert.match(
+    selected.reason,
+    /claude produced the work; no eligible runtime has verified unreserved included usage/,
+  );
+});
+
 test('explicit rules retain placement until protection is needed and shift off and named models bypass balancing', () => {
   const options = {
     work: 'implementation' as const,
@@ -388,12 +632,13 @@ test("Codex's own included-usage permission decides its room over its window, an
   const review = (
     percent: number,
     ordinaryUsage: AccountReading['ordinaryUsage'],
+    claudePercent = 40,
   ) =>
     ask({
       caller: 'claude',
       of: { runtime: 'claude', model: 'claude-opus-5-5' },
       accounts: {
-        claude: account(40, 67),
+        claude: account(claudePercent, 67),
         codex: { ...account(percent, 141), ordinaryUsage },
       },
       demand: { ...empty, coordinators: { claude: 1 } },
@@ -407,6 +652,15 @@ test("Codex's own included-usage permission decides its room over its window, an
   );
 
   assert.match(allowed.routes[0]!.reason, /7D 100%, .*included usage allowed/);
+  const shifted = review(100, { allowed: true, observedAt: now }, 95);
+
+  assert.deepEqual(
+    shifted.routes.map(({ runtime }) => runtime),
+    ['codex'],
+  );
+
+  assert.equal(shifted.folded?.[0]?.from, 'claude');
+  assert.equal(shifted.folded?.[0]?.runtime, 'codex');
 
   for (const ordinaryUsage of [
     { allowed: null, observedAt: now },

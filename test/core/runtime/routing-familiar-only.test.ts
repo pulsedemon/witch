@@ -71,6 +71,36 @@ test('a familiar-only runtime is installed only when its pinned binary resolves'
   assert.deepEqual(installed, ['claude', 'codex', 'opencode']);
 });
 
+test('same-runtime review requires a conversational producer', () => {
+  for (const connected of [true, false, undefined]) {
+    const view = routingView(
+      {
+        agents: [{ id: 'claude', label: 'Claude', installed: true }],
+        models: [],
+        latest: { claude: { opus: 'claude-opus-5-5' } },
+      },
+      connected,
+      () => true,
+    );
+
+    const result = route({
+      work: 'review',
+      caller: 'claude',
+      of: { runtime: 'opencode', model: 'z-ai/glm-5.3-flash' },
+      policy: { ...defaultPolicy, work: { review: 'same' } },
+      installed: view.installed,
+      catalog: view.catalog,
+      accounts: {},
+      now,
+    });
+
+    assert.deepEqual(result, {
+      refused:
+        'same requires a conversational runtime. Choose other, both, or an explicit runtime.',
+    });
+  }
+});
+
 test('opencode is left out until OpenRouter is connected, and a route to it says how to connect', () => {
   const view = routingView(
     { agents: [], models: [], latest: {} },
@@ -345,11 +375,28 @@ test('read-only work moves onto opencode when its runtime needs to shift and no 
 
     assert.match(
       result.reason,
-      /claude needs a capacity reserve for its active coordinator; .*no runtime has unreserved included usage, and opencode runs cheap models on OpenRouter credits$/,
+      /claude needs a capacity reserve for its active coordinator; .*no eligible runtime has verified unreserved included usage, and opencode runs cheap models on OpenRouter credits$/,
     );
   }
 
   assert.equal(placed(ask(pressure)).runtime, 'claude');
+});
+
+test('the paid fallback excludes a runtime with headroom and no comparable model', () => {
+  const result = ask({
+    ...pressure,
+    work: 'planning',
+    policy: { work: { planning: 'claude:haiku' } },
+    accounts: { claude: weekly(93), codex: weekly(40) },
+  });
+
+  assert.equal(placed(result).runtime, 'opencode');
+  assert.ok('reason' in result);
+
+  assert.match(
+    result.reason,
+    /codex lists no luna model to run; no eligible runtime has verified unreserved included usage/,
+  );
 });
 
 test('a review on both runs one opencode familiar for the shares that shift there', () => {
