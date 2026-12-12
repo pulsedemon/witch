@@ -81,15 +81,13 @@ export interface Usage {
   lines?: { added: number; removed: number };
 }
 
-export interface Limit {
+export interface Limit extends AccountObservation {
   slot?: 'primary' | 'secondary';
   /** the window's length, such as `5H` or `7D`. */
   window: string;
   percent: number;
   /** in epoch seconds. */
   resetsAt?: number;
-  /** epoch ms when the adapter last received this window's value; a report that omits the window keeps it. */
-  observedAt: number;
 }
 
 export function sameWindow(a: Limit, b: Limit): boolean {
@@ -130,6 +128,13 @@ export const exhaustedLimitSchema = z
 
 export type ExhaustedLimit = z.infer<typeof exhaustedLimitSchema>;
 
+export interface AccountObservation {
+  /** source observation time, conservatively bounded when native caching hides its exact age. */
+  observedAt: number;
+  /** when the request behind this observation began, if it can predate a refusal. */
+  requestStartedAt?: number;
+}
+
 export type Funding = (
   | {
       kind: 'credits';
@@ -147,10 +152,8 @@ export type Funding = (
       decimalPlaces?: number | null;
     }
   | { kind: 'unavailable' }
-) & {
-  /** source observation time, conservatively bounded when native caching hides its exact age. */
-  observedAt: number;
-};
+) &
+  AccountObservation;
 
 export interface AccountReading {
   limits: readonly Limit[];
@@ -158,15 +161,16 @@ export interface AccountReading {
   modelLimits?: readonly ModelLimit[];
   funding?: Funding;
   /** permission to spend account credits, independent of model access. */
-  creditAccess?: {
+  creditAccess?: AccountObservation & {
     state: 'available' | 'unavailable' | 'unknown';
-    observedAt: number;
   };
-  /** the runtime's own permission for included usage; `null` when it reported none, which leaves the decision to `limits`. */
-  ordinaryUsage?: { allowed: boolean | null; observedAt: number };
+  /** the runtime's permission for included usage. `null` when native permission is unavailable. */
+  ordinaryUsage?: AccountObservation & { allowed: boolean | null };
   /** native account and quota identity, when reported. */
   identity?: string;
-  /** recorded only by AccountUsage when the account refused work for its usage; adapters carry it over with the previous reading. */
+  /** the native observation that identified the account, independent of its quota windows. */
+  identityObservation?: AccountObservation;
+  /** the usage refusal recorded by AccountUsage. adapters carry it over with the previous reading. */
   exhausted?: Exhaustion;
 }
 

@@ -1,7 +1,7 @@
 import { currentSlots, sameWindow } from '../types.js';
 import { z } from 'zod';
 import type { JsonRpc } from './json-rpc.js';
-import type { AccountReading, Limit } from '../types.js';
+import type { AccountObservation, AccountReading, Limit } from '../types.js';
 
 const rateWindow = z
   .object({
@@ -27,9 +27,8 @@ export const rateLimits = z.object({
   rateLimitReachedType: z.string().nullish().catch(undefined),
 });
 
-type ObservedWindow = NonNullable<z.infer<typeof rateWindow>> & {
-  observedAt: number;
-};
+type ObservedWindow = NonNullable<z.infer<typeof rateWindow>> &
+  AccountObservation;
 
 type Slot = 'primary' | 'secondary';
 
@@ -85,7 +84,7 @@ function readRateLimits(rpc: JsonRpc, accept?: (reply: unknown) => void) {
   );
 }
 
-function accountReply(reply: unknown) {
+function accountReply(reply: unknown, requestStartedAt: number) {
   const { ordinaryUsageAllowed, ...response } = z
     .object({
       rateLimits,
@@ -94,11 +93,14 @@ function accountReply(reply: unknown) {
     })
     .parse(reply);
 
+  const observation = { observedAt: Date.now(), requestStartedAt };
+
   return {
     ...response,
+    observation,
     ordinaryUsage: {
       allowed: ordinaryUsageAllowed ?? null,
-      observedAt: Date.now(),
+      ...observation,
     },
   };
 }
@@ -111,9 +113,9 @@ function workspaceDenied(reason: string | null | undefined): boolean {
 function accountFunding(
   update: z.infer<typeof rateLimits>,
   complete: boolean,
+  observation: AccountObservation,
   previous?: AccountReading['funding'],
 ): Pick<AccountReading, 'funding' | 'creditAccess'> {
-  const observedAt = Date.now();
   const { credits, spendControlReached, rateLimitReachedType } = update;
 
   const keepBalance =
@@ -133,10 +135,10 @@ function accountFunding(
           balance: credits.balance ?? null,
           available: credits.hasCredits,
           unlimited: credits.unlimited,
-          observedAt,
+          ...observation,
         }
       : complete && credits === null
-        ? { kind: 'unavailable' as const, observedAt }
+        ? { kind: 'unavailable' as const, ...observation }
         : undefined;
 
   const denied =
@@ -158,7 +160,7 @@ function accountFunding(
 
   return {
     ...(funding ? { funding } : {}),
-    ...(state ? { creditAccess: { state, observedAt } } : {}),
+    ...(state ? { creditAccess: { state, ...observation } } : {}),
   };
 }
 
@@ -175,13 +177,23 @@ function windowLimits(
         : [{ ...window, slot, minutes: window.windowDurationMins }];
     })
     .sort((a, b) => a.minutes - b.minutes)
-    .map(({ minutes, usedPercent, resetsAt, observedAt, slot }) => ({
-      slot,
-      window: windowName(minutes),
-      percent: usedPercent,
-      ...(resetsAt != null ? { resetsAt } : {}),
-      observedAt,
-    }));
+    .map(
+      ({
+        minutes,
+        usedPercent,
+        resetsAt,
+        observedAt,
+        requestStartedAt,
+        slot,
+      }) => ({
+        slot,
+        window: windowName(minutes),
+        percent: usedPercent,
+        ...(resetsAt != null ? { resetsAt } : {}),
+        observedAt,
+        ...(requestStartedAt !== undefined && { requestStartedAt }),
+      }),
+    );
 }
 
 const defaultLimit = 'codex';
@@ -198,28 +210,29 @@ export async function probeAccountUsage(
   rpc: JsonRpc,
   previous: AccountReading,
 ): Promise<AccountReading> {
+  const requestStartedAt = Date.now();
+
   const {
     rateLimits: update,
     accountId,
     ordinaryUsage,
-  } = accountReply(await readRateLimits(rpc));
+    observation,
+  } = accountReply(await readRateLimits(rpc), requestStartedAt);
 
   const { primary, secondary, limitId } = update;
-  const identity = accountIdentity(accountId, limitId) ?? previous.identity;
+  const identity = accountIdentity(accountId, limitId);
 
-  if (identity !== previous.identity) previous = { limits: [] };
-
-  const observedAt = Date.now();
+  if (identity && identity !== previous.identity) previous = { limits: [] };
 
   const limits = windowLimits({
-    primary: primary && { ...primary, observedAt },
-    secondary: secondary && { ...secondary, observedAt },
+    primary: primary && { ...primary, ...observation },
+    secondary: secondary && { ...secondary, ...observation },
   });
 
   return {
     ...previous,
-    ...(identity ? { identity } : {}),
-    ...accountFunding(update, true),
+    ...(identity && { identity, identityObservation: observation }),
+    ...accountFunding(update, true, observation),
     ordinaryUsage,
     limits: currentSlots(
       [
@@ -254,11 +267,14 @@ export class CodexAccount {
 
     this.pendingUpdates.add(capture);
     let accepted = false;
+    const requestStartedAt = Date.now();
 
     await readRateLimits(rpc, (reply) => {
-      const { rateLimits, accountId, ordinaryUsage } = accountReply(reply);
+      const { rateLimits, accountId, ordinaryUsage, observation } =
+        accountReply(reply, requestStartedAt);
+
       const current = this.reading;
-      const updated = this.update(rateLimits, true, accountId);
+      const updated = this.update(rateLimits, true, accountId, observation);
 
       if (!updated) return;
 
@@ -301,6 +317,7 @@ export class CodexAccount {
     update: z.infer<typeof rateLimits>,
     complete = false,
     accountId?: string | null,
+    observation: AccountObservation = { observedAt: Date.now() },
   ): AccountReading | undefined {
     const identity = accountIdentity(accountId, update.limitId);
 
@@ -314,7 +331,7 @@ export class CodexAccount {
       if (workspaceDenied(update.rateLimitReachedType)) {
         this.reading = {
           ...this.reading,
-          creditAccess: { state: 'unavailable', observedAt: Date.now() },
+          creditAccess: { state: 'unavailable', ...observation },
         };
 
         return this.reading;
@@ -323,14 +340,18 @@ export class CodexAccount {
       return;
     }
 
-    const observedAt = Date.now();
-
     for (const slot of ['primary', 'secondary'] as const) {
       const sample = update[slot];
 
-      if (!sample) continue;
+      if (
+        !sample ||
+        (complete &&
+          sample.windowDurationMins == null &&
+          this.windows[slot]?.windowDurationMins != null)
+      )
+        continue;
 
-      const observed = { ...sample, observedAt };
+      const observed = { ...sample, ...observation };
 
       this.windows[slot] = mergeWindow(
         observed,
@@ -343,7 +364,8 @@ export class CodexAccount {
 
     this.reading = {
       ...this.reading,
-      ...accountFunding(update, complete, this.reading.funding),
+      ...(identity && { identityObservation: observation }),
+      ...accountFunding(update, complete, observation, this.reading.funding),
       limits: windowLimits(this.windows),
     };
 
