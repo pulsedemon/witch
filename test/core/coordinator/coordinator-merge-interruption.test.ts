@@ -85,7 +85,7 @@ if (action === 'reconcile') {
   return;
 }
 // the build and ref transaction receive SIGTERM so they can release their locks
-${stage === 'build' || stage === 'delete' ? '' : "process.on('SIGTERM', () => {});"}
+${stage === 'build' || stage === 'delete' || stage === 'prune' ? '' : "process.on('SIGTERM', () => {});"}
 if (action === 'child')
   writeFileSync(${JSON.stringify(ready)}, JSON.stringify([process.ppid, process.pid]));
 else
@@ -129,7 +129,7 @@ hold_after() {
   case "$stage:$1" in
     switch:switch|pull:merge) return 0 ;;
     delete:update-ref) [ "$2" = --stdin ] ;;
-    prune:branch) [ "$2" = -d ] ;;
+    prune:update-ref) [ "$2" = --stdin ] && [ "$#" -eq 2 ] && ! "$real_git" show-ref --verify --quiet refs/heads/feat/x ;;
     config:config) [ "$2" = --remove-section ] ;;
     report:rev-parse) [ "$2" = --short ] ;;
     *) return 1 ;;
@@ -311,6 +311,12 @@ test('a busy continuation after interrupted revision reporting waits without cac
   );
 });
 
+function deletion([tool, command, option, extra]: string[]): boolean {
+  return (
+    tool === 'git' && command === 'update-ref' && option === '--stdin' && !extra
+  );
+}
+
 for (const [stage, worktree] of [
   ...[
     'fetch',
@@ -405,18 +411,12 @@ for (const [stage, worktree] of [
         1,
       );
 
-      assert.equal(
-        calls.filter(
-          ([tool, name, option]) =>
-            tool === 'git' && name === 'update-ref' && option === '--stdin',
-        ).length,
-        1,
-      );
+      assert.equal(calls.filter(deletion).length, 2);
 
       assert.equal(
         calls.filter(
           ([tool, name, option]) =>
-            tool === 'git' && name === 'update-ref' && option !== '--stdin',
+            tool === 'git' && name === 'update-ref' && option === '--no-deref',
         ).length,
         worktree ? 0 : 1,
       );
@@ -428,15 +428,7 @@ for (const [stage, worktree] of [
             name === 'config' &&
             option === '--remove-section',
         ).length,
-        1,
-      );
-
-      assert.equal(
-        calls.filter(
-          ([tool, name, option]) =>
-            tool === 'git' && name === 'branch' && option === '-d',
-        ).length,
-        1,
+        2,
       );
 
       assert.deepEqual(
@@ -512,22 +504,7 @@ for (const stage of ['delete', 'install'])
       );
 
       const calls = await commands();
-
-      assert.equal(
-        calls.filter(
-          ([tool, name, option]) =>
-            tool === 'git' && name === 'update-ref' && option === '--stdin',
-        ).length,
-        1,
-      );
-
-      assert.equal(
-        calls.filter(
-          ([tool, name, option]) =>
-            tool === 'git' && name === 'branch' && option === '-d',
-        ).length,
-        stage === 'delete' ? 0 : 1,
-      );
+      assert.equal(calls.filter(deletion).length, stage === 'delete' ? 1 : 2);
 
       assert.deepEqual(
         calls.filter(([tool]) => tool === 'pnpm'),
@@ -697,14 +674,8 @@ for (const stage of ['delete', 'prune'])
       `refs/heads/${name}`,
     );
 
-    const command = stage === 'delete' ? 'update-ref' : 'branch';
-    const argument = stage === 'delete' ? '--stdin' : '-d';
-
     assert.equal(
-      (await commands()).filter(
-        ([tool, name, option]) =>
-          tool === 'git' && name === command && option === argument,
-      ).length,
-      1,
+      (await commands()).filter(deletion).length,
+      stage === 'delete' ? 1 : 2,
     );
   });

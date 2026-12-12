@@ -90,6 +90,17 @@ export interface BaseTracking {
   url: string;
 }
 
+export async function branchRemote(
+  git: Git,
+  branch: string,
+  remote?: string,
+): Promise<BaseTracking | undefined> {
+  const name = remote ?? (await configValue(git, `branch.${branch}.remote`));
+
+  if (name && name !== '.')
+    return { name, url: await git('remote', 'get-url', '--', name) };
+}
+
 /** GitHub can report a merge before it deletes the remote head. */
 export const deleting = ({ mergedAt }: PullRequest) =>
   !!mergedAt && Date.now() - Date.parse(mergedAt) < 15_000;
@@ -129,13 +140,9 @@ export async function baseTracking(
 
   if (merges !== `refs/heads/${base}`) return;
 
-  const name = await configValue(git, `branch.${branch}.remote`);
+  const remote = await branchRemote(git, branch);
 
-  if (!name || name === '.') return;
-
-  const url = await git('remote', 'get-url', '--', name);
-
-  if (matchesGitHub(url, request)) return { name, url };
+  if (remote && matchesGitHub(remote.url, request)) return remote;
 }
 
 export async function keepsBaseTracking(

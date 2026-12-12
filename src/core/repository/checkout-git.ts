@@ -9,21 +9,23 @@ import { branchInOperation } from './branch-operations.js';
 import { runCommand } from './command.js';
 
 /** a password prompt would draw over the TUI, and nothing could answer it. */
-export const gitIn =
-  (cwd: string, signal?: AbortSignal, locale?: string) =>
-  async (...args: string[]) =>
-    (
-      await runCommand('git', args, {
-        cwd,
-        timeout: 60_000,
-        env: {
-          ...process.env,
-          GIT_TERMINAL_PROMPT: '0',
-          ...(locale && { LC_ALL: locale }),
-        },
-        ...(signal ? { signal } : {}),
-      })
-    ).stdout.replace(/\n$/, '');
+export const gitIn = (cwd: string, signal?: AbortSignal, locale?: string) =>
+  Object.assign(
+    async (...args: string[]) =>
+      (
+        await runCommand('git', args, {
+          cwd,
+          timeout: 60_000,
+          env: {
+            ...process.env,
+            GIT_TERMINAL_PROMPT: '0',
+            ...(locale && { LC_ALL: locale }),
+          },
+          signal,
+        })
+      ).stdout.replace(/\n$/, ''),
+    { cwd, signal },
+  );
 
 export type Git = ReturnType<typeof gitIn>;
 
@@ -74,10 +76,10 @@ export const fetchRemote = async (git: Git, ...args: string[]) => {
       diagnostics.length &&
       diagnostics.every(
         (line) =>
-          /^error: cannot lock ref 'refs\/remotes\/[^']+': is at [0-9a-f]+ but expected [0-9a-f]+$/.test(
+          /^error: cannot lock ref 'refs\/remotes\/[^\r\n]+': is at [0-9a-f]+ but expected [0-9a-f]+$/.test(
             line,
           ) ||
-          /^error: fetching ref refs\/remotes\/\S+ failed: incorrect old value provided$/.test(
+          /^error: fetching ref refs\/remotes\/[^\r\n]+ failed: incorrect old value provided$/.test(
             line,
           ),
       )
@@ -110,16 +112,6 @@ export const topLevel = (git: Git) => git('rev-parse', '--show-toplevel');
  */
 export const commitAt = (git: Git, ref: string) =>
   git('rev-parse', '--verify', '--end-of-options', ref);
-
-export const succeeds = (promise: Promise<unknown>, signal?: AbortSignal) =>
-  promise.then(
-    () => true,
-    (error: unknown) => {
-      if (error === signal?.reason) throw error;
-
-      return false;
-    },
-  );
 
 export const read = async (git: Git) => parseStatus(await git(...statusArgs));
 
@@ -235,13 +227,56 @@ export async function branchPresent(
   );
 }
 
-/** a prepared no-deref deletion locks the named ref even if it became symbolic at the expected commit. */
+/** once prepared, git holds the ref locks until it acknowledges commit or abort. */
+async function transactRefs(
+  git: Git,
+  commands: string[],
+  approve: () => Promise<boolean>,
+): Promise<boolean> {
+  let approved = false;
+
+  await runCommand(
+    'git',
+    ['update-ref', '--stdin'],
+    {
+      cwd: git.cwd,
+      timeout: 60_000,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      killSignal: 'SIGTERM',
+      signal: git.signal,
+    },
+    async (stdin, stdout) => {
+      const lines = createInterface({ input: stdout });
+      let action: 'commit' | 'abort' | undefined;
+
+      try {
+        stdin.write(['start', ...commands, 'prepare', ''].join('\n'));
+
+        for await (const line of lines) {
+          if (action && line === `${action}: ok`) return;
+
+          if (line !== 'prepare: ok' || action) continue;
+
+          approved = await approve();
+          action = approved ? 'commit' : 'abort';
+          stdin.write(`${action}\n`);
+        }
+
+        throw new Error('Git did not confirm the ref transaction');
+      } finally {
+        lines.close();
+      }
+    },
+  );
+
+  return approved;
+}
+
 export async function deleteDirectBranch(
   git: Git,
-  cwd: string,
   branch: string,
   commit: string,
-  signal?: AbortSignal,
+  checks?: { upstream: string; tip?: string },
 ): Promise<boolean> {
   const ref = `refs/heads/${branch}`;
   await git('check-ref-format', ref);
@@ -249,45 +284,30 @@ export async function deleteDirectBranch(
   if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(commit))
     throw new Error('the branch tip was not a Git object ID');
 
-  let direct = false;
+  const commands = [];
 
-  await runCommand(
-    'git',
-    ['update-ref', '--stdin'],
-    {
-      cwd,
-      timeout: 60_000,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
-      killSignal: 'SIGTERM',
-      signal,
-    },
-    async (stdin, stdout) => {
-      const lines = createInterface({ input: stdout });
-      let action: 'commit' | 'abort' | undefined;
+  if (checks) {
+    await git('check-ref-format', checks.upstream);
+    const expected = checks.tip ?? '0'.repeat(commit.length);
+    commands.push('option no-deref', `verify ${checks.upstream} ${expected}`);
+  }
 
-      try {
-        stdin.write(
-          `start\noption no-deref\ndelete ${ref} ${commit}\nprepare\n`,
-        );
+  commands.push('option no-deref', `delete ${ref} ${commit}`);
 
-        for await (const line of lines) {
-          if (action && line === `${action}: ok`) return;
+  return transactRefs(git, commands, async () => {
+    if (await symbolicTarget(git, branch)) return false;
 
-          if (line !== 'prepare: ok' || action) continue;
+    if (await branchHeld(git, branch))
+      throw new Error(`branch ${branch} is held by a worktree`);
 
-          direct = !(await symbolicTarget(git, branch));
-          action = direct ? 'commit' : 'abort';
-          stdin.write(`${action}\n`);
-        }
+    if (!checks) return true;
 
-        throw new Error('Git did not confirm the branch deletion transaction');
-      } finally {
-        lines.close();
-      }
-    },
-  );
+    const upstream = await git('for-each-ref', '--format=%(upstream)', ref);
 
-  return direct;
+    if (upstream !== checks.upstream) return false;
+
+    return !(await unlessExit1(git('symbolic-ref', '--quiet', upstream), ''));
+  });
 }
 
 export async function hasBranchConfig(
@@ -308,3 +328,31 @@ export function reconcilePull(progress: CheckoutProgress, head: string): void {
     progress.done = true;
   }
 }
+
+export const mergedBranches = async (
+  git: Git,
+  base: string,
+  head: string,
+  pruned: string[],
+) =>
+  (
+    await git(
+      'for-each-ref',
+      '--merged',
+      head,
+      // :short would print heads/<name> for a branch a tag shares a name with
+      '--format=%(refname:lstrip=2)%09%(upstream:track)%09%(worktreepath)%09%(objectname)%09%(upstream)%09%(upstream:remotename)%09%(upstream:remoteref)',
+      'refs/heads',
+    )
+  )
+    .split('\n')
+    .map((line) => {
+      const [name, track, worktree, head, upstream, remote, merges] =
+        line.split('\t');
+
+      return { name, track, worktree, head, upstream, remote, merges };
+    })
+    .filter(
+      ({ name, head, worktree }) =>
+        name && head && name !== base && !worktree && !pruned.includes(name),
+    );

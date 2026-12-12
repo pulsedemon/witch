@@ -177,7 +177,7 @@ if (process.cwd() === ${JSON.stringify(checkout)} && args.includes('fetch') && !
 });
 
 for (const [phase, format, diagnostic] of [
-  ['base fetch', 'detailed', mismatch()],
+  ['base fetch', 'detailed', mismatch("refs/remotes/origin/it's\u00a0fixed")],
   ['base fetch', 'batched', batchedMismatch()],
   ['retained refresh', 'detailed', mismatch()],
   ['off-branch base fetch', 'detailed', mismatch()],

@@ -408,7 +408,7 @@ for (const evidence of ['fork', 'missing head field', 'wrong remote'] as const)
         ? answeringHead(origin, 'true\nmain\ntrue\n')
         : evidence === 'missing head field'
           ? "printf 'true\\nmain\\nfalse\\n'"
-          : 'exit 91';
+          : answeringHead(origin);
 
     const result = await withGh(root, response, () =>
       cleanUpMerge(checkout, { ...pullRequest(tip), url }, idle),
@@ -663,41 +663,78 @@ test('retained pruning refreshes the head remote even when the base uses another
   assert.ok(typeof result === 'object' && result.cleaned);
 });
 
-test('a retained tip changed immediately before deletion is preserved with its config', async () => {
-  const { root, checkout, other, tip } = await merged();
-  const old = await older(checkout, other, 'feat/old');
-  await git(checkout, 'switch', '-c', 'unmerged', 'main');
-  await git(checkout, 'commit', '--allow-empty', '-m', 'unmerged');
-  const changed = await git(checkout, 'rev-parse', 'HEAD');
-  await git(checkout, 'switch', 'feat/x');
-  await merge(other, 'feat/x');
+for (const upstream of ['retained', 'gone'] as const)
+  test(`a ${upstream} upstream changed immediately before deletion keeps the merged branch and config`, async () => {
+    const { root, checkout, other, tip } = await merged();
 
-  const result = await withGit(
-    root,
-    ['update-ref'],
-    `
+    const old = await older(
+      checkout,
+      other,
+      'feat/old',
+      upstream === 'retained',
+    );
+
+    await git(checkout, 'switch', '-c', 'unmerged', 'main');
+    await git(checkout, 'commit', '--allow-empty', '-m', 'unmerged');
+    const changed = await git(checkout, 'rev-parse', 'HEAD');
+    await git(checkout, 'switch', 'feat/x');
+    await merge(other, 'feat/x');
+
+    const result = await withGit(
+      root,
+      ['update-ref'],
+      `
 if (args[0] === 'update-ref' && args[1] === '--stdin' && run(['show-ref', '--verify', '--quiet', 'refs/heads/feat/x']).status === 1) {
-  run(['update-ref', 'refs/heads/feat/old', ${JSON.stringify(changed)}]);
   run(['update-ref', 'refs/remotes/origin/feat/old', ${JSON.stringify(changed)}]);
 }
 `,
-    () =>
-      withGh(root, answering('false\nmain\nfalse\n'), () =>
-        cleanUpMerge(checkout, { ...pullRequest(tip), url }, idle),
-      ),
+      () =>
+        withGh(root, answering('false\nmain\nfalse\n'), () =>
+          cleanUpMerge(checkout, { ...pullRequest(tip), url }, idle),
+        ),
+    );
+
+    assert.notEqual(changed, old);
+    assert.equal(await git(checkout, 'rev-parse', 'feat/old'), old);
+    assert.equal(await git(checkout, 'rev-parse', 'origin/feat/old'), changed);
+
+    assert.equal(
+      await git(checkout, 'config', '--get', 'branch.feat/old.merge'),
+      'refs/heads/feat/old',
+    );
+
+    assert.ok(typeof result === 'object' && result.cleaned);
+    assert.match(result.text, /branch feat\/old stayed:.*update-ref/s);
+
+    assert.deepEqual(await branches(checkout), [
+      'feat/old',
+      'main',
+      'unmerged',
+    ]);
+  });
+
+test('an ordinary head checked out by a post-checkout hook keeps its branch and plan', async () => {
+  const { root, checkout, other, tip } = await merged();
+  const plan = join(plans(checkout), 'x.md');
+  const holder = join(root, 'holder');
+  const hook = join(checkout, '.git/hooks/post-checkout');
+  await merge(other, 'feat/x');
+  await write(plan, 'git switch -c feat/x\n');
+
+  await write(
+    hook,
+    `#!/bin/sh
+[ "$(git branch --show-current)" != main ] || git worktree add ${quote(holder)} feat/x
+`,
   );
 
-  assert.notEqual(changed, old);
-  assert.equal(await git(checkout, 'rev-parse', 'feat/old'), changed);
-
-  assert.equal(
-    await git(checkout, 'config', '--get', 'branch.feat/old.merge'),
-    'refs/heads/feat/old',
-  );
-
-  assert.ok(typeof result === 'object' && result.cleaned);
-  assert.match(result.text, /branch feat\/old stayed:.*update-ref/s);
-  assert.deepEqual(await branches(checkout), ['feat/old', 'main', 'unmerged']);
+  await chmod(hook, 0o755);
+  const result = await cleanUpMerge(checkout, pullRequest(tip), idle);
+  assert.ok(typeof result === 'object' && !result.cleaned);
+  assert.match(result.text, /checked out, rebased or bisected/);
+  assert.equal(await git(holder, 'branch', '--show-current'), 'feat/x');
+  assert.equal(await git(holder, 'rev-parse', 'HEAD'), tip);
+  assert.ok(await exists(plan));
 });
 
 test('a worktree that starts holding a retained candidate after enumeration keeps its branch', async () => {
@@ -927,23 +964,68 @@ if (args[0] === 'config' && args[1] === '--get-regexp' && args[2].includes('feat
   );
 });
 
-test('retained pruning rejects a remote repointed during the initial head policy lookup', async () => {
+test('a replacement remote cannot authorize removing the original head branch or pruning', async () => {
   const { root, origin, checkout, other, tip } = await merged();
   const old = await older(checkout, other, 'feat/old');
+  const plan = join(plans(checkout), 'x.md');
+  await write(plan, 'git switch -c feat/x\n');
   await merge(other, 'feat/x', true);
   const replacement = join(root, 'replacement.git');
   await git(root, 'clone', '--bare', origin, replacement);
+  await git(replacement, 'update-ref', '-d', 'refs/heads/feat/x');
+  const progress: MergeCleanup = {};
 
   const result = await withGh(
     root,
     `git -C ${quote(checkout)} remote set-url origin ${quote(replacement)}\n${answering('false\nmain\nfalse\n')}`,
-    () => cleanUpMerge(checkout, { ...pullRequest(tip), url }, idle),
+    () =>
+      cleanUpMerge(checkout, { ...pullRequest(tip), url }, idle, { progress }),
   );
 
-  assert.deepEqual(await branches(checkout), ['feat/old', 'main']);
+  const retry = await cleanUpMerge(
+    checkout,
+    { ...pullRequest(tip), url },
+    idle,
+    { progress },
+  );
+
+  assert.ok(typeof retry === 'object' && !retry.cleaned);
+  assert.match(retry.text, /head remote changed during cleanup/);
+  assert.deepEqual(await branches(checkout), ['feat/old', 'feat/x', 'main']);
   assert.equal(await git(checkout, 'rev-parse', 'feat/old'), old);
-  assert.ok(typeof result === 'object' && result.cleaned);
-  assert.match(result.text, /origin's URL changed during cleanup/);
+  assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+  assert.ok(await exists(plan));
+  assert.ok(typeof result === 'object' && !result.cleaned);
+  assert.match(result.text, /head remote changed during cleanup/);
+});
+
+test('a base-tracking head is checked again after the off-branch peer check', async () => {
+  const { root, origin, checkout, other, tip } = await baseTrackingMerge();
+  const progress: MergeCleanup = {};
+  const plan = join(plans(checkout), 'x.md');
+  await write(plan, 'git switch -c feat/x\n');
+  await merge(other, 'feat/x');
+  await git(checkout, 'switch', 'main');
+  const base = await git(origin, 'rev-parse', 'main');
+
+  const result = await withGh(root, answeringHead(origin), () =>
+    cleanUpMerge(
+      checkout,
+      { ...pullRequest(tip), url },
+      async () => {
+        if (progress.baseTracking)
+          await git(origin, 'update-ref', 'refs/heads/feat/x', base);
+
+        return false;
+      },
+      { progress },
+    ),
+  );
+
+  assert.ok(typeof result === 'object' && !result.cleaned);
+  assert.match(result.text, /remote branch has changed/);
+  assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+  assert.ok(await exists(plan));
 });
 
 for (const during of ['gone deletion', 'retained config removal'])
@@ -962,10 +1044,11 @@ for (const during of ['gone deletion', 'retained config removal'])
 
     const result = await withGit(
       root,
-      ['branch', 'config'],
+      ['update-ref', 'config'],
       `
 const target = ${JSON.stringify(policyFailure)}
-  ? args[0] === 'branch' && args[1] === '-d' && args.at(-1) === 'feat/gone'
+  ? args[0] === 'update-ref' && args[1] === '--stdin' && args.length === 2 &&
+    run(['show-ref', '--verify', '--quiet', 'refs/heads/feat/x']).status === 1
   : args[0] === 'config' && args[1] === '--remove-section' && args[2] === 'branch.feat/old';
 if (target && !existsSync(${JSON.stringify(entered)})) {
   writeFileSync(${JSON.stringify(entered)}, 'entered');

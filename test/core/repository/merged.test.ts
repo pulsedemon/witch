@@ -1132,7 +1132,7 @@ test('a merged branch that cannot be deleted stays named with its error while ot
 
   assert.match(
     result.text,
-    /^#7 merged: switched to main and pulled, deleted branches feat\/x and feat\/later, but branch feat\/blocked stayed: Command failed: git branch -d --end-of-options feat\/blocked\n/,
+    /^#7 merged: switched to main and pulled, deleted branches feat\/x and feat\/later, but branch feat\/blocked stayed:/,
   );
 
   assert.match(result.text, /feat\/blocked\.lock.*File exists/);

@@ -33,7 +33,10 @@ export async function runCommand(
     );
 
   try {
-    return await execute(command, args, options);
+    return await execute(command, args, {
+      ...options,
+      killSignal: options.killSignal ?? 'SIGKILL',
+    });
   } catch (error) {
     const failure = error as ExecFileException;
 

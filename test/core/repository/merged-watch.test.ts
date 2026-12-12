@@ -31,6 +31,19 @@ import { exists } from '../../fixtures/within.js';
 configureGitEnvironment();
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
+test('cleanup waits for native work that is running in the idle phase', async (t) => {
+  const { calls, publish, publishRepository, settle } = fixture(
+    t.onTestFinished,
+  );
+
+  await publish({ nativeRunning: true });
+  await publishRepository(status(pr('MERGED', 'c1')));
+  assert.deepEqual(calls, []);
+  await publish({ nativeRunning: false });
+  assert.equal(calls.length, 1);
+  await settle(true);
+});
+
 const status = (
   pullRequest?: PullRequest,
   fields: Partial<Repository> = {},
