@@ -131,6 +131,7 @@ export async function runOpencodeFamiliar(
       findingsResend(
         registration.reviewTargets,
         process.cwd(),
+        registration.reviewModel,
         registration.verificationBlockers,
       );
 
@@ -349,7 +350,9 @@ export async function runOpencodeFamiliar(
 
     const resend =
       status === 'completed' &&
-      (review ? review.resend(progress.model, text) : resendFindings?.(text));
+      (review
+        ? review.resend(progress.model, text)
+        : resendFindings?.(progress.model, text));
 
     if (resend) {
       status = 'failed';

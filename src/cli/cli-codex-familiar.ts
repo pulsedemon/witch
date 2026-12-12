@@ -306,6 +306,7 @@ export async function runCodexFamiliar(
       findingsResend(
         registration.reviewTargets,
         process.cwd(),
+        registration.reviewModel,
         registration.verificationBlockers,
       );
 
@@ -450,7 +451,7 @@ export async function runCodexFamiliar(
           !stopped &&
           (review
             ? review.resend(answerModel, answer)
-            : resendFindings?.(answer));
+            : resendFindings?.(answerModel, answer));
 
         if (!resend) break;
 

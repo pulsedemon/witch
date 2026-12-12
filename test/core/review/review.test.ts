@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { test } from 'vitest';
+import { setImmediate } from 'node:timers/promises';
+import { Worker } from 'node:worker_threads';
+import { test, vi } from 'vitest';
 import { shellWords } from '../../../src/agents/tool-title.js';
 import {
   brief,
@@ -216,13 +218,59 @@ test('a completed receipt rejects a finding key outside the schema', () => {
   );
 });
 
-test('the verification diff includes deletions and leaves unchanged targets out', () => {
+test('the verification diff includes deletions and leaves unchanged targets out', async (t) => {
   const before = { 'plan.md': 'first\ndeleted\nlast\n', 'other.md': 'same\n' };
   const after = { ...before, 'plan.md': 'first\nlast\n' };
-  const diff = reviewDiff(before, after);
+  const diff = await reviewDiff(before, after, t.signal);
   assert.match(diff, /^-deleted$/m);
   assert.doesNotMatch(diff, /other\.md/);
-  assert.equal(reviewDiff(before, before), '');
+  assert.equal(await reviewDiff(before, before, t.signal), '');
+});
+
+test('an interrupted large replacement stops the verification diff', async (t) => {
+  const text = (prefix: string) =>
+    Array.from({ length: 4000 }, (_, index) => `${prefix} ${index}\n`).join('');
+
+  const abort = new AbortController();
+  const reason = new Error('review interrupted');
+  const terminate = vi.spyOn(Worker.prototype, 'terminate');
+  t.onTestFinished(() => terminate.mockRestore());
+
+  const diff = reviewDiff(
+    { 'plan.md': text('old') },
+    { 'plan.md': text('new') },
+    AbortSignal.any([t.signal, abort.signal]),
+  );
+
+  const rejected = assert.rejects(diff, (error) => error === reason);
+  await setImmediate();
+  abort.abort(reason);
+  await rejected;
+  const [worker] = terminate.mock.contexts;
+  assert.ok(worker instanceof Worker);
+  assert.equal(worker.threadId, -1);
+});
+
+test('a file review rejects trailing prose and blank findings', () => {
+  const findingReport = (summary: string, correction: string) =>
+    json({ findings: [{ ...finding(0, true), summary, correction }] });
+
+  assert.deepEqual(
+    parseFileReview(
+      json({ findings: [] }) + '\nI retract that verdict.',
+      '/w/repo',
+      ['plan.md'],
+    ),
+    {
+      invalid: 'the findings block must end the final answer',
+    },
+  );
+
+  for (const report of [
+    findingReport(' ', 'fix this'),
+    findingReport('a defect', ' '),
+  ])
+    assert.ok('invalid' in parseFileReview(report, '/w/repo', ['plan.md']));
 });
 
 test('verification reports account for each blocker exactly once', () => {
@@ -268,7 +316,7 @@ test('verification reports account for each blocker exactly once', () => {
 });
 
 test('the verifier requests a resend when a findings-only reply omits its verdict', () => {
-  const resend = findingsResend(['plan.md'], '/w/repo', 1);
+  const resend = findingsResend(['plan.md'], '/w/repo', 'routed', 1);
   const reply = json({ findings: [] });
 
   const valid = json({
@@ -282,10 +330,29 @@ test('the verifier requests a resend when a findings-only reply omits its verdic
     ],
   });
 
-  assert.match(resend(reply)!, /"verdicts"/);
-  assert.equal(resend(reply), undefined);
-  assert.equal(findingsResend(['plan.md'], '/w/repo', 1)(valid), undefined);
-  assert.equal(findingsResend(['plan.md'], '/w/repo')(reply), undefined);
+  assert.equal(resend('other', reply), undefined);
+  assert.equal(resend(undefined, reply), undefined);
+  assert.match(resend('routed', reply)!, /"verdicts"/);
+  assert.equal(resend('routed', reply), undefined);
+
+  assert.equal(
+    findingsResend(['plan.md'], '/w/repo', 'routed', 1)('routed', valid),
+    undefined,
+  );
+
+  assert.equal(
+    findingsResend(['plan.md'], '/w/repo', 'routed')('routed', reply),
+    undefined,
+  );
+
+  assert.match(
+    findingsResend(
+      ['plan.md'],
+      '/w/repo',
+      'routed',
+    )('routed', reply + '\nI retract the report.')!,
+    /the findings block must end/,
+  );
 });
 
 test('parseDeclines maps numbers to the blockers sent and ignores anything else', () => {
@@ -421,7 +488,7 @@ test('verification brief carries the checked text, correction diff, blockers and
   const diffed = brief({
     texts: {
       'plan.md': '# Plan\nalpha\n',
-      'docs/b.md': 'run of ``` inside\n```\nstill b\n',
+      'docs/b.md': 'run of ``` inside\n```\nstill b',
     },
     known,
     verification: {
@@ -445,7 +512,7 @@ test('verification brief carries the checked text, correction diff, blockers and
   // the longest backtick run in the text is three, so its fence is four
   assert.match(
     diffed,
-    /^docs\/b\.md\n````\nrun of ``` inside\n```\nstill b\n````$/m,
+    /^docs\/b\.md\n````\nrun of ``` inside\n```\nstill b\n````\nTarget has no final newline\.$/m,
   );
 
   assert.match(diffed, /^- plan\.md:4: em dash in prose$/m);
@@ -457,7 +524,7 @@ test('verification brief carries the checked text, correction diff, blockers and
 
   assert.match(
     diffed,
-    /^Discovery blockers:\n1\. plan\.md:6: summary 6\n {2}Correction: correction 6\n {2}Declined: line 6 already does it\n2\. plan\.md:2: summary 2$/m,
+    /^Discovery blockers \(citations refer to the pre-correction snapshot\):\n1\. plan\.md:6: summary 6\n {2}Correction: correction 6\n {2}Declined: line 6 already does it\n2\. plan\.md:2: summary 2$/m,
   );
 
   const full = brief({

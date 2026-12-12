@@ -48,7 +48,7 @@ test('verification checks a recorded decline against unchanged targets', async (
 
   assert.match(
     h.rounds[1]!.brief,
-    /^Discovery blockers:\n1\. plan\.md:5: issue on line 5\n {2}Correction: fix line 5\n {2}Declined: line 5 is already right$/m,
+    /^Discovery blockers \(citations refer to the pre-correction snapshot\):\n1\. plan\.md:5: issue on line 5\n {2}Correction: fix line 5\n {2}Declined: line 5 is already right$/m,
   );
 
   assert.match(

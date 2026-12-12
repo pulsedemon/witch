@@ -207,7 +207,7 @@ test.for([
     },
     reason: /verification found unresolved or new blockers/,
     finding:
-      /1\. plan\.md: missing a required section[^]*Verification: the required section is still missing/,
+      /1\. plan\.md: missing a required section[^]*Verification for blocker 1: the required section is still missing/,
   },
   {
     name: 'a fix creates a regression on an unchanged line',

@@ -104,6 +104,7 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => {
             ...(options.reviewTargets && {
               readOnlyReview: true as const,
               reviewTargets: options.reviewTargets,
+              reviewModel: model,
               ...(options.verificationBlockers !== undefined && {
                 verificationBlockers: options.verificationBlockers,
               }),

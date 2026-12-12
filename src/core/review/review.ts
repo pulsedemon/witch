@@ -1,5 +1,5 @@
 import { isAbsolute, normalize, relative } from 'node:path';
-import { formatPatch, structuredPatch } from 'diff';
+import { Worker } from 'node:worker_threads';
 import { z } from 'zod';
 import { errorMessage, issuesText } from '../../errors.js';
 import { quote } from '../../shell.js';
@@ -15,8 +15,8 @@ const finding = {
   file: z.string(),
   line: z.number().int().nonnegative(),
   blocking: z.boolean(),
-  summary: z.string(),
-  correction: z.string(),
+  summary: z.string().trim().min(1),
+  correction: z.string().trim().min(1),
 };
 
 /** a reviewer's stray key on one finding is dropped rather than failing its whole report. */
@@ -105,12 +105,13 @@ export function resendRequest(
 export function findingsResend(
   files: readonly string[],
   cwd: string,
+  reviewModel: string | undefined,
   verificationBlockers?: number,
 ) {
   let asked = false;
 
-  return (answer: string) => {
-    if (asked || !answer) return;
+  return (model: string | undefined, answer: string) => {
+    if (asked || !answer || !reviewModel || model !== reviewModel) return;
 
     const findings = parseFileReview(answer, cwd, files, {
       verificationBlockers,
@@ -186,7 +187,10 @@ export function parseFindings(
   files: readonly string[],
   options?: Omit<ReviewReportOptions, 'verificationBlockers'>,
 ): Finding[] | { invalid: string } {
-  const result = parseFileReview(report, cwd, files, options);
+  const result = parseFileReview(report, cwd, files, {
+    requireEnd: false,
+    ...options,
+  });
 
   return 'invalid' in result ? result : result.findings;
 }
@@ -197,7 +201,7 @@ export function parseFileReview(
   cwd: string,
   files: readonly string[],
   {
-    requireEnd = false,
+    requireEnd = true,
     lines,
     anchorOthers = false,
     verificationBlockers,
@@ -297,13 +301,54 @@ export function lineCount(text: string): number {
 /** the targets' contents by cwd-relative path. */
 export type Texts = Readonly<Record<string, string>>;
 
-/** the diff between the snapshots read in discovery and verification. */
-export function reviewDiff(before: Texts, after: Texts): string {
-  return formatPatch(
-    Object.keys(after)
-      .filter((file) => before[file] !== after[file])
-      .map((file) => structuredPatch(file, file, before[file]!, after[file]!)),
+const diffWorkerSource = `
+  import { parentPort, workerData } from 'node:worker_threads';
+  import { formatPatch, structuredPatch } from ${JSON.stringify(import.meta.resolve('diff'))};
+  parentPort.postMessage(formatPatch(workerData.map(([file, before, after]) =>
+    structuredPatch(file, file, before, after)
+  )));
+`;
+
+/** keep large replacements off the coordinator thread and stop the worker with the review. */
+export async function reviewDiff(
+  before: Texts,
+  after: Texts,
+  signal: AbortSignal,
+): Promise<string> {
+  signal.throwIfAborted();
+
+  const edits = Object.entries(after)
+    .filter(([file, text]) => before[file] !== text)
+    .map(([file, text]) => [file, before[file]!, text]);
+
+  if (!edits.length) return '';
+
+  const worker = new Worker(
+    new URL(`data:text/javascript,${encodeURIComponent(diffWorkerSource)}`),
+    {
+      workerData: edits,
+      execArgv: [],
+    },
   );
+
+  const result = Promise.withResolvers<string>();
+  const abort = () => result.reject(signal.reason);
+  signal.addEventListener('abort', abort, { once: true });
+  worker.once('message', result.resolve);
+  worker.once('error', result.reject);
+
+  worker.once('exit', (code) =>
+    result.reject(
+      new Error(`Review diff worker exited without a result (code ${code}).`),
+    ),
+  );
+
+  try {
+    return await result.promise;
+  } finally {
+    signal.removeEventListener('abort', abort);
+    await worker.terminate();
+  }
 }
 
 function located({ file, line }: { file: string; line: number }): string {
@@ -399,6 +444,29 @@ function fenced(text: string, info = ''): string {
   return `${fence}${info}\n${text.endsWith('\n') ? text.slice(0, -1) : text}\n${fence}`;
 }
 
+export interface DiscoveryBlockers {
+  blockers: readonly Finding[];
+  declined: readonly Declined[];
+}
+
+export function describeDiscoveryBlockers({
+  blockers,
+  declined,
+}: DiscoveryBlockers): string {
+  return [
+    'Discovery blockers (citations refer to the pre-correction snapshot):',
+    ...blockers.map((finding, index) => {
+      const reason = declined.find(
+        (entry) => entry.finding === finding,
+      )?.reason;
+
+      const description = describeFinding(finding, `${index + 1}.`);
+
+      return reason ? `${description}\n  Declined: ${reason}` : description;
+    }),
+  ].join('\n');
+}
+
 /** what a reviewer reads on stdin. */
 export function brief({
   texts,
@@ -407,11 +475,7 @@ export function brief({
 }: {
   texts: Texts;
   known: readonly CheckFailure[];
-  verification?: {
-    diff: string;
-    blockers: readonly Finding[];
-    declined: readonly Declined[];
-  };
+  verification?: DiscoveryBlockers & { diff: string };
 }): string {
   return [
     'You are reviewing these files for Witch:',
@@ -422,28 +486,18 @@ export function brief({
       '',
       file,
       fenced(text),
+      ...(text.endsWith('\n') ? [] : ['Target has no final newline.']),
     ]),
     '',
     ...(verification
       ? [
           'Verify the discovery blockers below against the current targets and relevant code. Check the effects of every edit and report any regressions, including ones that appear on unchanged lines. Report any other real blocker you find.',
-          'For each numbered blocker give exactly one verdict with evidence. Use resolved if the blocker was fixed, declined if the recorded reason holds, or blocking if it still needs work. The location in a discovery finding refers to the text before correction.',
+          'For each numbered blocker give exactly one verdict with evidence. Use resolved if the blocker was fixed, declined if the recorded reason holds, or blocking if it still needs work.',
           verification.diff
             ? fenced(verification.diff, 'diff')
             : 'The targets are unchanged.',
           '',
-          'Discovery blockers:',
-          ...verification.blockers.map((finding, index) => {
-            const reason = verification.declined.find(
-              (entry) => entry.finding === finding,
-            )?.reason;
-
-            const description = describeFinding(finding, `${index + 1}.`);
-
-            return reason
-              ? `${description}\n  Declined: ${reason}`
-              : description;
-          }),
+          describeDiscoveryBlockers(verification),
         ]
       : ['Review the full text of every file.']),
     '',

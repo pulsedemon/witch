@@ -110,6 +110,7 @@ export const familiarOutcomeSchema = z.discriminatedUnion('kind', [
     readOnlyReview: z.literal(true).optional(),
     /** the files a Witch-launched file reviewer's findings must name, so it can ask once for a valid findings block. */
     reviewTargets: z.array(z.string().min(1)).min(1).optional(),
+    reviewModel: z.string().min(1).optional(),
     verificationBlockers: z.number().int().positive().optional(),
     /** the host accepts `familiar-process`; a wrapper without it sends none and dispatches its prompt at once. */
     processReport: z.literal(true).optional(),

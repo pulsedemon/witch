@@ -21,6 +21,7 @@ import {
 import {
   brief,
   correctionPrompt,
+  describeDiscoveryBlockers,
   describeFinding,
   lineCount,
   parseDeclines,
@@ -30,9 +31,8 @@ import {
 } from './review.js';
 import type {
   Correction,
-  Declined,
+  DiscoveryBlockers,
   FileReview,
-  Finding,
   Texts,
 } from './review.js';
 import { checkTargets, reviewRoot } from './review-checks.js';
@@ -494,7 +494,7 @@ async function deliverRetainedReview(
   cwd: string,
   files: readonly string[],
   targets: () => Promise<RetainedReview['checkTargets']>,
-  verificationBlockers: number | undefined,
+  discovery: DiscoveryBlockers | undefined,
 ): Promise<void> {
   const signal = host.lifetime.workerSignal;
 
@@ -502,7 +502,7 @@ async function deliverRetainedReview(
 
   try {
     const review = reviewerFindings(result, reviewer.route, cwd, files, {
-      verificationBlockers,
+      verificationBlockers: discovery?.blockers.length,
     });
 
     if ('failure' in review) {
@@ -518,8 +518,12 @@ async function deliverRetainedReview(
       checkTargets: await targets(),
     };
 
+    const report = discovery
+      ? `${describeDiscoveryBlockers(discovery)}\n\nVerification report:\n${result.report}`
+      : result.report;
+
     await interruptibleRead(
-      () => host.retainedReport(reviewer.name, result.report, signal, retained),
+      () => host.retainedReport(reviewer.name, report, signal, retained),
       signal,
     );
   } catch (error) {
@@ -533,7 +537,7 @@ async function collectReviewerBatch(
   files: readonly string[],
   reviewers: readonly (Reviewer & { route: Routed })[],
   targets: () => Promise<RetainedReview['checkTargets']>,
-  verificationBlockers: number | undefined,
+  discovery: DiscoveryBlockers | undefined,
   launch: (
     settled: (index: number, result: ReviewerResult) => void,
   ) => Promise<ReviewerResult[]>,
@@ -555,7 +559,7 @@ async function collectReviewerBatch(
           cwd,
           files,
           targets,
-          verificationBlockers,
+          discovery,
         ),
       );
     }
@@ -759,16 +763,9 @@ async function runReview(
     };
   };
 
-  let verification:
-    | {
-        texts: Texts;
-        blockers: Finding[];
-      }
-    | undefined;
-
+  let verification: (DiscoveryBlockers & { texts: Texts }) | undefined;
   let rounds = 0;
   let blockers = 0;
-  let declined: Declined[] = [];
   let nonBlocking = 0;
 
   const outcome = (
@@ -778,13 +775,13 @@ async function runReview(
     correctionDigests?: ReviewCorrectionDigests,
   ): ReviewOutcome => {
     host.retain(
-      `Witch ran /review ${argument}: ${stop} · ${rounds} rounds · ${blockers} blockers sent for correction · ${declined.length} declined · ${nonBlocking} non-blocking findings sent · ${remaining} mechanical failures ${ok ? 'remain' : 'at the last completed check'} · reports in ${directory}`,
+      `Witch ran /review ${argument}: ${stop} · ${rounds} rounds · ${blockers} blockers sent for correction · ${verification?.declined.length ?? 0} declined · ${nonBlocking} non-blocking findings sent · ${remaining} mechanical failures ${ok ? 'remain' : 'at the last completed check'} · reports in ${directory}`,
     );
 
     return {
       stop,
       ok,
-      declined: declined.length,
+      declined: verification?.declined.length ?? 0,
       nonBlocking,
       remaining,
       directory,
@@ -908,16 +905,15 @@ async function runReview(
       files,
       reviewers,
       targets,
-      verificationBlockers,
+      verification,
       async (settled) => {
         const text = brief({
           texts,
           known: reported,
           ...(verification && {
             verification: {
-              blockers: verification.blockers,
-              declined,
-              diff: reviewDiff(verification.texts, texts),
+              ...verification,
+              diff: await reviewDiff(verification.texts, texts, signal),
             },
           }),
         });
@@ -978,8 +974,7 @@ async function runReview(
       );
 
       if (host.requested) {
-        for (const finding of verification.blockers)
-          host.retain(describeFinding(finding));
+        host.retain(describeDiscoveryBlockers(verification));
 
         for (const review of reviews)
           for (const finding of review.findings)
@@ -1000,7 +995,10 @@ async function runReview(
 
     if (verification) {
       const discoveryBlockers = verification.blockers;
-      const declinedFindings = new Set(declined.map(({ finding }) => finding));
+
+      const declinedFindings = new Set(
+        verification.declined.map(({ finding }) => finding),
+      );
 
       const unresolved = reviews
         .flatMap((review) => review.verdicts)
@@ -1018,15 +1016,14 @@ async function runReview(
         if (host.requested) {
           for (const finding of findings) host.retain(describeFinding(finding));
 
-          for (const { blocker, verdict, evidence } of unresolved) {
-            const finding = discoveryBlockers[blocker - 1]!;
+          if (unresolved.length)
+            host.retain(describeDiscoveryBlockers(verification));
 
+          for (const { blocker, verdict, evidence } of unresolved) {
             const detail =
               verdict === 'declined' ? 'no decline was recorded' : evidence;
 
-            host.retain(
-              `${describeFinding(finding, `${blocker}.`)}\n  Verification: ${detail}`,
-            );
+            host.retain(`Verification for blocker ${blocker}: ${detail}`);
           }
         }
 
@@ -1082,11 +1079,10 @@ async function runReview(
       return outcome(stop, true, final.length, digests);
     }
 
-    declined = parseDeclines(answer, sentBlockers);
+    const declined = parseDeclines(answer, sentBlockers);
+    verification = { texts, blockers: sentBlockers, declined };
 
     if (declined.length < sentBlockers.length && same(corrected.texts, texts))
       return stopped('the blockers were not applied');
-
-    verification = { texts, blockers: sentBlockers };
   }
 }

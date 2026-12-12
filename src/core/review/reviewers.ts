@@ -16,6 +16,7 @@ import {
 } from '../../agents/shutdown.js';
 import { errorMessage } from '../../errors.js';
 import type { ControlBinding } from '../../persistence/control.js';
+import type { Routed } from '../runtime/routing.js';
 import { interruptibleRead } from './review-files.js';
 import type { AgentEvent, TaskStatus } from '../../agents/types.js';
 
@@ -26,6 +27,7 @@ export interface Reviewer {
   /** the familiar wrapper's shell command, which reads its brief on stdin. */
   command: string;
   reportFile: string;
+  route?: Pick<Routed, 'model'>;
 }
 
 export interface ReviewerResult {
@@ -52,6 +54,7 @@ export class Reviewers {
       retired?: true;
       stop?: () => void;
       targets?: readonly string[];
+      model?: string | undefined;
       verificationBlockers?: number | undefined;
     }
   >();
@@ -92,6 +95,7 @@ export class Reviewers {
         readOnlyReview: true,
         ...(expected.targets && {
           reviewTargets: [...expected.targets],
+          ...(expected.model !== undefined && { reviewModel: expected.model }),
           ...(expected.verificationBlockers !== undefined && {
             verificationBlockers: expected.verificationBlockers,
           }),
@@ -203,8 +207,12 @@ export class Reviewers {
     if (signal.aborted)
       return reviewers.map(() => ({ code: null, report: '' }));
 
-    for (const { name } of reviewers)
-      this.expected.set(name, { targets, verificationBlockers });
+    for (const { name, route } of reviewers)
+      this.expected.set(name, {
+        targets,
+        verificationBlockers,
+        model: route?.model,
+      });
 
     const live = new Set<number>();
     const failures = new Map<number, unknown>();

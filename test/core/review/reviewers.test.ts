@@ -75,18 +75,16 @@ async function setup(register: Parameters<typeof orderedCleanup>[0]) {
     name: string,
     runtime: 'claude' | 'codex' = 'claude',
     mode = 'success',
+    model = runtime === 'claude' ? 'claude-response' : 'model-a',
   ): Promise<Reviewer & { directory: string }> => {
     const directory = join(root, name);
     await mkdir(directory);
     await writeFile(join(directory, 'brief.md'), 'Review plan.md.\n');
+    const route = { runtime, model, reason: 'test' };
 
     const command = reviewerCommand({
       prefix,
-      route: {
-        runtime,
-        model: runtime === 'claude' ? 'claude-opus-5-5' : 'gpt-6.1-sol',
-        reason: 'test',
-      },
+      route,
       name,
       reportFile: join(directory, 'report.md'),
       briefFile: join(directory, 'brief.md'),
@@ -95,6 +93,7 @@ async function setup(register: Parameters<typeof orderedCleanup>[0]) {
     return {
       name,
       directory,
+      route,
       reportFile: join(directory, 'report.md'),
       command: `cd ${quote(directory)} && WITCH_CLAUDE_EXECUTABLE=${quote(join(bin, 'claude'))} WITCH_CODEX_EXECUTABLE=${quote(join(bin, 'codex'))} WITCH_FAMILIAR_FIXTURE=${mode} ${command}`,
     };
@@ -358,10 +357,22 @@ for (const [runtime, fault, reason] of [
     }
   });
 
-for (const runtime of ['claude', 'codex'] as const)
-  test(`a Witch-launched ${runtime} reviewer that drifts from the finding keys reports valid findings after one resend request`, async (t) => {
+test.for([
+  { runtime: 'claude', matches: true },
+  { runtime: 'claude', matches: false },
+  { runtime: 'codex', matches: true },
+  { runtime: 'codex', matches: false },
+] as const)(
+  'a $runtime reviewer resends only on the routed model (model matches: $matches)',
+  async ({ runtime, matches }, t) => {
     const { coordinator, root, reviewer } = await setup(t.onTestFinished);
-    const routed = await reviewer(`review-drifted-${runtime}`, runtime);
+
+    const routed = await reviewer(
+      `review-drifted-${runtime}`,
+      runtime,
+      'success',
+      matches ? undefined : 'different-model',
+    );
 
     const block = (finding: object) =>
       ['```json', JSON.stringify({ findings: [finding] }), '```'].join('\n');
@@ -375,12 +386,8 @@ for (const runtime of ['claude', 'codex'] as const)
     });
 
     await writeFile(join(routed.directory, 'review-mode'), 'ok');
-
-    await writeFile(
-      join(routed.directory, 'review-reply.txt'),
-      `Full review.\n${block({ file: 'plan.md', line: 1, blocking: true, issue: 'what is wrong', suggestion: 'the minimal fix' })}`,
-    );
-
+    const invalid = `Full review.\n${block({ file: 'plan.md', line: 1, blocking: true, issue: 'what is wrong', suggestion: 'the minimal fix' })}`;
+    await writeFile(join(routed.directory, 'review-reply.txt'), invalid);
     await writeFile(join(routed.directory, 'review-resend.txt'), valid);
 
     if (runtime === 'codex')
@@ -396,14 +403,16 @@ for (const runtime of ['claude', 'codex'] as const)
 
       assert.equal(result!.code, 0);
       assert.equal(result!.status, 'completed');
-      assert.equal(result!.report, valid);
-      const [request, ...more] = await followUps(runtime, routed.directory);
-      assert.deepEqual(more, []);
-      assert.match(request!, /findings\.0\.summary/);
+      assert.equal(result!.report, matches ? valid : invalid);
+      const requests = await followUps(runtime, routed.directory);
+      assert.equal(requests.length, Number(matches));
+
+      if (matches) assert.match(requests[0]!, /findings\.0\.summary/);
     } finally {
       vi.unstubAllEnvs();
     }
-  });
+  },
+);
 
 test('a reviewer that cannot spawn ends the run with its launch error', async () => {
   const root = await scratch('witch-reviewers-');

@@ -169,18 +169,26 @@ test('Escape retains a verifier report without settling the review', async (t) =
   const discoverer = workers[0]!;
   h.corrections.push(() => h.setLines({ 4: 'corrected value' }));
 
-  await discoverer.publish(
-    'completed',
-    fileReviewReport.replace('"blocking":false', '"blocking":true'),
-  );
+  const discovery = [
+    '```json',
+    '{"findings":[{"file":"plan.md","line":4,"blocking":true,"summary":"wrong value","correction":"replace line 4"},{"file":"plan.md","line":7,"blocking":true,"summary":"missing check","correction":"add the check"}]}',
+    '```',
+  ].join('\n');
 
+  h.claude.reply = (prompt) =>
+    prompt.includes('Witch review')
+      ? '```json\n{"declined":[{"blocker":2,"reason":"line 7 already checks the value"}]}\n```'
+      : undefined;
+
+  await discoverer.publish('completed', discovery);
   await discoverer.exit();
 
   const {
     workers: [verifier],
   } = await registerRound(2);
 
-  assert.equal(verifier!.registration.verificationBlockers, 1);
+  assert.equal(verifier!.registration.verificationBlockers, 2);
+  assert.equal(verifier!.registration.reviewModel, claudeRoute.model);
 
   const report = [
     '```json',
@@ -191,6 +199,11 @@ test('Escape retains a verifier report without settling the review', async (t) =
           blocker: 1,
           verdict: 'resolved',
           evidence: 'line 4 is the corrected value',
+        },
+        {
+          blocker: 2,
+          verdict: 'declined',
+          evidence: 'line 7 already checks the value',
         },
       ],
     }),
@@ -217,7 +230,18 @@ test('Escape retains a verifier report without settling the review', async (t) =
   );
 
   assert.deepEqual(h.claude.inputs.at(-1)!.familiarReports, [
-    `File review from ${verifier!.name}:\n${report}`,
+    [
+      `File review from ${verifier!.name}:`,
+      'Discovery blockers (citations refer to the pre-correction snapshot):',
+      '1. plan.md:4: wrong value',
+      '  Correction: replace line 4',
+      '2. plan.md:7: missing check',
+      '  Correction: add the check',
+      '  Declined: line 7 already checks the value',
+      '',
+      'Verification report:',
+      report,
+    ].join('\n'),
   ]);
 });
 
