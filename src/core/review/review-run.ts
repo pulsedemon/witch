@@ -771,7 +771,6 @@ async function runReview(
     signal,
   );
 
-  const reviewerCwd = prepared ? join(directory, 'commit') : cwd;
   const run = randomBytes(4).toString('hex');
 
   const verifyDirectories = async () => {
@@ -833,6 +832,7 @@ async function runReview(
   };
 
   let known: CheckFailure[] = [];
+  let committedFailures: CheckFailure[] = [];
   /** how many copies of each failure a correction turn received, so each gets one attempt. */
   let sent = new Map<string, number>();
 
@@ -874,11 +874,11 @@ async function runReview(
       `Witch ran /review ${argument}: ${stop} · ${counted(rounds, 'round')} · ${counted(blockers, 'blocker')} sent for correction · ${verification?.declined.length ?? 0} declined · ${counted(nonBlocking, 'non-blocking finding')} sent · ${counted(remaining, 'mechanical failure')} ${ok ? (remaining === 1 ? 'remains' : 'remain') : 'at the last completed check'} · reports in ${directory}`,
     );
 
-    if (prepared && known.length)
+    if (committedFailures.length)
       host.retain(
         [
           'Committed mechanical failures:',
-          ...known.map(describeCheckFailure),
+          ...committedFailures.map(describeCheckFailure),
         ].join('\n'),
       );
 
@@ -907,6 +907,16 @@ async function runReview(
     const committed =
       feedback && (!verification || prepared) ? feedback.tip : undefined;
 
+    const context = committed
+      ? { directory: join(directory, 'commit'), tip: committed }
+      : undefined;
+
+    const reviewerCwd = context?.directory ?? cwd;
+
+    const citationCwd = context
+      ? resolve(context.directory, relative(root, cwd))
+      : cwd;
+
     let snapshot = await read();
 
     if (committed) {
@@ -925,6 +935,8 @@ async function runReview(
     let failures = await check(snapshot, committed);
     // before each correction, so one that doesn't settle still reports what the check found
     known = failures;
+
+    if (committed) committedFailures = failures;
 
     // a second pass sends failures the first correction introduced
     for (let pass = 0; !committed && pass < 2; pass++) {
@@ -1027,14 +1039,32 @@ async function runReview(
         texts,
         workerSignal,
       ).then((check) => async (checkSignal) => {
-        if (prepared) await preparedHead(checkSignal);
+        const headProblem = async () => {
+          if (!committed) return;
 
-        return check(checkSignal);
+          try {
+            await preparedHead(checkSignal);
+          } catch (error) {
+            if (checkSignal.aborted) throw error;
+
+            return `has a report whose prepared commit could not be verified: ${errorMessage(error)}`;
+          }
+        };
+
+        const problem = await headProblem();
+
+        if (problem) return problem;
+
+        const freshness = await check(checkSignal);
+
+        return committed && typeof freshness === 'function'
+          ? async () => (await headProblem()) ?? freshness()
+          : freshness;
       }));
 
     const results = await collectReviewerBatch(
       host,
-      reviewerCwd,
+      citationCwd,
       citations,
       reviewers,
       targets,
@@ -1043,6 +1073,7 @@ async function runReview(
         const text = brief({
           texts,
           known: reported,
+          ...(context && { citationDirectory: relative(root, cwd) }),
           ...(verification && {
             verification: {
               ...verification,
@@ -1079,8 +1110,13 @@ async function runReview(
         await verifyDirectories();
 
         const staging =
-          prepared &&
-          committedReviewContext(root, feedback.tip, reviewerCwd, workerSignal);
+          context &&
+          committedReviewContext(
+            root,
+            context.tip,
+            context.directory,
+            workerSignal,
+          );
 
         try {
           if (staging) await interruptibleRead(() => staging, workerSignal);
@@ -1089,6 +1125,9 @@ async function runReview(
             cwd: reviewerCwd,
             reviewers,
             targets: citations,
+            ...(citationCwd !== reviewerCwd && {
+              citationDirectory: citationCwd,
+            }),
             ...(verificationBlockers !== undefined && { verificationBlockers }),
             signal: workerSignal,
             settled,
@@ -1133,7 +1172,7 @@ async function runReview(
       const review = reviewerFindings(
         result,
         reviewer.route,
-        reviewerCwd,
+        citationCwd,
         citations,
         {
           lines,
@@ -1261,6 +1300,8 @@ async function runReview(
       const final = await check(corrected, committed);
       const before = known;
       known = final;
+
+      if (committed) committedFailures = final;
 
       if (same(corrected.texts, texts))
         return outcome(settled, true, final.length);

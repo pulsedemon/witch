@@ -1,8 +1,7 @@
-import { execFile } from 'node:child_process';
+import { isUtf8 } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
-import { promisify } from 'node:util';
 import { NativeStop, stopDeadline } from '../../agents/shutdown.js';
 import { errorMessage } from '../../errors.js';
 import {
@@ -11,6 +10,7 @@ import {
   isAncestor,
   unlessExit1,
 } from '../repository/checkout-git.js';
+import { streamCommand } from '../repository/command.js';
 import type { PullRequest } from '../repository/pull-requests.js';
 import type { ReviewBatch } from './feedback-receipts.js';
 import { readGitHubReviews } from './github-reviews.js';
@@ -25,8 +25,6 @@ export interface ReviewExpansion {
 }
 
 export class ExpandedReviewRefusal extends Error {}
-
-const execute = promisify(execFile);
 
 const literalGit = (cwd: string, signal?: AbortSignal) => {
   const git = gitIn(cwd, signal, 'C');
@@ -148,18 +146,147 @@ interface Entry {
   mode: string;
 }
 
-function treeEntries(tree: string): Map<string, Entry> {
-  return new Map(
-    tree
-      .split('\0')
-      .filter(Boolean)
-      .map((entry) => {
-        const tab = entry.indexOf('\t');
-        const [mode = '', , oid = ''] = entry.slice(0, tab).split(' ');
+class GitBytes {
+  private chunk: Buffer = Buffer.alloc(0);
 
-        return [entry.slice(tab + 1), { oid, mode }];
-      }),
+  constructor(private readonly source: AsyncIterator<Buffer>) {}
+
+  private async fill(): Promise<boolean> {
+    const next = await this.source.next();
+
+    if (next.done) return false;
+
+    this.chunk = next.value;
+
+    return true;
+  }
+
+  async field(delimiter: number): Promise<Buffer | undefined> {
+    const fragments: Buffer[] = [];
+    let size = 0;
+
+    while (this.chunk.length || (await this.fill())) {
+      const end = this.chunk.indexOf(delimiter);
+
+      if (end >= 0) {
+        const tail = this.chunk.subarray(0, end);
+        this.chunk = this.chunk.subarray(end + 1);
+
+        return fragments.length ? Buffer.concat([...fragments, tail]) : tail;
+      }
+
+      fragments.push(this.chunk);
+      size += this.chunk.length;
+
+      if (size > 64 * 1024)
+        throw new ExpandedReviewRefusal('A Git tree record exceeded 64 KiB.');
+
+      this.chunk = Buffer.alloc(0);
+    }
+
+    if (size) throw new Error('Git returned an incomplete tree record.');
+  }
+
+  async *blob(size: number): AsyncIterable<Buffer> {
+    while (size > 0) {
+      if (!this.chunk.length && !(await this.fill()))
+        throw new Error('Git returned an incomplete blob.');
+
+      const length = Math.min(size, this.chunk.length);
+      const part = this.chunk.subarray(0, length);
+      this.chunk = this.chunk.subarray(length);
+      size -= length;
+      yield part;
+    }
+
+    if (this.chunk.length === 0) await this.fill();
+
+    if (this.chunk[0] !== 10)
+      throw new Error('Git returned an incomplete blob.');
+
+    this.chunk = this.chunk.subarray(1);
+  }
+}
+
+function rawGit(root: string, args: readonly string[], signal: AbortSignal) {
+  const { input, output, finished, close } = streamCommand(
+    'git',
+    ['--no-replace-objects', ...args],
+    {
+      cwd: root,
+      env: {
+        ...process.env,
+        LC_ALL: 'C',
+        GIT_NO_LAZY_FETCH: '1',
+        GIT_TERMINAL_PROMPT: '0',
+      },
+      timeout: 60_000,
+      signal,
+    },
   );
+
+  // write's callback or the child's exit reports a closed stdin
+  input.on('error', () => {});
+
+  return {
+    input,
+    finished,
+    close,
+    stdout: new GitBytes(output[Symbol.asyncIterator]()),
+  };
+}
+
+function pipeInterrupted(error: unknown, signal: AbortSignal) {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+
+  return (
+    signal.aborted ||
+    code === 'ERR_STREAM_PREMATURE_CLOSE' ||
+    code === 'EPIPE' ||
+    code === 'ERR_STREAM_DESTROYED'
+  );
+}
+
+async function* gitRecords(
+  root: string,
+  args: readonly string[],
+  signal: AbortSignal,
+) {
+  const { input, stdout, finished, close } = rawGit(root, args, signal);
+  input.end();
+
+  try {
+    for (let record; (record = await stdout.field(0));) {
+      signal.throwIfAborted();
+
+      if (!isUtf8(record))
+        throw new ExpandedReviewRefusal(
+          'A committed Git path is not valid UTF-8.',
+        );
+
+      yield record.toString('utf8');
+    }
+
+    await finished;
+  } catch (error) {
+    if (pipeInterrupted(error, signal)) await finished;
+
+    throw error;
+  } finally {
+    await close();
+  }
+}
+
+async function* treeEntries(root: string, tip: string, signal: AbortSignal) {
+  for await (const record of gitRecords(
+    root,
+    ['ls-tree', '-rz', tip],
+    signal,
+  )) {
+    const tab = record.indexOf('\t');
+    const [mode = '', , oid = ''] = record.slice(0, tab).split(' ');
+    yield [record.slice(tab + 1), { oid, mode }] as const;
+  }
 }
 
 /** stage raw regular blobs without checkout filters, archive attributes or links outside the commit. */
@@ -169,100 +296,118 @@ export async function committedReviewContext(
   directory: string,
   signal: AbortSignal,
 ) {
-  const git = literalGit(root, signal);
-
-  const entries = [...treeEntries(await git('ls-tree', '-rz', tip))].filter(
-    ([, { mode }]) => /^100(?:644|755)$/.test(mode),
-  );
-
+  signal.throwIfAborted();
   await mkdir(directory, { mode: 0o700 });
 
-  if (!entries.length) return;
-
-  signal.throwIfAborted();
-
-  const reading = execute(
-    'git',
-    ['--no-replace-objects', 'cat-file', '--batch'],
-    {
-      cwd: root,
-      encoding: 'buffer',
-      env: { ...process.env, GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0' },
-      killSignal: 'SIGKILL',
-      maxBuffer: 256 * 1024 * 1024,
-      timeout: 60_000,
-      signal,
-    },
+  const { input, stdout, finished, close } = rawGit(
+    root,
+    ['cat-file', '--batch'],
+    signal,
   );
 
-  // the command's result reports a closed stdin, including failure to start
-  reading.child.stdin!.on('error', () => {});
-  reading.child.stdin!.end(entries.map(([, { oid }]) => `${oid}\n`).join(''));
-  const { stdout } = await reading;
-  let at = 0;
+  try {
+    for await (const [path, { oid, mode }] of treeEntries(root, tip, signal)) {
+      if (!/^100(?:644|755)$/.test(mode)) continue;
 
-  for (const [path, { oid }] of entries) {
-    signal.throwIfAborted();
-    const header = stdout.indexOf(10, at);
+      if (
+        isAbsolute(path) ||
+        path
+          .split('/')
+          .some(
+            (part) =>
+              !part ||
+              part === '.' ||
+              part === '..' ||
+              part.toLowerCase() === '.git',
+          )
+      )
+        throw new ExpandedReviewRefusal(
+          `Invalid path in the committed review context: ${path}`,
+        );
 
-    const [object, type, length] = stdout
-      .toString('ascii', at, header)
-      .split(' ');
-
-    const size = Number(length);
-    const end = header + 1 + size;
-
-    if (
-      header < at ||
-      object !== oid ||
-      type !== 'blob' ||
-      !Number.isSafeInteger(size) ||
-      size < 0 ||
-      stdout[end] !== 10
-    )
-      throw new ExpandedReviewRefusal(
-        `The committed review context could not read ${path}.`,
+      await new Promise<void>((resolve, reject) =>
+        input.write(`${oid}\n`, (error) => (error ? reject(error) : resolve())),
       );
 
-    if (
-      isAbsolute(path) ||
-      path
-        .split('/')
-        .some(
-          (part) =>
-            !part ||
-            part === '.' ||
-            part === '..' ||
-            part.toLowerCase() === '.git',
-        )
-    )
-      throw new ExpandedReviewRefusal(
-        `Invalid path in the committed review context: ${path}`,
-      );
+      const header = await stdout.field(10);
+      const [object, type, length] = header?.toString('ascii').split(' ') ?? [];
+      const size = Number(length);
 
-    const file = resolve(directory, path);
-    await mkdir(dirname(file), { recursive: true });
+      if (
+        object !== oid ||
+        type !== 'blob' ||
+        !Number.isSafeInteger(size) ||
+        size < 0
+      )
+        throw new ExpandedReviewRefusal(
+          `The committed review context could not read ${path}.`,
+        );
 
-    await writeFile(file, stdout.subarray(header + 1, end), {
-      flag: 'wx',
-      mode: 0o400,
-      signal,
-    });
+      const file = resolve(directory, path);
+      await mkdir(dirname(file), { recursive: true });
 
-    at = end + 1;
+      await writeFile(file, stdout.blob(size), {
+        flag: 'wx',
+        mode: 0o400,
+        signal,
+      });
+    }
+
+    input.end();
+    await finished;
+  } catch (error) {
+    if (pipeInterrupted(error, signal)) await finished;
+
+    throw error;
+  } finally {
+    await close();
   }
 }
 
 async function committedEntries(
-  git: ReturnType<typeof gitIn>,
+  root: string,
   tip: string,
-  paths: readonly string[],
+  paths: Set<string>,
+  signal: AbortSignal,
 ) {
-  return paths.length
-    ? treeEntries(
-        await git('--literal-pathspecs', 'ls-tree', '-rz', tip, '--', ...paths),
-      )
-    : new Map<string, Entry>();
+  const entries = new Map<string, Entry>();
+
+  if (paths.size)
+    for await (const [path, entry] of treeEntries(root, tip, signal))
+      if (paths.has(path)) entries.set(path, entry);
+
+  return entries;
+}
+
+async function addChangedPaths(
+  root: string,
+  args: readonly string[],
+  paths: Set<string>,
+  signal: AbortSignal,
+): Promise<void> {
+  let modes: string[] | undefined;
+
+  for await (const record of gitRecords(root, args, signal)) {
+    if (modes) {
+      if (modes.includes('160000'))
+        throw new ExpandedReviewRefusal(
+          `Expanded review cannot represent a changed submodule: ${record}`,
+        );
+
+      paths.add(record);
+      modes = undefined;
+
+      continue;
+    }
+
+    const parents = /^:+/.exec(record)?.[0].length;
+
+    if (!parents) throw new Error('Git returned an invalid raw diff record.');
+
+    modes = record.slice(parents).split(' ', parents + 1);
+  }
+
+  if (modes) throw new Error('Git returned an incomplete raw diff record.');
 }
 
 export async function checkCommittedTexts(
@@ -271,8 +416,13 @@ export async function checkCommittedTexts(
   texts: Texts,
   signal: AbortSignal,
 ) {
-  const git = literalGit(root, signal);
-  const entries = await committedEntries(git, tip, Object.keys(texts));
+  const entries = await committedEntries(
+    root,
+    tip,
+    new Set(Object.keys(texts)),
+    signal,
+  );
+
   checkTexts(entries, texts);
 }
 
@@ -353,19 +503,28 @@ export async function expandedTargets(
     );
 
   const names = [
-    '--name-only',
+    '--raw',
+    '--ignore-submodules=none',
     '--no-renames',
     '--no-ext-diff',
     '--no-textconv',
     '-z',
   ];
 
-  const changes = await git(
-    'log',
-    '--diff-merges=combined',
-    '--format=',
-    ...names,
-    ...outgoing,
+  const touched = new Set<string>();
+
+  await addChangedPaths(
+    root,
+    [
+      'log',
+      '--diff-merges=combined',
+      '--no-show-signature',
+      '--format=',
+      ...names,
+      ...outgoing,
+    ],
+    touched,
+    signal,
   );
 
   const mergeBases = await unlessExit1(
@@ -378,17 +537,17 @@ export async function expandedTargets(
       'The prepared commit has no common ancestor with the published base.',
     );
 
-  const touched = new Set(changes.split('\0').filter(Boolean));
-
   // a merge can keep one parent's blob while restoring a path removed by the base
-  for (const ancestor of mergeBases.split('\n')) {
-    const final = await git('diff', ...names, ancestor, tip, '--');
-
-    for (const path of final.split('\0')) if (path) touched.add(path);
-  }
+  for (const ancestor of mergeBases.split('\n'))
+    await addChangedPaths(
+      root,
+      ['diff', ...names, ancestor, tip, '--'],
+      touched,
+      signal,
+    );
 
   const paths = [...touched];
-  const tree = await committedEntries(git, tip, paths);
+  const tree = await committedEntries(root, tip, touched, signal);
   const live = paths.filter((path) => tree.has(path));
   const deleted = paths.filter((path) => !tree.has(path));
 
@@ -409,7 +568,9 @@ export async function expandedTargets(
         '--format=',
         '--full-history',
         '--diff-merges=separate',
+        '--no-show-signature',
         '--diff-filter=D',
+        '--ignore-submodules=none',
         '--patch',
         '--no-ext-diff',
         '--no-textconv',

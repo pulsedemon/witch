@@ -193,6 +193,7 @@ export async function runClaudeFamiliar(
       reviewScope,
       readOnlyReview,
       reviewTargets,
+      reviewCitationDirectory,
       reviewModel,
       verificationBlockers,
       processReport,
@@ -212,7 +213,7 @@ export async function runClaudeFamiliar(
       reviewTargets &&
       findingsResend(
         reviewTargets,
-        process.cwd(),
+        reviewCitationDirectory ?? process.cwd(),
         reviewModel,
         verificationBlockers,
       );

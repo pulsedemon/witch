@@ -529,11 +529,13 @@ export function describeDiscoveryBlockers({
 export function brief({
   texts,
   known,
+  citationDirectory,
   verification,
   expanded,
 }: {
   texts: Texts;
   known: readonly CheckFailure[];
+  citationDirectory?: string;
   verification?: DiscoveryBlockers & { diff: string };
   expanded?: {
     added: readonly string[];
@@ -547,6 +549,16 @@ export function brief({
     ...Object.keys(texts).map((file) => `- ${file}`),
     '',
     "The blocks below hold the complete frozen target text and are the only source for it. Use the path above each block in findings. Line numbers count from each block's first line. Read other repository files only for context.",
+    ...(citationDirectory === undefined
+      ? []
+      : [
+          'The working directory contains only regular files from the prepared commit. Use only this directory for repository context. Symbolic links and submodules were not materialized.',
+          ...(citationDirectory
+            ? [
+                `The listed target paths are relative to ${JSON.stringify(citationDirectory)} within the working directory. In findings, use the listed paths without adding that directory.`,
+              ]
+            : []),
+        ]),
     ...Object.entries(texts).flatMap(([file, text]) => [
       '',
       file,
@@ -556,7 +568,6 @@ export function brief({
     ...(expanded
       ? [
           '',
-          'The working directory contains only regular files from the prepared commit. Use only this directory for repository context. Symbolic links and submodules were not materialized.',
           'Review the full text of each newly included file:',
           ...expanded.added.map((file) => `- ${JSON.stringify(file)}`),
           'These paths are deleted by the outgoing commits. Cite them at line 0 for findings about the deletions:',
