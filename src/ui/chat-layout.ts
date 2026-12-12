@@ -18,6 +18,8 @@ export function chatLayout(
     hints: number;
     /** rows the footer took from the gap and then the tool window. */
     yielded?: number;
+    anchored?: boolean;
+    composerBeforeRelease?: number;
   },
 ) {
   const transcript = Math.min(
@@ -41,8 +43,20 @@ export function chatLayout(
   const minimumList = controls.list ? 1 : controls.hints;
   const hints = take(minimumList);
   const yielded = controls.yielded ?? 0;
-  const commands = take(commandWindowRows - Math.max(0, yielded - gapReserve));
-  const gap = take(Math.max(0, gapReserve - yielded));
+
+  const spareInputRow =
+    yielded && (controls.composerBeforeRelease ?? 1) > 1 ? 1 : 0;
+
+  const notice = controls.anchored ? take(gapReserve) : 0;
+
+  const commands = take(
+    Math.min(
+      commandWindowRows - Math.max(0, yielded - (gapReserve - notice)),
+      Math.max(0, remaining - spareInputRow),
+    ),
+  );
+
+  const gap = notice || take(Math.max(0, gapReserve - yielded));
 
   const list =
     hints + (controls.list ? take(Math.min(8, controls.list) - hints) : 0);
@@ -59,7 +73,7 @@ export function chatLayout(
     minimumRows:
       transcriptReserve +
       composerReserve +
-      borderReserve +
+      (width >= 6 ? borderReserve : 0) +
       commandWindowRows +
       gapReserve +
       Number(controls.working) +

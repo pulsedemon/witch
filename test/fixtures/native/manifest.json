@@ -6,7 +6,8 @@
     "home": "/home/native",
     "config": "/native/config",
     "account": "synthetic identity; null and omitted values retained",
-    "machine": "synthetic remote-control hostname and installation identity"
+    "machine": "synthetic remote-control hostname and installation identity",
+    "claudeBilling": "synthetic account spend, cap and percentage in extra_usage and spend"
   },
   "codex": {
     "version": "0.174.0",
@@ -164,11 +165,11 @@
     }
   },
   "claude": {
-    "version": "2.1.332",
+    "version": "2.1.337",
     "model": "haiku",
     "scenarios": {
       "basic": {
-        "capturedOn": "2026-12-01",
+        "capturedOn": "2026-12-12",
         "files": [
           "basic-0.jsonl",
           "basic-1.jsonl",
@@ -188,7 +189,7 @@
               "--model=haiku",
               "--permission-prompt-tool=stdio",
               "--include-partial-messages",
-              "--session-id=8a6c03a7-86cf-4e2b-9bdd-4631bfa23a96",
+              "--session-id=efc350b5-5f55-48a8-b608-a7a5f3035f19",
               "--setting-sources=project",
               "--strict-mcp-config",
               "--permission-mode=default",
@@ -226,7 +227,7 @@
               "--effort=low",
               "--model=haiku",
               "--permission-prompt-tool=stdio",
-              "--resume=8a6c03a7-86cf-4e2b-9bdd-4631bfa23a96",
+              "--resume=efc350b5-5f55-48a8-b608-a7a5f3035f19",
               "--include-partial-messages",
               "--setting-sources=project",
               "--strict-mcp-config",
@@ -257,7 +258,7 @@
         ]
       },
       "control": {
-        "capturedOn": "2026-12-01",
+        "capturedOn": "2026-12-12",
         "files": ["control-0.jsonl", "control-1.jsonl"],
         "launches": [
           {
@@ -272,7 +273,7 @@
               "--model=haiku",
               "--permission-prompt-tool=stdio",
               "--include-partial-messages",
-              "--session-id=163ba78d-3425-4724-82ee-5d9a153455d0",
+              "--session-id=f9e99a37-3e2b-45f1-878f-7699ccae43ea",
               "--setting-sources=project",
               "--strict-mcp-config",
               "--permission-mode=default",
@@ -302,7 +303,7 @@
         ]
       },
       "background": {
-        "capturedOn": "2026-12-01",
+        "capturedOn": "2026-12-12",
         "files": ["background-0.jsonl", "background-1.jsonl"],
         "launches": [
           {
@@ -317,7 +318,7 @@
               "--model=haiku",
               "--permission-prompt-tool=stdio",
               "--include-partial-messages",
-              "--session-id=025cd022-3bd3-4934-984b-b6e183793158",
+              "--session-id=dbfaf7e8-e020-42bf-8ddc-5f36565de847",
               "--setting-sources=project",
               "--strict-mcp-config",
               "--permission-mode=default",
@@ -347,9 +348,7 @@
         ]
       },
       "spell": {
-        "capturedOn": "2026-12-08",
-        "version": "2.1.337",
-        "sdk": "0.3.337",
+        "capturedOn": "2026-12-12",
         "files": ["spell-0.jsonl", "spell-1.jsonl"],
         "launches": [
           {
@@ -364,7 +363,7 @@
               "--model=haiku",
               "--permission-prompt-tool=stdio",
               "--include-partial-messages",
-              "--session-id=9adec053-bea6-4ea4-b4b3-dfa6e22b8f4f",
+              "--session-id=3fef2ecb-a41f-4b72-bf31-d19342dda2f4",
               "--setting-sources=project",
               "--strict-mcp-config",
               "--permission-mode=default",
@@ -394,7 +393,7 @@
         ]
       },
       "idle-run": {
-        "capturedOn": "2026-12-01",
+        "capturedOn": "2026-12-12",
         "files": ["idle-run-0.jsonl", "idle-run-1.jsonl"],
         "launches": [
           {
@@ -409,7 +408,7 @@
               "--model=haiku",
               "--permission-prompt-tool=stdio",
               "--include-partial-messages",
-              "--session-id=f5239d9c-cd55-49b0-9ea1-ded5ebf7cae6",
+              "--session-id=f51dfd33-e3a0-4e47-8543-d6de70167dac",
               "--setting-sources=project",
               "--strict-mcp-config",
               "--permission-mode=default",
@@ -439,6 +438,6 @@
         ]
       }
     },
-    "sdk": "0.3.332"
+    "sdk": "0.3.337"
   }
 }

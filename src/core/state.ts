@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { AgentEvent, SessionInfo, TurnResult } from '../agents/types.js';
-import { contextWindowChoiceSchema, fileDiffShape } from '../agents/types.js';
+import {
+  contextWindowChoiceSchema,
+  fileDiffShape,
+  sessionEffort,
+} from '../agents/types.js';
 import { feedbackStateSchema } from './review/feedback-receipts.js';
 import { pullRequestSchema } from './repository/pull-requests.js';
 
@@ -237,7 +241,7 @@ export function clearConversationContext(
       id: '',
       model,
       requestedModel: previous?.requestedModel ?? (model || undefined),
-      effort: previous?.effort ?? info?.effort ?? info?.nativeEffort,
+      effort: previous?.effort ?? sessionEffort(info, model),
       contextWindow: previous?.contextWindow ?? info?.contextWindow,
       hasHistory: false,
     },

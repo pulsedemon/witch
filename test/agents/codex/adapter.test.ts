@@ -2,7 +2,11 @@ import assert from 'node:assert/strict';
 import { access, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
-import type { AgentEvent, Usage } from '../../../src/agents/types.js';
+import type {
+  AgentEvent,
+  SessionInfo,
+  Usage,
+} from '../../../src/agents/types.js';
 import { appears, settled, until, within } from '../../fixtures/within.js';
 import type { RpcMessage } from '../../../src/agents/codex/json-rpc.js';
 import { untimed } from '../../fixtures/limits.js';
@@ -1162,33 +1166,28 @@ test("a spawned thread's task names its subagent under its parent with the turn 
 });
 
 test('a reroute shows the model in use, and choosing the thread model again returns', async () => {
-  const infos: { model: string; effort?: string; effortModel?: string }[] = [];
+  const infos: SessionInfo[] = [];
 
   const { session, cwd } = await fixture((event) => {
-    if (event.type === 'info')
-      infos.push({
-        model: event.info.model,
-        effort: event.info.nativeEffort,
-        effortModel: event.info.effortModel,
-      });
+    if (event.type === 'info') infos.push(event.info);
   });
 
   try {
     assert.equal((await session.send('reroute')).status, 'completed');
     assert.equal(session.info.model, 'model-c');
 
-    assert.deepEqual(infos.at(-1), {
+    assert.partialDeepStrictEqual(infos.at(-1), {
       model: 'model-c',
-      effort: 'low',
+      nativeEffort: 'low',
       effortModel: 'model-a',
     });
 
     await within(session.selectModel('model-a'), 2000, 'the thread model');
     assert.equal(session.info.model, 'model-a');
 
-    assert.deepEqual(infos.at(-1), {
+    assert.partialDeepStrictEqual(infos.at(-1), {
       model: 'model-a',
-      effort: 'low',
+      nativeEffort: 'low',
       effortModel: 'model-a',
     });
   } finally {

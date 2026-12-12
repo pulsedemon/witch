@@ -3,17 +3,319 @@ import { test } from 'vitest';
 import { createElement } from 'react';
 import stripAnsi from 'strip-ansi';
 import stringWidth from 'string-width';
-import type { Limit } from '../../../src/agents/types.js';
+import type { AccountReading, Limit } from '../../../src/agents/types.js';
 import {
   statusFooter,
   statusLines,
 } from '../../../src/ui/status/status-rows.js';
 import { StatusLine } from '../../../src/ui/status/StatusLine.js';
 import { pullRequest, repositoryRead } from '../../fixtures/repository.js';
-import { show } from '../../fixtures/ui.js';
+import { long } from '../../fixtures/ui-transcript.js';
+import { App } from '../../../src/ui/App.js';
+import { fake, show } from '../../fixtures/ui.js';
 import { until } from '../../fixtures/within.js';
 
 const now = Date.parse('2026-10-13T12:00:00Z');
+
+test('an empty draft keeps three tool titles beside a one-row error at 80 by 13', async () => {
+  const { app, coordinator } = fake({
+    error: 'offline',
+    native: {
+      id: 's',
+      agent: 'claude',
+      model: 'opus',
+      effort: 'high',
+      nativeEffort: 'medium',
+      permissionMode: 'default',
+      hasHistory: true,
+    },
+    items: ['first', 'second', 'third'].map((title) => ({
+      kind: 'tool',
+      id: 'turn/claude/' + title,
+      title,
+      text: '',
+      cwd: '/work',
+      done: true,
+    })),
+  });
+
+  const ui = show(
+    createElement(App, { coordinator: app, onExit() {} }),
+    80,
+    13,
+  );
+
+  try {
+    await until('footer error', () => ui.text().includes('offline'));
+
+    assert.match(
+      ui.text(),
+      /TOOLS[^\n]*\n[^\n]*first\n[^\n]*second\n[^\n]*third/,
+    );
+
+    assert.match(ui.text(), /OPUS.*MEDIUM/);
+
+    coordinator.publish({
+      native: { ...coordinator.snapshot.native!, nativeEffort: null },
+    });
+
+    await until(
+      'the native effort clears',
+      () => !ui.text().includes('MEDIUM'),
+    );
+
+    const modelRow = ui
+      .text()
+      .split('\n')
+      .find((row) => row.includes('OPUS'));
+
+    assert.ok(modelRow);
+    assert.doesNotMatch(modelRow, /HIGH|DEFAULT/);
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('an anchored chat keeps the new messages notice when an error borrows a row', async () => {
+  const { app, coordinator } = fake({ items: [long] });
+
+  const ui = show(
+    createElement(App, { coordinator: app, onExit() {} }),
+    80,
+    13,
+  );
+
+  try {
+    await until('latest transcript row', () => ui.text().includes('row 300'));
+    ui.stdin.write('\u001b[5~');
+
+    await until(
+      'earlier transcript rows',
+      () => !ui.text().includes('row 300'),
+    );
+
+    coordinator.publish({
+      error: 'offline',
+      items: [long, { ...long, id: 'arrival', text: 'later' }],
+    });
+
+    await until(
+      'error and arrival notice',
+      () => ui.text().includes('offline') && ui.text().includes('New messages'),
+    );
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('a shorter full status leaves room for a clipped error', () => {
+  const { lines, errors } = statusFooter(
+    {
+      cwd: '/work',
+      usage: {},
+      model: 'M',
+      effort: null,
+      account: {
+        limits: [],
+        funding: {
+          kind: 'extra-usage',
+          enabled: false,
+          used: 651,
+          limit: 10000,
+          currency: 'USD',
+          decimalPlaces: null,
+          observedAt: now,
+        },
+      },
+    },
+    now,
+    {
+      width: 19,
+      height: 13,
+      bodyRows: 6,
+      error: 'a long error message that wraps across rows',
+    },
+  );
+
+  assert.equal(lines.length, 5);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0]!, /…$/);
+});
+
+test('the 16 by 12 chat uses its spare row for a six-row balance', async () => {
+  const { app } = fake({
+    accounts: {
+      a: {
+        limits: [],
+        funding: {
+          kind: 'extra-usage',
+          enabled: false,
+          used: 651,
+          limit: 10000,
+          currency: 'USD',
+          decimalPlaces: null,
+          observedAt: Date.now(),
+        },
+      },
+    },
+  });
+
+  const ui = show(
+    createElement(App, { coordinator: app, onExit() {} }),
+    16,
+    12,
+  );
+
+  try {
+    await until('full live balance', () =>
+      /extra off: USD 651 minor units spent \/ USD 10000 minor units cap/.test(
+        ui.text().replace(/\s+/g, ' '),
+      ),
+    );
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('a single footer row shows the complete live credit balance', () => {
+  const now = Date.now();
+  const balance = '42886.6046410000';
+
+  const account: AccountReading = {
+    limits: [],
+    funding: {
+      kind: 'credits',
+      balance,
+      unlimited: false,
+      available: true,
+      observedAt: now,
+    },
+  };
+
+  const layout = { width: 28, height: 10, bodyRows: 8 };
+  const status = { cwd: '/work', usage: {}, account };
+
+  assert.deepEqual(statusFooter(status, now, layout).lines, [
+    balance + ' credits',
+  ]);
+
+  assert.deepEqual(
+    statusFooter(
+      {
+        ...status,
+        account: { limits: [{ window: '7D', percent: 45, observedAt: now }] },
+        others: [
+          {
+            id: 'claude',
+            reading: {
+              limits: [],
+              funding: { kind: 'unavailable', observedAt: now },
+            },
+          },
+          { id: 'codex', reading: account },
+        ],
+      },
+      now,
+      { ...layout, width: 34, release: 1 },
+    ).lines,
+    ['CODEX ' + balance + ' credits', 'Details: /delegation'],
+  );
+
+  account.creditAccess = { state: 'unavailable', observedAt: now };
+
+  const quotaOnly = {
+    ...status,
+    account: { limits: [{ window: '7D', percent: 45, observedAt: now }] },
+    others: [{ id: 'codex', reading: account }],
+  };
+
+  const twoRows = { ...layout, width: 34, bodyRows: 7 };
+
+  assert.deepEqual(
+    statusFooter(quotaOnly, now, { ...twoRows, error: 'offline' }),
+    {
+      errors: ['offline'],
+      lines: ['CODEX ' + balance + ' credits'],
+      yielded: 0,
+    },
+  );
+
+  assert.deepEqual(
+    statusFooter(status, now, {
+      width: 28,
+      height: 8,
+      bodyRows: 7,
+      release: 2,
+    }),
+    {
+      errors: [],
+      lines: [balance + ' credits', 'BLOCKED'],
+      yielded: 2,
+    },
+  );
+
+  assert.deepEqual(statusFooter(quotaOnly, now, twoRows).lines, [
+    'CODEX ' + balance + ' credits',
+    'Details: /delegation',
+  ]);
+
+  assert.deepEqual(statusFooter(quotaOnly, now, { ...twoRows, release: 1 }), {
+    lines: ['CODEX ' + balance + ' credits', 'BLOCKED', 'Details: /delegation'],
+    errors: [],
+    yielded: 1,
+  });
+
+  assert.deepEqual(
+    statusFooter(
+      {
+        ...status,
+        account: undefined,
+        others: [{ id: 'codex', reading: account }],
+      },
+      now,
+      { ...layout, width: 34, bodyRows: 6, error: 'offline' },
+    ),
+    {
+      errors: ['offline'],
+      lines: ['CODEX ' + balance + ' credits', 'BLOCKED'],
+      yielded: 0,
+    },
+  );
+
+  assert.deepEqual(statusFooter(status, now, layout).lines, [
+    balance + ' credits',
+  ]);
+
+  assert.deepEqual(statusFooter(status, now, { ...layout, width: 34 }).lines, [
+    balance + ' credits BLOCKED',
+  ]);
+
+  assert.deepEqual(
+    statusFooter(status, now, { ...layout, width: 34, release: 1 }),
+    {
+      lines: [balance + ' credits BLOCKED', 'Details: /delegation'],
+      errors: [],
+      yielded: 1,
+    },
+  );
+});
+
+test('a narrow footer keeps the complete count of hidden error rows', () => {
+  for (const [width, summary] of [
+    [3, '+37'],
+    [2, '37'],
+    [1, '…'],
+  ] as const) {
+    const { errors } = statusFooter({ cwd: '/work', usage: {} }, Date.now(), {
+      width,
+      height: 10,
+      bodyRows: 5,
+      error: Array(38).fill('x').join('\n'),
+    });
+
+    assert.deepEqual(errors, ['x', summary]);
+  }
+});
 
 test('errors without funding leave the required body rows visible', () => {
   const { lines, errors } = statusFooter({ usage: {}, cwd: '/work' }, now, {
@@ -29,15 +331,32 @@ test('errors without funding leave the required body rows visible', () => {
   assert.equal(1 + lines.length + errors.length + 14, 24);
 });
 
+test('a clipped error uses an ellipsis when its first grapheme would fill the row', () => {
+  for (const [width, error] of [
+    [2, '界x'],
+    [1, 'xa'],
+  ] as const) {
+    const { errors } = statusFooter({ usage: {}, cwd: '/work' }, now, {
+      width,
+      height: 8,
+      bodyRows: 4,
+      error,
+    });
+
+    assert.deepEqual(errors, ['…']);
+  }
+});
+
 const seconds = now / 1000;
 
 test('tiny footer errors leave the full raw-unit funding height and reserved body rows', () => {
-  for (const [bodyRows, expectedErrors] of [
-    [6, 2],
-    [7, 1],
-    [8, 0],
+  for (const [bodyRows, release, expectedErrors, borrowed] of [
+    [6, 0, 2, 0],
+    [7, 0, 1, 0],
+    [8, 0, 0, 0],
+    [10, 4, 0, 2],
   ] as const) {
-    const { lines, errors } = statusFooter(
+    const { lines, errors, yielded } = statusFooter(
       {
         usage: {},
         cwd: '/work',
@@ -59,7 +378,10 @@ test('tiny footer errors leave the full raw-unit funding height and reserved bod
         width: 28,
         height: 13,
         bodyRows,
-        error: 'A long error which wraps across several rows. '.repeat(3),
+        release,
+        error: release
+          ? undefined
+          : 'A long error which wraps across several rows. '.repeat(3),
       },
     );
 
@@ -71,7 +393,8 @@ test('tiny footer errors leave the full raw-unit funding height and reserved bod
     ]);
 
     assert.equal(errors.length, expectedErrors);
-    assert.equal(1 + lines.length + errors.length + bodyRows, 13);
+    assert.equal(yielded, borrowed);
+    assert.equal(1 + lines.length + errors.length + bodyRows - yielded, 13);
 
     // one row shows the error's start; two or more end with the count
     if (expectedErrors === 1) assert.match(errors[0]!, /^A long error .*…$/);
@@ -96,11 +419,13 @@ test('a footer with no room takes its minimum rows and one error row from the re
   assert.deepEqual(withError.errors, ['nonexistent is not installed.']);
   assert.equal(withError.yielded, 1);
 
-  // 50x12 and 60x10: no status row fits until the release supplies two
-  for (const height of [12, 10]) {
+  for (const [height, borrowed] of [
+    [12, 1],
+    [10, 2],
+  ] as const) {
     const { lines, yielded } = footer(5, height);
     assert.equal(lines.length, 2);
-    assert.equal(yielded, 2);
+    assert.equal(yielded, borrowed);
   }
 
   // a release smaller than the minimum footer gives nothing up
@@ -414,7 +739,7 @@ test('a crowded footer keeps the stale check name visible beside its result and 
 
   const render = async (rows: number, width = 80) => {
     const lines = statusLines(status, now, width - 2, rows);
-    const ui = show(createElement(StatusLine, { lines }), width);
+    const ui = show(createElement(StatusLine, { lines, padding: 1 }), width);
 
     try {
       await until('PR rendered', () => ui.text().trim().length > 0);

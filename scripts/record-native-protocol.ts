@@ -228,7 +228,13 @@ try {
         capture.frames
           .map((frame) =>
             JSON.stringify(
-              normalizeWire(frame, cwd, homedir(), verificationHome(root)),
+              normalizeWire(
+                frame,
+                cwd,
+                homedir(),
+                verificationHome(root),
+                join(root, 'tmp'),
+              ),
             ),
           )
           .join('\n') + '\n',

@@ -130,8 +130,7 @@ for (const runtime of ['codex', 'claude'] as const) {
 
       await replay.finished();
 
-      // Claude 2.1.332 answers `basic`'s usage requests from its seed, so only `idle-run` records a full reading
-      if (scenario === (runtime === 'codex' ? 'basic' : 'idle-run')) {
+      if (scenario === 'basic') {
         const limits = events
           .filter((event) => event.type === 'usage')
           .map((event) => untimed(event.usage.account?.limits))
@@ -147,7 +146,7 @@ for (const runtime of ['codex', 'claude'] as const) {
                   resetsAt: 1797033567,
                 },
               ]
-            : [{ window: '7D', percent: 37, resetsAt: 1796507999.952 }];
+            : [{ window: '7D', percent: 100, resetsAt: 1797112799.758 }];
 
         assert.deepEqual(limits[0], expected);
 

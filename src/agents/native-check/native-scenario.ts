@@ -407,13 +407,14 @@ function describePoll(observation: ProbeObservation | undefined): string {
 async function basic(run: ScenarioRun): Promise<void> {
   const { adapter, options, events, connect, writeProbe, live } = run;
 
-  assert.ok(
-    (await run.session.models()).some(({ id }) => id === options.model),
+  const selected = (await run.session.models()).find(
+    ({ id }) => id === options.model,
   );
 
+  assert.ok(selected);
   await run.session.skills();
   await run.session.selectModel(options.model!, 'medium');
-  assert.equal(run.session.info.model, options.model);
+  assert.equal(run.session.info.model, selected.resolved ?? selected.id);
   assert.equal(run.session.info.effort, 'medium');
 
   const answer = await run.session.send(

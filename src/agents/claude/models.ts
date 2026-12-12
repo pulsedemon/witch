@@ -1,5 +1,6 @@
-import type { ModelInfo } from '@anthropic-ai/claude-agent-sdk';
-import type { Model } from '../types.js';
+import { z } from 'zod';
+import type { ModelInfo, Query } from '@anthropic-ai/claude-agent-sdk';
+import type { Model, SessionInfo } from '../types.js';
 
 /** Claude Code's model list as picker models. */
 export function modelsOf(models: readonly ModelInfo[]): Model[] {
@@ -26,4 +27,30 @@ export function fallbackModel(change: {
 
 export function reportedModel(model: string | undefined): string | undefined {
   return model === '<synthetic>' ? undefined : model;
+}
+
+const appliedSettings = z.object({
+  applied: z.object({
+    model: z.string().min(1),
+    effort: z.string().min(1).nullable(),
+  }),
+});
+
+/** getSettings is present on the pinned SDK query but absent from its public type. */
+export async function appliedModel(
+  query: Query,
+): Promise<
+  Pick<SessionInfo, 'model' | 'nativeEffort' | 'effortModel'> | undefined
+> {
+  const control = query as Query & { getSettings(): Promise<unknown> };
+
+  const settings = appliedSettings.safeParse(
+    await control.getSettings().catch(() => undefined),
+  );
+
+  if (!settings.success) return;
+
+  const { model, effort } = settings.data.applied;
+
+  return { model, nativeEffort: effort, effortModel: model };
 }

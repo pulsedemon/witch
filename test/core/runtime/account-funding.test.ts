@@ -11,17 +11,18 @@ import {
   creditCapacity,
   fundingText,
   headroom,
+  includedPermission,
   limitsFor,
   usageContext,
   USAGE_CURRENT_MS,
 } from '../../../src/core/runtime/usage.js';
-import type { ConversationRecord } from '../../../src/core/state.js';
+import {
+  clearConversationContext,
+  type ConversationRecord,
+} from '../../../src/core/state.js';
 import { transferRefusal } from '../../../src/core/coordination/task-transfer.js';
 import { App } from '../../../src/ui/App.js';
-import {
-  accountRows,
-  statusFooter,
-} from '../../../src/ui/status/status-rows.js';
+import { accountRows } from '../../../src/ui/status/status-rows.js';
 import { close, controlledFixture } from '../../fixtures/codex-adapter.js';
 import {
   continuation,
@@ -40,37 +41,31 @@ const sidebarText = (text: string) =>
     .join(' ')
     .replace(/\s+/g, ' ');
 
-test('a single footer row shows the complete live credit balance', () => {
-  const now = Date.now();
-  const balance = '42886.6046410000';
+test('clearing a rerouted session keeps effort only for the restored model', () => {
+  const { coordinator } = fake({});
+  const record = structuredClone(coordinator.snapshot.conversation!);
 
-  const account: AccountReading = {
-    limits: [],
-    funding: {
-      kind: 'credits',
-      balance,
-      unlimited: false,
-      available: true,
-      observedAt: now,
-    },
+  const info = {
+    id: 's',
+    agent: record.agent,
+    model: 'destination',
+    nativeEffort: 'low',
+    effortModel: 'configured',
+    permissionMode: 'default',
+    hasHistory: true,
   };
 
-  const layout = { width: 28, height: 10, bodyRows: 8 };
-  const status = { cwd: '/work', usage: {}, account };
+  clearConversationContext(record, info);
+  assert.equal(record.sessions[record.agent]?.model, 'destination');
+  assert.equal(record.sessions[record.agent]?.effort, undefined);
 
-  assert.deepEqual(statusFooter(status, now, layout).lines, [
-    balance + ' credits',
-  ]);
+  clearConversationContext(record, {
+    ...info,
+    modelBeforeFallback: 'configured',
+  });
 
-  account.creditAccess = { state: 'unavailable', observedAt: now };
-
-  assert.deepEqual(statusFooter(status, now, layout).lines, [
-    balance + ' credits',
-  ]);
-
-  assert.deepEqual(statusFooter(status, now, { ...layout, width: 34 }).lines, [
-    balance + ' credits BLOCKED',
-  ]);
+  assert.equal(record.sessions[record.agent]?.model, 'configured');
+  assert.equal(record.sessions[record.agent]?.effort, 'low');
 });
 
 test('native Codex credit states reach both rendered layouts beside a full weekly window', async () => {
@@ -609,6 +604,7 @@ test.each(['failed', 'completed'] as const)(
     try {
       await coordinator.selectModel({ agent: 'codex', id: 'gpt-6.1-astra' });
       const connect = claude.connect.bind(claude);
+      let recoveredBeforeReturn = false;
 
       vi.spyOn(claude, 'connect').mockImplementationOnce(async (options) => {
         const session = await connect(options);
@@ -632,6 +628,18 @@ test.each(['failed', 'completed'] as const)(
             ordinaryUsage: { allowed: true, observedAt: Date.now() },
           });
 
+          const refusal = coordinator.snapshot.accounts.codex?.exhausted?.[0];
+          assert.ok(refusal);
+
+          await coordinator.accountUsage.refresh('codex', options.cwd, {
+            force: true,
+            after: refusal.at,
+          });
+
+          const recovered = coordinator.snapshot.accounts.codex;
+          assert.equal(includedPermission(recovered, Date.now()), true);
+          recoveredBeforeReturn = !recovered?.exhausted?.length;
+
           if (status === 'completed') return { status, text: 'Done' };
 
           return {
@@ -646,6 +654,7 @@ test.each(['failed', 'completed'] as const)(
 
       codex.exhaust = (prompt) => prompt === 'Start';
       await coordinator.send('Start');
+      assert.ok(recoveredBeforeReturn);
 
       if (status === 'completed') {
         assert.equal(coordinator.snapshot.phase, 'recovery');
@@ -899,6 +908,52 @@ test('currency formatting preserves minor-unit precision, zero-decimal units, an
   }
 });
 
+test.each([sidebarTerminal, 80])(
+  'a reading between status ticks shows its current spending denial at width %i',
+  async (width) => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    const { app, coordinator } = fake({});
+
+    const ui = show(
+      createElement(App, { coordinator: app, onExit() {} }),
+      width,
+      40,
+    );
+
+    try {
+      await until('initial frame', () => !!ui.text());
+      const observedAt = now + 1;
+      clock.mockReturnValue(observedAt);
+
+      coordinator.publish({
+        accounts: {
+          a: {
+            limits: [],
+            funding: {
+              kind: 'credits',
+              balance: '12',
+              available: true,
+              unlimited: false,
+              observedAt,
+            },
+            creditAccess: { state: 'unavailable', observedAt },
+          },
+        },
+      });
+
+      await until('current spending denial', () =>
+        ui.text().includes('credit spending blocked'),
+      );
+
+      assert.doesNotMatch(ui.text(), /OLD/);
+    } finally {
+      ui.unmount();
+      clock.mockRestore();
+    }
+  },
+);
+
 test('credit-only stale readings retain the full amount and age at wide, narrow and short terminal sizes', async () => {
   const now = Date.now();
 
@@ -1105,7 +1160,7 @@ test('the minimum terminal preserves the composer and live balance beside two ac
       });
 
       assert.equal(ui.text().split('\n').length, 24);
-      assert.match(ui.text(), /live command/);
+      assert.match(ui.text(), /^\s*TOOLS[^\n]*\n[^\n]*live command/m);
 
       if (phase === 'running') assert.match(ui.text(), /[A-Z]+ \| \d+S/);
 

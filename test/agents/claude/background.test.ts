@@ -1249,6 +1249,7 @@ test('a refused model pick keeps the fallback, but a successful pick clears it e
     assert.equal(f.session.info.modelBeforeFallback, 'claude-a');
     await rm(join(f.cwd, 'reject-model'));
     await writeFile(join(f.cwd, 'reject-effort'), '');
+    await writeFile(join(f.cwd, 'reject-settings'), '');
 
     await assert.rejects(
       f.session.selectModel('claude-third', 'high'),
@@ -1278,6 +1279,13 @@ for (const [model, origin, nextOrigin] of [
   test(`resuming a fallback on ${model} reconciles its origin with the reported model`, async () => {
     const f = await launcher('background');
     const events: AgentEvent[] = [];
+
+    if (model === 'claude-third')
+      await writeFile(
+        join(f.cwd, 'applied.json'),
+        JSON.stringify({ model, effort: 'low' }),
+      );
+    else await writeFile(join(f.cwd, 'reject-settings'), '');
 
     const session = await f.connect({
       resume: 'stored-session',
@@ -1317,8 +1325,16 @@ for (const [model, origin, nextOrigin] of [
     };
 
     try {
-      assert.equal(session.info.model, 'claude-fallback');
-      assert.equal(session.info.modelBeforeFallback, 'claude-a');
+      assert.equal(
+        session.info.model,
+        model === 'claude-third' ? model : 'claude-fallback',
+      );
+
+      assert.equal(
+        session.info.modelBeforeFallback,
+        model === 'claude-third' ? undefined : 'claude-a',
+      );
+
       await emit(init);
       assert.equal(session.info.model, model);
       assert.equal(session.info.modelBeforeFallback, origin);
@@ -1339,6 +1355,11 @@ for (const [model, origin, nextOrigin] of [
 
       assert.equal(session.info.model, 'claude-next');
       assert.equal(session.info.modelBeforeFallback, nextOrigin);
+
+      if (model === 'claude-third') {
+        assert.equal(session.info.nativeEffort, 'low');
+        assert.equal(session.info.effortModel, 'claude-third');
+      }
     } finally {
       await session.close();
     }
