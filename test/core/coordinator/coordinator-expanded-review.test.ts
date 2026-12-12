@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { promises as files } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
@@ -53,6 +54,7 @@ type Fault =
   | 'octopus merge'
   | 'renamed merge result omitted'
   | 'restored base deletion omitted'
+  | 'stale retained review'
   | 'refusal'
   | 'unresolved'
   | 'conflicting reply';
@@ -77,6 +79,8 @@ async function expanding(
   const remote = await scratch('expanded-remote-');
   await git('init', '--bare', remote);
   const at = (...args: string[]) => git('-C', root, ...args);
+
+  if (deletions) await at('config', 'log.showSignature', 'true');
 
   const published = async () =>
     (await git('--git-dir', remote, 'rev-parse', ref)).stdout.trim();
@@ -175,6 +179,8 @@ async function expanding(
   const contextPaused = Promise.withResolvers<string>();
   const releaseContext = Promise.withResolvers<void>();
   const contextRemoved = Promise.withResolvers<void>();
+  const verificationStarted = Promise.withResolvers<void>();
+  const releaseVerification = Promise.withResolvers<void>();
 
   if (
     fault === 'interrupted context staging' ||
@@ -184,8 +190,12 @@ async function expanding(
     const remove = files.rm;
     t.onTestFinished(() => releaseContext.resolve());
 
-    vi.spyOn(expandedReview, 'committedReviewContext').mockImplementationOnce(
-      async (...args) => {
+    const staging = vi
+      .spyOn(expandedReview, 'committedReviewContext')
+      .mockImplementation(async (...args) => {
+        if (phase === 0) return stage(...args);
+
+        staging.mockRestore();
         const directory = args[2];
 
         const removal = vi
@@ -211,8 +221,7 @@ async function expanding(
           await releaseContext.promise;
           await mkdir(directory);
         } else await stage(...args);
-      },
-    );
+      });
   }
 
   const launch = x.c.reviewers.run.bind(x.c.reviewers);
@@ -288,6 +297,22 @@ async function expanding(
         },
       ],
     });
+
+    if (fault === 'stale retained review') {
+      const outcome = {
+        code: 0,
+        status: 'completed' as const,
+        model: claudeRoute.model,
+        report: result,
+      };
+
+      vi.spyOn(x.c.reviewers, 'retain').mockReturnValueOnce(true);
+      verificationStarted.resolve();
+      await releaseVerification.promise;
+      input.settled?.(0, outcome);
+
+      return [outcome];
+    }
 
     if (fault === 'refusal')
       return [{ code: 1, status: 'failed', report: 'reviewer refused' }];
@@ -691,6 +716,40 @@ async function expanding(
 
   await x.observe();
 
+  if (fault === 'stale retained review') {
+    await verificationStarted.promise;
+
+    try {
+      await x.c.interrupt();
+
+      await at(
+        'commit',
+        '--allow-empty',
+        '-m',
+        'advance HEAD after the review',
+      );
+    } finally {
+      releaseVerification.resolve();
+    }
+
+    await when(x.c, () =>
+      x.c.snapshot.items.some(({ text }) =>
+        text.includes('File review received from'),
+      ),
+    );
+
+    await x.c.send('continue after stale review');
+    await x.c.send('continue again');
+    assert.ok(x.a.a.inputs.some(({ prompt }) => prompt === 'continue again'));
+
+    assert.equal(
+      x.c.snapshot.items.filter(({ text }) =>
+        /prepared commit could not be verified.*report .*review-/.test(text),
+      ).length,
+      1,
+    );
+  }
+
   if (fault === 'interrupted preflight') {
     const signal = await preflight.promise;
     await x.c.interrupt();
@@ -782,7 +841,7 @@ test('an expanded review holds its batch and verifies a merged fix outside the c
   );
 });
 
-test('deletion-only verification registers a reviewer without live review targets', async (t) => {
+test('deletion-only verification registers a reviewer even with Git signature logging enabled', async (t) => {
   const run = await expanding(t, { deletions: true });
   assert.equal(run.receipt, run.prepared);
   assert.equal(await run.published(), run.prepared);
@@ -804,6 +863,12 @@ test('Escape reports when the expanded verification Git preflight misses its cle
   const run = await expanding(t, { fault: 'interrupted Git preflight' });
   assert.equal(run.phase, 2);
   assert.equal(run.receipt, '');
+  assert.equal(await run.published(), run.initial);
+});
+
+test('a retained expanded review with stale HEAD is discarded without blocking later prompts', async (t) => {
+  const run = await expanding(t, { fault: 'stale retained review' });
+  assert.equal(run.phase, 2);
   assert.equal(await run.published(), run.initial);
 });
 
@@ -967,4 +1032,194 @@ test('expanded merge coverage compares committed entries without invoking a merg
 
   target.checkTexts({ 'value.txt': 'resolved\n' });
   await assert.rejects(readFile(marker), { code: 'ENOENT' });
+});
+
+test('committed discovery uses the prepared context and reports mechanical failures with conversation-relative paths', async (t) => {
+  const x = await setup(t, 'src');
+  const root = join(x.cwd, '..');
+  const context = join(root, 'dependency.ts');
+  await writeFile(context, 'committed\n');
+  await writeFile(join(x.cwd, 'plan.md'), '[missing](absent.md)\n');
+  await git('-C', root, 'add', 'dependency.ts', 'src/plan.md');
+  await git('-C', root, 'commit', '-m', 'prepare feedback');
+
+  x.a.coordination.router = async () => ({
+    kind: 'route',
+    routes: [claudeRoute],
+  });
+
+  const launch = x.c.reviewers.run.bind(x.c.reviewers);
+  x.a.coordination.ownFamiliars = x.c.reviewers;
+
+  x.c.reviewers.run = async (input) => {
+    const { cwd, targets, reviewers } = input;
+    assert.deepEqual(targets, ['plan.md']);
+    assert.equal(await readFile(context, 'utf8'), 'working tree only\n');
+
+    assert.equal(
+      await readFile(join(cwd, 'dependency.ts'), 'utf8'),
+      'committed\n',
+    );
+
+    const brief = await readFile(
+      /< '([^']+)'$/.exec(reviewers[0]!.command)![1]!,
+      'utf8',
+    );
+
+    assert.match(brief, /target paths are relative to "src"/);
+    const reviewer = reviewers[0]!;
+    const binding = x.a.coordination.familiarBinding();
+
+    const script = `
+      import assert from 'node:assert/strict';
+      import { randomUUID } from 'node:crypto';
+      import { writeFile } from 'node:fs/promises';
+      import { join } from 'node:path';
+      import { callControl } from ${JSON.stringify(new URL('../../../src/persistence/control.ts', import.meta.url).href)};
+      import { findingsResend } from ${JSON.stringify(new URL('../../../src/core/review/review.ts', import.meta.url).href)};
+      const run = randomUUID();
+      const binding = ${JSON.stringify(binding)};
+      const response = await callControl(binding, { kind: 'familiar-register', run, name: ${JSON.stringify(reviewer.name)}, runtime: 'claude' });
+      assert.equal(response.kind, 'familiar-registered');
+      assert.equal(response.reviewCitationDirectory, join(process.cwd(), 'src'));
+      const model = ${JSON.stringify(claudeRoute.model)};
+      const finding = (file) => '\\x60\\x60\\x60json\\n' + JSON.stringify({ findings: [{ file, line: 1, blocking: false, summary: 'evidence', correction: 'fix it' }] }) + '\\n\\x60\\x60\\x60';
+      const resend = findingsResend(response.reviewTargets, response.reviewCitationDirectory, model);
+      assert.equal(resend(model, finding(join(process.cwd(), 'src', 'plan.md'))), undefined);
+      assert.ok(resend(model, finding(join(process.cwd(), 'plan.md'))));
+      await writeFile(${JSON.stringify(reviewer.reportFile)}, ${JSON.stringify(fenced({ findings: [] }))});
+      await callControl(binding, { kind: 'familiar-update', run, sequence: 1, progress: { status: 'completed', model } });
+    `;
+
+    return launch({
+      ...input,
+      reviewers: [
+        {
+          ...reviewer,
+          command: `${quote(process.execPath)} --import ${quote(import.meta.resolve('tsx'))} --input-type=module -e ${quote(script)}`,
+        },
+      ],
+    });
+  };
+
+  x.a.a.onSend = async (prompt) => {
+    if (
+      prompt.startsWith('Witch started this turn to handle review feedback')
+    ) {
+      await x.a.coordination.requestReview!('plan.md');
+      await writeFile(context, 'working tree only\n');
+    } else if (prompt.startsWith(followUp)) {
+      assert.match(
+        x.a.a.inputs.at(-1)?.familiarReports?.join('\n') ?? '',
+        /plan\.md:1: link target absent\.md does not exist/,
+      );
+
+      await reply(x.f, x.a, x.source);
+    }
+  };
+
+  await x.observe();
+  await x.handled();
+});
+
+function makeTree(cwd: string, entries: Buffer) {
+  const made = spawnSync('git', ['-C', cwd, 'mktree', '-z'], {
+    input: entries,
+    encoding: 'utf8',
+  });
+
+  assert.equal(made.status, 0, made.stderr);
+
+  return made.stdout.trim();
+}
+
+test.for(['gitlink', 'invalid UTF-8'] as const)(
+  'expanded coverage refuses a changed %s even when another file is reviewed',
+  async (kind, t) => {
+    const { cwd, source } = await setup(t);
+
+    const run = async (...args: string[]) =>
+      (await git('-C', cwd, ...args)).stdout.trim();
+
+    const base = await run('rev-parse', 'HEAD');
+    source.baseCommit = source.pullRequest.commit = base;
+    await writeFile(join(cwd, 'value.ts'), 'first\n');
+    await run('add', 'value.ts');
+    await run('commit', '-m', 'first fix');
+    const prepared = await run('rev-parse', 'HEAD');
+    const entry = Buffer.from(await run('ls-tree', '-z', prepared));
+    const blob = await run('rev-parse', `${prepared}:value.ts`);
+    await run('config', 'diff.ignoreSubmodules', 'all');
+
+    const extra =
+      kind === 'gitlink'
+        ? Buffer.from(`160000 commit ${base}\tcomponent\0`)
+        : Buffer.concat([
+            Buffer.from(`100644 blob ${blob}\tinvalid-`),
+            Buffer.from([0xff, 0]),
+          ]);
+
+    const tree = makeTree(cwd, Buffer.concat([entry, extra]));
+
+    const tip = await run(
+      'commit-tree',
+      tree,
+      '-p',
+      prepared,
+      '-m',
+      'expanded fix',
+    );
+
+    await run('update-ref', ref, tip);
+
+    await assert.rejects(
+      expandedReview.expandedTargets(
+        cwd,
+        source.pullRequest,
+        prepared,
+        tip,
+        ['value.ts'],
+        new AbortController().signal,
+      ),
+      kind === 'gitlink'
+        ? /changed submodule: component/
+        : /Git path is not valid UTF-8/,
+    );
+  },
+);
+
+test('committed context streams a tree larger than the command buffer and preserves binary blobs', async (t) => {
+  const { cwd } = await setup(t);
+
+  const run = async (...args: string[]) =>
+    (await git('-C', cwd, ...args)).stdout.trim();
+
+  const binary = Buffer.alloc(256 * 1024, 0xff);
+  binary[70_000] = 0;
+  binary[140_000] = 10;
+  await writeFile(join(cwd, 'binary'), binary);
+  const oid = await run('hash-object', '-w', 'binary');
+
+  const entries = Buffer.from(
+    `100644 blob ${oid}\tbinary\0` +
+      Array.from(
+        { length: 5500 },
+        (_, index) => `120000 blob ${oid}\t${'link-'.repeat(30)}${index}\0`,
+      ).join(''),
+  );
+
+  assert.ok(entries.length > 1024 * 1024);
+  const tree = makeTree(cwd, entries);
+  const tip = await run('commit-tree', tree, '-p', 'HEAD', '-m', 'large tree');
+  const stage = join(await scratch('review-tree-'), 'commit');
+
+  await expandedReview.committedReviewContext(
+    cwd,
+    tip,
+    stage,
+    new AbortController().signal,
+  );
+
+  assert.deepEqual(await files.readdir(stage), ['binary']);
+  assert.deepEqual(await readFile(join(stage, 'binary')), binary);
 });

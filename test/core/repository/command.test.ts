@@ -8,7 +8,10 @@ import {
   NativeStopTimeout,
   signalGroup,
 } from '../../../src/agents/shutdown.js';
-import { runCommand } from '../../../src/core/repository/command.js';
+import {
+  runCommand,
+  streamCommand,
+} from '../../../src/core/repository/command.js';
 import { processTable, ps } from '../../../src/persistence/process.js';
 import type { ProcessRow } from '../../../src/persistence/process.js';
 import type * as Process from '../../../src/persistence/process.js';
@@ -220,13 +223,14 @@ async function left(
   const cwd = await scratch('witch-command-');
   const kill = process.kill.bind(process);
   const sent: [group: number, signal: unknown, answer: string][] = [];
+  let ownedGroup: number | undefined = undefined;
 
   const spy = vi
     .spyOn(process, 'kill')
     .mockImplementation((pid: number, signal?: string | number) => {
       if (pid >= 0) return kill(pid, signal);
 
-      if (signal === 'SIGKILL' && lost-- > 0) {
+      if (-pid === ownedGroup && signal === 'SIGKILL' && lost-- > 0) {
         sent.push([-pid, signal, 'lost']);
 
         return true;
@@ -279,6 +283,7 @@ async function left(
   }
 
   const group = pid('leader')!;
+  ownedGroup = group;
 
   async function close() {
     // never the leader: it has exited, so its id can be someone else's
@@ -623,6 +628,67 @@ test('a command stopped while it runs returns though a descendant outside its gr
     assert.equal(await running(command.pid('outside')!), true);
   } finally {
     await command.close();
+  }
+});
+
+test('a streaming command releases a read held open by a descendant at the shared stop deadline', async () => {
+  const controller = new AbortController();
+  const child = `process.stdout.write(JSON.stringify({ leader: +process.argv[1], descendant: process.pid }) + '\\n'); setInterval(() => {}, 0x7fffffff);`;
+
+  const leader = `
+    require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(child)}, String(process.pid)], {
+      detached: true, stdio: ['ignore', 'inherit', 'inherit'],
+    });
+    process.stdin.resume();
+  `;
+
+  const stream = streamCommand(process.execPath, ['-e', leader], {
+    cwd: await scratch('witch-stream-command-'),
+    timeout: 60_000,
+    signal: controller.signal,
+  });
+
+  const ready = Promise.withResolvers<{ leader: number; descendant: number }>();
+
+  const read = (async () => {
+    let report = '';
+
+    for await (const chunk of stream.output) {
+      report += chunk.toString();
+
+      if (report.endsWith('\n')) ready.resolve(JSON.parse(report));
+    }
+  })();
+
+  const completed = assert.rejects(stream.finished, NativeStopTimeout);
+
+  const readClosed = assert.rejects(read, {
+    code: 'ERR_STREAM_PREMATURE_CLOSE',
+  });
+
+  const pids = await ready.promise;
+  const kill = process.kill.bind(process);
+
+  const signals = vi
+    .spyOn(process, 'kill')
+    .mockImplementation((pid, signal) =>
+      pid === -pids.leader && signal === 'SIGKILL' ? true : kill(pid, signal),
+    );
+
+  try {
+    controller.abort(new NativeStop({ deadline: performance.now() }));
+    await Promise.all([completed, readClosed]);
+    assert.equal(await running(pids.descendant), true);
+  } finally {
+    signals.mockRestore();
+    kill(pids.leader, 'SIGKILL');
+    kill(pids.descendant, 'SIGKILL');
+
+    await until(
+      'the test process group to exit',
+      async () =>
+        !(await running(pids.leader)) && !(await running(pids.descendant)),
+    );
   }
 });
 
