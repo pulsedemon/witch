@@ -240,25 +240,51 @@ export async function readReplyHtml(
   signal: AbortSignal,
   reply: { id: string; body: string },
   run: Run = runCommand,
-): Promise<string> {
+): Promise<string | undefined> {
   const { graphql } = client(pr, cwd, signal, run);
 
-  const { node } = await graphql(
-    'query($id:ID!) { node(id:$id) { ... on Comment { body bodyHTML } } }',
-    { id: reply.id },
-  );
-
-  const current = z
-    .object({ body: z.string(), bodyHTML: z.string() })
-    .nullable()
-    .parse(node);
-
-  if (!current || current.body !== reply.body)
-    throw new Error(
-      'The reply changed while its rendered links were being read.',
+  try {
+    const { node } = await graphql(
+      'query($id:ID!) { node(id:$id) { ... on Comment { body bodyHTML } } }',
+      { id: reply.id },
     );
 
-  return current.bodyHTML;
+    const current = z
+      .object({ body: z.string(), bodyHTML: z.string() })
+      .nullable()
+      .parse(node);
+
+    return current?.body === reply.body ? current.bodyHTML : undefined;
+  } catch (error) {
+    // gh exits nonzero for GraphQL errors and leaves their structured response on stdout
+    const output = (error as { stdout?: string }).stdout;
+
+    if (output && !signal.aborted) {
+      let response: unknown;
+
+      try {
+        response = JSON.parse(output);
+      } catch {
+        throw error;
+      }
+
+      const missing = z.object({
+        data: z.object({ node: z.null() }),
+        errors: z
+          .array(
+            z.object({
+              type: z.literal('NOT_FOUND'),
+              path: z.tuple([z.literal('node')]),
+            }),
+          )
+          .nonempty(),
+      });
+
+      if (missing.safeParse(response).success) return undefined;
+    }
+
+    throw error;
+  }
 }
 
 export async function readPublishedRefs(

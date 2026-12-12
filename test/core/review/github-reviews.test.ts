@@ -58,7 +58,7 @@ test('published refs require a single metadata read', async () => {
   });
 });
 
-test('receipt verification fetches the selected reply and rejects a concurrent edit', async () => {
+test('receipt verification fetches the selected reply and identifies a concurrent edit', async () => {
   const reply = { id: 'reply-id', body: 'original' };
 
   const fetch = (body: string) =>
@@ -80,7 +80,28 @@ test('receipt verification fetches the selected reply and rejects a concurrent e
     );
 
   assert.equal(await fetch('original'), '<p>original</p>');
-  await assert.rejects(fetch('edited'), /reply changed/);
+  assert.equal(await fetch('edited'), undefined);
+});
+
+test('a missing reply is distinct from a failed GitHub request', async () => {
+  const read = (type: string) =>
+    readReplyHtml(
+      scriptedPr,
+      '/checkout',
+      new AbortController().signal,
+      { id: 'reply', body: 'original' },
+      async () => {
+        throw Object.assign(new Error('GraphQL request failed'), {
+          stdout: JSON.stringify({
+            data: { node: null },
+            errors: [{ type, path: ['node'], message: 'query failed' }],
+          }),
+        });
+      },
+    );
+
+  assert.equal(await read('NOT_FOUND'), undefined);
+  await assert.rejects(read('FORBIDDEN'), /GraphQL request failed/);
 });
 
 test('submitted feedback survives removal of the request and preserves source relationships', async () => {

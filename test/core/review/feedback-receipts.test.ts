@@ -78,6 +78,41 @@ function fixture(body?: string) {
   return { source, state, batch, result, response, commit };
 }
 
+test('a changed reply blocks only its receipt and retains an unrelated verified fix', async () => {
+  const f = fixture();
+  const review = f.source.reviews[0]!;
+
+  const reply = {
+    ...f.response,
+    id: 'summary-reply',
+    url: f.source.pullRequest.url + '#issuecomment-3',
+    body: review.url,
+  };
+
+  f.source.comments.push(reply);
+
+  f.result.items[0] = {
+    ...f.batch.items[0]!,
+    disposition: 'declined',
+    reason: 'addressed separately',
+    reply: reply.url,
+  };
+
+  const state = await reconcileReviews(
+    f.state,
+    f.batch,
+    f.result,
+    f.source,
+    async () => true,
+    async (candidate) =>
+      candidate.id === reply.id ? undefined : renderReply(candidate),
+  );
+
+  assert.equal(state.items[1]!.status, 'handled');
+  assert.equal(retryable(state.items[0]!), true);
+  assert.match(state.items[0]!.reason!, /reply changed or disappeared/);
+});
+
 test('a pushed fix and its thread reply cover a summary without another response', async () => {
   const f = fixture();
 

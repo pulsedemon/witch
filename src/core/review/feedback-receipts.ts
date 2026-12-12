@@ -342,7 +342,10 @@ export async function reconcileReviews(
   result: ReviewResult,
   source: GitHubReviews,
   commitPushed: (commit: string) => Promise<boolean>,
-  renderReply: (reply: { id: string; body: string }) => Promise<string>,
+  renderReply: (reply: {
+    id: string;
+    body: string;
+  }) => Promise<string | undefined>,
 ): Promise<FeedbackState> {
   const state = structuredClone(current);
 
@@ -547,9 +550,13 @@ export async function reconcileReviews(
         continue;
       }
 
-      const links = reply && linkedUrls(await renderReply(reply));
+      const html = reply && (await renderReply(reply));
+      const links = html === undefined ? undefined : linkedUrls(html);
 
-      if (!links || (item.kind !== 'thread' && !links.has(item.url)))
+      if (reply && html === undefined)
+        failure =
+          'The reply changed or disappeared while its rendered links were being read.';
+      else if (!links || (item.kind !== 'thread' && !links.has(item.url)))
         failure =
           'The reply was not found on the finding under the signed-in user.';
       else if (
