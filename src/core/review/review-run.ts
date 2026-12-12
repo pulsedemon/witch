@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { BigIntStats } from 'node:fs';
-import { realpath, writeFile } from 'node:fs/promises';
+import { realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { setImmediate as yieldToEvents } from 'node:timers/promises';
 import { opencodeConnected } from '../../agents/opencode/connection.js';
@@ -13,6 +13,7 @@ import type { SessionCoordination } from '../coordination/coordination.js';
 import {
   checkCommittedTexts,
   checkoutTexts,
+  committedReviewContext,
   expandedTargets,
   ExpandedReviewRefusal,
   reviewTip,
@@ -31,6 +32,7 @@ import {
 import {
   brief,
   correctionPrompt,
+  describeCheckFailure,
   describeDiscoveryBlockers,
   describeFinding,
   lineCount,
@@ -769,6 +771,7 @@ async function runReview(
     signal,
   );
 
+  const reviewerCwd = prepared ? join(directory, 'commit') : cwd;
   const run = randomBytes(4).toString('hex');
 
   const verifyDirectories = async () => {
@@ -870,6 +873,14 @@ async function runReview(
     host.retain(
       `Witch ran /review ${argument}: ${stop} · ${counted(rounds, 'round')} · ${counted(blockers, 'blocker')} sent for correction · ${verification?.declined.length ?? 0} declined · ${counted(nonBlocking, 'non-blocking finding')} sent · ${counted(remaining, 'mechanical failure')} ${ok ? (remaining === 1 ? 'remains' : 'remain') : 'at the last completed check'} · reports in ${directory}`,
     );
+
+    if (prepared && known.length)
+      host.retain(
+        [
+          'Committed mechanical failures:',
+          ...known.map(describeCheckFailure),
+        ].join('\n'),
+      );
 
     return {
       stop,
@@ -1023,7 +1034,7 @@ async function runReview(
 
     const results = await collectReviewerBatch(
       host,
-      cwd,
+      reviewerCwd,
       citations,
       reviewers,
       targets,
@@ -1067,14 +1078,40 @@ async function runReview(
         await bounded(() => writeFile(briefFile, text, { flag: 'wx', signal }));
         await verifyDirectories();
 
-        return host.reviewers.run({
-          cwd,
-          reviewers,
-          targets: citations,
-          ...(verificationBlockers !== undefined && { verificationBlockers }),
-          signal: workerSignal,
-          settled,
-        });
+        const staging =
+          prepared &&
+          committedReviewContext(root, feedback.tip, reviewerCwd, workerSignal);
+
+        try {
+          if (staging) await interruptibleRead(() => staging, workerSignal);
+
+          return await host.reviewers.run({
+            cwd: reviewerCwd,
+            reviewers,
+            targets: citations,
+            ...(verificationBlockers !== undefined && { verificationBlockers }),
+            signal: workerSignal,
+            settled,
+          });
+        } finally {
+          if (staging) {
+            // the directory may appear after Escape releases a stalled staging operation
+            const remove = () =>
+              rm(reviewerCwd, { force: true, recursive: true });
+
+            const removing = staging
+              .then(remove, remove)
+              .catch((failure: unknown) =>
+                host.notice(
+                  `Could not remove the committed review context: ${errorMessage(failure)}`,
+                ),
+              );
+
+            await interruptibleRead(() => removing, workerSignal).catch(
+              () => {},
+            );
+          }
+        }
       },
     );
 
@@ -1084,16 +1121,25 @@ async function runReview(
     const failed: { reviewer: Reviewer; failure: string }[] = [];
 
     const lines = new Map(
-      citations.map((file) => [file, lineCount(texts[file] ?? '')]),
+      citations.map((file) => [
+        file,
+        Object.hasOwn(texts, file) ? lineCount(texts[file]!) : 0,
+      ]),
     );
 
     for (const [index, result] of results.entries()) {
       const reviewer = reviewers[index]!;
 
-      const review = reviewerFindings(result, reviewer.route, cwd, citations, {
-        lines,
-        verificationBlockers,
-      });
+      const review = reviewerFindings(
+        result,
+        reviewer.route,
+        reviewerCwd,
+        citations,
+        {
+          lines,
+          verificationBlockers,
+        },
+      );
 
       if ('failure' in review)
         failed.push({ reviewer, failure: review.failure });
@@ -1213,6 +1259,8 @@ async function runReview(
     if (!sentBlockers.length) {
       const settled = `settled: round ${number} found no blockers in a ${scope} pass`;
       const final = await check(corrected, committed);
+      const before = known;
+      known = final;
 
       if (same(corrected.texts, texts))
         return outcome(settled, true, final.length);
@@ -1221,11 +1269,11 @@ async function runReview(
 
       if (!host.finalCorrection) return outcome(stop, true, final.length);
 
-      const before = countsFor(identities(known, texts));
+      const previous = countsFor(identities(before, texts));
 
       const introduced = [
         ...countsFor(identities(final, corrected.texts)),
-      ].some(([identity, count]) => count > (before.get(identity) ?? 0));
+      ].some(([identity, count]) => count > (previous.get(identity) ?? 0));
 
       if (introduced) return outcome(stop, !prepared, final.length);
 

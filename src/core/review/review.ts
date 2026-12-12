@@ -404,6 +404,9 @@ export interface Correction {
 export const describeFinding = (finding: Finding, marker = '-') =>
   `${marker} ${located(finding)}: ${finding.summary}\n  Correction: ${finding.correction}`;
 
+export const describeCheckFailure = (failure: CheckFailure) =>
+  `- ${located(failure)}: ${failure.message}`;
+
 /** the turn that applies a round's findings, or fixes the mechanical failures before any reviewer reads the text. */
 export function correctionPrompt(
   input: { targets: readonly string[]; allowExpansion?: boolean } & (
@@ -424,12 +427,9 @@ export function correctionPrompt(
         '',
         'Reply with one line per changed file.',
       ].join('\n'),
-      report: [
-        ...targets,
-        ...input.failures.map(
-          (failure) => `- ${located(failure)}: ${failure.message}`,
-        ),
-      ].join('\n'),
+      report: [...targets, ...input.failures.map(describeCheckFailure)].join(
+        '\n',
+      ),
     };
 
   const blockers = input.findings.filter(({ blocking }) => blocking);
@@ -556,6 +556,7 @@ export function brief({
     ...(expanded
       ? [
           '',
+          'The working directory contains only regular files from the prepared commit. Use only this directory for repository context. Symbolic links and submodules were not materialized.',
           'Review the full text of each newly included file:',
           ...expanded.added.map((file) => `- ${JSON.stringify(file)}`),
           'These paths are deleted by the outgoing commits. Cite them at line 0 for findings about the deletions:',
@@ -589,9 +590,7 @@ export function brief({
       ? [
           '',
           'These mechanical failures are already reported. Do not file them again:',
-          ...known.map(
-            (failure) => `- ${located(failure)}: ${failure.message}`,
-          ),
+          ...known.map(describeCheckFailure),
         ]
       : []),
     '',

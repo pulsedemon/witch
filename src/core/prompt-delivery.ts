@@ -1,5 +1,5 @@
 import { dirname } from 'node:path';
-import { NativeStop, stopDeadline } from '../agents/shutdown.js';
+import { joinStops, NativeStop, stopDeadline } from '../agents/shutdown.js';
 import type {
   AgentStopOptions,
   ReportDelivery,
@@ -8,10 +8,16 @@ import type {
 import { errorMessage } from '../errors.js';
 import { replyMargin } from '../persistence/control.js';
 import { controlWindow } from '../persistence/control-window.js';
-import { checkPublishedHead, reviewTip } from './review/expanded-review.js';
-import type { ReviewExpansion } from './review/expanded-review.js';
+import {
+  checkExpandedReviewBinding,
+  reviewTip,
+} from './review/expanded-review.js';
+import type {
+  ReviewExpansion,
+  ReviewVerification,
+} from './review/expanded-review.js';
 import type { ReviewBatch } from './review/feedback-receipts.js';
-import { interruptibleRead, snapshotTargets } from './review/review-files.js';
+import { interruptibleRead } from './review/review-files.js';
 import type { ConversationStore } from '../persistence/store.js';
 import type { Attachments } from './attachments.js';
 import type { Compaction } from './compaction.js';
@@ -89,7 +95,7 @@ interface Continuation {
   outcome: string[];
   correctionDigests?: ReviewCorrectionDigests;
   expansion?: ReviewExpansion;
-  verification?: { batch: ReviewBatch; tip: string; base?: string };
+  verification?: ReviewVerification;
 }
 
 interface PendingFeedbackReview {
@@ -129,7 +135,10 @@ export class PromptDelivery {
   /** the halt count of an idle submission waiting for an older drain to settle before it drains again. */
   private waiting?: number;
   private continuing?: Continuation;
-  private reviewPreflight?: AbortController;
+  private reviewPreflight?: {
+    stop: AbortController;
+    checked: Promise<string | undefined>;
+  };
   private pendingFeedbackReview?: PendingFeedbackReview;
   private expansionTurn?: { batch: ReviewBatch; expansion: ReviewExpansion };
   /** bumped by every drop, so a continuation that a stop or /clear overtook during its checks never dispatches. */
@@ -332,9 +341,10 @@ export class PromptDelivery {
 
   /** a pause stops work as Escape does, so the waiting /review it would restart goes too; its delivery hold stays the pause's. */
   pauseStop(stop: () => Promise<void>): Promise<void> {
+    const checked = this.reviewPreflight?.checked;
     this.dropReviewRequest('a peer paused the work');
 
-    return stop();
+    return joinStops([checked, stop()]);
   }
 
   /** a request that hasn't started, or a finished review's continuation, doesn't outlive the work that asked for it, so it can't run after an unrelated prompt. */
@@ -352,7 +362,7 @@ export class PromptDelivery {
       deadline: stopDeadline(options.deadline),
     });
 
-    this.reviewPreflight?.abort(stop);
+    this.reviewPreflight?.stop.abort(stop);
 
     if (continuing !== undefined)
       this.endReview(undefined).catch((error: unknown) =>
@@ -550,18 +560,17 @@ export class PromptDelivery {
   private async continueReview(continuation: Continuation): Promise<boolean> {
     if (!this.automaticReady()) return false;
 
-    const preflight = new AbortController();
-    this.reviewPreflight = preflight;
+    const stop = new AbortController();
 
-    const lost = await this.bindingLost(preflight.signal)
-      .then(
-        (lost) =>
-          lost ?? this.expandedReviewLost(continuation, preflight.signal),
-      )
-      .finally(() => {
-        if (this.reviewPreflight === preflight)
-          this.reviewPreflight = undefined;
-      });
+    const checked = this.bindingLost(stop.signal).then(
+      (lost) => lost ?? this.expandedReviewLost(continuation, stop.signal),
+    );
+
+    this.reviewPreflight = { stop, checked };
+
+    const lost = await checked.finally(() => {
+      if (this.reviewPreflight?.stop === stop) this.reviewPreflight = undefined;
+    });
 
     if (this.continuing !== continuation) return true;
 
@@ -594,7 +603,7 @@ export class PromptDelivery {
     } else if (verification) {
       instruction += verification.base
         ? `\n\nWitch settled expanded verification of commit ${verification.tip} against published head ${verification.batch.pullRequest.commit} and published base ${verification.base}. Recheck authorization, the published head and base, destination repository and the local tip immediately before pushing. Any permitted final non-blocking correction must pass the digest and coverage checks before using its exact commit ID. Use the verified commit ID and the literal ${JSON.stringify(`refs/heads/${verification.batch.pullRequest.branch}`)} as the push refspec. Prove the published head is an ancestor of the exact pushed commit with git --no-replace-objects merge-base --is-ancestor. Use --force-with-lease=<destination-ref>:<verified-published-head> only as the expected-old-value guard for that proven fast-forward. If any check or the lease fails, leave the push blocked and give the reason.`
-        : '\n\nWitch did not settle expanded verification. Do not push or post fix replies. Record the affected findings as blocked with the reason in the report.';
+        : `\n\n${verification.tip ? 'Witch did not settle expanded verification.' : 'Witch could not verify the prepared commit.'} Do not push or post fix replies. Record the affected findings as blocked with the reason in the report.`;
     }
 
     let result: TurnResult | undefined;
@@ -651,66 +660,22 @@ export class PromptDelivery {
     await this.feedback.reviewEnded(result, verificationWaiting);
   }
 
-  private async expandedReviewLost(
+  private expandedReviewLost(
     { expansion, verification }: Continuation,
     stop: AbortSignal,
-  ): Promise<string | undefined> {
+  ) {
     const record = this.host.record();
 
     if (!record || (!expansion && !verification?.base)) return;
 
-    const timeout = new AbortController();
+    const control =
+      this.coordination &&
+      dirname(this.coordination.familiarBinding().directory);
 
-    const timer = setTimeout(
-      () => timeout.abort(new NativeStop({ deadline: stopDeadline() })),
-      30_000,
+    return checkExpandedReviewBinding(
+      { cwd: record.cwd, expansion, verification, control },
+      stop,
     );
-
-    const signal = AbortSignal.any([stop, timeout.signal]);
-
-    try {
-      const tip = await reviewTip(record.cwd, signal);
-
-      if (tip !== (expansion?.tip ?? verification?.tip))
-        return 'the prepared review commit changed';
-
-      if (expansion) {
-        const { root, corrected } = expansion;
-
-        const current = await interruptibleRead(
-          () =>
-            snapshotTargets(
-              root,
-              Object.keys(corrected),
-              [root],
-              signal,
-              this.coordination &&
-                dirname(this.coordination.familiarBinding().directory),
-            ),
-          signal,
-        );
-
-        if (
-          Object.entries(corrected).some(
-            ([path, text]) => current.texts[path] !== text,
-          )
-        )
-          return 'the correction targets changed before expansion';
-      } else if (verification) {
-        const currentBase = await checkPublishedHead(
-          verification.batch.pullRequest,
-          record.cwd,
-          signal,
-        );
-
-        if (currentBase !== verification.base)
-          return 'the published base changed after verification';
-      }
-    } catch (error) {
-      return `the expanded review binding could not be checked: ${errorMessage(error)}`;
-    } finally {
-      clearTimeout(timer);
-    }
   }
 
   /** a request waits to run, or a finished review's continuation waits for delivery. */
@@ -750,10 +715,13 @@ export class PromptDelivery {
   }
 
   /** Escape drops a waiting request, holds automatic work until the next prompt and gives a queue a native run held back to the composer. */
-  interrupted(options: AgentStopOptions): void {
+  interrupted(options: AgentStopOptions): Promise<void> | undefined {
+    const checked = this.reviewPreflight?.checked;
     this.dropReviewRequest('the work was stopped', undefined, options);
     this.automaticHeld = true;
     this.relinquish();
+
+    return checked?.then(() => {});
   }
 
   /** an interrupt leaves a queue a native run held to the composer, including a prompt still being admitted into it. */

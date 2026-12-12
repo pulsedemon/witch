@@ -834,13 +834,13 @@ export class Coordinator {
 
   interrupt(options: AgentStopOptions = {}): Promise<void> {
     const stop = { ...options, deadline: stopDeadline(options.deadline) };
-    this.delivery.interrupted(stop);
+    const pending = [this.delivery.interrupted(stop)];
 
-    if (this.closed) return this.stopCurrent(stop);
+    if (this.closed) pending.push(this.stopCurrent(stop));
+    else if (!this.runtimes.reviewSwitchPending)
+      pending.push(this.stopCurrent(this.fileReviews.prepareStop(stop)));
 
-    if (this.runtimes.reviewSwitchPending) return Promise.resolve();
-
-    return this.stopCurrent(this.fileReviews.prepareStop(stop));
+    return joinStops(pending);
   }
 
   /** register the wait before stopping publishes state, so a new choice waits for the native reply too. */

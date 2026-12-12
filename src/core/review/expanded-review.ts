@@ -1,5 +1,10 @@
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { relative, resolve } from 'node:path';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { promisify } from 'node:util';
+import { NativeStop, stopDeadline } from '../../agents/shutdown.js';
+import { errorMessage } from '../../errors.js';
 import {
   commitAt,
   gitIn,
@@ -7,7 +12,9 @@ import {
   unlessExit1,
 } from '../repository/checkout-git.js';
 import type { PullRequest } from '../repository/pull-requests.js';
+import type { ReviewBatch } from './feedback-receipts.js';
 import { readGitHubReviews } from './github-reviews.js';
+import { interruptibleRead, snapshotTargets } from './review-files.js';
 import type { DiscoveryBlockers, Texts } from './review.js';
 
 export interface ReviewExpansion {
@@ -18,6 +25,8 @@ export interface ReviewExpansion {
 }
 
 export class ExpandedReviewRefusal extends Error {}
+
+const execute = promisify(execFile);
 
 const literalGit = (cwd: string, signal?: AbortSignal) => {
   const git = gitIn(cwd, signal, 'C');
@@ -46,6 +55,86 @@ export async function checkPublishedHead(
   return baseCommit;
 }
 
+export interface ReviewVerification {
+  batch: ReviewBatch;
+  tip: string;
+  base?: string;
+}
+
+export async function checkExpandedReviewBinding(
+  {
+    cwd,
+    expansion,
+    verification,
+    control,
+  }: {
+    cwd: string;
+    expansion?: ReviewExpansion;
+    verification?: ReviewVerification;
+    control?: string;
+  },
+  stop: AbortSignal,
+): Promise<string | undefined> {
+  const timeout = new AbortController();
+
+  const timer = setTimeout(
+    () => timeout.abort(new NativeStop({ deadline: stopDeadline() })),
+    30_000,
+  );
+
+  const signal = AbortSignal.any([stop, timeout.signal]);
+
+  try {
+    const tip = await reviewTip(cwd, signal);
+
+    if (tip !== (expansion?.tip ?? verification?.tip))
+      return 'the prepared review commit changed';
+
+    if (expansion) {
+      const { root, corrected } = expansion;
+
+      const current = await interruptibleRead(
+        () =>
+          snapshotTargets(
+            root,
+            Object.keys(corrected),
+            [root],
+            signal,
+            control,
+          ),
+        signal,
+      );
+
+      if (
+        Object.entries(corrected).some(
+          ([path, text]) => current.texts[path] !== text,
+        )
+      )
+        return 'the correction targets changed before expansion';
+    } else if (verification) {
+      const currentBase = await checkPublishedHead(
+        verification.batch.pullRequest,
+        cwd,
+        signal,
+      );
+
+      if (currentBase !== verification.base)
+        return 'the published base changed after verification';
+    }
+  } catch (error) {
+    if (
+      stop.aborted &&
+      error !== signal.reason &&
+      !(error instanceof Error && error.name === 'AbortError')
+    )
+      throw error;
+
+    return `the expanded review binding could not be checked: ${errorMessage(error)}`;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export const checkoutTexts = (root: string, cwd: string, texts: Texts): Texts =>
   Object.fromEntries(
     Object.entries(texts).map(([path, text]) => [
@@ -71,6 +160,97 @@ function treeEntries(tree: string): Map<string, Entry> {
         return [entry.slice(tab + 1), { oid, mode }];
       }),
   );
+}
+
+/** stage raw regular blobs without checkout filters, archive attributes or links outside the commit. */
+export async function committedReviewContext(
+  root: string,
+  tip: string,
+  directory: string,
+  signal: AbortSignal,
+) {
+  const git = literalGit(root, signal);
+
+  const entries = [...treeEntries(await git('ls-tree', '-rz', tip))].filter(
+    ([, { mode }]) => /^100(?:644|755)$/.test(mode),
+  );
+
+  await mkdir(directory, { mode: 0o700 });
+
+  if (!entries.length) return;
+
+  signal.throwIfAborted();
+
+  const reading = execute(
+    'git',
+    ['--no-replace-objects', 'cat-file', '--batch'],
+    {
+      cwd: root,
+      encoding: 'buffer',
+      env: { ...process.env, GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0' },
+      killSignal: 'SIGKILL',
+      maxBuffer: 256 * 1024 * 1024,
+      timeout: 60_000,
+      signal,
+    },
+  );
+
+  // the command's result reports a closed stdin, including failure to start
+  reading.child.stdin!.on('error', () => {});
+  reading.child.stdin!.end(entries.map(([, { oid }]) => `${oid}\n`).join(''));
+  const { stdout } = await reading;
+  let at = 0;
+
+  for (const [path, { oid }] of entries) {
+    signal.throwIfAborted();
+    const header = stdout.indexOf(10, at);
+
+    const [object, type, length] = stdout
+      .toString('ascii', at, header)
+      .split(' ');
+
+    const size = Number(length);
+    const end = header + 1 + size;
+
+    if (
+      header < at ||
+      object !== oid ||
+      type !== 'blob' ||
+      !Number.isSafeInteger(size) ||
+      size < 0 ||
+      stdout[end] !== 10
+    )
+      throw new ExpandedReviewRefusal(
+        `The committed review context could not read ${path}.`,
+      );
+
+    if (
+      isAbsolute(path) ||
+      path
+        .split('/')
+        .some(
+          (part) =>
+            !part ||
+            part === '.' ||
+            part === '..' ||
+            part.toLowerCase() === '.git',
+        )
+    )
+      throw new ExpandedReviewRefusal(
+        `Invalid path in the committed review context: ${path}`,
+      );
+
+    const file = resolve(directory, path);
+    await mkdir(dirname(file), { recursive: true });
+
+    await writeFile(file, stdout.subarray(header + 1, end), {
+      flag: 'wx',
+      mode: 0o400,
+      signal,
+    });
+
+    at = end + 1;
+  }
 }
 
 async function committedEntries(
@@ -172,17 +352,42 @@ export async function expandedTargets(
       'Expanded review cannot verify an outgoing merge with more than two parents.',
     );
 
-  const changes = await git(
-    'log',
-    '--diff-merges=remerge',
-    '--format=',
+  const names = [
     '--name-only',
     '--no-renames',
+    '--no-ext-diff',
+    '--no-textconv',
     '-z',
+  ];
+
+  const changes = await git(
+    'log',
+    '--diff-merges=combined',
+    '--format=',
+    ...names,
     ...outgoing,
   );
 
-  const paths = [...new Set(changes.split('\0').filter(Boolean))];
+  const mergeBases = await unlessExit1(
+    git('merge-base', '--all', base, tip),
+    '',
+  );
+
+  if (!mergeBases)
+    throw new ExpandedReviewRefusal(
+      'The prepared commit has no common ancestor with the published base.',
+    );
+
+  const touched = new Set(changes.split('\0').filter(Boolean));
+
+  // a merge can keep one parent's blob while restoring a path removed by the base
+  for (const ancestor of mergeBases.split('\n')) {
+    const final = await git('diff', ...names, ancestor, tip, '--');
+
+    for (const path of final.split('\0')) if (path) touched.add(path);
+  }
+
+  const paths = [...touched];
   const tree = await committedEntries(git, tip, paths);
   const live = paths.filter((path) => tree.has(path));
   const deleted = paths.filter((path) => !tree.has(path));
