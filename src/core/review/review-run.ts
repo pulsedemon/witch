@@ -14,6 +14,7 @@ import {
   checkCommittedTexts,
   checkoutTexts,
   expandedTargets,
+  ExpandedReviewRefusal,
   reviewTip,
 } from './expanded-review.js';
 import type { ReviewExpansion } from './expanded-review.js';
@@ -67,6 +68,8 @@ export interface ReviewRequest {
     tip: string;
     expansion?: ReviewExpansion;
     handOff(expansion: ReviewExpansion): void;
+
+    verifiedBase(base: string): void;
   };
 }
 
@@ -274,6 +277,7 @@ interface ReviewOutcome {
   directory: string;
   correctionDigests?: ReviewCorrectionDigests;
   expansion?: ReviewExpansion;
+  verifiedBase?: string;
 }
 
 function isReviewAbort(error: unknown, signal: AbortSignal): boolean {
@@ -298,7 +302,7 @@ async function runReviewCommand(
     outcome = await runReview(argument, host).catch((error: unknown) => {
       if (isReviewAbort(error, host.lifetime.signal)) return undefined;
 
-      if (!host.feedback) throw error;
+      if (!(error instanceof ExpandedReviewRefusal)) throw error;
 
       host.notice(`Review stopped: ${errorMessage(error)}`);
 
@@ -311,6 +315,8 @@ async function runReviewCommand(
   if (outcome?.expansion) host.feedback?.handOff(outcome.expansion);
 
   if (!outcome?.ok) return false;
+
+  if (outcome.verifiedBase) host.feedback?.verifiedBase(outcome.verifiedBase);
 
   const { stop, declined, nonBlocking, remaining, directory } = outcome;
 
@@ -717,7 +723,7 @@ async function runReview(
   }
 
   if (expansion && expansion.root !== root)
-    throw new ReviewInputError('The expanded review checkout changed.');
+    throw new ExpandedReviewRefusal('The expanded review checkout changed.');
 
   const prepared =
     expansion &&
@@ -735,7 +741,7 @@ async function runReview(
 
   const preparedHead = async (checkSignal: AbortSignal) => {
     if (feedback && (await reviewTip(root, checkSignal)) !== feedback.tip)
-      throw new ReviewInputError('The prepared review commit changed.');
+      throw new ExpandedReviewRefusal('The prepared review commit changed.');
   };
 
   if (!prepared && allowExpansion) await preparedHead(signal);
@@ -873,6 +879,7 @@ async function runReview(
       remaining,
       directory,
       ...(correctionDigests && { correctionDigests }),
+      ...(prepared && { verifiedBase: prepared.base }),
     };
   };
 

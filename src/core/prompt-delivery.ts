@@ -1,10 +1,17 @@
 import { dirname } from 'node:path';
-import type { ReportDelivery, TurnResult } from '../agents/types.js';
+import { NativeStop, stopDeadline } from '../agents/shutdown.js';
+import type {
+  AgentStopOptions,
+  ReportDelivery,
+  TurnResult,
+} from '../agents/types.js';
 import { errorMessage } from '../errors.js';
+import { replyMargin } from '../persistence/control.js';
+import { controlWindow } from '../persistence/control-window.js';
 import { checkPublishedHead, reviewTip } from './review/expanded-review.js';
 import type { ReviewExpansion } from './review/expanded-review.js';
 import type { ReviewBatch } from './review/feedback-receipts.js';
-import { snapshotTargets } from './review/review-files.js';
+import { interruptibleRead, snapshotTargets } from './review/review-files.js';
 import type { ConversationStore } from '../persistence/store.js';
 import type { Attachments } from './attachments.js';
 import type { Compaction } from './compaction.js';
@@ -82,13 +89,14 @@ interface Continuation {
   outcome: string[];
   correctionDigests?: ReviewCorrectionDigests;
   expansion?: ReviewExpansion;
-  verification?: { batch: ReviewBatch; tip: string; settled: boolean };
+  verification?: { batch: ReviewBatch; tip: string; base?: string };
 }
 
 interface PendingFeedbackReview {
   batch: ReviewBatch;
   tip: Promise<string | undefined>;
   expansion?: ReviewExpansion;
+  capture: AbortController;
 }
 
 const unbound =
@@ -121,6 +129,7 @@ export class PromptDelivery {
   /** the halt count of an idle submission waiting for an older drain to settle before it drains again. */
   private waiting?: number;
   private continuing?: Continuation;
+  private reviewPreflight?: AbortController;
   private pendingFeedbackReview?: PendingFeedbackReview;
   private expansionTurn?: { batch: ReviewBatch; expansion: ReviewExpansion };
   /** bumped by every drop, so a continuation that a stop or /clear overtook during its checks never dispatches. */
@@ -140,7 +149,8 @@ export class PromptDelivery {
     private readonly coordination?: SessionCoordination,
   ) {
     if (coordination)
-      coordination.requestReview = (files) => this.requestReview(files);
+      coordination.requestReview = (files, deadline) =>
+        this.requestReview(files, deadline);
   }
 
   get admitted(): Promise<unknown> {
@@ -226,7 +236,10 @@ export class PromptDelivery {
   }
 
   /** records the session agent's `--review` request, from a turn or a native run outside one, which runs after that work and the queued prompts. */
-  requestReview(argument: string): void | Promise<void> {
+  requestReview(
+    argument: string,
+    deadline = Date.now() + controlWindow,
+  ): void | Promise<void> {
     const { phase } = this.host.snapshot();
 
     if (this.host.opening() || (phase !== 'idle' && phase !== 'running'))
@@ -258,20 +271,63 @@ export class PromptDelivery {
         ? this.expansionTurn?.expansion
         : undefined;
 
+    if (batch && Date.now() + replyMargin >= deadline)
+      throw new Error(
+        'The control request ran out of time to capture the prepared commit.',
+      );
+
     this.host.reviews.request(argument, expansion !== undefined);
 
-    const tip = batch
-      ? reviewTip(this.host.current().cwd).catch(() => undefined)
+    const admission = batch
+      ? this.captureReview(batch, expansion, deadline)
       : undefined;
-
-    if (batch && tip) this.pendingFeedbackReview = { batch, tip, expansion };
 
     this.feedback.reviewRequested();
     this.repair.reviewRequested();
     this.host.notice(`Pending: /review ${argument}`);
     this.drainAfter();
 
-    return tip?.then(() => {});
+    return admission;
+  }
+
+  private captureReview(
+    batch: ReviewBatch,
+    expansion: ReviewExpansion | undefined,
+    deadline: number,
+  ) {
+    const capture = new AbortController();
+
+    const signal = AbortSignal.any([
+      capture.signal,
+      AbortSignal.timeout(Math.max(0, deadline - Date.now() - replyMargin)),
+    ]);
+
+    const cwd = this.host.current().cwd;
+
+    const admitted = interruptibleRead(async () => {
+      const tip = await reviewTip(cwd, signal).catch(() => undefined);
+      signal.throwIfAborted();
+
+      if (expansion) await this.feedback.prepareVerification(batch, signal);
+
+      return tip;
+    }, signal).catch((error: unknown) => {
+      if (this.pendingFeedbackReview?.capture === capture)
+        this.dropReviewRequest(
+          `its prepared commit could not be bound: ${errorMessage(error)}`,
+        );
+
+      throw error;
+    });
+
+    this.pendingFeedbackReview = {
+      batch,
+      expansion,
+      capture,
+      tip: admitted.catch(() => undefined),
+    };
+
+    return admitted.then(() => {});
   }
 
   /** a pause stops work as Escape does, so the waiting /review it would restart goes too; its delivery hold stays the pause's. */
@@ -285,10 +341,18 @@ export class PromptDelivery {
   dropReviewRequest(
     why: string,
     argument = this.host.reviews.takeRequest(),
+    options: AgentStopOptions = {},
   ): void {
     this.reviewEpoch++;
     const continuing = this.continuing;
     this.continuing = undefined;
+
+    const stop = new NativeStop({
+      ...options,
+      deadline: stopDeadline(options.deadline),
+    });
+
+    this.reviewPreflight?.abort(stop);
 
     if (continuing !== undefined)
       this.endReview(undefined).catch((error: unknown) =>
@@ -296,6 +360,7 @@ export class PromptDelivery {
       );
 
     if (argument !== undefined) {
+      this.pendingFeedbackReview?.capture.abort(stop);
       this.pendingFeedbackReview = undefined;
       this.repair.reviewDropped();
 
@@ -406,6 +471,7 @@ export class PromptDelivery {
     const outcome: string[] = [];
     let correctionDigests: ReviewCorrectionDigests | undefined;
     let expansion: ReviewExpansion | undefined;
+    let verifiedBase: string | undefined;
     let verification: Continuation['verification'];
     this.pendingFeedbackReview = undefined;
 
@@ -421,7 +487,7 @@ export class PromptDelivery {
           'Witch could not capture the prepared commit for the feedback review.',
         );
 
-        verification = { batch: pending.batch, tip: '', settled: false };
+        verification = { batch: pending.batch, tip: '' };
       } else {
         const settled = await this.host.review(argument, {
           retain: (text) => outcome.push(text),
@@ -433,12 +499,17 @@ export class PromptDelivery {
                 tip,
                 expansion: pending.expansion,
                 handOff: (value) => (expansion = value),
+                verifiedBase: (value) => (verifiedBase = value),
               },
             }),
         });
 
         if (pending?.expansion && tip)
-          verification = { batch: pending.batch, tip, settled };
+          verification = {
+            batch: pending.batch,
+            tip,
+            base: settled ? verifiedBase : undefined,
+          };
       }
     } catch (error) {
       keep();
@@ -479,9 +550,18 @@ export class PromptDelivery {
   private async continueReview(continuation: Continuation): Promise<boolean> {
     if (!this.automaticReady()) return false;
 
-    const lost =
-      (await this.bindingLost()) ??
-      (await this.expandedReviewLost(continuation));
+    const preflight = new AbortController();
+    this.reviewPreflight = preflight;
+
+    const lost = await this.bindingLost(preflight.signal)
+      .then(
+        (lost) =>
+          lost ?? this.expandedReviewLost(continuation, preflight.signal),
+      )
+      .finally(() => {
+        if (this.reviewPreflight === preflight)
+          this.reviewPreflight = undefined;
+      });
 
     if (this.continuing !== continuation) return true;
 
@@ -512,8 +592,8 @@ export class PromptDelivery {
       this.expansionTurn = { batch: review, expansion };
       instruction += `\n\nWitch requires expanded verification for this batch. This outcome does not authorize a push. Recheck the numbered blockers and the authority for each fix. Finish the authorized fixes, verify them, and commit only this batch's changes on ${expansion.tip}. Request /review from the checkout root, naming every nondeleted outgoing changed path. For a deletion-only change, use --review ''. End this turn after admission without pushing, posting fix replies, or writing the receipt. If you cannot make the required fix or the request is refused, record the affected findings as blocked and give the reason.`;
     } else if (verification) {
-      instruction += verification.settled
-        ? `\n\nWitch settled expanded verification of commit ${verification.tip} against published head ${verification.batch.pullRequest.commit}. Recheck authorization, the published head, destination repository and the local tip. Any permitted final non-blocking correction must pass the digest and coverage checks before using its exact commit ID. Use the verified commit ID and the literal ${JSON.stringify(`refs/heads/${verification.batch.pullRequest.branch}`)} as the push refspec. Prove the published head is an ancestor of the exact pushed commit with git merge-base --is-ancestor. Use --force-with-lease=<destination-ref>:<verified-published-head> only as the expected-old-value guard for that proven fast-forward. If any check or the lease fails, leave the push blocked and give the reason.`
+      instruction += verification.base
+        ? `\n\nWitch settled expanded verification of commit ${verification.tip} against published head ${verification.batch.pullRequest.commit} and published base ${verification.base}. Recheck authorization, the published head and base, destination repository and the local tip immediately before pushing. Any permitted final non-blocking correction must pass the digest and coverage checks before using its exact commit ID. Use the verified commit ID and the literal ${JSON.stringify(`refs/heads/${verification.batch.pullRequest.branch}`)} as the push refspec. Prove the published head is an ancestor of the exact pushed commit with git --no-replace-objects merge-base --is-ancestor. Use --force-with-lease=<destination-ref>:<verified-published-head> only as the expected-old-value guard for that proven fast-forward. If any check or the lease fails, leave the push blocked and give the reason.`
         : '\n\nWitch did not settle expanded verification. Do not push or post fix replies. Record the affected findings as blocked with the reason in the report.';
     }
 
@@ -571,16 +651,25 @@ export class PromptDelivery {
     await this.feedback.reviewEnded(result, verificationWaiting);
   }
 
-  private async expandedReviewLost({
-    expansion,
-    verification,
-  }: Continuation): Promise<string | undefined> {
+  private async expandedReviewLost(
+    { expansion, verification }: Continuation,
+    stop: AbortSignal,
+  ): Promise<string | undefined> {
     const record = this.host.record();
 
-    if (!record || (!expansion && !verification?.settled)) return;
+    if (!record || (!expansion && !verification?.base)) return;
+
+    const timeout = new AbortController();
+
+    const timer = setTimeout(
+      () => timeout.abort(new NativeStop({ deadline: stopDeadline() })),
+      30_000,
+    );
+
+    const signal = AbortSignal.any([stop, timeout.signal]);
 
     try {
-      const tip = await reviewTip(record.cwd);
+      const tip = await reviewTip(record.cwd, signal);
 
       if (tip !== (expansion?.tip ?? verification?.tip))
         return 'the prepared review commit changed';
@@ -588,13 +677,17 @@ export class PromptDelivery {
       if (expansion) {
         const { root, corrected } = expansion;
 
-        const current = await snapshotTargets(
-          root,
-          Object.keys(corrected),
-          [root],
-          undefined,
-          this.coordination &&
-            dirname(this.coordination.familiarBinding().directory),
+        const current = await interruptibleRead(
+          () =>
+            snapshotTargets(
+              root,
+              Object.keys(corrected),
+              [root],
+              signal,
+              this.coordination &&
+                dirname(this.coordination.familiarBinding().directory),
+            ),
+          signal,
         );
 
         if (
@@ -604,14 +697,19 @@ export class PromptDelivery {
         )
           return 'the correction targets changed before expansion';
       } else if (verification) {
-        await checkPublishedHead(
+        const currentBase = await checkPublishedHead(
           verification.batch.pullRequest,
           record.cwd,
-          AbortSignal.timeout(30_000),
+          signal,
         );
+
+        if (currentBase !== verification.base)
+          return 'the published base changed after verification';
       }
     } catch (error) {
       return `the expanded review binding could not be checked: ${errorMessage(error)}`;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -626,7 +724,7 @@ export class PromptDelivery {
    * why a review an automatic turn requested, or its continuation, can't go on: that turn's claim or checked-out
    * branch changed, which a queued prompt can do before a repository read catches up, or the check itself failed.
    */
-  private async bindingLost(): Promise<string | undefined> {
+  private async bindingLost(signal?: AbortSignal): Promise<string | undefined> {
     const bound = this.feedback.reviewBinding() ?? this.repair.reviewBinding();
     const record = this.host.record();
 
@@ -635,7 +733,11 @@ export class PromptDelivery {
     try {
       if (
         bound.owner !== record.id ||
-        !(await this.coordination?.reviews.owns(bound.claim, bound.pullRequest))
+        !(await interruptibleRead(
+          async () =>
+            this.coordination?.reviews.owns(bound.claim, bound.pullRequest),
+          signal,
+        ))
       )
         return unbound;
     } catch (error) {
@@ -648,8 +750,8 @@ export class PromptDelivery {
   }
 
   /** Escape drops a waiting request, holds automatic work until the next prompt and gives a queue a native run held back to the composer. */
-  interrupted(): void {
-    this.dropReviewRequest('the work was stopped');
+  interrupted(options: AgentStopOptions): void {
+    this.dropReviewRequest('the work was stopped', undefined, options);
     this.automaticHeld = true;
     this.relinquish();
   }

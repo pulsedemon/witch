@@ -452,7 +452,10 @@ function markdownLines(lines: readonly string[]): MarkdownLine[] {
   }));
 
   for (const block of blocks) {
-    const joined = segments(block.map((index) => prose[index]!).join('\n'));
+    const source = block.map((index) => unquoted(prose[index]!));
+    const joined = segments(source.join('\n'));
+    const blockLinks = links(joined, definitions);
+    const visible = writable(joined, blockLinks).split('\n');
     const split: Segment[][] = [[]];
 
     for (const part of joined) {
@@ -471,12 +474,24 @@ function markdownLines(lines: readonly string[]): MarkdownLine[] {
       }
     }
 
-    for (const [position, index] of block.entries())
+    const offsets: number[] = [];
+    let offset = 0;
+
+    for (const [position, index] of block.entries()) {
+      offsets.push(offset);
+      offset += source[position]!.length + 1;
+
       parsed[index] = {
         parts: split[position]!,
-        links: links(split[position]!, definitions),
-        prose: writable(split[position]!, definitions),
+        links: [],
+        prose: visible[position]!,
       };
+    }
+
+    for (const link of blockLinks) {
+      const position = offsets.findLastIndex((start) => start <= link.offset);
+      parsed[block[position]!]!.links.push(link);
+    }
   }
 
   return parsed;
@@ -598,6 +613,8 @@ function escaped(line: string, index: number): boolean {
 }
 
 interface Link {
+  offset: number;
+  end: number;
   /** the link text as written, code ticks included. */
   text: string;
   target: string;
@@ -631,14 +648,12 @@ const referenceLink = new RegExp(
 
 // matchAll starts a copy at its regex's lastIndex, so a label scanned inside the reference loop needs its own
 const labelReference = new RegExp(referenceLink);
-const referenceLabel = new RegExp(String.raw`\]\[(${labelText})\]`, 'g');
 
 const linkDefinition = new RegExp(
   String.raw`^ {0,3}\[(${labelText})\]:\s*(?=\S)${destination}${linkTitle}\s*$`,
 );
 
 const linkMarkup = new RegExp(`!?${inlineLink}`, 'g');
-const linkMetadata = new RegExp(linkSuffix, 'g');
 const linkEscape = new RegExp(String.raw`\\(${punctuation})`, 'g');
 
 /** CommonMark matches reference labels case-insensitively with whitespace collapsed. */
@@ -651,25 +666,28 @@ function links(
   parts: readonly Segment[],
   definitions: ReadonlyMap<string, string>,
 ): Link[] {
-  // code spans and HTML tags are masked so brackets in them start no link, and offsets still map onto the line
+  // preserve line breaks and offsets while hiding brackets in code and HTML
   let masked = parts
     .map((part) =>
-      part.code || part.html ? part.raw.replace(/[^`]/g, 'x') : part.raw,
+      part.code || part.html ? part.raw.replace(/[^`\n]/g, 'x') : part.raw,
     )
     .join('');
 
   const raw = parts.map((part) => part.raw).join('');
   const found: Link[] = [];
 
-  const add = (start: number, label: string, written: string) => {
+  const add = (match: RegExpExecArray, written: string) => {
     const whole = decodeHTMLStrict(
       written.replace(/^<(.*)>$/, '$1').replace(linkEscape, '$1'),
     );
 
     const hash = whole.indexOf('#');
+    const { index } = match;
 
     found.push({
-      text: raw.slice(start, start + label.length),
+      offset: index,
+      end: index + match[0].length,
+      text: raw.slice(index + 1, index + 1 + match[1]!.length),
       target: hash === -1 ? whole : whole.slice(0, hash),
       ...(hash === -1 ? {} : { anchor: decode(whole.slice(hash + 1)) }),
     });
@@ -696,7 +714,7 @@ function links(
 
     // masking hides an angle-bracketed destination that reads as a tag, so it comes from the line
     const [from, to] = match.indices![2]!;
-    add(match.index + 1, match[1]!, raw.slice(from, to));
+    add(match, raw.slice(from, to));
 
     // so its brackets aren't read again as a reference
     masked =
@@ -721,7 +739,7 @@ function links(
       continue;
     }
 
-    add(match.index + 1, match[1]!, written);
+    add(match, written);
   }
 
   return found;
@@ -1242,18 +1260,37 @@ function slug(heading: string): string {
 }
 
 /** the prose a writing rule reads: no code spans, HTML tags, link targets, reference labels, bare URLs or autolinks. */
-function writable(
-  parts: readonly Segment[],
-  definitions: ReadonlyMap<string, string>,
-): string {
-  return parts
-    .map((part) => (part.code || part.html ? ' ' : part.text))
-    .join('')
+function writable(parts: readonly Segment[], links: readonly Link[]): string {
+  const hidden = links.map(({ offset, end, text }): [number, number] => [
+    offset + text.length + 2,
+    end,
+  ]);
+
+  let offset = 0;
+
+  for (const part of parts) {
+    const end = offset + part.raw.length;
+
+    if (part.code || part.html) hidden.push([offset, end]);
+
+    offset = end;
+  }
+
+  const raw = parts.map((part) => part.raw).join('');
+  let visible = '';
+  let cursor = 0;
+
+  for (const [start, end] of hidden.sort(([left], [right]) => left - right)) {
+    if (end <= cursor || end <= start) continue;
+
+    if (start > cursor) visible += raw.slice(cursor, start);
+
+    visible += raw.slice(Math.max(cursor, start), end).replace(/[^\n]+/g, ' ');
+    cursor = end;
+  }
+
+  return (visible + raw.slice(cursor))
     .replace(/<[a-z][\w+.-]*:[^>\s]*>/gi, ' ')
-    .replace(linkMetadata, ']')
-    .replace(referenceLabel, (whole, label: string) =>
-      definitions.has(normalizeLabel(label)) ? ']' : whole,
-    )
     .replace(/\b[a-z][\w+.-]*:\/\/\S+/gi, ' ');
 }
 
@@ -1340,7 +1377,12 @@ async function blob(
         signal,
         timeout: 60_000,
         maxBuffer: 64 * 1024 * 1024,
-        env: { ...process.env, LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0' },
+        env: {
+          ...process.env,
+          LC_ALL: 'C',
+          GIT_TERMINAL_PROMPT: '0',
+          GIT_NO_REPLACE_OBJECTS: '1',
+        },
       },
     );
 

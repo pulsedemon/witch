@@ -17,8 +17,16 @@ export interface ReviewExpansion {
   discovery: DiscoveryBlockers & { texts: Texts };
 }
 
+export class ExpandedReviewRefusal extends Error {}
+
+const literalGit = (cwd: string, signal?: AbortSignal) => {
+  const git = gitIn(cwd, signal, 'C');
+
+  return (...args: string[]) => git('--no-replace-objects', ...args);
+};
+
 export const reviewTip = (cwd: string, signal?: AbortSignal) =>
-  commitAt(gitIn(cwd, signal), 'HEAD');
+  commitAt(literalGit(cwd, signal), 'HEAD');
 
 export async function checkPublishedHead(
   pr: PullRequest,
@@ -33,7 +41,7 @@ export async function checkPublishedHead(
     pullRequest.base !== pr.base ||
     pullRequest.commit !== pr.commit
   )
-    throw new Error('The published pull request head changed.');
+    throw new ExpandedReviewRefusal('The published pull request head changed.');
 
   return baseCommit;
 }
@@ -83,7 +91,7 @@ export async function checkCommittedTexts(
   texts: Texts,
   signal: AbortSignal,
 ) {
-  const git = gitIn(root, signal, 'C');
+  const git = literalGit(root, signal);
   const entries = await committedEntries(git, tip, Object.keys(texts));
   checkTexts(entries, texts);
 }
@@ -103,7 +111,7 @@ function checkTexts(entries: Map<string, Entry>, texts: Texts) {
       !/^100(?:644|755)$/.test(entry.mode) ||
       (!matches(text) && !matches(text.replaceAll('\r\n', '\n')))
     )
-      throw new Error(
+      throw new ExpandedReviewRefusal(
         `The reviewed bytes do not match the prepared commit: ${path}`,
       );
   }
@@ -118,7 +126,7 @@ export async function expandedTargets(
   files: readonly string[],
   signal: AbortSignal,
 ) {
-  const git = gitIn(root, signal, 'C');
+  const git = literalGit(root, signal);
 
   const [current, extendsOriginal, extendsPublished, publishedBase] =
     await Promise.all([
@@ -128,17 +136,41 @@ export async function expandedTargets(
       checkPublishedHead(pr, root, signal),
     ]);
 
-  if (current !== tip) throw new Error('The prepared review commit changed.');
+  if (current !== tip)
+    throw new ExpandedReviewRefusal('The prepared review commit changed.');
 
   if (!extendsOriginal || !extendsPublished || tip === originalTip)
-    throw new Error('The expanded fix must extend the original review commit.');
+    throw new ExpandedReviewRefusal(
+      'The expanded fix must extend the original review commit.',
+    );
 
-  const base = publishedBase
-    ? await unlessExit1(
-        git('rev-parse', '--verify', '--quiet', `${publishedBase}^{commit}`),
-        '',
-      )
-    : '';
+  if (!publishedBase)
+    throw new ExpandedReviewRefusal(
+      'GitHub did not report the published base commit.',
+    );
+
+  const base = await unlessExit1(
+    git(
+      'rev-parse',
+      '--verify',
+      '--quiet',
+      '--end-of-options',
+      `${publishedBase}^{commit}`,
+    ),
+    '',
+  );
+
+  if (base !== publishedBase)
+    throw new ExpandedReviewRefusal(
+      `The published base commit ${publishedBase} is unavailable locally.`,
+    );
+
+  const outgoing = [`${pr.commit}..${tip}`, '--not', base];
+
+  if (await git('rev-list', '--min-parents=3', '--max-count=1', ...outgoing))
+    throw new ExpandedReviewRefusal(
+      'Expanded review cannot verify an outgoing merge with more than two parents.',
+    );
 
   const changes = await git(
     'log',
@@ -147,8 +179,7 @@ export async function expandedTargets(
     '--name-only',
     '--no-renames',
     '-z',
-    `${pr.commit}..${tip}`,
-    ...(base ? ['--not', base] : []),
+    ...outgoing,
   );
 
   const paths = [...new Set(changes.split('\0').filter(Boolean))];
@@ -162,7 +193,9 @@ export async function expandedTargets(
     live.length !== files.length ||
     live.some((path) => !files.includes(path))
   )
-    throw new Error('The successor review must cover every outgoing file.');
+    throw new ExpandedReviewRefusal(
+      'The successor review must cover every outgoing file.',
+    );
 
   const removals = deleted.length
     ? await git(
@@ -177,14 +210,14 @@ export async function expandedTargets(
         '--no-textconv',
         '--no-color',
         '--no-renames',
-        `${pr.commit}..${tip}`,
-        ...(base ? ['--not', base] : []),
+        ...outgoing,
         '--',
         ...deleted,
       )
     : '';
 
   return {
+    base,
     deleted,
     removals,
     checkTexts: (texts: Texts) => checkTexts(tree, texts),

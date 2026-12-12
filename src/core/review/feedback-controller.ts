@@ -149,6 +149,39 @@ export class FeedbackController {
     return this.executing ?? this.review.active;
   }
 
+  prepareVerification(batch: ReviewBatch, signal: AbortSignal): Promise<void> {
+    return this.serial(async () => {
+      signal.throwIfAborted();
+      const record = this.host.record();
+      const active = record && this.state(record, batch.pullRequest.url)?.batch;
+
+      if (!active || active.id !== batch.id || this.awaiting !== batch)
+        throw new Error('The expanded review lost its feedback batch.');
+
+      const previous = active.result;
+
+      const result = join(
+        tmpdir(),
+        `review-feedback-${randomUUID()}-result.json`,
+      );
+
+      // a receipt from the expansion turn cannot settle the review it requested
+      active.result = result;
+
+      try {
+        await this.host.save();
+        signal.throwIfAborted();
+      } catch (error) {
+        active.result = previous;
+        await this.host.save();
+
+        throw error;
+      }
+
+      batch.result = result;
+    });
+  }
+
   reviewTaken(): void {
     this.review.take();
   }
