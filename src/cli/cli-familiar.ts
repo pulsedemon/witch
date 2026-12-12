@@ -308,6 +308,8 @@ export async function runClaudeFamiliar(
 
       // a stop or a stream failure already terminates the child; a denied tool fails the review whatever the reply says
       const resend =
+        !stopped &&
+        !task.hasFailure &&
         !task.permissionDenials.length &&
         latest &&
         (review
