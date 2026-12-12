@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import processes, { execFileSync } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import {
   closeSync,
   constants,
   openSync,
   promises as files,
   readFileSync,
+  watch,
   writeSync,
 } from 'node:fs';
 import {
@@ -711,15 +714,14 @@ test('a reviewer that outlives the stop deadline ends the run at the deadline', 
       origin,
     );
 
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const missed = assert.rejects(running, NativeStopTimeout);
     controller.abort(new NativeStop({ deadline: performance.now() + 1500 }));
-
-    await assert.rejects(
-      within(running, 3000, 'the missed stop'),
-      NativeStopTimeout,
-    );
-
+    await vi.advanceTimersByTimeAsync(1500);
+    await missed;
     assert.deepEqual(events, ['running', 'stopped']);
   } finally {
+    vi.useRealTimers();
     spy.mockRestore();
 
     for (const group of groups) kill(-group, 'SIGKILL');
@@ -732,17 +734,30 @@ test('an aborted reviewer behind a shell redirect gets its SIGTERM grace', async
 
   await writeFile(
     join(root, 'handler.mjs'),
-    `import { writeFileSync } from 'node:fs';
-process.on('SIGTERM', () => setTimeout(() => {
+    `import { renameSync, writeFileSync } from 'node:fs';
+process.on('SIGTERM', () => writeFileSync('signalled', 'yes'));
+process.on('SIGUSR1', () => {
   writeFileSync('stopped', 'yes');
   process.exit(0);
-}, 200));
-writeFileSync('ready', 'yes');
+});
+writeFileSync('ready.tmp', String(process.pid));
+renameSync('ready.tmp', 'ready');
 setInterval(() => {}, 1000);
 `,
   );
 
   const controller = new AbortController();
+  const ready = Promise.withResolvers<void>();
+  const signalled = Promise.withResolvers<void>();
+
+  const watcher = watch(root, (_event, name) => {
+    if (name === 'ready') ready.resolve();
+
+    if (name === 'signalled') signalled.resolve();
+  });
+
+  const spawned = vi.spyOn(processes, 'spawn');
+  syncBuiltinESMExports();
 
   const running = new Reviewers(() => {}).run({
     cwd: root,
@@ -757,16 +772,29 @@ setInterval(() => {}, 1000);
     signal: controller.signal,
   });
 
-  await until('the handler', async () =>
-    readFile(join(root, 'ready'), 'utf8').then(
-      () => true,
-      () => false,
-    ),
-  );
+  const shell = spawned.mock.results[0]!.value as ChildProcess;
+  const exited = once(shell, 'exit');
+  spawned.mockRestore();
+  syncBuiltinESMExports();
+  let pid: number | undefined;
 
-  controller.abort();
-  await within(running, 5000, 'the stop');
-  assert.equal(await readFile(join(root, 'stopped'), 'utf8'), 'yes');
+  try {
+    await ready.promise;
+    pid = Number(await readFile(join(root, 'ready'), 'utf8'));
+    assert.ok(pid > 0);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    controller.abort();
+    await Promise.all([exited, signalled.promise]);
+    process.kill(pid, 'SIGUSR1');
+    await running;
+    assert.equal(await readFile(join(root, 'stopped'), 'utf8'), 'yes');
+  } finally {
+    vi.useRealTimers();
+    watcher.close();
+
+    if (shell.pid && alive(shell.pid)) process.kill(-shell.pid, 'SIGKILL');
+    else if (pid && alive(pid)) process.kill(pid, 'SIGKILL');
+  }
 });
 
 test('an abort after the commands exit ends cleanup at its own deadline and stops probing', async () => {
@@ -981,10 +1009,16 @@ test('abort stops a native reviewer that ignores SIGTERM', async (t) => {
   });
 
   const pid = await nativePid(stubborn.directory);
-  const deadline = performance.now() + 1500;
-  controller.abort(new NativeStop({ deadline }));
-  await within(running, 3000, 'the deadline stop');
-  assert.equal(alive(pid), false);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+
+  try {
+    controller.abort(new NativeStop({ deadline: performance.now() + 1500 }));
+    await vi.advanceTimersByTimeAsync(500);
+    await running;
+    assert.equal(alive(pid), false);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test('a killed reviewer gets a terminal event and no survivor', async (t) => {
