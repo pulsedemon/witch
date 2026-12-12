@@ -65,13 +65,15 @@ export function watchMerges(
 
   /** what keeps a merged pull request's cleanup from starting now, or nothing. */
   const gate = (status: Repository | undefined) => {
-    const { phase, error, queue } = coordinator.snapshot;
+    const { phase, error, nativeRunning, queue } = coordinator.snapshot;
 
     // the notice ends every reason with its own period
     if (error)
       return `an error is showing: ${error.trim().replace(/\s+/g, ' ').replace(/\.$/, '')}`;
 
     if (phase !== 'idle') return `the conversation's phase is ${phase}`;
+
+    if (nativeRunning) return 'the native agent is still running';
 
     if (coordinator.snapshot.sourceReserved)
       return 'the source still owns a steered prompt';
@@ -244,6 +246,8 @@ export function watchMerges(
           deferred(work.progress.deferred);
         } else if (acted === true) settle();
         else if (acted === 'changed') {
+          if (work.progress.baseTracking) merge.continuation = work;
+
           deferred(changedState);
           hold(merge, changedState);
         } else deferred(work.progress.deferred);

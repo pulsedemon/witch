@@ -1,5 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import type { ExecFileException } from 'node:child_process';
+import type { Readable, Writable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
@@ -14,16 +15,28 @@ import type { Run } from './repository.js';
 
 const execute = promisify(execFile);
 
+type CommandInput = (stdin: Writable, stdout: Readable) => Promise<void>;
+
 export async function runCommand(
   command: string,
   args: string[],
   options: Parameters<Run>[2],
+  input?: CommandInput,
 ): ReturnType<Run> {
-  if (options.signal)
-    return cancellable(command, args, options.signal, options);
+  if (options.signal || input)
+    return cancellable(
+      command,
+      args,
+      options.signal ?? new AbortController().signal,
+      options,
+      input,
+    );
 
   try {
-    return await execute(command, args, options);
+    return await execute(command, args, {
+      ...options,
+      killSignal: options.killSignal ?? 'SIGKILL',
+    });
   } catch (error) {
     const failure = error as ExecFileException;
 
@@ -40,17 +53,25 @@ async function cancellable(
   args: string[],
   signal: AbortSignal,
   options: Parameters<Run>[2],
+  input?: CommandInput,
 ): ReturnType<Run> {
   signal.throwIfAborted();
 
-  const child = spawn(command, args, {
+  const processOptions = {
     cwd: options.cwd,
     env: options.env,
     detached: true,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  };
+
+  const child = input
+    ? spawn(command, args, { ...processOptions, stdio: 'pipe' })
+    : spawn(command, args, {
+        ...processOptions,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
 
   const output = { stdout: '', stderr: '' };
+  let inputFailure: unknown;
   const limit = options.maxBuffer ?? 1 << 20;
   let failure: Error | undefined;
   let stopped = false;
@@ -58,6 +79,7 @@ async function cancellable(
   /** the command's group, until a signal finds it without a member, since an empty group's id can be reused. */
   let group = child.pid;
   let watch: ReturnType<typeof setInterval> | undefined;
+  let escalate: ReturnType<typeof setTimeout> | undefined;
 
   const signalOwned = (sent: NodeJS.Signals | 0) => {
     if (group === undefined || signalGroup(group, sent)) return;
@@ -79,6 +101,10 @@ async function cancellable(
   const interrupt = () => {
     stopped = true;
     signalOwned(stopSignal);
+
+    if (input && group !== undefined)
+      escalate ??= setTimeout(() => signalOwned('SIGKILL'), 250);
+
     release();
   };
 
@@ -108,6 +134,12 @@ async function cancellable(
 
     child[name].once('end', () => (output[name] += decoder.end()));
   }
+
+  if (input) child.stdin!.on('error', () => {});
+
+  const sent = input?.(child.stdin!, child.stdout)
+    .catch((error: unknown) => (inputFailure = error))
+    .finally(() => child.stdin!.end());
 
   signal.addEventListener('abort', interrupt, { once: true });
 
@@ -198,6 +230,7 @@ async function cancellable(
       .catch(() => {})
       .finally(() => {
         clearTimeout(timer);
+        clearTimeout(escalate);
         clearInterval(watch);
         signal.removeEventListener('abort', interrupt);
         child.off('exit', exited);
@@ -219,6 +252,10 @@ async function cancellable(
           killed: stopped,
         },
       );
+
+    await sent;
+
+    if (inputFailure) throw inputFailure;
 
     return output;
   } finally {
