@@ -129,6 +129,8 @@ export class SessionCoordination {
   readonly reviews = new ReviewOwnership({
     observed: () => !!this.active?.accepting && !!this.ledger,
     context: (project) => this.context(project),
+    claims: () => this.registry.claims(),
+    scope: (cwd, signal) => this.memory.scopePaths(cwd, signal),
     released: (reference) => this.work.blocked(reference),
     current: () => {
       const active = this.admit();

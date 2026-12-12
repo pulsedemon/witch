@@ -1,5 +1,4 @@
 import { isUtf8 } from 'node:buffer';
-import { createHash } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { NativeStop, stopDeadline } from '../../agents/shutdown.js';
@@ -299,13 +298,7 @@ export async function committedReviewContext(
   signal.throwIfAborted();
   await mkdir(directory, { mode: 0o700 });
 
-  const { input, stdout, finished, close } = rawGit(
-    root,
-    ['cat-file', '--batch'],
-    signal,
-  );
-
-  try {
+  await withGitBlobs(root, signal, async (read) => {
     for await (const [path, { oid, mode }] of treeEntries(root, tip, signal)) {
       if (!/^100(?:644|755)$/.test(mode)) continue;
 
@@ -325,6 +318,29 @@ export async function committedReviewContext(
           `Invalid path in the committed review context: ${path}`,
         );
 
+      const blob = await read(oid, path);
+      const file = resolve(directory, path);
+      await mkdir(dirname(file), { recursive: true });
+      await writeFile(file, blob, { flag: 'wx', mode: 0o400, signal });
+    }
+  });
+}
+
+async function withGitBlobs<T>(
+  root: string,
+  signal: AbortSignal,
+  consume: (
+    read: (oid: string, path: string) => Promise<AsyncIterable<Buffer>>,
+  ) => Promise<T>,
+): Promise<T> {
+  const { input, stdout, finished, close } = rawGit(
+    root,
+    ['cat-file', '--batch'],
+    signal,
+  );
+
+  try {
+    const result = await consume(async (oid, path) => {
       await new Promise<void>((resolve, reject) =>
         input.write(`${oid}\n`, (error) => (error ? reject(error) : resolve())),
       );
@@ -343,18 +359,13 @@ export async function committedReviewContext(
           `The committed review context could not read ${path}.`,
         );
 
-      const file = resolve(directory, path);
-      await mkdir(dirname(file), { recursive: true });
-
-      await writeFile(file, stdout.blob(size), {
-        flag: 'wx',
-        mode: 0o400,
-        signal,
-      });
-    }
+      return stdout.blob(size);
+    });
 
     input.end();
     await finished;
+
+    return result;
   } catch (error) {
     if (pipeInterrupted(error, signal)) await finished;
 
@@ -423,28 +434,123 @@ export async function checkCommittedTexts(
     signal,
   );
 
-  checkTexts(entries, texts);
+  return checkTexts(root, entries, texts, signal);
 }
 
-function checkTexts(entries: Map<string, Entry>, texts: Texts) {
-  for (const [path, text] of Object.entries(texts)) {
-    const entry = entries.get(path);
+/** checks Git's effective text attributes and index before accepting the CRLF checkout form. */
+async function normalizesCrlf(
+  root: string,
+  path: string,
+  oid: string,
+  signal: AbortSignal,
+) {
+  const git = literalGit(root, signal);
 
-    const matches = (value: string) =>
-      createHash(entry?.oid.length === 64 ? 'sha256' : 'sha1')
-        .update(`blob ${Buffer.byteLength(value)}\0`)
-        .update(value)
-        .digest('hex') === entry?.oid;
+  const row = await git(
+    '--literal-pathspecs',
+    'ls-files',
+    '--stage',
+    '--eol',
+    '-z',
+    '--',
+    path,
+  );
 
-    if (
-      !entry ||
-      !/^100(?:644|755)$/.test(entry.mode) ||
-      (!matches(text) && !matches(text.replaceAll('\r\n', '\n')))
+  const indexEnd = row.indexOf('\t');
+  const stateEnd = row.indexOf('\t', indexEnd + 1);
+
+  const state = /^i\/lf +w\/(?:crlf|mixed) +attr\/(.*)$/.exec(
+    row.slice(indexEnd + 1, stateEnd),
+  );
+
+  if (
+    row.slice(stateEnd + 1) !== `${path}\0` ||
+    !row.slice(0, indexEnd).endsWith(` ${oid} 0`) ||
+    !state
+  )
+    return false;
+
+  const attributes = await git(
+    'check-attr',
+    '-z',
+    'filter',
+    'working-tree-encoding',
+    'ident',
+    '--',
+    path,
+  );
+
+  const values = attributes.split('\0');
+
+  if (
+    values.length !== 10 ||
+    [2, 5, 8].some(
+      (index) => !['unspecified', 'unset'].includes(values[index]!),
     )
-      throw new ExpandedReviewRefusal(
-        `The reviewed bytes do not match the prepared commit: ${path}`,
-      );
-  }
+  )
+    return false;
+
+  const text = state[1]!.trim();
+
+  if (/^text(?:=auto)?(?: eol=(?:lf|crlf))?$/.test(text)) return true;
+
+  if (text) return false;
+
+  const autocrlf = await unlessExit1(
+    git('config', '--get', 'core.autocrlf'),
+    '',
+  );
+
+  return /^(?:true|yes|on|1|input)$/i.test(autocrlf);
+}
+
+async function checkTexts(
+  root: string,
+  entries: Map<string, Entry>,
+  texts: Texts,
+  signal: AbortSignal,
+): Promise<Texts> {
+  if (!Object.keys(texts).length) return {};
+
+  return withGitBlobs(root, signal, async (read) => {
+    const exact: [string, string][] = [];
+
+    for (const [path, text] of Object.entries(texts)) {
+      const entry = entries.get(path);
+
+      const mismatch = () =>
+        new ExpandedReviewRefusal(
+          `The reviewed bytes do not match the prepared commit: ${path}`,
+        );
+
+      if (!entry || !/^100(?:644|755)$/.test(entry.mode)) throw mismatch();
+
+      const raw = Buffer.from(text);
+      const chunks: Buffer[] = [];
+      let bytes = 0;
+
+      for await (const part of await read(entry.oid, path)) {
+        bytes += part.length;
+
+        if (bytes > raw.length) throw mismatch();
+
+        chunks.push(part);
+      }
+
+      const blob = Buffer.concat(chunks);
+
+      if (
+        !blob.equals(raw) &&
+        (!blob.equals(Buffer.from(text.replaceAll('\r\n', '\n'))) ||
+          !(await normalizesCrlf(root, path, entry.oid, signal)))
+      )
+        throw mismatch();
+
+      exact.push([path, blob.toString('utf8')]);
+    }
+
+    return Object.fromEntries(exact);
+  });
 }
 
 /** include a changed path even when a later outgoing commit restores its original blob. */
@@ -538,7 +644,9 @@ export async function expandedTargets(
     );
 
   // a merge can keep one parent's blob while restoring a path removed by the base
-  for (const ancestor of mergeBases.split('\n'))
+  const ancestors = mergeBases.split('\n');
+
+  for (const ancestor of ancestors)
     await addChangedPaths(
       root,
       ['diff', ...names, ancestor, tip, '--'],
@@ -558,34 +666,45 @@ export async function expandedTargets(
     live.some((path) => !files.includes(path))
   )
     throw new ExpandedReviewRefusal(
-      'The successor review must cover every outgoing file.',
+      'The successor review must cover exactly the changed paths still present at the prepared tip, or cover a deletion-only change.',
     );
 
-  const removals = deleted.length
-    ? await git(
-        '--literal-pathspecs',
+  const removals = new Set<string>();
+
+  if (deleted.length) {
+    const patch = [
+      '--diff-filter=D',
+      '--ignore-submodules=none',
+      '--patch',
+      '--no-ext-diff',
+      '--no-textconv',
+      '--no-color',
+      '--no-renames',
+    ];
+
+    const forDeleted = (args: string[]) =>
+      git('--literal-pathspecs', ...args, '--', ...deleted);
+
+    removals.add(
+      await forDeleted([
         'log',
         '--format=',
         '--full-history',
         '--diff-merges=separate',
         '--no-show-signature',
-        '--diff-filter=D',
-        '--ignore-submodules=none',
-        '--patch',
-        '--no-ext-diff',
-        '--no-textconv',
-        '--no-color',
-        '--no-renames',
+        ...patch,
         ...outgoing,
-        '--',
-        ...deleted,
-      )
-    : '';
+      ]),
+    );
+
+    for (const ancestor of ancestors)
+      removals.add(await forDeleted(['diff', ...patch, ancestor, tip]));
+  }
 
   return {
     base,
     deleted,
-    removals,
-    checkTexts: (texts: Texts) => checkTexts(tree, texts),
+    removals: [...removals].filter(Boolean).join('\n\n'),
+    checkTexts: (texts: Texts) => checkTexts(root, tree, texts, signal),
   };
 }

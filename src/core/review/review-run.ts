@@ -766,11 +766,12 @@ async function runReview(
     ...(model ? { of: { runtime: conversation.agent, model } } : {}),
   };
 
-  const directory = await interruptibleDirectory(
+  const staged = await interruptibleDirectory(
     join(host.staging, 'review-'),
     signal,
   );
 
+  const directory = await bounded(() => realpath(staged));
   const run = randomBytes(4).toString('hex');
 
   const verifyDirectories = async () => {
@@ -918,18 +919,25 @@ async function runReview(
       : cwd;
 
     let snapshot = await read();
+    const committedCheckout = committed ? snapshot.texts : undefined;
 
     if (committed) {
       await preparedHead(signal);
+      const rooted = checkoutTexts(root, cwd, snapshot.texts);
 
-      if (prepared) prepared.checkTexts(snapshot.texts);
-      else
-        await checkCommittedTexts(
-          root,
-          committed,
-          checkoutTexts(root, cwd, snapshot.texts),
-          signal,
-        );
+      const exact = prepared
+        ? await prepared.checkTexts(rooted)
+        : await checkCommittedTexts(root, committed, rooted, signal);
+
+      snapshot = {
+        ...snapshot,
+        texts: Object.fromEntries(
+          files.map((file) => [
+            file,
+            exact[relative(root, resolve(cwd, file))]!,
+          ]),
+        ),
+      };
     }
 
     let failures = await check(snapshot, committed);
@@ -959,6 +967,7 @@ async function runReview(
     }
 
     const { texts } = snapshot;
+    const checkedOut = committedCheckout ?? texts;
     const unreported = new Set(unsent(failures, texts).failures);
 
     const reported = committed
@@ -1036,7 +1045,7 @@ async function runReview(
         expansion ? checkout : directoryAtStart,
         checkout,
         control,
-        texts,
+        checkedOut,
         workerSignal,
       ).then((check) => async (checkSignal) => {
         const headProblem = async () => {
@@ -1237,7 +1246,7 @@ async function runReview(
 
       if (!verification) return stopped(reason, diagnostics);
 
-      const stale = same((await read()).texts, texts)
+      const stale = same((await read()).texts, checkedOut)
         ? undefined
         : 'the targets changed during verification';
 
@@ -1255,7 +1264,7 @@ async function runReview(
 
     const afterReviewers = await read();
 
-    if (!same(afterReviewers.texts, texts))
+    if (!same(afterReviewers.texts, checkedOut))
       return stopped('the targets changed while reviewers read them');
 
     if (committed) await preparedHead(signal);
@@ -1297,14 +1306,27 @@ async function runReview(
 
     if (!sentBlockers.length) {
       const settled = `settled: round ${number} found no blockers in a ${scope} pass`;
-      const final = await check(corrected, committed);
+      const unchanged = same(corrected.texts, checkedOut);
+      let finalSnapshot = unchanged ? snapshot : corrected;
+
+      if (committed && !unchanged)
+        finalSnapshot = {
+          ...corrected,
+          texts: Object.fromEntries(
+            Object.entries(corrected.texts).map(([file, text]) => [
+              file,
+              text === checkedOut[file] ? texts[file]! : text,
+            ]),
+          ),
+        };
+
+      const final = await check(finalSnapshot, committed);
       const before = known;
       known = final;
 
       if (committed) committedFailures = final;
 
-      if (same(corrected.texts, texts))
-        return outcome(settled, true, final.length);
+      if (unchanged) return outcome(settled, true, final.length);
 
       const stop = `${settled} · final targets differ from the snapshot reviewers checked`;
 
@@ -1313,7 +1335,7 @@ async function runReview(
       const previous = countsFor(identities(before, texts));
 
       const introduced = [
-        ...countsFor(identities(final, corrected.texts)),
+        ...countsFor(identities(final, finalSnapshot.texts)),
       ].some(([identity, count]) => count > (previous.get(identity) ?? 0));
 
       if (introduced) return outcome(stop, !prepared, final.length);

@@ -83,3 +83,30 @@ test('committed mechanical checks ignore the untracked alias of a reviewed file'
     },
   ]);
 });
+
+test('list-item fences hide example links and leave following prose visible', async () => {
+  const { root, commit } = await committed({
+    'plan.md': '- ```md\n  [example](ignored.md)\n  ```\n[real](missing.md)\n',
+    'nested.md':
+      '- - ```md\n    [example](ignored.md)\n    ```\n  [real](absent.md)\n',
+  });
+
+  const snapshot = await snapshotTargets(
+    root,
+    ['plan.md', 'nested.md'],
+    [root],
+  );
+
+  assert.deepEqual(await checkTargets(root, snapshot, { root, commit }), [
+    {
+      file: 'plan.md',
+      line: 4,
+      message: 'link target missing.md does not exist',
+    },
+    {
+      file: 'nested.md',
+      line: 4,
+      message: 'link target absent.md does not exist',
+    },
+  ]);
+});

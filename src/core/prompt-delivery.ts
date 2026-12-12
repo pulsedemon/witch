@@ -314,7 +314,8 @@ export class PromptDelivery {
     const cwd = this.host.current().cwd;
 
     const admitted = interruptibleRead(async () => {
-      const tip = await reviewTip(cwd, signal).catch(() => undefined);
+      const reading = reviewTip(cwd, signal);
+      const tip = await (expansion ? reading : reading.catch(() => undefined));
       signal.throwIfAborted();
 
       if (expansion) await this.feedback.prepareVerification(batch, signal);
@@ -451,7 +452,7 @@ export class PromptDelivery {
     const epoch = this.reviewEpoch;
     const pending = this.pendingFeedbackReview;
     // the request stays pending through this read, so a stop, a pause or a prompt meanwhile still finds it
-    const lost = await this.bindingLost();
+    const lost = await this.checkReviewBinding();
     const tip = await pending?.tip;
 
     // a drop meanwhile bumps the epoch, so an identical request admitted after it isn't judged by this read
@@ -560,17 +561,7 @@ export class PromptDelivery {
   private async continueReview(continuation: Continuation): Promise<boolean> {
     if (!this.automaticReady()) return false;
 
-    const stop = new AbortController();
-
-    const checked = this.bindingLost(stop.signal).then(
-      (lost) => lost ?? this.expandedReviewLost(continuation, stop.signal),
-    );
-
-    this.reviewPreflight = { stop, checked };
-
-    const lost = await checked.finally(() => {
-      if (this.reviewPreflight?.stop === stop) this.reviewPreflight = undefined;
-    });
+    const lost = await this.checkReviewBinding(continuation);
 
     if (this.continuing !== continuation) return true;
 
@@ -599,7 +590,7 @@ export class PromptDelivery {
 
     if (expansion && review) {
       this.expansionTurn = { batch: review, expansion };
-      instruction += `\n\nWitch requires expanded verification for this batch. This outcome does not authorize a push. Recheck the numbered blockers and the authority for each fix. Finish the authorized fixes, verify them, and commit only this batch's changes on ${expansion.tip}. Request /review from the checkout root, naming every nondeleted outgoing changed path. For a deletion-only change, use --review ''. End this turn after admission without pushing, posting fix replies, or writing the receipt. If you cannot make the required fix or the request is refused, record the affected findings as blocked and give the reason.`;
+      instruction += `\n\nWitch requires expanded verification for this batch. This outcome does not authorize a push. Recheck the numbered blockers and the authority for each fix. Finish the authorized fixes, verify them, and commit only this batch's changes on ${expansion.tip}. Request /review from the checkout root. Cover the union of paths changed by outgoing commits outside the published base's history and paths changed from each merge base of the published base and prepared tip to that tip. Outgoing merge commits contribute paths that differ from all parents. Name every path in that union still present at the tip, including paths changed on the published pull request before this batch. Use --review '' only when the union contains deletions and no paths still present at the tip. End this turn after admission without pushing, posting fix replies, or writing the receipt. If you cannot make the required fix or the request is refused, record the affected findings as blocked and give the reason.`;
     } else if (verification) {
       instruction += verification.base
         ? `\n\nWitch settled expanded verification of commit ${verification.tip} against published head ${verification.batch.pullRequest.commit} and published base ${verification.base}. Recheck authorization, the published head and base, destination repository and the local tip immediately before pushing. Any permitted final non-blocking correction must pass the digest and coverage checks before using its exact commit ID. Use the verified commit ID and the literal ${JSON.stringify(`refs/heads/${verification.batch.pullRequest.branch}`)} as the push refspec. Prove the published head is an ancestor of the exact pushed commit with git --no-replace-objects merge-base --is-ancestor. Use --force-with-lease=<destination-ref>:<verified-published-head> only as the expected-old-value guard for that proven fast-forward. If any check or the lease fails, leave the push blocked and give the reason.`
@@ -689,7 +680,23 @@ export class PromptDelivery {
    * why a review an automatic turn requested, or its continuation, can't go on: that turn's claim or checked-out
    * branch changed, which a queued prompt can do before a repository read catches up, or the check itself failed.
    */
-  private async bindingLost(signal?: AbortSignal): Promise<string | undefined> {
+  private checkReviewBinding(continuation?: Continuation) {
+    const stop = new AbortController();
+
+    const checked = this.bindingLost(stop.signal).then(
+      (lost) =>
+        lost ??
+        (continuation && this.expandedReviewLost(continuation, stop.signal)),
+    );
+
+    this.reviewPreflight = { stop, checked };
+
+    return checked.finally(() => {
+      if (this.reviewPreflight?.stop === stop) this.reviewPreflight = undefined;
+    });
+  }
+
+  private async bindingLost(signal: AbortSignal): Promise<string | undefined> {
     const bound = this.feedback.reviewBinding() ?? this.repair.reviewBinding();
     const record = this.host.record();
 
@@ -698,9 +705,10 @@ export class PromptDelivery {
     try {
       if (
         bound.owner !== record.id ||
-        !(await interruptibleRead(
-          async () =>
-            this.coordination?.reviews.owns(bound.claim, bound.pullRequest),
+        !(await this.coordination?.reviews.owns(
+          bound.claim,
+          bound.pullRequest,
+          undefined,
           signal,
         ))
       )

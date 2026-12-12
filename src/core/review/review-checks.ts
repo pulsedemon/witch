@@ -253,9 +253,7 @@ export async function checkTargets(
   return failures;
 }
 
-const leadingSpaces = (text: string) => {
-  let column = 0;
-
+const leadingSpaces = (text: string, column = 0) => {
   for (const char of /^[ \t]*/.exec(text)![0])
     column += char === '\t' ? 4 - (column % 4) : 1;
 
@@ -279,7 +277,9 @@ function quotePrefix(line: string, lists: readonly (readonly number[])[]) {
 /** visible prose after removing code blocks, front matter and HTML comments. */
 function proseLines(lines: readonly string[]): (string | undefined)[] {
   const prose: (string | undefined)[] = [];
-  let fence: { mark: string; length: number; depth: number } | undefined;
+
+  let fence:
+    { mark: string; length: number; depth: number; indent: number } | undefined;
 
   // the last line of leading front matter, or -1 when there is none
   const front =
@@ -290,6 +290,9 @@ function proseLines(lines: readonly string[]): (string | undefined)[] {
   let comment = false;
   const lists: number[][] = [[]];
   let blockStart = true;
+  // a backtick fence's info string has no backticks, so ```x``` is a code span
+  const fenceStart = /^\s*(`{3,}(?!.*`)|~{3,})/;
+  const listItem = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/;
 
   for (const [index, line] of lines.entries()) {
     if (index <= front) {
@@ -314,18 +317,24 @@ function proseLines(lines: readonly string[]): (string | undefined)[] {
     } else {
       // a fence can sit in a blockquote, and ends when its quote does
       const { depth, rest } = quotePrefix(line, lists);
-      // a backtick fence's info string has no backticks, so ```x``` is a code span
-      const opening = /^\s*(`{3,}(?!.*`)|~{3,})/.exec(rest);
+      const indent = leadingSpaces(rest);
 
-      if (fence && depth < fence.depth) fence = undefined;
+      if (
+        fence &&
+        (depth < fence.depth ||
+          (depth === fence.depth && rest.trim() && indent < fence.indent))
+      )
+        fence = undefined;
 
       if (fence) {
         prose.push(undefined);
+        const closing = /^[ \t]*(`{3,}|~{3,})[ \t]*\r?$/.exec(rest);
 
         if (
-          opening?.[1]![0] === fence.mark &&
-          opening[1].length >= fence.length &&
-          !rest.slice(opening[0].length).trim()
+          depth === fence.depth &&
+          indent <= fence.indent + 3 &&
+          closing?.[1]![0] === fence.mark &&
+          closing[1].length >= fence.length
         ) {
           fence = undefined;
           blockStart = true;
@@ -342,13 +351,15 @@ function proseLines(lines: readonly string[]): (string | undefined)[] {
         blockStart = true;
       }
 
+      let content = rest;
+      let containerIndent = 0;
+
       if (rest.trim()) {
         const listColumns = lists[depth]!;
-        const indent = leadingSpaces(rest);
-        const item = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/.exec(rest);
+        let item = listItem.exec(rest);
         const singleLine = singleLineBlock.test(rest.trimStart());
 
-        if (blockStart || item || singleLine)
+        if (blockStart || item || singleLine || fenceStart.test(rest))
           while (listColumns.length && indent < listColumns.at(-1)!)
             listColumns.pop();
 
@@ -360,14 +371,33 @@ function proseLines(lines: readonly string[]): (string | undefined)[] {
           continue;
         }
 
-        if (item && indent < offset + 4)
-          listColumns.push(leadingSpaces(item[0].replace(/\S/g, ' ')));
+        let column = 0;
+        let limit = offset + 4;
 
+        while (item && leadingSpaces(content, column) < limit) {
+          column = leadingSpaces(item[0].replace(/\S/g, ' '), column);
+          listColumns.push(column);
+          content = content.slice(item[0].length);
+          item = listItem.exec(content);
+          limit = column + 4;
+        }
+
+        containerIndent = listColumns.at(-1) ?? 0;
         blockStart = singleLine;
       } else blockStart = true;
 
+      const opening =
+        (content !== rest || indent <= containerIndent + 3) &&
+        fenceStart.exec(content);
+
       if (opening) {
-        fence = { mark: opening[1]![0]!, length: opening[1]!.length, depth };
+        fence = {
+          mark: opening[1]![0]!,
+          length: opening[1]!.length,
+          depth,
+          indent: containerIndent,
+        };
+
         prose.push(undefined);
 
         continue;

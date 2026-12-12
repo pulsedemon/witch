@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { promises as files } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
@@ -50,6 +51,7 @@ type Fault =
   | 'interrupted context staging'
   | 'interrupted context removal'
   | 'HEAD capture timed out'
+  | 'successor HEAD unavailable'
   | 'replacement tip'
   | 'octopus merge'
   | 'renamed merge result omitted'
@@ -114,7 +116,13 @@ async function expanding(
   if (fault === 'restored base deletion omitted')
     await write('legacy.ts', 'export const legacy = true;\n');
 
-  if (subdirectory) await write('upstream.ts', 'export const oldBase = 3;\n');
+  const guideCheckout = '[guide](absent.md)\r\n';
+  const correctedCheck = 'export const expectedLimit = 2;\n';
+
+  if (subdirectory) {
+    await write('.gitattributes', 'guide.md text eol=crlf\n');
+    await write('upstream.ts', 'export const oldBase = 3;\n');
+  }
 
   const initial = await commit(
     'base',
@@ -122,7 +130,7 @@ async function expanding(
     'test/check.ts',
     ...(deletions ? ['constructor'] : []),
     ...(fault === 'restored base deletion omitted' ? ['legacy.ts'] : []),
-    ...(subdirectory ? ['upstream.ts'] : []),
+    ...(subdirectory ? ['.gitattributes', 'upstream.ts'] : []),
   );
 
   await at('push', remote, initial + ':' + ref);
@@ -285,7 +293,17 @@ async function expanding(
     assert.match(brief, /update the checker together with the behavior/);
 
     const result = fenced({
-      findings: [],
+      findings: subdirectory
+        ? [
+            {
+              file: 'test/check.ts',
+              line: 1,
+              blocking: false,
+              summary: 'The exported name omits what the value measures.',
+              correction: 'Rename the export to expectedLimit.',
+            },
+          ]
+        : [],
       verdicts: [
         {
           blocker: 1,
@@ -510,6 +528,13 @@ async function expanding(
     } else if (
       prompt.includes('Witch requires expanded verification for this batch')
     ) {
+      assert.match(prompt, /paths changed from each merge base/);
+
+      assert.match(
+        prompt,
+        /only when the union contains deletions and no paths still present/,
+      );
+
       if (deletions) {
         await at('rm', behavior, 'constructor', 'test/check.ts');
         prepared = await commit('remove obsolete behavior');
@@ -528,6 +553,7 @@ async function expanding(
         await at('switch', 'feat/reviews');
         await at('merge', '--no-ff', '--no-edit', 'side-fix');
         prepared = (await at('rev-parse', 'HEAD')).stdout.trim();
+        await write('guide.md', guideCheckout);
         await write('main-only.ts', 'uncommitted\n');
       } else if (fault === 'renamed merge result omitted') {
         await at('merge', '--no-ff', '--no-edit', 'published-base');
@@ -609,6 +635,24 @@ async function expanding(
 
       const priorResult = (await save()).batch!.result;
 
+      if (fault === 'successor HEAD unavailable') {
+        await at('symbolic-ref', 'HEAD', 'refs/heads/unborn');
+
+        try {
+          await assert.rejects(
+            async () => request(`${behavior} test/check.ts`),
+            /rev-parse/,
+          );
+        } finally {
+          await at('symbolic-ref', 'HEAD', ref);
+        }
+
+        assert.equal((await save()).batch!.result, priorResult);
+        await writeBlocked('successor HEAD unavailable', priorResult, true);
+
+        return;
+      }
+
       if (fault === 'HEAD capture timed out') {
         const entered = Promise.withResolvers<void>();
         const head = Promise.withResolvers<string>();
@@ -682,16 +726,43 @@ async function expanding(
 
       if (fault === 'base unavailable locally')
         x.source.baseCommit = 'c'.repeat(40);
+    } else if (
+      prompt.startsWith('Witch review:') &&
+      x.a.a.inputs
+        .at(-1)
+        ?.familiarReports?.some((report) =>
+          report.includes('Rename the export to expectedLimit.'),
+        )
+    ) {
+      await write('test/check.ts', correctedCheck);
     } else if (prompt.includes('Witch settled expanded verification')) {
       assert.equal(fault, undefined);
       assert.equal(phase, 2);
       assert.match(prompt, new RegExp(prepared));
 
-      if (subdirectory)
+      if (subdirectory) {
         assert.match(
           x.a.a.inputs.at(-1)?.familiarReports?.join('\n') ?? '',
           /guide\.md:1: link target absent\.md does not exist/,
         );
+
+        const digests = JSON.parse(
+          /Checked target SHA-256 digests by checkout-relative path: (\{[^\n]+\})/.exec(
+            prompt,
+          )?.[1] ?? '{}',
+        );
+
+        const digest = (text: string) =>
+          createHash('sha256').update(text).digest('hex');
+
+        assert.equal(digests['guide.md'], digest(guideCheckout));
+        assert.equal(digests['test/check.ts'], digest(correctedCheck));
+
+        prepared = await commit(
+          'clarify the expectation name',
+          'test/check.ts',
+        );
+      }
 
       assert.equal(await published(), initial);
       await at('merge-base', '--is-ancestor', initial, prepared);
@@ -837,7 +908,12 @@ test('an expanded review holds its batch and verifies a merged fix outside the c
 
   assert.equal(
     (await git('--git-dir', run.remote, 'show', ref + ':test/check.ts')).stdout,
-    'export const expected = 2;\n',
+    'export const expectedLimit = 2;\n',
+  );
+
+  assert.equal(
+    (await git('--git-dir', run.remote, 'show', ref + ':guide.md')).stdout,
+    '[guide](absent.md)\n',
   );
 });
 
@@ -900,6 +976,19 @@ test('a HEAD capture timeout preserves the expansion turn receipt and retry flag
   assert.equal(await run.published(), run.initial);
 });
 
+test('a failed successor HEAD lookup refuses admission and preserves the receipt', async (t) => {
+  const run = await expanding(t, { fault: 'successor HEAD unavailable' });
+  assert.equal(run.phase, 1);
+
+  assert.ok(
+    run.state.items.every(
+      (item) => retryable(item) && item.reason === 'successor HEAD unavailable',
+    ),
+  );
+
+  assert.equal(await run.published(), run.initial);
+});
+
 test('a feedback review with an expired control deadline never queues', async (t) => {
   const x = await setup(t);
 
@@ -945,12 +1034,12 @@ test.for([
   [
     'renamed merge result omitted',
     1,
-    /successor review must cover every outgoing file/,
+    /successor review must cover exactly the changed paths/,
   ],
   [
     'restored base deletion omitted',
     1,
-    /successor review must cover every outgoing file/,
+    /successor review must cover exactly the changed paths/,
   ],
   ['refusal', 2, /reviewer refused/],
   ['unresolved', 2, /unresolved or new blockers/],
@@ -1030,7 +1119,10 @@ test('expanded merge coverage compares committed entries without invoking a merg
     new AbortController().signal,
   );
 
-  target.checkTexts({ 'value.txt': 'resolved\n' });
+  assert.deepEqual(await target.checkTexts({ 'value.txt': 'resolved\n' }), {
+    'value.txt': 'resolved\n',
+  });
+
   await assert.rejects(readFile(marker), { code: 'ENOENT' });
 });
 
@@ -1038,10 +1130,25 @@ test('committed discovery uses the prepared context and reports mechanical failu
   const x = await setup(t, 'src');
   const root = join(x.cwd, '..');
   const context = join(root, 'dependency.ts');
+  const staging = join(x.f.root, 'staging-0');
+  const canonical = await scratch('canonical-review-staging-');
+  await files.rmdir(staging);
+  await files.symlink(canonical, staging);
+  await writeFile(join(root, '.gitattributes'), 'src/plan.md text eol=crlf\n');
   await writeFile(context, 'committed\n');
   await writeFile(join(x.cwd, 'plan.md'), '[missing](absent.md)\n');
-  await git('-C', root, 'add', 'dependency.ts', 'src/plan.md');
+
+  await git(
+    '-C',
+    root,
+    'add',
+    '.gitattributes',
+    'dependency.ts',
+    'src/plan.md',
+  );
+
   await git('-C', root, 'commit', '-m', 'prepare feedback');
+  await writeFile(join(x.cwd, 'plan.md'), '[missing](absent.md)\r\n');
 
   x.a.coordination.router = async () => ({
     kind: 'route',
@@ -1054,6 +1161,7 @@ test('committed discovery uses the prepared context and reports mechanical failu
   x.c.reviewers.run = async (input) => {
     const { cwd, targets, reviewers } = input;
     assert.deepEqual(targets, ['plan.md']);
+    assert.ok(cwd.startsWith(`${await files.realpath(canonical)}/`));
     assert.equal(await readFile(context, 'utf8'), 'working tree only\n');
 
     assert.equal(
@@ -1067,6 +1175,7 @@ test('committed discovery uses the prepared context and reports mechanical failu
     );
 
     assert.match(brief, /target paths are relative to "src"/);
+    assert.match(brief, /\[missing\]\(absent\.md\)\n/);
     const reviewer = reviewers[0]!;
     const binding = x.a.coordination.familiarBinding();
 
@@ -1132,6 +1241,56 @@ function makeTree(cwd: string, entries: Buffer) {
 
   return made.stdout.trim();
 }
+
+test('a CRLF checkout does not match an LF commit for a path marked -text', async (t) => {
+  const { cwd } = await setup(t);
+  const file = join(cwd, 'example.md');
+  await writeFile(join(cwd, '.gitattributes'), 'example.md -text\n');
+  await writeFile(file, 'committed\n');
+  await git('-C', cwd, 'add', '.gitattributes', 'example.md');
+  await git('-C', cwd, 'commit', '-m', 'prepare literal bytes');
+  const tip = (await git('-C', cwd, 'rev-parse', 'HEAD')).stdout.trim();
+  const edited = 'committed\r\n';
+  await writeFile(file, edited);
+
+  await assert.rejects(
+    expandedReview.checkCommittedTexts(
+      cwd,
+      tip,
+      { 'example.md': edited },
+      new AbortController().signal,
+    ),
+    /reviewed bytes do not match the prepared commit: example.md/,
+  );
+});
+
+test('expanded verification shows removed text from a deletion on the published pull request', async (t) => {
+  const { cwd, source } = await setup(t);
+  const at = (...args: string[]) => git('-C', cwd, ...args);
+  const head = async () => (await at('rev-parse', 'HEAD')).stdout.trim();
+  await writeFile(join(cwd, 'old.md'), 'old evidence\n');
+  await at('add', 'old.md');
+  await at('commit', '-m', 'base evidence');
+  source.baseCommit = await head();
+  await at('rm', 'old.md');
+  await at('commit', '-m', 'remove evidence on the published branch');
+  source.pullRequest.commit = await head();
+  await at('commit', '--allow-empty', '-m', 'prepare feedback');
+  const prepared = await head();
+  await at('commit', '--allow-empty', '-m', 'prepare the successor');
+
+  const expanded = await expandedReview.expandedTargets(
+    cwd,
+    source.pullRequest,
+    prepared,
+    await head(),
+    [],
+    new AbortController().signal,
+  );
+
+  assert.deepEqual(expanded.deleted, ['old.md']);
+  assert.match(expanded.removals, /^-old evidence$/m);
+});
 
 test.for(['gitlink', 'invalid UTF-8'] as const)(
   'expanded coverage refuses a changed %s even when another file is reviewed',

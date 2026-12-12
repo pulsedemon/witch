@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { promises as files } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { setImmediate } from 'node:timers/promises';
@@ -6,9 +7,9 @@ import { onTestFinished, test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
 import { callControl } from '../../../src/persistence/control.js';
 import { record, reply, setup } from '../../fixtures/feedback-reviews.js';
-import { git } from '../../fixtures/coordination.js';
+import { git, pauseDiscovery } from '../../fixtures/coordination.js';
 import { when } from '../../fixtures/coordinator.js';
-import { until } from '../../fixtures/within.js';
+import { unlessAborted, until } from '../../fixtures/within.js';
 import type { TurnRunner } from '../../../src/core/turn-runner.js';
 
 const feedbackTurn = 'Witch started this turn to handle review feedback';
@@ -441,21 +442,72 @@ test('a request admitted again while a dropped one awaits its ownership check is
   await when(r.x.c, () => r.x.c.snapshot.phase === 'idle');
 });
 
-test('escape during the ownership check still finds the request to drop', async (t) => {
+test('escape during the ownership refresh releases delivery and shutdown before the ledger read returns', async (t) => {
+  pauseDiscovery(vi.spyOn);
   const r = await requesting(t);
-  const held = heldOwnership(r);
-  await r.x.observe();
-  await held.entered;
-  await r.x.c.interrupt();
-  held.answer(() => Promise.resolve(true));
-  await r.settled('blocked');
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const sent = Promise.withResolvers<void>();
+  const read = files.readFile;
+  const preflight = new AsyncLocalStorage<boolean>();
+  const reviews = r.x.a.coordination.reviews;
+  const owns = reviews.owns.bind(reviews);
+  let requested = false;
+  r.script.other = async () => sent.resolve();
 
-  assert.ok(
-    r.noticed('Witch did not run /review plan.md: the work was stopped'),
-  );
+  vi.spyOn(reviews, 'owns').mockImplementation((...args) => {
+    if (!requested) return owns(...args);
 
-  assert.deepEqual(r.reviewed, []);
-  assert.equal(r.followUps(), 0);
+    requested = false;
+
+    return preflight.run(true, () => owns(...args));
+  });
+
+  const feedback = r.script.feedback;
+
+  r.script.feedback = async () => {
+    r.script.feedback = feedback;
+    await feedback();
+    requested = true;
+
+    const reading = vi
+      .spyOn(files, 'readFile')
+      .mockImplementation(async (...args) => {
+        if (
+          preflight.getStore() &&
+          String(args[0]).endsWith('/coordination/claims.json')
+        ) {
+          reading.mockRestore();
+          syncBuiltinESMExports();
+          entered.resolve();
+          await release.promise;
+        }
+
+        return read(...args);
+      });
+
+    syncBuiltinESMExports();
+  };
+
+  try {
+    await r.x.observe();
+    await unlessAborted(entered.promise, t.signal);
+    await unlessAborted(r.x.c.interrupt(), t.signal);
+    await r.settled('blocked');
+
+    assert.ok(
+      r.noticed('Witch did not run /review plan.md: the work was stopped'),
+    );
+
+    assert.deepEqual(r.reviewed, []);
+    assert.equal(r.followUps(), 0);
+    await r.x.c.send('continue after the ownership check was cancelled');
+    await unlessAborted(sent.promise, t.signal);
+    await r.settled('handled');
+    await unlessAborted(r.x.c.close(), t.signal);
+  } finally {
+    release.resolve();
+  }
 });
 
 test('a compaction requested during the awaited review holds its continuation until it finishes', async (t) => {
@@ -497,10 +549,12 @@ test('clearing the context during the read before a continuation stops it', asyn
 
     entered.resolve();
     await answer.promise;
-    const owned = await owns(...args);
-    read.resolve();
 
-    return owned;
+    try {
+      return await owns(...args);
+    } finally {
+      read.resolve();
+    }
   });
 
   await r.x.observe();
@@ -727,7 +781,7 @@ function heldAfterReview(r: Awaited<ReturnType<typeof requesting>>) {
     if (reviewed && !held) {
       held = true;
       entered.resolve();
-      await answer.promise;
+      await (args[3] ? unlessAborted(answer.promise, args[3]) : answer.promise);
     }
 
     return owns(...args);
