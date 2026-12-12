@@ -842,7 +842,7 @@ export class Coordinator {
 
     if (this.closed) return this.stopCurrent(options);
 
-    if (this.runtimes.reviewSwitchPending) return Promise.resolve();
+    this.runtimes.cancelReviewChoice();
 
     return this.stopCurrent(this.fileReviews.prepareStop(options));
   }
@@ -1230,7 +1230,6 @@ export class Coordinator {
     const error = [report, failure].filter(Boolean).join('\n\n');
 
     this.publish({
-      // a close that began during settlement keeps its phase
       phase: this.closed ? 'closing' : recovery ? 'recovery' : 'idle',
       recovery,
       ...(run === undefined && {
@@ -1362,11 +1361,12 @@ export class Coordinator {
         this.report(error);
       }
 
-      // the selector reports its failure; the original operation still needs to settle
       await this.changingModel?.catch(() => {});
 
       await this.settle(undefined, run).catch((error: unknown) => {
-        throw this.enterError(error);
+        const restart = this.enterError(error);
+
+        throw phase === 'switching' ? (failure ?? restart) : restart;
       });
 
       if (failure !== undefined) throw failure;

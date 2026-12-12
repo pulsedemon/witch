@@ -855,7 +855,7 @@ export class TurnRunner {
       if (!silent)
         this.host.display({
           id: row,
-          kind: kind === 'turn' ? 'user' : 'notice',
+          kind: ordinary ? 'user' : 'notice',
           text: turnNotice(prompt, { requests, review, repair, merge }),
           cwd: conversation.cwd,
           ...(images.length ? { images } : {}),
@@ -1012,8 +1012,7 @@ export class TurnRunner {
         });
 
       // a `!` command ran, so only its reply can go unread
-      const shown =
-        kind === 'turn' && !silent && command === undefined ? [prompt] : [];
+      const shown = ordinary && command === undefined ? [prompt] : [];
 
       for (const item of unreadRows(this.host.snapshot().items, shown, result))
         this.host.display({ ...item, text: '', images: [], unread: true });

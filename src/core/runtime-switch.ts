@@ -191,25 +191,25 @@ export class RuntimeSwitch {
       ) => Promise<ConversationRecord['sessions'][string]>,
     ) => Promise<void>,
   ): Promise<void> {
-    let selected: ConversationRecord['sessions'][string] | undefined;
+    const live = this.host.session();
+    let retained = false;
 
     try {
       await change(async (session) => {
-        selected = await this.applyModel(session, selection);
+        const selected = await this.applyModel(session, selection);
 
-        // this apply holds the conversation, so only close drops the canceled row `choose` saves
         if (this.host.cancelled() || session.closed)
           throw new Refusal('Model change canceled', true);
 
+        // a live session keeps its applied preference even if the subsequent save fails.
+        retained = session === live;
+
         return selected;
       });
+
+      retained = true;
     } finally {
-      // a live session keeps the model it took when its save fails; a session started for the choice rolls it back
-      if (
-        selected &&
-        this.host.conversation().sessions[selection.agent] === selected
-      )
-        this.choices.get(selection)?.applied();
+      if (retained) this.choices.get(selection)?.applied();
     }
   }
 
@@ -443,6 +443,10 @@ export class RuntimeSwitch {
     return !!this.reviewChoice;
   }
 
+  cancelReviewChoice(): void {
+    if (this.reviewChoice) this.selectedReviewChoice(this.reviewChoice);
+  }
+
   private selectedReviewChoice(selection: ModelSelection): void {
     if (this.reviewChoice !== selection) return;
 
@@ -487,6 +491,7 @@ export class RuntimeSwitch {
           host.subscribe,
           () =>
             !host.closed() &&
+            this.reviewChoice === selection &&
             (!retrying || this.manualRecovery?.selection === selection) &&
             (host.snapshot().phase === 'recovery' ||
               host.snapshot().phase === 'editing'),
@@ -495,7 +500,9 @@ export class RuntimeSwitch {
         if (
           host.closed() ||
           (retrying && this.manualRecovery?.selection !== selection) ||
-          !(await hold.ready())
+          this.reviewChoice !== selection ||
+          !(await hold.ready()) ||
+          this.reviewChoice !== selection
         )
           return;
 
@@ -607,7 +614,7 @@ export class RuntimeSwitch {
           if (workers) this.selectedReviewChoice(selection);
 
           record?.applied();
-          host.failed(false);
+          host.failed(host.cancelled());
 
           // the destination never asked the source's questions; a failed switch keeps them
           host.publish({
@@ -754,7 +761,7 @@ export class RuntimeSwitch {
       })
       .catch(() => {});
 
-    return host.conversation().agent !== agent;
+    return !host.cancelled() && host.conversation().agent !== agent;
   }
 
   /** refreshes the other runtimes' usage, then hands off to the best qualifying one or posts why none can continue. */

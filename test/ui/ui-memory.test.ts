@@ -1045,3 +1045,29 @@ test('a note file name carrying a link sequence shows as plain text in the picke
     await coordinator.close();
   }
 });
+
+test('Escape reaches the coordinator when recovery holds a model switch', async () => {
+  const { app, calls } = fake({
+    phase: 'recovery',
+    pendingModel: { agent: 'codex', id: 'codex-model' },
+    recovery: { kind: 'pending', paths: [], diff: 'change', root: '/m' },
+  });
+
+  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+
+  try {
+    await until('recovery view', () =>
+      ui.text().includes('a ACCEPT | d DISCARD'),
+    );
+
+    ui.stdin.write('\u001b');
+
+    await until('interrupt', () =>
+      calls.some(([name]) => name === 'interrupt'),
+    );
+
+    assert.deepEqual(calls, [['interrupt']]);
+  } finally {
+    ui.unmount();
+  }
+});

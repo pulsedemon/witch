@@ -25,7 +25,18 @@ const handoffState = z.object({
   to: z.string(),
   summary: z.string().optional(),
   activated: z.boolean(),
-  summaryRows: z.array(z.string()).optional(),
+  summaryRows: z
+    .array(
+      z.union([
+        z.string(),
+        z.object({
+          id: z.string(),
+          start: z.number().int().nonnegative(),
+          length: z.number().int().nonnegative().optional(),
+        }),
+      ]),
+    )
+    .optional(),
   /** length of the carried context before the regenerated transcript. */
   carriedContextLength: z.number().int().nonnegative().optional(),
 });

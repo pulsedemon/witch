@@ -219,7 +219,9 @@ function prepare(
         : markdown(item.text, item.cwd)));
 
   const sources =
-    item.kind === 'user' || (tool && expanded) ? (item.images ?? []) : [];
+    item.kind === 'user' || item.kind === 'notice' || (tool && expanded)
+      ? (item.images ?? [])
+      : [];
 
   const diff =
     tool && expanded && item.diff?.length

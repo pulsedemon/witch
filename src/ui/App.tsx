@@ -787,6 +787,12 @@ export function App({
     const modified = key.ctrl || key.meta || key.super;
 
     if (state.phase === 'recovery') {
+      if (key.escape && !modified && state.pendingModel) {
+        run(coordinator.interrupt());
+
+        return;
+      }
+
       if (!recoveryReady || modified) return;
 
       const kind = recovery?.kind;

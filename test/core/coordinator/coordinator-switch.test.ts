@@ -24,7 +24,7 @@ import { exhaustion } from '../../fixtures/coordinator-exhaustion.js';
 import { record } from '../../fixtures/store.js';
 import { until, within } from '../../fixtures/within.js';
 
-test('a tool row that fits does not displace earlier constraints and their question', () => {
+test('an oversized tool row is truncated without displacing earlier constraints and their question', () => {
   const row = (kind: 'user' | 'assistant' | 'tool', text: string) => ({
     id: kind + text.slice(0, 4),
     kind,
@@ -1035,7 +1035,7 @@ async function handoffFixture(createFixture = unitFixture) {
   await context.coordinator.send('Start the migration');
   const source = context.a.inputs[0]!.session;
 
-  const assertSourceActive = async () => {
+  const assertSourceActive = async (sourceClosed: boolean) => {
     const { coordinator, a, root } = context;
     const conversation = coordinator.snapshot.conversation!;
     assert.equal(conversation.agent, 'a');
@@ -1046,7 +1046,7 @@ async function handoffFixture(createFixture = unitFixture) {
       source,
     );
 
-    assert.equal(a.sessions.at(-1)!.session.closed, true);
+    assert.equal(a.sessions.at(-1)!.session.closed, sourceClosed);
     a.gate = undefined;
     await coordinator.send('Continue here');
     assert.equal(a.inputs.at(-1)!.session, source);
@@ -1066,7 +1066,7 @@ test('a handoff cancelled during the summary keeps the source', async () => {
     await within(gate.entered, 2000, 'the summary turn');
     await coordinator.interrupt();
     await assert.rejects(switching, /interrupted/);
-    await context.assertSourceActive();
+    await context.assertSourceActive(false);
   } finally {
     gate.open();
     await coordinator.close();
@@ -1103,7 +1103,7 @@ test('a handoff cancelled while the summary is saved never connects the destinat
     held.resolve();
     await assert.rejects(switching, /interrupted/);
     assert.equal(b.sessions.length, connects);
-    await context.assertSourceActive();
+    await context.assertSourceActive(false);
   } finally {
     ConversationStore.prototype.save = save;
     held.resolve();
@@ -1126,7 +1126,7 @@ test('a handoff cancelled during the destination connect keeps the source', asyn
     await within(connecting.promise, 2000, 'the destination connect');
     await coordinator.interrupt();
     await assert.rejects(switching, /interrupted/);
-    await context.assertSourceActive();
+    await context.assertSourceActive(true);
   } finally {
     await coordinator.close();
   }

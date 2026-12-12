@@ -143,6 +143,9 @@ test('a message shows its images below its text, and a tool shows its images onl
     [5, 5],
   );
 
+  const notice = { ...message, id: 'continuation', kind: 'notice' as const };
+  const rendered = layout.render([notice], 100, new Map());
+  assert.equal(imageRows(rendered.blocks[0]!.slice()), 5);
   const collapsed = layout.render([message, tool], 100, new Map());
   const [shown] = collapsed.blocks;
   assert.equal(imageRows(shown!.slice()), 5);
