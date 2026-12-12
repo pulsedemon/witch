@@ -49,6 +49,14 @@ import { agentLabel, type Snapshot } from '../snapshot.js';
 import { untitled } from '../state.js';
 import type { ConversationRecord, DisplayUpdate } from '../state.js';
 
+export type ReviewCorrectionDigests = Readonly<Record<string, string>>;
+
+export interface ReviewRequest {
+  retain(text: string): void;
+
+  finalCorrection(digests: ReviewCorrectionDigests): void;
+}
+
 /** what a review needs from the coordinator. */
 interface ReviewHost {
   conversation: ConversationRecord;
@@ -78,6 +86,8 @@ interface ReviewHost {
 
   /** keeps context for the agent's next turn. */
   retain(text: string): void;
+
+  finalCorrection?: ReviewRequest['finalCorrection'];
 
   retainedReport(
     name: string,
@@ -228,6 +238,7 @@ interface ReviewOutcome {
   /** the mechanical failures at the last check. */
   remaining: number;
   directory: string;
+  correctionDigests?: ReviewCorrectionDigests;
 }
 
 function isReviewAbort(error: unknown, signal: AbortSignal): boolean {
@@ -261,6 +272,9 @@ async function runReviewCommand(
   host.notice(
     `Review finished: ${stop}${declined ? ` · ${declined} blockers declined` : ''} · ${nonBlocking} non-blocking findings sent · ${remaining} mechanical failures remain · reports in ${directory}`,
   );
+
+  if (outcome.correctionDigests)
+    host.finalCorrection?.(outcome.correctionDigests);
 
   return true;
 }
@@ -708,6 +722,15 @@ async function runReview(
     );
   };
 
+  const countsFor = (seen: string[]) => {
+    const counts = new Map<string, number>();
+
+    for (const identity of seen)
+      counts.set(identity, (counts.get(identity) ?? 0) + 1);
+
+    return counts;
+  };
+
   let known: CheckFailure[] = [];
   /** how many copies of each failure a correction turn received, so each gets one attempt. */
   let sent = new Map<string, number>();
@@ -718,10 +741,7 @@ async function runReview(
    */
   const unsent = (failures: CheckFailure[], texts: Texts) => {
     const seen = identities(failures, texts);
-    const counts = new Map<string, number>();
-
-    for (const identity of seen)
-      counts.set(identity, (counts.get(identity) ?? 0) + 1);
+    const counts = countsFor(seen);
 
     sent = new Map(
       [...counts].map(([identity, count]) => [
@@ -751,6 +771,7 @@ async function runReview(
     stop: string,
     ok: boolean,
     remaining = known.length,
+    correctionDigests?: ReviewCorrectionDigests,
   ): ReviewOutcome => {
     host.retain(
       `Witch ran /review ${argument}: ${stop} · ${rounds} rounds · ${blockers} blockers sent for correction · ${declined.length} declined · ${nonBlocking} non-blocking findings sent · ${remaining} mechanical failures ${ok ? 'remain' : 'at the last completed check'} · reports in ${directory}`,
@@ -763,6 +784,7 @@ async function runReview(
       nonBlocking,
       remaining,
       directory,
+      ...(correctionDigests && { correctionDigests }),
     };
   };
 
@@ -1000,12 +1022,35 @@ async function runReview(
     // read before settling, so a correction that removed a target fails the review. with no correction, the text
     // just compared is what settles, so an edit landing after that compare can't pass unreviewed
     const corrected = findings.length ? await read() : afterReviewers;
+    const finalFailures = () => (findings.length ? check(corrected) : known);
 
-    const remaining = async () =>
-      findings.length ? (await check(corrected)).length : known.length;
+    if ('stop' in decided) {
+      const final = await finalFailures();
 
-    if ('stop' in decided)
-      return outcome(decided.stop, true, await remaining());
+      if (same(corrected.texts, texts))
+        return outcome(decided.stop, true, final.length);
+
+      const stop = `${decided.stop} after changes from its non-blocking correction`;
+
+      if (!host.finalCorrection) return outcome(stop, true, final.length);
+
+      const before = countsFor(identities(known, texts));
+
+      const introduced = [
+        ...countsFor(identities(final, corrected.texts)),
+      ].some(([identity, count]) => count > (before.get(identity) ?? 0));
+
+      if (introduced) return outcome(stop, true, final.length);
+
+      const digests = Object.fromEntries(
+        Object.entries(corrected.texts).map(([name, text]) => [
+          relative(root, resolve(cwd, name)),
+          createHash('sha256').update(text).digest('hex'),
+        ]),
+      );
+
+      return outcome(stop, true, final.length, digests);
+    }
 
     const left = untouched(
       decided.blockers.filter(
@@ -1029,7 +1074,7 @@ async function runReview(
     if ('stop' in after) {
       if (!after.ok) return stopped(after.stop);
 
-      return outcome(after.stop, true, await remaining());
+      return outcome(after.stop, true, (await finalFailures()).length);
     }
 
     reviewed = texts;

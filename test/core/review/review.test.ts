@@ -306,23 +306,12 @@ test('a change in a single-harness round brings every harness back', () => {
   );
 });
 
-test('a quiet diff round runs one closing pass with everyone', () => {
+test('a quiet diff round settles while a runtime sits out', () => {
   const round: Round = { number: 2, scope: 'diff', runtimes: ['claude'] };
-  const decided = decide({ round, reviews: [review('claude')] });
-  assert.deepEqual(decided, { blockers: [], sittingOut: [] });
 
-  assert.deepEqual(
-    afterCorrection({
-      round,
-      blockers: 0,
-      declined: 0,
-      untouched: 0,
-      uncertain: 0,
-      sittingOut: [],
-      changedDuring: false,
-    }),
-    { next: { number: 3, closing: true }, sittingOut: [] },
-  );
+  assert.deepEqual(decide({ round, reviews: [review('claude')] }), {
+    stop: 'settled: round 2 found no blockers in a diff pass',
+  });
 });
 
 test('a quiet full pass settles', () => {
@@ -335,22 +324,7 @@ test('a quiet full pass settles', () => {
   );
 });
 
-test('a single routed runtime settles on its own', () => {
-  const second: Round = { number: 2, scope: 'diff', runtimes: ['claude'] };
-
-  assert.deepEqual(
-    afterCorrection({
-      round: second,
-      blockers: 0,
-      declined: 0,
-      untouched: 0,
-      uncertain: 0,
-      sittingOut: [],
-      changedDuring: false,
-    }),
-    { next: { number: 3, closing: true }, sittingOut: [] },
-  );
-
+test('a full pass with a single routed runtime settles', () => {
   assert.deepEqual(
     decide({
       round: { number: 3, scope: 'full', runtimes: ['claude'] },

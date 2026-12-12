@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { TestContext } from 'vitest';
@@ -291,8 +292,14 @@ export async function harness(
 /** each wrapper's terminal update and process exit can be released separately. */
 export async function gatedReview(t: TestContext, routes: ReviewerRoute[]) {
   const h = await harness(t, {
-    processCommand: ({ name }) => `echo $$ > ${quote(name + '.pid')}
-while [ ! -f ${quote(name + '.exit')} ]; do sleep 0.02; done`,
+    processCommand: ({ name }) => {
+      const gate = quote(name + '.exit');
+
+      return `mkfifo ${gate} || exit
+exec 3<> ${gate}
+echo $$ > ${quote(name + '.pid')}
+read -r _ <&3`;
+    },
   });
 
   h.state.routes = () => routes;
@@ -346,7 +353,10 @@ while [ ! -f ${quote(name + '.exit')} ]; do sleep 0.02; done`,
         pid,
         reportFile,
         publish,
-        exit: () => writeFile(join(h.cwd, name + '.exit'), ''),
+        exit: () =>
+          writeFile(join(h.cwd, name + '.exit'), '\n', {
+            flag: constants.O_WRONLY | constants.O_NONBLOCK,
+          }),
       };
     }),
   );

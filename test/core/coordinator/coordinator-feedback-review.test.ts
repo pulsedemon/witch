@@ -41,9 +41,9 @@ async function requesting(t: TestContext) {
     other: async () => {},
   };
 
-  vi.spyOn(x.c, 'review').mockImplementation(async (argument, retain) => {
+  vi.spyOn(x.c, 'review').mockImplementation(async (argument, request) => {
     reviewed.push(argument);
-    await script.review(reviewed.length, retain);
+    await script.review(reviewed.length, request?.retain);
 
     return true;
   });
