@@ -71,6 +71,17 @@ export async function setup(t: TestContext, subdirectory = '') {
   const a = await f.start(join('A', subdirectory));
   const c = a.coordinator;
   const cwd = c.snapshot.conversation!.cwd;
+  await git('-C', cwd, 'config', '--local', 'user.name', 'fixture');
+
+  await git(
+    '-C',
+    cwd,
+    'config',
+    '--local',
+    'user.email',
+    'fixture@example.invalid',
+  );
+
   await git('-C', cwd, 'symbolic-ref', 'HEAD', 'refs/heads/feat/reviews');
   await git('-C', cwd, 'commit', '--allow-empty', '-m', 'feedback fixture');
 
