@@ -4,6 +4,7 @@ import type {
   SharedReadings,
   SharedUsageStore,
 } from '../../persistence/account-usage.js';
+import { currentSlots, sameWindow } from '../../agents/types.js';
 import { NativeStop } from '../../agents/shutdown.js';
 import type {
   AccountReading,
@@ -146,9 +147,14 @@ function recovered(
   }: AccountReading,
   now: number,
 ): boolean {
-  const { at, limit, balance } = exhausted!;
+  const { at, limit, balance, windowRecovery } = exhausted!;
+  const fromWindows = windowRecovery !== false && !ordinaryUsage;
 
-  if (limit?.resetsAt !== undefined && limit.resetsAt * 1000 <= now)
+  if (
+    fromWindows &&
+    limit?.resetsAt !== undefined &&
+    limit.resetsAt * 1000 <= now
+  )
     return true;
 
   if (
@@ -164,6 +170,7 @@ function recovered(
     : limits;
 
   if (
+    fromWindows &&
     applicable.every((window) => window.observedAt > at) &&
     headroom(applicable, 100, now)
   )
@@ -426,7 +433,7 @@ export class AccountUsage {
 
     const guarded = account.limits.map((limit) =>
       this.fresher(
-        previous?.limits.find(({ window }) => window === limit.window),
+        previous?.limits.find((prior) => sameWindow(prior, limit)),
         limit,
       ),
     );
@@ -440,11 +447,11 @@ export class AccountUsage {
     // a session's first report knows only its own windows, so one it leaves out keeps the earlier reading
     const kept = limits.length
       ? (previous?.limits ?? []).filter(
-          ({ window }) => !limits.some((limit) => limit.window === window),
+          (entry) => !limits.some((limit) => sameWindow(limit, entry)),
         )
       : [];
 
-    const reading = kept.length ? [...limits, ...kept] : limits;
+    const reading = currentSlots(kept.length ? [...limits, ...kept] : limits);
     const modelLimits = previous?.modelLimits;
 
     this.store(agent, {
@@ -530,7 +537,12 @@ export class AccountUsage {
   exhausted(agent: string, cwd: string, limit?: ExhaustedLimit): void {
     this.store(agent, {
       ...(this.accounts[agent] ?? { limits: [] }),
-      exhausted: { at: Date.now(), ...(limit && { limit }), balance: null },
+      exhausted: {
+        at: Date.now(),
+        ...(limit && { limit }),
+        balance: null,
+        ...(agent === 'codex' && { windowRecovery: false as const }),
+      },
     });
 
     // a top-up before the next throttled read would otherwise become the floor
@@ -691,36 +703,36 @@ export class AccountUsage {
           return;
         }
 
-        const changed = (window: string) =>
-          current?.limits.find((entry) => entry.window === window) !==
-          previous?.limits.find((entry) => entry.window === window);
+        const changed = (limit: Limit) =>
+          current?.limits.find((entry) => sameWindow(entry, limit)) !==
+          previous?.limits.find((entry) => sameWindow(entry, limit));
 
         const limits = reading.limits.length
           ? reading.limits.flatMap((limit) => {
-              if (!changed(limit.window)) return [limit];
+              if (!changed(limit)) return [limit];
 
-              const newer = current?.limits.find(
-                (entry) => entry.window === limit.window,
+              const newer = current?.limits.find((entry) =>
+                sameWindow(entry, limit),
               );
 
               return newer ? [this.yields(newer, limit) ? limit : newer] : [];
             })
-          : (current?.limits ?? []).filter((limit) => changed(limit.window));
+          : (current?.limits ?? []).filter((limit) => changed(limit));
 
         this.store(agent, {
           ...current,
           ...reading,
-          limits: reading.limits.length
-            ? [
-                ...limits,
-                ...(current?.limits ?? []).filter(
-                  (entry) =>
-                    !reading.limits.some(
-                      (limit) => limit.window === entry.window,
-                    ),
-                ),
-              ]
-            : limits,
+          limits: currentSlots(
+            reading.limits.length
+              ? [
+                  ...limits,
+                  ...(current?.limits ?? []).filter(
+                    (entry) =>
+                      !reading.limits.some((limit) => sameWindow(limit, entry)),
+                  ),
+                ]
+              : limits,
+          ),
           ...(current?.funding !== previous?.funding &&
           !this.yields(current?.funding, reading.funding)
             ? { funding: current?.funding }

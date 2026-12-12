@@ -72,6 +72,7 @@ export class JsonRpc {
   onProtocolError: (error: Error) => void = () => {};
   private sequence = 0;
   private pending = new Map<number, PendingRequest>();
+  private readonly lateOptionalReplies = new Set<number>();
   private failure?: Error;
   private readonly child: ChildExit;
   private closing?: Promise<boolean>;
@@ -99,7 +100,7 @@ export class JsonRpc {
 
   /**
    * `accept` reads the reply as its line arrives, before later lines in the same chunk.
-   * after `deadline`, the request fails and a strict connection treats a late reply as a protocol error.
+   * after a deadline, strict connections reject late replies unless the request marked its reply optional.
    */
   request(
     method: string,
@@ -109,7 +110,11 @@ export class JsonRpc {
       deadline,
     }: {
       accept?: (result: unknown) => void;
-      deadline?: { milliseconds: number; message: string };
+      deadline?: {
+        milliseconds: number;
+        message: string;
+        optionalReply?: boolean;
+      };
     } = {},
   ): Promise<unknown> {
     if (this.failure) return Promise.reject(this.failure);
@@ -121,11 +126,22 @@ export class JsonRpc {
       deadline &&
       setTimeout(() => {
         this.pending.delete(id);
+
+        if (this.strict && deadline.optionalReply)
+          this.lateOptionalReplies.add(id);
+
         result.reject(new Error(deadline.message));
       }, deadline.milliseconds);
 
     this.pending.set(id, { result, accept, timer });
-    this.write({ id, method, params });
+
+    try {
+      this.write({ id, method, params });
+    } catch (error) {
+      this.pending.delete(id);
+      clearTimeout(timer);
+      result.reject(error);
+    }
 
     return result.promise;
   }
@@ -171,6 +187,8 @@ export class JsonRpc {
   }
 
   private receive(line: string): void {
+    if (this.failure) return;
+
     try {
       const message = envelope.parse(JSON.parse(line));
       const { method, id, error } = message;
@@ -195,7 +213,9 @@ export class JsonRpc {
         const request = this.pending.get(message.id);
 
         if (!request) {
-          if (this.strict && !this.failure)
+          if (this.lateOptionalReplies.delete(message.id)) return;
+
+          if (this.strict)
             throw new Error(
               'Codex replied to a request Witch did not send or had already settled.',
             );

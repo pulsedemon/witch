@@ -150,8 +150,8 @@ test('standalone Codex limits read the account without opening a thread', async 
       (await probe.adapter.accountUsage(probe.options, { limits: [] })).limits,
     ),
     [
-      { window: '5H', percent: 12, resetsAt: 2000000000 },
-      { window: '7D', percent: 40, resetsAt: 2000500000 },
+      { slot: 'primary', window: '5H', percent: 12, resetsAt: 2000000000 },
+      { slot: 'secondary', window: '7D', percent: 40, resetsAt: 2000500000 },
     ],
   );
 
@@ -174,7 +174,7 @@ test('a Codex limits read keeps each previous window its report leaves out, past
   });
 
   assert.deepEqual(untimed(limits.slice(0, 1)), [
-    { window: '5H', percent: 12, resetsAt: 2000000000 },
+    { slot: 'primary', window: '5H', percent: 12, resetsAt: 2000000000 },
   ]);
 
   assert.ok(limits[0]!.observedAt >= before);

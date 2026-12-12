@@ -3,6 +3,7 @@ import type { Demand } from './demand.js';
 import {
   creditCapacity,
   current,
+  currentLimits,
   headroom,
   limitsFor,
   over,
@@ -14,10 +15,11 @@ import {
 function allowance(limits: readonly Limit[], now: number): number {
   return Math.min(
     ...limits.map(({ window, percent, resetsAt }) => {
-      const length = /^(\d+)([HD])(?:\s|$)/.exec(window);
+      const length = /^(\d+)([MHD])(?:\s|$)/.exec(window);
 
       const seconds = length
-        ? Number(length[1]) * (length[2] === 'D' ? 86_400 : 3600)
+        ? Number(length[1]) *
+          (length[2] === 'D' ? 86_400 : length[2] === 'H' ? 3600 : 60)
         : 0;
 
       const remaining =
@@ -82,6 +84,9 @@ export function capacity(
     comparableLoad,
     // destination credits cannot attract new work until its included window is full
     priority: included ? (reserved ? 2 : 0) : spent && credits ? 1 : undefined,
-    score: included && comparableLoad ? allowance(limits, now) / workers : 0,
+    score:
+      included && comparableLoad && currentLimits(limits, now)
+        ? allowance(limits, now) / workers
+        : undefined,
   };
 }

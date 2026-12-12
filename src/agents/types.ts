@@ -82,6 +82,7 @@ export interface Usage {
 }
 
 export interface Limit {
+  slot?: 'primary' | 'secondary';
   /** the window's length, such as `5H` or `7D`. */
   window: string;
   percent: number;
@@ -89,6 +90,22 @@ export interface Limit {
   resetsAt?: number;
   /** epoch ms when the adapter last received this window's value; a report that omits the window keeps it. */
   observedAt: number;
+}
+
+export function sameWindow(a: Limit, b: Limit): boolean {
+  return a.slot && b.slot ? a.slot === b.slot : a.window === b.window;
+}
+
+/** once both native slots are known, no window from a slot-less reading can still be missing. */
+export function currentSlots(limits: readonly Limit[]): readonly Limit[] {
+  if (
+    limits.some((entry) => !entry.slot) &&
+    limits.some((entry) => entry.slot === 'primary') &&
+    limits.some((entry) => entry.slot === 'secondary')
+  )
+    return limits.filter((entry) => entry.slot);
+
+  return limits;
 }
 
 /** a weekly window that blocks only the models its native label names. */
@@ -154,6 +171,7 @@ export interface AccountReading {
 }
 
 export interface Exhaustion {
+  windowRecovery?: false;
   at: number;
   limit?: ExhaustedLimit;
   /** the lowest credit balance observed since `at`, `null` until one is. */

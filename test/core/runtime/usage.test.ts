@@ -915,3 +915,32 @@ test('a source runtime refused for its credits stays out at the same balance and
   assert.equal(source.reads, 3);
   assert.equal(refused(latest(), undefined, at), false);
 });
+
+test('Codex window headroom cannot clear a refusal without positive included permission', async () => {
+  const published: Record<string, AccountReading>[] = [];
+  const usage = new AccountUsage([], (accounts) => published.push(accounts));
+  let observedAt = now;
+  vi.spyOn(Date, 'now').mockImplementation(() => observedAt);
+
+  try {
+    usage.exhausted('codex', '/w');
+
+    for (const allowed of [undefined, null, false, true]) {
+      observedAt++;
+
+      usage.report('codex', {
+        limits: [window('7D', 40, { observedAt })],
+        ...(allowed !== undefined && {
+          ordinaryUsage: { allowed, observedAt },
+        }),
+      });
+
+      const account = published.at(-1)!.codex!;
+      assert.equal(Boolean(account.exhausted), allowed !== true);
+      assert.equal(refused(account, undefined, observedAt), allowed !== true);
+    }
+  } finally {
+    await usage.close({});
+    vi.restoreAllMocks();
+  }
+});

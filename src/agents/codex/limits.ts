@@ -1,3 +1,4 @@
+import { currentSlots, sameWindow } from '../types.js';
 import { z } from 'zod';
 import type { JsonRpc } from './json-rpc.js';
 import type { AccountReading, Limit } from '../types.js';
@@ -5,8 +6,8 @@ import type { AccountReading, Limit } from '../types.js';
 const rateWindow = z
   .object({
     usedPercent: z.number(),
-    windowDurationMins: z.number().nullable(),
-    resetsAt: z.number().nullable(),
+    windowDurationMins: z.number().nullish(),
+    resetsAt: z.number().nullish(),
   })
   .nullish();
 
@@ -30,33 +31,68 @@ type ObservedWindow = NonNullable<z.infer<typeof rateWindow>> & {
   observedAt: number;
 };
 
+type Slot = 'primary' | 'secondary';
+
+function mergeWindow(
+  sample: ObservedWindow,
+  prior?: ObservedWindow,
+): ObservedWindow {
+  const minutes = sample.windowDurationMins ?? prior?.windowDurationMins;
+  const reset = prior?.resetsAt;
+
+  return {
+    ...sample,
+    windowDurationMins: minutes,
+    resetsAt:
+      sample.resetsAt ??
+      (minutes === prior?.windowDurationMins &&
+      reset != null &&
+      reset * 1000 > sample.observedAt
+        ? reset
+        : undefined),
+  };
+}
+
 /** `5H` for 300 minutes, `7D` for 10080. */
 function windowName(minutes: number): string {
-  return minutes % 1440 === 0
-    ? `${minutes / 1440}D`
-    : `${Math.round(minutes / 60)}H`;
+  if (minutes % 1440 === 0) return `${minutes / 1440}D`;
+
+  if (minutes % 60 === 0) return `${minutes / 60}H`;
+
+  return `${minutes}M`;
 }
 
 function windowMinutes(name: string): number {
-  return Number.parseInt(name) * (name.endsWith('D') ? 1440 : 60);
+  const minutes = Number.parseInt(name);
+
+  if (name.endsWith('D')) return minutes * 1440;
+
+  return name.endsWith('H') ? minutes * 60 : minutes;
 }
 
-async function readRateLimits(rpc: JsonRpc): Promise<{
-  rateLimits: z.infer<typeof rateLimits>;
-  accountId?: string | null;
-  ordinaryUsage: NonNullable<AccountReading['ordinaryUsage']>;
-}> {
+function readRateLimits(rpc: JsonRpc, accept?: (reply: unknown) => void) {
+  return rpc.request(
+    'account/rateLimits/read',
+    { excludeResetCreditDetails: true },
+    {
+      accept,
+      deadline: {
+        milliseconds: 30_000,
+        message: 'Codex account read timed out',
+        optionalReply: true,
+      },
+    },
+  );
+}
+
+function accountReply(reply: unknown) {
   const { ordinaryUsageAllowed, ...response } = z
     .object({
       rateLimits,
       accountId: z.string().nullish(),
       ordinaryUsageAllowed: z.boolean().nullish().catch(undefined),
     })
-    .parse(
-      await rpc.request('account/rateLimits/read', {
-        excludeResetCreditDetails: true,
-      }),
-    );
+    .parse(reply);
 
   return {
     ...response,
@@ -75,21 +111,33 @@ function workspaceDenied(reason: string | null | undefined): boolean {
 function accountFunding(
   update: z.infer<typeof rateLimits>,
   complete: boolean,
+  previous?: AccountReading['funding'],
 ): Pick<AccountReading, 'funding' | 'creditAccess'> {
   const observedAt = Date.now();
   const { credits, spendControlReached, rateLimitReachedType } = update;
 
-  const funding = credits
-    ? {
-        kind: 'credits' as const,
-        balance: credits.balance ?? null,
-        available: credits.hasCredits,
-        unlimited: credits.unlimited,
-        observedAt,
-      }
-    : complete && credits === null
-      ? { kind: 'unavailable' as const, observedAt }
-      : undefined;
+  const keepBalance =
+    !complete &&
+    credits &&
+    credits.balance == null &&
+    previous?.kind === 'credits' &&
+    previous.balance !== null &&
+    credits.hasCredits === previous.available &&
+    credits.unlimited === previous.unlimited;
+
+  const funding = keepBalance
+    ? previous
+    : credits
+      ? {
+          kind: 'credits' as const,
+          balance: credits.balance ?? null,
+          available: credits.hasCredits,
+          unlimited: credits.unlimited,
+          observedAt,
+        }
+      : complete && credits === null
+        ? { kind: 'unavailable' as const, observedAt }
+        : undefined;
 
   const denied =
     spendControlReached === true ||
@@ -116,16 +164,19 @@ function accountFunding(
 
 /** shortest window first; a window of unknown length has no name to show. */
 function windowLimits(
-  windows: readonly (ObservedWindow | null | undefined)[],
+  windows: Partial<Record<Slot, ObservedWindow | null>>,
 ): Limit[] {
-  return windows
-    .flatMap((window) =>
-      window?.windowDurationMins == null
+  return (['primary', 'secondary'] as const)
+    .flatMap((slot) => {
+      const window = windows[slot];
+
+      return window?.windowDurationMins == null
         ? []
-        : [{ ...window, minutes: window.windowDurationMins }],
-    )
+        : [{ ...window, slot, minutes: window.windowDurationMins }];
+    })
     .sort((a, b) => a.minutes - b.minutes)
-    .map(({ minutes, usedPercent, resetsAt, observedAt }) => ({
+    .map(({ minutes, usedPercent, resetsAt, observedAt, slot }) => ({
+      slot,
       window: windowName(minutes),
       percent: usedPercent,
       ...(resetsAt != null ? { resetsAt } : {}),
@@ -151,7 +202,7 @@ export async function probeAccountUsage(
     rateLimits: update,
     accountId,
     ordinaryUsage,
-  } = await readRateLimits(rpc);
+  } = accountReply(await readRateLimits(rpc));
 
   const { primary, secondary, limitId } = update;
   const identity = accountIdentity(accountId, limitId) ?? previous.identity;
@@ -160,22 +211,24 @@ export async function probeAccountUsage(
 
   const observedAt = Date.now();
 
-  const limits = windowLimits([
-    primary && { ...primary, observedAt },
-    secondary && { ...secondary, observedAt },
-  ]);
+  const limits = windowLimits({
+    primary: primary && { ...primary, observedAt },
+    secondary: secondary && { ...secondary, observedAt },
+  });
 
   return {
     ...previous,
     ...(identity ? { identity } : {}),
     ...accountFunding(update, true),
     ordinaryUsage,
-    limits: [
-      ...limits,
-      ...previous.limits.filter(
-        ({ window }) => !limits.some((limit) => limit.window === window),
-      ),
-    ].sort((a, b) => windowMinutes(a.window) - windowMinutes(b.window)),
+    limits: currentSlots(
+      [
+        ...limits,
+        ...previous.limits.filter(
+          (entry) => !limits.some((limit) => sameWindow(limit, entry)),
+        ),
+      ].sort((a, b) => windowMinutes(a.window) - windowMinutes(b.window)),
+    ),
   };
 }
 
@@ -185,48 +238,63 @@ export class CodexAccount {
   private limitId = defaultLimit;
   private windows: { primary?: ObservedWindow; secondary?: ObservedWindow } =
     {};
+  private readonly pendingUpdates = new Set<
+    (slot: Slot, sample: ObservedWindow) => void
+  >();
   private reading: AccountReading = { limits: [] };
 
   /** a reply cannot replace observations delivered while its request was pending. */
   async read(rpc: JsonRpc): Promise<AccountReading | undefined> {
     const previous = this.reading;
-    const before = { ...this.windows };
-    const { rateLimits, accountId, ordinaryUsage } = await readRateLimits(rpc);
-    const current = this.reading;
-    const windows = { ...this.windows };
-    const updated = this.update(rateLimits, true, accountId);
+    const updates: [Slot, ObservedWindow][] = [];
 
-    if (!updated) return;
-
-    const reading = { ...updated, ordinaryUsage };
-    this.reading = reading;
-
-    if (current.identity && current.identity !== reading.identity)
-      return reading;
-
-    this.windows = {
-      primary:
-        windows.primary === before.primary
-          ? this.windows.primary
-          : windows.primary,
-      secondary:
-        windows.secondary === before.secondary
-          ? this.windows.secondary
-          : windows.secondary,
+    const capture = (slot: Slot, sample: ObservedWindow) => {
+      updates.push([slot, sample]);
     };
 
-    this.reading = {
-      ...reading,
-      limits: windowLimits([this.windows.primary, this.windows.secondary]),
-      ...(current.funding !== previous.funding
-        ? { funding: current.funding }
-        : {}),
-      ...(current.creditAccess !== previous.creditAccess
-        ? { creditAccess: current.creditAccess }
-        : {}),
-    };
+    this.pendingUpdates.add(capture);
+    let accepted = false;
 
-    return this.reading;
+    await readRateLimits(rpc, (reply) => {
+      const { rateLimits, accountId, ordinaryUsage } = accountReply(reply);
+      const current = this.reading;
+      const updated = this.update(rateLimits, true, accountId);
+
+      if (!updated) return;
+
+      accepted = true;
+      const reading = { ...updated, ordinaryUsage };
+      this.reading = reading;
+
+      if (current.identity && current.identity !== reading.identity) return;
+
+      for (const [slot, sample] of updates)
+        this.windows[slot] = mergeWindow(sample, this.windows[slot]);
+
+      const rolling = current.funding;
+      const snapshot = reading.funding;
+
+      const keepSnapshot =
+        rolling?.kind === 'credits' &&
+        rolling.balance === null &&
+        snapshot?.kind === 'credits' &&
+        snapshot.balance !== null &&
+        rolling.available === snapshot.available &&
+        rolling.unlimited === snapshot.unlimited;
+
+      this.reading = {
+        ...reading,
+        limits: windowLimits(this.windows),
+        ...(current.funding !== previous.funding && !keepSnapshot
+          ? { funding: current.funding }
+          : {}),
+        ...(current.creditAccess !== previous.creditAccess
+          ? { creditAccess: current.creditAccess }
+          : {}),
+      };
+    }).finally(() => this.pendingUpdates.delete(capture));
+
+    return accepted ? this.reading : undefined;
   }
 
   update(
@@ -242,35 +310,41 @@ export class CodexAccount {
       this.reading = { limits: [], identity };
     }
 
-    if (update.limitId) {
-      if (update.limitId !== this.limitId) {
-        if (workspaceDenied(update.rateLimitReachedType)) {
-          this.reading = {
-            ...this.reading,
-            creditAccess: { state: 'unavailable', observedAt: Date.now() },
-          };
+    if (update.limitId && update.limitId !== this.limitId) {
+      if (workspaceDenied(update.rateLimitReachedType)) {
+        this.reading = {
+          ...this.reading,
+          creditAccess: { state: 'unavailable', observedAt: Date.now() },
+        };
 
-          return this.reading;
-        }
-
-        return;
+        return this.reading;
       }
 
-      this.limitId = update.limitId;
+      return;
     }
 
     const observedAt = Date.now();
 
-    if (update.primary)
-      this.windows.primary = { ...update.primary, observedAt };
+    for (const slot of ['primary', 'secondary'] as const) {
+      const sample = update[slot];
 
-    if (update.secondary)
-      this.windows.secondary = { ...update.secondary, observedAt };
+      if (!sample) continue;
+
+      const observed = { ...sample, observedAt };
+
+      this.windows[slot] = mergeWindow(
+        observed,
+        complete ? undefined : this.windows[slot],
+      );
+
+      if (!complete)
+        for (const capture of this.pendingUpdates) capture(slot, observed);
+    }
 
     this.reading = {
       ...this.reading,
-      ...accountFunding(update, complete),
-      limits: windowLimits([this.windows.primary, this.windows.secondary]),
+      ...accountFunding(update, complete, this.reading.funding),
+      limits: windowLimits(this.windows),
     };
 
     return this.reading;

@@ -718,10 +718,19 @@ function placement({
       candidates.push(next);
     }
 
+    const comparableScores = (priority: number) =>
+      candidates.every(
+        (entry) =>
+          entry.capacity.priority !== priority ||
+          entry.capacity.score !== undefined,
+      );
+
     candidates.sort(
       (left, right) =>
         left.capacity.priority! - right.capacity.priority! ||
-        right.capacity.score - left.capacity.score,
+        (comparableScores(left.capacity.priority!)
+          ? right.capacity.score! - left.capacity.score!
+          : 0),
     );
 
     const ranked = candidates[0];
@@ -814,7 +823,8 @@ function placement({
         ? `no runtime has unreserved included usage, and ${paid(selected.runtime)}`
         : ranked?.capacity.priority === 1
           ? `${selected.runtime} has usable credits for its full window`
-          : automatic || state.comparableLoad
+          : ranked?.capacity.score !== undefined &&
+              comparableScores(ranked.capacity.priority!)
             ? `${selected.runtime} has the most remaining allowance per worker among runtimes with the same coordinator protection, accounting for known reset times`
             : `${selected.runtime} has included usage left`,
       ...(pinned && selected.runtime !== runtime

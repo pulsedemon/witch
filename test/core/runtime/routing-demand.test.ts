@@ -4,6 +4,7 @@ import type { AccountReading } from '../../../src/agents/types.js';
 import { defaultPolicy, route } from '../../../src/core/runtime/routing.js';
 import type { Work } from '../../../src/core/runtime/routing.js';
 import type { Demand } from '../../../src/core/runtime/demand.js';
+import { capacity } from '../../../src/core/runtime/capacity.js';
 import { USAGE_CURRENT_MS } from '../../../src/core/runtime/usage.js';
 
 const now = 2_000_000_000_000;
@@ -432,4 +433,42 @@ test("Codex's own included-usage permission decides its room over its window, an
   );
 
   assert.match(refused.folded![0]!.reason, /codex allows no included usage/);
+});
+
+test('a half-used thirty-minute window with fifteen minutes remaining scores one', () => {
+  const reading = {
+    limits: [
+      {
+        window: '30M',
+        percent: 50,
+        observedAt: now,
+        resetsAt: now / 1000 + 900,
+      },
+    ],
+  };
+
+  assert.equal(capacity('codex', 'model', reading, empty, 80, now).score, 1);
+});
+
+test('included permission admits Codex with missing or expired windows without ranking it ahead of the caller', () => {
+  for (const limits of [
+    [],
+    [{ window: '7D', percent: 50, resetsAt: now / 1000 - 1, observedAt: now }],
+  ]) {
+    const codex = { ordinaryUsage: { allowed: true, observedAt: now }, limits };
+    const state = capacity('codex', 'model', codex, empty, 80, now);
+    assert.equal(state.included, true);
+    assert.equal(state.score, undefined);
+
+    const result = route({
+      ...base,
+      work: 'investigation',
+      caller: 'claude',
+      accounts: { claude: account(50, 120), codex },
+      demand: empty,
+    });
+
+    assert.ok('routes' in result);
+    assert.equal(result.routes[0]?.runtime, 'claude');
+  }
 });

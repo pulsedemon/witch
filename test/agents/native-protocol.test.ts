@@ -137,9 +137,16 @@ for (const runtime of ['codex', 'claude'] as const) {
           .map((event) => untimed(event.usage.account?.limits))
           .filter((value) => value !== undefined);
 
-        const expected =
+        const expected: Omit<Limit, 'observedAt'>[] =
           runtime === 'codex'
-            ? [{ window: '7D', percent: 100, resetsAt: 1797033567 }]
+            ? [
+                {
+                  slot: 'primary',
+                  window: '7D',
+                  percent: 100,
+                  resetsAt: 1797033567,
+                },
+              ]
             : [{ window: '7D', percent: 37, resetsAt: 1796507999.952 }];
 
         assert.deepEqual(limits[0], expected);

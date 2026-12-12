@@ -1,4 +1,5 @@
 import { beforeDeadline, stopDeadline } from '../../agents/shutdown.js';
+import { currentSlots, sameWindow } from '../../agents/types.js';
 import type { AccountReading } from '../../agents/types.js';
 import type {
   SharedReading,
@@ -47,16 +48,21 @@ export function mergeShared<T extends SharedReading>(
   if (base.identity && incoming.identity && base.identity !== incoming.identity)
     return newestOf(incoming) >= newestOf(base) ? incoming : base;
 
-  const limits = base.limits.map((entry) =>
-    later(
-      entry,
-      incoming.limits.find(({ window }) => window === entry.window),
-    )!,
-  );
+  const merged = [...base.limits];
 
-  for (const entry of incoming.limits)
-    if (!base.limits.some(({ window }) => window === entry.window))
-      limits.push(entry);
+  for (const next of incoming.limits) {
+    const index = merged.findIndex((entry) => sameWindow(entry, next));
+    const previous = merged[index];
+
+    if (!previous) merged.push(next);
+    else {
+      const value = later(previous, next)!;
+      const slot = next.slot ?? previous.slot;
+      merged[index] = slot && !value.slot ? { ...value, slot } : value;
+    }
+  }
+
+  const limits = currentSlots(merged);
 
   const modelLimits =
     base.modelLimits &&
