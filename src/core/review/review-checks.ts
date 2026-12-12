@@ -2,7 +2,6 @@ import { realpath } from 'node:fs/promises';
 import { dirname, extname, join, relative, resolve } from 'node:path';
 import { decodeHTMLStrict } from 'entities';
 import { gone, unlessGone } from '../../persistence/json.js';
-import { runCommand } from '../repository/command.js';
 import { gitIn, topLevel } from '../repository/checkout-git.js';
 import {
   insideDirectory,
@@ -11,7 +10,12 @@ import {
   ReviewInputError,
 } from './review-files.js';
 import type { TargetSnapshot } from './review-files.js';
-import { checkWriting, interruptsWithHtml, lineCount } from './review.js';
+import {
+  checkWriting,
+  committedReference,
+  interruptsWithHtml,
+  lineCount,
+} from './review.js';
 
 export interface CheckFailure {
   file: string;
@@ -80,14 +84,18 @@ export async function checkTargets(
     if (cached) return cached;
 
     const text = scope.commit
-      ? blob(
+      ? committedReference(
           root,
           scope.commit,
           relative(root, path),
           readContent,
           signal,
         ).then((result) =>
-          result && 'text' in result ? result.text : undefined,
+          result && 'text' in result
+            ? result.text
+            : result === null
+              ? null
+              : undefined,
         )
       : readText(path, { ...scope, root }, readContent);
 
@@ -171,13 +179,16 @@ export async function checkTargets(
         let content: string;
 
         if ('revision' in target) {
-          const read = await blob(
+          const read = await committedReference(
             repository.root,
             target.revision,
             target.path,
             readContent,
             signal,
           );
+
+          if (read === null)
+            fail(number, `link target ${shown} is not a regular file`);
 
           if (!read) continue;
 
@@ -198,6 +209,8 @@ export async function checkTargets(
           if (read == null) {
             if (read === undefined)
               fail(number, `link target ${shown} does not exist`);
+            else if (scope.commit)
+              fail(number, `link target ${shown} is not a regular file`);
 
             continue;
           }
@@ -225,6 +238,9 @@ export async function checkTargets(
         if (!path) continue;
 
         const content = await local(path);
+
+        if (content === null && scope.commit)
+          fail(number, `citation target ${cited[1]} is not a regular file`);
 
         if (content == null) continue;
 
@@ -1391,73 +1407,6 @@ async function repositoryOf(
     root,
     ...(match ? { slug: `${match[1]}/${match[2]}` } : {}),
   };
-}
-
-/** missing paths produce a finding. an unavailable revision has no local content to check. */
-async function blob(
-  cwd: string,
-  revision: string,
-  path: string,
-  readContent: boolean,
-  signal?: AbortSignal,
-): Promise<{ text: string } | { missing: true } | undefined> {
-  try {
-    const { stdout } = await runCommand(
-      'git',
-      [
-        ...(readContent ? ['show'] : ['cat-file', '-t']),
-        '--end-of-options',
-        `${revision}:${path}`,
-      ],
-      {
-        cwd,
-        signal,
-        timeout: 60_000,
-        maxBuffer: 64 * 1024 * 1024,
-        env: {
-          ...process.env,
-          LC_ALL: 'C',
-          GIT_TERMINAL_PROMPT: '0',
-          GIT_NO_REPLACE_OBJECTS: '1',
-        },
-      },
-    );
-
-    return { text: readContent ? stdout : '' };
-  } catch (error) {
-    // after Escape the caller gets the raw rejection, so a Git process group that failed to stop stays visible
-    if (signal?.aborted) throw error;
-
-    const { code, killed, stderr } = error as {
-      code?: unknown;
-      killed?: boolean;
-      stderr?: unknown;
-    };
-
-    // an object store error makes the revision's absence unknown
-    if (
-      !killed &&
-      code === 128 &&
-      typeof stderr === 'string' &&
-      !/^error: /m.test(stderr)
-    ) {
-      if (
-        /^fatal: path .* (?:does not exist in|exists on disk, but not in) /m.test(
-          stderr,
-        )
-      )
-        return { missing: true };
-
-      if (
-        /^fatal: (?:invalid object name |ambiguous argument .*: unknown revision or path )/m.test(
-          stderr,
-        )
-      )
-        return undefined;
-    }
-
-    throw error;
-  }
 }
 
 /** an absent file is undefined; null skips nonregular and out-of-scope references. */

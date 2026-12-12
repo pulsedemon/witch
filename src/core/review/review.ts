@@ -9,6 +9,7 @@ import {
   familiarRuntimeSchema,
   type FamiliarRuntime,
 } from '../../agents/familiar-runtime.js';
+import { runCommand } from '../repository/command.js';
 import type { CheckFailure } from './review-checks.js';
 import type { Routed } from '../runtime/routing.js';
 
@@ -371,6 +372,92 @@ export function interruptsWithHtml(line: string): boolean {
     (/^<(?:\?|![A-Z]|!\[CDATA\[)/.test(trimmed) ||
       marked.lexer(`text\n${trimmed}`)[1]?.type === 'html')
   );
+}
+
+/** missing paths produce a finding. an unavailable revision has no local content to check. */
+export async function committedReference(
+  cwd: string,
+  revision: string,
+  path: string,
+  readContent: boolean,
+  signal?: AbortSignal,
+): Promise<{ text: string } | { missing: true } | null | undefined> {
+  const git = (...args: string[]) =>
+    runCommand('git', args, {
+      cwd,
+      signal,
+      timeout: 60_000,
+      maxBuffer: 64 * 1024 * 1024,
+      env: {
+        ...process.env,
+        LC_ALL: 'C',
+        GIT_TERMINAL_PROMPT: '0',
+        GIT_NO_REPLACE_OBJECTS: '1',
+      },
+    });
+
+  try {
+    if (!readContent) {
+      await git('cat-file', '-t', '--end-of-options', `${revision}:${path}`);
+
+      return { text: '' };
+    }
+
+    const { stdout: entry, stderr } = await git(
+      '--literal-pathspecs',
+      'ls-tree',
+      '--format=%(objectmode) %(objectname)',
+      '--end-of-options',
+      revision,
+      '--',
+      path,
+    );
+
+    if (stderr && /^error: /m.test(stderr)) throw new Error(stderr.trim());
+
+    if (!entry) return { missing: true };
+
+    const regular = /^100(?:644|755) ([0-9a-f]+)\n$/.exec(entry);
+
+    if (!regular) return null;
+
+    const { stdout: text } = await git('cat-file', 'blob', regular[1]!);
+
+    return { text };
+  } catch (error) {
+    // after Escape the caller gets the raw rejection, so a Git process group that failed to stop stays visible
+    if (signal?.aborted) throw error;
+
+    const { code, killed, stderr } = error as {
+      code?: unknown;
+      killed?: boolean;
+      stderr?: unknown;
+    };
+
+    // an object store error makes the revision's absence unknown
+    if (
+      !killed &&
+      code === 128 &&
+      typeof stderr === 'string' &&
+      !/^error: /m.test(stderr)
+    ) {
+      if (
+        /^fatal: path .* (?:does not exist in|exists on disk, but not in) /m.test(
+          stderr,
+        )
+      )
+        return { missing: true };
+
+      if (
+        /^fatal: (?:invalid object name |Not a valid object name |not a tree object|ambiguous argument .*: unknown revision or path )/m.test(
+          stderr,
+        )
+      )
+        return undefined;
+    }
+
+    throw error;
+  }
 }
 
 /** a text's lines, not counting the empty one after a final newline. */

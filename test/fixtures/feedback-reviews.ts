@@ -3,6 +3,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { vi } from 'vitest';
 import type { TestContext } from 'vitest';
+import { NativeStopTimeout } from '../../src/agents/shutdown.js';
 import * as github from '../../src/core/review/github-reviews.js';
 import type { GitHubReviews } from '../../src/core/review/github-reviews.js';
 import type {
@@ -99,6 +100,7 @@ export async function reply(
   client: Client,
   source: GitHubReviews,
   commit = 'b'.repeat(40),
+  result?: string,
 ) {
   const saved = await record(f, client);
 
@@ -165,7 +167,54 @@ export async function reply(
     });
   }
 
-  await writeFile(batch.result, JSON.stringify({ batch: batch.id, items }));
+  await writeFile(
+    result ?? batch.result,
+    JSON.stringify({ batch: batch.id, items }),
+  );
+}
+
+export function receiptPath(prompt: string, previous?: string): string {
+  const path = /Write the result to (.+) as JSON matching this schema/.exec(
+    prompt,
+  )?.[1];
+
+  assert.ok(path);
+  assert.notEqual(path, previous);
+
+  return path;
+}
+
+export function blockedWriter(save: () => Promise<{ batch?: ReviewBatch }>) {
+  return async (reason: string, result?: string, retry = false) => {
+    const { batch } = await save();
+    assert.ok(batch);
+
+    await writeFile(
+      result ?? batch.result,
+      JSON.stringify({
+        batch: batch.id,
+        items: batch.items.map(({ id, version }) => ({
+          id,
+          version,
+          disposition: 'blocked',
+          reason,
+          retry,
+        })),
+      }),
+    );
+  };
+}
+
+/** the streamed Git read and its process close can both report the elapsed stop deadline. */
+export function isCleanupTimeout(error: unknown): boolean {
+  return (
+    error instanceof NativeStopTimeout ||
+    (error instanceof AggregateError &&
+      error.errors.length > 0 &&
+      error.errors.every(
+        (failure: unknown) => failure instanceof NativeStopTimeout,
+      ))
+  );
 }
 
 /** the last reply anchor allocated per source and pull request, so a deleted reply's anchor is never reused. */

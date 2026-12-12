@@ -9,7 +9,7 @@ import {
   isAncestor,
   unlessExit1,
 } from '../repository/checkout-git.js';
-import { streamCommand } from '../repository/command.js';
+import { runCommand, streamCommand } from '../repository/command.js';
 import type { PullRequest } from '../repository/pull-requests.js';
 import type { ReviewBatch } from './feedback-receipts.js';
 import { readGitHubReviews } from './github-reviews.js';
@@ -24,6 +24,14 @@ export interface ReviewExpansion {
 }
 
 export class ExpandedReviewRefusal extends Error {}
+
+const reviewGitEnv = () => ({
+  ...process.env,
+  LC_ALL: 'C',
+  GIT_GRAFT_FILE: '/dev/null',
+  GIT_NO_LAZY_FETCH: '1',
+  GIT_TERMINAL_PROMPT: '0',
+});
 
 const literalGit = (cwd: string, signal?: AbortSignal) => {
   const git = gitIn(cwd, signal, 'C');
@@ -92,6 +100,16 @@ export interface ReviewVerification {
   batch: ReviewBatch;
   tip: string;
   base?: string;
+}
+
+export function verificationInstruction({
+  batch,
+  tip,
+  base,
+}: ReviewVerification) {
+  return base
+    ? `Witch settled expanded verification of commit ${tip} against published head ${batch.pullRequest.commit} and published base ${base}. Recheck authorization, the published head and base, destination repository and the local tip immediately before pushing. Any permitted final non-blocking correction must pass the digest and coverage checks before using its exact commit ID. Use the verified commit ID and the literal ${JSON.stringify(`refs/heads/${batch.pullRequest.branch}`)} as the push refspec. Prove the published head is an ancestor of the exact pushed commit with GIT_GRAFT_FILE=/dev/null git --no-replace-objects merge-base --is-ancestor. Use --force-with-lease=<destination-ref>:<verified-published-head> only as the expected-old-value guard for that proven fast-forward. If any check or the lease fails, leave the push blocked and give the reason.`
+    : `${tip ? 'Witch did not settle expanded verification.' : 'Witch could not verify the prepared commit.'} Do not push or post fix replies. Record the affected findings as blocked with the reason in the report.`;
 }
 
 export async function checkExpandedReviewBinding(
@@ -249,12 +267,7 @@ function rawGit(root: string, args: readonly string[], signal: AbortSignal) {
     ['--no-replace-objects', ...args],
     {
       cwd: root,
-      env: {
-        ...process.env,
-        LC_ALL: 'C',
-        GIT_NO_LAZY_FETCH: '1',
-        GIT_TERMINAL_PROMPT: '0',
-      },
+      env: reviewGitEnv(),
       timeout: 60_000,
       signal,
     },
@@ -620,16 +633,30 @@ export async function expandedTargets(
   files: readonly string[],
   signal: AbortSignal,
 ) {
-  const git = literalGit(root, signal);
+  const git = async (...args: string[]) => {
+    const { stdout } = await runCommand(
+      'git',
+      ['--no-replace-objects', ...args],
+      {
+        cwd: root,
+        signal,
+        timeout: 60_000,
+        env: reviewGitEnv(),
+      },
+    );
+
+    return stdout.replace(/\n$/, '');
+  };
 
   const reads = [
     reviewTip(root, signal),
     isAncestor(git, originalTip, tip),
     isAncestor(git, pr.commit, originalTip),
     checkPublishedHead(pr, root, signal),
+    git('rev-parse', '--is-shallow-repository'),
   ] as const;
 
-  const [current, extendsOriginal, extendsPublished, publishedBase] =
+  const [current, extendsOriginal, extendsPublished, publishedBase, shallow] =
     await Promise.all(reads).catch(async (error: unknown) => {
       await joinStops(
         reads.map((read) =>
@@ -649,6 +676,11 @@ export async function expandedTargets(
 
   if (current !== tip)
     throw new ExpandedReviewRefusal('The prepared review commit changed.');
+
+  if (shallow !== 'false')
+    throw new ExpandedReviewRefusal(
+      'Expanded review requires complete Git history.',
+    );
 
   if (!extendsOriginal || !extendsPublished || tip === originalTip)
     throw new ExpandedReviewRefusal(

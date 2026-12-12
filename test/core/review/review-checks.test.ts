@@ -98,7 +98,8 @@ test.each([
     const controller = new AbortController();
 
     command.mockImplementation((program, args, options) => {
-      if (args[0] !== 'show') return native.runCommand(program, args, options);
+      if (args[0] !== 'cat-file' || args[1] !== 'blob')
+        return native.runCommand(program, args, options);
 
       if (name.endsWith('after Escape')) controller.abort();
 

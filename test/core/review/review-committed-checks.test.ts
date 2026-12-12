@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { rename, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, rename, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { runCommand } from '../../../src/core/repository/command.js';
 import { checkTargets } from '../../../src/core/review/review-checks.js';
+import { committedReference } from '../../../src/core/review/review.js';
 import { snapshotTargets } from '../../../src/core/review/review-files.js';
 import { git } from '../../fixtures/git.js';
 import { scratch } from '../../fixtures/scratch.js';
@@ -58,8 +59,7 @@ test('a blob link checks existence without reading content unless it cites a lin
 
   assert.ok(
     !command.mock.calls.some(
-      ([, args]) =>
-        args[0] === 'show' && args.at(-1) === `${commit}:metadata-only.txt`,
+      ([, args]) => args[0] === 'cat-file' && args[1] === 'blob',
     ),
   );
 });
@@ -82,6 +82,35 @@ test('committed mechanical checks ignore the untracked alias of a reviewed file'
       message: 'link target obsolete.md does not exist',
     },
   ]);
+});
+
+test('committed citations require regular files and read executable file content', async () => {
+  const { root } = await committed({
+    'plan.md':
+      '`folder:1`\n[folder](folder#L1)\n[alias](alias.md#target)\n[script](script.sh#L2)\n',
+    'target.md': '# Target\n',
+    'script.sh': '#!/bin/sh\necho ready\n',
+  });
+
+  await mkdir(join(root, 'folder'));
+  await writeFile(join(root, 'folder', 'file'), 'one\n');
+  await symlink('target.md', join(root, 'alias.md'));
+  await git(root, 'add', '-A');
+  await git(root, 'update-index', '--chmod=+x', 'script.sh');
+  await git(root, 'commit', '-m', 'add referenced entry types');
+  const commit = await git(root, 'rev-parse', 'HEAD');
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+
+  assert.deepEqual(
+    (await checkTargets(root, snapshot, { root, commit })).map(
+      ({ line, message }) => [line, message],
+    ),
+    [
+      [1, 'citation target folder is not a regular file'],
+      [2, 'link target folder is not a regular file'],
+      [3, 'link target alias.md is not a regular file'],
+    ],
+  );
 });
 
 test('list-item fences hide example links and leave following prose visible', async () => {
@@ -151,4 +180,27 @@ test('lazy quote continuations skip writing rules while checking links and citat
       [8, 'em dash in prose'],
     ],
   );
+});
+
+test('a branch move after mode lookup preserves the verified blob', async () => {
+  const { root, commit } = await committed({ 'guide.md': '# Original\n' });
+  await git(root, 'branch', 'moving', commit);
+  await writeFile(join(root, 'guide.md'), '# Later\n');
+  await git(root, 'commit', '-am', 'change guide');
+  const read = vi.mocked(runCommand);
+
+  const { runCommand: original } = await vi.importActual<{
+    runCommand: typeof runCommand;
+  }>('../../../src/core/repository/command.js');
+
+  read.mockImplementationOnce(async (...args) => {
+    const entry = await original(...args);
+    await git(root, 'branch', '-f', 'moving', 'HEAD');
+
+    return entry;
+  });
+
+  assert.deepEqual(await committedReference(root, 'moving', 'guide.md', true), {
+    text: '# Original\n',
+  });
 });

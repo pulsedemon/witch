@@ -171,11 +171,12 @@ export class ReviewOwnership {
 
     const { stdout } = await runCommand(
       'git',
-      ['symbolic-ref', '--quiet', '--short', 'HEAD'],
+      ['symbolic-ref', '--quiet', 'HEAD'],
       { cwd: scope.cwd, timeout: 10_000, signal },
     );
 
-    if (stdout.trim() !== pr.branch || !this.matches(scope, pr)) return;
+    if (stdout.trim() !== `refs/heads/${pr.branch}` || !this.matches(scope, pr))
+      return;
 
     return { scope, claim };
   }

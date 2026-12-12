@@ -23,7 +23,14 @@ import { parseExpansion } from '../../../src/core/review/review.js';
 import { quote } from '../../../src/shell.js';
 import { when } from '../../fixtures/coordinator.js';
 import { git } from '../../fixtures/coordination.js';
-import { record, reply, setup } from '../../fixtures/feedback-reviews.js';
+import {
+  blockedWriter,
+  isCleanupTimeout,
+  receiptPath,
+  record,
+  reply,
+  setup,
+} from '../../fixtures/feedback-reviews.js';
 import { claudeRoute } from '../../fixtures/review-harness.js';
 import { scratch } from '../../fixtures/scratch.js';
 
@@ -198,6 +205,7 @@ async function expanding(
   let phase = 0;
   let prepared = '';
   let receipt = '';
+  let priorResult = '';
   let batchId = '';
   let blocked = '';
   const preflight = Promise.withResolvers<AbortSignal>();
@@ -499,29 +507,7 @@ async function expanding(
     ];
   };
 
-  const writeBlocked = async (
-    reason: string,
-    result?: string,
-    retry = false,
-  ) => {
-    const { batch } = await save();
-    assert.ok(batch);
-
-    await writeFile(
-      result ?? batch.result,
-      JSON.stringify({
-        batch: batch.id,
-        items: batch.items.map(({ id, version }) => ({
-          id,
-          version,
-          disposition: 'blocked',
-          reason,
-          retry,
-        })),
-      }),
-    );
-  };
-
+  const writeBlocked = blockedWriter(save);
   x.a.a.refuseSteer = true;
 
   x.a.a.reply = (prompt) => {
@@ -585,8 +571,10 @@ async function expanding(
 
       assert.match(
         prompt,
-        /only when the union contains deletions and no paths still present/,
+        /union contains deletions and no paths still present/,
       );
+
+      priorResult = receiptPath(prompt);
 
       if (deletions) {
         await at('rm', behavior, 'constructor', 'test/check.ts');
@@ -685,8 +673,6 @@ async function expanding(
         await write('test/check.ts', 'export const expected = 2;\n');
         prepared = await commit('expand feedback fix', 'test/check.ts');
       }
-
-      const priorResult = (await save()).batch!.result;
 
       if (fault === 'successor HEAD unavailable') {
         await at('symbolic-ref', 'HEAD', 'refs/heads/unborn');
@@ -821,6 +807,12 @@ async function expanding(
       }
 
       assert.equal(await published(), initial);
+
+      assert.match(
+        prompt,
+        /GIT_GRAFT_FILE=\/dev\/null git --no-replace-objects merge-base --is-ancestor/,
+      );
+
       await at('merge-base', '--is-ancestor', initial, prepared);
 
       await at(
@@ -830,7 +822,14 @@ async function expanding(
         prepared + ':' + ref,
       );
 
-      await reply(x.f, x.a, x.source, prepared);
+      await reply(
+        x.f,
+        x.a,
+        x.source,
+        prepared,
+        receiptPath(prompt, priorResult),
+      );
+
       receipt = prepared;
     } else if (prompt.startsWith(followUp)) {
       if (fault === 'missing initial commit')
@@ -899,7 +898,7 @@ async function expanding(
       switchRuntime
         ? x.c.selectModel({ agent: 'b', id: 'b-model' })
         : x.c.interrupt({ deadline }),
-      NativeStopTimeout,
+      isCleanupTimeout,
     );
 
     try {

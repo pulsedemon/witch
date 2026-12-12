@@ -1147,20 +1147,11 @@ test('a continuation that read its outcome and then failed leaves no copy to sen
 test('expanded preflight waits for sibling Git cleanup when another binding read aborts', async (t) => {
   const { cwd, source } = await setup(t);
   const stop = new AbortController();
-  const pending = Promise.withResolvers<string>();
+  const pending = Promise.withResolvers<never>();
+  const run = repositoryCommand.runCommand;
 
-  vi.spyOn(checkoutGit, 'gitIn').mockImplementation(
-    () => async (_literal, action) => {
-      if (action === 'merge-base') return pending.promise;
-
-      return new Promise((_, reject) =>
-        stop.signal.addEventListener(
-          'abort',
-          () => reject(stop.signal.reason),
-          { once: true },
-        ),
-      );
-    },
+  vi.spyOn(repositoryCommand, 'runCommand').mockImplementation((...args) =>
+    args[1][1] === 'merge-base' ? pending.promise : run(...args),
   );
 
   const stopped = assert.rejects(
@@ -1288,28 +1279,21 @@ test.for(['source', 'commit', 'html', 'html-comment', undefined])(
   },
 );
 
-test('an initial HEAD capture timeout reaches the missing-commit continuation', async (t) => {
+test('an initial HEAD capture timeout reports late cleanup failure and reaches the missing-commit continuation', async (t) => {
   const r = await requesting(t);
+  const { turns } = r.x.c as unknown as { turns: TurnRunner };
+  const notices = vi.spyOn(turns, 'reportNotice');
+  const owner = r.x.c.snapshot.conversation!.id;
   const deadline = new AbortController();
+  const cleanup = Promise.withResolvers<never>();
 
   r.script.feedback = async () => {
     vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal);
-
-    vi.spyOn(checkoutGit, 'gitIn').mockImplementationOnce(
-      (_cwd, signal) => async () => {
-        assert.ok(signal);
-
-        return new Promise((_, reject) =>
-          signal.addEventListener('abort', () => reject(signal.reason), {
-            once: true,
-          }),
-        );
-      },
-    );
-
+    vi.spyOn(checkoutGit, 'gitIn').mockReturnValueOnce(() => cleanup.promise);
     const admission = r.requestReview();
     deadline.abort(new DOMException('HEAD deadline', 'TimeoutError'));
     await admission;
+    cleanup.reject(new NativeStopTimeout());
   };
 
   r.script.continuation = async () => {
@@ -1321,8 +1305,33 @@ test('an initial HEAD capture timeout reaches the missing-commit continuation', 
 
   await r.x.observe();
   await r.settled('blocked');
+
+  assert.ok(
+    r.x.c.snapshot.items.some(({ text }) =>
+      text.includes(
+        'Review HEAD cleanup failed: Native agent shutdown timed out',
+      ),
+    ),
+  );
+
+  assert.ok(
+    notices.mock.calls.some(
+      ([inbox, text]) =>
+        inbox.conversation === owner &&
+        text.startsWith('Review HEAD cleanup failed:'),
+    ),
+  );
+
   assert.equal(r.followUps(), 1);
   assert.deepEqual(r.reviewed, []);
+});
+
+test('feedback owns a checked-out branch with a same-named tag', async (t) => {
+  const r = await requesting(t);
+  await git('-C', r.x.cwd, 'tag', r.x.source.pullRequest.branch);
+  await r.x.observe();
+  await r.settled('handled');
+  assert.deepEqual(r.reviewed, ['plan.md']);
 });
 
 test.for(['escape', 'peer pause'] as const)(
@@ -1370,52 +1379,82 @@ test.for(['escape', 'peer pause'] as const)(
   },
 );
 
-test('coverage includes a path introduced only by an outgoing unrelated root', async (t) => {
-  const { cwd, source } = await setup(t);
+test.for(['unrelated root', 'grafted tip', 'shallow side'] as const)(
+  'expanded coverage checks history with an %s',
+  async (history, t) => {
+    const { cwd, source } = await setup(t);
 
-  const at = async (...args: string[]) =>
-    (await git('-C', cwd, ...args)).stdout.trim();
+    const at = async (...args: string[]) =>
+      (await git('-C', cwd, ...args)).stdout.trim();
 
-  const published = await at('rev-parse', 'HEAD');
-  source.pullRequest.commit = source.baseCommit = published;
-  await at('config', 'log.showRoot', 'false');
-  await files.writeFile(join(cwd, 'review.md'), 'reviewed\n');
-  await at('add', 'review.md');
-  await at('commit', '-m', 'prepare');
-  const original = await at('rev-parse', 'HEAD');
-  const tree = await at('write-tree');
-  await at('read-tree', '--empty');
-  await files.writeFile(join(cwd, 'root-only.md'), 'discarded\n');
-  await at('add', 'root-only.md');
+    const published = await at('rev-parse', 'HEAD');
+    source.pullRequest.commit = source.baseCommit = published;
+    await at('config', 'log.showRoot', 'false');
+    await files.writeFile(join(cwd, 'review.md'), 'reviewed\n');
+    await at('add', 'review.md');
+    await at('commit', '-m', 'prepare');
+    const original = await at('rev-parse', 'HEAD');
+    const tree = await at('write-tree');
+    await at('read-tree', '--empty');
+    await files.writeFile(join(cwd, 'root-only.md'), 'discarded\n');
+    await at('add', 'root-only.md');
 
-  const root = await at(
-    'commit-tree',
-    await at('write-tree'),
-    '-m',
-    'unrelated root',
-  );
+    const root = await at(
+      'commit-tree',
+      await at('write-tree'),
+      '-m',
+      'unrelated root',
+    );
 
-  const tip = await at(
-    'commit-tree',
-    tree,
-    '-p',
-    original,
-    '-p',
-    root,
-    '-m',
-    'discard the root file',
-  );
+    const side =
+      history === 'shallow side'
+        ? await at('commit-tree', tree, '-p', root, '-m', 'discard on the side')
+        : root;
 
-  await at('update-ref', 'HEAD', tip);
+    const tip = await at(
+      'commit-tree',
+      tree,
+      '-p',
+      original,
+      '-p',
+      side,
+      '-m',
+      'discard the root file',
+    );
 
-  const coverage = await expandedTargets(
-    cwd,
-    source.pullRequest,
-    original,
-    tip,
-    ['review.md'],
-    new AbortController().signal,
-  );
+    await at('update-ref', 'HEAD', tip);
 
-  assert.deepEqual(coverage.deleted, ['root-only.md']);
-});
+    if (history === 'grafted tip') {
+      const grafts = await at(
+        'rev-parse',
+        '--path-format=absolute',
+        '--git-path',
+        'info/grafts',
+      );
+
+      await files.writeFile(grafts, `${tip}\n`);
+    } else if (history === 'shallow side') {
+      const shallow = await at(
+        'rev-parse',
+        '--path-format=absolute',
+        '--git-path',
+        'shallow',
+      );
+
+      await files.writeFile(shallow, `${side}\n`);
+    }
+
+    const coverage = expandedTargets(
+      cwd,
+      source.pullRequest,
+      original,
+      tip,
+      ['review.md'],
+      new AbortController().signal,
+    );
+
+    if (history === 'shallow side')
+      await assert.rejects(coverage, /requires complete Git history/);
+    else assert.deepEqual((await coverage).deleted, ['root-only.md']);
+  },
+);

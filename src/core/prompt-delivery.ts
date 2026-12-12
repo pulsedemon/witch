@@ -16,10 +16,9 @@ import { controlWindow } from '../persistence/control-window.js';
 import {
   captureTip,
   checkExpandedReviewBinding,
-} from './review/expanded-review.js';
-import type {
-  ReviewExpansion,
-  ReviewVerification,
+  verificationInstruction,
+  type ReviewExpansion,
+  type ReviewVerification,
 } from './review/expanded-review.js';
 import type { ReviewBatch } from './review/feedback-receipts.js';
 import { interruptibleRead } from './review/review-files.js';
@@ -211,7 +210,6 @@ export class PromptDelivery {
     )
       return false;
 
-    // a submission made after an error runs past it
     if (this.deferred?.submission === this.halts || this.waiting === this.halts)
       return true;
 
@@ -310,7 +308,7 @@ export class PromptDelivery {
     expansion: ReviewExpansion | undefined,
     deadline: number,
   ) {
-    const { cwd } = this.host.current();
+    const { cwd, id } = this.host.current();
     const stop = new AbortController();
 
     const timeout = AbortSignal.timeout(
@@ -319,8 +317,20 @@ export class PromptDelivery {
 
     const { signal, tip, cleanup } = captureTip(cwd, timeout, stop.signal);
     this.reviewCaptures.add(cleanup);
-    const forget = () => this.reviewCaptures.delete(cleanup);
-    void cleanup.then(forget, forget);
+    const inbox = this.turns.beginReport(id);
+
+    void cleanup
+      .catch((error: unknown) => {
+        if (timeout.aborted && signal.reason === timeout.reason)
+          this.turns.reportNotice(
+            inbox,
+            `Review HEAD cleanup failed: ${errorMessage(error)}`,
+          );
+      })
+      .finally(() => {
+        this.reviewCaptures.delete(cleanup);
+        this.turns.endReport(inbox);
+      });
 
     const admitted = interruptibleRead(async () => {
       const bound = await (expansion ? tip : tip.catch(() => undefined));
@@ -474,7 +484,6 @@ export class PromptDelivery {
     const lost = await this.checkReviewBinding();
     const tip = await pending?.tip;
 
-    // a drop meanwhile bumps the epoch, so an identical request admitted after it isn't judged by this read
     if (
       this.host.record() !== record ||
       this.host.reviews.requested !== argument ||
@@ -505,7 +514,6 @@ export class PromptDelivery {
     let verification: Continuation['verification'];
     this.pendingFeedbackReview = undefined;
 
-    // a review that ends without its continuation leaves its outcome for a later turn, still as a report
     const keep = () => {
       if (record && this.host.record() === record)
         this.turns.retainReport(record.id, reviewReport({ argument, outcome }));
@@ -595,7 +603,6 @@ export class PromptDelivery {
       return true;
     }
 
-    // a prompt queued during the read goes first, as queued prompts went before the review
     if (this.host.snapshot().queue.length) return false;
 
     this.continuing = undefined;
@@ -610,11 +617,8 @@ export class PromptDelivery {
     if (expansion && review) {
       this.expansionTurn = { batch: review, expansion };
       instruction += `\n\nWitch requires expanded verification for this batch. This outcome does not authorize a push. Recheck the numbered blockers and the authority for each fix. Finish the authorized fixes, verify them, and commit only this batch's changes on ${expansion.tip}. Request /review from the checkout root. Cover the union of paths changed by outgoing commits outside the published base's history and paths changed from each merge base of the published base and prepared tip to that tip. Outgoing merge commits contribute paths that differ from all parents. Name every path in that union still present at the tip, including paths changed on the published pull request before this batch. Use --review '' only when the union contains deletions and no paths still present at the tip. End this turn after admission without pushing, posting fix replies, or writing the receipt. If you cannot make the required fix or the request is refused, record the affected findings as blocked and give the reason.`;
-    } else if (verification) {
-      instruction += verification.base
-        ? `\n\nWitch settled expanded verification of commit ${verification.tip} against published head ${verification.batch.pullRequest.commit} and published base ${verification.base}. Recheck authorization, the published head and base, destination repository and the local tip immediately before pushing. Any permitted final non-blocking correction must pass the digest and coverage checks before using its exact commit ID. Use the verified commit ID and the literal ${JSON.stringify(`refs/heads/${verification.batch.pullRequest.branch}`)} as the push refspec. Prove the published head is an ancestor of the exact pushed commit with git --no-replace-objects merge-base --is-ancestor. Use --force-with-lease=<destination-ref>:<verified-published-head> only as the expected-old-value guard for that proven fast-forward. If any check or the lease fails, leave the push blocked and give the reason.`
-        : `\n\n${verification.tip ? 'Witch did not settle expanded verification.' : 'Witch could not verify the prepared commit.'} Do not push or post fix replies. Record the affected findings as blocked with the reason in the report.`;
-    }
+    } else if (verification)
+      instruction += `\n\n${verificationInstruction(verification)}`;
 
     let result: TurnResult | undefined;
 
@@ -748,7 +752,6 @@ export class PromptDelivery {
       return 'its review handling was revoked';
   }
 
-  /** Escape drops a waiting request, holds automatic work until the next prompt and gives a queue a native run held back to the composer. */
   interrupted(options: AgentStopOptions): Promise<void> {
     const checked = this.reviewPreflight?.checked;
     const captures = this.stopReviewCaptures(stopDeadline(options.deadline));
@@ -780,7 +783,6 @@ export class PromptDelivery {
       return;
     }
 
-    // the hold's release replays it
     if (this.deliveryHeld) return;
 
     const replay = () => {
@@ -881,7 +883,6 @@ export class PromptDelivery {
       .finally(() => {
         this.admissions--;
 
-        // a failed admission loses its prompt here as it does live
         if (this.arriving.includes(arriving)) {
           this.arriving = without(this.arriving, [arriving]);
           this.saveQueue();
