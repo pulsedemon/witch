@@ -1,3 +1,8 @@
+import {
+  beforeDeadline,
+  stopDeadline,
+  stopOptions,
+} from '../../agents/shutdown.js';
 import { errorMessage } from '../../errors.js';
 import { ownEntries } from '../../persistence/claim-ledger.js';
 import { interruptibleRead } from '../review/review-files.js';
@@ -29,7 +34,11 @@ interface ReviewOwnershipPort {
 
   claims(): Promise<TaskClaim[]>;
 
-  scope(cwd: string, signal: AbortSignal): Promise<{ project: string }>;
+  scope(
+    cwd: string,
+    signal: AbortSignal,
+    track: (read: Promise<unknown>) => void,
+  ): Promise<{ project: string }>;
 
   current(): ReviewScope;
 
@@ -132,14 +141,30 @@ export class ReviewOwnership {
 
   /** preflight reads the current claim without leaving other turns or shutdown waiting for a shared refresh. */
   private async preflightClaim(scope: ReviewScope, signal: AbortSignal) {
-    return interruptibleRead(async () => {
-      const { project } = await this.port.scope(scope.cwd, signal);
+    let git: Promise<unknown> | undefined;
+
+    try {
+      const { project } = await interruptibleRead(
+        () =>
+          this.port.scope(scope.cwd, signal, (read) => {
+            git = read;
+          }),
+        signal,
+      );
+
       signal.throwIfAborted();
 
       if (project === scope.owner.project)
-        return ownEntries(await this.port.claims(), scope.owner.conversation)
-          .active;
-    }, signal);
+        return ownEntries(
+          await interruptibleRead(() => this.port.claims(), signal),
+          scope.owner.conversation,
+        ).active;
+    } catch (error) {
+      if (signal.aborted && git)
+        await beforeDeadline(git, stopDeadline(stopOptions(signal)?.deadline));
+
+      throw error;
+    }
   }
 
   private async inspect(
