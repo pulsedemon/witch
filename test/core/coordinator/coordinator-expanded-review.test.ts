@@ -3,7 +3,16 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
-import { reviewCommitPushed } from '../../../src/core/review/github-reviews.js';
+import {
+  NativeStopTimeout,
+  stopOptions,
+} from '../../../src/agents/shutdown.js';
+import * as expandedReview from '../../../src/core/review/expanded-review.js';
+import { retryable } from '../../../src/core/review/feedback-receipts.js';
+import {
+  readGitHubReviews,
+  reviewCommitPushed,
+} from '../../../src/core/review/github-reviews.js';
 import { parseExpansion } from '../../../src/core/review/review.js';
 import { quote } from '../../../src/shell.js';
 import { when } from '../../fixtures/coordinator.js';
@@ -30,6 +39,13 @@ type Fault =
   | 'commit before verification'
   | 'working edit before verification'
   | 'remote moved'
+  | 'base moved after verification'
+  | 'base unavailable locally'
+  | 'interrupted preflight'
+  | 'interrupted Git preflight'
+  | 'HEAD capture timed out'
+  | 'replacement tip'
+  | 'octopus merge'
   | 'refusal'
   | 'unresolved'
   | 'conflicting reply';
@@ -106,6 +122,7 @@ async function expanding(
   };
 
   publishFixtureHead(initial);
+  x.source.baseCommit = initial;
 
   if (subdirectory) {
     await at('switch', '-c', 'published-base');
@@ -125,6 +142,8 @@ async function expanding(
   let receipt = '';
   let batchId = '';
   let blocked = '';
+  const preflight = Promise.withResolvers<AbortSignal>();
+  const gitCleanup = Promise.withResolvers<never>();
   const launch = x.c.reviewers.run.bind(x.c.reviewers);
   x.a.coordination.ownFamiliars = x.c.reviewers;
 
@@ -240,6 +259,47 @@ async function expanding(
 
     if (subdirectory) assert.match(brief, /^-export const oldBase = 3;/m);
 
+    if (fault === 'base moved after verification')
+      x.source.baseCommit = prepared;
+
+    if (fault === 'interrupted preflight')
+      vi.mocked(readGitHubReviews).mockImplementationOnce(
+        async (_pr, _cwd, signal) => {
+          assert.ok(signal);
+          const stopped = Promise.withResolvers<never>();
+
+          signal.addEventListener(
+            'abort',
+            () => stopped.reject(signal.reason),
+            { once: true },
+          );
+
+          preflight.resolve(signal);
+
+          return stopped.promise;
+        },
+      );
+
+    if (fault === 'interrupted Git preflight') {
+      const unsubscribe = x.c.subscribe(() => {
+        if (!x.c.snapshot.items.at(-1)?.text.startsWith('Review finished:'))
+          return;
+
+        unsubscribe();
+
+        vi.spyOn(expandedReview, 'reviewTip').mockImplementationOnce(
+          async (_cwd, signal) => {
+            assert.ok(signal);
+            preflight.resolve(signal);
+
+            return gitCleanup.promise;
+          },
+        );
+      });
+
+      t.onTestFinished(unsubscribe);
+    }
+
     return [
       {
         code: 0,
@@ -250,12 +310,16 @@ async function expanding(
     ];
   };
 
-  const writeBlocked = async (reason: string) => {
+  const writeBlocked = async (
+    reason: string,
+    result?: string,
+    retry = false,
+  ) => {
     const { batch } = await save();
     assert.ok(batch);
 
     await writeFile(
-      batch.result,
+      result ?? batch.result,
       JSON.stringify({
         batch: batch.id,
         items: batch.items.map(({ id, version }) => ({
@@ -263,6 +327,7 @@ async function expanding(
           version,
           disposition: 'blocked',
           reason,
+          retry,
         })),
       }),
     );
@@ -287,6 +352,13 @@ async function expanding(
     ) {
       await write(behavior, 'export const limit = 2;\n');
       prepared = await commit('feedback fix', behavior);
+
+      if (fault === 'replacement tip') {
+        await write(behavior, 'export const limit = 3;\n');
+        const substitute = await commit('replacement tree', behavior);
+        await at('update-ref', ref, prepared);
+        await at('replace', prepared, substitute);
+      }
 
       if (fault === 'missing initial commit') {
         await at('symbolic-ref', 'HEAD', 'refs/heads/unborn');
@@ -331,15 +403,113 @@ async function expanding(
         await at('switch', 'feat/reviews');
         await at('merge', '--no-ff', '--no-edit', 'side-fix');
         prepared = (await at('rev-parse', 'HEAD')).stdout.trim();
+      } else if (fault === 'octopus merge') {
+        const output = async (...args: string[]) =>
+          (await at(...args)).stdout.trim();
+
+        const baseTree = await output('rev-parse', `${initial}^{tree}`);
+
+        const sideA = await output(
+          'commit-tree',
+          baseTree,
+          '-p',
+          initial,
+          '-m',
+          'first side',
+        );
+
+        const sideB = await output(
+          'commit-tree',
+          baseTree,
+          '-p',
+          initial,
+          '-m',
+          'second side',
+        );
+
+        await write('test/check.ts', 'export const expected = 2;\n');
+        await at('add', 'test/check.ts');
+        const tree = await output('write-tree');
+
+        prepared = await output(
+          'commit-tree',
+          tree,
+          '-p',
+          prepared,
+          '-p',
+          sideA,
+          '-p',
+          sideB,
+          '-m',
+          'merge edits',
+        );
+
+        await at('update-ref', ref, prepared);
       } else {
         await write('test/check.ts', 'export const expected = 2;\n');
         prepared = await commit('expand feedback fix', 'test/check.ts');
       }
 
+      const priorResult = (await save()).batch!.result;
+
+      if (fault === 'HEAD capture timed out') {
+        const entered = Promise.withResolvers<void>();
+        const head = Promise.withResolvers<string>();
+        const deadline = new AbortController();
+
+        const timeout = vi
+          .spyOn(AbortSignal, 'timeout')
+          .mockReturnValueOnce(deadline.signal);
+
+        const tip = vi
+          .spyOn(expandedReview, 'reviewTip')
+          .mockImplementationOnce(async () => {
+            entered.resolve();
+
+            return head.promise;
+          });
+
+        try {
+          const refused = assert.rejects(
+            async () => request(`${behavior} test/check.ts`),
+            {
+              name: 'TimeoutError',
+            },
+          );
+
+          await entered.promise;
+          assert.equal((await save()).batch!.result, priorResult);
+
+          deadline.abort(
+            new DOMException('HEAD capture timed out', 'TimeoutError'),
+          );
+
+          await refused;
+
+          await writeBlocked(
+            'the HEAD capture timed out and can be retried',
+            priorResult,
+            true,
+          );
+        } finally {
+          head.resolve(prepared);
+          timeout.mockRestore();
+          tip.mockRestore();
+        }
+
+        return;
+      }
+
       await request(deletions ? '' : `${behavior} test/check.ts`);
 
-      if (earlyReceipt)
-        await writeBlocked('the early result cannot settle the batch');
+      if (earlyReceipt) {
+        assert.notEqual((await save()).batch!.result, priorResult);
+
+        await writeBlocked(
+          'the early result cannot settle the batch',
+          priorResult,
+        );
+      }
 
       if (
         fault === 'commit before verification' ||
@@ -348,6 +518,9 @@ async function expanding(
         void x.c.send('queued edit');
 
       if (fault === 'remote moved') publishFixtureHead(prepared);
+
+      if (fault === 'base unavailable locally')
+        x.source.baseCommit = 'c'.repeat(40);
     } else if (prompt.includes('Witch settled expanded verification')) {
       assert.equal(fault, undefined);
       assert.equal(phase, 2);
@@ -372,6 +545,24 @@ async function expanding(
 
   await x.observe();
 
+  if (fault === 'interrupted preflight') {
+    const signal = await preflight.promise;
+    await x.c.interrupt();
+    assert.equal(signal.aborted, true);
+  }
+
+  if (fault === 'interrupted Git preflight') {
+    const signal = await preflight.promise;
+    const deadline = performance.now();
+
+    try {
+      await x.c.interrupt({ deadline });
+      assert.equal(stopOptions(signal)?.deadline, deadline);
+    } finally {
+      gitCleanup.reject(new NativeStopTimeout());
+    }
+  }
+
   const finished = (text: string) =>
     /(?:2 handled, 0 pending, 0 blocked|0 handled, 0 pending, 2 blocked)/.test(
       text,
@@ -388,7 +579,22 @@ async function expanding(
       x.c.snapshot.items.filter(({ text }) => finished(text)).at(-1)?.text,
   );
 
-  return { initial, prepared, receipt, blocked, phase, published, remote };
+  if (fault === 'base moved after verification')
+    blocked =
+      x.c.snapshot.items.find(({ text }) =>
+        text.includes('the published base changed after verification'),
+      )?.text ?? '';
+
+  return {
+    initial,
+    prepared,
+    receipt,
+    blocked,
+    phase,
+    published,
+    remote,
+    state: await save(),
+  };
 }
 
 test('an expanded review holds its batch and verifies a merged fix outside the conversation directory', async (t) => {
@@ -419,13 +625,77 @@ test('deletion-only verification registers a reviewer without live review target
   );
 });
 
+test('interrupting the expanded verification preflight stops the GitHub read and withholds the push', async (t) => {
+  const run = await expanding(t, { fault: 'interrupted preflight' });
+  assert.equal(run.phase, 2);
+  assert.equal(run.receipt, '');
+  assert.equal(await run.published(), run.initial);
+});
+
+test('the expanded verification Git preflight receives the shared stop deadline', async (t) => {
+  const run = await expanding(t, { fault: 'interrupted Git preflight' });
+  assert.equal(run.phase, 2);
+  assert.equal(run.receipt, '');
+  assert.equal(await run.published(), run.initial);
+});
+
+test('a HEAD capture timeout preserves the expansion turn receipt and retry flag', async (t) => {
+  const run = await expanding(t, { fault: 'HEAD capture timed out' });
+  assert.equal(run.phase, 1);
+
+  assert.ok(
+    run.state.items.every(
+      (item) =>
+        retryable(item) &&
+        item.reason === 'the HEAD capture timed out and can be retried',
+    ),
+  );
+
+  assert.equal(await run.published(), run.initial);
+});
+
+test('a feedback review with an expired control deadline never queues', async (t) => {
+  const x = await setup(t);
+
+  x.a.a.onSend = async (prompt) => {
+    if (!prompt.startsWith('Witch started this turn to handle review feedback'))
+      return;
+
+    assert.throws(
+      () => x.a.coordination.requestReview!('plan.md', Date.now()),
+      /control request ran out of time/,
+    );
+
+    await reply(x.f, x.a, x.source);
+  };
+
+  await x.observe();
+  await x.handled();
+
+  assert.ok(
+    !x.c.snapshot.items.some(({ text }) => text.includes('Pending: /review')),
+  );
+});
+
 test.for([
   ['missing initial commit', 0, /could not capture the prepared commit/],
   ['working edit before discovery', 0, /reviewed bytes do not match/],
+  ['replacement tip', 0, /reviewed bytes do not match/],
   ['commit before discovery', 0, /prepared review commit changed/],
   ['commit before verification', 1, /prepared review commit changed/],
   ['working edit before verification', 1, /reviewed bytes do not match/],
   ['remote moved', 1, /published pull request head changed/],
+  [
+    'base unavailable locally',
+    1,
+    /published base commit c{40} is unavailable locally/,
+  ],
+  [
+    'base moved after verification',
+    2,
+    /published base changed after verification/,
+  ],
+  ['octopus merge', 1, /outgoing merge with more than two parents/],
   ['refusal', 2, /reviewer refused/],
   ['unresolved', 2, /unresolved or new blockers/],
   ['conflicting reply', 1, /invalid or conflicting blockers/],

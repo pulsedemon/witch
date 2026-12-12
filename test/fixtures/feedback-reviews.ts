@@ -5,7 +5,10 @@ import { vi } from 'vitest';
 import type { TestContext } from 'vitest';
 import * as github from '../../src/core/review/github-reviews.js';
 import type { GitHubReviews } from '../../src/core/review/github-reviews.js';
-import type { ReviewResult } from '../../src/core/review/feedback-receipts.js';
+import type {
+  ReviewBatch,
+  ReviewResult,
+} from '../../src/core/review/feedback-receipts.js';
 import { conversationRecordSchema } from '../../src/core/state.js';
 import { orderedCleanup } from './cleanup.js';
 import { unitCoordinationFixture, git } from './coordination.js';
@@ -108,10 +111,10 @@ export async function reply(
 
   // the native agent takes its item ids, versions and links from the packet
   const packet = JSON.parse(await readFile(batch.packet, 'utf8')) as {
-    batch: unknown;
+    batch: ReviewBatch;
   };
 
-  assert.deepEqual(packet.batch, batch);
+  assert.deepEqual({ ...packet.batch, result: batch.result }, batch);
   const items: ReviewResult['items'] = [];
 
   for (const expected of batch.items) {

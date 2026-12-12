@@ -497,10 +497,10 @@ test('an inaccessible sibling reference has no bearing on the checkout review', 
   }
 });
 
-test('link to a missing heading fails', async () => {
+test('a multiline link to a missing heading reports the line where the link starts', async () => {
   assert.deepEqual(
     await check({
-      'plan.md': '# Plan\n\nsee [rules](rules.md#missing-heading)\n',
+      'plan.md': '# Plan\n\n> see [rules](\n> rules.md#missing-heading)\n',
       'rules.md': '# Witch commands and compaction\n',
     }),
     ['3: no heading in rules.md has the anchor #missing-heading'],
@@ -1449,6 +1449,7 @@ test('writing checks skip code, link targets, URLs and quotes', async () => {
         '```',
         'inline `PR`',
         '[t](https://example.com/AI)',
+        '[CI](\nCI.md\n"draft — AI"\n)',
         '<https://example.com/CI>',
         '> PR — ok',
         '<!-- — -->',
@@ -1457,8 +1458,9 @@ test('writing checks skip code, link targets, URLs and quotes', async () => {
         '-->',
         '',
       ].join('\n'),
+      'CI.md': 'text\n',
     }),
-    [],
+    ['6: uppercase CI in prose'],
   );
 });
 
