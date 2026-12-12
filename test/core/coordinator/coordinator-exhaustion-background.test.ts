@@ -244,6 +244,38 @@ test('a pending compact runs on the destination after background continuation', 
   }
 });
 
+test('a queued compact runs on the destination after ordinary continuation', async () => {
+  const { coordinator, claude, codex } = await exhaustion();
+  const gate = new TurnGate();
+  let release: (() => void) | undefined;
+  let compactionsAtContinuation: number | undefined;
+
+  try {
+    claude.gate = gate;
+    claude.exhaust = (prompt) => prompt === 'Pause for compaction';
+
+    codex.onSend = async (prompt) => {
+      if (prompt === continuation)
+        compactionsAtContinuation = codex.compactions.length;
+    };
+
+    const sending = coordinator.send('Pause for compaction');
+    await gate.entered;
+    release = coordinator.holdPromptDelivery(() => true);
+    const compacting = coordinator.compact().finally(release);
+    gate.open();
+    await sending;
+    assert.equal(await compacting, true);
+    assert.equal(compactionsAtContinuation, 0);
+    assert.equal(claude.compactions.length, 0);
+    assert.equal(codex.compactions.length, 1);
+  } finally {
+    gate.open();
+    release?.();
+    await coordinator.close();
+  }
+});
+
 test('background exhaustion blocked by a command leaves the queue for the composer', async () => {
   const { coordinator, claude, codex, emit } = await completedForBackground();
   const release = coordinator.holdPromptDelivery();
@@ -1185,7 +1217,7 @@ test('a steering image prepared across exhaustion stays queued for the destinati
   }
 });
 
-for (const stage of ['scope', 'activity'] as const)
+for (const stage of ['scope', 'activity', 'compaction'] as const)
   test(`exhaustion during queued ${stage} setup prevents reconnecting the exited source`, async () => {
     const { coordinator, claude, codex, memory, emit } =
       await completedForBackground();
@@ -1218,8 +1250,15 @@ for (const stage of ['scope', 'activity'] as const)
 
     try {
       const { session } = claude.sessions.at(-1)!;
+
+      if (stage === 'compaction') session.contextUsage = async () => 100;
+
       const sending = coordinator.send('New prompt');
       await entered.promise;
+
+      if (stage === 'compaction')
+        assert.equal(coordinator.snapshot.phase, 'compacting');
+
       emit({ type: 'exhausted' });
       await session.close();
       release.resolve();

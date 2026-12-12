@@ -17,6 +17,7 @@ interface Owner {
     halted: boolean;
     replied: boolean;
     reserved?: boolean;
+    agent?: string;
     parent?: Promise<unknown>;
     draining?: Promise<void>;
     session?: AgentSession;
@@ -39,15 +40,25 @@ interface Owner {
 
 /** compacts the session's history, interrupted when cancelled meanwhile; a session with none completes without compacting. */
 export async function compactSession(
-  connect: () => Promise<AgentSession>,
+  connect: () => Promise<AgentSession | undefined>,
   cancelled: () => boolean,
   notice: (text: string) => void,
+  admitted: () => boolean,
 ): Promise<TurnResult> {
   const interrupted: TurnResult = { status: 'interrupted', text: '' };
+  const unsent: TurnResult = { ...interrupted, inputUnsent: true };
+
+  if (!admitted()) return unsent;
+
   let result = interrupted;
+  let session: AgentSession | undefined;
 
   try {
-    const session = await connect();
+    session = await connect();
+
+    if (!admitted()) return unsent;
+
+    if (!session) return interrupted;
 
     if (!cancelled() && !session.closed)
       if (session.info.hasHistory) result = await session.compact();
@@ -56,6 +67,8 @@ export async function compactSession(
         result = { status: 'completed', text: '' };
       }
   } catch (error) {
+    if (!session && !admitted()) return unsent;
+
     result = { status: 'failed', text: '', error: errorMessage(error) };
   }
 
@@ -66,7 +79,7 @@ export async function compactSession(
 /** a manual request blocks delivery until native completion and the next command's admission window. */
 export class Compaction {
   private request?: Request;
-  private running?: Promise<boolean>;
+  private running?: Promise<TurnResult>;
   busy?: Promise<TurnResult>;
   failure?: TurnResult;
 
@@ -124,19 +137,13 @@ export class Compaction {
     return request.finished.promise;
   }
 
-  /** a request that joins learns only whether it completed; the caller's own handling reports a throw. */
+  /** a joining request needs the exhaustion result to retry on the destination after a handoff. */
   automatic(operation: () => Promise<TurnResult>): Promise<TurnResult> {
     const result = operation();
-
-    const completed = result.then(
-      ({ status }) => status === 'completed',
-      () => false,
-    );
-
-    this.running = completed;
+    this.running = result;
 
     return result.finally(() => {
-      if (this.running === completed) this.running = undefined;
+      if (this.running === result) this.running = undefined;
     });
   }
 
@@ -151,9 +158,18 @@ export class Compaction {
     await exhaustion;
     let success: boolean | undefined;
     const state = this.owner.state();
+    let joinedExhaustion = false;
 
-    if (this.running) success = await this.running;
-    else if (
+    if (this.running) {
+      const result = await this.running.catch(() => undefined);
+      success = result?.status === 'completed';
+
+      joinedExhaustion =
+        result?.exhausted === true ||
+        (result?.status === 'interrupted' &&
+          result.inputUnsent === true &&
+          !!this.owner.exhaustion());
+    } else if (
       !request.cancelled &&
       !state.reserved &&
       state.phase === 'running'
@@ -210,7 +226,11 @@ export class Compaction {
     )
       return false;
 
-    if (success === undefined) success = await this.owner.idle();
+    if (
+      success === undefined ||
+      (joinedExhaustion && state.agent !== next.agent)
+    )
+      success = await this.owner.idle();
 
     const settled = this.owner.state();
 

@@ -778,10 +778,15 @@ export class PromptDelivery {
   }
 
   get deliveryHeld(): boolean {
+    return this.holdsDelivery();
+  }
+
+  holdsDelivery(joiningCompaction = false): boolean {
+    const joined = joiningCompaction && this.compaction.pending;
+
     return (
-      this.deliveryHolds.size > 0 ||
+      (!joined && (this.deliveryHolds.size > 0 || this.compaction.pending)) ||
       this.runtimes.awaitingRecovery ||
-      this.compaction.pending ||
       this.restoredQueue
     );
   }

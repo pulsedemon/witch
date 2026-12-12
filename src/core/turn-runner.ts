@@ -162,7 +162,7 @@ interface TurnHost {
 
   cancelled(): boolean;
 
-  deliveryHeld(): boolean;
+  deliveryHeld(joiningCompaction?: boolean): boolean;
 
   publish(update: Partial<Snapshot>): void;
 
@@ -629,7 +629,7 @@ export class TurnRunner {
 
       if (usage !== undefined && usage >= compactAt) {
         this.host.publish({ phase: 'compacting' });
-        const compacted = await this.compact(scope);
+        const compacted = await this.compact(scope, options.queued);
 
         if (compacted.status !== 'completed') return compacted;
 
@@ -1181,18 +1181,28 @@ export class TurnRunner {
     };
   }
 
-  compact(read?: MemoryScope): Promise<TurnResult> {
-    return this.compaction.automatic(() => this.compactActivity(read));
+  compact(read?: MemoryScope, queued = false): Promise<TurnResult> {
+    return this.compaction.automatic(() => this.compactActivity(read, queued));
   }
 
-  private async compactActivity(read?: MemoryScope): Promise<TurnResult> {
+  private async compactActivity(
+    read: MemoryScope | undefined,
+    queued: boolean,
+  ): Promise<TurnResult> {
     const { activity, scope } = await this.host.beginActivity('turn', read);
+    const admitted = () => !queued || !this.host.deliveryHeld(true);
 
     const result = await compactSession(
-      () => this.link.connect(undefined, scope),
+      () =>
+        queued
+          ? this.link.connect(undefined, scope, undefined, admitted)
+          : this.link.connect(undefined, scope),
       () => this.host.cancelled(),
       (text) => this.host.notice(text),
+      admitted,
     );
+
+    if (result.inputUnsent) return result;
 
     this.recordExhaustion(activity, result);
     this.host.failed(result.status !== 'completed');
