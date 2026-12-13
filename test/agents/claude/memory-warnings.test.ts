@@ -15,7 +15,7 @@ interface Registration {
   hookCallbackIds: string[];
 }
 
-/** a session with one memory directory, whose test sends `PreToolUse` callbacks as Claude Code would. */
+/** a session with the given memory directories, whose test sends `PreToolUse` callbacks as Claude Code would. */
 async function session(memoryDirectories: string[]) {
   const events: AgentEvent[] = [];
   const { cwd, children, connect } = await launcher('background');
