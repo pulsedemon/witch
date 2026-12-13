@@ -27,6 +27,8 @@ import {
   fake,
   openCommand,
   composerReady,
+  draft,
+  ENTER,
   settle,
 } from '../fixtures/ui.js';
 import { eventually, until } from '../fixtures/within.js';
@@ -1067,6 +1069,56 @@ test('Escape reaches the coordinator when recovery holds a model switch', async 
     );
 
     assert.deepEqual(calls, [['interrupt']]);
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('Escape in recovery cancels a switch held without a pending model, and the commands after it', async () => {
+  const { app, coordinator, calls } = fake({});
+  const stopped = Promise.withResolvers<boolean>();
+
+  Object.assign(coordinator, {
+    switchAwaitingRecovery: false,
+    review: (argument: string) => {
+      calls.push(['review', argument]);
+      Object.assign(coordinator, { switchAwaitingRecovery: true });
+
+      coordinator.publish({
+        phase: 'recovery',
+        recovery: { kind: 'pending', paths: [], diff: 'change', root: '/m' },
+      });
+
+      return stopped.promise;
+    },
+    interrupt: async () => {
+      calls.push(['interrupt']);
+      stopped.resolve(true);
+    },
+  });
+
+  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+
+  try {
+    await composerReady(ui);
+    await draft(ui, '/review a.md /clear');
+    ui.stdin.write(ENTER);
+
+    await until('recovery view', () =>
+      ui.text().includes('a ACCEPT | d DISCARD'),
+    );
+
+    ui.stdin.write('\u001b');
+
+    await until('the canceled batch', () =>
+      calls.some(
+        ([name, text]) =>
+          name === 'notice' && String(text).startsWith('Commands canceled.'),
+      ),
+    );
+
+    assert.ok(calls.some(([name]) => name === 'interrupt'));
+    assert.ok(!calls.some(([name]) => name === 'clear'));
   } finally {
     ui.unmount();
   }

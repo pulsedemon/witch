@@ -1242,6 +1242,7 @@ test.each([
 
 test.each([
   'Check https://host/staging?',
+  'Check https://host/staging？',
   'Should I open ./notes.md?',
   'Delete /tmp/build?',
   'Reply with yes to run staging checks.',
@@ -1259,6 +1260,31 @@ test.each([
   );
 
   inOrder(context, cue, answer);
+});
+
+test('the latest instruction after an unavailable question keeps its start beside oversized output', () => {
+  const instruction = 'Then update the docs ' + 'd'.repeat(400);
+
+  const context = transcriptContext(
+    [
+      { ...items[1]!, reportRun: 'report', text: 'Deploy?' },
+      { ...items[0]!, text: `Yes. ${instruction}` },
+      { ...items[2]!, text: 'o'.repeat(2000) },
+    ],
+    200,
+  );
+
+  assert.match(context, /User: Then update the docs d+ \[truncated\]/);
+  assert.ok(!context.includes('User: Yes'));
+});
+
+test('a tool row names a path its title already holds once', () => {
+  const context = transcriptContext([
+    { ...items[2]!, title: 'Read  ./notes.md', path: './notes.md' },
+  ]);
+
+  assert.ok(context.includes('Tool: Read  ./notes.md\nfull output'));
+  assert.ok(!context.includes('./notes.md ./notes.md'));
 });
 
 test('a full carry budget reports the omitted prior summary', async () => {

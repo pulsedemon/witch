@@ -191,9 +191,9 @@ interface TurnHost {
 }
 
 /** a Codex steer's reply can land after its turn completes, and another steer can start while one settles. */
-async function settleSteers(turn: TurnRunner['steerable']): Promise<void> {
-  const pending = turn?.pending ?? [];
-
+async function settleSteers(
+  pending: readonly Promise<boolean>[] = [],
+): Promise<void> {
   for (let index = 0; index < pending.length; index++) await pending[index];
 }
 
@@ -212,6 +212,8 @@ function resumed(
 export class TurnRunner {
   /** the repair, review-feedback or merge turn in flight, which takes the user's ordinary prompts; each pending steer settles to whether the agent took it. */
   steerable?: { pending: Promise<boolean>[]; taken: boolean };
+  /** steers into the user's own turn in flight; the turn records its images only after their rows are shown. */
+  private directSteers?: Promise<boolean>[];
   /** the turn in flight replies to a `!` command, so the prompts queued behind it wait for a later turn. */
   answeringCommand = false;
   private readonly pendingContext = new Map<string, string[]>();
@@ -541,7 +543,11 @@ export class TurnRunner {
   steered(steer: Promise<boolean>): void {
     const turn = this.steerable;
 
-    if (!turn) return;
+    if (!turn) {
+      this.directSteers?.push(steer.catch(() => false));
+
+      return;
+    }
 
     turn.pending.push(
       steer.then(
@@ -736,8 +742,11 @@ export class TurnRunner {
       );
 
     let batch: PeerAnswerBatch | undefined;
+    const direct: Promise<boolean>[] = [];
 
     try {
+      if (ordinary) this.directSteers = direct;
+
       batch = requests && (await preparePeerAnswers(requests));
 
       // plan reviews stay listed so a late failure amends their row
@@ -986,7 +995,8 @@ export class TurnRunner {
 
       // first, so the prompts the turn left unread go ahead of those a refused steer gives back
       await steering;
-      await settleSteers(steerable);
+      await settleSteers(steerable?.pending);
+      await settleSteers(direct);
       await this.compaction.busy;
 
       // unread input settles as unsent, so an automatic instruction never reaches the user queue; the drain reruns a
@@ -1080,6 +1090,8 @@ export class TurnRunner {
       return result;
     } finally {
       this.answeringCommand = false;
+
+      if (this.directSteers === direct) this.directSteers = undefined;
 
       try {
         await this.coordination?.endTurn(activity.id);

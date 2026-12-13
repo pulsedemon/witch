@@ -15,6 +15,7 @@ import {
 import { harness } from '../../fixtures/review-harness.js';
 import { coordinationFixture } from '../../fixtures/coordination.js';
 import { exhaustion } from '../../fixtures/coordinator-exhaustion.js';
+import { png } from '../../fixtures/png.js';
 import { until, within } from '../../fixtures/within.js';
 
 test('a same-runtime model choice made while a finished turn settles waits and applies once', async () => {
@@ -735,6 +736,86 @@ test('an unread continuation preserves an identical delivered user request', asy
       ),
     );
   } finally {
+    await coordinator.close();
+  }
+});
+
+test("a steered image whose reply lands after the turn's result joins the turn a handoff resends", async () => {
+  const { coordinator, a, root } = await unitFixture();
+  const gate = new TurnGate();
+
+  try {
+    const path = join(root, 'late.png');
+    await writeFile(path, png(2, 2));
+    const marker = coordinator.paste(path, '')!;
+    const { session } = a.sessions.at(-1)!;
+    const steer = session.steer!.bind(session);
+    const send = session.send.bind(session);
+    const reply = Promise.withResolvers<void>();
+
+    vi.spyOn(session, 'steer').mockImplementationOnce(async (...args) => {
+      const taken = await steer(...args);
+      await reply.promise;
+
+      return taken;
+    });
+
+    // the reply arrives once the turn's result has been handled up to its next I/O, as Codex's can
+    vi.spyOn(session, 'send').mockImplementationOnce(async (...args) => {
+      const result = await send(...args);
+      setImmediate(() => reply.resolve());
+
+      return result;
+    });
+
+    a.gate = gate;
+    const sending = coordinator.send('Start');
+    await within(gate.entered, 2000, 'the gated turn');
+    const steering = coordinator.send(`look ${marker}`);
+    await until('the held steer', () => a.steers.length === 1);
+    gate.open();
+    await within(sending, 2000, 'the turn');
+    await within(steering, 2000, 'the steer');
+
+    const { lastTurn } = await readRecord(
+      root,
+      coordinator.snapshot.conversation!.id,
+    );
+
+    assert.deepEqual(lastTurn?.images, a.steerImages[0]);
+    assert.equal(lastTurn?.images?.length, 1);
+  } finally {
+    gate.open();
+    vi.restoreAllMocks();
+    await coordinator.close();
+  }
+});
+
+test('a /model switch held by memory recovery is pending until a stop drops it', async () => {
+  const { coordinator, claude, codex } = await exhaustion();
+
+  try {
+    await coordinator.send('first');
+    const { session, options } = claude.sessions.at(-1)!;
+    const close = session.close.bind(session);
+
+    vi.spyOn(session, 'close').mockImplementationOnce(async (stop) => {
+      await writeFile(join(options.memoryDirectories[1]!, 'late.md'), 'late');
+      await close(stop);
+    });
+
+    await coordinator.selectModel({ agent: 'codex', id: 'gpt-6.1-astra' });
+    assert.equal(coordinator.snapshot.phase, 'recovery');
+    assert.equal(coordinator.snapshot.pendingModel, undefined);
+    assert.ok(coordinator.switchAwaitingRecovery);
+    await coordinator.interrupt();
+    assert.ok(!coordinator.switchAwaitingRecovery);
+    await coordinator.recoverMemory('accept');
+    assert.equal(coordinator.snapshot.phase, 'idle');
+    assert.equal(coordinator.snapshot.conversation!.agent, 'claude');
+    assert.equal(codex.sessions.length, 0);
+  } finally {
+    vi.restoreAllMocks();
     await coordinator.close();
   }
 });

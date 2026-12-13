@@ -17,11 +17,7 @@ import type { AgentStopOptions, UserResponse } from '../agents/types.js';
 import { noticeText, type Memory, type MemoryScope } from '../memory/memory.js';
 import { indexNote } from '../memory/names.js';
 import type { Workspace } from '../memory/workspace.js';
-import type {
-  ConversationStore,
-  ListedConversation,
-  StateStore,
-} from '../persistence/store.js';
+import type { ConversationStore, StateStore } from '../persistence/store.js';
 import { ConversationOutput } from './conversation-output.js';
 import { prepareLaunch, type Launch } from './startup-recovery.js';
 import { editInVSCode } from './editor.js';
@@ -709,13 +705,9 @@ export class Coordinator {
     });
   }
 
-  async projectFiles(): Promise<string[]> {
-    return listFiles(this.current().cwd);
-  }
+  projectFiles = async () => listFiles(this.current().cwd);
 
-  async conversations(): Promise<ListedConversation[]> {
-    return this.store.conversations(this.current().cwd);
-  }
+  conversations = async () => this.store.conversations(this.current().cwd);
 
   /** returns false when canceled; a running operation keeps its catalog because reinitialization needs idle. */
   async refreshModels(): Promise<boolean> {
@@ -835,6 +827,11 @@ export class Coordinator {
     return this.runtimes.changeModel(selection, (apply) =>
       this.link.changeModel(selection, apply),
     );
+  }
+
+  /** a switch memory recovery holds without publishing `pendingModel`, which Escape still cancels. */
+  get switchAwaitingRecovery(): boolean {
+    return this.runtimes.awaitingRecovery || this.runtimes.reviewSwitchPending;
   }
 
   interrupt(options: AgentStopOptions = {}): Promise<void> {
@@ -1181,9 +1178,8 @@ export class Coordinator {
 
   private save = (): Promise<void> => this.files!.save(this.current());
 
-  private persist(operation: Promise<void>): void {
+  private persist = (operation: Promise<void>): void =>
     void operation.catch((error: unknown) => this.enterError(error));
-  }
 
   private enterError(error: unknown): Error {
     const text = `Restart Witch: ${errorMessage(error)}`;

@@ -421,11 +421,15 @@ export function transcriptContext(
     if (item.kind === 'assistant')
       return `${item.title ?? 'Assistant'}: ${body}`;
 
+    // a tool title usually already names its path
+    const path =
+      item.path && !item.title?.includes(item.path) ? item.path : undefined;
+
     return [
       'Tool',
       item.failed ? ' (failed)' : item.done === false ? ' (unfinished)' : '',
       ': ',
-      [item.title, item.path].filter(Boolean).join(' '),
+      [item.title, path].filter(Boolean).join(' '),
       ...(item.done && body ? ['\n', body] : []),
     ].join('');
   });
@@ -475,7 +479,7 @@ export function transcriptContext(
     /[?？]|\breply\s+(?:with\s+)?["'“‘`*_~]*(?:yes|no)(?![\p{L}\p{N}])/iu.test(
       text.replace(
         /(?:\b[a-z][\w+.-]*:\/\/|(?:^|[\s<(`"'*[])(?:\/|\.\.?\/|www\.))[^\s<>)`"'*\]]*/giu,
-        (url) => (url.endsWith('?') ? '?' : ' '),
+        (url) => (/[?？]$/u.test(url) ? '?' : ' '),
       ),
     );
 
@@ -540,7 +544,8 @@ export function transcriptContext(
     const remaining = 'User: ' + rest;
     resultTexts[index] = remaining;
 
-    if (remaining.length <= available) keep(index, remaining);
+    if (index === request) fillTruncating([index], resultTexts);
+    else if (remaining.length <= available) keep(index, remaining);
   };
 
   const reserveResults = () => {
