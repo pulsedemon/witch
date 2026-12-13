@@ -8,6 +8,7 @@ import { currentSlots, pairWindows } from '../../agents/types.js';
 import { repairAccountClock } from '../../persistence/account-usage.js';
 import { NativeStop } from '../../agents/shutdown.js';
 import type {
+  AccountObservation,
   AccountReading,
   AgentSession,
   AgentStopOptions,
@@ -20,7 +21,7 @@ import type {
 import {
   evidenceAt,
   mergeShared,
-  newest,
+  newerModelList,
   UsageSharing,
 } from './shared-usage.js';
 
@@ -365,7 +366,7 @@ function settle(mark: Exhaustion, { funding }: AccountReading): Exhaustion {
   if (
     funding?.kind !== 'credits' ||
     funding.balance === null ||
-    funding.observedAt <= mark.at ||
+    evidenceAt(funding) <= mark.at ||
     (mark.balance !== null && Number(funding.balance) >= Number(mark.balance))
   )
     return mark;
@@ -457,16 +458,18 @@ export class AccountUsage {
     // a session's first report knows only its own windows, so one it leaves out keeps the earlier reading
     const kept = limits.length ? unmatched : [];
     const reading = currentSlots(kept.length ? [...limits, ...kept] : limits);
-    const modelLimits = previous?.modelLimits;
 
     this.store(agent, {
       ...previous,
       ...account,
       limits: reading,
       ...(account.modelLimits &&
-        modelLimits &&
-        this.adopted.has(modelLimits) &&
-        newest(modelLimits) > newest(account.modelLimits) && { modelLimits }),
+        previous?.modelLimits &&
+        this.adopted.has(previous.modelLimits) &&
+        newerModelList(previous, account) && {
+          modelLimits: previous.modelLimits,
+          modelLimitsObservedAt: previous.modelLimitsObservedAt,
+        }),
       ...(account.funding && {
         funding: this.fresher(previous?.funding, account.funding),
       }),
@@ -488,13 +491,13 @@ export class AccountUsage {
   }
 
   /** `stored` when it came from the shared file and is newer than `incoming`. */
-  private fresher<T extends { observedAt: number }>(
+  private fresher<T extends AccountObservation>(
     stored: T | undefined,
     incoming: T,
   ): T {
     return stored &&
       this.adopted.has(stored) &&
-      stored.observedAt > incoming.observedAt
+      evidenceAt(stored) > evidenceAt(incoming)
       ? stored
       : incoming;
   }
@@ -512,14 +515,14 @@ export class AccountUsage {
 
   /** whether `entry`, a change made during a probe, came from the shared file and is older than the probe's `incoming`. */
   private yields(
-    entry: { observedAt: number } | undefined,
-    incoming: { observedAt: number } | undefined,
+    entry: AccountObservation | undefined,
+    incoming: AccountObservation | undefined,
   ): boolean {
     return (
       !!entry &&
       !!incoming &&
       this.adopted.has(entry) &&
-      incoming.observedAt > entry.observedAt
+      evidenceAt(incoming) > evidenceAt(entry)
     );
   }
 
@@ -586,11 +589,14 @@ export class AccountUsage {
     const same =
       previous?.limits.length === next.limits.length &&
       next.limits.every((limit, index) => limit === previous.limits[index]) &&
+      previous.limitsClearedAt === next.limitsClearedAt &&
       previous.modelLimits === next.modelLimits &&
+      previous.modelLimitsObservedAt === next.modelLimitsObservedAt &&
       previous.funding === next.funding &&
       previous.creditAccess === next.creditAccess &&
       previous.ordinaryUsage === next.ordinaryUsage &&
-      previous.identity === next.identity;
+      previous.identity === next.identity &&
+      previous.identityObservation === next.identityObservation;
 
     if (same && sameMark(previous.exhausted, next.exhausted)) return;
 
@@ -772,9 +778,12 @@ export class AccountUsage {
             current?.modelLimits &&
             reading.modelLimits &&
             this.adopted.has(current.modelLimits) &&
-            newest(reading.modelLimits) > newest(current.modelLimits)
+            newerModelList(reading, current)
           )
-            ? { modelLimits: current?.modelLimits }
+            ? {
+                modelLimits: current?.modelLimits,
+                modelLimitsObservedAt: current?.modelLimitsObservedAt,
+              }
             : {}),
           // the adapter echoes the reading the probe started from, which can hold an older mark
           exhausted: current?.exhausted,

@@ -70,7 +70,7 @@ const fileSchema = z.record(
   }),
 );
 
-/** future observations become stale. a future window clear moves to now so older readings cannot restore cleared windows. */
+/** future observations become stale. a future window clear, empty model list included, moves to now so older readings cannot restore cleared windows. */
 export function repairAccountClock<T extends SharedReading>(
   reading: T,
   now: number,
@@ -112,7 +112,10 @@ export function repairAccountClock<T extends SharedReading>(
       modelLimits: reading.modelLimits.map(repair),
     }),
     ...(reading.modelLimitsObservedAt !== undefined && {
-      modelLimitsObservedAt: time(reading.modelLimitsObservedAt),
+      modelLimitsObservedAt: time(
+        reading.modelLimitsObservedAt,
+        reading.modelLimits?.length === 0 ? now : 0,
+      ),
     }),
     ...(reading.funding && { funding: repair(reading.funding) }),
     ...(reading.creditAccess && { creditAccess: repair(reading.creditAccess) }),
