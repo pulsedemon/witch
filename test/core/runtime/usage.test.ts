@@ -717,7 +717,11 @@ test('an empty probe clears unchanged windows while retaining concurrent credit 
 function exhaustion() {
   let at = now;
   vi.spyOn(Date, 'now').mockImplementation(() => at);
-  onTestFinished(() => vi.restoreAllMocks());
+
+  onTestFinished(() => {
+    vi.restoreAllMocks();
+  });
+
   const { b, usage, published } = readings();
 
   const reading = (balance: string, percent = 100): AccountReading => ({
