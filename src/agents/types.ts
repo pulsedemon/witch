@@ -119,16 +119,18 @@ export function pairWindows(
   };
 }
 
-/** once both native slots are known, no window from a slot-less reading can still be missing. */
+/** a slot-less window is superseded once both native slots have been observed since it. */
 export function currentSlots(limits: readonly Limit[]): readonly Limit[] {
-  if (
-    limits.some((entry) => !entry.slot) &&
-    limits.some((entry) => entry.slot === 'primary') &&
-    limits.some((entry) => entry.slot === 'secondary')
-  )
-    return limits.filter((entry) => entry.slot);
+  const since = Math.min(
+    ...(['primary', 'secondary'] as const).map(
+      (slot) =>
+        limits.find((entry) => entry.slot === slot)?.observedAt ?? -Infinity,
+    ),
+  );
 
-  return limits;
+  const current = (entry: Limit) => entry.slot || entry.observedAt > since;
+
+  return limits.every(current) ? limits : limits.filter(current);
 }
 
 /** a weekly window that blocks only the models its native label names. */

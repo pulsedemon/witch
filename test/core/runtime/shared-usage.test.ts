@@ -129,6 +129,22 @@ test('a native slot from another process replaces its own earlier window before 
   assert.deepEqual(merged.limits, [legacy, weekly]);
 });
 
+test('a slot-less window from another process outlives native slots observed before it, not ones observed after', () => {
+  const base = {
+    limits: [
+      { ...limit('1H', 5, 200), slot: 'primary' as const },
+      { ...limit('1D', 5, 200), slot: 'secondary' as const },
+    ],
+  };
+
+  assert.deepEqual(
+    percents(mergeShared(base, { limits: [limit('7D', 100, 300)] })),
+    ['1H 5', '1D 5', '7D 100'],
+  );
+
+  assert.equal(mergeShared(base, { limits: [limit('7D', 100, 100)] }), base);
+});
+
 test('an empty window list from another process clears nothing, and a reading with nothing newer comes back as it was', () => {
   const base = { limits: [limit('7D', 20, 100)] };
   assert.equal(mergeShared(base, { limits: [] }), base);
