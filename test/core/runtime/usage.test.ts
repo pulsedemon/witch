@@ -1031,6 +1031,40 @@ test('an empty Codex probe reply keeps a window it left unchanged while another 
   assert.deepEqual(published.at(-1)!.codex!.limits, [full]);
 });
 
+test('a Codex probe keeps the later-requested permission whether or not one was reported while it ran', async () => {
+  for (const during of [false, true]) {
+    const { b, usage, published } = readings('codex');
+
+    const denied = {
+      allowed: false,
+      requestStartedAt: now - 2000,
+      observedAt: now - 1000,
+    };
+
+    const older = {
+      allowed: true,
+      requestStartedAt: now - 3000,
+      observedAt: now,
+    };
+
+    if (!during) usage.report('codex', { limits: [], ordinaryUsage: denied });
+
+    const read = Promise.withResolvers<AccountReading>();
+    b.accountRead = () => read.promise;
+    const probing = usage.refresh('codex', '/w', { force: true });
+
+    usage.report('codex', {
+      limits: [],
+      funding: { kind: 'unavailable', observedAt: now },
+      ...(during && { ordinaryUsage: older }),
+    });
+
+    read.resolve({ limits: [], ordinaryUsage: during ? denied : older });
+    await probing;
+    assert.deepEqual(published.at(-1)!.codex!.ordinaryUsage, denied);
+  }
+});
+
 test('a delayed local Codex session reply cannot undo a later probe spending or usage denial', async () => {
   const { b, usage, published } = readings('codex');
   const denied = { requestStartedAt: now - 2000, observedAt: now - 1000 };

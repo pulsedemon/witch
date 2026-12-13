@@ -152,6 +152,50 @@ test('a switch names the limit the source ran into', async () => {
   }
 });
 
+test('a stale reading after another model ran out is not described as one since the runtime ran out', async () => {
+  let stale = false;
+
+  const { coordinator, claude, codex } = await exhaustion((claude) => {
+    fableLimited(claude);
+
+    claude.accountRead = async () => ({
+      limits: [
+        {
+          window: '7D',
+          percent: 10,
+          observedAt: stale ? Date.now() - USAGE_CURRENT_MS - 1 : Date.now(),
+        },
+      ],
+    });
+  });
+
+  try {
+    await coordinator.selectModel({ agent: 'claude', id: 'claude-fable-5-2' });
+    claude.exhaust = (prompt) => prompt.includes('First');
+    await coordinator.send('First');
+    assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
+    stale = true;
+
+    await coordinator.accountUsage.refresh(
+      'claude',
+      coordinator.snapshot.conversation!.cwd,
+      { force: true },
+    );
+
+    codex.exhaust = (prompt) => prompt.includes('Second');
+    await coordinator.send('Second');
+
+    assert.ok(
+      notices(coordinator).some((text) =>
+        text.includes('Claude Code has no current reading'),
+      ),
+      notices(coordinator).join('\n'),
+    );
+  } finally {
+    await coordinator.close();
+  }
+});
+
 test('a blocked switch names the limit too', async () => {
   const { coordinator, claude } = await exhaustion((claude, codex) => {
     fableLimited(claude);

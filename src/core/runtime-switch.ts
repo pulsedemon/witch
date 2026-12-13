@@ -888,7 +888,7 @@ export class RuntimeSwitch {
 
       if (!currentLimits(limits, now) || unseen)
         return {
-          reason: account?.exhausted
+          reason: out
             ? `${name} has no reading since it ran out`
             : `${name} has no current reading`,
         };
