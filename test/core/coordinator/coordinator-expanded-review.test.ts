@@ -896,7 +896,11 @@ async function expanding(
 
     await x.c.send('continue after stale review');
     await x.c.send('continue again');
-    assert.ok(x.a.a.inputs.some(({ prompt }) => prompt === 'continue again'));
+
+    // send returns once the prompt is admitted; under load both prompts queue behind the discard's drain and run as one turn
+    await when(x.c, () =>
+      x.a.a.inputs.some(({ prompt }) => /^continue again$/m.test(prompt)),
+    );
 
     assert.equal(
       x.c.snapshot.items.filter(({ text }) =>
