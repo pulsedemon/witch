@@ -26,8 +26,8 @@ export interface WarningNote {
 }
 
 const bodyBytes = 2_000;
-// a note's pattern can backtrack catastrophically, and a vm timeout is the only way to interrupt a synchronous match
-const patternTest = new Script('pattern.test(command)');
+// a regex can backtrack catastrophically and a glob's braces can expand without bound; only a vm timeout interrupts either
+const trigger = new Script('test()');
 
 /** the warning notes at any depth under each directory; a missing directory has none. */
 export async function loadWarnings(
@@ -105,28 +105,49 @@ export function warningContext(
   notes: readonly WarningNote[],
   target: ToolTarget,
   cwd: string,
-  patternMilliseconds = 50,
+  triggerMilliseconds = 50,
 ): { text: string; refuse: boolean } | undefined {
-  const slow: string[] = [];
+  const slow = new Set<string>();
+
+  /** the trigger's result, or false after reporting one that ran past the limit. */
+  const within = (
+    note: WarningNote,
+    kind: string,
+    pattern: string,
+    test: () => boolean,
+  ) => {
+    try {
+      return trigger.runInNewContext(
+        { test },
+        { timeout: triggerMilliseconds },
+      ) as boolean;
+    } catch (error) {
+      if (
+        (error as NodeJS.ErrnoException).code !== 'ERR_SCRIPT_EXECUTION_TIMEOUT'
+      )
+        throw error;
+
+      slow.add(
+        `Memory note ${note.path} has a ${kind} ${pattern} that ran past ${triggerMilliseconds} ms on this call and was skipped. Simplify or remove it.`,
+      );
+
+      return false;
+    }
+  };
 
   const warnings = notes
     .filter((note) =>
       'command' in target
-        ? note.commands.some((pattern) => {
-            const matched = testPattern(
-              pattern,
-              target.command,
-              patternMilliseconds,
-            );
-
-            if (matched === undefined)
-              slow.push(
-                `Memory note ${note.path} has a warn-command ${pattern.source} that ran past ${patternMilliseconds} ms on this command and was skipped. Simplify or remove it.`,
-              );
-
-            return matched === true;
-          })
-        : matchesPath(note, target.paths, cwd),
+        ? note.commands.some((pattern) =>
+            within(note, 'warn-command', pattern.source, () =>
+              pattern.test(target.command),
+            ),
+          )
+        : pathForms(target.paths, cwd).some((form) =>
+            note.globs.some((glob) =>
+              within(note, 'warn-path', glob, () => matchesGlob(form, glob)),
+            ),
+          ),
     )
     .map(warning);
 
@@ -146,43 +167,18 @@ export function warningContext(
     : undefined;
 }
 
-/** the pattern's result, or undefined when it ran past the limit. */
-function testPattern(
-  pattern: RegExp,
-  command: string,
-  milliseconds: number,
-): boolean | undefined {
-  try {
-    return patternTest.runInNewContext(
-      { pattern, command },
-      { timeout: milliseconds },
-    ) as boolean;
-  } catch (error) {
-    if (
-      (error as NodeJS.ErrnoException).code === 'ERR_SCRIPT_EXECUTION_TIMEOUT'
-    )
-      return undefined;
-
-    throw error;
-  }
-}
-
-function matchesPath(note: WarningNote, paths: readonly string[], cwd: string) {
-  return paths.some((path) => {
+/** each path absolute, and also relative to the cwd when it is inside it. */
+function pathForms(paths: readonly string[], cwd: string): string[] {
+  return paths.flatMap((path) => {
     const absolute = resolve(cwd, path);
     const inside = relative(cwd, absolute);
 
-    const forms =
-      inside &&
+    return inside &&
       inside !== '..' &&
       !inside.startsWith(`..${sep}`) &&
       !isAbsolute(inside)
-        ? [absolute, inside]
-        : [absolute];
-
-    return forms.some((form) =>
-      note.globs.some((glob) => matchesGlob(form, glob)),
-    );
+      ? [absolute, inside]
+      : [absolute];
   });
 }
 

@@ -156,7 +156,26 @@ test('a pattern that backtracks past its limit is skipped and reported without r
   );
 
   assert.deepEqual(context, {
-    text: `Memory note ${join(root, 'slow.md')} has a warn-command (a+)+$ that ran past 1 ms on this command and was skipped. Simplify or remove it.`,
+    text: `Memory note ${join(root, 'slow.md')} has a warn-command (a+)+$ that ran past 1 ms on this call and was skipped. Simplify or remove it.`,
     refuse: false,
   });
+});
+
+test('a glob whose braces expand past its limit is skipped and reported without refusing the call', async () => {
+  const root = await memoryWith({
+    'slow.md': '---\nwarn-path: {1..300000}/x\n---\nbody\n',
+  });
+
+  assert.deepEqual(
+    warningContext(
+      await loadWarnings([root]),
+      { paths: ['/elsewhere/x'] },
+      '/repo',
+      1,
+    ),
+    {
+      text: `Memory note ${join(root, 'slow.md')} has a warn-path {1..300000}/x that ran past 1 ms on this call and was skipped. Simplify or remove it.`,
+      refuse: false,
+    },
+  );
 });
