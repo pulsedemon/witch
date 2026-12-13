@@ -48,7 +48,8 @@ export function memoryWarnings({
           if (input.hook_event_name !== 'PreToolUse') return {};
 
           const target = toolTarget(input.tool_name, input.tool_input);
-          const call = JSON.stringify([input.tool_name, input.tool_input]);
+          // the parsed target, not the raw input, so a retry whose keys come back reordered still counts as identical
+          const call = JSON.stringify([input.tool_name, input.cwd, target]);
 
           if (!target || refused.has(call)) return {};
 
