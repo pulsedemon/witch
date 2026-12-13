@@ -92,8 +92,31 @@ export interface Limit {
   observedAt: number;
 }
 
-export function sameWindow(a: Limit, b: Limit): boolean {
-  return a.slot && b.slot ? a.slot === b.slot : a.window === b.window;
+/**
+ * pairs each `incoming` window with at most one `previous` window, by native slot before label, so replacing a
+ * slot never consumes a slot-less sibling that shares the new label.
+ */
+export function pairWindows(
+  previous: readonly Limit[],
+  incoming: readonly Limit[],
+): { matches: (Limit | undefined)[]; unmatched: Limit[] } {
+  const matches = incoming.map((next) =>
+    next.slot ? previous.find((entry) => entry.slot === next.slot) : undefined,
+  );
+
+  incoming.forEach((next, index) => {
+    matches[index] ??= previous.find(
+      (entry) =>
+        !(entry.slot && next.slot) &&
+        entry.window === next.window &&
+        !matches.includes(entry),
+    );
+  });
+
+  return {
+    matches,
+    unmatched: previous.filter((entry) => !matches.includes(entry)),
+  };
 }
 
 /** once both native slots are known, no window from a slot-less reading can still be missing. */
