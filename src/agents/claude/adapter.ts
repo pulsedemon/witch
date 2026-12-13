@@ -518,20 +518,20 @@ class ClaudeSession implements AgentSession {
         typeof pendingReports === 'function'
           ? await pendingReports()
           : pendingReports;
+
+      const active = this.turn === turn && !this.closed && !turn.interrupted;
+
+      if (reports === false || !active || options.canDispatch?.() === false) {
+        this.finish(turn, { status: 'interrupted', text: '' });
+
+        return { ...(await turn.finished.promise), inputUnsent: true };
+      }
     } catch (error) {
       this.finish(turn, {
         status: 'failed',
         text: '',
         error: errorMessage(error),
       });
-
-      return { ...(await turn.finished.promise), inputUnsent: true };
-    }
-
-    const active = this.turn === turn && !this.closed && !turn.interrupted;
-
-    if (reports === false || !active || options.canDispatch?.() === false) {
-      this.finish(turn, { status: 'interrupted', text: '' });
 
       return { ...(await turn.finished.promise), inputUnsent: true };
     }

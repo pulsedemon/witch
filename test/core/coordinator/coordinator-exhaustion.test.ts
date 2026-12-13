@@ -3,6 +3,7 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import type { AccountReading } from '../../../src/agents/types.js';
+import { waitWhile } from '../../../src/core/snapshot.js';
 import { recoverConversations } from '../../../src/core/startup-recovery.js';
 import { sessionStatus } from '../../../src/core/coordination/coordination-state.js';
 import type { Coordinator } from '../../../src/core/coordinator.js';
@@ -478,11 +479,15 @@ test('a /model switch whose summary fails leaves out a queued prompt whose input
     assert.deepEqual(coordinator.snapshot.queue, ['First']);
     claude.exhaust = (prompt) => prompt.includes('handoff summary');
     await coordinator.selectModel({ agent: 'codex', id: 'gpt-6.1-astra' });
-    await until('the queued prompt on codex', () => codex.inputs.length === 2);
+
+    await waitWhile(
+      coordinator.subscribe,
+      () => !codex.inputs.length || coordinator.snapshot.phase !== 'idle',
+    );
 
     assert.deepEqual(
       codex.inputs.map(({ prompt }) => prompt),
-      [continuation, 'First'],
+      ['First'],
     );
 
     assert.match(codex.inputs[0]!.context!, /User: Zero/);

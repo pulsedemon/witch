@@ -1,0 +1,660 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdir, readdir, rename, symlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { PassThrough, Readable, Writable } from 'node:stream';
+import { NativeStopTimeout } from '../../../src/agents/shutdown.js';
+import { test, vi } from 'vitest';
+import {
+  runCommand,
+  streamCommand,
+} from '../../../src/core/repository/command.js';
+import { checkTargets } from '../../../src/core/review/review-checks.js';
+import { readPublishedRefs } from '../../../src/core/review/github-reviews.js';
+import {
+  checkExpandedReviewBinding,
+  committedReviewContext,
+  expandedTargets,
+} from '../../../src/core/review/expanded-review.js';
+import { setup } from '../../fixtures/feedback-reviews.js';
+import {
+  committedReference,
+  parseExpansion,
+} from '../../../src/core/review/review.js';
+import { snapshotTargets } from '../../../src/core/review/review-files.js';
+import { git } from '../../fixtures/git.js';
+import { scratch } from '../../fixtures/scratch.js';
+
+vi.mock('../../../src/core/review/review-files.js', { spy: true });
+vi.mock('../../../src/core/repository/command.js', { spy: true });
+
+async function committed(files: Record<string, string>) {
+  const root = await scratch('witch-committed-review-checks-');
+  await git(root, 'init');
+  await git(root, 'remote', 'add', 'origin', 'git@github.com:owner/repo.git');
+
+  for (const [file, text] of Object.entries(files))
+    await writeFile(join(root, file), text);
+
+  await git(root, 'add', '-A');
+  await git(root, 'commit', '-m', 'files');
+
+  return { root, commit: await git(root, 'rev-parse', 'HEAD') };
+}
+
+test('a blob link checks existence without reading content unless it cites a line or heading', async () => {
+  const { root, commit } = await committed({
+    'x.ts': 'one\n',
+    'metadata-only.txt': 'content\n',
+  });
+
+  await writeFile(
+    join(root, 'plan.md'),
+    `[a](https://github.com/owner/repo/blob/${commit}/gone.ts#L1)\n[b](https://github.com/owner/repo/blob/0000000/x.ts#L1)\n[c](https://github.com/other/repo/blob/${commit}/gone.ts)\n[d](https://github.com/owner/repo/blob/${commit}/metadata-only.txt)\n[e](https://github.com/owner/repo/blob/${commit}/gone.txt#top)\n`,
+  );
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+  const command = vi.mocked(runCommand);
+  command.mockClear();
+
+  assert.deepEqual(
+    (await checkTargets(root, snapshot, { root })).map(
+      ({ line, message }) => `${line}: ${message}`,
+    ),
+    [
+      '1: link target gone.ts does not exist',
+      '5: link target gone.txt does not exist',
+    ],
+  );
+
+  assert.ok(
+    command.mock.calls.some(
+      ([, args]) =>
+        args[0] === 'cat-file' && args.at(-1) === `${commit}:metadata-only.txt`,
+    ),
+  );
+
+  assert.ok(
+    !command.mock.calls.some(
+      ([, args]) => args[0] === 'cat-file' && args[1] === 'blob',
+    ),
+  );
+});
+
+test('committed mechanical checks ignore the untracked alias of a reviewed file', async () => {
+  const text = '[obsolete](obsolete.md)\n';
+
+  const { root, commit } = await committed({
+    'plan.md': text,
+  });
+
+  await rename(join(root, 'plan.md'), join(root, 'obsolete.md'));
+  await symlink('obsolete.md', join(root, 'plan.md'));
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+
+  assert.deepEqual(await checkTargets(root, snapshot, { root, commit }), [
+    {
+      file: 'plan.md',
+      line: 1,
+      message: 'link target obsolete.md does not exist',
+    },
+  ]);
+});
+
+test('committed citations require regular files and read executable file content', async () => {
+  const { root } = await committed({
+    'plan.md':
+      '`folder:1`\n[folder](folder#L1)\n[alias](alias.md#target)\n[script](script.sh#L2)\n[directory](folder)\n',
+    'target.md': '# Target\n',
+    'script.sh': '#!/bin/sh\necho ready\n',
+  });
+
+  await mkdir(join(root, 'folder'));
+  await writeFile(join(root, 'folder', 'file'), 'one\n');
+  await symlink('target.md', join(root, 'alias.md'));
+  await git(root, 'add', '-A');
+  await git(root, 'update-index', '--chmod=+x', 'script.sh');
+  await git(root, 'commit', '-m', 'add referenced entry types');
+  const commit = await git(root, 'rev-parse', 'HEAD');
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+
+  assert.deepEqual(
+    (await checkTargets(root, snapshot, { root, commit })).map(
+      ({ line, message }) => [line, message],
+    ),
+    [
+      [1, 'citation target folder is not a regular file'],
+      [2, 'link target folder is not a regular file'],
+      [3, 'link target alias.md is not a regular file'],
+    ],
+  );
+});
+
+test('list-item fences hide example links and leave following prose visible', async () => {
+  const { root, commit } = await committed({
+    'plan.md': '- ```md\n  [example](ignored.md)\n  ```\n[real](missing.md)\n',
+    'nested.md':
+      '- - ```md\n    [example](ignored.md)\n    ```\n  [real](absent.md)\n',
+  });
+
+  const snapshot = await snapshotTargets(
+    root,
+    ['plan.md', 'nested.md'],
+    [root],
+  );
+
+  assert.deepEqual(await checkTargets(root, snapshot, { root, commit }), [
+    {
+      file: 'plan.md',
+      line: 4,
+      message: 'link target missing.md does not exist',
+    },
+    {
+      file: 'nested.md',
+      line: 4,
+      message: 'link target absent.md does not exist',
+    },
+  ]);
+});
+
+test.for([' ', '\n  '])(
+  'heading anchors resolve reference destinations separated by %j',
+  async (separator) => {
+    const { root, commit } = await committed({
+      'plan.md': '[guide](guide.md#guide)\n[bad](guide.md#guideref)\n',
+      'guide.md': `# [Guide][ref]\n\n[ref]:${separator}https://example.com/guide\n`,
+    });
+
+    const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+
+    assert.deepEqual(await checkTargets(root, snapshot, { root, commit }), [
+      {
+        file: 'plan.md',
+        line: 2,
+        message: 'no heading in guide.md has the anchor #guideref',
+      },
+    ]);
+  },
+);
+
+test('lazy quote continuations skip writing rules while checking links and citations', async () => {
+  const { root, commit } = await committed({
+    'plan.md':
+      '> quoted text\nmore — [here](missing.md) and `example.ts:9`\ncontinued — here\n    - quoted — text\n<span>Quoted CI text.</span>\n<div>Own CI text.</div>\n> # Heading\nOwn — text.\n> - # Heading\nOwn CI text.\n',
+    'example.ts': 'export {}\n',
+  });
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+
+  assert.deepEqual(
+    (await checkTargets(root, snapshot, { root, commit })).map(
+      ({ line, message }) => [line, message],
+    ),
+    [
+      [2, 'link target missing.md does not exist'],
+      [2, 'example.ts:9 is past the end of example.ts (1 lines)'],
+      [6, 'uppercase CI in prose'],
+      [8, 'em dash in prose'],
+      [10, 'uppercase CI in prose'],
+    ],
+  );
+});
+
+test('a branch move after mode lookup preserves the verified blob', async () => {
+  const { root, commit } = await committed({ 'guide.md': '# Original\n' });
+  await git(root, 'branch', 'moving', commit);
+  await writeFile(join(root, 'guide.md'), '# Later\n');
+  await git(root, 'commit', '-am', 'change guide');
+  const read = vi.mocked(runCommand);
+
+  const { runCommand: original } = await vi.importActual<{
+    runCommand: typeof runCommand;
+  }>('../../../src/core/repository/command.js');
+
+  read.mockImplementationOnce(async (...args) => {
+    const entry = await original(...args);
+    await git(root, 'branch', '-f', 'moving', 'HEAD');
+
+    return entry;
+  });
+
+  assert.deepEqual(await committedReference(root, 'moving', 'guide.md', true), {
+    text: '# Original\n',
+  });
+});
+
+test('an empty commit during the correction snapshot invalidates the expansion handoff', async () => {
+  const corrected = { 'guide.md': 'corrected text\n' };
+  const { root, commit: tip } = await committed(corrected);
+
+  const original = await vi.importActual<{
+    snapshotTargets: typeof snapshotTargets;
+  }>('../../../src/core/review/review-files.js');
+
+  vi.mocked(snapshotTargets).mockImplementationOnce(async (...args) => {
+    const snapshot = await original.snapshotTargets(...args);
+    await git(root, 'commit', '--allow-empty', '-m', 'advance during snapshot');
+
+    return snapshot;
+  });
+
+  const expansion = {
+    root,
+    tip,
+    corrected,
+    discovery: { texts: corrected, blockers: [], declined: [] },
+  };
+
+  assert.equal(
+    await checkExpandedReviewBinding(
+      { cwd: root, expansion },
+      new AbortController().signal,
+    ),
+    'the prepared review commit changed',
+  );
+});
+
+test('a commit during the published ref check invalidates the continuation', async (t) => {
+  const { cwd, source } = await setup(t);
+  const tip = await git(cwd, 'rev-parse', 'HEAD');
+
+  const batch = {
+    id: randomUUID(),
+    claim: randomUUID(),
+    owner: randomUUID(),
+    packet: join(cwd, 'packet'),
+    result: join(cwd, 'result'),
+    items: [],
+    pullRequest: source.pullRequest,
+  };
+
+  vi.mocked(readPublishedRefs).mockImplementationOnce(async () => {
+    await git(
+      cwd,
+      'commit',
+      '--allow-empty',
+      '-m',
+      'advance during published ref check',
+    );
+
+    return { pullRequest: source.pullRequest, baseCommit: tip };
+  });
+
+  assert.equal(
+    await checkExpandedReviewBinding(
+      { cwd, verification: { tip, base: tip, batch } },
+      new AbortController().signal,
+    ),
+    'the prepared review commit changed',
+  );
+});
+
+test('a merge dropping a published addition supplies its deletion patch', async (t) => {
+  const { cwd, source } = await setup(t);
+  const at = (...args: string[]) => git(cwd, ...args);
+  await writeFile(join(cwd, 'mode.sh'), 'exit 0\n');
+  await at('add', 'mode.sh');
+  await at('commit', '-m', 'add script');
+  const base = await at('rev-parse', 'HEAD');
+  await at('switch', '-c', 'base');
+  await at('commit', '--allow-empty', '-m', 'advance base');
+  source.baseCommit = await at('rev-parse', 'HEAD');
+  await at('switch', 'feat/reviews');
+  await writeFile(join(cwd, 'published.md'), 'published evidence\n');
+  await at('add', 'published.md');
+  await at('update-index', '--chmod=+x', 'mode.sh');
+  await at('commit', '-m', 'publish addition and make script executable');
+  const published = (source.pullRequest.commit = await at('rev-parse', 'HEAD'));
+
+  const tip = await at(
+    'commit-tree',
+    await at('rev-parse', base + '^{tree}'),
+    '-p',
+    published,
+    '-p',
+    source.baseCommit,
+    '-m',
+    'take base tree',
+  );
+
+  await at('update-ref', 'HEAD', tip);
+
+  const coverage = await expandedTargets(
+    cwd,
+    source.pullRequest,
+    published,
+    tip,
+    ['mode.sh'],
+    new AbortController().signal,
+  );
+
+  assert.deepEqual(coverage.deleted, ['published.md']);
+  assert.match(coverage.history, /old mode 100755\nnew mode 100644/);
+  assert.match(coverage.removals, /^-published evidence$/m);
+});
+
+test('literal HTML hides examples and container definitions resolve at their use lines', async () => {
+  const text = [
+    '<pre class="sample">',
+    '> # False heading',
+    '[example](absent.md) CI',
+    '</pre>',
+    '',
+    '[quoted][q]',
+    '[listed][l]',
+    '[heading](#false-heading)',
+    '',
+    '> [q]: missing-q.md',
+    '',
+    '- [l]: missing-l.md',
+  ].join('\n');
+
+  const { root, commit } = await committed({ 'plan.md': text });
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+
+  assert.deepEqual(
+    (await checkTargets(root, snapshot, { root, commit })).map(
+      ({ line, message }) => [line, message],
+    ),
+    [
+      [6, 'link target missing-q.md does not exist'],
+      [7, 'link target missing-l.md does not exist'],
+      [8, 'no heading in plan.md has the anchor #false-heading'],
+    ],
+  );
+});
+
+test('expanded verification shows removed text from a deletion on the published pull request', async (t) => {
+  const { cwd, source } = await setup(t);
+  const at = (...args: string[]) => git(cwd, ...args);
+  const head = () => at('rev-parse', 'HEAD');
+
+  await writeFile(
+    join(cwd, 'old.md'),
+    'x'.repeat(1024 * 1024) + '\nold evidence\n',
+  );
+
+  await writeFile(join(cwd, '.gitattributes'), 'old.md -diff\n');
+  await at('add', 'old.md', '.gitattributes');
+  await at('commit', '-m', 'base evidence');
+  source.baseCommit = await head();
+  await at('rm', 'old.md');
+  await at('commit', '-m', 'remove evidence on the published branch');
+  source.pullRequest.commit = await head();
+  await at('commit', '--allow-empty', '-m', 'prepare feedback');
+  const prepared = await head();
+  await at('commit', '--allow-empty', '-m', 'prepare the successor');
+
+  const expanded = await expandedTargets(
+    cwd,
+    source.pullRequest,
+    prepared,
+    await head(),
+    [],
+    new AbortController().signal,
+  );
+
+  assert.deepEqual(expanded.deleted, ['old.md']);
+  assert.match(expanded.removals, /^-old evidence$/m);
+});
+
+test.for(['shutdown', 'byte limit'] as const)(
+  'deletion patch reader reports %s',
+  async (fault, t) => {
+    const { cwd, source } = await setup(t);
+    const at = (...args: string[]) => git(cwd, ...args);
+    const file = join(cwd, 'old.md');
+    await writeFile(file, 'obsolete\n');
+    await at('add', 'old.md');
+    await at('commit', '-m', 'base');
+    const published = await at('rev-parse', 'HEAD');
+    source.baseCommit = source.pullRequest.commit = published;
+    await at('commit', '--allow-empty', '-m', 'prepare feedback');
+    const prepared = await at('rev-parse', 'HEAD');
+    await at('rm', 'old.md');
+    await at('commit', '-m', 'delete old file');
+
+    const native = await vi.importActual<{
+      streamCommand: typeof streamCommand;
+    }>('../../../src/core/repository/command.js');
+
+    const timeout = new NativeStopTimeout();
+
+    vi.mocked(streamCommand).mockImplementation((command, args, options) => {
+      if (!args.includes('--diff-filter=D'))
+        return native.streamCommand(command, args, options);
+
+      const output =
+        fault === 'byte limit'
+          ? Readable.from([Buffer.allocUnsafe(64 * 1024 * 1024 + 1)])
+          : new Readable({
+              read() {
+                this.destroy(
+                  Object.assign(new Error('pipe closed'), {
+                    code: 'ERR_STREAM_PREMATURE_CLOSE',
+                  }),
+                );
+              },
+            });
+
+      const finished =
+        fault === 'shutdown'
+          ? Promise.reject<void>(timeout)
+          : Promise.resolve();
+
+      void finished.catch(() => {});
+
+      return { input: new Writable(), output, finished, close: async () => {} };
+    });
+
+    try {
+      await assert.rejects(
+        expandedTargets(
+          cwd,
+          source.pullRequest,
+          prepared,
+          await at('rev-parse', 'HEAD'),
+          [],
+          new AbortController().signal,
+        ),
+        (error) =>
+          fault === 'shutdown'
+            ? error === timeout
+            : error instanceof Error &&
+              /combined 64 MiB limit/.test(error.message),
+      );
+    } finally {
+      vi.mocked(streamCommand).mockImplementation(native.streamCommand);
+    }
+  },
+);
+
+test('expanded verification preserves reverted text and executable mode changes in review evidence', async (t) => {
+  const { cwd, source } = await setup(t);
+  const at = (...args: string[]) => git(cwd, ...args);
+  const head = () => at('rev-parse', 'HEAD');
+  const file = join(cwd, 'mode.txt');
+  await writeFile(file, 'original\n');
+  await at('add', 'mode.txt');
+  await at('commit', '-m', 'base');
+  source.baseCommit = source.pullRequest.commit = await head();
+  await writeFile(file, 'intermediate\n');
+  await at('add', 'mode.txt');
+  await at('update-index', '--chmod=+x', 'mode.txt');
+  await at('commit', '-m', 'intermediate change');
+  const prepared = await head();
+  await at('checkout', source.baseCommit, '--', 'mode.txt');
+  await at('commit', '-m', 'restore original');
+
+  const result = await expandedTargets(
+    cwd,
+    source.pullRequest,
+    prepared,
+    await head(),
+    ['mode.txt'],
+    new AbortController().signal,
+  );
+
+  assert.match(result.history, /^\+intermediate$/m);
+  assert.match(result.history, /^-intermediate$/m);
+  assert.match(result.history, /old mode 100644\nnew mode 100755/);
+  assert.match(result.history, /old mode 100755\nnew mode 100644/);
+});
+
+test('continued definitions, lazy blockquotes and linked reference images report each missing target once', async () => {
+  const { root, commit } = await committed({
+    'plan.md':
+      '[one]:\n  one.md\n[two]: two.md\n\n[two]\n\n> [wrap](\nmissing.md)\n\n# [![Alt](missing.png) [note]][guide]\n\n[guide]: guide.md\n',
+  });
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+  const failures = await checkTargets(root, snapshot, { root, commit });
+
+  assert.deepEqual(
+    failures.map(({ message }) => message),
+    ['two.md', 'missing.md', 'missing.png', 'guide.md'].map(
+      (path) => `link target ${path} does not exist`,
+    ),
+  );
+});
+
+test('a blank line ends the table block even after a nested pre opener', async () => {
+  const { root, commit } = await committed({
+    'plan.md': '<table><tr><td>\n<pre>\n```\n\n[guide](missing.md)\n</pre>\n',
+  });
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+
+  assert.deepEqual(await checkTargets(root, snapshot, { root, commit }), [
+    {
+      file: 'plan.md',
+      line: 5,
+      message: 'link target missing.md does not exist',
+    },
+  ]);
+});
+
+test('a quoted blank line lets the next reference definition open a block', async () => {
+  const { root, commit } = await committed({
+    'plan.md': '> Intro\n>\n> [guide]: missing.md\n>\n> [guide]\n',
+  });
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+
+  assert.deepEqual(await checkTargets(root, snapshot, { root, commit }), [
+    {
+      file: 'plan.md',
+      line: 5,
+      message: 'link target missing.md does not exist',
+    },
+  ]);
+});
+
+test('quoted HTML ends at the container boundary and quote markers separate inline paragraphs', async () => {
+  const { root, commit } = await committed({
+    'plan.md': [
+      '> <div>Quoted content</div>',
+      'Own CI text.',
+      '',
+      '> unmatched `',
+      '>',
+      '> [guide](missing.md) `',
+      '',
+      '[![Badge [nightly]](badge.svg)](build.md)',
+    ].join('\n'),
+  });
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+  const failures = await checkTargets(root, snapshot, { root, commit });
+
+  assert.deepEqual(
+    failures.map(({ line, message }) => [line, message]),
+    [
+      [2, 'uppercase CI in prose'],
+      [6, 'link target missing.md does not exist'],
+      [8, 'link target badge.svg does not exist'],
+      [8, 'link target build.md does not exist'],
+    ],
+  );
+});
+
+test('context staging refuses a blob larger than the remaining budget before creating its file', async () => {
+  const { root, commit } = await committed({ a: 'x', b: 'y' });
+  const stage = join(await scratch('review-tree-budget-'), 'stage');
+
+  const native = await vi.importActual<{ streamCommand: typeof streamCommand }>(
+    '../../../src/core/repository/command.js',
+  );
+
+  let requests = 0;
+
+  vi.mocked(streamCommand).mockImplementation((command, args, options) => {
+    if (!args.includes('--batch'))
+      return native.streamCommand(command, args, options);
+
+    const output = new PassThrough();
+
+    const input = new Writable({
+      write(chunk, _encoding, done) {
+        const oid = chunk.toString().trim();
+        requests++;
+
+        output.write(
+          requests === 1
+            ? `${oid} blob 1\nx\n`
+            : `${oid} blob ${256 * 1024 * 1024}\n`,
+        );
+
+        done();
+      },
+    });
+
+    return {
+      input,
+      output,
+      finished: Promise.resolve(),
+      close: async () => {
+        output.destroy();
+        input.destroy();
+      },
+    };
+  });
+
+  try {
+    await assert.rejects(
+      committedReviewContext(root, commit, stage, new AbortController().signal),
+      /256 MiB limit/,
+    );
+
+    assert.deepEqual(await readdir(stage), ['a']);
+  } finally {
+    vi.mocked(streamCommand).mockImplementation(native.streamCommand);
+  }
+});
+
+test('nested hyperlink candidates preserve the innermost link and its adjacent image', async () => {
+  const { root, commit } = await committed({
+    'plan.md':
+      '[outer [middle [inner](inner.md)](middle.md)](outer.md) [![badge](icon.png)](guide.md)',
+  });
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+  const failures = await checkTargets(root, snapshot, { root, commit });
+
+  assert.deepEqual(
+    failures.map(({ message }) => message),
+    ['inner.md', 'icon.png', 'guide.md'].map(
+      (path) => `link target ${path} does not exist`,
+    ),
+  );
+});
+
+test('expansion selection uses the final parsed object rather than a quotation', () => {
+  assert.deepEqual(
+    parseExpansion(
+      'The field `"expand": []` is empty.\n```json\n{"declined": []}\n```',
+      [],
+    ),
+    [],
+  );
+});

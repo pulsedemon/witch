@@ -4,7 +4,7 @@ import type {
   SharedReadings,
   SharedUsageStore,
 } from '../../persistence/account-usage.js';
-import { currentSlots, sameWindow } from '../../agents/types.js';
+import { currentSlots, pairWindows } from '../../agents/types.js';
 import { repairAccountClock } from '../../persistence/account-usage.js';
 import { NativeStop } from '../../agents/shutdown.js';
 import type {
@@ -432,11 +432,13 @@ export class AccountUsage {
         ? undefined
         : stored;
 
-    const guarded = account.limits.map((limit) =>
-      this.fresher(
-        previous?.limits.find((prior) => sameWindow(prior, limit)),
-        limit,
-      ),
+    const { matches, unmatched } = pairWindows(
+      previous?.limits ?? [],
+      account.limits,
+    );
+
+    const guarded = account.limits.map((limit, index) =>
+      this.slotted(this.fresher(matches[index], limit), limit),
     );
 
     const limits = guarded.every(
@@ -446,12 +448,7 @@ export class AccountUsage {
       : guarded;
 
     // a session's first report knows only its own windows, so one it leaves out keeps the earlier reading
-    const kept = limits.length
-      ? (previous?.limits ?? []).filter(
-          (entry) => !limits.some((limit) => sameWindow(limit, entry)),
-        )
-      : [];
-
+    const kept = limits.length ? unmatched : [];
     const reading = currentSlots(kept.length ? [...limits, ...kept] : limits);
     const modelLimits = previous?.modelLimits;
 
@@ -493,6 +490,17 @@ export class AccountUsage {
       stored.observedAt > incoming.observedAt
       ? stored
       : incoming;
+  }
+
+  /** `kept` with the native slot `incoming` names, staying adopted when `kept` was. */
+  private slotted(kept: Limit, incoming: Limit): Limit {
+    if (kept.slot || !incoming.slot) return kept;
+
+    const clone = { ...kept, slot: incoming.slot };
+
+    if (this.adopted.has(kept)) this.adopted.add(clone);
+
+    return clone;
   }
 
   /** whether `entry`, a change made during a probe, came from the shared file and is older than the probe's `incoming`. */
@@ -708,34 +716,35 @@ export class AccountUsage {
           return;
         }
 
-        const changed = (limit: Limit) =>
-          current?.limits.find((entry) => sameWindow(entry, limit)) !==
-          previous?.limits.find((entry) => sameWindow(entry, limit));
+        const fromCurrent = pairWindows(current?.limits ?? [], reading.limits);
+
+        const fromPrevious = pairWindows(
+          previous?.limits ?? [],
+          reading.limits,
+        ).matches;
 
         const limits = reading.limits.length
-          ? reading.limits.flatMap((limit) => {
-              if (!changed(limit)) return [limit];
+          ? reading.limits.flatMap((limit, index) => {
+              const newer = fromCurrent.matches[index];
 
-              const newer = current?.limits.find((entry) =>
-                sameWindow(entry, limit),
-              );
+              if (newer === fromPrevious[index]) return [limit];
 
-              return newer ? [this.yields(newer, limit) ? limit : newer] : [];
+              if (!newer) return [];
+
+              return [
+                this.yields(newer, limit) ? limit : this.slotted(newer, limit),
+              ];
             })
-          : (current?.limits ?? []).filter((limit) => changed(limit));
+          : (current?.limits ?? []).filter(
+              (limit) => !previous?.limits.includes(limit),
+            );
 
         this.store(agent, {
           ...current,
           ...reading,
           limits: currentSlots(
             reading.limits.length
-              ? [
-                  ...limits,
-                  ...(current?.limits ?? []).filter(
-                    (entry) =>
-                      !reading.limits.some((limit) => sameWindow(limit, entry)),
-                  ),
-                ]
+              ? [...limits, ...fromCurrent.unmatched]
               : limits,
           ),
           ...(current?.funding !== previous?.funding &&

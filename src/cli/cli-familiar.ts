@@ -193,6 +193,7 @@ export async function runClaudeFamiliar(
       reviewScope,
       readOnlyReview,
       reviewTargets,
+      reviewCitationDirectory,
       reviewModel,
       verificationBlockers,
       processReport,
@@ -212,7 +213,7 @@ export async function runClaudeFamiliar(
       reviewTargets &&
       findingsResend(
         reviewTargets,
-        process.cwd(),
+        reviewCitationDirectory ?? process.cwd(),
         reviewModel,
         verificationBlockers,
       );
@@ -307,6 +308,8 @@ export async function runClaudeFamiliar(
 
       // a stop or a stream failure already terminates the child; a denied tool fails the review whatever the reply says
       const resend =
+        !stopped &&
+        !task.hasFailure &&
         !task.permissionDenials.length &&
         latest &&
         (review
