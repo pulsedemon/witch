@@ -117,6 +117,21 @@ export function pairWindows(
   };
 }
 
+/** whether a credit observation without a balance leaves `sample`'s balance standing, since both agree on what credits allow. */
+export function keepsBalance(
+  later: AccountReading['funding'],
+  sample: AccountReading['funding'],
+): boolean {
+  return (
+    later?.kind === 'credits' &&
+    later.balance === null &&
+    sample?.kind === 'credits' &&
+    sample.balance !== null &&
+    later.available === sample.available &&
+    later.unlimited === sample.unlimited
+  );
+}
+
 /** a slot-less window is superseded once both native slots have been observed since it. */
 export function currentSlots(limits: readonly Limit[]): readonly Limit[] {
   const since = Math.min(
@@ -205,7 +220,7 @@ export interface AccountReading {
 
 export interface Exhaustion {
   readonly at: number;
-  readonly limit?: ExhaustedLimit;
+  readonly limit?: Readonly<ExhaustedLimit>;
   /** `false` when the runtime's window resets and headroom can't clear the refusal, as Codex's can't. */
   readonly windowRecovery?: false;
   /** the lowest credit balance observed since `at`, `null` until one is. */

@@ -1,4 +1,4 @@
-import { currentSlots, pairWindows } from '../types.js';
+import { currentSlots, keepsBalance, pairWindows } from '../types.js';
 import { z } from 'zod';
 import type { JsonRpc } from './json-rpc.js';
 import type { AccountObservation, AccountReading, Limit } from '../types.js';
@@ -284,16 +284,7 @@ export class CodexAccount {
       for (const [slot, sample] of updates)
         this.windows[slot] = mergeWindow(sample, this.windows[slot]);
 
-      const rolling = current.funding;
-      const snapshot = reading.funding;
-
-      const keepSnapshot =
-        rolling?.kind === 'credits' &&
-        rolling.balance === null &&
-        snapshot?.kind === 'credits' &&
-        snapshot.balance !== null &&
-        rolling.available === snapshot.available &&
-        rolling.unlimited === snapshot.unlimited;
+      const keepSnapshot = keepsBalance(current.funding, reading.funding);
 
       this.reading = {
         ...reading,

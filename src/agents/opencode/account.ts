@@ -59,6 +59,7 @@ export async function readOpencodeAccount(
     return response.json();
   };
 
+  const requestStartedAt = Date.now();
   const [credits, limits] = await Promise.all([get('credits'), get('key')]);
   const { total_credits, total_usage } = creditsSchema.parse(credits).data;
   const { limit_remaining, effective_budget } = keySchema.parse(limits).data;
@@ -76,8 +77,13 @@ export async function readOpencodeAccount(
       balance: left.toFixed(2),
       unlimited: false,
       available: left > 0,
+      requestStartedAt,
       observedAt,
     },
-    creditAccess: { state: spent ? 'unavailable' : 'available', observedAt },
+    creditAccess: {
+      state: spent ? 'unavailable' : 'available',
+      requestStartedAt,
+      observedAt,
+    },
   };
 }

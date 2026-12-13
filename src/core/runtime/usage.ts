@@ -4,7 +4,7 @@ import type {
   SharedReadings,
   SharedUsageStore,
 } from '../../persistence/account-usage.js';
-import { currentSlots, pairWindows } from '../../agents/types.js';
+import { currentSlots, keepsBalance, pairWindows } from '../../agents/types.js';
 import { repairAccountClock } from '../../persistence/account-usage.js';
 import { NativeStop } from '../../agents/shutdown.js';
 import type {
@@ -154,8 +154,8 @@ export function due(
 
 /**
  * post-refusal permission clears an account-wide refusal, and verified credit recovery clears either scope. runtimes that
- * allow window-based recovery can also recover at the refused limit's reset or when a reading of the refused window,
- * requested after the refusal, shows room; a refusal recorded without a window recovers on any such roomy reading.
+ * allow window-based recovery can also recover at the refused limit's reset, or once the refused window is read after
+ * the refusal while every current window in its scope has room; a refusal without a window needs all of them read after.
  */
 function recovered(
   { limits, modelLimits, funding, creditAccess, ordinaryUsage }: AccountReading,
@@ -184,12 +184,14 @@ function recovered(
     ? (modelLimits ?? []).filter(({ model }) => names(model, scope))
     : limits;
 
+  const refusedWindows = scoped.filter(
+    (reading) => !limit?.window || reading.window === limit.window,
+  );
+
   if (
     windowRecovery !== false &&
-    scoped.some(
-      (reading) => !limit?.window || reading.window === limit.window,
-    ) &&
-    scoped.every((window) => evidenceAt(window) > at) &&
+    refusedWindows.length > 0 &&
+    refusedWindows.every((window) => evidenceAt(window) > at) &&
     headroom(scoped, 100, now)
   )
     return true;
@@ -337,6 +339,9 @@ export function describeReading(
       (now - Math.min(...observed.map(({ observedAt }) => observedAt))) /
         60_000,
     );
+
+    if (age < 0)
+      return `${text}, not current (observed after the clock's time)`;
 
     return `${text}, not current (${age} minute${age === 1 ? '' : 's'} old)`;
   };
@@ -677,9 +682,13 @@ export class AccountUsage {
         agent,
         {
           ...merged,
+          // as in report(), a refusal recorded after the shared switch was observed belongs to the new account
           exhausted:
             stored?.identity && stored.identity !== merged.identity
-              ? undefined
+              ? stored.exhausted?.filter(
+                  ({ at }) =>
+                    identityAt(merged) > -Infinity && at > identityAt(merged),
+                )
               : stored?.exhausted,
         },
         true,
@@ -986,11 +995,15 @@ export class AccountUsage {
             reading.limitsClearedAt,
           ),
           ...(identityObservation && { identityObservation }),
-          funding: this.during(
-            agent,
-            [previous?.funding, cached?.funding, current?.funding],
-            reading.funding,
-          ),
+          // the read's balance outlives a later rolling update that carries none, as the adapter keeps it
+          funding:
+            agent === 'codex' && keepsBalance(current?.funding, reading.funding)
+              ? reading.funding
+              : this.during(
+                  agent,
+                  [previous?.funding, cached?.funding, current?.funding],
+                  reading.funding,
+                ),
           creditAccess: this.during(
             agent,
             [

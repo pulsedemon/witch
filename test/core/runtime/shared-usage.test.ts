@@ -285,6 +285,49 @@ test.each([true, false])(
   },
 );
 
+test.each([true, false])(
+  'a shared account switch keeps a local refusal recorded after the switch was observed, and drops one recorded before (%s)',
+  async (switchedFirst) => {
+    const dir = await scratch('shared-usage-');
+    const reader = await session(dir);
+
+    reader.usage.report('b', {
+      limits: [],
+      identity: 'first',
+      identityObservation: { observedAt: Date.now() - 3000 },
+    });
+
+    await tick(reader);
+    const file = new SharedUsageStore(join(dir, 'usage.json'));
+
+    try {
+      // the refusal lands in the past, so a switch observed after it is not future-dated
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() - 2000);
+      reader.usage.exhausted('b', '/w');
+      clock.mockRestore();
+      const { at } = reader.latest()!.exhausted![0]!;
+
+      await file.update(() => ({
+        b: {
+          limits: [],
+          identity: 'second',
+          identityObservation: { observedAt: switchedFirst ? at - 1 : at + 1 },
+        },
+      }));
+
+      await tick(reader);
+      assert.equal(reader.latest()?.identity, 'second');
+
+      assert.equal(
+        reader.latest()?.exhausted?.length ?? 0,
+        switchedFirst ? 1 : 0,
+      );
+    } finally {
+      await reader.usage.close({});
+    }
+  },
+);
+
 test('a reading without an identity merges into an identified one, and another identity replaces it only when not older', () => {
   const base = { identity: 'first', limits: [limit('7D', 20, 100)] };
   const anonymous = mergeShared(base, { limits: [limit('7D', 30, 200)] });
