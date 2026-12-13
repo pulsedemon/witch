@@ -7,6 +7,7 @@ import {
   resolve,
   sep,
 } from 'node:path';
+import { Script } from 'node:vm';
 import { bounded } from '../bounded.js';
 import { unlessGone } from '../persistence/json.js';
 
@@ -25,6 +26,8 @@ export interface WarningNote {
 }
 
 const bodyBytes = 2_000;
+// a note's pattern can backtrack catastrophically, and a vm timeout is the only way to interrupt a synchronous match
+const patternTest = new Script('pattern.test(command)');
 
 /** the warning notes at any depth under each directory; a missing directory has none. */
 export async function loadWarnings(
@@ -102,13 +105,34 @@ export function warningContext(
   notes: readonly WarningNote[],
   target: ToolTarget,
   cwd: string,
+  patternMilliseconds = 50,
 ): { text: string; refuse: boolean } | undefined {
+  const slow: string[] = [];
+
   const warnings = notes
-    .filter((note) => matches(note, target, cwd))
+    .filter((note) =>
+      'command' in target
+        ? note.commands.some((pattern) => {
+            const matched = testPattern(
+              pattern,
+              target.command,
+              patternMilliseconds,
+            );
+
+            if (matched === undefined)
+              slow.push(
+                `Memory note ${note.path} has a warn-command ${pattern.source} that ran past ${patternMilliseconds} ms on this command and was skipped. Simplify or remove it.`,
+              );
+
+            return matched === true;
+          })
+        : matchesPath(note, target.paths, cwd),
+    )
     .map(warning);
 
   const parts = [
     ...notes.flatMap(({ errors }) => errors),
+    ...slow,
     ...warnings,
     ...(warnings.length
       ? [
@@ -122,11 +146,29 @@ export function warningContext(
     : undefined;
 }
 
-function matches(note: WarningNote, target: ToolTarget, cwd: string) {
-  if ('command' in target)
-    return note.commands.some((pattern) => pattern.test(target.command));
+/** the pattern's result, or undefined when it ran past the limit. */
+function testPattern(
+  pattern: RegExp,
+  command: string,
+  milliseconds: number,
+): boolean | undefined {
+  try {
+    return patternTest.runInNewContext(
+      { pattern, command },
+      { timeout: milliseconds },
+    ) as boolean;
+  } catch (error) {
+    if (
+      (error as NodeJS.ErrnoException).code === 'ERR_SCRIPT_EXECUTION_TIMEOUT'
+    )
+      return undefined;
 
-  return target.paths.some((path) => {
+    throw error;
+  }
+}
+
+function matchesPath(note: WarningNote, paths: readonly string[], cwd: string) {
+  return paths.some((path) => {
     const absolute = resolve(cwd, path);
     const inside = relative(cwd, absolute);
 

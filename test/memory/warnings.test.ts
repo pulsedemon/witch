@@ -142,3 +142,21 @@ test('nested notes load and a missing directory has none', async () => {
     [join(root, 'deep/er/note.md')],
   );
 });
+
+test('a pattern that backtracks past its limit is skipped and reported without refusing the call', async () => {
+  const root = await memoryWith({
+    'slow.md': '---\nwarn-command: (a+)+$\n---\nbody\n',
+  });
+
+  const context = warningContext(
+    await loadWarnings([root]),
+    { command: `${'a'.repeat(40)}!` },
+    '/repo',
+    1,
+  );
+
+  assert.deepEqual(context, {
+    text: `Memory note ${join(root, 'slow.md')} has a warn-command (a+)+$ that ran past 1 ms on this command and was skipped. Simplify or remove it.`,
+    refuse: false,
+  });
+});
