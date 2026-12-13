@@ -308,6 +308,65 @@ test('an account switch observed before a refusal keeps it, and one observed aft
   assert.equal(latest().exhausted, undefined);
 });
 
+test("a model refusal recovers on its own window's room while a full account window keeps another refusal", () => {
+  const { usage, latest, tick, at } = exhaustion('claude');
+
+  const report = (account: number, sonnet?: number) =>
+    usage.report('claude', {
+      limits: [window('5H', account, { observedAt: at() })],
+      modelLimits:
+        sonnet === undefined
+          ? []
+          : [
+              {
+                ...window('7D', sonnet, { observedAt: at() }),
+                model: 'Sonnet',
+              },
+            ],
+    });
+
+  report(20, 20);
+  tick();
+  usage.exhausted('claude', '/w', { window: '7D', model: 'Sonnet' });
+  tick();
+  usage.exhausted('claude', '/w', { window: '5H' });
+  tick();
+  report(100, 30);
+
+  assert.deepEqual(
+    latest().exhausted?.map(({ limit }) => limit?.window),
+    ['5H'],
+  );
+
+  tick();
+  report(20);
+  assert.equal(refused(latest(), 'claude-sonnet-5-5', at()), false);
+});
+
+test('a Codex read attempted with its refusal does not repeat when its permission was requested after it', async () => {
+  const { b, usage, tick, at } = exhaustion('codex');
+  const read = Promise.withResolvers<AccountReading>();
+  let reads = 0;
+
+  b.accountRead = () => {
+    reads++;
+
+    return read.promise;
+  };
+
+  usage.exhausted('codex', '/w');
+  const recovering = usage.refresh('codex', '/w', { after: at() });
+  tick();
+
+  read.resolve({
+    limits: [],
+    ordinaryUsage: { allowed: false, observedAt: at(), requestStartedAt: at() },
+  });
+
+  await recovering;
+  assert.equal(reads, 1);
+});
+
 test('a delayed reply for an account seen before the current one leaves it and its refusal in place', () => {
   const { usage, latest, tick, at } = exhaustion();
   const requestStartedAt = at();

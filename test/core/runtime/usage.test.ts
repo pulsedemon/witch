@@ -186,6 +186,61 @@ test('a Claude probe after a clock rollback replaces the future-dated window it 
   }
 });
 
+test('a delayed Claude probe keeps the window, extra usage and credit denial reported while it ran', async () => {
+  const { b, usage, published } = readings('claude');
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+
+  const extra = (enabled: boolean, used: number, observedAt: number) => ({
+    kind: 'extra-usage' as const,
+    enabled,
+    used,
+    limit: 100,
+    currency: 'USD',
+    observedAt,
+  });
+
+  try {
+    usage.report('claude', { limits: [window('7D', 20)] });
+    const read = Promise.withResolvers<AccountReading>();
+    b.accountRead = () => read.promise;
+    const probing = usage.refresh('claude', '/w', { force: true });
+
+    usage.report('claude', {
+      limits: [window('7D', 100, { observedAt: now })],
+      // a model window skewed into the future makes the probe's merge repair the clock
+      modelLimits: [
+        { ...window('7D', 10, { observedAt: now + 60_000 }), model: 'Fable' },
+      ],
+      funding: extra(false, 60, now - 60_000),
+      creditAccess: { state: 'unavailable', observedAt: now - 60_000 },
+    });
+
+    // Claude stamps funding when it handles a reply, so the delayed one looks newer
+    read.resolve({
+      limits: [window('7D', 40, { observedAt: now - 2000 })],
+      funding: extra(true, 50, now - 30_000),
+      creditAccess: { state: 'unknown', observedAt: now - 30_000 },
+    });
+
+    await probing;
+    const account = published.at(-1)?.claude;
+
+    assert.deepEqual(
+      account?.limits.map(({ percent }) => percent),
+      [100],
+    );
+
+    assert.equal(
+      account?.funding?.kind === 'extra-usage' && account.funding.enabled,
+      false,
+    );
+
+    assert.equal(account?.creditAccess?.state, 'unavailable');
+  } finally {
+    clock.mockRestore();
+  }
+});
+
 test('a later report of balance, credit access or permission observed in the same millisecond replaces the earlier one', () => {
   const { usage, published } = readings('codex');
 
@@ -326,7 +381,7 @@ test('after rereads a current reading observed before it, and leaves one observe
 
 test('after rereads a reading whose only observation from before it is a model window', async () => {
   const { b, usage } = readings();
-  const at = Date.now();
+  const at = Date.now() - 10;
   const later = { observedAt: at + 1 };
 
   usage.report('b', {

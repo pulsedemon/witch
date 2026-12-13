@@ -527,12 +527,19 @@ test('a route right after opencode ran out of credits reads its balance again, a
 
   const f = await start(t.onTestFinished);
   const source = { balance: '0.00', reads: 0 };
+  const realNow = Date.now.bind(Date);
+  vi.spyOn(Date, 'now').mockImplementation(() => realNow() + source.reads);
+
+  t.onTestFinished(() => {
+    vi.restoreAllMocks();
+  });
 
   f.coordinator.accountUsage.register({
     id: 'opencode',
     read: async () => {
-      // each read is observed after the refusal it may lift
-      const observedAt = Date.now() + ++source.reads;
+      // each read moves the clock past the refusal it may lift, so its observation is never in the future
+      source.reads++;
+      const observedAt = Date.now();
 
       return {
         limits: [],

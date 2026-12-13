@@ -179,19 +179,18 @@ function recovered(
 
   const scope = limit?.model;
 
+  // a model refusal recovers from that model's windows; a full account window blocks work through headroom, not the mark
   const scoped = scope
     ? (modelLimits ?? []).filter(({ model }) => names(model, scope))
     : limits;
-
-  const applicable = scope ? [...limits, ...scoped] : limits;
 
   if (
     windowRecovery !== false &&
     scoped.some(
       (reading) => !limit?.window || reading.window === limit.window,
     ) &&
-    applicable.every((window) => evidenceAt(window) > at) &&
-    headroom(applicable, 100, now)
+    scoped.every((window) => evidenceAt(window) > at) &&
+    headroom(scoped, 100, now)
   )
     return true;
 
@@ -470,12 +469,11 @@ export class AccountUsage {
     this.sources.set(id, read);
   }
 
-  /** omitted fields retain their observation; an empty window list keeps Claude's and Codex's windows until an explicit clear. */
+  /** omitted fields retain their observation; an empty window list keeps Claude's and Codex's windows until an explicit clear or an account switch. */
   report(agent: string, account: AccountReading | undefined): void {
     if (!account) return;
 
-    const cached = this.accounts[agent];
-    const stored = cached && repairAccountClock(cached, Date.now());
+    const stored = this.repaired(this.accounts[agent]);
     const switched = account.identity && account.identity !== stored?.identity;
 
     // a delayed reply for an account seen before the stored one must not replace it
@@ -506,7 +504,7 @@ export class AccountUsage {
       ? account.limits
       : guarded;
 
-    // an omitted window keeps its reading: Claude's and Codex's until an explicit clear, another runtime's only beside listed windows
+    // an omitted window keeps its reading: Claude's and Codex's until an explicit clear or an account switch, another runtime's only beside listed windows
     const kept =
       limits.length ||
       agent === 'claude' ||
@@ -531,10 +529,9 @@ export class AccountUsage {
         account.limitsClearedAt,
       ),
       ...(identityObservation && { identityObservation }),
-      // clock repair copies the model list, so its shared provenance is the cached one's
       ...(account.modelLimits &&
         previous?.modelLimits &&
-        this.adopted.has(cached!.modelLimits!) &&
+        this.adopted.has(previous.modelLimits) &&
         this.models(previous, account)),
       ...(account.funding && {
         funding: this.fresher(previous?.funding, account.funding, true),
@@ -627,6 +624,39 @@ export class AccountUsage {
     );
   }
 
+  /** the stored reading with future timestamps cleared; repaired copies keep their shared-file provenance. */
+  private repaired(
+    reading: AccountReading | undefined,
+  ): AccountReading | undefined {
+    const copy = reading && repairAccountClock(reading, Date.now());
+
+    if (copy !== reading) {
+      const originals = entries(reading);
+
+      for (const [index, entry] of entries(copy).entries())
+        if (this.adopted.has(originals[index]!)) this.adopted.add(entry);
+    }
+
+    return copy;
+  }
+
+  /**
+   * merges a probe's `incoming` observation with the stored one: `before` at the probe's start, `stored` at its end, `kept`
+   * repaired. Codex stamps its requests, so later evidence wins; another runtime keeps a change made during the probe
+   * unless it came from the shared file and is older.
+   */
+  private during<T extends AccountObservation>(
+    agent: string,
+    [before, stored, kept]: [T | undefined, T | undefined, T | undefined],
+    incoming: T | undefined,
+  ): T | undefined {
+    if (agent === 'codex') return laterEvidence(kept, incoming);
+
+    return stored !== before && !this.yields(kept, incoming)
+      ? kept
+      : (incoming ?? kept);
+  }
+
   private adopt(readings: SharedReadings): void {
     for (const [agent, reading] of Object.entries(readings)) {
       const stored = this.accounts[agent];
@@ -702,6 +732,7 @@ export class AccountUsage {
     const next: AccountReading = marks?.length
       ? {
           ...rest,
+          // the stored array stays when no mark changed, so the sameness check below skips the publish
           exhausted:
             marks.length === exhausted?.length &&
             marks.every((mark, index) => mark === exhausted[index])
@@ -809,7 +840,7 @@ export class AccountUsage {
       if (
         !this.closed &&
         account?.exhausted?.some(({ at }) => at >= after) &&
-        (attempt <= after || (permission && evidenceAt(permission) <= after))
+        (permission ? evidenceAt(permission) <= after : attempt <= after)
       )
         return this.reads.get(agent) ?? this.readAccount(agent, cwd);
     });
@@ -872,8 +903,8 @@ export class AccountUsage {
       .then((reading) => {
         if (this.closed) return;
 
-        const current = this.accounts[agent];
-        const changedAccount = current?.identity !== previous?.identity;
+        const cached = this.accounts[agent];
+        const changedAccount = cached?.identity !== previous?.identity;
 
         if (
           changedAccount &&
@@ -883,19 +914,25 @@ export class AccountUsage {
         )
           return;
 
-        // report() merges by repaired timestamps, while the merge below pairs the probe with unrepaired entries
         if (
-          current === previous ||
+          cached === previous ||
           changedAccount ||
-          (reading.identity && reading.identity !== current?.identity) ||
-          (current && repairAccountClock(current, Date.now()) !== current)
+          (reading.identity && reading.identity !== cached?.identity)
         ) {
           this.report(agent, reading);
 
           return;
         }
 
-        const fromCurrent = pairWindows(current?.limits ?? [], reading.limits);
+        // entries changed during the probe are found by identity, then compared by their repaired clocks
+        const current = this.repaired(cached);
+        const copies = entries(current);
+        const originals = entries(cached);
+
+        const copyOf = <T extends object>(entry: T): T =>
+          (copies[originals.indexOf(entry)] as T | undefined) ?? entry;
+
+        const fromCurrent = pairWindows(cached?.limits ?? [], reading.limits);
 
         const fromPrevious = pairWindows(
           previous?.limits ?? [],
@@ -907,23 +944,29 @@ export class AccountUsage {
               const newer = fromCurrent.matches[index];
 
               if (agent === 'codex' && newer)
-                return [this.slotted(laterEvidence(newer, limit)!, limit)];
+                return [
+                  this.slotted(laterEvidence(copyOf(newer), limit)!, limit),
+                ];
 
               if (newer === fromPrevious[index]) return [limit];
 
               if (!newer) return [];
 
+              const kept = copyOf(newer);
+
               return [
-                this.yields(newer, limit) ? limit : this.slotted(newer, limit),
+                this.yields(kept, limit) ? limit : this.slotted(kept, limit),
               ];
             })
-          : (current?.limits ?? []).filter(
-              (limit) =>
-                agent === 'codex' ||
-                agent === 'claude' ||
-                reading.limitsClearedAt !== undefined ||
-                !previous?.limits.includes(limit),
-            );
+          : (cached?.limits ?? [])
+              .filter(
+                (limit) =>
+                  agent === 'codex' ||
+                  agent === 'claude' ||
+                  reading.limitsClearedAt !== undefined ||
+                  !previous?.limits.includes(limit),
+              )
+              .map(copyOf);
 
         const identityObservation = laterEvidence(
           current?.identityObservation,
@@ -936,23 +979,37 @@ export class AccountUsage {
           ...mergeLimitClear(
             currentSlots(
               reading.limits.length
-                ? [...limits, ...fromCurrent.unmatched]
+                ? [...limits, ...fromCurrent.unmatched.map(copyOf)]
                 : limits,
             ),
             current?.limitsClearedAt,
             reading.limitsClearedAt,
           ),
           ...(identityObservation && { identityObservation }),
-          funding: laterEvidence(current?.funding, reading.funding),
-          creditAccess: laterEvidence(
-            current?.creditAccess,
+          funding: this.during(
+            agent,
+            [previous?.funding, cached?.funding, current?.funding],
+            reading.funding,
+          ),
+          creditAccess: this.during(
+            agent,
+            [
+              previous?.creditAccess,
+              cached?.creditAccess,
+              current?.creditAccess,
+            ],
             reading.creditAccess,
           ),
-          ordinaryUsage: laterEvidence(
-            current?.ordinaryUsage,
+          ordinaryUsage: this.during(
+            agent,
+            [
+              previous?.ordinaryUsage,
+              cached?.ordinaryUsage,
+              current?.ordinaryUsage,
+            ],
             reading.ordinaryUsage,
           ),
-          ...(current?.modelLimits !== previous?.modelLimits &&
+          ...(cached?.modelLimits !== previous?.modelLimits &&
             (current?.modelLimits &&
             reading.modelLimits &&
             this.adopted.has(current.modelLimits)

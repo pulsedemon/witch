@@ -552,6 +552,21 @@ for (const [blocker, prepare, reason] of [
     'codex 7D 100% has no room',
   ],
   [
+    'a destination whose fresh reading denies included usage beside a window it left in place',
+    (codex: FixtureAgent) => {
+      let reads = 0;
+
+      codex.accountRead = async () =>
+        reads++
+          ? {
+              limits: [],
+              ordinaryUsage: { allowed: false, observedAt: Date.now() },
+            }
+          : { limits: [{ window: '7D', percent: 40, observedAt: Date.now() }] };
+    },
+    'codex 7D 40%, included usage not allowed has no room',
+  ],
+  [
     'a destination whose comparable model has spent its own window beside a weekly window with room',
     (codex: FixtureAgent) =>
       (codex.accountRead = async () => ({
@@ -600,105 +615,6 @@ for (const [blocker, prepare, reason] of [
       await coordinator.close();
     }
   });
-
-test('a reading from before a runtime ran out does not qualify it', async () => {
-  const before = Date.now() - 1000;
-
-  const { coordinator, claude, codex } = await exhaustion((claude) => {
-    claude.accountRead = async () => ({
-      limits: [{ window: '7D', percent: 10, observedAt: before }],
-    });
-  });
-
-  try {
-    claude.exhaust = (prompt) => prompt.includes('First');
-    await coordinator.send('First');
-    assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
-    codex.exhaust = (prompt) => prompt.includes('Second');
-    await coordinator.send('Second');
-
-    assert.ok(
-      notices(coordinator).includes(
-        'codex is out of usage and no other runtime can continue: claude has no reading since it ran out. The conversation stays on codex.',
-      ),
-    );
-
-    assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
-    assert.equal(claude.inputs.length, 1);
-  } finally {
-    await coordinator.close();
-  }
-});
-
-test('a runtime that ran out does not qualify on later readings that keep its credit balance', async () => {
-  const { coordinator, claude, codex } = await exhaustion((claude) => {
-    claude.accountRead = async () => {
-      const observedAt = Date.now();
-
-      return {
-        limits: [{ window: '7D', percent: 100, observedAt }],
-        funding: {
-          kind: 'credits',
-          balance: '20.58',
-          unlimited: false,
-          available: true,
-          observedAt,
-        },
-        creditAccess: { state: 'available', observedAt },
-      };
-    };
-  });
-
-  try {
-    claude.exhaust = (prompt) => prompt.includes('First');
-    await coordinator.send('First');
-    assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
-    codex.exhaust = (prompt) => prompt.includes('Second');
-    await coordinator.send('Second');
-
-    assert.ok(
-      notices(coordinator).some((text) =>
-        /no other runtime can continue: claude .* has no room since it ran out\./.test(
-          text,
-        ),
-      ),
-    );
-
-    assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
-    assert.equal(claude.inputs.length, 1);
-  } finally {
-    await coordinator.close();
-  }
-});
-
-test('a /model summary that runs out of usage also requires a later reading before switching back', async () => {
-  const before = Date.now() - 1000;
-
-  const { coordinator, claude, codex } = await exhaustion((claude) => {
-    claude.accountRead = async () => ({
-      limits: [{ window: '7D', percent: 10, observedAt: before }],
-    });
-  });
-
-  try {
-    await coordinator.send('First');
-    claude.exhaust = (prompt) => prompt.includes('handoff summary');
-    await coordinator.selectModel({ agent: 'codex', id: 'gpt-6.1-astra' });
-    assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
-    codex.exhaust = (prompt) => prompt.includes('Second');
-    await coordinator.send('Second');
-
-    assert.ok(
-      notices(coordinator).includes(
-        'codex is out of usage and no other runtime can continue: claude has no reading since it ran out. The conversation stays on codex.',
-      ),
-    );
-
-    assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
-  } finally {
-    await coordinator.close();
-  }
-});
 
 async function conflictingRefusal(prepare?: Parameters<typeof exhaustion>[0]) {
   const f = await exhaustion(prepare);

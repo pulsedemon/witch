@@ -24,6 +24,7 @@ import type { ConversationRecord } from './state.js';
 import {
   activeRefusals,
   creditCapacity,
+  current,
   currentLimits,
   describeExhaustion,
   describeReading,
@@ -871,7 +872,10 @@ export class RuntimeSwitch {
     const limits = limitsFor(account, target);
     const refusal = activeRefusals(account, target, now)[0];
     const out = refusal !== undefined;
-    const room = !out && headroom(limits, 100, now);
+    const permission = account?.ordinaryUsage;
+    // a current denial of included usage outweighs windows a sparse reading left in place
+    const denied = permission?.allowed === false && current(permission, now);
+    const room = !out && !denied && headroom(limits, 100, now);
     const credits = creditCapacity(account, now);
 
     if (!room && (out || credits !== 'available')) {

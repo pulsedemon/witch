@@ -998,36 +998,41 @@ test('a local read after clock rollback can replace a future spending permission
   }
 });
 
-test('a local model window reported after clock repair keeps membership from the shared list', async () => {
-  const dir = await scratch('shared-usage-');
-  const now = Date.now();
-  const fable = { ...limit('7D', 20, now - 5000), model: 'Fable' };
-  const sonnet = { ...limit('7D', 100, now - 1000), model: 'Sonnet' };
-  const local = { ...fable, percent: 30, observedAt: now - 3000 };
+for (const sparse of [false, true])
+  test(`a local model window reported after clock repair keeps membership from the shared list${sparse ? ', with a sparse report between' : ''}`, async () => {
+    const dir = await scratch('shared-usage-');
+    const now = Date.now();
+    const fable = { ...limit('7D', 20, now - 5000), model: 'Fable' };
+    const sonnet = { ...limit('7D', 100, now - 1000), model: 'Sonnet' };
+    const local = { ...fable, percent: 30, observedAt: now - 3000 };
 
-  await new SharedUsageStore(join(dir, 'usage.json')).update(() => ({
-    b: { limits: [], modelLimits: [fable, sonnet] },
-  }));
+    await new SharedUsageStore(join(dir, 'usage.json')).update(() => ({
+      b: { limits: [], modelLimits: [fable, sonnet] },
+    }));
 
-  const reader = await session(dir);
-  const clock = vi.spyOn(Date, 'now');
+    const reader = await session(dir);
+    const clock = vi.spyOn(Date, 'now');
 
-  try {
-    clock.mockReturnValue(now + 60000);
+    try {
+      clock.mockReturnValue(now + 60000);
 
-    reader.usage.report('b', {
-      limits: [],
-      ordinaryUsage: { allowed: true, observedAt: Date.now() },
-    });
+      reader.usage.report('b', {
+        limits: [],
+        ordinaryUsage: { allowed: true, observedAt: Date.now() },
+      });
 
-    clock.mockReturnValue(now);
-    reader.usage.report('b', { limits: [], modelLimits: [local] });
-    assert.deepEqual(reader.latest()?.modelLimits, [local, sonnet]);
-  } finally {
-    clock.mockRestore();
-    await reader.usage.close({});
-  }
-});
+      clock.mockReturnValue(now);
+
+      // the sparse report stores the repaired copy of the shared list
+      if (sparse) reader.usage.report('b', { limits: [] });
+
+      reader.usage.report('b', { limits: [], modelLimits: [local] });
+      assert.deepEqual(reader.latest()?.modelLimits, [local, sonnet]);
+    } finally {
+      clock.mockRestore();
+      await reader.usage.close({});
+    }
+  });
 
 test('clock repair moves a future empty model list to now, so an older model window stays cleared', async () => {
   const dir = await scratch('shared-usage-');
