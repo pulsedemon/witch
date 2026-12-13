@@ -225,6 +225,74 @@ test("Codex's included-usage permission survives rolling updates until a read re
   }
 });
 
+test('a sparse Codex slot keeps the last named window alongside new permission and credits', async () => {
+  const f = await controlledFixture();
+  const file = join(f.cwd, 'account-usage.json');
+  const reset = Math.floor(Date.now() / 1000) + 3600;
+
+  try {
+    await f.session.readAccountUsage!();
+
+    await writeFile(
+      file,
+      JSON.stringify({
+        accountId: 'test-account',
+        ordinaryUsageAllowed: false,
+        rateLimits: {
+          limitId: 'codex',
+          primary: {
+            usedPercent: 100,
+            windowDurationMins: 10080,
+            resetsAt: reset,
+          },
+          credits: null,
+        },
+      }),
+    );
+
+    await f.session.readAccountUsage!();
+    const weekly = f.session.usage.account!.limits[0]!;
+    assert.equal(weekly.resetsAt, reset);
+
+    await writeFile(
+      file,
+      JSON.stringify({
+        accountId: 'test-account',
+        ordinaryUsageAllowed: true,
+        rateLimits: {
+          limitId: 'codex',
+          primary: { usedPercent: 99 },
+          secondary: { usedPercent: 25, windowDurationMins: 300 },
+          credits: { hasCredits: true, unlimited: false, balance: '17' },
+          spendControlReached: false,
+          rateLimitReachedType: null,
+        },
+      }),
+    );
+
+    await f.session.readAccountUsage!();
+    const account = f.session.usage.account!;
+    assert.equal(account.ordinaryUsage?.allowed, true);
+    assert.equal(creditCapacity(account, Date.now()), 'available');
+
+    assert.deepEqual(
+      account.limits.map(({ window, percent, resetsAt }) => [
+        window,
+        percent,
+        resetsAt,
+      ]),
+      [
+        ['5H', 25, undefined],
+        ['7D', 100, reset],
+      ],
+    );
+
+    assert.deepEqual(account.limits[1], weekly);
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});
+
 test('a rolling update retains the credit timestamp, ignores another quota, and cannot erase a spending denial', async () => {
   const f = await controlledFixture();
 
@@ -334,6 +402,8 @@ test('a rolling update retains the credit timestamp, ignores another quota, and 
 
 test('a delayed account reply preserves newer native fields and accepts untouched fields', async () => {
   const f = await controlledFixture();
+  const requestTime = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(requestTime);
 
   const response = {
     accountId: 'one',
@@ -367,6 +437,7 @@ test('a delayed account reply preserves newer native fields and accepts untouche
     await writeFile(join(f.cwd, 'hold-account'), 'yes');
     const pending = f.session.readAccountUsage!();
     await appears(join(f.cwd, 'account-1.json'));
+    clock.mockReturnValue(requestTime + 500);
 
     await f.emit({
       method: 'account/rateLimits/updated',
@@ -385,6 +456,17 @@ test('a delayed account reply preserves newer native fields and accepts untouche
     await f.reply(1, { result: response }, 'account');
     await pending;
     const reading = f.session.usage.account!;
+
+    assert.deepEqual(reading.identityObservation, {
+      observedAt: requestTime + 500,
+      requestStartedAt: requestTime,
+    });
+
+    assert.equal(
+      reading.limits.find(({ window }) => window === '7D')!.requestStartedAt,
+      reading.identityObservation!.requestStartedAt,
+    );
+
     assert.equal(reading.funding, newer.funding);
     assert.equal(reading.creditAccess, newer.creditAccess);
     assert.equal(creditCapacity(reading, Date.now()), 'unavailable');
@@ -449,6 +531,7 @@ test('a delayed account reply preserves newer native fields and accepts untouche
       'available',
     );
   } finally {
+    clock.mockRestore();
     await close(f.session, f.cwd);
   }
 });
