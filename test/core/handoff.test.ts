@@ -1187,6 +1187,30 @@ test.each(['yes', '"yes"', '“no”', '`yes`', '**yes**', '_no_'])(
   },
 );
 
+test.each([
+  ['Yes, please, go ahead.', undefined],
+  ['Yes, that sounds good.', undefined],
+  ['Yes, proceed, then update the docs.', 'User: then update the docs.'],
+])(
+  'an approval of a hidden question (%s) never pairs with an older one',
+  (answer, follow) => {
+    const context = transcriptContext([
+      { ...items[1]!, text: 'Deploy to production?' },
+      {
+        ...items[2]!,
+        reportRun: 'report',
+        text: 'Reply yes to run staging checks.',
+      },
+      { ...items[0]!, text: answer },
+    ]);
+
+    assert.ok(context.includes('Deploy to production?'));
+    assert.ok(!context.includes('User: Yes'));
+
+    if (follow) assert.ok(context.includes(follow));
+  },
+);
+
 test('Escape during the activation save leaves the summary for the next manual turn', async () => {
   const { host, conversation, events } = stubHost({
     status: 'completed',

@@ -486,7 +486,7 @@ export function transcriptContext(
   // the remainder is a separate user instruction when the opening answer loses its question.
   const replies = rows.map((row) =>
     row.kind === 'user'
-      ? /^(?:yes|no|nope|ok(?:ay)?|sure|go ahead|proceed|do it)(?:[,.!]?\s+(?:please|(?:please |go ahead and )?(?:proceed|go ahead|do it|do that)|thanks|thank you))?(?:[.!]+(?:\s+|$)|$)/iu.exec(
+      ? /^(?:yes|no|nope|ok(?:ay)?|sure|go ahead|proceed|do it)(?:[,.!]?\s+(?:please|go ahead(?: and)?|proceed|do it|do that|thanks|thank you|(?:that )?sounds good))*(?:[,.!]+(?:\s+|$)|$)/iu.exec(
           row.text.trim(),
         )
       : null,
