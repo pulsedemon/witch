@@ -431,7 +431,7 @@ export interface TurnResult {
   familiarReportDelivery?: ReportDelivery;
   /** the adapter confirmed native usage exhaustion. */
   exhausted?: true;
-  /** the runtime could not establish sole ownership of this input’s notes. */
+  /** the runtime could not establish sole ownership of this input's notes. */
   mixedMemory?: true;
   /** set with `exhausted` when the adapter knows which limit ran out. */
   limit?: ExhaustedLimit;
