@@ -34,7 +34,7 @@ export const USAGE_CURRENT_MS = 10 * 60_000;
 /** a probe that hasn't answered by then is stopped, so a hung CLI doesn't hold its runtime's read. */
 export const USAGE_PROBE_MS = 30_000;
 
-/** observed within `USAGE_CURRENT_MS` and, when the window has a reset, before it. */
+/** observed at or before `now`, within `USAGE_CURRENT_MS` and, when the window has a reset, before it. */
 export function current(
   limit: Pick<Limit, 'observedAt' | 'resetsAt'>,
   now: number,

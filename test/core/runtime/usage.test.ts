@@ -584,6 +584,16 @@ test('the usage line includes current native permission even without other obser
     /^Account usage: Codex included usage allowed\./,
   );
 
+  const denied: AccountReading = {
+    limits: [],
+    ordinaryUsage: { allowed: false, observedAt: now },
+  };
+
+  assert.match(
+    usageContext({ codex: denied }, agents, now) ?? '',
+    /^Account usage: Codex included usage not allowed\./,
+  );
+
   assert.equal(
     usageContext({ codex }, agents, now + USAGE_CURRENT_MS + 1),
     undefined,
@@ -823,6 +833,24 @@ test('an empty probe clears unchanged windows while retaining concurrent credit 
     assert.deepEqual(published.at(-1)!.b!.limits, changed ? [newer] : []);
     assert.equal(published.at(-1)!.b!.funding, funding);
   }
+});
+
+test('an empty Codex probe reply keeps a window it left unchanged while another observation changed', async () => {
+  const { b, usage, published } = readings('codex');
+  const full = window('7D', 100, { observedAt: now });
+  usage.report('codex', { limits: [full] });
+  const read = pending();
+  b.accountRead = () => read.promise;
+  const probing = usage.refresh('codex', '/w', { force: true });
+
+  usage.report('codex', {
+    limits: [],
+    funding: { kind: 'unavailable', observedAt: now },
+  });
+
+  read.settle([]);
+  await probing;
+  assert.deepEqual(published.at(-1)!.codex!.limits, [full]);
 });
 
 test('a delayed local Codex session reply cannot undo a later probe spending denial', async () => {

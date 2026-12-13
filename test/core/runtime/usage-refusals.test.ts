@@ -171,6 +171,13 @@ test("a model-label refusal waits for room in that model's own window, not only 
   assert.equal(refused(latest(), 'claude-fable-5-2', at()), true);
   usage.report('b', fable(100));
   assert.equal(refused(latest(), 'claude-fable-5-2', at()), true);
+
+  usage.report('b', {
+    limits: [],
+    ordinaryUsage: { allowed: true, observedAt: at() },
+  });
+
+  assert.equal(refused(latest(), 'claude-fable-5-2', at()), true);
   usage.report('b', fable(30));
   assert.equal(latest().exhausted, undefined);
 });
@@ -250,7 +257,7 @@ test('Codex needs post-refusal permission even when a new window has room', () =
 
   const before = permitted(true, 100);
   tick();
-  usage.exhausted('codex', '/w');
+  usage.exhausted('codex', '/w', { window: '7D', resetsAt: at() / 1000 + 1 });
   tick();
   usage.report('codex', { limits: [window('7D', 40, { observedAt: at() })] });
   assert.equal(refused(latest(), 'model', at()), true);
