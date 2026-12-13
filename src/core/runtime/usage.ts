@@ -20,6 +20,8 @@ import type {
 } from '../../agents/types.js';
 import {
   evidenceAt,
+  identityAt,
+  mergeModelLimits,
   mergeShared,
   newerModelList,
   UsageSharing,
@@ -435,11 +437,17 @@ export class AccountUsage {
     if (!account) return;
 
     const stored = this.accounts[agent];
+    const switched = account.identity && account.identity !== stored?.identity;
 
-    const previous =
-      account.identity && account.identity !== stored?.identity
-        ? undefined
-        : stored;
+    // a delayed reply for an account seen before the stored one must not replace it
+    if (
+      switched &&
+      stored?.identity &&
+      identityAt(account) < identityAt(stored)
+    )
+      return;
+
+    const previous = switched ? undefined : stored;
 
     const { matches, unmatched } = pairWindows(
       previous?.limits ?? [],
@@ -467,10 +475,7 @@ export class AccountUsage {
       ...(account.modelLimits &&
         previous?.modelLimits &&
         this.adopted.has(previous.modelLimits) &&
-        newerModelList(previous, account) && {
-          modelLimits: previous.modelLimits,
-          modelLimitsObservedAt: previous.modelLimitsObservedAt,
-        }),
+        this.models(previous, account)),
       ...(account.funding && {
         funding: this.fresher(previous?.funding, account.funding),
       }),
@@ -501,6 +506,28 @@ export class AccountUsage {
       evidenceAt(stored) > evidenceAt(incoming)
       ? stored
       : incoming;
+  }
+
+  /** the newer membership of `shared`'s adopted model list and `incoming`'s, each window at its latest sample; a list that keeps a shared sample stays adopted. */
+  private models(
+    shared: AccountReading,
+    incoming: AccountReading,
+  ): Pick<AccountReading, 'modelLimits' | 'modelLimitsObservedAt'> {
+    const [membership, other] = newerModelList(shared, incoming)
+      ? [shared, incoming]
+      : [incoming, shared];
+
+    const modelLimits = mergeModelLimits(
+      membership.modelLimits!,
+      other.modelLimits,
+    );
+
+    if (modelLimits !== incoming.modelLimits) this.adopted.add(modelLimits);
+
+    return {
+      modelLimits,
+      modelLimitsObservedAt: membership.modelLimitsObservedAt,
+    };
   }
 
   /** `kept` with the native slot `incoming` names, staying adopted when `kept` was. */
@@ -579,7 +606,21 @@ export class AccountUsage {
   /** `shared` marks a reading taken from the shared file, which isn't sent back to it. */
   private store(agent: string, reading: AccountReading, shared = false): void {
     const previous = this.accounts[agent];
-    const { exhausted, ...rest } = reading;
+    const { exhausted, ...reported } = reading;
+    const cleared = reported.limitsClearedAt;
+
+    // a window observed before an explicit clear stays cleared, as the shared merge keeps it
+    const rest =
+      cleared === undefined ||
+      reported.limits.every((limit) => evidenceAt(limit) > cleared)
+        ? reported
+        : {
+            ...reported,
+            limits: reported.limits.filter(
+              (limit) => evidenceAt(limit) > cleared,
+            ),
+          };
+
     const mark = exhausted && settle(exhausted, reading);
 
     const next: AccountReading =
@@ -775,17 +816,14 @@ export class AccountUsage {
             ? { ordinaryUsage: current?.ordinaryUsage }
             : {}),
           ...(current?.modelLimits !== previous?.modelLimits &&
-          !(
-            current?.modelLimits &&
+            (current?.modelLimits &&
             reading.modelLimits &&
-            this.adopted.has(current.modelLimits) &&
-            newerModelList(reading, current)
-          )
-            ? {
-                modelLimits: current?.modelLimits,
-                modelLimitsObservedAt: current?.modelLimitsObservedAt,
-              }
-            : {}),
+            this.adopted.has(current.modelLimits)
+              ? this.models(current, reading)
+              : {
+                  modelLimits: current?.modelLimits,
+                  modelLimitsObservedAt: current?.modelLimitsObservedAt,
+                })),
           // the adapter echoes the reading the probe started from, which can hold an older mark
           exhausted: current?.exhausted,
         });
