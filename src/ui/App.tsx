@@ -599,7 +599,7 @@ export function App({
 
   /** puts a prompt Claude took back unread ahead of the draft, under the same safe-merge rule as the queue. */
   const giveBack = () => {
-    // holds a command takes in this commit's earlier effects are live only; another conversation's slot is refused
+    // live, since a hold an earlier effect of this render took isn't in `state` yet; another conversation's slot is refused
     const snapshot = coordinator.snapshot;
     const text = snapshot.takenBack;
 
