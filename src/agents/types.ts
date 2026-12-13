@@ -82,6 +82,7 @@ export interface Usage {
 }
 
 export interface Limit {
+  slot?: 'primary' | 'secondary';
   /** the window's length, such as `5H` or `7D`. */
   window: string;
   percent: number;
@@ -89,6 +90,47 @@ export interface Limit {
   resetsAt?: number;
   /** epoch ms when the adapter last received this window's value; a report that omits the window keeps it. */
   observedAt: number;
+}
+
+/**
+ * pairs each `incoming` window with at most one `previous` window, by native slot before label, so replacing a
+ * slot never consumes a slot-less sibling that shares the new label.
+ */
+export function pairWindows(
+  previous: readonly Limit[],
+  incoming: readonly Limit[],
+): { matches: (Limit | undefined)[]; unmatched: Limit[] } {
+  const matches = incoming.map((next) =>
+    next.slot ? previous.find((entry) => entry.slot === next.slot) : undefined,
+  );
+
+  incoming.forEach((next, index) => {
+    matches[index] ??= previous.find(
+      (entry) =>
+        !(entry.slot && next.slot) &&
+        entry.window === next.window &&
+        !matches.includes(entry),
+    );
+  });
+
+  return {
+    matches,
+    unmatched: previous.filter((entry) => !matches.includes(entry)),
+  };
+}
+
+/** a slot-less window is superseded once both native slots have been observed since it. */
+export function currentSlots(limits: readonly Limit[]): readonly Limit[] {
+  const since = Math.min(
+    ...(['primary', 'secondary'] as const).map(
+      (slot) =>
+        limits.find((entry) => entry.slot === slot)?.observedAt ?? -Infinity,
+    ),
+  );
+
+  const current = (entry: Limit) => entry.slot || entry.observedAt > since;
+
+  return limits.every(current) ? limits : limits.filter(current);
 }
 
 /** a weekly window that blocks only the models its native label names. */
@@ -154,6 +196,8 @@ export interface AccountReading {
 }
 
 export interface Exhaustion {
+  /** `false` when the runtime's window resets and headroom can't clear the refusal, as Codex's can't. */
+  windowRecovery?: false;
   at: number;
   limit?: ExhaustedLimit;
   /** the lowest credit balance observed since `at`, `null` until one is. */

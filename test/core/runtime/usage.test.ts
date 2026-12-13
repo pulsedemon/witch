@@ -299,6 +299,19 @@ test('a window a report leaves out keeps its earlier reading, and the same repor
   assert.equal(over(published.at(-1)!.b!.limits, 90, now), true);
 });
 
+test('a report replacing a native slot keeps a slot-less window that shares the new label', () => {
+  const { usage, published } = readings();
+  const legacy = window('7D', 100);
+
+  usage.report('b', {
+    limits: [window('1H', 40, { slot: 'primary' }), legacy],
+  });
+
+  const weekly = window('7D', 10, { slot: 'primary', observedAt: now });
+  usage.report('b', { limits: [weekly] });
+  assert.deepEqual(published.at(-1)!.b!.limits, [weekly, legacy]);
+});
+
 test('a probe receives the reading it may extend, and an empty report clears headroom', async () => {
   const { b, usage, published } = readings();
 
@@ -914,4 +927,33 @@ test('a source runtime refused for its credits stays out at the same balance and
   await usage.refresh('opencode', '/w', { force: true });
   assert.equal(source.reads, 3);
   assert.equal(refused(latest(), undefined, at), false);
+});
+
+test('Codex window headroom cannot clear a refusal without positive included permission', async () => {
+  const published: Record<string, AccountReading>[] = [];
+  const usage = new AccountUsage([], (accounts) => published.push(accounts));
+  let observedAt = now;
+  vi.spyOn(Date, 'now').mockImplementation(() => observedAt);
+
+  try {
+    usage.exhausted('codex', '/w');
+
+    for (const allowed of [undefined, null, false, true]) {
+      observedAt++;
+
+      usage.report('codex', {
+        limits: [window('7D', 40, { observedAt })],
+        ...(allowed !== undefined && {
+          ordinaryUsage: { allowed, observedAt },
+        }),
+      });
+
+      const account = published.at(-1)!.codex!;
+      assert.equal(Boolean(account.exhausted), allowed !== true);
+      assert.equal(refused(account, undefined, observedAt), allowed !== true);
+    }
+  } finally {
+    await usage.close({});
+    vi.restoreAllMocks();
+  }
 });

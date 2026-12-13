@@ -1249,23 +1249,25 @@ test("reports context, lines summed over the thread's turns and limits merged fr
   try {
     await until('the limits', () => !!session.usage.account?.limits);
     assert.equal((await session.send('usage')).status, 'completed');
+    const { account, ...usage } = session.usage;
+
+    assert.deepEqual(usage, {
+      context: 25,
+      contextWindow: 256000,
+      lines: { added: 4, removed: 2 },
+    });
 
     assert.deepEqual(
-      {
-        ...session.usage,
-        account: { limits: untimed(session.usage.account?.limits) },
-      },
-      {
-        context: 25,
-        contextWindow: 256000,
-        lines: { added: 4, removed: 2 },
-        account: {
-          limits: [
-            { window: '5H', percent: 15, resetsAt: 2000000100 },
-            { window: '7D', percent: 40, resetsAt: 2000500000 },
-          ],
-        },
-      },
+      untimed(account?.limits)?.map(({ slot, window, percent, resetsAt }) => [
+        slot,
+        window,
+        percent,
+        resetsAt,
+      ]),
+      [
+        ['primary', '5H', 15, 2000000100],
+        ['secondary', '7D', 40, 2000500000],
+      ],
     );
 
     assert.deepEqual(reported.at(-1), session.usage);

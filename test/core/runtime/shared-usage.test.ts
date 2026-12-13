@@ -115,6 +115,36 @@ test('a newer window from another process replaces an older one, and an older or
   assert.deepEqual(percents(merged), ['5H 30', '7D 20', '1H 1', '1D 5']);
 });
 
+test('a native slot from another process replaces its own earlier window before a slot-less one with its label', () => {
+  const legacy = limit('7D', 5, 100);
+  const weekly = { ...limit('7D', 10, 300), slot: 'primary' as const };
+
+  const merged = mergeShared(
+    {
+      limits: [legacy, { ...limit('30M', 100, 200), slot: 'primary' }],
+    },
+    { limits: [weekly] },
+  );
+
+  assert.deepEqual(merged.limits, [legacy, weekly]);
+});
+
+test('a slot-less window from another process outlives native slots observed before it, not ones observed after', () => {
+  const base = {
+    limits: [
+      { ...limit('1H', 5, 200), slot: 'primary' as const },
+      { ...limit('1D', 5, 200), slot: 'secondary' as const },
+    ],
+  };
+
+  assert.deepEqual(
+    percents(mergeShared(base, { limits: [limit('7D', 100, 300)] })),
+    ['1H 5', '1D 5', '7D 100'],
+  );
+
+  assert.equal(mergeShared(base, { limits: [limit('7D', 100, 100)] }), base);
+});
+
 test('an empty window list from another process clears nothing, and a reading with nothing newer comes back as it was', () => {
   const base = { limits: [limit('7D', 20, 100)] };
   assert.equal(mergeShared(base, { limits: [] }), base);
@@ -255,7 +285,7 @@ test('a shared observation dated in the future is taken as observed now', async 
   await late.usage.close({});
 });
 
-test('an older local report or probe result leaves a newer shared reading in place', async () => {
+test('an older local report leaves a newer shared reading in place', async () => {
   const dir = await scratch('shared-usage-');
   const first = await session(dir);
   const second = await session(dir);
@@ -313,6 +343,40 @@ test('a probe result newer than a reading shared during the probe replaces it', 
   await Promise.all([first.usage.close({}), second.usage.close({})]);
 });
 
+for (const during of ['report', 'probe'] as const)
+  test(`a newer shared slot-less window kept over an older ${during} takes its slot, so a later duration change replaces it`, async () => {
+    const dir = await scratch('shared-usage-');
+    const first = await session(dir);
+    const second = await session(dir);
+    const observedAt = Date.now();
+    const read = Promise.withResolvers<AccountReading>();
+    second.agent.accountRead = () => read.promise;
+    const probe = during === 'probe' && second.usage.refresh('b', '/w');
+    first.usage.report('b', { limits: [limit('7D', 50, observedAt)] });
+    await tick(first, second);
+    await tick(first, second);
+
+    const older = {
+      limits: [
+        { ...limit('7D', 20, observedAt - 1000), slot: 'primary' as const },
+      ],
+    };
+
+    if (probe) {
+      read.resolve(older);
+      await probe;
+    } else second.usage.report('b', older);
+
+    assert.deepEqual(percents(second.latest()), ['7D 50']);
+
+    second.usage.report('b', {
+      limits: [{ ...limit('5H', 3, observedAt + 1000), slot: 'primary' }],
+    });
+
+    assert.deepEqual(percents(second.latest()), ['5H 3']);
+    await Promise.all([first.usage.close({}), second.usage.close({})]);
+  });
+
 test('writes of different runtimes from two sessions both survive', async () => {
   const dir = await scratch('shared-usage-');
   const first = await session(dir);
@@ -357,4 +421,67 @@ test('a local clear is not written back, and an unparseable file leaves readings
   await tick(first);
   assert.equal(first.published.length, published);
   await first.usage.close({});
+});
+
+test('upgrading drops rounded Codex hours and preserves exact durations on the next read', async () => {
+  const dir = await scratch('shared-usage-');
+  const file = join(dir, 'usage.json');
+  const store = new SharedUsageStore(file);
+  const day = limit('7D', 70, 1000);
+  const hour = limit('1H', 32, 1000);
+  const permission = { allowed: false, observedAt: 1000 };
+
+  await writeFile(
+    file,
+    JSON.stringify({
+      codex: { limits: [hour, day], ordinaryUsage: permission },
+      claude: { limits: [hour] },
+    }),
+  );
+
+  const { readings } = await store.read();
+
+  assert.deepEqual(readings.codex, {
+    limits: [day],
+    ordinaryUsage: permission,
+  });
+
+  assert.deepEqual(readings.claude?.limits, [hour]);
+  const exact = [limit('30M', 15, 2000), hour, day];
+
+  await store.update((data) => ({
+    ...data,
+    codex: { ...data.codex!, limits: exact },
+  }));
+
+  assert.deepEqual((await store.read()).readings.codex?.limits, exact);
+});
+
+test('sharing and reopening replaces a changed slot while retaining its omitted sibling', async () => {
+  const store = new SharedUsageStore(
+    join(await scratch('account-slots-'), 'usage.json'),
+  );
+
+  const old = { ...limit('30M', 100, 1000), slot: 'primary' as const };
+  const sibling = { ...limit('7D', 20, 1001), slot: 'secondary' as const };
+  const current = { ...limit('1H', 10, 2000), slot: 'primary' as const };
+  await store.update(() => ({ codex: { limits: [old, sibling] } }));
+
+  await store.update(({ codex }) => ({
+    codex: mergeShared(codex, { limits: [current] }),
+  }));
+
+  assert.deepEqual((await store.read()).readings.codex?.limits, [
+    current,
+    sibling,
+  ]);
+
+  const legacy = { limits: [limit('30M', 100, 1000), limit('7D', 20, 1001)] };
+
+  assert.deepEqual(
+    mergeShared(legacy, { limits: [current, sibling] })
+      .limits.map((x) => x.window)
+      .sort(),
+    ['1H', '7D'],
+  );
 });

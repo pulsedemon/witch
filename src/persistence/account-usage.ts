@@ -13,6 +13,7 @@ export type SharedReadings = Readonly<Record<string, SharedReading>>;
 const observedAt = z.number();
 
 const limit = z.object({
+  slot: z.enum(['primary', 'secondary']).optional(),
   window: z.string(),
   percent: z.number(),
   resetsAt: z.number().optional(),
@@ -56,7 +57,14 @@ const readingSchema = z.object({
   identity: z.string().optional(),
 }) satisfies z.ZodType<SharedReading>;
 
-const fileSchema = z.record(z.string(), readingSchema);
+const windowVersion = 2;
+
+const fileSchema = z.record(
+  z.string(),
+  readingSchema.extend({
+    windowVersion: z.number().optional(),
+  }),
+);
 
 /** each runtime's newest reading across the Witch processes on one state directory, one account per runtime. */
 export class SharedUsageStore {
@@ -83,7 +91,13 @@ export class SharedUsageStore {
       const { readings } = await this.read();
       const next = merge(readings);
 
-      if (next) await writeJson(this.file, next);
+      if (next)
+        await writeJson(
+          this.file,
+          next.codex
+            ? { ...next, codex: { ...next.codex, windowVersion } }
+            : next,
+        );
     } finally {
       await lock.close();
     }
@@ -94,7 +108,17 @@ function parse(text: string): SharedReadings {
   if (!text) return {};
 
   try {
-    return fileSchema.parse(JSON.parse(text));
+    const readings = fileSchema.parse(JSON.parse(text));
+
+    if (!readings.codex) return readings;
+
+    const { windowVersion: version, ...codex } = readings.codex;
+
+    // legacy hour labels rounded minute windows, so only their day labels are unambiguous.
+    if (version !== windowVersion)
+      codex.limits = codex.limits.filter(({ window }) => !window.endsWith('H'));
+
+    return { ...readings, codex };
   } catch {
     return {};
   }

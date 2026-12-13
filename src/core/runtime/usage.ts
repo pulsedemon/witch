@@ -4,6 +4,7 @@ import type {
   SharedReadings,
   SharedUsageStore,
 } from '../../persistence/account-usage.js';
+import { currentSlots, pairWindows } from '../../agents/types.js';
 import { NativeStop } from '../../agents/shutdown.js';
 import type {
   AccountReading,
@@ -146,9 +147,14 @@ function recovered(
   }: AccountReading,
   now: number,
 ): boolean {
-  const { at, limit, balance } = exhausted!;
+  const { at, limit, balance, windowRecovery } = exhausted!;
+  const fromWindows = windowRecovery !== false && !ordinaryUsage;
 
-  if (limit?.resetsAt !== undefined && limit.resetsAt * 1000 <= now)
+  if (
+    fromWindows &&
+    limit?.resetsAt !== undefined &&
+    limit.resetsAt * 1000 <= now
+  )
     return true;
 
   if (
@@ -164,6 +170,7 @@ function recovered(
     : limits;
 
   if (
+    fromWindows &&
     applicable.every((window) => window.observedAt > at) &&
     headroom(applicable, 100, now)
   )
@@ -424,11 +431,13 @@ export class AccountUsage {
         ? undefined
         : stored;
 
-    const guarded = account.limits.map((limit) =>
-      this.fresher(
-        previous?.limits.find(({ window }) => window === limit.window),
-        limit,
-      ),
+    const { matches, unmatched } = pairWindows(
+      previous?.limits ?? [],
+      account.limits,
+    );
+
+    const guarded = account.limits.map((limit, index) =>
+      this.slotted(this.fresher(matches[index], limit), limit),
     );
 
     const limits = guarded.every(
@@ -438,13 +447,8 @@ export class AccountUsage {
       : guarded;
 
     // a session's first report knows only its own windows, so one it leaves out keeps the earlier reading
-    const kept = limits.length
-      ? (previous?.limits ?? []).filter(
-          ({ window }) => !limits.some((limit) => limit.window === window),
-        )
-      : [];
-
-    const reading = kept.length ? [...limits, ...kept] : limits;
+    const kept = limits.length ? unmatched : [];
+    const reading = currentSlots(kept.length ? [...limits, ...kept] : limits);
     const modelLimits = previous?.modelLimits;
 
     this.store(agent, {
@@ -485,6 +489,17 @@ export class AccountUsage {
       stored.observedAt > incoming.observedAt
       ? stored
       : incoming;
+  }
+
+  /** `kept` with the native slot `incoming` names, staying adopted when `kept` was. */
+  private slotted(kept: Limit, incoming: Limit): Limit {
+    if (kept.slot || !incoming.slot) return kept;
+
+    const clone = { ...kept, slot: incoming.slot };
+
+    if (this.adopted.has(kept)) this.adopted.add(clone);
+
+    return clone;
   }
 
   /** whether `entry`, a change made during a probe, came from the shared file and is older than the probe's `incoming`. */
@@ -530,7 +545,12 @@ export class AccountUsage {
   exhausted(agent: string, cwd: string, limit?: ExhaustedLimit): void {
     this.store(agent, {
       ...(this.accounts[agent] ?? { limits: [] }),
-      exhausted: { at: Date.now(), ...(limit && { limit }), balance: null },
+      exhausted: {
+        at: Date.now(),
+        ...(limit && { limit }),
+        balance: null,
+        ...(agent === 'codex' && { windowRecovery: false as const }),
+      },
     });
 
     // a top-up before the next throttled read would otherwise become the floor
@@ -691,36 +711,37 @@ export class AccountUsage {
           return;
         }
 
-        const changed = (window: string) =>
-          current?.limits.find((entry) => entry.window === window) !==
-          previous?.limits.find((entry) => entry.window === window);
+        const fromCurrent = pairWindows(current?.limits ?? [], reading.limits);
+
+        const fromPrevious = pairWindows(
+          previous?.limits ?? [],
+          reading.limits,
+        ).matches;
 
         const limits = reading.limits.length
-          ? reading.limits.flatMap((limit) => {
-              if (!changed(limit.window)) return [limit];
+          ? reading.limits.flatMap((limit, index) => {
+              const newer = fromCurrent.matches[index];
 
-              const newer = current?.limits.find(
-                (entry) => entry.window === limit.window,
-              );
+              if (newer === fromPrevious[index]) return [limit];
 
-              return newer ? [this.yields(newer, limit) ? limit : newer] : [];
+              if (!newer) return [];
+
+              return [
+                this.yields(newer, limit) ? limit : this.slotted(newer, limit),
+              ];
             })
-          : (current?.limits ?? []).filter((limit) => changed(limit.window));
+          : (current?.limits ?? []).filter(
+              (limit) => !previous?.limits.includes(limit),
+            );
 
         this.store(agent, {
           ...current,
           ...reading,
-          limits: reading.limits.length
-            ? [
-                ...limits,
-                ...(current?.limits ?? []).filter(
-                  (entry) =>
-                    !reading.limits.some(
-                      (limit) => limit.window === entry.window,
-                    ),
-                ),
-              ]
-            : limits,
+          limits: currentSlots(
+            reading.limits.length
+              ? [...limits, ...fromCurrent.unmatched]
+              : limits,
+          ),
           ...(current?.funding !== previous?.funding &&
           !this.yields(current?.funding, reading.funding)
             ? { funding: current?.funding }

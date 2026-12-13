@@ -2,10 +2,16 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
+import { z } from 'zod';
 import { test, vi } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import { ClaudeAdapter } from '../../../src/agents/claude/adapter.js';
 import { CodexAdapter } from '../../../src/agents/codex/adapter.js';
+import {
+  CodexAccount,
+  probeAccountUsage,
+  rateLimits,
+} from '../../../src/agents/codex/limits.js';
 import { JsonRpc } from '../../../src/agents/codex/json-rpc.js';
 import type { RpcMessage } from '../../../src/agents/codex/json-rpc.js';
 import { scratch } from '../../fixtures/scratch.js';
@@ -21,6 +27,311 @@ function server(ignoreTerm = false) {
     { cwd: tmpdir(), stdio: 'pipe' },
   );
 }
+
+test('a synchronous write error rejects its request and clears the deadline', async () => {
+  const rpc = new JsonRpc(server());
+  const failure = new Error('cannot serialize');
+
+  try {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const timers = vi.getTimerCount();
+
+    const params = {
+      toJSON() {
+        throw failure;
+      },
+    };
+
+    const result = rpc.request('hold', params, {
+      deadline: { milliseconds: 30, message: 'late' },
+    });
+
+    await assert.rejects(result, (error) => error === failure);
+    assert.equal(vi.getTimerCount(), timers);
+  } finally {
+    vi.useRealTimers();
+    await rpc.close();
+  }
+});
+
+test('a fatal frame suppresses later notifications in the same chunk', async () => {
+  const child = server();
+  const rpc = new JsonRpc(child, true);
+  const messages: RpcMessage[] = [];
+  rpc.onMessage = (message) => messages.push(message);
+  const failed = Promise.withResolvers<Error>();
+  rpc.onExit = failed.resolve;
+
+  try {
+    child.stdout.emit('data', 'not json\n{"method":"after"}\n');
+    assert.ok((await failed.promise) instanceof SyntaxError);
+    assert.deepEqual(messages, []);
+  } finally {
+    await rpc.close();
+  }
+});
+
+test('a sparse notification after an account switch updates the new account in wire order', async () => {
+  const child = server();
+  const rpc = new JsonRpc(child, true);
+  const account = new CodexAccount();
+  const credits = { hasCredits: true, unlimited: false };
+  account.update({ credits: { ...credits, balance: '1' } }, true, 'old');
+  let notified;
+
+  rpc.onMessage = ({ params }) => {
+    notified = account.update(
+      z.object({ rateLimits }).parse(params).rateLimits,
+    );
+  };
+
+  try {
+    const reading = account.read(rpc);
+
+    const frames = [
+      {
+        id: 1,
+        result: {
+          accountId: 'new',
+          ordinaryUsageAllowed: true,
+          rateLimits: {
+            credits: { ...credits, balance: '21' },
+            primary: { usedPercent: 75 },
+          },
+        },
+      },
+      {
+        method: 'account/rateLimits/updated',
+        params: {
+          rateLimits: {
+            primary: { usedPercent: 92, windowDurationMins: 30 },
+            credits,
+            spendControlReached: true,
+          },
+        },
+      },
+    ];
+
+    child.stdout.emit(
+      'data',
+      frames.map((frame) => JSON.stringify(frame)).join('\n') + '\n',
+    );
+
+    const latest = await reading;
+    assert.ok(latest);
+    assert.equal(notified, latest);
+    assert.equal(latest?.identity, 'new:codex');
+    assert.equal(latest.ordinaryUsage?.allowed, true);
+    assert.equal(latest.creditAccess?.state, 'unavailable');
+
+    assert.equal(
+      latest.funding?.kind === 'credits' && latest.funding.balance,
+      '21',
+    );
+
+    assert.deepEqual(
+      latest.limits.map(({ window, percent }) => [window, percent]),
+      [['30M', 92]],
+    );
+
+    assert.equal(
+      account.update({ credits: { ...credits, balance: null } })?.funding,
+      latest.funding,
+    );
+
+    const probe = probeAccountUsage(rpc, latest);
+
+    await write(
+      child,
+      rpc,
+      Buffer.from(
+        '{"id":2,"result":{"accountId":"new","rateLimits":{"primary":{"usedPercent":7,"windowDurationMins":60}}}}\n',
+      ),
+    );
+
+    assert.deepEqual(
+      (await probe).limits.map(({ window, percent }) => [window, percent]),
+      [['1H', 7]],
+    );
+  } finally {
+    await rpc.close();
+  }
+});
+
+test('a sparse update during an initial read keeps reply metadata and newer usage', async () => {
+  const child = server();
+  const rpc = new JsonRpc(child, true);
+  const account = new CodexAccount();
+  const reset = Math.floor(Date.now() / 1000) + 120;
+  const credits = { hasCredits: true, unlimited: false };
+
+  try {
+    const read = account.read(rpc);
+    account.update({ primary: { usedPercent: 84 }, credits });
+
+    child.stdout.emit(
+      'data',
+      JSON.stringify({
+        id: 1,
+        result: {
+          rateLimits: {
+            primary: {
+              usedPercent: 20,
+              windowDurationMins: 60,
+              resetsAt: reset,
+            },
+            credits: { ...credits, balance: '17' },
+          },
+        },
+      }) + '\n',
+    );
+
+    const result = await read;
+    assert.equal(result?.limits[0]?.window, '1H');
+    assert.equal(result.limits[0]?.percent, 84);
+    assert.equal(result.limits[0]?.resetsAt, reset);
+
+    assert.equal(
+      result.funding?.kind === 'credits' && result.funding.balance,
+      '17',
+    );
+  } finally {
+    await rpc.close();
+  }
+});
+
+test('a probe replacing a native slot keeps a slot-less window that shares the new label', async () => {
+  const child = server();
+  const rpc = new JsonRpc(child, true);
+  const legacy = { window: '7D', percent: 100, observedAt: 1 };
+
+  try {
+    const probe = probeAccountUsage(rpc, {
+      limits: [
+        { slot: 'primary', window: '1H', percent: 40, observedAt: 1 },
+        legacy,
+      ],
+    });
+
+    child.stdout.emit(
+      'data',
+      JSON.stringify({
+        id: 1,
+        result: {
+          rateLimits: {
+            primary: { usedPercent: 10, windowDurationMins: 10080 },
+          },
+        },
+      }) + '\n',
+    );
+
+    assert.deepEqual(
+      (await probe).limits.map(({ slot, window, percent }) => [
+        slot,
+        window,
+        percent,
+      ]),
+      [
+        ['primary', '7D', 10],
+        [undefined, '7D', 100],
+      ],
+    );
+  } finally {
+    await rpc.close();
+  }
+});
+
+test('rolling updates preserve metadata only for the same window and refresh reported credit flags', ({
+  onTestFinished,
+}) => {
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
+  onTestFinished(() => clock.mockRestore());
+  const account = new CodexAccount();
+  const credits = { hasCredits: false, unlimited: true, balance: null };
+
+  account.update(
+    {
+      primary: { windowDurationMins: 30, usedPercent: 10, resetsAt: 120 },
+      secondary: { windowDurationMins: 60, usedPercent: 20, resetsAt: 240 },
+      credits,
+    },
+    true,
+  );
+
+  clock.mockReturnValue(2000);
+
+  const updated = account.update({
+    primary: { usedPercent: 55 },
+    secondary: { usedPercent: 60, resetsAt: null },
+    credits,
+  })!;
+
+  assert.deepEqual(updated.limits, [
+    {
+      slot: 'primary',
+      window: '30M',
+      percent: 55,
+      resetsAt: 120,
+      observedAt: 2000,
+    },
+    {
+      slot: 'secondary',
+      window: '1H',
+      percent: 60,
+      resetsAt: 240,
+      observedAt: 2000,
+    },
+  ]);
+
+  assert.equal(updated.funding?.observedAt, 2000);
+  clock.mockReturnValue(121000);
+
+  assert.equal(
+    account.update({ primary: { usedPercent: 5 } })?.limits[0]?.resetsAt,
+    undefined,
+  );
+
+  const replaced = account.update({
+    primary: { usedPercent: 7, windowDurationMins: 15 },
+  })!;
+
+  assert.equal(replaced.limits[0]?.resetsAt, undefined);
+});
+
+test('a timed-out optional account read permits one late reply on a strict connection', async () => {
+  const child = server();
+  const rpc = new JsonRpc(child, true);
+  const errors: Error[] = [];
+  rpc.onProtocolError = (error) => errors.push(error);
+
+  try {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const account = new CodexAccount();
+    const timeout = assert.rejects(account.read(rpc), /account read timed out/);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await timeout;
+    vi.useRealTimers();
+    const reply = Buffer.from('{"id":1,"result":{}}\n');
+    await write(child, rpc, reply);
+    assert.equal(errors.length, 0);
+    const retry = account.read(rpc);
+
+    await write(
+      child,
+      rpc,
+      Buffer.from(
+        '{"id":2,"result":{"rateLimits":{},"ordinaryUsageAllowed":false}}\n',
+      ),
+    );
+
+    assert.equal((await retry)?.ordinaryUsage?.allowed, false);
+    await write(child, rpc, reply);
+    assert.equal(errors.length, 1);
+  } finally {
+    vi.useRealTimers();
+    await rpc.close();
+  }
+});
 
 test('RPC close escalates an unresponsive child and rejects pending requests once', async () => {
   const child = server(true);
@@ -191,7 +502,9 @@ test('pairs out-of-order replies with the original request', async () => {
 test('returns the approval response to the native request id', async () => {
   const rpc = new JsonRpc(server());
 
-  const observed = new Promise<unknown>((resolve) => {
+  const observed = new Promise<unknown>((resolve, reject) => {
+    rpc.onExit = reject;
+
     rpc.onMessage = (message) => {
       if (message.method === 'approve') {
         assert.deepEqual(message.params, { command: 'touch file' });
