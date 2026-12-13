@@ -19,6 +19,7 @@ import {
   type ModelSelection,
 } from './runtime/models.js';
 import { comparable, resolve } from './runtime/routing.js';
+import { evidenceAt } from './runtime/shared-usage.js';
 import { agentLabel, waitWhile, type Snapshot } from './snapshot.js';
 import type { ConversationRecord } from './state.js';
 import {
@@ -883,7 +884,7 @@ export class RuntimeSwitch {
         return { reason: `${name} reports no usage limits` };
 
       const unseen =
-        refusal && limits.some(({ observedAt }) => observedAt <= refusal.at);
+        refusal && limits.some((limit) => evidenceAt(limit) <= refusal.at);
 
       if (!currentLimits(limits, now) || unseen)
         return {

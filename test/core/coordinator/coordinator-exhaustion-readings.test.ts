@@ -32,6 +32,59 @@ test('a reading from before a runtime ran out does not qualify it', async () => 
   }
 });
 
+test('a reading requested before a runtime ran out does not qualify it, even when observed after', async () => {
+  const realNow = Date.now.bind(Date);
+  let skew = 0;
+  let requestStartedAt: number | undefined;
+
+  const { coordinator, claude, codex } = await exhaustion((claude) => {
+    claude.accountRead = async () => {
+      // the read after the refusal is observed past it but was requested before it
+      if (requestStartedAt !== undefined) skew++;
+
+      return {
+        limits: [
+          {
+            window: '7D',
+            percent: 10,
+            observedAt: Date.now(),
+            ...(requestStartedAt !== undefined && { requestStartedAt }),
+          },
+        ],
+      };
+    };
+  });
+
+  vi.spyOn(Date, 'now').mockImplementation(() => realNow() + skew);
+
+  try {
+    const requested = Date.now();
+    claude.exhaust = (prompt) => prompt.includes('First');
+    await coordinator.send('First');
+    assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
+    requestStartedAt = requested;
+
+    await coordinator.accountUsage.refresh(
+      'claude',
+      coordinator.snapshot.conversation!.cwd,
+      { force: true },
+    );
+
+    codex.exhaust = (prompt) => prompt.includes('Second');
+    await coordinator.send('Second');
+
+    assert.ok(
+      notices(coordinator).includes(
+        'codex is out of usage and no other runtime can continue: claude has no reading since it ran out. The conversation stays on codex.',
+      ),
+      notices(coordinator).join('\n'),
+    );
+  } finally {
+    vi.restoreAllMocks();
+    await coordinator.close();
+  }
+});
+
 test('a newer refusal for another model does not hide the reading taken after the one that blocks the comparable model', async () => {
   const realNow = Date.now.bind(Date);
   let skew = 0;
