@@ -167,6 +167,58 @@ test('model windows trigger a refresh when stale, reset, or observed before a re
   }
 });
 
+test('a Claude probe after a clock rollback replaces the future-dated window it started from', async () => {
+  const { b, usage, published } = readings('claude');
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 60_000);
+
+  try {
+    usage.report('claude', {
+      limits: [window('7D', 100, { observedAt: now + 60_000 })],
+    });
+
+    clock.mockReturnValue(now);
+    const fresh = window('7D', 20, { observedAt: now });
+    b.accountRead = async () => ({ limits: [fresh] });
+    await usage.refresh('claude', '/w', { force: true });
+    assert.deepEqual(published.at(-1)?.claude?.limits, [fresh]);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+test('a later report of balance, credit access or permission observed in the same millisecond replaces the earlier one', () => {
+  const { usage, published } = readings('codex');
+
+  const report = (balance: string, available: boolean) =>
+    usage.report('codex', {
+      limits: [],
+      funding: {
+        kind: 'credits',
+        balance,
+        unlimited: false,
+        available: true,
+        observedAt: now,
+      },
+      creditAccess: {
+        state: available ? 'available' : 'unavailable',
+        observedAt: now,
+      },
+      ordinaryUsage: { allowed: available, observedAt: now },
+    });
+
+  report('10', false);
+  report('15', true);
+  const account = published.at(-1)?.codex;
+
+  assert.equal(
+    account?.funding?.kind === 'credits' && account.funding.balance,
+    '15',
+  );
+
+  assert.equal(account?.creditAccess?.state, 'available');
+  assert.equal(account?.ordinaryUsage?.allowed, true);
+});
+
 function pending() {
   let settle!: (limits: Limit[]) => void;
 
@@ -626,6 +678,7 @@ test('the usage line gives active refusal scope alongside an earlier native perm
       claude: {
         limits: [],
         exhausted: [
+          { at: now - 500, limit: { model: 'Sonnet' }, balance: null },
           { at: now - 1000, limit: { model: 'Fable' }, balance: null },
         ],
       },
@@ -639,7 +692,7 @@ test('the usage line gives active refusal scope alongside an earlier native perm
 
   assert.match(
     account ?? '',
-    /Codex included usage allowed, account-wide refusal active; Claude, Fable usage refusal active/,
+    /Codex included usage allowed, account-wide refusal active; Claude, Sonnet usage refusal active, Fable usage refusal active/,
   );
 });
 

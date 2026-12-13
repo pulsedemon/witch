@@ -135,7 +135,7 @@ export function limitsFor(
 export function due(
   account: AccountReading | undefined,
   now: number,
-  runtime?: string,
+  agent?: string,
 ): boolean {
   return (
     !account ||
@@ -147,7 +147,7 @@ export function due(
     (account.funding.kind === 'credits' && !account.creditAccess) ||
     (account.creditAccess !== undefined &&
       !current(account.creditAccess, now)) ||
-    (runtime === 'codex' &&
+    (agent === 'codex' &&
       (!account.ordinaryUsage || !current(account.ordinaryUsage, now)))
   );
 }
@@ -531,33 +531,42 @@ export class AccountUsage {
         account.limitsClearedAt,
       ),
       ...(identityObservation && { identityObservation }),
+      // clock repair copies the model list, so its shared provenance is the cached one's
       ...(account.modelLimits &&
         previous?.modelLimits &&
-        this.adopted.has(previous.modelLimits) &&
+        this.adopted.has(cached!.modelLimits!) &&
         this.models(previous, account)),
       ...(account.funding && {
-        funding: laterEvidence(previous?.funding, account.funding),
+        funding: this.fresher(previous?.funding, account.funding, true),
       }),
       ...(account.creditAccess && {
-        creditAccess: laterEvidence(
+        creditAccess: this.fresher(
           previous?.creditAccess,
           account.creditAccess,
+          true,
         ),
       }),
       ...(account.ordinaryUsage && {
-        ordinaryUsage: laterEvidence(
+        ordinaryUsage: this.fresher(
           previous?.ordinaryUsage,
           account.ordinaryUsage,
+          true,
         ),
       }),
-      // a refusal recorded before the account identified itself still belongs to it
-      exhausted: stored?.identity ? previous?.exhausted : stored?.exhausted,
+      // a refusal recorded before the account identified itself, or after a timed switch was observed, belongs to it
+      exhausted:
+        switched && stored?.identity
+          ? stored.exhausted?.filter(
+              ({ at }) =>
+                identityAt(account) > -Infinity && at > identityAt(account),
+            )
+          : stored?.exhausted,
     });
   }
 
   /**
    * `stored` when it came from the shared file and isn't older than `incoming`, as the shared merge keeps it on a tie.
-   * `orderLocal` also keeps a newer local `stored`, since Codex's account reads can overlap.
+   * `orderLocal` also keeps a newer local `stored`, since account reads can overlap; a tie keeps the later delivery.
    */
   private fresher<T extends AccountObservation>(
     stored: T | undefined,
@@ -863,8 +872,7 @@ export class AccountUsage {
       .then((reading) => {
         if (this.closed) return;
 
-        const cached = this.accounts[agent];
-        const current = cached && repairAccountClock(cached, Date.now());
+        const current = this.accounts[agent];
         const changedAccount = current?.identity !== previous?.identity;
 
         if (
@@ -875,10 +883,12 @@ export class AccountUsage {
         )
           return;
 
+        // report() merges by repaired timestamps, while the merge below pairs the probe with unrepaired entries
         if (
           current === previous ||
           changedAccount ||
-          (reading.identity && reading.identity !== current?.identity)
+          (reading.identity && reading.identity !== current?.identity) ||
+          (current && repairAccountClock(current, Date.now()) !== current)
         ) {
           this.report(agent, reading);
 

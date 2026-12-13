@@ -22,13 +22,13 @@ import { comparable, resolve } from './runtime/routing.js';
 import { agentLabel, waitWhile, type Snapshot } from './snapshot.js';
 import type { ConversationRecord } from './state.js';
 import {
+  activeRefusals,
   creditCapacity,
   currentLimits,
   describeExhaustion,
   describeReading,
   headroom,
   limitsFor,
-  refused,
   type AccountUsage,
 } from './runtime/usage.js';
 
@@ -869,7 +869,8 @@ export class RuntimeSwitch {
 
     const target = resolved && 'model' in resolved ? resolved.model : undefined;
     const limits = limitsFor(account, target);
-    const out = refused(account, target, now);
+    const refusal = activeRefusals(account, target, now)[0];
+    const out = refusal !== undefined;
     const room = !out && headroom(limits, 100, now);
     const credits = creditCapacity(account, now);
 
@@ -878,10 +879,7 @@ export class RuntimeSwitch {
         return { reason: `${name} reports no usage limits` };
 
       const unseen =
-        out &&
-        limits.some(
-          ({ observedAt }) => observedAt <= account!.exhausted![0]!.at,
-        );
+        refusal && limits.some(({ observedAt }) => observedAt <= refusal.at);
 
       if (!currentLimits(limits, now) || unseen)
         return {

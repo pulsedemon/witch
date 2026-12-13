@@ -285,6 +285,29 @@ test('a refusal survives the account first identifying itself and ends with anot
   assert.equal(latest().exhausted, undefined);
 });
 
+test('an account switch observed before a refusal keeps it, and one observed after drops it', () => {
+  const { usage, latest, tick, at } = exhaustion();
+
+  const identify = (identity: string, observedAt: number) =>
+    usage.report('b', {
+      identity,
+      limits: [],
+      identityObservation: { observedAt },
+    });
+
+  identify('first', at());
+  tick();
+  const switched = at();
+  tick();
+  usage.exhausted('b', '/w');
+  tick();
+  identify('second', switched);
+  assert.equal(refused(latest(), 'model', at()), true);
+  tick();
+  identify('first', at());
+  assert.equal(latest().exhausted, undefined);
+});
+
 test('a delayed reply for an account seen before the current one leaves it and its refusal in place', () => {
   const { usage, latest, tick, at } = exhaustion();
   const requestStartedAt = at();
