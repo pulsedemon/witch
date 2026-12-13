@@ -88,7 +88,7 @@ async function session(memoryDirectories: string[]) {
 
 const lockfile = '---\nwarn-path: **/pnpm-lock.yaml\n---\nlet pnpm write it\n';
 
-test('a matching call is refused once with the note, and its retry runs even with reordered input keys', async () => {
+test('a matching call is refused once with the note, and its retry runs even with reordered input keys, while different content is refused again', async () => {
   const memory = await scratch('witch-claude-warnings-');
   await writeFile(join(memory, 'lock.md'), lockfile);
   const s = await session([memory]);
@@ -119,6 +119,13 @@ test('a matching call is refused once with the note, and its retry runs even wit
       }),
       {},
     );
+
+    const rewrite = (await s.preToolUse(1, {
+      tool_name: 'Write',
+      tool_input: { file_path: '/repo/pnpm-lock.yaml', content: 'y' },
+    })) as { hookSpecificOutput: Record<string, string> };
+
+    assert.equal(rewrite.hookSpecificOutput.permissionDecision, 'deny');
 
     const other = (await s.preToolUse(1, {
       tool_name: 'Edit',

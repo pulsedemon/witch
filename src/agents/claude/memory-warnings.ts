@@ -25,6 +25,19 @@ function toolTarget(name: string, input: unknown): ToolTarget | undefined {
   return path === undefined ? undefined : { paths: [path] };
 }
 
+/** the value with object keys sorted, so a retry whose input keys come back reordered still counts as identical. */
+function sortedKeys(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortedKeys);
+
+  if (!value || typeof value !== 'object') return value;
+
+  return Object.fromEntries(
+    Object.keys(value)
+      .sort()
+      .map((key) => [key, sortedKeys((value as Record<string, unknown>)[key])]),
+  );
+}
+
 /**
  * refuses a tool call that matches a memory warning note once, with the note as the reason, and runs the identical
  * call when repeated, so a stale warning costs one retry. a failure, or a session without memory directories, such
@@ -48,8 +61,12 @@ export function memoryWarnings({
           if (input.hook_event_name !== 'PreToolUse') return {};
 
           const target = toolTarget(input.tool_name, input.tool_input);
-          // the parsed target, not the raw input, so a retry whose keys come back reordered still counts as identical
-          const call = JSON.stringify([input.tool_name, input.cwd, target]);
+
+          const call = JSON.stringify([
+            input.tool_name,
+            input.cwd,
+            sortedKeys(input.tool_input),
+          ]);
 
           if (!target || refused.has(call)) return {};
 
