@@ -338,7 +338,7 @@ export function describeReading(
         60_000,
     );
 
-    return `${text}, not current (${age} minutes old)`;
+    return `${text}, not current (${age} minute${age === 1 ? '' : 's'} old)`;
   };
 
   if (windows) parts.push(describe(windows, reading));

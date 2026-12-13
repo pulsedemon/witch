@@ -654,6 +654,24 @@ test('the usage line leaves out runtimes without a window and marks one that is 
     ),
     'Account usage: Claude Code 5H 24%, 7D 61%; Codex 7D 49%, not current (14 minutes old). A reading older than 10 minutes or past its reset is not current.',
   );
+
+  assert.equal(
+    usageContext(
+      {
+        codex: {
+          limits: [
+            window('7D', 49, {
+              observedAt: now - 90_000,
+              resetsAt: now / 1000 - 1,
+            }),
+          ],
+        },
+      },
+      agents,
+      now,
+    ),
+    'Account usage: Codex 7D 49%, not current (1 minute old). A reading older than 10 minutes or past its reset is not current.',
+  );
 });
 
 test('the usage line names a model-only window, and a reading given the windows of one model leaves out those of another', () => {
