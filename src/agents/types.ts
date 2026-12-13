@@ -182,8 +182,12 @@ export type Funding = (
 
 export interface AccountReading {
   limits: readonly Limit[];
+  /** an explicit native clear of the account-wide quota windows; sparse reports omit it. */
+  limitsClearedAt?: number;
   /** kept apart from `limits`, which block every model. */
   modelLimits?: readonly ModelLimit[];
+  /** when the runtime reported which model windows belong to the list, including an empty list. */
+  modelLimitsObservedAt?: number;
   funding?: Funding;
   /** permission to spend account credits, independent of model access. */
   creditAccess?: AccountObservation & {

@@ -82,13 +82,18 @@ export function accountReading(
   const { rate_limits: limits, rate_limits_available: available } =
     account.data;
 
-  if (!available)
+  if (!available) {
+    const now = Date.now();
+
     return {
       limits: [],
+      limitsClearedAt: now,
       modelLimits: [],
-      funding: { kind: 'unavailable', observedAt: Date.now() },
-      creditAccess: { state: 'unknown', observedAt: Date.now() },
+      modelLimitsObservedAt: now,
+      funding: { kind: 'unavailable', observedAt: now },
+      creditAccess: { state: 'unknown', observedAt: now },
     };
+  }
 
   // seeded failures omit native rows, so neither windows nor funding can acquire a new observation.
   if (!Array.isArray(limits?.limits)) return previous;
@@ -136,7 +141,7 @@ export function accountReading(
   const reading = {
     ...previous,
     limits: windows,
-    ...(modelLimits && { modelLimits }),
+    ...(modelLimits && { modelLimits, modelLimitsObservedAt: observedAt }),
   };
 
   const extra = limits?.extra_usage;

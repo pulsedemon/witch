@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { test, vi } from 'vitest';
+import { onTestFinished, test, vi } from 'vitest';
 import { NativeStop } from '../../../src/agents/shutdown.js';
 import { CodexAccount } from '../../../src/agents/codex/limits.js';
 import type {
@@ -118,6 +118,22 @@ test('a reading is due when it has no window or any window is not current', () =
   );
 });
 
+test('a stale model window makes a reading due beside current shared windows', () => {
+  const reading = {
+    limits: [window('7D', 40)],
+    funding: { kind: 'unavailable' as const, observedAt: now },
+  };
+
+  const stale = window('7D', 40, { observedAt: now - USAGE_CURRENT_MS - 1 });
+
+  assert.equal(
+    due({ ...reading, modelLimits: [{ ...stale, model: 'Fable' }] }, now),
+    true,
+  );
+
+  assert.equal(due({ ...reading, modelLimits: [] }, now), false);
+});
+
 function readings() {
   const b = new FixtureAgent('b');
   const published: Record<string, AccountReading>[] = [];
@@ -232,6 +248,23 @@ test('after rereads a current reading observed before it, and leaves one observe
   assert.equal(published.at(-1)!.b!.limits[0]!.percent, 20);
   await usage.refresh('b', '/w', { force: true, after: at });
   assert.equal(b.accountReads.length, 2);
+});
+
+test('after rereads a reading whose only observation from before it is a model window', async () => {
+  const { b, usage } = readings();
+  const at = Date.now();
+  const later = { observedAt: at + 1 };
+
+  usage.report('b', {
+    limits: [window('7D', 20, later)],
+    modelLimits: [
+      { ...window('7D', 100, { observedAt: at - 1000 }), model: 'Fable' },
+    ],
+    funding: { kind: 'unavailable', ...later },
+  });
+
+  await usage.refresh('b', '/w', { force: true, after: at });
+  assert.equal(b.accountReads.length, 1);
 });
 
 test('a report that arrives during a probe keeps its value when the probe finishes', async () => {
@@ -643,7 +676,11 @@ test('a new native account identity cannot inherit another account credits', () 
     creditAccess: { state: 'available', observedAt: now },
   });
 
-  usage.report('b', { identity: 'second', limits: [window('7D', 30)] });
+  usage.report('b', {
+    identity: 'second',
+    limits: [window('7D', 30, { observedAt: now + 1 })],
+  });
+
   assert.equal(published.at(-1)!.b!.funding, undefined);
   assert.equal(published.at(-1)!.b!.creditAccess, undefined);
   assert.equal(published.at(-1)!.b!.limits[0]!.percent, 30);
@@ -680,6 +717,11 @@ test('an empty probe clears unchanged windows while retaining concurrent credit 
 function exhaustion() {
   let at = now;
   vi.spyOn(Date, 'now').mockImplementation(() => at);
+
+  onTestFinished(() => {
+    vi.restoreAllMocks();
+  });
+
   const { b, usage, published } = readings();
 
   const reading = (balance: string, percent = 100): AccountReading => ({
@@ -788,6 +830,48 @@ test('unlimited credits observed after a refusal let the runtime back', () => {
   assert.equal(latest().exhausted, undefined);
 });
 
+test('unlimited credits from a request started before a refusal leave it in place', () => {
+  const { usage, latest, tick, at } = exhaustion();
+  const requestStartedAt = at();
+  tick();
+  usage.exhausted('b', '/w');
+  tick();
+  const observation = { observedAt: at(), requestStartedAt };
+
+  usage.report('b', {
+    limits: [window('7D', 100, { observedAt: at() })],
+    funding: {
+      kind: 'credits',
+      balance: null,
+      unlimited: true,
+      available: true,
+      ...observation,
+    },
+    creditAccess: { state: 'available', ...observation },
+  });
+
+  assert.equal(refused(latest(), 'model', at()), true);
+});
+
+test('a balance from a request started before a refusal cannot become the floor a later balance beats', () => {
+  const { usage, reading, latest, tick, at } = exhaustion();
+  const requestStartedAt = at();
+  tick();
+  usage.exhausted('b', '/w');
+  tick();
+  const delayed = reading('50');
+
+  usage.report('b', {
+    ...delayed,
+    funding: { ...delayed.funding!, requestStartedAt },
+  });
+
+  assert.equal(latest().exhausted!.balance, null);
+  tick();
+  usage.report('b', reading('60'));
+  assert.equal(latest().exhausted!.balance, '60');
+});
+
 test('included usage the runtime allows after a refusal lets it back at a full window, and a denial or an earlier permission does not', () => {
   const { usage, latest, tick, at } = exhaustion();
 
@@ -816,6 +900,47 @@ test('a refusal survives the account first identifying itself and ends with anot
   assert.equal(refused(latest(), 'model', at()), true);
   usage.report('b', { identity: 'second', limits: [] });
   assert.equal(latest().exhausted, undefined);
+});
+
+test('a delayed reply for an account seen before the current one leaves it and its refusal in place', () => {
+  const { usage, latest, tick, at } = exhaustion();
+  const requestStartedAt = at();
+  tick();
+
+  usage.report('b', {
+    identity: 'second',
+    identityObservation: { observedAt: at() },
+    limits: [],
+  });
+
+  usage.exhausted('b', '/w');
+  tick();
+
+  usage.report('b', {
+    identity: 'first',
+    identityObservation: { observedAt: at(), requestStartedAt },
+    limits: [],
+  });
+
+  assert.equal(latest().identity, 'second');
+  assert.equal(refused(latest(), 'model', at()), true);
+});
+
+test('an older identity time echoed by the same account cannot let a delayed reply for another account through', () => {
+  const { usage, latest, at } = exhaustion();
+
+  const identity = (name: string, observedAt: number): AccountReading => ({
+    identity: name,
+    identityObservation: { observedAt },
+    limits: [],
+  });
+
+  usage.report('b', identity('second', at() + 30));
+  usage.exhausted('b', '/w');
+  usage.report('b', identity('second', at() + 10));
+  usage.report('b', identity('first', at() + 20));
+  assert.equal(latest().identity, 'second');
+  assert.equal(refused(latest(), 'model', at()), true);
 });
 
 test('a probe that started before a refusal does not restore the earlier mark', async () => {

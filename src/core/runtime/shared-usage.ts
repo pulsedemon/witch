@@ -1,14 +1,20 @@
 import { beforeDeadline, stopDeadline } from '../../agents/shutdown.js';
 import { currentSlots, pairWindows } from '../../agents/types.js';
-import type { AccountReading } from '../../agents/types.js';
+import type {
+  AccountObservation,
+  AccountReading,
+  Limit,
+  ModelLimit,
+} from '../../agents/types.js';
 import type {
   SharedReading,
   SharedReadings,
   SharedUsageStore,
 } from '../../persistence/account-usage.js';
+import { repairAccountClock } from '../../persistence/account-usage.js';
 
 /** the latest observation among `entries`, or -Infinity without one. */
-export function newest(
+function newest(
   entries: readonly ({ observedAt: number } | undefined)[],
 ): number {
   return Math.max(
@@ -29,15 +35,89 @@ function newestOf(reading: SharedReading): number {
 function later<T extends { observedAt: number }>(
   base: T | undefined,
   incoming: T | undefined,
+  time = (entry: T) => entry.observedAt,
 ): T | undefined {
-  return base && (!incoming || incoming.observedAt <= base.observedAt)
-    ? base
-    : incoming;
+  return base && (!incoming || time(incoming) <= time(base)) ? base : incoming;
+}
+
+export function evidenceAt({
+  observedAt,
+  requestStartedAt,
+}: AccountObservation): number {
+  return Math.min(observedAt, requestStartedAt ?? observedAt);
+}
+
+export function identityAt(reading: SharedReading): number {
+  return reading.identityObservation
+    ? evidenceAt(reading.identityObservation)
+    : newestOf(reading);
+}
+
+function modelListAt(reading: SharedReading): number {
+  return reading.modelLimitsObservedAt ?? newest(reading.modelLimits ?? []);
+}
+
+/** an explicit clear wins when two membership reports share a timestamp. */
+export function newerModelList(
+  incoming: SharedReading,
+  stored: SharedReading,
+): boolean {
+  const incomingAt = modelListAt(incoming);
+  const storedAt = modelListAt(stored);
+
+  return (
+    incomingAt > storedAt ||
+    (incomingAt === storedAt &&
+      incoming.modelLimits?.length === 0 &&
+      !!stored.modelLimits?.length)
+  );
+}
+
+export function laterEvidence<T extends AccountObservation>(
+  base: T | undefined,
+  incoming: T | undefined,
+): T | undefined {
+  return later(base, incoming, evidenceAt);
+}
+
+export function mergeLimitClear(
+  limits: readonly Limit[],
+  base: number | undefined,
+  incoming: number | undefined,
+): Pick<SharedReading, 'limits' | 'limitsClearedAt'> {
+  const clearedAt = Math.max(base ?? -Infinity, incoming ?? -Infinity);
+
+  return clearedAt === -Infinity
+    ? { limits }
+    : {
+        limits: limits.filter((limit) => evidenceAt(limit) > clearedAt),
+        limitsClearedAt: clearedAt,
+      };
+}
+
+/** keep the selected list's membership and the latest observation for each of its windows. */
+export function mergeModelLimits(
+  members: readonly ModelLimit[],
+  other: readonly ModelLimit[] | undefined,
+): readonly ModelLimit[] {
+  if (!other) return members;
+
+  const merged = members.map((limit) => {
+    const match = other.find(
+      ({ model, window }) => model === limit.model && window === limit.window,
+    );
+
+    return later(limit, match)!;
+  });
+
+  return merged.every((limit, index) => limit === members[index])
+    ? members
+    : merged;
 }
 
 /**
- * merges a reading from another process: per entry the later observation wins and a tie keeps `base`, and an empty
- * list clears nothing, so a window one process clears ages out everywhere. `base` comes back unchanged when nothing is newer.
+ * per-entry ties and sparse lists retain existing observations. explicit clears supersede earlier windows.
+ * account evidence follows its native request time when known. returns `base` when nothing changes.
  */
 export function mergeShared<T extends SharedReading>(
   base: T | undefined,
@@ -46,7 +126,7 @@ export function mergeShared<T extends SharedReading>(
   if (!base) return incoming;
 
   if (base.identity && incoming.identity && base.identity !== incoming.identity)
-    return newestOf(incoming) >= newestOf(base) ? incoming : base;
+    return identityAt(incoming) >= identityAt(base) ? incoming : base;
 
   const merged = [...base.limits];
   const { matches } = pairWindows(base.limits, incoming.limits);
@@ -60,7 +140,7 @@ export function mergeShared<T extends SharedReading>(
       return;
     }
 
-    const value = later(previous, next)!;
+    const value = laterEvidence(previous, next)!;
     const slot = next.slot ?? previous.slot;
 
     merged[merged.indexOf(previous)] =
@@ -69,56 +149,65 @@ export function mergeShared<T extends SharedReading>(
 
   const limits = currentSlots(merged);
 
-  const modelLimits =
-    base.modelLimits &&
-    incoming.modelLimits &&
-    newest(incoming.modelLimits) <= newest(base.modelLimits)
-      ? base.modelLimits
-      : (incoming.modelLimits ?? base.modelLimits);
+  const windows = mergeLimitClear(
+    limits,
+    base.limitsClearedAt,
+    incoming.limitsClearedAt,
+  );
 
-  const funding = later(base.funding, incoming.funding);
-  const creditAccess = later(base.creditAccess, incoming.creditAccess);
-  const ordinaryUsage = later(base.ordinaryUsage, incoming.ordinaryUsage);
+  const [membership, other] =
+    incoming.modelLimits &&
+    (!base.modelLimits || newerModelList(incoming, base))
+      ? [incoming, base]
+      : [base, incoming];
+
+  const modelLimits = membership.modelLimits
+    ? mergeModelLimits(membership.modelLimits, other.modelLimits)
+    : undefined;
+
+  const modelLimitsObservedAt = membership.modelLimitsObservedAt;
+  const funding = laterEvidence(base.funding, incoming.funding);
+  const creditAccess = laterEvidence(base.creditAccess, incoming.creditAccess);
+
+  const ordinaryUsage = laterEvidence(
+    base.ordinaryUsage,
+    incoming.ordinaryUsage,
+  );
+
   const identity = base.identity ?? incoming.identity;
 
+  const identityObservation = laterEvidence(
+    base.identityObservation,
+    incoming.identityObservation,
+  );
+
   if (
-    limits.length === base.limits.length &&
-    limits.every((entry, index) => entry === base.limits[index]) &&
+    windows.limits.length === base.limits.length &&
+    windows.limits.every((entry, index) => entry === base.limits[index]) &&
+    windows.limitsClearedAt === base.limitsClearedAt &&
     modelLimits === base.modelLimits &&
+    modelLimitsObservedAt === base.modelLimitsObservedAt &&
     funding === base.funding &&
     creditAccess === base.creditAccess &&
     ordinaryUsage === base.ordinaryUsage &&
-    identity === base.identity
+    identity === base.identity &&
+    identityObservation === base.identityObservation
   )
     return base;
 
+  const { modelLimitsObservedAt: previousMembership, ...previous } = base;
+  void previousMembership;
+
   return {
-    ...base,
-    limits,
+    ...previous,
+    ...windows,
     ...(modelLimits && { modelLimits }),
+    ...(modelLimitsObservedAt !== undefined && { modelLimitsObservedAt }),
     ...(funding && { funding }),
     ...(creditAccess && { creditAccess }),
     ...(ordinaryUsage && { ordinaryUsage }),
     ...(identity && { identity }),
-  };
-}
-
-/** moves observations dated after `now` to `now`, so a clock that jumped forward can't keep a shared reading current. */
-export function untilNow(reading: SharedReading, now: number): SharedReading {
-  const clamp = <T extends { observedAt: number }>(entry: T): T =>
-    entry.observedAt > now ? { ...entry, observedAt: now } : entry;
-
-  return {
-    ...reading,
-    limits: reading.limits.map(clamp),
-    ...(reading.modelLimits && {
-      modelLimits: reading.modelLimits.map(clamp),
-    }),
-    ...(reading.funding && { funding: clamp(reading.funding) }),
-    ...(reading.creditAccess && { creditAccess: clamp(reading.creditAccess) }),
-    ...(reading.ordinaryUsage && {
-      ordinaryUsage: clamp(reading.ordinaryUsage),
-    }),
+    ...(identityObservation && { identityObservation }),
   };
 }
 
@@ -200,7 +289,10 @@ export class UsageSharing {
 
           if (!local) continue;
 
-          const merged = mergeShared(current[agent], shared(local));
+          const merged = mergeShared(
+            current[agent],
+            repairAccountClock(shared(local), Date.now()),
+          );
 
           if (merged !== current[agent])
             (next ??= { ...current })[agent] = merged;
