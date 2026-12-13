@@ -7,23 +7,9 @@ import {
 import type { Snapshot } from '../../core/snapshot.js';
 import type { NotificationSchedule } from '../../persistence/notifications.js';
 import { oneLine } from '../links.js';
+import { bounded } from '../../bounded.js';
 
-function bounded(text: string): string {
-  if (Buffer.byteLength(text) <= 240) return text;
-
-  let bytes = 3;
-  let prefix = '';
-
-  for (const point of text) {
-    bytes += Buffer.byteLength(point);
-
-    if (bytes > 240) break;
-
-    prefix += point;
-  }
-
-  return `${prefix}…`;
-}
+const titleBytes = 240;
 
 function waiting(snapshot: Snapshot) {
   const conversation = snapshot.conversation?.id ?? '';
@@ -104,7 +90,7 @@ export function watchTerminal(
   let saving: DesktopAlert | undefined;
 
   const message = (reason: string) =>
-    `\u001b]777;notify;Witch;${bounded(`${reason}: ${taskName()}`)}\u001b\\`;
+    `\u001b]777;notify;Witch;${bounded(`${reason}: ${taskName()}`, titleBytes)}\u001b\\`;
 
   function cancelDesktop() {
     clearTimeout(desktop?.timer);
@@ -230,6 +216,7 @@ export function watchTerminal(
 
     const next = bounded(
       `Witch | ${status}${conversation ? ` | ${taskName()}` : ''}`,
+      titleBytes,
     );
 
     if (next !== title) {
