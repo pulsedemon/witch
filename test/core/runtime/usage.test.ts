@@ -943,6 +943,58 @@ test('an empty probe clears unchanged windows while retaining concurrent credit 
   }
 });
 
+test('an empty probe reply with an older clear keeps a window observed after it', async () => {
+  const { b, usage, published } = readings();
+  const kept = window('7D', 40);
+  usage.report('b', { limits: [kept] });
+  const read = Promise.withResolvers<AccountReading>();
+  b.accountRead = () => read.promise;
+  const probing = usage.refresh('b', '/w', { force: true });
+
+  usage.report('b', {
+    limits: [kept],
+    funding: { kind: 'unavailable', observedAt: now },
+  });
+
+  read.resolve({ limits: [], limitsClearedAt: now - 2000 });
+  await probing;
+  assert.deepEqual(published.at(-1)!.b!.limits, [kept]);
+});
+
+test('an empty Claude probe after a clock rollback keeps its window with the future time cleared', async () => {
+  const { b, usage, published } = readings('claude');
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 60_000);
+
+  try {
+    const skewed = window('7D', 30, { observedAt: now + 60_000 });
+    usage.report('claude', { limits: [skewed] });
+    const read = Promise.withResolvers<AccountReading>();
+    b.accountRead = () => read.promise;
+    const probing = usage.refresh('claude', '/w', { force: true });
+
+    usage.report('claude', {
+      limits: [],
+      funding: { kind: 'unavailable', observedAt: now + 60_000 },
+    });
+
+    clock.mockReturnValue(now);
+    read.resolve({ limits: [] });
+    await probing;
+
+    assert.deepEqual(
+      published
+        .at(-1)
+        ?.claude?.limits.map(({ percent, observedAt }) => [
+          percent,
+          observedAt,
+        ]),
+      [[30, 0]],
+    );
+  } finally {
+    clock.mockRestore();
+  }
+});
+
 test('an empty Codex probe reply keeps a window it left unchanged while another observation changed', async () => {
   const { b, usage, published } = readings('codex');
   const full = window('7D', 100, { observedAt: now });

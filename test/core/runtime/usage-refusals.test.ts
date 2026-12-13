@@ -343,28 +343,36 @@ test("a model refusal recovers on its own window's room while a full account win
   assert.equal(refused(latest(), 'claude-sonnet-5-5', at()), false);
 });
 
-test('a Codex read attempted with its refusal does not repeat when its permission was requested after it', async () => {
-  const { b, usage, tick, at } = exhaustion('codex');
-  const read = Promise.withResolvers<AccountReading>();
-  let reads = 0;
+test('a Codex read attempted with its refusal repeats only when it reports no permission requested after it', async () => {
+  for (const permission of [true, false]) {
+    const { b, usage, tick, at } = exhaustion('codex');
+    const read = Promise.withResolvers<AccountReading>();
+    let reads = 0;
 
-  b.accountRead = () => {
-    reads++;
+    b.accountRead = () => {
+      reads++;
 
-    return read.promise;
-  };
+      return read.promise;
+    };
 
-  usage.exhausted('codex', '/w');
-  const recovering = usage.refresh('codex', '/w', { after: at() });
-  tick();
+    usage.exhausted('codex', '/w');
+    const recovering = usage.refresh('codex', '/w', { after: at() });
+    tick();
 
-  read.resolve({
-    limits: [],
-    ordinaryUsage: { allowed: false, observedAt: at(), requestStartedAt: at() },
-  });
+    read.resolve({
+      limits: [],
+      ...(permission && {
+        ordinaryUsage: {
+          allowed: false,
+          observedAt: at(),
+          requestStartedAt: at(),
+        },
+      }),
+    });
 
-  await recovering;
-  assert.equal(reads, 1);
+    await recovering;
+    assert.equal(reads, permission ? 1 : 2);
+  }
 });
 
 test('a delayed reply for an account seen before the current one leaves it and its refusal in place', () => {
@@ -431,7 +439,7 @@ test('a probe that started before a refusal does not restore the earlier mark', 
   assert.equal(latest().exhausted, mark);
 });
 
-test('a forced refresh retries when every account observation arrived late but its request predates the refusal', async () => {
+test('a forced refresh rereads when every account observation arrived late but its request predates the refusal', async () => {
   const { b, usage, latest, tick, at } = exhaustion('codex');
   const before = at();
   tick();

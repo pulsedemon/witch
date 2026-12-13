@@ -537,6 +537,8 @@ test('an explicit account-wide window clear persists across sessions and sparse 
     await tick(second, first);
     await tick(second, first);
     assert.deepEqual(percents(first.latest()), ['7D 35']);
+    second.usage.report('b', { limits: [], limitsClearedAt: at + 1000 });
+    assert.deepEqual(percents(second.latest()), ['7D 35']);
   } finally {
     await Promise.all([first.usage.close({}), second.usage.close({})]);
   }

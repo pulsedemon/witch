@@ -154,8 +154,8 @@ export function due(
 
 /**
  * post-refusal permission clears an account-wide refusal, and verified credit recovery clears either scope. runtimes that
- * allow window-based recovery can also recover at the refused limit's reset or when a reading requested after the
- * refusal shows room.
+ * allow window-based recovery can also recover at the refused limit's reset or when a reading of the refused window,
+ * requested after the refusal, shows room; a refusal recorded without a window recovers on any such roomy reading.
  */
 function recovered(
   { limits, modelLimits, funding, creditAccess, ordinaryUsage }: AccountReading,

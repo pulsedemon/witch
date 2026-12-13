@@ -204,12 +204,12 @@ export interface AccountReading {
 }
 
 export interface Exhaustion {
-  at: number;
-  limit?: ExhaustedLimit;
+  readonly at: number;
+  readonly limit?: ExhaustedLimit;
   /** `false` when the runtime's window resets and headroom can't clear the refusal, as Codex's can't. */
-  windowRecovery?: false;
+  readonly windowRecovery?: false;
   /** the lowest credit balance observed since `at`, `null` until one is. */
-  balance: string | null;
+  readonly balance: string | null;
 }
 
 export const taskStatuses = [
