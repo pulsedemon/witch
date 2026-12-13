@@ -1031,7 +1031,7 @@ test('an empty Codex probe reply keeps a window it left unchanged while another 
   assert.deepEqual(published.at(-1)!.codex!.limits, [full]);
 });
 
-test('a delayed local Codex session reply cannot undo a later probe spending denial', async () => {
+test('a delayed local Codex session reply cannot undo a later probe spending or usage denial', async () => {
   const { b, usage, published } = readings('codex');
   const denied = { requestStartedAt: now - 2000, observedAt: now - 1000 };
   const earlier = { requestStartedAt: now - 3000, observedAt: now };
@@ -1040,6 +1040,7 @@ test('a delayed local Codex session reply cannot undo a later probe spending den
     limits: [],
     funding: { kind: 'unavailable', ...denied },
     creditAccess: { state: 'unavailable', ...denied },
+    ordinaryUsage: { allowed: false, ...denied },
   });
 
   await usage.refresh('codex', '/w');
@@ -1054,11 +1055,13 @@ test('a delayed local Codex session reply cannot undo a later probe spending den
       ...earlier,
     },
     creditAccess: { state: 'available', ...earlier },
+    ordinaryUsage: { allowed: true, ...earlier },
   });
 
   const current = published.at(-1)!.codex!;
   assert.deepEqual(current.funding, { kind: 'unavailable', ...denied });
   assert.deepEqual(current.creditAccess, { state: 'unavailable', ...denied });
+  assert.deepEqual(current.ordinaryUsage, { allowed: false, ...denied });
 });
 
 test('an older native Codex request cannot restore quota room through a local report', () => {

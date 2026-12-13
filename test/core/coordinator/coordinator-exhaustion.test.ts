@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import type { AccountReading } from '../../../src/agents/types.js';
 import { waitWhile } from '../../../src/core/snapshot.js';
+import { USAGE_CURRENT_MS } from '../../../src/core/runtime/usage.js';
 import { recoverConversations } from '../../../src/core/startup-recovery.js';
 import { sessionStatus } from '../../../src/core/coordination/coordination-state.js';
 import type { Coordinator } from '../../../src/core/coordinator.js';
@@ -73,6 +74,37 @@ test('an exhausted turn continues in the same drain step on the newest comparabl
 
     assert.equal(conversation.id, id);
     await assert.rejects(store.claim(id), /open in another Witch instance/);
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('a destination whose included-usage denial is no longer current keeps the room of the window it left in place', async () => {
+  const { coordinator, claude } = await exhaustion((_, codex) => {
+    let reads = 0;
+
+    codex.accountRead = async () =>
+      reads++
+        ? {
+            limits: [],
+            ordinaryUsage: {
+              allowed: false,
+              observedAt: Date.now() - USAGE_CURRENT_MS - 1,
+            },
+          }
+        : { limits: [{ window: '7D', percent: 40, observedAt: Date.now() }] };
+  });
+
+  try {
+    claude.exhaust = (prompt) => prompt.includes('Migrate the store');
+    await coordinator.send('Migrate the store');
+    assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
+
+    assert.ok(
+      notices(coordinator).includes(
+        'claude is out of usage. Continuing on codex · gpt-6.1-astra: codex 7D 40% has room',
+      ),
+    );
   } finally {
     await coordinator.close();
   }

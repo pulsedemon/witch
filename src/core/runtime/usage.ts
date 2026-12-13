@@ -469,7 +469,7 @@ export class AccountUsage {
     this.sources.set(id, read);
   }
 
-  /** omitted fields retain their observation; an empty window list keeps Claude's and Codex's windows until an explicit clear or an account switch. */
+  /** omitted fields retain their observation; an empty window list keeps Claude's and Codex's windows until an explicit clear or an account switch, and another runtime's only beside a clear, which drops windows observed before it. */
   report(agent: string, account: AccountReading | undefined): void {
     if (!account) return;
 
@@ -504,7 +504,7 @@ export class AccountUsage {
       ? account.limits
       : guarded;
 
-    // an omitted window keeps its reading: Claude's and Codex's until an explicit clear or an account switch, another runtime's only beside listed windows
+    // an omitted window keeps its reading: Claude's and Codex's until an explicit clear or an account switch, another runtime's only beside listed windows or a clear
     const kept =
       limits.length ||
       agent === 'claude' ||
