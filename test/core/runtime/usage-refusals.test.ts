@@ -1,0 +1,646 @@
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { onTestFinished, test, vi } from 'vitest';
+import type { JsonRpc } from '../../../src/agents/codex/json-rpc.js';
+import {
+  CodexAccount,
+  probeAccountUsage,
+} from '../../../src/agents/codex/limits.js';
+import type {
+  AccountReading,
+  AgentSession,
+} from '../../../src/agents/types.js';
+import {
+  AccountUsage,
+  creditCapacity,
+  describeReading,
+  refused,
+} from '../../../src/core/runtime/usage.js';
+import { SharedUsageStore } from '../../../src/persistence/account-usage.js';
+import { live, now, readings, window } from '../../fixtures/account-usage.js';
+import { scratch } from '../../fixtures/scratch.js';
+
+/** a clock the test moves, and a credits reading observed at its current time. */
+function exhaustion(runtime = 'b') {
+  let at = now;
+  vi.spyOn(Date, 'now').mockImplementation(() => at);
+
+  onTestFinished(() => {
+    vi.restoreAllMocks();
+  });
+
+  const { b, usage, published } = readings(runtime);
+
+  const reading = (balance: string, percent = 100): AccountReading => ({
+    limits: [window('7D', percent, { observedAt: at })],
+    funding: {
+      kind: 'credits',
+      balance,
+      unlimited: false,
+      available: true,
+      observedAt: at,
+    },
+    creditAccess: { state: 'available', observedAt: at },
+  });
+
+  return {
+    b,
+    usage,
+    reading,
+    latest: () => published.at(-1)![runtime]!,
+    tick: () => (at += 1000),
+    at: () => at,
+  };
+}
+
+test('a refused runtime stays out while later readings keep its balance, and a top-up above the lowest since lets it back', () => {
+  const { usage, reading, latest, tick, at } = exhaustion();
+  usage.report('b', reading('70.67'));
+  tick();
+  usage.exhausted('b', '/w');
+  tick();
+  // the bucket Witch reads still says credits are usable after the refusal
+  usage.report('b', reading('20.58'));
+  assert.equal(refused(latest(), 'model', at()), true);
+  assert.equal(creditCapacity(latest(), at()), 'unavailable');
+  assert.equal(latest().exhausted?.[0]?.balance, '20.58');
+  tick();
+  usage.report('b', reading('10'));
+  tick();
+  usage.report('b', reading('15'));
+  assert.equal(latest().exhausted, undefined);
+  assert.equal(creditCapacity(latest(), at()), 'available');
+  tick();
+  usage.report('b', reading('15'));
+  assert.equal(refused(latest(), 'model', at()), false);
+});
+
+test('room observed after a refusal lets the runtime back, and room observed before it does not', () => {
+  const { usage, reading, latest, tick, at } = exhaustion();
+  const before = reading('0', 40);
+  tick();
+  usage.exhausted('b', '/w');
+  tick();
+  usage.report('b', before);
+  assert.equal(refused(latest(), 'model', at()), true);
+  usage.report('b', reading('0', 40));
+  assert.equal(latest().exhausted, undefined);
+});
+
+test('a refusal ends at its limit reset, and one for a model label blocks only that model', () => {
+  const { usage, latest, tick, at } = exhaustion();
+  usage.exhausted('b', '/w', { window: '7D', resetsAt: at() / 1000 + 1 });
+  assert.equal(refused(latest(), 'model', at()), true);
+  tick();
+  assert.equal(refused(latest(), 'model', at()), false);
+  usage.exhausted('b', '/w', { window: '7D', model: 'Fable' });
+  assert.equal(refused(latest(), 'claude-fable-5-2', at()), true);
+  assert.equal(refused(latest(), 'claude-opus-5-5', at()), false);
+  assert.equal(refused(latest(), undefined, at()), false);
+});
+
+test('a 5H refusal survives fresh weekly headroom until the 5H reading shows room', () => {
+  const { usage, latest, tick, at } = exhaustion('claude');
+  const stale = window('5H', 20, { observedAt: at() });
+  tick();
+  usage.exhausted('claude', '/w', { window: '5H' });
+  tick();
+  const weekly = window('7D', 40, { observedAt: at() });
+  const hourly = window('5H', 20, { observedAt: at() });
+  usage.report('claude', { limits: [weekly] });
+  assert.equal(refused(latest(), undefined, at()), true);
+  usage.report('claude', { limits: [stale, weekly] });
+  assert.equal(refused(latest(), undefined, at()), true);
+  usage.report('claude', { limits: [hourly, weekly] });
+  assert.equal(refused(latest(), undefined, at()), false);
+});
+
+test('account-wide and model-scoped refusals recover independently', () => {
+  const { usage, latest, tick, at } = exhaustion('claude');
+  const fable = 'claude-fable-5-2';
+  const sonnet = 'claude-sonnet-5-5';
+  const opus = 'claude-opus-5-5';
+  usage.exhausted('claude', '/w', { window: '7D', model: 'Fable' });
+  tick();
+  usage.exhausted('claude', '/w', { window: '7D', model: 'Sonnet' });
+  assert.equal(refused(latest(), fable, at()), true);
+  assert.equal(refused(latest(), sonnet, at()), true);
+  assert.equal(refused(latest(), opus, at()), false);
+  tick();
+
+  usage.report('claude', {
+    limits: [window('7D', 40, { observedAt: at() })],
+    modelLimits: [
+      { ...window('7D', 30, { observedAt: at() }), model: 'Fable' },
+    ],
+  });
+
+  assert.equal(refused(latest(), fable, at()), false);
+  assert.equal(refused(latest(), sonnet, at()), true);
+  usage.exhausted('claude', '/w', { window: '5H', resetsAt: at() / 1000 + 2 });
+  tick();
+  usage.exhausted('claude', '/w', { window: '7D', model: 'Fable' });
+  assert.equal(refused(latest(), opus, at()), true);
+  tick();
+  assert.equal(refused(latest(), opus, at()), false);
+  assert.equal(refused(latest(), fable, at()), true);
+  assert.equal(refused(latest(), sonnet, at()), true);
+  tick();
+  usage.exhausted('claude', '/w', { window: '7D', model: 'Sonnet' });
+  assert.equal(latest().exhausted![0]!.at, at());
+
+  assert.deepEqual(
+    latest().exhausted!.map(({ limit }) => limit?.model),
+    ['Sonnet', 'Fable'],
+  );
+});
+
+test("a model-label refusal waits for room in that model's own window, not only the shared one", () => {
+  const { usage, latest, tick, at } = exhaustion();
+  usage.exhausted('b', '/w', { window: '7D', model: 'Fable' });
+  tick();
+
+  const fable = (percent: number): AccountReading => ({
+    limits: [window('7D', 40, { observedAt: at() })],
+    modelLimits: [
+      { ...window('7D', percent, { observedAt: at() }), model: 'Fable' },
+    ],
+  });
+
+  usage.report('b', { limits: fable(40).limits });
+  assert.equal(refused(latest(), 'claude-fable-5-2', at()), true);
+  usage.report('b', fable(100));
+  assert.equal(refused(latest(), 'claude-fable-5-2', at()), true);
+  usage.report('b', fable(30));
+  assert.equal(latest().exhausted, undefined);
+});
+
+test('unlimited credits observed after a Codex refusal let it back', () => {
+  const { usage, latest, tick, at } = exhaustion('codex');
+  usage.exhausted('codex', '/w');
+  tick();
+
+  usage.report('codex', {
+    limits: [window('7D', 100, { observedAt: at() })],
+    funding: {
+      kind: 'credits',
+      balance: null,
+      unlimited: true,
+      available: true,
+      observedAt: at(),
+    },
+    creditAccess: { state: 'available', observedAt: at() },
+  });
+
+  assert.equal(latest().exhausted, undefined);
+});
+
+test('unlimited credits from a request started before a refusal leave it in place', () => {
+  const { usage, latest, tick, at } = exhaustion();
+  const requestStartedAt = at();
+  tick();
+  usage.exhausted('b', '/w');
+  tick();
+  const observation = { observedAt: at(), requestStartedAt };
+
+  usage.report('b', {
+    limits: [window('7D', 100, { observedAt: at() })],
+    funding: {
+      kind: 'credits',
+      balance: null,
+      unlimited: true,
+      available: true,
+      ...observation,
+    },
+    creditAccess: { state: 'available', ...observation },
+  });
+
+  assert.equal(refused(latest(), 'model', at()), true);
+});
+
+test('a balance from a request started before a refusal cannot become the floor a later balance beats', () => {
+  const { usage, reading, latest, tick, at } = exhaustion();
+  const requestStartedAt = at();
+  tick();
+  usage.exhausted('b', '/w');
+  tick();
+  const delayed = reading('50');
+
+  usage.report('b', {
+    ...delayed,
+    funding: { ...delayed.funding!, requestStartedAt },
+  });
+
+  assert.equal(latest().exhausted![0]!.balance, null);
+  tick();
+  usage.report('b', reading('60'));
+  assert.equal(latest().exhausted![0]!.balance, '60');
+});
+
+test('Codex needs post-refusal permission even when a new window has room', () => {
+  const { usage, latest, tick, at } = exhaustion('codex');
+
+  const permitted = (
+    allowed: boolean | null,
+    percent: number,
+  ): AccountReading => ({
+    limits: [window('7D', percent, { observedAt: at() })],
+    ordinaryUsage: { allowed, observedAt: at() },
+  });
+
+  const before = permitted(true, 100);
+  tick();
+  usage.exhausted('codex', '/w');
+  tick();
+  usage.report('codex', { limits: [window('7D', 40, { observedAt: at() })] });
+  assert.equal(refused(latest(), 'model', at()), true);
+  usage.report('codex', before);
+  assert.equal(refused(latest(), 'model', at()), true);
+
+  for (const allowed of [null, false]) {
+    tick();
+    usage.report('codex', permitted(allowed, 40));
+    assert.equal(refused(latest(), 'model', at()), true);
+  }
+
+  tick();
+  usage.report('codex', permitted(true, 100));
+  assert.equal(latest().exhausted, undefined);
+  assert.equal(refused(latest(), 'model', at()), false);
+});
+
+test('a refusal survives the account first identifying itself and ends with another account', () => {
+  const { usage, latest, at } = exhaustion();
+  usage.exhausted('b', '/w');
+  usage.report('b', { identity: 'first', limits: [] });
+  assert.equal(refused(latest(), 'model', at()), true);
+  usage.report('b', { identity: 'second', limits: [] });
+  assert.equal(latest().exhausted, undefined);
+});
+
+test('a delayed reply for an account seen before the current one leaves it and its refusal in place', () => {
+  const { usage, latest, tick, at } = exhaustion();
+  const requestStartedAt = at();
+  tick();
+
+  usage.report('b', {
+    identity: 'second',
+    identityObservation: { observedAt: at() },
+    limits: [],
+  });
+
+  usage.exhausted('b', '/w');
+  tick();
+
+  usage.report('b', {
+    identity: 'first',
+    identityObservation: { observedAt: at(), requestStartedAt },
+    limits: [],
+  });
+
+  assert.equal(latest().identity, 'second');
+  assert.equal(refused(latest(), 'model', at()), true);
+});
+
+test('an older identity time echoed by the same account cannot let a delayed reply for another account through', () => {
+  const { usage, latest, at } = exhaustion();
+
+  const identity = (name: string, observedAt: number): AccountReading => ({
+    identity: name,
+    identityObservation: { observedAt },
+    limits: [],
+  });
+
+  usage.report('b', identity('second', at() - 10));
+  usage.exhausted('b', '/w');
+  usage.report('b', identity('second', at() - 30));
+  usage.report('b', identity('first', at() - 20));
+  assert.equal(latest().identity, 'second');
+  assert.equal(refused(latest(), 'model', at()), true);
+});
+
+test('a probe that started before a refusal does not restore the earlier mark', async () => {
+  const { b, usage, latest, tick } = exhaustion();
+  const read = Promise.withResolvers<AccountReading>();
+  let started: AccountReading | undefined;
+
+  b.accountRead = (_, previous) => {
+    started = previous;
+
+    return read.promise;
+  };
+
+  usage.exhausted('b', '/w');
+  const earlier = latest().exhausted;
+  tick();
+  usage.exhausted('b', '/w');
+  const mark = latest().exhausted;
+  assert.equal(started!.exhausted, earlier);
+  assert.notEqual(mark, earlier);
+  read.resolve({ ...started!, limits: [] });
+  await usage.refresh('b', '/w');
+  assert.equal(latest().exhausted, mark);
+});
+
+test('a forced refresh retries when every account observation arrived late but its request predates the refusal', async () => {
+  const { b, usage, latest, tick, at } = exhaustion('codex');
+  const before = at();
+  tick();
+  const refusedAt = at();
+
+  b.accountRead = async () => {
+    throw new Error('Initial recovery read failed');
+  };
+
+  usage.exhausted('codex', '/w');
+  await usage.refresh('codex', '/w', { force: true, after: refusedAt });
+  tick();
+  const evidence = { observedAt: at(), requestStartedAt: before };
+
+  const late: AccountReading = {
+    limits: [window('7D', 40, { observedAt: at() })],
+    funding: { kind: 'unavailable', ...evidence },
+    creditAccess: { state: 'unavailable', ...evidence },
+    ordinaryUsage: { allowed: true, ...evidence },
+  };
+
+  usage.report('codex', late);
+  assert.equal(refused(latest(), undefined, at()), true);
+
+  b.accountRead = async () => ({
+    ...late,
+    ordinaryUsage: { allowed: true, observedAt: at(), requestStartedAt: at() },
+  });
+
+  await usage.refresh('codex', '/w', { force: true, after: refusedAt });
+  assert.equal(refused(latest(), undefined, at()), false);
+});
+
+test('a joined Codex read that started after a refusal retries when its permission was requested before it', async () => {
+  const { b, usage, latest, tick, at } = exhaustion('codex');
+  const before = at();
+  tick();
+  const refusedAt = at();
+
+  b.accountRead = async () => {
+    throw new Error('Initial recovery read failed');
+  };
+
+  usage.exhausted('codex', '/w');
+  await usage.refresh('codex', '/w', { force: true, after: refusedAt });
+  tick();
+  const joined = Promise.withResolvers<AccountReading>();
+  let reads = 0;
+
+  b.accountRead = () => {
+    reads++;
+
+    return reads === 1
+      ? joined.promise
+      : Promise.resolve({
+          limits: [],
+          ordinaryUsage: {
+            allowed: true,
+            observedAt: at(),
+            requestStartedAt: at(),
+          },
+        });
+  };
+
+  const started = usage.refresh('codex', '/w', { force: true });
+  const recovering = usage.refresh('codex', '/w', { after: refusedAt });
+
+  joined.resolve({
+    limits: [],
+    ordinaryUsage: {
+      allowed: true,
+      observedAt: at(),
+      requestStartedAt: before,
+    },
+  });
+
+  await started;
+  assert.equal(refused(latest(), undefined, at()), true);
+  await recovering;
+  assert.equal(reads, 2);
+  assert.equal(refused(latest(), undefined, at()), false);
+});
+
+test.each([
+  ['included usage', false, false],
+  ['unlimited credits', true, true],
+] as const)(
+  'Codex requires a new request to recover from %s evidence',
+  async (_, credits, live) => {
+    const { b, usage, latest, tick, at } = exhaustion('codex');
+    const native = new CodexAccount();
+    const earlier = Promise.withResolvers<unknown>();
+    const later = Promise.withResolvers<unknown>();
+    const retry = Promise.withResolvers<void>();
+    let requests = 0;
+
+    const rpc = {
+      request: async (
+        _method: string,
+        _params: unknown,
+        options: { accept?: (value: unknown) => void },
+      ) => {
+        requests++;
+
+        if (requests === 2) retry.resolve();
+
+        const reply = await (requests === 1 ? earlier : later).promise;
+        options.accept?.(reply);
+
+        return reply;
+      },
+    } as unknown as JsonRpc;
+
+    const result = {
+      accountId: 'account',
+      ordinaryUsageAllowed: !credits,
+      rateLimits: {
+        limitId: 'codex',
+        credits: credits
+          ? { balance: null, hasCredits: true, unlimited: true }
+          : null,
+        spendControlReached: false,
+        rateLimitReachedType: null,
+      },
+    };
+
+    let started: Promise<void>;
+
+    if (live) {
+      let running: Promise<void> | undefined;
+
+      const readAccountUsage = () =>
+        (running ??= native
+          .read(rpc)
+          .then((reading) => usage.report('codex', reading))
+          .finally(() => (running = undefined)));
+
+      usage.connected(
+        {
+          info: { agent: 'codex' },
+          readAccountUsage,
+        } as AgentSession,
+        '/w',
+      );
+
+      started = readAccountUsage();
+    } else {
+      b.accountRead = (_, previous) => probeAccountUsage(rpc, previous);
+      started = usage.refresh('codex', '/w', { force: true });
+    }
+
+    tick();
+    usage.exhausted('codex', '/w');
+
+    const recovering = usage.refresh('codex', '/w', {
+      force: true,
+      after: at(),
+    });
+
+    tick();
+    earlier.resolve(result);
+    await started;
+    assert.equal(refused(latest(), undefined, at()), true);
+    const { exhausted, ...observations } = latest();
+
+    const store = new SharedUsageStore(
+      join(await scratch('witch-refusal-'), 'usage.json'),
+    );
+
+    await store.update(() => ({ codex: observations }));
+    const { readings } = await store.read();
+
+    assert.equal(
+      refused({ ...readings.codex!, exhausted }, undefined, at()),
+      true,
+    );
+
+    await retry.promise;
+    assert.equal(requests, 2);
+    later.resolve(result);
+    await recovering;
+    assert.equal(refused(latest(), undefined, at()), false);
+  },
+);
+
+test('a refusal rereads its runtime past the throttle, so a top-up before the next read lets it back', async () => {
+  const { b, usage, reading, latest, tick } = exhaustion();
+  b.accountReading = reading('20.58');
+  await usage.refresh('b', '/w');
+  const read = Promise.withResolvers<AccountReading>();
+  b.accountRead = () => read.promise;
+  tick();
+  usage.exhausted('b', '/w');
+  tick();
+  read.resolve(reading('20.58'));
+  await usage.refresh('b', '/w');
+  assert.equal(latest().exhausted?.[0]?.balance, '20.58');
+  tick();
+  usage.report('b', reading('30'));
+  assert.equal(latest().exhausted, undefined);
+});
+
+/** a familiar-only runtime's source that answers with `balance` and counts its reads. */
+function balanceSource(at: () => number) {
+  const source = {
+    balance: '0.00',
+    reads: 0,
+    read: async (): Promise<AccountReading> => {
+      source.reads++;
+
+      return {
+        limits: [],
+        funding: {
+          kind: 'credits',
+          balance: source.balance,
+          unlimited: false,
+          available: true,
+          observedAt: at(),
+        },
+        creditAccess: { state: 'available', observedAt: at() },
+      };
+    },
+  };
+
+  return source;
+}
+
+test('a registered source is read after a connect and on a refresh, under the attempt throttle', async () => {
+  const published: Record<string, AccountReading>[] = [];
+  const usage = new AccountUsage([], (accounts) => published.push(accounts));
+  const source = balanceSource(Date.now);
+  source.balance = '21.87';
+  usage.register({ id: 'opencode', read: source.read });
+  usage.connected(live('a'), '/w');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(source.reads, 1);
+
+  assert.equal(
+    describeReading('opencode', published.at(-1)!.opencode, Date.now()),
+    'opencode 21.87 credits',
+  );
+
+  await usage.refresh('opencode', '/w');
+  assert.equal(source.reads, 1);
+});
+
+test('a source runtime refused for its credits stays out at the same balance and comes back once the balance rises', async (t) => {
+  let at = now;
+  vi.spyOn(Date, 'now').mockImplementation(() => at);
+
+  t.onTestFinished(() => {
+    vi.restoreAllMocks();
+  });
+
+  const published: Record<string, AccountReading>[] = [];
+  const usage = new AccountUsage([], (accounts) => published.push(accounts));
+  const source = balanceSource(() => at);
+  usage.register({ id: 'opencode', read: source.read });
+  const latest = () => published.at(-1)!.opencode;
+  usage.exhausted('opencode', '/w');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(source.reads, 1);
+  assert.equal(refused(latest(), undefined, at), true);
+  at += 1000;
+  await usage.refresh('opencode', '/w', { force: true });
+  assert.equal(refused(latest(), undefined, at), true);
+  at += 1000;
+  source.balance = '20.00';
+  await usage.refresh('opencode', '/w', { force: true });
+  assert.equal(source.reads, 3);
+  assert.equal(refused(latest(), undefined, at), false);
+});
+
+test('Codex window headroom cannot clear a refusal without positive included permission', async () => {
+  const published: Record<string, AccountReading>[] = [];
+  const usage = new AccountUsage([], (accounts) => published.push(accounts));
+  let observedAt = now;
+  vi.spyOn(Date, 'now').mockImplementation(() => observedAt);
+
+  try {
+    usage.exhausted('codex', '/w');
+
+    for (const allowed of [undefined, null, false, true]) {
+      observedAt++;
+
+      usage.report('codex', {
+        limits: [window('7D', 40, { observedAt })],
+        ...(allowed !== undefined && {
+          ordinaryUsage: { allowed, observedAt },
+        }),
+      });
+
+      const account = published.at(-1)!.codex!;
+      assert.equal(Boolean(account.exhausted), allowed !== true);
+      assert.equal(refused(account, undefined, observedAt), allowed !== true);
+    }
+  } finally {
+    await usage.close({});
+    vi.restoreAllMocks();
+  }
+});

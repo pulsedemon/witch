@@ -153,8 +153,9 @@ export function due(
 }
 
 /**
- * post-refusal permission or verified credit recovery clears a usage refusal. runtimes that allow window-based
- * recovery can also recover at the refused limit's reset or when a reading requested after the refusal shows room.
+ * post-refusal permission clears an account-wide refusal, and verified credit recovery clears either scope. runtimes that
+ * allow window-based recovery can also recover at the refused limit's reset or when a reading requested after the
+ * refusal shows room.
  */
 function recovered(
   { limits, modelLimits, funding, creditAccess, ordinaryUsage }: AccountReading,
@@ -210,7 +211,7 @@ function recovered(
   );
 }
 
-export function includedPermission(
+function includedPermission(
   account: AccountReading | undefined,
   now: number,
 ): boolean | null {
@@ -505,7 +506,7 @@ export class AccountUsage {
       ? account.limits
       : guarded;
 
-    // a session's first report knows only its own windows, so one it leaves out keeps the earlier reading
+    // an omitted window keeps its reading: Claude's and Codex's until an explicit clear, another runtime's only beside listed windows
     const kept =
       limits.length ||
       agent === 'claude' ||
