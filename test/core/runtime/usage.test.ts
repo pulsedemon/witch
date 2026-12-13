@@ -676,7 +676,11 @@ test('a new native account identity cannot inherit another account credits', () 
     creditAccess: { state: 'available', observedAt: now },
   });
 
-  usage.report('b', { identity: 'second', limits: [window('7D', 30)] });
+  usage.report('b', {
+    identity: 'second',
+    limits: [window('7D', 30, { observedAt: now + 1 })],
+  });
+
   assert.equal(published.at(-1)!.b!.funding, undefined);
   assert.equal(published.at(-1)!.b!.creditAccess, undefined);
   assert.equal(published.at(-1)!.b!.limits[0]!.percent, 30);
@@ -891,6 +895,30 @@ test('a refusal survives the account first identifying itself and ends with anot
   assert.equal(refused(latest(), 'model', at()), true);
   usage.report('b', { identity: 'second', limits: [] });
   assert.equal(latest().exhausted, undefined);
+});
+
+test('a delayed reply for an account seen before the current one leaves it and its refusal in place', () => {
+  const { usage, latest, tick, at } = exhaustion();
+  const requestStartedAt = at();
+  tick();
+
+  usage.report('b', {
+    identity: 'second',
+    identityObservation: { observedAt: at() },
+    limits: [],
+  });
+
+  usage.exhausted('b', '/w');
+  tick();
+
+  usage.report('b', {
+    identity: 'first',
+    identityObservation: { observedAt: at(), requestStartedAt },
+    limits: [],
+  });
+
+  assert.equal(latest().identity, 'second');
+  assert.equal(refused(latest(), 'model', at()), true);
 });
 
 test('a probe that started before a refusal does not restore the earlier mark', async () => {

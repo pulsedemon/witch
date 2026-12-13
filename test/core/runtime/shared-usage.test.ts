@@ -390,6 +390,73 @@ test('an explicit Claude clear removes shared windows and model windows in every
   await Promise.all([first.usage.close({}), second.usage.close({})]);
 });
 
+for (const during of ['report', 'probe'] as const)
+  test(`a newer model list from a ${during} keeps a newer shared sample of a window it retained`, async () => {
+    const dir = await scratch('shared-usage-');
+    const first = await session(dir);
+    const second = await session(dir);
+    const at = Date.now();
+    const read = Promise.withResolvers<AccountReading>();
+    second.agent.accountRead = () => read.promise;
+    const probe = during === 'probe' && second.usage.refresh('b', '/w');
+
+    first.usage.report('b', {
+      limits: [limit('7D', 70, at)],
+      modelLimits: [{ ...limit('7D', 100, at), model: 'Fable' }],
+    });
+
+    await tick(first, second);
+    await tick(first, second);
+
+    const retained: AccountReading = {
+      limits: [limit('7D', 70, at + 1)],
+      modelLimits: [
+        { ...limit('7D', 30, at - 1000), model: 'Fable' },
+        { ...limit('7D', 10, at + 1), model: 'Opus' },
+      ],
+      modelLimitsObservedAt: at + 1,
+    };
+
+    if (probe) {
+      read.resolve(retained);
+      await probe;
+    } else second.usage.report('b', retained);
+
+    const models = () =>
+      second
+        .latest()!
+        .modelLimits!.map((entry) => `${entry.model} ${entry.percent}`);
+
+    assert.deepEqual(models(), ['Fable 100', 'Opus 10']);
+    second.usage.report('b', { ...retained, modelLimitsObservedAt: at + 2 });
+    assert.deepEqual(models(), ['Fable 100', 'Opus 10']);
+    await Promise.all([first.usage.close({}), second.usage.close({})]);
+  });
+
+test('a delayed window observed before an adopted clear stays cleared', async () => {
+  const dir = await scratch('shared-usage-');
+  const first = await session(dir);
+  const second = await session(dir);
+  const at = Date.now() - 1000;
+  first.usage.report('b', { limits: [limit('7D', 70, at)] });
+  await tick(first, second);
+  await tick(first, second);
+
+  first.usage.report(
+    'b',
+    accountReading(
+      { rate_limits_available: false, rate_limits: null },
+      first.latest()!,
+    ),
+  );
+
+  await tick(first, second);
+  await tick(first, second);
+  second.usage.report('b', { limits: [limit('7D', 40, at + 1)] });
+  assert.deepEqual(percents(second.latest()), []);
+  await Promise.all([first.usage.close({}), second.usage.close({})]);
+});
+
 test('an empty model list reported after a shared one clears it locally', async () => {
   const dir = await scratch('shared-usage-');
   const first = await session(dir);
