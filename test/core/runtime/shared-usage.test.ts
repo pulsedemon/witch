@@ -234,9 +234,10 @@ test('a newer explicit model-list clear reaches a peer and survives replay of th
   }
 });
 
-test.each([true, false])(
-  'a probe begun under an old account only applies to the shared new account when identified (%s)',
-  async (identified) => {
+test.each(['new', 'old', undefined])(
+  'a probe begun under an old account only applies to the shared new account when it identifies that account (%s)',
+  async (identity) => {
+    const identified = identity === 'new';
     const dir = await scratch('shared-usage-');
     const reader = await session(dir);
     const now = Date.now();
@@ -271,8 +272,10 @@ test.each([true, false])(
 
       reply.resolve({
         limits: [],
-        identity: identified ? 'new' : 'old',
-        identityObservation: identified ? fresh : old,
+        ...(identity && {
+          identity,
+          identityObservation: identified ? fresh : old,
+        }),
         ordinaryUsage: { allowed: false, ...fresh },
       });
 
@@ -285,16 +288,18 @@ test.each([true, false])(
   },
 );
 
-test.each([true, false])(
-  'a shared account switch keeps a local refusal recorded after the switch was observed, and drops one recorded before (%s)',
-  async (switchedFirst) => {
+test.each(['before', 'after', 'untimed'] as const)(
+  'a shared account switch keeps a local refusal recorded after the switch was observed, and drops one recorded before it or with no time (%s)',
+  async (switched) => {
     const dir = await scratch('shared-usage-');
     const reader = await session(dir);
 
     reader.usage.report('b', {
       limits: [],
       identity: 'first',
-      identityObservation: { observedAt: Date.now() - 3000 },
+      ...(switched !== 'untimed' && {
+        identityObservation: { observedAt: Date.now() - 3000 },
+      }),
     });
 
     await tick(reader);
@@ -311,7 +316,11 @@ test.each([true, false])(
         b: {
           limits: [],
           identity: 'second',
-          identityObservation: { observedAt: switchedFirst ? at - 1 : at + 1 },
+          ...(switched !== 'untimed' && {
+            identityObservation: {
+              observedAt: switched === 'before' ? at - 1 : at + 1,
+            },
+          }),
         },
       }));
 
@@ -320,7 +329,7 @@ test.each([true, false])(
 
       assert.equal(
         reader.latest()?.exhausted?.length ?? 0,
-        switchedFirst ? 1 : 0,
+        switched === 'before' ? 1 : 0,
       );
     } finally {
       await reader.usage.close({});

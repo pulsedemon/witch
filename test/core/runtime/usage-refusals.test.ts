@@ -357,39 +357,48 @@ test('a window refusal recovers on its own window while an account window kept f
 });
 
 test('a Codex read keeps its balance beside a later rolling update without one, so a top-up past it lets the runtime back', async () => {
-  const { b, usage, latest, tick, at } = exhaustion('codex');
+  for (const live of [false, true]) {
+    const { b, usage, latest, tick, at } = exhaustion('codex');
 
-  const credits = (
-    balance: string | null,
-    evidence: { observedAt: number; requestStartedAt?: number },
-  ): AccountReading => ({
-    limits: [],
-    funding: {
-      kind: 'credits',
-      balance,
-      available: true,
-      unlimited: false,
-      ...evidence,
-    },
-    creditAccess: { state: 'available', ...evidence },
-  });
+    const credits = (
+      balance: string | null,
+      evidence: { observedAt: number; requestStartedAt?: number },
+    ): AccountReading => ({
+      limits: [],
+      funding: {
+        kind: 'credits',
+        balance,
+        available: true,
+        unlimited: false,
+        ...evidence,
+      },
+      creditAccess: { state: 'available', ...evidence },
+    });
 
-  const read = Promise.withResolvers<AccountReading>();
-  b.accountRead = () => read.promise;
-  usage.exhausted('codex', '/w');
-  const probing = usage.refresh('codex', '/w');
-  tick();
-  // the read the refusal starts stamps its request after it
-  const requestStartedAt = at();
-  tick();
-  usage.report('codex', credits(null, { observedAt: at() }));
-  tick();
-  read.resolve(credits('10', { requestStartedAt, observedAt: at() }));
-  await probing;
-  assert.equal(latest().exhausted?.[0]?.balance, '10');
-  tick();
-  usage.report('codex', credits('15', { observedAt: at() }));
-  assert.equal(refused(latest(), undefined, at()), false);
+    const read = Promise.withResolvers<AccountReading>();
+    b.accountRead = () => read.promise;
+    usage.exhausted('codex', '/w');
+    const probing = usage.refresh('codex', '/w');
+    tick();
+    // the read the refusal starts stamps its request after it
+    const requestStartedAt = at();
+    tick();
+    usage.report('codex', credits(null, { observedAt: at() }));
+    tick();
+    const reply = credits('10', { requestStartedAt, observedAt: at() });
+
+    // a live session delivers its read through a report, while the probe's stays pending
+    if (live) usage.report('codex', reply);
+    else {
+      read.resolve(reply);
+      await probing;
+    }
+
+    assert.equal(latest().exhausted?.[0]?.balance, '10');
+    tick();
+    usage.report('codex', credits('15', { observedAt: at() }));
+    assert.equal(refused(latest(), undefined, at()), false);
+  }
 });
 
 test('a Codex read attempted with its refusal repeats only when it reports no permission requested after it', async () => {

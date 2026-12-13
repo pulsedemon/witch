@@ -154,8 +154,8 @@ export function due(
 
 /**
  * post-refusal permission clears an account-wide refusal, and verified credit recovery clears either scope. runtimes that
- * allow window-based recovery can also recover at the refused limit's reset, or once the refused window is read after
- * the refusal while every current window in its scope has room; a refusal without a window needs all of them read after.
+ * allow window-based recovery can also recover at the refused limit's reset, or once the refused window is read after the
+ * refusal while every window in its scope is current and has room; a refusal without a window needs all of them read after.
  */
 function recovered(
   { limits, modelLimits, funding, creditAccess, ordinaryUsage }: AccountReading,
@@ -539,7 +539,9 @@ export class AccountUsage {
         this.adopted.has(previous.modelLimits) &&
         this.models(previous, account)),
       ...(account.funding && {
-        funding: this.fresher(previous?.funding, account.funding, true),
+        funding: keepsBalance(previous?.funding, account.funding)
+          ? account.funding
+          : this.fresher(previous?.funding, account.funding, true),
       }),
       ...(account.creditAccess && {
         creditAccess: this.fresher(
@@ -652,7 +654,7 @@ export class AccountUsage {
    */
   private during<T extends AccountObservation>(
     agent: string,
-    [before, stored, kept]: [T | undefined, T | undefined, T | undefined],
+    { before, stored, kept }: { before?: T; stored?: T; kept?: T },
     incoming: T | undefined,
   ): T | undefined {
     if (agent === 'codex') return laterEvidence(kept, incoming);
@@ -995,31 +997,33 @@ export class AccountUsage {
             reading.limitsClearedAt,
           ),
           ...(identityObservation && { identityObservation }),
-          // the read's balance outlives a later rolling update that carries none, as the adapter keeps it
-          funding:
-            agent === 'codex' && keepsBalance(current?.funding, reading.funding)
-              ? reading.funding
-              : this.during(
-                  agent,
-                  [previous?.funding, cached?.funding, current?.funding],
-                  reading.funding,
-                ),
+          funding: keepsBalance(current?.funding, reading.funding)
+            ? reading.funding
+            : this.during(
+                agent,
+                {
+                  before: previous?.funding,
+                  stored: cached?.funding,
+                  kept: current?.funding,
+                },
+                reading.funding,
+              ),
           creditAccess: this.during(
             agent,
-            [
-              previous?.creditAccess,
-              cached?.creditAccess,
-              current?.creditAccess,
-            ],
+            {
+              before: previous?.creditAccess,
+              stored: cached?.creditAccess,
+              kept: current?.creditAccess,
+            },
             reading.creditAccess,
           ),
           ordinaryUsage: this.during(
             agent,
-            [
-              previous?.ordinaryUsage,
-              cached?.ordinaryUsage,
-              current?.ordinaryUsage,
-            ],
+            {
+              before: previous?.ordinaryUsage,
+              stored: cached?.ordinaryUsage,
+              kept: current?.ordinaryUsage,
+            },
             reading.ordinaryUsage,
           ),
           ...(cached?.modelLimits !== previous?.modelLimits &&

@@ -119,12 +119,13 @@ test('a stale model window makes a reading due beside current shared windows', (
   assert.equal(due({ ...reading, modelLimits: [] }, now), false);
 });
 
-test('Codex refreshes missing or stale permission alongside otherwise current account observations', async () => {
+test('Codex refreshes missing or stale permission alongside otherwise current account observations, and not current permission', async () => {
   vi.spyOn(Date, 'now').mockReturnValue(now);
 
   for (const ordinaryUsage of [
     undefined,
     { allowed: false, observedAt: now - USAGE_CURRENT_MS - 1 },
+    { allowed: false, observedAt: now },
   ]) {
     const { b, usage, published } = readings('codex');
 
@@ -139,7 +140,12 @@ test('Codex refreshes missing or stale permission alongside otherwise current ac
     b.accountRead = async () => ({ ...account, ordinaryUsage: permission });
     usage.report('codex', account);
     await usage.refresh('codex', '/w');
-    assert.deepEqual(published.at(-1)?.codex?.ordinaryUsage, permission);
+    const due = ordinaryUsage?.observedAt !== now;
+
+    assert.deepEqual(
+      published.at(-1)?.codex?.ordinaryUsage,
+      due ? permission : ordinaryUsage,
+    );
   }
 });
 
