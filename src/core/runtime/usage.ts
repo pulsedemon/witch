@@ -17,7 +17,12 @@ import type {
   Limit,
   ModelLimit,
 } from '../../agents/types.js';
-import { mergeShared, newest, UsageSharing } from './shared-usage.js';
+import {
+  evidenceAt,
+  mergeShared,
+  newest,
+  UsageSharing,
+} from './shared-usage.js';
 
 /** older account observations cannot establish current capacity. */
 export const USAGE_CURRENT_MS = 10 * 60_000;
@@ -125,6 +130,8 @@ export function due(account: AccountReading | undefined, now: number): boolean {
   return (
     !account ||
     !currentLimits(account.limits, now) ||
+    (!!account.modelLimits?.length &&
+      !currentLimits(account.modelLimits, now)) ||
     !account.funding ||
     !current(account.funding, now) ||
     (account.funding.kind === 'credits' && !account.creditAccess) ||
@@ -133,7 +140,7 @@ export function due(account: AccountReading | undefined, now: number): boolean {
 }
 
 /**
- * the refused limit reset, or a reading observed after the refusal shows room, permission for included usage,
+ * the refused limit reset, or a reading requested after the refusal shows room, permission for included usage,
  * unlimited credits or a balance above the lowest seen since: Codex has reported usable credits in the bucket Witch
  * reads while refusing for usage.
  */
@@ -161,7 +168,7 @@ function recovered(
   if (
     !limit?.model &&
     ordinaryUsage?.allowed === true &&
-    ordinaryUsage.observedAt > at &&
+    evidenceAt(ordinaryUsage) > at &&
     current(ordinaryUsage, now)
   )
     return true;
@@ -172,17 +179,17 @@ function recovered(
 
   if (
     fromWindows &&
-    applicable.every((window) => window.observedAt > at) &&
+    applicable.every((window) => evidenceAt(window) > at) &&
     headroom(applicable, 100, now)
   )
     return true;
 
   return (
     funding?.kind === 'credits' &&
-    funding.observedAt > at &&
+    evidenceAt(funding) > at &&
     current(funding, now) &&
     creditAccess?.state === 'available' &&
-    creditAccess.observedAt > at &&
+    evidenceAt(creditAccess) > at &&
     current(creditAccess, now) &&
     (funding.unlimited ||
       (funding.available &&
@@ -634,6 +641,7 @@ export class AccountUsage {
 
     const observed = [
       ...(account?.limits ?? []),
+      ...(account?.modelLimits ?? []),
       account?.funding,
       account?.creditAccess,
       account?.ordinaryUsage,
@@ -642,7 +650,7 @@ export class AccountUsage {
     if (
       this.closed ||
       (!due(account, now) &&
-        observed.every((item) => !item || item.observedAt > after)) ||
+        observed.every((item) => !item || evidenceAt(item) > after)) ||
       (!force &&
         now - (this.attempts.get(agent) ?? -Infinity) <= USAGE_CURRENT_MS)
     )
