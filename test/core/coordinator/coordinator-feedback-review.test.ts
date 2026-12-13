@@ -1,15 +1,38 @@
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
 import { promises as files } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
+import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { onTestFinished, test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
+import {
+  NativeStop,
+  NativeStopTimeout,
+  stopOptions,
+} from '../../../src/agents/shutdown.js';
+import * as checkoutGit from '../../../src/core/repository/checkout-git.js';
+import * as repositoryCommand from '../../../src/core/repository/command.js';
+import { expandedTargets } from '../../../src/core/review/expanded-review.js';
+import {
+  admit,
+  observeReviews,
+  reconcileReviews,
+} from '../../../src/core/review/feedback-receipts.js';
 import { callControl } from '../../../src/persistence/control.js';
-import { record, reply, setup } from '../../fixtures/feedback-reviews.js';
-import { git } from '../../fixtures/coordination.js';
+import {
+  record,
+  reply,
+  reviewGit,
+  setup,
+} from '../../fixtures/feedback-reviews.js';
+import { git, pauseDiscovery } from '../../fixtures/coordination.js';
 import { when } from '../../fixtures/coordinator.js';
-import { until } from '../../fixtures/within.js';
+import { renderReply, reviewSource } from '../../fixtures/github-reviews.js';
+import { unlessAborted, until } from '../../fixtures/within.js';
 import type { TurnRunner } from '../../../src/core/turn-runner.js';
+import type { PromptDelivery } from '../../../src/core/prompt-delivery.js';
 
 const feedbackTurn = 'Witch started this turn to handle review feedback';
 const followUp = 'Continue the task that requested /review,';
@@ -105,7 +128,7 @@ test('a feedback turn that requests /review reconciles from its continuation tur
   let whileQueued: string[] | undefined;
 
   r.script.feedback = async () => {
-    r.requestReview();
+    await r.requestReview();
     void r.x.c.send('queued');
   };
 
@@ -126,27 +149,19 @@ test('a feedback turn that requests /review reconciles from its continuation tur
   assert.equal((await r.saved()).batch, undefined);
 });
 
-test('a batch that wrote its result settles at once and leaves its review, which a lost claim does not stop', async (t) => {
+test('a batch that writes its result before verification drops its waiting review', async (t) => {
   const r = await requesting(t);
-  let atReview: string[] | undefined;
 
   r.script.feedback = async () => {
     await reply(r.x.f, r.x.a, r.x.source);
-    r.requestReview();
+    await r.requestReview();
   };
 
-  r.script.review = async () => {
-    atReview = (await r.saved()).items.map(({ status }) => status);
-    await r.releaseClaim();
-    await setImmediate();
-  };
-
-  r.script.continuation = async () => {};
   await r.x.observe();
-  await until('continuation turn', () => r.followUps() === 1);
-  await until('idle', () => r.x.c.snapshot.phase === 'idle');
-  assert.deepEqual(atReview, ['handled', 'handled']);
-  assert.equal(r.noticed('ownership changed'), false);
+  await when(r.x.c, () => r.noticed('2 handled, 0 pending, 0 blocked'));
+  assert.deepEqual(r.reviewed, []);
+  assert.equal(r.followUps(), 0);
+  assert.ok(r.noticed('its feedback turn wrote a result before verification'));
 });
 
 test('a continuation that requests another review keeps its batch awaiting until the next one', async (t) => {
@@ -158,7 +173,7 @@ test('a continuation that requests another review keeps its batch awaiting until
   };
 
   r.script.continuation = async (count) => {
-    if (count === 1) r.requestReview();
+    if (count === 1) await r.requestReview();
     else await reply(r.x.f, r.x.a, r.x.source);
   };
 
@@ -181,7 +196,7 @@ test('a review request dropped before it runs settles the awaiting batch at once
   const release = Promise.withResolvers<void>();
 
   r.script.feedback = async () => {
-    r.requestReview();
+    await r.requestReview();
     void r.x.c.send('queued');
   };
 
@@ -226,7 +241,7 @@ test('escape during a continuation that requested another review waits for its r
   const r = await requesting(t);
 
   r.script.continuation = async () => {
-    r.requestReview();
+    await r.requestReview();
     void r.x.c.interrupt();
     // the receipt lands after the drop, as one still being written does
     await setImmediate();
@@ -261,7 +276,7 @@ test('losing the claim before the awaited review starts drops only that request'
   const release = Promise.withResolvers<void>();
 
   r.script.feedback = async () => {
-    r.requestReview();
+    await r.requestReview();
     void r.x.c.send('queued');
   };
 
@@ -288,7 +303,7 @@ test('revoking the feedback turn after its request drops the review', async (t) 
   const release = Promise.withResolvers<void>();
 
   r.script.feedback = async () => {
-    r.requestReview();
+    await r.requestReview();
     entered.resolve();
     await release.promise;
   };
@@ -309,7 +324,7 @@ test('a successor review drops when the pull request closes during its continuat
 
   r.script.continuation = async () => {
     await reply(r.x.f, r.x.a, r.x.source);
-    r.requestReview();
+    await r.requestReview();
     r.x.source.pullRequest.state = 'CLOSED';
     void r.x.c.feedback.observe(structuredClone(r.x.source));
     await when(r.x.c, () => r.noticed('its pull request is no longer open'));
@@ -367,7 +382,7 @@ test('a branch switched before the awaited review stops it and its continuation'
   r.x.a.a.refuseSteer = true;
 
   r.script.feedback = async () => {
-    r.requestReview();
+    await r.requestReview();
     void r.x.c.send('queued');
   };
 
@@ -399,7 +414,7 @@ function heldOwnership(r: Awaited<ReturnType<typeof requesting>>) {
   let requested = false;
 
   r.script.feedback = async () => {
-    r.requestReview();
+    await r.requestReview();
     requested = true;
   };
 
@@ -441,7 +456,7 @@ test('a request admitted again while a dropped one awaits its ownership check is
   await when(r.x.c, () => r.noticed('Witch did not run /review plan.md'));
   const enter = r.x.a.a.sessions.at(-1)!.options.onEvent;
   enter({ type: 'running', running: true });
-  r.requestReview();
+  await r.requestReview();
   enter({ type: 'running', running: false, run: 'completed' });
   held.answer(() => Promise.resolve(false));
   await until('replacement review', () => r.reviewed.length > 0);
@@ -449,21 +464,72 @@ test('a request admitted again while a dropped one awaits its ownership check is
   await when(r.x.c, () => r.x.c.snapshot.phase === 'idle');
 });
 
-test('escape during the ownership check still finds the request to drop', async (t) => {
+test('escape during the ownership refresh releases delivery and shutdown before the ledger read returns', async (t) => {
+  pauseDiscovery(vi.spyOn);
   const r = await requesting(t);
-  const held = heldOwnership(r);
-  await r.x.observe();
-  await held.entered;
-  await r.x.c.interrupt();
-  held.answer(() => Promise.resolve(true));
-  await r.settled('blocked');
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const sent = Promise.withResolvers<void>();
+  const read = files.readFile;
+  const preflight = new AsyncLocalStorage<boolean>();
+  const reviews = r.x.a.coordination.reviews;
+  const owns = reviews.owns.bind(reviews);
+  let requested = false;
+  r.script.other = async () => sent.resolve();
 
-  assert.ok(
-    r.noticed('Witch did not run /review plan.md: the work was stopped'),
-  );
+  vi.spyOn(reviews, 'owns').mockImplementation((...args) => {
+    if (!requested) return owns(...args);
 
-  assert.deepEqual(r.reviewed, []);
-  assert.equal(r.followUps(), 0);
+    requested = false;
+
+    return preflight.run(true, () => owns(...args));
+  });
+
+  const feedback = r.script.feedback;
+
+  r.script.feedback = async () => {
+    r.script.feedback = feedback;
+    await feedback();
+    requested = true;
+
+    const reading = vi
+      .spyOn(files, 'readFile')
+      .mockImplementation(async (...args) => {
+        if (
+          preflight.getStore() &&
+          String(args[0]).endsWith('/coordination/claims.json')
+        ) {
+          reading.mockRestore();
+          syncBuiltinESMExports();
+          entered.resolve();
+          await release.promise;
+        }
+
+        return read(...args);
+      });
+
+    syncBuiltinESMExports();
+  };
+
+  try {
+    await r.x.observe();
+    await unlessAborted(entered.promise, t.signal);
+    await unlessAborted(r.x.c.interrupt(), t.signal);
+    await r.settled('blocked');
+
+    assert.ok(
+      r.noticed('Witch did not run /review plan.md: the work was stopped'),
+    );
+
+    assert.deepEqual(r.reviewed, []);
+    assert.equal(r.followUps(), 0);
+    await r.x.c.send('continue after the ownership check was cancelled');
+    await unlessAborted(sent.promise, t.signal);
+    await r.settled('handled');
+    await unlessAborted(r.x.c.close(), t.signal);
+  } finally {
+    release.resolve();
+  }
 });
 
 test('a compaction requested during the awaited review holds its continuation until it finishes', async (t) => {
@@ -505,10 +571,12 @@ test('clearing the context during the read before a continuation stops it', asyn
 
     entered.resolve();
     await answer.promise;
-    const owned = await owns(...args);
-    read.resolve();
 
-    return owned;
+    try {
+      return await owns(...args);
+    } finally {
+      read.resolve();
+    }
   });
 
   await r.x.observe();
@@ -735,7 +803,7 @@ function heldAfterReview(r: Awaited<ReturnType<typeof requesting>>) {
     if (reviewed && !held) {
       held = true;
       entered.resolve();
-      await answer.promise;
+      await (args[3] ? unlessAborted(answer.promise, args[3]) : answer.promise);
     }
 
     return owns(...args);
@@ -975,7 +1043,7 @@ test("a user's prompt while an escaped batch reconciles retries it once it settl
   let feedbackTurns = 0;
 
   r.script.feedback = async () => {
-    if (++feedbackTurns === 1) r.requestReview();
+    if (++feedbackTurns === 1) await r.requestReview();
     else await reply(r.x.f, r.x.a, r.x.source);
   };
 
@@ -1079,4 +1147,354 @@ test('a continuation that read its outcome and then failed leaves no copy to sen
       text.startsWith('Outcome of /review plan.md:'),
     ),
   );
+});
+
+test('expanded preflight waits for sibling Git cleanup when another binding read aborts', async (t) => {
+  const { cwd, source } = await setup(t);
+  const stop = new AbortController();
+  const pending = Promise.withResolvers<never>();
+  const run = repositoryCommand.runCommand;
+
+  vi.spyOn(repositoryCommand, 'runCommand').mockImplementation((...args) =>
+    args[1][1] === 'merge-base' ? pending.promise : run(...args),
+  );
+
+  const stopped = assert.rejects(
+    expandedTargets(
+      cwd,
+      source.pullRequest,
+      'b'.repeat(40),
+      'c'.repeat(40),
+      [],
+      stop.signal,
+    ),
+    NativeStopTimeout,
+  );
+
+  stop.abort(new NativeStop({}));
+  await setImmediate();
+  pending.reject(new NativeStopTimeout());
+  await stopped;
+});
+
+test('Escape surfaces Git cleanup failure from the ownership branch read', async (t) => {
+  const r = await requesting(t);
+  const started = Promise.withResolvers<AbortSignal>();
+  const stoppingGit = Promise.withResolvers<never>();
+  const run = repositoryCommand.runCommand;
+
+  vi.spyOn(repositoryCommand, 'runCommand').mockImplementation((...args) => {
+    if (args[0] !== 'git' || args[1][0] !== 'symbolic-ref' || !args[2].signal)
+      return run(...args);
+
+    started.resolve(args[2].signal);
+
+    return stoppingGit.promise;
+  });
+
+  await r.x.observe();
+  const signal = await started.promise;
+  const deadline = performance.now();
+
+  const stopped = assert.rejects(
+    r.x.c.interrupt({ deadline }),
+    NativeStopTimeout,
+  );
+
+  try {
+    assert.equal(stopOptions(signal)?.deadline, deadline);
+  } finally {
+    stoppingGit.reject(new NativeStopTimeout());
+  }
+
+  await stopped;
+  assert.deepEqual(r.reviewed, []);
+});
+
+test.for(['source', 'commit', 'html', 'html-comment', undefined])(
+  'feedback receipts check rendered links in %s',
+  async (hidden) => {
+    const source = reviewSource();
+    const state = observeReviews(undefined, source);
+    const original = state.items.find(({ kind }) => kind === 'review')!;
+    const commit = 'b'.repeat(40);
+    const commitUrl = `https://github.com/team/project/commit/${commit}`;
+    const replyUrl = `${source.pullRequest.url}#issuecomment-2`;
+    const check = vi.fn(async () => true);
+
+    const batch = {
+      id: randomUUID(),
+      claim: randomUUID(),
+      owner: randomUUID(),
+      pullRequest: source.pullRequest,
+      items: admit(state, [original], source),
+      packet: 'packet.json',
+      result: 'result.json',
+    };
+
+    const commitLink =
+      hidden === 'html' || hidden === 'html-comment'
+        ? `<A title='href="wrong"' HREF="${commitUrl.replace('/commit/', '/comm&#105;t/')}">the commit</A>`
+        : `[the commit](${commitUrl})`;
+
+    const sourceLink =
+      hidden === 'html'
+        ? `<a href='${original.url}'>the finding</a>`
+        : `[the finding](${original.url})`;
+
+    source.comments.push({
+      ...source.threads[0]!.comments[0]!,
+      id: 'reply-2',
+      url: replyUrl,
+      author: { __typename: 'User', login: source.viewer },
+      body: `fixed ${hidden === 'source' ? `\`${original.url}\`` : sourceLink} in ${hidden === 'commit' ? `\`${commitUrl}\`` : hidden === 'html-comment' ? `<!-- ${commitLink} -->` : commitLink}`,
+    });
+
+    const reconciled = await reconcileReviews(
+      state,
+      batch,
+      {
+        batch: batch.id,
+        items: [
+          {
+            id: original.id,
+            version: original.version,
+            disposition: 'fixed',
+            reply: replyUrl,
+            commit,
+          },
+        ],
+      },
+      source,
+      check,
+      renderReply,
+    );
+
+    const expected =
+      hidden === 'source'
+        ? 'The reply was not found on the finding under the signed-in user.'
+        : hidden === 'commit' || hidden === 'html-comment'
+          ? 'The fix reply does not link the reported commit.'
+          : undefined;
+
+    const item = reconciled.items.find(({ id }) => id === original.id)!;
+    assert.equal(item.reason, expected);
+    assert.equal(item.status, expected ? 'blocked' : 'handled');
+    assert.deepEqual(check.mock.calls, expected ? [] : [[commit]]);
+  },
+);
+
+test('an initial HEAD capture timeout reports late cleanup failure and reaches the missing-commit continuation', async (t) => {
+  const r = await requesting(t);
+  const { turns } = r.x.c as unknown as { turns: TurnRunner };
+  const notices = vi.spyOn(turns, 'reportNotice');
+  const owner = r.x.c.snapshot.conversation!.id;
+  const deadline = new AbortController();
+  const cleanup = Promise.withResolvers<never>();
+
+  r.script.feedback = async () => {
+    vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal);
+
+    vi.spyOn(checkoutGit, 'gitIn').mockImplementationOnce(
+      reviewGit(() => cleanup.promise),
+    );
+
+    const admission = r.requestReview();
+    deadline.abort(new DOMException('HEAD deadline', 'TimeoutError'));
+    await admission;
+  };
+
+  r.script.continuation = async () => {
+    assert.match(
+      r.x.a.a.inputs.at(-1)?.familiarReports?.join('\n') ?? '',
+      /could not capture the prepared commit/,
+    );
+  };
+
+  await r.x.observe();
+  await r.settled('blocked');
+  await r.x.c.newConversation('a');
+  const stopping = r.x.c.interrupt();
+  cleanup.reject(new NativeStopTimeout());
+  await stopping;
+
+  assert.ok(
+    !r.x.c.snapshot.items.some(({ text }) =>
+      text.includes('Review HEAD cleanup failed'),
+    ),
+  );
+
+  await r.x.c.selectConversation(owner);
+
+  assert.ok(
+    r.x.c.snapshot.items.some(({ text }) =>
+      text.includes(
+        'Review HEAD cleanup failed: Native agent shutdown timed out',
+      ),
+    ),
+  );
+
+  assert.ok(
+    notices.mock.calls.some(
+      ([inbox, text]) =>
+        inbox.conversation === owner &&
+        text.startsWith('Review HEAD cleanup failed:'),
+    ),
+  );
+
+  assert.equal(r.followUps(), 1);
+  assert.deepEqual(r.reviewed, []);
+});
+
+test('feedback owns a checked-out branch with a same-named tag', async (t) => {
+  const r = await requesting(t);
+  await git('-C', r.x.cwd, 'tag', r.x.source.pullRequest.branch);
+  await r.x.observe();
+  await r.settled('handled');
+  assert.deepEqual(r.reviewed, ['plan.md']);
+});
+
+test.for(['escape', 'peer pause'] as const)(
+  '%s awaits HEAD cleanup after canceling review admission',
+  async (how, t) => {
+    const r = await requesting(t);
+    const entered = Promise.withResolvers<AbortSignal>();
+    const cleanup = Promise.withResolvers<never>();
+
+    r.script.feedback = async () => {
+      vi.spyOn(checkoutGit, 'gitIn').mockImplementationOnce(
+        reviewGit(async (_cwd, signal) => {
+          assert.ok(signal);
+          entered.resolve(signal);
+
+          return cleanup.promise;
+        }),
+      );
+
+      await assert.rejects(async () => r.requestReview(), NativeStop);
+    };
+
+    await r.x.observe();
+    const signal = await entered.promise;
+    const { delivery } = r.x.c as unknown as { delivery: PromptDelivery };
+
+    const stopped = assert.rejects(
+      how === 'escape'
+        ? r.x.c.interrupt()
+        : delivery.pauseStop(async ({ deadline }) => {
+            assert.equal(stopOptions(signal)?.deadline, deadline);
+          }),
+      NativeStopTimeout,
+    );
+
+    try {
+      assert.ok(stopOptions(signal)?.deadline);
+    } finally {
+      cleanup.reject(new NativeStopTimeout());
+    }
+
+    await stopped;
+    assert.deepEqual(r.reviewed, []);
+    assert.equal(r.followUps(), 0);
+  },
+);
+
+test.for(['unrelated root', 'grafted tip', 'shallow side'] as const)(
+  'expanded coverage checks history with an %s',
+  async (history, t) => {
+    const { cwd, source } = await setup(t);
+
+    const at = async (...args: string[]) =>
+      (await git('-C', cwd, ...args)).stdout.trim();
+
+    const published = await at('rev-parse', 'HEAD');
+    source.pullRequest.commit = source.baseCommit = published;
+    await at('config', 'log.showRoot', 'false');
+    await files.writeFile(join(cwd, 'review.md'), 'reviewed\n');
+    await at('add', 'review.md');
+    await at('commit', '-m', 'prepare');
+    const original = await at('rev-parse', 'HEAD');
+    const tree = await at('write-tree');
+    await at('read-tree', '--empty');
+    await files.writeFile(join(cwd, 'root-only.md'), 'discarded\n');
+    await at('add', 'root-only.md');
+
+    const root = await at(
+      'commit-tree',
+      await at('write-tree'),
+      '-m',
+      'unrelated root',
+    );
+
+    const side =
+      history === 'shallow side'
+        ? await at('commit-tree', tree, '-p', root, '-m', 'discard on the side')
+        : root;
+
+    const tip = await at(
+      'commit-tree',
+      tree,
+      '-p',
+      original,
+      '-p',
+      side,
+      '-m',
+      'discard the root file',
+    );
+
+    await at('update-ref', 'HEAD', tip);
+
+    if (history === 'grafted tip') {
+      const grafts = await at(
+        'rev-parse',
+        '--path-format=absolute',
+        '--git-path',
+        'info/grafts',
+      );
+
+      await files.writeFile(grafts, `${tip}\n`);
+    } else if (history === 'shallow side') {
+      const shallow = await at(
+        'rev-parse',
+        '--path-format=absolute',
+        '--git-path',
+        'shallow',
+      );
+
+      await files.writeFile(shallow, `${side}\n`);
+    }
+
+    const coverage = expandedTargets(
+      cwd,
+      source.pullRequest,
+      original,
+      tip,
+      ['review.md'],
+      new AbortController().signal,
+    );
+
+    if (history === 'shallow side')
+      await assert.rejects(coverage, /requires complete Git history/);
+    else assert.deepEqual((await coverage).deleted, ['root-only.md']);
+  },
+);
+
+test('a late context removal failure reaches its original conversation', async (t) => {
+  const { c } = await setup(t);
+  const { turns } = c as unknown as { turns: TurnRunner };
+  const owner = c.snapshot.conversation!.id;
+  const remove = Promise.withResolvers<void>();
+  const finished = turns.reviewContextCleanup(owner)(remove.promise);
+  await c.newConversation('a');
+  remove.reject(new Error('context removal fixture'));
+  await finished;
+
+  const reported = () =>
+    c.snapshot.items.some(({ text }) =>
+      text.endsWith('context removal fixture'),
+    );
+
+  assert.equal(reported(), false);
+  await c.selectConversation(owner);
+  assert.equal(reported(), true);
 });
