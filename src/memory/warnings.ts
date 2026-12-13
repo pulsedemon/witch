@@ -20,7 +20,7 @@ export interface WarningNote {
   confirmed?: string;
   commands: RegExp[];
   globs: string[];
-  /** a trigger that can't be compiled, reported on every tool call until the note is fixed. */
+  /** a trigger that can't be compiled, reported on every command or edit call until the note is fixed. */
   errors: string[];
 }
 
