@@ -118,6 +118,22 @@ test('a reading is due when it has no window or any window is not current', () =
   );
 });
 
+test('a stale model window makes a reading due beside current shared windows', () => {
+  const reading = {
+    limits: [window('7D', 40)],
+    funding: { kind: 'unavailable' as const, observedAt: now },
+  };
+
+  const stale = window('7D', 40, { observedAt: now - USAGE_CURRENT_MS - 1 });
+
+  assert.equal(
+    due({ ...reading, modelLimits: [{ ...stale, model: 'Fable' }] }, now),
+    true,
+  );
+
+  assert.equal(due({ ...reading, modelLimits: [] }, now), false);
+});
+
 function readings() {
   const b = new FixtureAgent('b');
   const published: Record<string, AccountReading>[] = [];
@@ -232,6 +248,23 @@ test('after rereads a current reading observed before it, and leaves one observe
   assert.equal(published.at(-1)!.b!.limits[0]!.percent, 20);
   await usage.refresh('b', '/w', { force: true, after: at });
   assert.equal(b.accountReads.length, 2);
+});
+
+test('after rereads a reading whose only observation from before it is a model window', async () => {
+  const { b, usage } = readings();
+  const at = Date.now();
+  const later = { observedAt: at + 1 };
+
+  usage.report('b', {
+    limits: [window('7D', 20, later)],
+    modelLimits: [
+      { ...window('7D', 100, { observedAt: at - 1000 }), model: 'Fable' },
+    ],
+    funding: { kind: 'unavailable', ...later },
+  });
+
+  await usage.refresh('b', '/w', { force: true, after: at });
+  assert.equal(b.accountReads.length, 1);
 });
 
 test('a report that arrives during a probe keeps its value when the probe finishes', async () => {
@@ -786,6 +819,48 @@ test('unlimited credits observed after a refusal let the runtime back', () => {
   });
 
   assert.equal(latest().exhausted, undefined);
+});
+
+test('unlimited credits from a request started before a refusal leave it in place', () => {
+  const { usage, latest, tick, at } = exhaustion();
+  const requestStartedAt = at();
+  tick();
+  usage.exhausted('b', '/w');
+  tick();
+  const observation = { observedAt: at(), requestStartedAt };
+
+  usage.report('b', {
+    limits: [window('7D', 100, { observedAt: at() })],
+    funding: {
+      kind: 'credits',
+      balance: null,
+      unlimited: true,
+      available: true,
+      ...observation,
+    },
+    creditAccess: { state: 'available', ...observation },
+  });
+
+  assert.equal(refused(latest(), 'model', at()), true);
+});
+
+test('a balance from a request started before a refusal cannot become the floor a later balance beats', () => {
+  const { usage, reading, latest, tick, at } = exhaustion();
+  const requestStartedAt = at();
+  tick();
+  usage.exhausted('b', '/w');
+  tick();
+  const delayed = reading('50');
+
+  usage.report('b', {
+    ...delayed,
+    funding: { ...delayed.funding!, requestStartedAt },
+  });
+
+  assert.equal(latest().exhausted!.balance, null);
+  tick();
+  usage.report('b', reading('60'));
+  assert.equal(latest().exhausted!.balance, '60');
 });
 
 test('included usage the runtime allows after a refusal lets it back at a full window, and a denial or an earlier permission does not', () => {

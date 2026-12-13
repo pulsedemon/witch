@@ -5,6 +5,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, beforeEach, test, vi } from 'vitest';
 import type { AccountReading, Limit } from '../../../src/agents/types.js';
+import { accountReading } from '../../../src/agents/claude/usage.js';
 import { mergeShared } from '../../../src/core/runtime/shared-usage.js';
 import {
   AccountUsage,
@@ -338,6 +339,81 @@ test('an older local report leaves a newer shared reading in place', async () =>
   await Promise.all([first.usage.close({}), second.usage.close({})]);
 });
 
+test('a delayed local reply requested before a shared full window leaves it in place', async () => {
+  const dir = await scratch('shared-usage-');
+  const first = await session(dir);
+  const second = await session(dir);
+  const at = Date.now();
+
+  first.usage.report('b', {
+    limits: [{ ...limit('7D', 100, at), requestStartedAt: at }],
+  });
+
+  await tick(first, second);
+  await tick(first, second);
+
+  second.usage.report('b', {
+    limits: [{ ...limit('7D', 40, at + 10), requestStartedAt: at - 10 }],
+  });
+
+  assert.deepEqual(percents(second.latest()), ['7D 100']);
+  await Promise.all([first.usage.close({}), second.usage.close({})]);
+});
+
+test('an explicit Claude clear removes shared windows and model windows in every process', async () => {
+  const dir = await scratch('shared-usage-');
+  const first = await session(dir);
+  const second = await session(dir);
+  const observedAt = Date.now() - 1000;
+
+  first.usage.report('b', {
+    limits: [limit('7D', 70, observedAt)],
+    modelLimits: [{ ...limit('7D', 80, observedAt), model: 'Fable' }],
+  });
+
+  await tick(first, second);
+  await tick(first, second);
+  assert.deepEqual(percents(second.latest()), ['7D 70']);
+
+  first.usage.report(
+    'b',
+    accountReading(
+      { rate_limits_available: false, rate_limits: null },
+      first.latest()!,
+    ),
+  );
+
+  await tick(first, second);
+  await tick(first, second);
+  assert.deepEqual(percents(second.latest()), []);
+  assert.deepEqual(second.latest()!.modelLimits, []);
+  await Promise.all([first.usage.close({}), second.usage.close({})]);
+});
+
+test('an empty model list reported after a shared one clears it locally', async () => {
+  const dir = await scratch('shared-usage-');
+  const first = await session(dir);
+  const second = await session(dir);
+  const observedAt = Date.now() - 1000;
+
+  first.usage.report('b', {
+    limits: [limit('7D', 70, observedAt)],
+    modelLimits: [{ ...limit('7D', 80, observedAt), model: 'Fable' }],
+  });
+
+  await tick(first, second);
+  await tick(first, second);
+
+  second.usage.report('b', {
+    limits: [limit('7D', 70, observedAt + 1)],
+    modelLimits: [],
+    modelLimitsObservedAt: observedAt + 1,
+  });
+
+  assert.deepEqual(second.latest()!.modelLimits, []);
+  await Promise.all([first.usage.close({}), second.usage.close({})]);
+});
+
 test('a probe result newer than a reading shared during the probe replaces it', async () => {
   const dir = await scratch('shared-usage-');
   const first = await session(dir);
@@ -565,5 +641,27 @@ test('clock repair keeps a window clear effective and intake returns while the f
   assert.equal(
     (await shared(dir)).b!.limitsClearedAt,
     repaired.limitsClearedAt,
+  );
+});
+
+test('clock repair moves a future empty model list to now, so an older model window stays cleared', async () => {
+  const dir = await scratch('shared-usage-');
+  const now = Date.now();
+
+  await writeFile(
+    join(dir, 'usage.json'),
+    JSON.stringify({
+      b: { limits: [], modelLimits: [], modelLimitsObservedAt: now + 60000 },
+    }),
+  );
+
+  const cleared = (await new SharedUsageStore(join(dir, 'usage.json')).read())
+    .readings.b!;
+
+  const older = { ...limit('7D', 50, now - 1), model: 'Fable' };
+
+  assert.deepEqual(
+    mergeShared(cleared, { limits: [], modelLimits: [older] }).modelLimits,
+    [],
   );
 });
