@@ -29,6 +29,8 @@ export const gitIn = (cwd: string, signal?: AbortSignal, locale?: string) =>
 
 export type Git = ReturnType<typeof gitIn>;
 
+type GitRead = (...args: string[]) => Promise<string>;
+
 export const unlessExit1 = <T>(promise: Promise<T>, absent: T): Promise<T> =>
   promise.catch((error: unknown) => {
     if ((error as { code?: unknown } | null | undefined)?.code === 1)
@@ -110,7 +112,7 @@ export const topLevel = (git: Git) => git('rev-parse', '--show-toplevel');
  * the commit `ref` names. --end-of-options keeps a ref named like an option from being read as a flag, and --verify
  * keeps rev-parse from echoing that separator ahead of the commit.
  */
-export const commitAt = (git: Git, ref: string) =>
+export const commitAt = (git: GitRead, ref: string) =>
   git('rev-parse', '--verify', '--end-of-options', ref);
 
 export const read = async (git: Git) => parseStatus(await git(...statusArgs));
@@ -162,7 +164,7 @@ export async function fastForward(
 }
 
 /** git answers no with exit 1; any other failure throws. */
-export const isAncestor = (git: Git, ancestor: string, commit: string) =>
+export const isAncestor = (git: GitRead, ancestor: string, commit: string) =>
   unlessExit1(
     git('merge-base', '--is-ancestor', ancestor, commit).then(() => true),
     false,

@@ -277,12 +277,15 @@ export class Memory {
   async scopePaths(
     directory: string,
     signal?: AbortSignal,
+    trackGit?: (read: Promise<GitResult>) => void,
   ): Promise<MemoryScope> {
     signal?.throwIfAborted();
 
     const { identity, top } = await this.reach(
       await realpath(directory),
       signal,
+      new Set(),
+      trackGit,
     );
 
     signal?.throwIfAborted();
@@ -321,6 +324,7 @@ export class Memory {
     cwd: string,
     signal?: AbortSignal,
     seen = new Set<string>(),
+    trackGit?: (read: Promise<GitResult>) => void,
   ): Promise<{ identity: string; top: string }> {
     // only absent origins and work trees may change the project key; other Git failures must surface.
     // exit 128 also covers fatal errors, so only untranslated missing-work-tree messages fall back.
@@ -333,12 +337,14 @@ export class Memory {
     ) => {
       signal?.throwIfAborted();
 
-      const result = await this.run(cwd, args, {
+      const reading = this.run(cwd, args, {
         codes: [0, 2, 128],
         env: { LC_ALL: 'C' },
         signal,
       });
 
+      trackGit?.(reading);
+      const result = await reading;
       signal?.throwIfAborted();
 
       if (result.code === 128 && !absent.test(result.stderr))
@@ -403,7 +409,7 @@ export class Memory {
     if (!repository || seen.has(repository)) return { identity: local, top };
 
     return {
-      identity: (await this.reach(repository, signal, seen)).identity,
+      identity: (await this.reach(repository, signal, seen, trackGit)).identity,
       top,
     };
   }

@@ -200,6 +200,47 @@ test('a sparse update during an initial read keeps reply metadata and newer usag
   }
 });
 
+test('a probe replacing a native slot keeps a slot-less window that shares the new label', async () => {
+  const child = server();
+  const rpc = new JsonRpc(child, true);
+  const legacy = { window: '7D', percent: 100, observedAt: 1 };
+
+  try {
+    const probe = probeAccountUsage(rpc, {
+      limits: [
+        { slot: 'primary', window: '1H', percent: 40, observedAt: 1 },
+        legacy,
+      ],
+    });
+
+    child.stdout.emit(
+      'data',
+      JSON.stringify({
+        id: 1,
+        result: {
+          rateLimits: {
+            primary: { usedPercent: 10, windowDurationMins: 10080 },
+          },
+        },
+      }) + '\n',
+    );
+
+    assert.deepEqual(
+      (await probe).limits.map(({ slot, window, percent }) => [
+        slot,
+        window,
+        percent,
+      ]),
+      [
+        ['primary', '7D', 10],
+        [undefined, '7D', 100],
+      ],
+    );
+  } finally {
+    await rpc.close();
+  }
+});
+
 test('rolling updates preserve metadata only for the same window and refresh reported credit flags', ({
   onTestFinished,
 }) => {

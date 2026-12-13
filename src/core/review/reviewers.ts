@@ -59,6 +59,7 @@ export class Reviewers {
       retireDeadline?: number;
       stop?: (deadline: number) => void;
       targets?: readonly string[];
+      citationDirectory?: string;
       model?: string | undefined;
       verificationBlockers?: number | undefined;
     }
@@ -100,6 +101,9 @@ export class Reviewers {
         readOnlyReview: true,
         ...(expected.targets && {
           reviewTargets: [...expected.targets],
+          ...(expected.citationDirectory && {
+            reviewCitationDirectory: expected.citationDirectory,
+          }),
           ...(expected.model !== undefined && { reviewModel: expected.model }),
           ...(expected.verificationBlockers !== undefined && {
             verificationBlockers: expected.verificationBlockers,
@@ -197,6 +201,7 @@ export class Reviewers {
     cwd,
     reviewers,
     targets,
+    citationDirectory,
     verificationBlockers,
     signal,
     settled,
@@ -205,6 +210,7 @@ export class Reviewers {
     reviewers: readonly Reviewer[];
     /** the files whose findings each registered reviewer reports. */
     targets?: readonly string[];
+    citationDirectory?: string;
     verificationBlockers?: number;
     signal: AbortSignal;
     settled?(index: number, result: ReviewerResult): void;
@@ -215,6 +221,7 @@ export class Reviewers {
     for (const { name, route } of reviewers)
       this.expected.set(name, {
         targets,
+        citationDirectory,
         verificationBlockers,
         model: route?.model,
       });

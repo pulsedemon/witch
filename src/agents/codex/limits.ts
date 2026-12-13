@@ -1,4 +1,4 @@
-import { currentSlots, sameWindow } from '../types.js';
+import { currentSlots, pairWindows } from '../types.js';
 import { z } from 'zod';
 import type { JsonRpc } from './json-rpc.js';
 import type { AccountObservation, AccountReading, Limit } from '../types.js';
@@ -235,12 +235,9 @@ export async function probeAccountUsage(
     ...accountFunding(update, true, observation),
     ordinaryUsage,
     limits: currentSlots(
-      [
-        ...limits,
-        ...previous.limits.filter(
-          (entry) => !limits.some((limit) => sameWindow(limit, entry)),
-        ),
-      ].sort((a, b) => windowMinutes(a.window) - windowMinutes(b.window)),
+      [...limits, ...pairWindows(previous.limits, limits).unmatched].sort(
+        (a, b) => windowMinutes(a.window) - windowMinutes(b.window),
+      ),
     ),
   };
 }

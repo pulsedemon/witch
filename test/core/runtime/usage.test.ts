@@ -299,6 +299,19 @@ test('a window a report leaves out keeps its earlier reading, and the same repor
   assert.equal(over(published.at(-1)!.b!.limits, 90, now), true);
 });
 
+test('a report replacing a native slot keeps a slot-less window that shares the new label', () => {
+  const { usage, published } = readings();
+  const legacy = window('7D', 100);
+
+  usage.report('b', {
+    limits: [window('1H', 40, { slot: 'primary' }), legacy],
+  });
+
+  const weekly = window('7D', 10, { slot: 'primary', observedAt: now });
+  usage.report('b', { limits: [weekly] });
+  assert.deepEqual(published.at(-1)!.b!.limits, [weekly, legacy]);
+});
+
 test('a probe receives the reading it may extend, and an empty report clears headroom', async () => {
   const { b, usage, published } = readings();
 
