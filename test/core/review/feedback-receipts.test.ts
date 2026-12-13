@@ -22,7 +22,7 @@ import {
   conversationRecordSchema,
 } from '../../../src/core/state.js';
 import { StateStore } from '../../../src/persistence/store.js';
-import { reviewSource } from '../../fixtures/github-reviews.js';
+import { renderReply, reviewSource } from '../../fixtures/github-reviews.js';
 import { scratch } from '../../fixtures/scratch.js';
 
 function fixture(body?: string) {
@@ -78,6 +78,41 @@ function fixture(body?: string) {
   return { source, state, batch, result, response, commit };
 }
 
+test('a changed reply blocks only its receipt and retains an unrelated verified fix', async () => {
+  const f = fixture();
+  const review = f.source.reviews[0]!;
+
+  const reply = {
+    ...f.response,
+    id: 'summary-reply',
+    url: f.source.pullRequest.url + '#issuecomment-3',
+    body: review.url,
+  };
+
+  f.source.comments.push(reply);
+
+  f.result.items[0] = {
+    ...f.batch.items[0]!,
+    disposition: 'declined',
+    reason: 'addressed separately',
+    reply: reply.url,
+  };
+
+  const state = await reconcileReviews(
+    f.state,
+    f.batch,
+    f.result,
+    f.source,
+    async () => true,
+    async (candidate) =>
+      candidate.id === reply.id ? undefined : renderReply(candidate),
+  );
+
+  assert.equal(state.items[1]!.status, 'handled');
+  assert.equal(retryable(state.items[0]!), true);
+  assert.match(state.items[0]!.reason!, /reply changed or disappeared/);
+});
+
 test('a pushed fix and its thread reply cover a summary without another response', async () => {
   const f = fixture();
 
@@ -87,6 +122,7 @@ test('a pushed fix and its thread reply cover a summary without another response
     f.result,
     f.source,
     async (commit) => commit === 'b'.repeat(40),
+    renderReply,
   );
 
   assert.deepEqual(
@@ -238,6 +274,7 @@ test.each([
       f.covered,
       f.source,
       async () => true,
+      renderReply,
     );
 
     assert.equal(result.items[0]!.status, status);
@@ -290,6 +327,7 @@ test.each([
       f.covered,
       f.source,
       async () => true,
+      renderReply,
     );
 
     const receipt = result.items[0]!.receipts.find(
@@ -341,6 +379,7 @@ test.each([
       f.covered,
       f.source,
       async () => true,
+      renderReply,
     );
 
     assert.equal(result.items[0]!.reason, reason);
@@ -367,6 +406,7 @@ test('a closer-look summary stays blocked when its covered disposition lists its
     f.result,
     f.source,
     async () => true,
+    renderReply,
   );
 
   const [summary, thread] = result.items;
@@ -410,6 +450,7 @@ test('a declined closer-look concern settles through a pr comment linking its su
     },
     f.source,
     async () => true,
+    renderReply,
   );
 
   assert.equal(result.items[0]!.status, 'handled');
@@ -425,6 +466,7 @@ test('a handled finding stays handled through rereads, head updates and human re
     f.result,
     f.source,
     async () => true,
+    renderReply,
   );
 
   f.source.pullRequest.commit = 'c'.repeat(40);
@@ -457,6 +499,7 @@ test.each(['edit', 'new comment'])(
       f.result,
       f.source,
       async () => true,
+      renderReply,
     );
 
     if (kind === 'edit')
@@ -489,6 +532,7 @@ test('a result for an older content version cannot handle a finding edited durin
     f.result,
     f.source,
     async () => true,
+    renderReply,
   );
 
   assert.equal(result.items[1]!.status, 'pending');
@@ -515,6 +559,7 @@ test.each([
       f.result,
       f.source,
       async () => pushed,
+      renderReply,
     );
 
     f.source.threads[0]!.comments[0]!.body = 'A revised finding.';
@@ -567,6 +612,7 @@ test.each([
     f.result,
     f.source,
     async () => kind !== 'not pushed',
+    renderReply,
   );
 
   assert.deepEqual(
@@ -595,6 +641,7 @@ test('an existing thread response can be acknowledged without another post', asy
     async () => {
       throw new Error('no new fix');
     },
+    renderReply,
   );
 
   assert.equal(result.items[1]!.status, 'handled');
@@ -643,9 +690,32 @@ test('a reply settles a finding only when it links every issue its disposition r
       },
       f.source,
       async () => true,
+      renderReply,
     );
 
     assert.equal(result.items[1]!.status, status, issues.join(' '));
+  }
+});
+
+test('a fix receipt requires an anchor in the rendered reply', async () => {
+  const f = fixture();
+  const anchor = `<a href="https://github.com/team/project/commit/${f.commit}">fix</a>`;
+
+  for (const [html, expected] of [
+    [`<?note ${anchor} ?>`, 'blocked'],
+    [`<svg><![CDATA[${anchor}]]></svg>`, 'blocked'],
+    [anchor, 'handled'],
+  ] as const) {
+    const result = await reconcileReviews(
+      structuredClone(f.state),
+      f.batch,
+      f.result,
+      f.source,
+      async () => true,
+      async () => html,
+    );
+
+    assert.equal(result.items[1]!.status, expected);
   }
 });
 
@@ -666,6 +736,7 @@ test('a reply url whose anchor names no reply blocks instead of waiting to appea
       f.result,
       f.source,
       async () => true,
+      renderReply,
     );
   };
 
@@ -703,6 +774,7 @@ test('only a review summary can be marked covered', async () => {
     f.result,
     f.source,
     async () => true,
+    renderReply,
   );
 
   assert.equal(result.items[1]!.status, 'blocked');
@@ -740,6 +812,7 @@ test('a summary response must link its own source, even when the reply is on the
     f.result,
     f.source,
     async () => true,
+    renderReply,
   );
 
   assert.equal(result.items[0]!.status, 'blocked');
@@ -751,6 +824,7 @@ test('a summary response must link its own source, even when the reply is on the
     f.result,
     f.source,
     async () => true,
+    renderReply,
   );
 
   assert.equal(result.items[0]!.status, 'handled');
@@ -787,6 +861,7 @@ test.each([
       f.result,
       f.source,
       async () => true,
+      renderReply,
     );
 
     assert.equal(result.items[0]!.status, status);
@@ -812,7 +887,14 @@ test.each(['another batch', 'unknown item', 'duplicate item'])(
     if (kind === 'duplicate item') f.result.items.push(f.result.items[1]!);
 
     await assert.rejects(
-      reconcileReviews(f.state, f.batch, f.result, f.source, async () => true),
+      reconcileReviews(
+        f.state,
+        f.batch,
+        f.result,
+        f.source,
+        async () => true,
+        renderReply,
+      ),
       /another batch|duplicate or unknown/,
     );
 
@@ -830,6 +912,7 @@ test('partial results retain missing findings as visible blockers', async () => 
     f.result,
     f.source,
     async () => true,
+    renderReply,
   );
 
   assert.deepEqual(
@@ -857,6 +940,7 @@ test('an omitted disposition retains its admitted version when the finding chang
     { batch: f.batch.id, items: [] },
     f.source,
     async () => true,
+    renderReply,
   );
 
   assert.equal(settled.items[1]!.status, 'pending');
@@ -924,6 +1008,7 @@ test('reopen and context clear retain receipts from legacy single-PR records', a
       f.result,
       f.source,
       async () => true,
+      renderReply,
     ),
   ];
 
@@ -1140,6 +1225,7 @@ for (const disposition of ['handled', 'blocked']) {
       result,
       f.source,
       async () => true,
+      renderReply,
     );
 
     const before = settled.items.find(({ id }) => id === 'review-1')!;
@@ -1224,6 +1310,7 @@ test.each([
       { batch: f.batch.id, items },
       f.source,
       async () => name !== 'a fix commit missing from the remote head',
+      renderReply,
     );
 
     const item = result.items.find(({ id }) => id === 'thread-1')!;
@@ -1337,6 +1424,7 @@ test.each([
       { batch: f.batch.id, items },
       f.source,
       async () => true,
+      renderReply,
     );
 
     const summary = result.items.find(({ id }) => id === 'review-1')!;

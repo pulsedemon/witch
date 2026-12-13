@@ -16,7 +16,7 @@ import type {
   ReviewResult,
 } from '../../../src/core/review/feedback-receipts.js';
 import type { GitHubReviews } from '../../../src/core/review/github-reviews.js';
-import { reviewSource } from '../../fixtures/github-reviews.js';
+import { renderReply, reviewSource } from '../../fixtures/github-reviews.js';
 
 type Comment = GitHubReviews['threads'][number]['comments'][number];
 
@@ -119,6 +119,7 @@ const settle = (
     { batch: batch.id, items },
     source,
     async () => true,
+    renderReply,
   );
 
 test("a code scanning thread and another person's pr comment become pending feedback", () => {

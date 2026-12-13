@@ -1,5 +1,5 @@
 import { beforeDeadline, stopDeadline } from '../../agents/shutdown.js';
-import { currentSlots, sameWindow } from '../../agents/types.js';
+import { currentSlots, pairWindows } from '../../agents/types.js';
 import type {
   AccountObservation,
   AccountReading,
@@ -129,18 +129,23 @@ export function mergeShared<T extends SharedReading>(
     return identityAt(incoming) >= identityAt(base) ? incoming : base;
 
   const merged = [...base.limits];
+  const { matches } = pairWindows(base.limits, incoming.limits);
 
-  for (const next of incoming.limits) {
-    const index = merged.findIndex((entry) => sameWindow(entry, next));
-    const previous = merged[index];
+  incoming.limits.forEach((next, index) => {
+    const previous = matches[index];
 
-    if (!previous) merged.push(next);
-    else {
-      const value = laterEvidence(previous, next)!;
-      const slot = next.slot ?? previous.slot;
-      merged[index] = slot && !value.slot ? { ...value, slot } : value;
+    if (!previous) {
+      merged.push(next);
+
+      return;
     }
-  }
+
+    const value = laterEvidence(previous, next)!;
+    const slot = next.slot ?? previous.slot;
+
+    merged[merged.indexOf(previous)] =
+      slot && !value.slot ? { ...value, slot } : value;
+  });
 
   const limits = currentSlots(merged);
 
