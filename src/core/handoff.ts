@@ -3,7 +3,7 @@ import { errorMessage } from '../errors.js';
 import { familiarIdentity } from './familiars.js';
 import type { ModelSelection } from './runtime/models.js';
 import type { SwitchHost } from './runtime-switch.js';
-import { contextStart } from './state.js';
+import { contextStart, stagedSession } from './state.js';
 import type { ConversationRecord, DisplayItem } from './state.js';
 
 /**
@@ -50,6 +50,7 @@ export interface WorkerContinuation {
 export interface PreparedSummary {
   summary: string;
   fallback: boolean;
+  summaryRows?: string[];
 }
 
 interface HandoffOptions {
@@ -76,11 +77,13 @@ export async function handoff(
   const { agent } = selection;
   const conversation = host.conversation();
   const from = conversation.agent;
-  const outcome = conversation.lastTurn?.status;
+  const lastTurn = conversation.lastTurn;
 
-  const unfinished =
-    continueTask || outcome === 'interrupted' || outcome === 'failed';
+  const resumeTurn =
+    !lastTurn?.continued &&
+    (lastTurn?.status === 'interrupted' || lastTurn?.status === 'failed');
 
+  const unfinished = continueTask || resumeTurn;
   const previous = conversation.sessions[agent];
   let activated = false;
   // the handoff this one replaced, which the source may already have consumed while summarizing
@@ -90,6 +93,7 @@ export async function handoff(
   try {
     let summary = prepared?.summary ?? '';
     let fallback = prepared?.fallback ?? false;
+    let summaryRows = prepared?.summaryRows;
     const { items } = host.snapshot();
     const context = items.slice(contextStart(items));
 
@@ -97,6 +101,8 @@ export async function handoff(
       !prepared &&
       context.some((item) => item.kind === 'user' && !item.unread)
     ) {
+      const start = items.length;
+
       const result = summarize
         ? await host.send(
             'Produce a concise handoff summary: objective, constraints, verified decisions, changed files, completed checks, and remaining work. Only summarize. Do not run tools or change files.',
@@ -104,7 +110,22 @@ export async function handoff(
           )
         : undefined;
 
-      if (result?.status === 'completed') summary = result.text;
+      if (result?.status === 'completed') {
+        summary = result.final ?? result.text;
+        fallback = !summary.trim();
+
+        if (fallback) summary = '';
+        else {
+          const original = host
+            .snapshot()
+            .items.slice(start)
+            .findLast(
+              (item) => item.kind === 'assistant' && item.text === summary,
+            );
+
+          if (original) summaryRows = [original.id];
+        }
+      }
       // a remaining activity means memory is waiting on the user, which must settle before the source is left
       else if (
         !result ||
@@ -116,7 +137,16 @@ export async function handoff(
 
     replaced = conversation.handoff;
     overwritten = true;
-    const pending = { from, to: agent, summary, activated: false };
+
+    const pending = {
+      from,
+      to: agent,
+      summary,
+      ...(summaryRows && { summaryRows }),
+      activated: false,
+      ...(replaced?.activated && { previous: replaced }),
+    };
+
     conversation.handoff = pending;
     await host.save();
 
@@ -125,6 +155,7 @@ export async function handoff(
     const session = await host.connect(selection, ready, () => ({
       summary: pending.summary,
       fallback,
+      ...(summaryRows && { summaryRows }),
     }));
 
     if (!session) {
@@ -140,9 +171,106 @@ export async function handoff(
     if (fallback) {
       const { items } = host.snapshot();
 
+      const prior = replaced?.activated
+        ? replaced.summary?.slice(0, replaced.carriedContextLength)
+        : undefined;
+
+      const budget = transcriptLimit / 2;
+      const marker = ' [truncated]';
+
+      const current =
+        pending.summary.length > budget
+          ? pending.summary.slice(0, budget - marker.length) + marker
+          : pending.summary;
+
+      const room = budget - current.length - (current ? 2 : 0);
+
+      const older =
+        prior && prior !== pending.summary
+          ? prior.length <= room
+            ? prior
+            : room > marker.length
+              ? prior.slice(0, room - marker.length) + marker
+              : ''
+          : '';
+
+      const carried = [current, older].filter(Boolean).join('\n\n');
+      conversation.handoff.carriedContextLength = carried.length;
+      const positions = new Map<string, { start: number; length: number }>();
+
+      const remember = (
+        source: string,
+        prefix: string,
+        base: number,
+        rows: NonNullable<ConversationRecord['handoff']>['summaryRows'],
+      ) => {
+        const end =
+          prefix === source ? prefix.length : prefix.length - marker.length;
+
+        for (const row of rows ?? []) {
+          const id = typeof row === 'string' ? row : row.id;
+          const original = items.find((item) => item.id === id);
+
+          if (!original?.text) continue;
+
+          const start =
+            typeof row === 'string' ? source.indexOf(original.text) : row.start;
+
+          if (start < 0 || start >= end) continue;
+
+          let length =
+            typeof row === 'string' ? original.text.length : row.length;
+
+          if (length === undefined) {
+            // older handoffs saved the position without the length of the surviving prefix.
+            length = 0;
+
+            while (
+              length < original.text.length &&
+              start + length < end &&
+              original.text[length] === source[start + length]
+            )
+              length++;
+          }
+
+          length = Math.min(length, end - start);
+
+          if (length) positions.set(id, { start: base + start, length });
+        }
+      };
+
+      remember(pending.summary, current, 0, summaryRows);
+
+      if (prior === pending.summary)
+        remember(prior, current, 0, replaced?.summaryRows);
+      else if (prior && older)
+        remember(
+          prior,
+          older,
+          current ? current.length + 2 : 0,
+          replaced?.summaryRows,
+        );
+
+      if (positions.size)
+        conversation.handoff.summaryRows = Array.from(
+          positions,
+          ([id, position]) => ({ id, ...position }),
+        );
+      else delete conversation.handoff.summaryRows;
+
+      const omission =
+        prior && prior !== pending.summary && !older
+          ? 'The prior handoff summary was omitted.'
+          : '';
+
       conversation.handoff.summary = [
-        transcriptContext(items.slice(contextStart(items))),
-        conversation.handoff.summary,
+        carried,
+        omission,
+        transcriptContext(
+          items.slice(contextStart(items)),
+          transcriptLimit - carried.length - omission.length,
+          positions,
+        ),
       ]
         .filter(Boolean)
         .join('\n\n');
@@ -153,7 +281,19 @@ export async function handoff(
     if (host.cancelled()) throw new Error('Handoff was interrupted');
 
     conversation.agent = agent;
-    conversation.sessions[agent] = selected;
+    const staged = stagedSession(conversation);
+
+    conversation.sessions[agent] = staged
+      ? {
+          ...staged,
+          model: selected.model,
+          requestedModel: selected.requestedModel,
+          effort: selected.effort,
+          contextWindow: selected.contextWindow ?? staged.contextWindow,
+        }
+      : selected;
+
+    delete conversation.handoff.previous;
     conversation.handoff.activated = true;
     await host.save();
     activated = true;
@@ -163,6 +303,7 @@ export async function handoff(
 
     if (
       finalSummary &&
+      !host.cancelled() &&
       (workers
         ? workers.continuation !== 'idle' && workers.resume()
         : unfinished)
@@ -175,7 +316,7 @@ export async function handoff(
           : 'Continue the task described by the handoff context. Check the working files before relying on statements about their state.',
         'turn',
         // only the interrupted task owns the last ordinary turn's images.
-        review ? undefined : conversation.lastTurn?.images,
+        !review && resumeTurn ? lastTurn.images : undefined,
       );
     } else if (!finalSummary) delete conversation.handoff;
 
@@ -189,19 +330,26 @@ export async function handoff(
         else delete conversation.handoff;
       }
 
-      await host
-        .disconnect()
-        .catch((disconnectError: unknown) =>
-          host.notice(
-            `Closing the session after the failed runtime switch also failed: ${errorMessage(disconnectError)}`,
-          ),
-        );
+      if (host.session()?.info.agent === agent)
+        await host
+          .disconnect()
+          .catch((disconnectError: unknown) =>
+            host.notice(
+              `Closing the session after the failed runtime switch also failed: ${errorMessage(disconnectError)}`,
+            ),
+          );
 
       if (previous) conversation.sessions[agent] = previous;
       else delete conversation.sessions[agent];
     }
 
-    await host.save();
+    await host
+      .save()
+      .catch((saveError: unknown) =>
+        host.notice(
+          `Saving the conversation after the failed runtime switch also failed: ${errorMessage(saveError)}`,
+        ),
+      );
 
     host.publish({
       conversation,
@@ -212,9 +360,15 @@ export async function handoff(
     const coordination = host.coordination();
 
     if (!activated && coordination) {
-      const { project } = await host.memory().scopePaths(conversation.cwd);
+      try {
+        const { project } = await host.memory().scopePaths(conversation.cwd);
 
-      if (!host.closed()) await coordination.activate(conversation, project);
+        if (!host.closed()) await coordination.activate(conversation, project);
+      } catch (recoveryError) {
+        host.notice(
+          `Restoring coordination after the failed runtime switch also failed: ${errorMessage(recoveryError)}`,
+        );
+      }
     }
 
     throw error;
@@ -245,7 +399,11 @@ export function interruptedFamiliarContext(
  * handoff context rebuilt from the transcript when the source can't summarize. unread prompts are left out, since the queue sends them again.
  * earlier user messages and the agent message each replies to outrank older output, since rerunning a tool can't recover them.
  */
-export function transcriptContext(items: readonly DisplayItem[]): string {
+export function transcriptContext(
+  items: readonly DisplayItem[],
+  budget = transcriptLimit,
+  carriedRows: ReadonlyMap<string, { length: number }> = new Map(),
+): string {
   const rows = items
     .toReversed()
     .filter(
@@ -263,18 +421,22 @@ export function transcriptContext(items: readonly DisplayItem[]): string {
     if (item.kind === 'assistant')
       return `${item.title ?? 'Assistant'}: ${body}`;
 
+    // a tool title usually already names its path
+    const path =
+      item.path && !item.title?.includes(item.path) ? item.path : undefined;
+
     return [
       'Tool',
-      item.done === false ? ' (unfinished)' : '',
+      item.failed ? ' (failed)' : item.done === false ? ' (unfinished)' : '',
       ': ',
-      [item.title, item.path].filter(Boolean).join(' '),
+      [item.title, path].filter(Boolean).join(' '),
       ...(item.done && body ? ['\n', body] : []),
     ].join('');
   });
 
   const kept = new Map<number, string>();
   let size = 0;
-  const room = () => transcriptLimit - size - 2;
+  const room = () => budget - size - 2;
 
   const keep = (index: number, text = texts[index]!) => {
     kept.set(index, text);
@@ -282,61 +444,195 @@ export function transcriptContext(items: readonly DisplayItem[]): string {
   };
 
   /** keeps rows while each fits whole and returns the position of the first that doesn't. */
-  const fill = (indices: readonly number[]) => {
+  const fill = (
+    indices: readonly number[],
+    rendered: readonly (string | undefined)[] = texts,
+  ) => {
     for (const [position, index] of indices.entries()) {
-      if (texts[index]!.length > room()) return position;
+      if (rendered[index]!.length > room()) return position;
 
-      keep(index);
+      keep(index, rendered[index]!);
     }
 
     return indices.length;
   };
 
   /** keeps rows while each fits whole, then the start of the first that doesn't. */
-  const fillTruncating = (indices: readonly number[]) => {
-    const index = indices[fill(indices)];
+  const fillTruncating = (
+    indices: readonly number[],
+    rendered: readonly (string | undefined)[] = texts,
+  ) => {
+    const index = indices[fill(indices, rendered)];
     const available = room();
     const marker = ' [truncated]';
 
     if (index !== undefined && available > marker.length)
-      keep(index, texts[index]!.slice(0, available - marker.length) + marker);
+      keep(
+        index,
+        rendered[index]!.slice(0, available - marker.length) + marker,
+      );
   };
 
   const request = rows.findIndex((row) => row.kind === 'user');
-  const others = [...rows.keys()].filter((index) => index !== request);
 
-  // reports can fill the budget, but the destination still needs the request they answer.
-  if (request !== -1) fillTruncating([request]);
+  const asksForReply = (text: string) => {
+    const prose = text.replace(
+      /(?:\b[a-z][\w+.-]*:\/\/|(?:^|[\s<(`"'*[])(?:\/|\.\.?\/|www\.))[^\s<>)`"'*\]]*/giu,
+      (url) => (/[?？]$/u.test(url) ? '?' : ' '),
+    );
 
-  const older = others.slice(fill(others));
-
-  /** the agent's last message before the user row at `index`. */
-  const asked = (index: number) => {
-    for (let earlier = index + 1; earlier < rows.length; earlier++) {
-      const { kind } = rows[earlier]!;
-
-      if (kind === 'user') return;
-
-      if (kind === 'assistant') return earlier;
-    }
+    return (
+      // a `?` in code, such as `port ?? 3000`, asks nothing; a reply directive can quote its answer as code
+      /[?？]/u.test(prose.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`/gu, ' ')) ||
+      /\breply\s+(?:with\s+)?["'“‘`*_~]*(?:yes|no)(?![\p{L}\p{N}])/iu.test(
+        prose,
+      )
+    );
   };
 
-  // a row too large to fit whole is skipped, so it can't crowd out the shorter instructions before it
-  for (const [index, row] of rows.entries()) {
-    if (row.kind !== 'user') continue;
+  // the remainder is a separate user instruction when the opening answer loses its question.
+  const replies = rows.map((row) =>
+    row.kind === 'user'
+      ? /^(?:yes|no|nope|ok(?:ay)?|sure|go ahead|proceed|do it)(?:[,.!]?\s+(?:please|go ahead(?: and)?|proceed|do it|do that|thanks|thank you|(?:that )?sounds good))*(?:[,.!]+(?:\s+|$)|$)/iu.exec(
+          row.text.trim(),
+        )
+      : null,
+  );
 
-    if (!kept.has(index)) fill([index]);
+  let anchor: number | 'unavailable' | undefined;
+  const questions = new Map<number, number | 'unavailable' | undefined>();
 
-    const question = asked(index);
+  for (let index = rows.length - 1; index >= 0; index--) {
+    const row = rows[index]!;
 
-    if (kept.has(index) && question !== undefined && !kept.has(question))
-      fill([question]);
+    if (row.kind === 'user') {
+      questions.set(index, anchor);
+
+      if (!replies[index]) anchor = undefined;
+    } else if (
+      row.kind === 'tool' &&
+      row.reportRun !== undefined &&
+      asksForReply(row.text)
+    ) {
+      anchor = 'unavailable';
+    } else if (
+      row.kind === 'assistant' &&
+      (row.text.trim() || row.reportRun !== undefined)
+    ) {
+      if (row.reportRun !== undefined) anchor = 'unavailable';
+      else if (asksForReply(row.text)) anchor = index;
+    }
   }
 
-  fillTruncating(older.filter((index) => !kept.has(index)));
+  const latestQuestion = questions.get(request);
+  const skippedReplies = new Set<number>();
+  const carried = (index: number) => carriedRows.has(rows[index]!.id);
+
+  const resultTexts = rows.map((row, index) => {
+    const prefix = carriedRows.get(row.id);
+
+    if (!prefix) return texts[index];
+
+    if (prefix.length < row.text.length && row.reportRun === undefined)
+      return `${row.title ?? 'Assistant'}: ${row.text.slice(prefix.length)}`;
+  });
+
+  const omitAnswer = (index: number, available: number) => {
+    const rest = rows[index]!.text.trim()
+      .slice(replies[index]![0].length)
+      .trim();
+
+    if (!rest) {
+      skippedReplies.add(index);
+
+      return;
+    }
+
+    const remaining = 'User: ' + rest;
+    resultTexts[index] = remaining;
+
+    if (index === request) fillTruncating([index], resultTexts);
+    else if (remaining.length <= available) keep(index, remaining);
+  };
+
+  const reserveResults = () => {
+    let reserved = 0;
+
+    for (let index = 0; index < request; index++) {
+      const result = resultTexts[index];
+
+      if (result === undefined) continue;
+
+      const length = result.length + 2;
+      const available = room() + 2 - reserved;
+
+      if (length > available) {
+        // split the remaining room between the oversized result and earlier instructions.
+        reserved += Math.ceil(available / 2);
+
+        break;
+      }
+
+      reserved += length;
+    }
+
+    return reserved;
+  };
+
+  if (latestQuestion === 'unavailable' && replies[request]) {
+    omitAnswer(request, room());
+  } else if (typeof latestQuestion !== 'number') {
+    if (request !== -1) fillTruncating([request]);
+  } else if (
+    texts[request]!.length + texts[latestQuestion]!.length + 2 <=
+    room() - (carried(latestQuestion) ? reserveResults() : 0)
+  ) {
+    fill([request, latestQuestion]);
+  } else if (replies[request]) {
+    omitAnswer(request, room());
+  } else {
+    fillTruncating([request]);
+  }
+
+  const reserved = reserveResults();
+
+  for (const [index, row] of rows.entries()) {
+    if (row.kind !== 'user' || index === request) continue;
+
+    const question = questions.get(index);
+
+    if (question === 'unavailable' && replies[index]) {
+      omitAnswer(index, room() - reserved);
+
+      continue;
+    }
+
+    const pair =
+      typeof question === 'number' && !kept.has(question)
+        ? [index, question]
+        : [index];
+
+    const length = pair.reduce((total, i) => total + texts[i]!.length + 2, 0);
+
+    if (length <= room() + 2 - reserved) fill(pair);
+    else if (question !== undefined && replies[index])
+      omitAnswer(index, room() - reserved);
+    else if (texts[index]!.length + 2 <= room() + 2 - reserved) keep(index);
+  }
+
+  const remaining = [...rows.keys()].filter(
+    (index) =>
+      !kept.has(index) &&
+      !skippedReplies.has(index) &&
+      resultTexts[index] !== undefined,
+  );
+
+  fillTruncating(remaining, resultTexts);
 
   const omitted =
-    kept.size < rows.length ? ' Some transcript rows are omitted.' : '';
+    remaining.some((index) => !kept.has(index)) || skippedReplies.size
+      ? ' Some transcript rows are omitted.'
+      : '';
 
   return [
     `The previous runtime could not summarize, so Witch rebuilt this from the conversation transcript.${omitted}`,

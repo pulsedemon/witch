@@ -90,6 +90,7 @@ interface TurnOptions {
   requests?: readonly PeerRequest[];
   /** a turn Witch composed, such as a /review correction, adds no user row and doesn't title the conversation. */
   silent?: 'correction' | 'reports';
+  continuation?: 'review' | 'task';
   review?: ReviewBatch;
   repair?: Repair;
   /** a repair or /review continuation refused before native input, with the ownership check's error when it threw. */
@@ -191,9 +192,9 @@ interface TurnHost {
 }
 
 /** a Codex steer's reply can land after its turn completes, and another steer can start while one settles. */
-async function settleSteers(turn: TurnRunner['steerable']): Promise<void> {
-  const pending = turn?.pending ?? [];
-
+async function settleSteers(
+  pending: readonly Promise<boolean>[] = [],
+): Promise<void> {
   for (let index = 0; index < pending.length; index++) await pending[index];
 }
 
@@ -212,6 +213,8 @@ function resumed(
 export class TurnRunner {
   /** the repair, review-feedback or merge turn in flight, which takes the user's ordinary prompts; each pending steer settles to whether the agent took it. */
   steerable?: { pending: Promise<boolean>[]; taken: boolean };
+  /** steers into the user's own turn in flight; the turn records its images only after their rows are shown. */
+  private directSteers?: Promise<boolean>[];
   /** the turn in flight replies to a `!` command, so the prompts queued behind it wait for a later turn. */
   answeringCommand = false;
   private readonly pendingContext = new Map<string, string[]>();
@@ -556,7 +559,11 @@ export class TurnRunner {
   steered(steer: Promise<boolean>): void {
     const turn = this.steerable;
 
-    if (!turn) return;
+    if (!turn) {
+      this.directSteers?.push(steer.catch(() => false));
+
+      return;
+    }
 
     turn.pending.push(
       steer.then(
@@ -691,6 +698,7 @@ export class TurnRunner {
       queued = false,
       requests,
       silent,
+      continuation,
       review,
       repair,
       refused,
@@ -705,7 +713,7 @@ export class TurnRunner {
     const automatic = purposes[kind] !== 'user';
     const steerable = this.steerable;
     // a familiar-report turn announces its completion, but only the user's own turn becomes the one a handoff resends
-    const ordinary = kind === 'turn' && !silent;
+    const ordinary = kind === 'turn' && !silent && !continuation;
 
     if (kind === 'turn') this.host.publish({ completedTurn: undefined });
 
@@ -750,8 +758,11 @@ export class TurnRunner {
       );
 
     let batch: PeerAnswerBatch | undefined;
+    const direct: Promise<boolean>[] = [];
 
     try {
+      if (ordinary) this.directSteers = direct;
+
       batch = requests && (await preparePeerAnswers(requests));
 
       // plan reviews stay listed so a late failure amends their row
@@ -869,7 +880,7 @@ export class TurnRunner {
       if (!silent)
         this.host.display({
           id: row,
-          kind: kind === 'turn' ? 'user' : 'notice',
+          kind: ordinary ? 'user' : 'notice',
           text: turnNotice(prompt, { requests, review, repair, merge }),
           cwd: conversation.cwd,
           ...(images.length ? { images } : {}),
@@ -1013,7 +1024,8 @@ export class TurnRunner {
 
       // first, so the prompts the turn left unread go ahead of those a refused steer gives back
       await steering;
-      await settleSteers(steerable);
+      await settleSteers(steerable?.pending);
+      await settleSteers(direct);
       await this.compaction.busy;
 
       // unread input settles as unsent, so an automatic instruction never reaches the user queue; the drain reruns a
@@ -1039,8 +1051,7 @@ export class TurnRunner {
         });
 
       // a `!` command ran, so only its reply can go unread
-      const shown =
-        kind === 'turn' && !silent && command === undefined ? [prompt] : [];
+      const shown = ordinary && command === undefined ? [prompt] : [];
 
       for (const item of unreadRows(this.host.snapshot().items, shown, result))
         this.host.display({ ...item, text: '', images: [], unread: true });
@@ -1049,7 +1060,7 @@ export class TurnRunner {
 
       this.retain(conversation.id, result.unreadContext);
 
-      if (ordinary) {
+      if (ordinary && !back) {
         const { items } = this.host.snapshot();
         // the turn's own row and the steers accepted after it; an unread row's images were cleared above
         const start = items.findIndex(({ id }) => id === row);
@@ -1066,7 +1077,14 @@ export class TurnRunner {
           status: result.status,
           ...(sent.length ? { images: sent } : {}),
         };
-      }
+      } else if (
+        continuation === 'task' &&
+        !back &&
+        result.status === 'completed' &&
+        conversation.lastTurn &&
+        conversation.lastTurn.status !== 'completed'
+      )
+        conversation.lastTurn.continued = true;
 
       await this.finishActivity(
         activity,
@@ -1082,7 +1100,11 @@ export class TurnRunner {
           recordDelivery(reference, input);
         }
 
-        if (!automatic && pendingHandoff === conversation.handoff)
+        if (
+          kind !== 'handoff' &&
+          !automatic &&
+          pendingHandoff === conversation.handoff
+        )
           delete conversation.handoff;
       }
 
@@ -1097,6 +1119,8 @@ export class TurnRunner {
       return result;
     } finally {
       this.answeringCommand = false;
+
+      if (this.directSteers === direct) this.directSteers = undefined;
 
       try {
         await this.coordination?.endTurn(activity.id);
