@@ -157,6 +157,7 @@ function recovered(
   now: number,
 ): boolean {
   const { at, limit, balance, windowRecovery } = exhausted!;
+  // a reading that reports included usage, even unknown or stale, decides recovery; its windows can't clear the refusal
   const fromWindows = windowRecovery !== false && !ordinaryUsage;
 
   if (
