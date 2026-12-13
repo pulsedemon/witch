@@ -438,13 +438,20 @@ export class RuntimeSwitch {
   }
 
   private reviewChoice?: ModelSelection;
+  /** the source is still stopping for the review choice, which then stays committed. */
+  private reviewSettling = false;
 
   get reviewSwitchPending(): boolean {
     return !!this.reviewChoice;
   }
 
-  cancelReviewChoice(): void {
+  /** false while the source settles for a committed review choice, which a stop then leaves running. */
+  cancelReviewChoice(): boolean {
+    if (this.reviewSettling) return false;
+
     if (this.reviewChoice) this.selectedReviewChoice(this.reviewChoice);
+
+    return true;
   }
 
   private selectedReviewChoice(selection: ModelSelection): void {
@@ -483,7 +490,14 @@ export class RuntimeSwitch {
     host.publish({ pendingModel: selection });
 
     try {
-      await Promise.all([hold.stop(), hold.settling]);
+      this.reviewSettling = true;
+
+      try {
+        await Promise.all([hold.stop(), hold.settling]);
+      } finally {
+        this.reviewSettling = false;
+      }
+
       let retrying = false;
 
       do {

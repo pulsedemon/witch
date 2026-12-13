@@ -838,10 +838,8 @@ export class Coordinator {
     const pending = [this.delivery.interrupted(stop)];
 
     if (this.closed) pending.push(this.stopCurrent(stop));
-    else {
-      this.runtimes.cancelReviewChoice();
+    else if (this.runtimes.cancelReviewChoice())
       pending.push(this.stopCurrent(this.fileReviews.prepareStop(stop)));
-    }
 
     return joinStops(pending);
   }
