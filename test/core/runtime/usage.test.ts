@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { test, vi } from 'vitest';
+import { onTestFinished, test, vi } from 'vitest';
 import { NativeStop } from '../../../src/agents/shutdown.js';
 import { CodexAccount } from '../../../src/agents/codex/limits.js';
 import type {
@@ -717,6 +717,7 @@ test('an empty probe clears unchanged windows while retaining concurrent credit 
 function exhaustion() {
   let at = now;
   vi.spyOn(Date, 'now').mockImplementation(() => at);
+  onTestFinished(() => vi.restoreAllMocks());
   const { b, usage, published } = readings();
 
   const reading = (balance: string, percent = 100): AccountReading => ({
