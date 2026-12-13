@@ -194,6 +194,7 @@ export interface AccountReading {
 }
 
 export interface Exhaustion {
+  /** `false` when the runtime's window resets and headroom can't clear the refusal, as Codex's can't. */
   windowRecovery?: false;
   at: number;
   limit?: ExhaustedLimit;
