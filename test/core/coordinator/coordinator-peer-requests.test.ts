@@ -642,13 +642,22 @@ test('a prompt sent during an answer turn runs as its own turn after it', async 
   assert.equal(completed.size, 2);
   const base = new TurnGate();
   b.a.gate = base;
+  const session = b.a.sessions.at(-1)!.session;
+  const { send, steer } = session;
+  const steering = Promise.withResolvers<void>();
+
+  // the refusal lands once the base turn has its result, as a late Codex reply does
+  session.send = async (...args) => {
+    const result = await send.apply(session, args);
+    steering.resolve();
+
+    return result;
+  };
+
   const working = b.coordinator.send('base');
   await base.entered;
   await ask(a, claim, 'During a steer?');
   await refreshed(b);
-  const session = b.a.sessions.at(-1)!.session;
-  const steer = session.steer;
-  const steering = Promise.withResolvers<void>();
 
   session.steer = async () => {
     await steering.promise;
@@ -659,10 +668,9 @@ test('a prompt sent during an answer turn runs as its own turn after it', async 
   const steered = b.coordinator.send('steered');
   base.open();
   await working;
-  await until('owner idle', () => b.coordinator.snapshot.phase === 'idle');
-  steering.resolve();
   await steered;
   session.steer = steer;
+  session.send = send;
   await until('steered turn', () => prompts(b).length === 7 && settled(b));
   assert.deepEqual(prompts(b).slice(4), ['base', 'steered', 'answer']);
   assert.deepEqual(b.coordinator.snapshot.queue, []);

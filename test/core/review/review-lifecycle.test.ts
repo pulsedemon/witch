@@ -605,7 +605,8 @@ test('a model switch during brief staging stops the review cleanly before launch
     assert.equal(h.coordinator.snapshot.error, undefined);
     assert.equal(h.coordinator.snapshot.conversation?.agent, 'codex');
     release.resolve();
-    await Promise.all([written.promise, tracked.mock.calls[0]![0]]);
+    await written.promise;
+    await assert.rejects(tracked.mock.calls[0]![0], NativeStop);
     assert.deepEqual(h.rounds, []);
   } finally {
     release.resolve();

@@ -22,6 +22,7 @@ import {
   copilotRequested,
   isCopilot,
   readGitHubReviews,
+  readReplyHtml,
   reviewCommitPushed,
 } from './github-reviews.js';
 import type { GitHubReviews } from './github-reviews.js';
@@ -145,6 +146,43 @@ export class FeedbackController {
     this.review.request(this.executing);
   }
 
+  reviewRequester(): ReviewBatch | undefined {
+    return this.executing ?? this.review.active;
+  }
+
+  prepareVerification(batch: ReviewBatch, signal: AbortSignal): Promise<void> {
+    return this.serial(async () => {
+      signal.throwIfAborted();
+      const record = this.host.record();
+      const active = record && this.state(record, batch.pullRequest.url)?.batch;
+
+      if (!active || active.id !== batch.id || this.awaiting !== batch)
+        throw new Error('The expanded review lost its feedback batch.');
+
+      const previous = active.result;
+
+      const result = join(
+        tmpdir(),
+        `review-feedback-${randomUUID()}-result.json`,
+      );
+
+      // a receipt from the expansion turn cannot settle the review it requested
+      active.result = result;
+
+      try {
+        await this.host.save();
+        signal.throwIfAborted();
+      } catch (error) {
+        active.result = previous;
+        await this.host.save();
+
+        throw error;
+      }
+
+      batch.result = result;
+    });
+  }
+
   reviewTaken(): void {
     this.review.take();
   }
@@ -170,14 +208,19 @@ export class FeedbackController {
   }
 
   /** settles an awaiting batch once its review's continuation turn returns, unless that turn wrote no result and requested another review. */
-  async reviewEnded(result: TurnResult | undefined): Promise<void> {
+  async reviewEnded(
+    result: TurnResult | undefined,
+    verificationWaiting = false,
+  ): Promise<void> {
     const batch = this.review.end();
 
     if (!batch || this.awaiting !== batch) return;
 
-    const unwritten = this.review.pending === batch && !(await written(batch));
+    const waiting =
+      this.review.pending === batch &&
+      (verificationWaiting || !(await written(batch)));
 
-    if (unwritten && this.review.pending === batch && this.revoked !== batch.id)
+    if (waiting && this.review.pending === batch && this.revoked !== batch.id)
       return;
 
     if (this.revoked === batch.id)
@@ -283,13 +326,20 @@ export class FeedbackController {
       const result = await readJson(batch.result, reviewResultSchema);
 
       if (result)
-        return await reconcileReviews(state, batch, result, source, (commit) =>
-          reviewCommitPushed(
-            source.pullRequest,
-            commit,
-            cwd,
-            this.abort.signal,
-          ),
+        return await reconcileReviews(
+          state,
+          batch,
+          result,
+          source,
+          (commit) =>
+            reviewCommitPushed(
+              source.pullRequest,
+              commit,
+              cwd,
+              this.abort.signal,
+            ),
+          (reply) =>
+            readReplyHtml(source.pullRequest, cwd, this.abort.signal, reply),
         );
 
       return blockReviewBatch(
@@ -652,6 +702,16 @@ export class FeedbackController {
         return true;
 
       this.awaiting = undefined;
+
+      if (
+        !unwritten &&
+        this.review.pending === batch &&
+        this.revoked !== batch.id
+      )
+        this.dropRequest(
+          batch,
+          'its feedback turn wrote a result before verification',
+        );
     }
 
     if (this.revoked === batch.id)
