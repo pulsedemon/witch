@@ -21,6 +21,8 @@ import type {
 import {
   evidenceAt,
   identityAt,
+  laterEvidence,
+  mergeLimitClear,
   mergeModelLimits,
   mergeShared,
   newerModelList,
@@ -468,10 +470,20 @@ export class AccountUsage {
     const kept = limits.length ? unmatched : [];
     const reading = currentSlots(kept.length ? [...limits, ...kept] : limits);
 
+    const identityObservation = laterEvidence(
+      previous?.identityObservation,
+      account.identityObservation,
+    );
+
     this.store(agent, {
       ...previous,
       ...account,
-      limits: reading,
+      ...mergeLimitClear(
+        reading,
+        previous?.limitsClearedAt,
+        account.limitsClearedAt,
+      ),
+      ...(identityObservation && { identityObservation }),
       ...(account.modelLimits &&
         previous?.modelLimits &&
         this.adopted.has(previous.modelLimits) &&
@@ -496,14 +508,14 @@ export class AccountUsage {
     });
   }
 
-  /** `stored` when it came from the shared file and is newer than `incoming`. */
+  /** `stored` when it came from the shared file and isn't older than `incoming`, as the shared merge keeps it on a tie. */
   private fresher<T extends AccountObservation>(
     stored: T | undefined,
     incoming: T,
   ): T {
     return stored &&
       this.adopted.has(stored) &&
-      evidenceAt(stored) > evidenceAt(incoming)
+      evidenceAt(stored) >= evidenceAt(incoming)
       ? stored
       : incoming;
   }
@@ -606,21 +618,7 @@ export class AccountUsage {
   /** `shared` marks a reading taken from the shared file, which isn't sent back to it. */
   private store(agent: string, reading: AccountReading, shared = false): void {
     const previous = this.accounts[agent];
-    const { exhausted, ...reported } = reading;
-    const cleared = reported.limitsClearedAt;
-
-    // a window observed before an explicit clear stays cleared, as the shared merge keeps it
-    const rest =
-      cleared === undefined ||
-      reported.limits.every((limit) => evidenceAt(limit) > cleared)
-        ? reported
-        : {
-            ...reported,
-            limits: reported.limits.filter(
-              (limit) => evidenceAt(limit) > cleared,
-            ),
-          };
-
+    const { exhausted, ...rest } = reading;
     const mark = exhausted && settle(exhausted, reading);
 
     const next: AccountReading =
@@ -795,14 +793,24 @@ export class AccountUsage {
               (limit) => !previous?.limits.includes(limit),
             );
 
+        const identityObservation = laterEvidence(
+          current?.identityObservation,
+          reading.identityObservation,
+        );
+
         this.store(agent, {
           ...current,
           ...reading,
-          limits: currentSlots(
-            reading.limits.length
-              ? [...limits, ...fromCurrent.unmatched]
-              : limits,
+          ...mergeLimitClear(
+            currentSlots(
+              reading.limits.length
+                ? [...limits, ...fromCurrent.unmatched]
+                : limits,
+            ),
+            current?.limitsClearedAt,
+            reading.limitsClearedAt,
           ),
+          ...(identityObservation && { identityObservation }),
           ...(current?.funding !== previous?.funding &&
           !this.yields(current?.funding, reading.funding)
             ? { funding: current?.funding }
