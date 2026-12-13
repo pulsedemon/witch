@@ -364,7 +364,7 @@ export function usageContext(
     : undefined;
 }
 
-/** a mark's balance after `reading`: the lowest credit balance observed since the refusal. */
+/** a mark's balance after `reading`: the lowest credit balance from a reading requested after the refusal. */
 function settle(mark: Exhaustion, { funding }: AccountReading): Exhaustion {
   if (
     funding?.kind !== 'credits' ||
@@ -584,7 +584,7 @@ export class AccountUsage {
     }
   }
 
-  /** records a confirmed usage refusal; the first credit balance observed after it is the floor recovery must beat. */
+  /** records a confirmed usage refusal; the first balance from a read requested after it is the floor recovery must beat. */
   exhausted(agent: string, cwd: string, limit?: ExhaustedLimit): void {
     this.store(agent, {
       ...(this.accounts[agent] ?? { limits: [] }),
