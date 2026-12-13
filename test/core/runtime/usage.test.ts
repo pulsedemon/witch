@@ -921,6 +921,23 @@ test('a delayed reply for an account seen before the current one leaves it and i
   assert.equal(refused(latest(), 'model', at()), true);
 });
 
+test('an older identity time echoed by the same account cannot let a delayed reply for another account through', () => {
+  const { usage, latest, at } = exhaustion();
+
+  const identity = (name: string, observedAt: number): AccountReading => ({
+    identity: name,
+    identityObservation: { observedAt },
+    limits: [],
+  });
+
+  usage.report('b', identity('second', at() + 30));
+  usage.exhausted('b', '/w');
+  usage.report('b', identity('second', at() + 10));
+  usage.report('b', identity('first', at() + 20));
+  assert.equal(latest().identity, 'second');
+  assert.equal(refused(latest(), 'model', at()), true);
+});
+
 test('a probe that started before a refusal does not restore the earlier mark', async () => {
   const { b, usage, latest, tick } = exhaustion();
   const read = Promise.withResolvers<AccountReading>();

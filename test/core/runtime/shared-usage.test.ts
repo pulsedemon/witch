@@ -433,7 +433,28 @@ for (const during of ['report', 'probe'] as const)
     await Promise.all([first.usage.close({}), second.usage.close({})]);
   });
 
-test('a delayed window observed before an adopted clear stays cleared', async () => {
+test('a local reply with the same request time as a shared full window leaves it in place', async () => {
+  const dir = await scratch('shared-usage-');
+  const first = await session(dir);
+  const second = await session(dir);
+  const at = Date.now() - 1000;
+
+  first.usage.report('b', {
+    limits: [{ ...limit('7D', 100, at + 20), requestStartedAt: at + 10 }],
+  });
+
+  await tick(first, second);
+  await tick(first, second);
+
+  second.usage.report('b', {
+    limits: [{ ...limit('7D', 40, at + 30), requestStartedAt: at + 10 }],
+  });
+
+  assert.deepEqual(percents(second.latest()), ['7D 100']);
+  await Promise.all([first.usage.close({}), second.usage.close({})]);
+});
+
+test('a delayed window observed before an adopted clear stays cleared, even beside an older echoed clear', async () => {
   const dir = await scratch('shared-usage-');
   const first = await session(dir);
   const second = await session(dir);
@@ -453,6 +474,13 @@ test('a delayed window observed before an adopted clear stays cleared', async ()
   await tick(first, second);
   await tick(first, second);
   second.usage.report('b', { limits: [limit('7D', 40, at + 1)] });
+  assert.deepEqual(percents(second.latest()), []);
+
+  second.usage.report('b', {
+    limits: [limit('7D', 40, at + 2)],
+    limitsClearedAt: at,
+  });
+
   assert.deepEqual(percents(second.latest()), []);
   await Promise.all([first.usage.close({}), second.usage.close({})]);
 });
