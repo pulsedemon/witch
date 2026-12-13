@@ -1247,6 +1247,8 @@ test.each([
   'Status: /status?target=staging',
   'Status: `/status?target=staging`',
   'Status: https://host/status?target=staging',
+  'Set `port ?? 3000`.',
+  'Updated:\n```\nconst port = env.PORT ?? 3000;\n```',
   'I will wait for your answer.',
 ])('a follow-up keeps the question that owns the approval: %s', (progress) => {
   const question = 'Do the staging checks?';

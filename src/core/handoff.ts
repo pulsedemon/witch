@@ -475,13 +475,20 @@ export function transcriptContext(
 
   const request = rows.findIndex((row) => row.kind === 'user');
 
-  const asksForReply = (text: string) =>
-    /[?？]|\breply\s+(?:with\s+)?["'“‘`*_~]*(?:yes|no)(?![\p{L}\p{N}])/iu.test(
-      text.replace(
-        /(?:\b[a-z][\w+.-]*:\/\/|(?:^|[\s<(`"'*[])(?:\/|\.\.?\/|www\.))[^\s<>)`"'*\]]*/giu,
-        (url) => (/[?？]$/u.test(url) ? '?' : ' '),
-      ),
+  const asksForReply = (text: string) => {
+    const prose = text.replace(
+      /(?:\b[a-z][\w+.-]*:\/\/|(?:^|[\s<(`"'*[])(?:\/|\.\.?\/|www\.))[^\s<>)`"'*\]]*/giu,
+      (url) => (/[?？]$/u.test(url) ? '?' : ' '),
     );
+
+    return (
+      // a `?` in code, such as `port ?? 3000`, asks nothing; a reply directive can quote its answer as code
+      /[?？]/u.test(prose.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`/gu, ' ')) ||
+      /\breply\s+(?:with\s+)?["'“‘`*_~]*(?:yes|no)(?![\p{L}\p{N}])/iu.test(
+        prose,
+      )
+    );
+  };
 
   // the remainder is a separate user instruction when the opening answer loses its question.
   const replies = rows.map((row) =>
