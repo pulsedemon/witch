@@ -12,7 +12,10 @@ import {
 } from './usage.js';
 
 /** relative quota pressure, not a prediction of task cost or equal token allowances. */
-function allowance(limits: readonly Limit[], now: number): number {
+function allowance(
+  limits: readonly (Limit & { percent: number })[],
+  now: number,
+): number {
   return Math.min(
     ...limits.map(({ window, percent, resetsAt }) => {
       const length = /^(\d+)([MHD])(?:\s|$)/.exec(window);

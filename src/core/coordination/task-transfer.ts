@@ -70,7 +70,8 @@ export function transferRefusal(
   if (
     automatic &&
     !state.usage.account?.limits.some(
-      ({ percent, resetsAt }) => percent >= 100 && (resetsAt ?? 0) > now / 1000,
+      ({ percent, resetsAt }) =>
+        percent !== null && percent >= 100 && (resetsAt ?? 0) > now / 1000,
     )
   )
     return 'It has no reported exhausted limit awaiting reset.';

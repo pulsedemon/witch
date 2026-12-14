@@ -85,7 +85,8 @@ export interface Limit extends AccountObservation {
   slot?: 'primary' | 'secondary';
   /** the window's length, such as `5H` or `7D`. */
   window: string;
-  percent: number;
+  /** null when the provider names a window without reporting its utilization. */
+  percent: number | null;
   /** in epoch seconds. */
   resetsAt?: number;
 }

@@ -16,6 +16,7 @@ import {
 } from '../shutdown.js';
 import type {
   AccountReading,
+  ModelLimit,
   AgentStopOptions,
   SessionOptions,
 } from '../types.js';
@@ -42,6 +43,8 @@ const accountUsage = z.object({
     .object({
       five_hour: limitWindow,
       seven_day: limitWindow,
+      seven_day_sonnet: limitWindow,
+      seven_day_opus: limitWindow,
       limits: z.array(z.unknown()).nullish(),
       model_scoped: z
         .array(
@@ -70,6 +73,12 @@ const accountUsage = z.object({
     .nullable(),
 });
 
+function resetTime(value: string | null): { resetsAt?: number } {
+  const timestamp = Date.parse(value ?? '');
+
+  return Number.isFinite(timestamp) ? { resetsAt: timestamp / 1000 } : {};
+}
+
 /** undefined for a report that doesn't parse; a window the report leaves null keeps its previous entry, time included. */
 export function accountReading(
   report: unknown,
@@ -82,23 +91,22 @@ export function accountReading(
   const { rate_limits: limits, rate_limits_available: available } =
     account.data;
 
-  if (!available) {
-    const now = Date.now();
+  const receivedAt = Date.now();
+  const observedAt = receivedAt - 60_000;
 
+  if (!available) {
     return {
       limits: [],
-      limitsClearedAt: now,
+      limitsClearedAt: receivedAt,
       modelLimits: [],
-      modelLimitsObservedAt: now,
-      funding: { kind: 'unavailable', observedAt: now },
-      creditAccess: { state: 'unknown', observedAt: now },
+      modelLimitsObservedAt: receivedAt,
+      funding: { kind: 'unavailable', observedAt: receivedAt },
+      creditAccess: { state: 'unknown', observedAt: receivedAt },
     };
   }
 
   // seeded failures omit native rows, so neither windows nor funding can acquire a new observation.
   if (!Array.isArray(limits?.limits)) return previous;
-
-  const observedAt = Date.now() - 60_000;
 
   const windows = (
     [
@@ -112,36 +120,70 @@ export function accountReading(
           {
             window: name,
             percent: limit.utilization,
-            ...(limit.resets_at
-              ? { resetsAt: Date.parse(limit.resets_at) / 1000 }
-              : {}),
+            ...resetTime(limit.resets_at),
             observedAt,
           },
         ],
   );
 
-  const modelLimits = limits?.model_scoped?.flatMap((scoped) =>
-    scoped.utilization == null
-      ? (previous.modelLimits ?? []).filter(
-          (entry) => entry.model === scoped.display_name,
-        )
-      : [
-          {
-            window: '7D',
-            model: scoped.display_name,
-            percent: scoped.utilization,
-            ...(scoped.resets_at
-              ? { resetsAt: Date.parse(scoped.resets_at) / 1000 }
-              : {}),
-            observedAt,
-          },
-        ],
-  );
+  const families = [
+    ['Sonnet', limits.seven_day_sonnet],
+    ['Opus', limits.seven_day_opus],
+  ] as const;
+
+  const scoped = limits.model_scoped;
+  let modelLimits = previous.modelLimits;
+
+  if (scoped || families.some(([, row]) => row)) {
+    const rows = new Map<string, ModelLimit>();
+
+    for (const entry of previous.modelLimits ?? []) {
+      const key = entry.model.toLowerCase();
+
+      if (!scoped || families.some(([name]) => name.toLowerCase() === key))
+        rows.set(key, entry);
+    }
+
+    const samples = [
+      ...(scoped ?? []),
+      ...families.flatMap(([name, row]) =>
+        row ? [{ ...row, display_name: name }] : [],
+      ),
+    ];
+
+    for (const sample of samples) {
+      const key = sample.display_name.toLowerCase();
+
+      const prior =
+        rows.get(key) ??
+        previous.modelLimits?.find(
+          (entry) => entry.model.toLowerCase() === key,
+        );
+
+      rows.set(
+        key,
+        sample.utilization === null && prior
+          ? prior
+          : {
+              window: '7D',
+              model: sample.display_name,
+              percent: sample.utilization,
+              ...resetTime(sample.resets_at),
+              observedAt,
+            },
+      );
+    }
+
+    modelLimits = [...rows.values()];
+  }
 
   const reading = {
     ...previous,
     limits: windows,
-    ...(modelLimits && { modelLimits, modelLimitsObservedAt: observedAt }),
+    ...(modelLimits !== previous.modelLimits && {
+      modelLimits,
+      modelLimitsObservedAt: receivedAt,
+    }),
   };
 
   const extra = limits?.extra_usage;
