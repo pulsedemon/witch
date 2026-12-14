@@ -650,7 +650,7 @@ export class AccountUsage {
   private fresher<T extends AccountObservation>(
     stored: T | undefined,
     incoming: T,
-    orderLocal = false,
+    orderLocal: boolean,
   ): T {
     return stored &&
       ((orderLocal && evidenceAt(stored) > evidenceAt(incoming)) ||

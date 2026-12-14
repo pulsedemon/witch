@@ -245,6 +245,18 @@ test('a sparse notification after an account switch updates the new account in w
       probed.limits.map(({ window, percent }) => [window, percent]),
       [['1H', 7]],
     );
+
+    const funded = probeAccountUsage(rpc, probed);
+
+    await write(
+      child,
+      rpc,
+      Buffer.from(
+        '{"id":3,"result":{"accountId":"new","rateLimits":{"credits":{"hasCredits":true,"unlimited":false,"balance":"9"}}}}\n',
+      ),
+    );
+
+    assert.equal((await funded).creditBalance?.amount, '9');
   } finally {
     await rpc.close();
   }
