@@ -128,7 +128,7 @@ export function delegationPage(
   const familiarOnly = catalog.familiarOnly?.join(' or ');
 
   return [
-    `With no rule, review requests a familiar on every runtime that drives conversations; other work ${policy.shiftAt === null ? 'stays on the runtime asking' : 'balances remaining allowance, reset timing and active workload where their readings are known'}. Explicit rules set the intended placement.`,
+    `With no rule, review requests a familiar on every runtime that drives conversations; other work ${policy.shiftAt === null ? 'is not moved for capacity' : 'balances remaining allowance, reset timing and active workload where their readings are known'}. Explicit rules set the intended placement.`,
     '',
     ...work.options.map((kind) => `${kind.padEnd(16)}${ruleFor(policy, kind)}`),
     '',

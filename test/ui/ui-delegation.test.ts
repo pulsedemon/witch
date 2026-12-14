@@ -283,11 +283,11 @@ test('the policy page shows a usage reading that lands during the connection che
   assert.match(page!, /^claude 7D 41%/m);
 });
 
-test('the policy page says unruled work stays on the runtime asking while shifts are off', () => {
+test('the policy page says unruled work is not moved for capacity while shifts are off', () => {
   const page = (shiftAt: number | null) =>
     delegationPage({ ...defaultPolicy, shiftAt }, catalog, {}, installed, 0);
 
-  assert.match(page(null), /; other work stays on the runtime asking\./);
+  assert.match(page(null), /; other work is not moved for capacity\./);
 
   assert.match(
     page(90),
