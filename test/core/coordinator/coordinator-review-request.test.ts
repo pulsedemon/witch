@@ -60,6 +60,7 @@ async function requesting(
   t: Parameters<typeof harness>[0],
   files: string,
   options: Parameters<typeof harness>[1] = {},
+  declined?: string,
 ) {
   const h = await harness(t, options);
   const binding = await h.binding();
@@ -71,7 +72,12 @@ async function requesting(
 
   h.claude.onSend = async (prompt) => {
     if (prompt === 'Work')
-      reply = await callControl(binding, { kind: 'review', files });
+      reply = await callControl(
+        binding,
+        declined === undefined
+          ? { kind: 'review', files }
+          : { kind: 'review-declined', files, declined },
+      );
     else await onSend?.(prompt);
   };
 
@@ -123,6 +129,99 @@ test('a request runs after its turn and the queued prompt, as the /review operat
     reported(h),
     /Witch ran \/review plan\.md: settled: round 1 found no blockers in a full pass · 1 round · 0 blockers sent for correction · 0 declined · 0 non-blocking findings sent · 0 mechanical failures remain · reports in /,
   );
+});
+
+const earlier =
+  'plan.md line 5: issue on line 5. Declined: the user decided on 2026-12-14 to keep line 5.';
+
+const carried = new RegExp(
+  `^The author recorded the declines in the block below in earlier review requests[^\\n]* Each decline stands\\.[^\\n]*\\n\`\`\`\\n${earlier.replace(/\./g, '\\.')}\\n\`\`\`$`,
+  'm',
+);
+
+test('a blocker an earlier request declined, raised again, settles the request that carries the decline', async (t) => {
+  const { h, gate } = await requesting(t, 'plan.md', {}, earlier);
+
+  h.state.outcome = (round, { runtime }) =>
+    round === 1
+      ? runtime === 'claude'
+        ? { findings: [{ line: 5, blocking: true }] }
+        : {}
+      : {
+          verdicts: [
+            {
+              blocker: 1,
+              verdict: 'declined',
+              evidence: 'the carried decline covers line 5',
+            },
+          ],
+        };
+
+  h.claude.reply = (prompt) =>
+    prompt.includes('Witch review')
+      ? `Changed nothing.\n\n\`\`\`json\n${JSON.stringify({
+          declined: [{ blocker: 1, reason: 'the user decided to keep line 5' }],
+        })}\n\`\`\``
+      : undefined;
+
+  gate.open();
+  await when(h.coordinator, () => followUps(h).length > 0);
+  await idle(h);
+  assert.equal(h.rounds.length, 2);
+  assert.match(h.rounds[0]!.brief, carried);
+  assert.match(h.rounds[1]!.brief, carried);
+
+  assert.match(
+    h.rounds[1]!.brief,
+    /^ {2}Declined: the user decided to keep line 5$/m,
+  );
+
+  assert.match(
+    reported(h),
+    /settled: round 2 found no blockers in a verification pass · 2 rounds · 1 blocker sent for correction · 1 declined · /,
+  );
+});
+
+test("a request's carried declines reach no later request, whether it ran or was dropped", async (t) => {
+  const { h, binding, gate } = await requesting(t, 'plan.md', {}, earlier);
+  gate.open();
+  await when(h.coordinator, () => followUps(h).length > 0);
+  await idle(h);
+  assert.match(h.rounds[0]!.brief, carried);
+
+  const request = async (prompt: string, declined?: string) => {
+    h.claude.onSend = async (sent) => {
+      if (sent === prompt)
+        await callControl(
+          binding,
+          declined === undefined
+            ? { kind: 'review', files: 'plan.md' }
+            : { kind: 'review-declined', files: 'plan.md', declined },
+        );
+    };
+
+    await h.coordinator.send(prompt);
+  };
+
+  await request('Again');
+  await when(h.coordinator, () => followUps(h).length > 1);
+  await idle(h);
+  assert.equal(h.rounds.length, 2);
+  assert.doesNotMatch(h.rounds[1]!.brief, /earlier review requests/);
+  const turn = new TurnGate();
+  h.claude.gate = turn;
+  const dropped = request('Dropped', earlier);
+  await turn.entered;
+  await h.coordinator.interrupt();
+  turn.open();
+  await dropped;
+  await idle(h);
+  assert.equal(h.rounds.length, 2);
+  await request('Last');
+  await when(h.coordinator, () => followUps(h).length > 2);
+  await idle(h);
+  assert.equal(h.rounds.length, 3);
+  assert.doesNotMatch(h.rounds[2]!.brief, /earlier review requests/);
 });
 
 test('settlement rechecks linked files after a round without findings', async (t) => {

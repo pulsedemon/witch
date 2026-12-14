@@ -1036,10 +1036,9 @@ export class Coordinator {
       contextCleanup: () => this.turns.reviewContextCleanup(record.id),
       retainedReport: (...report) =>
         this.delivery.familiarReport(record, ...report),
+      ...request,
       retain:
         request?.retain ?? ((text) => this.turns.retain(record.id, [text])),
-      finalCorrection: request?.finalCorrection,
-      feedback: request?.feedback,
       turn: (correction, delivered) =>
         this.turns.reviewCorrection(correction, () => this.halted(), delivered),
       operate: (rounds) => this.operate('running', rounds),

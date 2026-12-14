@@ -157,8 +157,8 @@ export class PromptDelivery {
     private readonly coordination?: SessionCoordination,
   ) {
     if (coordination)
-      coordination.requestReview = (files, deadline) =>
-        this.requestReview(files, deadline);
+      coordination.requestReview = (files, deadline, declined) =>
+        this.requestReview(files, deadline, declined);
   }
 
   get admitted(): Promise<unknown> {
@@ -247,6 +247,7 @@ export class PromptDelivery {
   requestReview(
     argument: string,
     deadline = Date.now() + controlWindow,
+    declined?: string,
   ): void | Promise<void> {
     const { phase } = this.host.snapshot();
 
@@ -284,7 +285,7 @@ export class PromptDelivery {
         'The control request ran out of time to capture the prepared commit.',
       );
 
-    this.host.reviews.request(argument, expansion !== undefined);
+    this.host.reviews.request(argument, expansion !== undefined, declined);
 
     const admission = batch
       ? this.captureReview(batch, expansion, deadline)
@@ -369,7 +370,7 @@ export class PromptDelivery {
   /** a request that hasn't started, or a finished review's continuation, doesn't outlive the work that asked for it, so it can't run after an unrelated prompt. */
   dropReviewRequest(
     why: string,
-    argument = this.host.reviews.takeRequest(),
+    argument = this.host.reviews.takeRequest()?.argument,
     options: AgentStopOptions = {},
   ): void {
     this.reviewEpoch++;
@@ -438,7 +439,7 @@ export class PromptDelivery {
     id: string,
     clear: (forget: () => void) => Promise<void>,
   ): Promise<void> {
-    const argument = this.host.reviews.takeRequest();
+    const argument = this.host.reviews.takeRequest()?.argument;
     let why: string | undefined;
 
     try {
@@ -462,9 +463,9 @@ export class PromptDelivery {
     const ready = () =>
       this.automaticReady() && !this.host.snapshot().queue.length;
 
-    const argument = this.host.reviews.requested;
+    const request = this.host.reviews.requested;
 
-    if (argument === undefined || !ready()) return false;
+    if (!request || !ready()) return false;
 
     const record = this.host.record();
     const epoch = this.reviewEpoch;
@@ -475,7 +476,7 @@ export class PromptDelivery {
 
     if (
       this.host.record() !== record ||
-      this.host.reviews.requested !== argument ||
+      this.host.reviews.requested !== request ||
       epoch !== this.reviewEpoch ||
       !ready()
     )
@@ -495,7 +496,7 @@ export class PromptDelivery {
       return true;
     }
 
-    this.host.reviews.takeRequest();
+    const { argument, declined } = this.host.reviews.takeRequest()!;
     this.feedback.reviewTaken();
     this.repair.reviewTaken();
     const outcome: string[] = [];
@@ -519,6 +520,7 @@ export class PromptDelivery {
         verification = { batch: pending.batch, tip: '' };
       } else {
         const settled = await this.host.review(argument, {
+          declined,
           retain: (text) => outcome.push(text),
           finalCorrection: (digests) => (correctionDigests = digests),
           ...(pending &&

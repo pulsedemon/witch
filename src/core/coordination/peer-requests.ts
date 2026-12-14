@@ -79,6 +79,7 @@ const refusedWhileAnswering = new Set<CoordinationAction['kind']>([
   'preview',
   'preview-close',
   'review',
+  'review-declined',
   'claim',
   'release',
   'release-references',

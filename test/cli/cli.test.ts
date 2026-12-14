@@ -15,6 +15,7 @@ import { ClaimConflict } from '../../src/persistence/claim-ledger.js';
 import { StateStore } from '../../src/persistence/store.js';
 import { identifyProcess } from '../../src/persistence/process.js';
 import { controlPrefix } from '../../src/cli/cli-control.js';
+import { coordinationActionSchema } from '../../src/core/coordination/coordination-state.js';
 import { quote } from '../../src/shell.js';
 
 const identity = (await identifyProcess(process.pid))!;
@@ -735,10 +736,15 @@ test('--review sends its file argument through the bound mailbox and prints the 
   };
 
   const seen: unknown[] = [];
+  // a host from before `review-declined` fails the action at its schema
+  let older = false;
 
   const host = await ControlHost.open(
     binding.directory,
     async (request) => {
+      if (older && request.action.kind === 'review-declined')
+        coordinationActionSchema.parse({ kind: 'added-after-this-host' });
+
       seen.push(request.action);
 
       return { kind: 'review', admitted: true };
@@ -762,6 +768,49 @@ test('--review sends its file argument through the bound mailbox and prints the 
       { kind: 'review', files: 'a b.md c.md' },
       { kind: 'review', files: 'c.md' },
     ]);
+
+    const declines = join(directory, 'declines.md');
+
+    await writeFile(
+      declines,
+      'c.md:3: stale link. Declined: tracked in #12.\n',
+    );
+
+    const declined = `${prefix} --review c.md --declined`;
+    const carried = await run(`${declined} ${quote(declines)} --json`);
+    assert.equal(carried.code, 0, carried.stderr);
+    assert.equal(JSON.parse(carried.stdout).admitted, true);
+
+    assert.deepEqual(seen.at(-1), {
+      kind: 'review-declined',
+      files: 'c.md',
+      declined: 'c.md:3: stale link. Declined: tracked in #12.\n',
+    });
+
+    const blank = join(directory, 'blank.md');
+    await writeFile(blank, ' \n');
+    const binary = join(directory, 'binary.md');
+    await writeFile(binary, Buffer.from([0xff]));
+    const large = join(directory, 'large.md');
+    await writeFile(large, 'a'.repeat(64 * 1024 + 1));
+
+    for (const [command, reason] of [
+      [`${declined} ${quote(blank)}`, /is blank/],
+      [`${declined} ${quote(binary)}`, /UTF-8/],
+      [`${declined} ${quote(large)}`, /64 KiB/],
+      [`${declined} ${quote(join(directory, 'missing.md'))}`, /ENOENT/],
+      [`${prefix} --peers --declined ${quote(declines)}`, /requires --review/],
+    ] as const) {
+      const refused = await run(command);
+      assert.equal(refused.code, 1, command);
+      assert.match(refused.stdout + refused.stderr, reason);
+    }
+
+    older = true;
+    const stale = await run(`${declined} ${quote(declines)}`);
+    assert.equal(stale.code, 1);
+    assert.match(stale.stdout + stale.stderr, /predates --declined.*\/restart/);
+    assert.equal(seen.length, 3);
   } finally {
     await host.close();
   }

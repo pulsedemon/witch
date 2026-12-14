@@ -61,6 +61,8 @@ import type { ConversationRecord, DisplayUpdate } from '../state.js';
 export type ReviewCorrectionDigests = Readonly<Record<string, string>>;
 
 export interface ReviewRequest {
+  declined?: string;
+
   retain(text: string): void;
 
   finalCorrection(digests: ReviewCorrectionDigests): void;
@@ -111,6 +113,7 @@ interface ReviewHost {
 
   finalCorrection?: ReviewRequest['finalCorrection'];
   feedback?: ReviewRequest['feedback'];
+  declined?: ReviewRequest['declined'];
 
   retainedReport(
     name: string,
@@ -147,7 +150,7 @@ function reviewNames(argument: string): string[] {
 export class FileReviews {
   private current?: ReviewLifetime;
   private retained = new Set<ReviewLifetime>();
-  private pending?: string;
+  private pending?: { argument: string; declined?: string };
 
   constructor(
     private readonly failed: (error: unknown) => void,
@@ -185,13 +188,13 @@ export class FileReviews {
     return this.active || this.carrying;
   }
 
-  /** the files of the agent's request that hasn't started. */
-  get requested(): string | undefined {
+  /** the agent's request that hasn't started. */
+  get requested() {
     return this.pending;
   }
 
   /** records the agent's request, or refuses with the reason. */
-  request(argument: string, allowEmpty = false): void {
+  request(argument: string, allowEmpty = false, declined?: string): void {
     if (this.busy)
       throw new Error(
         'A /review is already running. Request another once it ends.',
@@ -199,7 +202,7 @@ export class FileReviews {
 
     if (this.pending !== undefined)
       throw new Error(
-        `A /review of ${this.pending} is already waiting to run. That request stands.`,
+        `A /review of ${this.pending.argument} is already waiting to run. That request stands.`,
       );
 
     if (
@@ -208,14 +211,14 @@ export class FileReviews {
     )
       throw new Error('Name the files to review.');
 
-    this.pending = argument;
+    this.pending = { argument, declined };
   }
 
-  takeRequest(): string | undefined {
-    const argument = this.pending;
+  takeRequest() {
+    const request = this.pending;
     this.pending = undefined;
 
-    return argument;
+    return request;
   }
 
   stop(reason: Error): Promise<void> | undefined {
@@ -1084,6 +1087,7 @@ async function runReview(
         const text = brief({
           texts,
           known: reported,
+          declined: host.declined,
           ...(context && { citationDirectory: relative(root, cwd) }),
           ...(verification && {
             verification: {

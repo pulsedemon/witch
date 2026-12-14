@@ -19,6 +19,7 @@ import {
 import { reviewerArguments } from '../core/review/review.js';
 import {
   coordinationActionSchema,
+  reviewDeclinesBytes,
   selectionStatus,
 } from '../core/coordination/coordination-state.js';
 import {
@@ -340,6 +341,7 @@ export function parseCommand(args = process.argv.slice(2)) {
   const controls = [
     ...bindingOptions,
     ...actionOptions,
+    'declined',
     'summary',
     'alias',
     'opened-pr',
@@ -365,6 +367,9 @@ export function parseCommand(args = process.argv.slice(2)) {
     };
 
   const flags = actionOptions.map((name) => `--${name}`);
+
+  if (values.declined !== undefined && values.review === undefined)
+    throw new Error('--declined requires --review.');
 
   if (values.reference && values.release === undefined)
     throw new Error('--reference requires --release.');
@@ -452,7 +457,13 @@ export function parseCommand(args = process.argv.slice(2)) {
   const action =
     name === 'preview'
       ? { kind: 'preview-file' as const, file: resolve(values.preview!) }
-      : coordinationActionSchema.parse(controlAction(name, values));
+      : name === 'review' && values.declined !== undefined
+        ? {
+            kind: 'review-declined-file' as const,
+            files: values.review!,
+            file: resolve(values.declined),
+          }
+        : coordinationActionSchema.parse(controlAction(name, values));
 
   return {
     ...parsed,
@@ -701,9 +712,43 @@ export async function runControl(
         kind: 'preview' as const,
         document: JSON.parse(bytes.toString('utf8')),
       };
+    } else if (call.action.kind === 'review-declined-file') {
+      const bytes = await readFile(call.action.file);
+
+      if (bytes.length > reviewDeclinesBytes)
+        throw new Error(
+          `The --declined file must fit within ${reviewDeclinesBytes / 1024} KiB.`,
+        );
+
+      if (!isUtf8(bytes))
+        throw new Error('The --declined file must use UTF-8.');
+
+      const declined = bytes.toString('utf8');
+
+      if (!declined.trim()) throw new Error('The --declined file is blank.');
+
+      action = {
+        kind: 'review-declined' as const,
+        files: call.action.files,
+        declined,
+      };
     } else action = call.action;
 
     let outcome: ControlOutcome = await send(action);
+
+    if (
+      action.kind === 'review-declined' &&
+      outcome.kind === 'error' &&
+      /Invalid discriminator value\. Expected [^"]*'review'/.test(
+        outcome.message,
+      )
+    )
+      outcome = {
+        ...outcome,
+        message:
+          'This Witch predates --declined. Ask your user to run /restart, then request the review again.',
+      };
+
     let position: number | undefined;
     let selection: string | undefined;
 

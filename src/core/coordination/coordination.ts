@@ -25,10 +25,12 @@ import type { StateStore } from '../../persistence/store.js';
 import {
   checkTaskRelease,
   checkTaskTake,
+  declinedIn,
   emptySnapshot,
   type ClaimOwner,
   type CoordinationAction,
   type CoordinationSnapshot,
+  type RequestReview,
   type SelectionScope,
 } from './coordination-state.js';
 import type { Reviewers } from '../review/reviewers.js';
@@ -161,8 +163,7 @@ export class SessionCoordination {
   private host!: ControlHost;
   private familiarHost!: ControlHost;
   private live?: () => AgentSession | undefined;
-  /** records an agent's `--review` request, or throws the reason it can't run. */
-  requestReview?: (files: string, deadline?: number) => void | Promise<void>;
+  requestReview?: RequestReview;
   /** answers `--route` outside the serialized claim queue, so background claim work doesn't delay it. */
   router?: ReturnType<typeof router>;
   ownFamiliars?: Pick<Reviewers, 'report' | 'update'>;
@@ -1159,7 +1160,7 @@ export class SessionCoordination {
       return Promise.resolve(this.preview.answer(action));
     }
 
-    if (action.kind === 'review') {
+    if (action.kind === 'review' || action.kind === 'review-declined') {
       this.admit(request);
       checkAnswering(this.state?.answering, action);
 
@@ -1167,7 +1168,7 @@ export class SessionCoordination {
         throw new Error('This Witch cannot run reviews.');
 
       return Promise.resolve(
-        this.requestReview(action.files, request.deadline),
+        this.requestReview(action.files, request.deadline, declinedIn(action)),
       ).then(() => ({ kind: 'review', admitted: true }));
     }
 
@@ -1179,11 +1180,10 @@ export class SessionCoordination {
       return this.router(request.action);
     }
 
-    const answered = answerUnserialized(this.control, request);
-
-    if (answered) return answered;
-
-    return this.serialize(() => dispatchControl(this.control, request, false));
+    return (
+      answerUnserialized(this.control, request) ??
+      this.serialize(() => dispatchControl(this.control, request, false))
+    );
   }
 
   private refreshProject(active: Activation, deadline?: number): Promise<void> {
