@@ -158,7 +158,10 @@ test('a stalled checkout lookup during plan-review registration leaves the famil
   const client = await f.start();
 
   client.a.sessions[0]!.session.familiar = {
-    report: async () => ({ kind: 'familiar-updated' }),
+    report: async (action) =>
+      action.kind === 'familiar-register'
+        ? { kind: 'familiar-registered' }
+        : { kind: 'familiar-updated' },
   };
 
   const binding = client.coordination.familiarBinding();
@@ -179,7 +182,8 @@ test('a stalled checkout lookup during plan-review registration leaves the famil
   }) as typeof actual);
 
   syncBuiltinESMExports();
-  let registering: Promise<unknown> | undefined;
+  let registering: ReturnType<typeof callControl> | undefined;
+  let registered = false;
 
   try {
     registering = callControl(binding, {
@@ -188,6 +192,8 @@ test('a stalled checkout lookup during plan-review registration leaves the famil
       name: 'Plan review',
       runtime: 'codex',
       planReview: true,
+    }).finally(() => {
+      registered = true;
     });
 
     const first = await within(
@@ -213,11 +219,14 @@ test('a stalled checkout lookup during plan-review registration leaves the famil
     );
 
     assert.equal(update.kind, 'familiar-updated');
+    assert.equal(registered, false, 'registration is still held');
+    held.resolve(cwd);
+    assert.equal((await registering).kind, 'familiar-registered');
   } finally {
     lookup.mockRestore();
     syncBuiltinESMExports();
     held.resolve(cwd);
-    await registering;
+    await registering?.catch(() => {});
   }
 });
 
@@ -384,7 +393,7 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     input.context!,
-    /adding --named when the user named a reviewer or --tier when the work names a tier, and keeping that selector on every later routing of this review\./,
+    /adding --named when the user named a model or family or --tier when the work names a tier, and keeping that selector on every later routing of this review\./,
   );
 
   assert.match(

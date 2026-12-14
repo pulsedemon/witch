@@ -498,9 +498,10 @@ test('an unreadable policy file is named in the error rather than replaced', asy
   const store = await DelegationStore.open(directory);
   await writeFile(`${directory}/policy.json`, '{"shiftAt": 90,');
 
-  await assert.rejects(store.read(), {
-    message: new RegExp(
-      `^The delegation policy at ${directory}/policy\\.json is unreadable; fix or delete it\\. `,
+  // a literal prefix, since a scratch path can hold regular expression syntax
+  await assert.rejects(store.read(), (error: Error) =>
+    error.message.startsWith(
+      `The delegation policy at ${directory}/policy.json is unreadable; fix or delete it. `,
     ),
-  });
+  );
 });
