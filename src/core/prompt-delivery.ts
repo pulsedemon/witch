@@ -431,12 +431,14 @@ export class PromptDelivery {
     for (const { shown } of dropped) this.host.notice(shown);
   }
 
-  /** takes a waiting request before `clear` disconnects, which would drop it, and drops it once `clear` has forgotten conversation `id`'s old context, so its line reaches the fresh session; a clear that ends before forgetting gives its own reason. */
+  /** takes a waiting request and a parked continuation before `clear` disconnects, which would drop them, and drops them once `clear` has forgotten conversation `id`'s old context, so their lines and report reach the fresh session; a clear that ends before forgetting gives its own reason. */
   async clearing(
     id: string,
     clear: (forget: () => void) => Promise<void>,
   ): Promise<void> {
     const argument = this.host.reviews.takeRequest()?.argument;
+    const { continuing } = this;
+    this.continuing = undefined;
     let why: string | undefined;
 
     try {
@@ -449,6 +451,7 @@ export class PromptDelivery {
 
       throw error;
     } finally {
+      this.continuing = continuing;
       this.dropReviewRequest(why ?? 'the work was stopped', argument);
     }
   }
@@ -703,7 +706,7 @@ export class PromptDelivery {
       async (signal) =>
         (await this.bindingLost(signal)) ??
         (continuation && this.expandedReviewLost(continuation, signal)),
-      () => this.host.record()?.id,
+      () => (this.host.opening() ? undefined : this.host.record()?.id),
     );
   }
 
@@ -744,12 +747,8 @@ export class PromptDelivery {
   interrupted(options: AgentStopOptions): Promise<void> {
     const owner = this.host.record()?.id;
     const checked = this.reviewPreflights.get(owner)?.checked;
-
-    const captures = this.reviewCaptures.stopping(
-      owner,
-      stopDeadline(options.deadline),
-    );
-
+    const deadline = stopDeadline(options.deadline);
+    const captures = this.reviewCaptures.stopping(owner, deadline);
     this.dropReviewRequest('the work was stopped', undefined, options);
     this.automaticHeld = true;
     this.relinquish();

@@ -12,19 +12,17 @@ export class ReviewPreflights extends Map<
     super();
   }
 
-  /** given `open`, the open conversation, a check that fails after its own conversation closed tells that conversation and resolves. */
+  /** given `open`, the open conversation or none during a switch, a stopped check that fails once its own conversation is leaving tells that conversation and resolves. */
   run(
     owner: string | undefined,
     check: (signal: AbortSignal) => Promise<string | undefined>,
     open?: () => string | undefined,
   ) {
     const stop = new AbortController();
-    const checked = check(stop.signal);
-    this.set(owner, { stop, checked });
 
-    return checked
+    const checked = check(stop.signal)
       .catch((error: unknown) => {
-        if (!open || open() === owner) throw error;
+        if (!open || !stop.signal.aborted || open() === owner) throw error;
 
         const { reason } = stop.signal as { reason: unknown };
 
@@ -43,6 +41,11 @@ export class ReviewPreflights extends Map<
       .finally(() => {
         if (this.get(owner)?.stop === stop) this.delete(owner);
       });
+
+    // a stop joins this promise, so it gets the same handling as the caller
+    this.set(owner, { stop, checked });
+
+    return checked;
   }
 }
 

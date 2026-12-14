@@ -1422,3 +1422,75 @@ test.for(['escape', 'peer pause'])(
     await assert.rejects(delivery.checkReviewBinding(), failure);
   },
 );
+
+test('a preflight that fails while its conversation is still closing stays with that conversation', async (t) => {
+  const h = await harness(t);
+  const c = h.coordinator;
+
+  const { delivery, link, turns } = c as unknown as {
+    delivery: {
+      bindingLost(signal: AbortSignal): Promise<string | undefined>;
+
+      checkReviewBinding(): Promise<string | undefined>;
+    };
+    link: { disconnect(): Promise<void> };
+    turns: { retain(id: string, context?: readonly string[]): void };
+  };
+
+  const retained = vi.spyOn(turns, 'retain');
+  const first = c.snapshot.conversation!.id;
+  const cleanup = Promise.withResolvers<never>();
+  const closing = Promise.withResolvers<void>();
+  const disconnecting = Promise.withResolvers<void>();
+  const disconnect = link.disconnect.bind(link);
+  vi.spyOn(delivery, 'bindingLost').mockReturnValueOnce(cleanup.promise);
+
+  vi.spyOn(link, 'disconnect').mockImplementationOnce(async () => {
+    disconnecting.resolve();
+    await closing.promise;
+
+    return disconnect();
+  });
+
+  const old = delivery.checkReviewBinding();
+  const switched = c.newConversation();
+  await disconnecting.promise;
+  assert.equal(c.snapshot.conversation!.id, first);
+  // Escape joins the same check, so it must not report the failure either
+  const stopped = c.interrupt();
+  cleanup.reject(new Error('previous preflight cleanup'));
+  await stopped;
+  assert.equal(await old, undefined);
+  closing.resolve();
+  await switched;
+  assert.equal(c.snapshot.error, undefined);
+
+  assert.deepEqual(
+    retained.mock.calls.filter(([id, context]) => id === first && context),
+    [
+      [
+        first,
+        ['Witch could not finish a /review check: previous preflight cleanup'],
+      ],
+    ],
+  );
+});
+
+test('/clear during a native run leaves a parked review outcome to the fresh session', async (t) => {
+  const { h } = await runRequesting(t);
+
+  const { delivery } = h.coordinator as unknown as {
+    delivery: { continuing?: { argument: string; outcome: string[] } };
+  };
+
+  const outcome = 'File review of plan.md settled with no findings.';
+  delivery.continuing = { argument: 'plan.md', outcome: [outcome] };
+  await h.coordinator.clear();
+  await settled(h);
+
+  assert.ok(
+    h.claude.inputs.some(({ familiarReports }) =>
+      familiarReports?.join('\n').includes(outcome),
+    ),
+  );
+});

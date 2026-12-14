@@ -1426,20 +1426,22 @@ async function runReview(
           `Expansion for blocker ${sentBlockers.indexOf(finding) + 1}: ${reason}`,
         );
 
+      verification = {
+        texts: checkoutTexts(root, cwd, texts),
+        blockers,
+        declined: declined.map(({ finding, reason }) => ({
+          finding: blockers[sentBlockers.indexOf(finding)]!,
+          reason,
+        })),
+      };
+
       return {
         ...outcome(stop, false, failures.length),
         expansion: {
           root,
           tip: feedback!.tip,
           corrected: checkoutTexts(root, cwd, corrected.texts),
-          discovery: {
-            texts: checkoutTexts(root, cwd, texts),
-            blockers,
-            declined: declined.map(({ finding, reason }) => ({
-              finding: blockers[sentBlockers.indexOf(finding)]!,
-              reason,
-            })),
-          },
+          discovery: verification,
         },
       };
     }

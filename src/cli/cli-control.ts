@@ -19,7 +19,8 @@ import {
   type FamiliarRuntime,
 } from '../agents/familiar-runtime.js';
 import { reviewerArguments } from '../core/review/review.js';
-import { readBytes } from '../core/review/review-files.js';
+import { interruptibleRead, readBytes } from '../core/review/review-files.js';
+import { controlWindow } from '../persistence/control-window.js';
 import {
   coordinationActionSchema,
   reviewDeclinesBytes,
@@ -690,6 +691,39 @@ function describe(outcome: ControlOutcome): string {
   }
 }
 
+/** reads one byte past the limit so the caller can refuse a larger file. a stalled filesystem can hold any step, close included, so `expired` releases the command and leaves the request to settle. */
+export async function declinedBytes(
+  path: string,
+  expired = AbortSignal.timeout(controlWindow),
+  openFile = open,
+): Promise<Buffer> {
+  try {
+    return await interruptibleRead(async () => {
+      // one nonblocking open, so a fifo or a file that grows can't stall or outgrow the read
+      const file = await openFile(
+        path,
+        constants.O_RDONLY | constants.O_NONBLOCK,
+      );
+
+      try {
+        if (!(await file.stat()).isFile())
+          throw new Error('The --declined file must be a regular file.');
+
+        return await readBytes(file, reviewDeclinesBytes + 1);
+      } finally {
+        await file.close();
+      }
+    }, expired);
+  } catch (error) {
+    if (error !== expired.reason) throw error;
+
+    throw new Error(
+      `The --declined file could not be read within ${controlWindow / 1000} seconds.`,
+      { cause: error },
+    );
+  }
+}
+
 export function writeControl(outcome: ControlOutcome, json: boolean): number {
   const code =
     outcome.kind === 'conflict' ? 2 : outcome.kind === 'error' ? 1 : 0;
@@ -743,22 +777,7 @@ export async function runControl(
         document: JSON.parse(bytes.toString('utf8')),
       };
     } else if (call.action.kind === 'review-declined-file') {
-      // one nonblocking open, so a fifo or a file that grows can't stall or outgrow the read
-      const file = await open(
-        call.action.file,
-        constants.O_RDONLY | constants.O_NONBLOCK,
-      );
-
-      let bytes;
-
-      try {
-        if (!(await file.stat()).isFile())
-          throw new Error('The --declined file must be a regular file.');
-
-        bytes = await readBytes(file, reviewDeclinesBytes + 1);
-      } finally {
-        await file.close();
-      }
+      const bytes = await declinedBytes(call.action.file);
 
       if (bytes.length > reviewDeclinesBytes)
         throw new Error(

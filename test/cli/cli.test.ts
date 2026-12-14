@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { mkdir, open, readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
 import { z } from 'zod';
@@ -15,7 +15,7 @@ import { CoordinationStore } from '../../src/persistence/coordination.js';
 import { ClaimConflict } from '../../src/persistence/claim-ledger.js';
 import { StateStore } from '../../src/persistence/store.js';
 import { identifyProcess } from '../../src/persistence/process.js';
-import { controlPrefix } from '../../src/cli/cli-control.js';
+import { controlPrefix, declinedBytes } from '../../src/cli/cli-control.js';
 import { quote } from '../../src/shell.js';
 
 const identity = (await identifyProcess(process.pid))!;
@@ -850,4 +850,29 @@ test('--review sends its file argument through the bound mailbox and prints the 
   } finally {
     await host.close();
   }
+});
+
+test('a --declined file read that outlasts its deadline is refused', async () => {
+  const directory = await scratch('witch-cli-declined-');
+  const declines = join(directory, 'declines.md');
+  await writeFile(declines, 'a.md:1: declined\n');
+  assert.equal(String(await declinedBytes(declines)), 'a.md:1: declined\n');
+  const deadline = new AbortController();
+  const started = Promise.withResolvers<void>();
+  const stalled = Promise.withResolvers<void>();
+  let settled = false;
+
+  const read = declinedBytes(declines, deadline.signal, async (...args) => {
+    started.resolve();
+    await stalled.promise;
+    settled = true;
+
+    return open(...args);
+  });
+
+  await started.promise;
+  deadline.abort();
+  await assert.rejects(read, /could not be read within 30 seconds/);
+  assert.equal(settled, false);
+  stalled.resolve();
 });
