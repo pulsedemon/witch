@@ -852,7 +852,7 @@ export class RuntimeSwitch {
     );
   }
 
-  /** `to` qualifies on room or usable credits, unless a refusal still blocks it, with a model comparable to the one `from` ran. */
+  /** `to` qualifies on room, which a current denial of included usage removes, or on usable credits, unless a refusal still blocks it, with a model comparable to the one `from` ran. */
   private destination(
     from: string,
     to: string,
