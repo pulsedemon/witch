@@ -283,7 +283,7 @@ test('the policy page shows a usage reading that lands during the connection che
   assert.match(page!, /^claude 7D 41%/m);
 });
 
-test('the policy page shows a usage reading that lands during the policy write', async () => {
+test('the policy page shows a runtime and a usage reading that land during the policy write', async () => {
   const { snapshot } = fake({
     agents: [{ id: 'claude', label: 'claude', installed: true }],
     models: catalog.models,
@@ -297,6 +297,10 @@ test('the policy page shows a usage reading that lands during the policy write',
     write: async () => {
       coordinator.snapshot = {
         ...snapshot,
+        agents: [
+          ...snapshot.agents,
+          { id: 'codex', label: 'codex', installed: true },
+        ],
         accounts: {
           claude: {
             limits: [{ window: '7D', percent: 42, observedAt: Date.now() }],
@@ -314,6 +318,7 @@ test('the policy page shows a usage reading that lands during the policy write',
   );
 
   assert.match(page!, /^claude 7D 42%/m);
+  assert.match(page!, /^codex {2}sol → /m);
 });
 
 test('the policy page says unruled work is not moved for capacity while shifts are off', () => {

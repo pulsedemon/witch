@@ -1,4 +1,7 @@
-import { checkOpencodeConnection } from '../../agents/opencode/connection.js';
+import {
+  checkOpencodeConnection,
+  opencodeConnected,
+} from '../../agents/opencode/connection.js';
 import type { AccountReading } from '../../agents/types.js';
 import { refreshWait } from '../../core/runtime/router.js';
 import {
@@ -170,17 +173,18 @@ export async function delegation(
     signal: AbortSignal,
   ) => Promise<boolean | undefined> = checkOpencodeConnection,
 ): Promise<string | undefined> {
-  let current = (await policy?.read()) ?? defaultPolicy;
   const connected = await checkConnection(AbortSignal.timeout(refreshWait));
-  let view = routingView(coordinator.snapshot, connected);
+
+  /** built at each use: the snapshot can change, and the shared check can succeed, during the file reads and writes. */
+  const view = () =>
+    routingView(coordinator.snapshot, opencodeConnected() || connected);
+
+  // read after the connection wait, so a change another Witch saves during it isn't written back
+  let current = (await policy?.read()) ?? defaultPolicy;
 
   if (argument) {
-    const changed = changeDelegation(
-      argument,
-      current,
-      view.catalog,
-      view.installed,
-    );
+    const { catalog, installed } = view();
+    const changed = changeDelegation(argument, current, catalog, installed);
 
     if (typeof changed === 'string' || !policy) {
       coordinator.notice(
@@ -195,15 +199,15 @@ export async function delegation(
 
     await policy.write(changed);
     current = changed;
-    // a model catalog or usage reading can land during the write
-    view = routingView(coordinator.snapshot, connected);
   }
+
+  const { catalog, installed } = view();
 
   return delegationPage(
     current,
-    view.catalog,
+    catalog,
     coordinator.snapshot.accounts,
-    view.installed,
+    installed,
     Date.now(),
   );
 }
