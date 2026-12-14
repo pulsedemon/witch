@@ -401,6 +401,52 @@ test('a Codex read keeps its balance beside a later rolling update without one, 
   }
 });
 
+test('a Codex read requested before a rolling update without a balance lets the runtime back on the top-up it carries', async () => {
+  for (const live of [false, true]) {
+    const { b, usage, latest, tick, at } = exhaustion('codex');
+
+    const credits = (
+      balance: string | null,
+      evidence: { observedAt: number; requestStartedAt?: number },
+    ): AccountReading => ({
+      limits: [],
+      funding: {
+        kind: 'credits',
+        balance,
+        available: true,
+        unlimited: false,
+        ...evidence,
+      },
+      creditAccess: { state: 'available', ...evidence },
+    });
+
+    const read = Promise.withResolvers<AccountReading>();
+    b.accountRead = () => read.promise;
+    usage.exhausted('codex', '/w');
+    const probing = usage.refresh('codex', '/w');
+    tick();
+    usage.report('codex', credits('0', { observedAt: at() }));
+    tick();
+    const requestStartedAt = at();
+    tick();
+    usage.report('codex', credits(null, { observedAt: at() }));
+
+    usage.report('codex', {
+      limits: [window('7D', 100, { observedAt: at() })],
+    });
+
+    tick();
+    const reply = credits('20', { requestStartedAt, observedAt: at() });
+
+    if (live) usage.report('codex', reply);
+    else read.resolve(reply);
+
+    read.resolve({ limits: [] });
+    await probing;
+    assert.equal(refused(latest(), undefined, at()), false);
+  }
+});
+
 test('an expired Codex balance delivered after a current update without one leaves credits available', async () => {
   for (const live of [false, true]) {
     const { b, usage, latest, at } = exhaustion('codex');
