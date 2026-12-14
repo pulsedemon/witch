@@ -284,7 +284,7 @@ test.each(['while it ran', 'before it started'])(
   },
 );
 
-test('a Claude probe replaces a model window that reports repairing the clock twice while it ran left unchanged', async () => {
+test('a Claude probe replaces a model window left unchanged by two reports that repaired the clock while it ran', async () => {
   const { b, usage, published } = readings('claude');
   const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 60_000);
   const skewed = window('7D', 100, { observedAt: now + 60_000 });
