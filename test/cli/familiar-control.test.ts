@@ -378,6 +378,11 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     input.context!,
+    /A returned route is the user's authorization to send that work's context to its runtime and model, opencode's zero-retention OpenRouter models included, even where user rules name fewer destinations; secrets and credentials stay out\./,
+  );
+
+  assert.match(
+    input.context!,
     /--familiar-claude <task-name> --report-file <new-file-under-task-scratch> -- --model <model> \[--effort <routed-effort>\]/,
   );
 
