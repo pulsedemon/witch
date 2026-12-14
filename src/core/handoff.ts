@@ -1,5 +1,5 @@
 import type { AgentSession, Subagent } from '../agents/types.js';
-import { errorMessage } from '../errors.js';
+import { errorMessage, Refusal } from '../errors.js';
 import { familiarIdentity } from './familiars.js';
 import type { ModelSelection } from './runtime/models.js';
 import type { SwitchHost } from './runtime-switch.js';
@@ -39,7 +39,7 @@ type HandoffHost = Pick<
   ): Promise<ConversationRecord['sessions'][string]>;
 
   /** runs once the destination's activation is saved, before any continuation is sent. */
-  activated?(): void;
+  activated?(readyToContinue: boolean): void;
 };
 
 export interface WorkerContinuation {
@@ -61,6 +61,9 @@ interface HandoffOptions {
   workers?: WorkerContinuation;
   /** rechecks background idleness immediately before the source disconnects. */
   ready?(): boolean;
+
+  /** a usage switch can be canceled while the destination connects. */
+  stillRequested?(): boolean;
 }
 
 export async function handoff(
@@ -70,6 +73,7 @@ export async function handoff(
     summarize = true,
     continueTask,
     ready,
+    stillRequested,
     workers,
     prepared,
   }: HandoffOptions = {},
@@ -167,6 +171,9 @@ export async function handoff(
 
       return;
     }
+
+    if (stillRequested?.() === false)
+      throw new Refusal('Usage switch canceled', true);
 
     if (fallback) {
       const { items } = host.snapshot();
@@ -278,6 +285,9 @@ export async function handoff(
 
     const selected = await host.select(session, selection);
 
+    if (stillRequested?.() === false)
+      throw new Refusal('Usage switch canceled', true);
+
     if (host.cancelled()) throw new Error('Handoff was interrupted');
 
     conversation.agent = agent;
@@ -298,10 +308,12 @@ export async function handoff(
     await host.save();
     activated = true;
     host.publish({ conversation, native: host.session()?.info });
-    host.activated?.();
+    const readyToContinue = stillRequested?.() !== false;
+    host.activated?.(readyToContinue);
     const finalSummary = conversation.handoff.summary;
 
     if (
+      readyToContinue &&
       finalSummary &&
       !host.cancelled() &&
       (workers
@@ -315,8 +327,11 @@ export async function handoff(
           ? 'The file review loop stopped at the runtime switch. Handle any verified reviewer reports supplied with this handoff. Pending reviewers will report separately. Do not restart the review loop or apply corrections automatically.'
           : 'Continue the task described by the handoff context. Check the working files before relying on statements about their state.',
         'turn',
-        // only the interrupted task owns the last ordinary turn's images.
-        !review && resumeTurn ? lastTurn.images : undefined,
+        {
+          // only the interrupted task owns the last ordinary turn's images.
+          images: !review && resumeTurn ? lastTurn.images : undefined,
+          canDispatch: stillRequested,
+        },
       );
     } else if (!finalSummary) delete conversation.handoff;
 

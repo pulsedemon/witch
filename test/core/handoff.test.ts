@@ -1117,8 +1117,8 @@ test.each(['completed', 'failed'] as const)(
     await handoff(
       {
         ...host,
-        send: (prompt, kind, images) => {
-          if (kind === 'turn') received.push(images);
+        send: (prompt, kind, options) => {
+          if (kind === 'turn') received.push(options?.images);
 
           return host.send(prompt, kind);
         },

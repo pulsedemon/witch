@@ -228,9 +228,10 @@ export class PromptDelivery {
   haltRaised(reported = false): void {
     this.halts++;
 
-    // a reported error drops the request once its own publish has shown it
-    if (reported) this.reports++;
-    else this.dropReviewRequest('a turn failed');
+    if (reported) {
+      this.reports++;
+      this.runtimes.haltExhaustion();
+    } else this.dropReviewRequest('a turn failed');
   }
 
   /** a native run's reported end, or with no outcome `nativeRunning` going false. `start` counts native run starts, so a run outside a turn that ended unfinished, or never reported its end, drops the request as a failed turn does. */
@@ -1358,7 +1359,7 @@ export class PromptDelivery {
           result.exhausted &&
           // an Escape as the turn fails stops the switch too
           !this.host.cancelled() &&
-          (await this.runtimes.continueAfterExhaustion(result.limit)) &&
+          (await this.runtimes.continueAfterExhaustion(result)) &&
           !this.host.halted()
         )
           continue;

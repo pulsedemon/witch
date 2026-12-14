@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import { aborted, errorMessage } from '../errors.js';
 import type { AgentSession, TurnPurpose, TurnResult } from '../agents/types.js';
+import { unreadAfterBackgroundExhaustion } from '../agents/types.js';
 import type { Memory, MemoryScope } from '../memory/memory.js';
 import type { Workspace } from '../memory/workspace.js';
 import type { ConversationStore } from '../persistence/store.js';
@@ -81,6 +82,8 @@ const purposes = {
 } as const satisfies Record<TurnKind, TurnPurpose>;
 
 interface TurnOptions {
+  /** rechecks a pending usage switch after continuation setup. */
+  canDispatch?: () => boolean;
   delivered?: () => void;
   /** the user row is shown, just before the save that records it. */
   showing?: () => void;
@@ -617,6 +620,8 @@ export class TurnRunner {
     try {
       const scope = await this.memory.scopePaths(this.host.conversation().cwd);
 
+      if (options.queued && this.host.deliveryHeld()) return;
+
       const session =
         this.link.live(this.host.conversation().agent) ??
         (await this.connectForTurn(scope));
@@ -692,6 +697,7 @@ export class TurnRunner {
     prompt: string,
     kind: TurnKind,
     {
+      canDispatch,
       delivered,
       showing,
       unsent,
@@ -725,6 +731,9 @@ export class TurnRunner {
       read,
     );
 
+    if (queued && this.host.deliveryHeld())
+      return { status: 'interrupted', text: '', inputUnsent: true };
+
     let session: AgentSession | undefined;
 
     try {
@@ -744,11 +753,13 @@ export class TurnRunner {
       return failed;
     }
 
-    if (!session || this.host.cancelled())
-      return { status: 'interrupted', text: '' };
+    const over = () =>
+      this.host.cancelled() ||
+      session?.closed === true ||
+      canDispatch?.() === false;
 
-    const open = session;
-    const over = () => this.host.cancelled() || open.closed;
+    if (!session || over()) return { status: 'interrupted', text: '' };
+
     const command = kind === 'turn' ? shellCommand(prompt) : undefined;
 
     if (!answer)
@@ -974,6 +985,9 @@ export class TurnRunner {
             const sending = session.send(input.prompt, {
               skill: skillCall(prompt, this.host.snapshot().skills),
               context: input.context,
+              ...((canDispatch || (queued && command === undefined)) && {
+                canDispatch: () => !over() && !held(),
+              }),
               ...(reports
                 ? { familiarReports: reports.prepare }
                 : report && { familiarReports: [report.text] }),
@@ -1016,6 +1030,7 @@ export class TurnRunner {
         result = { status: 'failed', text: '', error: errorMessage(error) };
       }
 
+      this.recordExhaustion(activity, result);
       reports?.settle(result);
 
       // a correction's findings belong to its /review, which counts them on `delivered` and never retains them
@@ -1060,7 +1075,7 @@ export class TurnRunner {
 
       this.retain(conversation.id, result.unreadContext);
 
-      if (ordinary && !back) {
+      if (ordinary && !back && !unreadAfterBackgroundExhaustion(result)) {
         const { items } = this.host.snapshot();
         // the turn's own row and the steers accepted after it; an unread row's images were cleared above
         const start = items.findIndex(({ id }) => id === row);
@@ -1220,6 +1235,7 @@ export class TurnRunner {
       (text) => this.host.notice(text),
     );
 
+    this.recordExhaustion(activity, result);
     this.host.failed(result.status !== 'completed');
     await this.finishActivity(activity, result);
     await this.host.save();
@@ -1227,6 +1243,19 @@ export class TurnRunner {
     if (this.host.cancelled()) this.host.failed(true);
 
     return this.host.cancelled() ? { status: 'interrupted', text: '' } : result;
+  }
+
+  private recordExhaustion(activity: Activity, result: TurnResult): void {
+    if (
+      result.status === 'failed' &&
+      result.exhausted &&
+      !unreadAfterBackgroundExhaustion(result)
+    )
+      this.usage.exhausted(
+        activity.agent,
+        this.host.conversation().cwd,
+        result.limit,
+      );
   }
 
   private async finishActivity(

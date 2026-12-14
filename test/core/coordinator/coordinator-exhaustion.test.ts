@@ -573,59 +573,81 @@ test('a /model switch whose summary fails leaves out a queued prompt whose input
   }
 });
 
-test('a destination at 100% with verified credits qualifies once a forced refresh renews its due reading', async () => {
-  let funded = false;
+for (const [basis, reason] of [
+  ['credits', 'codex 7D 100%, 27 credits has usable credits'],
+  ['permission', 'codex allows included usage'],
+] as const)
+  test(`a destination at 100% qualifies when a forced refresh finds ${basis}`, async () => {
+    let ready = false;
 
-  const { coordinator, claude, codex } = await exhaustion((_, codex) => {
-    codex.accountRead = async () => {
-      const observedAt = Date.now();
+    const { coordinator, claude, codex } = await exhaustion((_, codex) => {
+      codex.accountRead = async () => {
+        const observedAt = Date.now();
+        const limits = [{ window: '7D', percent: 100, observedAt }];
 
-      return {
-        limits: [{ window: '7D', percent: 100, observedAt }],
-        ...(funded
+        if (!ready) return { limits };
+
+        return basis === 'permission'
           ? {
+              limits,
+              ordinaryUsage: { allowed: true, observedAt },
+              creditAccess: { state: 'unavailable', observedAt },
+            }
+          : {
+              limits,
               funding: {
-                kind: 'credits' as const,
+                kind: 'credits',
                 unlimited: false,
                 available: true,
                 observedAt,
               },
               creditBalance: { amount: '27', observedAt },
-              creditAccess: { state: 'available' as const, observedAt },
-            }
-          : {}),
+              creditAccess: { state: 'available', observedAt },
+            };
       };
-    };
+    });
+
+    try {
+      ready = true;
+      claude.exhaust = (prompt) => prompt.includes('First');
+      await coordinator.send('First');
+      assert.equal(codex.accountReads.length, 2);
+      assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
+
+      assert.ok(
+        notices(coordinator).includes(
+          `claude is out of usage. Continuing on codex · gpt-6.1-astra: ${reason}`,
+        ),
+      );
+
+      assert.deepEqual(
+        codex.inputs.map(({ prompt }) => prompt),
+        [continuation],
+      );
+    } finally {
+      await coordinator.close();
+    }
   });
-
-  try {
-    // the connect read left a due reading whose attempt is under 10 minutes old
-    funded = true;
-    claude.exhaust = (prompt) => prompt.includes('First');
-    await coordinator.send('First');
-    assert.equal(codex.accountReads.length, 2);
-    assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
-
-    assert.ok(
-      notices(coordinator).includes(
-        'claude is out of usage. Continuing on codex · gpt-6.1-astra: codex 7D 100%, 27 credits has usable credits',
-      ),
-    );
-
-    assert.deepEqual(
-      codex.inputs.map(({ prompt }) => prompt),
-      [continuation],
-    );
-  } finally {
-    await coordinator.close();
-  }
-});
 
 for (const [blocker, prepare, reason] of [
   [
     'a destination at 100% without credits',
     (codex: FixtureAgent) => (codex.accountRead = reading(100)),
     'codex 7D 100% has no room',
+  ],
+  [
+    'a Codex destination with current denial below 100% and no credits',
+    (codex: FixtureAgent) =>
+      (codex.accountRead = async () => {
+        const observedAt = Date.now();
+
+        return {
+          limits: [{ window: '7D', percent: 40, observedAt }],
+          ordinaryUsage: { allowed: false, observedAt },
+          creditAccess: { state: 'unavailable', observedAt },
+        };
+      }),
+    'codex allows no included usage and has no verified usable credits',
   ],
   [
     'a destination whose fresh reading denies included usage beside a window it left in place',
@@ -640,7 +662,7 @@ for (const [blocker, prepare, reason] of [
             }
           : { limits: [{ window: '7D', percent: 40, observedAt: Date.now() }] };
     },
-    'codex 7D 40%, included usage not allowed has no room',
+    'codex allows no included usage and has no verified usable credits',
   ],
   [
     'a destination whose comparable model has spent its own window beside a weekly window with room',
@@ -946,6 +968,7 @@ test('a settlement error stays shown and nothing switches', async () => {
 
     await coordinator.send('First');
     assert.match(coordinator.snapshot.error ?? '', /memory is unreadable/);
+    assert.ok(coordinator.snapshot.accounts.claude?.exhausted?.length);
     assert.equal(coordinator.snapshot.conversation!.agent, 'claude');
     assert.equal(codex.sessions.length, 0);
   } finally {
@@ -1148,6 +1171,7 @@ test('an exhausted review-feedback turn does not switch', async (t) => {
   );
 
   assert.deepEqual(outOfUsage(coordinator), []);
+  assert.ok(coordinator.snapshot.accounts.a?.exhausted?.length);
   assert.equal(coordinator.snapshot.conversation!.agent, 'a');
   assert.equal(b.sessions.length, 0);
 });
@@ -1294,6 +1318,7 @@ for (const laterWriter of [
 
       await coordinator.send('remember-port');
       assert.equal(coordinator.snapshot.recovery?.kind, 'pending');
+      assert.ok(coordinator.snapshot.accounts.claude?.exhausted?.length);
 
       if (
         laterWriter === 'different parent' ||

@@ -2,11 +2,15 @@ import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
+import type { AgentEvent } from '../../../src/agents/types.js';
 import { Workspace } from '../../../src/memory/workspace.js';
 import { Attachments } from '../../../src/core/attachments.js';
+import { waitWhile } from '../../../src/core/snapshot.js';
+import { refused } from '../../../src/core/runtime/usage.js';
+import type { ConversationRecord } from '../../../src/core/state.js';
 import { callControl } from '../../../src/persistence/control.js';
 import { ConversationStore } from '../../../src/persistence/store.js';
-import { FixtureAgent, TurnGate } from '../../fixtures/agent.js';
+import { FixtureAgent, holdConnect, TurnGate } from '../../fixtures/agent.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import {
   pauseDiscovery,
@@ -84,25 +88,149 @@ test('background exhaustion continues completed work with reports before queued 
   }
 });
 
-test("a background exhaustion's switch names the limit its event carried", async () => {
+test('a pending background switch reports the later account-wide limit', async () => {
   const { coordinator, codex, emit } = await completedForBackground();
 
   try {
     emit({ type: 'running', running: true });
-    emit({ type: 'exhausted', limit: { window: '5H' } });
+    emit({ type: 'exhausted', limit: { window: '7D' } });
+
+    emit({
+      type: 'exhausted',
+      limit: { window: '5H', credits: 'out of credits' },
+    });
+
     emit({ type: 'running', running: false });
 
-    await until(
-      'background continuation',
-      () => codex.inputs.length === 1 && coordinator.snapshot.phase === 'idle',
+    await waitWhile(
+      coordinator.subscribe,
+      () => codex.inputs.length === 0 || coordinator.snapshot.phase !== 'idle',
     );
 
     assert.ok(
       notices(coordinator).includes(
-        "claude's 5H limit is used up. Continuing on codex · gpt-6.1-astra: codex 7D 40% has room",
+        "claude's 5H limit is used up (credits unavailable: out of credits). Continuing on codex · gpt-6.1-astra: codex 7D 40% has room",
       ),
       notices(coordinator).join('\n'),
     );
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('a workflow can hold a background switch after native idle', async () => {
+  const { coordinator, claude, codex, emit } = await completedForBackground();
+  const { session } = claude.sessions.at(-1)!;
+  const watch: { settled?: () => undefined } = {};
+  let active = true;
+  Object.defineProperty(session, 'backgroundActive', { get: () => active });
+
+  session.onBackgroundSettled = (listener) => {
+    watch.settled = listener;
+
+    return () => {
+      delete watch.settled;
+    };
+  };
+
+  try {
+    emit({ type: 'running', running: true });
+    emit({ type: 'exhausted' });
+    await coordinator.send('Queued during the workflow');
+    emit({ type: 'running', running: false });
+    assert.equal(coordinator.snapshot.phase, 'idle');
+    assert.equal(session.closed, false);
+    assert.equal(codex.inputs.length, 0);
+    active = false;
+    assert.ok(watch.settled);
+    watch.settled();
+
+    await waitWhile(
+      coordinator.subscribe,
+      () => codex.inputs.length < 2 || coordinator.snapshot.phase !== 'idle',
+    );
+
+    assert.deepEqual(
+      codex.inputs.map(({ prompt }) => prompt),
+      [continuation, 'Queued during the workflow'],
+    );
+
+    assert.equal(watch.settled, undefined);
+  } finally {
+    active = false;
+    await coordinator.close();
+  }
+});
+
+test('an unread prompt recovers behind a scoped background refusal without creating an account-wide block', async () => {
+  const fable = 'claude-fable-5-2';
+
+  const { coordinator, claude, codex, store } = await exhaustion((claude) => {
+    claude.catalog.push(...models([fable]));
+  });
+
+  try {
+    const image = join(await scratch('witch-exhaustion-image-'), 'image.png');
+    await writeFile(image, png(2, 2));
+    await coordinator.send(coordinator.paste(image, 'Review schema changes')!);
+    await coordinator.selectModel({ agent: 'claude', id: fable });
+    const { session, options } = claude.sessions.at(-1)!;
+
+    vi.spyOn(session, 'send').mockImplementationOnce(async () => {
+      options.onEvent({
+        type: 'exhausted',
+        limit: { window: '7D', model: 'Fable' },
+      });
+
+      return { status: 'failed', text: '', exhausted: true, inputUnread: true };
+    });
+
+    const connect = codex.connect.bind(codex);
+    let resumed: ConversationRecord['lastTurn'];
+
+    vi.spyOn(codex, 'connect').mockImplementationOnce(async (options) => {
+      const native = await connect(options);
+      const send = native.send.bind(native);
+
+      native.send = async (prompt, opts) => {
+        if (prompt === continuation)
+          resumed = (await store.records()).records[0]!.lastTurn;
+
+        return send(prompt, opts);
+      };
+
+      return native;
+    });
+
+    await coordinator.send('Recover this prompt');
+
+    assert.equal(
+      refused(coordinator.snapshot.accounts.claude, fable, Date.now()),
+      true,
+    );
+
+    assert.equal(
+      refused(
+        coordinator.snapshot.accounts.claude,
+        'claude-opus-5-5',
+        Date.now(),
+      ),
+      false,
+    );
+
+    assert.equal(coordinator.snapshot.conversation?.agent, 'codex');
+
+    assert.deepEqual(
+      codex.inputs.map(({ prompt }) => prompt),
+      [continuation, 'Recover this prompt'],
+    );
+
+    // the unread prompt left the completed turn in place, and a completed turn's images aren't resent
+    assert.equal(resumed?.status, 'completed');
+    assert.deepEqual(resumed.images, claude.inputs[0]!.images);
+    assert.equal(resumed.images?.length, 1);
+    assert.equal(codex.inputs[0]!.images, undefined);
+    assert.equal(codex.inputs[1]!.images, undefined);
   } finally {
     await coordinator.close();
   }
@@ -181,6 +309,30 @@ test('Escape cancels a pending background switch and late events cannot revive i
   }
 });
 
+test('Escape during an automatic continuation leaves queued input for the composer', async () => {
+  const { coordinator, claude, codex } = await exhaustion();
+  const gate = new TurnGate();
+  codex.gate = gate;
+  codex.refuseSteer = true;
+
+  try {
+    claude.exhaust = () => true;
+    const sending = coordinator.send('Out of usage');
+    await gate.entered;
+    await coordinator.send('Keep queued');
+    await coordinator.interrupt();
+    gate.open();
+    await sending;
+    assert.deepEqual(coordinator.snapshot.queue, ['Keep queued']);
+    assert.equal(coordinator.snapshot.queueOwned, false);
+    assert.equal(codex.inputs.length, 1);
+    assert.equal(codex.inputs[0]?.prompt, continuation);
+  } finally {
+    gate.open();
+    await coordinator.close();
+  }
+});
+
 test('an interrupt during a pending switch leaves a prompt the run held for the next submission', async () => {
   const { coordinator, claude, codex, emit } = await completedForBackground();
 
@@ -203,7 +355,7 @@ test('an interrupt during a pending switch leaves a prompt the run held for the 
   }
 });
 
-test('an error reported while a switch is pending gives the held queue back', async () => {
+test('an error reported while a switch is pending lets the next submission drain the queue', async () => {
   const { coordinator, claude, codex, emit } = await completedForBackground();
 
   try {
@@ -218,7 +370,248 @@ test('an error reported while a switch is pending gives the held queue back', as
     assert.equal(coordinator.snapshot.queueOwned, false);
     assert.equal(claude.inputs.length, 1);
     assert.equal(codex.inputs.length, 0);
+    assert.deepEqual(coordinator.snapshot.queue, ['Held by the switch']);
+    await coordinator.send('Resumed after the error');
+    assert.equal(coordinator.snapshot.error, undefined);
+    assert.deepEqual(coordinator.snapshot.queue, []);
+
+    assert.deepEqual(
+      claude.inputs.map(({ prompt }) => prompt),
+      ['Review schema changes', 'Held by the switch\nResumed after the error'],
+    );
+
+    assert.equal(codex.inputs.length, 0);
   } finally {
+    await coordinator.close();
+  }
+});
+
+test('an exhaustion reported after an error records the refusal and leaves the next prompt runnable', async () => {
+  const { coordinator, claude, codex, emit } = await completedForBackground();
+
+  try {
+    coordinator.report(new Error('Already halted'));
+    emit({ type: 'exhausted', limit: { window: '5H' } });
+
+    assert.equal(
+      refused(coordinator.snapshot.accounts.claude, undefined, Date.now()),
+      true,
+    );
+
+    await coordinator.send('Resume after the halt');
+    assert.equal(claude.inputs.at(-1)?.prompt, 'Resume after the halt');
+    assert.equal(codex.inputs.length, 0);
+  } finally {
+    await coordinator.close();
+  }
+});
+
+async function cancelsSwitchOnError(
+  stage: 'background connection' | 'ordinary connection' | 'ordinary refresh',
+) {
+  const { coordinator, claude, codex, emit, store } =
+    await completedForBackground();
+
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+
+  if (stage === 'ordinary refresh') {
+    codex.accountRead = async () => {
+      entered.resolve();
+      await release.promise;
+
+      return reading(40)();
+    };
+  } else codex.beforeConnect = holdConnect(entered, release);
+
+  try {
+    let sending: Promise<void> | undefined;
+
+    if (stage === 'background connection') emit({ type: 'exhausted' });
+    else {
+      claude.exhaust = (prompt) => prompt === 'Refused ordinary work';
+      sending = coordinator.send('Refused ordinary work');
+    }
+
+    await entered.promise;
+    coordinator.report(new Error('Halted during the switch'));
+
+    if (stage === 'ordinary refresh') await sending;
+
+    release.resolve();
+
+    await waitWhile(
+      coordinator.subscribe,
+      () => coordinator.snapshot.phase !== 'idle',
+    );
+
+    const saved = (await store.records()).records[0]!;
+    assert.equal(saved.agent, 'claude');
+    assert.equal(saved.handoff, undefined);
+    assert.equal(saved.sessions.codex, undefined);
+    assert.equal(coordinator.snapshot.error, 'Halted during the switch');
+    assert.equal(codex.inputs.length, 0);
+    await coordinator.send('Resume on the source');
+    assert.equal(claude.inputs.at(-1)?.prompt, 'Resume on the source');
+  } finally {
+    release.resolve();
+    await coordinator.close();
+  }
+}
+
+test.each([
+  'background connection',
+  'ordinary connection',
+  'ordinary refresh',
+] as const)('an error during %s cancels activation', cancelsSwitchOnError);
+
+test('an error during continuation setup preserves the handoff for the next prompt', async () => {
+  const { coordinator, claude, codex, memory, store } = await exhaustion();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const scope = memory.scopePaths.bind(memory);
+  let paused = false;
+
+  vi.spyOn(memory, 'scopePaths').mockImplementation(async (...args) => {
+    if (
+      !paused &&
+      coordinator.snapshot.phase === 'running' &&
+      coordinator.snapshot.conversation?.agent === 'codex'
+    ) {
+      paused = true;
+      entered.resolve();
+      await release.promise;
+    }
+
+    return scope(...args);
+  });
+
+  try {
+    claude.exhaust = (prompt) => prompt === 'Refused ordinary work';
+    const sending = coordinator.send('Refused ordinary work');
+    await entered.promise;
+    coordinator.report(new Error('Halted during continuation setup'));
+    release.resolve();
+    await sending;
+    const saved = (await store.records()).records[0]!;
+    assert.equal(saved.agent, 'codex');
+    assert.equal(saved.handoff?.activated, true);
+    assert.equal(codex.inputs.length, 0);
+    await coordinator.send('Resume on the destination');
+
+    assert.deepEqual(
+      codex.inputs.map(({ prompt }) => prompt),
+      ['Resume on the destination'],
+    );
+
+    assert.match(codex.inputs[0]!.context!, /Refused ordinary work/);
+  } finally {
+    release.resolve();
+    await coordinator.close();
+  }
+});
+
+test.each(['connection', 'dispatch'] as const)(
+  'an account denial before %s keeps the automatic continuation and queue unsent',
+  async (stage) => {
+    const { coordinator, claude, codex, memory, store } = await exhaustion();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+
+    const deny = async (emit: (event: AgentEvent) => void) => {
+      entered.resolve();
+      await release.promise;
+      const observedAt = Date.now();
+
+      emit({
+        type: 'usage',
+        usage: {
+          account: {
+            limits: [],
+            ordinaryUsage: { allowed: false, observedAt },
+            funding: { kind: 'unavailable', observedAt },
+            creditAccess: { state: 'unavailable', observedAt },
+          },
+        },
+      });
+    };
+
+    if (stage === 'connection')
+      codex.beforeConnect = ({ onEvent }) => deny(onEvent);
+    else {
+      const scope = memory.scopePaths.bind(memory);
+      let denied = false;
+
+      vi.spyOn(memory, 'scopePaths').mockImplementation(async (...args) => {
+        if (
+          !denied &&
+          coordinator.snapshot.phase === 'running' &&
+          coordinator.snapshot.conversation?.agent === 'codex'
+        ) {
+          denied = true;
+          await deny(codex.sessions.at(-1)!.options.onEvent);
+        }
+
+        return scope(...args);
+      });
+    }
+
+    try {
+      claude.exhaust = (prompt) => prompt === 'Refused ordinary work';
+      const sending = coordinator.send('Refused ordinary work');
+      await entered.promise;
+      await coordinator.send('Keep input for the user');
+      release.resolve();
+      await sending;
+      const saved = (await store.records()).records[0]!;
+      assert.equal(saved.agent, stage === 'connection' ? 'claude' : 'codex');
+      assert.equal(codex.inputs.length, 0);
+      assert.deepEqual(coordinator.snapshot.queue, ['Keep input for the user']);
+      assert.equal(coordinator.snapshot.queueOwned, false);
+
+      if (stage === 'dispatch') assert.equal(saved.handoff?.activated, true);
+    } finally {
+      release.resolve();
+      await coordinator.close();
+    }
+  },
+);
+
+test('commands queued during destination refresh stop the switch before disconnect', async () => {
+  const { coordinator, claude, codex } = await completedForBackground();
+  const entered = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<void>();
+  const { session } = claude.sessions.at(-1)!;
+  let release: (() => void) | undefined;
+
+  codex.accountRead = async () => {
+    entered.resolve();
+    await reply.promise;
+
+    return reading(40)();
+  };
+
+  try {
+    claude.exhaust = (prompt) => prompt === 'Refused ordinary work';
+    const sending = coordinator.send('Refused ordinary work');
+    await entered.promise;
+    release = coordinator.holdPromptDelivery();
+    reply.resolve();
+    await sending;
+
+    assert.equal(
+      notices(coordinator).filter((text) =>
+        text.includes('commands are pending'),
+      ).length,
+      1,
+    );
+
+    assert.equal(session.closed, false);
+    assert.equal(coordinator.snapshot.conversation?.agent, 'claude');
+    assert.equal(codex.inputs.length, 0);
+  } finally {
+    reply.resolve();
+    release?.();
     await coordinator.close();
   }
 });
@@ -238,9 +631,9 @@ test('background memory waits for recovery, then continues completed work on the
     emit({ type: 'exhausted' });
     emit({ type: 'running', running: false });
 
-    await until(
-      'background memory recovery',
-      () => coordinator.snapshot.phase === 'recovery',
+    await waitWhile(
+      coordinator.subscribe,
+      () => coordinator.snapshot.phase !== 'recovery',
     );
 
     assert.equal(codex.inputs.length, 0);
@@ -260,9 +653,9 @@ test('background memory waits for recovery, then continues completed work on the
     await coordinator.send('Queued during recovery');
     await coordinator.recoverMemory('accept');
 
-    await until(
-      'recovered background continuation',
-      () => codex.inputs.length === 2 && coordinator.snapshot.phase === 'idle',
+    await waitWhile(
+      coordinator.subscribe,
+      () => codex.inputs.length < 2 || coordinator.snapshot.phase !== 'idle',
     );
 
     assert.deepEqual(
@@ -273,6 +666,61 @@ test('background memory waits for recovery, then continues completed work on the
     assert.match(codex.inputs[0]!.context!, /Background note/);
     assert.equal(claude.inputs.length, 1);
   } finally {
+    await coordinator.close();
+  }
+});
+
+test('a blocked recovery retry holds the queue even after the source disconnected', async () => {
+  const { coordinator, claude, codex, emit } = await completedForBackground();
+  const { session, options } = claude.sessions.at(-1)!;
+  const close = session.close.bind(session);
+  let release: (() => void) | undefined;
+
+  vi.spyOn(session, 'close').mockImplementationOnce(async (...args) => {
+    await writeFile(
+      join(options.memoryDirectories[1]!, 'MEMORY.md'),
+      'Notes written during disconnect.',
+    );
+
+    return close(...args);
+  });
+
+  try {
+    emit({ type: 'exhausted' });
+
+    await waitWhile(
+      coordinator.subscribe,
+      () => coordinator.snapshot.phase !== 'recovery',
+    );
+
+    assert.equal(session.closed, true);
+    release = coordinator.holdPromptDelivery();
+    await coordinator.send('Keep this queued');
+    await coordinator.recoverMemory('discard');
+
+    await waitWhile(
+      coordinator.subscribe,
+      () =>
+        coordinator.snapshot.phase !== 'idle' ||
+        !notices(coordinator).some((text) =>
+          text.includes('commands are pending'),
+        ),
+    );
+
+    release();
+
+    await waitWhile(
+      coordinator.subscribe,
+      () =>
+        coordinator.snapshot.phase !== 'idle' ||
+        coordinator.snapshot.queueOwned,
+    );
+
+    assert.deepEqual(coordinator.snapshot.queue, ['Keep this queued']);
+    assert.equal(claude.inputs.length, 1);
+    assert.equal(codex.inputs.length, 0);
+  } finally {
+    release?.();
     await coordinator.close();
   }
 });
@@ -376,14 +824,23 @@ test('a background continuation that exhausts the destination stops after one ho
   const { coordinator, claude, codex, emit } = await completedForBackground(
     (_, codex) => {
       codex.exhaust = () => true;
+
+      codex.exhaustLimit = {
+        window: '7D',
+        credits: 'workspace spending disabled',
+      };
     },
   );
 
   try {
     emit({ type: 'exhausted' });
 
-    await until('destination exhaustion', () =>
-      notices(coordinator).some((text) => text.includes('also out of usage')),
+    const notice =
+      "codex's 7D limit is also used up (credits unavailable: workspace spending disabled). The conversation stays on codex.";
+
+    await waitWhile(
+      coordinator.subscribe,
+      () => !notices(coordinator).includes(notice),
     );
 
     assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
@@ -463,6 +920,89 @@ test('a peer pause cancels background switching and a later continuation preserv
   assert.equal((await target.query()).ownClaim?.id, claim.claim.id);
   assert.equal(claude.inputs.length, 2);
   assert.equal(target.coordinator.snapshot.conversation!.agent, 'codex');
+});
+
+test('resuming a preparation-time peer pause leaves the exhausted source queue in the composer', async (t) => {
+  pauseDiscovery(vi.spyOn);
+  const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
+  const initiator = await f.start('A');
+  const claude = new FixtureAgent('claude');
+  const codex = new FixtureAgent('codex');
+  claude.catalog.splice(0, Infinity, ...models(['claude-fable-5-2']));
+  codex.catalog.splice(0, Infinity, ...models(['gpt-6-astra']));
+
+  for (const adapter of [claude, codex]) adapter.accountRead = reading(10);
+
+  const target = await f.start(
+    'B',
+    {},
+    [claude, codex].map((adapter) => ({ adapter, executable: adapter.id })),
+  );
+
+  const { coordinator } = target;
+  await coordinator.selectModel({ agent: 'claude', id: 'claude-fable-5-2' });
+  await coordinator.send('Work on the task');
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const stopped = Promise.withResolvers<void>();
+  const { session, options } = claude.sessions.at(-1)!;
+  const flush = ConversationStore.prototype.flush;
+  const interrupt = session.interrupt.bind(session);
+  let preparing = false;
+
+  vi.spyOn(ConversationStore.prototype, 'flush').mockImplementation(
+    async function (this: ConversationStore) {
+      if (!preparing && coordinator.snapshot.phase === 'switching') {
+        preparing = true;
+        entered.resolve();
+        await release.promise;
+      }
+
+      return flush.call(this);
+    },
+  );
+
+  vi.spyOn(session, 'interrupt').mockImplementationOnce(async (...args) => {
+    stopped.resolve();
+
+    return interrupt(...args);
+  });
+
+  try {
+    options.onEvent({ type: 'exhausted' });
+    await entered.promise;
+    await coordinator.send('Held during preparation');
+
+    const pause = await callControl(await initiator.binding(), {
+      kind: 'pause',
+      to: [coordinator.snapshot.conversation!.id],
+    });
+
+    if (pause.kind !== 'pause') assert.fail(JSON.stringify(pause));
+
+    await target.coordination.context();
+    await stopped.promise;
+    release.resolve();
+
+    await waitWhile(
+      coordinator.subscribe,
+      () => coordinator.snapshot.phase !== 'idle',
+    );
+
+    await callControl(await initiator.binding(), {
+      kind: 'resume',
+      pause: pause.pause.id,
+    });
+
+    await target.coordination.context();
+    assert.equal(await quiescent(coordinator), true);
+    assert.deepEqual(coordinator.snapshot.queue, ['Held during preparation']);
+    assert.equal(coordinator.snapshot.queueOwned, false);
+    assert.equal(claude.inputs.length, 1);
+    assert.equal(codex.inputs.length, 0);
+  } finally {
+    release.resolve();
+  }
 });
 
 test('background settlement failure releases pending compaction and keeps the source', async () => {
@@ -665,60 +1205,134 @@ test('a steering image prepared across exhaustion stays queued for the destinati
   }
 });
 
-test('background rejection during transcript flush keeps dirty memory for recovery', async () => {
-  const { coordinator, claude, codex, emit, store } =
-    await completedForBackground();
+for (const stage of ['scope', 'activity'] as const)
+  test(`exhaustion during queued ${stage} setup prevents reconnecting the exited source`, async () => {
+    const { coordinator, claude, codex, memory, emit } =
+      await completedForBackground();
 
-  const entered = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
-  const flush = ConversationStore.prototype.flush;
-  let armed = false;
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
 
-  const send = claude.sessions
-    .at(-1)!
-    .session.send.bind(claude.sessions.at(-1)!.session);
+    const hold = <T>(operation: () => Promise<T>) => {
+      entered.resolve();
 
-  vi.spyOn(claude.sessions.at(-1)!.session, 'send').mockImplementation(
-    async (...args) => {
-      const result = await send(...args);
-      armed = true;
+      return release.promise.then(operation);
+    };
 
-      return result;
-    },
-  );
+    if (stage === 'scope') {
+      const scope = memory.scopePaths.bind(memory);
 
-  vi.spyOn(ConversationStore.prototype, 'flush').mockImplementation(
-    async function (this: ConversationStore) {
-      if (armed) {
-        armed = false;
-        entered.resolve();
-        await release.promise;
-      }
+      vi.spyOn(memory, 'scopePaths').mockImplementationOnce((...args) =>
+        hold(() => scope(...args)),
+      );
+    } else {
+      const begin = Workspace.prototype.begin;
 
-      return flush.call(this);
-    },
-  );
+      vi.spyOn(Workspace.prototype, 'begin').mockImplementationOnce(function (
+        this: Workspace,
+        ...args
+      ) {
+        return hold(() => begin.apply(this, args));
+      });
+    }
 
-  try {
-    const sending = coordinator.send('remember-port');
-    await entered.promise;
-    emit({ type: 'exhausted' });
-    release.resolve();
-    await sending;
-    assert.equal(coordinator.snapshot.phase, 'recovery');
-    assert.match(coordinator.snapshot.recovery!.diff, /4567/);
+    try {
+      const { session } = claude.sessions.at(-1)!;
+      const sending = coordinator.send('New prompt');
+      await entered.promise;
+      emit({ type: 'exhausted' });
+      await session.close();
+      release.resolve();
+      await sending;
+      await waitWhile(coordinator.subscribe, () => codex.inputs.length < 2);
+      assert.equal(claude.sessions.length, 1);
+      const prompts = codex.inputs.map(({ prompt }) => prompt);
+      assert.deepEqual(prompts, [continuation, 'New prompt']);
+    } finally {
+      release.resolve();
+      await coordinator.close();
+    }
+  });
 
-    assert.equal(
-      (await store.records()).records[0]!.lastTurn!.status,
-      'completed',
+test.each([false, true])(
+  'background rejection during transcript flush keeps dirty memory for recovery (reported error: %s)',
+  async (reportError) => {
+    const { coordinator, claude, codex, emit, store } =
+      await completedForBackground();
+
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const flush = ConversationStore.prototype.flush;
+    let armed = false;
+
+    const send = claude.sessions
+      .at(-1)!
+      .session.send.bind(claude.sessions.at(-1)!.session);
+
+    vi.spyOn(claude.sessions.at(-1)!.session, 'send').mockImplementation(
+      async (...args) => {
+        const result = await send(...args);
+        armed = true;
+
+        return result;
+      },
     );
 
-    assert.equal(codex.inputs.length, 0);
-  } finally {
-    release.resolve();
-    await coordinator.close();
-  }
-});
+    vi.spyOn(ConversationStore.prototype, 'flush').mockImplementation(
+      async function (this: ConversationStore) {
+        if (armed) {
+          armed = false;
+          entered.resolve();
+          await release.promise;
+        }
+
+        return flush.call(this);
+      },
+    );
+
+    try {
+      const sending = coordinator.send('remember-port');
+      await entered.promise;
+      emit({ type: 'exhausted' });
+
+      if (reportError)
+        coordinator.report(new Error('Halted during transcript flush'));
+
+      release.resolve();
+      await sending;
+      assert.equal(coordinator.snapshot.phase, 'recovery');
+      assert.match(coordinator.snapshot.recovery!.diff, /4567/);
+
+      assert.equal(
+        (await store.records()).records[0]!.lastTurn!.status,
+        'completed',
+      );
+
+      assert.equal(codex.inputs.length, 0);
+
+      if (!reportError) {
+        await assert.rejects(
+          coordinator.recoverMemory('keep'),
+          /Accept these memory changes/,
+        );
+
+        await coordinator.recoverMemory('accept');
+
+        await waitWhile(
+          coordinator.subscribe,
+          () =>
+            codex.inputs.length === 0 || coordinator.snapshot.phase !== 'idle',
+        );
+
+        assert.equal(codex.inputs.length, 1);
+        assert.equal(codex.inputs[0]?.prompt, continuation);
+      }
+    } finally {
+      release.resolve();
+      await coordinator.close();
+    }
+  },
+);
 
 test('an old connection cannot exhaust a reconnected session with the same native id', async () => {
   const { coordinator, claude, codex, emit } = await completedForBackground();
