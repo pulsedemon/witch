@@ -277,6 +277,9 @@ test('the policy page shows a usage reading that lands during the connection che
   const policy = { read: async () => defaultPolicy, write: async () => {} };
 
   const page = await delegation('', policy, coordinator, async () => {
+    // after the caller has started waiting on this check
+    await Promise.resolve();
+
     coordinator.snapshot = {
       ...snapshot,
       accounts: {
@@ -304,6 +307,9 @@ test('the policy page shows a runtime and a usage reading that land during the p
   const policy = {
     read: async () => defaultPolicy,
     write: async () => {
+      // after the caller has started waiting on this write
+      await Promise.resolve();
+
       coordinator.snapshot = {
         ...snapshot,
         agents: [
