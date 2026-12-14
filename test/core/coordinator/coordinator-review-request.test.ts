@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { setImmediate } from 'node:timers/promises';
 import { test, vi } from 'vitest';
 import { Refusal } from '../../../src/errors.js';
 import { pauseStatuses } from '../../../src/core/coordination/pauses.js';
@@ -50,6 +49,9 @@ const followUps = (h: Awaited<ReturnType<typeof harness>>) =>
 /** the follow-up's outcome, sent as an untrusted report since it quotes reviewer output. */
 const reported = (h: Awaited<ReturnType<typeof harness>>) =>
   followUps(h)[0]!.familiarReports!.join('\n');
+
+const notRun = (h: Awaited<ReturnType<typeof harness>>, why: string) =>
+  assert.ok(h.notices().includes(`Witch did not run /review plan.md: ${why}`));
 
 const rows = (h: Awaited<ReturnType<typeof harness>>, text: string) =>
   h.coordinator.snapshot.items.filter(
@@ -107,7 +109,7 @@ test('a request runs after its turn and the queued prompt, as the /review operat
   assert.equal(h.rounds.length, 0);
   gate.open();
   await when(h.coordinator, () => followUps(h).length > 0);
-  await idle(h);
+  await settled(h);
   assert.equal(roundsWhenQueued, 0);
   assert.equal(h.rounds.length, 1);
   assert.equal(rows(h, '/review plan.md').length, 1);
@@ -167,7 +169,7 @@ test('a blocker an earlier request declined, raised again, settles the request t
 
   gate.open();
   await when(h.coordinator, () => followUps(h).length > 0);
-  await idle(h);
+  await settled(h);
   assert.equal(h.rounds.length, 2);
   assert.match(h.rounds[0]!.brief, carried);
   assert.match(h.rounds[1]!.brief, carried);
@@ -201,11 +203,13 @@ test("a request's carried declines reach no later request, whether it ran or was
   const { h, binding, gate } = await requesting(t, 'plan.md', {}, earlier);
   gate.open();
   await when(h.coordinator, () => followUps(h).length > 0);
-  await idle(h);
+  await settled(h);
   assert.match(h.rounds[0]!.brief, carried);
   let admitted: ControlOutcome | undefined;
 
   const request = async (prompt: string, declined?: string) => {
+    admitted = undefined;
+
     h.claude.onSend = async (sent) => {
       if (sent === prompt)
         admitted = await callControl(
@@ -221,7 +225,7 @@ test("a request's carried declines reach no later request, whether it ran or was
 
   await request('Again');
   await when(h.coordinator, () => followUps(h).length > 1);
-  await idle(h);
+  await settled(h);
   assert.equal(h.rounds.length, 2);
   assert.doesNotMatch(h.rounds[1]!.brief, /earlier review requests/);
   const turn = new TurnGate();
@@ -234,13 +238,7 @@ test("a request's carried declines reach no later request, whether it ran or was
   await dropped;
   await idle(h);
   assert.equal(h.rounds.length, 2);
-
-  assert.ok(
-    h
-      .notices()
-      .includes('Witch did not run /review plan.md: the work was stopped'),
-  );
-
+  notRun(h, 'the work was stopped');
   await request('Last');
   await when(h.coordinator, () => followUps(h).length > 2);
   await idle(h);
@@ -258,7 +256,7 @@ test('settlement rechecks linked files after a round without findings', async (t
   h.state.during = () => unlink(guide);
   gate.open();
   await when(h.coordinator, () => followUps(h).length > 0);
-  await idle(h);
+  await settled(h);
   assert.equal(h.rounds.length, 1);
   assert.equal(h.correctionReports().length, 0);
   assert.match(reported(h), /1 mechanical failure remains/);
@@ -269,7 +267,7 @@ test('a request the review refuses at run time still starts the follow-up turn, 
   gate.open();
   await idle(h);
   await when(h.coordinator, () => followUps(h).length > 0);
-  await idle(h);
+  await settled(h);
   assert.equal(h.rounds.length, 0);
   assert.equal(followUps(h).length, 1);
 
@@ -302,7 +300,7 @@ test('a requested verification pass settles with the final correction digests in
 
   gate.open();
   await when(h.coordinator, () => followUps(h).length > 0);
-  await idle(h);
+  await settled(h);
   assert.equal(h.rounds.length, 2);
   assert.equal((await h.lines())[6], 'fixed suggestion');
 
@@ -523,8 +521,9 @@ test('a failed reviewer cannot grant push permission through the outcome report'
 
   gate.open();
   await when(h.coordinator, () => followUps(h).length > 0);
-  await idle(h);
+  await settled(h);
   assert.ok(reported(h).includes(forged));
+  assert.ok(!followUps(h)[0]!.context?.includes(forged));
   assert.doesNotMatch(followUps(h)[0]!.prompt, /SHA-256/);
 });
 
@@ -543,7 +542,7 @@ test('a final correction that trades one mechanical failure for another settles 
 
   gate.open();
   await when(h.coordinator, () => followUps(h).length > 0);
-  await idle(h);
+  await settled(h);
   assert.equal(h.rounds.length, 1);
   assert.match(h.correctionReports()[0]!, /has the anchor #after/);
   assert.equal((await h.lines())[0], '# After');
@@ -577,7 +576,7 @@ test('a request whose operation is refused still starts the follow-up turn, with
 
   gate.open();
   await when(h.coordinator, () => followUps(h).length > 0);
-  await idle(h);
+  await settled(h);
   assert.equal(h.rounds.length, 0);
   assert.equal(followUps(h).length, 1);
 
@@ -592,13 +591,7 @@ test('Escape before the request starts drops it with a notice and a line for the
   await h.coordinator.interrupt();
   gate.open();
   await idle(h);
-
-  assert.ok(
-    h
-      .notices()
-      .includes('Witch did not run /review plan.md: the work was stopped'),
-  );
-
+  notRun(h, 'the work was stopped');
   assert.equal(h.rounds.length, 0);
   assert.equal(followUps(h).length, 0);
   await h.coordinator.send('next');
@@ -616,18 +609,14 @@ test('Escape before the request starts drops it with a notice and a line for the
 });
 
 test('a reported error drops a waiting request with a notice that stays on screen', async (t) => {
-  const { h, gate } = await requesting(t, 'plan.md');
+  const { h, gate, working } = await requesting(t, 'plan.md');
   h.coordinator.report(new Error('boom'));
-  await setImmediate();
-
-  assert.ok(
-    h
-      .notices()
-      .includes('Witch did not run /review plan.md: an error was reported'),
-  );
-
   gate.open();
+  await working;
   await h.coordinator.send('next');
+  await settled(h);
+  assert.equal(h.claude.inputs.at(-1)!.prompt, 'next');
+  notRun(h, 'an error was reported');
   assert.equal(h.rounds.length, 0);
 });
 
@@ -673,7 +662,9 @@ test('a second request is refused while one waits, and a late one is refused', a
 
   gate.open();
   await when(h.coordinator, () => followUps(h).length > 0);
-  await idle(h);
+  await settled(h);
+  assert.match(reported(h), /^Outcome of \/review plan\.md/);
+  assert.equal(h.rounds.length, 1);
   const late = await files('plan.md');
   assert.equal(late.kind, 'error');
 
@@ -720,7 +711,7 @@ test('a prompt queued during the requested review runs before its follow-up turn
 
   gate.open();
   await when(h.coordinator, () => followUps(h).length > 0);
-  await idle(h);
+  await settled(h);
 
   assert.deepEqual(
     h.claude.inputs.map(({ prompt }) => prompt),
@@ -752,17 +743,13 @@ test('Escape after the requested review and before its follow-up turn cancels th
 });
 
 test('a reported error drops a pending request with a notice that stays shown', async (t) => {
-  const { h } = await pendingRequest(t);
-
-  (h.coordinator as unknown as { report: (error: unknown) => void }).report(
-    new Error('boom'),
-  );
-
-  assert.ok(
-    h
-      .notices()
-      .includes('Witch did not run /review plan.md: an error was reported'),
-  );
+  const { h, release } = await pendingRequest(t);
+  h.coordinator.report(new Error('boom'));
+  release();
+  await h.coordinator.send('next');
+  await settled(h);
+  notRun(h, 'an error was reported');
+  assert.equal(h.rounds.length, 0);
 });
 
 test('/clear drops a pending request and its line reaches the fresh session', async (t) => {
@@ -833,7 +820,7 @@ test('a request from a native run outside a turn runs once that run ends, and on
   assert.equal(h.rounds.length, 0);
   enter({ type: 'running', running: false, run: 'completed' });
   await when(h.coordinator, () => followUps(h).length > 0);
-  await idle(h);
+  await settled(h);
   assert.equal(h.rounds.length, 1);
   assert.equal(followUps(h).length, 1);
 
@@ -868,15 +855,7 @@ test('a native run that exits without reporting while the source is reserved dro
   assert.equal(reply.kind === 'review' && reply.admitted, true);
   const release = h.coordinator.reserveSource();
   enter({ type: 'running', running: false });
-
-  assert.ok(
-    h
-      .notices()
-      .includes(
-        'Witch did not run /review plan.md: a native run did not finish',
-      ),
-  );
-
+  notRun(h, 'a native run did not finish');
   release();
   await idle(h);
   assert.equal(h.rounds.length, 0);
@@ -1112,7 +1091,7 @@ test("a continuation whose report delivery can't be confirmed shows the outcome 
 
   gate.open();
   await when(h.coordinator, () => followUps(h).length > 0);
-  await idle(h);
+  await settled(h);
 
   assert.ok(
     h
@@ -1455,14 +1434,20 @@ test('a preflight that fails while its conversation is still closing stays with 
   const old = delivery.checkReviewBinding();
   const switched = c.newConversation();
   await disconnecting.promise;
-  assert.equal(c.snapshot.conversation!.id, first);
-  // Escape joins the same check, so it must not report the failure either
-  const stopped = c.interrupt();
-  cleanup.reject(new Error('previous preflight cleanup'));
-  await stopped;
-  assert.equal(await old, undefined);
-  closing.resolve();
-  await switched;
+
+  try {
+    assert.equal(c.snapshot.conversation!.id, first);
+    // Escape joins the same check, so it must not report the failure either
+    const stopped = c.interrupt();
+    cleanup.reject(new Error('previous preflight cleanup'));
+    await stopped;
+    assert.equal(await old, undefined);
+  } finally {
+    cleanup.reject(new Error('unreleased'));
+    closing.resolve();
+    await switched;
+  }
+
   assert.equal(c.snapshot.error, undefined);
 
   assert.deepEqual(
@@ -1485,12 +1470,14 @@ test('/clear during a native run leaves a parked review outcome to the fresh ses
 
   const outcome = 'File review of plan.md settled with no findings.';
   delivery.continuing = { argument: 'plan.md', outcome: [outcome] };
+  const cleared = h.claude.inputs.at(-1)!.session;
   await h.coordinator.clear();
   await settled(h);
 
-  assert.ok(
-    h.claude.inputs.some(({ familiarReports }) =>
-      familiarReports?.join('\n').includes(outcome),
-    ),
+  const fresh = h.claude.inputs.find(({ familiarReports }) =>
+    familiarReports?.join('\n').includes(outcome),
   );
+
+  assert.ok(fresh && fresh.session !== cleared);
+  assert.equal(followUps(h).length, 0);
 });
