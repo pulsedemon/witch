@@ -231,8 +231,9 @@ test("a pending registration fails once the familiar's stdout is found going to 
     report: async () => ({ kind: 'familiar-pending' }),
   };
 
+  // the sleep reports its own pid only after its stdout is redirected, so the stdout check can't sample the inherited one
   await using tree = await nativeTree(
-    'sleep 30 > other.log & echo $! >&3; wait',
+    '( exec > other.log; exec sh -c "echo \\$\\$ >&3; exec sleep 30" ) & wait',
   );
 
   await session.options.onProcess(tree.native);

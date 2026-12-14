@@ -150,7 +150,7 @@ test('a stored policy keeps the default review effort of each runtime it does no
   });
 });
 
-test('a stored policy from before opencode routes opencode work on the glm family', async () => {
+test("reading a stored policy from before opencode fills in opencode's glm family", async () => {
   const directory = `${await scratch('witch-delegation-')}/delegation`;
   const store = await DelegationStore.open(directory);
 
@@ -281,6 +281,39 @@ test('the policy page shows a usage reading that lands during the connection che
   });
 
   assert.match(page!, /^claude 7D 41%/m);
+});
+
+test('the policy page shows a usage reading that lands during the policy write', async () => {
+  const { snapshot } = fake({
+    agents: [{ id: 'claude', label: 'claude', installed: true }],
+    models: catalog.models,
+    latest: catalog.latest,
+  }).app;
+
+  const coordinator = { snapshot, notice: () => {} };
+
+  const policy = {
+    read: async () => defaultPolicy,
+    write: async () => {
+      coordinator.snapshot = {
+        ...snapshot,
+        accounts: {
+          claude: {
+            limits: [{ window: '7D', percent: 42, observedAt: Date.now() }],
+          },
+        },
+      };
+    },
+  };
+
+  const page = await delegation(
+    'shift off',
+    policy,
+    coordinator,
+    async () => false,
+  );
+
+  assert.match(page!, /^claude 7D 42%/m);
 });
 
 test('the policy page says unruled work is not moved for capacity while shifts are off', () => {

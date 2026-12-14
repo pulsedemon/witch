@@ -170,12 +170,17 @@ export async function delegation(
     signal: AbortSignal,
   ) => Promise<boolean | undefined> = checkOpencodeConnection,
 ): Promise<string | undefined> {
-  const connected = await checkConnection(AbortSignal.timeout(refreshWait));
-  const { installed, catalog } = routingView(coordinator.snapshot, connected);
   let current = (await policy?.read()) ?? defaultPolicy;
+  const connected = await checkConnection(AbortSignal.timeout(refreshWait));
+  let view = routingView(coordinator.snapshot, connected);
 
   if (argument) {
-    const changed = changeDelegation(argument, current, catalog, installed);
+    const changed = changeDelegation(
+      argument,
+      current,
+      view.catalog,
+      view.installed,
+    );
 
     if (typeof changed === 'string' || !policy) {
       coordinator.notice(
@@ -190,14 +195,15 @@ export async function delegation(
 
     await policy.write(changed);
     current = changed;
+    // a model catalog or usage reading can land during the write
+    view = routingView(coordinator.snapshot, connected);
   }
 
   return delegationPage(
     current,
-    catalog,
-    // a usage reading can land while the policy file is read
+    view.catalog,
     coordinator.snapshot.accounts,
-    installed,
+    view.installed,
     Date.now(),
   );
 }
