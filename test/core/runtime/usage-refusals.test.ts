@@ -452,6 +452,25 @@ test('a Codex balance requested before the floor was last read cannot clear the 
   }
 });
 
+test('a Codex read attempted after its refusal is not repeated for reporting no permission', async () => {
+  const { b, usage, tick, at } = exhaustion('codex');
+  let reads = 0;
+
+  b.accountRead = async () => {
+    reads++;
+
+    return { limits: [] };
+  };
+
+  const refusedAt = at();
+  usage.exhausted('codex', '/w');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(reads, 2);
+  tick();
+  await usage.refresh('codex', '/w', { force: true, after: refusedAt });
+  assert.equal(reads, 3);
+});
+
 test('a Codex read attempted with its refusal repeats only when it reports no permission requested after it', async () => {
   for (const permission of [true, false]) {
     const { b, usage, tick, at } = exhaustion('codex');
