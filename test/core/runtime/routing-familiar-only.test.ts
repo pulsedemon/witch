@@ -555,32 +555,37 @@ const outOfCredits = (resetsAt = now / 1000 + 3600): AccountReading => ({
 const ranOut = 'opencode ran out of usage, resets in 1h0m';
 const occurrences = (text: string) => text.split(ranOut).length - 1;
 
-test('a runtime held by several refusals that all reset names the latest reset', () => {
-  const result = ask({
-    ...pressure,
-    work: 'planning',
-    accounts: {
-      ...pressure.accounts,
-      opencode: {
-        limits: [],
-        exhausted: [
-          {
-            at: now - 60_000,
-            limit: { window: '5H', resetsAt: now / 1000 + 3600 },
-            balance: null,
-          },
-          {
-            at: now - 60_000,
-            limit: { window: '7D', resetsAt: now / 1000 + 7200 },
-            balance: null,
-          },
-        ],
+test('a runtime held by several refusals names the latest reset only when every one resets', () => {
+  for (const [resetsAt, expected] of [
+    [now / 1000 + 7200, /opencode ran out of usage, resets in 2h0m/],
+    [undefined, /opencode ran out of usage(?!, resets)/],
+  ] as const) {
+    const result = ask({
+      ...pressure,
+      work: 'planning',
+      accounts: {
+        ...pressure.accounts,
+        opencode: {
+          limits: [],
+          exhausted: [
+            {
+              at: now - 60_000,
+              limit: { window: '5H', resetsAt: now / 1000 + 3600 },
+              balance: null,
+            },
+            {
+              at: now - 60_000,
+              limit: { window: '7D', ...(resetsAt && { resetsAt }) },
+              balance: null,
+            },
+          ],
+        },
       },
-    },
-  });
+    });
 
-  assert.ok('reason' in result);
-  assert.match(result.reason, /opencode ran out of usage, resets in 2h0m/);
+    assert.ok('reason' in result);
+    assert.match(result.reason, expected);
+  }
 });
 
 test('a shift skips opencode while it is out of credits and keeps the work on its runtime', () => {
