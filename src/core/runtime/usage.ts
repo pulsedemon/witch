@@ -159,7 +159,7 @@ export function due(
  */
 function recovered(
   { limits, modelLimits, funding, creditAccess, ordinaryUsage }: AccountReading,
-  { at, limit, balance, windowRecovery }: Exhaustion,
+  { at, limit, balance, balanceAt, windowRecovery }: Exhaustion,
   now: number,
 ): boolean {
   if (
@@ -208,6 +208,7 @@ function recovered(
       (funding.available &&
         balance !== null &&
         funding.balance !== null &&
+        evidenceAt(funding) > (balanceAt ?? at) &&
         Number(funding.balance) > Number(balance)))
   );
 }
@@ -420,7 +421,7 @@ function settle(mark: Exhaustion, { funding }: AccountReading): Exhaustion {
   )
     return mark;
 
-  return { ...mark, balance: funding.balance };
+  return { ...mark, balance: funding.balance, balanceAt: evidenceAt(funding) };
 }
 
 /** a reading's observed entries, by reference. */

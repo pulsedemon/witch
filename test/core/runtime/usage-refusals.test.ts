@@ -401,6 +401,48 @@ test('a Codex read keeps its balance beside a later rolling update without one, 
   }
 });
 
+test('a Codex balance requested before the floor cannot clear the refusal beside a later update without one', async () => {
+  for (const live of [false, true]) {
+    const { b, usage, latest, tick, at } = exhaustion('codex');
+
+    const credits = (
+      balance: string | null,
+      evidence: { observedAt: number; requestStartedAt?: number },
+    ): AccountReading => ({
+      limits: [],
+      funding: {
+        kind: 'credits',
+        balance,
+        available: true,
+        unlimited: false,
+        ...evidence,
+      },
+      creditAccess: { state: 'available', ...evidence },
+    });
+
+    const read = Promise.withResolvers<AccountReading>();
+    b.accountRead = () => read.promise;
+    usage.exhausted('codex', '/w');
+    const probing = usage.refresh('codex', '/w');
+    tick();
+    const requestStartedAt = at();
+    tick();
+    usage.report('codex', credits('10', { observedAt: at() }));
+    tick();
+    usage.report('codex', credits(null, { observedAt: at() }));
+    tick();
+    const delayed = credits('20', { requestStartedAt, observedAt: at() });
+
+    if (live) usage.report('codex', delayed);
+    else {
+      read.resolve(delayed);
+      await probing;
+    }
+
+    assert.equal(refused(latest(), undefined, at()), true);
+  }
+});
+
 test('a Codex read attempted with its refusal repeats only when it reports no permission requested after it', async () => {
   for (const permission of [true, false]) {
     const { b, usage, tick, at } = exhaustion('codex');

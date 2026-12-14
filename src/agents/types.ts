@@ -225,6 +225,8 @@ export interface Exhaustion {
   readonly windowRecovery?: false;
   /** the lowest credit balance observed since `at`, `null` until one is. */
   readonly balance: string | null;
+  /** when the reading that set `balance` was requested; only a balance requested later can beat it. */
+  readonly balanceAt?: number;
 }
 
 export const taskStatuses = [
