@@ -104,20 +104,45 @@ export interface Limit extends AccountObservation {
   resetsAt?: number;
 }
 
-export function sameWindow(a: Limit, b: Limit): boolean {
-  return a.slot && b.slot ? a.slot === b.slot : a.window === b.window;
+/**
+ * pairs each `incoming` window with at most one `previous` window, by native slot before label, so replacing a
+ * slot never consumes a slot-less sibling that shares the new label.
+ */
+export function pairWindows(
+  previous: readonly Limit[],
+  incoming: readonly Limit[],
+): { matches: (Limit | undefined)[]; unmatched: Limit[] } {
+  const matches = incoming.map((next) =>
+    next.slot ? previous.find((entry) => entry.slot === next.slot) : undefined,
+  );
+
+  incoming.forEach((next, index) => {
+    matches[index] ??= previous.find(
+      (entry) =>
+        !(entry.slot && next.slot) &&
+        entry.window === next.window &&
+        !matches.includes(entry),
+    );
+  });
+
+  return {
+    matches,
+    unmatched: previous.filter((entry) => !matches.includes(entry)),
+  };
 }
 
-/** once both native slots are known, no window from a slot-less reading can still be missing. */
+/** a slot-less window is superseded once both native slots have been observed since it. */
 export function currentSlots(limits: readonly Limit[]): readonly Limit[] {
-  if (
-    limits.some((entry) => !entry.slot) &&
-    limits.some((entry) => entry.slot === 'primary') &&
-    limits.some((entry) => entry.slot === 'secondary')
-  )
-    return limits.filter((entry) => entry.slot);
+  const since = Math.min(
+    ...(['primary', 'secondary'] as const).map(
+      (slot) =>
+        limits.find((entry) => entry.slot === slot)?.observedAt ?? -Infinity,
+    ),
+  );
 
-  return limits;
+  const current = (entry: Limit) => entry.slot || entry.observedAt > since;
+
+  return limits.every(current) ? limits : limits.filter(current);
 }
 
 /** a weekly window that blocks only the models its native label names. */
@@ -152,7 +177,6 @@ export interface AccountObservation {
 export type Funding = (
   | {
       kind: 'credits';
-      balance: string | null;
       unlimited: boolean;
       available: boolean;
     }
@@ -178,6 +202,7 @@ export interface AccountReading {
   /** when the runtime reported which model windows belong to the list, including an empty list. */
   modelLimitsObservedAt?: number;
   funding?: Funding;
+  creditBalance?: AccountObservation & { amount: string };
   /** permission to spend account credits, independent of model access. */
   creditAccess?: AccountObservation & {
     state: 'available' | 'unavailable' | 'unknown';
@@ -193,12 +218,14 @@ export interface AccountReading {
 }
 
 export interface Exhaustion {
-  at: number;
-  limit?: ExhaustedLimit;
-  /** window readings and reset times cannot establish recovery. */
-  windowRecovery?: false;
-  /** the lowest credit balance observed since `at`, `null` until one is. */
-  balance: string | null;
+  readonly at: number;
+  readonly limit?: Readonly<ExhaustedLimit>;
+  /** `false` when the runtime's window resets and headroom can't clear the refusal, as Codex's can't. */
+  readonly windowRecovery?: false;
+  /** the lowest credit balance requested after `at`, or the first read after a clock rollback; `null` until one is. */
+  readonly balance: string | null;
+  /** when `balance` was last read; recovery needs a balance requested after it. */
+  readonly balanceAt?: number;
 }
 
 export const taskStatuses = [
@@ -405,7 +432,7 @@ export interface TurnResult {
   familiarReportDelivery?: ReportDelivery;
   /** the adapter confirmed native usage exhaustion. */
   exhausted?: true;
-  /** the runtime could not establish sole ownership of this input’s notes. */
+  /** the runtime could not establish sole ownership of this input's notes. */
   mixedMemory?: true;
   /** set with `exhausted` when the adapter knows which limit ran out. */
   limit?: ExhaustedLimit;

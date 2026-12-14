@@ -219,7 +219,9 @@ function prepare(
         : markdown(item.text, item.cwd)));
 
   const sources =
-    item.kind === 'user' || (tool && expanded) ? (item.images ?? []) : [];
+    item.kind === 'user' || item.kind === 'notice' || (tool && expanded)
+      ? (item.images ?? [])
+      : [];
 
   const diff =
     tool && expanded && item.diff?.length
@@ -540,6 +542,19 @@ export class TranscriptLayout {
     );
   }
 
+  /** asks again for each image a reused block has no rows for, so a failed load retries once Graphics allows it. */
+  private retryMissing(block: Block): Block {
+    for (const [index, id] of block.drawn.entries())
+      if (id === undefined)
+        this.graphics?.rows(
+          block.content.images[index]!,
+          block.content.item.cwd,
+          0,
+        );
+
+    return block;
+  }
+
   /** `loads` is the image version to draw for; App passes it so that the React Compiler's memo of this call follows it. */
   render(
     items: readonly DisplayItem[],
@@ -618,7 +633,7 @@ export class TranscriptLayout {
         previous?.content.item === item
           ? previous.viewport === viewport &&
             (previous.loads === loads || this.drawn(previous))
-            ? previous
+            ? this.retryMissing(previous)
             : wrap(previous.content, viewport, this.graphics)
           : ((previous && extend(previous, item, viewport, this.graphics)) ??
             wrap(

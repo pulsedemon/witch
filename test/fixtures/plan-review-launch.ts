@@ -281,7 +281,9 @@ export async function launch(
       : fault === 'empty-reply'
         ? ''
         : // a denied first turn would otherwise get a resend request for these keys
-          fault === 'drifted-keys' || fault === 'claude-denied'
+          fault === 'drifted-keys' ||
+            fault === 'claude-denied' ||
+            fault === 'claude-failed-then-success'
           ? `Full review.\n${block([{ file: finding.file, line: finding.line, blocking: true, issue: finding.summary, evidence: 'plan.md:1', suggestion: finding.correction }])}`
           : [
               '```json',

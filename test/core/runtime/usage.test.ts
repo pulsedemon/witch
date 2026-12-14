@@ -1,24 +1,13 @@
 import assert from 'node:assert/strict';
-import { join } from 'node:path';
 import { test, vi } from 'vitest';
-import { accountRows } from '../../../src/ui/status/status-rows.js';
-import { accountReading } from '../../../src/agents/claude/usage.js';
-import { mergeShared } from '../../../src/core/runtime/shared-usage.js';
 import { NativeStop } from '../../../src/agents/shutdown.js';
-import type { JsonRpc } from '../../../src/agents/codex/json-rpc.js';
-import {
-  CodexAccount,
-  probeAccountUsage,
-} from '../../../src/agents/codex/limits.js';
+import { CodexAccount } from '../../../src/agents/codex/limits.js';
 import type {
   AccountReading,
-  AgentSession,
   Limit,
   ModelDiscoveryOptions,
 } from '../../../src/agents/types.js';
 import {
-  activeRefusals,
-  AccountUsage,
   creditCapacity,
   current,
   describeExhaustion,
@@ -27,28 +16,11 @@ import {
   headroom,
   limitsFor,
   over,
-  refused,
   USAGE_CURRENT_MS,
   USAGE_PROBE_MS,
   usageContext,
 } from '../../../src/core/runtime/usage.js';
-import { SharedUsageStore } from '../../../src/persistence/account-usage.js';
-import { FixtureAgent } from '../../fixtures/agent.js';
-import { exhaustion as switchFixture } from '../../fixtures/coordinator-exhaustion.js';
-import { scratch } from '../../fixtures/scratch.js';
-
-const now = Date.now();
-
-const window = (
-  name: string,
-  percent: number,
-  fields: Partial<Limit> = {},
-): Limit => ({
-  window: name,
-  percent,
-  observedAt: now - 1000,
-  ...fields,
-});
+import { live, now, readings, window } from '../../fixtures/account-usage.js';
 
 test('a window is current when observed within the bound and before its reset', () => {
   assert.equal(current(window('5H', 10), now), true);
@@ -131,24 +103,50 @@ test('a reading is due when it has no window or any window is not current', () =
   );
 });
 
-function readings(runtime = 'b') {
-  const b = new FixtureAgent(runtime);
-  const published: Record<string, AccountReading>[] = [];
+test('a stale model window makes a reading due beside current shared windows', () => {
+  const reading = {
+    limits: [window('7D', 40)],
+    funding: { kind: 'unavailable' as const, observedAt: now },
+  };
 
-  const usage = new AccountUsage(
-    [{ adapter: b, executable: runtime }],
-    (limits) => published.push(limits),
+  const stale = window('7D', 40, { observedAt: now - USAGE_CURRENT_MS - 1 });
+
+  assert.equal(
+    due({ ...reading, modelLimits: [{ ...stale, model: 'Fable' }] }, now),
+    true,
   );
 
-  return { b, usage, published };
-}
+  assert.equal(due({ ...reading, modelLimits: [] }, now), false);
+});
 
-test('Codex refreshes missing or stale permission alongside otherwise current account observations', async () => {
+test('a stale balance makes limited credits due beside current credit flags and access, and not unlimited ones or a hidden one beside no credits', () => {
+  const balance = (
+    observedAt: number,
+    { unlimited = false, available = true } = {},
+  ): AccountReading => ({
+    limits: [window('7D', 40)],
+    funding: { kind: 'credits', available, unlimited, observedAt: now },
+    creditAccess: {
+      state: available ? 'available' : 'unavailable',
+      observedAt: now,
+    },
+    creditBalance: { amount: '5', observedAt },
+  });
+
+  const stale = now - USAGE_CURRENT_MS - 1;
+  assert.equal(due(balance(stale), now), true);
+  assert.equal(due(balance(now), now), false);
+  assert.equal(due(balance(stale, { unlimited: true }), now), false);
+  assert.equal(due(balance(stale, { available: false }), now), false);
+});
+
+test('Codex refreshes missing or stale permission alongside otherwise current account observations, and not current permission', async () => {
   vi.spyOn(Date, 'now').mockReturnValue(now);
 
   for (const ordinaryUsage of [
     undefined,
     { allowed: false, observedAt: now - USAGE_CURRENT_MS - 1 },
+    { allowed: false, observedAt: now },
   ]) {
     const { b, usage, published } = readings('codex');
 
@@ -163,7 +161,12 @@ test('Codex refreshes missing or stale permission alongside otherwise current ac
     b.accountRead = async () => ({ ...account, ordinaryUsage: permission });
     usage.report('codex', account);
     await usage.refresh('codex', '/w');
-    assert.deepEqual(published.at(-1)?.codex?.ordinaryUsage, permission);
+    const due = ordinaryUsage?.observedAt !== now;
+
+    assert.deepEqual(
+      published.at(-1)?.codex?.ordinaryUsage,
+      due ? permission : ordinaryUsage,
+    );
   }
 });
 
@@ -191,43 +194,234 @@ test('model windows trigger a refresh when stale, reset, or observed before a re
   }
 });
 
-test('a pending background switch records a second, independently scoped refusal', async () => {
-  const { coordinator, claude, codex } = await switchFixture();
-  const emit = claude.sessions.at(-1)!.options.onEvent;
+test('a Claude probe after a clock rollback replaces the future-dated window it started from', async () => {
+  const { b, usage, published } = readings('claude');
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 60_000);
 
   try {
-    await coordinator.send('Start the task');
-    emit({ type: 'running', running: true });
-    emit({ type: 'exhausted', limit: { window: '7D', model: 'Fable' } });
+    usage.report('claude', {
+      limits: [window('7D', 100, { observedAt: now + 60_000 })],
+    });
 
-    assert.equal(
-      refused(
-        coordinator.snapshot.accounts.claude,
-        'claude-opus-5-5',
-        Date.now(),
-      ),
-      false,
-    );
-
-    emit({ type: 'exhausted', limit: { window: '5H' } });
-    const account = coordinator.snapshot.accounts.claude;
-    const at = Date.now();
-
-    assert.deepEqual(
-      activeRefusals(account, 'claude-fable-5-2', at).map(({ limit }) => limit),
-      [{ window: '5H' }, { window: '7D', model: 'Fable' }],
-    );
-
-    assert.deepEqual(
-      activeRefusals(account, 'claude-opus-5-5', at).map(({ limit }) => limit),
-      [{ window: '5H' }],
-    );
-
-    assert.equal(codex.inputs.length, 0);
+    clock.mockReturnValue(now);
+    const fresh = window('7D', 20, { observedAt: now });
+    b.accountRead = async () => ({ limits: [fresh] });
+    await usage.refresh('claude', '/w', { force: true });
+    assert.deepEqual(published.at(-1)?.claude?.limits, [fresh]);
   } finally {
-    emit({ type: 'running', running: false });
-    await coordinator.close();
+    clock.mockRestore();
   }
+});
+
+test.each(['while it ran', 'before it started'])(
+  'a Claude probe after a clock rollback replaces the future-dated observations a report repaired %s',
+  async (when) => {
+    const { b, usage, published } = readings('claude');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 60_000);
+    const skewed = { observedAt: now + 60_000 };
+    const session = window('5H', 10, { observedAt: now });
+    const later = window('5H', 12, { observedAt: now });
+
+    try {
+      // the stale session window makes the probe due while the skewed ones still look current
+      usage.report('claude', {
+        limits: [
+          window('7D', 100, skewed),
+          window('5H', 90, { observedAt: 0 }),
+        ],
+        modelLimits: [{ ...window('7D', 100, skewed), model: 'Fable' }],
+        funding: { kind: 'unavailable', ...skewed },
+        creditAccess: { state: 'unavailable', ...skewed },
+      });
+
+      if (when === 'before it started') {
+        clock.mockReturnValue(now);
+        usage.report('claude', { limits: [session] });
+      }
+
+      const read = Promise.withResolvers<AccountReading>();
+      b.accountRead = () => read.promise;
+      const probing = usage.refresh('claude', '/w', { force: true });
+      clock.mockReturnValue(now);
+      usage.report('claude', { limits: [later] });
+
+      const fresh = {
+        limits: [window('7D', 20, { observedAt: now }), later],
+        modelLimits: [
+          { ...window('7D', 20, { observedAt: now }), model: 'Fable' },
+        ],
+        funding: {
+          kind: 'extra-usage' as const,
+          enabled: true,
+          used: 5,
+          limit: 100,
+          currency: 'USD',
+          observedAt: now,
+        },
+        creditAccess: { state: 'available' as const, observedAt: now },
+      };
+
+      read.resolve({ ...fresh, limits: [fresh.limits[0]!] });
+      await probing;
+
+      const { limits, modelLimits, funding, creditAccess } =
+        published.at(-1)!.claude!;
+
+      assert.deepEqual({ limits, modelLimits, funding, creditAccess }, fresh);
+    } finally {
+      clock.mockRestore();
+    }
+  },
+);
+
+test.each(['while it ran', 'before it started'])(
+  'an empty probe reply after a clock rollback clears a window a report repaired %s',
+  async (when) => {
+    const { b, usage, published } = readings();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 60_000);
+
+    try {
+      usage.report('b', {
+        limits: [window('7D', 30, { observedAt: now + 60_000 })],
+      });
+
+      if (when === 'before it started') {
+        clock.mockReturnValue(now);
+        usage.report('b', { limits: [window('5H', 20, { observedAt: now })] });
+      }
+
+      const read = pending();
+      b.accountRead = () => read.promise;
+      const probing = usage.refresh('b', '/w', { force: true });
+      clock.mockReturnValue(now);
+      const session = window('5H', 10, { observedAt: now });
+      usage.report('b', { limits: [session] });
+      read.settle([]);
+      await probing;
+      assert.deepEqual(published.at(-1)!.b!.limits, [session]);
+    } finally {
+      clock.mockRestore();
+    }
+  },
+);
+
+test('a Claude probe replaces a model window left unchanged by two reports that repaired the clock while it ran', async () => {
+  const { b, usage, published } = readings('claude');
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 60_000);
+  const skewed = window('7D', 100, { observedAt: now + 60_000 });
+
+  try {
+    usage.report('claude', {
+      limits: [skewed, window('5H', 90, { observedAt: 0 })],
+      modelLimits: [
+        { ...window('7D', 100, { observedAt: now }), model: 'Sonnet' },
+      ],
+    });
+
+    clock.mockReturnValue(now);
+    const read = Promise.withResolvers<AccountReading>();
+    b.accountRead = () => read.promise;
+    const probing = usage.refresh('claude', '/w', { force: true });
+    usage.report('claude', { limits: [skewed] });
+    clock.mockReturnValue(now - 1);
+
+    usage.report('claude', {
+      limits: [window('7D', 50, { observedAt: now - 1 })],
+    });
+
+    const fresh = [
+      { ...window('7D', 20, { observedAt: now - 1 }), model: 'Sonnet' },
+    ];
+
+    read.resolve({
+      limits: [window('7D', 40, { observedAt: now - 1 })],
+      modelLimits: fresh,
+    });
+
+    await probing;
+    assert.deepEqual(published.at(-1)?.claude?.modelLimits, fresh);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+test('a delayed Claude probe keeps the window, extra usage and credit denial reported while it ran', async () => {
+  const { b, usage, published } = readings('claude');
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+
+  const extra = (enabled: boolean, used: number, observedAt: number) => ({
+    kind: 'extra-usage' as const,
+    enabled,
+    used,
+    limit: 100,
+    currency: 'USD',
+    observedAt,
+  });
+
+  try {
+    usage.report('claude', { limits: [window('7D', 20)] });
+    const read = Promise.withResolvers<AccountReading>();
+    b.accountRead = () => read.promise;
+    const probing = usage.refresh('claude', '/w', { force: true });
+
+    usage.report('claude', {
+      limits: [window('7D', 100, { observedAt: now })],
+      // a model window skewed into the future makes the probe's merge repair the clock
+      modelLimits: [
+        { ...window('7D', 10, { observedAt: now + 60_000 }), model: 'Fable' },
+      ],
+      funding: extra(false, 60, now - 60_000),
+      creditAccess: { state: 'unavailable', observedAt: now - 60_000 },
+    });
+
+    // Claude stamps funding when it handles a reply, so the delayed one looks newer
+    read.resolve({
+      limits: [window('7D', 40, { observedAt: now - 2000 })],
+      funding: extra(true, 50, now - 30_000),
+      creditAccess: { state: 'unknown', observedAt: now - 30_000 },
+    });
+
+    await probing;
+    const account = published.at(-1)?.claude;
+
+    assert.deepEqual(
+      account?.limits.map(({ percent }) => percent),
+      [100],
+    );
+
+    assert.deepEqual(account?.funding, extra(false, 60, now - 60_000));
+    assert.equal(account?.creditAccess?.state, 'unavailable');
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+test('a later report of balance, credit access or permission observed in the same millisecond replaces the earlier one', () => {
+  const { usage, published } = readings('codex');
+
+  const report = (balance: string, available: boolean) =>
+    usage.report('codex', {
+      limits: [],
+      funding: {
+        kind: 'credits',
+        unlimited: false,
+        available: true,
+        observedAt: now,
+      },
+      creditBalance: { amount: balance, observedAt: now },
+      creditAccess: {
+        state: available ? 'available' : 'unavailable',
+        observedAt: now,
+      },
+      ordinaryUsage: { allowed: available, observedAt: now },
+    });
+
+  report('10', false);
+  report('15', true);
+  const account = published.at(-1)?.codex;
+  assert.equal(account?.creditBalance?.amount, '15');
+  assert.equal(account?.creditAccess?.state, 'available');
+  assert.equal(account?.ordinaryUsage?.allowed, true);
 });
 
 function pending() {
@@ -335,6 +529,23 @@ test('after rereads a current reading observed before it, and leaves one observe
   assert.equal(b.accountReads.length, 2);
 });
 
+test('after rereads a reading whose only observation from before it is a model window', async () => {
+  const { b, usage } = readings();
+  const at = Date.now() - 10;
+  const later = { observedAt: at + 1 };
+
+  usage.report('b', {
+    limits: [window('7D', 20, later)],
+    modelLimits: [
+      { ...window('7D', 100, { observedAt: at - 1000 }), model: 'Fable' },
+    ],
+    funding: { kind: 'unavailable', ...later },
+  });
+
+  await usage.refresh('b', '/w', { force: true, after: at });
+  assert.equal(b.accountReads.length, 1);
+});
+
 test('a report that arrives during a probe keeps its value when the probe finishes', async () => {
   const { b, usage, published } = readings();
   const read = pending();
@@ -400,6 +611,19 @@ test('a window a report leaves out keeps its earlier reading, and the same repor
   assert.equal(over(published.at(-1)!.b!.limits, 90, now), true);
 });
 
+test('a report replacing a native slot keeps a slot-less window that shares the new label', () => {
+  const { usage, published } = readings();
+  const legacy = window('7D', 100);
+
+  usage.report('b', {
+    limits: [window('1H', 40, { slot: 'primary' }), legacy],
+  });
+
+  const weekly = window('7D', 10, { slot: 'primary', observedAt: now });
+  usage.report('b', { limits: [weekly] });
+  assert.deepEqual(published.at(-1)!.b!.limits, [weekly, legacy]);
+});
+
 test('a probe receives the reading it may extend, and an empty report clears headroom', async () => {
   const { b, usage, published } = readings();
 
@@ -444,16 +668,15 @@ test('an empty Codex report keeps a full window until its account changes', () =
   });
 
   assert.deepEqual(published.at(-1)!.codex!.limits, [full]);
-  usage.report('codex', { identity: 'new', limits: [] });
+
+  usage.report('codex', {
+    identity: 'new',
+    identityObservation: { observedAt: now },
+    limits: [],
+  });
+
   assert.deepEqual(published.at(-1)!.codex!.limits, []);
 });
-
-const live = (agent: string, readAccountUsage?: () => Promise<void>) =>
-  ({
-    info: { agent },
-    closed: false,
-    readAccountUsage,
-  }) as unknown as AgentSession;
 
 test('the live runtime reads through its session once its connect read ages, and a session that cannot read starts nothing', async () => {
   const { b, usage } = readings();
@@ -581,6 +804,37 @@ test('the usage line leaves out runtimes without a window and marks one that is 
     ),
     'Account usage: Claude Code 5H 24%, 7D 61%; Codex 7D 49%, not current (14 minutes old). A reading older than 10 minutes or past its reset is not current.',
   );
+
+  assert.equal(
+    usageContext(
+      {
+        codex: {
+          limits: [
+            window('7D', 49, {
+              observedAt: now - 90_000,
+              resetsAt: now / 1000 - 1,
+            }),
+          ],
+        },
+      },
+      agents,
+      now,
+    ),
+    'Account usage: Codex 7D 49%, not current (1 minute old). A reading older than 10 minutes or past its reset is not current.',
+  );
+
+  assert.equal(
+    usageContext(
+      {
+        codex: {
+          limits: [window('7D', 49, { observedAt: now + 3 * 60_000 })],
+        },
+      },
+      agents,
+      now,
+    ),
+    "Account usage: Codex 7D 49%, not current (observed after the clock's time). A reading older than 10 minutes or past its reset is not current.",
+  );
 });
 
 test('the usage line names a model-only window, and a reading given the windows of one model leaves out those of another', () => {
@@ -618,6 +872,16 @@ test('the usage line includes current native permission even without other obser
     /^Account usage: Codex included usage allowed\./,
   );
 
+  const denied: AccountReading = {
+    limits: [],
+    ordinaryUsage: { allowed: false, observedAt: now },
+  };
+
+  assert.match(
+    usageContext({ codex: denied }, agents, now) ?? '',
+    /^Account usage: Codex included usage not allowed\./,
+  );
+
   assert.equal(
     usageContext({ codex }, agents, now + USAGE_CURRENT_MS + 1),
     undefined,
@@ -650,6 +914,7 @@ test('the usage line gives active refusal scope alongside an earlier native perm
       claude: {
         limits: [],
         exhausted: [
+          { at: now - 500, limit: { model: 'Sonnet' }, balance: null },
           { at: now - 1000, limit: { model: 'Fable' }, balance: null },
         ],
       },
@@ -663,7 +928,7 @@ test('the usage line gives active refusal scope alongside an earlier native perm
 
   assert.match(
     account ?? '',
-    /Codex included usage allowed, account-wide refusal active; Claude, Fable usage refusal active/,
+    /Codex included usage allowed, account-wide refusal active; Claude, Sonnet usage refusal active, Fable usage refusal active/,
   );
 });
 
@@ -676,23 +941,34 @@ test('stale funding admits one read beside current windows, and the attempt thro
 
     const funding = {
       kind: 'credits' as const,
-      balance: '10.00',
       unlimited: false,
       available: true,
       observedAt: now - USAGE_CURRENT_MS - 1,
     };
 
-    usage.report('b', { limits: windows, funding });
+    const before = {
+      limits: windows,
+      funding,
+      creditBalance: { amount: '10.00', observedAt: funding.observedAt },
+    };
+
+    usage.report('b', before);
     const pending = Promise.withResolvers<AccountReading>();
     b.accountRead = () => pending.promise;
     const first = usage.refresh('b', '/w');
     const joined = usage.refresh('b', '/w');
-    const updated = { ...funding, balance: '27.123400', observedAt: now };
-    pending.resolve({ limits: windows, funding: updated });
+
+    const updated = {
+      limits: windows,
+      funding: { ...funding, observedAt: now },
+      creditBalance: { amount: '27.123400', observedAt: now },
+    };
+
+    pending.resolve(updated);
     await Promise.all([first, joined]);
     assert.equal(b.accountReads.length, 1);
-    assert.deepEqual(published.at(-1)!.b!.funding, updated);
-    usage.report('b', { limits: windows, funding });
+    assert.deepEqual(published.at(-1)!.b, updated);
+    usage.report('b', before);
     await usage.refresh('b', '/w');
     assert.equal(b.accountReads.length, 1);
   } finally {
@@ -704,47 +980,57 @@ test('a newer window does not discard a probe credit update, but newer credits d
   const { b, usage, published } = readings();
 
   const before = {
-    kind: 'credits' as const,
-    balance: '10',
-    unlimited: false,
-    available: true,
-    observedAt: 1,
+    funding: {
+      kind: 'credits' as const,
+      unlimited: false,
+      available: true,
+      observedAt: 1,
+    },
+    creditBalance: { amount: '10', observedAt: 1 },
   };
 
-  usage.report('b', { limits: [window('7D', 50)], funding: before });
+  usage.report('b', { limits: [window('7D', 50)], ...before });
   const pending = Promise.withResolvers<AccountReading>();
   b.accountRead = () => pending.promise;
   const probe = usage.refresh('b', '/w');
   const newerWindow = window('7D', 99);
   usage.report('b', { limits: [newerWindow] });
-  const balance = { ...before, balance: '30', observedAt: Date.now() };
-  pending.resolve({ limits: [window('7D', 60)], funding: balance });
+  const repliedAt = Date.now();
+
+  const toppedUp = {
+    funding: { ...before.funding, observedAt: repliedAt },
+    creditBalance: { amount: '30', observedAt: repliedAt },
+  };
+
+  pending.resolve({ limits: [window('7D', 60)], ...toppedUp });
   await probe;
   assert.equal(published.at(-1)!.b!.limits[0], newerWindow);
-  assert.equal(published.at(-1)!.b!.funding, balance);
+  assert.equal(published.at(-1)!.b!.funding, toppedUp.funding);
+  assert.equal(published.at(-1)!.b!.creditBalance, toppedUp.creditBalance);
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + USAGE_CURRENT_MS + 1);
 
   try {
     const later = Promise.withResolvers<AccountReading>();
     b.accountRead = () => later.promise;
     const reading = usage.refresh('b', '/w');
+    const observedAt = Date.now();
 
     const zero = {
-      ...balance,
-      balance: '0',
-      available: false,
-      observedAt: Date.now(),
+      funding: { ...toppedUp.funding, available: false, observedAt },
+      creditBalance: { amount: '0', observedAt },
     };
 
-    usage.report('b', { limits: [newerWindow], funding: zero });
+    usage.report('b', { limits: [newerWindow], ...zero });
 
     later.resolve({
       limits: [newerWindow],
-      funding: { ...balance, balance: '40', observedAt: Date.now() },
+      funding: { ...toppedUp.funding, observedAt },
+      creditBalance: { amount: '40', observedAt },
     });
 
     await reading;
-    assert.equal(published.at(-1)!.b!.funding, zero);
+    assert.equal(published.at(-1)!.b!.funding, zero.funding);
+    assert.equal(published.at(-1)!.b!.creditBalance, zero.creditBalance);
   } finally {
     vi.restoreAllMocks();
   }
@@ -761,6 +1047,7 @@ test('an exhaustion names its limit, reset and refused credits, and falls back w
       { resetsAt, credits },
       'Claude is out of usage (resets in 2d3h; credits unavailable: out of credits)',
     ],
+    [{ model: 'Fable' }, 'Claude is out of Fable usage'],
     [{ window: '7D' }, "Claude's 7D limit is used up"],
     [{ window: '7D', model: 'Fable' }, "Claude's Fable 7D limit is used up"],
     [
@@ -814,16 +1101,21 @@ test('a new native account identity cannot inherit another account credits', () 
     limits: [window('7D', 100)],
     funding: {
       kind: 'credits',
-      balance: '50',
       unlimited: false,
       available: true,
       observedAt: now,
     },
+    creditBalance: { amount: '50', observedAt: now },
     creditAccess: { state: 'available', observedAt: now },
   });
 
-  usage.report('b', { identity: 'second', limits: [window('7D', 30)] });
+  usage.report('b', {
+    identity: 'second',
+    limits: [window('7D', 30, { observedAt: now + 1 })],
+  });
+
   assert.equal(published.at(-1)!.b!.funding, undefined);
+  assert.equal(published.at(-1)!.b!.creditBalance, undefined);
   assert.equal(published.at(-1)!.b!.creditAccess, undefined);
   assert.equal(published.at(-1)!.b!.limits[0]!.percent, 30);
 });
@@ -841,21 +1133,281 @@ test('an empty probe clears unchanged windows while retaining concurrent credit 
 
     const funding = {
       kind: 'credits' as const,
-      balance: '20',
       available: true,
       unlimited: false,
       observedAt: Date.now(),
     };
 
-    usage.report('b', { limits: [before, changed ? newer : five], funding });
+    const creditBalance = { amount: '20', observedAt: funding.observedAt };
+
+    usage.report('b', {
+      limits: [before, changed ? newer : five],
+      funding,
+      creditBalance,
+    });
+
     pending.resolve({ limits: [] });
     await reading;
     assert.deepEqual(published.at(-1)!.b!.limits, changed ? [newer] : []);
     assert.equal(published.at(-1)!.b!.funding, funding);
+    assert.equal(published.at(-1)!.b!.creditBalance, creditBalance);
   }
 });
 
-test('a delayed local Codex session reply cannot undo a later probe spending denial', async () => {
+test('an empty probe reply with an older clear keeps a window observed after it', async () => {
+  const { b, usage, published } = readings();
+  const kept = window('7D', 40);
+  usage.report('b', { limits: [kept] });
+  const read = Promise.withResolvers<AccountReading>();
+  b.accountRead = () => read.promise;
+  const probing = usage.refresh('b', '/w', { force: true });
+
+  usage.report('b', {
+    limits: [kept],
+    funding: { kind: 'unavailable', observedAt: now },
+  });
+
+  read.resolve({ limits: [], limitsClearedAt: now - 2000 });
+  await probing;
+  assert.deepEqual(published.at(-1)!.b!.limits, [kept]);
+});
+
+test('an empty Claude probe after a clock rollback keeps its window with the future time cleared', async () => {
+  const { b, usage, published } = readings('claude');
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 60_000);
+
+  try {
+    const skewed = window('7D', 30, { observedAt: now + 60_000 });
+    usage.report('claude', { limits: [skewed] });
+    const read = Promise.withResolvers<AccountReading>();
+    b.accountRead = () => read.promise;
+    const probing = usage.refresh('claude', '/w', { force: true });
+
+    usage.report('claude', {
+      limits: [],
+      funding: { kind: 'unavailable', observedAt: now + 60_000 },
+    });
+
+    clock.mockReturnValue(now);
+    read.resolve({ limits: [] });
+    await probing;
+
+    assert.deepEqual(
+      published
+        .at(-1)
+        ?.claude?.limits.map(({ percent, observedAt }) => [
+          percent,
+          observedAt,
+        ]),
+      [[30, 0]],
+    );
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+test('a sparse Claude report echoing its model list after a clock rollback leaves a probe free to replace it', async () => {
+  const { b, usage, published } = readings('claude');
+  const ahead = { observedAt: now + 5000 };
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(ahead.observedAt);
+
+  try {
+    usage.report('claude', {
+      limits: [window('7D', 50, ahead)],
+      modelLimits: [{ ...window('7D', 100, ahead), model: 'Sonnet' }],
+      modelLimitsObservedAt: ahead.observedAt,
+    });
+
+    clock.mockReturnValue(now);
+    const read = Promise.withResolvers<AccountReading>();
+    b.accountRead = () => read.promise;
+    const probing = usage.refresh('claude', '/w', { force: true });
+    const { modelLimits, modelLimitsObservedAt } = published.at(-1)!.claude!;
+
+    usage.report('claude', {
+      limits: [window('5H', 10, { observedAt: now })],
+      modelLimits,
+      modelLimitsObservedAt,
+    });
+
+    read.resolve({
+      limits: [window('7D', 20, { observedAt: now })],
+      modelLimits: [
+        { ...window('7D', 20, { observedAt: now }), model: 'Sonnet' },
+      ],
+      modelLimitsObservedAt: now,
+    });
+
+    await probing;
+
+    assert.deepEqual(
+      published.at(-1)!.claude!.modelLimits?.map(({ percent }) => percent),
+      [20],
+    );
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+test('an empty Codex probe reply keeps a window it left unchanged while another observation changed', async () => {
+  const { b, usage, published } = readings('codex');
+  const full = window('7D', 100, { observedAt: now });
+  usage.report('codex', { limits: [full] });
+  const read = pending();
+  b.accountRead = () => read.promise;
+  const probing = usage.refresh('codex', '/w', { force: true });
+
+  usage.report('codex', {
+    limits: [],
+    funding: { kind: 'unavailable', observedAt: now },
+  });
+
+  read.settle([]);
+  await probing;
+  assert.deepEqual(published.at(-1)!.codex!.limits, [full]);
+});
+
+test('a Codex probe reply cannot replace a window it left unchanged with an older sample of it', async () => {
+  const { b, usage, published } = readings('codex');
+
+  const full = window('7D', 100, {
+    requestStartedAt: now - 1000,
+    observedAt: now,
+  });
+
+  usage.report('codex', { limits: [full] });
+  const read = pending();
+  b.accountRead = () => read.promise;
+  const probing = usage.refresh('codex', '/w', { force: true });
+
+  usage.report('codex', {
+    limits: [],
+    funding: { kind: 'unavailable', observedAt: now },
+  });
+
+  read.settle([
+    window('7D', 40, { requestStartedAt: now - 2000, observedAt: now }),
+  ]);
+
+  await probing;
+  assert.deepEqual(published.at(-1)!.codex!.limits, [full]);
+});
+
+test('a Codex probe reply echoing its snapshot from before a clock rollback keeps the window and credits reported while it ran', async () => {
+  const { b, usage, published } = readings('codex');
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 5000);
+
+  try {
+    const echoed = {
+      limits: [window('7D', 20, { observedAt: now + 5000 })],
+      funding: { kind: 'unavailable' as const, observedAt: now + 5000 },
+    };
+
+    usage.report('codex', echoed);
+    clock.mockReturnValue(now);
+    const read = Promise.withResolvers<AccountReading>();
+    b.accountRead = () => read.promise;
+    const probing = usage.refresh('codex', '/w', { force: true });
+
+    const reported = {
+      limits: [window('7D', 100, { observedAt: now })],
+      funding: {
+        kind: 'credits' as const,
+        available: true,
+        unlimited: false,
+        observedAt: now,
+      },
+      creditBalance: { amount: '50', observedAt: now },
+    };
+
+    usage.report('codex', reported);
+    read.resolve(echoed);
+    await probing;
+    const { limits, funding, creditBalance } = published.at(-1)!.codex!;
+    assert.deepEqual({ limits, funding, creditBalance }, reported);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+test('a Codex probe tied with the stored reading takes its reply for every field and window that did not change while it ran', async () => {
+  const { b, usage, published } = readings('codex');
+  const at = { requestStartedAt: now, observedAt: now };
+
+  usage.report('codex', {
+    limits: [window('7D', 20, at)],
+    funding: { kind: 'credits', available: true, unlimited: false, ...at },
+    creditAccess: { state: 'available', ...at },
+  });
+
+  const read = Promise.withResolvers<AccountReading>();
+  b.accountRead = () => read.promise;
+  const probing = usage.refresh('codex', '/w', { force: true });
+  usage.report('codex', { limits: [window('5H', 30, at)] });
+
+  const denied = {
+    funding: { kind: 'unavailable' as const, ...at },
+    creditAccess: { state: 'unavailable' as const, ...at },
+  };
+
+  read.resolve({
+    limits: [window('7D', 100, at), window('5H', 5, at)],
+    ...denied,
+  });
+
+  await probing;
+  const { limits, funding, creditAccess } = published.at(-1)!.codex!;
+  assert.deepEqual({ funding, creditAccess }, denied);
+
+  assert.deepEqual(
+    limits.map(({ window, percent }) => `${window} ${percent}`).sort(),
+    ['5H 30', '7D 100'],
+  );
+});
+
+test('a Codex probe keeps the later-requested spending and permission whether or not one was reported while it ran', async () => {
+  for (const during of [false, true]) {
+    const { b, usage, published } = readings('codex');
+    const denied = { requestStartedAt: now - 2000, observedAt: now - 1000 };
+    const earlier = { requestStartedAt: now - 3000, observedAt: now };
+
+    const refused = {
+      funding: { kind: 'unavailable' as const, ...denied },
+      creditAccess: { state: 'unavailable' as const, ...denied },
+      ordinaryUsage: { allowed: false, ...denied },
+    };
+
+    const older = {
+      funding: {
+        kind: 'credits' as const,
+        available: true,
+        unlimited: false,
+        ...earlier,
+      },
+      creditBalance: { amount: '90', ...earlier },
+      creditAccess: { state: 'available' as const, ...earlier },
+      ordinaryUsage: { allowed: true, ...earlier },
+    };
+
+    if (!during) usage.report('codex', { limits: [], ...refused });
+
+    const read = Promise.withResolvers<AccountReading>();
+    b.accountRead = () => read.promise;
+    const probing = usage.refresh('codex', '/w', { force: true });
+
+    usage.report('codex', {
+      limits: [window('7D', 10, { observedAt: now })],
+      ...(during && older),
+    });
+
+    read.resolve({ limits: [], ...(during ? refused : older) });
+    await probing;
+    const { funding, creditAccess, ordinaryUsage } = published.at(-1)!.codex!;
+    assert.deepEqual({ funding, creditAccess, ordinaryUsage }, refused);
+  }
+});
+
+test('a delayed local Codex session reply cannot undo a later probe spending or usage denial', async () => {
   const { b, usage, published } = readings('codex');
   const denied = { requestStartedAt: now - 2000, observedAt: now - 1000 };
   const earlier = { requestStartedAt: now - 3000, observedAt: now };
@@ -864,6 +1416,7 @@ test('a delayed local Codex session reply cannot undo a later probe spending den
     limits: [],
     funding: { kind: 'unavailable', ...denied },
     creditAccess: { state: 'unavailable', ...denied },
+    ordinaryUsage: { allowed: false, ...denied },
   });
 
   await usage.refresh('codex', '/w');
@@ -872,17 +1425,19 @@ test('a delayed local Codex session reply cannot undo a later probe spending den
     limits: [],
     funding: {
       kind: 'credits',
-      balance: '90',
       available: true,
       unlimited: false,
       ...earlier,
     },
+    creditBalance: { amount: '90', ...earlier },
     creditAccess: { state: 'available', ...earlier },
+    ordinaryUsage: { allowed: true, ...earlier },
   });
 
   const current = published.at(-1)!.codex!;
   assert.deepEqual(current.funding, { kind: 'unavailable', ...denied });
   assert.deepEqual(current.creditAccess, { state: 'unavailable', ...denied });
+  assert.deepEqual(current.ordinaryUsage, { allowed: false, ...denied });
 });
 
 test('an older native Codex request cannot restore quota room through a local report', () => {
@@ -902,569 +1457,38 @@ test('an older native Codex request cannot restore quota room through a local re
   assert.deepEqual(published.at(-1)?.codex?.limits, [full]);
 });
 
-/** a clock the test moves, and a credits reading observed at its current time. */
-function exhaustion(runtime = 'b') {
-  let at = now;
-  vi.spyOn(Date, 'now').mockImplementation(() => at);
-  const { b, usage, published } = readings(runtime);
-
-  const reading = (balance: string, percent = 100): AccountReading => ({
-    limits: [window('7D', percent, { observedAt: at })],
-    funding: {
-      kind: 'credits',
-      balance,
-      unlimited: false,
-      available: true,
-      observedAt: at,
-    },
-    creditAccess: { state: 'available', observedAt: at },
-  });
-
-  return {
-    b,
-    usage,
-    reading,
-    latest: () => published.at(-1)![runtime]!,
-    tick: () => (at += 1000),
-    at: () => at,
-  };
-}
-
-test('a refused runtime stays out while later readings keep its balance, and a top-up above the lowest since lets it back', () => {
-  const { usage, reading, latest, tick, at } = exhaustion();
-  usage.report('b', reading('70.67'));
-  tick();
-  usage.exhausted('b', '/w');
-  tick();
-  // the bucket Witch reads still says credits are usable after the refusal
-  usage.report('b', reading('20.58'));
-  assert.equal(refused(latest(), 'model', at()), true);
-  assert.equal(creditCapacity(latest(), at()), 'unavailable');
-  assert.equal(latest().exhausted?.[0]?.balance, '20.58');
-  tick();
-  usage.report('b', reading('10'));
-  tick();
-  usage.report('b', reading('15'));
-  assert.equal(latest().exhausted, undefined);
-  assert.equal(creditCapacity(latest(), at()), 'available');
-  tick();
-  usage.report('b', reading('15'));
-  assert.equal(refused(latest(), 'model', at()), false);
-});
-
-test('room observed after a refusal lets the runtime back, and room observed before it does not', () => {
-  const { usage, reading, latest, tick, at } = exhaustion();
-  const before = reading('0', 40);
-  tick();
-  usage.exhausted('b', '/w');
-  tick();
-  usage.report('b', before);
-  assert.equal(refused(latest(), 'model', at()), true);
-  usage.report('b', reading('0', 40));
-  assert.equal(latest().exhausted, undefined);
-});
-
-test('a refusal ends at its limit reset, and one for a model label blocks only that model', () => {
-  const { usage, latest, tick, at } = exhaustion();
-  usage.exhausted('b', '/w', { window: '7D', resetsAt: at() / 1000 + 1 });
-  assert.equal(refused(latest(), 'model', at()), true);
-  tick();
-  assert.equal(refused(latest(), 'model', at()), false);
-  usage.exhausted('b', '/w', { window: '7D', model: 'Fable' });
-  assert.equal(refused(latest(), 'claude-fable-5-2', at()), true);
-  assert.equal(refused(latest(), 'claude-opus-5-5', at()), false);
-  assert.equal(refused(latest(), undefined, at()), false);
-});
-
-test('a 5H refusal survives fresh weekly headroom until the 5H reading shows room', () => {
-  const { usage, latest, tick, at } = exhaustion('claude');
-  const stale = window('5H', 20, { observedAt: at() });
-  tick();
-  usage.exhausted('claude', '/w', { window: '5H' });
-  tick();
-  const weekly = window('7D', 40, { observedAt: at() });
-  const hourly = window('5H', 20, { observedAt: at() });
-  usage.report('claude', { limits: [weekly] });
-  assert.equal(refused(latest(), undefined, at()), true);
-  usage.report('claude', { limits: [stale, weekly] });
-  assert.equal(refused(latest(), undefined, at()), true);
-  usage.report('claude', { limits: [hourly, weekly] });
-  assert.equal(refused(latest(), undefined, at()), false);
-});
-
-test('account-wide and model-scoped refusals recover independently', () => {
-  const { usage, latest, tick, at } = exhaustion('claude');
-  const fable = 'claude-fable-5-2';
-  const sonnet = 'claude-sonnet-5-5';
-  const opus = 'claude-opus-5-5';
-  usage.exhausted('claude', '/w', { window: '7D', model: 'Fable' });
-  tick();
-  usage.exhausted('claude', '/w', { window: '7D', model: 'Sonnet' });
-  assert.equal(refused(latest(), fable, at()), true);
-  assert.equal(refused(latest(), sonnet, at()), true);
-  assert.equal(refused(latest(), opus, at()), false);
-  tick();
-
-  usage.report('claude', {
-    limits: [window('7D', 40, { observedAt: at() })],
-    modelLimits: [
-      { ...window('7D', 30, { observedAt: at() }), model: 'Fable' },
-    ],
-  });
-
-  assert.equal(refused(latest(), fable, at()), false);
-  assert.equal(refused(latest(), sonnet, at()), true);
-  usage.exhausted('claude', '/w', { window: '5H', resetsAt: at() / 1000 + 2 });
-  tick();
-  usage.exhausted('claude', '/w', { window: '7D', model: 'Fable' });
-  assert.equal(refused(latest(), opus, at()), true);
-  tick();
-  assert.equal(refused(latest(), opus, at()), false);
-  assert.equal(refused(latest(), fable, at()), true);
-  assert.equal(refused(latest(), sonnet, at()), true);
-});
-
-test("a model-label refusal waits for room in that model's own window, not only the shared one", () => {
-  const { usage, latest, tick, at } = exhaustion();
-  usage.exhausted('b', '/w', { window: '7D', model: 'Fable' });
-  tick();
-
-  const fable = (percent: number): AccountReading => ({
-    limits: [window('7D', 40, { observedAt: at() })],
-    modelLimits: [
-      { ...window('7D', percent, { observedAt: at() }), model: 'Fable' },
-    ],
-  });
-
-  usage.report('b', { limits: fable(40).limits });
-  assert.equal(refused(latest(), 'claude-fable-5-2', at()), true);
-  usage.report('b', fable(100));
-  assert.equal(refused(latest(), 'claude-fable-5-2', at()), true);
-  usage.report('b', fable(30));
-  assert.equal(latest().exhausted, undefined);
-});
-
-test('unlimited credits observed after a Codex refusal let it back', () => {
-  const { usage, latest, tick, at } = exhaustion('codex');
-  usage.exhausted('codex', '/w');
-  tick();
-
-  usage.report('codex', {
-    limits: [window('7D', 100, { observedAt: at() })],
-    funding: {
-      kind: 'credits',
-      balance: null,
-      unlimited: true,
-      available: true,
-      observedAt: at(),
-    },
-    creditAccess: { state: 'available', observedAt: at() },
-  });
-
-  assert.equal(latest().exhausted, undefined);
-});
-
-test('Codex needs post-refusal permission even when a new window has room', () => {
-  const { usage, latest, tick, at } = exhaustion('codex');
-
-  const permitted = (
-    allowed: boolean | null,
-    percent: number,
-  ): AccountReading => ({
-    limits: [window('7D', percent, { observedAt: at() })],
-    ordinaryUsage: { allowed, observedAt: at() },
-  });
-
-  const before = permitted(true, 100);
-  tick();
-  usage.exhausted('codex', '/w');
-  tick();
-  usage.report('codex', { limits: [window('7D', 40, { observedAt: at() })] });
-  assert.equal(refused(latest(), 'model', at()), true);
-  usage.report('codex', before);
-  assert.equal(refused(latest(), 'model', at()), true);
-
-  for (const allowed of [null, false]) {
-    tick();
-    usage.report('codex', permitted(allowed, 40));
-    assert.equal(refused(latest(), 'model', at()), true);
-  }
-
-  tick();
-  usage.report('codex', permitted(true, 100));
-  assert.equal(latest().exhausted, undefined);
-  assert.equal(refused(latest(), 'model', at()), false);
-});
-
-test('a refusal survives the account first identifying itself and ends with another account', () => {
-  const { usage, latest, at } = exhaustion();
-  usage.exhausted('b', '/w');
-  usage.report('b', { identity: 'first', limits: [] });
-  assert.equal(refused(latest(), 'model', at()), true);
-  usage.report('b', { identity: 'second', limits: [] });
-  assert.equal(latest().exhausted, undefined);
-});
-
-test('a probe that started before a refusal does not restore the earlier mark', async () => {
-  const { b, usage, latest, tick } = exhaustion();
-  const read = Promise.withResolvers<AccountReading>();
-  let started: AccountReading | undefined;
-
-  b.accountRead = (_, previous) => {
-    started = previous;
-
-    return read.promise;
-  };
-
-  usage.exhausted('b', '/w');
-  const earlier = latest().exhausted;
-  tick();
-  usage.exhausted('b', '/w');
-  const mark = latest().exhausted;
-  assert.equal(started!.exhausted, earlier);
-  assert.notEqual(mark, earlier);
-  read.resolve({ ...started!, limits: [] });
-  await usage.refresh('b', '/w');
-  assert.equal(latest().exhausted, mark);
-});
-
-test('a forced refresh retries when every account observation arrived late but its request predates the refusal', async () => {
-  const { b, usage, latest, tick, at } = exhaustion('codex');
-  const before = at();
-  tick();
-  const refusedAt = at();
-
-  b.accountRead = async () => {
-    throw new Error('Initial recovery read failed');
-  };
-
-  usage.exhausted('codex', '/w');
-  await usage.refresh('codex', '/w', { force: true, after: refusedAt });
-  tick();
-  const evidence = { observedAt: at(), requestStartedAt: before };
-
-  const late: AccountReading = {
-    limits: [window('7D', 40, { observedAt: at() })],
-    funding: { kind: 'unavailable', ...evidence },
-    creditAccess: { state: 'unavailable', ...evidence },
-    ordinaryUsage: { allowed: true, ...evidence },
-  };
-
-  usage.report('codex', late);
-  assert.equal(refused(latest(), undefined, at()), true);
-
-  b.accountRead = async () => ({
-    ...late,
-    ordinaryUsage: { allowed: true, observedAt: at(), requestStartedAt: at() },
-  });
-
-  await usage.refresh('codex', '/w', { force: true, after: refusedAt });
-  assert.equal(refused(latest(), undefined, at()), false);
-});
-
-test.each([
-  ['included usage', false, false],
-  ['unlimited credits', true, true],
-] as const)(
-  'Codex requires a new request to recover from %s evidence',
-  async (_, credits, live) => {
-    const { b, usage, latest, tick, at } = exhaustion('codex');
-    const native = new CodexAccount();
-    const earlier = Promise.withResolvers<unknown>();
-    const later = Promise.withResolvers<unknown>();
-    const retry = Promise.withResolvers<void>();
-    let requests = 0;
-
-    const rpc = {
-      request: async (
-        _method: string,
-        _params: unknown,
-        options: { accept?: (value: unknown) => void },
-      ) => {
-        requests++;
-
-        if (requests === 2) retry.resolve();
-
-        const reply = await (requests === 1 ? earlier : later).promise;
-        options.accept?.(reply);
-
-        return reply;
-      },
-    } as unknown as JsonRpc;
-
-    const result = {
-      accountId: 'account',
-      ordinaryUsageAllowed: !credits,
-      rateLimits: {
-        limitId: 'codex',
-        credits: credits
-          ? { balance: null, hasCredits: true, unlimited: true }
-          : null,
-        spendControlReached: false,
-        rateLimitReachedType: null,
-      },
-    };
-
-    let started: Promise<void>;
-
-    if (live) {
-      let running: Promise<void> | undefined;
-
-      const readAccountUsage = () =>
-        (running ??= native
-          .read(rpc)
-          .then((reading) => usage.report('codex', reading))
-          .finally(() => (running = undefined)));
-
-      usage.connected(
-        {
-          info: { agent: 'codex' },
-          readAccountUsage,
-        } as AgentSession,
-        '/w',
-      );
-
-      started = readAccountUsage();
-    } else {
-      b.accountRead = (_, previous) => probeAccountUsage(rpc, previous);
-      started = usage.refresh('codex', '/w', { force: true });
-    }
-
-    tick();
-    usage.exhausted('codex', '/w');
-
-    const recovering = usage.refresh('codex', '/w', {
-      force: true,
-      after: at(),
-    });
-
-    tick();
-    earlier.resolve(result);
-    await started;
-    assert.equal(refused(latest(), undefined, at()), true);
-    const { exhausted, ...observations } = latest();
-
-    const store = new SharedUsageStore(
-      join(await scratch('witch-refusal-'), 'usage.json'),
-    );
-
-    await store.update(() => ({ codex: observations }));
-    const { readings } = await store.read();
-
-    assert.equal(
-      refused({ ...readings.codex!, exhausted }, undefined, at()),
-      true,
-    );
-
-    await retry.promise;
-    assert.equal(requests, 2);
-    later.resolve(result);
-    await recovering;
-    assert.equal(refused(latest(), undefined, at()), false);
-  },
-);
-
-test('a refusal rereads its runtime past the throttle, so a top-up before the next read lets it back', async () => {
-  const { b, usage, reading, latest, tick } = exhaustion();
-  b.accountReading = reading('20.58');
-  await usage.refresh('b', '/w');
-  const read = Promise.withResolvers<AccountReading>();
+test('a Codex probe keeps whichever of its sample and a window reported during it was requested later', async () => {
+  const { b, usage, published } = readings('codex');
+  const read = pending();
   b.accountRead = () => read.promise;
-  tick();
-  usage.exhausted('b', '/w');
-  tick();
-  read.resolve(reading('20.58'));
-  await usage.refresh('b', '/w');
-  assert.equal(latest().exhausted?.[0]?.balance, '20.58');
-  tick();
-  usage.report('b', reading('30'));
-  assert.equal(latest().exhausted, undefined);
-});
+  const probing = usage.refresh('codex', '/w');
 
-/** a familiar-only runtime's source that answers with `balance` and counts its reads. */
-function balanceSource(at: () => number) {
-  const source = {
-    balance: '0.00',
-    reads: 0,
-    read: async (): Promise<AccountReading> => {
-      source.reads++;
-
-      return {
-        limits: [],
-        funding: {
-          kind: 'credits',
-          balance: source.balance,
-          unlimited: false,
-          available: true,
-          observedAt: at(),
-        },
-        creditAccess: { state: 'available', observedAt: at() },
-      };
-    },
+  const reported = {
+    weekly: window('7D', 100, {
+      requestStartedAt: now - 1000,
+      observedAt: now,
+    }),
+    session: window('5H', 30, {
+      requestStartedAt: now - 3000,
+      observedAt: now,
+    }),
   };
 
-  return source;
-}
+  usage.report('codex', { limits: [reported.weekly, reported.session] });
 
-test('a registered source is read after a connect and on a refresh, under the attempt throttle', async () => {
-  const published: Record<string, AccountReading>[] = [];
-  const usage = new AccountUsage([], (accounts) => published.push(accounts));
-  const source = balanceSource(Date.now);
-  source.balance = '21.87';
-  usage.register({ id: 'opencode', read: source.read });
-  usage.connected(live('a'), '/w');
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(source.reads, 1);
-
-  assert.equal(
-    describeReading('opencode', published.at(-1)!.opencode, Date.now()),
-    'opencode 21.87 credits',
-  );
-
-  await usage.refresh('opencode', '/w');
-  assert.equal(source.reads, 1);
-});
-
-test('a source runtime refused for its credits stays out at the same balance and comes back once the balance rises', async (t) => {
-  let at = now;
-  vi.spyOn(Date, 'now').mockImplementation(() => at);
-
-  t.onTestFinished(() => {
-    vi.restoreAllMocks();
-  });
-
-  const published: Record<string, AccountReading>[] = [];
-  const usage = new AccountUsage([], (accounts) => published.push(accounts));
-  const source = balanceSource(() => at);
-  usage.register({ id: 'opencode', read: source.read });
-  const latest = () => published.at(-1)!.opencode;
-  usage.exhausted('opencode', '/w');
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(source.reads, 1);
-  assert.equal(refused(latest(), undefined, at), true);
-  at += 1000;
-  await usage.refresh('opencode', '/w', { force: true });
-  assert.equal(refused(latest(), undefined, at), true);
-  at += 1000;
-  source.balance = '20.00';
-  await usage.refresh('opencode', '/w', { force: true });
-  assert.equal(source.reads, 3);
-  assert.equal(refused(latest(), undefined, at), false);
-});
-
-test('Codex window headroom cannot clear a refusal without positive included permission', async () => {
-  const published: Record<string, AccountReading>[] = [];
-  const usage = new AccountUsage([], (accounts) => published.push(accounts));
-  let observedAt = now;
-  vi.spyOn(Date, 'now').mockImplementation(() => observedAt);
-
-  try {
-    usage.exhausted('codex', '/w');
-
-    for (const allowed of [undefined, null, false, true]) {
-      observedAt++;
-
-      usage.report('codex', {
-        limits: [window('7D', 40, { observedAt })],
-        ...(allowed !== undefined && {
-          ordinaryUsage: { allowed, observedAt },
-        }),
-      });
-
-      const account = published.at(-1)!.codex!;
-      assert.equal(Boolean(account.exhausted), allowed !== true);
-      assert.equal(refused(account, undefined, observedAt), allowed !== true);
-    }
-  } finally {
-    await usage.close({});
-    vi.restoreAllMocks();
-  }
-});
-
-test('a recovered Claude report restores quota and preserves sparse weekly model windows', ({
-  onTestFinished,
-}) => {
-  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
-  onTestFinished(() => clock.mockRestore());
-
-  const clear = accountReading(
-    { rate_limits_available: false, rate_limits: null },
-    { limits: [] },
-  )!;
-
-  clock.mockReturnValue(now + 50);
-  const meter = (utilization: number) => ({ utilization, resets_at: null });
-
-  const report = (fields: object) => ({
-    rate_limits_available: true,
-    rate_limits: { limits: [], ...fields },
-  });
-
-  const restored = accountReading(
-    report({
-      seven_day: meter(35),
-      seven_day_sonnet: meter(100),
-      seven_day_opus: meter(22),
-      model_scoped: [{ ...meter(100), display_name: 'Sonnet' }],
+  const probed = {
+    weekly: window('7D', 40, { requestStartedAt: now - 2000, observedAt: now }),
+    session: window('5H', 90, {
+      requestStartedAt: now - 2000,
+      observedAt: now,
     }),
-    clear,
-  )!;
+  };
 
-  const reading = mergeShared(clear, restored);
+  read.settle([probed.weekly, probed.session]);
+  await probing;
 
-  assert.deepEqual(
-    reading.limits.map(({ percent, observedAt }) => [percent, observedAt]),
-    [[35, now + 50 - 60_000]],
-  );
-
-  assert.deepEqual(
-    reading.modelLimits?.map(({ model, percent }) => [model, percent]),
-    [
-      ['Sonnet', 100],
-      ['Opus', 22],
-    ],
-  );
-
-  assert.equal(
-    headroom(limitsFor(restored, 'claude-sonnet-5'), 100, Date.now()),
-    false,
-  );
-
-  clock.mockReturnValue(now + 100);
-
-  const sparse = accountReading(
-    report({ seven_day_opus: meter(41), model_scoped: [] }),
-    restored,
-  )!;
-
-  assert.equal(
-    sparse.modelLimits?.find((row) => row.model === 'Sonnet'),
-    restored.modelLimits?.[0],
-  );
-
-  assert.equal(
-    sparse.modelLimits?.find((row) => row.model === 'Opus')?.percent,
-    41,
-  );
-});
-
-test('the account rows show current included permission with or without a meter', () => {
-  for (const reset of [false, true]) {
-    const account: AccountReading = {
-      limits: [],
-      ordinaryUsage: { allowed: true, observedAt: now },
-    };
-
-    assert.deepEqual(accountRows(account, now, reset), [
-      'included usage allowed',
-    ]);
-
-    const full = {
-      limits: [window('7D', 100)],
-      ordinaryUsage: { allowed: false, observedAt: now },
-    };
-
-    assert.ok(accountRows(full, now, reset).includes('included usage denied'));
-    assert.deepEqual(accountRows(account, now - 1, reset), ['?']);
-  }
+  assert.deepEqual(published.at(-1)!.codex!.limits, [
+    reported.weekly,
+    probed.session,
+  ]);
 });

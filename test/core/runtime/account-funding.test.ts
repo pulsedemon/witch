@@ -5,32 +5,23 @@ import { stripVTControlCharacters } from 'node:util';
 import { createElement } from 'react';
 import { test, vi } from 'vitest';
 import { accountReading } from '../../../src/agents/claude/usage.js';
+import { CodexAccount } from '../../../src/agents/codex/limits.js';
 import type { AccountReading } from '../../../src/agents/types.js';
 import {
   AccountUsage,
   creditCapacity,
   fundingText,
   headroom,
-  includedPermission,
   limitsFor,
   usageContext,
   USAGE_CURRENT_MS,
 } from '../../../src/core/runtime/usage.js';
-import {
-  clearConversationContext,
-  type ConversationRecord,
-} from '../../../src/core/state.js';
+import { clearConversationContext } from '../../../src/core/state.js';
 import { transferRefusal } from '../../../src/core/coordination/task-transfer.js';
 import { App } from '../../../src/ui/App.js';
 import { accountRows } from '../../../src/ui/status/status-rows.js';
 import { close, controlledFixture } from '../../fixtures/codex-adapter.js';
-import {
-  continuation,
-  exhaustion,
-} from '../../fixtures/coordinator-exhaustion.js';
 import { ENTER, fake, show, sidebarTerminal } from '../../fixtures/ui.js';
-import { png } from '../../fixtures/png.js';
-import { scratch } from '../../fixtures/scratch.js';
 import { appears, until } from '../../fixtures/within.js';
 
 /** the sidebar's column read as one line, since its usage rows wrap where the sidebar's width puts the breaks. */
@@ -131,6 +122,11 @@ test('native Codex credit states reach both rendered layouts beside a full weekl
         'available',
       ],
       [
+        { hasCredits: false, unlimited: false, balance: null },
+        'no credits',
+        'unavailable',
+      ],
+      [
         { hasCredits: false, unlimited: false, balance: '0' },
         '0 credits',
         'unavailable',
@@ -145,17 +141,16 @@ test('native Codex credit states reach both rendered layouts beside a full weekl
         'credits available; balance unavailable',
         'available',
       ],
-      [
-        { hasCredits: false, unlimited: false, balance: null },
-        'no credits',
-        'unavailable',
-      ],
       [null, 'credits unavailable', 'unknown'],
     ] as const) {
       await writeFile(
         join(f.cwd, 'account-usage.json'),
         JSON.stringify({
-          accountId: 'test-account',
+          // the same account keeps its earlier balance, so credits without one need another
+          accountId:
+            credits?.hasCredits && credits.balance === null
+              ? 'no-amount'
+              : 'with-amount',
           rateLimits: {
             limitId: 'codex',
             primary: {
@@ -175,7 +170,11 @@ test('native Codex credit states reach both rendered layouts beside a full weekl
       const account = f.session.usage.account!;
       store.report('codex', account);
       assert.equal(creditCapacity(account, Date.now()), capacity);
-      assert.equal(fundingText(account.funding!), expected);
+
+      assert.equal(
+        fundingText(account.funding!, account.creditBalance),
+        expected,
+      );
 
       for (const width of [sidebarTerminal, 80]) {
         ui.resize(width);
@@ -512,6 +511,12 @@ test('a delayed account reply preserves newer native fields and accepts untouche
     });
 
     const newer = f.session.usage.account!;
+
+    await f.emit({
+      method: 'account/rateLimits/updated',
+      params: { rateLimits: { limitId: 'codex' } },
+    });
+
     response.rateLimits.secondary.usedPercent = 41;
     await f.reply(1, { result: response }, 'account');
     await pending;
@@ -528,6 +533,12 @@ test('a delayed account reply preserves newer native fields and accepts untouche
     );
 
     assert.equal(reading.funding, newer.funding);
+
+    assert.deepEqual(reading.creditBalance, {
+      amount: '123.456',
+      ...reading.identityObservation,
+    });
+
     assert.equal(reading.creditAccess, newer.creditAccess);
     assert.equal(creditCapacity(reading, Date.now()), 'unavailable');
 
@@ -558,12 +569,8 @@ test('a delayed account reply preserves newer native fields and accepts untouche
     response.rateLimits.credits.balance = '789.012';
     await f.reply(2, { result: response }, 'account');
     await next;
-
-    assert.equal(
-      fundingText(f.session.usage.account!.funding!),
-      '789.012 credits',
-    );
-
+    const { funding, creditBalance } = f.session.usage.account!;
+    assert.equal(fundingText(funding!, creditBalance), '789.012 credits');
     assert.equal(f.session.usage.account!.creditAccess, denial);
     await rm(join(f.cwd, 'hold-account'));
     await f.session.readAccountUsage!();
@@ -595,87 +602,6 @@ test('a delayed account reply preserves newer native fields and accepts untouche
     await close(f.session, f.cwd);
   }
 });
-
-test.each(['failed', 'completed'] as const)(
-  'a destination refusal holds the queue after a %s continuation even when the source regains usage',
-  async (status) => {
-    const { coordinator, claude, codex } = await exhaustion();
-
-    try {
-      await coordinator.selectModel({ agent: 'codex', id: 'gpt-6.1-astra' });
-      const connect = claude.connect.bind(claude);
-      let recoveredBeforeReturn = false;
-
-      vi.spyOn(claude, 'connect').mockImplementationOnce(async (options) => {
-        const session = await connect(options);
-        const send = session.send.bind(session);
-
-        session.send = async (prompt, opts) => {
-          if (prompt !== continuation) return send(prompt, opts);
-
-          await coordinator.send('Keep queued');
-
-          if (status === 'completed')
-            await writeFile(
-              join(options.memoryDirectories[1]!, 'MEMORY.md'),
-              'Destination note.',
-            );
-
-          options.onEvent({ type: 'exhausted' });
-
-          codex.accountRead = async () => ({
-            limits: [],
-            ordinaryUsage: { allowed: true, observedAt: Date.now() },
-          });
-
-          const refusal = coordinator.snapshot.accounts.codex?.exhausted?.[0];
-          assert.ok(refusal);
-
-          await coordinator.accountUsage.refresh('codex', options.cwd, {
-            force: true,
-            after: refusal.at,
-          });
-
-          const recovered = coordinator.snapshot.accounts.codex;
-          assert.equal(includedPermission(recovered, Date.now()), true);
-          recoveredBeforeReturn = !recovered?.exhausted?.length;
-
-          if (status === 'completed') return { status, text: 'Done' };
-
-          return {
-            status,
-            text: '',
-            error: 'Input consumption could not be verified',
-          };
-        };
-
-        return session;
-      });
-
-      codex.exhaust = (prompt) => prompt === 'Start';
-      await coordinator.send('Start');
-      assert.ok(recoveredBeforeReturn);
-
-      if (status === 'completed') {
-        assert.equal(coordinator.snapshot.phase, 'recovery');
-        assert.match(coordinator.snapshot.recovery!.diff, /Destination note/);
-        await coordinator.recoverMemory('accept');
-      }
-
-      assert.equal(coordinator.snapshot.phase, 'idle');
-      assert.equal(coordinator.snapshot.conversation?.agent, 'claude');
-      assert.deepEqual(coordinator.snapshot.queue, ['Keep queued']);
-      assert.equal(coordinator.snapshot.queueOwned, false);
-
-      assert.deepEqual(
-        codex.inputs.map(({ prompt }) => prompt),
-        ['Start'],
-      );
-    } finally {
-      await coordinator.close();
-    }
-  },
-);
 
 for (const [name, limitId, accountId, minutes, denial, expectedPercent] of [
   ['ignores another quota', 'codex_other', 'one', 60, null, 10],
@@ -747,7 +673,10 @@ for (const [name, limitId, accountId, minutes, denial, expectedPercent] of [
         [{ window: '5H', percent: expectedPercent }],
       );
 
-      assert.equal(fundingText(reading.funding!), '123.456 credits');
+      assert.equal(
+        fundingText(reading.funding!, reading.creditBalance),
+        '123.456 credits',
+      );
 
       assert.equal(
         creditCapacity(reading, Date.now()),
@@ -828,11 +757,11 @@ test('credit access expires independently of newly observed windows', () => {
     limits: [{ window: '7D', percent: 100, observedAt: now }],
     funding: {
       kind: 'credits',
-      balance: '123.00',
       available: true,
       unlimited: false,
       observedAt: now,
     },
+    creditBalance: { amount: '123.00', observedAt: now },
     creditAccess: {
       state: 'available',
       observedAt: now - USAGE_CURRENT_MS - 1,
@@ -932,11 +861,11 @@ test.each([sidebarTerminal, 80])(
             limits: [],
             funding: {
               kind: 'credits',
-              balance: '12',
               available: true,
               unlimited: false,
               observedAt,
             },
+            creditBalance: { amount: '12', observedAt },
             creditAccess: { state: 'unavailable', observedAt },
           },
         },
@@ -956,17 +885,18 @@ test.each([sidebarTerminal, 80])(
 
 test('credit-only stale readings retain the full amount and age at wide, narrow and short terminal sizes', async () => {
   const now = Date.now();
+  const observedAt = now - 11 * 60_000;
 
   const reading: AccountReading = {
     limits: [],
     funding: {
       kind: 'credits',
-      balance: '42886.6046410000',
       available: true,
       unlimited: false,
-      observedAt: now - 11 * 60000,
+      observedAt: now,
     },
-    creditAccess: { state: 'available', observedAt: now - 11 * 60000 },
+    creditBalance: { amount: '42886.6046410000', observedAt },
+    creditAccess: { state: 'available', observedAt },
   };
 
   const { app } = fake({
@@ -1051,11 +981,11 @@ test('the minimum terminal preserves the composer and live balance beside two ac
         limits: [{ window: '7D', percent: 100, observedAt: now }],
         funding: {
           kind: 'credits',
-          balance: '42886.6046410000',
           available: true,
           unlimited: false,
           observedAt: now,
         },
+        creditBalance: { amount: '42886.6046410000', observedAt: now },
       },
       claude: {
         limits: [],
@@ -1087,14 +1017,22 @@ test('the minimum terminal preserves the composer and live balance beside two ac
     assert.match(ui.text(), /Ask the agent/);
     assert.match(ui.text(), /\/delegation/);
 
-    for (const [funding, expected] of [
+    for (const [flags, creditBalance, expected] of [
       [
-        { balance: '42886.6046410000', available: true, unlimited: false },
+        { available: true, unlimited: false },
+        { amount: '42886.6046410000', observedAt: now },
         '42886.6046410000 credits',
       ],
+      [{ available: false, unlimited: true }, undefined, 'unlimited credits'],
       [
-        { balance: null, available: false, unlimited: true },
-        'unlimited credits',
+        { available: true, unlimited: false },
+        { amount: '42886.6046410000', observedAt: now - USAGE_CURRENT_MS - 1 },
+        '42886.6046410000 credits OLD',
+      ],
+      [
+        { available: true, unlimited: true },
+        { amount: '7', observedAt: now - USAGE_CURRENT_MS - 1 },
+        'unlimited credits BLOCKED',
       ],
     ] as const) {
       coordinator.publish({
@@ -1102,14 +1040,15 @@ test('the minimum terminal preserves the composer and live balance beside two ac
           ...coordinator.snapshot.accounts,
           codex: {
             limits: [{ window: '7D', percent: 100, observedAt: now }],
-            funding: { kind: 'credits', ...funding, observedAt: now },
+            funding: { kind: 'credits', ...flags, observedAt: now },
+            ...(creditBalance && { creditBalance }),
             creditAccess: { state: 'unavailable', observedAt: now },
           },
         },
       });
 
       await until(
-        'blocked live balance',
+        'blocked credits',
         () => ui.text().includes(expected) && ui.text().includes('BLOCKED'),
       );
 
@@ -1196,7 +1135,6 @@ test('an unlimited grant still displays a native spending denial', () => {
         limits: [],
         funding: {
           kind: 'credits',
-          balance: null,
           available: false,
           unlimited: true,
           observedAt: now,
@@ -1219,11 +1157,11 @@ test('a runtime refused for usage does not show its usable credits as a spending
         limits: [],
         funding: {
           kind: 'credits',
-          balance: '20.58',
           available: true,
           unlimited: false,
           observedAt: now,
         },
+        creditBalance: { amount: '20.58', observedAt: now },
         creditAccess: { state: 'available', observedAt: now },
         exhausted: [{ at: now - 1000, balance: '20.58' }],
       },
@@ -1231,6 +1169,109 @@ test('a runtime refused for usage does not show its usable credits as a spending
       false,
     ),
     ['20.58 credits'],
+  );
+});
+
+test('a Codex no-credits update in the same millisecond as a balance shows no credits in place of the retained amount', () => {
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+  const now = Date.now();
+  const published: Record<string, AccountReading>[] = [];
+  const usage = new AccountUsage([], (accounts) => published.push(accounts));
+  const account = new CodexAccount();
+
+  usage.report(
+    'codex',
+    account.update(
+      {
+        credits: { hasCredits: true, unlimited: false, balance: '25' },
+        spendControlReached: false,
+        rateLimitReachedType: null,
+      },
+      true,
+    ),
+  );
+
+  usage.report(
+    'codex',
+    account.update({ credits: { hasCredits: false, unlimited: false } }),
+  );
+
+  const reading = published.at(-1)!.codex!;
+  assert.equal(reading.creditBalance?.amount, '25');
+
+  assert.equal(
+    fundingText(reading.funding!, reading.creditBalance),
+    'no credits',
+  );
+
+  assert.equal(creditCapacity(reading, now), 'unavailable');
+});
+
+test('an account reading delivered between status redraws shows as current', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+  const { app, coordinator } = fake({ accounts: {} });
+
+  const ui = show(
+    createElement(App, { coordinator: app, onExit: () => {} }),
+    sidebarTerminal,
+    40,
+  );
+
+  try {
+    vi.setSystemTime(Date.now() + 1000);
+    const observedAt = Date.now();
+
+    coordinator.publish({
+      accounts: {
+        a: {
+          limits: [],
+          funding: {
+            kind: 'credits',
+            available: true,
+            unlimited: false,
+            observedAt,
+          },
+          creditBalance: { amount: '1', observedAt },
+          creditAccess: { state: 'unavailable', observedAt },
+        },
+      },
+    });
+
+    await until('the current balance and denial', () => {
+      const rows = sidebarText(ui.text());
+
+      return (
+        rows.includes('credit spending blocked') &&
+        rows.includes('1 credits') &&
+        !rows.includes('OLD')
+      );
+    });
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('a funding observation dated after now shows as old with no negative age', () => {
+  const now = Date.now();
+  const observedAt = now + 5 * 60_000;
+
+  assert.deepEqual(
+    accountRows(
+      {
+        limits: [],
+        funding: {
+          kind: 'credits',
+          available: true,
+          unlimited: false,
+          observedAt,
+        },
+        creditBalance: { amount: '20', observedAt },
+        creditAccess: { state: 'available', observedAt },
+      },
+      now,
+      false,
+    ).map(stripVTControlCharacters),
+    ['20 credits 0M OLD'],
   );
 });
 
@@ -1431,45 +1472,4 @@ test('a per-model window shows as its own labelled row', () => {
     accountRows(account, now, false).map(stripVTControlCharacters),
     ['7D 47%', '7D FABLE 100%'],
   );
-});
-
-test('an unsent continuation preserves the original turn and images', async () => {
-  const { coordinator, claude, codex, store } = await exhaustion();
-  const connect = codex.connect.bind(codex);
-  let original: ConversationRecord['lastTurn'];
-
-  vi.spyOn(codex, 'connect').mockImplementationOnce(async (options) => {
-    const native = await connect(options);
-
-    native.send = async (_, opts) => {
-      original = (await store.records()).records[0]!.lastTurn;
-
-      options.onEvent({
-        type: 'usage',
-        usage: {
-          account: {
-            limits: [],
-            ordinaryUsage: { allowed: false, observedAt: Date.now() },
-          },
-        },
-      });
-
-      assert.equal(opts?.canDispatch?.(), false);
-
-      return { status: 'interrupted', text: '', inputUnsent: true };
-    };
-
-    return native;
-  });
-
-  try {
-    const image = join(await scratch('continuation-image-'), 'image.png');
-    await writeFile(image, png(2, 2));
-    claude.exhaust = () => true;
-    await coordinator.send('Inspect ' + coordinator.paste(image, ''));
-    assert.equal(original?.images?.length, 1);
-    assert.deepEqual((await store.records()).records[0]!.lastTurn, original);
-  } finally {
-    await coordinator.close();
-  }
 });

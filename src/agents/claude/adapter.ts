@@ -11,6 +11,7 @@ import { RunInputs } from './run-inputs.js';
 import { content, readImages, userMessage } from './content.js';
 import type { MessageRole } from './content.js';
 import { pushInitialInput } from './initial-input.js';
+import { memoryWarnings } from './memory-warnings.js';
 import { spawn } from 'node:child_process';
 import { nativeLaunch } from '../native-launch.js';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -289,7 +290,7 @@ class ClaudeSession implements AgentSession {
           ? undefined
           : {
               ...(options.automaticCompaction && this.context.hooks),
-              PreToolUse: reportEffort,
+              PreToolUse: [...reportEffort, ...memoryWarnings(options)],
               SubagentStop: reportEffort,
             },
         // a familiar's last message is its report, which the sidebar and transcript show
@@ -514,20 +515,20 @@ class ClaudeSession implements AgentSession {
         typeof pendingReports === 'function'
           ? await pendingReports()
           : pendingReports;
+
+      const active = this.turn === turn && !this.closed && !turn.interrupted;
+
+      if (reports === false || !active || options.canDispatch?.() === false) {
+        this.finish(turn, { status: 'interrupted', text: '' });
+
+        return { ...(await turn.finished.promise), inputUnsent: true };
+      }
     } catch (error) {
       this.finish(turn, {
         status: 'failed',
         text: '',
         error: errorMessage(error),
       });
-
-      return { ...(await turn.finished.promise), inputUnsent: true };
-    }
-
-    const active = this.turn === turn && !this.closed && !turn.interrupted;
-
-    if (reports === false || !active || options.canDispatch?.() === false) {
-      this.finish(turn, { status: 'interrupted', text: '' });
 
       return { ...(await turn.finished.promise), inputUnsent: true };
     }

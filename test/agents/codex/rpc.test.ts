@@ -71,6 +71,103 @@ test('a fatal frame suppresses later notifications in the same chunk', async () 
   }
 });
 
+test('Codex emits only the balance reported by the native update or reply', async ({
+  onTestFinished,
+}) => {
+  const child = server();
+  const rpc = new JsonRpc(child, true);
+  const account = new CodexAccount();
+  const credits = { hasCredits: true, unlimited: false };
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
+  onTestFinished(() => clock.mockRestore());
+
+  try {
+    const update = account.update({ credits: { ...credits, balance: '10' } });
+    assert.deepEqual(update?.creditBalance, { amount: '10', observedAt: 1000 });
+    clock.mockReturnValue(2000);
+
+    for (const sparse of [credits, { ...credits, balance: null }]) {
+      const reading = account.update({ credits: sparse });
+      assert.ok(reading);
+      assert.equal(Object.hasOwn(reading, 'creditBalance'), false);
+    }
+
+    const read = account.read(rpc);
+    clock.mockReturnValue(3000);
+
+    child.stdout.emit(
+      'data',
+      JSON.stringify({
+        id: 1,
+        result: { rateLimits: { credits: { ...credits, balance: '21' } } },
+      }) + '\n',
+    );
+
+    assert.deepEqual((await read)?.creditBalance, {
+      amount: '21',
+      requestStartedAt: 2000,
+      observedAt: 3000,
+    });
+  } finally {
+    await rpc.close();
+  }
+});
+
+test('credit flags and access delivered while a read is pending outrank its reply, which keeps its own balance', async () => {
+  const child = server();
+  const rpc = new JsonRpc(child, true);
+  const account = new CodexAccount();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
+
+  try {
+    const read = account.read(rpc);
+    clock.mockReturnValue(2000);
+
+    account.update({
+      credits: { hasCredits: true, unlimited: false, balance: '15' },
+      spendControlReached: true,
+    });
+
+    clock.mockReturnValue(3000);
+
+    child.stdout.emit(
+      'data',
+      JSON.stringify({
+        id: 1,
+        result: {
+          rateLimits: {
+            credits: { hasCredits: true, unlimited: true, balance: '40' },
+            spendControlReached: false,
+            rateLimitReachedType: null,
+          },
+        },
+      }) + '\n',
+    );
+
+    const result = await read;
+
+    assert.deepEqual(result?.creditBalance, {
+      amount: '40',
+      requestStartedAt: 1000,
+      observedAt: 3000,
+    });
+
+    assert.deepEqual(result.funding, {
+      kind: 'credits',
+      available: true,
+      unlimited: false,
+      observedAt: 2000,
+    });
+
+    assert.deepEqual(result.creditAccess, {
+      state: 'unavailable',
+      observedAt: 2000,
+    });
+  } finally {
+    await rpc.close();
+  }
+});
+
 test('a sparse notification after an account switch updates the new account in wire order', async () => {
   const child = server();
   const rpc = new JsonRpc(child, true);
@@ -119,24 +216,16 @@ test('a sparse notification after an account switch updates the new account in w
 
     const latest = await reading;
     assert.ok(latest);
-    assert.equal(notified, latest);
-    assert.equal(latest?.identity, 'new:codex');
+    const { creditBalance, ...metadata } = latest;
+    assert.deepEqual(notified, metadata);
+    assert.equal(latest.identity, 'new:codex');
     assert.equal(latest.ordinaryUsage?.allowed, true);
     assert.equal(latest.creditAccess?.state, 'unavailable');
-
-    assert.equal(
-      latest.funding?.kind === 'credits' && latest.funding.balance,
-      '21',
-    );
+    assert.equal(creditBalance?.amount, '21');
 
     assert.deepEqual(
       latest.limits.map(({ window, percent }) => [window, percent]),
       [['30M', 92]],
-    );
-
-    assert.equal(
-      account.update({ credits: { ...credits, balance: null } })?.funding,
-      latest.funding,
     );
 
     const probe = probeAccountUsage(rpc, latest);
@@ -149,10 +238,25 @@ test('a sparse notification after an account switch updates the new account in w
       ),
     );
 
+    const probed = await probe;
+    assert.equal(Object.hasOwn(probed, 'creditBalance'), false);
+
     assert.deepEqual(
-      (await probe).limits.map(({ window, percent }) => [window, percent]),
+      probed.limits.map(({ window, percent }) => [window, percent]),
       [['1H', 7]],
     );
+
+    const funded = probeAccountUsage(rpc, probed);
+
+    await write(
+      child,
+      rpc,
+      Buffer.from(
+        '{"id":3,"result":{"accountId":"new","rateLimits":{"credits":{"hasCredits":true,"unlimited":false,"balance":"9"}}}}\n',
+      ),
+    );
+
+    assert.equal((await funded).creditBalance?.amount, '9');
   } finally {
     await rpc.close();
   }
@@ -190,10 +294,47 @@ test('a sparse update during an initial read keeps reply metadata and newer usag
     assert.equal(result?.limits[0]?.window, '1H');
     assert.equal(result.limits[0]?.percent, 84);
     assert.equal(result.limits[0]?.resetsAt, reset);
+    assert.equal(result.creditBalance?.amount, '17');
+  } finally {
+    await rpc.close();
+  }
+});
 
-    assert.equal(
-      result.funding?.kind === 'credits' && result.funding.balance,
-      '17',
+test('a probe replacing a native slot keeps a slot-less window that shares the new label', async () => {
+  const child = server();
+  const rpc = new JsonRpc(child, true);
+  const legacy = { window: '7D', percent: 100, observedAt: 1 };
+
+  try {
+    const probe = probeAccountUsage(rpc, {
+      limits: [
+        { slot: 'primary', window: '1H', percent: 40, observedAt: 1 },
+        legacy,
+      ],
+    });
+
+    child.stdout.emit(
+      'data',
+      JSON.stringify({
+        id: 1,
+        result: {
+          rateLimits: {
+            primary: { usedPercent: 10, windowDurationMins: 10080 },
+          },
+        },
+      }) + '\n',
+    );
+
+    assert.deepEqual(
+      (await probe).limits.map(({ slot, window, percent }) => [
+        slot,
+        window,
+        percent,
+      ]),
+      [
+        ['primary', '7D', 10],
+        [undefined, '7D', 100],
+      ],
     );
   } finally {
     await rpc.close();

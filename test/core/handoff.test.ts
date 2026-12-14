@@ -61,7 +61,7 @@ function stubHost(summary: TurnResult, activity = false, rows = items) {
     coordination: () => undefined,
     cancelled: () => false,
     closed: () => false,
-    session: () => undefined,
+    session: (): AgentSession | undefined => undefined,
     send: (_prompt: string, kind: 'turn' | 'handoff') => {
       events.push(`send ${kind}`);
 
@@ -101,7 +101,16 @@ test('shutdown context supplied after an empty summary continues the unfinished 
     text: '',
   });
 
-  const context = 'Interrupted review run: check the migration again.';
+  const tail = 'run: last-familiar';
+  const context = 'x'.repeat(transcriptLimit / 2 - tail.length - 18) + tail;
+
+  conversation.handoff = {
+    from: 'codex',
+    to: 'claude',
+    activated: true,
+    summary: 'Older pending work',
+  };
+
   let received: string | undefined;
   const send = host.send;
 
@@ -118,8 +127,11 @@ test('shutdown context supplied after an empty summary continues the unfinished 
   };
 
   await handoff(host, selection);
-  assert.equal(received, context);
-  assert.equal(conversation.handoff?.summary, context);
+  assert.ok(received);
+  assert.ok(received.startsWith(context + '\n\n'));
+  assert.ok(received.includes('Olde [truncated]'));
+  assert.ok(received.includes('User: migrate the store'));
+  assert.equal(conversation.handoff?.summary, received);
   assert.equal(events.filter((event) => event === 'send turn').length, 1);
 });
 
@@ -195,15 +207,15 @@ test('fallback keeps a completed worker visible while its report still awaits se
   assert.doesNotMatch(instruction!, /review loop/);
 });
 
-test('an empty final summary sends no continuation and leaves no handoff', async () => {
+test('an empty summary rebuilds the transcript and continues unfinished work', async () => {
   const { host, conversation, events } = stubHost({
     status: 'completed',
     text: '',
   });
 
   await handoff(host, selection);
-  assert.equal(conversation.handoff, undefined);
-  assert.equal(events.includes('send turn'), false);
+  assert.equal(conversation.handoff?.summary, transcriptContext(items));
+  assert.equal(events.includes('send turn'), true);
 });
 
 test('a deferred handoff restores earlier context without inventing interrupted work', async () => {
@@ -299,6 +311,7 @@ test('an activation failure keeps its error and restores the source, noting a fa
     const previous = { id: 'old-codex', model: 'gpt-5', hasHistory: true };
     conversation.sessions.codex = previous;
     host.select = () => Promise.reject(activation);
+    host.session = () => ({ info: { agent: 'codex' } }) as AgentSession;
 
     host.disconnect = () =>
       shutdown ? Promise.reject(shutdown) : Promise.resolve();
@@ -775,3 +788,556 @@ for (const refused of [false, true])
     assert.equal(context.includes('Usage limit reached'), refused);
     assert.ok(!context.includes('Queued request.'));
   });
+
+test('a final answer supplies the native handoff summary without progress', async () => {
+  const { host, conversation } = stubHost({
+    status: 'completed',
+    text: 'Checking.\nDone.',
+    final: 'Done.',
+  });
+
+  await handoff(host, selection);
+  assert.equal(conversation.handoff?.summary, 'Done.');
+});
+
+test('a fallback carries a prior native summary only once', async () => {
+  const previous = 'Apply only in staging?';
+  const rows = [...items];
+
+  const { host, conversation } = stubHost(
+    { status: 'completed', text: previous },
+    false,
+    rows,
+  );
+
+  const send = host.send;
+
+  host.send = (prompt, kind) => {
+    if (kind === 'handoff')
+      rows.push({ ...items[1]!, id: 'summary', text: previous });
+
+    return send(prompt, kind);
+  };
+
+  conversation.lastTurn = { id: 'done', status: 'completed' };
+  await handoff(host, selection);
+
+  rows.push(
+    { ...items[1]!, id: 'independent', text: previous },
+    { ...items[0]!, id: 'approval', text: 'Yes, proceed' },
+  );
+
+  await handoff(host, { agent: 'claude', id: 'opus' }, { summarize: false });
+  const summary = conversation.handoff!.summary!;
+  assert.equal(summary.split(previous).length - 1, 2);
+
+  assert.match(
+    summary,
+    /claude: Apply only in staging\?\n\nUser: Yes, proceed/,
+  );
+});
+
+test('recent results and earlier approval questions survive a fitting older paste', () => {
+  const paste = { ...items[0]!, text: 'x'.repeat(945) };
+  const request = { ...items[0]!, text: 'Check status' };
+  const report = { ...items[2]!, text: 'The migration deleted the index.' };
+  const answer = { ...items[0]!, text: 'Yes, proceed' };
+  const question = { ...items[1]!, text: 'Apply only in staging?' };
+
+  inOrder(
+    transcriptContext([paste, request, report], 1000),
+    request.text,
+    report.text,
+  );
+
+  inOrder(
+    transcriptContext([paste, question, answer, request], 1000),
+    question.text,
+    answer.text,
+    request.text,
+  );
+});
+
+test('recent assistant conclusions and tool results survive an older paste', () => {
+  const rows = [
+    { ...items[0]!, text: 'p'.repeat(480) },
+    { ...items[0]!, text: 'Check status' },
+    { ...items[2]!, text: 'Deleted index. ' + 'x'.repeat(800) },
+    { ...items[1]!, text: 'Conclusion. ' + 'y'.repeat(462) },
+  ];
+
+  inOrder(
+    transcriptContext(rows, 1000),
+    'User: Check status',
+    'Deleted index.',
+    'Conclusion.',
+  );
+
+  inOrder(
+    transcriptContext(
+      rows
+        .slice(1)
+        .map((row, i) =>
+          i === 1 ? { ...row, text: 'Deleted index. ' + 'x'.repeat(942) } : row,
+        ),
+      1000,
+    ),
+    'User: Check status',
+    'Deleted index.',
+    'Conclusion.',
+  );
+});
+
+test('a constrained transcript never retains approval without its question', () => {
+  const context = transcriptContext(
+    [
+      { ...items[0]!, text: 'x'.repeat(12) },
+      { ...items[1]!, text: 'Apply only in staging?' },
+      { ...items[0]!, text: 'Yes, proceed' },
+      { ...items[0]!, text: 'r'.repeat(910) },
+      { ...items[2]!, title: 'Check', path: undefined, text: 't'.repeat(27) },
+    ],
+    1000,
+  );
+
+  assert.ok(context.includes('r'.repeat(910)));
+  assert.ok(context.includes('Tool: Check\n' + 't'.repeat(27)));
+  assert.ok(!context.includes('Yes, proceed'));
+});
+
+test('the latest approval reserves its whole question before an older paste', () => {
+  const question = 'Deploy ' + 'x'.repeat(600) + '?';
+
+  const context = transcriptContext(
+    [
+      { ...items[0]!, text: 'p'.repeat(960) },
+      { ...items[1]!, text: question },
+      { ...items[0]!, text: 'Yes, proceed' },
+    ],
+    1000,
+  );
+
+  inOrder(context, question, 'User: Yes, proceed');
+});
+
+test('an oversized progress message leaves an independent instruction eligible', () => {
+  const context = transcriptContext(
+    [
+      { ...items[1]!, text: 'Progress. '.repeat(200) },
+      { ...items[0]!, text: 'Do not alter production.' },
+      { ...items[1]!, text: 'Checking.' },
+      { ...items[0]!, text: 'Continue.' },
+    ],
+    1000,
+  );
+
+  inOrder(context, 'User: Do not alter production.', 'User: Continue.');
+});
+
+test('a carried question stays between the older question and its reply', () => {
+  const context = transcriptContext(
+    [
+      { ...items[1]!, id: 'production', text: 'Deploy to production?' },
+      { ...items[1]!, id: 'staging', text: 'Deploy to staging?' },
+      { ...items[0]!, text: 'Yes, proceed' },
+    ],
+    1000,
+    new Map([['staging', { length: 'Deploy to staging?'.length }]]),
+  );
+
+  inOrder(
+    context,
+    'Deploy to production?',
+    'Deploy to staging?',
+    'User: Yes, proceed',
+  );
+});
+
+test.each(['Yes, please.', 'No.', 'No, thank you.', 'Yes, do that.'])(
+  'omits %s when its question cannot fit or is hidden',
+  (reply) => {
+    for (const question of [
+      { ...items[1]!, text: 'x'.repeat(1200) + '?' },
+      { ...items[1]!, text: 'Apply?', reportRun: 'report' },
+      { ...items[2]!, text: 'Deploy to staging?', reportRun: 'report' },
+    ]) {
+      const pair = [
+        { ...items[1]!, text: 'Deploy to production?' },
+        question,
+        { ...items[1]!, text: 'Checking now.' },
+        { ...items[0]!, text: reply },
+      ];
+
+      assert.ok(!transcriptContext(pair, 1000).includes('User: ' + reply));
+
+      assert.ok(
+        !transcriptContext(
+          [...pair, { ...items[0]!, text: 'Check staging.' }],
+          1000,
+        ).includes('User: ' + reply),
+      );
+    }
+  },
+);
+
+test('a truncated native summary leaves room for the staging result across successive switches', async () => {
+  const opening = 'Native summary opening.';
+  const previous = opening + 'x'.repeat(51_000) + 'Keep the staging branch.';
+
+  const rows = [
+    ...items,
+    { ...items[2]!, id: 'result', text: 'Staging check passed.' },
+  ];
+
+  const { host, conversation } = stubHost(
+    { status: 'completed', text: previous },
+    false,
+    rows,
+  );
+
+  const send = host.send;
+
+  host.send = (prompt, kind) => {
+    if (kind === 'handoff')
+      rows.push({ ...items[1]!, id: 'summary', text: previous });
+
+    return send(prompt, kind);
+  };
+
+  await handoff(host, selection);
+  let shutdown = 'First shutdown.';
+  const connect = host.connect;
+
+  host.connect = () => {
+    conversation.handoff!.summary = shutdown;
+
+    return connect();
+  };
+
+  await handoff(host, { agent: 'claude', id: 'opus' }, { summarize: false });
+  shutdown = 'Second shutdown.';
+  await handoff(host, selection, { summarize: false });
+  const summary = conversation.handoff!.summary!;
+  assert.ok(summary.startsWith('Second shutdown.\n\nFirst shutdown.'));
+  assert.equal(summary.split(opening).length - 1, 1);
+  assert.ok(summary.includes('Staging check passed.'));
+  assert.ok(summary.includes('Keep the staging branch.'));
+});
+
+test('a carried question cannot displace a newer staging failure', () => {
+  const question = 'Deploy to staging ' + 'x'.repeat(49_950) + '?';
+  const failure = 'Staging check failed. ' + 'f'.repeat(120);
+
+  const context = transcriptContext(
+    [
+      { ...items[1]!, id: 'carried', text: question },
+      { ...items[0]!, text: 'Yes, proceed' },
+      { ...items[2]!, text: failure, failed: true },
+    ],
+    50_050,
+    new Map([['carried', { length: question.length }]]),
+  );
+
+  assert.ok(context.includes(failure));
+  assert.ok(!context.includes('User: Yes, proceed'));
+  assert.ok(!context.includes(question));
+});
+
+test('failed destination preparation preserves the live source and publishes recovery after a save failure', async () => {
+  const { host, events, conversation } = stubHost({
+    status: 'completed',
+    text: 'summary',
+  });
+
+  const failure = new Error('destination unavailable');
+  host.session = () => ({ info: { agent: 'claude' } }) as AgentSession;
+
+  host.disconnect = async () => {
+    events.push('disconnect');
+  };
+
+  host.connect = async () => {
+    throw failure;
+  };
+
+  host.save = async () => {
+    if (!conversation.handoff) throw new Error('disk full');
+  };
+
+  host.publish = () => {
+    events.push('published');
+  };
+
+  for (const stage of ['scope', 'activation']) {
+    await assert.rejects(
+      handoff(
+        {
+          ...host,
+          memory: () =>
+            ({
+              scopePaths: async () => {
+                if (stage === 'scope') throw new Error('scope unavailable');
+
+                return { project: 'project' };
+              },
+            }) as unknown as Memory,
+          coordination: () =>
+            ({
+              activate: async () => {
+                throw new Error('activation unavailable');
+              },
+            }) as unknown as NonNullable<
+              ReturnType<Parameters<typeof handoff>[0]['coordination']>
+            >,
+        },
+        selection,
+      ),
+      (error) => error === failure,
+    );
+
+    assert.ok(events.some((event) => event.includes(stage + ' unavailable')));
+  }
+
+  assert.ok(!events.includes('disconnect'));
+  assert.ok(events.some((event) => event.includes('disk full')));
+  assert.ok(events.includes('published'));
+});
+
+test.each(['completed', 'failed'] as const)(
+  'forced continuation with a %s user turn sends only unfinished turn images',
+  async (status) => {
+    const { host, conversation } = stubHost({
+      status: 'completed',
+      text: 'summary',
+    });
+
+    conversation.lastTurn = { id: 'ordinary', status, images: ['saved-image'] };
+    const received: (readonly string[] | undefined)[] = [];
+
+    await handoff(
+      {
+        ...host,
+        send: (prompt, kind, options) => {
+          if (kind === 'turn') received.push(options?.images);
+
+          return host.send(prompt, kind);
+        },
+      },
+      selection,
+      { continueTask: true },
+    );
+
+    assert.deepEqual(received, [
+      status === 'failed' ? ['saved-image'] : undefined,
+    ]);
+  },
+);
+
+test('a recent summary suffix keeps its budget ahead of an older paste', () => {
+  const suffix = 's'.repeat(880) + 'Keep the staging branch.';
+
+  const context = transcriptContext(
+    [
+      { ...items[0]!, text: 'p'.repeat(980) },
+      { ...items[0]!, text: 'Check staging' },
+      { ...items[1]!, id: 'summary', text: 'prefix' + suffix },
+    ],
+    1050,
+    new Map([['summary', { length: 6 }]]),
+  );
+
+  assert.ok(context.includes(suffix));
+  assert.ok(!context.includes('prefix'));
+});
+
+test('a newer staging instruction owns its reply across transcript budgets', () => {
+  const staging =
+    'Production is canceled. ' +
+    'x'.repeat(300) +
+    ' Reply yes to run staging checks.';
+
+  const rows = [
+    { ...items[1]!, text: 'Deploy to production?' },
+    { ...items[1]!, text: staging },
+    { ...items[0]!, text: 'Yes, proceed.' },
+  ];
+
+  inOrder(transcriptContext(rows, 900), staging, 'User: Yes, proceed.');
+  assert.ok(!transcriptContext(rows, 100).includes('User: Yes, proceed.'));
+});
+
+test.each(['yes', '"yes"', '“no”', '`yes`', '**yes**', '_no_'])(
+  'a hidden reply directive (%s) applies to consecutive answers',
+  (token) => {
+    const context = transcriptContext([
+      { ...items[1]!, text: 'Deploy to production?' },
+      {
+        ...items[2]!,
+        reportRun: 'report',
+        text: `Reply ${token} to run staging checks.`,
+      },
+      { ...items[0]!, text: 'Yes.' },
+      { ...items[0]!, text: 'Yes, proceed. Let me know when it finishes.' },
+    ]);
+
+    assert.ok(context.includes('Deploy to production?'));
+    assert.ok(!context.includes('run staging checks'));
+    assert.ok(!context.includes('User: Yes'));
+    assert.ok(context.includes('User: Let me know when it finishes.'));
+  },
+);
+
+test.each([
+  ['Yes, please, go ahead.', undefined],
+  ['Yes, that sounds good.', undefined],
+  ['Yes, proceed, then update the docs.', 'User: then update the docs.'],
+])(
+  'an approval of a hidden question (%s) never pairs with an older one',
+  (answer, follow) => {
+    const context = transcriptContext([
+      { ...items[1]!, text: 'Deploy to production?' },
+      {
+        ...items[2]!,
+        reportRun: 'report',
+        text: 'Reply yes to run staging checks.',
+      },
+      { ...items[0]!, text: answer },
+    ]);
+
+    assert.ok(context.includes('Deploy to production?'));
+    assert.ok(!context.includes('User: Yes'));
+
+    if (follow) assert.ok(context.includes(follow));
+  },
+);
+
+test('Escape during the activation save leaves the summary for the next manual turn', async () => {
+  const { host, conversation, events } = stubHost({
+    status: 'completed',
+    text: 'Pending staging check.',
+  });
+
+  const saving = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let cancelled = false;
+  host.cancelled = () => cancelled;
+  const save = host.save;
+
+  host.save = async () => {
+    if (conversation.handoff?.activated) {
+      saving.resolve();
+      await release.promise;
+    }
+
+    await save();
+  };
+
+  const switching = handoff(host, selection);
+  await saving.promise;
+  cancelled = true;
+  release.resolve();
+  await switching;
+  assert.equal(conversation.agent, 'codex');
+  assert.equal(conversation.handoff?.activated, true);
+  assert.equal(conversation.handoff.summary, 'Pending staging check.');
+  assert.ok(!events.includes('send turn'));
+});
+
+test.each([
+  'Status: /status?target=staging',
+  'Status: `/status?target=staging`',
+  'Status: https://host/status?target=staging',
+  'Set `port ?? 3000`.',
+  'Updated:\n```\nconst port = env.PORT ?? 3000;\n```',
+  'I will wait for your answer.',
+])('a follow-up keeps the question that owns the approval: %s', (progress) => {
+  const question = 'Do the staging checks?';
+  const answer = 'Yes, proceed.';
+
+  const context = transcriptContext(
+    [
+      { ...items[1]!, text: question },
+      { ...items[1]!, text: progress },
+      { ...items[0]!, text: answer },
+    ],
+    60,
+  );
+
+  inOrder(context, question, answer);
+});
+
+test.each([
+  'Check https://host/staging?',
+  'Check https://host/staging？',
+  'Should I open ./notes.md?',
+  'Delete /tmp/build?',
+  'Reply with yes to run staging checks.',
+  'Reply with no to cancel.',
+])('the newer reply cue owns the answer: %s', (cue) => {
+  const answer = 'Yes, proceed.';
+
+  const context = transcriptContext(
+    [
+      { ...items[1]!, text: 'Deploy to production?' },
+      { ...items[1]!, text: cue },
+      { ...items[0]!, text: answer },
+    ],
+    `claude: ${cue}\n\nUser: ${answer}\n\n`.length,
+  );
+
+  inOrder(context, cue, answer);
+});
+
+test('the latest instruction after an unavailable question keeps its start beside oversized output', () => {
+  const instruction = 'Then update the docs ' + 'd'.repeat(400);
+
+  const context = transcriptContext(
+    [
+      { ...items[1]!, reportRun: 'report', text: 'Deploy?' },
+      { ...items[0]!, text: `Yes. ${instruction}` },
+      { ...items[2]!, text: 'o'.repeat(2000) },
+    ],
+    200,
+  );
+
+  assert.match(context, /User: Then update the docs d+ \[truncated\]/);
+  assert.ok(!context.includes('User: Yes'));
+});
+
+test('a tool row names a path its title already holds once', () => {
+  const context = transcriptContext([
+    { ...items[2]!, title: 'Read  ./notes.md', path: './notes.md' },
+  ]);
+
+  assert.ok(context.includes('Tool: Read  ./notes.md\nfull output'));
+  assert.ok(!context.includes('./notes.md ./notes.md'));
+});
+
+test('a full carry budget reports the omitted prior summary', async () => {
+  const { host, conversation } = stubHost({ status: 'completed', text: '' });
+  const current = 's'.repeat(transcriptLimit / 2);
+
+  conversation.handoff = {
+    from: 'codex',
+    to: 'claude',
+    activated: true,
+    summary: 'Earlier constraints.',
+  };
+
+  const connect = host.connect;
+
+  host.connect = () => {
+    conversation.handoff!.summary = current;
+
+    return connect();
+  };
+
+  await handoff(host, selection);
+  assert.equal(conversation.handoff?.carriedContextLength, current.length);
+
+  assert.ok(
+    conversation.handoff.summary!.startsWith(
+      current + '\n\nThe prior handoff summary was omitted.',
+    ),
+  );
+});

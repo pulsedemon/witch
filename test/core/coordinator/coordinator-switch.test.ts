@@ -4,11 +4,13 @@ import { randomUUID } from 'node:crypto';
 import { writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
-import { SessionLink } from '../../../src/core/session-link.js';
-import { Workspace } from '../../../src/memory/workspace.js';
-import { waitWhile } from '../../../src/core/snapshot.js';
 import { main } from '../../../src/memory/names.js';
 import type { SessionInfo } from '../../../src/agents/types.js';
+import {
+  transcriptContext,
+  transcriptLimit,
+} from '../../../src/core/handoff.js';
+import { waitWhile } from '../../../src/core/snapshot.js';
 import type { ConversationRecord } from '../../../src/core/state.js';
 import { ConversationStore } from '../../../src/persistence/store.js';
 import { holdConnect, TurnGate } from '../../fixtures/agent.js';
@@ -22,206 +24,49 @@ import { exhaustion } from '../../fixtures/coordinator-exhaustion.js';
 import { record } from '../../fixtures/store.js';
 import { until, within } from '../../fixtures/within.js';
 
-test.each(['none', 'native', 'background', 'connecting'] as const)(
-  'a compact request joins automatic compaction during memory setup (exhaustion: %s)',
-  async (exhaustionSource) => {
-    const { coordinator, claude, codex } = await exhaustion();
-    const entered = Promise.withResolvers<void>();
-    const proceed = Promise.withResolvers<void>();
-    const begin = Workspace.prototype.begin;
-    let release: (() => void) | undefined;
-
-    try {
-      await coordinator.send('seed');
-      const native = claude.sessions.at(-1)!.session;
-      native.contextUsage = async () => 100;
-
-      vi.spyOn(Workspace.prototype, 'begin').mockImplementationOnce(
-        async function (this: Workspace, ...args) {
-          entered.resolve();
-          await proceed.promise;
-
-          return begin.apply(this, args);
-        },
-      );
-
-      const sending = coordinator.send('Queued');
-      await entered.promise;
-      claude.exhaustCompaction = exhaustionSource === 'native';
-
-      if (exhaustionSource === 'none')
-        release = coordinator.holdPromptDelivery(() => false);
-
-      const compact = coordinator.compact();
-
-      if (exhaustionSource === 'connecting') {
-        const connect = SessionLink.prototype.connect;
-
-        vi.spyOn(SessionLink.prototype, 'connect').mockImplementationOnce(
-          async function (this: SessionLink, ...args) {
-            const session = await connect.apply(this, args);
-            claude.sessions.at(-1)!.options.onEvent({ type: 'exhausted' });
-
-            return session;
-          },
-        );
-      }
-
-      if (exhaustionSource === 'background') {
-        await new Promise<void>((resolve) => setImmediate(resolve));
-        claude.sessions.at(-1)!.options.onEvent({ type: 'exhausted' });
-      }
-
-      native.contextUsage = async () => 0;
-      proceed.resolve();
-      assert.equal(await compact, true);
-      await sending;
-
-      assert.equal(
-        claude.compactions.length,
-        exhaustionSource === 'none' || exhaustionSource === 'native' ? 1 : 0,
-      );
-
-      if (exhaustionSource !== 'none') {
-        await waitWhile(
-          coordinator.subscribe,
-          () => !codex.inputs.some(({ prompt }) => prompt === 'Queued'),
-        );
-
-        assert.equal(codex.compactions.length, 1);
-      } else assert.deepEqual(coordinator.snapshot.queue, ['Queued']);
-    } finally {
-      proceed.resolve();
-      release?.();
-      await coordinator.close();
-    }
-  },
-);
-
-test('a queued turn rechecks a compaction hold after native setup', async () => {
-  const { coordinator, claude, store } = await exhaustion();
-  const { session } = claude.sessions.at(-1)!;
-  const entered = Promise.withResolvers<void>();
-  const proceed = Promise.withResolvers<void>();
-  await coordinator.send('Completed work');
-  const previous = (await store.records()).records[0]!.lastTurn;
-  assert.equal(previous?.status, 'completed');
-  const send = session.send.bind(session);
-  let release: (() => void) | undefined;
-
-  vi.spyOn(session, 'send').mockImplementationOnce(async (prompt, options) => {
-    entered.resolve();
-    await proceed.promise;
-
-    if (options?.canDispatch?.() === false)
-      return { status: 'interrupted', text: '', inputUnsent: true };
-
-    return send(prompt, options);
+test('an oversized tool row is truncated without displacing earlier constraints and their question', () => {
+  const row = (kind: 'user' | 'assistant' | 'tool', text: string) => ({
+    id: kind + text.slice(0, 4),
+    kind,
+    text,
+    cwd: '/w',
+    done: true,
   });
 
-  try {
-    const sending = coordinator.send('Queued');
-    await entered.promise;
-    release = coordinator.holdPromptDelivery(() => true);
-    proceed.resolve();
-    await sending;
-    assert.equal(claude.inputs.length, 1);
-    assert.deepEqual((await store.records()).records[0]!.lastTurn, previous);
-    assert.deepEqual(coordinator.snapshot.queue, ['Queued']);
-  } finally {
-    proceed.resolve();
-    release?.();
-    await coordinator.close();
-  }
+  const context = transcriptContext([
+    row('user', 'Do not alter production.'),
+    row('assistant', 'Should I use staging?'),
+    row('tool', 'x'.repeat(transcriptLimit - 45)),
+    row('user', 'Proceed.'),
+  ]);
+
+  assert.match(
+    context,
+    /Do not alter production.*Should I use staging.*User: Proceed/s,
+  );
+
+  const approval = transcriptContext([
+    row('user', 'x'.repeat(transcriptLimit - 30)),
+    row('assistant', 'Should I use staging?'),
+    row('user', 'Proceed.'),
+  ]);
+
+  assert.match(approval, /Should I use staging\?.*User: Proceed/s);
+
+  assert.match(
+    transcriptContext([{ ...row('tool', ''), failed: true }]),
+    /Tool \(failed\)/,
+  );
+
+  const standalone = transcriptContext([
+    row('user', 'Do not alter production.'),
+    row('assistant', 'x'.repeat(transcriptLimit - 45)),
+    row('user', 'Add the README.'),
+  ]);
+
+  assert.match(standalone, /Do not alter production.*Add the README/s);
+  assert.match(context, /\[truncated\]/);
 });
-
-test('a denial during the activation save leaves the saved destination active', async () => {
-  const { coordinator, claude, codex, store } = await exhaustion();
-  const save = ConversationStore.prototype.save;
-  const entered = Promise.withResolvers<void>();
-  const proceed = Promise.withResolvers<void>();
-  const saving = vi.spyOn(ConversationStore.prototype, 'save');
-
-  saving.mockImplementation(async function (this: ConversationStore, record) {
-    if (!record.handoff?.activated || record.agent !== 'codex')
-      return save.call(this, record);
-
-    saving.mockRestore();
-    await save.call(this, record);
-    entered.resolve();
-    await proceed.promise;
-  });
-
-  try {
-    claude.exhaust = () => true;
-    const sending = coordinator.send('Start');
-    await entered.promise;
-
-    codex.sessions.at(-1)!.options.onEvent({
-      type: 'usage',
-      usage: {
-        account: {
-          limits: [],
-          ordinaryUsage: { allowed: false, observedAt: Date.now() },
-        },
-      },
-    });
-
-    proceed.resolve();
-    await sending;
-    assert.equal(coordinator.snapshot.conversation?.agent, 'codex');
-    assert.equal((await store.records()).records[0]?.agent, 'codex');
-
-    assert.ok(
-      !coordinator.snapshot.items.some(({ text }) =>
-        text.includes('Continuing on codex'),
-      ),
-    );
-
-    assert.equal(codex.inputs.length, 0);
-  } finally {
-    saving.mockRestore();
-    proceed.resolve();
-    await coordinator.close();
-  }
-});
-
-test.each(['connection', 'activation'] as const)(
-  'an automatic switch leaves input queued when a command holds delivery at %s',
-  async (stage) => {
-    const { coordinator, claude, codex } = await exhaustion();
-    const gate = Promise.withResolvers<void>();
-    const entered = Promise.withResolvers<void>();
-    let release: (() => void) | undefined;
-
-    try {
-      claude.exhaust = (prompt) => prompt === 'Start';
-
-      const block = async () => {
-        entered.resolve();
-        await gate.promise;
-      };
-
-      if (stage === 'connection') codex.beforeConnect = block;
-      else codex.beforeCheck = block;
-
-      const sending = coordinator.send('Start');
-      await entered.promise;
-      release = coordinator.holdPromptDelivery();
-      await coordinator.send('Keep queued');
-      gate.resolve();
-      await sending;
-      assert.equal(coordinator.snapshot.conversation?.agent, 'claude');
-      assert.equal(codex.inputs.length, 0);
-      assert.deepEqual(coordinator.snapshot.queue, ['Keep queued']);
-      assert.equal(coordinator.snapshot.queueOwned, false);
-    } finally {
-      gate.resolve();
-      release?.();
-      await coordinator.close();
-    }
-  },
-);
 
 test('handoff returns to the original native session with updated context, and a switch to the current or an uninstalled agent sends nothing', async () => {
   const { coordinator, a, b, store } = await unitFixture();
@@ -387,6 +232,112 @@ test('destination startup failure retains the source conversation and session', 
   }
 });
 
+test('a quiet source reservation admits a memory edit after an earlier ordinary run', async () => {
+  const opened: string[] = [];
+
+  const { coordinator, a } = await fixture(async (path) => {
+    opened.push(path);
+  });
+
+  try {
+    a.reply = () => {
+      const emit = a.sessions.at(-1)!.options.onEvent;
+      emit({ type: 'running', running: true });
+      emit({ type: 'running', running: false });
+
+      return 'Done';
+    };
+
+    await coordinator.send('Start');
+    const release = coordinator.reserveSource();
+    const edit = coordinator.editMemory();
+    release();
+    await edit;
+    assert.equal(opened.length, 1);
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('a reservation taken during a native run does not excuse a missing save', async () => {
+  const { coordinator, a } = await unitFixture();
+
+  try {
+    const emit = a.sessions.at(-1)!.options.onEvent;
+    emit({ type: 'running', running: true });
+    const release = coordinator.reserveSource();
+    emit({ type: 'running', running: false });
+
+    const edit = assert.rejects(
+      coordinator.editMemory(),
+      /ended without saving/,
+    );
+
+    release();
+    await edit;
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('fallback on a second switch carries the undelivered first summary', async () => {
+  const { coordinator, a, b, root, store } = await unitFixture();
+
+  try {
+    await coordinator.send('Start');
+    await coordinator.selectModel({ agent: 'b', id: 'b-model' });
+    const prior = coordinator.snapshot.conversation!.handoff!;
+    prior.summary = 'Interrupted familiar run 715.';
+    let interrupted: ConversationRecord | undefined;
+
+    a.beforeConnect = async () => {
+      interrupted = await readRecord(
+        root,
+        coordinator.snapshot.conversation!.id,
+      );
+    };
+
+    const save = ConversationStore.prototype.save;
+
+    const writes = vi
+      .spyOn(ConversationStore.prototype, 'save')
+      .mockImplementation(function (this: ConversationStore, record) {
+        if (record.agent === 'b' && record.handoff?.activated !== false)
+          assert.deepEqual(record.handoff, prior);
+
+        return save.call(this, record);
+      });
+
+    b.reply = () => '   ';
+    await coordinator.selectModel({ agent: 'a', id: 'a-model' });
+    writes.mockRestore();
+    assert.deepEqual(interrupted?.handoff?.previous, prior);
+
+    assert.equal(
+      coordinator.snapshot.conversation!.handoff?.previous,
+      undefined,
+    );
+
+    a.failNext = true;
+    await coordinator.selectModel({ agent: 'b', id: 'b-model' });
+    const fallback = coordinator.snapshot.conversation!.handoff!.summary!;
+    assert.equal(fallback.split(prior.summary).length, 2);
+
+    assert.equal(
+      fallback.split('rebuilt this from the conversation transcript').length,
+      2,
+    );
+
+    assert.ok(interrupted);
+    const copy = await store.create({ ...interrupted, id: randomUUID() });
+    await copy.close();
+    await coordinator.selectConversation(copy.record.id);
+    assert.deepEqual(coordinator.snapshot.conversation!.handoff, prior);
+  } finally {
+    await coordinator.close();
+  }
+});
+
 for (const failure of ['destination', 'summary'] as const)
   test(`a switch that fails at its ${failure} keeps the pending handoff`, async () => {
     const { coordinator, a, b, root } = await unitFixture();
@@ -402,20 +353,26 @@ for (const failure of ['destination', 'summary'] as const)
       assert.equal(pending?.summary, 'a: finish the migration');
 
       // a failed summary falls back to the transcript; an interrupted one stops before replacing anything
-      if (failure === 'destination') b.failNext = true;
-      else b.interruptNext = true;
-
-      a.failConnect = true;
+      if (failure === 'destination') {
+        b.failNext = true;
+        a.failConnect = true;
+      } else b.interruptNext = true;
 
       await assert.rejects(
         coordinator.selectModel({ agent: 'a', id: 'a-model' }),
+        failure === 'destination'
+          ? /Destination unavailable/
+          : /Handoff was interrupted/,
       );
 
       const id = coordinator.snapshot.conversation!.id;
       assert.deepEqual(coordinator.snapshot.conversation!.handoff, pending);
       assert.deepEqual((await readRecord(root, id)).handoff, pending);
+      const count = b.inputs.length;
       await coordinator.send('Continue');
-      assert.ok(b.inputs.at(-1)?.context?.includes('a: finish the migration'));
+      assert.equal(b.inputs.length, count + 1);
+      assert.equal(b.inputs[count]?.prompt, 'Continue');
+      assert.ok(b.inputs[count]?.context?.includes('a: finish the migration'));
     } finally {
       await coordinator.close();
     }
@@ -639,6 +596,7 @@ test('handoff preference and activation are durable together before continuation
     const unactivated = JSON.parse(before);
     assert.equal(unactivated.agent, 'a');
     assert.equal(unactivated.handoff.activated, false);
+    assert.equal(unactivated.sessions.b.model, 'b-old');
     assert.equal(unactivated.sessions.b.requestedModel, 'b-old');
     assert.equal(unactivated.sessions.b.effort, 'low');
     activate.resolve();
@@ -770,12 +728,16 @@ for (const stage of [
         hasHistory: stage === 'continuing' || stage === 'completed',
       };
 
-    conversation.handoff = {
-      from: 'a',
-      to: 'b',
-      activated,
-      summary: stage === 'summarizing' ? undefined : 'Continue the migration',
-    };
+    conversation.handoff =
+      stage === 'completed'
+        ? undefined
+        : {
+            from: 'a',
+            to: 'b',
+            activated,
+            summary:
+              stage === 'summarizing' ? undefined : 'Continue the migration',
+          };
 
     if (stage === 'continuing')
       conversation.activity = {
@@ -821,8 +783,8 @@ for (const stage of [
       assert.ok(active.inputs[0]!.prompt.includes('Resume manually'));
 
       assert.equal(
-        active.inputs[0]!.context!.includes('Continue the migration'),
-        activated,
+        active.inputs[0]!.context?.includes('Continue the migration') ?? false,
+        activated && stage !== 'completed',
       );
 
       assert.equal(restarted.snapshot.conversation!.handoff, undefined);
@@ -1073,7 +1035,7 @@ async function handoffFixture(createFixture = unitFixture) {
   await context.coordinator.send('Start the migration');
   const source = context.a.inputs[0]!.session;
 
-  const assertSourceActive = async () => {
+  const assertSourceActive = async (sourceClosed: boolean) => {
     const { coordinator, a, root } = context;
     const conversation = coordinator.snapshot.conversation!;
     assert.equal(conversation.agent, 'a');
@@ -1084,7 +1046,7 @@ async function handoffFixture(createFixture = unitFixture) {
       source,
     );
 
-    assert.equal(a.sessions.at(-1)!.session.closed, true);
+    assert.equal(a.sessions.at(-1)!.session.closed, sourceClosed);
     a.gate = undefined;
     await coordinator.send('Continue here');
     assert.equal(a.inputs.at(-1)!.session, source);
@@ -1104,7 +1066,7 @@ test('a handoff cancelled during the summary keeps the source', async () => {
     await within(gate.entered, 2000, 'the summary turn');
     await coordinator.interrupt();
     await assert.rejects(switching, /interrupted/);
-    await context.assertSourceActive();
+    await context.assertSourceActive(false);
   } finally {
     gate.open();
     await coordinator.close();
@@ -1141,7 +1103,7 @@ test('a handoff cancelled while the summary is saved never connects the destinat
     held.resolve();
     await assert.rejects(switching, /interrupted/);
     assert.equal(b.sessions.length, connects);
-    await context.assertSourceActive();
+    await context.assertSourceActive(false);
   } finally {
     ConversationStore.prototype.save = save;
     held.resolve();
@@ -1164,7 +1126,7 @@ test('a handoff cancelled during the destination connect keeps the source', asyn
     await within(connecting.promise, 2000, 'the destination connect');
     await coordinator.interrupt();
     await assert.rejects(switching, /interrupted/);
-    await context.assertSourceActive();
+    await context.assertSourceActive(true);
   } finally {
     await coordinator.close();
   }
@@ -1445,6 +1407,89 @@ test('a same-runtime choice that a handoff in flight turns into a stopped handof
     ]);
   } finally {
     gate.open();
+    await coordinator.close();
+  }
+});
+
+test('an unread send leaves the completed turn in place and the request queued', async () => {
+  const { coordinator, root, a, b } = await unitFixture();
+
+  try {
+    await coordinator.send('Completed task');
+    const { id } = coordinator.snapshot.conversation!;
+    const before = (await readRecord(root, id)).lastTurn;
+    assert.equal(before?.status, 'completed');
+
+    vi.spyOn(a.sessions.at(-1)!.session, 'send').mockResolvedValueOnce({
+      status: 'failed',
+      text: '',
+      inputUnread: true,
+    });
+
+    await coordinator.send('Next request');
+    assert.deepEqual((await readRecord(root, id)).lastTurn, before);
+    assert.deepEqual(coordinator.snapshot.queue, ['Next request']);
+    await coordinator.selectModel({ agent: 'b', id: 'b-model' });
+
+    await waitWhile(
+      coordinator.subscribe,
+      () => !b.inputs.length || coordinator.snapshot.phase !== 'idle',
+    );
+
+    assert.deepEqual(
+      b.inputs.map((input) => input.prompt),
+      ['Next request'],
+    );
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('a failed background continuation preserves the completed source turn', async () => {
+  const { coordinator, claude, codex, store } = await exhaustion();
+
+  try {
+    await coordinator.send('Completed task');
+    const { id } = coordinator.snapshot.conversation!;
+    const root = join(store.root, '..');
+    const before = (await readRecord(root, id)).lastTurn;
+    assert.equal(before?.status, 'completed');
+    codex.failNext = true;
+    claude.sessions.at(-1)!.options.onEvent({ type: 'exhausted' });
+
+    await waitWhile(
+      coordinator.subscribe,
+      () => codex.inputs.length === 0 || coordinator.snapshot.phase !== 'idle',
+    );
+
+    await coordinator.close();
+    assert.deepEqual((await readRecord(root, id)).lastTurn, before);
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('a successful task continuation consumes the failed turn across a later switch', async () => {
+  const { coordinator, a, b, root } = await unitFixture();
+
+  try {
+    a.failNext = true;
+    await coordinator.send('Complete the migration');
+    const { id } = coordinator.snapshot.conversation!;
+    const before = (await readRecord(root, id)).lastTurn!;
+    assert.equal(before.status, 'failed');
+    await coordinator.selectModel({ agent: 'b', id: 'b-model' });
+    assert.equal(b.inputs.length, 1);
+
+    assert.deepEqual((await readRecord(root, id)).lastTurn, {
+      ...before,
+      continued: true,
+    });
+
+    const sourceInputs = a.inputs.length;
+    await coordinator.selectModel({ agent: 'a', id: 'a-model' });
+    assert.equal(a.inputs.length, sourceInputs);
+  } finally {
     await coordinator.close();
   }
 });

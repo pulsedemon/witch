@@ -122,15 +122,17 @@ test('new credit observations reach each next turn without resending fixed instr
   const f = await unitFixture();
 
   try {
+    const observedAt = Date.now();
+
     const account = {
-      limits: [{ window: '7D', percent: 100, observedAt: Date.now() }],
+      limits: [{ window: '7D', percent: 100, observedAt }],
       funding: {
         kind: 'credits' as const,
-        balance: '12345.678900',
         unlimited: false,
         available: true,
-        observedAt: Date.now(),
+        observedAt,
       },
+      creditBalance: { amount: '12345.678900', observedAt },
     };
 
     f.coordinator.accountUsage.report('a', account);
@@ -139,11 +141,7 @@ test('new credit observations reach each next turn without resending fixed instr
 
     f.coordinator.accountUsage.report('a', {
       ...account,
-      funding: {
-        ...account.funding,
-        balance: '9.876500',
-        observedAt: Date.now(),
-      },
+      creditBalance: { amount: '9.876500', observedAt: Date.now() },
     });
 
     await f.coordinator.send('Second');

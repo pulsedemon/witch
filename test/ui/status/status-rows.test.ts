@@ -185,11 +185,11 @@ test('a single footer row shows the complete live credit balance', () => {
     limits: [],
     funding: {
       kind: 'credits',
-      balance,
       unlimited: false,
       available: true,
       observedAt: now,
     },
+    creditBalance: { amount: balance, observedAt: now },
   };
 
   const layout = { width: 28, height: 10, bodyRows: 8 };

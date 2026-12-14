@@ -143,6 +143,9 @@ test('a message shows its images below its text, and a tool shows its images onl
     [5, 5],
   );
 
+  const notice = { ...message, id: 'continuation', kind: 'notice' as const };
+  const rendered = layout.render([notice], 100, new Map());
+  assert.equal(imageRows(rendered.blocks[0]!.slice()), 5);
   const collapsed = layout.render([message, tool], 100, new Map());
   const [shown] = collapsed.blocks;
   assert.equal(imageRows(shown!.slice()), 5);
@@ -252,6 +255,28 @@ test('a block whose image failed is reused across renders, not rewrapped each ti
     layout.render([item], 100, new Map()).blocks[0],
     first.blocks[0],
   );
+});
+
+test('a reopened block retries its failed image after the retry delay', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const directory = await scratch('witch-layout-');
+  const graphics = new Graphics(() => {});
+  const layout = new TranscriptLayout(graphics);
+  const open = new Map([['tool', true]]);
+
+  const items = [
+    { ...tool('done', true), cwd: directory, images: ['shot.png'] },
+  ];
+
+  layout.render(items, 100, open);
+  await loaded(graphics);
+  layout.render(items, 100, new Map([['tool', false]]));
+  await writeFile(join(directory, 'shot.png'), png(160, 80));
+  vi.setSystemTime(Date.now() + 2_000);
+  layout.render(items, 100, open);
+  await loaded(graphics);
+  const rows = layout.render(items, 100, open).lines.slice();
+  assert.equal(rows.filter((line) => line.includes(placeholder)).length, 5);
 });
 
 test('a shown image and the closing blank keep their anchors while an image before them loads', async () => {

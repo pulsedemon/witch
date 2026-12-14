@@ -161,61 +161,6 @@ test('a workflow can hold a background switch after native idle', async () => {
   }
 });
 
-test('an unread prompt recovers behind a scoped background refusal without creating an account-wide block', async () => {
-  const fable = 'claude-fable-5-2';
-
-  const { coordinator, claude, codex } = await exhaustion((claude) => {
-    claude.catalog.push(...models([fable]));
-  });
-
-  try {
-    const image = join(await scratch('witch-exhaustion-image-'), 'image.png');
-    await writeFile(image, png(2, 2));
-    await coordinator.send(coordinator.paste(image, 'Review schema changes')!);
-    await coordinator.selectModel({ agent: 'claude', id: fable });
-    const { session, options } = claude.sessions.at(-1)!;
-
-    vi.spyOn(session, 'send').mockImplementationOnce(async () => {
-      options.onEvent({
-        type: 'exhausted',
-        limit: { window: '7D', model: 'Fable' },
-      });
-
-      return { status: 'failed', text: '', exhausted: true, inputUnread: true };
-    });
-
-    await coordinator.send('Recover this prompt');
-
-    assert.equal(
-      refused(coordinator.snapshot.accounts.claude, fable, Date.now()),
-      true,
-    );
-
-    assert.equal(
-      refused(
-        coordinator.snapshot.accounts.claude,
-        'claude-opus-5-5',
-        Date.now(),
-      ),
-      false,
-    );
-
-    assert.equal(coordinator.snapshot.conversation?.agent, 'codex');
-
-    assert.deepEqual(
-      codex.inputs.map(({ prompt }) => prompt),
-      [continuation, 'Recover this prompt'],
-    );
-
-    const priorImages = claude.inputs[0]!.images;
-    assert.equal(priorImages?.length, 1);
-    assert.deepEqual(codex.inputs[0]!.images, priorImages);
-    assert.equal(codex.inputs[1]!.images, undefined);
-  } finally {
-    await coordinator.close();
-  }
-});
-
 test('a pending compact runs on the destination after background continuation', async () => {
   const { coordinator, claude, codex, emit } = await completedForBackground();
 

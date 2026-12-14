@@ -1,5 +1,6 @@
 import { isAbsolute, normalize, relative } from 'node:path';
 import { Worker } from 'node:worker_threads';
+import { marked } from 'marked';
 import { z } from 'zod';
 import { errorMessage, issuesText } from '../../errors.js';
 import { quote } from '../../shell.js';
@@ -8,6 +9,7 @@ import {
   familiarRuntimeSchema,
   type FamiliarRuntime,
 } from '../../agents/familiar-runtime.js';
+import { runCommand } from '../repository/command.js';
 import type { CheckFailure } from './review-checks.js';
 import type { Routed } from '../runtime/routing.js';
 
@@ -266,6 +268,46 @@ const declinesSchema = z.object({
   ),
 });
 
+const expansionSchema = declinesSchema.extend({
+  expand: declinesSchema.shape.declined,
+});
+
+export function parseExpansion(
+  reply: string,
+  blockers: readonly Finding[],
+): Declined[] | { invalid: string } {
+  const block = lastJsonBlock(reply, true);
+
+  if (
+    !('json' in block) ||
+    typeof block.json !== 'object' ||
+    block.json === null ||
+    !Object.hasOwn(block.json, 'expand')
+  )
+    return [];
+
+  const parsed = expansionSchema.safeParse(block.json);
+
+  if (!parsed.success)
+    return { invalid: 'the review correction returned an invalid expansion' };
+
+  const { expand, declined } = parsed.data;
+  const ids = [...declined, ...expand].map(({ blocker }) => blocker);
+
+  if (
+    new Set(ids).size !== ids.length ||
+    ids.some((id) => id > blockers.length)
+  )
+    return {
+      invalid: 'the review correction named invalid or conflicting blockers',
+    };
+
+  return expand.map(({ blocker, reason }) => ({
+    finding: blockers[blocker - 1]!,
+    reason,
+  }));
+}
+
 /** a blocking finding a correction turn declined as false or failing `findingBar`, with its reason. */
 export interface Declined {
   finding: Finding;
@@ -291,6 +333,181 @@ export function parseDeclines(
     finding: blockers[blocker - 1]!,
     reason,
   }));
+}
+
+const banned = [
+  'great point',
+  'good catch',
+  'happy to',
+  'clever trick',
+  'might be worth considering',
+  'the interesting part is',
+  "it's worth noting that",
+  'let me know if',
+];
+
+export function checkWriting(
+  text: string,
+  fail: (line: number, message: string) => void,
+  line: number,
+): void {
+  if (text.includes('—')) fail(line, 'em dash in prose');
+
+  for (const match of text.matchAll(/(?<![\w-])(PRs?|CI|AI)(?![\w-])/g))
+    fail(line, `uppercase ${match[1]} in prose`);
+
+  const lower = text.replace(/’/g, "'").toLowerCase();
+
+  for (const phrase of banned)
+    if (new RegExp(`(?<![\\w'])${phrase}(?![\\w'])`).test(lower))
+      fail(line, `banned phrase "${phrase}"`);
+}
+
+export const leadingSpaces = (text: string, column = 0) => {
+  for (const char of /^[ \t]*/.exec(text)![0])
+    column += char === '\t' ? 4 - (column % 4) : 1;
+
+  return column;
+};
+
+export function quotePrefix(
+  line: string,
+  lists: readonly (readonly number[])[],
+  limit = Infinity,
+) {
+  let depth = 0;
+  let rest = line;
+  let marker = /^[ \t]*>[ \t]?/.exec(rest)?.[0];
+
+  while (
+    depth < limit &&
+    marker &&
+    leadingSpaces(marker) < (lists[depth]?.at(-1) ?? 0) + 4
+  ) {
+    depth++;
+    rest = rest.slice(marker.length);
+    marker = /^[ \t]*>[ \t]?/.exec(rest)?.[0];
+  }
+
+  return { depth, rest };
+}
+
+export const blankHtmlEnd = /^\s*$/;
+
+export function htmlBlockEnd(text: string, starts: boolean) {
+  if (!text.startsWith('<')) return;
+
+  if (/^<(?:pre|script|style|textarea)(?:[ \t>]|$)/i.test(text))
+    return /<\/(?:pre|script|style|textarea)>/i;
+
+  if (text.startsWith('<?')) return /\?>/;
+
+  if (text.startsWith('<![CDATA[')) return /\]\]>/;
+
+  if (/^<![A-Z]/.test(text)) return />/;
+
+  if (
+    /^<\/?[a-z]/i.test(text) &&
+    (starts ? marked.lexer(text)[0]?.type === 'html' : interruptsWithHtml(text))
+  )
+    return blankHtmlEnd;
+}
+
+/** a standalone inline tag stays in its paragraph; an HTML block can end the paragraph. */
+export function interruptsWithHtml(line: string): boolean {
+  const trimmed = line.trimStart();
+
+  return (
+    trimmed.startsWith('<') &&
+    (/^<(?:\?|![A-Z]|!\[CDATA\[)/.test(trimmed) ||
+      marked.lexer(`text\n${trimmed}`)[1]?.type === 'html')
+  );
+}
+
+/** missing paths produce a finding. an unavailable revision has no local content to check. */
+export async function committedReference(
+  cwd: string,
+  revision: string,
+  path: string,
+  readContent: boolean,
+  signal?: AbortSignal,
+): Promise<{ text: string } | { missing: true } | null | undefined> {
+  const git = (...args: string[]) =>
+    runCommand('git', args, {
+      cwd,
+      signal,
+      timeout: 60_000,
+      maxBuffer: 64 * 1024 * 1024,
+      env: {
+        ...process.env,
+        LC_ALL: 'C',
+        GIT_TERMINAL_PROMPT: '0',
+        GIT_NO_REPLACE_OBJECTS: '1',
+      },
+    });
+
+  try {
+    if (!readContent) {
+      await git('cat-file', '-t', '--end-of-options', `${revision}:${path}`);
+
+      return { text: '' };
+    }
+
+    const { stdout: entry, stderr } = await git(
+      '--literal-pathspecs',
+      'ls-tree',
+      '--format=%(objectmode) %(objectname)',
+      '--end-of-options',
+      revision,
+      '--',
+      path,
+    );
+
+    if (stderr && /^error: /m.test(stderr)) throw new Error(stderr.trim());
+
+    if (!entry) return { missing: true };
+
+    const regular = /^100(?:644|755) ([0-9a-f]+)\n$/.exec(entry);
+
+    if (!regular) return null;
+
+    const { stdout: text } = await git('cat-file', 'blob', regular[1]!);
+
+    return { text };
+  } catch (error) {
+    // after Escape the caller gets the raw rejection, so a Git process group that failed to stop stays visible
+    if (signal?.aborted) throw error;
+
+    const { code, killed, stderr } = error as {
+      code?: unknown;
+      killed?: boolean;
+      stderr?: unknown;
+    };
+
+    // an object store error makes the revision's absence unknown
+    if (
+      !killed &&
+      code === 128 &&
+      typeof stderr === 'string' &&
+      !/^error: /m.test(stderr)
+    ) {
+      if (
+        /^fatal: path .* (?:does not exist in|exists on disk, but not in) /m.test(
+          stderr,
+        )
+      )
+        return { missing: true };
+
+      if (
+        /^fatal: (?:invalid object name |Not a valid object name |not a tree object|ambiguous argument .*: unknown revision or path )/m.test(
+          stderr,
+        )
+      )
+        return undefined;
+    }
+
+    throw error;
+  }
 }
 
 /** a text's lines, not counting the empty one after a final newline. */
@@ -364,9 +581,16 @@ export interface Correction {
 export const describeFinding = (finding: Finding, marker = '-') =>
   `${marker} ${located(finding)}: ${finding.summary}\n  Correction: ${finding.correction}`;
 
+export const describeCheckFailure = (failure: CheckFailure) =>
+  `- ${located(failure)}: ${failure.message}`;
+
 /** the turn that applies a round's findings, or fixes the mechanical failures before any reviewer reads the text. */
 export function correctionPrompt(
-  input: { targets: readonly string[] } & (
+  input: {
+    targets: readonly string[];
+    allowExpansion?: boolean;
+    checkoutRoot?: boolean;
+  } & (
     { findings: readonly Finding[] } | { failures: readonly CheckFailure[] }
   ),
 ): Correction {
@@ -384,12 +608,9 @@ export function correctionPrompt(
         '',
         'Reply with one line per changed file.',
       ].join('\n'),
-      report: [
-        ...targets,
-        ...input.failures.map(
-          (failure) => `- ${located(failure)}: ${failure.message}`,
-        ),
-      ].join('\n'),
+      report: [...targets, ...input.failures.map(describeCheckFailure)].join(
+        '\n',
+      ),
     };
 
   const blockers = input.findings.filter(({ blocking }) => blocking);
@@ -397,10 +618,20 @@ export function correctionPrompt(
 
   const instruction = [
     "Witch review: this round's reviewers reported findings, attached as a report. Edit only the review targets listed in the report, and start no review of your own.",
+    ...(input.checkoutRoot
+      ? [
+          'Resolve all review targets and citations relative to the checkout root.',
+        ]
+      : []),
     ...(blockers.length
       ? [
           '',
           `Blocking, numbered from 1 in the report. Verify each one against the code it cites and apply it. Decline one only when you verify it is false or fails this bar: ${findingBar}`,
+          ...(input.allowExpansion
+            ? [
+                'If a verified blocker requires an authorized edit outside these targets or removal of a target, record its number and reason under "expand". Leave that fix to the feedback continuation. Do not put a blocker in both lists or request a review from this turn.',
+              ]
+            : []),
         ]
       : []),
     ...(others.length
@@ -415,7 +646,9 @@ export function correctionPrompt(
       ? [
           'End the reply with a fenced json block naming each blocker you declined by its number and the evidence that it is false or fails the bar, or an empty list:',
           '```json',
-          '{"declined":[{"blocker":1,"reason":"why it is declined"}]}',
+          input.allowExpansion
+            ? '{"declined":[],"expand":[{"blocker":1,"reason":"why an authorized fix needs another file"}]}'
+            : '{"declined":[{"blocker":1,"reason":"why it is declined"}]}',
           '```',
         ]
       : []),
@@ -482,23 +715,57 @@ export function describeDiscoveryBlockers({
 export function brief({
   texts,
   known,
+  citationDirectory,
   verification,
+  expanded,
 }: {
   texts: Texts;
   known: readonly CheckFailure[];
+  citationDirectory?: string;
   verification?: DiscoveryBlockers & { diff: string };
+  expanded?: {
+    added: readonly string[];
+    deleted: readonly string[];
+    omitted: readonly string[];
+    history: string;
+    removals: string;
+  };
 }): string {
   return [
     'You are reviewing these files for Witch:',
     ...Object.keys(texts).map((file) => `- ${file}`),
     '',
     "The blocks below hold the complete frozen target text and are the only source for it. Use the path above each block in findings. Line numbers count from each block's first line. Read other repository files only for context.",
+    ...(citationDirectory === undefined
+      ? []
+      : [
+          'The working directory contains only regular files from the prepared commit. Use only this directory for repository context. Symbolic links and submodules were not materialized.',
+          ...(citationDirectory
+            ? [
+                `The listed target paths are relative to ${JSON.stringify(citationDirectory)} within the working directory. In findings, use the listed paths without adding that directory.`,
+              ]
+            : []),
+        ]),
     ...Object.entries(texts).flatMap(([file, text]) => [
       '',
       file,
       fenced(text),
       ...(text.endsWith('\n') ? [] : ['Target has no final newline.']),
     ]),
+    ...(expanded
+      ? [
+          '',
+          'Review the outgoing commits and their net changes against the merge bases and published head, including intermediate edits and Git mode changes:',
+          fenced(expanded.history, 'diff'),
+          'Review the full text of each newly included file:',
+          ...expanded.added.map((file) => `- ${JSON.stringify(file)}`),
+          'These paths are deleted by the outgoing commits. Cite them at line 0 for findings about the deletions:',
+          ...expanded.deleted.map((file) => `- ${JSON.stringify(file)}`),
+          ...(expanded.removals ? [fenced(expanded.removals, 'diff')] : []),
+          'These original targets have no outgoing change requiring a live snapshot:',
+          ...expanded.omitted.map((file) => `- ${JSON.stringify(file)}`),
+        ]
+      : []),
     '',
     ...(verification
       ? [
@@ -506,7 +773,12 @@ export function brief({
           'For each numbered blocker give exactly one verdict with evidence. Use resolved if the blocker was fixed, declined if the recorded reason holds, or blocking if it still needs work.',
           verification.diff
             ? fenced(verification.diff, 'diff')
-            : 'The targets are unchanged.',
+            : expanded &&
+                (expanded.added.length ||
+                  expanded.deleted.length ||
+                  expanded.omitted.length)
+              ? 'No text changed in the overlapping live targets.'
+              : 'The targets are unchanged.',
           '',
           describeDiscoveryBlockers(verification),
         ]
@@ -518,9 +790,7 @@ export function brief({
       ? [
           '',
           'These mechanical failures are already reported. Do not file them again:',
-          ...known.map(
-            (failure) => `- ${located(failure)}: ${failure.message}`,
-          ),
+          ...known.map(describeCheckFailure),
         ]
       : []),
     '',

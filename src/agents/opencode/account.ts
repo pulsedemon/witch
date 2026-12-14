@@ -59,11 +59,12 @@ export async function readOpencodeAccount(
     return response.json();
   };
 
+  const requestStartedAt = Date.now();
   const [credits, limits] = await Promise.all([get('credits'), get('key')]);
   const { total_credits, total_usage } = creditsSchema.parse(credits).data;
   const { limit_remaining, effective_budget } = keySchema.parse(limits).data;
   const left = total_credits - total_usage;
-  const observedAt = Date.now();
+  const observation = { requestStartedAt, observedAt: Date.now() };
 
   const spent = [limit_remaining, effective_budget?.remaining_usd].some(
     (remaining) => typeof remaining === 'number' && remaining <= 0,
@@ -73,11 +74,14 @@ export async function readOpencodeAccount(
     limits: [],
     funding: {
       kind: 'credits',
-      balance: left.toFixed(2),
       unlimited: false,
       available: left > 0,
-      observedAt,
+      ...observation,
     },
-    creditAccess: { state: spent ? 'unavailable' : 'available', observedAt },
+    creditBalance: { amount: left.toFixed(2), ...observation },
+    creditAccess: {
+      state: spent ? 'unavailable' : 'available',
+      ...observation,
+    },
   };
 }

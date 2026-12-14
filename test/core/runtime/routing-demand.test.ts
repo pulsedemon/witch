@@ -166,11 +166,11 @@ test('included allowance outranks destination credits, which outrank protected a
     ...account(100, 144),
     funding: {
       kind: 'credits',
-      balance: '42',
       unlimited: false,
       available: true,
       observedAt: now,
     },
+    creditBalance: { amount: '42', observedAt: now },
     creditAccess: { state: 'available', observedAt: now },
   };
 
@@ -475,7 +475,6 @@ test('denied included usage can shift work to unlimited credits below 100%', () 
           kind: 'credits',
           available: true,
           unlimited: true,
-          balance: '0',
           observedAt: now,
         },
         creditAccess: { state: 'available', observedAt: now },
