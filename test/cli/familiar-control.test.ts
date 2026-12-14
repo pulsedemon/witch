@@ -308,8 +308,9 @@ test('an explicit control deadline reaches the host and the client gives up at i
     await within(entered.promise, 3000, 'report arrival');
     assert.equal(received, deadline);
     now = vi.spyOn(Date, 'now').mockReturnValue(deadline + 1);
-    release.resolve();
+    // the handler stays blocked, so only the client's own deadline check can reject
     await rejected;
+    release.resolve();
     await host.drain();
   } finally {
     release.resolve();
