@@ -82,7 +82,7 @@ export function router(
       Promise.all([
         ...installed.map((id) => coordinator.accountUsage.refresh(id, cwd)),
         ...familiarOnlyIds.map((id) => {
-          const mark = snapshot.accounts[id]?.exhausted;
+          const mark = snapshot.accounts[id]?.exhausted?.[0];
 
           // the mark's own read spent the attempt, so a top-up since then would otherwise wait out the throttle
           return coordinator.accountUsage.refresh(

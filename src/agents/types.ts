@@ -163,7 +163,6 @@ export interface AccountObservation {
 export type Funding = (
   | {
       kind: 'credits';
-      balance: string | null;
       unlimited: boolean;
       available: boolean;
     }
@@ -189,6 +188,7 @@ export interface AccountReading {
   /** when the runtime reported which model windows belong to the list, including an empty list. */
   modelLimitsObservedAt?: number;
   funding?: Funding;
+  creditBalance?: AccountObservation & { amount: string };
   /** permission to spend account credits, independent of model access. */
   creditAccess?: AccountObservation & {
     state: 'available' | 'unavailable' | 'unknown';
@@ -199,17 +199,19 @@ export interface AccountReading {
   identity?: string;
   /** the native observation that identified the account, independent of its quota windows. */
   identityObservation?: AccountObservation;
-  /** the usage refusal recorded by AccountUsage. adapters carry it over with the previous reading. */
-  exhausted?: Exhaustion;
+  /** usage refusals from AccountUsage, newest first. adapters carry them over with the previous reading. */
+  exhausted?: readonly Exhaustion[];
 }
 
 export interface Exhaustion {
+  readonly at: number;
+  readonly limit?: Readonly<ExhaustedLimit>;
   /** `false` when the runtime's window resets and headroom can't clear the refusal, as Codex's can't. */
-  windowRecovery?: false;
-  at: number;
-  limit?: ExhaustedLimit;
-  /** the lowest credit balance observed since `at`, `null` until one is. */
-  balance: string | null;
+  readonly windowRecovery?: false;
+  /** the lowest credit balance requested after `at`, or the first read after a clock rollback; `null` until one is. */
+  readonly balance: string | null;
+  /** when `balance` was last read; recovery needs a balance requested after it. */
+  readonly balanceAt?: number;
 }
 
 export const taskStatuses = [
@@ -416,7 +418,7 @@ export interface TurnResult {
   familiarReportDelivery?: ReportDelivery;
   /** the adapter confirmed native usage exhaustion. */
   exhausted?: true;
-  /** the runtime could not establish sole ownership of this input’s notes. */
+  /** the runtime could not establish sole ownership of this input's notes. */
   mixedMemory?: true;
   /** set with `exhausted` when the adapter knows which limit ran out. */
   limit?: ExhaustedLimit;

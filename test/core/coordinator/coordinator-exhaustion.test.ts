@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import type { AccountReading } from '../../../src/agents/types.js';
 import { waitWhile } from '../../../src/core/snapshot.js';
+import { USAGE_CURRENT_MS } from '../../../src/core/runtime/usage.js';
 import { recoverConversations } from '../../../src/core/startup-recovery.js';
 import { sessionStatus } from '../../../src/core/coordination/coordination-state.js';
 import type { Coordinator } from '../../../src/core/coordinator.js';
@@ -78,6 +79,37 @@ test('an exhausted turn continues in the same drain step on the newest comparabl
   }
 });
 
+test('a destination whose included-usage denial is no longer current keeps the room of the window it left in place', async () => {
+  const { coordinator, claude } = await exhaustion((_, codex) => {
+    let reads = 0;
+
+    codex.accountRead = async () =>
+      reads++
+        ? {
+            limits: [],
+            ordinaryUsage: {
+              allowed: false,
+              observedAt: Date.now() - USAGE_CURRENT_MS - 1,
+            },
+          }
+        : { limits: [{ window: '7D', percent: 40, observedAt: Date.now() }] };
+  });
+
+  try {
+    claude.exhaust = (prompt) => prompt.includes('Migrate the store');
+    await coordinator.send('Migrate the store');
+    assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
+
+    assert.ok(
+      notices(coordinator).includes(
+        'claude is out of usage. Continuing on codex · gpt-6.1-astra: codex 7D 40% has room',
+      ),
+    );
+  } finally {
+    await coordinator.close();
+  }
+});
+
 /** a Claude labelled apart from its id, on Fable, whose exhausted turns report Fable's weekly limit without credits. */
 function fableLimited(claude: FixtureAgent) {
   claude.label = 'Claude Code';
@@ -112,6 +144,50 @@ test('a switch names the limit the source ran into', async () => {
     assert.ok(
       notices(coordinator).includes(
         `${fableUsedUp}. Continuing on codex · gpt-6.1-astra: codex 7D 40% has room`,
+      ),
+      notices(coordinator).join('\n'),
+    );
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('a stale reading after another model ran out is not described as one since the runtime ran out', async () => {
+  let stale = false;
+
+  const { coordinator, claude, codex } = await exhaustion((claude) => {
+    fableLimited(claude);
+
+    claude.accountRead = async () => ({
+      limits: [
+        {
+          window: '7D',
+          percent: 10,
+          observedAt: stale ? Date.now() - USAGE_CURRENT_MS - 1 : Date.now(),
+        },
+      ],
+    });
+  });
+
+  try {
+    await coordinator.selectModel({ agent: 'claude', id: 'claude-fable-5-2' });
+    claude.exhaust = (prompt) => prompt.includes('First');
+    await coordinator.send('First');
+    assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
+    stale = true;
+
+    await coordinator.accountUsage.refresh(
+      'claude',
+      coordinator.snapshot.conversation!.cwd,
+      { force: true },
+    );
+
+    codex.exhaust = (prompt) => prompt.includes('Second');
+    await coordinator.send('Second');
+
+    assert.ok(
+      notices(coordinator).some((text) =>
+        text.includes('Claude Code has no current reading'),
       ),
       notices(coordinator).join('\n'),
     );
@@ -510,11 +586,11 @@ test('a destination at 100% with verified credits qualifies once a forced refres
           ? {
               funding: {
                 kind: 'credits' as const,
-                balance: '27',
                 unlimited: false,
                 available: true,
                 observedAt,
               },
+              creditBalance: { amount: '27', observedAt },
               creditAccess: { state: 'available' as const, observedAt },
             }
           : {}),
@@ -550,6 +626,21 @@ for (const [blocker, prepare, reason] of [
     'a destination at 100% without credits',
     (codex: FixtureAgent) => (codex.accountRead = reading(100)),
     'codex 7D 100% has no room',
+  ],
+  [
+    'a destination whose fresh reading denies included usage beside a window it left in place',
+    (codex: FixtureAgent) => {
+      let reads = 0;
+
+      codex.accountRead = async () =>
+        reads++
+          ? {
+              limits: [],
+              ordinaryUsage: { allowed: false, observedAt: Date.now() },
+            }
+          : { limits: [{ window: '7D', percent: 40, observedAt: Date.now() }] };
+    },
+    'codex 7D 40%, included usage not allowed has no room',
   ],
   [
     'a destination whose comparable model has spent its own window beside a weekly window with room',
@@ -600,105 +691,6 @@ for (const [blocker, prepare, reason] of [
       await coordinator.close();
     }
   });
-
-test('a reading from before a runtime ran out does not qualify it', async () => {
-  const before = Date.now() - 1000;
-
-  const { coordinator, claude, codex } = await exhaustion((claude) => {
-    claude.accountRead = async () => ({
-      limits: [{ window: '7D', percent: 10, observedAt: before }],
-    });
-  });
-
-  try {
-    claude.exhaust = (prompt) => prompt.includes('First');
-    await coordinator.send('First');
-    assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
-    codex.exhaust = (prompt) => prompt.includes('Second');
-    await coordinator.send('Second');
-
-    assert.ok(
-      notices(coordinator).includes(
-        'codex is out of usage and no other runtime can continue: claude has no reading since it ran out. The conversation stays on codex.',
-      ),
-    );
-
-    assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
-    assert.equal(claude.inputs.length, 1);
-  } finally {
-    await coordinator.close();
-  }
-});
-
-test('a runtime that ran out does not qualify on later readings that keep its credit balance', async () => {
-  const { coordinator, claude, codex } = await exhaustion((claude) => {
-    claude.accountRead = async () => {
-      const observedAt = Date.now();
-
-      return {
-        limits: [{ window: '7D', percent: 100, observedAt }],
-        funding: {
-          kind: 'credits',
-          balance: '20.58',
-          unlimited: false,
-          available: true,
-          observedAt,
-        },
-        creditAccess: { state: 'available', observedAt },
-      };
-    };
-  });
-
-  try {
-    claude.exhaust = (prompt) => prompt.includes('First');
-    await coordinator.send('First');
-    assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
-    codex.exhaust = (prompt) => prompt.includes('Second');
-    await coordinator.send('Second');
-
-    assert.ok(
-      notices(coordinator).some((text) =>
-        /no other runtime can continue: claude .* has no room since it ran out\./.test(
-          text,
-        ),
-      ),
-    );
-
-    assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
-    assert.equal(claude.inputs.length, 1);
-  } finally {
-    await coordinator.close();
-  }
-});
-
-test('a /model summary that runs out of usage also requires a later reading before switching back', async () => {
-  const before = Date.now() - 1000;
-
-  const { coordinator, claude, codex } = await exhaustion((claude) => {
-    claude.accountRead = async () => ({
-      limits: [{ window: '7D', percent: 10, observedAt: before }],
-    });
-  });
-
-  try {
-    await coordinator.send('First');
-    claude.exhaust = (prompt) => prompt.includes('handoff summary');
-    await coordinator.selectModel({ agent: 'codex', id: 'gpt-6.1-astra' });
-    assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
-    codex.exhaust = (prompt) => prompt.includes('Second');
-    await coordinator.send('Second');
-
-    assert.ok(
-      notices(coordinator).includes(
-        'codex is out of usage and no other runtime can continue: claude has no reading since it ran out. The conversation stays on codex.',
-      ),
-    );
-
-    assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
-  } finally {
-    await coordinator.close();
-  }
-});
 
 async function conflictingRefusal(prepare?: Parameters<typeof exhaustion>[0]) {
   const f = await exhaustion(prepare);

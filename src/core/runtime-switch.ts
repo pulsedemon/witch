@@ -19,16 +19,18 @@ import {
   type ModelSelection,
 } from './runtime/models.js';
 import { comparable, resolve } from './runtime/routing.js';
+import { evidenceAt } from './runtime/shared-usage.js';
 import { agentLabel, waitWhile, type Snapshot } from './snapshot.js';
 import type { ConversationRecord } from './state.js';
 import {
+  activeRefusals,
   creditCapacity,
+  current,
   currentLimits,
   describeExhaustion,
   describeReading,
   headroom,
   limitsFor,
-  refused,
   type AccountUsage,
 } from './runtime/usage.js';
 
@@ -796,7 +798,7 @@ export class RuntimeSwitch {
         others.map((id) =>
           host.usage().refresh(id, cwd, {
             force: true,
-            after: host.snapshot().accounts[id]?.exhausted?.at,
+            after: host.snapshot().accounts[id]?.exhausted?.[0]?.at,
           }),
         ),
       ),
@@ -850,7 +852,7 @@ export class RuntimeSwitch {
     );
   }
 
-  /** `to` qualifies on room or usable credits, unless a refusal still blocks it, with a model comparable to the one `from` ran. */
+  /** `to` qualifies on room, which a current denial of included usage removes, or on usable credits, unless a refusal still blocks it, with a model comparable to the one `from` ran. */
   private destination(
     from: string,
     to: string,
@@ -869,8 +871,12 @@ export class RuntimeSwitch {
 
     const target = resolved && 'model' in resolved ? resolved.model : undefined;
     const limits = limitsFor(account, target);
-    const out = refused(account, target, now);
-    const room = !out && headroom(limits, 100, now);
+    const refusal = activeRefusals(account, target, now)[0];
+    const out = refusal !== undefined;
+    const permission = account?.ordinaryUsage;
+    // a current denial of included usage outweighs windows a sparse reading left in place
+    const denied = permission?.allowed === false && current(permission, now);
+    const room = !out && !denied && headroom(limits, 100, now);
     const credits = creditCapacity(account, now);
 
     if (!room && (out || credits !== 'available')) {
@@ -878,12 +884,11 @@ export class RuntimeSwitch {
         return { reason: `${name} reports no usage limits` };
 
       const unseen =
-        out &&
-        limits.some(({ observedAt }) => observedAt <= account!.exhausted!.at);
+        refusal && limits.some((limit) => evidenceAt(limit) <= refusal.at);
 
       if (!currentLimits(limits, now) || unseen)
         return {
-          reason: account?.exhausted
+          reason: out
             ? `${name} has no reading since it ran out`
             : `${name} has no current reading`,
         };

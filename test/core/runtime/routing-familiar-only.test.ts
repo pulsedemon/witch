@@ -467,11 +467,11 @@ test('unreserved room on a conversational runtime outranks opencode, and opencod
     ...weekly(100),
     funding: {
       kind: 'credits',
-      balance: '42',
       unlimited: false,
       available: true,
       observedAt: now,
     },
+    creditBalance: { amount: '42', observedAt: now },
     creditAccess: { state: 'available', observedAt: now },
   };
 
@@ -549,11 +549,44 @@ test("a shift reaches opencode at any unpinned tier, falling back to its cheap f
 /** opencode out of OpenRouter credits, with the hour opencode gave before it retries. */
 const outOfCredits = (resetsAt = now / 1000 + 3600): AccountReading => ({
   limits: [],
-  exhausted: { at: now - 60_000, limit: { resetsAt }, balance: null },
+  exhausted: [{ at: now - 60_000, limit: { resetsAt }, balance: null }],
 });
 
 const ranOut = 'opencode ran out of usage, resets in 1h0m';
 const occurrences = (text: string) => text.split(ranOut).length - 1;
+
+test('a runtime held by several refusals names the latest reset only when every one resets', () => {
+  for (const [resetsAt, expected] of [
+    [now / 1000 + 7200, /opencode ran out of usage, resets in 2h0m/],
+    [undefined, /opencode ran out of usage(?!, resets)/],
+  ] as const) {
+    const result = ask({
+      ...pressure,
+      work: 'planning',
+      accounts: {
+        ...pressure.accounts,
+        opencode: {
+          limits: [],
+          exhausted: [
+            {
+              at: now - 60_000,
+              limit: { window: '5H', resetsAt: now / 1000 + 3600 },
+              balance: null,
+            },
+            {
+              at: now - 60_000,
+              limit: { window: '7D', ...(resetsAt && { resetsAt }) },
+              balance: null,
+            },
+          ],
+        },
+      },
+    });
+
+    assert.ok('reason' in result);
+    assert.match(result.reason, expected);
+  }
+});
 
 test('a shift skips opencode while it is out of credits and keeps the work on its runtime', () => {
   const result = ask({
@@ -632,7 +665,7 @@ test('the cheap tier keeps automatic work on its runtime while opencode is refus
     accounts: {
       claude: {
         ...weekly(100),
-        exhausted: { at: now - 60_000, balance: null },
+        exhausted: [{ at: now - 60_000, balance: null }],
       },
       opencode: outOfCredits(),
     },

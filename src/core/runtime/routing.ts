@@ -4,8 +4,10 @@ import { modelName, row, type ModelChoice } from './models.js';
 import { capacity } from './capacity.js';
 import { demandText, type Demand } from './demand.js';
 import {
+  activeRefusals,
   current,
   currentLimits,
+  fundingObservation,
   fundingText,
   limitsFor,
   refused,
@@ -227,7 +229,7 @@ function standing(
     return `${window} ${Math.round(percent)}%${left && `, resets in ${left}`}`;
   });
 
-  const { funding, ordinaryUsage } = account;
+  const { funding, creditBalance, ordinaryUsage } = account;
 
   if (ordinaryUsage?.allowed != null && current(ordinaryUsage, now))
     parts.push(
@@ -235,12 +237,10 @@ function standing(
     );
 
   if (funding) {
-    const text =
-      funding.kind === 'credits' && funding.balance !== null
-        ? `${Number(funding.balance).toFixed(2)} credits`
-        : fundingText(funding);
-
-    parts.push(current(funding, now) ? text : `${text}, not current`);
+    const amount = creditBalance && Number(creditBalance.amount).toFixed(2);
+    const text = fundingText(funding, creditBalance, amount);
+    const observation = fundingObservation(funding, creditBalance);
+    parts.push(current(observation, now) ? text : `${text}, not current`);
   }
 
   return `${runtime} (${parts.join(', ')})`;
@@ -253,9 +253,14 @@ function outOfUsage(
   model: string | undefined,
   now: number,
 ): string {
-  if (!refused(account, model, now)) return '';
+  const marks = activeRefusals(account, model, now);
 
-  const left = untilReset(account!.exhausted!.limit?.resetsAt, now);
+  if (!marks.length) return '';
+
+  const resets = marks.flatMap(({ limit }) => limit?.resetsAt ?? []);
+
+  const left =
+    resets.length === marks.length ? untilReset(Math.max(...resets), now) : '';
 
   return `${runtime} ran out of usage${left && `, resets in ${left}`}`;
 }

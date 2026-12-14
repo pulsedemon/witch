@@ -34,12 +34,13 @@ export const USAGE_CURRENT_MS = 10 * 60_000;
 /** a probe that hasn't answered by then is stopped, so a hung CLI doesn't hold its runtime's read. */
 export const USAGE_PROBE_MS = 30_000;
 
-/** observed within `USAGE_CURRENT_MS` and, when the window has a reset, before it. */
+/** observed at or before `now`, within `USAGE_CURRENT_MS` and, when the window has a reset, before it. */
 export function current(
   limit: Pick<Limit, 'observedAt' | 'resetsAt'>,
   now: number,
 ): boolean {
   return (
+    limit.observedAt <= now &&
     now - limit.observedAt <= USAGE_CURRENT_MS &&
     (limit.resetsAt === undefined || limit.resetsAt * 1000 > now)
   );
@@ -131,7 +132,11 @@ export function limitsFor(
 }
 
 /** refresh windows, funding and eligibility independently within the existing attempt throttle. */
-export function due(account: AccountReading | undefined, now: number): boolean {
+export function due(
+  account: AccountReading | undefined,
+  now: number,
+  agent?: string,
+): boolean {
   return (
     !account ||
     !currentLimits(account.limits, now) ||
@@ -139,33 +144,36 @@ export function due(account: AccountReading | undefined, now: number): boolean {
       !currentLimits(account.modelLimits, now)) ||
     !account.funding ||
     !current(account.funding, now) ||
+    !current(fundingObservation(account.funding, account.creditBalance), now) ||
     (account.funding.kind === 'credits' && !account.creditAccess) ||
-    (account.creditAccess !== undefined && !current(account.creditAccess, now))
+    (account.creditAccess !== undefined &&
+      !current(account.creditAccess, now)) ||
+    (agent === 'codex' &&
+      (!account.ordinaryUsage || !current(account.ordinaryUsage, now)))
   );
 }
 
 /**
- * the refused limit reset, or a reading requested after the refusal shows room, permission for included usage,
- * unlimited credits or a balance above the lowest seen since: Codex has reported usable credits in the bucket Witch
- * reads while refusing for usage.
+ * post-refusal permission clears an account-wide refusal, and verified credit recovery clears either scope. runtimes that
+ * allow window-based recovery can also recover at the refused limit's reset, or once the refused window is read after the
+ * refusal while every window in its scope is current and has room; a refusal without a window needs all of them read after.
  */
 function recovered(
   {
-    exhausted,
     limits,
     modelLimits,
     funding,
+    creditBalance,
     creditAccess,
     ordinaryUsage,
   }: AccountReading,
+  mark: Exhaustion,
   now: number,
 ): boolean {
-  const { at, limit, balance, windowRecovery } = exhausted!;
-  // a reading that reports included usage, even unknown or stale, decides recovery; its windows can't clear the refusal
-  const fromWindows = windowRecovery !== false && !ordinaryUsage;
+  const { at, limit, balance, windowRecovery, balanceAt = at } = mark;
 
   if (
-    fromWindows &&
+    windowRecovery !== false &&
     limit?.resetsAt !== undefined &&
     limit.resetsAt * 1000 <= now
   )
@@ -179,14 +187,22 @@ function recovered(
   )
     return true;
 
-  const applicable = limit?.model
-    ? limitsFor({ limits, modelLimits }, limit.model)
+  const scope = limit?.model;
+
+  // a model refusal recovers from that model's windows; a full account window blocks work through headroom, not the mark
+  const scoped = scope
+    ? (modelLimits ?? []).filter(({ model }) => names(model, scope))
     : limits;
 
+  const refusedWindows = scoped.filter(
+    (reading) => !limit?.window || reading.window === limit.window,
+  );
+
   if (
-    fromWindows &&
-    applicable.every((window) => evidenceAt(window) > at) &&
-    headroom(applicable, 100, now)
+    windowRecovery !== false &&
+    refusedWindows.length > 0 &&
+    refusedWindows.every((window) => evidenceAt(window) > at) &&
+    headroom(scoped, 100, now)
   )
     return true;
 
@@ -197,11 +213,38 @@ function recovered(
     creditAccess?.state === 'available' &&
     evidenceAt(creditAccess) > at &&
     current(creditAccess, now) &&
+    // Codex can report usable credits while refusing usage, so a finite balance has to rise
     (funding.unlimited ||
       (funding.available &&
         balance !== null &&
-        funding.balance !== null &&
-        Number(funding.balance) > Number(balance)))
+        creditBalance !== undefined &&
+        current(creditBalance, now) &&
+        evidenceAt(creditBalance) > balanceAt &&
+        Number(creditBalance.amount) > Number(balance)))
+  );
+}
+
+function includedPermission(
+  account: AccountReading | undefined,
+  now: number,
+): boolean | null {
+  const permission = account?.ordinaryUsage;
+
+  return permission && current(permission, now) ? permission.allowed : null;
+}
+
+/** active refusals that apply to the model, newest first. */
+export function activeRefusals(
+  account: AccountReading | undefined,
+  model: string | undefined,
+  now: number,
+): readonly Exhaustion[] {
+  return (
+    account?.exhausted?.filter(
+      (mark) =>
+        (!mark.limit?.model || names(mark.limit.model, model)) &&
+        !recovered(account, mark, now),
+    ) ?? []
   );
 }
 
@@ -211,13 +254,7 @@ export function refused(
   model: string | undefined,
   now: number,
 ): boolean {
-  const mark = account?.exhausted;
-
-  return (
-    !!mark &&
-    (!mark.limit?.model || names(mark.limit.model, model)) &&
-    !recovered(account, now)
-  );
+  return activeRefusals(account, model, now).length > 0;
 }
 
 export function creditCapacity(
@@ -265,7 +302,12 @@ function money(
   return `${currency} ${amount < 0 ? '-' : ''}${integer}${tail ? `.${tail}` : ''}`;
 }
 
-export function fundingText(funding: Funding): string {
+/** prints the balance when `fundingObservation` dates the text by it; `amount` formats it and defaults to its raw value. */
+export function fundingText(
+  funding: Funding,
+  creditBalance?: AccountReading['creditBalance'],
+  amount = creditBalance?.amount,
+): string {
   if (funding.kind === 'unavailable') return 'credits unavailable';
 
   if (funding.kind === 'extra-usage')
@@ -273,17 +315,28 @@ export function fundingText(funding: Funding): string {
 
   if (funding.unlimited) return 'unlimited credits';
 
-  if (funding.balance !== null) return `${funding.balance} credits`;
+  if (fundingObservation(funding, creditBalance) !== funding)
+    return `${amount} credits`;
 
   return funding.available
     ? 'credits available; balance unavailable'
     : 'no credits';
 }
 
-/**
- * window and funding ages remain separate so a new window cannot renew an old balance.
- * `reading` defaults to every window, model-only ones included; a claim of room passes one model's own.
- */
+/** the observation whose age `fundingText` reports: the balance's for limited credits that are available or show no positive amount, otherwise the funding's. */
+export function fundingObservation(
+  funding: Funding,
+  creditBalance: AccountReading['creditBalance'],
+): AccountObservation {
+  return funding.kind === 'credits' &&
+    !funding.unlimited &&
+    creditBalance &&
+    (funding.available || Number(creditBalance.amount) <= 0)
+    ? creditBalance
+    : funding;
+}
+
+/** pass the model's windows when describing its room. the default includes every model's windows. */
 export function describeReading(
   name: string,
   account: AccountReading | undefined,
@@ -293,7 +346,10 @@ export function describeReading(
     ...(account?.modelLimits ?? []).map(named),
   ],
 ): string | undefined {
-  if (!account || (!reading.length && !account.funding)) return;
+  const allowed = includedPermission(account, now);
+
+  if (!account || (!reading.length && !account.funding && allowed === null))
+    return;
 
   const windows = reading
     .map(({ window, percent }) => `${window} ${Math.round(percent)}%`)
@@ -312,33 +368,47 @@ export function describeReading(
         60_000,
     );
 
-    return `${text}, not current (${age} minutes old)`;
+    if (age < 0)
+      return `${text}, not current (observed after the clock's time)`;
+
+    return `${text}, not current (${age} minute${age === 1 ? '' : 's'} old)`;
   };
 
   if (windows) parts.push(describe(windows, reading));
 
-  if (account.funding)
-    parts.push(describe(fundingText(account.funding), [account.funding]));
+  if (allowed !== null)
+    parts.push(`included usage ${allowed ? 'allowed' : 'not allowed'}`);
+
+  const { funding, creditBalance } = account;
+
+  if (funding)
+    parts.push(
+      describe(fundingText(funding, creditBalance), [
+        fundingObservation(funding, creditBalance),
+      ]),
+    );
 
   return `${name} ${parts.join(', ')}`;
 }
 
-/** the clause a switch notice opens with; without a window it says only that `name` ran out. */
+/** the clause a switch notice opens with, including any native recovery details. */
 export function describeExhaustion(
   name: string,
   limit: ExhaustedLimit | undefined,
   now: number,
 ): string {
-  if (!limit?.window) return `${name} is out of usage`;
+  const subject = limit?.window
+    ? `${name}'s ${limit.model ? `${limit.model} ` : ''}${limit.window} limit is used up`
+    : `${name} is out of ${limit?.model ? `${limit.model} ` : ''}usage`;
 
-  const left = untilReset(limit.resetsAt, now);
+  const left = untilReset(limit?.resetsAt, now);
 
   const details = [
     ...(left ? [`resets in ${left}`] : []),
-    ...(limit.credits ? [`credits unavailable: ${limit.credits}`] : []),
+    ...(limit?.credits ? [`credits unavailable: ${limit.credits}`] : []),
   ];
 
-  return `${name}'s ${limit.model ? `${limit.model} ` : ''}${limit.window} limit is used up${details.length ? ` (${details.join('; ')})` : ''}`;
+  return `${subject}${details.length ? ` (${details.join('; ')})` : ''}`;
 }
 
 /** dynamic account observations for the next turn. */
@@ -348,17 +418,25 @@ export function usageContext(
   now: number,
 ): string | undefined {
   const readings = agents.flatMap(({ id, label }) => {
-    const reading = describeReading(label, accounts[id], now);
+    const account = accounts[id];
+    const reading = describeReading(label, account, now);
 
-    if (!reading) return [];
+    const scopes = new Set(
+      account?.exhausted
+        ?.filter((mark) => !recovered(account, mark, now))
+        .map(({ limit }) => limit?.model),
+    );
 
-    const access = accounts[id]?.creditAccess;
+    if (!reading && !scopes.size) return [];
 
-    return [
-      access
-        ? `${reading}, credit execution ${creditCapacity(accounts[id], now)}`
-        : reading,
-    ];
+    const details = [...scopes].map((model) =>
+      model ? `${model} usage refusal active` : 'account-wide refusal active',
+    );
+
+    if (account?.creditAccess)
+      details.push(`credit execution ${creditCapacity(account, now)}`);
+
+    return [[reading ?? label, ...details].join(', ')];
   });
 
   return readings.length
@@ -366,17 +444,41 @@ export function usageContext(
     : undefined;
 }
 
-/** a mark's balance after `reading`: the lowest credit balance from a reading requested after the refusal. */
-function settle(mark: Exhaustion, { funding }: AccountReading): Exhaustion {
-  if (
-    funding?.kind !== 'credits' ||
-    funding.balance === null ||
-    evidenceAt(funding) <= mark.at ||
-    (mark.balance !== null && Number(funding.balance) >= Number(mark.balance))
-  )
-    return mark;
+/** the lowest balance requested after the refusal, timed by the latest reading of that amount. a floor read after `now` predates a clock rollback, so the next balance replaces it. */
+function settle(
+  mark: Exhaustion,
+  creditBalance: AccountReading['creditBalance'],
+  now: number,
+): Exhaustion {
+  if (!creditBalance) return mark;
 
-  return { ...mark, balance: funding.balance };
+  const { amount, observedAt } = creditBalance;
+  const balance = Number(amount);
+  const { balanceAt = mark.at } = mark;
+
+  if (evidenceAt(creditBalance) <= mark.at) return mark;
+
+  // a reply can carry an amount sampled as late as its arrival
+  if (
+    mark.balance === null ||
+    balance < Number(mark.balance) ||
+    balanceAt > now
+  )
+    return { ...mark, balance: amount, balanceAt: observedAt };
+
+  return balance === Number(mark.balance) && observedAt > balanceAt
+    ? { ...mark, balanceAt: observedAt }
+    : mark;
+}
+
+/** the refusals recorded after a timed switch to another account was observed, which belong to it; an untimed switch, at `-Infinity`, keeps none. their floors came from the old account. */
+function carried(
+  exhausted: AccountReading['exhausted'],
+  switchedAt: number,
+): Exhaustion[] | undefined {
+  return exhausted
+    ?.filter(({ at }) => switchedAt > -Infinity && at > switchedAt)
+    .map((mark) => ({ ...mark, balance: null, balanceAt: undefined }));
 }
 
 /** a reading's observed entries, by reference. */
@@ -385,13 +487,10 @@ function entries(reading: SharedReading | undefined): object[] {
     ...(reading?.limits ?? []),
     reading?.modelLimits,
     reading?.funding,
+    reading?.creditBalance,
     reading?.creditAccess,
     reading?.ordinaryUsage,
   ].filter((entry) => entry !== undefined);
-}
-
-function sameMark(a: Exhaustion | undefined, b: Exhaustion | undefined) {
-  return a === b || (a?.at === b?.at && a?.balance === b?.balance);
 }
 
 /** an account read for a runtime that has no adapter, such as a familiar-only one. */
@@ -406,12 +505,16 @@ export class AccountUsage {
   private readonly sources = new Map<string, AccountSource['read']>();
   private readonly attempts = new Map<string, number>();
   private readonly reads = new Map<string, Promise<void>>();
+  /** readings stored per runtime outside the shared file, so a read can tell whether it delivered one. */
+  private readonly stores = new Map<string, number>();
   private readonly probes = new Map<AbortController, Promise<void>>();
   private closed = false;
   private session?: AgentSession;
   private sharing?: UsageSharing;
   /** entries taken from the shared file, which an older local report or a concurrent probe can't replace. */
   private readonly adopted = new WeakSet<object>();
+  /** the unrepaired entry each clock-repaired copy descends from, so a probe doesn't count a repair as a change made while it ran. */
+  private readonly repairs = new WeakMap<object, object>();
 
   constructor(
     private readonly agents: readonly AgentRegistration[],
@@ -434,11 +537,13 @@ export class AccountUsage {
     this.sources.set(id, read);
   }
 
-  /** omitted account fields retain their observation; an empty window list clears windows. */
-  report(agent: string, account: AccountReading | undefined): void {
-    if (!account) return;
+  /** omitted fields retain their observation; an empty window list keeps Claude's and Codex's windows until an explicit clear or an account switch, and another runtime's only beside a clear, which drops windows requested before it. */
+  report(agent: string, reported: AccountReading | undefined): void {
+    if (!reported) return;
 
-    const stored = this.accounts[agent];
+    // a live update echoes cached observations, whose times can predate a clock rollback; a repaired echo keeps its identity
+    const account = this.repaired(reported)!;
+    const stored = this.repaired(this.accounts[agent]);
     const switched = account.identity && account.identity !== stored?.identity;
 
     // a delayed reply for an account seen before the stored one must not replace it
@@ -449,7 +554,8 @@ export class AccountUsage {
     )
       return;
 
-    const previous = switched ? undefined : stored;
+    // observations made before the account first identified itself belong to it, like its refusals
+    const previous = switched && stored?.identity ? undefined : stored;
 
     const { matches, unmatched } = pairWindows(
       previous?.limits ?? [],
@@ -457,7 +563,10 @@ export class AccountUsage {
     );
 
     const guarded = account.limits.map((limit, index) =>
-      this.slotted(this.fresher(matches[index], limit), limit),
+      this.slotted(
+        this.fresher(matches[index], limit, agent === 'codex'),
+        limit,
+      ),
     );
 
     const limits = guarded.every(
@@ -466,8 +575,15 @@ export class AccountUsage {
       ? account.limits
       : guarded;
 
-    // a session's first report knows only its own windows, so one it leaves out keeps the earlier reading
-    const kept = limits.length ? unmatched : [];
+    // an omitted window keeps its reading: Claude's and Codex's until an explicit clear or an account switch, another runtime's only beside listed windows or a clear
+    const kept =
+      limits.length ||
+      agent === 'claude' ||
+      agent === 'codex' ||
+      account.limitsClearedAt !== undefined
+        ? unmatched
+        : [];
+
     const reading = currentSlots(kept.length ? [...limits, ...kept] : limits);
 
     const identityObservation = laterEvidence(
@@ -475,47 +591,69 @@ export class AccountUsage {
       account.identityObservation,
     );
 
-    this.store(agent, {
-      ...previous,
-      ...account,
-      ...mergeLimitClear(
-        reading,
-        previous?.limitsClearedAt,
-        account.limitsClearedAt,
-      ),
-      ...(identityObservation && { identityObservation }),
-      ...(account.modelLimits &&
-        previous?.modelLimits &&
-        this.adopted.has(previous.modelLimits) &&
-        this.models(previous, account)),
-      ...(account.funding && {
-        funding: this.fresher(previous?.funding, account.funding),
-      }),
-      ...(account.creditAccess && {
-        creditAccess: this.fresher(
-          previous?.creditAccess,
-          account.creditAccess,
+    this.store(
+      agent,
+      {
+        ...previous,
+        ...account,
+        ...mergeLimitClear(
+          reading,
+          previous?.limitsClearedAt,
+          account.limitsClearedAt,
         ),
-      }),
-      ...(account.ordinaryUsage && {
-        ordinaryUsage: this.fresher(
-          previous?.ordinaryUsage,
-          account.ordinaryUsage,
-        ),
-      }),
-      // a refusal recorded before the account identified itself still belongs to it
-      exhausted: stored?.identity ? previous?.exhausted : stored?.exhausted,
-    });
+        ...(identityObservation && { identityObservation }),
+        ...(account.modelLimits &&
+          previous?.modelLimits &&
+          this.adopted.has(previous.modelLimits) &&
+          this.models(previous, account)),
+        ...(account.funding && {
+          funding: this.fresher(previous?.funding, account.funding, true),
+        }),
+        ...(account.creditBalance && {
+          creditBalance: this.fresher(
+            previous?.creditBalance,
+            account.creditBalance,
+            true,
+          ),
+        }),
+        ...(account.creditAccess && {
+          creditAccess: this.fresher(
+            previous?.creditAccess,
+            account.creditAccess,
+            true,
+          ),
+        }),
+        ...(account.ordinaryUsage && {
+          ordinaryUsage: this.fresher(
+            previous?.ordinaryUsage,
+            account.ordinaryUsage,
+            true,
+          ),
+        }),
+        // a refusal recorded before the account identified itself, or after a timed switch was observed, belongs to it
+        exhausted:
+          switched && stored?.identity
+            ? carried(stored.exhausted, identityAt(account))
+            : stored?.exhausted,
+      },
+      false,
+      account.creditBalance,
+    );
   }
 
-  /** `stored` when it came from the shared file and isn't older than `incoming`, as the shared merge keeps it on a tie. */
+  /**
+   * `stored` when it came from the shared file and isn't older than `incoming`, as the shared merge keeps it on a tie.
+   * `orderLocal` also keeps a newer local `stored`, since account reads can overlap; a tie keeps the later delivery.
+   */
   private fresher<T extends AccountObservation>(
     stored: T | undefined,
     incoming: T,
+    orderLocal: boolean,
   ): T {
     return stored &&
-      this.adopted.has(stored) &&
-      evidenceAt(stored) >= evidenceAt(incoming)
+      ((orderLocal && evidenceAt(stored) > evidenceAt(incoming)) ||
+        (this.adopted.has(stored) &&
+          evidenceAt(stored) >= evidenceAt(incoming)))
       ? stored
       : incoming;
   }
@@ -566,18 +704,61 @@ export class AccountUsage {
     );
   }
 
+  /** the stored reading with future timestamps cleared; repaired copies keep their shared-file provenance. */
+  private repaired(
+    reading: AccountReading | undefined,
+  ): AccountReading | undefined {
+    const copy = reading && repairAccountClock(reading, Date.now());
+
+    if (copy !== reading) {
+      const originals = entries(reading);
+
+      for (const [index, entry] of entries(copy).entries()) {
+        const original = originals[index]!;
+
+        if (entry === original) continue;
+
+        this.repairs.set(entry, this.repairs.get(original) ?? original);
+
+        if (this.adopted.has(original)) this.adopted.add(entry);
+      }
+    }
+
+    return copy;
+  }
+
+  /**
+   * merges a probe's `incoming` observation with the stored one: `before` at the probe's start, `stored` at its end, `kept`
+   * repaired. Codex stamps its requests, so later evidence wins, and a tie goes to the probe unless the field changed
+   * while it ran. another runtime keeps a change made during the probe unless it came from the shared file and is older.
+   */
+  private during<T extends AccountObservation>(
+    agent: string,
+    { before, stored, kept }: { before?: T; stored?: T; kept?: T },
+    incoming: T | undefined,
+  ): T | undefined {
+    const unchanged = stored === before;
+
+    if (agent === 'codex')
+      return unchanged
+        ? laterEvidence(incoming, kept)
+        : laterEvidence(kept, incoming);
+
+    return !unchanged && !this.yields(kept, incoming)
+      ? kept
+      : (incoming ?? kept);
+  }
+
   private adopt(readings: SharedReadings): void {
     for (const [agent, reading] of Object.entries(readings)) {
       const stored = this.accounts[agent];
+      const base = this.repaired(stored);
+      const merged = mergeShared(base, reading);
 
-      const merged = mergeShared(
-        stored && repairAccountClock(stored, Date.now()),
-        reading,
-      );
+      // a peer's balance can floor a refusal while the local one stays current
+      if (merged === stored && !stored.exhausted) continue;
 
-      if (merged === stored) continue;
-
-      const own = new Set<object>(entries(stored));
+      const own = new Set<object>(entries(base));
 
       for (const entry of entries(merged))
         if (!own.has(entry)) this.adopted.add(entry);
@@ -588,43 +769,86 @@ export class AccountUsage {
           ...merged,
           exhausted:
             stored?.identity && stored.identity !== merged.identity
-              ? undefined
+              ? carried(stored.exhausted, identityAt(merged))
               : stored?.exhausted,
         },
         true,
+        // another account's balance never floors this one's refusal
+        base?.identity && reading.identity && base.identity !== reading.identity
+          ? merged.creditBalance
+          : reading.creditBalance,
       );
     }
   }
 
-  /** records a confirmed usage refusal; the first balance from a read requested after it is the floor recovery must beat. */
+  /** records a confirmed usage refusal for its window and model scope; the lowest balance requested after it, or the first read after a clock rollback, is the floor recovery must beat. */
   exhausted(agent: string, cwd: string, limit?: ExhaustedLimit): void {
-    this.store(agent, {
-      ...(this.accounts[agent] ?? { limits: [] }),
-      exhausted: {
-        at: Date.now(),
-        ...(limit && { limit }),
-        balance: null,
-        ...(agent === 'codex' && { windowRecovery: false as const }),
+    const at = Date.now();
+    const reading = this.accounts[agent] ?? { limits: [] };
+
+    const marks =
+      reading.exhausted?.filter(
+        ({ limit: prior }) =>
+          prior?.window !== limit?.window ||
+          words(prior?.model ?? '') !== words(limit?.model ?? ''),
+      ) ?? [];
+
+    this.store(
+      agent,
+      {
+        ...reading,
+        exhausted: [
+          {
+            at,
+            ...(limit && { limit }),
+            ...(agent === 'codex' && { windowRecovery: false }),
+            balance: null,
+          },
+          ...marks,
+        ],
       },
-    });
+      false,
+      undefined,
+    );
 
     // a top-up before the next throttled read would otherwise become the floor
     void this.refresh(agent, cwd, {
       force: true,
-      after: this.accounts[agent]?.exhausted?.at,
+      after: this.accounts[agent]?.exhausted?.[0]?.at,
     });
   }
 
-  /** `shared` marks a reading taken from the shared file, which isn't sent back to it. */
-  private store(agent: string, reading: AccountReading, shared = false): void {
+  /**
+   * `shared` marks a reading taken from the shared file, which isn't sent back to it. `sample` is the balance the update
+   * delivered, which floors refusals even when a balance with later evidence stays current.
+   */
+  private store(
+    agent: string,
+    reading: AccountReading,
+    shared: boolean,
+    sample: AccountReading['creditBalance'],
+  ): void {
+    if (!shared) this.stores.set(agent, (this.stores.get(agent) ?? 0) + 1);
+
     const previous = this.accounts[agent];
     const { exhausted, ...rest } = reading;
-    const mark = exhausted && settle(exhausted, reading);
+    const now = Date.now();
 
-    const next: AccountReading =
-      mark && !recovered({ ...rest, exhausted: mark }, Date.now())
-        ? { ...rest, exhausted: mark }
-        : rest;
+    const marks = exhausted
+      ?.map((mark) => settle(mark, sample, now))
+      .filter((mark) => !recovered(rest, mark, now));
+
+    const next: AccountReading = marks?.length
+      ? {
+          ...rest,
+          // the stored array stays when no mark changed, so the sameness check below skips the publish
+          exhausted:
+            marks.length === exhausted?.length &&
+            marks.every((mark, index) => mark === exhausted[index])
+              ? exhausted
+              : marks,
+        }
+      : rest;
 
     const same =
       previous?.limits.length === next.limits.length &&
@@ -633,12 +857,13 @@ export class AccountUsage {
       previous.modelLimits === next.modelLimits &&
       previous.modelLimitsObservedAt === next.modelLimitsObservedAt &&
       previous.funding === next.funding &&
+      previous.creditBalance === next.creditBalance &&
       previous.creditAccess === next.creditAccess &&
       previous.ordinaryUsage === next.ordinaryUsage &&
       previous.identity === next.identity &&
       previous.identityObservation === next.identityObservation;
 
-    if (same && sameMark(previous.exhausted, next.exhausted)) return;
+    if (same && previous.exhausted === next.exhausted) return;
 
     this.accounts = { ...this.accounts, [agent]: next };
     this.publish(this.accounts);
@@ -680,7 +905,7 @@ export class AccountUsage {
 
     const running = this.reads.get(agent);
 
-    if (running) return running;
+    if (running) return this.afterRead(agent, cwd, after, running, true);
 
     const now = Date.now();
     const account = this.accounts[agent];
@@ -689,27 +914,71 @@ export class AccountUsage {
       ...(account?.limits ?? []),
       ...(account?.modelLimits ?? []),
       account?.funding,
+      account?.funding &&
+        fundingObservation(account.funding, account.creditBalance),
       account?.creditAccess,
       account?.ordinaryUsage,
     ];
 
     if (
       this.closed ||
-      (!due(account, now) &&
+      (!due(account, now, agent) &&
         observed.every((item) => !item || evidenceAt(item) > after)) ||
       (!force &&
         now - (this.attempts.get(agent) ?? -Infinity) <= USAGE_CURRENT_MS)
     )
       return Promise.resolve();
 
+    const read = this.readAccount(agent, cwd);
+
+    return read
+      ? this.afterRead(agent, cwd, after, read, false)
+      : Promise.resolve();
+  }
+
+  /** a read can answer after the refusal with evidence requested before it: Codex's permission, or its attempt when it reports none, or the funding of another runtime's read already running. */
+  private afterRead(
+    agent: string,
+    cwd: string,
+    after: number,
+    read: Promise<void>,
+    joined: boolean,
+  ): Promise<void> {
+    if (after === -Infinity || (agent !== 'codex' && !joined)) return read;
+
+    const attempt = this.attempts.get(agent) ?? -Infinity;
+    const stored = this.stores.get(agent);
+
+    return read.then(() => {
+      const account = this.accounts[agent];
+      const permission = account?.ordinaryUsage;
+      const funding = account?.funding;
+
+      if (
+        !this.closed &&
+        // a read that stored nothing failed, and repeating it would wait out another timeout
+        this.stores.get(agent) !== stored &&
+        account?.exhausted?.some(({ at }) => at >= after) &&
+        (agent === 'codex'
+          ? permission
+            ? evidenceAt(permission) <= after
+            : attempt <= after
+          : funding !== undefined && evidenceAt(funding) <= after)
+      )
+        return this.reads.get(agent) ?? this.readAccount(agent, cwd);
+    });
+  }
+
+  private readAccount(agent: string, cwd: string): Promise<void> | undefined {
     const live =
       this.session?.info.agent === agent && !this.session.closed
         ? this.session
         : undefined;
 
+    const now = Date.now();
     const read = live ? live.readAccountUsage?.() : this.probe(agent, cwd);
 
-    if (!read) return Promise.resolve();
+    if (!read) return;
 
     this.attempts.set(agent, now);
     const settled = read.finally(() => this.reads.delete(agent));
@@ -757,20 +1026,42 @@ export class AccountUsage {
       .then((reading) => {
         if (this.closed) return;
 
-        const current = this.accounts[agent];
-
-        if (current?.identity !== previous?.identity) return;
+        const cached = this.accounts[agent];
+        const changedAccount = cached?.identity !== previous?.identity;
 
         if (
-          current === previous ||
-          (reading.identity && reading.identity !== current?.identity)
+          changedAccount &&
+          (!reading.identity ||
+            (reading.identity === previous?.identity &&
+              reading.identityObservation === previous?.identityObservation))
+        )
+          return;
+
+        // a sparse reply echoes the snapshot the probe started from, whose times can predate a clock rollback
+        reading = repairAccountClock(reading, Date.now());
+
+        if (
+          cached === previous ||
+          changedAccount ||
+          (reading.identity && reading.identity !== cached?.identity)
         ) {
           this.report(agent, reading);
 
           return;
         }
 
-        const fromCurrent = pairWindows(current?.limits ?? [], reading.limits);
+        // entries changed during the probe are found by identity, then compared by their repaired clocks
+        const current = this.repaired(cached);
+        const copies = entries(current);
+        const originals = entries(cached);
+
+        const copyOf = <T extends object>(entry: T): T =>
+          (copies[originals.indexOf(entry)] as T | undefined) ?? entry;
+
+        const unrepaired = <T extends object>(entry: T | undefined) =>
+          entry && ((this.repairs.get(entry) as T | undefined) ?? entry);
+
+        const fromCurrent = pairWindows(cached?.limits ?? [], reading.limits);
 
         const fromPrevious = pairWindows(
           previous?.limits ?? [],
@@ -781,60 +1072,116 @@ export class AccountUsage {
           ? reading.limits.flatMap((limit, index) => {
               const newer = fromCurrent.matches[index];
 
-              if (newer === fromPrevious[index]) return [limit];
+              const unchanged =
+                unrepaired(newer) === unrepaired(fromPrevious[index]);
+
+              if (agent === 'codex' && newer) {
+                const kept = copyOf(newer);
+
+                return [
+                  this.slotted(
+                    (unchanged
+                      ? laterEvidence(limit, kept)
+                      : laterEvidence(kept, limit))!,
+                    limit,
+                  ),
+                ];
+              }
+
+              if (unchanged) return [limit];
 
               if (!newer) return [];
 
+              const kept = copyOf(newer);
+
               return [
-                this.yields(newer, limit) ? limit : this.slotted(newer, limit),
+                this.yields(kept, limit) ? limit : this.slotted(kept, limit),
               ];
             })
-          : (current?.limits ?? []).filter(
-              (limit) => !previous?.limits.includes(limit),
-            );
+          : (cached?.limits ?? [])
+              .filter(
+                (limit) =>
+                  agent === 'codex' ||
+                  agent === 'claude' ||
+                  reading.limitsClearedAt !== undefined ||
+                  !previous?.limits.some(
+                    (entry) => unrepaired(entry) === unrepaired(limit),
+                  ),
+              )
+              .map(copyOf);
 
         const identityObservation = laterEvidence(
           current?.identityObservation,
           reading.identityObservation,
         );
 
-        this.store(agent, {
-          ...current,
-          ...reading,
-          ...mergeLimitClear(
-            currentSlots(
-              reading.limits.length
-                ? [...limits, ...fromCurrent.unmatched]
-                : limits,
+        this.store(
+          agent,
+          {
+            ...current,
+            ...reading,
+            ...mergeLimitClear(
+              currentSlots(
+                reading.limits.length
+                  ? [...limits, ...fromCurrent.unmatched.map(copyOf)]
+                  : limits,
+              ),
+              current?.limitsClearedAt,
+              reading.limitsClearedAt,
             ),
-            current?.limitsClearedAt,
-            reading.limitsClearedAt,
-          ),
-          ...(identityObservation && { identityObservation }),
-          ...(current?.funding !== previous?.funding &&
-          !this.yields(current?.funding, reading.funding)
-            ? { funding: current?.funding }
-            : {}),
-          ...(current?.creditAccess !== previous?.creditAccess &&
-          !this.yields(current?.creditAccess, reading.creditAccess)
-            ? { creditAccess: current?.creditAccess }
-            : {}),
-          ...(current?.ordinaryUsage !== previous?.ordinaryUsage &&
-          !this.yields(current?.ordinaryUsage, reading.ordinaryUsage)
-            ? { ordinaryUsage: current?.ordinaryUsage }
-            : {}),
-          ...(current?.modelLimits !== previous?.modelLimits &&
-            (current?.modelLimits &&
-            reading.modelLimits &&
-            this.adopted.has(current.modelLimits)
-              ? this.models(current, reading)
-              : {
-                  modelLimits: current?.modelLimits,
-                  modelLimitsObservedAt: current?.modelLimitsObservedAt,
-                })),
-          // the adapter echoes the reading the probe started from, which can hold an older mark
-          exhausted: current?.exhausted,
-        });
+            ...(identityObservation && { identityObservation }),
+            funding: this.during(
+              agent,
+              {
+                before: unrepaired(previous?.funding),
+                stored: unrepaired(cached?.funding),
+                kept: current?.funding,
+              },
+              reading.funding,
+            ),
+            creditBalance: this.during(
+              agent,
+              {
+                before: unrepaired(previous?.creditBalance),
+                stored: unrepaired(cached?.creditBalance),
+                kept: current?.creditBalance,
+              },
+              reading.creditBalance,
+            ),
+            creditAccess: this.during(
+              agent,
+              {
+                before: unrepaired(previous?.creditAccess),
+                stored: unrepaired(cached?.creditAccess),
+                kept: current?.creditAccess,
+              },
+              reading.creditAccess,
+            ),
+            ordinaryUsage: this.during(
+              agent,
+              {
+                before: unrepaired(previous?.ordinaryUsage),
+                stored: unrepaired(cached?.ordinaryUsage),
+                kept: current?.ordinaryUsage,
+              },
+              reading.ordinaryUsage,
+            ),
+            ...(unrepaired(cached?.modelLimits) !==
+              unrepaired(previous?.modelLimits) &&
+              (current?.modelLimits &&
+              reading.modelLimits &&
+              this.adopted.has(current.modelLimits)
+                ? this.models(current, reading)
+                : {
+                    modelLimits: current?.modelLimits,
+                    modelLimitsObservedAt: current?.modelLimitsObservedAt,
+                  })),
+            // the adapter echoes the reading the probe started from, which can hold an older mark
+            exhausted: current?.exhausted,
+          },
+          false,
+          reading.creditBalance,
+        );
       })
       // a failed read leaves the reading to age until the next attempt
       .catch(() => {})

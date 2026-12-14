@@ -114,32 +114,19 @@ function accountFunding(
   update: z.infer<typeof rateLimits>,
   complete: boolean,
   observation: AccountObservation,
-  previous?: AccountReading['funding'],
-): Pick<AccountReading, 'funding' | 'creditAccess'> {
+): Pick<AccountReading, 'funding' | 'creditBalance' | 'creditAccess'> {
   const { credits, spendControlReached, rateLimitReachedType } = update;
 
-  const keepBalance =
-    !complete &&
-    credits &&
-    credits.balance == null &&
-    previous?.kind === 'credits' &&
-    previous.balance !== null &&
-    credits.hasCredits === previous.available &&
-    credits.unlimited === previous.unlimited;
-
-  const funding = keepBalance
-    ? previous
-    : credits
-      ? {
-          kind: 'credits' as const,
-          balance: credits.balance ?? null,
-          available: credits.hasCredits,
-          unlimited: credits.unlimited,
-          ...observation,
-        }
-      : complete && credits === null
-        ? { kind: 'unavailable' as const, ...observation }
-        : undefined;
+  const funding = credits
+    ? {
+        kind: 'credits' as const,
+        available: credits.hasCredits,
+        unlimited: credits.unlimited,
+        ...observation,
+      }
+    : complete && credits === null
+      ? { kind: 'unavailable' as const, ...observation }
+      : undefined;
 
   const denied =
     spendControlReached === true ||
@@ -160,6 +147,9 @@ function accountFunding(
 
   return {
     ...(funding ? { funding } : {}),
+    ...(typeof credits?.balance === 'string' && {
+      creditBalance: { amount: credits.balance, ...observation },
+    }),
     ...(state ? { creditAccess: { state, ...observation } } : {}),
   };
 }
@@ -229,8 +219,11 @@ export async function probeAccountUsage(
     secondary: secondary && { ...secondary, ...observation },
   });
 
+  const { creditBalance, ...prior } = previous;
+  void creditBalance;
+
   return {
-    ...previous,
+    ...prior,
     ...(identity && { identity, identityObservation: observation }),
     ...accountFunding(update, true, observation),
     ordinaryUsage,
@@ -251,9 +244,12 @@ export class CodexAccount {
   private readonly pendingUpdates = new Set<
     (slot: Slot, sample: ObservedWindow) => void
   >();
-  private reading: AccountReading = { limits: [] };
+  private reading: Omit<AccountReading, 'creditBalance'> = { limits: [] };
 
-  /** a reply cannot replace observations delivered while its request was pending. */
+  /**
+   * a reply cannot replace windows, funding or access delivered while its request was pending. its balance stays, since
+   * AccountUsage orders balances by evidence and floors a refusal with every one read after it.
+   */
   async read(rpc: JsonRpc): Promise<AccountReading | undefined> {
     const previous = this.reading;
     const updates: [Slot, ObservedWindow][] = [];
@@ -264,6 +260,7 @@ export class CodexAccount {
 
     this.pendingUpdates.add(capture);
     let accepted = false;
+    let creditBalance: AccountReading['creditBalance'];
     const requestStartedAt = Date.now();
 
     await readRateLimits(rpc, (reply) => {
@@ -276,7 +273,8 @@ export class CodexAccount {
       if (!updated) return;
 
       accepted = true;
-      const reading = { ...updated, ordinaryUsage };
+      creditBalance = updated.creditBalance;
+      const reading = { ...this.reading, ordinaryUsage };
       this.reading = reading;
 
       if (current.identity && current.identity !== reading.identity) return;
@@ -284,21 +282,10 @@ export class CodexAccount {
       for (const [slot, sample] of updates)
         this.windows[slot] = mergeWindow(sample, this.windows[slot]);
 
-      const rolling = current.funding;
-      const snapshot = reading.funding;
-
-      const keepSnapshot =
-        rolling?.kind === 'credits' &&
-        rolling.balance === null &&
-        snapshot?.kind === 'credits' &&
-        snapshot.balance !== null &&
-        rolling.available === snapshot.available &&
-        rolling.unlimited === snapshot.unlimited;
-
       this.reading = {
         ...reading,
         limits: windowLimits(this.windows),
-        ...(current.funding !== previous.funding && !keepSnapshot
+        ...(current.funding !== previous.funding
           ? { funding: current.funding }
           : {}),
         ...(current.creditAccess !== previous.creditAccess
@@ -307,7 +294,9 @@ export class CodexAccount {
       };
     }).finally(() => this.pendingUpdates.delete(capture));
 
-    return accepted ? this.reading : undefined;
+    if (!accepted) return;
+
+    return creditBalance ? { ...this.reading, creditBalance } : this.reading;
   }
 
   update(
@@ -359,13 +348,19 @@ export class CodexAccount {
         for (const capture of this.pendingUpdates) capture(slot, observed);
     }
 
+    const { creditBalance, ...observations } = accountFunding(
+      update,
+      complete,
+      observation,
+    );
+
     this.reading = {
       ...this.reading,
       ...(identity && { identityObservation: observation }),
-      ...accountFunding(update, complete, observation, this.reading.funding),
+      ...observations,
       limits: windowLimits(this.windows),
     };
 
-    return this.reading;
+    return creditBalance ? { ...this.reading, creditBalance } : this.reading;
   }
 }

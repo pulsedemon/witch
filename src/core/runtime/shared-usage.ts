@@ -27,6 +27,7 @@ function newestOf(reading: SharedReading): number {
     ...reading.limits,
     ...(reading.modelLimits ?? []),
     reading.funding,
+    reading.creditBalance,
     reading.creditAccess,
     reading.ordinaryUsage,
   ]);
@@ -167,6 +168,12 @@ export function mergeShared<T extends SharedReading>(
 
   const modelLimitsObservedAt = membership.modelLimitsObservedAt;
   const funding = laterEvidence(base.funding, incoming.funding);
+
+  const creditBalance = laterEvidence(
+    base.creditBalance,
+    incoming.creditBalance,
+  );
+
   const creditAccess = laterEvidence(base.creditAccess, incoming.creditAccess);
 
   const ordinaryUsage = laterEvidence(
@@ -188,6 +195,7 @@ export function mergeShared<T extends SharedReading>(
     modelLimits === base.modelLimits &&
     modelLimitsObservedAt === base.modelLimitsObservedAt &&
     funding === base.funding &&
+    creditBalance === base.creditBalance &&
     creditAccess === base.creditAccess &&
     ordinaryUsage === base.ordinaryUsage &&
     identity === base.identity &&
@@ -204,6 +212,7 @@ export function mergeShared<T extends SharedReading>(
     ...(modelLimits && { modelLimits }),
     ...(modelLimitsObservedAt !== undefined && { modelLimitsObservedAt }),
     ...(funding && { funding }),
+    ...(creditBalance && { creditBalance }),
     ...(creditAccess && { creditAccess }),
     ...(ordinaryUsage && { ordinaryUsage }),
     ...(identity && { identity }),

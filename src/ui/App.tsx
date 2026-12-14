@@ -187,7 +187,7 @@ export function App({
   const bodyWidth = width - padding * 2;
   const height = Math.max(1, size.rows);
   const phaseRows = Number(height > 2);
-  const statusTime = useStatusTime();
+  const statusTime = useStatusTime(state.accounts);
   const usage = usagePlacement(state, sidebar, height, statusTime);
   // the compiler needs the native fallback's string type to memoize its consumers.
   const cwd = state.conversation?.cwd ?? String(process.cwd());
