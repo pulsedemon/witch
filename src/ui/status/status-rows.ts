@@ -9,6 +9,7 @@ import type {
 } from '../../agents/types.js';
 import {
   current,
+  fundingObservation,
   fundingText,
   includedPermission,
   untilReset,
@@ -75,8 +76,9 @@ function bar(percent: number): string {
   return cells;
 }
 
+/** a time after `now`, from a clock read earlier or a future-dated observation, shows as 0M. */
 function duration(milliseconds: number): string {
-  const minutes = Math.floor(milliseconds / 60_000);
+  const minutes = Math.floor(Math.max(0, milliseconds) / 60_000);
   const hours = Math.floor(minutes / 60);
 
   return hours > 0
@@ -105,12 +107,17 @@ function windowText(
   return `${label} ${limitColor(percent)(`${percent}%`)}${left && ` ${left}`}`;
 }
 
-function fundingRow(funding: Funding, now: number): string {
-  const text = plain(fundingText(funding));
+function fundingRow(
+  funding: Funding,
+  creditBalance: AccountReading['creditBalance'],
+  now: number,
+): string {
+  const text = plain(fundingText(funding, creditBalance));
+  const observation = fundingObservation(funding, creditBalance);
 
-  return current(funding, now)
+  return current(observation, now)
     ? text
-    : colors.dim(`${text} ${duration(now - funding.observedAt)} OLD`);
+    : colors.dim(`${text} ${duration(now - observation.observedAt)} OLD`);
 }
 
 function spendingBlocked(
@@ -155,7 +162,8 @@ export function accountRows(
   if (included !== null)
     rows.push(included ? 'included usage allowed' : 'included usage denied');
 
-  if (account?.funding) rows.push(fundingRow(account.funding, now));
+  if (account?.funding)
+    rows.push(fundingRow(account.funding, account.creditBalance, now));
 
   if (spendingBlocked(account, now)) rows.push('credit spending blocked');
 
@@ -242,10 +250,11 @@ function balanceRows(
   width: number,
   budget = Infinity,
 ) {
-  const live = status.account?.funding;
+  const { funding, creditBalance } = status.account ?? {};
 
-  const text = live
-    ? fundingText(live) + (current(live, now) ? '' : ' OLD')
+  const text = funding
+    ? fundingText(funding, creditBalance) +
+      (current(fundingObservation(funding, creditBalance), now) ? '' : ' OLD')
     : accountRows(status.account, now, false).join(' ');
 
   if (spendingBlocked(status.account, now)) {
@@ -290,8 +299,7 @@ export function statusLines(
     return piped([
       white(model),
       ...effort,
-      // a conversation can open after the clock was last read
-      duration(Math.max(0, now - (status.openedAt ?? now))),
+      duration(now - (status.openedAt ?? now)),
       ...(limits ? [limits] : []),
       ...others,
     ]);
@@ -411,7 +419,7 @@ function minimumStatusRows(status: Status, now: number, width: number) {
 }
 
 /**
- * `release` rows of the body may go to the footer when it would otherwise show no status or drop an active error,
+ * `release` rows of the body may go to the footer when it would otherwise show less than its minimum status or drop an active error,
  * up to its minimum status rows and one error row. `yielded` is how many it took.
  */
 export function statusFooter(
@@ -435,12 +443,14 @@ export function statusFooter(
 ): { lines: string[]; errors: string[]; yielded: number } {
   const available = Math.max(0, height - headerRows - bodyRows);
   const fitted = fitFooter(status, now, width, height, available, error);
-  const shown = fitted.lines.length + fitted.errors.length;
+  const minimum = minimumStatusRows(status, now, width);
+  const complete = fitted.lines.length >= minimum;
 
-  if (!release || (fitted.lines.length && (!error || fitted.errors.length)))
+  if (!release || (complete && (!error || fitted.errors.length)))
     return { ...fitted, yielded: 0 };
 
-  const minimum = minimumStatusRows(status, now, width);
+  // a balance-only footer is replaced, not extended, so its row doesn't offset what the body yields
+  const shown = (complete ? fitted.lines.length : 0) + fitted.errors.length;
   const rows = Math.min(available + release, minimum + (error ? 1 : 0));
   const released = fitFooter(status, now, width, height, rows, error);
   const yielded = released.lines.length + released.errors.length - shown;

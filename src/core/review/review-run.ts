@@ -1,15 +1,25 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { BigIntStats } from 'node:fs';
-import { realpath, writeFile } from 'node:fs/promises';
+import { realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { setImmediate as yieldToEvents } from 'node:timers/promises';
 import { opencodeConnected } from '../../agents/opencode/connection.js';
-import { joinStops, stopDeadline } from '../../agents/shutdown.js';
+import { joinStops, NativeStop, stopDeadline } from '../../agents/shutdown.js';
 import type { AgentStopOptions } from '../../agents/types.js';
 import { ReviewLifetime } from './review-lifetime.js';
 import { errorMessage } from '../../errors.js';
 import { gone } from '../../persistence/json.js';
 import type { SessionCoordination } from '../coordination/coordination.js';
+import {
+  checkCommittedTexts,
+  checkoutTexts,
+  committedReviewContext,
+  expandedTargets,
+  ExpandedReviewRefusal,
+  reviewTip,
+} from './expanded-review.js';
+import type { ReviewExpansion } from './expanded-review.js';
+import type { ReviewBatch } from './feedback-receipts.js';
 import {
   insideDirectory,
   interruptibleDirectory,
@@ -22,10 +32,12 @@ import {
 import {
   brief,
   correctionPrompt,
+  describeCheckFailure,
   describeDiscoveryBlockers,
   describeFinding,
   lineCount,
   parseDeclines,
+  parseExpansion,
   parseFileReview,
   reviewDiff,
   reviewerCommand,
@@ -52,6 +64,15 @@ export interface ReviewRequest {
   retain(text: string): void;
 
   finalCorrection(digests: ReviewCorrectionDigests): void;
+
+  feedback?: {
+    batch: ReviewBatch;
+    tip: string;
+    expansion?: ReviewExpansion;
+    handOff(expansion: ReviewExpansion): void;
+
+    verifiedBase(base: string): void;
+  };
 }
 
 /** what a review needs from the coordinator. */
@@ -79,6 +100,8 @@ interface ReviewHost {
   lifetime: ReviewLifetime;
   notice(text: string): void;
 
+  contextCleanup(): (removing: Promise<void>) => Promise<void>;
+
   failed(error: unknown): void;
 
   display(update: DisplayUpdate): void;
@@ -87,6 +110,7 @@ interface ReviewHost {
   retain(text: string): void;
 
   finalCorrection?: ReviewRequest['finalCorrection'];
+  feedback?: ReviewRequest['feedback'];
 
   retainedReport(
     name: string,
@@ -142,7 +166,7 @@ export class FileReviews {
     if (!review || (!this.retainReviewers(stop.deadline) && !switching))
       return stop;
 
-    const batch = review.preserve();
+    const batch = review.preserve(new NativeStop(stop));
 
     if (!batch) return stop;
 
@@ -167,18 +191,21 @@ export class FileReviews {
   }
 
   /** records the agent's request, or refuses with the reason. */
-  request(argument: string): void {
+  request(argument: string, allowEmpty = false): void {
     if (this.busy)
       throw new Error(
         'A /review is already running. Request another once it ends.',
       );
 
-    if (this.pending)
+    if (this.pending !== undefined)
       throw new Error(
         `A /review of ${this.pending} is already waiting to run. That request stands.`,
       );
 
-    if (!reviewNames(argument).some(Boolean))
+    if (
+      !(allowEmpty && argument === '') &&
+      !reviewNames(argument).some(Boolean)
+    )
       throw new Error('Name the files to review.');
 
     this.pending = argument;
@@ -253,6 +280,8 @@ interface ReviewOutcome {
   remaining: number;
   directory: string;
   correctionDigests?: ReviewCorrectionDigests;
+  expansion?: ReviewExpansion;
+  verifiedBase?: string;
 }
 
 function isReviewAbort(error: unknown, signal: AbortSignal): boolean {
@@ -275,14 +304,23 @@ async function runReviewCommand(
 
   await host.operate(async () => {
     outcome = await runReview(argument, host).catch((error: unknown) => {
-      if (!isReviewAbort(error, host.lifetime.signal)) throw error;
+      if (isReviewAbort(error, host.lifetime.signal)) return undefined;
+
+      if (!(error instanceof ExpandedReviewRefusal)) throw error;
+
+      host.notice(`Review stopped: ${errorMessage(error)}`);
 
       return undefined;
     });
   });
 
-  if (!outcome?.ok || host.lifetime.signal.aborted || !host.idle())
-    return false;
+  if (host.lifetime.signal.aborted || !host.idle()) return false;
+
+  if (outcome?.expansion) host.feedback?.handOff(outcome.expansion);
+
+  if (!outcome?.ok) return false;
+
+  if (outcome.verifiedBase) host.feedback?.verifiedBase(outcome.verifiedBase);
 
   const { stop, declined, nonBlocking, remaining, directory } = outcome;
 
@@ -302,13 +340,14 @@ async function reviewTargets(
   roots: readonly string[],
   signal: AbortSignal,
   control: string,
+  literal = false,
 ): Promise<string[] | { refused: string }> {
   const files: string[] = [];
 
   for (const file of named) {
     signal.throwIfAborted();
     // file completion inserts `@path`
-    const path = resolve(cwd, file.replace(/^@/, ''));
+    const path = resolve(cwd, literal ? file : file.replace(/^@/, ''));
     const inside = relative(cwd, path);
 
     if (!insideDirectory(cwd, path))
@@ -640,6 +679,8 @@ async function runReview(
   const { conversation, coordination, lifetime } = host;
   const { signal, workerSignal } = lifetime;
   const { cwd: requestedDirectory } = conversation;
+  const feedback = host.feedback;
+  const expansion = feedback?.expansion;
   const router = coordination?.router;
 
   if (!coordination || !router) {
@@ -650,7 +691,7 @@ async function runReview(
 
   const named = reviewNames(argument);
 
-  if (!named.some(Boolean)) {
+  if (!named.some(Boolean) && !(expansion && argument === '')) {
     host.notice('Use /review <files>.');
 
     return;
@@ -665,10 +706,10 @@ async function runReview(
     reviewDirectory(requestedDirectory),
   );
 
-  const cwd = directoryAtStart.path;
-  const top = await reviewRoot(cwd, signal);
+  const top = await reviewRoot(directoryAtStart.path, signal);
   const checkout = await bounded(() => reviewDirectory(top));
   const root = checkout.path;
+  const cwd = expansion ? root : directoryAtStart.path;
   const roots = [root];
 
   const control = dirname(
@@ -676,7 +717,7 @@ async function runReview(
   );
 
   const files = await bounded(() =>
-    reviewTargets(named, cwd, roots, signal, control),
+    reviewTargets(named, cwd, roots, signal, control, !!expansion),
   );
 
   if ('refused' in files) {
@@ -684,6 +725,30 @@ async function runReview(
 
     return;
   }
+
+  if (expansion && expansion.root !== root)
+    throw new ExpandedReviewRefusal('The expanded review checkout changed.');
+
+  const prepared =
+    expansion &&
+    (await expandedTargets(
+      root,
+      feedback.batch.pullRequest,
+      expansion.tip,
+      feedback.tip,
+      files,
+      signal,
+    ));
+
+  const citations = prepared ? [...files, ...prepared.deleted] : files;
+  const allowExpansion = !!feedback && !expansion;
+
+  const preparedHead = async (checkSignal: AbortSignal) => {
+    if (feedback && (await reviewTip(root, checkSignal)) !== feedback.tip)
+      throw new ExpandedReviewRefusal('The prepared review commit changed.');
+  };
+
+  if (!prepared && allowExpansion) await preparedHead(signal);
 
   if (conversation.title === untitled)
     conversation.title = `Review ${files.join(' ')}`.slice(0, 80);
@@ -703,11 +768,12 @@ async function runReview(
     ...(model ? { of: { runtime: conversation.agent, model } } : {}),
   };
 
-  const directory = await interruptibleDirectory(
+  const staged = await interruptibleDirectory(
     join(host.staging, 'review-'),
     signal,
   );
 
+  const directory = await bounded(() => realpath(staged));
   const run = randomBytes(4).toString('hex');
 
   const verifyDirectories = async () => {
@@ -727,13 +793,17 @@ async function runReview(
     return snapshot;
   };
 
-  const check = async (snapshot: Awaited<ReturnType<typeof read>>) => {
+  const check = async (
+    snapshot: Awaited<ReturnType<typeof read>>,
+    commit?: string,
+  ) => {
     await verifyDirectories();
 
     const failures = await checkTargets(cwd, snapshot, {
       root,
       signal,
       control,
+      commit,
     });
 
     await verifyDirectories();
@@ -746,7 +816,7 @@ async function runReview(
 
   const identities = (failures: CheckFailure[], texts: Texts) => {
     const lines = new Map(
-      files.map((file) => [file, texts[file]!.split('\n')]),
+      files.map((file) => [file, texts[file]!.split(/\r?\n/)]),
     );
 
     return failures.map(
@@ -765,6 +835,7 @@ async function runReview(
   };
 
   let known: CheckFailure[] = [];
+  let committedFailures: CheckFailure[] = [];
   /** how many copies of each failure a correction turn received, so each gets one attempt. */
   let sent = new Map<string, number>();
 
@@ -791,7 +862,7 @@ async function runReview(
     };
   };
 
-  let verification: (DiscoveryBlockers & { texts: Texts }) | undefined;
+  let verification = expansion?.discovery;
   let rounds = 0;
   let blockers = 0;
   let nonBlocking = 0;
@@ -806,6 +877,14 @@ async function runReview(
       `Witch ran /review ${argument}: ${stop} · ${counted(rounds, 'round')} · ${counted(blockers, 'blocker')} sent for correction · ${verification?.declined.length ?? 0} declined · ${counted(nonBlocking, 'non-blocking finding')} sent · ${counted(remaining, 'mechanical failure')} ${ok ? (remaining === 1 ? 'remains' : 'remain') : 'at the last completed check'} · reports in ${directory}`,
     );
 
+    if (committedFailures.length)
+      host.retain(
+        [
+          'Committed mechanical failures:',
+          ...committedFailures.map(describeCheckFailure),
+        ].join('\n'),
+      );
+
     return {
       stop,
       ok,
@@ -814,6 +893,7 @@ async function runReview(
       remaining,
       directory,
       ...(correctionDigests && { correctionDigests }),
+      ...(prepared && { verifiedBase: prepared.base }),
     };
   };
 
@@ -823,16 +903,53 @@ async function runReview(
     return outcome(reason, false);
   };
 
-  for (const number of [1, 2]) {
+  for (const number of prepared ? [2] : [1, 2]) {
     const verificationBlockers = verification?.blockers.length;
     const incomplete = `round ${number} did not complete`;
+
+    const committed =
+      feedback && (!verification || prepared) ? feedback.tip : undefined;
+
+    const context = committed
+      ? { directory: join(directory, 'commit'), tip: committed }
+      : undefined;
+
+    const reviewerCwd = context?.directory ?? cwd;
+
+    const citationCwd = context
+      ? resolve(context.directory, relative(root, cwd))
+      : cwd;
+
     let snapshot = await read();
-    let failures = await check(snapshot);
+    const committedCheckout = committed ? snapshot.texts : undefined;
+
+    if (committed) {
+      await preparedHead(signal);
+      const rooted = checkoutTexts(root, cwd, snapshot.texts);
+
+      const exact = prepared
+        ? await prepared.checkTexts(rooted)
+        : await checkCommittedTexts(root, committed, rooted, signal);
+
+      snapshot = {
+        ...snapshot,
+        texts: Object.fromEntries(
+          files.map((file) => [
+            file,
+            exact[relative(root, resolve(cwd, file))]!,
+          ]),
+        ),
+      };
+    }
+
+    let failures = await check(snapshot, committed);
     // before each correction, so one that doesn't settle still reports what the check found
     known = failures;
 
+    if (committed) committedFailures = failures;
+
     // a second pass sends failures the first correction introduced
-    for (let pass = 0; pass < 2; pass++) {
+    for (let pass = 0; !committed && pass < 2; pass++) {
       const { counts, failures: fresh } = unsent(failures, snapshot.texts);
 
       if (!fresh.length) break;
@@ -852,8 +969,13 @@ async function runReview(
     }
 
     const { texts } = snapshot;
+    const checkedOut = committedCheckout ?? texts;
     const unreported = new Set(unsent(failures, texts).failures);
-    const reported = failures.filter((failure) => !unreported.has(failure));
+
+    const reported = committed
+      ? failures
+      : failures.filter((failure) => !unreported.has(failure));
+
     const scope = verification ? 'verification' : 'full';
 
     if (signal.aborted) return stopped(incomplete);
@@ -922,17 +1044,39 @@ async function runReview(
 
     const targets = () =>
       (checkRetained ??= retainedTargetCheck(
-        directoryAtStart,
+        expansion ? checkout : directoryAtStart,
         checkout,
         control,
-        texts,
+        checkedOut,
         workerSignal,
-      ));
+      ).then((check) => async (checkSignal) => {
+        const headProblem = async () => {
+          if (!committed) return;
+
+          try {
+            await preparedHead(checkSignal);
+          } catch (error) {
+            if (checkSignal.aborted) throw error;
+
+            return `has a report whose prepared commit could not be verified: ${errorMessage(error)}`;
+          }
+        };
+
+        const problem = await headProblem();
+
+        if (problem) return problem;
+
+        const freshness = await check(checkSignal);
+
+        return committed && typeof freshness === 'function'
+          ? async () => (await headProblem()) ?? freshness()
+          : freshness;
+      }));
 
     const results = await collectReviewerBatch(
       host,
-      cwd,
-      files,
+      citationCwd,
+      citations,
       reviewers,
       targets,
       verification,
@@ -940,26 +1084,93 @@ async function runReview(
         const text = brief({
           texts,
           known: reported,
+          ...(context && { citationDirectory: relative(root, cwd) }),
           ...(verification && {
             verification: {
               ...verification,
-              diff: await reviewDiff(verification.texts, texts, signal),
+              diff: await reviewDiff(
+                verification.texts,
+                prepared
+                  ? Object.fromEntries(
+                      Object.entries(texts).filter(([file]) =>
+                        Object.hasOwn(verification!.texts, file),
+                      ),
+                    )
+                  : texts,
+                signal,
+              ),
             },
           }),
+          ...(prepared &&
+            expansion && {
+              expanded: {
+                added: files.filter(
+                  (file) => !Object.hasOwn(expansion.discovery.texts, file),
+                ),
+                deleted: prepared.deleted,
+                history: prepared.history,
+                removals: prepared.removals,
+                omitted: Object.keys(expansion.discovery.texts).filter(
+                  (file) => !citations.includes(file),
+                ),
+              },
+            }),
         });
 
         // exclusive, so a link already at the path is never followed
         await bounded(() => writeFile(briefFile, text, { flag: 'wx', signal }));
         await verifyDirectories();
+        const processes: Promise<void>[] = [];
+        const finishCleanup = context && host.contextCleanup();
 
-        return host.reviewers.run({
-          cwd,
-          reviewers,
-          targets: files,
-          ...(verificationBlockers !== undefined && { verificationBlockers }),
-          signal: workerSignal,
-          settled,
-        });
+        const staging =
+          context &&
+          committedReviewContext(
+            root,
+            context.tip,
+            context.directory,
+            signal,
+            (finished) => processes.push(finished),
+          );
+
+        try {
+          if (staging) await bounded(() => staging);
+
+          signal.throwIfAborted();
+          lifetime.beginReviewerLaunch();
+
+          return await host.reviewers.run({
+            cwd: reviewerCwd,
+            reviewers,
+            targets: citations,
+            ...(citationCwd !== reviewerCwd && {
+              citationDirectory: citationCwd,
+            }),
+            ...(verificationBlockers !== undefined && { verificationBlockers }),
+            signal: workerSignal,
+            settled,
+          });
+        } catch (error) {
+          if (isReviewAbort(error, signal))
+            await joinStops(
+              processes.map((finished) =>
+                finished.catch((failure: unknown) => {
+                  if (!isReviewAbort(failure, signal)) throw failure;
+                }),
+              ),
+            );
+
+          throw error;
+        } finally {
+          if (staging) {
+            // the directory may appear after Escape releases a stalled staging operation
+            const remove = () =>
+              rm(reviewerCwd, { force: true, recursive: true });
+
+            const removing = finishCleanup!(staging.then(remove, remove));
+            await bounded(() => removing).catch(() => {});
+          }
+        }
       },
     );
 
@@ -967,15 +1178,27 @@ async function runReview(
 
     const reviews: FileReview[] = [];
     const failed: { reviewer: Reviewer; failure: string }[] = [];
-    const lines = new Map(files.map((file) => [file, lineCount(texts[file]!)]));
+
+    const lines = new Map(
+      citations.map((file) => [
+        file,
+        Object.hasOwn(texts, file) ? lineCount(texts[file]!) : 0,
+      ]),
+    );
 
     for (const [index, result] of results.entries()) {
       const reviewer = reviewers[index]!;
 
-      const review = reviewerFindings(result, reviewer.route, cwd, files, {
-        lines,
-        verificationBlockers,
-      });
+      const review = reviewerFindings(
+        result,
+        reviewer.route,
+        citationCwd,
+        citations,
+        {
+          lines,
+          verificationBlockers,
+        },
+      );
 
       if ('failure' in review)
         failed.push({ reviewer, failure: review.failure });
@@ -1034,9 +1257,11 @@ async function runReview(
 
       if (!verification) return stopped(reason, diagnostics);
 
-      const stale = same((await read()).texts, texts)
+      const stale = same((await read()).texts, checkedOut)
         ? undefined
         : 'the targets changed during verification';
+
+      if (!stale && committed) await preparedHead(signal);
 
       const details = stale ? `${diagnostics} · ${stale}` : diagnostics;
 
@@ -1052,8 +1277,10 @@ async function runReview(
 
     const afterReviewers = await read();
 
-    if (!same(afterReviewers.texts, texts))
+    if (!same(afterReviewers.texts, checkedOut))
       return stopped('the targets changed while reviewers read them');
+
+    if (committed) await preparedHead(signal);
 
     rounds++;
 
@@ -1069,7 +1296,12 @@ async function runReview(
 
     const answer = findings.length
       ? await host.turn(
-          correctionPrompt({ targets: files, findings }),
+          correctionPrompt({
+            targets: files,
+            findings,
+            allowExpansion: allowExpansion && !verification,
+            checkoutRoot: !!prepared,
+          }),
           () => (received = true),
         )
       : '';
@@ -1088,22 +1320,53 @@ async function runReview(
 
     if (!sentBlockers.length) {
       const settled = `settled: round ${number} found no blockers in a ${scope} pass`;
-      const final = await check(corrected);
+      const unchanged = same(corrected.texts, checkedOut);
+      let finalSnapshot = unchanged ? snapshot : corrected;
 
-      if (same(corrected.texts, texts))
-        return outcome(settled, true, final.length);
+      if (committed && !unchanged)
+        finalSnapshot = {
+          ...corrected,
+          texts: Object.fromEntries(
+            Object.entries(corrected.texts).map(([file, text]) => [
+              file,
+              text === checkedOut[file] ? texts[file]! : text,
+            ]),
+          ),
+        };
+
+      const final = await check(finalSnapshot, committed);
+      const before = known;
+      known = final;
+
+      if (committed) committedFailures = final;
+
+      if (unchanged) return outcome(settled, true, final.length);
 
       const stop = `${settled} · final targets differ from the snapshot reviewers checked`;
+      const previous = countsFor(identities(before, texts));
 
-      if (!host.finalCorrection) return outcome(stop, true, final.length);
+      const introduced = identities(final, finalSnapshot.texts).findIndex(
+        (identity) => {
+          const remaining = previous.get(identity) ?? 0;
 
-      const before = countsFor(identities(known, texts));
+          if (!remaining) return true;
 
-      const introduced = [
-        ...countsFor(identities(final, corrected.texts)),
-      ].some(([identity, count]) => count > (before.get(identity) ?? 0));
+          previous.set(identity, remaining - 1);
 
-      if (introduced) return outcome(stop, true, final.length);
+          return false;
+        },
+      );
+
+      if (prepared && introduced !== -1) {
+        const { file, line, message } = final[introduced]!;
+
+        return stopped(
+          `the final correction introduced a mechanical failure at ${file}:${line}: ${message}`,
+        );
+      }
+
+      if (!host.finalCorrection || introduced !== -1)
+        return outcome(stop, true, final.length);
 
       const digests = Object.fromEntries(
         Object.entries(corrected.texts).map(([name, text]) => [
@@ -1116,9 +1379,56 @@ async function runReview(
     }
 
     const declined = parseDeclines(answer, sentBlockers);
+    const expanded = allowExpansion ? parseExpansion(answer, sentBlockers) : [];
+
+    if ('invalid' in expanded) return stopped(expanded.invalid);
+
+    if (expanded.length) {
+      await preparedHead(signal);
+
+      const blockers = sentBlockers.map((finding) => ({
+        ...finding,
+        file: relative(root, resolve(cwd, finding.file)),
+      }));
+
+      const stop =
+        'an authorized blocker needs a correction outside the review targets';
+
+      host.notice(`Review needs expanded targets: ${stop}`);
+
+      host.retain(
+        describeDiscoveryBlockers({ blockers: sentBlockers, declined }),
+      );
+
+      for (const { finding, reason } of expanded)
+        host.retain(
+          `Expansion for blocker ${sentBlockers.indexOf(finding) + 1}: ${reason}`,
+        );
+
+      return {
+        ...outcome(stop, false, failures.length),
+        expansion: {
+          root,
+          tip: feedback!.tip,
+          corrected: checkoutTexts(root, cwd, corrected.texts),
+          discovery: {
+            texts: checkoutTexts(root, cwd, texts),
+            blockers,
+            declined: declined.map(({ finding, reason }) => ({
+              finding: blockers[sentBlockers.indexOf(finding)]!,
+              reason,
+            })),
+          },
+        },
+      };
+    }
+
     verification = { texts, blockers: sentBlockers, declined };
 
-    if (declined.length < sentBlockers.length && same(corrected.texts, texts))
+    if (
+      declined.length < sentBlockers.length &&
+      same(corrected.texts, checkedOut)
+    )
       return stopped('the blockers were not applied');
   }
 }

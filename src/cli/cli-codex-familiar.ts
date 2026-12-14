@@ -305,7 +305,7 @@ export async function runCodexFamiliar(
       registration.reviewTargets &&
       findingsResend(
         registration.reviewTargets,
-        process.cwd(),
+        registration.reviewCitationDirectory ?? process.cwd(),
         registration.reviewModel,
         registration.verificationBlockers,
       );

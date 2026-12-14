@@ -1,3 +1,4 @@
+import { marked } from 'marked';
 import assert from 'node:assert/strict';
 import { readGitHubReviews } from '../../src/core/review/github-reviews.js';
 import type { GitHubReviews } from '../../src/core/review/github-reviews.js';
@@ -255,3 +256,6 @@ export function reviewSource(): GitHubReviews {
     ],
   };
 }
+
+export const renderReply = async ({ body }: { body: string }) =>
+  marked.parser(marked.lexer(body));

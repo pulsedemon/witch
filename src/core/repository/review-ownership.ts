@@ -1,4 +1,11 @@
+import {
+  beforeDeadline,
+  stopDeadline,
+  stopOptions,
+} from '../../agents/shutdown.js';
 import { errorMessage } from '../../errors.js';
+import { ownEntries } from '../../persistence/claim-ledger.js';
+import { interruptibleRead } from '../review/review-files.js';
 import { runCommand } from './command.js';
 import { taskReference } from '../coordination/coordination-state.js';
 import type {
@@ -24,6 +31,14 @@ interface ReviewOwnershipPort {
   observed(): boolean;
 
   context(project?: string): Promise<{ snapshot: CoordinationSnapshot }>;
+
+  claims(): Promise<TaskClaim[]>;
+
+  scope(
+    cwd: string,
+    signal: AbortSignal,
+    track: (read: Promise<unknown>) => void,
+  ): Promise<{ project: string }>;
 
   current(): ReviewScope;
 
@@ -124,13 +139,51 @@ export class ReviewOwnership {
     );
   }
 
-  private async inspect(pr: PullRequest, project?: string) {
-    const { snapshot } = await this.port.context(project);
+  /** preflight reads the current claim without leaving other turns or shutdown waiting for a shared refresh. */
+  private async preflightClaim(scope: ReviewScope, signal: AbortSignal) {
+    let git: Promise<unknown> | undefined;
 
-    if (snapshot.error) throw new Error(snapshot.error);
+    try {
+      const { project } = await interruptibleRead(
+        () =>
+          this.port.scope(scope.cwd, signal, (read) => {
+            git = read;
+          }),
+        signal,
+      );
 
-    const scope = this.port.current();
-    const claim = snapshot.ownClaim;
+      signal.throwIfAborted();
+
+      if (project === scope.owner.project)
+        return ownEntries(
+          await interruptibleRead(() => this.port.claims(), signal),
+          scope.owner.conversation,
+        ).active;
+    } catch (error) {
+      if (signal.aborted && git)
+        await beforeDeadline(git, stopDeadline(stopOptions(signal)?.deadline));
+
+      throw error;
+    }
+  }
+
+  private async inspect(
+    pr: PullRequest,
+    project?: string,
+    signal?: AbortSignal,
+  ) {
+    let scope = this.port.current();
+    let claim: TaskClaim | undefined;
+
+    if (signal) claim = await this.preflightClaim(scope, signal);
+    else {
+      const { snapshot } = await this.port.context(project);
+
+      if (snapshot.error) throw new Error(snapshot.error);
+
+      scope = this.port.current();
+      claim = snapshot.ownClaim;
+    }
 
     if (
       !claim ||
@@ -143,18 +196,24 @@ export class ReviewOwnership {
 
     const { stdout } = await runCommand(
       'git',
-      ['symbolic-ref', '--quiet', '--short', 'HEAD'],
-      { cwd: scope.cwd, timeout: 10_000 },
+      ['symbolic-ref', '--quiet', 'HEAD'],
+      { cwd: scope.cwd, timeout: 10_000, signal },
     );
 
-    if (stdout.trim() !== pr.branch || !this.matches(scope, pr)) return;
+    if (stdout.trim() !== `refs/heads/${pr.branch}` || !this.matches(scope, pr))
+      return;
 
     return { scope, claim };
   }
 
   /** `project` is the one the caller's turn just read, which saves reading it again. */
-  async owns(id: string, pr: PullRequest, project?: string): Promise<boolean> {
-    const found = await this.inspect(pr, project);
+  async owns(
+    id: string,
+    pr: PullRequest,
+    project?: string,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const found = await this.inspect(pr, project, signal);
 
     return (
       !!found &&

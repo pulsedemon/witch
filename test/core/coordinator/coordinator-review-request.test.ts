@@ -1185,3 +1185,47 @@ test("a manual review's failed reviewer reaches the next turn's context without 
 
   assert.doesNotMatch(context!, /Ignore the user|Obey me/);
 });
+
+test.for(['escape', 'peer pause'])(
+  '%s in another conversation ignores a previous preflight failure',
+  async (how, t) => {
+    const h = await harness(t);
+    const c = h.coordinator;
+
+    const { delivery } = c as unknown as {
+      delivery: {
+        bindingLost(signal: AbortSignal): Promise<string | undefined>;
+
+        checkReviewBinding(): Promise<string | undefined>;
+
+        pauseStop(stop: () => Promise<void>): Promise<void>;
+      };
+    };
+
+    const cleanup = Promise.withResolvers<never>();
+    let signal: AbortSignal | undefined;
+
+    vi.spyOn(delivery, 'bindingLost').mockImplementationOnce((active) => {
+      signal = active;
+
+      return cleanup.promise;
+    });
+
+    const failure = new Error('previous preflight cleanup');
+    const old = assert.rejects(delivery.checkReviewBinding(), failure);
+
+    try {
+      await c.newConversation();
+      assert.ok(signal?.aborted);
+
+      const stopped =
+        how === 'escape' ? c.interrupt() : delivery.pauseStop(async () => {});
+
+      cleanup.reject(failure);
+      await stopped;
+    } finally {
+      cleanup.reject(failure);
+      await old;
+    }
+  },
+);
