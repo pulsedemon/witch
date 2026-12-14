@@ -303,7 +303,7 @@ function money(
   return `${currency} ${amount < 0 ? '-' : ''}${integer}${tail ? `.${tail}` : ''}`;
 }
 
-/** `amount` formats the balance for display and defaults to its raw value. */
+/** prints the balance when `fundingObservation` dates the text by it; `amount` formats it and defaults to its raw value. */
 export function fundingText(
   funding: Funding,
   creditBalance?: AccountReading['creditBalance'],
@@ -324,7 +324,7 @@ export function fundingText(
     : 'no credits';
 }
 
-/** the observation whose age `fundingText` reports: the balance's, unless credits are unavailable and a positive amount would contradict them. */
+/** the observation whose age `fundingText` reports: the balance's for limited credits that are available or show no positive amount, otherwise the funding's. */
 export function fundingObservation(
   funding: Funding,
   creditBalance: AccountReading['creditBalance'],
@@ -472,6 +472,16 @@ function settle(
     : mark;
 }
 
+/** the refusals recorded after a timed switch to another account was observed, which belong to it; their floors came from the old account. */
+function carried(
+  exhausted: AccountReading['exhausted'],
+  switchedAt: number,
+): Exhaustion[] | undefined {
+  return exhausted
+    ?.filter(({ at }) => switchedAt > -Infinity && at > switchedAt)
+    .map((mark) => ({ ...mark, balance: null, balanceAt: undefined }));
+}
+
 /** a reading's observed entries, by reference. */
 function entries(reading: SharedReading | undefined): object[] {
   return [
@@ -530,8 +540,8 @@ export class AccountUsage {
   report(agent: string, reported: AccountReading | undefined): void {
     if (!reported) return;
 
-    // a live update echoes cached observations, whose times can predate a clock rollback
-    const account = repairAccountClock(reported, Date.now());
+    // a live update echoes cached observations, whose times can predate a clock rollback; a repaired echo keeps its identity
+    const account = this.repaired(reported)!;
     const stored = this.repaired(this.accounts[agent]);
     const switched = account.identity && account.identity !== stored?.identity;
 
@@ -621,10 +631,7 @@ export class AccountUsage {
         // a refusal recorded before the account identified itself, or after a timed switch was observed, belongs to it
         exhausted:
           switched && stored?.identity
-            ? stored.exhausted?.filter(
-                ({ at }) =>
-                  identityAt(account) > -Infinity && at > identityAt(account),
-              )
+            ? carried(stored.exhausted, identityAt(account))
             : stored?.exhausted,
       },
       false,
@@ -758,13 +765,9 @@ export class AccountUsage {
         agent,
         {
           ...merged,
-          // as in report(), a refusal recorded after the shared switch was observed belongs to the new account
           exhausted:
             stored?.identity && stored.identity !== merged.identity
-              ? stored.exhausted?.filter(
-                  ({ at }) =>
-                    identityAt(merged) > -Infinity && at > identityAt(merged),
-                )
+              ? carried(stored.exhausted, identityAt(merged))
               : stored?.exhausted,
         },
         true,
@@ -776,7 +779,7 @@ export class AccountUsage {
     }
   }
 
-  /** records a confirmed usage refusal for its window and model scope; the lowest balance read after it is the floor recovery must beat. */
+  /** records a confirmed usage refusal for its window and model scope; the lowest balance requested after it is the floor recovery must beat. */
   exhausted(agent: string, cwd: string, limit?: ExhaustedLimit): void {
     const at = Date.now();
     const reading = this.accounts[agent] ?? { limits: [] };

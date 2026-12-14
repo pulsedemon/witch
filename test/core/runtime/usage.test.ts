@@ -1201,6 +1201,49 @@ test('an empty Claude probe after a clock rollback keeps its window with the fut
   }
 });
 
+test('a sparse Claude report echoing its model list after a clock rollback leaves a probe free to replace it', async () => {
+  const { b, usage, published } = readings('claude');
+  const ahead = { observedAt: now + 5000 };
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(ahead.observedAt);
+
+  try {
+    usage.report('claude', {
+      limits: [window('7D', 50, ahead)],
+      modelLimits: [{ ...window('7D', 100, ahead), model: 'Sonnet' }],
+      modelLimitsObservedAt: ahead.observedAt,
+    });
+
+    clock.mockReturnValue(now);
+    const read = Promise.withResolvers<AccountReading>();
+    b.accountRead = () => read.promise;
+    const probing = usage.refresh('claude', '/w', { force: true });
+    const { modelLimits, modelLimitsObservedAt } = published.at(-1)!.claude!;
+
+    usage.report('claude', {
+      limits: [window('5H', 10, { observedAt: now })],
+      modelLimits,
+      modelLimitsObservedAt,
+    });
+
+    read.resolve({
+      limits: [window('7D', 20, { observedAt: now })],
+      modelLimits: [
+        { ...window('7D', 20, { observedAt: now }), model: 'Sonnet' },
+      ],
+      modelLimitsObservedAt: now,
+    });
+
+    await probing;
+
+    assert.deepEqual(
+      published.at(-1)!.claude!.modelLimits?.map(({ percent }) => percent),
+      [20],
+    );
+  } finally {
+    clock.mockRestore();
+  }
+});
+
 test('an empty Codex probe reply keeps a window it left unchanged while another observation changed', async () => {
   const { b, usage, published } = readings('codex');
   const full = window('7D', 100, { observedAt: now });

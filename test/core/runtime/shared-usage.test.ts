@@ -330,6 +330,45 @@ test("another account's older balance in the shared file does not lower a refusa
   }
 });
 
+test("a switch adopted from the shared file drops the old account's refusal floor", async () => {
+  const dir = await scratch('shared-usage-');
+  const peer = await session(dir);
+  const writer = await session(dir);
+  const now = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+
+  try {
+    peer.usage.report('b', {
+      identity: 'first',
+      limits: [],
+      identityObservation: { observedAt: now },
+    });
+
+    clock.mockReturnValue(now + 2000);
+    peer.usage.exhausted('b', '/w');
+    await peer.usage.refresh('b', '/w');
+    clock.mockReturnValue(now + 3000);
+    peer.usage.report('b', credits('1', now + 3000));
+    clock.mockReturnValue(now + 4000);
+
+    writer.usage.report('b', {
+      ...credits('25', now + 4000, now + 4000, 'available'),
+      identity: 'second',
+      identityObservation: { observedAt: now + 1000 },
+    });
+
+    peer.failures.push(new Error('locked'), new Error('locked'));
+    await tick(writer, peer);
+    await tick(writer, peer);
+    assert.equal(peer.latest()?.identity, 'second');
+    assert.equal(peer.latest()?.exhausted?.[0]?.balance, '25');
+    assert.equal(refused(peer.latest(), 'model', now + 4000), true);
+  } finally {
+    clock.mockRestore();
+    await Promise.all([writer.usage.close({}), peer.usage.close({})]);
+  }
+});
+
 test('per-model windows come from the side with the newer one, and an absent list keeps the other', () => {
   const older = [{ ...limit('7D', 10, 100), model: 'Fable' }];
   const newer = [{ ...limit('7D', 60, 200), model: 'Fable' }];

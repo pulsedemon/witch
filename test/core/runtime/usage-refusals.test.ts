@@ -353,6 +353,36 @@ test('a refusal survives the account first identifying itself and ends with anot
   assert.equal(latest().exhausted, undefined);
 });
 
+test("a refusal carried to an account identified before it drops the old account's floor", () => {
+  const { usage, latest, tick, at } = exhaustion();
+
+  usage.report('b', {
+    identity: 'first',
+    limits: [],
+    identityObservation: { observedAt: at() },
+  });
+
+  tick();
+  const switched = at();
+  tick();
+  usage.exhausted('b', '/w');
+  tick();
+  usage.report('b', credits('1', { observedAt: at() }));
+  tick();
+
+  usage.report('b', {
+    ...credits('25', { observedAt: at() }),
+    identity: 'second',
+    identityObservation: { observedAt: switched },
+  });
+
+  assert.equal(latest().exhausted?.[0]?.balance, '25');
+  assert.equal(refused(latest(), 'model', at()), true);
+  tick();
+  usage.report('b', credits('30', { observedAt: at() }));
+  assert.equal(refused(latest(), 'model', at()), false);
+});
+
 test('an account switch observed before a refusal keeps it, and one observed after drops it', () => {
   const { usage, latest, tick, at } = exhaustion();
 
@@ -673,7 +703,7 @@ test('a forced refresh rereads when every account observation arrived late but i
   const evidence = { observedAt: at(), requestStartedAt: before };
 
   const late: AccountReading = {
-    limits: [window('7D', 40, { observedAt: at() })],
+    limits: [window('7D', 40, evidence)],
     funding: { kind: 'unavailable', ...evidence },
     creditAccess: { state: 'unavailable', ...evidence },
     ordinaryUsage: { allowed: true, ...evidence },
