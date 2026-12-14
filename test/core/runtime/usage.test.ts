@@ -1168,6 +1168,43 @@ test('a Codex probe reply cannot replace a window it left unchanged with an olde
   assert.deepEqual(published.at(-1)!.codex!.limits, [full]);
 });
 
+test('a Codex probe reply echoing its snapshot from before a clock rollback keeps the window and credits reported while it ran', async () => {
+  const { b, usage, published } = readings('codex');
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 5000);
+
+  try {
+    const echoed = {
+      limits: [window('7D', 20, { observedAt: now + 5000 })],
+      funding: { kind: 'unavailable' as const, observedAt: now + 5000 },
+    };
+
+    usage.report('codex', echoed);
+    clock.mockReturnValue(now);
+    const read = Promise.withResolvers<AccountReading>();
+    b.accountRead = () => read.promise;
+    const probing = usage.refresh('codex', '/w', { force: true });
+
+    const reported = {
+      limits: [window('7D', 100, { observedAt: now })],
+      funding: {
+        kind: 'credits' as const,
+        balance: '50',
+        available: true,
+        unlimited: false,
+        observedAt: now,
+      },
+    };
+
+    usage.report('codex', reported);
+    read.resolve(echoed);
+    await probing;
+    const { limits, funding } = published.at(-1)!.codex!;
+    assert.deepEqual({ limits, funding }, reported);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
 test('a Codex probe keeps the later-requested spending and permission whether or not one was reported while it ran', async () => {
   for (const during of [false, true]) {
     const { b, usage, published } = readings('codex');

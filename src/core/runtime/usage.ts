@@ -955,6 +955,9 @@ export class AccountUsage {
         )
           return;
 
+        // a sparse reply echoes the snapshot the probe started from, whose times can predate a clock rollback
+        reading = repairAccountClock(reading, Date.now());
+
         if (
           cached === previous ||
           changedAccount ||
