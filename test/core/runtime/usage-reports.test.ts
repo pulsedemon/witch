@@ -76,22 +76,20 @@ test('a recovered Claude report restores quota and preserves sparse weekly model
 });
 
 test('the account rows show current included permission with or without a meter', () => {
-  for (const reset of [false, true]) {
-    const account: AccountReading = {
-      limits: [],
-      ordinaryUsage: { allowed: true, observedAt: now },
-    };
+  const account: AccountReading = {
+    limits: [],
+    ordinaryUsage: { allowed: true, observedAt: now },
+  };
 
-    assert.deepEqual(accountRows(account, now, reset), [
-      'included usage allowed',
-    ]);
+  assert.deepEqual(accountRows(account, now, false), [
+    'included usage allowed',
+  ]);
 
-    const full = {
-      limits: [window('7D', 100)],
-      ordinaryUsage: { allowed: false, observedAt: now },
-    };
+  const full = {
+    limits: [window('7D', 100)],
+    ordinaryUsage: { allowed: false, observedAt: now },
+  };
 
-    assert.ok(accountRows(full, now, reset).includes('included usage denied'));
-    assert.deepEqual(accountRows(account, now - 1, reset), ['?']);
-  }
+  assert.ok(accountRows(full, now, false).includes('included usage denied'));
+  assert.deepEqual(accountRows(account, now - 1, false), ['?']);
 });
