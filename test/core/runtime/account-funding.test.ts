@@ -16,6 +16,7 @@ import {
   usageContext,
   USAGE_CURRENT_MS,
 } from '../../../src/core/runtime/usage.js';
+import { transferRefusal } from '../../../src/core/coordination/task-transfer.js';
 import { App } from '../../../src/ui/App.js';
 import {
   accountRows,
@@ -247,6 +248,26 @@ test("Codex's included-usage permission survives rolling updates until a read re
     await f.session.readAccountUsage!();
     const allowed = f.session.usage.account!.ordinaryUsage!;
     assert.equal(allowed.allowed, true);
+    const account = f.session.usage.account!;
+
+    const { coordinator } = fake({
+      accounts: { codex: account },
+      usage: { account },
+    });
+
+    const state = {
+      ...coordinator.snapshot,
+      conversation: { ...coordinator.snapshot.conversation!, agent: 'codex' },
+    };
+
+    assert.match(transferRefusal(state, true)!, /included usage/);
+    assert.equal(transferRefusal(state, false), undefined);
+
+    state.accounts = {
+      codex: { ...account, exhausted: [{ at: Date.now(), balance: null }] },
+    };
+
+    assert.equal(transferRefusal(state, true), undefined);
 
     await f.emit({
       method: 'account/rateLimits/updated',
