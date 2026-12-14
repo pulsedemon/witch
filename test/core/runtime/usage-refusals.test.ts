@@ -786,6 +786,58 @@ test('a registered source is read after a connect and on a refresh, under the at
   assert.equal(source.reads, 1);
 });
 
+test('a source runtime refused while its balance read runs reads again, so a later top-up lets it back', async () => {
+  let at = now;
+  vi.spyOn(Date, 'now').mockImplementation(() => at);
+
+  onTestFinished(() => {
+    vi.restoreAllMocks();
+  });
+
+  const published: Record<string, AccountReading>[] = [];
+  const usage = new AccountUsage([], (accounts) => published.push(accounts));
+  const source = balanceSource(() => at);
+  const running = Promise.withResolvers<AccountReading>();
+
+  usage.register({
+    id: 'opencode',
+    read: () => {
+      if (source.reads) return source.read();
+
+      source.reads++;
+
+      return running.promise;
+    },
+  });
+
+  const reading = usage.refresh('opencode', '/w', { force: true });
+  const requestStartedAt = at;
+  at += 1000;
+  usage.exhausted('opencode', '/w');
+  at += 1000;
+
+  running.resolve({
+    limits: [],
+    funding: {
+      kind: 'credits',
+      balance: '0.00',
+      unlimited: false,
+      available: true,
+      requestStartedAt,
+      observedAt: at,
+    },
+    creditAccess: { state: 'available', requestStartedAt, observedAt: at },
+  });
+
+  await reading;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(source.reads, 2);
+  at += 1000;
+  source.balance = '20.00';
+  await usage.refresh('opencode', '/w', { force: true });
+  assert.equal(refused(published.at(-1)!.opencode, undefined, at), false);
+});
+
 test('a source runtime refused for its credits stays out at the same balance and comes back once the balance rises', async (t) => {
   let at = now;
   vi.spyOn(Date, 'now').mockImplementation(() => at);

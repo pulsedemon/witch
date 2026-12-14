@@ -813,7 +813,7 @@ export class AccountUsage {
 
     const running = this.reads.get(agent);
 
-    if (running) return this.afterRead(agent, cwd, after, running);
+    if (running) return this.afterRead(agent, cwd, after, running, true);
 
     const now = Date.now();
     const account = this.accounts[agent];
@@ -837,28 +837,36 @@ export class AccountUsage {
 
     const read = this.readAccount(agent, cwd);
 
-    return read ? this.afterRead(agent, cwd, after, read) : Promise.resolve();
+    return read
+      ? this.afterRead(agent, cwd, after, read, false)
+      : Promise.resolve();
   }
 
-  /** a joined Codex read can answer after the refusal with a decision made before it. */
+  /** a read can answer after the refusal with evidence requested before it: Codex's permission, or the balance of another runtime's read already running. */
   private afterRead(
     agent: string,
     cwd: string,
     after: number,
     read: Promise<void>,
+    joined: boolean,
   ): Promise<void> {
-    if (agent !== 'codex' || after === -Infinity) return read;
+    if (after === -Infinity || (agent !== 'codex' && !joined)) return read;
 
     const attempt = this.attempts.get(agent) ?? -Infinity;
 
     return read.then(() => {
       const account = this.accounts[agent];
       const permission = account?.ordinaryUsage;
+      const funding = account?.funding;
 
       if (
         !this.closed &&
         account?.exhausted?.some(({ at }) => at >= after) &&
-        (permission ? evidenceAt(permission) <= after : attempt <= after)
+        (agent === 'codex'
+          ? permission
+            ? evidenceAt(permission) <= after
+            : attempt <= after
+          : funding !== undefined && evidenceAt(funding) <= after)
       )
         return this.reads.get(agent) ?? this.readAccount(agent, cwd);
     });
