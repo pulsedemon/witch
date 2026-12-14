@@ -11,6 +11,7 @@ export const cliOptions = {
   'preview-status': { type: 'boolean' },
   'preview-close': { type: 'string' },
   review: { type: 'string' },
+  declined: { type: 'string' },
   peers: { type: 'boolean' },
   claim: { type: 'string' },
   'opened-pr': { type: 'boolean' },

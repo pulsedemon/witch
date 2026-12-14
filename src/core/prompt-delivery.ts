@@ -14,7 +14,6 @@ import {
   checkExpandedReviewBinding,
   verificationInstruction,
   type ReviewExpansion,
-  type ReviewVerification,
 } from './review/expanded-review.js';
 import type { ReviewBatch } from './review/feedback-receipts.js';
 import { ReviewCaptures, ReviewPreflights } from './review/review-lifetime.js';
@@ -25,11 +24,13 @@ import type { Compaction } from './compaction.js';
 import type { SessionCoordination } from './coordination/coordination.js';
 import type { ConversationPauses } from './coordination/conversation-pauses.js';
 import type { FeedbackController } from './review/feedback-controller.js';
-import type {
-  FileReviews,
-  RetainedReview,
-  ReviewCorrectionDigests,
-  ReviewRequest,
+import {
+  reviewReport,
+  type FileReviews,
+  type RetainedReview,
+  type ReviewContinuation,
+  type ReviewCorrectionDigests,
+  type ReviewRequest,
 } from './review/review-run.js';
 import type { MergeContinuation } from './repository/merge-continuation.js';
 import type { PullRequestRepair } from './repository/pr-repair.js';
@@ -66,6 +67,8 @@ interface DeliveryHost {
 
   cancelled(): boolean;
 
+  stopAsked(): boolean;
+
   replied(): boolean;
 
   halted(): boolean;
@@ -90,15 +93,6 @@ interface DeliveryHost {
   review(argument: string, request: ReviewRequest): Promise<boolean>;
 }
 
-/** a finished review whose continuation waits for delivery to reopen. it holds the outcome, which goes with that turn. */
-interface Continuation {
-  argument: string;
-  outcome: string[];
-  correctionDigests?: ReviewCorrectionDigests;
-  expansion?: ReviewExpansion;
-  verification?: ReviewVerification;
-}
-
 interface PendingFeedbackReview {
   batch: ReviewBatch;
   tip: Promise<string | undefined>;
@@ -108,10 +102,6 @@ interface PendingFeedbackReview {
 
 const unbound =
   "its pull request no longer holds this checkout's branch or task";
-
-/** the outcome quotes reviewer output, so it reaches the agent only as an untrusted report. */
-const reviewReport = ({ argument, outcome }: Continuation) =>
-  [`Outcome of /review ${argument}:`, ...outcome].join('\n');
 
 export class PromptDelivery {
   /** prompts taken from the queue's head whose user row isn't saved yet. */
@@ -135,8 +125,10 @@ export class PromptDelivery {
   private relinquished = false;
   /** the halt count of an idle submission waiting for an older drain to settle before it drains again. */
   private waiting?: number;
-  private continuing?: Continuation;
-  private readonly reviewPreflights = new ReviewPreflights();
+  private continuing?: ReviewContinuation;
+  private readonly reviewPreflights = new ReviewPreflights((id, text) =>
+    this.turns.retain(id, [text]),
+  );
   private pendingFeedbackReview?: PendingFeedbackReview;
   private readonly reviewCaptures = new ReviewCaptures();
   private expansionTurn?: { batch: ReviewBatch; expansion: ReviewExpansion };
@@ -157,8 +149,8 @@ export class PromptDelivery {
     private readonly coordination?: SessionCoordination,
   ) {
     if (coordination)
-      coordination.requestReview = (files, deadline) =>
-        this.requestReview(files, deadline);
+      coordination.requestReview = (files, deadline, declined) =>
+        this.requestReview(files, deadline, declined);
   }
 
   get admitted(): Promise<unknown> {
@@ -247,6 +239,7 @@ export class PromptDelivery {
   requestReview(
     argument: string,
     deadline = Date.now() + controlWindow,
+    declined?: string,
   ): void | Promise<void> {
     const { phase } = this.host.snapshot();
 
@@ -266,10 +259,19 @@ export class PromptDelivery {
         "A peer paused this conversation, so Witch can't take a /review request until it resumes.",
       );
 
-    // a request taken now would run only after the user's next, unrelated prompt
-    if (this.automaticHeld || this.host.cancelled() || this.host.halted())
+    // a request taken now would run only after the user's next, unrelated prompt. a native run outside a turn answers only for a stop aimed at it, not one a peer's resume already lifted
+    const stopped = this.turns.turnOpen
+      ? this.host.cancelled()
+      : this.host.stopAsked();
+
+    if (this.automaticHeld || stopped || this.host.halted())
       throw new Error(
         "Witch holds automatic work until your user's next prompt, so it can't take a /review request now.",
+      );
+
+    if (this.continuing?.expansion)
+      throw new Error(
+        "A finished /review waits to continue with expanded targets, so Witch can't take another request until it has.",
       );
 
     const batch = this.feedback.reviewRequester();
@@ -284,7 +286,7 @@ export class PromptDelivery {
         'The control request ran out of time to capture the prepared commit.',
       );
 
-    this.host.reviews.request(argument, expansion !== undefined);
+    this.host.reviews.request(argument, expansion !== undefined, declined);
 
     const admission = batch
       ? this.captureReview(batch, expansion, deadline)
@@ -311,19 +313,17 @@ export class PromptDelivery {
     );
 
     const { signal, tip, cleanup } = captureTip(cwd, timeout, stop.signal);
-    this.reviewCaptures.track(id, cleanup);
     const inbox = this.turns.beginReport(id);
 
-    void cleanup
-      .catch((error: unknown) => {
-        if (timeout.aborted && signal.reason === timeout.reason) {
-          const text = `Review HEAD cleanup failed: ${errorMessage(error)}`;
-          this.turns.reportNotice(inbox, text);
-        }
-      })
-      .finally(() => {
-        this.turns.endReport(inbox);
-      });
+    const failed = (error: unknown) =>
+      this.turns.reportNotice(
+        inbox,
+        `Review HEAD cleanup failed: ${errorMessage(error)}`,
+      );
+
+    this.reviewCaptures.track(id, cleanup, failed, () =>
+      this.turns.endReport(inbox),
+    );
 
     const admitted = interruptibleRead(async () => {
       const bound = await (expansion ? tip : tip.catch(() => undefined));
@@ -369,7 +369,7 @@ export class PromptDelivery {
   /** a request that hasn't started, or a finished review's continuation, doesn't outlive the work that asked for it, so it can't run after an unrelated prompt. */
   dropReviewRequest(
     why: string,
-    argument = this.host.reviews.takeRequest(),
+    argument = this.host.reviews.takeRequest()?.argument,
     options: AgentStopOptions = {},
   ): void {
     this.reviewEpoch++;
@@ -381,7 +381,7 @@ export class PromptDelivery {
       deadline: stopDeadline(options.deadline),
     });
 
-    this.reviewPreflights.get(this.host.record()?.id)?.stop.abort(stop);
+    this.reviewPreflights.stop(this.host.record()?.id, stop, why);
 
     if (continuing !== undefined)
       this.endReview(undefined).catch((error: unknown) =>
@@ -433,12 +433,14 @@ export class PromptDelivery {
     for (const { shown } of dropped) this.host.notice(shown);
   }
 
-  /** takes a waiting request before `clear` disconnects, which would drop it, and drops it once `clear` has forgotten conversation `id`'s old context, so its line reaches the fresh session; a clear that ends before forgetting gives its own reason. */
+  /** takes a waiting request and a parked continuation before `clear` disconnects, which would drop them, and drops them once `clear` has forgotten conversation `id`'s old context, so their lines and report reach the fresh session; a clear that ends before forgetting gives its own reason. */
   async clearing(
     id: string,
     clear: (forget: () => void) => Promise<void>,
   ): Promise<void> {
-    const argument = this.host.reviews.takeRequest();
+    const argument = this.host.reviews.takeRequest()?.argument;
+    const { continuing } = this;
+    this.continuing = undefined;
     let why: string | undefined;
 
     try {
@@ -451,20 +453,20 @@ export class PromptDelivery {
 
       throw error;
     } finally {
+      this.continuing = continuing;
       this.dropReviewRequest(why ?? 'the work was stopped', argument);
     }
   }
 
   private async runReviewRequest(): Promise<boolean> {
-    if (this.continuing !== undefined)
-      return this.continueReview(this.continuing);
+    if (this.continuing) return this.continueReview(this.continuing);
 
     const ready = () =>
       this.automaticReady() && !this.host.snapshot().queue.length;
 
-    const argument = this.host.reviews.requested;
+    const request = this.host.reviews.requested;
 
-    if (argument === undefined || !ready()) return false;
+    if (!request || !ready()) return false;
 
     const record = this.host.record();
     const epoch = this.reviewEpoch;
@@ -475,7 +477,7 @@ export class PromptDelivery {
 
     if (
       this.host.record() !== record ||
-      this.host.reviews.requested !== argument ||
+      this.host.reviews.requested !== request ||
       epoch !== this.reviewEpoch ||
       !ready()
     )
@@ -495,14 +497,14 @@ export class PromptDelivery {
       return true;
     }
 
-    this.host.reviews.takeRequest();
+    const { argument, declined } = this.host.reviews.takeRequest()!;
     this.feedback.reviewTaken();
     this.repair.reviewTaken();
     const outcome: string[] = [];
     let correctionDigests: ReviewCorrectionDigests | undefined;
     let expansion: ReviewExpansion | undefined;
     let verifiedBase: string | undefined;
-    let verification: Continuation['verification'];
+    let verification: ReviewContinuation['verification'];
     this.pendingFeedbackReview = undefined;
 
     const keep = () => {
@@ -519,6 +521,7 @@ export class PromptDelivery {
         verification = { batch: pending.batch, tip: '' };
       } else {
         const settled = await this.host.review(argument, {
+          declined,
           retain: (text) => outcome.push(text),
           finalCorrection: (digests) => (correctionDigests = digests),
           ...(pending &&
@@ -572,9 +575,12 @@ export class PromptDelivery {
     return this.continueReview(this.continuing);
   }
 
-  /** recheck the binding after delivery holds, since a stop or /clear can drop the continuation. */
-  private async continueReview(continuation: Continuation): Promise<boolean> {
-    if (!this.automaticReady()) return false;
+  /** recheck the binding after delivery holds, since a stop or /clear can drop the continuation. a queued prompt can restore the branch or claim, so the binding is judged only once the queue has drained. */
+  private async continueReview(
+    continuation: ReviewContinuation,
+  ): Promise<boolean> {
+    if (!this.automaticReady() || this.host.snapshot().queue.length)
+      return false;
 
     const lost =
       (await this.checkReviewBinding(continuation)) ?? this.revokedReview();
@@ -582,7 +588,8 @@ export class PromptDelivery {
     if (this.continuing !== continuation) return true;
 
     // an operation begun during the read, such as /clear, drops the continuation itself once it has forgotten the old inbox
-    if (!this.automaticReady()) return false;
+    if (!this.automaticReady() || this.host.snapshot().queue.length)
+      return false;
 
     if (lost || this.host.cancelled() || this.host.halted()) {
       this.continuing = undefined;
@@ -591,8 +598,6 @@ export class PromptDelivery {
 
       return true;
     }
-
-    if (this.host.snapshot().queue.length) return false;
 
     this.continuing = undefined;
     this.feedback.reviewResumed();
@@ -642,7 +647,7 @@ export class PromptDelivery {
   }
 
   /** a continuation that won't run leaves its outcome as a report for a later turn, beside a notice naming why when there is one. */
-  private stopContinuation(continuation: Continuation, why?: string) {
+  private stopContinuation(continuation: ReviewContinuation, why?: string) {
     const record = this.host.record();
 
     if (record) this.turns.retainReport(record.id, reviewReport(continuation));
@@ -672,7 +677,7 @@ export class PromptDelivery {
   }
 
   private expandedReviewLost(
-    { expansion, verification }: Continuation,
+    { expansion, verification }: ReviewContinuation,
     stop: AbortSignal,
   ) {
     const record = this.host.record();
@@ -690,18 +695,17 @@ export class PromptDelivery {
   }
 
   private get reviewWaiting(): boolean {
-    return (
-      this.host.reviews.requested !== undefined || this.continuing !== undefined
-    );
+    return (this.host.reviews.requested ?? this.continuing) !== undefined;
   }
 
   /** a queued prompt can change the branch or claim before the repository watcher catches up. */
-  private checkReviewBinding(continuation?: Continuation) {
+  private checkReviewBinding(continuation?: ReviewContinuation) {
     return this.reviewPreflights.run(
       this.host.record()?.id,
       async (signal) =>
         (await this.bindingLost(signal)) ??
         (continuation && this.expandedReviewLost(continuation, signal)),
+      () => this.host.record()?.id,
     );
   }
 
@@ -742,12 +746,8 @@ export class PromptDelivery {
   interrupted(options: AgentStopOptions): Promise<void> {
     const owner = this.host.record()?.id;
     const checked = this.reviewPreflights.get(owner)?.checked;
-
-    const captures = this.reviewCaptures.stopping(
-      owner,
-      stopDeadline(options.deadline),
-    );
-
+    const deadline = stopDeadline(options.deadline);
+    const captures = this.reviewCaptures.stopping(owner, deadline);
     this.dropReviewRequest('the work was stopped', undefined, options);
     this.automaticHeld = true;
     this.relinquish();

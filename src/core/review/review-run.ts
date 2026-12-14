@@ -18,7 +18,7 @@ import {
   ExpandedReviewRefusal,
   reviewTip,
 } from './expanded-review.js';
-import type { ReviewExpansion } from './expanded-review.js';
+import type { ReviewExpansion, ReviewVerification } from './expanded-review.js';
 import type { ReviewBatch } from './feedback-receipts.js';
 import {
   insideDirectory,
@@ -61,6 +61,8 @@ import type { ConversationRecord, DisplayUpdate } from '../state.js';
 export type ReviewCorrectionDigests = Readonly<Record<string, string>>;
 
 export interface ReviewRequest {
+  declined?: string;
+
   retain(text: string): void;
 
   finalCorrection(digests: ReviewCorrectionDigests): void;
@@ -74,6 +76,19 @@ export interface ReviewRequest {
     verifiedBase(base: string): void;
   };
 }
+
+/** a finished review whose continuation waits for delivery to reopen. it holds the outcome, which goes with that turn. */
+export interface ReviewContinuation {
+  argument: string;
+  outcome: string[];
+  correctionDigests?: ReviewCorrectionDigests;
+  expansion?: ReviewExpansion;
+  verification?: ReviewVerification;
+}
+
+/** the outcome quotes reviewer output, so it reaches the agent only as an untrusted report. */
+export const reviewReport = ({ argument, outcome }: ReviewContinuation) =>
+  [`Outcome of /review ${argument}:`, ...outcome].join('\n');
 
 /** what a review needs from the coordinator. */
 interface ReviewHost {
@@ -111,6 +126,7 @@ interface ReviewHost {
 
   finalCorrection?: ReviewRequest['finalCorrection'];
   feedback?: ReviewRequest['feedback'];
+  declined?: ReviewRequest['declined'];
 
   retainedReport(
     name: string,
@@ -132,22 +148,25 @@ interface ReviewHost {
   idle(): boolean;
 }
 
-/** `/review`'s file names: quotes or a backslash keep a space inside one name. */
+const reviewName = /(?:[^\s"'\\]|\\[^]|"[^"]*"|'[^']*')+/g;
+
+/** `/review`'s file names: quotes or a backslash keep a space inside one name. none when a quote or a final backslash is left open. */
 function reviewNames(argument: string): string[] {
-  return [...argument.matchAll(/(?:[^\s"'\\]|\\[^]|"[^"]*"|'[^']*')+/g)].map(
-    ([name]) =>
-      name.replace(
-        /\\([^])|"([^"]*)"|'([^']*)'/g,
-        (_, escaped?: string, double?: string, single?: string) =>
-          escaped ?? double ?? single!,
-      ),
+  if (argument.replace(reviewName, '').trim()) return [];
+
+  return [...argument.matchAll(reviewName)].map(([name]) =>
+    name.replace(
+      /\\([^])|"([^"]*)"|'([^']*)'/g,
+      (_, escaped?: string, double?: string, single?: string) =>
+        escaped ?? double ?? single!,
+    ),
   );
 }
 
 export class FileReviews {
   private current?: ReviewLifetime;
   private retained = new Set<ReviewLifetime>();
-  private pending?: string;
+  private pending?: { argument: string; declined?: string };
 
   constructor(
     private readonly failed: (error: unknown) => void,
@@ -185,13 +204,13 @@ export class FileReviews {
     return this.active || this.carrying;
   }
 
-  /** the files of the agent's request that hasn't started. */
-  get requested(): string | undefined {
+  /** the agent's request that hasn't started. */
+  get requested() {
     return this.pending;
   }
 
   /** records the agent's request, or refuses with the reason. */
-  request(argument: string, allowEmpty = false): void {
+  request(argument: string, allowEmpty = false, declined?: string): void {
     if (this.busy)
       throw new Error(
         'A /review is already running. Request another once it ends.',
@@ -199,7 +218,7 @@ export class FileReviews {
 
     if (this.pending !== undefined)
       throw new Error(
-        `A /review of ${this.pending} is already waiting to run. That request stands.`,
+        `A /review of ${this.pending.argument} is already waiting to run. That request stands.`,
       );
 
     if (
@@ -208,14 +227,14 @@ export class FileReviews {
     )
       throw new Error('Name the files to review.');
 
-    this.pending = argument;
+    this.pending = { argument, declined };
   }
 
-  takeRequest(): string | undefined {
-    const argument = this.pending;
+  takeRequest() {
+    const request = this.pending;
     this.pending = undefined;
 
-    return argument;
+    return request;
   }
 
   stop(reason: Error): Promise<void> | undefined {
@@ -1084,6 +1103,7 @@ async function runReview(
         const text = brief({
           texts,
           known: reported,
+          declined: host.declined,
           ...(context && { citationDirectory: relative(root, cwd) }),
           ...(verification && {
             verification: {
@@ -1299,6 +1319,7 @@ async function runReview(
           correctionPrompt({
             targets: files,
             findings,
+            declined: host.declined,
             allowExpansion: allowExpansion && !verification,
             checkoutRoot: !!prepared,
           }),
@@ -1338,7 +1359,8 @@ async function runReview(
       const before = known;
       known = final;
 
-      if (committed) committedFailures = final;
+      // a changed final snapshot holds corrections the prepared commit lacks
+      if (committed && unchanged) committedFailures = final;
 
       if (unchanged) return outcome(settled, true, final.length);
 
@@ -1405,20 +1427,22 @@ async function runReview(
           `Expansion for blocker ${sentBlockers.indexOf(finding) + 1}: ${reason}`,
         );
 
+      verification = {
+        texts: checkoutTexts(root, cwd, texts),
+        blockers,
+        declined: declined.map(({ finding, reason }) => ({
+          finding: blockers[sentBlockers.indexOf(finding)]!,
+          reason,
+        })),
+      };
+
       return {
         ...outcome(stop, false, failures.length),
         expansion: {
           root,
           tip: feedback!.tip,
           corrected: checkoutTexts(root, cwd, corrected.texts),
-          discovery: {
-            texts: checkoutTexts(root, cwd, texts),
-            blockers,
-            declined: declined.map(({ finding, reason }) => ({
-              finding: blockers[sentBlockers.indexOf(finding)]!,
-              reason,
-            })),
-          },
+          discovery: verification,
         },
       };
     }
