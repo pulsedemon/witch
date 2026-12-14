@@ -612,6 +612,7 @@ test('a future shared observation is repaired once and does not beat a fresh den
 
   const future: AccountReading = {
     limits: [limit('7D', 64, ahead)],
+    creditBalance: { amount: '50', observedAt: ahead },
     ordinaryUsage: { allowed: true, observedAt: ahead },
   };
 
@@ -626,6 +627,11 @@ test('a future shared observation is repaired once and does not beat a fresh den
   try {
     assert.deepEqual(late.latest()?.ordinaryUsage, {
       allowed: true,
+      observedAt: 0,
+    });
+
+    assert.deepEqual(late.latest()?.creditBalance, {
+      amount: '50',
       observedAt: 0,
     });
 
