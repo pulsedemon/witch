@@ -210,8 +210,6 @@ test('automatic placement accepts single work and review keeps its coverage rule
       installed,
     );
 
-    assert.equal(typeof policy, 'object');
-
     if (typeof policy === 'string') assert.fail(policy);
 
     assert.equal(policy.work[kind as keyof typeof policy.work], 'auto');

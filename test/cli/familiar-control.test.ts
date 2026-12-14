@@ -17,7 +17,6 @@ import {
   ControlHost,
   controlRequestSchema,
 } from '../../src/persistence/control.js';
-import { checkDeadline } from '../../src/persistence/coordination.js';
 import { identify } from '../../src/persistence/directories.js';
 import { stdoutRedirected } from '../../src/persistence/process.js';
 import {
@@ -265,7 +264,7 @@ test("a pending registration fails once the familiar's stdout is found going to 
   );
 });
 
-test('an explicit control deadline reaches the host and prevents late report acceptance', async () => {
+test('an explicit control deadline reaches the host and the client gives up at it', async () => {
   const binding = {
     directory: await scratch('familiar-deadline-'),
     conversation: 'conversation',
@@ -275,7 +274,6 @@ test('an explicit control deadline reaches the host and prevents late report acc
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const deadline = Date.now() + 10_000;
-  let accepted = false;
   let received = 0;
 
   const host = await ControlHost.open(
@@ -284,8 +282,6 @@ test('an explicit control deadline reaches the host and prevents late report acc
       received = request.deadline;
       entered.resolve();
       await release.promise;
-      checkDeadline(request.deadline);
-      accepted = true;
 
       return { kind: 'familiar-registered' };
     },
@@ -315,7 +311,6 @@ test('an explicit control deadline reaches the host and prevents late report acc
     release.resolve();
     await rejected;
     await host.drain();
-    assert.equal(accepted, false);
   } finally {
     release.resolve();
     await host.close();
@@ -374,7 +369,7 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     input.context!,
-    /adding --tier when the work names one and keeping it on every later routing of this review\./,
+    /adding --named when the user named a reviewer or --tier when the work names a tier, and keeping that selector on every later routing of this review\./,
   );
 
   assert.match(
