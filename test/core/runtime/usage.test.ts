@@ -1116,37 +1116,71 @@ test('an empty Codex probe reply keeps a window it left unchanged while another 
   assert.deepEqual(published.at(-1)!.codex!.limits, [full]);
 });
 
-test('a Codex probe keeps the later-requested permission whether or not one was reported while it ran', async () => {
+test('a Codex probe reply cannot replace a window it left unchanged with an older sample of it', async () => {
+  const { b, usage, published } = readings('codex');
+
+  const full = window('7D', 100, {
+    requestStartedAt: now - 1000,
+    observedAt: now,
+  });
+
+  usage.report('codex', { limits: [full] });
+  const read = pending();
+  b.accountRead = () => read.promise;
+  const probing = usage.refresh('codex', '/w', { force: true });
+
+  usage.report('codex', {
+    limits: [],
+    funding: { kind: 'unavailable', observedAt: now },
+  });
+
+  read.settle([
+    window('7D', 40, { requestStartedAt: now - 2000, observedAt: now }),
+  ]);
+
+  await probing;
+  assert.deepEqual(published.at(-1)!.codex!.limits, [full]);
+});
+
+test('a Codex probe keeps the later-requested spending and permission whether or not one was reported while it ran', async () => {
   for (const during of [false, true]) {
     const { b, usage, published } = readings('codex');
+    const denied = { requestStartedAt: now - 2000, observedAt: now - 1000 };
+    const earlier = { requestStartedAt: now - 3000, observedAt: now };
 
-    const denied = {
-      allowed: false,
-      requestStartedAt: now - 2000,
-      observedAt: now - 1000,
+    const refused = {
+      funding: { kind: 'unavailable' as const, ...denied },
+      creditAccess: { state: 'unavailable' as const, ...denied },
+      ordinaryUsage: { allowed: false, ...denied },
     };
 
     const older = {
-      allowed: true,
-      requestStartedAt: now - 3000,
-      observedAt: now,
+      funding: {
+        kind: 'credits' as const,
+        balance: '90',
+        available: true,
+        unlimited: false,
+        ...earlier,
+      },
+      creditAccess: { state: 'available' as const, ...earlier },
+      ordinaryUsage: { allowed: true, ...earlier },
     };
 
-    if (!during) usage.report('codex', { limits: [], ordinaryUsage: denied });
+    if (!during) usage.report('codex', { limits: [], ...refused });
 
     const read = Promise.withResolvers<AccountReading>();
     b.accountRead = () => read.promise;
     const probing = usage.refresh('codex', '/w', { force: true });
 
     usage.report('codex', {
-      limits: [],
-      funding: { kind: 'unavailable', observedAt: now },
-      ...(during && { ordinaryUsage: older }),
+      limits: [window('7D', 10, { observedAt: now })],
+      ...(during && older),
     });
 
-    read.resolve({ limits: [], ordinaryUsage: during ? denied : older });
+    read.resolve({ limits: [], ...(during ? refused : older) });
     await probing;
-    assert.deepEqual(published.at(-1)!.codex!.ordinaryUsage, denied);
+    const { funding, creditAccess, ordinaryUsage } = published.at(-1)!.codex!;
+    assert.deepEqual({ funding, creditAccess, ordinaryUsage }, refused);
   }
 });
 
