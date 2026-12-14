@@ -345,7 +345,7 @@ for (const replacement of ['handoff', 'origin', 'rollback'] as const) {
   });
 }
 
-test('an interrupted handoff summary restores registration before source resume', async (t) => {
+test('an interrupted handoff summary keeps the live source registered for its resume', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
   const { start, store } = await unitCoordinationFixture(cleanup);
 
@@ -373,15 +373,7 @@ test('an interrupted handoff summary restores registration before source resume'
     assert.equal(a.coordinator.snapshot.conversation!.agent, 'a');
     assert.equal(await store.isOpen(bound.conversation), true);
     assert.deepEqual((await peer.query()).unregistered, []);
-    const current = await a.binding();
-    assert.notEqual(current.activation, bound.activation);
-    assert.equal(current.conversation, bound.conversation);
-
-    assert.equal(
-      (await callControl(bound, { kind: 'release', claim: claim.id })).kind,
-      'error',
-    );
-
+    assert.deepEqual(await a.binding(), bound);
     assert.deepEqual((await a.query()).ownClaim, claim);
     assert.equal(a.a.sessions.length, 1);
     assert.equal(a.a.inputs.length, inputs);
@@ -394,10 +386,6 @@ test('an interrupted handoff summary restores registration before source resume'
     a.a.gate = undefined;
     await a.coordinator.send('Resume source');
     assert.equal(a.a.inputs.at(-1)!.session, source);
-    assert.ok(a.a.inputs.at(-1)!.context!.includes(current.activation));
-    assert.match(a.a.inputs.at(-1)!.context!, /^Control command:/m);
-    assert.ok(!a.a.inputs.at(-1)!.context!.includes(bound.activation));
-    await a.coordinator.send('Continue source');
     assert.doesNotMatch(a.a.inputs.at(-1)!.context!, /Control command:/);
   } finally {
     gate.open();

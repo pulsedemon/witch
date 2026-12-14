@@ -5,7 +5,6 @@ import { fileURLToPath } from 'node:url';
 import { test, vi } from 'vitest';
 import { createElement } from 'react';
 import type { Snapshot } from '../../src/core/snapshot.js';
-import { SidebarView } from '../fixtures/ui.js';
 import { App } from '../../src/ui/App.js';
 import { CodexAdapter } from '../../src/agents/codex/adapter.js';
 import { Coordinator } from '../../src/core/coordinator.js';
@@ -21,11 +20,12 @@ import {
   settle,
   draft,
   sidebarTerminal,
+  SidebarView,
+  ENTER,
 } from '../fixtures/ui.js';
 import { until } from '../fixtures/within.js';
 import { unitFixture as coordinatorFixture } from '../fixtures/coordinator.js';
 import { TurnGate } from '../fixtures/agent.js';
-import { ENTER } from '../fixtures/ui.js';
 
 test('the status line waits for a live model and uses its runtime label, and the phase row shows its permission mode', async () => {
   const { app, coordinator } = fake({
@@ -1354,11 +1354,11 @@ test("a familiar-only runtime's balance gets its own sidebar row, and the label 
         limits: [],
         funding: {
           kind: 'credits',
-          balance: '21.87',
           unlimited: false,
           available: true,
           observedAt: now,
         },
+        creditBalance: { amount: '21.87', observedAt: now },
       },
     },
   });

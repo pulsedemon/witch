@@ -416,7 +416,6 @@ for (const missing of ['stale credits', 'missing credit access'] as const)
     try {
       const funding = {
         kind: 'credits' as const,
-        balance: missing === 'stale credits' ? '0' : '27.123400',
         unlimited: false,
         available: missing !== 'stale credits',
         observedAt:
@@ -428,16 +427,20 @@ for (const missing of ['stale credits', 'missing credit access'] as const)
       f.coordinator.accountUsage.report('b', {
         limits: [window(100, now)],
         funding,
+        creditBalance: {
+          amount: missing === 'stale credits' ? '0' : '27.123400',
+          observedAt: funding.observedAt,
+        },
       });
 
       f.b.accountReading = {
         limits: [window(100, now)],
         funding: {
           ...funding,
-          balance: '27.123400',
           available: true,
           observedAt: now,
         },
+        creditBalance: { amount: '27.123400', observedAt: now },
         creditAccess: { state: 'available', observedAt: now },
       };
 
@@ -527,22 +530,29 @@ test('a route right after opencode ran out of credits reads its balance again, a
 
   const f = await start(t.onTestFinished);
   const source = { balance: '0.00', reads: 0 };
+  const realNow = Date.now.bind(Date);
+  vi.spyOn(Date, 'now').mockImplementation(() => realNow() + source.reads);
+
+  t.onTestFinished(() => {
+    vi.restoreAllMocks();
+  });
 
   f.coordinator.accountUsage.register({
     id: 'opencode',
     read: async () => {
-      // each read is observed after the refusal it may lift
-      const observedAt = Date.now() + ++source.reads;
+      // each read moves the clock past the refusal it may lift, so its observation is never in the future
+      source.reads++;
+      const observedAt = Date.now();
 
       return {
         limits: [],
         funding: {
           kind: 'credits',
-          balance: source.balance,
           unlimited: false,
           available: true,
           observedAt,
         },
+        creditBalance: { amount: source.balance, observedAt },
         creditAccess: { state: 'available', observedAt },
       };
     },

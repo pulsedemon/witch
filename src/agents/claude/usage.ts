@@ -97,11 +97,11 @@ export function accountReading(
   if (!available) {
     return {
       limits: [],
-      limitsClearedAt: observedAt,
+      limitsClearedAt: receivedAt,
       modelLimits: [],
       modelLimitsObservedAt: receivedAt,
-      funding: { kind: 'unavailable', observedAt },
-      creditAccess: { state: 'unknown', observedAt },
+      funding: { kind: 'unavailable', observedAt: receivedAt },
+      creditAccess: { state: 'unknown', observedAt: receivedAt },
     };
   }
 

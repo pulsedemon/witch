@@ -313,6 +313,66 @@ test('the fixed instructions leave settled decisions to the agent outside the bl
   }
 });
 
+test('the fixed instructions authorize refactoring a design cause that recurring findings trace to', async () => {
+  const f = await unitFixture();
+
+  try {
+    await f.coordinator.send('Initial task');
+    const context = f.a.inputs.at(-1)!.context!;
+
+    const rules = context
+      .split('\n\n')
+      .filter((paragraph) =>
+        paragraph.startsWith('When repeated review findings'),
+      );
+
+    assert.equal(rules.length, 1, context);
+    const rule = rules[0]!;
+
+    assert.match(
+      rule,
+      /trace to one design cause in code the task's change already modifies/,
+    );
+
+    assert.match(
+      rule,
+      /refactor that design in the current change without asking the user first/,
+    );
+
+    assert.match(
+      rule,
+      /Don't wait for a review loop or retry limit to run out/,
+    );
+
+    assert.match(
+      rule,
+      /act once two or more findings or attempts show the same cause/,
+    );
+
+    assert.match(
+      rule,
+      /Name the cause and the findings that trace to it in your reply and in the pull request description/,
+    );
+
+    assert.match(
+      rule,
+      /Its plan still gets the plan review your rules require/,
+    );
+
+    assert.match(
+      rule,
+      /carry the plan out without waiting for approval unless the review rules require presenting it/,
+    );
+
+    assert.match(
+      rule,
+      /Ask the user only when the refactor needs a product or scope decision or would change code outside the task/,
+    );
+  } finally {
+    await f.coordinator.close();
+  }
+});
+
 test('the fixed push instructions require exact review or verified final non-blocking corrections', async () => {
   const f = await unitFixture();
 

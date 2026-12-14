@@ -129,6 +129,8 @@ export class SessionCoordination {
   readonly reviews = new ReviewOwnership({
     observed: () => !!this.active?.accepting && !!this.ledger,
     context: (project) => this.context(project),
+    claims: () => this.registry.claims(),
+    scope: (cwd, signal, track) => this.memory.scopePaths(cwd, signal, track),
     released: (reference) => this.work.blocked(reference),
     current: () => {
       const active = this.admit();
@@ -160,7 +162,7 @@ export class SessionCoordination {
   private familiarHost!: ControlHost;
   private live?: () => AgentSession | undefined;
   /** records an agent's `--review` request, or throws the reason it can't run. */
-  requestReview?: (files: string) => void;
+  requestReview?: (files: string, deadline?: number) => void | Promise<void>;
   /** answers `--route` outside the serialized claim queue, so background claim work doesn't delay it. */
   router?: ReturnType<typeof router>;
   ownFamiliars?: Pick<Reviewers, 'report' | 'update'>;
@@ -1164,9 +1166,9 @@ export class SessionCoordination {
       if (!this.requestReview)
         throw new Error('This Witch cannot run reviews.');
 
-      this.requestReview(action.files);
-
-      return Promise.resolve({ kind: 'review', admitted: true });
+      return Promise.resolve(
+        this.requestReview(action.files, request.deadline),
+      ).then(() => ({ kind: 'review', admitted: true }));
     }
 
     if (request.action.kind === 'route') {

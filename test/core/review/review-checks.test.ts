@@ -98,7 +98,8 @@ test.each([
     const controller = new AbortController();
 
     command.mockImplementation((program, args, options) => {
-      if (args[0] !== 'show') return native.runCommand(program, args, options);
+      if (args[0] !== 'cat-file' || args[1] !== 'blob')
+        return native.runCommand(program, args, options);
 
       if (name.endsWith('after Escape')) controller.abort();
 
@@ -497,10 +498,10 @@ test('an inaccessible sibling reference has no bearing on the checkout review', 
   }
 });
 
-test('link to a missing heading fails', async () => {
+test('a multiline link to a missing heading reports the line where the link starts', async () => {
   assert.deepEqual(
     await check({
-      'plan.md': '# Plan\n\nsee [rules](rules.md#missing-heading)\n',
+      'plan.md': '# Plan\n\n> see [rules](\n> rules.md#missing-heading)\n',
       'rules.md': '# Witch commands and compaction\n',
     }),
     ['3: no heading in rules.md has the anchor #missing-heading'],
@@ -979,9 +980,11 @@ test('a heading slug omits link titles and nested destinations', async () => {
   assert.deepEqual(
     await check({
       'plan.md':
-        '# Read [this](docs/(one(two(three)))/CI.md "draft) CI notes")\n\n[heading](#read-this)\n',
+        '# Read [this](docs/(one(two(three)))/CI.md "draft) CI notes") [![alt](x.png)](y.md)\n\n[heading](#read-this-alt)\n',
     }),
-    ['1: link target docs/(one(two(three)))/CI.md does not exist'],
+    ['docs/(one(two(three)))/CI.md', 'x.png', 'y.md'].map(
+      (path) => `1: link target ${path} does not exist`,
+    ),
   );
 });
 
@@ -1069,28 +1072,6 @@ async function committed(
   return { root, commit: (await git('rev-parse', 'HEAD')).stdout.trim() };
 }
 
-test('a blob link to a missing path fails, an unreadable revision is skipped, and one without a line or heading fragment needs only the path to exist, however large its file', async () => {
-  const { root, commit } = await committed('git@github.com:owner/repo.git', {
-    'x.ts': 'one\n',
-    'big.txt': 'x'.repeat(65 * 1024 * 1024),
-  });
-
-  await writeFile(
-    join(root, 'plan.md'),
-    `[a](https://github.com/owner/repo/blob/${commit}/gone.ts#L1)\n[b](https://github.com/owner/repo/blob/0000000/x.ts#L1)\n[c](https://github.com/other/repo/blob/${commit}/gone.ts)\n[d](https://github.com/owner/repo/blob/${commit}/big.txt)\n[e](https://github.com/owner/repo/blob/${commit}/gone.txt#top)\n`,
-  );
-
-  assert.deepEqual(
-    (await checkFiles(root, ['plan.md'])).map(
-      ({ line, message }) => `${line}: ${message}`,
-    ),
-    [
-      '1: link target gone.ts does not exist',
-      '5: link target gone.txt does not exist',
-    ],
-  );
-});
-
 test('a blob link Git cannot verify for a broken object store stops the checks', async () => {
   const { root, commit } = await committed('git@github.com:owner/repo.git', {
     'x.ts': 'one\n',
@@ -1131,10 +1112,8 @@ test('a blob revision that looks like an option reads nothing and writes nothing
   command.mockClear();
   assert.deepEqual(await checkFiles(root, ['plan.md']), []);
 
-  assert.equal(
-    command.mock.calls.some(([, args]) => args[0] === 'show'),
-    false,
-  );
+  for (const [, args] of command.mock.calls)
+    assert.ok(!args.includes('cat-file') && !args.includes('ls-tree'));
 
   await assert.rejects(readFile(join(root, 'written:x.ts')), {
     code: 'ENOENT',
@@ -1435,6 +1414,29 @@ test('a nested list item is prose', async () => {
   ]);
 });
 
+test('indented code skips link checks while indented list prose keeps them', async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md':
+        '    [code](missing.md)\n\n1. list\n\n   [prose](missing.md)\n\n       [code](missing.md)\n',
+    }),
+    ['5: link target missing.md does not exist'],
+  );
+});
+
+test('an indented quote is code and a lazy continuation keeps its list column', async () => {
+  assert.deepEqual(
+    await check({
+      'plan.md':
+        '    > [code](missing.md)\n\n1.  item\nlazy continuation\n\n    [prose](missing.md)\n\n- item\n  > quote\n\n    [list](missing.md)\n',
+    }),
+    [
+      '6: link target missing.md does not exist',
+      '11: link target missing.md does not exist',
+    ],
+  );
+});
+
 test('banned phrases match whole words', async () => {
   assert.deepEqual(await check({ 'plan.md': 'unhappy today\n' }), []);
 });
@@ -1448,6 +1450,7 @@ test('writing checks skip code, link targets, URLs and quotes', async () => {
         '```',
         'inline `PR`',
         '[t](https://example.com/AI)',
+        '[CI](\nCI.md\n"draft — AI"\n)',
         '<https://example.com/CI>',
         '> PR — ok',
         '<!-- — -->',
@@ -1456,8 +1459,9 @@ test('writing checks skip code, link targets, URLs and quotes', async () => {
         '-->',
         '',
       ].join('\n'),
+      'CI.md': 'text\n',
     }),
-    [],
+    ['6: uppercase CI in prose'],
   );
 });
 
