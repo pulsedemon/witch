@@ -21,6 +21,7 @@ import {
   type ModelSelection,
 } from './runtime/models.js';
 import { comparable, resolve } from './runtime/routing.js';
+import { evidenceAt } from './runtime/shared-usage.js';
 import { agentLabel, waitWhile, type Snapshot } from './snapshot.js';
 import type { ConversationRecord } from './state.js';
 import {
@@ -63,7 +64,6 @@ export interface SwitchHost {
     prompt: string,
     kind: 'turn' | 'handoff',
     options?: {
-      continuation?: true;
       images?: readonly string[];
       canDispatch?: () => boolean;
     },
@@ -201,25 +201,25 @@ export class RuntimeSwitch {
       ) => Promise<ConversationRecord['sessions'][string]>,
     ) => Promise<void>,
   ): Promise<void> {
-    let selected: ConversationRecord['sessions'][string] | undefined;
+    const live = this.host.session();
+    let retained = false;
 
     try {
       await change(async (session) => {
-        selected = await this.applyModel(session, selection);
+        const selected = await this.applyModel(session, selection);
 
-        // this apply holds the conversation, so only close drops the canceled row `choose` saves
         if (this.host.cancelled() || session.closed)
           throw new Refusal('Model change canceled', true);
 
+        // a live session keeps its applied preference even if the subsequent save fails.
+        retained = session === live;
+
         return selected;
       });
+
+      retained = true;
     } finally {
-      // a live session keeps the model it took when its save fails; a session started for the choice rolls it back
-      if (
-        selected &&
-        this.host.conversation().sessions[selection.agent] === selected
-      )
-        this.choices.get(selection)?.applied();
+      if (retained) this.choices.get(selection)?.applied();
     }
   }
 
@@ -512,9 +512,20 @@ export class RuntimeSwitch {
   }
 
   private reviewChoice?: ModelSelection;
+  /** the source is still stopping for the review choice, which then stays committed. */
+  private reviewSettling = false;
 
   get reviewSwitchPending(): boolean {
     return !!this.reviewChoice;
+  }
+
+  /** false while the source settles for a committed review choice, which a stop then leaves running. */
+  cancelReviewChoice(): boolean {
+    if (this.reviewSettling) return false;
+
+    if (this.reviewChoice) this.selectedReviewChoice(this.reviewChoice);
+
+    return true;
   }
 
   private selectedReviewChoice(selection: ModelSelection): void {
@@ -553,7 +564,14 @@ export class RuntimeSwitch {
     host.publish({ pendingModel: selection });
 
     try {
-      await Promise.all([hold.stop(), hold.settling]);
+      this.reviewSettling = true;
+
+      try {
+        await Promise.all([hold.stop(), hold.settling]);
+      } finally {
+        this.reviewSettling = false;
+      }
+
       let retrying = false;
 
       do {
@@ -561,6 +579,7 @@ export class RuntimeSwitch {
           host.subscribe,
           () =>
             !host.closed() &&
+            this.reviewChoice === selection &&
             (!retrying || this.manualRecovery?.selection === selection) &&
             (host.snapshot().phase === 'recovery' ||
               host.snapshot().phase === 'editing'),
@@ -569,7 +588,9 @@ export class RuntimeSwitch {
         if (
           host.closed() ||
           (retrying && this.manualRecovery?.selection !== selection) ||
-          !(await hold.ready())
+          this.reviewChoice !== selection ||
+          !(await hold.ready()) ||
+          this.reviewChoice !== selection
         )
           return;
 
@@ -719,11 +740,8 @@ export class RuntimeSwitch {
 
           record?.applied();
 
-          if (
-            readyToContinue &&
-            !host.cancelled() &&
-            (!request || this.pending === request)
-          )
+          if (host.cancelled()) host.failed(true);
+          else if (readyToContinue && (!request || this.pending === request))
             host.failed(false);
 
           // the destination never asked the source's questions; a failed switch keeps them
@@ -909,7 +927,7 @@ export class RuntimeSwitch {
       })
       .catch(() => {});
 
-    return host.conversation().agent !== agent;
+    return !host.cancelled() && host.conversation().agent !== agent;
   }
 
   /** refreshes the other runtimes' usage, then hands off to the best qualifying one or posts why none can continue. */
@@ -1011,7 +1029,7 @@ export class RuntimeSwitch {
         return { reason: `${name} reports no usage limits` };
 
       const unseen =
-        mark && limits.some(({ observedAt }) => observedAt <= mark.at);
+        mark && limits.some((limit) => evidenceAt(limit) <= mark.at);
 
       if (!currentLimits(limits, now) || unseen)
         return {

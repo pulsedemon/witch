@@ -1,5 +1,24 @@
-import type { ReportDelivery, TurnResult } from '../agents/types.js';
+import { dirname } from 'node:path';
+import { joinStops, NativeStop, stopDeadline } from '../agents/shutdown.js';
+import type {
+  AgentStopOptions,
+  ReportDelivery,
+  TurnResult,
+} from '../agents/types.js';
 import { errorMessage } from '../errors.js';
+import { replyMargin } from '../persistence/control.js';
+import { controlWindow } from '../persistence/control-window.js';
+import {
+  captureTip,
+  checkReviewTip,
+  checkExpandedReviewBinding,
+  verificationInstruction,
+  type ReviewExpansion,
+  type ReviewVerification,
+} from './review/expanded-review.js';
+import type { ReviewBatch } from './review/feedback-receipts.js';
+import { ReviewCaptures, ReviewPreflights } from './review/review-lifetime.js';
+import { interruptibleRead } from './review/review-files.js';
 import type { ConversationStore } from '../persistence/store.js';
 import type { Attachments } from './attachments.js';
 import type { Compaction } from './compaction.js';
@@ -76,6 +95,15 @@ interface Continuation {
   argument: string;
   outcome: string[];
   correctionDigests?: ReviewCorrectionDigests;
+  expansion?: ReviewExpansion;
+  verification?: ReviewVerification;
+}
+
+interface PendingFeedbackReview {
+  batch: ReviewBatch;
+  tip: Promise<string | undefined>;
+  expansion?: ReviewExpansion;
+  capture: AbortController;
 }
 
 const unbound =
@@ -108,6 +136,10 @@ export class PromptDelivery {
   /** the halt count of an idle submission waiting for an older drain to settle before it drains again. */
   private waiting?: number;
   private continuing?: Continuation;
+  private readonly reviewPreflights = new ReviewPreflights();
+  private pendingFeedbackReview?: PendingFeedbackReview;
+  private readonly reviewCaptures = new ReviewCaptures();
+  private expansionTurn?: { batch: ReviewBatch; expansion: ReviewExpansion };
   /** bumped by every drop, so a continuation that a stop or /clear overtook during its checks never dispatches. */
   private reviewEpoch = 0;
 
@@ -125,7 +157,8 @@ export class PromptDelivery {
     private readonly coordination?: SessionCoordination,
   ) {
     if (coordination)
-      coordination.requestReview = (files) => this.requestReview(files);
+      coordination.requestReview = (files, deadline) =>
+        this.requestReview(files, deadline);
   }
 
   get admitted(): Promise<unknown> {
@@ -171,7 +204,6 @@ export class PromptDelivery {
     )
       return false;
 
-    // a submission made after an error runs past it
     if (this.deferred?.submission === this.halts || this.waiting === this.halts)
       return true;
 
@@ -212,7 +244,10 @@ export class PromptDelivery {
   }
 
   /** records the session agent's `--review` request, from a turn or a native run outside one, which runs after that work and the queued prompts. */
-  requestReview(argument: string): void {
+  requestReview(
+    argument: string,
+    deadline = Date.now() + controlWindow,
+  ): void | Promise<void> {
     const { phase } = this.host.snapshot();
 
     if (this.host.opening() || (phase !== 'idle' && phase !== 'running'))
@@ -237,28 +272,116 @@ export class PromptDelivery {
         "Witch holds automatic work until your user's next prompt, so it can't take a /review request now.",
       );
 
-    this.host.reviews.request(argument);
+    const batch = this.feedback.reviewRequester();
+
+    const expansion =
+      this.expansionTurn?.batch === batch
+        ? this.expansionTurn?.expansion
+        : undefined;
+
+    if (batch && Date.now() + replyMargin >= deadline)
+      throw new Error(
+        'The control request ran out of time to capture the prepared commit.',
+      );
+
+    this.host.reviews.request(argument, expansion !== undefined);
+
+    const admission = batch
+      ? this.captureReview(batch, expansion, deadline)
+      : undefined;
+
     this.feedback.reviewRequested();
     this.repair.reviewRequested();
     this.host.notice(`Pending: /review ${argument}`);
     this.drainAfter();
+
+    return admission;
+  }
+
+  private captureReview(
+    batch: ReviewBatch,
+    expansion: ReviewExpansion | undefined,
+    deadline: number,
+  ) {
+    const { cwd, id } = this.host.current();
+    const stop = new AbortController();
+
+    const timeout = AbortSignal.timeout(
+      Math.max(0, deadline - Date.now() - replyMargin),
+    );
+
+    const { signal, tip, cleanup } = captureTip(cwd, timeout, stop.signal);
+    this.reviewCaptures.track(id, cleanup);
+    const inbox = this.turns.beginReport(id);
+
+    void cleanup
+      .catch((error: unknown) => {
+        if (timeout.aborted && signal.reason === timeout.reason) {
+          const text = `Review HEAD cleanup failed: ${errorMessage(error)}`;
+          this.turns.reportNotice(inbox, text);
+        }
+      })
+      .finally(() => {
+        this.turns.endReport(inbox);
+      });
+
+    const admitted = interruptibleRead(async () => {
+      const bound = await (expansion ? tip : tip.catch(() => undefined));
+      signal.throwIfAborted();
+
+      if (expansion) await this.feedback.prepareVerification(batch, signal);
+
+      return bound;
+    }, signal).catch((error: unknown) => {
+      if (this.pendingFeedbackReview?.capture === stop) {
+        if (!expansion && timeout.aborted && !stop.signal.aborted)
+          return undefined;
+
+        this.dropReviewRequest(
+          `its prepared commit could not be bound: ${errorMessage(error)}`,
+        );
+      }
+
+      throw error;
+    });
+
+    this.pendingFeedbackReview = {
+      batch,
+      expansion,
+      capture: stop,
+      tip: admitted.catch(() => undefined),
+    };
+
+    return admitted.then(() => {});
   }
 
   /** a pause stops work as Escape does, so the waiting /review it would restart goes too; its delivery hold stays the pause's. */
-  pauseStop(stop: () => Promise<void>): Promise<void> {
-    this.dropReviewRequest('a peer paused the work');
+  pauseStop(stop: (options: AgentStopOptions) => Promise<void>): Promise<void> {
+    const owner = this.host.record()?.id;
+    const checked = this.reviewPreflights.get(owner)?.checked;
+    const deadline = stopDeadline();
+    const captures = this.reviewCaptures.stopping(owner, deadline);
+    this.dropReviewRequest('a peer paused the work', undefined, { deadline });
 
-    return stop();
+    return joinStops([checked, captures, stop({ deadline })]);
   }
 
   /** a request that hasn't started, or a finished review's continuation, doesn't outlive the work that asked for it, so it can't run after an unrelated prompt. */
   dropReviewRequest(
     why: string,
     argument = this.host.reviews.takeRequest(),
+    options: AgentStopOptions = {},
   ): void {
     this.reviewEpoch++;
     const continuing = this.continuing;
     this.continuing = undefined;
+
+    const stop = new NativeStop({
+      ...options,
+      deadline: stopDeadline(options.deadline),
+    });
+
+    this.reviewPreflights.get(this.host.record()?.id)?.stop.abort(stop);
 
     if (continuing !== undefined)
       this.endReview(undefined).catch((error: unknown) =>
@@ -266,6 +389,8 @@ export class PromptDelivery {
       );
 
     if (argument !== undefined) {
+      this.pendingFeedbackReview?.capture.abort(stop);
+      this.pendingFeedbackReview = undefined;
       this.repair.reviewDropped();
 
       this.feedback
@@ -343,10 +468,11 @@ export class PromptDelivery {
 
     const record = this.host.record();
     const epoch = this.reviewEpoch;
+    const pending = this.pendingFeedbackReview;
     // the request stays pending through this read, so a stop, a pause or a prompt meanwhile still finds it
-    const lost = await this.bindingLost();
+    const binding = await this.checkReviewBinding();
+    const tip = await pending?.tip;
 
-    // a drop meanwhile bumps the epoch, so an identical request admitted after it isn't judged by this read
     if (
       this.host.record() !== record ||
       this.host.reviews.requested !== argument ||
@@ -355,8 +481,16 @@ export class PromptDelivery {
     )
       return true;
 
+    const lost = binding ?? this.revokedReview();
+
     if (lost) {
       this.dropReviewRequest(lost);
+
+      return true;
+    }
+
+    if (pending && this.feedback.reviewBinding() !== pending.batch) {
+      this.dropReviewRequest('the review lost its feedback batch');
 
       return true;
     }
@@ -366,18 +500,46 @@ export class PromptDelivery {
     this.repair.reviewTaken();
     const outcome: string[] = [];
     let correctionDigests: ReviewCorrectionDigests | undefined;
+    let expansion: ReviewExpansion | undefined;
+    let verifiedBase: string | undefined;
+    let verification: Continuation['verification'];
+    this.pendingFeedbackReview = undefined;
 
-    // a review that ends without its continuation leaves its outcome for a later turn, still as a report
     const keep = () => {
       if (record && this.host.record() === record)
         this.turns.retainReport(record.id, reviewReport({ argument, outcome }));
     };
 
     try {
-      await this.host.review(argument, {
-        retain: (text) => outcome.push(text),
-        finalCorrection: (digests) => (correctionDigests = digests),
-      });
+      if (pending && !tip) {
+        outcome.push(
+          'Witch could not capture the prepared commit for the feedback review.',
+        );
+
+        verification = { batch: pending.batch, tip: '' };
+      } else {
+        const settled = await this.host.review(argument, {
+          retain: (text) => outcome.push(text),
+          finalCorrection: (digests) => (correctionDigests = digests),
+          ...(pending &&
+            tip && {
+              feedback: {
+                batch: pending.batch,
+                tip,
+                expansion: pending.expansion,
+                handOff: (value) => (expansion = value),
+                verifiedBase: (value) => (verifiedBase = value),
+              },
+            }),
+        });
+
+        if (pending?.expansion && tip)
+          verification = {
+            batch: pending.batch,
+            tip,
+            base: settled ? verifiedBase : undefined,
+          };
+      }
     } catch (error) {
       keep();
       await this.endReview(undefined);
@@ -403,19 +565,19 @@ export class PromptDelivery {
       argument,
       outcome,
       ...(correctionDigests && { correctionDigests }),
+      ...(expansion && { expansion }),
+      ...(verification && { verification }),
     };
 
     return this.continueReview(this.continuing);
   }
 
-  /**
-   * the continuation of a finished review waits out a delivery hold, such as a /compact, and rechecks its automatic
-   * turn's binding before dispatch. a drop meanwhile, from a stop or /clear, ends it instead.
-   */
+  /** recheck the binding after delivery holds, since a stop or /clear can drop the continuation. */
   private async continueReview(continuation: Continuation): Promise<boolean> {
     if (!this.automaticReady()) return false;
 
-    const lost = await this.bindingLost();
+    const lost =
+      (await this.checkReviewBinding(continuation)) ?? this.revokedReview();
 
     if (this.continuing !== continuation) return true;
 
@@ -430,17 +592,24 @@ export class PromptDelivery {
       return true;
     }
 
-    // a prompt queued during the read goes first, as queued prompts went before the review
     if (this.host.snapshot().queue.length) return false;
 
     this.continuing = undefined;
     this.feedback.reviewResumed();
     this.repair.reviewResumed();
     const review = this.feedback.reviewBinding();
-    const { correctionDigests } = continuation;
+    const { correctionDigests, expansion, verification } = continuation;
+    const tip = (verification?.base ? verification : expansion)?.tip;
+    const { id, cwd } = this.host.current();
 
-    const instruction =
+    let instruction =
       'Continue the task that requested /review, using its outcome in the attached report.';
+
+    if (expansion && review) {
+      this.expansionTurn = { batch: review, expansion };
+      instruction += `\n\nWitch requires expanded verification for this batch. This outcome does not authorize a push. Recheck the numbered blockers and the authority for each fix. Finish the authorized fixes, verify them, and commit only this batch's changes on ${expansion.tip}. Request /review from the checkout root. Cover the union of paths changed by outgoing commits outside the published base's history and paths changed from each merge base of the published base and prepared tip to that tip. Include paths in the published pull request's diff whose entries changed between its published head and the prepared tip. Outgoing merge commits contribute paths that differ from all parents. Name every path in that union still present at the tip, including paths changed on the published pull request before this batch. Use --review '' only when the union contains deletions and no paths still present at the tip. End this turn after admission without pushing, posting fix replies, or writing the receipt. If you cannot make the required fix or the request is refused, record the affected findings as blocked and give the reason.`;
+    } else if (verification)
+      instruction += `\n\n${verificationInstruction(verification)}`;
 
     let result: TurnResult | undefined;
 
@@ -452,6 +621,12 @@ export class PromptDelivery {
           : instruction,
         {
           report: reviewReport(continuation),
+          checkTip: tip
+            ? () =>
+                this.reviewPreflights.run(id, (signal) =>
+                  checkReviewTip(cwd, tip, signal),
+                )
+            : undefined,
           review,
           repair: review ? undefined : this.repair.reviewBinding(),
           refused: (error) =>
@@ -459,7 +634,8 @@ export class PromptDelivery {
         },
       );
     } finally {
-      await this.endReview(result);
+      this.expansionTurn = undefined;
+      await this.endReview(result, !!this.pendingFeedbackReview?.expansion);
     }
 
     return true;
@@ -487,23 +663,54 @@ export class PromptDelivery {
     );
   }
 
-  private async endReview(result: TurnResult | undefined): Promise<void> {
+  private async endReview(
+    result: TurnResult | undefined,
+    verificationWaiting = false,
+  ): Promise<void> {
     this.repair.reviewEnded();
-    await this.feedback.reviewEnded(result);
+    await this.feedback.reviewEnded(result, verificationWaiting);
   }
 
-  /** a request waits to run, or a finished review's continuation waits for delivery. */
+  private expandedReviewLost(
+    { expansion, verification }: Continuation,
+    stop: AbortSignal,
+  ) {
+    const record = this.host.record();
+
+    if (!record || (!expansion && !verification?.base)) return;
+
+    const control =
+      this.coordination &&
+      dirname(this.coordination.familiarBinding().directory);
+
+    return checkExpandedReviewBinding(
+      { cwd: record.cwd, expansion, verification, control },
+      stop,
+    );
+  }
+
   private get reviewWaiting(): boolean {
     return (
       this.host.reviews.requested !== undefined || this.continuing !== undefined
     );
   }
 
-  /**
-   * why a review an automatic turn requested, or its continuation, can't go on: that turn's claim or checked-out
-   * branch changed, which a queued prompt can do before a repository read catches up, or the check itself failed.
-   */
-  private async bindingLost(): Promise<string | undefined> {
+  /** a queued prompt can change the branch or claim before the repository watcher catches up. */
+  private checkReviewBinding(continuation?: Continuation) {
+    return this.reviewPreflights.run(
+      this.host.record()?.id,
+      async (signal) =>
+        (await this.bindingLost(signal)) ??
+        (continuation && this.expandedReviewLost(continuation, signal)),
+    );
+  }
+
+  private revokedReview() {
+    if (this.feedback.reviewRevoked() || this.repair.reviewRevoked())
+      return 'its review handling was revoked';
+  }
+
+  private async bindingLost(signal: AbortSignal): Promise<string | undefined> {
     const bound = this.feedback.reviewBinding() ?? this.repair.reviewBinding();
     const record = this.host.record();
 
@@ -512,23 +719,40 @@ export class PromptDelivery {
     try {
       if (
         bound.owner !== record.id ||
-        !(await this.coordination?.reviews.owns(bound.claim, bound.pullRequest))
+        !(await this.coordination?.reviews.owns(
+          bound.claim,
+          bound.pullRequest,
+          undefined,
+          signal,
+        ))
       )
         return unbound;
     } catch (error) {
+      if (
+        signal.aborted &&
+        error !== signal.reason &&
+        !(error instanceof Error && error.cause === signal.reason)
+      )
+        throw error;
+
       return `its ownership check failed: ${errorMessage(error)}`;
     }
-
-    // read after the ownership check, so a revocation during it still stops the continuation
-    if (this.feedback.reviewRevoked() || this.repair.reviewRevoked())
-      return 'its review handling was revoked';
   }
 
-  /** Escape drops a waiting request, holds automatic work until the next prompt and gives a queue a native run held back to the composer. */
-  interrupted(): void {
-    this.dropReviewRequest('the work was stopped');
+  interrupted(options: AgentStopOptions): Promise<void> {
+    const owner = this.host.record()?.id;
+    const checked = this.reviewPreflights.get(owner)?.checked;
+
+    const captures = this.reviewCaptures.stopping(
+      owner,
+      stopDeadline(options.deadline),
+    );
+
+    this.dropReviewRequest('the work was stopped', undefined, options);
     this.automaticHeld = true;
     this.relinquish();
+
+    return joinStops([checked, captures]);
   }
 
   /** an interrupt leaves a queue a native run held to the composer, including a prompt still being admitted into it. */
@@ -552,7 +776,6 @@ export class PromptDelivery {
       return;
     }
 
-    // the hold's release replays it
     if (this.deliveryHeld) return;
 
     const replay = () => {
@@ -653,7 +876,6 @@ export class PromptDelivery {
       .finally(() => {
         this.admissions--;
 
-        // a failed admission loses its prompt here as it does live
         if (this.arriving.includes(arriving)) {
           this.arriving = without(this.arriving, [arriving]);
           this.saveQueue();

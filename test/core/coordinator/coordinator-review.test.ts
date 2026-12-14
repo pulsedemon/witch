@@ -10,6 +10,7 @@ import {
   symlink,
   unlink,
   writeFile,
+  watch,
 } from 'node:fs/promises';
 import { getEventListeners } from 'node:events';
 import { promises as files } from 'node:fs';
@@ -876,27 +877,31 @@ for (const lookup of ['origin', 'blob'] as const) {
 
     await withGit(
       probe,
-      ['remote', 'show'],
+      ['remote', 'ls-tree', 'cat-file'],
       `if (args.join(' ') === 'remote get-url origin' && ${lookup === 'blob'}) {
   console.log('https://github.com/owner/repo.git');
   return;
 }
-if (args.join(' ') === 'remote get-url origin' || args[0] === 'show') {
-  writeFileSync('mechanical-git-started', String(process.pid));
+if (args.includes('ls-tree')) {
+  console.log('100644 ' + 'a'.repeat(40));
+  return;
+}
+if (args.join(' ') === 'remote get-url origin' || (args[0] === 'cat-file' && args[1] === 'blob')) {
+  writeFileSync('mechanical-git-pid', String(process.pid));
+  require('node:fs').renameSync('mechanical-git-pid', 'mechanical-git-started');
   setInterval(() => {}, 1000);
   return;
 }`,
       async () => {
+        const events = watch(h.cwd, { signal: t.signal });
+
+        const ready = (async () => {
+          for await (const event of events)
+            if (event.filename === basename(started)) return;
+        })();
+
         const reviewing = h.coordinator.review('plan.md');
-
-        await until('mechanical Git lookup', async () => {
-          try {
-            return !!(await readFile(started, 'utf8'));
-          } catch {
-            return false;
-          }
-        });
-
+        await ready;
         const pid = Number(await readFile(started, 'utf8'));
         await h.coordinator.interrupt();
 

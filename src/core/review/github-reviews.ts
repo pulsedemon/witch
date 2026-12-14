@@ -77,6 +77,7 @@ const connection = <T extends z.ZodType>(item: T) =>
 
 export interface GitHubReviews {
   pullRequest: PullRequest;
+  baseCommit?: string;
   draft: boolean;
   /** the base branch's rules that ask Copilot to review automatically. */
   copilotRules: z.infer<typeof copilotRule>[];
@@ -150,9 +151,14 @@ const requestedFields =
 const metadata = gitHubPullRequestFields.extend({
   id: z.string(),
   isDraft: z.boolean(),
+  baseRef: z
+    .object({ target: z.object({ oid: z.string().regex(/^[a-f0-9]{40}$/) }) })
+    .nullish(),
 });
 
-const fields = 'id number url state headRefName headRefOid baseRefName isDraft';
+const fields =
+  'id number url state headRefName headRefOid baseRefName isDraft baseRef { target { oid } }';
+
 const pagedThread = thread.extend({ comments: connection(reviewComment) });
 
 const initial = metadata.extend({
@@ -225,6 +231,85 @@ function client(pr: PullRequest, cwd: string, signal: AbortSignal, run: Run) {
   };
 
   return { api, graphql, owner, name, number };
+}
+
+/** reads only the rendered reply selected for receipt verification. */
+export async function readReplyHtml(
+  pr: PullRequest,
+  cwd: string,
+  signal: AbortSignal,
+  reply: { id: string; body: string },
+  run: Run = runCommand,
+): Promise<string | undefined> {
+  const { graphql } = client(pr, cwd, signal, run);
+
+  try {
+    const { node } = await graphql(
+      'query($id:ID!) { node(id:$id) { ... on Comment { body bodyHTML } } }',
+      { id: reply.id },
+    );
+
+    const current = z
+      .object({ body: z.string(), bodyHTML: z.string() })
+      .nullable()
+      .parse(node);
+
+    return current?.body === reply.body ? current.bodyHTML : undefined;
+  } catch (error) {
+    // gh exits nonzero for GraphQL errors and leaves their structured response on stdout
+    const output = (error as { stdout?: string }).stdout;
+
+    if (output && !signal.aborted) {
+      let response: unknown;
+
+      try {
+        response = JSON.parse(output);
+      } catch {
+        throw error;
+      }
+
+      const missing = z.object({
+        data: z.object({ node: z.null() }),
+        errors: z
+          .array(
+            z.object({
+              type: z.literal('NOT_FOUND'),
+              path: z.tuple([z.literal('node')]),
+            }),
+          )
+          .nonempty(),
+      });
+
+      if (missing.safeParse(response).success) return undefined;
+    }
+
+    throw error;
+  }
+}
+
+export async function readPublishedRefs(
+  pr: PullRequest,
+  cwd: string,
+  signal: AbortSignal,
+  run: Run = runCommand,
+) {
+  const { graphql, owner, name, number } = client(pr, cwd, signal, run);
+
+  const data = await graphql(
+    `query($owner:String!,$name:String!,$number:Int!) {
+      repository(owner:$owner,name:$name) { pullRequest(number:$number) { ${fields} } }
+    }`,
+    { owner, name, number },
+  );
+
+  const { pullRequest } = z
+    .object({ pullRequest: metadata })
+    .parse(data.repository);
+
+  return {
+    pullRequest: fromGitHub(pullRequest),
+    baseCommit: pullRequest.baseRef?.target.oid,
+  };
 }
 
 const readAttempts = 3;
@@ -423,6 +508,7 @@ async function collect({
 
   return {
     pullRequest: fromGitHub(current),
+    ...(current.baseRef && { baseCommit: current.baseRef.target.oid }),
     draft: current.isDraft,
     copilotRules: z
       .array(z.array(rule))

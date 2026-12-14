@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import { Coordinator } from '../../../src/core/coordinator.js';
 import type { Refusal } from '../../../src/errors.js';
 import { ConversationStore } from '../../../src/persistence/store.js';
@@ -12,6 +12,10 @@ import {
   readRecord,
   savedModelNotices,
 } from '../../fixtures/coordinator.js';
+import { harness } from '../../fixtures/review-harness.js';
+import { coordinationFixture } from '../../fixtures/coordination.js';
+import { exhaustion } from '../../fixtures/coordinator-exhaustion.js';
+import { png } from '../../fixtures/png.js';
 import { until, within } from '../../fixtures/within.js';
 
 test('a same-runtime model choice made while a finished turn settles waits and applies once', async () => {
@@ -358,30 +362,44 @@ test('a live session that takes a model choice shows it applied when saving it f
 });
 
 test('a session started for a model choice rolls it back when saving it fails', async () => {
-  const { coordinator, a, root } = await unitFixture();
-  const { id } = coordinator.snapshot.conversation!;
-  await a.sessions.at(-1)!.session.close();
+  const { coordinator, a } = await unitFixture();
+  const original = a.sessions.at(-1)!.session;
+  await original.close();
   const before = coordinator.snapshot.conversation!.sessions.a!.model;
-  const file = await breakRecordSaves(root, id);
+  const failure = new Error('cannot save applied model');
+  const files = coordinator['files']!;
+  const save = files.save.bind(files);
+
+  files.save = async (record) => {
+    if (
+      a.selections.at(-1)?.[0] === 'a-big' &&
+      record.sessions.a?.model === 'a-big'
+    )
+      throw failure;
+
+    await save(record);
+  };
 
   try {
-    const error: unknown = await coordinator
-      .selectModel({ agent: 'a', id: 'a-big' })
-      .then(
-        () => assert.fail('the choice applied'),
-        (rejected: unknown) => rejected,
-      );
+    await assert.rejects(
+      coordinator.selectModel({ agent: 'a', id: 'a-big' }),
+      (error) => error === failure,
+    );
 
+    const replacement = a.sessions.at(-1)!.session;
+    assert.notEqual(replacement, original);
+    assert.equal(replacement.info.model, 'a-big');
+    assert.equal(replacement.closed, true);
     assert.notEqual(before, 'a-big');
     assert.equal(coordinator.snapshot.conversation!.sessions.a!.model, before);
 
     assert.deepEqual(modelNotices(coordinator), [
       'Model choice: a · a-big',
-      `Model choice canceled: ${(error as Error).message}`,
+      `Model choice canceled: ${failure.message}`,
     ]);
   } finally {
-    await rm(file, { recursive: true });
-    await coordinator.close().catch(() => {});
+    files.save = save;
+    await coordinator.close();
   }
 });
 
@@ -485,6 +503,319 @@ test('a close that starts while a finished turn settles keeps the closing phase'
     settlement.restore();
     ConversationStore.prototype.save = save;
     gate.open();
+    await coordinator.close();
+  }
+});
+
+test('a destination refusal survives a rollback write failure during settlement', async () => {
+  const { coordinator, b, root } = await unitFixture();
+  const refusal = new Error('Selection refused');
+  const connect = b.connect.bind(b);
+
+  try {
+    b.connect = async (options) => {
+      const session = await connect(options);
+
+      session.selectModel = async () => {
+        await breakRecordSaves(root, coordinator.snapshot.conversation!.id);
+
+        throw refusal;
+      };
+
+      return session;
+    };
+
+    await assert.rejects(
+      coordinator.selectModel({ agent: 'b', id: 'b-big', effort: 'high' }),
+      (error) => error === refusal,
+    );
+
+    assert.equal(coordinator.snapshot.phase, 'error');
+    assert.match(coordinator.snapshot.error!, /Restart Witch:/);
+
+    assert.ok(
+      coordinator.snapshot.items.some((row) =>
+        row.text.includes(
+          'Saving the conversation after the failed runtime switch also failed',
+        ),
+      ),
+    );
+  } finally {
+    await coordinator.close().catch(() => {});
+  }
+});
+
+test('Escape during an exhaustion activation save holds queued input for manual submission', async () => {
+  const { coordinator, claude, codex } = await exhaustion();
+  const saving = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const files = coordinator['files']!;
+  const save = files.save.bind(files);
+
+  files.save = async (record) => {
+    if (record.handoff?.activated && record.agent === 'codex') {
+      saving.resolve();
+      await release.promise;
+    }
+
+    await save(record);
+  };
+
+  claude.exhaust = (prompt) => prompt.includes('First');
+  const sending = coordinator.send('First');
+
+  try {
+    await within(saving.promise, 2000, 'destination activation');
+    await coordinator.send('Queued');
+    const stopping = coordinator.interrupt();
+    release.resolve();
+    await stopping;
+    await sending;
+    assert.deepEqual(codex.inputs, []);
+    assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
+    assert.ok(coordinator.snapshot.conversation!.handoff?.summary);
+    assert.deepEqual(coordinator.snapshot.queue, ['Queued']);
+    await coordinator.send('Resume');
+    assert.ok(codex.inputs.length > 0);
+  } finally {
+    release.resolve();
+    await sending.catch(() => {});
+    files.save = save;
+    await coordinator.close();
+  }
+});
+
+test('a native info update during the applied model save preserves the outcome notice', async () => {
+  const { coordinator, a } = await unitFixture();
+  const files = coordinator['files']!;
+  const save = files.save.bind(files);
+  let emitted = false;
+
+  files.save = async (record) => {
+    if (!emitted && record.sessions.a?.requestedModel === 'a-big') {
+      emitted = true;
+      const { session, options } = a.sessions.at(-1)!;
+      options.onEvent({ type: 'info', info: session.info });
+    }
+
+    await save(record);
+  };
+
+  try {
+    await coordinator.selectModel({ agent: 'a', id: 'a-big' });
+    assert.ok(emitted);
+
+    assert.deepEqual(modelNotices(coordinator), [
+      'Model choice: a · a-big',
+      'Model applied: a · a-big',
+    ]);
+  } finally {
+    files.save = save;
+    await coordinator.close();
+  }
+});
+
+for (const stage of ['startup', 'recovery'])
+  test(`Escape cancels a review switch during ${stage}`, async (t) => {
+    const h = await harness(t, undefined, coordinationFixture);
+    const held = Promise.withResolvers<void>();
+    const connecting = Promise.withResolvers<void>();
+    h.state.hold = held.promise;
+    const reviewing = h.coordinator.review('plan.md');
+
+    try {
+      await until('review dispatched', () => h.rounds.length === 1);
+
+      if (stage === 'startup')
+        h.codex.beforeConnect = holdConnect(connecting, undefined, {
+          onAbort: 'resolve',
+        });
+      else {
+        const { session, options } = h.claude.sessions.at(-1)!;
+        const close = session.close.bind(session);
+
+        vi.spyOn(session, 'close').mockImplementationOnce(async (stop) => {
+          await writeFile(
+            join(options.memoryDirectories[1]!, 'late.md'),
+            'late',
+          );
+
+          await close(stop);
+        });
+      }
+
+      const switching = h.coordinator
+        .selectModel({ agent: 'codex', id: 'codex-model' })
+        .catch(() => {});
+
+      if (stage === 'startup')
+        await within(connecting.promise, 2000, 'destination connect');
+      else
+        await until(
+          'held review switch',
+          () => h.coordinator.snapshot.phase === 'recovery',
+        );
+
+      await h.coordinator.interrupt();
+
+      if (stage === 'recovery') await h.coordinator.recoverMemory('accept');
+
+      await switching;
+      assert.equal(h.coordinator.snapshot.conversation?.agent, 'claude');
+      assert.equal(h.coordinator.snapshot.pendingModel, undefined);
+      assert.deepEqual(h.codex.inputs, []);
+
+      if (stage === 'recovery') assert.equal(h.codex.sessions.length, 0);
+    } finally {
+      held.resolve();
+      await reviewing;
+    }
+  });
+
+test('the generated destination continuation is recorded as a notice', async () => {
+  const { coordinator, claude, codex } = await exhaustion();
+
+  try {
+    claude.exhaust = (prompt) => prompt.includes('First');
+    await coordinator.send('First');
+    const prompt = codex.inputs[0]!.prompt;
+
+    assert.equal(
+      coordinator.snapshot.items.find((row) => row.text === prompt)?.kind,
+      'notice',
+    );
+
+    assert.equal(
+      coordinator.snapshot.items.find((row) => row.text === 'First')?.kind,
+      'user',
+    );
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('an unread continuation preserves an identical delivered user request', async () => {
+  const { coordinator, a, b } = await unitFixture();
+
+  const prompt =
+    'Continue the task described by the handoff context. Check the working files before relying on statements about their state.';
+
+  const connect = b.connect.bind(b);
+
+  b.connect = async (options) => {
+    const session = await connect(options);
+
+    vi.spyOn(session, 'send').mockResolvedValueOnce({
+      status: 'failed',
+      text: '',
+      inputUnread: true,
+    });
+
+    return session;
+  };
+
+  try {
+    a.failNext = true;
+    await coordinator.send(prompt);
+
+    const original = coordinator.snapshot.items.find(
+      (row) => row.kind === 'user' && row.text === prompt,
+    )!;
+
+    assert.ok(original);
+    await coordinator.selectModel({ agent: 'b', id: 'b-model' });
+
+    assert.deepEqual(
+      coordinator.snapshot.items.find((row) => row.id === original.id),
+      original,
+    );
+
+    assert.ok(
+      coordinator.snapshot.items.some(
+        (row) => row.kind === 'notice' && row.text === prompt,
+      ),
+    );
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test("a steered image whose reply lands after the turn's result joins the turn a handoff resends", async () => {
+  const { coordinator, a, root } = await unitFixture();
+  const gate = new TurnGate();
+
+  try {
+    const path = join(root, 'late.png');
+    await writeFile(path, png(2, 2));
+    const marker = coordinator.paste(path, '')!;
+    const { session } = a.sessions.at(-1)!;
+    const steer = session.steer!.bind(session);
+    const send = session.send.bind(session);
+    const reply = Promise.withResolvers<void>();
+
+    vi.spyOn(session, 'steer').mockImplementationOnce(async (...args) => {
+      const taken = await steer(...args);
+      await reply.promise;
+
+      return taken;
+    });
+
+    // the reply arrives once the turn's result has been handled up to its next I/O, as Codex's can
+    vi.spyOn(session, 'send').mockImplementationOnce(async (...args) => {
+      const result = await send(...args);
+      setImmediate(() => reply.resolve());
+
+      return result;
+    });
+
+    a.gate = gate;
+    const sending = coordinator.send('Start');
+    await within(gate.entered, 2000, 'the gated turn');
+    const steering = coordinator.send(`look ${marker}`);
+    await until('the held steer', () => a.steers.length === 1);
+    gate.open();
+    await within(sending, 2000, 'the turn');
+    await within(steering, 2000, 'the steer');
+
+    const { lastTurn } = await readRecord(
+      root,
+      coordinator.snapshot.conversation!.id,
+    );
+
+    assert.deepEqual(lastTurn?.images, a.steerImages[0]);
+    assert.equal(lastTurn?.images?.length, 1);
+  } finally {
+    gate.open();
+    vi.restoreAllMocks();
+    await coordinator.close();
+  }
+});
+
+test('a /model switch held by memory recovery is pending until a stop drops it', async () => {
+  const { coordinator, claude, codex } = await exhaustion();
+
+  try {
+    await coordinator.send('first');
+    const { session, options } = claude.sessions.at(-1)!;
+    const close = session.close.bind(session);
+
+    vi.spyOn(session, 'close').mockImplementationOnce(async (stop) => {
+      await writeFile(join(options.memoryDirectories[1]!, 'late.md'), 'late');
+      await close(stop);
+    });
+
+    await coordinator.selectModel({ agent: 'codex', id: 'gpt-6.1-astra' });
+    assert.equal(coordinator.snapshot.phase, 'recovery');
+    assert.equal(coordinator.snapshot.pendingModel, undefined);
+    assert.ok(coordinator.switchAwaitingRecovery);
+    await coordinator.interrupt();
+    assert.ok(!coordinator.switchAwaitingRecovery);
+    await coordinator.recoverMemory('accept');
+    assert.equal(coordinator.snapshot.phase, 'idle');
+    assert.equal(coordinator.snapshot.conversation!.agent, 'claude');
+    assert.equal(codex.sessions.length, 0);
+  } finally {
+    vi.restoreAllMocks();
     await coordinator.close();
   }
 });

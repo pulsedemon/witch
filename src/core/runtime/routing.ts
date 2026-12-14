@@ -8,6 +8,7 @@ import {
   activeRefusals,
   current,
   currentLimits,
+  fundingObservation,
   fundingText,
   includedPermission,
   limitsFor,
@@ -230,7 +231,7 @@ function standing(
     return `${window} ${percent === null ? 'unknown' : Math.round(percent) + '%'}${left && `, resets in ${left}`}`;
   });
 
-  const { funding, ordinaryUsage } = account;
+  const { funding, creditBalance, ordinaryUsage } = account;
 
   if (ordinaryUsage?.allowed != null && current(ordinaryUsage, now))
     parts.push(
@@ -238,14 +239,10 @@ function standing(
     );
 
   if (funding) {
-    const text =
-      funding.kind === 'credits' &&
-      !funding.unlimited &&
-      funding.balance !== null
-        ? `${Number(funding.balance).toFixed(2)} credits`
-        : fundingText(funding);
-
-    parts.push(current(funding, now) ? text : `${text}, not current`);
+    const amount = creditBalance && Number(creditBalance.amount).toFixed(2);
+    const text = fundingText(funding, creditBalance, amount);
+    const observation = fundingObservation(funding, creditBalance);
+    parts.push(current(observation, now) ? text : `${text}, not current`);
   }
 
   return parts.length
@@ -378,11 +375,11 @@ export function route(
     });
   }
 
-  const standing = routes.filter(
+  const remaining = routes.filter(
     ({ runtime }) => !input.sitOut?.includes(runtime),
   );
 
-  if (!standing.length || standing.length === routes.length)
+  if (!remaining.length || remaining.length === routes.length)
     return { ...decided, routes };
 
   const sittingOut = [
@@ -404,7 +401,7 @@ export function route(
 
   return {
     ...rest,
-    routes: standing,
+    routes: remaining,
     ...(kept?.length ? { folded: kept } : {}),
     sittingOut,
   };

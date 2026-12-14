@@ -7,6 +7,7 @@ import { Workspace } from '../../../src/memory/workspace.js';
 import { Attachments } from '../../../src/core/attachments.js';
 import { waitWhile } from '../../../src/core/snapshot.js';
 import { refused } from '../../../src/core/runtime/usage.js';
+import type { ConversationRecord } from '../../../src/core/state.js';
 import { callControl } from '../../../src/persistence/control.js';
 import { ConversationStore } from '../../../src/persistence/store.js';
 import { FixtureAgent, holdConnect, TurnGate } from '../../fixtures/agent.js';
@@ -164,7 +165,7 @@ test('a workflow can hold a background switch after native idle', async () => {
 test('an unread prompt recovers behind a scoped background refusal without creating an account-wide block', async () => {
   const fable = 'claude-fable-5-2';
 
-  const { coordinator, claude, codex } = await exhaustion((claude) => {
+  const { coordinator, claude, codex, store } = await exhaustion((claude) => {
     claude.catalog.push(...models([fable]));
   });
 
@@ -182,6 +183,23 @@ test('an unread prompt recovers behind a scoped background refusal without creat
       });
 
       return { status: 'failed', text: '', exhausted: true, inputUnread: true };
+    });
+
+    const connect = codex.connect.bind(codex);
+    let resumed: ConversationRecord['lastTurn'];
+
+    vi.spyOn(codex, 'connect').mockImplementationOnce(async (options) => {
+      const native = await connect(options);
+      const send = native.send.bind(native);
+
+      native.send = async (prompt, opts) => {
+        if (prompt === continuation)
+          resumed = (await store.records()).records[0]!.lastTurn;
+
+        return send(prompt, opts);
+      };
+
+      return native;
     });
 
     await coordinator.send('Recover this prompt');
@@ -207,9 +225,11 @@ test('an unread prompt recovers behind a scoped background refusal without creat
       [continuation, 'Recover this prompt'],
     );
 
-    const priorImages = claude.inputs[0]!.images;
-    assert.equal(priorImages?.length, 1);
-    assert.deepEqual(codex.inputs[0]!.images, priorImages);
+    // the unread prompt left the completed turn in place, and a completed turn's images aren't resent
+    assert.equal(resumed?.status, 'completed');
+    assert.deepEqual(resumed.images, claude.inputs[0]!.images);
+    assert.equal(resumed.images?.length, 1);
+    assert.equal(codex.inputs[0]!.images, undefined);
     assert.equal(codex.inputs[1]!.images, undefined);
   } finally {
     await coordinator.close();
