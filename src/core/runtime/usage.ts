@@ -452,6 +452,8 @@ export class AccountUsage {
   private sharing?: UsageSharing;
   /** entries taken from the shared file, which an older local report or a concurrent probe can't replace. */
   private readonly adopted = new WeakSet<object>();
+  /** the entry each clock-repaired copy was made from, so a probe doesn't count a repair as a change made while it ran. */
+  private readonly repairs = new WeakMap<object, object>();
 
   constructor(
     private readonly agents: readonly AgentRegistration[],
@@ -640,8 +642,15 @@ export class AccountUsage {
     if (copy !== reading) {
       const originals = entries(reading);
 
-      for (const [index, entry] of entries(copy).entries())
-        if (this.adopted.has(originals[index]!)) this.adopted.add(entry);
+      for (const [index, entry] of entries(copy).entries()) {
+        const original = originals[index]!;
+
+        if (entry === original) continue;
+
+        this.repairs.set(entry, original);
+
+        if (this.adopted.has(original)) this.adopted.add(entry);
+      }
     }
 
     return copy;
@@ -667,15 +676,12 @@ export class AccountUsage {
   private adopt(readings: SharedReadings): void {
     for (const [agent, reading] of Object.entries(readings)) {
       const stored = this.accounts[agent];
-
-      const merged = mergeShared(
-        stored && repairAccountClock(stored, Date.now()),
-        reading,
-      );
+      const base = this.repaired(stored);
+      const merged = mergeShared(base, reading);
 
       if (merged === stored) continue;
 
-      const own = new Set<object>(entries(stored));
+      const own = new Set<object>(entries(base));
 
       for (const entry of entries(merged))
         if (!own.has(entry)) this.adopted.add(entry);
@@ -698,7 +704,7 @@ export class AccountUsage {
     }
   }
 
-  /** records a confirmed usage refusal for its window and model scope; the first balance from a read requested after it is the floor recovery must beat. */
+  /** records a confirmed usage refusal for its window and model scope; the lowest balance read after it is the floor recovery must beat. */
   exhausted(agent: string, cwd: string, limit?: ExhaustedLimit): void {
     const at = Date.now();
     const reading = this.accounts[agent] ?? { limits: [] };
@@ -943,6 +949,9 @@ export class AccountUsage {
         const copyOf = <T extends object>(entry: T): T =>
           (copies[originals.indexOf(entry)] as T | undefined) ?? entry;
 
+        const unrepaired = <T extends object>(entry: T | undefined) =>
+          entry && ((this.repairs.get(entry) as T | undefined) ?? entry);
+
         const fromCurrent = pairWindows(cached?.limits ?? [], reading.limits);
 
         const fromPrevious = pairWindows(
@@ -975,7 +984,7 @@ export class AccountUsage {
                   agent === 'codex' ||
                   agent === 'claude' ||
                   reading.limitsClearedAt !== undefined ||
-                  !previous?.limits.includes(limit),
+                  !previous?.limits.includes(unrepaired(limit)!),
               )
               .map(copyOf);
 
@@ -1003,7 +1012,7 @@ export class AccountUsage {
                 agent,
                 {
                   before: previous?.funding,
-                  stored: cached?.funding,
+                  stored: unrepaired(cached?.funding),
                   kept: current?.funding,
                 },
                 reading.funding,
@@ -1012,7 +1021,7 @@ export class AccountUsage {
             agent,
             {
               before: previous?.creditAccess,
-              stored: cached?.creditAccess,
+              stored: unrepaired(cached?.creditAccess),
               kept: current?.creditAccess,
             },
             reading.creditAccess,
@@ -1021,12 +1030,12 @@ export class AccountUsage {
             agent,
             {
               before: previous?.ordinaryUsage,
-              stored: cached?.ordinaryUsage,
+              stored: unrepaired(cached?.ordinaryUsage),
               kept: current?.ordinaryUsage,
             },
             reading.ordinaryUsage,
           ),
-          ...(cached?.modelLimits !== previous?.modelLimits &&
+          ...(unrepaired(cached?.modelLimits) !== previous?.modelLimits &&
             (current?.modelLimits &&
             reading.modelLimits &&
             this.adopted.has(current.modelLimits)

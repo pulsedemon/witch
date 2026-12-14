@@ -288,6 +288,34 @@ test.each(['new', 'old', undefined])(
   },
 );
 
+test('an empty probe reply after a clock rollback clears a window a shared update repaired while it ran', async () => {
+  const dir = await scratch('shared-usage-');
+  const reader = await session(dir);
+  const now = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 60_000);
+  const reply = Promise.withResolvers<AccountReading>();
+
+  try {
+    reader.usage.report('b', { limits: [limit('7D', 30, now + 60_000)] });
+    reader.agent.accountRead = () => reply.promise;
+    const refreshing = reader.usage.refresh('b', '/w', { force: true });
+    clock.mockReturnValue(now);
+
+    await new SharedUsageStore(join(dir, 'usage.json')).update(() => ({
+      b: { limits: [], ordinaryUsage: { allowed: true, observedAt: now } },
+    }));
+
+    await tick(reader);
+    reply.resolve({ limits: [] });
+    await refreshing;
+    assert.deepEqual(reader.latest()?.limits, []);
+  } finally {
+    clock.mockRestore();
+    reply.resolve({ limits: [] });
+    await reader.usage.close({});
+  }
+});
+
 test.each(['before', 'after', 'untimed'] as const)(
   'a shared account switch keeps a local refusal recorded after the switch was observed, and drops one recorded before it or with no time (%s)',
   async (switched) => {
