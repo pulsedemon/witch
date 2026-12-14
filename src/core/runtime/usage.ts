@@ -492,7 +492,7 @@ export class AccountUsage {
     this.sources.set(id, read);
   }
 
-  /** omitted fields retain their observation; an empty window list keeps Claude's and Codex's windows until an explicit clear or an account switch, and another runtime's only beside a clear, which drops windows observed before it. */
+  /** omitted fields retain their observation; an empty window list keeps Claude's and Codex's windows until an explicit clear or an account switch, and another runtime's only beside a clear, which drops windows requested before it. */
   report(agent: string, account: AccountReading | undefined): void {
     if (!account) return;
 
@@ -857,7 +857,7 @@ export class AccountUsage {
       : Promise.resolve();
   }
 
-  /** a read can answer after the refusal with evidence requested before it: Codex's permission, or the balance of another runtime's read already running. */
+  /** a read can answer after the refusal with evidence requested before it: Codex's permission, or its attempt when it reports none, or the balance of another runtime's read already running. */
   private afterRead(
     agent: string,
     cwd: string,
