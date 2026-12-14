@@ -75,8 +75,9 @@ function bar(percent: number): string {
   return cells;
 }
 
+/** a time after `now`, from a clock read earlier or a future-dated observation, shows as 0M. */
 function duration(milliseconds: number): string {
-  const minutes = Math.floor(milliseconds / 60_000);
+  const minutes = Math.floor(Math.max(0, milliseconds) / 60_000);
   const hours = Math.floor(minutes / 60);
 
   return hours > 0
@@ -108,7 +109,7 @@ function fundingRow(
   creditBalance: AccountReading['creditBalance'],
   now: number,
 ): string {
-  const text = plain(fundingText(funding, creditBalance?.amount));
+  const text = plain(fundingText(funding, creditBalance));
   const observation = fundingObservation(funding, creditBalance);
 
   return current(observation, now)
@@ -268,8 +269,7 @@ export function statusLines(
     return piped([
       white(model),
       ...effort,
-      // a conversation can open after the clock was last read
-      duration(Math.max(0, now - (status.openedAt ?? now))),
+      duration(now - (status.openedAt ?? now)),
       ...(limits ? [limits] : []),
       ...others,
     ]);
@@ -307,7 +307,7 @@ export function statusLines(
     const { funding, creditBalance } = status.account ?? {};
 
     const text = funding
-      ? fundingText(funding, creditBalance?.amount) +
+      ? fundingText(funding, creditBalance) +
         (current(fundingObservation(funding, creditBalance), now)
           ? ''
           : ' OLD') +

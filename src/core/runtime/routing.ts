@@ -238,7 +238,7 @@ function standing(
 
   if (funding) {
     const amount = creditBalance && Number(creditBalance.amount).toFixed(2);
-    const text = fundingText(funding, amount);
+    const text = fundingText(funding, creditBalance, amount);
     const observation = fundingObservation(funding, creditBalance);
     parts.push(current(observation, now) ? text : `${text}, not current`);
   }

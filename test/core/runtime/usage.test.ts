@@ -1282,6 +1282,41 @@ test('a Codex probe reply echoing its snapshot from before a clock rollback keep
   }
 });
 
+test('a Codex probe tied with the stored reading takes its reply for every field and window that did not change while it ran', async () => {
+  const { b, usage, published } = readings('codex');
+  const at = { requestStartedAt: now, observedAt: now };
+
+  usage.report('codex', {
+    limits: [window('7D', 20, at)],
+    funding: { kind: 'credits', available: true, unlimited: false, ...at },
+    creditAccess: { state: 'available', ...at },
+  });
+
+  const read = Promise.withResolvers<AccountReading>();
+  b.accountRead = () => read.promise;
+  const probing = usage.refresh('codex', '/w', { force: true });
+  usage.report('codex', { limits: [window('5H', 30, at)] });
+
+  const denied = {
+    funding: { kind: 'unavailable' as const, ...at },
+    creditAccess: { state: 'unavailable' as const, ...at },
+  };
+
+  read.resolve({
+    limits: [window('7D', 100, at), window('5H', 5, at)],
+    ...denied,
+  });
+
+  await probing;
+  const { limits, funding, creditAccess } = published.at(-1)!.codex!;
+  assert.deepEqual({ funding, creditAccess }, denied);
+
+  assert.deepEqual(
+    limits.map(({ window, percent }) => `${window} ${percent}`).sort(),
+    ['5H 30', '7D 100'],
+  );
+});
+
 test('a Codex probe keeps the later-requested spending and permission whether or not one was reported while it ran', async () => {
   for (const during of [false, true]) {
     const { b, usage, published } = readings('codex');

@@ -10,6 +10,7 @@ import { CodexAccount } from '../../../src/agents/codex/limits.js';
 import { mergeShared } from '../../../src/core/runtime/shared-usage.js';
 import {
   AccountUsage,
+  refused,
   USAGE_CURRENT_MS,
 } from '../../../src/core/runtime/usage.js';
 import { SharedUsageStore } from '../../../src/persistence/account-usage.js';
@@ -221,6 +222,108 @@ test('a Codex balance survives a rolling update and clears a peer refusal throug
     await tick(writer, peer);
     assert.deepEqual(peer.latest()?.creditBalance, balance);
     assert.equal(peer.latest()?.exhausted, undefined);
+  } finally {
+    clock.mockRestore();
+    await Promise.all([writer.usage.close({}), peer.usage.close({})]);
+  }
+});
+
+/** a credits reading whose spending access defaults to denied. */
+const credits = (
+  amount: string | undefined,
+  at: number,
+  requestStartedAt = at,
+  access: 'available' | 'unavailable' = 'unavailable',
+): AccountReading => {
+  const evidence = { requestStartedAt, observedAt: at };
+
+  return {
+    limits: [],
+    funding: {
+      kind: 'credits',
+      available: true,
+      unlimited: false,
+      ...evidence,
+    },
+    ...(amount !== undefined && {
+      creditBalance: { amount, ...evidence },
+    }),
+    creditAccess: { state: access, ...evidence },
+  };
+};
+
+test('a delayed shared balance equal to the floor holds a refusal against a local balance read before it', async () => {
+  const dir = await scratch('shared-usage-');
+  const peer = await session(dir);
+  const writer = await session(dir);
+  const now = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+
+  try {
+    peer.usage.exhausted('b', '/w');
+    await peer.usage.refresh('b', '/w');
+    clock.mockReturnValue(now + 1000);
+    peer.usage.report('b', credits('10', now + 1000));
+    clock.mockReturnValue(now + 3000);
+    peer.usage.report('b', credits('20', now + 3000));
+    clock.mockReturnValue(now + 4000);
+    writer.usage.report('b', credits('10', now + 4000, now + 2000));
+    // the peer reads the file before its own writes land
+    peer.failures.push(new Error('locked'), new Error('locked'));
+    await tick(writer, peer);
+    await tick(writer, peer);
+    assert.equal(peer.latest()?.creditBalance?.amount, '20');
+    clock.mockReturnValue(now + 5000);
+
+    peer.usage.report(
+      'b',
+      credits(undefined, now + 5000, now + 5000, 'available'),
+    );
+
+    assert.equal(refused(peer.latest(), 'model', now + 5000), true);
+    clock.mockReturnValue(now + 6000);
+    peer.usage.report('b', credits('20', now + 6000, now + 6000, 'available'));
+    assert.equal(refused(peer.latest(), 'model', now + 6000), false);
+  } finally {
+    clock.mockRestore();
+    await Promise.all([writer.usage.close({}), peer.usage.close({})]);
+  }
+});
+
+test("another account's older balance in the shared file does not lower a refusal's floor", async () => {
+  const dir = await scratch('shared-usage-');
+  const peer = await session(dir);
+  const writer = await session(dir);
+  const now = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+
+  try {
+    peer.usage.report('b', {
+      ...credits('10', now),
+      identity: 'first',
+      identityObservation: { observedAt: now },
+    });
+
+    clock.mockReturnValue(now + 1000);
+    peer.usage.exhausted('b', '/w');
+    await peer.usage.refresh('b', '/w');
+    clock.mockReturnValue(now + 2000);
+    peer.usage.report('b', credits('10', now + 2000));
+    clock.mockReturnValue(now + 3000);
+
+    writer.usage.report('b', {
+      ...credits('1', now + 3000),
+      identity: 'second',
+      identityObservation: { observedAt: now - 1000 },
+    });
+
+    peer.failures.push(new Error('locked'), new Error('locked'));
+    await tick(writer, peer);
+    await tick(writer, peer);
+    assert.equal(peer.latest()?.exhausted?.[0]?.balance, '10');
+    clock.mockReturnValue(now + 4000);
+    peer.usage.report('b', credits('5', now + 4000, now + 4000, 'available'));
+    assert.equal(refused(peer.latest(), 'model', now + 4000), true);
   } finally {
     clock.mockRestore();
     await Promise.all([writer.usage.close({}), peer.usage.close({})]);

@@ -16,6 +16,7 @@ import {
   creditCapacity,
   describeReading,
   refused,
+  USAGE_CURRENT_MS,
 } from '../../../src/core/runtime/usage.js';
 import { SharedUsageStore } from '../../../src/persistence/account-usage.js';
 import { live, now, readings, window } from '../../fixtures/account-usage.js';
@@ -52,7 +53,7 @@ function exhaustion(runtime = 'b') {
     usage,
     reading,
     latest: () => published.at(-1)![runtime]!,
-    tick: () => (at += 1000),
+    tick: (ms = 1000) => (at += ms),
     at: () => at,
   };
 }
@@ -287,6 +288,27 @@ test('a delayed lower balance floors a refusal behind a newer higher one until a
   assert.equal(refused(latest(), 'model', at()), true);
   tick();
   usage.report('b', reading('20'));
+  assert.equal(refused(latest(), 'model', at()), false);
+});
+
+test('a higher balance that is no longer current cannot let a refused runtime back', () => {
+  const { usage, latest, tick, at } = exhaustion();
+
+  const denied = (balance: string): AccountReading => ({
+    ...credits(balance, { observedAt: at() }),
+    creditAccess: { state: 'unavailable', observedAt: at() },
+  });
+
+  usage.exhausted('b', '/w');
+  tick();
+  usage.report('b', denied('10'));
+  tick();
+  usage.report('b', denied('20'));
+  tick(USAGE_CURRENT_MS + 1000);
+  usage.report('b', credits(null, { observedAt: at() }));
+  assert.equal(refused(latest(), 'model', at()), true);
+  tick();
+  usage.report('b', credits('20', { observedAt: at() }));
   assert.equal(refused(latest(), 'model', at()), false);
 });
 

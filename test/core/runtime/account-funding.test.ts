@@ -91,6 +91,11 @@ test('native Codex credit states reach both rendered layouts beside a full weekl
         'available',
       ],
       [
+        { hasCredits: false, unlimited: false, balance: null },
+        'no credits',
+        'unavailable',
+      ],
+      [
         { hasCredits: false, unlimited: false, balance: '0' },
         '0 credits',
         'unavailable',
@@ -105,17 +110,16 @@ test('native Codex credit states reach both rendered layouts beside a full weekl
         'credits available; balance unavailable',
         'available',
       ],
-      [
-        { hasCredits: false, unlimited: false, balance: null },
-        'no credits',
-        'unavailable',
-      ],
       [null, 'credits unavailable', 'unknown'],
     ] as const) {
       await writeFile(
         join(f.cwd, 'account-usage.json'),
         JSON.stringify({
-          accountId: credits?.balance == null ? 'no-amount' : 'with-amount',
+          // the same account keeps its earlier balance, so credits without one need another
+          accountId:
+            credits?.hasCredits && credits.balance === null
+              ? 'no-amount'
+              : 'with-amount',
           rateLimits: {
             limitId: 'codex',
             primary: {
@@ -137,7 +141,7 @@ test('native Codex credit states reach both rendered layouts beside a full weekl
       assert.equal(creditCapacity(account, Date.now()), capacity);
 
       assert.equal(
-        fundingText(account.funding!, account.creditBalance?.amount),
+        fundingText(account.funding!, account.creditBalance),
         expected,
       );
 
@@ -515,12 +519,7 @@ test('a delayed account reply preserves newer native fields and accepts untouche
     await f.reply(2, { result: response }, 'account');
     await next;
     const { funding, creditBalance } = f.session.usage.account!;
-
-    assert.equal(
-      fundingText(funding!, creditBalance?.amount),
-      '789.012 credits',
-    );
-
+    assert.equal(fundingText(funding!, creditBalance), '789.012 credits');
     assert.equal(f.session.usage.account!.creditAccess, denial);
     await rm(join(f.cwd, 'hold-account'));
     await f.session.readAccountUsage!();
@@ -624,7 +623,7 @@ for (const [name, limitId, accountId, minutes, denial, expectedPercent] of [
       );
 
       assert.equal(
-        fundingText(reading.funding!, reading.creditBalance?.amount),
+        fundingText(reading.funding!, reading.creditBalance),
         '123.456 credits',
       );
 
@@ -1073,6 +1072,30 @@ test('a runtime refused for usage does not show its usable credits as a spending
       false,
     ),
     ['20.58 credits'],
+  );
+});
+
+test('a funding observation dated after now shows as old with no negative age', () => {
+  const now = Date.now();
+  const observedAt = now + 5 * 60_000;
+
+  assert.deepEqual(
+    accountRows(
+      {
+        limits: [],
+        funding: {
+          kind: 'credits',
+          available: true,
+          unlimited: false,
+          observedAt,
+        },
+        creditBalance: { amount: '20', observedAt },
+        creditAccess: { state: 'available', observedAt },
+      },
+      now,
+      false,
+    ).map(stripVTControlCharacters),
+    ['20 credits 0M OLD'],
   );
 });
 

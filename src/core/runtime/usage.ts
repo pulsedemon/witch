@@ -303,7 +303,12 @@ function money(
   return `${currency} ${amount < 0 ? '-' : ''}${integer}${tail ? `.${tail}` : ''}`;
 }
 
-export function fundingText(funding: Funding, amount?: string): string {
+/** `amount` formats the balance for display and defaults to its raw value. */
+export function fundingText(
+  funding: Funding,
+  creditBalance?: AccountReading['creditBalance'],
+  amount = creditBalance?.amount,
+): string {
   if (funding.kind === 'unavailable') return 'credits unavailable';
 
   if (funding.kind === 'extra-usage')
@@ -311,20 +316,24 @@ export function fundingText(funding: Funding, amount?: string): string {
 
   if (funding.unlimited) return 'unlimited credits';
 
-  if (amount !== undefined) return `${amount} credits`;
+  if (fundingObservation(funding, creditBalance) !== funding)
+    return `${amount} credits`;
 
   return funding.available
     ? 'credits available; balance unavailable'
     : 'no credits';
 }
 
-/** the observation whose age `fundingText` reports: the balance's when credits show one. */
+/** the observation whose age `fundingText` reports: the balance's unless credit flags read after it say none remain. */
 export function fundingObservation(
   funding: Funding,
   creditBalance: AccountReading['creditBalance'],
 ): AccountObservation {
-  return funding.kind === 'credits' && !funding.unlimited
-    ? (creditBalance ?? funding)
+  return funding.kind === 'credits' &&
+    !funding.unlimited &&
+    creditBalance &&
+    (funding.available || evidenceAt(creditBalance) >= evidenceAt(funding))
+    ? creditBalance
     : funding;
 }
 
@@ -375,7 +384,7 @@ export function describeReading(
 
   if (funding)
     parts.push(
-      describe(fundingText(funding, creditBalance?.amount), [
+      describe(fundingText(funding, creditBalance), [
         fundingObservation(funding, creditBalance),
       ]),
     );
@@ -709,17 +718,22 @@ export class AccountUsage {
 
   /**
    * merges a probe's `incoming` observation with the stored one: `before` at the probe's start, `stored` at its end, `kept`
-   * repaired. Codex stamps its requests, so later evidence wins; another runtime keeps a change made during the probe
-   * unless it came from the shared file and is older.
+   * repaired. Codex stamps its requests, so later evidence wins, and a tie goes to the probe unless the field changed
+   * while it ran. another runtime keeps a change made during the probe unless it came from the shared file and is older.
    */
   private during<T extends AccountObservation>(
     agent: string,
     { before, stored, kept }: { before?: T; stored?: T; kept?: T },
     incoming: T | undefined,
   ): T | undefined {
-    if (agent === 'codex') return laterEvidence(kept, incoming);
+    const unchanged = stored === before;
 
-    return stored !== before && !this.yields(kept, incoming)
+    if (agent === 'codex')
+      return unchanged
+        ? laterEvidence(incoming, kept)
+        : laterEvidence(kept, incoming);
+
+    return !unchanged && !this.yields(kept, incoming)
       ? kept
       : (incoming ?? kept);
   }
@@ -730,7 +744,8 @@ export class AccountUsage {
       const base = this.repaired(stored);
       const merged = mergeShared(base, reading);
 
-      if (merged === stored) continue;
+      // a peer's balance can floor a refusal while the local one stays current
+      if (merged === stored && !stored.exhausted) continue;
 
       const own = new Set<object>(entries(base));
 
@@ -751,6 +766,10 @@ export class AccountUsage {
               : stored?.exhausted,
         },
         true,
+        // another account's balance never floors this one's refusal
+        base?.identity && reading.identity && base.identity !== reading.identity
+          ? merged.creditBalance
+          : reading.creditBalance,
       );
     }
   }
@@ -1035,13 +1054,23 @@ export class AccountUsage {
           ? reading.limits.flatMap((limit, index) => {
               const newer = fromCurrent.matches[index];
 
-              if (agent === 'codex' && newer)
-                return [
-                  this.slotted(laterEvidence(copyOf(newer), limit)!, limit),
-                ];
+              const unchanged =
+                unrepaired(newer) === unrepaired(fromPrevious[index]);
 
-              if (unrepaired(newer) === unrepaired(fromPrevious[index]))
-                return [limit];
+              if (agent === 'codex' && newer) {
+                const kept = copyOf(newer);
+
+                return [
+                  this.slotted(
+                    (unchanged
+                      ? laterEvidence(limit, kept)
+                      : laterEvidence(kept, limit))!,
+                    limit,
+                  ),
+                ];
+              }
+
+              if (unchanged) return [limit];
 
               if (!newer) return [];
 
