@@ -108,12 +108,23 @@ test('the policy page names a familiar-only runtime as a shift destination only 
     destination,
   );
 
+  // the production view, so opencode arrives with its models and families
+  const connected = routingView(
+    {
+      agents: installed.map((id) => ({ id, label: id, installed: true })),
+      models: catalog.models,
+      latest: catalog.latest,
+    },
+    true,
+    () => true,
+  );
+
   assert.match(
     delegationPage(
       defaultPolicy,
-      { ...catalog, familiarOnly: ['opencode'] },
+      connected.catalog,
       {},
-      [...installed, 'opencode'],
+      connected.installed,
       0,
     ),
     destination,
@@ -122,9 +133,9 @@ test('the policy page names a familiar-only runtime as a shift destination only 
   assert.match(
     delegationPage(
       { ...defaultPolicy, shiftAt: null },
-      { ...catalog, familiarOnly: ['opencode'] },
+      connected.catalog,
       {},
-      [...installed, 'opencode'],
+      connected.installed,
       0,
     ),
     /^Capacity shifts are off: work stays where its rule places it, and a runtime that ran out refuses it\. Automatic planning and investigation at the cheap tier start on opencode unless it ran out\.$/m,

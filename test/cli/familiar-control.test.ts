@@ -16,6 +16,7 @@ import {
   callControl,
   ControlHost,
   controlRequestSchema,
+  ControlTimeoutError,
 } from '../../src/persistence/control.js';
 import { identify } from '../../src/persistence/directories.js';
 import { stdoutRedirected } from '../../src/persistence/process.js';
@@ -301,12 +302,25 @@ test('an explicit control deadline reaches the host and the client gives up at i
     deadline,
   );
 
-  const rejected = assert.rejects(calling, /result unknown/);
+  let settled = false;
+
+  const rejected = assert.rejects(
+    calling.finally(() => {
+      settled = true;
+    }),
+    (error: unknown) =>
+      error instanceof ControlTimeoutError &&
+      /result unknown\. .*The host did not reply before the deadline\./.test(
+        error.message,
+      ),
+  );
+
   let now: ReturnType<typeof vi.spyOn> | undefined;
 
   try {
     await within(entered.promise, 3000, 'report arrival');
     assert.equal(received, deadline);
+    assert.equal(settled, false, 'the call is pending before its deadline');
     now = vi.spyOn(Date, 'now').mockReturnValue(deadline + 1);
     // the handler stays blocked, so only the client's own deadline check can reject
     await rejected;
