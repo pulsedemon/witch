@@ -60,11 +60,11 @@ const credited = (percent: number): AccountReading => ({
   limits: [window('7D', percent)],
   funding: {
     kind: 'credits',
-    balance: '25966.049947',
     unlimited: false,
     available: true,
     observedAt: now,
   },
+  creditBalance: { amount: '25966.049947', observedAt: now },
   creditAccess: { state: 'available', observedAt: now },
 });
 
@@ -122,11 +122,11 @@ test('credit capacity keeps a runtime at full weekly usage ahead of another runt
     limits: [window('7D', 100)],
     funding: {
       kind: 'credits',
-      balance: '12345.678900',
       unlimited: false,
       available: true,
       observedAt: now,
     },
+    creditBalance: { amount: '12345.678900', observedAt: now },
     creditAccess: { state: 'available', observedAt: now },
   };
 
@@ -752,10 +752,13 @@ test('with no rule, review goes to every runtime, and a reviewer over the level 
           limits: [{ ...window('7D', 92), resetsAt: now / 1000 + 90_000 }],
           funding: {
             kind: 'credits',
-            balance: '25966.0499470000',
             unlimited: false,
             available: true,
             observedAt: now,
+          },
+          creditBalance: {
+            amount: '25966.0499470000',
+            observedAt: now - USAGE_CURRENT_MS - 1,
           },
         },
       },
@@ -775,7 +778,7 @@ test('with no rule, review goes to every runtime, and a reviewer over the level 
           model: 'claude-opus-5-5',
           from: 'codex',
           reason:
-            'review of claude work prefers codex; codex (7D 92%, resets in 1d1h, 25966.05 credits); codex workload unknown; claude (7D 40%, resets in 2h0m); claude workload unknown; codex needs a capacity reserve while coordinator activity is unknown; claude has included usage left',
+            'review of claude work prefers codex; codex (7D 92%, resets in 1d1h, 25966.05 credits, not current); codex workload unknown; claude (7D 40%, resets in 2h0m); claude workload unknown; codex needs a capacity reserve while coordinator activity is unknown; claude has included usage left',
         },
       ],
     },
@@ -1451,11 +1454,11 @@ test('a review leaves out the runtimes a request sits out, and keeps every route
         limits: [{ ...window('7D', 92), resetsAt: now / 1000 + 90_000 }],
         funding: {
           kind: 'credits' as const,
-          balance: '25966.0499470000',
           unlimited: false,
           available: true,
           observedAt: now,
         },
+        creditBalance: { amount: '25966.0499470000', observedAt: now },
       },
     },
   };

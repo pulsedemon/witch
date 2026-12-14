@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import {
   isCopilot,
+  readPublishedRefs,
+  readReplyHtml,
   reviewCommitPushed,
 } from '../../../src/core/review/github-reviews.js';
 import type { Run } from '../../../src/core/repository/repository.js';
@@ -15,6 +17,92 @@ import {
   scriptedReviews,
   thread,
 } from '../../fixtures/github-reviews.js';
+
+test('published refs require a single metadata read', async () => {
+  const base = 'c'.repeat(40);
+  const calls: string[][] = [];
+
+  const refs = await readPublishedRefs(
+    scriptedPr,
+    '/repo',
+    new AbortController().signal,
+    async (_cmd, args) => {
+      calls.push(args);
+
+      return {
+        stdout: JSON.stringify({
+          data: {
+            repository: {
+              pullRequest: {
+                ...scriptedMetadata,
+                baseRef: { target: { oid: base } },
+              },
+            },
+          },
+        }),
+        stderr: '',
+      };
+    },
+  );
+
+  assert.equal(calls.length, 1);
+
+  assert.doesNotMatch(
+    calls[0]!.join(' '),
+    /reviewThreads|reviewRequests|check-runs|rules\/branches/,
+  );
+
+  assert.deepEqual(refs, {
+    pullRequest: { ...scriptedPr, commit: 'fresh-head' },
+    baseCommit: base,
+  });
+});
+
+test('receipt verification fetches the selected reply and identifies a concurrent edit', async () => {
+  const reply = { id: 'reply-id', body: 'original' };
+
+  const fetch = (body: string) =>
+    readReplyHtml(
+      scriptedPr,
+      '/checkout',
+      new AbortController().signal,
+      reply,
+      async (_command, args) => {
+        assert.ok(args.includes('id=reply-id'));
+        assert.match(args.join(' '), /node\(id:\$id\).*bodyHTML/);
+
+        return {
+          stdout: JSON.stringify({
+            data: { node: { body, bodyHTML: '<p>original</p>' } },
+          }),
+        };
+      },
+    );
+
+  assert.equal(await fetch('original'), '<p>original</p>');
+  assert.equal(await fetch('edited'), undefined);
+});
+
+test('a missing reply is distinct from a failed GitHub request', async () => {
+  const read = (type: string) =>
+    readReplyHtml(
+      scriptedPr,
+      '/checkout',
+      new AbortController().signal,
+      { id: 'reply', body: 'original' },
+      async () => {
+        throw Object.assign(new Error('GraphQL request failed'), {
+          stdout: JSON.stringify({
+            data: { node: null },
+            errors: [{ type, path: ['node'], message: 'query failed' }],
+          }),
+        });
+      },
+    );
+
+  assert.equal(await read('NOT_FOUND'), undefined);
+  await assert.rejects(read('FORBIDDEN'), /GraphQL request failed/);
+});
 
 test('submitted feedback survives removal of the request and preserves source relationships', async () => {
   const f = scriptedReviews();
@@ -149,6 +237,8 @@ test('every root page and nested thread-comment page reaches the snapshot', asyn
     ['SUBMITTED', 'PENDING'],
   );
 
+  assert.ok(f.queries.every((query) => !query.includes('bodyHTML')));
+
   // the stub answers any selection, so the queries themselves must ask for publication state
   for (const query of [
     f.queries.find((query) => query.includes('repository(owner:'))!,
@@ -227,6 +317,27 @@ test('a push during collection is read again from the new head', async () => {
     result.checks.map(({ id }) => id),
     [9],
   );
+});
+
+test('an advancing base tip does not restart feedback collection', async () => {
+  const f = scriptedReviews();
+  const baseCommit = 'b'.repeat(40);
+  Object.assign(f.first, { baseRef: { target: { oid: 'a'.repeat(40) } } });
+
+  const latest = {
+    ...scriptedMetadata,
+    baseRef: { target: { oid: baseCommit } },
+  };
+
+  f.final(latest);
+  let reads = 0;
+
+  f.onRoot((attempt) => {
+    reads = attempt;
+  });
+
+  assert.equal((await f.read()).baseCommit, baseCommit);
+  assert.equal(reads, 1);
 });
 
 test('a retarget during collection reads the rules of the new base', async () => {

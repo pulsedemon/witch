@@ -20,6 +20,27 @@ const session = z.object({
   deliveredAnswers: z.array(z.string()).optional(),
 });
 
+const handoffState = z.object({
+  from: z.string(),
+  to: z.string(),
+  summary: z.string().optional(),
+  activated: z.boolean(),
+  summaryRows: z
+    .array(
+      z.union([
+        z.string(),
+        z.object({
+          id: z.string(),
+          start: z.number().int().nonnegative(),
+          length: z.number().int().nonnegative().optional(),
+        }),
+      ]),
+    )
+    .optional(),
+  /** length of the carried context before the regenerated transcript. */
+  carriedContextLength: z.number().int().nonnegative().optional(),
+});
+
 export const conversationSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -27,13 +48,8 @@ export const conversationSchema = z.object({
   agent: z.string(),
   sessions: z.record(z.string(), session),
   createdAt: z.string(),
-  handoff: z
-    .object({
-      from: z.string(),
-      to: z.string(),
-      summary: z.string().optional(),
-      activated: z.boolean(),
-    })
+  handoff: handoffState
+    .extend({ previous: handoffState.optional() })
     .optional(),
 });
 
@@ -104,6 +120,7 @@ export const conversationRecordSchema = conversationSchema.extend({
     .object({
       id: z.string(),
       status: z.enum(['completed', 'interrupted', 'failed']),
+      continued: z.literal(true).optional(),
       // the saved images its prompt and accepted steers sent, which a handoff's continuation sends again
       images: z.array(z.string()).optional(),
     })
@@ -282,14 +299,29 @@ export function appendedDisplayText(
   return after === before ? chunks.reverse().join('') : undefined;
 }
 
+const stagedSessions = new WeakMap<
+  NonNullable<Conversation['handoff']>,
+  NativeSession
+>();
+
+export function stagedSession(
+  conversation: Conversation,
+): NativeSession | undefined {
+  return conversation.handoff && stagedSessions.get(conversation.handoff);
+}
+
 export function recordSession(
   conversation: Conversation,
   agent: string,
   info: SessionInfo,
 ): void {
-  const previous = conversation.sessions[agent];
+  const pending = conversation.handoff;
+  const staging = pending && !pending.activated && pending.to === agent;
 
-  conversation.sessions[agent] = {
+  const previous =
+    (staging && stagedSessions.get(pending)) || conversation.sessions[agent];
+
+  const next = {
     ...previous,
     id: info.id,
     model: info.model,
@@ -298,7 +330,10 @@ export function recordSession(
     ...(info.contextWindow && { contextWindow: info.contextWindow }),
   };
 
-  if (previous?.id !== info.id) clearDelivery(conversation.sessions[agent]!);
+  if (previous?.id !== info.id) clearDelivery(next);
+
+  if (staging) stagedSessions.set(pending, next);
+  else conversation.sessions[agent] = next;
 }
 
 type NativeSession = z.infer<typeof session>;

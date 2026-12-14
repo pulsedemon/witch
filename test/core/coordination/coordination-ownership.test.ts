@@ -28,6 +28,7 @@ import {
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
 import { record } from '../../fixtures/store.js';
+import { setup } from '../../fixtures/feedback-reviews.js';
 import { selectionTurn } from '../../fixtures/task-selection.js';
 import { until, within } from '../../fixtures/within.js';
 import { countProbes } from '../../fixtures/probes.js';
@@ -1000,4 +1001,33 @@ test('/task release releases both entries but still refuses while a familiar run
   familiar('completed');
   await a.coordinator.releaseTask();
   assert.deepEqual(await f.registry.claims(), []);
+});
+
+test('cancelled ownership discovery reports a late Git cleanup failure', async (t) => {
+  const { f, a, source } = await setup(t);
+  const stop = new AbortController();
+  const entered = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<never>();
+  const run = f.memory.run.bind(f.memory);
+
+  vi.spyOn(f.memory, 'run').mockImplementation((cwd, args, options) => {
+    if (options?.signal !== stop.signal) return run(cwd, args, options);
+
+    entered.resolve();
+
+    return closed.promise;
+  });
+
+  const check = a.coordination.reviews.owns(
+    randomUUID(),
+    source.pullRequest,
+    undefined,
+    stop.signal,
+  );
+
+  await entered.promise;
+  stop.abort();
+  const checked = assert.rejects(check, /fixture cleanup failed/);
+  closed.reject(new Error('fixture cleanup failed'));
+  await checked;
 });

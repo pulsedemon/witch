@@ -1106,13 +1106,24 @@ test('a prompt whose steer is refused after a failed turn has ended stays for th
   const gate = new TurnGate();
 
   try {
+    const { session } = a.sessions.at(-1)!;
+    const send = session.send.bind(session);
+    const refusal = Promise.withResolvers<void>();
+
+    // the refusal lands once the failed turn has its result, as a late Codex reply does
+    session.send = async (...args) => {
+      const result = await send(...args);
+      refusal.resolve();
+
+      return result;
+    };
+
     a.gate = gate;
     a.failNext = true;
     const sending = coordinator.send('Start');
     await within(gate.entered, 2000, 'the gated turn');
-    const refusal = Promise.withResolvers<void>();
 
-    a.sessions.at(-1)!.session.steer = async () => {
+    session.steer = async () => {
       await refusal.promise;
 
       return false;
@@ -1121,7 +1132,6 @@ test('a prompt whose steer is refused after a failed turn has ended stays for th
     const steering = coordinator.send('Follow up');
     gate.open();
     await sending;
-    refusal.resolve();
     await steering;
     await coordinator['delivery'].drained;
     assert.deepEqual(coordinator.snapshot.queue, ['Follow up']);

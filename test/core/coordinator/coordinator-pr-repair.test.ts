@@ -1340,7 +1340,7 @@ test("losing the claim during a repair's pre-push review stops it before its con
 
   s.x.a.onSend = async (prompt) => {
     if (prompt.startsWith(repairPrefix))
-      s.x.coordination.requestReview!('plan.md');
+      await s.x.coordination.requestReview!('plan.md');
     else if (prompt.startsWith('Continue the task that requested /review'))
       followUps++;
   };
@@ -1385,7 +1385,7 @@ test.for([
       prompts.push(prompt);
 
       if (prompt.startsWith(kind === 'check' ? checkPrefix : repairPrefix))
-        s.x.coordination.requestReview!('plan.md');
+        await s.x.coordination.requestReview!('plan.md');
     };
 
     s.observe(kind === 'check' ? failing(s) : s.read());
@@ -1445,7 +1445,7 @@ test("a base change while a repair's continuation is parked stops only that cont
     // the repair the base change starts requests nothing, so any continuation is the parked one's
     if (prompt.startsWith(repairPrefix) && !requested) {
       requested = true;
-      s.x.coordination.requestReview!('plan.md');
+      await s.x.coordination.requestReview!('plan.md');
     } else if (prompt.startsWith('Continue the task that requested /review'))
       followUps++;
   };

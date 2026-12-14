@@ -8,6 +8,7 @@ import {
   NativeStopTimeout,
   running,
   signalGroup,
+  stopDeadline,
   stopOptions,
 } from '../../agents/shutdown.js';
 import { processTable } from '../../persistence/process.js';
@@ -55,25 +56,148 @@ async function cancellable(
   options: Parameters<Run>[2],
   input?: CommandInput,
 ): ReturnType<Run> {
+  const { child, finished, interrupt } = cancellableProcess(
+    command,
+    args,
+    signal,
+    options,
+    input ? 'input' : 'buffered',
+  );
+
+  const output = { stdout: '', stderr: '' };
+  const limit = options.maxBuffer ?? 1 << 20;
+  let failure: Error | undefined;
+
+  for (const name of ['stdout', 'stderr'] as const) {
+    let size = 0;
+    const decoder = new StringDecoder('utf8');
+
+    child[name]!.on('data', (chunk: Buffer) => {
+      if (failure) return;
+
+      size += chunk.length;
+
+      if (size > limit) {
+        failure = Object.assign(
+          new Error(`${name} maxBuffer length exceeded`),
+          {
+            code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
+          },
+        );
+
+        interrupt();
+      } else output[name] += decoder.write(chunk);
+    });
+
+    child[name]!.once('end', () => (output[name] += decoder.end()));
+  }
+
+  let inputFailure: unknown;
+
+  if (input) child.stdin!.on('error', () => {});
+
+  const sent = input?.(child.stdin!, child.stdout!)
+    .catch((error: unknown) => (inputFailure = error))
+    .finally(() => child.stdin!.end());
+
+  const { result, timedOut, stopped, error } = await finished;
+  const failed = error ?? failure;
+
+  if (failed) throw Object.assign(failed, output);
+
+  if (result.code !== 0 || timedOut)
+    throw Object.assign(
+      new Error(
+        `${timedOut ? `Timed out after ${options.timeout} ms: ` : ''}Command failed: ${[command, ...args].join(' ')}\n${output.stderr}`,
+      ),
+      {
+        ...result,
+        ...output,
+        killed: stopped,
+      },
+    );
+
+  await sent;
+
+  if (inputFailure) throw inputFailure;
+
+  return output;
+}
+
+export function streamCommand(
+  command: string,
+  args: string[],
+  options: Parameters<Run>[2] & { signal: AbortSignal },
+) {
+  const { child, finished, cancel } = cancellableProcess(
+    command,
+    args,
+    options.signal,
+    options,
+    'streaming',
+  );
+
+  let diagnostic = '';
+
+  child.stderr!.on('data', (chunk: Buffer) => {
+    diagnostic = (diagnostic + chunk.toString()).slice(-4096);
+  });
+
+  let closed = false;
+  let abandoned = false;
+
+  const checked = finished
+    .then(({ result, timedOut, error }) => {
+      if (error) throw error;
+
+      if (timedOut)
+        throw new Error(
+          `Timed out after ${options.timeout} ms: ${command} ${args.join(' ')}`,
+        );
+
+      if (result.code !== 0 && !abandoned)
+        throw new Error(
+          `Command failed: ${command} ${args.join(' ')}\n${diagnostic.trim()}`,
+        );
+    })
+    .finally(() => {
+      closed = true;
+    });
+
+  void checked.catch(() => {});
+
+  return {
+    input: child.stdin!,
+    output: child.stdout!,
+    finished: checked,
+    async close() {
+      if (closed) return;
+
+      abandoned = true;
+      cancel();
+      await checked;
+    },
+  };
+}
+
+/** execFile cannot create a process group; cancellation must stop children before checkout changes resume. */
+function cancellableProcess(
+  command: string,
+  args: string[],
+  signal: AbortSignal,
+  options: Parameters<Run>[2],
+  mode: 'buffered' | 'input' | 'streaming',
+) {
   signal.throwIfAborted();
 
-  const processOptions = {
+  const child = spawn(command, args, {
     cwd: options.cwd,
     env: options.env,
     detached: true,
-  };
+    stdio: [mode === 'buffered' ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+  });
 
-  const child = input
-    ? spawn(command, args, { ...processOptions, stdio: 'pipe' })
-    : spawn(command, args, {
-        ...processOptions,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-
-  const output = { stdout: '', stderr: '' };
-  let inputFailure: unknown;
-  const limit = options.maxBuffer ?? 1 << 20;
-  let failure: Error | undefined;
+  let error: Error | undefined;
   let stopped = false;
   let timedOut = false;
   /** the command's group, until a signal finds it without a member, since an empty group's id can be reused. */
@@ -92,8 +216,8 @@ async function cancellable(
   const release = () => {
     if (!stopped || running(child)) return;
 
-    child.stdout.destroy();
-    child.stderr.destroy();
+    child.stdout?.destroy();
+    child.stderr?.destroy();
   };
 
   const stopSignal = options.killSignal ?? 'SIGKILL';
@@ -102,7 +226,7 @@ async function cancellable(
     stopped = true;
     signalOwned(stopSignal);
 
-    if (input && group !== undefined)
+    if (mode === 'input' && group !== undefined)
       escalate ??= setTimeout(() => signalOwned('SIGKILL'), 250);
 
     release();
@@ -110,37 +234,6 @@ async function cancellable(
 
   /** signals again while stopped, since a member can fork during the stop. */
   const probe = () => signalOwned(stopped ? stopSignal : 0);
-
-  for (const name of ['stdout', 'stderr'] as const) {
-    let size = 0;
-    const decoder = new StringDecoder('utf8');
-
-    child[name].on('data', (chunk: Buffer) => {
-      if (failure) return;
-
-      size += chunk.length;
-
-      if (size > limit) {
-        failure = Object.assign(
-          new Error(`${name} maxBuffer length exceeded`),
-          {
-            code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
-          },
-        );
-
-        interrupt();
-      } else output[name] += decoder.write(chunk);
-    });
-
-    child[name].once('end', () => (output[name] += decoder.end()));
-  }
-
-  if (input) child.stdin!.on('error', () => {});
-
-  const sent = input?.(child.stdin!, child.stdout)
-    .catch((error: unknown) => (inputFailure = error))
-    .finally(() => child.stdin!.end());
-
   signal.addEventListener('abort', interrupt, { once: true });
 
   const timer =
@@ -148,6 +241,8 @@ async function cancellable(
       ? setTimeout(() => {
           timedOut = true;
           interrupt();
+
+          if (mode === 'streaming') expire(stopDeadline());
         }, options.timeout)
       : undefined;
 
@@ -163,103 +258,114 @@ async function cancellable(
   child.once('exit', exited);
   const overdue = Promise.withResolvers<never>();
   let overdueTimer: ReturnType<typeof setTimeout> | undefined;
-
   // a stop that carries a deadline gets the command's cleanup result or a timeout by then
-  const expire = () => {
-    const deadline = stopOptions(signal)?.deadline;
+  let cleanupDeadline = Infinity;
 
-    if (deadline !== undefined)
-      overdueTimer = setTimeout(
-        () => overdue.reject(new NativeStopTimeout()),
-        Math.max(0, deadline - performance.now()),
-      );
+  const expire = (deadline: number) => {
+    if (deadline >= cleanupDeadline) return;
+
+    cleanupDeadline = deadline;
+    clearTimeout(overdueTimer);
+
+    overdueTimer = setTimeout(
+      () => {
+        if (mode === 'streaming') {
+          child.stdin?.destroy();
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+        }
+
+        overdue.reject(new NativeStopTimeout());
+      },
+      Math.max(0, deadline - performance.now()),
+    );
   };
 
-  signal.addEventListener('abort', expire, { once: true });
+  const stop = () => {
+    const deadline =
+      stopOptions(signal)?.deadline ??
+      (mode === 'streaming' ? stopDeadline() : undefined);
 
-  try {
-    const settling = (async () => {
-      const closed = await new Promise<{
-        code: number | null;
-        signal: NodeJS.Signals | null;
-      }>((resolve) => {
-        child.once('error', (error) => {
-          failure = error;
-        });
+    if (deadline !== undefined) expire(deadline);
+  };
 
-        child.once('close', (code, signal) => resolve({ code, signal }));
+  signal.addEventListener('abort', stop, { once: true });
+
+  const settling = (async () => {
+    const closed = await new Promise<{
+      code: number | null;
+      signal: NodeJS.Signals | null;
+    }>((resolve) => {
+      child.once('error', (failure) => {
+        error = failure;
       });
 
-      if (stopped) {
-        // a catchable stop lets members finish what they deferred, so it waits for them; a stop deadline still releases the caller
-        const deadline =
-          stopSignal === 'SIGKILL' ? Date.now() + 3000 : Infinity;
+      child.once('close', (code, signal) => resolve({ code, signal }));
+    });
 
-        // the watch can forget the group during any of these waits
-        const members = async () => {
-          if (group === undefined) return false;
+    if (stopped) {
+      // a catchable stop lets members finish what they deferred, so it waits for them; a stop deadline still releases the caller
+      const deadline = stopSignal === 'SIGKILL' ? Date.now() + 3000 : Infinity;
 
-          // a slow listing under load must not fail the stop, so only a hung one is cut off
-          const listing = await processTable({ timeout: 10_000 }).catch(
-            (error: unknown) => {
-              // a group a signal finds empty has stopped, whatever the listing did
-              probe();
+      // the watch can forget the group during any of these waits
+      const members = async () => {
+        if (group === undefined) return false;
 
-              if (group === undefined) return [];
+        // a slow listing under load must not fail the stop, so only a hung one is cut off
+        const listing = await processTable({ timeout: 10_000 }).catch(
+          (error: unknown) => {
+            // a group a signal finds empty has stopped, whatever the listing did
+            probe();
 
-              throw error;
-            },
-          );
+            if (group === undefined) return [];
 
-          return listing.some(({ pgid, zombie }) => pgid === group && !zombie);
-        };
+            throw error;
+          },
+        );
 
-        while (await members()) {
-          if (Date.now() >= deadline)
-            throw new Error(`Command process group ${group} did not stop`);
+        return listing.some(({ pgid, zombie }) => pgid === group && !zombie);
+      };
 
-          await delay(20);
-        }
+      while (await members()) {
+        if (Date.now() >= deadline)
+          throw new Error(`Command process group ${group} did not stop`);
+
+        await delay(20);
       }
+    }
 
-      return closed;
-    })();
+    return closed;
+  })();
 
-    // cleanup outlives a caller released at its deadline, so a late exit still releases the pipes
-    void settling
-      .catch(() => {})
-      .finally(() => {
-        clearTimeout(timer);
-        clearTimeout(escalate);
-        clearInterval(watch);
-        signal.removeEventListener('abort', interrupt);
-        child.off('exit', exited);
-      });
+  // cleanup outlives a caller released at its deadline, so a late exit still releases the pipes
+  void settling
+    .catch(() => {})
+    .finally(() => {
+      clearTimeout(timer);
+      clearTimeout(escalate);
+      clearInterval(watch);
+      signal.removeEventListener('abort', interrupt);
+      child.off('exit', exited);
+    });
 
-    const result = await Promise.race([settling, overdue.promise]);
-    signal.throwIfAborted();
+  const finished = Promise.race([settling, overdue.promise])
+    .then((result) => {
+      signal.throwIfAborted();
 
-    if (failure) throw Object.assign(failure, output);
+      return { result, timedOut, stopped, error };
+    })
+    .finally(() => {
+      clearTimeout(overdueTimer);
+      signal.removeEventListener('abort', stop);
+    });
 
-    if (result.code !== 0 || timedOut)
-      throw Object.assign(
-        new Error(
-          `${timedOut ? `Timed out after ${options.timeout} ms: ` : ''}Command failed: ${[command, ...args].join(' ')}\n${output.stderr}`,
-        ),
-        {
-          ...result,
-          ...output,
-          killed: stopped,
-        },
-      );
-
-    await sent;
-
-    if (inputFailure) throw inputFailure;
-
-    return output;
-  } finally {
-    clearTimeout(overdueTimer);
-    signal.removeEventListener('abort', expire);
-  }
+  return {
+    child,
+    finished,
+    interrupt,
+    cancel() {
+      interrupt();
+      expire(stopDeadline());
+    },
+  };
 }
