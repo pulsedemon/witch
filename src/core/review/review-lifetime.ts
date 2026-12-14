@@ -1,10 +1,15 @@
 import { beforeDeadline, joinStops } from '../../agents/shutdown.js';
 import { errorMessage } from '../../errors.js';
 
+/** the reason a conversation switch gives for dropping a review. */
+export const conversationChanged = 'the conversation changed';
+
 export class ReviewPreflights extends Map<
   string | undefined,
   { stop: AbortController; checked: Promise<string | undefined> }
 > {
+  private readonly left = new WeakSet<AbortController>();
+
   constructor(
     /** keeps a line for a conversation's next turn. */
     private readonly late: (owner: string, text: string) => void,
@@ -12,7 +17,16 @@ export class ReviewPreflights extends Map<
     super();
   }
 
-  /** given `open`, the open conversation or none during a switch, a stopped check that fails once its own conversation is leaving tells that conversation and resolves. */
+  /** a switch stops the check before its conversation finishes closing, so its drop marks the check as that conversation's from then on. */
+  stop(owner: string | undefined, reason: Error, why: string): void {
+    const preflight = this.get(owner);
+
+    if (preflight && why === conversationChanged) this.left.add(preflight.stop);
+
+    preflight?.stop.abort(reason);
+  }
+
+  /** given `open`, the open conversation, a check that fails once a switch left its conversation, or after that conversation closed, tells that conversation and resolves. */
   run(
     owner: string | undefined,
     check: (signal: AbortSignal) => Promise<string | undefined>,
@@ -22,7 +36,7 @@ export class ReviewPreflights extends Map<
 
     const checked = check(stop.signal)
       .catch((error: unknown) => {
-        if (!open || !stop.signal.aborted || open() === owner) throw error;
+        if (!open || (open() === owner && !this.left.has(stop))) throw error;
 
         const { reason } = stop.signal as { reason: unknown };
 
@@ -51,15 +65,31 @@ export class ReviewPreflights extends Map<
 
 export class ReviewCaptures {
   private readonly owners = new Map<Promise<void>, string>();
+  private readonly joined = new WeakSet<Promise<void>>();
 
-  track(id: string, cleanup: Promise<void>): void {
+  /** `unheard` gets a cleanup failure no stop joined to hear, and `settled` runs once the cleanup ends. */
+  track(
+    id: string,
+    cleanup: Promise<void>,
+    unheard: (error: unknown) => void,
+    settled: () => void,
+  ): void {
     this.owners.set(cleanup, id);
-    const forget = () => this.owners.delete(cleanup);
-    void cleanup.then(forget, forget);
+
+    void cleanup
+      .catch((error: unknown) => {
+        if (!this.joined.has(cleanup)) unheard(error);
+      })
+      .finally(() => {
+        this.owners.delete(cleanup);
+        settled();
+      });
   }
 
   stopping(id: string | undefined, deadline: number) {
     const captures = [...this.owners].filter(([, owner]) => owner === id);
+
+    for (const [cleanup] of captures) this.joined.add(cleanup);
 
     if (captures.length)
       return beforeDeadline(

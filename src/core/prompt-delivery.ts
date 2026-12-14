@@ -313,19 +313,17 @@ export class PromptDelivery {
     );
 
     const { signal, tip, cleanup } = captureTip(cwd, timeout, stop.signal);
-    this.reviewCaptures.track(id, cleanup);
     const inbox = this.turns.beginReport(id);
 
-    void cleanup
-      .catch((error: unknown) => {
-        if (timeout.aborted && signal.reason === timeout.reason) {
-          const text = `Review HEAD cleanup failed: ${errorMessage(error)}`;
-          this.turns.reportNotice(inbox, text);
-        }
-      })
-      .finally(() => {
-        this.turns.endReport(inbox);
-      });
+    const failed = (error: unknown) =>
+      this.turns.reportNotice(
+        inbox,
+        `Review HEAD cleanup failed: ${errorMessage(error)}`,
+      );
+
+    this.reviewCaptures.track(id, cleanup, failed, () =>
+      this.turns.endReport(inbox),
+    );
 
     const admitted = interruptibleRead(async () => {
       const bound = await (expansion ? tip : tip.catch(() => undefined));
@@ -383,7 +381,7 @@ export class PromptDelivery {
       deadline: stopDeadline(options.deadline),
     });
 
-    this.reviewPreflights.get(this.host.record()?.id)?.stop.abort(stop);
+    this.reviewPreflights.stop(this.host.record()?.id, stop, why);
 
     if (continuing !== undefined)
       this.endReview(undefined).catch((error: unknown) =>
@@ -707,7 +705,7 @@ export class PromptDelivery {
       async (signal) =>
         (await this.bindingLost(signal)) ??
         (continuation && this.expandedReviewLost(continuation, signal)),
-      () => (this.host.opening() ? undefined : this.host.record()?.id),
+      () => this.host.record()?.id,
     );
   }
 
