@@ -117,18 +117,18 @@ export function pairWindows(
   };
 }
 
-/** whether a credit observation without a balance leaves `sample`'s balance standing, since both agree on what credits allow. */
+/** whether `withoutBalance` leaves `withBalance`'s balance standing, since both agree on what credits allow. */
 export function keepsBalance(
-  later: AccountReading['funding'],
-  sample: AccountReading['funding'],
+  withoutBalance: AccountReading['funding'],
+  withBalance: AccountReading['funding'],
 ): boolean {
   return (
-    later?.kind === 'credits' &&
-    later.balance === null &&
-    sample?.kind === 'credits' &&
-    sample.balance !== null &&
-    later.available === sample.available &&
-    later.unlimited === sample.unlimited
+    withoutBalance?.kind === 'credits' &&
+    withoutBalance.balance === null &&
+    withBalance?.kind === 'credits' &&
+    withBalance.balance !== null &&
+    withoutBalance.available === withBalance.available &&
+    withoutBalance.unlimited === withBalance.unlimited
   );
 }
 
