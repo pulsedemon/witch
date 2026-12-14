@@ -373,6 +373,11 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     input.context!,
+    /adding --tier when the work names one and keeping it on every later routing of this review\./,
+  );
+
+  assert.match(
+    input.context!,
     /--familiar-claude <task-name> --report-file <new-file-under-task-scratch> -- --model <model> \[--effort <routed-effort>\]/,
   );
 

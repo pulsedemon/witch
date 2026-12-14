@@ -128,7 +128,7 @@ export function delegationPage(
   const familiarOnly = catalog.familiarOnly?.join(' or ');
 
   return [
-    'With no rule, review requests a familiar on every runtime that drives conversations; other work balances remaining allowance, reset timing and active workload. Explicit rules set the intended placement.',
+    `With no rule, review requests a familiar on every runtime that drives conversations; other work ${policy.shiftAt === null ? 'stays on the runtime asking' : 'balances remaining allowance, reset timing and active workload where their readings are known'}. Explicit rules set the intended placement.`,
     '',
     ...work.options.map((kind) => `${kind.padEnd(16)}${ruleFor(policy, kind)}`),
     '',
@@ -170,13 +170,8 @@ export async function delegation(
     signal: AbortSignal,
   ) => Promise<boolean | undefined> = checkOpencodeConnection,
 ): Promise<string | undefined> {
-  const { snapshot } = coordinator;
-
-  const { installed, catalog } = routingView(
-    snapshot,
-    await checkConnection(AbortSignal.timeout(refreshWait)),
-  );
-
+  const connected = await checkConnection(AbortSignal.timeout(refreshWait));
+  const { installed, catalog } = routingView(coordinator.snapshot, connected);
   let current = (await policy?.read()) ?? defaultPolicy;
 
   if (argument) {
@@ -200,7 +195,8 @@ export async function delegation(
   return delegationPage(
     current,
     catalog,
-    snapshot.accounts,
+    // a usage reading can land while the policy file is read
+    coordinator.snapshot.accounts,
     installed,
     Date.now(),
   );

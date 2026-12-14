@@ -257,6 +257,44 @@ test('/delegation names the missing OpenRouter connection when it refuses openco
   assert.ok(page?.split('\n').includes(`opencode  ${connect}`), page);
 });
 
+test('the policy page shows a usage reading that lands during the connection check', async () => {
+  const { snapshot } = fake({
+    agents: [{ id: 'claude', label: 'claude', installed: true }],
+    models: catalog.models,
+    latest: catalog.latest,
+  }).app;
+
+  const coordinator = { snapshot, notice: () => {} };
+  const policy = { read: async () => defaultPolicy, write: async () => {} };
+
+  const page = await delegation('', policy, coordinator, async () => {
+    coordinator.snapshot = {
+      ...snapshot,
+      accounts: {
+        claude: {
+          limits: [{ window: '7D', percent: 41, observedAt: Date.now() }],
+        },
+      },
+    };
+
+    return false;
+  });
+
+  assert.match(page!, /^claude 7D 41%/m);
+});
+
+test('the policy page says unruled work stays on the runtime asking while shifts are off', () => {
+  const page = (shiftAt: number | null) =>
+    delegationPage({ ...defaultPolicy, shiftAt }, catalog, {}, installed, 0);
+
+  assert.match(page(null), /; other work stays on the runtime asking\./);
+
+  assert.match(
+    page(90),
+    /; other work balances remaining allowance, reset timing and active workload where their readings are known\./,
+  );
+});
+
 test('the policy page names a weekly window that blocks only some models', () => {
   const observedAt = 1000;
 
