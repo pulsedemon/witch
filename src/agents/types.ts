@@ -210,7 +210,7 @@ export interface Exhaustion {
   readonly windowRecovery?: false;
   /** the lowest credit balance requested after `at`, `null` until one is. */
   readonly balance: string | null;
-  /** when `balance` was last read; only a balance requested later can beat it. */
+  /** when `balance` was last read; recovery needs a balance requested after it. */
   readonly balanceAt?: number;
 }
 

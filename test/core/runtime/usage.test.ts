@@ -119,25 +119,17 @@ test('a stale model window makes a reading due beside current shared windows', (
   assert.equal(due({ ...reading, modelLimits: [] }, now), false);
 });
 
-test('a stale balance makes a reading due beside current credit flags and access', () => {
-  const reading: AccountReading = {
+test('a stale balance makes limited credits due beside current credit flags and access, and not unlimited ones', () => {
+  const balance = (observedAt: number, unlimited = false): AccountReading => ({
     limits: [window('7D', 40)],
-    funding: {
-      kind: 'credits',
-      available: true,
-      unlimited: false,
-      observedAt: now,
-    },
+    funding: { kind: 'credits', available: true, unlimited, observedAt: now },
     creditAccess: { state: 'available', observedAt: now },
-  };
-
-  const balance = (observedAt: number) => ({
-    ...reading,
     creditBalance: { amount: '5', observedAt },
   });
 
   assert.equal(due(balance(now - USAGE_CURRENT_MS - 1), now), true);
   assert.equal(due(balance(now), now), false);
+  assert.equal(due(balance(now - USAGE_CURRENT_MS - 1, true), now), false);
 });
 
 test('Codex refreshes missing or stale permission alongside otherwise current account observations, and not current permission', async () => {
@@ -323,14 +315,18 @@ test('a Claude probe replaces a model window left unchanged by two reports that 
     b.accountRead = () => read.promise;
     const probing = usage.refresh('claude', '/w', { force: true });
     usage.report('claude', { limits: [skewed] });
-    usage.report('claude', { limits: [window('7D', 50, { observedAt: now })] });
+    clock.mockReturnValue(now - 1);
+
+    usage.report('claude', {
+      limits: [window('7D', 50, { observedAt: now - 1 })],
+    });
 
     const fresh = [
-      { ...window('7D', 20, { observedAt: now }), model: 'Sonnet' },
+      { ...window('7D', 20, { observedAt: now - 1 }), model: 'Sonnet' },
     ];
 
     read.resolve({
-      limits: [window('7D', 40, { observedAt: now })],
+      limits: [window('7D', 40, { observedAt: now - 1 })],
       modelLimits: fresh,
     });
 

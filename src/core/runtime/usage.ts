@@ -144,7 +144,10 @@ export function due(
       !currentLimits(account.modelLimits, now)) ||
     !account.funding ||
     !current(account.funding, now) ||
-    (account.creditBalance !== undefined &&
+    // unlimited or non-credit funding retains a balance it no longer uses
+    (account.funding.kind === 'credits' &&
+      !account.funding.unlimited &&
+      account.creditBalance !== undefined &&
       !current(account.creditBalance, now)) ||
     (account.funding.kind === 'credits' && !account.creditAccess) ||
     (account.creditAccess !== undefined &&
@@ -472,7 +475,7 @@ function settle(
     : mark;
 }
 
-/** the refusals recorded after a timed switch to another account was observed, which belong to it; their floors came from the old account. */
+/** the refusals recorded after a timed switch to another account was observed, which belong to it; an untimed switch, at `-Infinity`, keeps none. their floors came from the old account. */
 function carried(
   exhausted: AccountReading['exhausted'],
   switchedAt: number,
