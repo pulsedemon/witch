@@ -159,9 +159,11 @@ export function due(
  */
 function recovered(
   { limits, modelLimits, funding, creditAccess, ordinaryUsage }: AccountReading,
-  { at, limit, balance, balanceAt, windowRecovery }: Exhaustion,
+  mark: Exhaustion,
   now: number,
 ): boolean {
+  const { at, limit, balance, windowRecovery } = mark;
+
   if (
     windowRecovery !== false &&
     limit?.resetsAt !== undefined &&
@@ -208,7 +210,7 @@ function recovered(
       (funding.available &&
         balance !== null &&
         funding.balance !== null &&
-        evidenceAt(funding) > (balanceAt ?? at) &&
+        evidenceAt(funding) > floorAt(mark, now) &&
         Number(funding.balance) > Number(balance)))
   );
 }
@@ -411,17 +413,30 @@ export function usageContext(
     : undefined;
 }
 
-/** a mark's balance after `reading`: the lowest credit balance from a reading requested after the refusal. */
-function settle(mark: Exhaustion, { funding }: AccountReading): Exhaustion {
-  if (
-    funding?.kind !== 'credits' ||
-    funding.balance === null ||
-    evidenceAt(funding) <= mark.at ||
-    (mark.balance !== null && Number(funding.balance) >= Number(mark.balance))
-  )
-    return mark;
+/** when the mark's floor balance was last read; a time past `now` predates a clock rollback and counts as the refusal's. */
+function floorAt({ at, balanceAt = at }: Exhaustion, now: number): number {
+  return balanceAt > now ? at : balanceAt;
+}
 
-  return { ...mark, balance: funding.balance, balanceAt: evidenceAt(funding) };
+/** a mark's balance after `reading`: the lowest credit balance from a reading requested after the refusal, timed by the latest reading of it. */
+function settle(
+  mark: Exhaustion,
+  { funding }: AccountReading,
+  now: number,
+): Exhaustion {
+  if (funding?.kind !== 'credits' || funding.balance === null) return mark;
+
+  const at = evidenceAt(funding);
+  const balance = Number(funding.balance);
+
+  if (at <= mark.at) return mark;
+
+  if (mark.balance === null || balance < Number(mark.balance))
+    return { ...mark, balance: funding.balance, balanceAt: at };
+
+  return balance === Number(mark.balance) && at > floorAt(mark, now)
+    ? { ...mark, balanceAt: at }
+    : mark;
 }
 
 /** a reading's observed entries, by reference. */
@@ -744,7 +759,7 @@ export class AccountUsage {
     const now = Date.now();
 
     const marks = exhausted
-      ?.map((mark) => settle(mark, rest))
+      ?.map((mark) => settle(mark, rest, now))
       .filter((mark) => !recovered(rest, mark, now));
 
     const next: AccountReading = marks?.length

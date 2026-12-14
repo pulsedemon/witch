@@ -401,8 +401,13 @@ test('a Codex read keeps its balance beside a later rolling update without one, 
   }
 });
 
-test('a Codex balance requested before the floor cannot clear the refusal beside a later update without one', async () => {
-  for (const live of [false, true]) {
+test('a Codex balance requested before the floor was last read cannot clear the refusal beside a later update without one', async () => {
+  for (const [live, floorBefore] of [
+    [false, false],
+    [true, false],
+    [false, true],
+    [true, true],
+  ]) {
     const { b, usage, latest, tick, at } = exhaustion('codex');
 
     const credits = (
@@ -424,6 +429,10 @@ test('a Codex balance requested before the floor cannot clear the refusal beside
     b.accountRead = () => read.promise;
     usage.exhausted('codex', '/w');
     const probing = usage.refresh('codex', '/w');
+    tick();
+
+    if (floorBefore) usage.report('codex', credits('10', { observedAt: at() }));
+
     tick();
     const requestStartedAt = at();
     tick();
@@ -836,6 +845,39 @@ test('a source runtime refused while its balance read runs reads again, so a lat
   source.balance = '20.00';
   await usage.refresh('opencode', '/w', { force: true });
   assert.equal(refused(published.at(-1)!.opencode, undefined, at), false);
+});
+
+test('a refusal floor read before a clock rollback gives way to balances read after it', () => {
+  let at = now;
+  vi.spyOn(Date, 'now').mockImplementation(() => at);
+
+  onTestFinished(() => {
+    vi.restoreAllMocks();
+  });
+
+  const { usage, published } = readings();
+
+  const credits = (balance: string): AccountReading => ({
+    limits: [window('7D', 100, { observedAt: at })],
+    funding: {
+      kind: 'credits',
+      balance,
+      unlimited: false,
+      available: true,
+      observedAt: at,
+    },
+    creditAccess: { state: 'available', observedAt: at },
+  });
+
+  const refusedAt = at;
+  usage.exhausted('b', '/w');
+  at = refusedAt + 3_600_000;
+  usage.report('b', credits('10'));
+  at = refusedAt + 1000;
+  usage.report('b', credits('10'));
+  at += 1000;
+  usage.report('b', credits('15'));
+  assert.equal(refused(published.at(-1)!.b, undefined, at), false);
 });
 
 test('a source runtime refused for its credits stays out at the same balance and comes back once the balance rises', async (t) => {
