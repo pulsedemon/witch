@@ -928,6 +928,11 @@ test('the minimum terminal preserves the composer and live balance beside two ac
         { amount: '42886.6046410000', observedAt: now - USAGE_CURRENT_MS - 1 },
         '42886.6046410000 credits OLD',
       ],
+      [
+        { available: true, unlimited: true },
+        { amount: '7', observedAt: now - USAGE_CURRENT_MS - 1 },
+        'unlimited credits BLOCKED',
+      ],
     ] as const) {
       coordinator.publish({
         accounts: {

@@ -208,7 +208,7 @@ export interface Exhaustion {
   readonly limit?: Readonly<ExhaustedLimit>;
   /** `false` when the runtime's window resets and headroom can't clear the refusal, as Codex's can't. */
   readonly windowRecovery?: false;
-  /** the lowest credit balance observed since `at`, `null` until one is. */
+  /** the lowest credit balance requested after `at`, `null` until one is. */
   readonly balance: string | null;
   /** when `balance` was last read; only a balance requested later can beat it. */
   readonly balanceAt?: number;

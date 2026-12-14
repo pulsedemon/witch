@@ -307,9 +307,9 @@ export function fundingText(funding: Funding, amount?: string): string {
   if (funding.kind === 'extra-usage')
     return `extra ${funding.enabled ? 'on' : 'off'}: ${money(funding.used, funding.currency, funding.decimalPlaces)} spent / ${funding.limit === null ? 'unlimited' : money(funding.limit, funding.currency, funding.decimalPlaces)} cap`;
 
-  if (amount !== undefined) return `${amount} credits`;
-
   if (funding.unlimited) return 'unlimited credits';
+
+  if (amount !== undefined) return `${amount} credits`;
 
   return funding.available
     ? 'credits available; balance unavailable'
@@ -321,7 +321,9 @@ export function fundingObservation(
   funding: Funding,
   creditBalance: AccountReading['creditBalance'],
 ): AccountObservation {
-  return funding.kind === 'credits' ? (creditBalance ?? funding) : funding;
+  return funding.kind === 'credits' && !funding.unlimited
+    ? (creditBalance ?? funding)
+    : funding;
 }
 
 /** pass the model's windows when describing its room. the default includes every model's windows. */
