@@ -375,11 +375,11 @@ export function route(
     });
   }
 
-  const standing = routes.filter(
+  const remaining = routes.filter(
     ({ runtime }) => !input.sitOut?.includes(runtime),
   );
 
-  if (!standing.length || standing.length === routes.length)
+  if (!remaining.length || remaining.length === routes.length)
     return { ...decided, routes };
 
   const sittingOut = [
@@ -401,7 +401,7 @@ export function route(
 
   return {
     ...rest,
-    routes: standing,
+    routes: remaining,
     ...(kept?.length ? { folded: kept } : {}),
     sittingOut,
   };
