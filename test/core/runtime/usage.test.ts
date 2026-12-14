@@ -192,71 +192,97 @@ test('a Claude probe after a clock rollback replaces the future-dated window it 
   }
 });
 
-test('a Claude probe after a clock rollback replaces the future-dated observations a report repaired while it ran', async () => {
-  const { b, usage, published } = readings('claude');
-  const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 60_000);
-  const skewed = { observedAt: now + 60_000 };
-
-  try {
-    usage.report('claude', {
-      limits: [],
-      modelLimits: [{ ...window('7D', 100, skewed), model: 'Fable' }],
-      funding: { kind: 'unavailable', ...skewed },
-      creditAccess: { state: 'unavailable', ...skewed },
-    });
-
-    const read = Promise.withResolvers<AccountReading>();
-    b.accountRead = () => read.promise;
-    const probing = usage.refresh('claude', '/w', { force: true });
-    clock.mockReturnValue(now);
-    usage.report('claude', { limits: [window('7D', 10, { observedAt: now })] });
-
-    const fresh = {
-      modelLimits: [
-        { ...window('7D', 20, { observedAt: now }), model: 'Fable' },
-      ],
-      funding: {
-        kind: 'extra-usage' as const,
-        enabled: true,
-        used: 5,
-        limit: 100,
-        currency: 'USD',
-        observedAt: now,
-      },
-      creditAccess: { state: 'available' as const, observedAt: now },
-    };
-
-    read.resolve({ limits: [], ...fresh });
-    await probing;
-    const { modelLimits, funding, creditAccess } = published.at(-1)!.claude!;
-    assert.deepEqual({ modelLimits, funding, creditAccess }, fresh);
-  } finally {
-    clock.mockRestore();
-  }
-});
-
-test('an empty probe reply after a clock rollback clears a window a report repaired while it ran', async () => {
-  const { b, usage, published } = readings();
-  const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 60_000);
-
-  try {
-    usage.report('b', {
-      limits: [window('7D', 30, { observedAt: now + 60_000 })],
-    });
-
-    const read = pending();
-    b.accountRead = () => read.promise;
-    const probing = usage.refresh('b', '/w', { force: true });
-    clock.mockReturnValue(now);
+test.each(['while it ran', 'before it started'])(
+  'a Claude probe after a clock rollback replaces the future-dated observations a report repaired %s',
+  async (when) => {
+    const { b, usage, published } = readings('claude');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 60_000);
+    const skewed = { observedAt: now + 60_000 };
     const session = window('5H', 10, { observedAt: now });
-    usage.report('b', { limits: [session] });
-    read.settle([]);
-    await probing;
-    assert.deepEqual(published.at(-1)!.b!.limits, [session]);
-  } finally {
-    clock.mockRestore();
-  }
-});
+    const later = window('5H', 12, { observedAt: now });
+
+    try {
+      // the stale session window makes the probe due while the skewed ones still look current
+      usage.report('claude', {
+        limits: [
+          window('7D', 100, skewed),
+          window('5H', 90, { observedAt: 0 }),
+        ],
+        modelLimits: [{ ...window('7D', 100, skewed), model: 'Fable' }],
+        funding: { kind: 'unavailable', ...skewed },
+        creditAccess: { state: 'unavailable', ...skewed },
+      });
+
+      if (when === 'before it started') {
+        clock.mockReturnValue(now);
+        usage.report('claude', { limits: [session] });
+      }
+
+      const read = Promise.withResolvers<AccountReading>();
+      b.accountRead = () => read.promise;
+      const probing = usage.refresh('claude', '/w', { force: true });
+      clock.mockReturnValue(now);
+      usage.report('claude', { limits: [later] });
+
+      const fresh = {
+        limits: [window('7D', 20, { observedAt: now }), later],
+        modelLimits: [
+          { ...window('7D', 20, { observedAt: now }), model: 'Fable' },
+        ],
+        funding: {
+          kind: 'extra-usage' as const,
+          enabled: true,
+          used: 5,
+          limit: 100,
+          currency: 'USD',
+          observedAt: now,
+        },
+        creditAccess: { state: 'available' as const, observedAt: now },
+      };
+
+      read.resolve({ ...fresh, limits: [fresh.limits[0]!] });
+      await probing;
+
+      const { limits, modelLimits, funding, creditAccess } =
+        published.at(-1)!.claude!;
+
+      assert.deepEqual({ limits, modelLimits, funding, creditAccess }, fresh);
+    } finally {
+      clock.mockRestore();
+    }
+  },
+);
+
+test.each(['while it ran', 'before it started'])(
+  'an empty probe reply after a clock rollback clears a window a report repaired %s',
+  async (when) => {
+    const { b, usage, published } = readings();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 60_000);
+
+    try {
+      usage.report('b', {
+        limits: [window('7D', 30, { observedAt: now + 60_000 })],
+      });
+
+      if (when === 'before it started') {
+        clock.mockReturnValue(now);
+        usage.report('b', { limits: [window('5H', 20, { observedAt: now })] });
+      }
+
+      const read = pending();
+      b.accountRead = () => read.promise;
+      const probing = usage.refresh('b', '/w', { force: true });
+      clock.mockReturnValue(now);
+      const session = window('5H', 10, { observedAt: now });
+      usage.report('b', { limits: [session] });
+      read.settle([]);
+      await probing;
+      assert.deepEqual(published.at(-1)!.b!.limits, [session]);
+    } finally {
+      clock.mockRestore();
+    }
+  },
+);
 
 test('a delayed Claude probe keeps the window, extra usage and credit denial reported while it ran', async () => {
   const { b, usage, published } = readings('claude');

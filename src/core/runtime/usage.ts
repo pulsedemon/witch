@@ -977,7 +977,8 @@ export class AccountUsage {
                   this.slotted(laterEvidence(copyOf(newer), limit)!, limit),
                 ];
 
-              if (newer === fromPrevious[index]) return [limit];
+              if (unrepaired(newer) === unrepaired(fromPrevious[index]))
+                return [limit];
 
               if (!newer) return [];
 
@@ -993,7 +994,9 @@ export class AccountUsage {
                   agent === 'codex' ||
                   agent === 'claude' ||
                   reading.limitsClearedAt !== undefined ||
-                  !previous?.limits.includes(unrepaired(limit)!),
+                  !previous?.limits.some(
+                    (entry) => unrepaired(entry) === unrepaired(limit),
+                  ),
               )
               .map(copyOf);
 
@@ -1020,7 +1023,7 @@ export class AccountUsage {
             : this.during(
                 agent,
                 {
-                  before: previous?.funding,
+                  before: unrepaired(previous?.funding),
                   stored: unrepaired(cached?.funding),
                   kept: current?.funding,
                 },
@@ -1029,7 +1032,7 @@ export class AccountUsage {
           creditAccess: this.during(
             agent,
             {
-              before: previous?.creditAccess,
+              before: unrepaired(previous?.creditAccess),
               stored: unrepaired(cached?.creditAccess),
               kept: current?.creditAccess,
             },
@@ -1038,13 +1041,14 @@ export class AccountUsage {
           ordinaryUsage: this.during(
             agent,
             {
-              before: previous?.ordinaryUsage,
+              before: unrepaired(previous?.ordinaryUsage),
               stored: unrepaired(cached?.ordinaryUsage),
               kept: current?.ordinaryUsage,
             },
             reading.ordinaryUsage,
           ),
-          ...(unrepaired(cached?.modelLimits) !== previous?.modelLimits &&
+          ...(unrepaired(cached?.modelLimits) !==
+            unrepaired(previous?.modelLimits) &&
             (current?.modelLimits &&
             reading.modelLimits &&
             this.adopted.has(current.modelLimits)
