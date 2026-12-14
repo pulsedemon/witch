@@ -629,11 +629,6 @@ export function correctionPrompt(
       ? [
           '',
           `Blocking, numbered from 1 in the report. Verify each one against the code it cites and apply it. Decline one only when you verify it is false or fails this bar: ${findingBar} You may also decline one whose matter your user decided in this conversation, or a real one that an issue tracks when its fix can't be completed within the review targets and the task's authorization. Name the decision or the issue in the reason.`,
-          ...(input.declined
-            ? [
-                'The report ends with the declines you recorded in earlier requests for this change. Before applying a blocker that repeats one, check its recorded reason, and decline the blocker again with that reason while it still applies.',
-              ]
-            : []),
           ...(input.allowExpansion
             ? [
                 'If a verified blocker requires an authorized edit outside these targets or removal of a target, record its number and reason under "expand". Leave that fix to the feedback continuation. Do not put a blocker in both lists or request a review from this turn.',
@@ -645,6 +640,12 @@ export function correctionPrompt(
       ? [
           '',
           `Non-blocking. Decline in one line each one that fails ${blockers.length ? 'the bar above.' : `this bar: ${findingBar}`} Fix each other one whose change is small. For any other, search open and closed issues in this repository first and reuse a match; otherwise create one issue naming the location, the finding and a checkable completion condition.`,
+        ]
+      : []),
+    ...(input.declined
+      ? [
+          '',
+          'The report ends with the declines you recorded in earlier requests for this change. Before acting on a finding that repeats one, check its recorded reason. While that reason still applies, decline a repeated blocker again with it, and for a repeated non-blocking finding make no edit and reuse or create no issue.',
         ]
       : []),
     '',
@@ -678,7 +679,7 @@ export function correctionPrompt(
           ...others.map((finding) => describeFinding(finding)),
         ]
       : []),
-    ...(blockers.length && input.declined
+    ...(input.declined
       ? ['', 'Declines recorded in earlier requests:', fenced(input.declined)]
       : []),
   ].join('\n');

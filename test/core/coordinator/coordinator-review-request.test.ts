@@ -182,7 +182,7 @@ test('a blocker an earlier request declined, raised again, settles the request t
 
   assert.match(
     h.correctionPrompts()[0]!,
-    /Before applying a blocker that repeats one, check its recorded reason/,
+    /Before acting on a finding that repeats one, check its recorded reason/,
   );
 
   assert.match(

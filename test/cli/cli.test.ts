@@ -736,23 +736,28 @@ test('--review sends its file argument through the bound mailbox and prints the 
   };
 
   const seen: unknown[] = [];
-  // a host from before `review-declined` fails the request at its envelope, whose action union lacks that kind
-  let older = false;
+  // the coordination action kinds of a host from before `review-declined`, which fails the request at its envelope
+  let older: [string, ...string[]] | undefined;
+  // a current host's refusal, which quotes the pending request's file argument
+  let waiting: string | undefined;
 
-  const legacyRequest = z.object({
-    action: z.union([
-      z.discriminatedUnion('kind', [
-        z.object({ kind: z.literal('review'), files: z.string() }),
-        z.object({ kind: z.literal('peers') }),
+  const legacyRequest = (kinds: [string, ...string[]]) =>
+    z.object({
+      action: z.union([
+        z.discriminatedUnion('kind', [
+          z.object({ kind: z.enum(kinds) }),
+          z.object({ kind: z.literal('peers') }),
+        ]),
+        z.object({ kind: z.literal('report'), report: z.string() }),
       ]),
-      z.object({ kind: z.literal('report'), report: z.string() }),
-    ]),
-  });
+    });
 
   const host = await ControlHost.open(
     binding.directory,
     async (request) => {
-      if (older) legacyRequest.parse(request);
+      if (older) legacyRequest(older).parse(request);
+
+      if (waiting) throw new Error(waiting);
 
       seen.push(request.action);
 
@@ -820,10 +825,27 @@ test('--review sends its file argument through the bound mailbox and prints the 
       assert.match(refused.stdout + refused.stderr, reason);
     }
 
-    older = true;
-    const stale = await run(`${declined} ${quote(declines)}`);
-    assert.equal(stale.code, 1);
-    assert.match(stale.stdout + stale.stderr, /predates --declined.*\/restart/);
+    // the second host predates `--review` too
+    for (const kinds of [['review'], ['preview-status']] as const) {
+      older = [...kinds];
+      const stale = await run(`${declined} ${quote(declines)}`);
+      assert.equal(stale.code, 1);
+
+      assert.match(
+        stale.stdout + stale.stderr,
+        /predates --declined.*\/restart/,
+      );
+    }
+
+    older = undefined;
+
+    waiting =
+      'A /review of "Invalid discriminator value" is already waiting to run. That request stands.';
+
+    const pending = await run(`${declined} ${quote(declines)}`);
+    assert.equal(pending.code, 1);
+    assert.match(pending.stdout + pending.stderr, /That request stands/);
+    assert.doesNotMatch(pending.stdout + pending.stderr, /restart/);
     assert.equal(seen.length, 3);
   } finally {
     await host.close();

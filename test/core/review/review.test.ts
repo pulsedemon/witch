@@ -565,6 +565,31 @@ test("both briefs carry a request's earlier declines as fenced data with the rul
   );
 });
 
+test('a correction with only non-blocking findings still gets the carried declines', () => {
+  const { instruction, report } = correctionPrompt({
+    targets: ['plan.md'],
+    findings: [finding(8, false)],
+    declined: 'plan.md:8: weak title. Declined: the user chose it.',
+  });
+
+  assert.match(
+    instruction,
+    /^The report ends with the declines you recorded in earlier requests for this change\. Before acting on a finding that repeats one, check its recorded reason\.[^\n]* for a repeated non-blocking finding make no edit and reuse or create no issue\.$/m,
+  );
+
+  assert.ok(
+    report.endsWith(
+      '\n\nDeclines recorded in earlier requests:\n```\nplan.md:8: weak title. Declined: the user chose it.\n```',
+    ),
+  );
+
+  assert.doesNotMatch(
+    correctionPrompt({ targets: ['plan.md'], findings: [finding(8, false)] })
+      .report,
+    /Declines recorded/,
+  );
+});
+
 test('the correction instruction carries the rules and the report carries the findings', () => {
   const targets = ['plan.md', 'helper note.txt'];
   const listed = 'Review targets:\n- plan.md\n- helper note.txt\n\n';

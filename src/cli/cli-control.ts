@@ -5,6 +5,7 @@ import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { cliOptions, bindingOptions } from '../cli-options.js';
 import { parseArgs } from 'node:util';
+import { z } from 'zod';
 import { setTimeout as delay } from 'node:timers/promises';
 import { previewBytes } from '../core/preview.js';
 import { aborted, errorMessage } from '../errors.js';
@@ -514,6 +515,33 @@ export function controlPrefix(
     .join(' ');
 }
 
+const actionIssue = z.object({
+  code: z.literal('invalid_union'),
+  path: z.tuple([z.literal('action')]),
+  errors: z.array(z.array(z.object({ discriminator: z.string().optional() }))),
+});
+
+/** whether a host's error is its request schema refusing the action's kind, which it reports as zod's JSON issue list. */
+function refusedActionKind(message: string): boolean {
+  let issues: unknown;
+
+  try {
+    issues = JSON.parse(message);
+  } catch {
+    return false;
+  }
+
+  return (
+    Array.isArray(issues) &&
+    issues.some((issue) =>
+      actionIssue
+        .safeParse(issue)
+        .data?.errors.flat()
+        .some(({ discriminator }) => discriminator === 'kind'),
+    )
+  );
+}
+
 function describe(outcome: ControlOutcome): string {
   switch (outcome.kind) {
     case 'familiar-registered':
@@ -756,9 +784,7 @@ export async function runControl(
     if (
       action.kind === 'review-declined' &&
       outcome.kind === 'error' &&
-      /Invalid discriminator value\. Expected [^"]*'review'/.test(
-        outcome.message,
-      )
+      refusedActionKind(outcome.message)
     )
       outcome = {
         ...outcome,
