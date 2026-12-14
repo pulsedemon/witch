@@ -170,6 +170,20 @@ test('a blocker an earlier request declined, raised again, settles the request t
   assert.equal(h.rounds.length, 2);
   assert.match(h.rounds[0]!.brief, carried);
   assert.match(h.rounds[1]!.brief, carried);
+  assert.equal(h.correctionReports().length, 1);
+
+  assert.ok(
+    h
+      .correctionReports()[0]!
+      .endsWith(
+        `\n\nDeclines recorded in earlier requests:\n\`\`\`\n${earlier}\n\`\`\``,
+      ),
+  );
+
+  assert.match(
+    h.correctionPrompts()[0]!,
+    /Before applying a blocker that repeats one, check its recorded reason/,
+  );
 
   assert.match(
     h.rounds[1]!.brief,
@@ -659,17 +673,20 @@ test('a second request is refused while one waits, and a late one is refused', a
   );
 });
 
-test('a request that names no file is refused', async (t) => {
-  const { gate, reply } = await requesting(t, '');
-  const outcome = reply();
+test.for(['', '"plan.md', "plan.md 'notes.md", 'plan.md\\'])(
+  'a request that names no file, or leaves a quote or a backslash open, is refused: %j',
+  async (files, t) => {
+    const { gate, reply } = await requesting(t, files);
+    const outcome = reply();
 
-  assert.equal(
-    outcome?.kind === 'error' && outcome.message,
-    'Name the files to review.',
-  );
+    assert.equal(
+      outcome?.kind === 'error' && outcome.message,
+      'Name the files to review.',
+    );
 
-  gate.open();
-});
+    gate.open();
+  },
+);
 
 /** a turn requests a review that stays pending, behind a delivery hold, until the test releases it. */
 async function pendingRequest(t: Parameters<typeof harness>[0]) {

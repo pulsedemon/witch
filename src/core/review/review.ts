@@ -588,6 +588,8 @@ export const describeCheckFailure = (failure: CheckFailure) =>
 export function correctionPrompt(
   input: {
     targets: readonly string[];
+    /** the request's text of findings earlier requests declined. */
+    declined?: string;
     allowExpansion?: boolean;
     checkoutRoot?: boolean;
   } & (
@@ -627,6 +629,11 @@ export function correctionPrompt(
       ? [
           '',
           `Blocking, numbered from 1 in the report. Verify each one against the code it cites and apply it. Decline one only when you verify it is false or fails this bar: ${findingBar} You may also decline one whose matter your user decided in this conversation, or a real one that an issue tracks when its fix can't be completed within the review targets and the task's authorization. Name the decision or the issue in the reason.`,
+          ...(input.declined
+            ? [
+                'The report ends with the declines you recorded in earlier requests for this change. Before applying a blocker that repeats one, check its recorded reason, and decline the blocker again with that reason while it still applies.',
+              ]
+            : []),
           ...(input.allowExpansion
             ? [
                 'If a verified blocker requires an authorized edit outside these targets or removal of a target, record its number and reason under "expand". Leave that fix to the feedback continuation. Do not put a blocker in both lists or request a review from this turn.',
@@ -670,6 +677,9 @@ export function correctionPrompt(
           'Non-blocking:',
           ...others.map((finding) => describeFinding(finding)),
         ]
+      : []),
+    ...(blockers.length && input.declined
+      ? ['', 'Declines recorded in earlier requests:', fenced(input.declined)]
       : []),
   ].join('\n');
 

@@ -135,15 +135,18 @@ interface ReviewHost {
   idle(): boolean;
 }
 
-/** `/review`'s file names: quotes or a backslash keep a space inside one name. */
+const reviewName = /(?:[^\s"'\\]|\\[^]|"[^"]*"|'[^']*')+/g;
+
+/** `/review`'s file names: quotes or a backslash keep a space inside one name. none when a quote or a final backslash is left open. */
 function reviewNames(argument: string): string[] {
-  return [...argument.matchAll(/(?:[^\s"'\\]|\\[^]|"[^"]*"|'[^']*')+/g)].map(
-    ([name]) =>
-      name.replace(
-        /\\([^])|"([^"]*)"|'([^']*)'/g,
-        (_, escaped?: string, double?: string, single?: string) =>
-          escaped ?? double ?? single!,
-      ),
+  if (argument.replace(reviewName, '').trim()) return [];
+
+  return [...argument.matchAll(reviewName)].map(([name]) =>
+    name.replace(
+      /\\([^])|"([^"]*)"|'([^']*)'/g,
+      (_, escaped?: string, double?: string, single?: string) =>
+        escaped ?? double ?? single!,
+    ),
   );
 }
 
@@ -1303,6 +1306,7 @@ async function runReview(
           correctionPrompt({
             targets: files,
             findings,
+            declined: host.declined,
             allowExpansion: allowExpansion && !verification,
             checkoutRoot: !!prepared,
           }),

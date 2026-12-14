@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
+import { z } from 'zod';
 import { fileURLToPath } from 'node:url';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
@@ -15,7 +16,6 @@ import { ClaimConflict } from '../../src/persistence/claim-ledger.js';
 import { StateStore } from '../../src/persistence/store.js';
 import { identifyProcess } from '../../src/persistence/process.js';
 import { controlPrefix } from '../../src/cli/cli-control.js';
-import { coordinationActionSchema } from '../../src/core/coordination/coordination-state.js';
 import { quote } from '../../src/shell.js';
 
 const identity = (await identifyProcess(process.pid))!;
@@ -736,14 +736,23 @@ test('--review sends its file argument through the bound mailbox and prints the 
   };
 
   const seen: unknown[] = [];
-  // a host from before `review-declined` fails the action at its schema
+  // a host from before `review-declined` fails the request at its envelope, whose action union lacks that kind
   let older = false;
+
+  const legacyRequest = z.object({
+    action: z.union([
+      z.discriminatedUnion('kind', [
+        z.object({ kind: z.literal('review'), files: z.string() }),
+        z.object({ kind: z.literal('peers') }),
+      ]),
+      z.object({ kind: z.literal('report'), report: z.string() }),
+    ]),
+  });
 
   const host = await ControlHost.open(
     binding.directory,
     async (request) => {
-      if (older && request.action.kind === 'review-declined')
-        coordinationActionSchema.parse({ kind: 'added-after-this-host' });
+      if (older) legacyRequest.parse(request);
 
       seen.push(request.action);
 
@@ -793,11 +802,16 @@ test('--review sends its file argument through the bound mailbox and prints the 
     await writeFile(binary, Buffer.from([0xff]));
     const large = join(directory, 'large.md');
     await writeFile(large, 'a'.repeat(64 * 1024 + 1));
+    // nothing writes to it, so a blocking open would never return
+    const fifo = join(directory, 'fifo');
+    await once(spawn('mkfifo', [fifo]), 'exit');
 
     for (const [command, reason] of [
       [`${declined} ${quote(blank)}`, /is blank/],
       [`${declined} ${quote(binary)}`, /UTF-8/],
       [`${declined} ${quote(large)}`, /64 KiB/],
+      [`${declined} ${quote(directory)}`, /regular file/],
+      [`${declined} ${quote(fifo)}`, /regular file/],
       [`${declined} ${quote(join(directory, 'missing.md'))}`, /ENOENT/],
       [`${prefix} --peers --declined ${quote(declines)}`, /requires --review/],
     ] as const) {

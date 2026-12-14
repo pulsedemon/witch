@@ -1,4 +1,5 @@
-import { readFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { open, readFile } from 'node:fs/promises';
 import { isUtf8 } from 'node:buffer';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -17,6 +18,7 @@ import {
   type FamiliarRuntime,
 } from '../agents/familiar-runtime.js';
 import { reviewerArguments } from '../core/review/review.js';
+import { readBytes } from '../core/review/review-files.js';
 import {
   coordinationActionSchema,
   reviewDeclinesBytes,
@@ -713,7 +715,22 @@ export async function runControl(
         document: JSON.parse(bytes.toString('utf8')),
       };
     } else if (call.action.kind === 'review-declined-file') {
-      const bytes = await readFile(call.action.file);
+      // one nonblocking open, so a fifo or a file that grows can't stall or outgrow the read
+      const file = await open(
+        call.action.file,
+        constants.O_RDONLY | constants.O_NONBLOCK,
+      );
+
+      let bytes;
+
+      try {
+        if (!(await file.stat()).isFile())
+          throw new Error('The --declined file must be a regular file.');
+
+        bytes = await readBytes(file, reviewDeclinesBytes + 1);
+      } finally {
+        await file.close();
+      }
 
       if (bytes.length > reviewDeclinesBytes)
         throw new Error(
