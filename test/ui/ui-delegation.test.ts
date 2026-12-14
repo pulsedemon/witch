@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { createElement } from 'react';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import { routingView } from '../../src/core/runtime/familiar-only.js';
 import { defaultPolicy } from '../../src/core/runtime/routing.js';
 import type { Catalog } from '../../src/core/runtime/routing.js';
@@ -127,7 +127,7 @@ test('the policy page names a familiar-only runtime as a shift destination only 
       [...installed, 'opencode'],
       0,
     ),
-    /^Movement for capacity is off; auto keeps work on the runtime asking\. Automatic planning and investigation at the cheap tier start on opencode unless it ran out\.$/m,
+    /^Capacity shifts are off: work stays where its rule places it, and a runtime that ran out refuses it\. Automatic planning and investigation at the cheap tier start on opencode unless it ran out\.$/m,
   );
 });
 
@@ -228,7 +228,14 @@ test('automatic placement accepts single work and review keeps its coverage rule
   );
 });
 
-test('/delegation names the missing OpenRouter connection when it refuses opencode and on its page', async () => {
+test('/delegation names the missing OpenRouter connection when it refuses opencode and on its page', async (t) => {
+  // any launchable path installs opencode for routing, which never runs it here
+  vi.stubEnv('WITCH_OPENCODE_EXECUTABLE', process.execPath);
+
+  t.onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
   const notices: string[] = [];
   const policy = { read: async () => defaultPolicy, write: async () => {} };
 
@@ -301,7 +308,14 @@ test('/delegation refuses a default or versioned family, an unknown kind or runt
   }
 });
 
-test('/delegation shows the policy and saves a change before showing it again', async () => {
+test('/delegation shows the policy and saves a change before showing it again', async (t) => {
+  // any launchable path installs opencode for routing, which never runs it here
+  vi.stubEnv('WITCH_OPENCODE_EXECUTABLE', process.execPath);
+
+  t.onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
   const { app } = fake({
     agents: ['claude', 'codex'].map((id) => ({
       id,
