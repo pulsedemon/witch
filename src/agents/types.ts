@@ -117,21 +117,6 @@ export function pairWindows(
   };
 }
 
-/** whether `withoutBalance` leaves `withBalance`'s balance standing, since both agree on what credits allow. */
-export function keepsBalance(
-  withoutBalance: AccountReading['funding'],
-  withBalance: AccountReading['funding'],
-): boolean {
-  return (
-    withoutBalance?.kind === 'credits' &&
-    withoutBalance.balance === null &&
-    withBalance?.kind === 'credits' &&
-    withBalance.balance !== null &&
-    withoutBalance.available === withBalance.available &&
-    withoutBalance.unlimited === withBalance.unlimited
-  );
-}
-
 /** a slot-less window is superseded once both native slots have been observed since it. */
 export function currentSlots(limits: readonly Limit[]): readonly Limit[] {
   const since = Math.min(
@@ -178,7 +163,6 @@ export interface AccountObservation {
 export type Funding = (
   | {
       kind: 'credits';
-      balance: string | null;
       unlimited: boolean;
       available: boolean;
     }
@@ -204,6 +188,7 @@ export interface AccountReading {
   /** when the runtime reported which model windows belong to the list, including an empty list. */
   modelLimitsObservedAt?: number;
   funding?: Funding;
+  creditBalance?: AccountObservation & { amount: string };
   /** permission to spend account credits, independent of model access. */
   creditAccess?: AccountObservation & {
     state: 'available' | 'unavailable' | 'unknown';

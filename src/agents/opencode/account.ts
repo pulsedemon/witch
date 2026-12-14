@@ -64,7 +64,7 @@ export async function readOpencodeAccount(
   const { total_credits, total_usage } = creditsSchema.parse(credits).data;
   const { limit_remaining, effective_budget } = keySchema.parse(limits).data;
   const left = total_credits - total_usage;
-  const observedAt = Date.now();
+  const observation = { requestStartedAt, observedAt: Date.now() };
 
   const spent = [limit_remaining, effective_budget?.remaining_usd].some(
     (remaining) => typeof remaining === 'number' && remaining <= 0,
@@ -74,16 +74,14 @@ export async function readOpencodeAccount(
     limits: [],
     funding: {
       kind: 'credits',
-      balance: left.toFixed(2),
       unlimited: false,
       available: left > 0,
-      requestStartedAt,
-      observedAt,
+      ...observation,
     },
+    creditBalance: { amount: left.toFixed(2), ...observation },
     creditAccess: {
       state: spent ? 'unavailable' : 'available',
-      requestStartedAt,
-      observedAt,
+      ...observation,
     },
   };
 }

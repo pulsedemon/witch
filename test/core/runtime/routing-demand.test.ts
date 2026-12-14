@@ -165,11 +165,11 @@ test('included allowance outranks destination credits, which outrank protected a
     ...account(100, 144),
     funding: {
       kind: 'credits',
-      balance: '42',
       unlimited: false,
       available: true,
       observedAt: now,
     },
+    creditBalance: { amount: '42', observedAt: now },
     creditAccess: { state: 'available', observedAt: now },
   };
 

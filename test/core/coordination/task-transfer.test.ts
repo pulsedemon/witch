@@ -810,17 +810,18 @@ for (const ids of [
 test('merged credits veto automatic transfer after a sparse reconnect, while manual transfer still moves the claim', async (t) => {
   const f = await automatic(t, ['codex', 'claude']);
   const account = f.owner.coordinator.snapshot.accounts.codex!;
+  const observedAt = Date.now();
 
   f.owner.coordinator.accountUsage.report('codex', {
     ...account,
     funding: {
       kind: 'credits',
-      balance: '123.456',
       unlimited: false,
       available: true,
-      observedAt: Date.now(),
+      observedAt,
     },
-    creditAccess: { state: 'available', observedAt: Date.now() },
+    creditBalance: { amount: '123.456', observedAt },
+    creditAccess: { state: 'available', observedAt },
   });
 
   assert.equal(f.owner.coordinator.snapshot.usage.account!.funding, undefined);
@@ -851,17 +852,18 @@ test('merged credits veto automatic transfer after a sparse reconnect, while man
 test('credits on a runtime that refused for usage cannot veto automatic transfer', async (t) => {
   const f = await automatic(t, ['codex', 'claude']);
   const usage = f.owner.coordinator.accountUsage;
+  const observedAt = Date.now();
 
   usage.report('codex', {
     ...f.owner.coordinator.snapshot.accounts.codex!,
     funding: {
       kind: 'credits',
-      balance: '123.456',
       unlimited: false,
       available: true,
-      observedAt: Date.now(),
+      observedAt,
     },
-    creditAccess: { state: 'available', observedAt: Date.now() },
+    creditBalance: { amount: '123.456', observedAt },
+    creditAccess: { state: 'available', observedAt },
   });
 
   usage.exhausted('codex', '/w');
@@ -875,17 +877,18 @@ test('credits on a runtime that refused for usage cannot veto automatic transfer
 
 test('another runtime credits cannot veto an exhausted owner transfer', async (t) => {
   const f = await automatic(t);
+  const observedAt = Date.now();
 
   f.owner.coordinator.accountUsage.report('codex', {
     limits: [],
     funding: {
       kind: 'credits',
-      balance: '321',
       unlimited: false,
       available: true,
-      observedAt: Date.now(),
+      observedAt,
     },
-    creditAccess: { state: 'available', observedAt: Date.now() },
+    creditBalance: { amount: '321', observedAt },
+    creditAccess: { state: 'available', observedAt },
   });
 
   assert.equal((await f.attempt()).kind, 'claimed');
@@ -904,9 +907,12 @@ test('expired funding cannot veto automatic transfer while its access observatio
     ...f.owner.coordinator.snapshot.accounts.codex!,
     funding: {
       kind: 'credits',
-      balance: '123.456',
       unlimited: false,
       available: true,
+      observedAt: now - USAGE_CURRENT_MS - 1,
+    },
+    creditBalance: {
+      amount: '123.456',
       observedAt: now - USAGE_CURRENT_MS - 1,
     },
     creditAccess: { state: 'available', observedAt: now },

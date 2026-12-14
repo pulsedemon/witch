@@ -147,11 +147,11 @@ test('a runtime that ran out does not qualify on later readings that keep its cr
         limits: [{ window: '7D', percent: 100, observedAt }],
         funding: {
           kind: 'credits',
-          balance: '20.58',
           unlimited: false,
           available: true,
           observedAt,
         },
+        creditBalance: { amount: '20.58', observedAt },
         creditAccess: { state: 'available', observedAt },
       };
     };

@@ -7,6 +7,7 @@ import {
   activeRefusals,
   current,
   currentLimits,
+  fundingObservation,
   fundingText,
   limitsFor,
   refused,
@@ -228,7 +229,7 @@ function standing(
     return `${window} ${Math.round(percent)}%${left && `, resets in ${left}`}`;
   });
 
-  const { funding, ordinaryUsage } = account;
+  const { funding, creditBalance, ordinaryUsage } = account;
 
   if (ordinaryUsage?.allowed != null && current(ordinaryUsage, now))
     parts.push(
@@ -236,12 +237,10 @@ function standing(
     );
 
   if (funding) {
-    const text =
-      funding.kind === 'credits' && funding.balance !== null
-        ? `${Number(funding.balance).toFixed(2)} credits`
-        : fundingText(funding);
-
-    parts.push(current(funding, now) ? text : `${text}, not current`);
+    const amount = creditBalance && Number(creditBalance.amount).toFixed(2);
+    const text = fundingText(funding, amount);
+    const observation = fundingObservation(funding, creditBalance);
+    parts.push(current(observation, now) ? text : `${text}, not current`);
   }
 
   return `${runtime} (${parts.join(', ')})`;

@@ -467,11 +467,11 @@ test('unreserved room on a conversational runtime outranks opencode, and opencod
     ...weekly(100),
     funding: {
       kind: 'credits',
-      balance: '42',
       unlimited: false,
       available: true,
       observedAt: now,
     },
+    creditBalance: { amount: '42', observedAt: now },
     creditAccess: { state: 'available', observedAt: now },
   };
 

@@ -78,12 +78,12 @@ test('the balance is what the account bought less what it used, read with the ac
 
   assert.deepEqual(reading.funding, {
     kind: 'credits',
-    balance: '21.87',
     unlimited: false,
     available: true,
     ...evidence,
   });
 
+  assert.deepEqual(reading.creditBalance, { amount: '21.87', ...evidence });
   assert.deepEqual(reading.creditAccess, { state: 'available', ...evidence });
 });
 
@@ -99,7 +99,7 @@ test('a spent key limit or budget denies spending, and a spent balance is unavai
     key: key(5, { remaining_usd: 5 }),
   });
 
-  const { funding, creditAccess } = await readOpencodeAccount(
+  const { funding, creditBalance, creditAccess } = await readOpencodeAccount(
     signal,
     stored,
     request,
@@ -107,7 +107,7 @@ test('a spent key limit or budget denies spending, and a spent balance is unavai
 
   assert.equal(creditAccess?.state, 'available');
   assert.ok(funding?.kind === 'credits');
-  assert.equal(funding.balance, '0.00');
+  assert.equal(creditBalance?.amount, '0.00');
   assert.equal(funding.available, false);
 });
 

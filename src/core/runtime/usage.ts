@@ -4,7 +4,7 @@ import type {
   SharedReadings,
   SharedUsageStore,
 } from '../../persistence/account-usage.js';
-import { currentSlots, keepsBalance, pairWindows } from '../../agents/types.js';
+import { currentSlots, pairWindows } from '../../agents/types.js';
 import { repairAccountClock } from '../../persistence/account-usage.js';
 import { NativeStop } from '../../agents/shutdown.js';
 import type {
@@ -158,7 +158,14 @@ export function due(
  * refusal while every window in its scope is current and has room; a refusal without a window needs all of them read after.
  */
 function recovered(
-  { limits, modelLimits, funding, creditAccess, ordinaryUsage }: AccountReading,
+  {
+    limits,
+    modelLimits,
+    funding,
+    creditBalance,
+    creditAccess,
+    ordinaryUsage,
+  }: AccountReading,
   mark: Exhaustion,
   now: number,
 ): boolean {
@@ -209,9 +216,10 @@ function recovered(
     (funding.unlimited ||
       (funding.available &&
         balance !== null &&
-        funding.balance !== null &&
-        evidenceAt(funding) > floorAt(mark, now) &&
-        Number(funding.balance) > Number(balance)))
+        creditBalance !== undefined &&
+        current(creditBalance, now) &&
+        evidenceAt(creditBalance) > floorAt(mark, now) &&
+        Number(creditBalance.amount) > Number(balance)))
   );
 }
 
@@ -293,25 +301,30 @@ function money(
   return `${currency} ${amount < 0 ? '-' : ''}${integer}${tail ? `.${tail}` : ''}`;
 }
 
-export function fundingText(funding: Funding): string {
+export function fundingText(funding: Funding, amount?: string): string {
   if (funding.kind === 'unavailable') return 'credits unavailable';
 
   if (funding.kind === 'extra-usage')
     return `extra ${funding.enabled ? 'on' : 'off'}: ${money(funding.used, funding.currency, funding.decimalPlaces)} spent / ${funding.limit === null ? 'unlimited' : money(funding.limit, funding.currency, funding.decimalPlaces)} cap`;
 
-  if (funding.unlimited) return 'unlimited credits';
+  if (amount !== undefined) return `${amount} credits`;
 
-  if (funding.balance !== null) return `${funding.balance} credits`;
+  if (funding.unlimited) return 'unlimited credits';
 
   return funding.available
     ? 'credits available; balance unavailable'
     : 'no credits';
 }
 
-/**
- * window and funding ages remain separate so a new window cannot renew an old balance.
- * `reading` defaults to every window, model-only ones included; a claim of room passes one model's own.
- */
+/** the observation whose age `fundingText` reports: the balance's when credits show one. */
+export function fundingObservation(
+  funding: Funding,
+  creditBalance: AccountReading['creditBalance'],
+): AccountObservation {
+  return funding.kind === 'credits' ? (creditBalance ?? funding) : funding;
+}
+
+/** pass the model's windows when describing its room. the default includes every model's windows. */
 export function describeReading(
   name: string,
   account: AccountReading | undefined,
@@ -354,8 +367,14 @@ export function describeReading(
   if (allowed !== null)
     parts.push(`included usage ${allowed ? 'allowed' : 'not allowed'}`);
 
-  if (account.funding)
-    parts.push(describe(fundingText(account.funding), [account.funding]));
+  const { funding, creditBalance } = account;
+
+  if (funding)
+    parts.push(
+      describe(fundingText(funding, creditBalance?.amount), [
+        fundingObservation(funding, creditBalance),
+      ]),
+    );
 
   return `${name} ${parts.join(', ')}`;
 }
@@ -418,37 +437,25 @@ function floorAt({ at, balanceAt = at }: Exhaustion, now: number): number {
   return balanceAt > now ? at : balanceAt;
 }
 
-/** a mark's balance after `funding`: the lowest credit balance from a reading requested after the refusal, timed by the latest reading of it. */
+/** the lowest balance requested after the refusal, timed by the latest reading of that amount. */
 function settle(
   mark: Exhaustion,
-  funding: Funding | undefined,
+  creditBalance: AccountReading['creditBalance'],
   now: number,
 ): Exhaustion {
-  if (funding?.kind !== 'credits' || funding.balance === null) return mark;
+  if (!creditBalance) return mark;
 
-  const at = evidenceAt(funding);
-  const balance = Number(funding.balance);
+  const at = evidenceAt(creditBalance);
+  const balance = Number(creditBalance.amount);
 
   if (at <= mark.at) return mark;
 
   if (mark.balance === null || balance < Number(mark.balance))
-    return { ...mark, balance: funding.balance, balanceAt: at };
+    return { ...mark, balance: creditBalance.amount, balanceAt: at };
 
   return balance === Number(mark.balance) && at > floorAt(mark, now)
     ? { ...mark, balanceAt: at }
     : mark;
-}
-
-/** whether `incoming`'s current balance stands over `stored`, a later observation that agrees on credits but omits it. */
-function balanced(
-  stored: Funding | undefined,
-  incoming: Funding | undefined,
-): boolean {
-  return (
-    incoming !== undefined &&
-    keepsBalance(stored, incoming) &&
-    current(incoming, Date.now())
-  );
 }
 
 /** a reading's observed entries, by reference. */
@@ -457,6 +464,7 @@ function entries(reading: SharedReading | undefined): object[] {
     ...(reading?.limits ?? []),
     reading?.modelLimits,
     reading?.funding,
+    reading?.creditBalance,
     reading?.creditAccess,
     reading?.ordinaryUsage,
   ].filter((entry) => entry !== undefined);
@@ -569,9 +577,14 @@ export class AccountUsage {
         this.adopted.has(previous.modelLimits) &&
         this.models(previous, account)),
       ...(account.funding && {
-        funding: balanced(previous?.funding, account.funding)
-          ? account.funding
-          : this.fresher(previous?.funding, account.funding, true),
+        funding: this.fresher(previous?.funding, account.funding, true),
+      }),
+      ...(account.creditBalance && {
+        creditBalance: this.fresher(
+          previous?.creditBalance,
+          account.creditBalance,
+          true,
+        ),
       }),
       ...(account.creditAccess && {
         creditAccess: this.fresher(
@@ -771,7 +784,7 @@ export class AccountUsage {
     const now = Date.now();
 
     const marks = exhausted
-      ?.map((mark) => settle(mark, rest.funding, now))
+      ?.map((mark) => settle(mark, rest.creditBalance, now))
       .filter((mark) => !recovered(rest, mark, now));
 
     const next: AccountReading = marks?.length
@@ -793,6 +806,7 @@ export class AccountUsage {
       previous.modelLimits === next.modelLimits &&
       previous.modelLimitsObservedAt === next.modelLimitsObservedAt &&
       previous.funding === next.funding &&
+      previous.creditBalance === next.creditBalance &&
       previous.creditAccess === next.creditAccess &&
       previous.ordinaryUsage === next.ordinaryUsage &&
       previous.identity === next.identity &&
@@ -1048,17 +1062,24 @@ export class AccountUsage {
             reading.limitsClearedAt,
           ),
           ...(identityObservation && { identityObservation }),
-          funding: balanced(current?.funding, reading.funding)
-            ? reading.funding
-            : this.during(
-                agent,
-                {
-                  before: unrepaired(previous?.funding),
-                  stored: unrepaired(cached?.funding),
-                  kept: current?.funding,
-                },
-                reading.funding,
-              ),
+          funding: this.during(
+            agent,
+            {
+              before: unrepaired(previous?.funding),
+              stored: unrepaired(cached?.funding),
+              kept: current?.funding,
+            },
+            reading.funding,
+          ),
+          creditBalance: this.during(
+            agent,
+            {
+              before: unrepaired(previous?.creditBalance),
+              stored: unrepaired(cached?.creditBalance),
+              kept: current?.creditBalance,
+            },
+            reading.creditBalance,
+          ),
           creditAccess: this.during(
             agent,
             {

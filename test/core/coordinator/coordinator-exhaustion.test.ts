@@ -586,11 +586,11 @@ test('a destination at 100% with verified credits qualifies once a forced refres
           ? {
               funding: {
                 kind: 'credits' as const,
-                balance: '27',
                 unlimited: false,
                 available: true,
                 observedAt,
               },
+              creditBalance: { amount: '27', observedAt },
               creditAccess: { state: 'available' as const, observedAt },
             }
           : {}),

@@ -7,7 +7,12 @@ import type {
   Limit,
   Usage,
 } from '../../agents/types.js';
-import { current, fundingText, untilReset } from '../../core/runtime/usage.js';
+import {
+  current,
+  fundingObservation,
+  fundingText,
+  untilReset,
+} from '../../core/runtime/usage.js';
 import {
   pullRequestForStatus,
   type Repository,
@@ -98,12 +103,17 @@ function windowText(
   return `${label} ${limitColor(percent)(`${percent}%`)}${left && ` ${left}`}`;
 }
 
-function fundingRow(funding: Funding, now: number): string {
-  const text = plain(fundingText(funding));
+function fundingRow(
+  funding: Funding,
+  creditBalance: AccountReading['creditBalance'],
+  now: number,
+): string {
+  const text = plain(fundingText(funding, creditBalance?.amount));
+  const observation = fundingObservation(funding, creditBalance);
 
-  return current(funding, now)
+  return current(observation, now)
     ? text
-    : colors.dim(`${text} ${duration(now - funding.observedAt)} OLD`);
+    : colors.dim(`${text} ${duration(now - observation.observedAt)} OLD`);
 }
 
 function spendingBlocked(
@@ -143,7 +153,8 @@ export function accountRows(
       ),
     );
 
-  if (account?.funding) rows.push(fundingRow(account.funding, now));
+  if (account?.funding)
+    rows.push(fundingRow(account.funding, account.creditBalance, now));
 
   if (spendingBlocked(account, now)) rows.push('credit spending blocked');
 
@@ -293,11 +304,13 @@ export function statusLines(
   if (funded) lines.splice(0, 1, ...wrapLines(compact, width, true));
 
   if (funded && lines.length > maxRows) {
-    const live = status.account?.funding;
+    const { funding, creditBalance } = status.account ?? {};
 
-    const text = live
-      ? fundingText(live) +
-        (current(live, now) ? '' : ' OLD') +
+    const text = funding
+      ? fundingText(funding, creditBalance?.amount) +
+        (current(fundingObservation(funding, creditBalance), now)
+          ? ''
+          : ' OLD') +
         (spendingBlocked(status.account, now) ? ' BLOCKED' : '')
       : accountRows(status.account, now, false).join(' ');
 

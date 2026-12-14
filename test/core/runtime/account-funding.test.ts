@@ -115,7 +115,7 @@ test('native Codex credit states reach both rendered layouts beside a full weekl
       await writeFile(
         join(f.cwd, 'account-usage.json'),
         JSON.stringify({
-          accountId: 'test-account',
+          accountId: credits?.balance == null ? 'no-amount' : 'with-amount',
           rateLimits: {
             limitId: 'codex',
             primary: {
@@ -135,7 +135,11 @@ test('native Codex credit states reach both rendered layouts beside a full weekl
       const account = f.session.usage.account!;
       store.report('codex', account);
       assert.equal(creditCapacity(account, Date.now()), capacity);
-      assert.equal(fundingText(account.funding!), expected);
+
+      assert.equal(
+        fundingText(account.funding!, account.creditBalance?.amount),
+        expected,
+      );
 
       for (const width of [sidebarTerminal, 80]) {
         ui.resize(width);
@@ -452,6 +456,12 @@ test('a delayed account reply preserves newer native fields and accepts untouche
     });
 
     const newer = f.session.usage.account!;
+
+    await f.emit({
+      method: 'account/rateLimits/updated',
+      params: { rateLimits: { limitId: 'codex' } },
+    });
+
     response.rateLimits.secondary.usedPercent = 41;
     await f.reply(1, { result: response }, 'account');
     await pending;
@@ -468,6 +478,7 @@ test('a delayed account reply preserves newer native fields and accepts untouche
     );
 
     assert.equal(reading.funding, newer.funding);
+    assert.equal(reading.creditBalance, newer.creditBalance);
     assert.equal(reading.creditAccess, newer.creditAccess);
     assert.equal(creditCapacity(reading, Date.now()), 'unavailable');
 
@@ -498,9 +509,10 @@ test('a delayed account reply preserves newer native fields and accepts untouche
     response.rateLimits.credits.balance = '789.012';
     await f.reply(2, { result: response }, 'account');
     await next;
+    const { funding, creditBalance } = f.session.usage.account!;
 
     assert.equal(
-      fundingText(f.session.usage.account!.funding!),
+      fundingText(funding!, creditBalance?.amount),
       '789.012 credits',
     );
 
@@ -606,7 +618,10 @@ for (const [name, limitId, accountId, minutes, denial, expectedPercent] of [
         [{ window: '5H', percent: expectedPercent }],
       );
 
-      assert.equal(fundingText(reading.funding!), '123.456 credits');
+      assert.equal(
+        fundingText(reading.funding!, reading.creditBalance?.amount),
+        '123.456 credits',
+      );
 
       assert.equal(
         creditCapacity(reading, Date.now()),
@@ -687,11 +702,11 @@ test('credit access expires independently of newly observed windows', () => {
     limits: [{ window: '7D', percent: 100, observedAt: now }],
     funding: {
       kind: 'credits',
-      balance: '123.00',
       available: true,
       unlimited: false,
       observedAt: now,
     },
+    creditBalance: { amount: '123.00', observedAt: now },
     creditAccess: {
       state: 'available',
       observedAt: now - USAGE_CURRENT_MS - 1,
@@ -769,17 +784,18 @@ test('currency formatting preserves minor-unit precision, zero-decimal units, an
 
 test('credit-only stale readings retain the full amount and age at wide, narrow and short terminal sizes', async () => {
   const now = Date.now();
+  const observedAt = now - 11 * 60_000;
 
   const reading: AccountReading = {
     limits: [],
     funding: {
       kind: 'credits',
-      balance: '42886.6046410000',
       available: true,
       unlimited: false,
-      observedAt: now - 11 * 60000,
+      observedAt: now,
     },
-    creditAccess: { state: 'available', observedAt: now - 11 * 60000 },
+    creditBalance: { amount: '42886.6046410000', observedAt },
+    creditAccess: { state: 'available', observedAt },
   };
 
   const { app } = fake({
@@ -864,11 +880,11 @@ test('the minimum terminal preserves the composer and live balance beside two ac
         limits: [{ window: '7D', percent: 100, observedAt: now }],
         funding: {
           kind: 'credits',
-          balance: '42886.6046410000',
           available: true,
           unlimited: false,
           observedAt: now,
         },
+        creditBalance: { amount: '42886.6046410000', observedAt: now },
       },
       claude: {
         limits: [],
@@ -900,14 +916,17 @@ test('the minimum terminal preserves the composer and live balance beside two ac
     assert.match(ui.text(), /Ask the agent/);
     assert.match(ui.text(), /\/delegation/);
 
-    for (const [funding, expected] of [
+    for (const [flags, creditBalance, expected] of [
       [
-        { balance: '42886.6046410000', available: true, unlimited: false },
+        { available: true, unlimited: false },
+        { amount: '42886.6046410000', observedAt: now },
         '42886.6046410000 credits',
       ],
+      [{ available: false, unlimited: true }, undefined, 'unlimited credits'],
       [
-        { balance: null, available: false, unlimited: true },
-        'unlimited credits',
+        { available: true, unlimited: false },
+        { amount: '42886.6046410000', observedAt: now - USAGE_CURRENT_MS - 1 },
+        '42886.6046410000 credits OLD',
       ],
     ] as const) {
       coordinator.publish({
@@ -915,14 +934,15 @@ test('the minimum terminal preserves the composer and live balance beside two ac
           ...coordinator.snapshot.accounts,
           codex: {
             limits: [{ window: '7D', percent: 100, observedAt: now }],
-            funding: { kind: 'credits', ...funding, observedAt: now },
+            funding: { kind: 'credits', ...flags, observedAt: now },
+            ...(creditBalance && { creditBalance }),
             creditAccess: { state: 'unavailable', observedAt: now },
           },
         },
       });
 
       await until(
-        'blocked live balance',
+        'blocked credits',
         () => ui.text().includes(expected) && ui.text().includes('BLOCKED'),
       );
 
@@ -1009,7 +1029,6 @@ test('an unlimited grant still displays a native spending denial', () => {
         limits: [],
         funding: {
           kind: 'credits',
-          balance: null,
           available: false,
           unlimited: true,
           observedAt: now,
@@ -1032,11 +1051,11 @@ test('a runtime refused for usage does not show its usable credits as a spending
         limits: [],
         funding: {
           kind: 'credits',
-          balance: '20.58',
           available: true,
           unlimited: false,
           observedAt: now,
         },
+        creditBalance: { amount: '20.58', observedAt: now },
         creditAccess: { state: 'available', observedAt: now },
         exhausted: [{ at: now - 1000, balance: '20.58' }],
       },

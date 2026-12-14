@@ -379,11 +379,11 @@ test('a later report of balance, credit access or permission observed in the sam
       limits: [],
       funding: {
         kind: 'credits',
-        balance,
         unlimited: false,
         available: true,
         observedAt: now,
       },
+      creditBalance: { amount: balance, observedAt: now },
       creditAccess: {
         state: available ? 'available' : 'unavailable',
         observedAt: now,
@@ -394,12 +394,7 @@ test('a later report of balance, credit access or permission observed in the sam
   report('10', false);
   report('15', true);
   const account = published.at(-1)?.codex;
-
-  assert.equal(
-    account?.funding?.kind === 'credits' && account.funding.balance,
-    '15',
-  );
-
+  assert.equal(account?.creditBalance?.amount, '15');
   assert.equal(account?.creditAccess?.state, 'available');
   assert.equal(account?.ordinaryUsage?.allowed, true);
 });
@@ -921,23 +916,34 @@ test('stale funding admits one read beside current windows, and the attempt thro
 
     const funding = {
       kind: 'credits' as const,
-      balance: '10.00',
       unlimited: false,
       available: true,
       observedAt: now - USAGE_CURRENT_MS - 1,
     };
 
-    usage.report('b', { limits: windows, funding });
+    const before = {
+      limits: windows,
+      funding,
+      creditBalance: { amount: '10.00', observedAt: funding.observedAt },
+    };
+
+    usage.report('b', before);
     const pending = Promise.withResolvers<AccountReading>();
     b.accountRead = () => pending.promise;
     const first = usage.refresh('b', '/w');
     const joined = usage.refresh('b', '/w');
-    const updated = { ...funding, balance: '27.123400', observedAt: now };
-    pending.resolve({ limits: windows, funding: updated });
+
+    const updated = {
+      limits: windows,
+      funding: { ...funding, observedAt: now },
+      creditBalance: { amount: '27.123400', observedAt: now },
+    };
+
+    pending.resolve(updated);
     await Promise.all([first, joined]);
     assert.equal(b.accountReads.length, 1);
-    assert.deepEqual(published.at(-1)!.b!.funding, updated);
-    usage.report('b', { limits: windows, funding });
+    assert.deepEqual(published.at(-1)!.b, updated);
+    usage.report('b', before);
     await usage.refresh('b', '/w');
     assert.equal(b.accountReads.length, 1);
   } finally {
@@ -949,47 +955,57 @@ test('a newer window does not discard a probe credit update, but newer credits d
   const { b, usage, published } = readings();
 
   const before = {
-    kind: 'credits' as const,
-    balance: '10',
-    unlimited: false,
-    available: true,
-    observedAt: 1,
+    funding: {
+      kind: 'credits' as const,
+      unlimited: false,
+      available: true,
+      observedAt: 1,
+    },
+    creditBalance: { amount: '10', observedAt: 1 },
   };
 
-  usage.report('b', { limits: [window('7D', 50)], funding: before });
+  usage.report('b', { limits: [window('7D', 50)], ...before });
   const pending = Promise.withResolvers<AccountReading>();
   b.accountRead = () => pending.promise;
   const probe = usage.refresh('b', '/w');
   const newerWindow = window('7D', 99);
   usage.report('b', { limits: [newerWindow] });
-  const balance = { ...before, balance: '30', observedAt: Date.now() };
-  pending.resolve({ limits: [window('7D', 60)], funding: balance });
+  const repliedAt = Date.now();
+
+  const toppedUp = {
+    funding: { ...before.funding, observedAt: repliedAt },
+    creditBalance: { amount: '30', observedAt: repliedAt },
+  };
+
+  pending.resolve({ limits: [window('7D', 60)], ...toppedUp });
   await probe;
   assert.equal(published.at(-1)!.b!.limits[0], newerWindow);
-  assert.equal(published.at(-1)!.b!.funding, balance);
+  assert.equal(published.at(-1)!.b!.funding, toppedUp.funding);
+  assert.equal(published.at(-1)!.b!.creditBalance, toppedUp.creditBalance);
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + USAGE_CURRENT_MS + 1);
 
   try {
     const later = Promise.withResolvers<AccountReading>();
     b.accountRead = () => later.promise;
     const reading = usage.refresh('b', '/w');
+    const observedAt = Date.now();
 
     const zero = {
-      ...balance,
-      balance: '0',
-      available: false,
-      observedAt: Date.now(),
+      funding: { ...toppedUp.funding, available: false, observedAt },
+      creditBalance: { amount: '0', observedAt },
     };
 
-    usage.report('b', { limits: [newerWindow], funding: zero });
+    usage.report('b', { limits: [newerWindow], ...zero });
 
     later.resolve({
       limits: [newerWindow],
-      funding: { ...balance, balance: '40', observedAt: Date.now() },
+      funding: { ...toppedUp.funding, observedAt },
+      creditBalance: { amount: '40', observedAt },
     });
 
     await reading;
-    assert.equal(published.at(-1)!.b!.funding, zero);
+    assert.equal(published.at(-1)!.b!.funding, zero.funding);
+    assert.equal(published.at(-1)!.b!.creditBalance, zero.creditBalance);
   } finally {
     vi.restoreAllMocks();
   }
@@ -1059,11 +1075,11 @@ test('a new native account identity cannot inherit another account credits', () 
     limits: [window('7D', 100)],
     funding: {
       kind: 'credits',
-      balance: '50',
       unlimited: false,
       available: true,
       observedAt: now,
     },
+    creditBalance: { amount: '50', observedAt: now },
     creditAccess: { state: 'available', observedAt: now },
   });
 
@@ -1073,6 +1089,7 @@ test('a new native account identity cannot inherit another account credits', () 
   });
 
   assert.equal(published.at(-1)!.b!.funding, undefined);
+  assert.equal(published.at(-1)!.b!.creditBalance, undefined);
   assert.equal(published.at(-1)!.b!.creditAccess, undefined);
   assert.equal(published.at(-1)!.b!.limits[0]!.percent, 30);
 });
@@ -1090,17 +1107,24 @@ test('an empty probe clears unchanged windows while retaining concurrent credit 
 
     const funding = {
       kind: 'credits' as const,
-      balance: '20',
       available: true,
       unlimited: false,
       observedAt: Date.now(),
     };
 
-    usage.report('b', { limits: [before, changed ? newer : five], funding });
+    const creditBalance = { amount: '20', observedAt: funding.observedAt };
+
+    usage.report('b', {
+      limits: [before, changed ? newer : five],
+      funding,
+      creditBalance,
+    });
+
     pending.resolve({ limits: [] });
     await reading;
     assert.deepEqual(published.at(-1)!.b!.limits, changed ? [newer] : []);
     assert.equal(published.at(-1)!.b!.funding, funding);
+    assert.equal(published.at(-1)!.b!.creditBalance, creditBalance);
   }
 });
 
@@ -1220,18 +1244,18 @@ test('a Codex probe reply echoing its snapshot from before a clock rollback keep
       limits: [window('7D', 100, { observedAt: now })],
       funding: {
         kind: 'credits' as const,
-        balance: '50',
         available: true,
         unlimited: false,
         observedAt: now,
       },
+      creditBalance: { amount: '50', observedAt: now },
     };
 
     usage.report('codex', reported);
     read.resolve(echoed);
     await probing;
-    const { limits, funding } = published.at(-1)!.codex!;
-    assert.deepEqual({ limits, funding }, reported);
+    const { limits, funding, creditBalance } = published.at(-1)!.codex!;
+    assert.deepEqual({ limits, funding, creditBalance }, reported);
   } finally {
     clock.mockRestore();
   }
@@ -1252,11 +1276,11 @@ test('a Codex probe keeps the later-requested spending and permission whether or
     const older = {
       funding: {
         kind: 'credits' as const,
-        balance: '90',
         available: true,
         unlimited: false,
         ...earlier,
       },
+      creditBalance: { amount: '90', ...earlier },
       creditAccess: { state: 'available' as const, ...earlier },
       ordinaryUsage: { allowed: true, ...earlier },
     };
@@ -1297,11 +1321,11 @@ test('a delayed local Codex session reply cannot undo a later probe spending or 
     limits: [],
     funding: {
       kind: 'credits',
-      balance: '90',
       available: true,
       unlimited: false,
       ...earlier,
     },
+    creditBalance: { amount: '90', ...earlier },
     creditAccess: { state: 'available', ...earlier },
     ordinaryUsage: { allowed: true, ...earlier },
   });

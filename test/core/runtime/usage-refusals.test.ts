@@ -7,6 +7,7 @@ import {
   probeAccountUsage,
 } from '../../../src/agents/codex/limits.js';
 import type {
+  AccountObservation,
   AccountReading,
   AgentSession,
 } from '../../../src/agents/types.js';
@@ -20,6 +21,16 @@ import { SharedUsageStore } from '../../../src/persistence/account-usage.js';
 import { live, now, readings, window } from '../../fixtures/account-usage.js';
 import { scratch } from '../../fixtures/scratch.js';
 
+const credits = (
+  balance: string | null,
+  evidence: AccountObservation,
+): AccountReading => ({
+  limits: [],
+  funding: { kind: 'credits', available: true, unlimited: false, ...evidence },
+  ...(balance !== null && { creditBalance: { amount: balance, ...evidence } }),
+  creditAccess: { state: 'available', ...evidence },
+});
+
 /** a clock the test moves, and a credits reading observed at its current time. */
 function exhaustion(runtime = 'b') {
   let at = now;
@@ -32,15 +43,8 @@ function exhaustion(runtime = 'b') {
   const { b, usage, published } = readings(runtime);
 
   const reading = (balance: string, percent = 100): AccountReading => ({
+    ...credits(balance, { observedAt: at }),
     limits: [window('7D', percent, { observedAt: at })],
-    funding: {
-      kind: 'credits',
-      balance,
-      unlimited: false,
-      available: true,
-      observedAt: at,
-    },
-    creditAccess: { state: 'available', observedAt: at },
   });
 
   return {
@@ -212,7 +216,6 @@ test('unlimited credits observed after a Codex refusal let it back', () => {
     limits: [window('7D', 100, { observedAt: at() })],
     funding: {
       kind: 'credits',
-      balance: null,
       unlimited: true,
       available: true,
       observedAt: at(),
@@ -235,7 +238,6 @@ test('unlimited credits from a request started before a refusal leave it in plac
     limits: [window('7D', 100, { observedAt: at() })],
     funding: {
       kind: 'credits',
-      balance: null,
       unlimited: true,
       available: true,
       ...observation,
@@ -256,7 +258,7 @@ test('a balance from a request started before a refusal cannot become the floor 
 
   usage.report('b', {
     ...delayed,
-    funding: { ...delayed.funding!, requestStartedAt },
+    creditBalance: { ...delayed.creditBalance!, requestStartedAt },
   });
 
   assert.equal(latest().exhausted![0]!.balance, null);
@@ -380,22 +382,6 @@ test('a window refusal recovers on its own window while an account window kept f
 test('a Codex read keeps its balance beside a later rolling update without one, so a top-up past it lets the runtime back', async () => {
   for (const live of [false, true]) {
     const { b, usage, latest, tick, at } = exhaustion('codex');
-
-    const credits = (
-      balance: string | null,
-      evidence: { observedAt: number; requestStartedAt?: number },
-    ): AccountReading => ({
-      limits: [],
-      funding: {
-        kind: 'credits',
-        balance,
-        available: true,
-        unlimited: false,
-        ...evidence,
-      },
-      creditAccess: { state: 'available', ...evidence },
-    });
-
     const read = Promise.withResolvers<AccountReading>();
     b.accountRead = () => read.promise;
     usage.exhausted('codex', '/w');
@@ -425,22 +411,6 @@ test('a Codex read keeps its balance beside a later rolling update without one, 
 test('a Codex read requested before a rolling update without a balance lets the runtime back on the top-up it carries', async () => {
   for (const live of [false, true]) {
     const { b, usage, latest, tick, at } = exhaustion('codex');
-
-    const credits = (
-      balance: string | null,
-      evidence: { observedAt: number; requestStartedAt?: number },
-    ): AccountReading => ({
-      limits: [],
-      funding: {
-        kind: 'credits',
-        balance,
-        available: true,
-        unlimited: false,
-        ...evidence,
-      },
-      creditAccess: { state: 'available', ...evidence },
-    });
-
     const read = Promise.withResolvers<AccountReading>();
     b.accountRead = () => read.promise;
     usage.exhausted('codex', '/w');
@@ -465,40 +435,23 @@ test('a Codex read requested before a rolling update without a balance lets the 
     read.resolve({ limits: [] });
     await probing;
     assert.equal(refused(latest(), undefined, at()), false);
-    // the stored reading carries the balance peers and the status line read
-    assert.deepEqual(latest().funding, reply.funding);
+    assert.deepEqual(latest().creditBalance, reply.creditBalance);
   }
 });
 
 test('an expired Codex balance delivered after a current update without one leaves credits available', async () => {
   for (const live of [false, true]) {
     const { b, usage, latest, at } = exhaustion('codex');
-
-    const credits = (
-      balance: string | null,
-      observedAt: number,
-    ): AccountReading => ({
-      limits: [],
-      funding: {
-        kind: 'credits',
-        balance,
-        available: true,
-        unlimited: false,
-        observedAt,
-      },
-    });
-
     const read = Promise.withResolvers<AccountReading>();
     b.accountRead = () => read.promise;
     const probing = usage.refresh('codex', '/w', { force: true });
+    usage.report('codex', credits(null, { observedAt: at() }));
 
-    usage.report('codex', {
-      ...credits(null, at()),
-      creditAccess: { state: 'available', observedAt: at() },
+    const { funding, creditBalance } = credits('10', {
+      observedAt: at() - 700_000,
     });
 
-    // a window-only update, or a sparse probe reply, carries the funding its session last held
-    const stale = credits('10', at() - 700_000);
+    const stale = { limits: [], funding, creditBalance };
 
     if (live) usage.report('codex', stale);
     else read.resolve(stale);
@@ -517,22 +470,6 @@ test('a Codex balance requested before the floor was last read cannot clear the 
     [true, true],
   ]) {
     const { b, usage, latest, tick, at } = exhaustion('codex');
-
-    const credits = (
-      balance: string | null,
-      evidence: { observedAt: number; requestStartedAt?: number },
-    ): AccountReading => ({
-      limits: [],
-      funding: {
-        kind: 'credits',
-        balance,
-        available: true,
-        unlimited: false,
-        ...evidence,
-      },
-      creditAccess: { state: 'available', ...evidence },
-    });
-
     const read = Promise.withResolvers<AccountReading>();
     b.accountRead = () => read.promise;
     usage.exhausted('codex', '/w');
@@ -886,17 +823,7 @@ function balanceSource(at: () => number) {
     read: async (): Promise<AccountReading> => {
       source.reads++;
 
-      return {
-        limits: [],
-        funding: {
-          kind: 'credits',
-          balance: source.balance,
-          unlimited: false,
-          available: true,
-          observedAt: at(),
-        },
-        creditAccess: { state: 'available', observedAt: at() },
-      };
+      return credits(source.balance, { observedAt: at() });
     },
   };
 
@@ -951,20 +878,7 @@ test('a source runtime refused while its balance read runs reads again, so a lat
   at += 1000;
   usage.exhausted('opencode', '/w');
   at += 1000;
-
-  running.resolve({
-    limits: [],
-    funding: {
-      kind: 'credits',
-      balance: '0.00',
-      unlimited: false,
-      available: true,
-      requestStartedAt,
-      observedAt: at,
-    },
-    creditAccess: { state: 'available', requestStartedAt, observedAt: at },
-  });
-
+  running.resolve(credits('0.00', { requestStartedAt, observedAt: at }));
   await reading;
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(source.reads, 2);
@@ -984,26 +898,19 @@ test('a refusal floor read before a clock rollback gives way to balances read af
 
   const { usage, published } = readings();
 
-  const credits = (balance: string): AccountReading => ({
+  const reading = (balance: string): AccountReading => ({
+    ...credits(balance, { observedAt: at }),
     limits: [window('7D', 100, { observedAt: at })],
-    funding: {
-      kind: 'credits',
-      balance,
-      unlimited: false,
-      available: true,
-      observedAt: at,
-    },
-    creditAccess: { state: 'available', observedAt: at },
   });
 
   const refusedAt = at;
   usage.exhausted('b', '/w');
   at = refusedAt + 3_600_000;
-  usage.report('b', credits('10'));
+  usage.report('b', reading('10'));
   at = refusedAt + 1000;
-  usage.report('b', credits('10'));
+  usage.report('b', reading('10'));
   at += 1000;
-  usage.report('b', credits('15'));
+  usage.report('b', reading('15'));
   assert.equal(refused(published.at(-1)!.b, undefined, at), false);
 });
 

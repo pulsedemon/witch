@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, test, vi } from 'vitest';
 import type { AccountReading, Limit } from '../../../src/agents/types.js';
 import { accountReading } from '../../../src/agents/claude/usage.js';
+import { CodexAccount } from '../../../src/agents/codex/limits.js';
 import { mergeShared } from '../../../src/core/runtime/shared-usage.js';
 import {
   AccountUsage,
@@ -33,12 +34,12 @@ afterEach(() => {
 });
 
 /** a session's readings shared through `dir`; `settled` waits for the file reads and writes it has started. */
-async function session(dir: string) {
-  const agent = new FixtureAgent('b');
+async function session(dir: string, runtime = 'b') {
+  const agent = new FixtureAgent(runtime);
   const published: Record<string, AccountReading>[] = [];
 
   const usage = new AccountUsage(
-    [{ adapter: agent, executable: 'b' }],
+    [{ adapter: agent, executable: runtime }],
     (accounts) => published.push(accounts),
   );
 
@@ -81,7 +82,7 @@ async function session(dir: string) {
     published,
     settled,
     failures,
-    latest: () => published.at(-1)?.b,
+    latest: () => published.at(-1)?.[runtime],
   };
 }
 
@@ -177,6 +178,53 @@ test('included-usage permission comes from the side with the newer observation, 
   );
 
   assert.equal(mergeShared(base, { limits: [] }), base);
+});
+
+test('a Codex balance survives a rolling update and clears a peer refusal through the shared file', async () => {
+  const dir = await scratch('shared-usage-');
+  const writer = await session(dir, 'codex');
+  const peer = await session(dir, 'codex');
+  const account = new CodexAccount();
+  const credits = { hasCredits: true, unlimited: false };
+  const now = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+
+  const reportBalance = (balance: string) =>
+    writer.usage.report(
+      'codex',
+      account.update(
+        {
+          credits: { ...credits, balance },
+          spendControlReached: false,
+          rateLimitReachedType: null,
+        },
+        true,
+      ),
+    );
+
+  try {
+    peer.usage.exhausted('codex', '/w');
+    await peer.usage.refresh('codex', '/w');
+    clock.mockReturnValue(now + 1000);
+    reportBalance('10');
+    await tick(writer, peer);
+    await tick(writer, peer);
+    assert.equal(peer.latest()?.exhausted?.[0]?.balance, '10');
+    clock.mockReturnValue(now + 2000);
+    reportBalance('20');
+    clock.mockReturnValue(now + 3000);
+    writer.usage.report('codex', account.update({ credits }));
+    const balance = { amount: '20', observedAt: now + 2000 };
+    assert.equal(writer.latest()?.funding?.observedAt, now + 3000);
+    assert.deepEqual(writer.latest()?.creditBalance, balance);
+    await tick(writer, peer);
+    await tick(writer, peer);
+    assert.deepEqual(peer.latest()?.creditBalance, balance);
+    assert.equal(peer.latest()?.exhausted, undefined);
+  } finally {
+    clock.mockRestore();
+    await Promise.all([writer.usage.close({}), peer.usage.close({})]);
+  }
 });
 
 test('per-model windows come from the side with the newer one, and an absent list keeps the other', () => {
@@ -521,11 +569,11 @@ test('a delayed account reply cannot supersede a later native request through sh
     ordinaryUsage: { allowed: true, ...delayedAt },
     funding: {
       kind: 'credits',
-      balance: '50',
       available: true,
       unlimited: false,
       ...delayedAt,
     },
+    creditBalance: { amount: '50', ...delayedAt },
     creditAccess: { state: 'available', ...delayedAt },
   };
 
@@ -536,11 +584,12 @@ test('a delayed account reply cannot supersede a later native request through sh
   }));
 
   const reader = await session(dir);
+  const expected = { ...denial, creditBalance: stale.creditBalance };
 
   try {
-    assert.deepEqual(reader.latest(), denial);
+    assert.deepEqual(reader.latest(), expected);
     reader.usage.report('b', stale);
-    assert.deepEqual(reader.latest(), denial);
+    assert.deepEqual(reader.latest(), expected);
 
     const later = {
       allowed: true,

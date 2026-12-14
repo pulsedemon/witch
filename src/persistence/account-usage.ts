@@ -31,7 +31,6 @@ const readingSchema = z.object({
     .discriminatedUnion('kind', [
       z.object({
         kind: z.literal('credits'),
-        balance: z.string().nullable(),
         unlimited: z.boolean(),
         available: z.boolean(),
         ...observation,
@@ -48,6 +47,7 @@ const readingSchema = z.object({
       z.object({ kind: z.literal('unavailable'), ...observation }),
     ])
     .optional(),
+  creditBalance: z.object({ amount: z.string(), ...observation }).optional(),
   creditAccess: z
     .object({
       state: z.enum(['available', 'unavailable', 'unknown']),
@@ -118,6 +118,9 @@ export function repairAccountClock<T extends SharedReading>(
       ),
     }),
     ...(reading.funding && { funding: repair(reading.funding) }),
+    ...(reading.creditBalance && {
+      creditBalance: repair(reading.creditBalance),
+    }),
     ...(reading.creditAccess && { creditAccess: repair(reading.creditAccess) }),
     ...(reading.ordinaryUsage && {
       ordinaryUsage: repair(reading.ordinaryUsage),

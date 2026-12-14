@@ -1354,11 +1354,11 @@ test("a familiar-only runtime's balance gets its own sidebar row, and the label 
         limits: [],
         funding: {
           kind: 'credits',
-          balance: '21.87',
           unlimited: false,
           available: true,
           observedAt: now,
         },
+        creditBalance: { amount: '21.87', observedAt: now },
       },
     },
   });

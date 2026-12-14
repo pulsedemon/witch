@@ -71,6 +71,48 @@ test('a fatal frame suppresses later notifications in the same chunk', async () 
   }
 });
 
+test('Codex emits only the balance reported by the native update or reply', async ({
+  onTestFinished,
+}) => {
+  const child = server();
+  const rpc = new JsonRpc(child, true);
+  const account = new CodexAccount();
+  const credits = { hasCredits: true, unlimited: false };
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
+  onTestFinished(() => clock.mockRestore());
+
+  try {
+    const update = account.update({ credits: { ...credits, balance: '10' } });
+    assert.deepEqual(update?.creditBalance, { amount: '10', observedAt: 1000 });
+    clock.mockReturnValue(2000);
+
+    for (const sparse of [credits, { ...credits, balance: null }]) {
+      const reading = account.update({ credits: sparse });
+      assert.ok(reading);
+      assert.equal(Object.hasOwn(reading, 'creditBalance'), false);
+    }
+
+    const read = account.read(rpc);
+    clock.mockReturnValue(3000);
+
+    child.stdout.emit(
+      'data',
+      JSON.stringify({
+        id: 1,
+        result: { rateLimits: { credits: { ...credits, balance: '21' } } },
+      }) + '\n',
+    );
+
+    assert.deepEqual((await read)?.creditBalance, {
+      amount: '21',
+      requestStartedAt: 2000,
+      observedAt: 3000,
+    });
+  } finally {
+    await rpc.close();
+  }
+});
+
 test('a sparse notification after an account switch updates the new account in wire order', async () => {
   const child = server();
   const rpc = new JsonRpc(child, true);
@@ -119,24 +161,16 @@ test('a sparse notification after an account switch updates the new account in w
 
     const latest = await reading;
     assert.ok(latest);
-    assert.equal(notified, latest);
-    assert.equal(latest?.identity, 'new:codex');
+    const { creditBalance, ...metadata } = latest;
+    assert.deepEqual(notified, metadata);
+    assert.equal(latest.identity, 'new:codex');
     assert.equal(latest.ordinaryUsage?.allowed, true);
     assert.equal(latest.creditAccess?.state, 'unavailable');
-
-    assert.equal(
-      latest.funding?.kind === 'credits' && latest.funding.balance,
-      '21',
-    );
+    assert.equal(creditBalance?.amount, '21');
 
     assert.deepEqual(
       latest.limits.map(({ window, percent }) => [window, percent]),
       [['30M', 92]],
-    );
-
-    assert.equal(
-      account.update({ credits: { ...credits, balance: null } })?.funding,
-      latest.funding,
     );
 
     const probe = probeAccountUsage(rpc, latest);
@@ -149,8 +183,11 @@ test('a sparse notification after an account switch updates the new account in w
       ),
     );
 
+    const probed = await probe;
+    assert.equal(Object.hasOwn(probed, 'creditBalance'), false);
+
     assert.deepEqual(
-      (await probe).limits.map(({ window, percent }) => [window, percent]),
+      probed.limits.map(({ window, percent }) => [window, percent]),
       [['1H', 7]],
     );
   } finally {
@@ -190,11 +227,7 @@ test('a sparse update during an initial read keeps reply metadata and newer usag
     assert.equal(result?.limits[0]?.window, '1H');
     assert.equal(result.limits[0]?.percent, 84);
     assert.equal(result.limits[0]?.resetsAt, reset);
-
-    assert.equal(
-      result.funding?.kind === 'credits' && result.funding.balance,
-      '17',
-    );
+    assert.equal(result.creditBalance?.amount, '17');
   } finally {
     await rpc.close();
   }
