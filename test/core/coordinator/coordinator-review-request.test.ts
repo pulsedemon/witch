@@ -136,7 +136,7 @@ const earlier =
   'plan.md line 5: issue on line 5. Declined: the user decided on 2026-12-14 to keep line 5.';
 
 const carried = new RegExp(
-  `^The author recorded the declines in the block below in earlier review requests[^\\n]* Each decline stands\\.[^\\n]*\\n\`\`\`\\n${earlier.replace(/\./g, '\\.')}\\n\`\`\`$`,
+  `^The author recorded the declines in the block below in earlier review requests[^\\n]* Every other decline stands\\.[^\\n]*\\n\`\`\`\\n${earlier.replace(/\./g, '\\.')}\\n\`\`\`$`,
   'm',
 );
 

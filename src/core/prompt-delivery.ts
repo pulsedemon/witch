@@ -577,11 +577,12 @@ export class PromptDelivery {
     return this.continueReview(this.continuing);
   }
 
-  /** recheck the binding after delivery holds, since a stop or /clear can drop the continuation. */
+  /** recheck the binding after delivery holds, since a stop or /clear can drop the continuation. a queued prompt can restore the branch or claim, so the binding is judged only once the queue has drained. */
   private async continueReview(
     continuation: ReviewContinuation,
   ): Promise<boolean> {
-    if (!this.automaticReady()) return false;
+    if (!this.automaticReady() || this.host.snapshot().queue.length)
+      return false;
 
     const lost =
       (await this.checkReviewBinding(continuation)) ?? this.revokedReview();
@@ -589,7 +590,8 @@ export class PromptDelivery {
     if (this.continuing !== continuation) return true;
 
     // an operation begun during the read, such as /clear, drops the continuation itself once it has forgotten the old inbox
-    if (!this.automaticReady()) return false;
+    if (!this.automaticReady() || this.host.snapshot().queue.length)
+      return false;
 
     if (lost || this.host.cancelled() || this.host.halted()) {
       this.continuing = undefined;
@@ -598,8 +600,6 @@ export class PromptDelivery {
 
       return true;
     }
-
-    if (this.host.snapshot().queue.length) return false;
 
     this.continuing = undefined;
     this.feedback.reviewResumed();

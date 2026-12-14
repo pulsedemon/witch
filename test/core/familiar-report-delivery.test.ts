@@ -739,3 +739,31 @@ test('a /review request is refused while a finished review waits to continue wit
   await f.delivery.drained;
   assert.match(String(refusal), /waits to continue with expanded targets/);
 });
+
+test('a parked continuation leaves its binding unjudged while a prompt is queued', async () => {
+  const f = fixture(() => Promise.resolve(completed));
+  const continuation = { argument: 'a.ts', outcome: [] };
+
+  const parked = f.delivery as unknown as {
+    continuing?: object;
+    checkReviewBinding(): Promise<string | undefined>;
+
+    continueReview(continuation: object): Promise<boolean>;
+  };
+
+  parked.continuing = continuation;
+  let checks = 0;
+
+  parked.checkReviewBinding = () => {
+    checks++;
+    // a prompt queued during the check, before a lost binding is acted on
+    Object.assign(f.snapshot(), { queue: [{ id: '1', text: 'restore' }] });
+
+    return Promise.resolve('the branch changed');
+  };
+
+  assert.equal(await parked.continueReview(continuation), false);
+  assert.equal(parked.continuing, continuation);
+  assert.equal(await parked.continueReview(continuation), false);
+  assert.equal(checks, 1);
+});
