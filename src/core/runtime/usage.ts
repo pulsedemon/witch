@@ -224,7 +224,7 @@ function recovered(
   );
 }
 
-function includedPermission(
+export function includedPermission(
   account: AccountReading | undefined,
   now: number,
 ): boolean | null {
