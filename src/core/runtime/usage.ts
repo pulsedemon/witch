@@ -468,7 +468,7 @@ export class AccountUsage {
   private sharing?: UsageSharing;
   /** entries taken from the shared file, which an older local report or a concurrent probe can't replace. */
   private readonly adopted = new WeakSet<object>();
-  /** the entry each clock-repaired copy was made from, so a probe doesn't count a repair as a change made while it ran. */
+  /** the unrepaired entry each clock-repaired copy descends from, so a probe doesn't count a repair as a change made while it ran. */
   private readonly repairs = new WeakMap<object, object>();
 
   constructor(
@@ -663,7 +663,7 @@ export class AccountUsage {
 
         if (entry === original) continue;
 
-        this.repairs.set(entry, original);
+        this.repairs.set(entry, this.repairs.get(original) ?? original);
 
         if (this.adopted.has(original)) this.adopted.add(entry);
       }

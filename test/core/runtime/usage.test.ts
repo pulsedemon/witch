@@ -284,6 +284,42 @@ test.each(['while it ran', 'before it started'])(
   },
 );
 
+test('a Claude probe replaces a model window that reports repairing the clock twice while it ran left unchanged', async () => {
+  const { b, usage, published } = readings('claude');
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 60_000);
+  const skewed = window('7D', 100, { observedAt: now + 60_000 });
+
+  try {
+    usage.report('claude', {
+      limits: [skewed, window('5H', 90, { observedAt: 0 })],
+      modelLimits: [
+        { ...window('7D', 100, { observedAt: now }), model: 'Sonnet' },
+      ],
+    });
+
+    clock.mockReturnValue(now);
+    const read = Promise.withResolvers<AccountReading>();
+    b.accountRead = () => read.promise;
+    const probing = usage.refresh('claude', '/w', { force: true });
+    usage.report('claude', { limits: [skewed] });
+    usage.report('claude', { limits: [window('7D', 50, { observedAt: now })] });
+
+    const fresh = [
+      { ...window('7D', 20, { observedAt: now }), model: 'Sonnet' },
+    ];
+
+    read.resolve({
+      limits: [window('7D', 40, { observedAt: now })],
+      modelLimits: fresh,
+    });
+
+    await probing;
+    assert.deepEqual(published.at(-1)?.claude?.modelLimits, fresh);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
 test('a delayed Claude probe keeps the window, extra usage and credit denial reported while it ran', async () => {
   const { b, usage, published } = readings('claude');
   const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
