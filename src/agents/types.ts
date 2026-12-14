@@ -62,10 +62,23 @@ export interface SessionInfo {
   /** the requested effort in force; undefined when none was requested. */
   effort?: string;
   contextWindow?: ContextWindowChoice;
-  /** the effort the agent reports in force, its own default included. */
-  nativeEffort?: string;
+  /** the reported effort, including a native default. null means the agent explicitly reported no effort. */
+  nativeEffort?: string | null;
   /** the model `nativeEffort` was reported for, set by an adapter whose shown model can move without a new effort report, as a Codex reroute does. */
   effortModel?: string;
+}
+
+/** a native default can be reused only for the model it belongs to. */
+export function sessionEffort(
+  info: SessionInfo | undefined,
+  model: string,
+): string | undefined {
+  return (
+    info?.effort ??
+    (info?.effortModel === undefined || info.effortModel === model
+      ? (info?.nativeEffort ?? undefined)
+      : undefined)
+  );
 }
 
 /** a session's usage as its agent reports it; each part is absent until reported. */

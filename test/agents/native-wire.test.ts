@@ -188,12 +188,60 @@ test('capture normalization removes account identity, credential expiry and enco
 
   assert.equal(
     normalizeWire(
+      '/Users/person/capture/tmp/cc-socks/42.sock',
+      '/Users/person/capture/project',
+      '/Users/person',
+      '/Users/person/capture/config',
+      '/Users/person/capture/tmp',
+    ),
+    '/native/tmp/cc-socks/42.sock',
+  );
+
+  assert.equal(
+    normalizeWire(
       '/Users/person/capture/config/sessions',
       '/Users/person/capture/project',
       '/Users/person',
       '/Users/person/capture/config',
     ),
     '/native/config/sessions',
+  );
+});
+
+test('Claude account billing uses consistent synthetic amounts in both native representations', () => {
+  const frame = (extra_usage: unknown, spend: unknown) => ({
+    message: {
+      response: { response: { rate_limits: { extra_usage, spend } } },
+    },
+  });
+
+  assert.deepEqual(
+    normalizeWire(
+      frame(
+        { used_credits: 371, monthly_limit: 700, utilization: 53 },
+        {
+          used: { amount_minor: 371 },
+          spent: { credits: { amount_minor: 371 } },
+          limit: { amount_minor: 700 },
+          cap: { credits: { amount_minor: 700 } },
+          percent: 53,
+          balance: null,
+        },
+      ),
+      '/project',
+      '/home/test',
+    ),
+    frame(
+      { used_credits: 1800, monthly_limit: 2000, utilization: 90 },
+      {
+        used: { amount_minor: 1800 },
+        spent: { credits: { amount_minor: 1800 } },
+        limit: { amount_minor: 2000 },
+        cap: { credits: { amount_minor: 2000 } },
+        percent: 90,
+        balance: null,
+      },
+    ),
   );
 });
 

@@ -21,9 +21,15 @@ export function useStatusTime(accounts: unknown): number {
   return now;
 }
 
-export function StatusLine({ lines }: { lines: readonly string[] }) {
+export function StatusLine({
+  lines,
+  padding,
+}: {
+  lines: readonly string[];
+  padding: number;
+}) {
   return (
-    <Box flexDirection="column" height={lines.length} paddingX={1}>
+    <Box flexDirection="column" height={lines.length} paddingX={padding}>
       {lines.map((line, row) => (
         <Text key={row} wrap="truncate-end">
           {line}

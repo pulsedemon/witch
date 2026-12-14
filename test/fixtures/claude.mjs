@@ -106,6 +106,7 @@ const commands = [
 
 let initialization = 0;
 let model = 'claude-a';
+let appliedEffort = 'high';
 
 const run = {
   lastPrompt: '',
@@ -458,7 +459,10 @@ const begin = (message) => {
     ...(['background', 'spell-user'].includes(mode)
       ? { capabilities: ['msg_lifecycle_v1'] }
       : {}),
-    ...(mode === 'init-effort' ? { effort: 'max' } : {}),
+    ...(mode === 'init-effort' && run.lastPrompt !== 'omit effort'
+      ? { effort: 'max' }
+      : {}),
+    ...(mode === 'no-effort' ? { effort: null } : {}),
   });
 };
 
@@ -681,6 +685,8 @@ for await (const line of lines) {
       };
 
     if (
+      (request.subtype === 'get_settings' &&
+        existsSync(join(process.cwd(), 'reject-settings'))) ||
       (request.subtype === 'set_model' &&
         existsSync(join(process.cwd(), 'reject-model'))) ||
       (request.subtype === 'apply_flag_settings' &&
@@ -708,7 +714,25 @@ for await (const line of lines) {
       model = request.model;
     }
 
+    if (
+      request.subtype === 'get_settings' &&
+      existsSync(join(process.cwd(), 'applied.json'))
+    )
+      response = {
+        applied: JSON.parse(
+          readFileSync(join(process.cwd(), 'applied.json'), 'utf8'),
+        ),
+      };
+    else if (request.subtype === 'get_settings' && mode === 'init-effort')
+      response = { applied: { model, effort: appliedEffort } };
+
     if (request.subtype === 'apply_flag_settings') {
+      if (request.settings.effortLevel !== undefined)
+        appliedEffort =
+          request.settings.effortLevel === 'max'
+            ? 'high'
+            : request.settings.effortLevel;
+
       writeFileSync(
         join(process.cwd(), 'settings.json'),
         JSON.stringify(request.settings),

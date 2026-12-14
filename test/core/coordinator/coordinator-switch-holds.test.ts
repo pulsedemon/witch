@@ -1,7 +1,86 @@
 import assert from 'node:assert/strict';
 import { test, vi } from 'vitest';
+import { SessionLink } from '../../../src/core/session-link.js';
+import { waitWhile } from '../../../src/core/snapshot.js';
+import { Workspace } from '../../../src/memory/workspace.js';
 import { ConversationStore } from '../../../src/persistence/store.js';
 import { exhaustion } from '../../fixtures/coordinator-exhaustion.js';
+
+test.each(['none', 'native', 'background', 'connecting'] as const)(
+  'a compact request joins automatic compaction during memory setup (exhaustion: %s)',
+  async (exhaustionSource) => {
+    const { coordinator, claude, codex } = await exhaustion();
+    const entered = Promise.withResolvers<void>();
+    const proceed = Promise.withResolvers<void>();
+    const begin = Workspace.prototype.begin;
+    let release: (() => void) | undefined;
+
+    try {
+      await coordinator.send('seed');
+      const native = claude.sessions.at(-1)!.session;
+      native.contextUsage = async () => 100;
+
+      vi.spyOn(Workspace.prototype, 'begin').mockImplementationOnce(
+        async function (this: Workspace, ...args) {
+          entered.resolve();
+          await proceed.promise;
+
+          return begin.apply(this, args);
+        },
+      );
+
+      const sending = coordinator.send('Queued');
+      await entered.promise;
+      claude.exhaustCompaction = exhaustionSource === 'native';
+
+      if (exhaustionSource === 'none')
+        release = coordinator.holdPromptDelivery(() => false);
+
+      const compact = coordinator.compact();
+
+      if (exhaustionSource === 'connecting') {
+        const connect = SessionLink.prototype.connect;
+
+        vi.spyOn(SessionLink.prototype, 'connect').mockImplementationOnce(
+          async function (this: SessionLink, ...args) {
+            const session = await connect.apply(this, args);
+            claude.sessions.at(-1)!.options.onEvent({ type: 'exhausted' });
+
+            return session;
+          },
+        );
+      }
+
+      if (exhaustionSource === 'background') {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        claude.sessions.at(-1)!.options.onEvent({ type: 'exhausted' });
+      }
+
+      native.contextUsage = async () => 0;
+      proceed.resolve();
+      assert.equal(await compact, true);
+      await sending;
+
+      assert.equal(
+        claude.compactions.length,
+        exhaustionSource === 'none' || exhaustionSource === 'native' ? 1 : 0,
+      );
+
+      if (exhaustionSource !== 'none') {
+        await waitWhile(
+          coordinator.subscribe,
+          () => !codex.inputs.some(({ prompt }) => prompt === 'Queued'),
+        );
+
+        assert.equal(codex.compactions.length, 1);
+      } else assert.deepEqual(coordinator.snapshot.queue, ['Queued']);
+    } finally {
+      proceed.resolve();
+      release?.();
+      await coordinator.close();
+    }
+  },
+);
 
 test('a queued turn rechecks a compaction hold after native setup', async () => {
   const { coordinator, claude, store } = await exhaustion();

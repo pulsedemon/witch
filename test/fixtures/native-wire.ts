@@ -17,6 +17,7 @@ export function normalizeWire(
   cwd: string,
   home: string,
   config?: string,
+  temporary?: string,
 ): unknown {
   const identities: Record<string, string> = {
     '/message/response/response/account/email': 'native@example.invalid',
@@ -28,16 +29,36 @@ export function normalizeWire(
   };
 
   const encoded = cwd.replace(/[^a-zA-Z0-9]/g, '-');
+  const billingPath = '/message/response/response/rate_limits/';
+
+  const billingAmounts: Record<string, number> = {
+    'extra_usage/used_credits': 1800,
+    'extra_usage/monthly_limit': 2000,
+    'extra_usage/utilization': 90,
+    'spend/used/amount_minor': 1800,
+    'spend/spent/credits/amount_minor': 1800,
+    'spend/limit/amount_minor': 2000,
+    'spend/cap/credits/amount_minor': 2000,
+    'spend/percent': 90,
+  };
 
   const normalize = (input: unknown, path: string): unknown => {
-    if (typeof input === 'string')
+    if (typeof input === 'number' && path.startsWith(billingPath))
+      return billingAmounts[path.slice(billingPath.length)] ?? input;
+
+    if (typeof input === 'string') {
+      const text = temporary
+        ? input.replaceAll(temporary, '/native/tmp')
+        : input;
+
       return (
         identities[path] ??
-        (config ? input.replaceAll(config, '/native/config') : input)
+        (config ? text.replaceAll(config, '/native/config') : text)
           .replaceAll(encoded, '-native-project')
           .replaceAll(cwd, '/native/project')
           .replaceAll(home, '/home/native')
       );
+    }
 
     if (Array.isArray(input))
       return input.map((child) => normalize(child, path));

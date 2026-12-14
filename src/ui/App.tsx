@@ -153,7 +153,9 @@ export function App({
   // the reported pair rather than the requested effort, which a model selection updates only after the new model reports
   const effort =
     native?.effortModel === undefined
-      ? (native?.effort ?? native?.nativeEffort)
+      ? native?.nativeEffort === undefined
+        ? native?.effort
+        : native.nativeEffort
       : model && model === native.effortModel
         ? native.nativeEffort
         : null;
@@ -185,6 +187,7 @@ export function App({
   const width = sidebar ? columns - sidebarWidth : columns;
   const padding = width >= 7 ? 1 : 0;
   const bodyWidth = width - padding * 2;
+  const footerPadding = width >= 3 ? 1 : 0;
   const height = Math.max(1, size.rows);
   const phaseRows = Number(height > 2);
   const statusTime = useStatusTime(state.accounts);
@@ -330,6 +333,7 @@ export function App({
   const toolHint = toolFocus.focused ? toolHintLines(bodyWidth, diffHint) : [];
 
   const controls = {
+    anchored: top !== null && seen.conversation === state.conversation?.id,
     working: active,
     pending:
       state.pendingCompaction || !!state.pendingModel || !!state.pendingMemory,
@@ -338,7 +342,12 @@ export function App({
     hints: toolHint.length,
   };
 
-  const desired = chatLayout(height - phaseRows, bodyWidth, controls);
+  const chatHeight = height - phaseRows;
+  const desired = chatLayout(chatHeight, bodyWidth, controls);
+
+  const release = chat
+    ? desired.commands + (controls.anchored ? 0 : desired.gap)
+    : 0;
 
   const {
     lines: status,
@@ -356,23 +365,39 @@ export function App({
     },
     statusTime,
     {
-      width: Math.max(1, width - 2),
+      width: width - 2 * footerPadding,
       height,
       headerRows: phaseRows,
       error: state.error,
-      bodyRows: Math.min(height - phaseRows, chat ? desired.minimumRows : 6),
-      release: chat ? desired.commands + desired.gap : 0,
+      bodyRows: Math.min(chatHeight, chat ? desired.minimumRows : 6),
+      release,
     },
   );
 
   const bodyHeight = height - phaseRows - status.length - errorRows.length;
-  const fitted = chatLayout(bodyHeight, bodyWidth, { ...controls, yielded });
+  const draftWidth = bodyWidth - (desired.border ? 4 : 0);
+
+  const draftRows = useMemo(
+    () => inputRows(buffer.value, draftWidth, true),
+    [buffer.value, draftWidth],
+  );
+
+  const bodyControls = {
+    ...controls,
+    // keep the lone spare row for the transcript only if the complete footer still fits.
+    yielded:
+      yielded && chatHeight - desired.minimumRows === 1
+        ? Math.min(yielded + 1, release)
+        : yielded,
+    composerBeforeRelease: Math.min(desired.composer, draftRows),
+  };
+
+  const fitted = chatLayout(bodyHeight, bodyWidth, bodyControls);
   const { list: listRows, transcript: minimumTranscriptRows } = fitted;
 
   // from the height rather than the last render, so a key read with the `/` that opens a list sees it
   const completionFits =
-    chatLayout(bodyHeight, bodyWidth, { ...controls, yielded, list: 1 }).list >
-    0;
+    chatLayout(bodyHeight, bodyWidth, { ...bodyControls, list: 1 }).list > 0;
 
   const shownList = (current: InputBuffer) =>
     completionFits ? completion.liveList(current) : undefined;
@@ -380,8 +405,11 @@ export function App({
   const composerWidth = bodyWidth - (fitted.border ? 4 : 0);
 
   const wrappedInputRows = useMemo(
-    () => inputRows(buffer.value, composerWidth, true),
-    [buffer.value, composerWidth],
+    () =>
+      composerWidth === draftWidth
+        ? draftRows
+        : inputRows(buffer.value, composerWidth, true),
+    [buffer.value, composerWidth, draftWidth, draftRows],
   );
 
   const composerRows = Math.min(fitted.composer, wrappedInputRows);
@@ -510,7 +538,8 @@ export function App({
     shown: () =>
       currentConversation() &&
       viewRef.current.kind === 'chat' &&
-      !coordinator.snapshot.requests.length &&
+      (viewRef.current.coversRequest ||
+        !coordinator.snapshot.requests.length) &&
       coordinator.snapshot.phase !== 'recovery',
     viewport: () => {
       const current = viewport(topRef.current, seenRef.current);
@@ -1123,11 +1152,15 @@ export function App({
               {body}
             </Box>
             {errorRows.length > 0 && (
-              <Box height={errorRows.length} paddingX={1} overflow="hidden">
+              <Box
+                height={errorRows.length}
+                paddingX={footerPadding}
+                overflow="hidden"
+              >
                 <Text color="red">{errorRows.join('\n')}</Text>
               </Box>
             )}
-            <StatusLine lines={status} />
+            <StatusLine lines={status} padding={footerPadding} />
           </Box>
           {sidebar && (
             <Sidebar

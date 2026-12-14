@@ -7,6 +7,7 @@ import type {
   SessionOptions,
   TurnResult,
 } from './types.js';
+import { sessionEffort } from './types.js';
 import { NativeStop } from './shutdown.js';
 
 /** the owner remains connected while a restricted process answers from its history. */
@@ -60,7 +61,7 @@ export class AnswerTurn {
         ...this.options,
         resume: source.hasHistory ? source.id : undefined,
         model: source.model,
-        effort: source.effort ?? source.nativeEffort,
+        effort: sessionEffort(source, source.model),
         answer: {
           ...input,
           permissionProfile: source.permissionProfile,

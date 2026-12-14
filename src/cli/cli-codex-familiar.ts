@@ -212,7 +212,7 @@ export async function runCodexFamiliar(
 
     if (event.type === 'info') {
       reported = {
-        effort: event.info.nativeEffort,
+        effort: event.info.nativeEffort ?? undefined,
         model: event.info.effortModel,
       };
 

@@ -899,7 +899,7 @@ class CodexSession implements AgentSession {
     this.native = {
       ...this.native,
       model: info.model,
-      effort: info.nativeEffort,
+      effort: info.nativeEffort ?? undefined,
     };
 
     this.setInfo(info);

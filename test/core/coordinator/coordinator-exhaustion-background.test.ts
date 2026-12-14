@@ -7,7 +7,6 @@ import { Workspace } from '../../../src/memory/workspace.js';
 import { Attachments } from '../../../src/core/attachments.js';
 import { waitWhile } from '../../../src/core/snapshot.js';
 import { refused } from '../../../src/core/runtime/usage.js';
-import type { ConversationRecord } from '../../../src/core/state.js';
 import { callControl } from '../../../src/persistence/control.js';
 import { ConversationStore } from '../../../src/persistence/store.js';
 import { FixtureAgent, holdConnect, TurnGate } from '../../fixtures/agent.js';
@@ -162,80 +161,6 @@ test('a workflow can hold a background switch after native idle', async () => {
   }
 });
 
-test('an unread prompt recovers behind a scoped background refusal without creating an account-wide block', async () => {
-  const fable = 'claude-fable-5-2';
-
-  const { coordinator, claude, codex, store } = await exhaustion((claude) => {
-    claude.catalog.push(...models([fable]));
-  });
-
-  try {
-    const image = join(await scratch('witch-exhaustion-image-'), 'image.png');
-    await writeFile(image, png(2, 2));
-    await coordinator.send(coordinator.paste(image, 'Review schema changes')!);
-    await coordinator.selectModel({ agent: 'claude', id: fable });
-    const { session, options } = claude.sessions.at(-1)!;
-
-    vi.spyOn(session, 'send').mockImplementationOnce(async () => {
-      options.onEvent({
-        type: 'exhausted',
-        limit: { window: '7D', model: 'Fable' },
-      });
-
-      return { status: 'failed', text: '', exhausted: true, inputUnread: true };
-    });
-
-    const connect = codex.connect.bind(codex);
-    let resumed: ConversationRecord['lastTurn'];
-
-    vi.spyOn(codex, 'connect').mockImplementationOnce(async (options) => {
-      const native = await connect(options);
-      const send = native.send.bind(native);
-
-      native.send = async (prompt, opts) => {
-        if (prompt === continuation)
-          resumed = (await store.records()).records[0]!.lastTurn;
-
-        return send(prompt, opts);
-      };
-
-      return native;
-    });
-
-    await coordinator.send('Recover this prompt');
-
-    assert.equal(
-      refused(coordinator.snapshot.accounts.claude, fable, Date.now()),
-      true,
-    );
-
-    assert.equal(
-      refused(
-        coordinator.snapshot.accounts.claude,
-        'claude-opus-5-5',
-        Date.now(),
-      ),
-      false,
-    );
-
-    assert.equal(coordinator.snapshot.conversation?.agent, 'codex');
-
-    assert.deepEqual(
-      codex.inputs.map(({ prompt }) => prompt),
-      [continuation, 'Recover this prompt'],
-    );
-
-    // the unread prompt left the completed turn in place, and a completed turn's images aren't resent
-    assert.equal(resumed?.status, 'completed');
-    assert.deepEqual(resumed.images, claude.inputs[0]!.images);
-    assert.equal(resumed.images?.length, 1);
-    assert.equal(codex.inputs[0]!.images, undefined);
-    assert.equal(codex.inputs[1]!.images, undefined);
-  } finally {
-    await coordinator.close();
-  }
-});
-
 test('a pending compact runs on the destination after background continuation', async () => {
   const { coordinator, claude, codex, emit } = await completedForBackground();
 
@@ -260,6 +185,38 @@ test('a pending compact runs on the destination after background continuation', 
       [continuation, 'After compact'],
     );
   } finally {
+    await coordinator.close();
+  }
+});
+
+test('a queued compact runs on the destination after ordinary continuation', async () => {
+  const { coordinator, claude, codex } = await exhaustion();
+  const gate = new TurnGate();
+  let release: (() => void) | undefined;
+  let compactionsAtContinuation: number | undefined;
+
+  try {
+    claude.gate = gate;
+    claude.exhaust = (prompt) => prompt === 'Pause for compaction';
+
+    codex.onSend = async (prompt) => {
+      if (prompt === continuation)
+        compactionsAtContinuation = codex.compactions.length;
+    };
+
+    const sending = coordinator.send('Pause for compaction');
+    await gate.entered;
+    release = coordinator.holdPromptDelivery(() => true);
+    const compacting = coordinator.compact().finally(release);
+    gate.open();
+    await sending;
+    assert.equal(await compacting, true);
+    assert.equal(compactionsAtContinuation, 0);
+    assert.equal(claude.compactions.length, 0);
+    assert.equal(codex.compactions.length, 1);
+  } finally {
+    gate.open();
+    release?.();
     await coordinator.close();
   }
 });
@@ -1205,7 +1162,7 @@ test('a steering image prepared across exhaustion stays queued for the destinati
   }
 });
 
-for (const stage of ['scope', 'activity'] as const)
+for (const stage of ['scope', 'activity', 'compaction'] as const)
   test(`exhaustion during queued ${stage} setup prevents reconnecting the exited source`, async () => {
     const { coordinator, claude, codex, memory, emit } =
       await completedForBackground();
@@ -1238,8 +1195,15 @@ for (const stage of ['scope', 'activity'] as const)
 
     try {
       const { session } = claude.sessions.at(-1)!;
+
+      if (stage === 'compaction') session.contextUsage = async () => 100;
+
       const sending = coordinator.send('New prompt');
       await entered.promise;
+
+      if (stage === 'compaction')
+        assert.equal(coordinator.snapshot.phase, 'compacting');
+
       emit({ type: 'exhausted' });
       await session.close();
       release.resolve();

@@ -217,6 +217,7 @@ export class Coordinator {
   });
   private readonly compaction = new Compaction({
     state: () => ({
+      agent: this.record?.agent,
       conversation: this.record?.id,
       phase: this.snapshot.phase,
       closed: this.closed,
@@ -360,8 +361,9 @@ export class Coordinator {
         snapshot: () => this.snapshot,
         conflict: () => this.conflict,
         cancelled: () => this.cancelled,
-        deliveryHeld: () =>
-          this.delivery.deliveryHeld || this.runtimes.backgroundPending,
+        deliveryHeld: (joiningCompaction) =>
+          this.delivery.holdsDelivery(joiningCompaction) ||
+          this.runtimes.backgroundPending,
         publish: (update) => this.publish(update),
         display: this.output.display,
         notice: this.notice,

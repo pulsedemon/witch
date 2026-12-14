@@ -249,21 +249,72 @@ function balanceRows(
   now: number,
   width: number,
   budget = Infinity,
+  allowDroppingDenial = false,
 ) {
-  const { funding, creditBalance } = status.account ?? {};
+  const rowsFor = (account: AccountReading, funding: Funding, label = '') => {
+    const { creditBalance } = account;
 
-  const text = funding
-    ? fundingText(funding, creditBalance) +
-      (current(fundingObservation(funding, creditBalance), now) ? '' : ' OLD')
-    : accountRows(status.account, now, false).join(' ');
+    const text =
+      label +
+      plain(fundingText(funding, creditBalance)) +
+      (current(fundingObservation(funding, creditBalance), now) ? '' : ' OLD');
 
-  if (spendingBlocked(status.account, now)) {
-    const marked = wrapLines(plain(text) + ' BLOCKED', width, true);
+    const balance = wrapLines(text, width, true);
 
-    if (marked.length <= budget) return marked;
+    if (spendingBlocked(account, now)) {
+      const marked = wrapLines(text + ' BLOCKED', width, true);
+
+      if (!allowDroppingDenial || marked.length <= budget)
+        return { rows: marked, fits: balance.length <= budget };
+    }
+
+    return { rows: balance, fits: balance.length <= budget };
+  };
+
+  if (status.account?.funding)
+    return rowsFor(status.account, status.account.funding).rows;
+
+  let fallback: string[] | undefined;
+
+  for (const { id, reading } of status.others ?? []) {
+    const funding = reading?.funding;
+
+    if (!reading || !funding) continue;
+
+    const { rows, fits } = rowsFor(
+      reading,
+      funding,
+      plain(id).toUpperCase() + ' ',
+    );
+
+    if (!fits) {
+      if (!fallback && !status.account) fallback = rows;
+
+      continue;
+    }
+
+    const hasBalance =
+      funding.kind === 'credits'
+        ? reading.creditBalance !== undefined || funding.unlimited
+        : funding.kind === 'extra-usage' && funding.used !== null;
+
+    if (
+      hasBalance &&
+      current(fundingObservation(funding, reading.creditBalance), now)
+    )
+      return rows;
+
+    if (!fallback || fallback.length > budget) fallback = rows;
   }
 
-  return wrapLines(plain(text), width, true);
+  return (
+    fallback ??
+    wrapLines(
+      plain(accountRows(status.account, now, false).join(' ')),
+      width,
+      true,
+    )
+  );
 }
 
 /** limited footers keep the live balance and spending denial ahead of other account details. */
@@ -272,6 +323,7 @@ export function statusLines(
   now: number,
   width = Infinity,
   maxRows = Infinity,
+  allowDroppingDenial = false,
 ): [string, string, ...string[]] {
   const { usage, repository } = status;
   const context = Math.floor(usage.context ?? 0);
@@ -334,12 +386,17 @@ export function statusLines(
   if (funded) lines.splice(0, 1, ...wrapLines(compact, width, true));
 
   if (funded && lines.length > maxRows) {
-    const balance = balanceRows(status, now, width);
+    const pointer = wrapLines('Details: /delegation', width, true);
 
-    const fallback = [
-      ...balance,
-      ...wrapLines('Details: /delegation', width, true),
-    ] as [string, string, ...string[]];
+    const balance = balanceRows(
+      status,
+      now,
+      width,
+      Math.max(1, maxRows - pointer.length),
+      allowDroppingDenial,
+    );
+
+    const fallback = [...balance, ...pointer] as [string, string, ...string[]];
 
     if (fallback.length < maxRows) fallback.unshift(piped([model, ...effort]));
 
@@ -366,6 +423,18 @@ export function statusLines(
   return lines;
 }
 
+function overflowSummary(count: number, width: number): string {
+  const full = `+${count} more rows`;
+
+  if (full.length <= width) return full;
+
+  const compact = `+${count}`;
+
+  if (compact.length <= width) return compact;
+
+  return String(count).length <= width ? String(count) : '…';
+}
+
 /** errors and account details share the footer budget without taking the composer's reserved rows. */
 function fitFooter(
   status: Status,
@@ -373,20 +442,36 @@ function fitFooter(
   width: number,
   height: number,
   available: number,
+  allowBalanceOnly: boolean,
   error?: string,
+  released = false,
 ): { lines: string[]; errors: string[] } {
   if (!available) return { lines: [], errors: [] };
 
-  const errorLimit = Math.max(
-    0,
-    Math.min(
-      Math.floor(height / 3),
-      available - minimumStatusRows(status, now, width),
-    ),
-  );
-
+  const minimum = minimumStatusRows(status, now, width);
   const text = error ? linkify(plain(error), status.cwd) : '';
   const errorLines = text ? wrapLines(text, width) : [];
+  const maxErrors = Math.floor(height / 3);
+
+  if (
+    allowBalanceOnly &&
+    available <= minimum &&
+    errorLines.length > 0 &&
+    errorLines.length <= maxErrors &&
+    hasFunding(status)
+  ) {
+    const budget = available - errorLines.length;
+    const balance = balanceRows(status, now, width, budget, true);
+
+    if (balance.length <= budget) return { errors: errorLines, lines: balance };
+  }
+
+  const errorLimit = Math.max(0, Math.min(maxErrors, available - minimum));
+
+  const prefix =
+    errorLimit === 1 && errorLines.length > 1 && width > 1
+      ? (wrapLines(text, width - 1)[0] ?? '')
+      : '';
 
   const errors =
     errorLimit === 0
@@ -394,32 +479,45 @@ function fitFooter(
       : errorLines.length <= errorLimit
         ? errorLines
         : errorLimit === 1
-          ? [`${wrapLines(text, Math.max(1, width - 1))[0]}…`]
+          ? [`${stringWidth(prefix) < width ? prefix : ''}…`]
           : [
               ...errorLines.slice(0, errorLimit - 1),
-              `+${errorLines.length - errorLimit + 1} more rows`,
+              overflowSummary(errorLines.length - errorLimit + 1, width),
             ];
 
   const budget = available - errors.length;
-  const lines = statusLines(status, now, width, budget);
+
+  const lines = statusLines(
+    status,
+    now,
+    width,
+    budget,
+    allowBalanceOnly && !released,
+  );
 
   if (lines.length <= budget) return { errors, lines };
 
-  const balance = hasFunding(status)
-    ? balanceRows(status, now, width, budget)
-    : [];
+  const balance =
+    allowBalanceOnly && hasFunding(status)
+      ? balanceRows(status, now, width, budget, true)
+      : [];
 
   return { errors, lines: balance.length <= budget ? balance : [] };
 }
 
 function minimumStatusRows(status: Status, now: number, width: number) {
-  return hasFunding(status)
-    ? statusLines({ ...status, repository: undefined }, now, width, 2).length
-    : 2;
+  if (!hasFunding(status)) return 2;
+
+  const base = { ...status, repository: undefined };
+
+  return Math.min(
+    statusLines(base, now, width).length,
+    statusLines(base, now, width, 2).length,
+  );
 }
 
 /**
- * `release` rows of the body may go to the footer when it would otherwise show less than its minimum status or drop an active error,
+ * `release` rows of the body may go to the footer when its minimum status or an active error would be cut,
  * up to its minimum status rows and one error row. `yielded` is how many it took.
  */
 export function statusFooter(
@@ -442,20 +540,39 @@ export function statusFooter(
   },
 ): { lines: string[]; errors: string[]; yielded: number } {
   const available = Math.max(0, height - headerRows - bodyRows);
-  const fitted = fitFooter(status, now, width, height, available, error);
-  const minimum = minimumStatusRows(status, now, width);
-  const complete = fitted.lines.length >= minimum;
 
-  if (!release || (complete && (!error || fitted.errors.length)))
+  const fitted = fitFooter(
+    status,
+    now,
+    width,
+    height,
+    available,
+    !release,
+    error,
+  );
+
+  const shown = fitted.lines.length + fitted.errors.length;
+
+  if (!release || (fitted.lines.length && (!error || fitted.errors.length)))
     return { ...fitted, yielded: 0 };
 
-  // a balance-only footer is replaced, not extended, so its row doesn't offset what the body yields
-  const shown = (complete ? fitted.lines.length : 0) + fitted.errors.length;
+  const minimum = minimumStatusRows(status, now, width);
   const rows = Math.min(available + release, minimum + (error ? 1 : 0));
-  const released = fitFooter(status, now, width, height, rows, error);
-  const yielded = released.lines.length + released.errors.length - shown;
 
-  return yielded > 0 && released.lines.length
-    ? { ...released, yielded }
+  const released = fitFooter(
+    status,
+    now,
+    width,
+    height,
+    rows,
+    true,
+    error,
+    true,
+  );
+
+  const displayed = released.lines.length + released.errors.length;
+
+  return displayed > shown && released.lines.length
+    ? { ...released, yielded: Math.max(0, displayed - available) }
     : { ...fitted, yielded: 0 };
 }

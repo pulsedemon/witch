@@ -1466,15 +1466,34 @@ test('reports context, the 5H and 7D limits and lines once the session is idle',
   }
 });
 
-test('reports the effort Claude Code says it will send', async () => {
-  const { session } = await fixture(() => {}, 'init-effort');
+test('an explicit no-effort report stays distinct from the requested Claude effort', async () => {
+  const { connect } = await launcher('no-effort');
+  const session = await connect({ effort: 'high' });
 
   try {
     assert.equal(session.info.nativeEffort, undefined);
     await session.send('hello');
+    assert.equal(session.info.effort, 'high');
+    assert.equal(session.info.nativeEffort, null);
+  } finally {
+    await session.close();
+  }
+});
+
+test('reports the effort Claude Code says it will send', async () => {
+  const { session } = await fixture(() => {}, 'init-effort');
+
+  try {
+    assert.equal(session.info.nativeEffort, 'high');
+    await session.send('hello');
     assert.equal(session.info.nativeEffort, 'max');
     await session.selectModel('claude-a', 'low');
     assert.equal(session.info.nativeEffort, 'low');
+    await session.selectModel('claude-b', 'max');
+    await session.send('omit effort');
+    assert.equal(session.info.model, 'claude-b');
+    assert.equal(session.info.effort, 'max');
+    assert.equal(session.info.nativeEffort, 'high');
   } finally {
     await session.close();
   }
