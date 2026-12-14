@@ -245,13 +245,13 @@ export class CodexAccount {
     (slot: Slot, sample: ObservedWindow) => void
   >();
   private reading: Omit<AccountReading, 'creditBalance'> = { limits: [] };
-  /** a pending read can keep an intervening amount even if a subsequent update omitted it. */
-  private creditBalance?: AccountReading['creditBalance'];
 
-  /** a reply cannot replace observations delivered while its request was pending. */
+  /**
+   * a reply cannot replace windows, funding or access delivered while its request was pending. its balance stays, since
+   * AccountUsage orders balances by evidence and floors a refusal with every one read after it.
+   */
   async read(rpc: JsonRpc): Promise<AccountReading | undefined> {
     const previous = this.reading;
-    const previousBalance = this.creditBalance;
     const updates: [Slot, ObservedWindow][] = [];
 
     const capture = (slot: Slot, sample: ObservedWindow) => {
@@ -260,6 +260,7 @@ export class CodexAccount {
 
     this.pendingUpdates.add(capture);
     let accepted = false;
+    let creditBalance: AccountReading['creditBalance'];
     const requestStartedAt = Date.now();
 
     await readRateLimits(rpc, (reply) => {
@@ -267,11 +268,12 @@ export class CodexAccount {
         accountReply(reply, requestStartedAt);
 
       const current = this.reading;
-      const currentBalance = this.creditBalance;
+      const updated = this.update(rateLimits, true, accountId, observation);
 
-      if (!this.update(rateLimits, true, accountId, observation)) return;
+      if (!updated) return;
 
       accepted = true;
+      creditBalance = updated.creditBalance;
       const reading = { ...this.reading, ordinaryUsage };
       this.reading = reading;
 
@@ -279,9 +281,6 @@ export class CodexAccount {
 
       for (const [slot, sample] of updates)
         this.windows[slot] = mergeWindow(sample, this.windows[slot]);
-
-      if (currentBalance && currentBalance !== previousBalance)
-        this.creditBalance = currentBalance;
 
       this.reading = {
         ...reading,
@@ -297,11 +296,7 @@ export class CodexAccount {
 
     if (!accepted) return;
 
-    const { creditBalance } = this;
-
-    return creditBalance && creditBalance !== previousBalance
-      ? { ...this.reading, creditBalance }
-      : this.reading;
+    return creditBalance ? { ...this.reading, creditBalance } : this.reading;
   }
 
   update(
@@ -316,7 +311,6 @@ export class CodexAccount {
       this.windows = {};
       this.limitId = update.limitId ?? defaultLimit;
       this.reading = { limits: [], identity };
-      this.creditBalance = undefined;
     }
 
     if (update.limitId && update.limitId !== this.limitId) {
@@ -367,10 +361,6 @@ export class CodexAccount {
       limits: windowLimits(this.windows),
     };
 
-    if (!creditBalance) return this.reading;
-
-    this.creditBalance = creditBalance;
-
-    return { ...this.reading, creditBalance };
+    return creditBalance ? { ...this.reading, creditBalance } : this.reading;
   }
 }

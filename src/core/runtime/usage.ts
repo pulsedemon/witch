@@ -144,6 +144,8 @@ export function due(
       !currentLimits(account.modelLimits, now)) ||
     !account.funding ||
     !current(account.funding, now) ||
+    (account.creditBalance !== undefined &&
+      !current(account.creditBalance, now)) ||
     (account.funding.kind === 'credits' && !account.creditAccess) ||
     (account.creditAccess !== undefined &&
       !current(account.creditAccess, now)) ||
@@ -447,16 +449,17 @@ function settle(
 ): Exhaustion {
   if (!creditBalance) return mark;
 
-  const at = evidenceAt(creditBalance);
-  const balance = Number(creditBalance.amount);
+  const { amount, observedAt } = creditBalance;
+  const balance = Number(amount);
 
-  if (at <= mark.at) return mark;
+  if (evidenceAt(creditBalance) <= mark.at) return mark;
 
+  // a reply can carry an amount sampled as late as its arrival
   if (mark.balance === null || balance < Number(mark.balance))
-    return { ...mark, balance: creditBalance.amount, balanceAt: at };
+    return { ...mark, balance: amount, balanceAt: observedAt };
 
-  return balance === Number(mark.balance) && at > floorAt(mark, now)
-    ? { ...mark, balanceAt: at }
+  return balance === Number(mark.balance) && observedAt > floorAt(mark, now)
+    ? { ...mark, balanceAt: observedAt }
     : mark;
 }
 
@@ -565,52 +568,57 @@ export class AccountUsage {
       account.identityObservation,
     );
 
-    this.store(agent, {
-      ...previous,
-      ...account,
-      ...mergeLimitClear(
-        reading,
-        previous?.limitsClearedAt,
-        account.limitsClearedAt,
-      ),
-      ...(identityObservation && { identityObservation }),
-      ...(account.modelLimits &&
-        previous?.modelLimits &&
-        this.adopted.has(previous.modelLimits) &&
-        this.models(previous, account)),
-      ...(account.funding && {
-        funding: this.fresher(previous?.funding, account.funding, true),
-      }),
-      ...(account.creditBalance && {
-        creditBalance: this.fresher(
-          previous?.creditBalance,
-          account.creditBalance,
-          true,
+    this.store(
+      agent,
+      {
+        ...previous,
+        ...account,
+        ...mergeLimitClear(
+          reading,
+          previous?.limitsClearedAt,
+          account.limitsClearedAt,
         ),
-      }),
-      ...(account.creditAccess && {
-        creditAccess: this.fresher(
-          previous?.creditAccess,
-          account.creditAccess,
-          true,
-        ),
-      }),
-      ...(account.ordinaryUsage && {
-        ordinaryUsage: this.fresher(
-          previous?.ordinaryUsage,
-          account.ordinaryUsage,
-          true,
-        ),
-      }),
-      // a refusal recorded before the account identified itself, or after a timed switch was observed, belongs to it
-      exhausted:
-        switched && stored?.identity
-          ? stored.exhausted?.filter(
-              ({ at }) =>
-                identityAt(account) > -Infinity && at > identityAt(account),
-            )
-          : stored?.exhausted,
-    });
+        ...(identityObservation && { identityObservation }),
+        ...(account.modelLimits &&
+          previous?.modelLimits &&
+          this.adopted.has(previous.modelLimits) &&
+          this.models(previous, account)),
+        ...(account.funding && {
+          funding: this.fresher(previous?.funding, account.funding, true),
+        }),
+        ...(account.creditBalance && {
+          creditBalance: this.fresher(
+            previous?.creditBalance,
+            account.creditBalance,
+            true,
+          ),
+        }),
+        ...(account.creditAccess && {
+          creditAccess: this.fresher(
+            previous?.creditAccess,
+            account.creditAccess,
+            true,
+          ),
+        }),
+        ...(account.ordinaryUsage && {
+          ordinaryUsage: this.fresher(
+            previous?.ordinaryUsage,
+            account.ordinaryUsage,
+            true,
+          ),
+        }),
+        // a refusal recorded before the account identified itself, or after a timed switch was observed, belongs to it
+        exhausted:
+          switched && stored?.identity
+            ? stored.exhausted?.filter(
+                ({ at }) =>
+                  identityAt(account) > -Infinity && at > identityAt(account),
+              )
+            : stored?.exhausted,
+      },
+      false,
+      account.creditBalance,
+    );
   }
 
   /**
@@ -779,14 +787,22 @@ export class AccountUsage {
     });
   }
 
-  /** `shared` marks a reading taken from the shared file, which isn't sent back to it. */
-  private store(agent: string, reading: AccountReading, shared = false): void {
+  /**
+   * `shared` marks a reading taken from the shared file, which isn't sent back to it. `sample` floors refusals even when
+   * a balance with later evidence stays current.
+   */
+  private store(
+    agent: string,
+    reading: AccountReading,
+    shared = false,
+    sample = reading.creditBalance,
+  ): void {
     const previous = this.accounts[agent];
     const { exhausted, ...rest } = reading;
     const now = Date.now();
 
     const marks = exhausted
-      ?.map((mark) => settle(mark, rest.creditBalance, now))
+      ?.map((mark) => settle(mark, sample, now))
       .filter((mark) => !recovered(rest, mark, now));
 
     const next: AccountReading = marks?.length
@@ -865,6 +881,7 @@ export class AccountUsage {
       ...(account?.limits ?? []),
       ...(account?.modelLimits ?? []),
       account?.funding,
+      account?.creditBalance,
       account?.creditAccess,
       account?.ordinaryUsage,
     ];
@@ -1051,68 +1068,73 @@ export class AccountUsage {
           reading.identityObservation,
         );
 
-        this.store(agent, {
-          ...current,
-          ...reading,
-          ...mergeLimitClear(
-            currentSlots(
-              reading.limits.length
-                ? [...limits, ...fromCurrent.unmatched.map(copyOf)]
-                : limits,
+        this.store(
+          agent,
+          {
+            ...current,
+            ...reading,
+            ...mergeLimitClear(
+              currentSlots(
+                reading.limits.length
+                  ? [...limits, ...fromCurrent.unmatched.map(copyOf)]
+                  : limits,
+              ),
+              current?.limitsClearedAt,
+              reading.limitsClearedAt,
             ),
-            current?.limitsClearedAt,
-            reading.limitsClearedAt,
-          ),
-          ...(identityObservation && { identityObservation }),
-          funding: this.during(
-            agent,
-            {
-              before: unrepaired(previous?.funding),
-              stored: unrepaired(cached?.funding),
-              kept: current?.funding,
-            },
-            reading.funding,
-          ),
-          creditBalance: this.during(
-            agent,
-            {
-              before: unrepaired(previous?.creditBalance),
-              stored: unrepaired(cached?.creditBalance),
-              kept: current?.creditBalance,
-            },
-            reading.creditBalance,
-          ),
-          creditAccess: this.during(
-            agent,
-            {
-              before: unrepaired(previous?.creditAccess),
-              stored: unrepaired(cached?.creditAccess),
-              kept: current?.creditAccess,
-            },
-            reading.creditAccess,
-          ),
-          ordinaryUsage: this.during(
-            agent,
-            {
-              before: unrepaired(previous?.ordinaryUsage),
-              stored: unrepaired(cached?.ordinaryUsage),
-              kept: current?.ordinaryUsage,
-            },
-            reading.ordinaryUsage,
-          ),
-          ...(unrepaired(cached?.modelLimits) !==
-            unrepaired(previous?.modelLimits) &&
-            (current?.modelLimits &&
-            reading.modelLimits &&
-            this.adopted.has(current.modelLimits)
-              ? this.models(current, reading)
-              : {
-                  modelLimits: current?.modelLimits,
-                  modelLimitsObservedAt: current?.modelLimitsObservedAt,
-                })),
-          // the adapter echoes the reading the probe started from, which can hold an older mark
-          exhausted: current?.exhausted,
-        });
+            ...(identityObservation && { identityObservation }),
+            funding: this.during(
+              agent,
+              {
+                before: unrepaired(previous?.funding),
+                stored: unrepaired(cached?.funding),
+                kept: current?.funding,
+              },
+              reading.funding,
+            ),
+            creditBalance: this.during(
+              agent,
+              {
+                before: unrepaired(previous?.creditBalance),
+                stored: unrepaired(cached?.creditBalance),
+                kept: current?.creditBalance,
+              },
+              reading.creditBalance,
+            ),
+            creditAccess: this.during(
+              agent,
+              {
+                before: unrepaired(previous?.creditAccess),
+                stored: unrepaired(cached?.creditAccess),
+                kept: current?.creditAccess,
+              },
+              reading.creditAccess,
+            ),
+            ordinaryUsage: this.during(
+              agent,
+              {
+                before: unrepaired(previous?.ordinaryUsage),
+                stored: unrepaired(cached?.ordinaryUsage),
+                kept: current?.ordinaryUsage,
+              },
+              reading.ordinaryUsage,
+            ),
+            ...(unrepaired(cached?.modelLimits) !==
+              unrepaired(previous?.modelLimits) &&
+              (current?.modelLimits &&
+              reading.modelLimits &&
+              this.adopted.has(current.modelLimits)
+                ? this.models(current, reading)
+                : {
+                    modelLimits: current?.modelLimits,
+                    modelLimitsObservedAt: current?.modelLimitsObservedAt,
+                  })),
+            // the adapter echoes the reading the probe started from, which can hold an older mark
+            exhausted: current?.exhausted,
+          },
+          false,
+          reading.creditBalance,
+        );
       })
       // a failed read leaves the reading to age until the next attempt
       .catch(() => {})

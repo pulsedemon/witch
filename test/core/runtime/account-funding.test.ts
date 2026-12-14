@@ -478,7 +478,12 @@ test('a delayed account reply preserves newer native fields and accepts untouche
     );
 
     assert.equal(reading.funding, newer.funding);
-    assert.equal(reading.creditBalance, newer.creditBalance);
+
+    assert.deepEqual(reading.creditBalance, {
+      amount: '123.456',
+      ...reading.identityObservation,
+    });
+
     assert.equal(reading.creditAccess, newer.creditAccess);
     assert.equal(creditCapacity(reading, Date.now()), 'unavailable');
 

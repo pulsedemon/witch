@@ -267,6 +267,29 @@ test('a balance from a request started before a refusal cannot become the floor 
   assert.equal(latest().exhausted![0]!.balance, '60');
 });
 
+test('a delayed lower balance floors a refusal behind a newer higher one until a balance read after its reply beats it', () => {
+  const { usage, reading, latest, tick, at } = exhaustion();
+  usage.exhausted('b', '/w');
+  tick();
+  const requestStartedAt = at();
+  tick();
+  usage.report('b', reading('20'));
+  tick();
+  const delayed = reading('10');
+
+  usage.report('b', {
+    ...delayed,
+    creditBalance: { ...delayed.creditBalance!, requestStartedAt },
+  });
+
+  assert.equal(latest().creditBalance?.amount, '20');
+  assert.equal(latest().exhausted![0]!.balance, '10');
+  assert.equal(refused(latest(), 'model', at()), true);
+  tick();
+  usage.report('b', reading('20'));
+  assert.equal(refused(latest(), 'model', at()), false);
+});
+
 test('Codex needs post-refusal permission even when a new window has room', () => {
   const { usage, latest, tick, at } = exhaustion('codex');
 
@@ -644,6 +667,40 @@ test('a forced refresh rereads when every account observation arrived late but i
 
   await usage.refresh('codex', '/w', { force: true, after: refusedAt });
   assert.equal(refused(latest(), undefined, at()), false);
+});
+
+test('a forced refresh rereads when only the balance was observed before the refusal', async () => {
+  const { b, usage, reading, tick, at } = exhaustion('codex');
+  usage.report('codex', reading('10'));
+  tick();
+  const refusedAt = at();
+
+  b.accountRead = async () => {
+    throw new Error('Initial recovery read failed');
+  };
+
+  usage.exhausted('codex', '/w');
+  await usage.refresh('codex', '/w', { force: true, after: refusedAt });
+  tick();
+  const fresh = { observedAt: at() };
+
+  usage.report('codex', {
+    limits: [window('7D', 40, fresh)],
+    funding: { kind: 'credits', available: true, unlimited: false, ...fresh },
+    creditAccess: { state: 'available', ...fresh },
+    ordinaryUsage: { allowed: false, ...fresh },
+  });
+
+  let reads = 0;
+
+  b.accountRead = async () => {
+    reads++;
+
+    throw new Error('Recovery read failed');
+  };
+
+  await usage.refresh('codex', '/w', { force: true, after: refusedAt });
+  assert.equal(reads, 1);
 });
 
 test('a joined Codex read that started after a refusal retries when its permission was requested before it', async () => {

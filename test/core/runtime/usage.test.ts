@@ -119,6 +119,27 @@ test('a stale model window makes a reading due beside current shared windows', (
   assert.equal(due({ ...reading, modelLimits: [] }, now), false);
 });
 
+test('a stale balance makes a reading due beside current credit flags and access', () => {
+  const reading: AccountReading = {
+    limits: [window('7D', 40)],
+    funding: {
+      kind: 'credits',
+      available: true,
+      unlimited: false,
+      observedAt: now,
+    },
+    creditAccess: { state: 'available', observedAt: now },
+  };
+
+  const balance = (observedAt: number) => ({
+    ...reading,
+    creditBalance: { amount: '5', observedAt },
+  });
+
+  assert.equal(due(balance(now - USAGE_CURRENT_MS - 1), now), true);
+  assert.equal(due(balance(now), now), false);
+});
+
 test('Codex refreshes missing or stale permission alongside otherwise current account observations, and not current permission', async () => {
   vi.spyOn(Date, 'now').mockReturnValue(now);
 

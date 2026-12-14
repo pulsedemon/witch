@@ -113,7 +113,7 @@ test('Codex emits only the balance reported by the native update or reply', asyn
   }
 });
 
-test('a balance, credit flags and credit access delivered while a read is pending outrank its reply', async () => {
+test('credit flags and access delivered while a read is pending outrank its reply, which keeps its own balance', async () => {
   const child = server();
   const rpc = new JsonRpc(child, true);
   const account = new CodexAccount();
@@ -145,7 +145,12 @@ test('a balance, credit flags and credit access delivered while a read is pendin
     );
 
     const result = await read;
-    assert.deepEqual(result?.creditBalance, { amount: '15', observedAt: 2000 });
+
+    assert.deepEqual(result?.creditBalance, {
+      amount: '40',
+      requestStartedAt: 1000,
+      observedAt: 3000,
+    });
 
     assert.deepEqual(result.funding, {
       kind: 'credits',
