@@ -144,11 +144,7 @@ export function due(
       !currentLimits(account.modelLimits, now)) ||
     !account.funding ||
     !current(account.funding, now) ||
-    // unlimited or non-credit funding retains a balance it no longer uses
-    (account.funding.kind === 'credits' &&
-      !account.funding.unlimited &&
-      account.creditBalance !== undefined &&
-      !current(account.creditBalance, now)) ||
+    !current(fundingObservation(account.funding, account.creditBalance), now) ||
     (account.funding.kind === 'credits' && !account.creditAccess) ||
     (account.creditAccess !== undefined &&
       !current(account.creditAccess, now)) ||
@@ -918,7 +914,8 @@ export class AccountUsage {
       ...(account?.limits ?? []),
       ...(account?.modelLimits ?? []),
       account?.funding,
-      account?.creditBalance,
+      account?.funding &&
+        fundingObservation(account.funding, account.creditBalance),
       account?.creditAccess,
       account?.ordinaryUsage,
     ];

@@ -796,6 +796,41 @@ test('a failed Codex read after a refusal is not repeated for a denial cached be
   assert.equal(reads, 1);
 });
 
+test('a Codex reply after a refusal that reports no credits needs no reread for the balance kept from before it', async () => {
+  const { b, usage, latest, tick, at } = exhaustion('codex');
+  usage.report('codex', credits('5', { observedAt: at() }));
+  tick();
+  const refusedAt = at();
+
+  b.accountRead = async () => {
+    throw new Error('Recovery read failed');
+  };
+
+  usage.exhausted('codex', '/w');
+  await usage.refresh('codex', '/w', { force: true, after: refusedAt });
+  tick();
+  const evidence = { observedAt: at(), requestStartedAt: at() };
+
+  usage.report('codex', {
+    limits: [window('7D', 40, evidence)],
+    funding: { kind: 'unavailable', ...evidence },
+    creditAccess: { state: 'unavailable', ...evidence },
+    ordinaryUsage: { allowed: false, ...evidence },
+  });
+
+  assert.equal(latest().creditBalance?.amount, '5');
+  let reads = 0;
+
+  b.accountRead = async () => {
+    reads++;
+
+    return { limits: [] };
+  };
+
+  await usage.refresh('codex', '/w', { force: true, after: refusedAt });
+  assert.equal(reads, 0);
+});
+
 test('a joined Codex read that started after a refusal retries when its permission was requested before it', async () => {
   const { b, usage, latest, tick, at } = exhaustion('codex');
   const before = at();
