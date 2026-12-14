@@ -393,7 +393,7 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     input.context!,
-    /adding --named when the user named a model or family or --tier when the work names a tier, and keeping that selector on every later routing of this review\./,
+    /adding --named when the user named a model or family or --tier when the work names a tier, and keeping that selector on every later routing of this review\. When the user named only a runtime, name its configured family with --named, and tell the user when you can't tell which family that is\./,
   );
 
   assert.match(
