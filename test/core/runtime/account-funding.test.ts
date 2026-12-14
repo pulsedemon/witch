@@ -1111,6 +1111,50 @@ test('a Codex no-credits update in the same millisecond as a balance shows no cr
   assert.equal(creditCapacity(reading, now), 'unavailable');
 });
 
+test('an account reading delivered between status redraws shows as current', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+  const { app, coordinator } = fake({ accounts: {} });
+
+  const ui = show(
+    createElement(App, { coordinator: app, onExit: () => {} }),
+    sidebarTerminal,
+    40,
+  );
+
+  try {
+    vi.setSystemTime(Date.now() + 1000);
+    const observedAt = Date.now();
+
+    coordinator.publish({
+      accounts: {
+        a: {
+          limits: [],
+          funding: {
+            kind: 'credits',
+            available: true,
+            unlimited: false,
+            observedAt,
+          },
+          creditBalance: { amount: '1', observedAt },
+          creditAccess: { state: 'unavailable', observedAt },
+        },
+      },
+    });
+
+    await until('the current balance and denial', () => {
+      const rows = sidebarText(ui.text());
+
+      return (
+        rows.includes('credit spending blocked') &&
+        rows.includes('1 credits') &&
+        !rows.includes('OLD')
+      );
+    });
+  } finally {
+    ui.unmount();
+  }
+});
+
 test('a funding observation dated after now shows as old with no negative age', () => {
   const now = Date.now();
   const observedAt = now + 5 * 60_000;
