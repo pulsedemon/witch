@@ -353,6 +353,24 @@ test('a refusal survives the account first identifying itself and ends with anot
   assert.equal(latest().exhausted, undefined);
 });
 
+test('a balance observed before the account first identifies itself outlasts an older or missing one in the identifying reply', () => {
+  for (const replied of ['10', null]) {
+    const { usage, latest, tick, at } = exhaustion();
+    const requested = at();
+    tick();
+    usage.report('b', credits('25', { observedAt: at() }));
+    tick();
+
+    usage.report('b', {
+      ...credits(replied, { observedAt: at(), requestStartedAt: requested }),
+      identity: 'first',
+    });
+
+    assert.equal(latest().identity, 'first');
+    assert.equal(latest().creditBalance?.amount, '25');
+  }
+});
+
 test("a refusal carried to an account identified before it drops the old account's floor", () => {
   const { usage, latest, tick, at } = exhaustion();
 

@@ -553,7 +553,8 @@ export class AccountUsage {
     )
       return;
 
-    const previous = switched ? undefined : stored;
+    // observations made before the account first identified itself belong to it, like its refusals
+    const previous = switched && stored?.identity ? undefined : stored;
 
     const { matches, unmatched } = pairWindows(
       previous?.limits ?? [],
