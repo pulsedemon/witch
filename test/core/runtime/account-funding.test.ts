@@ -5,6 +5,7 @@ import { stripVTControlCharacters } from 'node:util';
 import { createElement } from 'react';
 import { test, vi } from 'vitest';
 import { accountReading } from '../../../src/agents/claude/usage.js';
+import { CodexAccount } from '../../../src/agents/codex/limits.js';
 import type { AccountReading } from '../../../src/agents/types.js';
 import {
   AccountUsage,
@@ -1073,6 +1074,41 @@ test('a runtime refused for usage does not show its usable credits as a spending
     ),
     ['20.58 credits'],
   );
+});
+
+test('a Codex no-credits update in the same millisecond as a balance shows no credits in place of the retained amount', () => {
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+  const now = Date.now();
+  const published: Record<string, AccountReading>[] = [];
+  const usage = new AccountUsage([], (accounts) => published.push(accounts));
+  const account = new CodexAccount();
+
+  usage.report(
+    'codex',
+    account.update(
+      {
+        credits: { hasCredits: true, unlimited: false, balance: '25' },
+        spendControlReached: false,
+        rateLimitReachedType: null,
+      },
+      true,
+    ),
+  );
+
+  usage.report(
+    'codex',
+    account.update({ credits: { hasCredits: false, unlimited: false } }),
+  );
+
+  const reading = published.at(-1)!.codex!;
+  assert.equal(reading.creditBalance?.amount, '25');
+
+  assert.equal(
+    fundingText(reading.funding!, reading.creditBalance),
+    'no credits',
+  );
+
+  assert.equal(creditCapacity(reading, now), 'unavailable');
 });
 
 test('a funding observation dated after now shows as old with no negative age', () => {

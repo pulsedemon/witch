@@ -993,6 +993,71 @@ test('a refusal floor read before a clock rollback gives way to balances read af
   assert.equal(refused(published.at(-1)!.b, undefined, at), false);
 });
 
+test('after a clock rollback a balance read before the floor stays below it, and the next balance read restarts the floor', () => {
+  let at = now;
+  vi.spyOn(Date, 'now').mockImplementation(() => at);
+
+  onTestFinished(() => {
+    vi.restoreAllMocks();
+  });
+
+  const { usage, published } = readings();
+  const latest = () => published.at(-1)!.b!;
+  const refusedAt = at;
+  usage.exhausted('b', '/w');
+  at = refusedAt + 2000;
+  usage.report('b', credits('20', { observedAt: at }));
+  at = refusedAt + 4000;
+
+  usage.report(
+    'b',
+    credits('10', { requestStartedAt: refusedAt + 1000, observedAt: at }),
+  );
+
+  at = refusedAt + 3000;
+  assert.equal(refused(latest(), 'model', at), true);
+  assert.equal(creditCapacity(latest(), at), 'unavailable');
+  usage.report('b', { limits: [] });
+  assert.equal(latest().exhausted?.[0]?.balance, '10');
+  at += 500;
+  usage.report('b', credits('20', { observedAt: at }));
+  assert.equal(refused(latest(), 'model', at), true);
+  at += 500;
+  usage.report('b', credits('25', { observedAt: at }));
+  assert.equal(refused(latest(), 'model', at), false);
+});
+
+test('a Codex update after a clock rollback cannot restore an echoed permission a later denial replaced', () => {
+  let at = now;
+  vi.spyOn(Date, 'now').mockImplementation(() => at);
+
+  onTestFinished(() => {
+    vi.restoreAllMocks();
+  });
+
+  const { usage, published } = readings('codex');
+  const granted = { allowed: true, observedAt: now + 6000 };
+  at = now + 6000;
+  usage.report('codex', { limits: [], ordinaryUsage: granted });
+  at = now + 7000;
+
+  usage.report('codex', {
+    limits: [],
+    ordinaryUsage: { allowed: false, observedAt: at },
+  });
+
+  at = now + 5000;
+  usage.exhausted('codex', '/w');
+
+  usage.report('codex', {
+    limits: [window('5H', 10, { observedAt: at })],
+    ordinaryUsage: granted,
+  });
+
+  at = now + 6001;
+  assert.equal(refused(published.at(-1)!.codex, 'model', at), true);
+});
+
 test('a source runtime refused for its credits stays out at the same balance and comes back once the balance rises', async (t) => {
   let at = now;
   vi.spyOn(Date, 'now').mockImplementation(() => at);

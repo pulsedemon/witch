@@ -1035,6 +1035,7 @@ for (const during of ['report', 'probe'] as const)
     } else second.usage.report('b', older);
 
     assert.deepEqual(percents(second.latest()), ['7D 50']);
+    vi.spyOn(Date, 'now').mockReturnValue(observedAt + 1000);
 
     second.usage.report('b', {
       limits: [{ ...limit('5H', 3, observedAt + 1000), slot: 'primary' }],

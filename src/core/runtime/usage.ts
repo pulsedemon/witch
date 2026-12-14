@@ -171,7 +171,7 @@ function recovered(
   mark: Exhaustion,
   now: number,
 ): boolean {
-  const { at, limit, balance, windowRecovery } = mark;
+  const { at, limit, balance, windowRecovery, balanceAt = at } = mark;
 
   if (
     windowRecovery !== false &&
@@ -220,7 +220,7 @@ function recovered(
         balance !== null &&
         creditBalance !== undefined &&
         current(creditBalance, now) &&
-        evidenceAt(creditBalance) > floorAt(mark, now) &&
+        evidenceAt(creditBalance) > balanceAt &&
         Number(creditBalance.amount) > Number(balance)))
   );
 }
@@ -324,7 +324,7 @@ export function fundingText(
     : 'no credits';
 }
 
-/** the observation whose age `fundingText` reports: the balance's unless credit flags read after it say none remain. */
+/** the observation whose age `fundingText` reports: the balance's, unless credits are unavailable and a positive amount would contradict them. */
 export function fundingObservation(
   funding: Funding,
   creditBalance: AccountReading['creditBalance'],
@@ -332,7 +332,7 @@ export function fundingObservation(
   return funding.kind === 'credits' &&
     !funding.unlimited &&
     creditBalance &&
-    (funding.available || evidenceAt(creditBalance) >= evidenceAt(funding))
+    (funding.available || Number(creditBalance.amount) <= 0)
     ? creditBalance
     : funding;
 }
@@ -445,12 +445,7 @@ export function usageContext(
     : undefined;
 }
 
-/** when the mark's floor balance was last read; a time past `now` predates a clock rollback and counts as the refusal's. */
-function floorAt({ at, balanceAt = at }: Exhaustion, now: number): number {
-  return balanceAt > now ? at : balanceAt;
-}
-
-/** the lowest balance requested after the refusal, timed by the latest reading of that amount. */
+/** the lowest balance requested after the refusal, timed by the latest reading of that amount. a floor read after `now` predates a clock rollback, so the next balance replaces it. */
 function settle(
   mark: Exhaustion,
   creditBalance: AccountReading['creditBalance'],
@@ -460,14 +455,19 @@ function settle(
 
   const { amount, observedAt } = creditBalance;
   const balance = Number(amount);
+  const { balanceAt = mark.at } = mark;
 
   if (evidenceAt(creditBalance) <= mark.at) return mark;
 
   // a reply can carry an amount sampled as late as its arrival
-  if (mark.balance === null || balance < Number(mark.balance))
+  if (
+    mark.balance === null ||
+    balance < Number(mark.balance) ||
+    balanceAt > now
+  )
     return { ...mark, balance: amount, balanceAt: observedAt };
 
-  return balance === Number(mark.balance) && observedAt > floorAt(mark, now)
+  return balance === Number(mark.balance) && observedAt > balanceAt
     ? { ...mark, balanceAt: observedAt }
     : mark;
 }
@@ -527,9 +527,11 @@ export class AccountUsage {
   }
 
   /** omitted fields retain their observation; an empty window list keeps Claude's and Codex's windows until an explicit clear or an account switch, and another runtime's only beside a clear, which drops windows requested before it. */
-  report(agent: string, account: AccountReading | undefined): void {
-    if (!account) return;
+  report(agent: string, reported: AccountReading | undefined): void {
+    if (!reported) return;
 
+    // a live update echoes cached observations, whose times can predate a clock rollback
+    const account = repairAccountClock(reported, Date.now());
     const stored = this.repaired(this.accounts[agent]);
     const switched = account.identity && account.identity !== stored?.identity;
 
@@ -786,18 +788,23 @@ export class AccountUsage {
           words(prior?.model ?? '') !== words(limit?.model ?? ''),
       ) ?? [];
 
-    this.store(agent, {
-      ...reading,
-      exhausted: [
-        {
-          at,
-          ...(limit && { limit }),
-          ...(agent === 'codex' && { windowRecovery: false }),
-          balance: null,
-        },
-        ...marks,
-      ],
-    });
+    this.store(
+      agent,
+      {
+        ...reading,
+        exhausted: [
+          {
+            at,
+            ...(limit && { limit }),
+            ...(agent === 'codex' && { windowRecovery: false }),
+            balance: null,
+          },
+          ...marks,
+        ],
+      },
+      false,
+      undefined,
+    );
 
     // a top-up before the next throttled read would otherwise become the floor
     void this.refresh(agent, cwd, {
@@ -807,14 +814,14 @@ export class AccountUsage {
   }
 
   /**
-   * `shared` marks a reading taken from the shared file, which isn't sent back to it. `sample` floors refusals even when
-   * a balance with later evidence stays current.
+   * `shared` marks a reading taken from the shared file, which isn't sent back to it. `sample` is the balance the update
+   * delivered, which floors refusals even when a balance with later evidence stays current.
    */
   private store(
     agent: string,
     reading: AccountReading,
-    shared = false,
-    sample = reading.creditBalance,
+    shared: boolean,
+    sample: AccountReading['creditBalance'],
   ): void {
     const previous = this.accounts[agent];
     const { exhausted, ...rest } = reading;
