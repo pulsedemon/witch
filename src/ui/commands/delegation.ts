@@ -126,7 +126,7 @@ export function delegationPage(
   );
 
   return [
-    'With no rule, review requests a familiar on every runtime; other work balances remaining allowance, reset timing and active workload. Explicit rules set the intended placement.',
+    'With no rule, review requests a familiar on every runtime that drives conversations; other work balances remaining allowance, reset timing and active workload. Explicit rules set the intended placement.',
     '',
     ...work.options.map((kind) => `${kind.padEnd(16)}${ruleFor(policy, kind)}`),
     '',

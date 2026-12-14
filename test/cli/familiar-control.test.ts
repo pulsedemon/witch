@@ -355,7 +355,15 @@ test('only a supporting session receives familiar instructions and the exact use
     /--route <review\|planning\|implementation\|investigation> --json/,
   );
 
-  assert.match(input.context!, /--tier <strong\|standard\|cheap>/);
+  assert.match(
+    input.context!,
+    /--tier <strong\|standard\|cheap> when no model is named\. For planning, implementation and investigation, judge the tier from the work/,
+  );
+
+  assert.match(
+    input.context!,
+    /For review, add --tier only when the work names a tier\./,
+  );
 
   assert.match(
     input.context!,
