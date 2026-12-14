@@ -364,11 +364,7 @@ test('a delayed Claude probe keeps the window, extra usage and credit denial rep
       [100],
     );
 
-    assert.equal(
-      account?.funding?.kind === 'extra-usage' && account.funding.enabled,
-      false,
-    );
-
+    assert.deepEqual(account?.funding, extra(false, 60, now - 60_000));
     assert.equal(account?.creditAccess?.state, 'unavailable');
   } finally {
     clock.mockRestore();
