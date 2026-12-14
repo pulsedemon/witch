@@ -773,6 +773,29 @@ test('a forced refresh rereads when only the balance was observed before the ref
   assert.equal(reads, 1);
 });
 
+test('a failed Codex read after a refusal is not repeated for a denial cached before it', async () => {
+  const { b, usage, tick, at } = exhaustion('codex');
+
+  usage.report('codex', {
+    limits: [],
+    ordinaryUsage: { allowed: false, observedAt: at() },
+  });
+
+  tick();
+  const refusedAt = at();
+  let reads = 0;
+
+  b.accountRead = async () => {
+    reads++;
+
+    throw new Error('Recovery read failed');
+  };
+
+  usage.exhausted('codex', '/w');
+  await usage.refresh('codex', '/w', { force: true, after: refusedAt });
+  assert.equal(reads, 1);
+});
+
 test('a joined Codex read that started after a refusal retries when its permission was requested before it', async () => {
   const { b, usage, latest, tick, at } = exhaustion('codex');
   const before = at();

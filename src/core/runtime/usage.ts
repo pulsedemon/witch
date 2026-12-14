@@ -509,6 +509,8 @@ export class AccountUsage {
   private readonly sources = new Map<string, AccountSource['read']>();
   private readonly attempts = new Map<string, number>();
   private readonly reads = new Map<string, Promise<void>>();
+  /** readings stored per runtime, so a read can tell whether it delivered one. */
+  private readonly stores = new Map<string, number>();
   private readonly probes = new Map<AbortController, Promise<void>>();
   private closed = false;
   private session?: AgentSession;
@@ -783,7 +785,7 @@ export class AccountUsage {
     }
   }
 
-  /** records a confirmed usage refusal for its window and model scope; the lowest balance requested after it is the floor recovery must beat. */
+  /** records a confirmed usage refusal for its window and model scope; the lowest balance requested after it, or the first read after a clock rollback, is the floor recovery must beat. */
   exhausted(agent: string, cwd: string, limit?: ExhaustedLimit): void {
     const at = Date.now();
     const reading = this.accounts[agent] ?? { limits: [] };
@@ -830,6 +832,7 @@ export class AccountUsage {
     shared: boolean,
     sample: AccountReading['creditBalance'],
   ): void {
+    this.stores.set(agent, (this.stores.get(agent) ?? 0) + 1);
     const previous = this.accounts[agent];
     const { exhausted, ...rest } = reading;
     const now = Date.now();
@@ -946,6 +949,7 @@ export class AccountUsage {
     if (after === -Infinity || (agent !== 'codex' && !joined)) return read;
 
     const attempt = this.attempts.get(agent) ?? -Infinity;
+    const stored = this.stores.get(agent);
 
     return read.then(() => {
       const account = this.accounts[agent];
@@ -954,6 +958,8 @@ export class AccountUsage {
 
       if (
         !this.closed &&
+        // a read that stored nothing failed, and repeating it would wait out another timeout
+        this.stores.get(agent) !== stored &&
         account?.exhausted?.some(({ at }) => at >= after) &&
         (agent === 'codex'
           ? permission
