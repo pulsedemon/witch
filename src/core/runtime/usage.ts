@@ -403,7 +403,7 @@ export function describeExhaustion(
 ): string {
   const subject = limit?.window
     ? `${name}'s ${limit.model ? `${limit.model} ` : ''}${limit.window} limit is used up`
-    : `${name} is out of usage`;
+    : `${name} is out of ${limit?.model ? `${limit.model} ` : ''}usage`;
 
   const left = untilReset(limit?.resetsAt, now);
 

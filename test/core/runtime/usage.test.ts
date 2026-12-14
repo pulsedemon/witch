@@ -1039,6 +1039,7 @@ test('an exhaustion names its limit, reset and refused credits, and falls back w
       { resetsAt, credits },
       'Claude is out of usage (resets in 2d3h; credits unavailable: out of credits)',
     ],
+    [{ model: 'Fable' }, 'Claude is out of Fable usage'],
     [{ window: '7D' }, "Claude's 7D limit is used up"],
     [{ window: '7D', model: 'Fable' }, "Claude's Fable 7D limit is used up"],
     [
