@@ -155,6 +155,27 @@ test('account-wide and model-scoped refusals recover independently', () => {
   );
 });
 
+test('a model-scoped refusal ends at its own reset or on a verified top-up while the other model stays refused', () => {
+  const { usage, reading, latest, tick, at } = exhaustion();
+  const fable = 'claude-fable-5-2';
+  const sonnet = 'claude-sonnet-5-5';
+
+  usage.exhausted('b', '/w', {
+    window: '7D',
+    model: 'Fable',
+    resetsAt: at() / 1000 + 1,
+  });
+
+  usage.exhausted('b', '/w', { window: '7D', model: 'Sonnet' });
+  tick();
+  assert.equal(refused(latest(), fable, at()), false);
+  assert.equal(refused(latest(), sonnet, at()), true);
+  usage.report('b', reading('10'));
+  tick();
+  usage.report('b', reading('15'));
+  assert.equal(refused(latest(), sonnet, at()), false);
+});
+
 test("a model-label refusal waits for room in that model's own window, not only the shared one", () => {
   const { usage, latest, tick, at } = exhaustion();
   usage.exhausted('b', '/w', { window: '7D', model: 'Fable' });
@@ -444,6 +465,8 @@ test('a Codex read requested before a rolling update without a balance lets the 
     read.resolve({ limits: [] });
     await probing;
     assert.equal(refused(latest(), undefined, at()), false);
+    // the stored reading carries the balance peers and the status line read
+    assert.deepEqual(latest().funding, reply.funding);
   }
 });
 
