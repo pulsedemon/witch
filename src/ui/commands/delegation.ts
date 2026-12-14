@@ -125,6 +125,8 @@ export function delegationPage(
       `${runtime} no reading`,
   );
 
+  const familiarOnly = catalog.familiarOnly?.join(' or ');
+
   return [
     'With no rule, review requests a familiar on every runtime that drives conversations; other work balances remaining allowance, reset timing and active workload. Explicit rules set the intended placement.',
     '',
@@ -136,9 +138,16 @@ export function delegationPage(
       ([runtime, reason]) => `${runtime}  ${reason}`,
     ),
     '',
-    policy.shiftAt === null
-      ? 'Automatic movement is off; auto keeps work on the runtime asking.'
-      : `At ${policy.shiftAt}% usage, protect the remaining allowance for active coordinators. Unknown activity keeps that protection. Usable credits keep a runtime's own work; shifted model rules use a comparable model.${catalog.familiarOnly?.length ? ` Work other than implementation moves to ${catalog.familiarOnly.join(' or ')} before credits or protected allowance when no runtime has unprotected allowance.` : ''}`,
+    [
+      policy.shiftAt === null
+        ? 'Movement for capacity is off; auto keeps work on the runtime asking.'
+        : `At ${policy.shiftAt}% usage, protect the remaining allowance for active coordinators. Unknown activity keeps that protection. Usable credits keep a runtime's own work; shifted model rules use a comparable model.${familiarOnly ? ` When no runtime has unprotected allowance, work other than implementation can move to ${familiarOnly} ahead of another runtime's credits or protected allowance; at a tier ${familiarOnly} has no family for, those credits come first.` : ''}`,
+      ...(familiarOnly
+        ? [
+            `Automatic planning and investigation at the cheap tier start on ${familiarOnly} unless it ran out.`,
+          ]
+        : []),
+    ].join(' '),
     '',
     "Review effort preferences, in place of each runtime's own setting; a listed model that lacks one gets a lower listed effort or a refusal",
     ...installed.map(

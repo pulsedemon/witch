@@ -165,7 +165,7 @@ test('a stalled checkout lookup during plan-review registration leaves the famil
   const cwd = client.coordinator.snapshot.conversation!.cwd;
   const held = Promise.withResolvers<string>();
   const actual = files.realpath;
-  let waiting = false;
+  const waiting = Promise.withResolvers<void>();
 
   const lookup = vi.spyOn(files, 'realpath').mockImplementation(((
     path: string,
@@ -173,28 +173,24 @@ test('a stalled checkout lookup during plan-review registration leaves the famil
   ) => {
     if (path !== cwd) return actual(path, ...rest);
 
-    waiting = true;
+    waiting.resolve();
 
     return held.promise;
   }) as typeof actual);
 
   syncBuiltinESMExports();
+  let registering: Promise<unknown> | undefined;
 
   try {
-    const registering = callControl(
-      binding,
-      {
-        kind: 'familiar-register',
-        run: randomUUID(),
-        name: 'Plan review',
-        runtime: 'codex',
-        planReview: true,
-      },
-      Date.now() + 1000,
-    ).catch(() => undefined);
+    registering = callControl(binding, {
+      kind: 'familiar-register',
+      run: randomUUID(),
+      name: 'Plan review',
+      runtime: 'codex',
+      planReview: true,
+    });
 
-    await within(registering, 5000, 'the bounded registration');
-    assert.ok(waiting, 'registration reached the checkout lookup');
+    await within(waiting.promise, 5000, 'the checkout lookup');
 
     const update = await within(
       callControl(binding, {
@@ -212,6 +208,7 @@ test('a stalled checkout lookup during plan-review registration leaves the famil
     lookup.mockRestore();
     syncBuiltinESMExports();
     held.resolve(cwd);
+    await registering;
   }
 });
 
@@ -689,6 +686,12 @@ test('pending native requests leave the mailbox available and retain complete re
         kind: 'familiar-request-resolved',
         run,
         id: request.id,
+      });
+
+      // closing the owner resolves whatever is still pending, so each explicit resolution is checked before it
+      assert.deepEqual(events.at(-1), {
+        type: 'request-resolved',
+        id: emitted.request.id,
       });
     }
   } finally {

@@ -101,7 +101,7 @@ test('the policy page shows the rule each kind of work follows when it has none'
 
 test('the policy page names a familiar-only runtime as a shift destination only when one is installed', () => {
   const destination =
-    /Work other than implementation moves to opencode before credits or protected allowance when no runtime has unprotected allowance\./;
+    /When no runtime has unprotected allowance, work other than implementation can move to opencode ahead of another runtime's credits or protected allowance; at a tier opencode has no family for, those credits come first\./;
 
   assert.doesNotMatch(
     delegationPage(defaultPolicy, catalog, {}, installed, 0),
@@ -117,6 +117,17 @@ test('the policy page names a familiar-only runtime as a shift destination only 
       0,
     ),
     destination,
+  );
+
+  assert.match(
+    delegationPage(
+      { ...defaultPolicy, shiftAt: null },
+      { ...catalog, familiarOnly: ['opencode'] },
+      {},
+      [...installed, 'opencode'],
+      0,
+    ),
+    /^Movement for capacity is off; auto keeps work on the runtime asking\. Automatic planning and investigation at the cheap tier start on opencode unless it ran out\.$/m,
   );
 });
 
