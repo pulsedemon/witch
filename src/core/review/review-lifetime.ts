@@ -1,20 +1,48 @@
 import { beforeDeadline, joinStops } from '../../agents/shutdown.js';
+import { errorMessage } from '../../errors.js';
 
 export class ReviewPreflights extends Map<
   string | undefined,
   { stop: AbortController; checked: Promise<string | undefined> }
 > {
+  constructor(
+    /** keeps a line for a conversation's next turn. */
+    private readonly late: (owner: string, text: string) => void,
+  ) {
+    super();
+  }
+
+  /** given `open`, the open conversation, a check that fails after its own conversation closed tells that conversation and resolves. */
   run(
     owner: string | undefined,
     check: (signal: AbortSignal) => Promise<string | undefined>,
+    open?: () => string | undefined,
   ) {
     const stop = new AbortController();
     const checked = check(stop.signal);
     this.set(owner, { stop, checked });
 
-    return checked.finally(() => {
-      if (this.get(owner)?.stop === stop) this.delete(owner);
-    });
+    return checked
+      .catch((error: unknown) => {
+        if (!open || open() === owner) throw error;
+
+        const { reason } = stop.signal as { reason: unknown };
+
+        const stopped =
+          error === reason ||
+          (error instanceof Error && error.cause === reason);
+
+        if (owner && !stopped)
+          this.late(
+            owner,
+            `Witch could not finish a /review check: ${errorMessage(error)}`,
+          );
+
+        return undefined;
+      })
+      .finally(() => {
+        if (this.get(owner)?.stop === stop) this.delete(owner);
+      });
   }
 }
 

@@ -400,6 +400,7 @@ export class Coordinator {
         opening: () => this.opening,
         closed: () => this.closed,
         cancelled: () => this.cancelled,
+        stopAsked: () => this.stoppedStart === this.nativeStarts,
         replied: () => this.replied,
         halted: () => this.halted(),
         publish: (update) => this.publish(update),

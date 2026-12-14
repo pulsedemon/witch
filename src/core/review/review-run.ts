@@ -18,7 +18,7 @@ import {
   ExpandedReviewRefusal,
   reviewTip,
 } from './expanded-review.js';
-import type { ReviewExpansion } from './expanded-review.js';
+import type { ReviewExpansion, ReviewVerification } from './expanded-review.js';
 import type { ReviewBatch } from './feedback-receipts.js';
 import {
   insideDirectory,
@@ -76,6 +76,19 @@ export interface ReviewRequest {
     verifiedBase(base: string): void;
   };
 }
+
+/** a finished review whose continuation waits for delivery to reopen. it holds the outcome, which goes with that turn. */
+export interface ReviewContinuation {
+  argument: string;
+  outcome: string[];
+  correctionDigests?: ReviewCorrectionDigests;
+  expansion?: ReviewExpansion;
+  verification?: ReviewVerification;
+}
+
+/** the outcome quotes reviewer output, so it reaches the agent only as an untrusted report. */
+export const reviewReport = ({ argument, outcome }: ReviewContinuation) =>
+  [`Outcome of /review ${argument}:`, ...outcome].join('\n');
 
 /** what a review needs from the coordinator. */
 interface ReviewHost {

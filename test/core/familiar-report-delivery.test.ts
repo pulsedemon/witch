@@ -206,6 +206,7 @@ function fixture(
       ...host,
       task: none,
       opening: no,
+      stopAsked: no,
       closed: no,
       replied: no,
       userRow: () => noop,

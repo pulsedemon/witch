@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { test, vi } from 'vitest';
 import { Refusal } from '../../../src/errors.js';
+import { pauseStatuses } from '../../../src/core/coordination/pauses.js';
 import { callControl } from '../../../src/persistence/control.js';
 import type { ControlOutcome } from '../../../src/persistence/control.js';
 import { TurnGate } from '../../fixtures/agent.js';
@@ -1281,6 +1282,58 @@ test('a peer pause drops the /review a native run outside a turn requested, and 
   );
 });
 
+test('a native run that starts after a peer resume can request a review', async (t) => {
+  pauseDiscovery(vi.spyOn);
+
+  const f = await unitCoordinationFixture(
+    orderedCleanup(t.onTestFinished),
+    undefined,
+    {
+      nativeProcesses: false,
+    },
+  );
+
+  fixedProjectScopes(f, 'A', 'I');
+  await f.checkout('I');
+  const i = await f.start('I');
+  const a = await f.start('A');
+
+  const control = (
+    client: typeof a,
+    action: Parameters<typeof callControl>[1],
+  ) => client.binding().then((binding) => callControl(binding, action));
+
+  const paused = await control(i, { kind: 'pause' });
+
+  if (paused.kind !== 'pause') assert.fail(JSON.stringify(paused));
+
+  const { pause } = paused;
+  const recipient = a.coordinator.snapshot.conversation!.id;
+  await refreshed(a);
+
+  await until(
+    'pause confirmed',
+    async () =>
+      pauseStatuses(await f.registry.pause(pause.from, pause.id))[recipient] ===
+      'paused',
+  );
+
+  const lifted = await control(i, { kind: 'resume', pause: pause.id });
+  assert.equal(lifted.kind, 'pause', JSON.stringify(lifted));
+  await refreshed(a);
+
+  await until(
+    'pause lifted',
+    async () =>
+      pauseStatuses(await f.registry.pause(pause.from, pause.id))[recipient] ===
+      'resumed',
+  );
+
+  a.a.sessions.at(-1)!.options.onEvent({ type: 'running', running: true });
+  const requested = await control(a, { kind: 'review', files: 'plan.md' });
+  assert.equal(requested.kind === 'review' && requested.admitted, true);
+});
+
 test("a manual review's failed reviewer reaches the next turn's context without its own text", async (t) => {
   const h = await harness(t);
 
@@ -1312,12 +1365,12 @@ test("a manual review's failed reviewer reaches the next turn's context without 
 });
 
 test.for(['escape', 'peer pause'])(
-  '%s in another conversation ignores a previous preflight failure',
+  '%s in another conversation leaves a previous preflight failure with the conversation that started it',
   async (how, t) => {
     const h = await harness(t);
     const c = h.coordinator;
 
-    const { delivery } = c as unknown as {
+    const { delivery, turns } = c as unknown as {
       delivery: {
         bindingLost(signal: AbortSignal): Promise<string | undefined>;
 
@@ -1325,8 +1378,11 @@ test.for(['escape', 'peer pause'])(
 
         pauseStop(stop: () => Promise<void>): Promise<void>;
       };
+      turns: { retain(id: string, context?: readonly string[]): void };
     };
 
+    const retained = vi.spyOn(turns, 'retain');
+    const first = c.snapshot.conversation!.id;
     const cleanup = Promise.withResolvers<never>();
     let signal: AbortSignal | undefined;
 
@@ -1337,20 +1393,32 @@ test.for(['escape', 'peer pause'])(
     });
 
     const failure = new Error('previous preflight cleanup');
-    const old = assert.rejects(delivery.checkReviewBinding(), failure);
+    const old = delivery.checkReviewBinding();
+    await c.newConversation();
+    assert.ok(signal?.aborted);
 
-    try {
-      await c.newConversation();
-      assert.ok(signal?.aborted);
+    const stopped =
+      how === 'escape' ? c.interrupt() : delivery.pauseStop(async () => {});
 
-      const stopped =
-        how === 'escape' ? c.interrupt() : delivery.pauseStop(async () => {});
+    cleanup.reject(failure);
+    await stopped;
+    assert.equal(await old, undefined);
+    assert.equal(c.snapshot.error, undefined);
 
-      cleanup.reject(failure);
-      await stopped;
-    } finally {
-      cleanup.reject(failure);
-      await old;
-    }
+    assert.deepEqual(
+      retained.mock.calls.filter(([id, context]) => id === first && context),
+      [
+        [
+          first,
+          [
+            'Witch could not finish a /review check: previous preflight cleanup',
+          ],
+        ],
+      ],
+    );
+
+    // a check that fails while its own conversation is open still rejects
+    vi.spyOn(delivery, 'bindingLost').mockRejectedValueOnce(failure);
+    await assert.rejects(delivery.checkReviewBinding(), failure);
   },
 );
