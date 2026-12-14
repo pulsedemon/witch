@@ -113,6 +113,56 @@ test('Codex emits only the balance reported by the native update or reply', asyn
   }
 });
 
+test('a balance, credit flags and credit access delivered while a read is pending outrank its reply', async () => {
+  const child = server();
+  const rpc = new JsonRpc(child, true);
+  const account = new CodexAccount();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
+
+  try {
+    const read = account.read(rpc);
+    clock.mockReturnValue(2000);
+
+    account.update({
+      credits: { hasCredits: true, unlimited: false, balance: '15' },
+      spendControlReached: true,
+    });
+
+    clock.mockReturnValue(3000);
+
+    child.stdout.emit(
+      'data',
+      JSON.stringify({
+        id: 1,
+        result: {
+          rateLimits: {
+            credits: { hasCredits: true, unlimited: true, balance: '40' },
+            spendControlReached: false,
+            rateLimitReachedType: null,
+          },
+        },
+      }) + '\n',
+    );
+
+    const result = await read;
+    assert.deepEqual(result?.creditBalance, { amount: '15', observedAt: 2000 });
+
+    assert.deepEqual(result.funding, {
+      kind: 'credits',
+      available: true,
+      unlimited: false,
+      observedAt: 2000,
+    });
+
+    assert.deepEqual(result.creditAccess, {
+      state: 'unavailable',
+      observedAt: 2000,
+    });
+  } finally {
+    await rpc.close();
+  }
+});
+
 test('a sparse notification after an account switch updates the new account in wire order', async () => {
   const child = server();
   const rpc = new JsonRpc(child, true);
