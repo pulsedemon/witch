@@ -401,6 +401,45 @@ test('a Codex read keeps its balance beside a later rolling update without one, 
   }
 });
 
+test('an expired Codex balance delivered after a current update without one leaves credits available', async () => {
+  for (const live of [false, true]) {
+    const { b, usage, latest, at } = exhaustion('codex');
+
+    const credits = (
+      balance: string | null,
+      observedAt: number,
+    ): AccountReading => ({
+      limits: [],
+      funding: {
+        kind: 'credits',
+        balance,
+        available: true,
+        unlimited: false,
+        observedAt,
+      },
+    });
+
+    const read = Promise.withResolvers<AccountReading>();
+    b.accountRead = () => read.promise;
+    const probing = usage.refresh('codex', '/w', { force: true });
+
+    usage.report('codex', {
+      ...credits(null, at()),
+      creditAccess: { state: 'available', observedAt: at() },
+    });
+
+    // a window-only update, or a sparse probe reply, carries the funding its session last held
+    const stale = credits('10', at() - 700_000);
+
+    if (live) usage.report('codex', stale);
+    else read.resolve(stale);
+
+    read.resolve({ limits: [] });
+    await probing;
+    assert.equal(creditCapacity(latest(), at()), 'available');
+  }
+});
+
 test('a Codex balance requested before the floor was last read cannot clear the refusal beside a later update without one', async () => {
   for (const [live, floorBefore] of [
     [false, false],

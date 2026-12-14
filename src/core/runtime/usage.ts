@@ -4,7 +4,7 @@ import type {
   SharedReadings,
   SharedUsageStore,
 } from '../../persistence/account-usage.js';
-import { currentSlots, keepsBalance, pairWindows } from '../../agents/types.js';
+import { currentSlots, pairWindows } from '../../agents/types.js';
 import { repairAccountClock } from '../../persistence/account-usage.js';
 import { NativeStop } from '../../agents/shutdown.js';
 import type {
@@ -439,6 +439,21 @@ function settle(
     : mark;
 }
 
+/** `marks` with `reading`'s balance in their floors, which a fresher funding observation without a balance would drop. */
+function floored(
+  marks: readonly Exhaustion[] | undefined,
+  reading: AccountReading,
+): readonly Exhaustion[] | undefined {
+  if (!marks) return marks;
+
+  const now = Date.now();
+  const settled = marks.map((mark) => settle(mark, reading, now));
+
+  return settled.every((mark, index) => mark === marks[index])
+    ? marks
+    : settled;
+}
+
 /** a reading's observed entries, by reference. */
 function entries(reading: SharedReading | undefined): object[] {
   return [
@@ -557,9 +572,7 @@ export class AccountUsage {
         this.adopted.has(previous.modelLimits) &&
         this.models(previous, account)),
       ...(account.funding && {
-        funding: keepsBalance(previous?.funding, account.funding)
-          ? account.funding
-          : this.fresher(previous?.funding, account.funding, true),
+        funding: this.fresher(previous?.funding, account.funding, true),
       }),
       ...(account.creditAccess && {
         creditAccess: this.fresher(
@@ -576,13 +589,15 @@ export class AccountUsage {
         ),
       }),
       // a refusal recorded before the account identified itself, or after a timed switch was observed, belongs to it
-      exhausted:
+      exhausted: floored(
         switched && stored?.identity
           ? stored.exhausted?.filter(
               ({ at }) =>
                 identityAt(account) > -Infinity && at > identityAt(account),
             )
           : stored?.exhausted,
+        account,
+      ),
     });
   }
 
@@ -857,7 +872,7 @@ export class AccountUsage {
       : Promise.resolve();
   }
 
-  /** a read can answer after the refusal with evidence requested before it: Codex's permission, or its attempt when it reports none, or the balance of another runtime's read already running. */
+  /** a read can answer after the refusal with evidence requested before it: Codex's permission, or its attempt when it reports none, or the funding of another runtime's read already running. */
   private afterRead(
     agent: string,
     cwd: string,
@@ -1036,17 +1051,15 @@ export class AccountUsage {
             reading.limitsClearedAt,
           ),
           ...(identityObservation && { identityObservation }),
-          funding: keepsBalance(current?.funding, reading.funding)
-            ? reading.funding
-            : this.during(
-                agent,
-                {
-                  before: unrepaired(previous?.funding),
-                  stored: unrepaired(cached?.funding),
-                  kept: current?.funding,
-                },
-                reading.funding,
-              ),
+          funding: this.during(
+            agent,
+            {
+              before: unrepaired(previous?.funding),
+              stored: unrepaired(cached?.funding),
+              kept: current?.funding,
+            },
+            reading.funding,
+          ),
           creditAccess: this.during(
             agent,
             {
@@ -1076,7 +1089,7 @@ export class AccountUsage {
                   modelLimitsObservedAt: current?.modelLimitsObservedAt,
                 })),
           // the adapter echoes the reading the probe started from, which can hold an older mark
-          exhausted: current?.exhausted,
+          exhausted: floored(current?.exhausted, reading),
         });
       })
       // a failed read leaves the reading to age until the next attempt
