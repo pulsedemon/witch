@@ -84,7 +84,8 @@ export const coordinationActionSchema = z.discriminatedUnion('kind', [
       .refine(
         (text) => Buffer.byteLength(text) <= reviewDeclinesBytes,
         `Declines must fit within ${reviewDeclinesBytes / 1024} KiB.`,
-      ),
+      )
+      .refine((text) => text.trim() !== '', 'Declines are blank.'),
   }),
   z.object({ kind: z.literal('peers') }),
   z.object({

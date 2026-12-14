@@ -202,11 +202,12 @@ test("a request's carried declines reach no later request, whether it ran or was
   await when(h.coordinator, () => followUps(h).length > 0);
   await idle(h);
   assert.match(h.rounds[0]!.brief, carried);
+  let admitted: ControlOutcome | undefined;
 
   const request = async (prompt: string, declined?: string) => {
     h.claude.onSend = async (sent) => {
       if (sent === prompt)
-        await callControl(
+        admitted = await callControl(
           binding,
           declined === undefined
             ? { kind: 'review', files: 'plan.md' }
@@ -226,11 +227,19 @@ test("a request's carried declines reach no later request, whether it ran or was
   h.claude.gate = turn;
   const dropped = request('Dropped', earlier);
   await turn.entered;
+  assert.equal(admitted?.kind === 'review' && admitted.admitted, true);
   await h.coordinator.interrupt();
   turn.open();
   await dropped;
   await idle(h);
   assert.equal(h.rounds.length, 2);
+
+  assert.ok(
+    h
+      .notices()
+      .includes('Witch did not run /review plan.md: the work was stopped'),
+  );
+
   await request('Last');
   await when(h.coordinator, () => followUps(h).length > 2);
   await idle(h);
