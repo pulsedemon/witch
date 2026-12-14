@@ -1,9 +1,11 @@
-import { readFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { open, readFile } from 'node:fs/promises';
 import { isUtf8 } from 'node:buffer';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { cliOptions, bindingOptions } from '../cli-options.js';
 import { parseArgs } from 'node:util';
+import { z } from 'zod';
 import { setTimeout as delay } from 'node:timers/promises';
 import { previewBytes } from '../core/preview.js';
 import { aborted, errorMessage } from '../errors.js';
@@ -17,8 +19,11 @@ import {
   type FamiliarRuntime,
 } from '../agents/familiar-runtime.js';
 import { reviewerArguments } from '../core/review/review.js';
+import { interruptibleRead, readBytes } from '../core/review/review-files.js';
+import { controlWindow } from '../persistence/control-window.js';
 import {
   coordinationActionSchema,
+  reviewDeclinesBytes,
   selectionStatus,
 } from '../core/coordination/coordination-state.js';
 import {
@@ -340,6 +345,7 @@ export function parseCommand(args = process.argv.slice(2)) {
   const controls = [
     ...bindingOptions,
     ...actionOptions,
+    'declined',
     'summary',
     'alias',
     'opened-pr',
@@ -365,6 +371,9 @@ export function parseCommand(args = process.argv.slice(2)) {
     };
 
   const flags = actionOptions.map((name) => `--${name}`);
+
+  if (values.declined !== undefined && values.review === undefined)
+    throw new Error('--declined requires --review.');
 
   if (values.reference && values.release === undefined)
     throw new Error('--reference requires --release.');
@@ -452,7 +461,13 @@ export function parseCommand(args = process.argv.slice(2)) {
   const action =
     name === 'preview'
       ? { kind: 'preview-file' as const, file: resolve(values.preview!) }
-      : coordinationActionSchema.parse(controlAction(name, values));
+      : name === 'review' && values.declined !== undefined
+        ? {
+            kind: 'review-declined-file' as const,
+            files: values.review!,
+            file: resolve(values.declined),
+          }
+        : coordinationActionSchema.parse(controlAction(name, values));
 
   return {
     ...parsed,
@@ -499,6 +514,33 @@ export function controlPrefix(
   ]
     .map(quote)
     .join(' ');
+}
+
+const actionIssue = z.object({
+  code: z.literal('invalid_union'),
+  path: z.tuple([z.literal('action')]),
+  errors: z.array(z.array(z.object({ discriminator: z.string().optional() }))),
+});
+
+/** whether a host's error is its request schema refusing the action's kind, which it reports as zod's JSON issue list. */
+function refusedActionKind(message: string): boolean {
+  let issues: unknown;
+
+  try {
+    issues = JSON.parse(message);
+  } catch {
+    return false;
+  }
+
+  return (
+    Array.isArray(issues) &&
+    issues.some((issue) =>
+      actionIssue
+        .safeParse(issue)
+        .data?.errors.flat()
+        .some(({ discriminator }) => discriminator === 'kind'),
+    )
+  );
 }
 
 function describe(outcome: ControlOutcome): string {
@@ -649,6 +691,39 @@ function describe(outcome: ControlOutcome): string {
   }
 }
 
+/** reads one byte past the limit so the caller can refuse a larger file. a stalled filesystem can hold any step, close included, so `expired` releases the command and leaves the request to settle. */
+export async function declinedBytes(
+  path: string,
+  expired = AbortSignal.timeout(controlWindow),
+  openFile = open,
+): Promise<Buffer> {
+  try {
+    return await interruptibleRead(async () => {
+      // one nonblocking open, so a fifo or a file that grows can't stall or outgrow the read
+      const file = await openFile(
+        path,
+        constants.O_RDONLY | constants.O_NONBLOCK,
+      );
+
+      try {
+        if (!(await file.stat()).isFile())
+          throw new Error('The --declined file must be a regular file.');
+
+        return await readBytes(file, reviewDeclinesBytes + 1);
+      } finally {
+        await file.close();
+      }
+    }, expired);
+  } catch (error) {
+    if (error !== expired.reason) throw error;
+
+    throw new Error(
+      `The --declined file could not be read within ${controlWindow / 1000} seconds.`,
+      { cause: error },
+    );
+  }
+}
+
 export function writeControl(outcome: ControlOutcome, json: boolean): number {
   const code =
     outcome.kind === 'conflict' ? 2 : outcome.kind === 'error' ? 1 : 0;
@@ -701,9 +776,41 @@ export async function runControl(
         kind: 'preview' as const,
         document: JSON.parse(bytes.toString('utf8')),
       };
+    } else if (call.action.kind === 'review-declined-file') {
+      const bytes = await declinedBytes(call.action.file);
+
+      if (bytes.length > reviewDeclinesBytes)
+        throw new Error(
+          `The --declined file must fit within ${reviewDeclinesBytes / 1024} KiB.`,
+        );
+
+      if (!isUtf8(bytes))
+        throw new Error('The --declined file must use UTF-8.');
+
+      const declined = bytes.toString('utf8');
+
+      if (!declined.trim()) throw new Error('The --declined file is blank.');
+
+      action = {
+        kind: 'review-declined' as const,
+        files: call.action.files,
+        declined,
+      };
     } else action = call.action;
 
     let outcome: ControlOutcome = await send(action);
+
+    if (
+      action.kind === 'review-declined' &&
+      outcome.kind === 'error' &&
+      refusedActionKind(outcome.message)
+    )
+      outcome = {
+        ...outcome,
+        message:
+          'This Witch predates --declined. Ask your user to run /restart, then request the review again.',
+      };
+
     let position: number | undefined;
     let selection: string | undefined;
 
