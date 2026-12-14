@@ -509,7 +509,7 @@ export class AccountUsage {
   private readonly sources = new Map<string, AccountSource['read']>();
   private readonly attempts = new Map<string, number>();
   private readonly reads = new Map<string, Promise<void>>();
-  /** readings stored per runtime, so a read can tell whether it delivered one. */
+  /** readings stored per runtime outside the shared file, so a read can tell whether it delivered one. */
   private readonly stores = new Map<string, number>();
   private readonly probes = new Map<AbortController, Promise<void>>();
   private closed = false;
@@ -832,7 +832,8 @@ export class AccountUsage {
     shared: boolean,
     sample: AccountReading['creditBalance'],
   ): void {
-    this.stores.set(agent, (this.stores.get(agent) ?? 0) + 1);
+    if (!shared) this.stores.set(agent, (this.stores.get(agent) ?? 0) + 1);
+
     const previous = this.accounts[agent];
     const { exhausted, ...rest } = reading;
     const now = Date.now();

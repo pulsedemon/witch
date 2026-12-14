@@ -330,6 +330,50 @@ test("another account's older balance in the shared file does not lower a refusa
   }
 });
 
+test("another runtime's shared update does not make a failed Codex read after a refusal repeat", async () => {
+  const dir = await scratch('shared-usage-');
+  const peer = await session(dir, 'codex');
+  const writer = await session(dir, 'codex');
+  const now = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+
+  try {
+    peer.usage.report('codex', {
+      limits: [],
+      ordinaryUsage: { allowed: false, observedAt: now },
+    });
+
+    await tick(writer, peer);
+    const read = Promise.withResolvers<AccountReading>();
+    let reads = 0;
+
+    peer.agent.accountRead = () => {
+      reads++;
+
+      return read.promise;
+    };
+
+    clock.mockReturnValue(now + 1000);
+    peer.usage.exhausted('codex', '/w');
+
+    const recovering = peer.usage.refresh('codex', '/w', {
+      force: true,
+      after: now + 1000,
+    });
+
+    writer.usage.report('claude', { limits: [limit('5H', 10, now + 1000)] });
+    await tick(writer, peer);
+    await tick(writer, peer);
+    assert.deepEqual(percents(peer.published.at(-1)?.claude), ['5H 10']);
+    read.reject(new Error('Recovery read failed'));
+    await recovering;
+    assert.equal(reads, 1);
+  } finally {
+    clock.mockRestore();
+    await Promise.all([writer.usage.close({}), peer.usage.close({})]);
+  }
+});
+
 test("a switch adopted from the shared file drops the old account's refusal floor", async () => {
   const dir = await scratch('shared-usage-');
   const peer = await session(dir);
