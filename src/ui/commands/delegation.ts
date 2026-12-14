@@ -141,7 +141,7 @@ export function delegationPage(
     [
       policy.shiftAt === null
         ? 'Movement for capacity is off; auto keeps work on the runtime asking.'
-        : `At ${policy.shiftAt}% usage, protect the remaining allowance for active coordinators. Unknown activity keeps that protection. Usable credits keep a runtime's own work; shifted model rules use a comparable model.${familiarOnly ? ` When no runtime has unprotected allowance, work other than implementation can move to ${familiarOnly} ahead of another runtime's credits or protected allowance; at a tier ${familiarOnly} has no family for, those credits come first.` : ''}`,
+        : `At ${policy.shiftAt}% usage, protect the remaining allowance for active coordinators. Unknown activity keeps that protection. Usable credits keep a runtime's own work; shifted model rules use a comparable model.${familiarOnly ? ` When no eligible runtime has verified unreserved included usage, work other than implementation can move to ${familiarOnly} ahead of another runtime's credits or protected allowance; an unpinned request at a tier ${familiarOnly} has no family for takes those credits first.` : ''}`,
       ...(familiarOnly
         ? [
             `Automatic planning and investigation at the cheap tier start on ${familiarOnly} unless it ran out.`,

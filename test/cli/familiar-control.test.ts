@@ -190,7 +190,16 @@ test('a stalled checkout lookup during plan-review registration leaves the famil
       planReview: true,
     });
 
-    await within(waiting.promise, 5000, 'the checkout lookup');
+    const first = await within(
+      Promise.race([
+        waiting.promise.then(() => 'lookup'),
+        registering.then(() => 'registration'),
+      ]),
+      5000,
+      'the checkout lookup',
+    );
+
+    assert.equal(first, 'lookup', 'registration reached the checkout lookup');
 
     const update = await within(
       callControl(binding, {

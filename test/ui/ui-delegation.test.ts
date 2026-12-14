@@ -101,7 +101,7 @@ test('the policy page shows the rule each kind of work follows when it has none'
 
 test('the policy page names a familiar-only runtime as a shift destination only when one is installed', () => {
   const destination =
-    /When no runtime has unprotected allowance, work other than implementation can move to opencode ahead of another runtime's credits or protected allowance; at a tier opencode has no family for, those credits come first\./;
+    /When no eligible runtime has verified unreserved included usage, work other than implementation can move to opencode ahead of another runtime's credits or protected allowance; an unpinned request at a tier opencode has no family for takes those credits first\./;
 
   assert.doesNotMatch(
     delegationPage(defaultPolicy, catalog, {}, installed, 0),
