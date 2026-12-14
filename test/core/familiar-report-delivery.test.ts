@@ -716,3 +716,26 @@ test.for(['send', 'clear', 'reopen'] as const)(
     }
   },
 );
+
+test('a /review request is refused while a finished review waits to continue with expanded targets', async () => {
+  let refusal: unknown;
+
+  const f = fixture(() => {
+    const parked = f.delivery as unknown as { continuing?: object };
+    parked.continuing = { argument: 'b.ts', outcome: [], expansion: {} };
+
+    try {
+      void f.delivery.requestReview('a.ts');
+    } catch (error) {
+      refusal = error;
+    }
+
+    parked.continuing = undefined;
+
+    return Promise.resolve(completed);
+  });
+
+  await f.delivery.send('work');
+  await f.delivery.drained;
+  assert.match(String(refusal), /waits to continue with expanded targets/);
+});

@@ -1359,7 +1359,8 @@ async function runReview(
       const before = known;
       known = final;
 
-      if (committed) committedFailures = final;
+      // a changed final snapshot holds corrections the prepared commit lacks
+      if (committed && unchanged) committedFailures = final;
 
       if (unchanged) return outcome(settled, true, final.length);
 

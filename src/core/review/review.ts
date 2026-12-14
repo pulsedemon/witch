@@ -639,7 +639,7 @@ export function correctionPrompt(
     ...(others.length
       ? [
           '',
-          `Non-blocking. Decline in one line each one that fails ${blockers.length ? 'the bar above.' : `this bar: ${findingBar}`} Fix each other one whose change is small. For any other, search open and closed issues in this repository first and reuse a match; otherwise create one issue naming the location, the finding and a checkable completion condition.`,
+          `Non-blocking. Decline in one line each one that fails ${blockers.length ? 'the bar above.' : `this bar: ${findingBar}`} Fix each other one whose change is small and fits the review targets and the task's authorization. For any other, search open and closed issues in this repository first and reuse a match; otherwise create one issue naming the location, the finding and a checkable completion condition.`,
         ]
       : []),
     ...(input.declined
@@ -775,7 +775,7 @@ export function brief({
           'These paths are deleted by the outgoing commits. Cite them at line 0 for findings about the deletions:',
           ...expanded.deleted.map((file) => `- ${JSON.stringify(file)}`),
           ...(expanded.removals ? [fenced(expanded.removals, 'diff')] : []),
-          'These original targets have no outgoing change requiring a live snapshot:',
+          'These original targets have no outgoing change requiring a live snapshot. A finding cannot cite them. Put evidence from them about a discovery blocker in its numbered verdict, and any other in the summary of a finding on a path with frozen text or a listed deletion:',
           ...expanded.omitted.map((file) => `- ${JSON.stringify(file)}`),
         ]
       : []),
@@ -815,7 +815,7 @@ export function brief({
       : []),
     '',
     findingLines,
-    'End your report with a fenced json block in exactly this shape, using the paths listed above:',
+    `End your report with a fenced json block in exactly this shape, using the paths ${expanded ? 'with frozen text above or listed as deleted' : 'listed above'}:`,
     '',
     verification ? verificationFormat : findingsFormat,
   ].join('\n');

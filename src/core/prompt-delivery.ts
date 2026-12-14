@@ -259,8 +259,7 @@ export class PromptDelivery {
         "A peer paused this conversation, so Witch can't take a /review request until it resumes.",
       );
 
-    // a request taken now would run only after the user's next, unrelated prompt
-    // a native run outside a turn answers only for a stop aimed at it, not one a peer's resume already lifted
+    // a request taken now would run only after the user's next, unrelated prompt. a native run outside a turn answers only for a stop aimed at it, not one a peer's resume already lifted
     const stopped = this.turns.turnOpen
       ? this.host.cancelled()
       : this.host.stopAsked();
@@ -268,6 +267,11 @@ export class PromptDelivery {
     if (this.automaticHeld || stopped || this.host.halted())
       throw new Error(
         "Witch holds automatic work until your user's next prompt, so it can't take a /review request now.",
+      );
+
+    if (this.continuing?.expansion)
+      throw new Error(
+        "A finished /review waits to continue with expanded targets, so Witch can't take another request until it has.",
       );
 
     const batch = this.feedback.reviewRequester();
@@ -457,8 +461,7 @@ export class PromptDelivery {
   }
 
   private async runReviewRequest(): Promise<boolean> {
-    if (this.continuing !== undefined)
-      return this.continueReview(this.continuing);
+    if (this.continuing) return this.continueReview(this.continuing);
 
     const ready = () =>
       this.automaticReady() && !this.host.snapshot().queue.length;
@@ -694,9 +697,7 @@ export class PromptDelivery {
   }
 
   private get reviewWaiting(): boolean {
-    return (
-      this.host.reviews.requested !== undefined || this.continuing !== undefined
-    );
+    return (this.host.reviews.requested ?? this.continuing) !== undefined;
   }
 
   /** a queued prompt can change the branch or claim before the repository watcher catches up. */

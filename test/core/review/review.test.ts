@@ -616,7 +616,7 @@ test('the correction instruction carries the rules and the report carries the fi
 
   assert.match(
     instruction,
-    /^Non-blocking\. Decline in one line each one that fails the bar above\. Fix each other one whose change is small\./m,
+    /^Non-blocking\. Decline in one line each one that fails the bar above\. Fix each other one whose change is small and fits the review targets and the task's authorization\./m,
   );
 
   assert.match(instruction, /search open and closed issues/);
@@ -656,7 +656,7 @@ test('the correction instruction carries the rules and the report carries the fi
 
   assert.match(
     nonBlockingOnly.instruction,
-    /^Non-blocking\. Decline in one line each one that fails this bar: A finding must show that the reviewed text would mislead or slow a reader[^\n]* is not a finding\. Fix each other one whose change is small\./m,
+    /^Non-blocking\. Decline in one line each one that fails this bar: A finding must show that the reviewed text would mislead or slow a reader[^\n]* is not a finding\. Fix each other one whose change is small and fits the review targets and the task's authorization\./m,
   );
 
   assert.equal(
