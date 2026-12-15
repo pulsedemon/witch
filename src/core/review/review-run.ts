@@ -4,7 +4,12 @@ import { realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { setImmediate as yieldToEvents } from 'node:timers/promises';
 import { opencodeConnected } from '../../agents/opencode/connection.js';
-import { joinStops, NativeStop, stopDeadline } from '../../agents/shutdown.js';
+import {
+  joinStops,
+  NativeStop,
+  NativeStopTimeout,
+  stopDeadline,
+} from '../../agents/shutdown.js';
 import type { AgentStopOptions } from '../../agents/types.js';
 import { ReviewLifetime } from './review-lifetime.js';
 import { errorMessage } from '../../errors.js';
@@ -61,6 +66,8 @@ export type ReviewCorrectionDigests = Readonly<Record<string, string>>;
 export interface ReviewRequest {
   declined?: string;
   outgoingPatch?: string;
+  /** the commit checked out when a patch review outside a feedback batch was admitted. */
+  admittedHead?: string;
 
   retain(text: string): void;
 
@@ -127,6 +134,7 @@ interface ReviewHost {
   feedback?: ReviewRequest['feedback'];
   declined?: ReviewRequest['declined'];
   outgoingPatch?: ReviewRequest['outgoingPatch'];
+  admittedHead?: ReviewRequest['admittedHead'];
 
   retainedReport(
     name: string,
@@ -859,6 +867,12 @@ async function runReview(
       `Witch ran /review ${argument}: ${stop} · ${counted(rounds, 'round')} · ${counted(blockers, 'blocker')} sent for correction · ${verification?.declined.length ?? 0} declined · ${counted(nonBlocking, 'non-blocking finding')} sent · ${counted(remaining, 'mechanical failure')} ${ok ? (remaining === 1 ? 'remains' : 'remain') : 'at the last completed check'} · reports in ${directory}`,
     );
 
+    // the continuation compares this with the commit it pushes
+    if (pushed && rounds)
+      host.retain(
+        `Reviewers read repository context outside the targets from commit ${pushed}.`,
+      );
+
     if (committedFailures.length)
       host.retain(
         [
@@ -885,6 +899,28 @@ async function runReview(
     return outcome(reason, false);
   };
 
+  /** a patch review outside a feedback batch stages this commit for its reviewers in both passes. */
+  let pushed: string | undefined;
+
+  if (!feedback && outgoingPatch !== undefined) {
+    try {
+      pushed = await reviewTip(root, signal);
+    } catch (error) {
+      // a stop that could not confirm Git's exit stays a failure
+      if (signal.aborted) throw error;
+
+      return stopped(
+        `the commit being pushed could not be read: ${errorMessage(error)}`,
+      );
+    }
+
+    // queued prompts ran since admission, and the requester screened only the commit checked out then
+    if (pushed !== host.admittedHead)
+      return stopped(
+        `the checked-out commit ${pushed} is not the commit the review was requested for`,
+      );
+  }
+
   for (const number of prepared ? [2] : [1, 2]) {
     const verificationBlockers = verification?.blockers.length;
     const incomplete = `round ${number} did not complete`;
@@ -892,8 +928,11 @@ async function runReview(
     const committed =
       feedback && (!verification || prepared) ? feedback.tip : undefined;
 
-    const context = committed
-      ? { directory: join(directory, 'commit'), tip: committed }
+    const tip = committed ?? pushed;
+
+    // a directory per pass, so one that cleanup left behind can't refuse the next pass's staging
+    const context = tip
+      ? { directory: join(directory, `commit-${number}`), tip }
       : undefined;
 
     const reviewerCwd = context?.directory ?? cwd;
@@ -1040,12 +1079,21 @@ async function runReview(
         workerSignal,
       ).then((check) => async (checkSignal) => {
         const headProblem = async () => {
-          if (!committed) return;
+          if (!context) return;
 
           try {
-            await preparedHead(checkSignal);
+            if (committed) await preparedHead(checkSignal);
+            else if ((await reviewTip(root, checkSignal)) !== context.tip)
+              return 'has a report whose staged commit is no longer checked out';
           } catch (error) {
-            if (checkSignal.aborted) throw error;
+            const { reason } = checkSignal;
+
+            // an expected stop gives no verdict, so the report stays for the next prompt. a Git cleanup failure still surfaces
+            if (checkSignal.aborted) {
+              if (error === reason || (error as Error).cause === reason) return;
+
+              throw error;
+            }
 
             return `has a report whose prepared commit could not be verified: ${errorMessage(error)}`;
           }
@@ -1057,7 +1105,7 @@ async function runReview(
 
         const freshness = await check(checkSignal);
 
-        return committed && typeof freshness === 'function'
+        return context && typeof freshness === 'function'
           ? async () => (await headProblem()) ?? freshness()
           : freshness;
       }));
@@ -1124,7 +1172,21 @@ async function runReview(
             context.directory,
             signal,
             (finished) => processes.push(finished),
-          );
+          ).catch((error: unknown) => {
+            if (
+              committed ||
+              signal.aborted ||
+              // Git's exit is unconfirmed, so nothing may continue as if staging had ended
+              error instanceof NativeStopTimeout ||
+              error instanceof ExpandedReviewRefusal
+            )
+              throw error;
+
+            // a Git failure reading the pushed commit's tree stops the review with a reason, as an unreadable HEAD does
+            throw new ExpandedReviewRefusal(
+              `The committed review context could not be staged: ${errorMessage(error)}`,
+            );
+          });
 
         try {
           if (staging) await bounded(() => staging);

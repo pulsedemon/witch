@@ -338,6 +338,8 @@ async function expanding(
     if (fault === 'declined on a CRLF checkout') {
       // discovery read the committed LF blob, and the checkout holds the same text as CRLF
       assert.match(brief, /The targets are unchanged\./);
+      // unexpanded verification in a feedback batch reads the checkout, not the prepared commit
+      assert.equal(cwd, await files.realpath(x.cwd));
       const verdict = { blocker: 1, verdict: 'blocking', evidence: 'unfixed' };
 
       return [completed({ findings: [], verdicts: [verdict] })];
@@ -1472,6 +1474,7 @@ test('committed context streams a tree larger than the command buffer and preser
 
   const entries = Buffer.from(
     `100644 blob ${oid}\tbinary\0` +
+      `100755 blob ${oid}\trun\0` +
       Array.from(
         { length: 5500 },
         (_, index) => `120000 blob ${oid}\t${'link-'.repeat(30)}${index}\0`,
@@ -1490,6 +1493,7 @@ test('committed context streams a tree larger than the command buffer and preser
     new AbortController().signal,
   );
 
-  assert.deepEqual(await files.readdir(stage), ['binary']);
+  assert.deepEqual(await files.readdir(stage), ['binary', 'run']);
   assert.deepEqual(await readFile(join(stage, 'binary')), binary);
+  assert.equal((await files.stat(join(stage, 'run'))).mode & 0o777, 0o500);
 });

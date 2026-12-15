@@ -94,8 +94,9 @@ interface DeliveryHost {
   review(argument: string, request: ReviewRequest): Promise<boolean>;
 }
 
-interface PendingFeedbackReview {
-  batch: ReviewBatch;
+/** the commit a waiting review binds at admission: a feedback batch's prepared commit, or the one a patch review outside a batch stages. */
+interface PendingCapture {
+  batch?: ReviewBatch;
   tip: Promise<string | undefined>;
   expansion?: ReviewExpansion;
   capture: AbortController;
@@ -130,7 +131,7 @@ export class PromptDelivery {
   private readonly reviewPreflights = new ReviewPreflights((id, text) =>
     this.turns.retain(id, [text]),
   );
-  private pendingFeedbackReview?: PendingFeedbackReview;
+  private pendingCapture?: PendingCapture;
   private readonly reviewCaptures = new ReviewCaptures();
   private expansionTurn?: { batch: ReviewBatch; expansion: ReviewExpansion };
   /** bumped by every drop, so a continuation that a stop or /clear overtook during its checks never dispatches. */
@@ -281,27 +282,27 @@ export class PromptDelivery {
         ? this.expansionTurn?.expansion
         : undefined;
 
-    if (batch && Date.now() + replyMargin >= deadline)
-      throw new Error(
-        'The control request ran out of time to capture the prepared commit.',
-      );
+    const bound = batch !== undefined || outgoingPatch !== undefined;
+
+    if (bound && Date.now() + replyMargin >= deadline)
+      throw new Error('The control request ran out of time to capture HEAD.');
 
     this.host.reviews.request(argument, !!expansion, declined, outgoingPatch);
+    const admission = bound && this.captureReview(batch, expansion, deadline);
 
-    const admission = batch
-      ? this.captureReview(batch, expansion, deadline)
-      : undefined;
+    // a stop during the hold's publication dropped the request, and its aborted capture refuses admission
+    if (admission && !this.pendingCapture) return admission;
 
     this.feedback.reviewRequested();
     this.repair.reviewRequested();
     this.host.notice(`Pending: /review ${argument}`);
     this.drainAfter();
 
-    return admission;
+    return admission || undefined;
   }
 
   private captureReview(
-    batch: ReviewBatch,
+    batch: ReviewBatch | undefined,
     expansion: ReviewExpansion | undefined,
     deadline: number,
   ) {
@@ -329,11 +330,11 @@ export class PromptDelivery {
       const bound = await (expansion ? tip : tip.catch(() => undefined));
       signal.throwIfAborted();
 
-      if (expansion) await this.feedback.prepareVerification(batch, signal);
+      if (expansion) await this.feedback.prepareVerification(batch!, signal);
 
       return bound;
     }, signal).catch((error: unknown) => {
-      if (this.pendingFeedbackReview?.capture === stop) {
+      if (this.pendingCapture?.capture === stop) {
         if (!expansion && timeout.aborted && !stop.signal.aborted)
           return undefined;
 
@@ -345,12 +346,10 @@ export class PromptDelivery {
       throw error;
     });
 
-    this.pendingFeedbackReview = {
-      batch,
-      expansion,
-      capture: stop,
-      tip: admitted.catch(() => undefined),
-    };
+    const captured = admitted.catch(() => undefined);
+    this.pendingCapture = { batch, expansion, capture: stop, tip: captured };
+    // queued prompts wait for the capture, so none can move HEAD before it is read
+    void captured.finally(this.holdPromptDelivery());
 
     return admitted.then(() => {});
   }
@@ -389,8 +388,8 @@ export class PromptDelivery {
       );
 
     if (argument !== undefined) {
-      this.pendingFeedbackReview?.capture.abort(stop);
-      this.pendingFeedbackReview = undefined;
+      this.pendingCapture?.capture.abort(stop);
+      this.pendingCapture = undefined;
       this.repair.reviewDropped();
 
       this.feedback
@@ -470,7 +469,7 @@ export class PromptDelivery {
 
     const record = this.host.record();
     const epoch = this.reviewEpoch;
-    const pending = this.pendingFeedbackReview;
+    const pending = this.pendingCapture;
     // the request stays pending through this read, so a stop, a pause or a prompt meanwhile still finds it
     const binding = await this.checkReviewBinding();
     const tip = await pending?.tip;
@@ -491,7 +490,7 @@ export class PromptDelivery {
       return true;
     }
 
-    if (pending && this.feedback.reviewBinding() !== pending.batch) {
+    if (pending?.batch && this.feedback.reviewBinding() !== pending.batch) {
       this.dropReviewRequest('the review lost its feedback batch');
 
       return true;
@@ -506,7 +505,7 @@ export class PromptDelivery {
     let expansion: ReviewExpansion | undefined;
     let verifiedBase: string | undefined;
     let verification: ReviewContinuation['verification'];
-    this.pendingFeedbackReview = undefined;
+    this.pendingCapture = undefined;
 
     const keep = () => {
       if (record && this.host.record() === record)
@@ -516,17 +515,18 @@ export class PromptDelivery {
     try {
       if (pending && !tip) {
         outcome.push(
-          'Witch could not capture the prepared commit for the feedback review.',
+          `Witch could not capture the ${pending.batch ? 'prepared commit for the feedback review' : 'checked-out commit for the patch review'}.`,
         );
 
-        verification = { batch: pending.batch, tip: '' };
+        if (pending.batch) verification = { batch: pending.batch, tip: '' };
       } else {
         const settled = await this.host.review(argument, {
           declined,
           outgoingPatch,
           retain: (text) => outcome.push(text),
           finalCorrection: (digests) => (correctionDigests = digests),
-          ...(pending &&
+          ...(pending && !pending.batch && { admittedHead: tip }),
+          ...(pending?.batch &&
             tip && {
               feedback: {
                 batch: pending.batch,
@@ -538,7 +538,7 @@ export class PromptDelivery {
             }),
         });
 
-        if (pending?.expansion && tip)
+        if (pending?.batch && pending.expansion && tip)
           verification = {
             batch: pending.batch,
             tip,
@@ -642,7 +642,7 @@ export class PromptDelivery {
       );
     } finally {
       this.expansionTurn = undefined;
-      await this.endReview(result, !!this.pendingFeedbackReview?.expansion);
+      await this.endReview(result, !!this.pendingCapture?.expansion);
     }
 
     return true;

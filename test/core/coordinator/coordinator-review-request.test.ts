@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { unlink, writeFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { Refusal } from '../../../src/errors.js';
@@ -10,6 +12,7 @@ import { TurnGate } from '../../fixtures/agent.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import {
   fixedProjectScopes,
+  git,
   pauseDiscovery,
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
@@ -210,16 +213,50 @@ test('request attachments stay with the review that received them, even if it wa
   assert.ok(h.rounds[2]!.brief.includes(ordinaryBlocking));
 });
 
+type Harness = Awaited<ReturnType<typeof harness>>;
+
+const author = ['-c', 'user.name=f', '-c', 'user.email=f@example.invalid'];
+
+const commit = (h: Harness, ...args: string[]) =>
+  git('-C', h.cwd, ...author, 'commit', '--quiet', ...args);
+
+/** a review with a patch reads `HEAD`, which the harness checkout lacks. commits the plan beside a file outside the targets, then the plan's change to line 15, the only change `suppliedPatch` shows. */
 async function outgoingReview(t: Parameters<typeof harness>[0], plan?: string) {
   const h = await harness(t, { plan });
+  await writeFile(join(h.cwd, 'helper.ts'), 'committed\n');
+  await git('-C', h.cwd, 'add', 'plan.md', 'helper.ts');
+  await commit(h, '-m', 'base');
   await h.setLines({ 15: changedLine });
+  await commit(h, '-am', 'change line 15');
 
   return h;
 }
 
+/** leaves an uncommitted edit to the committed file outside the targets and an untracked file beside it. */
+async function uncommittedContext(h: Harness) {
+  await writeFile(join(h.cwd, 'helper.ts'), 'uncommitted\n');
+  await writeFile(join(h.cwd, 'untracked.ts'), 'untracked\n');
+  const seen: { helper: string; untracked: boolean }[] = [];
+
+  h.state.during = async () => {
+    const { cwd } = h.rounds.at(-1)!;
+
+    seen.push({
+      helper: await readFile(join(cwd, 'helper.ts'), 'utf8'),
+      untracked: existsSync(join(cwd, 'untracked.ts')),
+    });
+  };
+
+  return seen;
+}
+
+const fromCommit = { helper: 'committed\n', untracked: false };
+const fromCheckout = { helper: 'uncommitted\n', untracked: true };
+
 async function requestAndContinue(
-  h: Awaited<ReturnType<typeof harness>>,
+  h: Harness,
   outgoingPatch?: string,
+  admitted?: () => Promise<unknown>,
 ) {
   const binding = await h.binding();
   const count = followUps(h).length;
@@ -236,6 +273,8 @@ async function requestAndContinue(
       files: 'plan.md',
       outgoingPatch,
     });
+
+    await admitted?.();
   };
 
   await h.coordinator.send('Work');
@@ -243,6 +282,152 @@ async function requestAndContinue(
   await when(h.coordinator, () => followUps(h).length > count);
   await settled(h);
 }
+
+test("a review with a patch gives its reviewers the commit's files, not an uncommitted edit outside the targets", async (t) => {
+  const h = await outgoingReview(t);
+  const seen = await uncommittedContext(h);
+  await requestAndContinue(h, suppliedPatch);
+  assert.deepEqual(seen, [fromCommit]);
+  assert.notEqual(h.rounds[0]!.cwd, await realpath(h.cwd));
+  assert.match(reported(h), /settled: round 1 found no blockers/);
+  const head = (await git('-C', h.cwd, 'rev-parse', 'HEAD')).stdout.trim();
+
+  assert.ok(
+    reported(h).includes(
+      `Reviewers read repository context outside the targets from commit ${head}.`,
+    ),
+  );
+});
+
+test("verification of a review with a patch reads the commit's files beside the corrected target", async (t) => {
+  const h = await outgoingReview(t);
+  const seen = await uncommittedContext(h);
+  const corrected = 'The corrected line.';
+
+  h.state.outcome = (round, { runtime }) =>
+    round === 1
+      ? runtime === 'claude'
+        ? { findings: [{ line: 15, blocking: true }] }
+        : {}
+      : resolved('line 15 was corrected');
+
+  // a later commit to the helper would show if verification read HEAD again
+  h.corrections.push(async () => {
+    await h.setLines({ 15: corrected });
+    await writeFile(join(h.cwd, 'helper.ts'), 'later\n');
+    await commit(h, '-am', 'later helper');
+  });
+
+  await requestAndContinue(h, suppliedPatch);
+  assert.deepEqual(seen, [fromCommit, fromCommit]);
+  // only the frozen block holds the line between its neighbors without a diff prefix
+  assert.ok(h.rounds[1]!.brief.includes(`\nline 14\n${corrected}\nline 16\n`));
+  assert.notEqual(h.rounds[1]!.cwd, await realpath(h.cwd));
+  assert.notEqual(h.rounds[1]!.cwd, h.rounds[0]!.cwd);
+  assert.match(reported(h), /settled: round 2 found no blockers/);
+});
+
+test('a review without a patch gives its reviewers the checkout', async (t) => {
+  const h = await outgoingReview(t);
+  const seen = await uncommittedContext(h);
+  await requestAndContinue(h);
+  assert.deepEqual(seen, [fromCheckout]);
+  assert.equal(h.rounds[0]!.cwd, await realpath(h.cwd));
+});
+
+test('a review with a patch stops when the commit being pushed cannot be read', async (t) => {
+  const h = await harness(t);
+  await requestAndContinue(h, suppliedPatch);
+  assert.equal(h.rounds.length, 0);
+  assert.match(reported(h), /could not capture the checked-out commit for/);
+});
+
+test('a review with a patch stops when another commit is checked out after admission', async (t) => {
+  const h = await outgoingReview(t);
+  const seen = await uncommittedContext(h);
+
+  await requestAndContinue(h, suppliedPatch, () =>
+    commit(h, '--allow-empty', '-m', 'after admission'),
+  );
+
+  assert.deepEqual(seen, []);
+  assert.equal(h.rounds.length, 0);
+  assert.match(reported(h), /is not the commit the review was requested for/);
+});
+
+test.for([
+  ['an invalid path', /Invalid path in the committed review context: \.GIT/],
+  ['files that differ only in case', /cannot keep apart: /],
+  ['directories that differ only in case', /cannot keep apart: /],
+  ['a name the filesystem rejects', /could not be staged: /],
+  ['a tree Git cannot read', /could not be staged: Command failed: git /],
+] as const)(
+  'a review with a patch stops, without reading the checkout, when staging refuses %s',
+  async ([kind, reason], t) => {
+    const h = await outgoingReview(t);
+    const seen = await uncommittedContext(h);
+
+    if (
+      kind.includes('differ only in case') &&
+      !(await stat(join(h.cwd, 'HELPER.ts')).catch(() => undefined))
+    )
+      t.skip('requires case-insensitive paths');
+
+    const run = async (...args: string[]) =>
+      (await git('-C', h.cwd, ...args)).stdout.trim();
+
+    const tree = (entries: string) => {
+      const made = spawnSync('git', ['-C', h.cwd, 'mktree', '-z'], {
+        input: entries,
+        encoding: 'utf8',
+      });
+
+      assert.equal(made.status, 0, made.stderr);
+
+      return made.stdout.trim();
+    };
+
+    const blob = `100644 blob ${await run('rev-parse', 'HEAD:helper.ts')}`;
+
+    const extra =
+      kind === 'an invalid path'
+        ? `${blob}\t.GIT\0`
+        : kind === 'files that differ only in case'
+          ? `${blob}\tHELPER.ts\0`
+          : kind === 'a name the filesystem rejects'
+            ? `${blob}\t${'x'.repeat(300)}\0`
+            : [
+                `040000 tree ${tree(`${blob}\tfirst.ts\0`)}\tLib\0`,
+                `040000 tree ${tree(`${blob}\tsecond.ts\0`)}\tlib\0`,
+              ].join('');
+
+    // both commits carry the entries, so the supplied patch still shows the whole outgoing change
+    const refused = async (commit: string, ...parent: string[]) =>
+      run(
+        ...author,
+        'commit-tree',
+        tree(`${await run('ls-tree', '-z', commit)}${extra}`),
+        ...parent.flatMap((oid) => ['-p', oid]),
+        ...['-m', 'a tree staging refuses'],
+      );
+
+    if (kind === 'a tree Git cannot read') {
+      const oid = await run('rev-parse', 'HEAD^{tree}');
+      await unlink(join(h.cwd, '.git/objects', oid.slice(0, 2), oid.slice(2)));
+    } else
+      await run(
+        'update-ref',
+        'HEAD',
+        await refused('HEAD', await refused('HEAD~1')),
+      );
+
+    await requestAndContinue(h, suppliedPatch);
+    assert.deepEqual(seen, []);
+    assert.equal(h.rounds.length, 0);
+    assert.match(reported(h), /^Witch could not complete \/review plan\.md: /m);
+    assert.match(reported(h), reason);
+  },
+);
 
 test('a blocker on untouched text settles after a based review declines it on cause', async (t) => {
   const h = await outgoingReview(t);
