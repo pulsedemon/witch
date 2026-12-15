@@ -192,13 +192,15 @@ Before a planned push, verify against a freshly fetched main. Keep this work loc
      test -z "$verification_status" &&
      git fetch origin main &&
      verification_base=$(git rev-parse FETCH_HEAD) &&
+     verification_collisions=$(witch --merge-collisions "$verification_base" --json) &&
+     test "$verification_collisions" = '{"kind":"merge-collisions","paths":[]}' &&
      git merge --no-edit "$verification_base" &&
      git merge-base --is-ancestor "$verification_base" HEAD &&
      verification_head=$(git rev-parse HEAD) &&
      git rev-parse "$verification_head" "$verification_base" "${verification_head}^{tree}"
    ```
 
-   Stop on failure. Resolve merge conflicts before continuing, then repeat the gate. The three printed IDs identify the head, included base and tree to check. Use the disposable-copy rule above when checking an installed checkout.
+   Stop on failure. When the gate stops at the [merge collision check](docs/rules.md#ownership), `$verification_collisions` lists the untracked and ignored files the merge would replace: leave them where they are and report them. An agent in a Witch session runs the same check through its control command. Resolve merge conflicts before continuing, then repeat the gate. The three printed IDs identify the head, included base and tree to check. Use the disposable-copy rule above when checking an installed checkout.
 
 2. Run the checks required by the change, reusing only qualifying results below. Record those IDs alongside each completed command, exit status and log location in the local, untracked task record. Include dependency installation state, actual Node/pnpm versions, platform and relevant environment or permission settings. Keep records outside the checks' input files; inspect untracked or ignored inputs separately because the tree ID covers only tracked files. Confirm the checked files did not change during the run.
 
