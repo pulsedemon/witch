@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { createElement } from 'react';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import { routingView } from '../../src/core/runtime/familiar-only.js';
 import { defaultPolicy } from '../../src/core/runtime/routing.js';
 import type { Catalog } from '../../src/core/runtime/routing.js';
@@ -101,22 +101,44 @@ test('the policy page shows the rule each kind of work follows when it has none'
 
 test('the policy page names a familiar-only runtime as a shift destination only when one is installed', () => {
   const destination =
-    /Work other than implementation moves to opencode before credits or protected allowance when no runtime has unprotected allowance\./;
+    /When no eligible runtime has verified unreserved included usage, work other than implementation can move to opencode ahead of another runtime's credits or protected allowance; an unpinned request at a tier opencode has no family for takes those credits first\./;
 
   assert.doesNotMatch(
     delegationPage(defaultPolicy, catalog, {}, installed, 0),
     destination,
   );
 
+  // the production view, so opencode arrives with its models and families
+  const connected = routingView(
+    {
+      agents: installed.map((id) => ({ id, label: id, installed: true })),
+      models: catalog.models,
+      latest: catalog.latest,
+    },
+    true,
+    () => true,
+  );
+
   assert.match(
     delegationPage(
       defaultPolicy,
-      { ...catalog, familiarOnly: ['opencode'] },
+      connected.catalog,
       {},
-      [...installed, 'opencode'],
+      connected.installed,
       0,
     ),
     destination,
+  );
+
+  assert.match(
+    delegationPage(
+      { ...defaultPolicy, shiftAt: null },
+      connected.catalog,
+      {},
+      connected.installed,
+      0,
+    ),
+    /^Capacity shifts are off: work stays where its rule places it, and a runtime that ran out refuses it\. Automatic planning and investigation at the cheap tier start on opencode unless it ran out\.$/m,
   );
 });
 
@@ -139,7 +161,7 @@ test('a stored policy keeps the default review effort of each runtime it does no
   });
 });
 
-test('a stored policy from before opencode routes opencode work on the glm family', async () => {
+test("reading a stored policy from before opencode fills in opencode's glm family", async () => {
   const directory = `${await scratch('witch-delegation-')}/delegation`;
   const store = await DelegationStore.open(directory);
 
@@ -199,8 +221,6 @@ test('automatic placement accepts single work and review keeps its coverage rule
       installed,
     );
 
-    assert.equal(typeof policy, 'object');
-
     if (typeof policy === 'string') assert.fail(policy);
 
     assert.equal(policy.work[kind as keyof typeof policy.work], 'auto');
@@ -217,7 +237,14 @@ test('automatic placement accepts single work and review keeps its coverage rule
   );
 });
 
-test('/delegation names the missing OpenRouter connection when it refuses opencode and on its page', async () => {
+test('/delegation names the missing OpenRouter connection when it refuses opencode and on its page', async (t) => {
+  // any launchable path installs opencode for routing, which never runs it here
+  vi.stubEnv('WITCH_OPENCODE_EXECUTABLE', process.execPath);
+
+  t.onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
   const notices: string[] = [];
   const policy = { read: async () => defaultPolicy, write: async () => {} };
 
@@ -237,6 +264,88 @@ test('/delegation names the missing OpenRouter connection when it refuses openco
   assert.deepEqual(notices, [`${connect}.`]);
   const page = await delegation('', policy, coordinator, async () => false);
   assert.ok(page?.split('\n').includes(`opencode  ${connect}`), page);
+});
+
+test('the policy page shows a usage reading that lands during the connection check', async () => {
+  const { snapshot } = fake({
+    agents: [{ id: 'claude', label: 'claude', installed: true }],
+    models: catalog.models,
+    latest: catalog.latest,
+  }).app;
+
+  const coordinator = { snapshot, notice: () => {} };
+  const policy = { read: async () => defaultPolicy, write: async () => {} };
+
+  const page = await delegation('', policy, coordinator, async () => {
+    // after the caller has started waiting on this check
+    await Promise.resolve();
+
+    coordinator.snapshot = {
+      ...snapshot,
+      accounts: {
+        claude: {
+          limits: [{ window: '7D', percent: 41, observedAt: Date.now() }],
+        },
+      },
+    };
+
+    return false;
+  });
+
+  assert.match(page!, /^claude 7D 41%/m);
+});
+
+test('the policy page shows a runtime and a usage reading that land during the policy write', async () => {
+  const { snapshot } = fake({
+    agents: [{ id: 'claude', label: 'claude', installed: true }],
+    models: catalog.models,
+    latest: catalog.latest,
+  }).app;
+
+  const coordinator = { snapshot, notice: () => {} };
+
+  const policy = {
+    read: async () => defaultPolicy,
+    write: async () => {
+      // after the caller has started waiting on this write
+      await Promise.resolve();
+
+      coordinator.snapshot = {
+        ...snapshot,
+        agents: [
+          ...snapshot.agents,
+          { id: 'codex', label: 'codex', installed: true },
+        ],
+        accounts: {
+          claude: {
+            limits: [{ window: '7D', percent: 42, observedAt: Date.now() }],
+          },
+        },
+      };
+    },
+  };
+
+  const page = await delegation(
+    'shift off',
+    policy,
+    coordinator,
+    async () => false,
+  );
+
+  assert.match(page!, /^claude 7D 42%/m);
+  assert.match(page!, /^codex {2}sol → /m);
+});
+
+test('the policy page says unruled work is not moved for capacity while shifts are off', () => {
+  const page = (shiftAt: number | null) =>
+    delegationPage({ ...defaultPolicy, shiftAt }, catalog, {}, installed, 0);
+
+  assert.match(page(null), /; other work is not moved for capacity\./);
+
+  assert.match(
+    page(90),
+    /; other work balances remaining allowance, reset timing and active workload where their readings are known\./,
+  );
 });
 
 test('the policy page names a weekly window that blocks only some models', () => {
@@ -290,7 +399,14 @@ test('/delegation refuses a default or versioned family, an unknown kind or runt
   }
 });
 
-test('/delegation shows the policy and saves a change before showing it again', async () => {
+test('/delegation shows the policy and saves a change before showing it again', async (t) => {
+  // any launchable path installs opencode for routing, which never runs it here
+  vi.stubEnv('WITCH_OPENCODE_EXECUTABLE', process.execPath);
+
+  t.onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
   const { app } = fake({
     agents: ['claude', 'codex'].map((id) => ({
       id,
@@ -388,9 +504,10 @@ test('an unreadable policy file is named in the error rather than replaced', asy
   const store = await DelegationStore.open(directory);
   await writeFile(`${directory}/policy.json`, '{"shiftAt": 90,');
 
-  await assert.rejects(store.read(), {
-    message: new RegExp(
-      `^The delegation policy at ${directory}/policy\\.json is unreadable; fix or delete it\\. `,
+  // a literal prefix, since a scratch path can hold regular expression syntax
+  await assert.rejects(store.read(), (error: Error) =>
+    error.message.startsWith(
+      `The delegation policy at ${directory}/policy.json is unreadable; fix or delete it. `,
     ),
-  });
+  );
 });

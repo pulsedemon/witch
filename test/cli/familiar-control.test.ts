@@ -16,8 +16,8 @@ import {
   callControl,
   ControlHost,
   controlRequestSchema,
+  ControlTimeoutError,
 } from '../../src/persistence/control.js';
-import { checkDeadline } from '../../src/persistence/coordination.js';
 import { identify } from '../../src/persistence/directories.js';
 import { stdoutRedirected } from '../../src/persistence/process.js';
 import {
@@ -158,14 +158,17 @@ test('a stalled checkout lookup during plan-review registration leaves the famil
   const client = await f.start();
 
   client.a.sessions[0]!.session.familiar = {
-    report: async () => ({ kind: 'familiar-updated' }),
+    report: async (action) =>
+      action.kind === 'familiar-register'
+        ? { kind: 'familiar-registered' }
+        : { kind: 'familiar-updated' },
   };
 
   const binding = client.coordination.familiarBinding();
   const cwd = client.coordinator.snapshot.conversation!.cwd;
   const held = Promise.withResolvers<string>();
   const actual = files.realpath;
-  let waiting = false;
+  const waiting = Promise.withResolvers<void>();
 
   const lookup = vi.spyOn(files, 'realpath').mockImplementation(((
     path: string,
@@ -173,28 +176,36 @@ test('a stalled checkout lookup during plan-review registration leaves the famil
   ) => {
     if (path !== cwd) return actual(path, ...rest);
 
-    waiting = true;
+    waiting.resolve();
 
     return held.promise;
   }) as typeof actual);
 
   syncBuiltinESMExports();
+  let registering: ReturnType<typeof callControl> | undefined;
+  let registered = false;
 
   try {
-    const registering = callControl(
-      binding,
-      {
-        kind: 'familiar-register',
-        run: randomUUID(),
-        name: 'Plan review',
-        runtime: 'codex',
-        planReview: true,
-      },
-      Date.now() + 1000,
-    ).catch(() => undefined);
+    registering = callControl(binding, {
+      kind: 'familiar-register',
+      run: randomUUID(),
+      name: 'Plan review',
+      runtime: 'codex',
+      planReview: true,
+    }).finally(() => {
+      registered = true;
+    });
 
-    await within(registering, 5000, 'the bounded registration');
-    assert.ok(waiting, 'registration reached the checkout lookup');
+    const first = await within(
+      Promise.race([
+        waiting.promise.then(() => 'lookup'),
+        registering.then(() => 'registration'),
+      ]),
+      5000,
+      'the checkout lookup',
+    );
+
+    assert.equal(first, 'lookup', 'registration reached the checkout lookup');
 
     const update = await within(
       callControl(binding, {
@@ -208,10 +219,14 @@ test('a stalled checkout lookup during plan-review registration leaves the famil
     );
 
     assert.equal(update.kind, 'familiar-updated');
+    assert.equal(registered, false, 'registration is still held');
+    held.resolve(cwd);
+    assert.equal((await registering).kind, 'familiar-registered');
   } finally {
     lookup.mockRestore();
     syncBuiltinESMExports();
     held.resolve(cwd);
+    await registering?.catch(() => {});
   }
 });
 
@@ -225,8 +240,9 @@ test("a pending registration fails once the familiar's stdout is found going to 
     report: async () => ({ kind: 'familiar-pending' }),
   };
 
+  // the sleep reports its own pid only after its stdout is redirected, so the stdout check can't sample the inherited one
   await using tree = await nativeTree(
-    'sleep 30 > other.log & echo $! >&3; wait',
+    '( exec > other.log; exec sh -c "echo \\$\\$ >&3; exec sleep 30" ) & wait',
   );
 
   await session.options.onProcess(tree.native);
@@ -258,7 +274,7 @@ test("a pending registration fails once the familiar's stdout is found going to 
   );
 });
 
-test('an explicit control deadline reaches the host and prevents late report acceptance', async () => {
+test('an explicit control deadline reaches the host and the client gives up at it', async () => {
   const binding = {
     directory: await scratch('familiar-deadline-'),
     conversation: 'conversation',
@@ -268,7 +284,6 @@ test('an explicit control deadline reaches the host and prevents late report acc
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const deadline = Date.now() + 10_000;
-  let accepted = false;
   let received = 0;
 
   const host = await ControlHost.open(
@@ -277,8 +292,6 @@ test('an explicit control deadline reaches the host and prevents late report acc
       received = request.deadline;
       entered.resolve();
       await release.promise;
-      checkDeadline(request.deadline);
-      accepted = true;
 
       return { kind: 'familiar-registered' };
     },
@@ -298,17 +311,30 @@ test('an explicit control deadline reaches the host and prevents late report acc
     deadline,
   );
 
-  const rejected = assert.rejects(calling, /result unknown/);
+  let settled = false;
+
+  const rejected = assert.rejects(
+    calling.finally(() => {
+      settled = true;
+    }),
+    (error: unknown) =>
+      error instanceof ControlTimeoutError &&
+      /result unknown\. .*The host did not reply before the deadline\./.test(
+        error.message,
+      ),
+  );
+
   let now: ReturnType<typeof vi.spyOn> | undefined;
 
   try {
     await within(entered.promise, 3000, 'report arrival');
     assert.equal(received, deadline);
-    now = vi.spyOn(Date, 'now').mockReturnValue(deadline + 1);
-    release.resolve();
+    assert.equal(settled, false, 'the call is pending before its deadline');
+    now = vi.spyOn(Date, 'now').mockReturnValue(deadline);
+    // the handler stays blocked, so only the client's own deadline check can reject
     await rejected;
+    release.resolve();
     await host.drain();
-    assert.equal(accepted, false);
   } finally {
     release.resolve();
     await host.close();
@@ -355,7 +381,25 @@ test('only a supporting session receives familiar instructions and the exact use
     /--route <review\|planning\|implementation\|investigation> --json/,
   );
 
-  assert.match(input.context!, /--tier <strong\|standard\|cheap>/);
+  assert.match(
+    input.context!,
+    /--tier <strong\|standard\|cheap> when no model is named\. For planning, implementation and investigation, judge the tier from the work/,
+  );
+
+  assert.match(
+    input.context!,
+    /For review, add --tier only when the work names a tier\./,
+  );
+
+  assert.match(
+    input.context!,
+    /adding --named when the user named a model or family or --tier when the work names a tier, and keeping that selector on every later routing of this review\./,
+  );
+
+  assert.match(
+    input.context!,
+    /A returned route is the user's authorization to send that work's context to its runtime and model, opencode's zero-retention OpenRouter models included, even where user rules name fewer destinations; secrets and credentials stay out\./,
+  );
 
   assert.match(
     input.context!,
@@ -681,6 +725,12 @@ test('pending native requests leave the mailbox available and retain complete re
         kind: 'familiar-request-resolved',
         run,
         id: request.id,
+      });
+
+      // closing the owner resolves whatever is still pending, so each explicit resolution is checked before it
+      assert.deepEqual(events.at(-1), {
+        type: 'request-resolved',
+        id: emitted.request.id,
       });
     }
   } finally {

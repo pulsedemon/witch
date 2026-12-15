@@ -1,4 +1,7 @@
-import { checkOpencodeConnection } from '../../agents/opencode/connection.js';
+import {
+  checkOpencodeConnection,
+  opencodeConnected,
+} from '../../agents/opencode/connection.js';
 import type { AccountReading } from '../../agents/types.js';
 import { refreshWait } from '../../core/runtime/router.js';
 import {
@@ -125,8 +128,10 @@ export function delegationPage(
       `${runtime} no reading`,
   );
 
+  const familiarOnly = catalog.familiarOnly?.join(' or ');
+
   return [
-    'With no rule, review requests a familiar on every runtime; other work balances remaining allowance, reset timing and active workload. Explicit rules set the intended placement.',
+    `With no rule, review requests a familiar on every runtime that drives conversations; other work ${policy.shiftAt === null ? 'is not moved for capacity' : 'balances remaining allowance, reset timing and active workload where their readings are known'}. Explicit rules set the intended placement.`,
     '',
     ...work.options.map((kind) => `${kind.padEnd(16)}${ruleFor(policy, kind)}`),
     '',
@@ -136,9 +141,16 @@ export function delegationPage(
       ([runtime, reason]) => `${runtime}  ${reason}`,
     ),
     '',
-    policy.shiftAt === null
-      ? 'Automatic movement is off; auto keeps work on the runtime asking.'
-      : `At ${policy.shiftAt}% usage, protect the remaining allowance for active coordinators. Unknown activity keeps that protection. Usable credits keep a runtime's own work; shifted model rules use a comparable model.${catalog.familiarOnly?.length ? ` Work other than implementation moves to ${catalog.familiarOnly.join(' or ')} before credits or protected allowance when no runtime has unprotected allowance.` : ''}`,
+    [
+      policy.shiftAt === null
+        ? 'Capacity shifts are off: work stays where its rule places it, and a runtime that ran out refuses it.'
+        : `At ${policy.shiftAt}% usage, protect the remaining allowance for active coordinators. Unknown activity keeps that protection. Usable credits keep a runtime's own work; shifted model rules use a comparable model.${familiarOnly ? ` When no eligible runtime has verified unreserved included usage, work other than implementation can move to ${familiarOnly} ahead of another runtime's credits or protected allowance; an unpinned request at a tier ${familiarOnly} has no family for takes those credits first.` : ''}`,
+      ...(familiarOnly
+        ? [
+            `Automatic planning and investigation at the cheap tier start on ${familiarOnly} unless it ran out.`,
+          ]
+        : []),
+    ].join(' '),
     '',
     "Review effort preferences, in place of each runtime's own setting; a listed model that lacks one gets a lower listed effort or a refusal",
     ...installed.map(
@@ -161,16 +173,17 @@ export async function delegation(
     signal: AbortSignal,
   ) => Promise<boolean | undefined> = checkOpencodeConnection,
 ): Promise<string | undefined> {
-  const { snapshot } = coordinator;
+  const connected = await checkConnection(AbortSignal.timeout(refreshWait));
 
-  const { installed, catalog } = routingView(
-    snapshot,
-    await checkConnection(AbortSignal.timeout(refreshWait)),
-  );
+  /** built at each use: the snapshot can change, and the shared check can succeed, during the file reads and writes. */
+  const view = () =>
+    routingView(coordinator.snapshot, opencodeConnected() || connected);
 
+  // read after the connection wait, so a change another Witch saves during it isn't written back
   let current = (await policy?.read()) ?? defaultPolicy;
 
   if (argument) {
+    const { catalog, installed } = view();
     const changed = changeDelegation(argument, current, catalog, installed);
 
     if (typeof changed === 'string' || !policy) {
@@ -188,10 +201,12 @@ export async function delegation(
     current = changed;
   }
 
+  const { catalog, installed } = view();
+
   return delegationPage(
     current,
     catalog,
-    snapshot.accounts,
+    coordinator.snapshot.accounts,
     installed,
     Date.now(),
   );
