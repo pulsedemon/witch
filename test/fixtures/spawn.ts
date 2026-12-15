@@ -70,14 +70,17 @@ export function recording(
     return { stdout: '', stderr: '' };
   };
 
+  const osascriptArgs = () =>
+    calls
+      .filter(({ command }) => command === 'osascript')
+      .map(({ args }) => args);
+
   return {
     run,
     installs: () =>
       calls.filter(({ command }) => command === 'pnpm').map(({ cwd }) => cwd),
-    tabs: () =>
-      calls
-        .filter(({ command }) => command === 'osascript')
-        .map(({ args }) => args.slice(2)),
+    tabs: () => osascriptArgs().map((args) => args.slice(3)),
+    osascriptArgs,
     calls,
   };
 }

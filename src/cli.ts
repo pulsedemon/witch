@@ -29,10 +29,11 @@ Options:
   --recover-directory <old>  preview recovery of a missing directory into this one,
                        for a move Witch can't find by itself
   --apply              apply the directory recovery
-  --spawn <n>          fill slots 1 to n with worktrees, creating <checkout>-<i> beside
-                       the main checkout for a slot whose worktree is gone and
-                       reusing one wherever it moved, and open a Ghostty tab
-                       running witch in each one without an open session
+  --spawn <n> [prompt...]  fill slots 1 to n with worktrees, creating <checkout>-<i>
+                       beside the main checkout for a slot whose worktree is gone
+                       and reusing one wherever it moved, and open a Ghostty tab
+                       in each one without an open session, starting witch with
+                       the prompt if given
   -h, --help           show this help
 
 Agent control (use the prefix supplied in the current Witch context):
@@ -167,7 +168,14 @@ if (familiar) {
   process.stdout.write(usage);
 } else if (spawn !== undefined) {
   const { runSpawn } = await import('./cli/spawn.js');
-  process.exitCode = await runSpawn(process.cwd(), spawn, defaultState);
+
+  process.exitCode = await runSpawn(
+    process.cwd(),
+    spawn,
+    defaultState,
+    undefined,
+    command.positionals.join(' '),
+  );
 } else if (values['merge-collisions'] !== undefined) {
   const { runMergeCollisions } = await import('./cli/merge-collisions.js');
 

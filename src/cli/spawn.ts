@@ -23,6 +23,7 @@ import {
 } from '../persistence/directories.js';
 import { unlessGone } from '../persistence/json.js';
 import { StateStore } from '../persistence/store.js';
+import { quote } from '../shell.js';
 import { oneLine } from '../ui/links.js';
 
 interface Spawned {
@@ -34,15 +35,16 @@ interface Spawned {
   error?: string;
 }
 
-// paths arrive as argv, so a space or quote in one never becomes script text
+// the launch line and paths arrive as arguments to keep prompt and path text out of the script
 const openTabs = `on run argv
+  set commandLine to item 1 of argv
   tell application "Ghostty"
     set destination to missing value
     if (count of windows) > 0 then set destination to front window
-    repeat with directory in argv
+    repeat with directory in (rest of argv)
       set surface to new surface configuration
       set initial working directory of surface to contents of directory
-      set initial input of surface to "witch" & return
+      set initial input of surface to commandLine & return
       if destination is missing value then
         set destination to new window with configuration surface
       else
@@ -227,7 +229,8 @@ async function seed(
  * worktree `slots` names, wherever it moved, else a new `<main>-<i>`, or `<main>-<i>-2` and on when another slot holds
  * that name. a new one gets copies of the main checkout's ignored files and directories, except what `seed` leaves
  * behind, then loses any copy its own rules don't ignore. in each one where `live` finds no session, runs `pnpm install`
- * if it has a `pnpm-lock.yaml` and opens a Ghostty tab. never removes or moves a worktree.
+ * if it has a `pnpm-lock.yaml` and opens a Ghostty tab, passing the launch line with its optional prompt as an argument.
+ * never removes or moves a worktree.
  */
 export async function spawnWorktrees(
   cwd: string,
@@ -236,10 +239,12 @@ export async function spawnWorktrees(
     run,
     live,
     slots = new Map(),
+    prompt = '',
   }: {
     run: Run;
     live(path: string): Promise<boolean>;
     slots?: ReadonlyMap<number, string>;
+    prompt?: string;
   },
 ): Promise<{ base: string; slots: Spawned[] }> {
   const git = async (directory: string, ...args: string[]) =>
@@ -420,11 +425,13 @@ export async function spawnWorktrees(
   for (const spawned of installed)
     if (await idle(spawned)) awaiting.push(spawned);
 
+  const line = prompt ? `witch -- ${quote(prompt)}` : 'witch';
+
   if (awaiting.length)
     // no timeout, since the first Apple Events permission prompt waits for the user
     await run(
       'osascript',
-      ['-e', openTabs, ...awaiting.map(({ path }) => path)],
+      ['-e', openTabs, line, ...awaiting.map(({ path }) => path)],
       {
         cwd: main,
         timeout: 0,
@@ -493,6 +500,7 @@ export async function runSpawn(
   count: number,
   stateRoot: string,
   run: Run = runCommand,
+  prompt = '',
 ): Promise<number> {
   try {
     await listWorktrees(run, cwd).catch(async (error: unknown) => {
@@ -530,6 +538,7 @@ export async function runSpawn(
       run,
       live: sessionsIn(stateRoot),
       slots,
+      prompt,
     });
 
     const recorded = await updateLedger(stateRoot, async ({ entries }) => {

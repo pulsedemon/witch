@@ -310,13 +310,20 @@ export function parseCommand(args = process.argv.slice(2)) {
     };
   }
 
-  // the tabs start Witch on the default state directory, so nothing else applies
+  // the tabs start Witch on its default state directory and take only the prompt
   if (values.spawn !== undefined) {
     if (!/^[1-9]\d*$/.test(values.spawn))
       throw new Error('--spawn needs a positive number of worktrees.');
 
-    if (positionals.length || Object.keys(values).length > 1)
-      throw new Error('--spawn cannot include prompts or other options.');
+    if (Object.keys(values).length > 1)
+      throw new Error('--spawn cannot include other options.');
+
+    // the terminal acts on control characters before the shell reads the line
+    // eslint-disable-next-line no-control-regex
+    if (/[\u0000-\u001f\u007f]/.test(positionals.join(' ')))
+      throw new Error(
+        "--spawn's prompt cannot contain a newline or other control character.",
+      );
 
     return {
       ...parsed,

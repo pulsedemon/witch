@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import {
   chmod,
   mkdir,
@@ -271,16 +272,72 @@ test('spawn names slots from the main worktree when run inside one', async () =>
 
 test('spawn passes paths with spaces and quotes to osascript as arguments', async () => {
   const { main, slot } = await checkout("it's a repo");
-  const { run, calls } = recording();
+  const { run, osascriptArgs } = recording();
   await spawnWorktrees(main, 1, { run, live: async () => false });
-
-  const [script, ...paths] = calls
-    .find(({ command }) => command === 'osascript')!
-    .args.slice(1);
-
+  const [, script, , ...paths] = osascriptArgs()[0]!;
   assert.deepEqual(paths, [slot(1)]);
   assert.equal(script!.includes(main), false);
   assert.equal(script!.includes("it's"), false);
+});
+
+test('spawn types exactly witch without a prompt', async () => {
+  const { main } = await checkout();
+  const { run, osascriptArgs } = recording();
+  await spawnWorktrees(main, 1, { run, live: async () => false });
+
+  assert.deepEqual(
+    osascriptArgs().map(([, , line]) => line),
+    ['witch'],
+  );
+});
+
+test('spawn keeps a leading hyphen and shell metacharacters in one prompt argument', async () => {
+  const { root, main } = await checkout();
+  const { run, osascriptArgs } = recording();
+  const prompt = '-it\'s "next" $HOME `x` !1 \\';
+  await spawnWorktrees(main, 1, { run, live: async () => false, prompt });
+  const line = osascriptArgs()[0]?.[2];
+  assert.ok(line);
+
+  const output = execFileSync(
+    '/bin/sh',
+    ['-c', `witch() { printf '%s\\n' "$#" "$@"; }\n${line}`],
+    { cwd: root, env: { HOME: root, PATH: root }, encoding: 'utf8' },
+  );
+
+  assert.equal(output, `2\n--\n${prompt}\n`);
+});
+
+test('spawn passes distinct prompts as arguments to the same osascript script', async () => {
+  const { main } = await checkout();
+  const { run, osascriptArgs } = recording();
+  const options = { run, live: async () => false };
+  await spawnWorktrees(main, 1, { ...options, prompt: 'first prompt' });
+  await spawnWorktrees(main, 1, { ...options, prompt: 'second prompt' });
+  const args = osascriptArgs();
+
+  assert.deepEqual(
+    args.map(([, , line]) => line),
+    ["witch -- 'first prompt'", "witch -- 'second prompt'"],
+  );
+
+  assert.equal(args[0]![1], args[1]![1]);
+});
+
+test('runSpawn forwards the prompt to the osascript launch line', async () => {
+  const { root, main } = await checkout();
+  const { run, osascriptArgs } = recording();
+
+  const { code, output } = await printed(() =>
+    runSpawn(main, 1, join(root, 'state'), run, 'review the branch'),
+  );
+
+  assert.equal(code, 0, output);
+
+  assert.deepEqual(
+    osascriptArgs().map(([, , line]) => line),
+    ["witch -- 'review the branch'"],
+  );
 });
 
 test('spawn fails before creating anything when the main checkout is detached', async () => {
@@ -1016,6 +1073,7 @@ test('spawn runs no osascript when every slot has an open session', async () => 
   const { slots } = await spawnWorktrees(main, 2, {
     run,
     live: async () => true,
+    prompt: 'plan the next task',
   });
 
   assert.deepEqual(slots, [
