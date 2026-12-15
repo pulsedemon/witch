@@ -69,6 +69,7 @@ export async function setup(t: TestContext, name = 'A') {
   const blockedRead = ({
     mergeStateStatus = 'BLOCKED',
     commit = head(1),
+    base = 'main',
   } = {}) => {
     const { url, number, branch } = pullRequest();
 
@@ -80,7 +81,7 @@ export async function setup(t: TestContext, name = 'A') {
           state: 'OPEN',
           headRefName: branch,
           headRefOid: commit,
-          baseRefName: 'main',
+          baseRefName: base,
           mergeStateStatus,
           reviewDecision: '',
           isDraft: false,

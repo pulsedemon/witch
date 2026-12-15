@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import {
   repairContinuation,
   repairInstruction,
@@ -30,11 +30,21 @@ test('a blocked repair merges the base only for a required result that never ran
 
   const instruction = repairInstruction(repair);
 
+  const gate =
+    /gh pr view \S+ --json state,headRefOid,baseRefName,mergeable,mergeStateStatus,isDraft,reviewDecision,statusCheckRollup succeeds and shows the pull request open at head a1b2c3 into main, MERGEABLE, with mergeStateStatus BLOCKED, not a draft, with no awaited review or requested changes, and with a nonempty check rollup whose every entry is a completed check run concluded SUCCESS, NEUTRAL or SKIPPED or a commit status in state SUCCESS/
+      .source;
+
+  const recheck = new RegExp(
+    `Before each merge of main and immediately before pushing, confirm that ${gate}, that the required result is still missing for a1b2c3 and that the checkout holds only this repair's merges on top of a1b2c3; stop, leaving any merge unpushed, when one of those fails\\. If a merge conflicts, abort it, report the conflict and stop\\. Before reporting the pull request ready, read gh pr view \\S+ --json mergeStateStatus and require a successful CLEAN or HAS_HOOKS result\\.`,
+  );
+
   for (const expected of [
-    /stop if the pull request is no longer open, its head commit or base branch changed, or its mergeStateStatus is no longer BLOCKED, or if the local branch isn't at a1b2c3\./,
+    new RegExp(
+      `First confirm that ${gate} and that the local branch is at a1b2c3, and stop otherwise\\.`,
+    ),
     /Continue only when a required check or code scanning result has no result for a1b2c3; for any other requirement, [^.]*, report it and stop\./,
     /When the branch already contains the fetched main commit, report the missing result and stop\. Before each merge of main, run the control command with --merge-collisions /,
-    /If the merge conflicts, abort it, report the conflict and stop\./,
+    recheck,
     /Push without force\. Don't merge or edit the pull request/,
   ])
     assert.match(instruction, expected);
@@ -42,6 +52,7 @@ test('a blocked repair merges the base only for a required result that never ran
   const continuation = repairContinuation(repair);
   assert.match(continuation, /to finish the blocked merge repair on /);
   assert.match(continuation, /--merge-collisions/);
+  assert.match(continuation, recheck);
   assert.doesNotMatch(continuation, /conflicts? (the repair )?resol/);
 });
 
@@ -86,6 +97,44 @@ test('a retargeted child that is mergeable, blocked and has no failed or pending
   s.observe(s.blockedRead({ commit: head(2) }), reopened);
   assert.equal(reopened.coordinator.repair.ready(), false, 'after a restart');
   assert.deepEqual((await s.record(reopened)).blockedRepairs, receipts);
+  s.observe(s.blockedRead({ commit: head(2), base: 'release' }), reopened);
+
+  await until(
+    'repair on the new base',
+    () => blockedRepairs(s, reopened.a).length === 1,
+  );
+
+  assert.deepEqual((await s.record(reopened)).blockedRepairs, [
+    ...receipts,
+    { url: s.pullRequest().url, base: 'release' },
+  ]);
+});
+
+test('a head that moves before a blocked repair reaches the agent spends no attempt and is repaired', async (t) => {
+  const s = await setup(t);
+  await s.c.send('connect');
+
+  vi.spyOn(
+    s.x.a.sessions.at(-1)!.session,
+    'contextUsage',
+  ).mockImplementationOnce(async () => {
+    s.observe(s.blockedRead({ commit: head(2) }));
+
+    return undefined;
+  });
+
+  s.observe(s.blockedRead());
+  await until('repair', () => blockedRepairs(s).length === 1);
+  await s.idle();
+  assert.match(blockedRepairs(s)[0]!.prompt, new RegExp(`at head ${head(2)},`));
+
+  assert.ok(
+    !s.notices().some((text) => text.startsWith("Witch didn't repair")),
+  );
+
+  assert.deepEqual((await s.record()).blockedRepairs, [
+    { url: s.pullRequest().url, base: 'main' },
+  ]);
 });
 
 test('a blocked merge starts no repair off the pull request head or on an unclaimed pull request', async (t) => {

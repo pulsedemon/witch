@@ -129,7 +129,7 @@ export async function nativePrompt({
   usage?: string;
   reviewWatch?: ReviewWatch;
   pullRequest?: PullRequest;
-  /** a blocked repair's instruction carries the block, and the context line denies authorization to act on it. */
+  /** a blocked repair's instruction carries the block, so the context line, which would deny authorization to act on it, is left out. */
   blockedRepair?: boolean;
   forceContext?: boolean;
 }): Promise<{

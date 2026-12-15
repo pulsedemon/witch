@@ -60,10 +60,23 @@ export function repairInstruction(repair: Repair): string {
   return `Witch started this turn to repair the merge conflict on your existing task's pull request ${url}: head ${commit} conflicts with ${base}${baseTip ? `, whose tip was ${baseTip}` : ''}. This is not a new user request. First run gh pr view and stop if the pull request is no longer open, its head commit or base branch changed, or GitHub reports it MERGEABLE, or if the local branch isn't at ${commit}. ${untouched} Without switching branches, fetch ${base}. ${collisionCheck(base)} Then merge ${base} into the pull request branch without rebasing. Resolve each conflict so both sides' changes survive; stop on one that needs a product decision. ${publish(base)} When the repair can't finish, keep the merge and its resolution in the checkout unpushed and report the specific blocker. Report the merge commit and check results.`;
 }
 
-function blockedRepairInstruction({
-  pullRequest: { url, commit, base },
-}: Repair): string {
-  return `Witch started this turn to repair the blocked merge on your existing task's pull request ${url}: at head ${commit}, GitHub blocks the merge into ${base} though the checks it reported pass. This is not a new user request. First run gh pr view ${url} --json state,headRefOid,baseRefName,mergeStateStatus and stop if the pull request is no longer open, its head commit or base branch changed, or its mergeStateStatus is no longer BLOCKED, or if the local branch isn't at ${commit}. Find the requirement that blocks the merge from the rules for ${base} and the check and code scanning results GitHub has for ${commit}. Continue only when a required check or code scanning result has no result for ${commit}; for any other requirement, such as an approval, unresolved conversations, a deployment or a merge queue, report it and stop. ${untouched} Without switching branches, fetch ${base}. When the branch already contains the fetched ${base} commit, report the missing result and stop. ${collisionCheck(base)} Then merge ${base} into the pull request branch without rebasing. If the merge conflicts, abort it, report the conflict and stop. ${publish(base)} A merge of ${base} without conflict edits needs no /review. When the repair can't finish, keep the merge in the checkout unpushed and report the specific blocker. Report the missing result, the merge commit and the check results.`;
+/** the admission conditions of a blocked repair, as an agent reads them; the published head stays put until its push. */
+const blockedGate = ({
+  url,
+  commit,
+  base,
+}: Pick<PullRequest, 'url' | 'commit' | 'base'>) =>
+  `gh pr view ${url} --json state,headRefOid,baseRefName,mergeable,mergeStateStatus,isDraft,reviewDecision,statusCheckRollup succeeds and shows the pull request open at head ${commit} into ${base}, MERGEABLE, with mergeStateStatus BLOCKED, not a draft, with no awaited review or requested changes, and with a nonempty check rollup whose every entry is a completed check run concluded SUCCESS, NEUTRAL or SKIPPED or a commit status in state SUCCESS`;
+
+const blockedRecheck = (
+  pullRequest: Pick<PullRequest, 'url' | 'commit' | 'base'>,
+) =>
+  `Before each merge of ${pullRequest.base} and immediately before pushing, confirm that ${blockedGate(pullRequest)}, that the required result is still missing for ${pullRequest.commit} and that the checkout holds only this repair's merges on top of ${pullRequest.commit}; stop, leaving any merge unpushed, when one of those fails. If a merge conflicts, abort it, report the conflict and stop. Before reporting the pull request ready, read gh pr view ${pullRequest.url} --json mergeStateStatus and require a successful CLEAN or HAS_HOOKS result.`;
+
+function blockedRepairInstruction({ pullRequest }: Repair): string {
+  const { url, commit, base } = pullRequest;
+
+  return `Witch started this turn to repair the blocked merge on your existing task's pull request ${url}: at head ${commit}, GitHub blocks the merge into ${base} though the checks it reported pass. This is not a new user request. First confirm that ${blockedGate(pullRequest)} and that the local branch is at ${commit}, and stop otherwise. Find the requirement that blocks the merge from the rules for ${base} and the check and code scanning results GitHub has for ${commit}. Continue only when a required check or code scanning result has no result for ${commit}; for any other requirement, such as an approval, unresolved conversations, a deployment or a merge queue, report it and stop. ${untouched} Without switching branches, fetch ${base}. When the branch already contains the fetched ${base} commit, report the missing result and stop. ${collisionCheck(base)} Then merge ${base} into the pull request branch without rebasing. ${blockedRecheck(pullRequest)} ${publish(base)} A merge of ${base} without conflict edits needs no /review. When the repair can't finish, keep the merge in the checkout unpushed and report the specific blocker. Report the missing result, the merge commit and the check results.`;
 }
 
 /** the repair's turn after its requested /review: it pushes the change already prepared in place of the initial head guard. */
@@ -76,7 +89,7 @@ export function repairContinuation(repair: Repair): string {
     ? `the ${conflict ? 'conflict' : 'blocked merge'} repair on your existing task's pull request ${url}, whose merge of ${base} the repair turn already prepared in the checkout`
     : `the check repair on your existing task's pull request ${url}, for ${(repair.failed ?? []).map((check) => checkLabel(check, check.url)).join(', ')}, whose change the repair turn already prepared in the checkout`;
 
-  return `Witch started this turn to finish ${work}, after the /review it requested. This is not a new user request. First run gh pr view and stop if the pull request is no longer open, its head commit is no longer ${commit} or its base branch is no longer ${base}. Push only the repair: when an outgoing commit isn't part of it, such as one a queued prompt added, stop and leave the branch unpushed. Follow the push review rule's scope and exemptions${conflict ? ', reviewing the files whose conflicts the repair resolved' : ''}. When the outcome is a refused or incomplete review, report it and leave the repair unpushed; when a settled review's last round no longer matches what the repair would push, request another /review and end this turn. Leave uncommitted changes not made by the repair untouched. ${merge ? `Whenever ${base} has advanced again, merge it without rebasing${conflict ? ', refresh the affected checks and review any conflict resolutions that merge adds' : ' and refresh the affected checks'} before pushing. ${collisionCheck(base)}` : `Before settling a failed check the change does not fix, confirm its latest run on ${commit} still fails, then settle it as the repair turn would: rerun a transient failure, and for another cause outside the change fix it here or match it to an issue before rerunning.`} Run the checks the project requires before publishing, following its pre-publication procedure where it has one, and push without force. Don't merge or edit the pull request, and don't release the task. Stop and report anything that needs new authorization, within native permissions. When the repair can't finish, keep its change in the checkout unpushed and report the specific blocker. Report the ${merge ? 'merge commit' : 'commit, issue or rerun that settles each check'} and the check results.`;
+  return `Witch started this turn to finish ${work}, after the /review it requested. This is not a new user request. First run gh pr view and stop if the pull request is no longer open, its head commit is no longer ${commit} or its base branch is no longer ${base}. Push only the repair: when an outgoing commit isn't part of it, such as one a queued prompt added, stop and leave the branch unpushed. Follow the push review rule's scope and exemptions${conflict ? ', reviewing the files whose conflicts the repair resolved' : ''}. When the outcome is a refused or incomplete review, report it and leave the repair unpushed; when a settled review's last round no longer matches what the repair would push, request another /review and end this turn. Leave uncommitted changes not made by the repair untouched. ${merge ? `Whenever ${base} has advanced again, merge it without rebasing${conflict ? ', refresh the affected checks and review any conflict resolutions that merge adds' : ' and refresh the affected checks'} before pushing. ${collisionCheck(base)}${conflict ? '' : ` ${blockedRecheck(repair.pullRequest)}`}` : `Before settling a failed check the change does not fix, confirm its latest run on ${commit} still fails, then settle it as the repair turn would: rerun a transient failure, and for another cause outside the change fix it here or match it to an issue before rerunning.`} Run the checks the project requires before publishing, following its pre-publication procedure where it has one, and push without force. Don't merge or edit the pull request, and don't release the task. Stop and report anything that needs new authorization, within native permissions. When the repair can't finish, keep its change in the checkout unpushed and report the specific blocker. Report the ${merge ? 'merge commit' : 'commit, issue or rerun that settles each check'} and the check results.`;
 }
 
 /** names a failed check as GitHub's checks page does, marking a commit status apart from a same-named check run. */
@@ -95,7 +108,7 @@ function checkRepairInstruction({
 }: Repair) {
   const checks = failed.map((check) => checkLabel(check, check.url)).join(', ');
 
-  return `Witch started this turn to repair the failed checks on your existing task's pull request ${url} at head ${commit}: ${checks}. This is not a new user request. First run gh pr view and stop if the pull request is no longer open, its head commit changed or those checks no longer fail, or if the local branch isn't at ${commit}. Read each failed check's log, for a GitHub Actions job with gh run view --job <job id from its URL> --log-failed, and find the cause. Leave uncommitted changes not made in this turn untouched. Settle each failed check on its own. When the pull request's changes cause the failure, fix it, run the checks the project requires before publishing, following its pre-publication procedure where it has one, and push without force. When the cause is a transient external-service failure, such as a package mirror sync or a runner outage, rerun that check's failed jobs without filing an issue. When another cause is outside the change, fix it here or match it to an existing open or closed issue, filing one with the evidence, impact and a checkable completion condition when none matches, and only once that's settled rerun that check's failed jobs. Don't merge or edit the pull request, and don't release the task. Stop and report anything that needs new authorization, within native permissions. Report each check's cause, the commit, issue or rerun that settles it, and the check results.`;
+  return `Witch started this turn to repair the failed checks on your existing task's pull request ${url} at head ${commit}: ${checks}. This is not a new user request. First run gh pr view and stop if the pull request is no longer open, its head commit changed or those checks no longer fail, or if the local branch isn't at ${commit}. Read each failed check's log, for a GitHub Actions job with gh run view --job <job id from its URL> --log-failed, and find the cause. Leave uncommitted changes not made in this turn untouched. Settle each failed check on its own. When the pull request's changes cause the failure, fix it, run the checks the project requires before publishing, following its pre-publication procedure where it has one, and push without force. When the cause is a transient external-service failure, such as a package mirror sync or a runner outage, rerun that check's failed jobs without filing an issue. When another cause is outside the change, fix it here or match it to an existing open or closed issue, filing one with the evidence, impact and a checkable completion condition when none matches, and only once that's settled rerun that check's failed jobs. A commit status or an external check run can have no jobs to rerun: use its provider's retry when it has one, and otherwise report that it can't be rerun. Don't merge or edit the pull request, and don't release the task. Stop and report anything that needs new authorization, within native permissions. Report each check's cause, the commit, issue or rerun that settles it, and the check results.`;
 }
 
 const conflictKey = ({
@@ -163,7 +176,7 @@ interface RepairHost {
 
   run(
     repair: Repair,
-    refused: (error: string) => void,
+    refused: (error: string, moved?: boolean) => void,
   ): Promise<TurnResult | undefined>;
 
   interrupt(): Promise<void>;
@@ -360,7 +373,7 @@ export class PullRequestRepair {
     this.executing = repair;
 
     try {
-      await this.host.run(repair, (error) => {
+      await this.host.run(repair, (error, moved) => {
         const keys = repairKeys(repair);
 
         record.checkRepairs = record.checkRepairs?.filter(
@@ -375,7 +388,8 @@ export class PullRequestRepair {
           (entry) => !keys.includes(blockedKey(entry)),
         );
 
-        this.decline(record, repair, error);
+        // a head that moved gave back its attempt above, and the new head is its own candidate
+        if (!moved) this.decline(record, repair, error);
       });
     } finally {
       this.executing = undefined;
