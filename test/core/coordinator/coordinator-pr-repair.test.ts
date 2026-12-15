@@ -150,24 +150,6 @@ test('a conflict on the claimed pull request starts one repair turn per head and
   await until('second repair', () => s.repairs().length === 2);
 });
 
-test('a claimed blocked pull request gets a notice without a repair turn', async (t) => {
-  const s = await setup(t);
-  const { stop } = s.watch(s.blockedRead());
-  t.onTestFinished(stop);
-
-  await when(s.c, () =>
-    s.notices().some((text) => text.startsWith('Merge blocked on')),
-  );
-
-  assert.equal(s.c.repair.ready(), false);
-  await s.c.send('check status');
-
-  assert.deepEqual(
-    s.x.a.inputs.map(({ prompt }) => prompt),
-    ['check status'],
-  );
-});
-
 test('a repair is flagged automatic from its admission read until it settles', async (t) => {
   const s = await setup(t);
   const refreshed = Promise.withResolvers<void>();
@@ -1384,7 +1366,7 @@ test.for([
       `${kind} repair on your existing task's pull request https://github.com/o/r/pull/7`,
       `stop if the pull request is no longer open, its head commit is no longer ${head(1)} or its base branch is no longer main.`,
       "Push only the repair: when an outgoing commit isn't part of it, such as one a queued prompt added, stop and leave the branch unpushed.",
-      'When the outcome is a refused or incomplete review, report it and leave the repair unpushed;',
+      "When the outcome is a refused or incomplete review, report it and leave the repair unpushed, unless the review stopped because Witch can't stage the commit's tree, which the push review rule sends to a spell review of the exact outgoing change;",
       'push without force',
       rule,
     ])

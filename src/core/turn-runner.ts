@@ -96,8 +96,11 @@ interface TurnOptions {
   continuation?: 'review' | 'task';
   review?: ReviewBatch;
   repair?: Repair;
-  /** a repair or /review continuation refused before native input, with the ownership check's error when it threw. */
-  refused?: (error: string) => void;
+  /**
+   * a repair or /review continuation refused before native input, with the ownership check's error when it threw.
+   * `moved` marks a blocked repair whose pull request head changed, which spends no attempt.
+   */
+  refused?: (error: string, moved?: boolean) => void;
   checkTip?: () => Promise<string | undefined>;
   merge?: MergeFollowup;
   /** untrusted text sent through the familiar-report channel, as a /review continuation's outcome or a correction's findings, marked once sent. */
@@ -137,6 +140,9 @@ function turnNotice(
   if (repair) {
     if (repair.failed)
       return `Repairing failed checks on #${repair.pullRequest.number}: ${repair.failed.map((check) => checkLabel(check)).join(', ')}.`;
+
+    if (repair.blocked)
+      return `Repairing the blocked merge on #${repair.pullRequest.number} into ${repair.pullRequest.base}.`;
 
     return `Repairing the conflict on #${repair.pullRequest.number} with ${repair.pullRequest.base}.`;
   }
@@ -474,7 +480,7 @@ export class TurnRunner {
 
   async repairPullRequest(
     repair: Repair,
-    refused: (error: string) => void,
+    refused: (error: string, moved?: boolean) => void,
   ): Promise<TurnResult | undefined> {
     let result: TurnResult | undefined;
 
@@ -830,7 +836,11 @@ export class TurnRunner {
               ? this.coordination?.events.answered(conversation.id)
               : undefined,
           // a conflict repair's instruction carries it, and this context denies authorization to act on it
-          conflict: repair && !repair.failed ? undefined : this.host.conflict(),
+          conflict:
+            repair && !repair.failed && !repair.blocked
+              ? undefined
+              : this.host.conflict(),
+          blockedRepair: repair?.blocked,
           usage: this.usage.context(this.host.snapshot().agents),
           reviewWatch: this.feedback.context(),
           pullRequest: this.coordination?.observedPullRequest(scope.project),
@@ -858,9 +868,16 @@ export class TurnRunner {
           refusal = errorMessage(error);
         }
 
-        if (refusal !== undefined) {
+        // its receipt has no head, so a blocked repair dispatched for a head already replaced would spend the new one's
+        const moved =
+          refusal === undefined &&
+          !!repair?.blocked &&
+          this.coordination?.observedPullRequest(scope.project)?.commit !==
+            repair.pullRequest.commit;
+
+        if (refusal !== undefined || moved) {
           // a stop or restart also fails the check, and leaves the repair attempted
-          if (!over()) refused?.(refusal);
+          if (!over()) refused?.(refusal ?? '', moved);
 
           return { status: 'interrupted', text: '' };
         }

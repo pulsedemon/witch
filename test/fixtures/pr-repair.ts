@@ -25,6 +25,9 @@ export const repairPrefix =
 export const checkPrefix =
   'Witch started this turn to repair the failed checks';
 
+export const blockedPrefix =
+  'Witch started this turn to repair the blocked merge';
+
 export const job = (n: number) =>
   `https://github.com/o/r/actions/runs/1/job/${n}`;
 
@@ -63,7 +66,11 @@ export async function setup(t: TestContext, name = 'A') {
     });
   };
 
-  const blockedRead = ({ mergeStateStatus = 'BLOCKED' } = {}) => {
+  const blockedRead = ({
+    mergeStateStatus = 'BLOCKED',
+    commit = head(1),
+    base = 'main',
+  } = {}) => {
     const { url, number, branch } = pullRequest();
 
     return read(
@@ -73,8 +80,8 @@ export async function setup(t: TestContext, name = 'A') {
           url,
           state: 'OPEN',
           headRefName: branch,
-          headRefOid: head(1),
-          baseRefName: 'main',
+          headRefOid: commit,
+          baseRefName: base,
           mergeStateStatus,
           reviewDecision: '',
           isDraft: false,

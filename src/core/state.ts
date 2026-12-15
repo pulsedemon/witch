@@ -107,6 +107,10 @@ export const conversationRecordSchema = conversationSchema.extend({
   conflictRepairs: z
     .array(pullRequestSchema.pick({ url: true, commit: true, base: true }))
     .optional(),
+  // each pull request and base an automatic blocked-merge repair was started for
+  blockedRepairs: z
+    .array(pullRequestSchema.pick({ url: true, base: true }))
+    .optional(),
   // each pull request head and failed check an automatic check repair was started for. one saved without a source or
   // workflow predates that field and covers every check of its name the missing field would distinguish
   checkRepairs: z
