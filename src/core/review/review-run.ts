@@ -23,6 +23,7 @@ import {
   reviewTip,
 } from './expanded-review.js';
 import type { ReviewExpansion, ReviewVerification } from './expanded-review.js';
+import type { RequestBinding } from './request-binding.js';
 import type { ReviewBatch } from './feedback-receipts.js';
 import {
   interruptibleDirectory,
@@ -87,6 +88,7 @@ export interface ReviewRequest {
 export interface ReviewContinuation {
   argument: string;
   outcome: string[];
+  binding?: RequestBinding;
   correctionDigests?: ReviewCorrectionDigests;
   expansion?: ReviewExpansion;
   verification?: ReviewVerification;

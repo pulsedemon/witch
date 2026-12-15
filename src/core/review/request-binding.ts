@@ -1,0 +1,107 @@
+import { errorMessage } from '../../errors.js';
+import { replyMargin } from '../../persistence/control.js';
+import {
+  commitAt,
+  gitIn,
+  outsideRepository,
+  unlessExit1,
+} from '../repository/checkout-git.js';
+import {
+  captureRead,
+  reviewTip,
+  type ReviewExpansion,
+} from './expanded-review.js';
+import type { ReviewBatch } from './feedback-receipts.js';
+
+/** where an agent's `--review` request was made. queued prompts run before the review and before its continuation, and either may leave it. */
+export interface RequestBinding {
+  cwd: string;
+  /** the branch ref, or the commit of a detached HEAD. absent outside a Git work tree, where the directory alone binds. */
+  head?: string;
+}
+
+const branchPrefix = 'refs/heads/';
+
+async function headIdentity(cwd: string, signal: AbortSignal) {
+  const git = gitIn(cwd, signal, 'C');
+
+  try {
+    // a branch with no commit yet still names its ref, and exit 1 means a detached HEAD
+    return (
+      (await unlessExit1(git('symbolic-ref', '--quiet', 'HEAD'), '')) ||
+      (await commitAt(git, 'HEAD'))
+    );
+  } catch (error) {
+    if (!outsideRepository(error)) throw error;
+  }
+}
+
+export const readRequestBinding = async (
+  cwd: string,
+  signal: AbortSignal,
+): Promise<RequestBinding> => ({ cwd, head: await headIdentity(cwd, signal) });
+
+/** what a waiting review binds at admission. `tip` is a feedback batch's prepared commit, or the one a patch review outside a batch stages. */
+export interface PendingCapture {
+  batch?: ReviewBatch;
+  read: Promise<{ binding?: RequestBinding; tip?: string } | undefined>;
+  expansion?: ReviewExpansion;
+  capture: AbortController;
+}
+
+/** reads the binding, and the checked-out commit for a `tipped` request, within the control request's `deadline`. */
+export function captureRequest(
+  { cwd, tipped, deadline }: { cwd: string; tipped: boolean; deadline: number },
+  stop: AbortSignal,
+) {
+  const timeout = AbortSignal.timeout(
+    Math.max(0, deadline - Date.now() - replyMargin),
+  );
+
+  const capture = captureRead(
+    async (git) => ({
+      // a failed read leaves no binding, and the review then reports that in place of running
+      binding: await readRequestBinding(cwd, git).catch((error: unknown) => {
+        if (git.aborted) throw error;
+
+        return undefined;
+      }),
+      tip: tipped ? await reviewTip(cwd, git) : undefined,
+    }),
+    timeout,
+    stop,
+  );
+
+  return { timeout, ...capture };
+}
+
+/** why a review can't run or continue where it was requested, or nothing while `cwd` is still that checkout on that branch. */
+export async function requestBindingLost(
+  bound: RequestBinding,
+  cwd: string,
+  signal: AbortSignal,
+): Promise<string | undefined> {
+  if (cwd !== bound.cwd)
+    return 'the conversation left the directory that requested the review';
+
+  if (bound.head === undefined) return;
+
+  try {
+    if ((await headIdentity(cwd, signal)) === bound.head) return;
+  } catch (error) {
+    if (!signal.aborted)
+      return `the requesting checkout's branch could not be read: ${errorMessage(error)}`;
+
+    if (
+      error !== signal.reason &&
+      !(error instanceof Error && error.cause === signal.reason)
+    )
+      throw error;
+
+    return 'the requesting branch check was stopped';
+  }
+
+  return bound.head.startsWith(branchPrefix)
+    ? `the checkout left ${bound.head.slice(branchPrefix.length)}, the branch that requested the review`
+    : `the checkout left ${bound.head}, the detached commit that requested the review`;
+}

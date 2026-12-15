@@ -63,6 +63,30 @@ export class ReviewPreflights extends Map<
   }
 }
 
+/** the lines for a request that never ran and a continuation that never started. the agent's argument shows only in the transcript; the agent hears which request through its own context. */
+export const droppedLines = (
+  why: string,
+  argument: string | undefined,
+  continuing: string | undefined,
+) => [
+  ...(continuing === undefined
+    ? []
+    : [
+        {
+          shown: `Witch did not continue after /review ${continuing}: ${why}`,
+          retained: `Witch did not continue after the requested /review: ${why}`,
+        },
+      ]),
+  ...(argument === undefined
+    ? []
+    : [
+        {
+          shown: `Witch did not run /review ${argument}: ${why}`,
+          retained: `Witch did not run the requested /review: ${why}`,
+        },
+      ]),
+];
+
 export class ReviewCaptures {
   private readonly owners = new Map<Promise<void>, string>();
   private readonly joined = new WeakSet<Promise<void>>();
