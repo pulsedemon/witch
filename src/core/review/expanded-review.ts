@@ -62,7 +62,7 @@ export interface OutgoingReviewCommits {
 async function outgoingReviewCommits(
   root: string,
   revision: string,
-  requestedHead: string | undefined,
+  requestedHead: string,
   signal: AbortSignal,
 ): Promise<OutgoingReviewCommits> {
   const git = reviewGit(root, signal);
@@ -81,13 +81,7 @@ async function outgoingReviewCommits(
 
   const head = await commit('HEAD', 'Review HEAD');
 
-  if (
-    requestedHead !== undefined &&
-    (await commit(
-      requestedHead,
-      `Review head ${JSON.stringify(requestedHead)}`,
-    )) !== head
-  )
+  if (requestedHead !== head)
     throw new ExpandedReviewRefusal('HEAD changed since the review request.');
 
   return {
@@ -373,7 +367,8 @@ function pipeInterrupted(error: unknown, signal: AbortSignal) {
   );
 }
 
-const patchOptions = [
+/** how Witch reads the patch it shows reviewers, so a requester can read the same bytes first. */
+export const patchOptions = [
   '--patch',
   '--text',
   '--no-ext-diff',
@@ -388,7 +383,7 @@ const outgoingPatchKiB = 512;
 export async function readOutgoingPatch(
   root: string,
   revision: string,
-  requestedHead: string | undefined,
+  requestedHead: string,
   signal: AbortSignal,
 ) {
   const commits = await outgoingReviewCommits(
@@ -483,7 +478,13 @@ async function* treeEntries(
 ) {
   for await (const record of gitRecords(
     root,
-    ['ls-tree', '-rz', tip, ...(paths.length ? ['--', ...paths] : [])],
+    [
+      '--literal-pathspecs',
+      'ls-tree',
+      '-rz',
+      tip,
+      ...(paths.length ? ['--', ...paths] : []),
+    ],
     signal,
     track,
   )) {

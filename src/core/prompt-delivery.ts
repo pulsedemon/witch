@@ -286,6 +286,9 @@ export class PromptDelivery {
         'The control request ran out of time to capture the prepared commit.',
       );
 
+    if ((options?.base === undefined) !== (options?.head === undefined))
+      throw new Error('A review request names its base and head together.');
+
     this.host.reviews.request(argument, expansion !== undefined, options);
 
     const admission = batch

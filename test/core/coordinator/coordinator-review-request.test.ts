@@ -241,7 +241,7 @@ async function requestAndContinue(
       kind: 'review',
       files: 'plan.md',
       base,
-      head,
+      head: head ?? (base && (await git(h.cwd, 'rev-parse', 'HEAD')).trim()),
     });
   };
 
@@ -281,7 +281,7 @@ test('a blocker on untouched text settles after a based review declines it on ca
       ? `\`\`\`json\n${JSON.stringify({ declined: [{ blocker: 1, reason }] })}\n\`\`\``
       : undefined;
 
-  const continuation = await requestAndContinue(h, 'HEAD^');
+  const continuation = await requestAndContinue(h, base);
   assert.equal(h.rounds.length, 2);
   const patch = outgoingPatch(h.rounds[0]!.brief);
   assert.match(patch, /^-line 15\n\+the outgoing change$/m);
@@ -340,6 +340,20 @@ test('a based review sends a non-blocking finding on untouched text for correcti
   );
 });
 
+test('a request naming a base without a head is refused at admission', async (t) => {
+  const { h, base } = await outgoingReview(t);
+  const binding = await h.binding();
+  let reply: ControlOutcome | undefined;
+  const action = { kind: 'review', files: 'plan.md', base } as const;
+
+  h.claude.onSend = async () =>
+    void (reply = await callControl(binding, action));
+
+  await h.coordinator.send('Work');
+  assert.equal(reply?.kind, 'error');
+  assert.match(JSON.stringify(reply), /names its base and head together/);
+});
+
 test('a request whose head is no longer HEAD continues with the refusal before routing reviewers', async (t) => {
   const { h, base } = await outgoingReview(t);
   await requestAndContinue(h, base, base);
@@ -349,12 +363,12 @@ test('a request whose head is no longer HEAD continues with the refusal before r
 
 test('a request whose base names no commit continues with the refusal before routing reviewers', async (t) => {
   const { h, head } = await outgoingReview(t);
-  await requestAndContinue(h, 'no-such-commit', head);
+  await requestAndContinue(h, 'f'.repeat(40), head);
   assert.equal(h.rounds.length, 0);
 
   assert.match(
     reported(h),
-    /Witch could not complete \/review plan\.md: Review stopped: Review base "no-such-commit" does not name a commit/,
+    /Witch could not complete \/review plan\.md: Review stopped: Review base "f{40}" does not name a commit/,
   );
 });
 
@@ -463,7 +477,7 @@ for (const [name, bytes, notice] of [
     const base = await commitReviewFiles(h.cwd, 'base');
     await unlink(removed);
     await h.setLines({ 15: 'outgoing text' });
-    await commitReviewFiles(h.cwd, 'outgoing');
+    const head = await commitReviewFiles(h.cwd, 'outgoing');
     const continuation = await requestAndContinue(h, base);
     assert.equal(h.rounds.length, 1);
     assert.match(h.notice('Outgoing change omitted')!, notice);
@@ -474,9 +488,9 @@ for (const [name, bytes, notice] of [
       /Mark a finding blocking only when the text would mislead or act wrongly\./,
     );
 
-    assert.equal(
-      continuation.prompt,
-      `${follow}, using its outcome in the attached report.`,
+    // the push guards need both commits even when the patch can't be shown
+    assert.ok(
+      continuation.prompt.includes(`from base ${base} to HEAD ${head}.`),
     );
 
     assert.match(reported(h), /settled: round 1 found no blockers/);

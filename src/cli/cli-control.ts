@@ -23,6 +23,7 @@ import { interruptibleRead, readBytes } from '../core/review/review-files.js';
 import { controlWindow } from '../persistence/control-window.js';
 import {
   coordinationActionSchema,
+  commitId,
   reviewDeclinesBytes,
   selectionStatus,
 } from '../core/coordination/coordination-state.js';
@@ -304,9 +305,11 @@ export function parseCommand(args = process.argv.slice(2)) {
     if (values.review === undefined)
       throw new Error('--base requires --review.');
 
-    if (!values.base.trim()) throw new Error('--base is blank.');
+    if (values.head === undefined) throw new Error('--base requires --head.');
 
-    if (!values.head?.trim()) throw new Error('--base requires --head.');
+    for (const name of ['base', 'head'] as const)
+      if (!commitId.test(values[name]!))
+        throw new Error(`--${name} needs a full lowercase commit ID.`);
   } else if (values.head !== undefined)
     throw new Error('--head requires --base.');
 

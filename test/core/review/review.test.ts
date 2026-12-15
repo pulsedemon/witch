@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { Worker } from 'node:worker_threads';
 import { test, vi } from 'vitest';
@@ -875,11 +877,16 @@ test('the committed text check lists only the requested paths', async () => {
   const cwd = await scratch('review-committed-');
   await git(cwd, 'init', '-q');
   const blob = (await git(cwd, 'hash-object', '-w', '/dev/null')).trim();
+  await writeFile(join(cwd, 'other'), 'other\n');
+  const other = (await git(cwd, 'hash-object', '-w', 'other')).trim();
+  const magic = ':(literal)plan.md';
 
-  // a filename Git can't give as UTF-8, beside the one reviewed
+  // a name that reads as pathspec magic and one Git can't give as UTF-8, beside the one reviewed
   const made = spawnSync('git', ['-C', cwd, 'mktree', '-z'], {
     input: Buffer.concat([
-      Buffer.from(`100644 blob ${blob}\tplan.md\x00100644 blob ${blob}\tzz-`),
+      Buffer.from(
+        `100644 blob ${other}\t${magic}\x00100644 blob ${blob}\tplan.md\x00100644 blob ${blob}\tzz-`,
+      ),
       Buffer.from([0xff, 0]),
     ]),
     encoding: 'utf8',
@@ -905,9 +912,9 @@ test('the committed text check lists only the requested paths', async () => {
     await checkCommittedTexts(
       cwd,
       tip,
-      { 'plan.md': '' },
+      { 'plan.md': '', [magic]: 'other\n' },
       new AbortController().signal,
     ),
-    { 'plan.md': '' },
+    { 'plan.md': '', [magic]: 'other\n' },
   );
 });

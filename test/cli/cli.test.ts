@@ -779,7 +779,7 @@ test('--review sends its file argument through the bound mailbox and prints the 
     assert.match(text.stdout, /Review admitted/);
 
     const based = await run(
-      `${prefix} --review c.md --base HEAD^ --head HEAD --json`,
+      `${prefix} --review c.md --base aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --head bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb --json`,
     );
 
     assert.equal(based.code, 0, based.stderr);
@@ -788,7 +788,12 @@ test('--review sends its file argument through the bound mailbox and prints the 
     assert.deepEqual(seen, [
       { kind: 'review', files: 'a b.md c.md' },
       { kind: 'review', files: 'c.md' },
-      { kind: 'review', files: 'c.md', base: 'HEAD^', head: 'HEAD' },
+      {
+        kind: 'review',
+        files: 'c.md',
+        base: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        head: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      },
     ]);
 
     const declines = join(directory, 'declines.md');
@@ -801,7 +806,7 @@ test('--review sends its file argument through the bound mailbox and prints the 
     const declined = `${prefix} --review c.md --declined`;
 
     const carried = await run(
-      `${declined} ${quote(declines)} --base refs/remotes/origin/topic --head abc123 --json`,
+      `${declined} ${quote(declines)} --base aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --head bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb --json`,
     );
 
     assert.equal(carried.code, 0, carried.stderr);
@@ -811,8 +816,8 @@ test('--review sends its file argument through the bound mailbox and prints the 
       kind: 'review-declined',
       files: 'c.md',
       declined: 'c.md:3: stale link. Declined: tracked in #12.\n',
-      base: 'refs/remotes/origin/topic',
-      head: 'abc123',
+      base: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      head: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
     });
 
     const blank = join(directory, 'blank.md');
@@ -826,10 +831,26 @@ test('--review sends its file argument through the bound mailbox and prints the 
     await once(spawn('mkfifo', [fifo]), 'exit');
 
     for (const [command, reason] of [
-      [`${prefix} --base HEAD`, /--base requires --review/],
-      [`${prefix} --review c.md --base ${quote('   ')}`, /--base is blank/],
-      [`${prefix} --review c.md --base HEAD`, /--base requires --head/],
-      [`${prefix} --review c.md --head HEAD`, /--head requires --base/],
+      [
+        `${prefix} --base aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`,
+        /--base requires --review/,
+      ],
+      [
+        `${prefix} --review c.md --base aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`,
+        /--base requires --head/,
+      ],
+      [
+        `${prefix} --review c.md --head bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb`,
+        /--head requires --base/,
+      ],
+      [
+        `${prefix} --review c.md --base HEAD --head bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb`,
+        /--base needs a full lowercase commit ID/,
+      ],
+      [
+        `${prefix} --review c.md --base aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --head HEAD`,
+        /--head needs a full lowercase commit ID/,
+      ],
       [`${declined} ${quote(blank)}`, /is blank/],
       [`${declined} ${quote(binary)}`, /UTF-8/],
       [`${declined} ${quote(large)}`, /64 KiB/],

@@ -782,7 +782,7 @@ async function runReview(
   };
 
   const outgoing =
-    host.base === undefined || expansion
+    host.base === undefined || host.head === undefined || expansion
       ? undefined
       : await readOutgoingPatch(root, host.base, host.head, signal);
 
@@ -938,7 +938,7 @@ async function runReview(
       remaining,
       directory,
       ...(correctionDigests && { correctionDigests }),
-      outgoingCommits: based?.commits,
+      outgoingCommits: outgoing?.commits,
       ...(prepared && { verifiedBase: prepared.base }),
     };
   };

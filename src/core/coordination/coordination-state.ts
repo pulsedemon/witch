@@ -69,18 +69,9 @@ const choiceSchema = z.object({
 });
 
 export const reviewDeclinesBytes = 64 * 1024;
-
-const reviewCommit = z
-  .string()
-  .max(256)
-  .refine(
-    (ref) =>
-      ref.trim() !== '' &&
-      !/[\r\n\u2028\u2029]/.test(ref) &&
-      !ref.includes('\0'),
-    'A review commit must be a nonblank single line.',
-  )
-  .optional();
+/** a full object ID, since a ref could move between the request and the review. */
+export const commitId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const reviewCommit = z.string().regex(commitId).optional();
 
 export const coordinationActionSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('preview'), document: previewDocumentSchema }),
