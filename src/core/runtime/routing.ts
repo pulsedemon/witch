@@ -97,12 +97,16 @@ export function ruleFor(policy: Policy, kind: Work): string {
   return policy.work[kind] ?? (kind === 'review' ? 'both' : 'auto');
 }
 
-/** families of comparable capability, per each catalog's own descriptions; a shift lands on a runtime's first listed family, and `--tier` tries a row in order, then the weaker rows on a runtime the tier leaves out. */
+/** families of comparable capability, per each catalog's own descriptions; a pinned rule's shift lands on a runtime's first listed family, and `--tier` tries a row in order, the policy family first when the row lists it, then the weaker rows on a runtime the tier leaves out. */
 const tiers: Readonly<
   Record<Tier, Readonly<Record<string, readonly string[]>>>
 > = {
   strong: { claude: ['opus', 'fable'], codex: ['astra'] },
-  standard: { claude: ['sonnet'], codex: ['sol', 'terra'] },
+  standard: {
+    claude: ['sonnet'],
+    codex: ['sol', 'terra'],
+    opencode: ['glmfull', 'kimi'],
+  },
   cheap: { claude: ['haiku'], codex: ['luna'], opencode: ['glm', 'deepseek'] },
 };
 
@@ -196,7 +200,7 @@ export function resolve(
     return catalog.familiarOnly?.includes(runtime) &&
       !listed.some(({ id }) => id === name)
       ? {
-          refused: `${runtime} runs only ${listed.map(({ id }) => id).join(' and ')}, the models it can run with zero retention`,
+          refused: `${runtime} runs only ${new Intl.ListFormat('en-GB').format(listed.map(({ id }) => id))}, the models it can run with zero retention`,
         }
       : { model: name };
   }
@@ -289,7 +293,7 @@ function reading(
     .join('; ');
 }
 
-/** every level either runtime's catalog has reported, weakest first; a level outside it only ever matches exactly. */
+/** the ranked levels, weakest first; a level outside them, as opencode's `none`, only ever matches exactly. */
 const levels = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 
 /** a model without a catalog row keeps `wanted`, since an unlisted model or a failed catalog read leaves nothing to check it against. */
@@ -337,7 +341,7 @@ export function missing(runtime: string, catalog: Catalog): string {
 }
 
 function paid(runtime: string): string {
-  return `${runtime} runs cheap models on OpenRouter credits`;
+  return `${runtime} bills OpenRouter credits`;
 }
 
 /** a review's routes each carry the policy effort of the runtime they landed on, after any capacity shift, lowered to one the routed model lists. Runtimes in `sitOut` lose their routes unless that would leave none. */
@@ -769,7 +773,7 @@ function placement({
     );
 
     const ranked = candidates[0];
-    // cheap familiar-only models take read-only work before conversational credits or reserved allowance; at a tier with no family there they run a weaker one, so they take it only from reserved allowance or nowhere
+    // familiar-only models take read-only work before conversational credits or reserved allowance; at a tier with no family there they run a weaker one, so they take it only from reserved allowance or nowhere
     let cheaper: { runtime: string; model: string; note?: string } | undefined;
     let weaker: typeof cheaper;
 

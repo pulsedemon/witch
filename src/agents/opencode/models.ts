@@ -17,12 +17,24 @@ export const opencodeModels: readonly Model[] = [
     label: 'DeepSeek V4.1 Flash',
     efforts: ['none', 'low', 'high', 'max'],
   },
+  {
+    id: 'z-ai/glm-5.3',
+    label: 'GLM 5.3',
+    efforts: ['low', 'high', 'max'],
+  },
+  {
+    id: 'moonshotai/kimi-k3.1-pro',
+    label: 'Kimi K3.1 Pro',
+    efforts: ['none', 'low', 'high', 'max'],
+  },
 ];
 
-/** family names without a digit, since routing reads a name with a version as one model. */
+/** one-word family names without a digit, since routing reads a name with a version as one model and matches a family against a name's dash-separated segments. */
 export const opencodeFamilies: Readonly<Record<string, string>> = {
   glm: 'z-ai/glm-5.3-flash',
   deepseek: 'deepseek/deepseek-v4.1-flash',
+  glmfull: 'z-ai/glm-5.3',
+  kimi: 'moonshotai/kimi-k3.1-pro',
 };
 
 /** the opencode provider that serves every allowlisted model. */

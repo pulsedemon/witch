@@ -516,7 +516,7 @@ test('opencode familiar mode takes only an allowlisted model and one of its vari
   for (const [native, refusal] of [
     [
       ['--model', 'qwen/qwen3.8-flash'],
-      /runs only z-ai\/glm-5\.3-flash and deepseek\/deepseek-v4\.1-flash/,
+      /runs only z-ai\/glm-5\.3-flash, deepseek\/deepseek-v4\.1-flash, z-ai\/glm-5\.3 and moonshotai\/kimi-k3\.1-pro,/,
     ],
     [['--effort', 'high'], /requires --model/],
     [['--model', model, '--effort', 'medium'], /lists no medium effort/],

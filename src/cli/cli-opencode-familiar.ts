@@ -62,7 +62,7 @@ export function opencodeArguments(args: readonly string[]): {
 
   if (!listed)
     throw new Error(
-      `opencode runs only ${opencodeModels.map(({ id }) => id).join(' and ')}, the models it can run with zero retention; ${model} is not one.`,
+      `opencode runs only ${new Intl.ListFormat('en-GB').format(opencodeModels.map(({ id }) => id))}, the models it can run with zero retention; ${model} is not one.`,
     );
 
   if (effort && !listed.efforts.includes(effort))
