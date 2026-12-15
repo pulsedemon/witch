@@ -137,6 +137,8 @@ export async function harness(
   };
 
   const rounds: {
+    /** the reviewers' working directory, which exists only while they run. */
+    cwd: string;
     reviewers: Reviewer[];
     targets?: readonly string[];
     brief: string;
@@ -147,11 +149,12 @@ export async function harness(
   const run = coordinator.reviewers.run.bind(coordinator.reviewers);
 
   coordinator.reviewers.run = async (input) => {
-    const { reviewers, targets, signal } = input;
+    const { cwd, reviewers, targets, signal } = input;
     const briefFile = /< '([^']+)'$/.exec(reviewers[0]!.command)![1]!;
     const collected = new Set<number>();
 
     rounds.push({
+      cwd,
       collected,
       reviewers: [...reviewers],
       targets,

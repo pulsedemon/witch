@@ -579,7 +579,8 @@ async function deliverRetainedReview(
 
 async function collectReviewerBatch(
   host: ReviewHost,
-  cwd: string,
+  /** read once a reviewer finishes, since a refused staging moves the round to the checkout. */
+  cwd: () => string,
   files: readonly string[],
   reviewers: readonly (Reviewer & { route: Routed })[],
   targets: () => Promise<RetainedReview['checkTargets']>,
@@ -602,7 +603,7 @@ async function collectReviewerBatch(
           host,
           reviewers[index]!,
           result,
-          cwd,
+          cwd(),
           files,
           targets,
           discovery,
@@ -885,6 +886,18 @@ async function runReview(
     return outcome(reason, false);
   };
 
+  /** a patch review outside a feedback batch stages this commit for its reviewers in both passes. */
+  let pushed: string | undefined;
+
+  if (!feedback && outgoingPatch !== undefined)
+    try {
+      pushed = await reviewTip(root, signal);
+    } catch (error) {
+      return stopped(
+        `the commit being pushed could not be read: ${errorMessage(error)}`,
+      );
+    }
+
   for (const number of prepared ? [2] : [1, 2]) {
     const verificationBlockers = verification?.blockers.length;
     const incomplete = `round ${number} did not complete`;
@@ -892,15 +905,15 @@ async function runReview(
     const committed =
       feedback && (!verification || prepared) ? feedback.tip : undefined;
 
-    const context = committed
-      ? { directory: join(directory, 'commit'), tip: committed }
+    const tip = committed ?? pushed;
+
+    // a directory per pass, so one that cleanup left behind can't refuse the next pass's staging
+    let context = tip
+      ? { directory: join(directory, `commit-${number}`), tip }
       : undefined;
 
-    const reviewerCwd = context?.directory ?? cwd;
-
-    const citationCwd = context
-      ? resolve(context.directory, relative(root, cwd))
-      : cwd;
+    const citationCwd = () =>
+      context ? resolve(context.directory, relative(root, cwd)) : cwd;
 
     let snapshot = await read();
     const committedCheckout = committed ? snapshot.texts : undefined;
@@ -1070,74 +1083,112 @@ async function runReview(
       targets,
       verification,
       async (settled) => {
-        const text = brief({
-          texts,
-          known: reported,
-          declined: host.declined,
-          outgoingPatch,
-          mechanicalDiff,
-          expandable: allowExpansion,
-          ...(context && { citationDirectory: relative(root, cwd) }),
-          ...(verification && {
-            verification: {
-              ...verification,
-              diff: await reviewDiff(
-                verification.texts,
-                prepared
-                  ? Object.fromEntries(
-                      Object.entries(texts).filter(([file]) =>
-                        Object.hasOwn(verification!.texts, file),
-                      ),
-                    )
-                  : texts,
-                signal,
-              ),
-            },
-          }),
-          ...(prepared &&
-            expansion && {
-              expanded: {
-                added: files.filter(
-                  (file) => !Object.hasOwn(expansion.discovery.texts, file),
-                ),
-                deleted: prepared.deleted,
-                history: prepared.history,
-                removals: prepared.removals,
-                omitted: Object.keys(expansion.discovery.texts).filter(
-                  (file) => !citations.includes(file),
-                ),
-              },
-            }),
-        });
-
-        // exclusive, so a link already at the path is never followed
-        await bounded(() => writeFile(briefFile, text, { flag: 'wx', signal }));
-        await verifyDirectories();
         const processes: Promise<void>[] = [];
-        const finishCleanup = context && host.contextCleanup();
+        const staged = context?.directory;
+        let finishCleanup: ReturnType<ReviewHost['contextCleanup']> | undefined;
+        let staging: Promise<void> | undefined;
 
-        const staging =
-          context &&
-          committedReviewContext(
+        const stage = ({ directory, tip }: NonNullable<typeof context>) => {
+          finishCleanup = host.contextCleanup();
+
+          return committedReviewContext(
             root,
-            context.tip,
-            context.directory,
+            tip,
+            directory,
             signal,
             (finished) => processes.push(finished),
           );
+        };
+
+        // the directory may appear after Escape releases a stalled staging operation
+        const removeContext = async (attempt: Promise<void>) => {
+          const remove = () => rm(staged!, { force: true, recursive: true });
+          const removing = finishCleanup!(attempt.then(remove, remove));
+          await bounded(() => removing).catch(() => {});
+        };
 
         try {
-          if (staging) await bounded(() => staging);
+          // a patch review stages before its brief says where reviewers read, so a tree staging refuses falls back to the checkout
+          if (context && !committed) {
+            const attempt = stage(context);
+
+            try {
+              await bounded(() => attempt);
+              staging = attempt;
+            } catch (error) {
+              await removeContext(attempt);
+
+              if (!(error instanceof ExpandedReviewRefusal)) throw error;
+
+              host.notice(
+                `Reviewers read repository context from the checkout, not the commit: ${errorMessage(error)}`,
+              );
+
+              context = undefined;
+            }
+          }
+
+          const text = brief({
+            texts,
+            known: reported,
+            declined: host.declined,
+            outgoingPatch,
+            mechanicalDiff,
+            expandable: allowExpansion,
+            ...(context && { citationDirectory: relative(root, cwd) }),
+            ...(verification && {
+              verification: {
+                ...verification,
+                diff: await reviewDiff(
+                  verification.texts,
+                  prepared
+                    ? Object.fromEntries(
+                        Object.entries(texts).filter(([file]) =>
+                          Object.hasOwn(verification!.texts, file),
+                        ),
+                      )
+                    : texts,
+                  signal,
+                ),
+              },
+            }),
+            ...(prepared &&
+              expansion && {
+                expanded: {
+                  added: files.filter(
+                    (file) => !Object.hasOwn(expansion.discovery.texts, file),
+                  ),
+                  deleted: prepared.deleted,
+                  history: prepared.history,
+                  removals: prepared.removals,
+                  omitted: Object.keys(expansion.discovery.texts).filter(
+                    (file) => !citations.includes(file),
+                  ),
+                },
+              }),
+          });
+
+          // exclusive, so a link already at the path is never followed
+          await bounded(() =>
+            writeFile(briefFile, text, { flag: 'wx', signal }),
+          );
+
+          await verifyDirectories();
+
+          if (context && !staging) staging = stage(context);
+
+          if (staging) await bounded(() => staging!);
 
           signal.throwIfAborted();
           lifetime.beginReviewerLaunch();
+          const reviewerCwd = context?.directory ?? cwd;
 
           return await host.reviewers.run({
             cwd: reviewerCwd,
             reviewers,
             targets: citations,
-            ...(citationCwd !== reviewerCwd && {
-              citationDirectory: citationCwd,
+            ...(citationCwd() !== reviewerCwd && {
+              citationDirectory: citationCwd(),
             }),
             ...(verificationBlockers !== undefined && { verificationBlockers }),
             signal: workerSignal,
@@ -1155,14 +1206,7 @@ async function runReview(
 
           throw error;
         } finally {
-          if (staging) {
-            // the directory may appear after Escape releases a stalled staging operation
-            const remove = () =>
-              rm(reviewerCwd, { force: true, recursive: true });
-
-            const removing = finishCleanup!(staging.then(remove, remove));
-            await bounded(() => removing).catch(() => {});
-          }
+          if (staging) await removeContext(staging);
         }
       },
     );
@@ -1185,7 +1229,7 @@ async function runReview(
       const review = reviewerFindings(
         result,
         reviewer.route,
-        citationCwd,
+        citationCwd(),
         citations,
         {
           lines,

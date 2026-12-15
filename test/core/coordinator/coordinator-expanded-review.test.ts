@@ -338,6 +338,8 @@ async function expanding(
     if (fault === 'declined on a CRLF checkout') {
       // discovery read the committed LF blob, and the checkout holds the same text as CRLF
       assert.match(brief, /The targets are unchanged\./);
+      // a feedback batch's unexpanded verification keeps the checkout, where a batch-bound retry can't shed a staging refusal
+      assert.equal(cwd, await files.realpath(x.cwd));
       const verdict = { blocker: 1, verdict: 'blocking', evidence: 'unfixed' };
 
       return [completed({ findings: [], verdicts: [verdict] })];
