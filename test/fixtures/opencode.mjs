@@ -135,6 +135,28 @@ const server = createServer((request, response) => {
     return;
   }
 
+  // unlogged: callers read the request log by position
+  if (request.method === 'GET' && request.url === '/api/location') {
+    const scripted = existsSync('opencode-location.json')
+      ? JSON.parse(readFileSync('opencode-location.json', 'utf8'))
+      : {};
+
+    writeFileSync('opencode-location-asked', '');
+
+    if (scripted.pending) return;
+
+    response
+      .writeHead(scripted.status ?? 200, { 'content-type': 'application/json' })
+      .end(
+        JSON.stringify({
+          directory: scripted.directory ?? process.cwd(),
+          project: { directory: scripted.project ?? process.cwd() },
+        }),
+      );
+
+    return;
+  }
+
   let text = '';
   request.setEncoding('utf8');
   request.on('data', (chunk) => (text += chunk));

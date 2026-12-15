@@ -1,3 +1,4 @@
+import { isAbsolute } from 'node:path';
 import { z } from 'zod';
 import { opencodeProvider } from './models.js';
 
@@ -51,6 +52,13 @@ const read = new Set<string>(
 );
 
 const createdSchema = z.object({ data: z.object({ id: z.string() }) });
+/** a relative or empty name can't be compared with the control directory. */
+const absolutePath = z.string().refine(isAbsolute);
+
+const locationSchema = z.object({
+  directory: absolutePath,
+  project: z.object({ directory: absolutePath }),
+});
 
 /** one opencode server's HTTP API, behind its Basic auth. */
 export class OpencodeClient {
@@ -62,6 +70,29 @@ export class OpencodeClient {
     private readonly agent: string,
   ) {
     this.authorization = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
+  }
+
+  /** the working directory and project directory the server resolved, which bound what its file tools read by path name. */
+  async location(
+    signal: AbortSignal,
+  ): Promise<{ directory: string; project: string }> {
+    const path = '/api/location';
+
+    const response = await fetch(`${this.url}${path}`, {
+      headers: { authorization: this.authorization },
+      signal,
+    });
+
+    const text = await response.text();
+
+    if (response.status !== 200)
+      throw new Error(
+        `opencode answered ${path} with ${response.status}: ${text}`,
+      );
+
+    const { directory, project } = locationSchema.parse(JSON.parse(text));
+
+    return { directory, project: project.directory };
   }
 
   async createSession(signal: AbortSignal): Promise<string> {
