@@ -595,26 +595,38 @@ test('unreserved room on a conversational runtime outranks opencode, and opencod
     standard,
   );
 
-  // a current reading that the OpenRouter key can't spend keeps the work on credits that can
-  const denied = ask({
-    ...pressure,
-    work: 'planning',
-    tier: 'standard',
-    accounts: {
-      ...pressure.accounts,
-      codex: credits,
-      opencode: {
-        limits: [],
-        creditAccess: { state: 'unavailable', observedAt: now },
+  // a current reading that the OpenRouter key can't spend, or that its balance is gone, keeps the work on credits that can
+  for (const [state, opencode] of [
+    ['key denied', { creditAccess: { state: 'unavailable', observedAt: now } }],
+    [
+      'balance gone',
+      {
+        funding: {
+          kind: 'credits',
+          unlimited: false,
+          available: false,
+          observedAt: now,
+        },
+        creditAccess: { state: 'available', observedAt: now },
       },
-    },
-  });
-
-  assert.deepEqual(placed(denied), {
-    runtime: 'codex',
-    model: 'gpt-6.1-sol',
-    from: 'claude',
-  });
+    ],
+  ] as const)
+    assert.deepEqual(
+      placed(
+        ask({
+          ...pressure,
+          work: 'planning',
+          tier: 'standard',
+          accounts: {
+            ...pressure.accounts,
+            codex: credits,
+            opencode: { limits: [], ...opencode },
+          },
+        }),
+      ),
+      { runtime: 'codex', model: 'gpt-6.1-sol', from: 'claude' },
+      state,
+    );
 
   // a tier opencode has no family for would run a weaker model, so credits that run the tier keep it
   assert.deepEqual(

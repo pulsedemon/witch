@@ -210,10 +210,11 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => {
         pid: number;
         env: Record<string, string>;
       },
+    /** the complete records so far; the stand-in ends each with a newline, and a read can land before one is whole. */
     served: async () =>
       (await readFile(join(work, 'opencode-requests.jsonl'), 'utf8'))
-        .trim()
         .split('\n')
+        .slice(0, -1)
         .map((line) => JSON.parse(line) as { path: string; body: unknown }),
   };
 }
