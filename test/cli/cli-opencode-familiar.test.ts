@@ -438,15 +438,20 @@ test('a run that ends before its prompt request returns still completes', async 
 
 test('stopping an opencode familiar stops its server', async ({ signal }) => {
   const f = await fixture({ mode: 'hang' });
+  let code: number | null;
 
-  await eventually(signal, 'the prompt', async () =>
-    (await exists(join(f.work, 'opencode-requests.jsonl')))
-      ? (await f.served()).some(({ path }) => path.endsWith('/prompt'))
-      : false,
-  );
+  try {
+    await eventually(signal, 'the prompt', async () =>
+      (await exists(join(f.work, 'opencode-requests.jsonl')))
+        ? (await f.served()).some(({ path }) => path.endsWith('/prompt'))
+        : false,
+    );
+  } finally {
+    f.child.kill('SIGTERM');
+    code = await f.exit();
+  }
 
-  f.child.kill('SIGTERM');
-  assert.equal(await f.exit(), 130);
+  assert.equal(code, 130);
   assert.ok(await exists(join(f.work, 'opencode-stopped')));
   assert.equal(f.actions('familiar-update').at(-1)!.progress.status, 'stopped');
 });

@@ -3,8 +3,10 @@ import type { Model } from '../types.js';
 /**
  * OpenRouter models with zero-retention endpoints that answer tool calls, billed to the user's OpenRouter credits;
  * familiar prompts carry the user's memory, so opencode runs no other model, and every request asks for zero retention
- * (`server.ts`). OpenRouter lists each model's ZDR endpoints at https://openrouter.ai/api/v1/endpoints/zdr. efforts are
- * each model's variants in opencode's catalog, and each lists one at or below the default review effort.
+ * (`server.ts`). OpenRouter lists each model's ZDR endpoints at https://openrouter.ai/api/v1/endpoints/zdr; count only
+ * those with `safety_retention` false, since the request flags leave the others to the account's and the key
+ * guardrail's Safety Retention settings. efforts are each model's variants in opencode's catalog, and each lists one at
+ * or below the default review effort.
  */
 export const opencodeModels: readonly Model[] = [
   {
