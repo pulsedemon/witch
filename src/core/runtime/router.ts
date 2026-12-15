@@ -6,7 +6,14 @@ import type { ControlOutcome } from '../../persistence/control.js';
 import type { RouteAction } from '../coordination/coordination-state.js';
 import type { Coordinator } from '../coordinator.js';
 import { agentLabel } from '../snapshot.js';
-import { familiarOnlyIds, routingView } from './familiar-only.js';
+import {
+  familiarOnlyIds,
+  familiarOnlyInstalled,
+  launchReason,
+  launchUnchecked,
+  routingView,
+} from './familiar-only.js';
+import type { LaunchCheck } from './familiar-only.js';
 import { modelName } from './models.js';
 import { route } from './routing.js';
 import type { Demand } from './demand.js';
@@ -14,7 +21,10 @@ import type { Demand } from './demand.js';
 /** bounded reads keep a route responsive when a usage probe, session inspection or connection check stalls. */
 export const refreshWait = 3000;
 
-/** cancellation suppresses late notices that would land in another conversation. */
+/**
+ * cancellation suppresses late notices that would land in another conversation. `launchDirectory` is where the route's
+ * familiars start when that isn't the conversation's directory.
+ */
 export function router(
   coordinator: Pick<Coordinator, 'snapshot' | 'accountUsage' | 'notice'>,
   policy: Pick<DelegationStore, 'read'>,
@@ -22,10 +32,12 @@ export function router(
   checkConnection: () => Promise<boolean | undefined>,
   wait: () => Promise<unknown> = () =>
     delay(refreshWait, undefined, { ref: false }),
+  checkLaunch?: LaunchCheck,
 ) {
   return async (
     action: RouteAction,
     signal?: AbortSignal,
+    launchDirectory?: string,
   ): Promise<ControlOutcome> => {
     const { snapshot } = coordinator;
     const cwd = snapshot.conversation?.cwd;
@@ -65,6 +77,10 @@ export function router(
     let connected: boolean | undefined;
     let readingDemand = true;
     let timedOut = false;
+    const launch = familiarOnlyInstalled() ? checkLaunch : undefined;
+    let refusal = launch ? launchUnchecked : undefined;
+    // stops the Git lookup of a check the read wait gave up on
+    const checking = new AbortController();
 
     // a read that expires near the timer would otherwise report the timeout twice
     const timeOut = () => {
@@ -94,6 +110,12 @@ export function router(
         checkConnection().then((value) => {
           connected = value;
         }),
+        launch &&
+          launchReason(launch, launchDirectory ?? cwd, checking.signal).then(
+            (value) => {
+              refusal = value;
+            },
+          ),
         readDemand(Date.now() + refreshWait)
           .then(
             (value) => {
@@ -117,11 +139,18 @@ export function router(
       wait(),
     ]);
 
+    checking.abort();
+
     if (!active()) return cancelled;
 
     if (readingDemand) timeOut();
 
-    const view = routingView(coordinator.snapshot, connected);
+    const view = routingView(
+      coordinator.snapshot,
+      connected,
+      undefined,
+      refusal,
+    );
 
     const decision = route({
       ...action,

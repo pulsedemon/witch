@@ -4,6 +4,7 @@ import {
   opencodeModels,
 } from '../../agents/opencode/models.js';
 import type { Model } from '../../agents/types.js';
+import { errorMessage } from '../../errors.js';
 import type { Snapshot } from '../snapshot.js';
 import type { ModelChoice } from './models.js';
 import type { Catalog } from './routing.js';
@@ -54,18 +55,49 @@ export const familiarOnlyModels: readonly ModelChoice[] =
     models.map((model) => ({ ...model, agent: id })),
   );
 
+/** asks why a familiar-only runtime's familiar can't start in a directory; an answer is the reason. */
+export type LaunchCheck = (
+  directory: string,
+  signal: AbortSignal,
+) => Promise<string | undefined>;
+
+/** why routing leaves a familiar-only runtime out while the check of its launch directory hasn't answered. */
+export const launchUnchecked =
+  "the check of the launch directory against Witch's control directory has not finished; route again shortly";
+
+/** the check's answer as a reason routing can show: a check `signal` cut short hasn't answered, and one that fails gives its error. */
+export async function launchReason(
+  check: LaunchCheck,
+  directory: string,
+  signal: AbortSignal,
+): Promise<string | undefined> {
+  try {
+    return await check(directory, signal);
+  } catch (error) {
+    return signal.aborted ? launchUnchecked : errorMessage(error);
+  }
+}
+
+/** whether any familiar-only runtime's executable resolves, so its launch directory is worth checking. */
+export function familiarOnlyInstalled(): boolean {
+  return familiarOnlyIds.some((id) => !!nativeExecutable(id));
+}
+
 /**
  * the runtimes and catalog routing reads: the snapshot's conversation runtimes, which `/model` also reads, plus each
- * familiar-only runtime whose pinned binary resolves and whose provider is connected.
+ * familiar-only runtime whose pinned binary resolves, whose provider is connected and whose familiar can start in the
+ * launch directory. `refusal` says why it can't, and is shown over the provider's state, which wouldn't change it.
  */
 export function routingView(
   snapshot: Pick<Snapshot, 'agents' | 'models' | 'latest'>,
   connected: boolean | undefined,
   installed: (runtime: string) => boolean = (runtime) =>
     !!nativeExecutable(runtime),
+  refusal?: string,
 ) {
   const pinned = familiarOnlyRuntimes.filter(({ id }) => installed(id));
-  const familiarOnly = connected ? pinned : [];
+  const offered = connected && refusal === undefined;
+  const familiarOnly = offered ? pinned : [];
 
   const catalog: Catalog = {
     models: [
@@ -80,11 +112,11 @@ export function routingView(
     },
     familiarOnly: familiarOnly.map(({ id }) => id),
     unavailable: Object.fromEntries(
-      connected
+      offered
         ? []
         : pinned.map(({ id, unconnected, checking }) => [
             id,
-            connected === undefined ? checking : unconnected,
+            refusal ?? (connected === undefined ? checking : unconnected),
           ]),
     ),
   };
