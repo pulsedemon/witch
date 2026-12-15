@@ -109,6 +109,22 @@ export interface CheckoutProgress {
 export const topLevel = (git: Git) => git('rev-parse', '--show-toplevel');
 
 /**
+ * the first fatal line of a Git call that exited 128 under `LC_ALL=C`. warnings can precede it, and a later line can be
+ * the rest of a path with a line break in it.
+ */
+export function fatalLine(error: unknown): string | undefined {
+  const { code, stderr } = error as { code?: unknown; stderr?: unknown };
+
+  return code === 128 && typeof stderr === 'string'
+    ? /^fatal: .*/m.exec(stderr)?.[0]
+    : undefined;
+}
+
+/** whether a Git call failed on Git's own answer that its directory is outside a repository. a broken .git file says `not a git repository: <path>` instead. */
+export const outsideRepository = (error: unknown): boolean =>
+  !!fatalLine(error)?.startsWith('fatal: not a git repository (');
+
+/**
  * the commit `ref` names. --end-of-options keeps a ref named like an option from being read as a flag, and --verify
  * keeps rev-parse from echoing that separator ahead of the commit.
  */

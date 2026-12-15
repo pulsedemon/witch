@@ -1,16 +1,22 @@
 import { randomUUID } from 'node:crypto';
 import { open } from 'node:fs/promises';
+import { devNull } from 'node:os';
+import { parse } from 'node:path';
 import type { FamiliarProgress } from '../agents/familiar-report.js';
 import { withEffort } from '../agents/familiar-requests.js';
 import { nativeExecutable } from '../agents/executable.js';
 import type { OpencodeEvent } from '../agents/opencode/client.js';
 import { opencodeModels, opencodeProvider } from '../agents/opencode/models.js';
-import { startServer } from '../agents/opencode/server.js';
+import { launchEnvironment, startServer } from '../agents/opencode/server.js';
 import type { OpencodeServer } from '../agents/opencode/server.js';
 import { withTail } from '../agents/stderr.js';
 import { toolTitle } from '../agents/tool-title.js';
 import type { ExhaustedLimit, TaskStatus } from '../agents/types.js';
-import { gitIn, topLevel } from '../core/repository/checkout-git.js';
+import {
+  fatalLine,
+  outsideRepository,
+} from '../core/repository/checkout-git.js';
+import { runCommand } from '../core/repository/command.js';
 import {
   insideDirectory,
   interruptibleRead,
@@ -173,23 +179,55 @@ export async function runOpencodeFamiliar(
 
     const cwd = prepared?.cwd ?? process.cwd();
 
-    const repository = await topLevel(gitIn(cwd, abort.signal)).catch(
-      () => undefined,
+    // opencode asks Git from the server's environment, where an inherited GIT_DIR is gone and no config home holds a Git config
+    const repository = await runCommand(
+      'git',
+      ['rev-parse', '--show-toplevel'],
+      {
+        cwd,
+        timeout: 60_000,
+        env: {
+          ...launchEnvironment(devNull),
+          LC_ALL: 'C',
+          GIT_TERMINAL_PROMPT: '0',
+        },
+        signal: abort.signal,
+      },
+    ).then(
+      ({ stdout }) => stdout.replace(/\n$/, ''),
+      (error: unknown) => {
+        abort.signal.throwIfAborted();
+
+        // a bare repository, or its inside, has no working tree for opencode's tools to reach
+        if (
+          outsideRepository(error) ||
+          fatalLine(error) ===
+            'fatal: this operation must be run in a work tree'
+        )
+          return undefined;
+
+        throw new Error(
+          `Could not tell whether ${cwd} is in a Git checkout that holds Witch's control directory: ${errorMessage(error)}`,
+        );
+      },
     );
 
-    const overlap = [cwd, repository].find(
-      (root) =>
-        root &&
-        (root === control ||
-          insideDirectory(root, control) ||
-          insideDirectory(control, root)),
-    );
-
-    if (overlap)
-      throw new Error(
-        `opencode can't keep grep and glob out of Witch's control directory, which overlaps ${overlap}; launch the familiar from a checkout.`,
+    const refuseOverlap = (roots: readonly (string | undefined)[]) => {
+      const overlap = roots.find(
+        (root) =>
+          root &&
+          (root === control ||
+            insideDirectory(root, control) ||
+            insideDirectory(control, root)),
       );
 
+      if (overlap)
+        throw new Error(
+          `opencode can't keep grep and glob out of Witch's control directory: ${overlap} overlaps ${control}, the directory holding it. Launch the familiar where the working directory, its Git working tree and the project opencode finds for it are all apart from that directory.`,
+        );
+    };
+
+    refuseOverlap([cwd, repository]);
     abort.signal.throwIfAborted();
 
     server = await startServer({
@@ -223,6 +261,17 @@ export async function runOpencodeFamiliar(
             : 'opencode familiar stopped before its prompt.',
         );
     }
+
+    // after the report, so Witch already watches the server if the wrapper dies during this read
+    const location = await client.location(abort.signal);
+
+    // opencode's own Git lookup can fail where the one above succeeded, so both answers count; a project at the filesystem root grants its tools nothing
+    refuseOverlap([
+      location.directory,
+      location.project === parse(location.project).root
+        ? undefined
+        : location.project,
+    ]);
 
     const names = new Map<string, string>();
     const connected = Promise.withResolvers<void>();

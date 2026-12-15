@@ -17,8 +17,9 @@ const agent = 'witch';
 const inherited = ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE'];
 
 /**
- * a read-only agent on `model`. denying everything else denies `external_directory`, which keeps out every path beyond
- * the working directory and its repository; grep and glob check only their pattern inside them.
+ * a read-only agent on `model`. denying everything else denies `external_directory`, which opencode asks for a path
+ * outside the working directory and the project directory it resolves, by path name. grep and glob check only their
+ * pattern inside those, so the wrapper refuses a launch where they overlap the directory holding Witch's control directory.
  */
 export function familiarConfig(model: string) {
   const reference = `${opencodeProvider}/${model}`;
