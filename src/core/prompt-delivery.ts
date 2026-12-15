@@ -35,6 +35,7 @@ import {
 } from './review/review-run.js';
 import type { MergeContinuation } from './repository/merge-continuation.js';
 import type { PullRequestRepair } from './repository/pr-repair.js';
+import { unbound } from './repository/review-ownership.js';
 import { shellCommand, skillCall, ranCommand } from './prompts.js';
 import {
   joining,
@@ -101,9 +102,6 @@ interface PendingCapture {
   expansion?: ReviewExpansion;
   capture: AbortController;
 }
-
-const unbound =
-  "its pull request no longer holds this checkout's branch or task";
 
 export class PromptDelivery {
   /** prompts taken from the queue's head whose user row isn't saved yet. */
@@ -723,16 +721,9 @@ export class PromptDelivery {
     if (!bound || !record) return;
 
     try {
-      if (
-        bound.owner !== record.id ||
-        !(await this.coordination?.reviews.owns(
-          bound.claim,
-          bound.pullRequest,
-          undefined,
-          signal,
-        ))
-      )
-        return unbound;
+      if (!this.coordination) return unbound;
+
+      return await this.coordination.reviews.lost(bound, record.id, signal);
     } catch (error) {
       if (
         signal.aborted &&

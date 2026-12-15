@@ -397,7 +397,7 @@ test('a branch switched before the awaited review stops it and its continuation'
 
   assert.ok(
     r.noticed(
-      "Witch did not run /review plan.md: its pull request no longer holds this checkout's branch or task",
+      "Witch did not run /review plan.md: the checkout is on another branch than its pull request's",
     ),
   );
 
@@ -688,7 +688,7 @@ test('losing the claim while the continuation is parked stops only the continuat
 
   assert.ok(
     r.noticed(
-      'Witch stopped /review plan.md before its continuation: its pull request no longer holds',
+      "Witch stopped /review plan.md before its continuation: this conversation has no active claim in this checkout's project",
     ),
   );
 });
