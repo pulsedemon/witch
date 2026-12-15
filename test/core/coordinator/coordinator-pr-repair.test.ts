@@ -8,6 +8,10 @@ import { answerInstruction } from '../../../src/core/coordination/peer-requests.
 import { conversationRecordSchema } from '../../../src/core/state.js';
 import type { Repository } from '../../../src/core/repository/repository.js';
 import { parsePullRequest } from '../../../src/core/repository/pull-requests.js';
+import {
+  repairContinuation,
+  repairInstruction,
+} from '../../../src/core/repository/pr-repair.js';
 import { callControl } from '../../../src/persistence/control.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { reviewSource } from '../../fixtures/github-reviews.js';
@@ -88,6 +92,22 @@ test('a turn names the blocked pull request the checkout left', async (t) => {
   );
 });
 
+test("only a repair that merges the base names the merge collision check, in its continuation's later merges too", () => {
+  const binding = { owner: 'o', claim: 'c', pullRequest: openPullRequest() };
+  const failed = [{ name: 'verify' }];
+
+  assert.match(
+    repairContinuation(binding),
+    /Whenever main has advanced again, merge it [^.]*\. Before each merge of main, run the control command with --merge-collisions /,
+  );
+
+  for (const text of [
+    repairInstruction({ ...binding, failed }),
+    repairContinuation({ ...binding, failed }),
+  ])
+    assert.doesNotMatch(text, /merge-collisions/);
+});
+
 test('a conflict on the claimed pull request starts one repair turn per head and base, with its own instruction', async (t) => {
   const s = await setup(t);
   s.observe(s.read());
@@ -103,7 +123,11 @@ test('a conflict on the claimed pull request starts one repair turn per head and
     ),
   );
 
-  assert.match(repair!.prompt, /without rebasing/);
+  assert.match(
+    repair!.prompt,
+    /fetch main\. Before each merge of main, run the control command with --merge-collisions <the fetched main commit> from the checkout\. When it lists a file or fails, stop before merging, .* Then merge main into the pull request branch without rebasing\./,
+  );
+
   assert.match(repair!.prompt, /Don't merge or edit the pull request/);
   assert.doesNotMatch(repair!.context ?? '', /Witch confirmed on GitHub/);
 

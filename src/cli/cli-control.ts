@@ -326,6 +326,31 @@ export function parseCommand(args = process.argv.slice(2)) {
     };
   }
 
+  // answered from Git in the working directory, so the control prefix an agent appends it to goes unused
+  if (values['merge-collisions'] !== undefined) {
+    const allowed: readonly string[] = [
+      'merge-collisions',
+      'json',
+      ...bindingOptions,
+    ];
+
+    if (
+      !values['merge-collisions'] ||
+      positionals.length ||
+      Object.keys(values).some((name) => !allowed.includes(name))
+    )
+      throw new Error(
+        '--merge-collisions needs a commit and takes only --json and the control prefix.',
+      );
+
+    return {
+      ...parsed,
+      control: undefined,
+      familiar: undefined,
+      spawn: undefined,
+    };
+  }
+
   if (values.apply && values['recover-directory'] === undefined)
     throw new Error('--apply requires --recover-directory.');
 

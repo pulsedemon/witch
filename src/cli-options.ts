@@ -4,6 +4,7 @@ export const cliOptions = {
   help: { type: 'boolean', short: 'h' },
   'recover-directory': { type: 'string' },
   apply: { type: 'boolean' },
+  'merge-collisions': { type: 'string' },
   'control-dir': { type: 'string' },
   'control-conversation': { type: 'string' },
   'control-activation': { type: 'string' },
