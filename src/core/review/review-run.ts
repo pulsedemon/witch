@@ -1076,7 +1076,7 @@ async function runReview(
           declined: host.declined,
           outgoingPatch,
           mechanicalDiff,
-          expandable: allowExpansion && !verification,
+          expandable: allowExpansion,
           ...(context && { citationDirectory: relative(root, cwd) }),
           ...(verification && {
             verification: {

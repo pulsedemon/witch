@@ -750,6 +750,17 @@ test("both briefs carry a request's earlier declines as fenced data with the rul
     /cannot be completed within the review targets and the task's authorization; a repeated blocker whose authorized fix falls outside these targets goes under "expand" instead\. /,
   );
 
+  // verification of a review whose discovery could expand rejects a decline that rests on the target boundary
+  assert.match(
+    brief({ texts, known: [], verification, expandable: true }),
+    / Discovery could extend this review past its targets, so a reason that rests only on the fix falling outside them does not hold when the fix is within the task's authorization\. /,
+  );
+
+  assert.doesNotMatch(
+    brief({ texts, known: [], declined, verification, expandable: true }),
+    /can extend past its targets for a blocker/,
+  );
+
   assert.doesNotMatch(brief({ texts, known: [] }), /earlier review requests/);
 
   assert.doesNotMatch(

@@ -30,6 +30,8 @@ const reviewGitEnv = () => ({
   LC_ALL: 'C',
   GIT_GRAFT_FILE: '/dev/null',
   GIT_NO_LAZY_FETCH: '1',
+  // older Git ignores GIT_NO_LAZY_FETCH, so transports stay disabled too
+  GIT_ALLOW_PROTOCOL: '',
   GIT_TERMINAL_PROMPT: '0',
 });
 
