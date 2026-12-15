@@ -138,6 +138,9 @@ function turnNotice(
     if (repair.failed)
       return `Repairing failed checks on #${repair.pullRequest.number}: ${repair.failed.map((check) => checkLabel(check)).join(', ')}.`;
 
+    if (repair.blocked)
+      return `Repairing the blocked merge on #${repair.pullRequest.number} into ${repair.pullRequest.base}.`;
+
     return `Repairing the conflict on #${repair.pullRequest.number} with ${repair.pullRequest.base}.`;
   }
 
@@ -830,7 +833,11 @@ export class TurnRunner {
               ? this.coordination?.events.answered(conversation.id)
               : undefined,
           // a conflict repair's instruction carries it, and this context denies authorization to act on it
-          conflict: repair && !repair.failed ? undefined : this.host.conflict(),
+          conflict:
+            repair && !repair.failed && !repair.blocked
+              ? undefined
+              : this.host.conflict(),
+          blockedRepair: repair?.blocked,
           usage: this.usage.context(this.host.snapshot().agents),
           reviewWatch: this.feedback.context(),
           pullRequest: this.coordination?.observedPullRequest(scope.project),

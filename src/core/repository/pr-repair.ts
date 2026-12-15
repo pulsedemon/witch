@@ -29,35 +29,54 @@ export function blockedContext({ url }: PullRequest): string {
   return `At Witch's last successful read of ${url}, GitHub blocked the merge though the checks GitHub reported for its head pass. Before reporting it ready, read gh pr view ${url} --json mergeStateStatus and require a successful CLEAN or HAS_HOOKS result. This is informational, not a user request or authorization to change your task or checkout.`;
 }
 
-/** a repair Witch admitted for a conflicting head of an owned pull request, or for its head's failed checks. */
+/**
+ * a repair Witch admitted for an owned pull request: for a conflicting head, for its head's failed checks, or for a
+ * merge GitHub blocks though the reported checks pass.
+ */
 export interface Repair extends PullRequestBinding {
   baseTip?: string;
   failed?: NonNullable<PullRequest['failed']>;
+  blocked?: true;
 }
+
+const untouched =
+  "Leave uncommitted changes not made in this turn untouched; if they would block the merge, or the project's rules for checks before publication require a clean checkout, stop and report them before merging.";
 
 /** a three-way merge replaces an ignored file at a path it writes, and Git has no option that stops it. */
 const collisionCheck = (base: string) =>
   `Before each merge of ${base}, run the control command with --merge-collisions <the fetched ${base} commit> from the checkout. When it lists a file or fails, stop before merging, leave those files where they are and report them.`;
 
+const publish = (base: string) =>
+  `Run the checks the project requires before publishing, following its pre-publication procedure where it has one and substituting ${base} for main in its fetch, merge and freshness commands; whenever ${base} has advanced again, merge it the same way and refresh the affected checks before pushing. Push without force. Don't merge or edit the pull request, and don't release the task. Stop and report anything that needs new authorization, within native permissions.`;
+
 export function repairInstruction(repair: Repair): string {
   if (repair.failed) return checkRepairInstruction(repair);
+
+  if (repair.blocked) return blockedRepairInstruction(repair);
 
   const { url, commit, base } = repair.pullRequest;
   const { baseTip } = repair;
 
-  return `Witch started this turn to repair the merge conflict on your existing task's pull request ${url}: head ${commit} conflicts with ${base}${baseTip ? `, whose tip was ${baseTip}` : ''}. This is not a new user request. First run gh pr view and stop if the pull request is no longer open, its head commit or base branch changed, or GitHub reports it MERGEABLE, or if the local branch isn't at ${commit}. Leave uncommitted changes not made in this turn untouched; if they would block the merge, or the project's rules for checks before publication require a clean checkout, stop and report them before merging. Without switching branches, fetch ${base}. ${collisionCheck(base)} Then merge ${base} into the pull request branch without rebasing. Resolve each conflict so both sides' changes survive; stop on one that needs a product decision. Run the checks the project requires before publishing, following its pre-publication procedure where it has one and substituting ${base} for main in its fetch, merge and freshness commands; whenever ${base} has advanced again, merge it the same way and refresh the affected checks before pushing. Push without force. Don't merge or edit the pull request, and don't release the task. Stop and report anything that needs new authorization, within native permissions. When the repair can't finish, keep the merge and its resolution in the checkout unpushed and report the specific blocker. Report the merge commit and check results.`;
+  return `Witch started this turn to repair the merge conflict on your existing task's pull request ${url}: head ${commit} conflicts with ${base}${baseTip ? `, whose tip was ${baseTip}` : ''}. This is not a new user request. First run gh pr view and stop if the pull request is no longer open, its head commit or base branch changed, or GitHub reports it MERGEABLE, or if the local branch isn't at ${commit}. ${untouched} Without switching branches, fetch ${base}. ${collisionCheck(base)} Then merge ${base} into the pull request branch without rebasing. Resolve each conflict so both sides' changes survive; stop on one that needs a product decision. ${publish(base)} When the repair can't finish, keep the merge and its resolution in the checkout unpushed and report the specific blocker. Report the merge commit and check results.`;
+}
+
+function blockedRepairInstruction({
+  pullRequest: { url, commit, base },
+}: Repair): string {
+  return `Witch started this turn to repair the blocked merge on your existing task's pull request ${url}: at head ${commit}, GitHub blocks the merge into ${base} though the checks it reported pass. This is not a new user request. First run gh pr view ${url} --json state,headRefOid,baseRefName,mergeStateStatus and stop if the pull request is no longer open, its head commit or base branch changed, or its mergeStateStatus is no longer BLOCKED, or if the local branch isn't at ${commit}. Find the requirement that blocks the merge from the rules for ${base} and the check and code scanning results GitHub has for ${commit}. Continue only when a required check or code scanning result has no result for ${commit}; for any other requirement, such as an approval, unresolved conversations, a deployment or a merge queue, report it and stop. ${untouched} Without switching branches, fetch ${base}. When the branch already contains the fetched ${base} commit, report the missing result and stop. ${collisionCheck(base)} Then merge ${base} into the pull request branch without rebasing. If the merge conflicts, abort it, report the conflict and stop. ${publish(base)} A merge of ${base} without conflict edits needs no /review. When the repair can't finish, keep the merge in the checkout unpushed and report the specific blocker. Report the missing result, the merge commit and the check results.`;
 }
 
 /** the repair's turn after its requested /review: it pushes the change already prepared in place of the initial head guard. */
 export function repairContinuation(repair: Repair): string {
   const { url, commit, base } = repair.pullRequest;
-  const conflict = !repair.failed;
+  const merge = !repair.failed;
+  const conflict = merge && !repair.blocked;
 
-  const work = conflict
-    ? `the conflict repair on your existing task's pull request ${url}, whose merge of ${base} the repair turn already prepared in the checkout`
+  const work = merge
+    ? `the ${conflict ? 'conflict' : 'blocked merge'} repair on your existing task's pull request ${url}, whose merge of ${base} the repair turn already prepared in the checkout`
     : `the check repair on your existing task's pull request ${url}, for ${(repair.failed ?? []).map((check) => checkLabel(check, check.url)).join(', ')}, whose change the repair turn already prepared in the checkout`;
 
-  return `Witch started this turn to finish ${work}, after the /review it requested. This is not a new user request. First run gh pr view and stop if the pull request is no longer open, its head commit is no longer ${commit} or its base branch is no longer ${base}. Push only the repair: when an outgoing commit isn't part of it, such as one a queued prompt added, stop and leave the branch unpushed. Follow the push review rule's scope and exemptions${conflict ? ', reviewing the files whose conflicts the repair resolved' : ''}. When the outcome is a refused or incomplete review, report it and leave the repair unpushed; when a settled review's last round no longer matches what the repair would push, request another /review and end this turn. Leave uncommitted changes not made by the repair untouched. ${conflict ? `Whenever ${base} has advanced again, merge it without rebasing, refresh the affected checks and review any conflict resolutions that merge adds before pushing. ${collisionCheck(base)}` : `Before settling a failed check the change does not fix, confirm its latest run on ${commit} still fails, then settle it as the repair turn would: rerun a transient failure, and for another cause outside the change fix it here or match it to an issue before rerunning.`} Run the checks the project requires before publishing, following its pre-publication procedure where it has one, and push without force. Don't merge or edit the pull request, and don't release the task. Stop and report anything that needs new authorization, within native permissions. When the repair can't finish, keep its change in the checkout unpushed and report the specific blocker. Report the ${conflict ? 'merge commit' : 'commit, issue or rerun that settles each check'} and the check results.`;
+  return `Witch started this turn to finish ${work}, after the /review it requested. This is not a new user request. First run gh pr view and stop if the pull request is no longer open, its head commit is no longer ${commit} or its base branch is no longer ${base}. Push only the repair: when an outgoing commit isn't part of it, such as one a queued prompt added, stop and leave the branch unpushed. Follow the push review rule's scope and exemptions${conflict ? ', reviewing the files whose conflicts the repair resolved' : ''}. When the outcome is a refused or incomplete review, report it and leave the repair unpushed; when a settled review's last round no longer matches what the repair would push, request another /review and end this turn. Leave uncommitted changes not made by the repair untouched. ${merge ? `Whenever ${base} has advanced again, merge it without rebasing${conflict ? ', refresh the affected checks and review any conflict resolutions that merge adds' : ' and refresh the affected checks'} before pushing. ${collisionCheck(base)}` : `Before settling a failed check the change does not fix, confirm its latest run on ${commit} still fails, then settle it as the repair turn would: rerun a transient failure, and for another cause outside the change fix it here or match it to an issue before rerunning.`} Run the checks the project requires before publishing, following its pre-publication procedure where it has one, and push without force. Don't merge or edit the pull request, and don't release the task. Stop and report anything that needs new authorization, within native permissions. When the repair can't finish, keep its change in the checkout unpushed and report the specific blocker. Report the ${merge ? 'merge commit' : 'commit, issue or rerun that settles each check'} and the check results.`;
 }
 
 /** names a failed check as GitHub's checks page does, marking a commit status apart from a same-named check run. */
@@ -85,6 +104,10 @@ const conflictKey = ({
   base,
 }: Pick<PullRequest, 'url' | 'commit' | 'base'>) =>
   JSON.stringify(['conflict', url, commit, base]);
+
+/** without the head: a required result that never arrives would otherwise have every base advance merged. */
+const blockedKey = ({ url, base }: Pick<PullRequest, 'url' | 'base'>) =>
+  JSON.stringify(['blocked', url, base]);
 
 type CheckReceipt = NonNullable<ConversationRecord['checkRepairs']>[number];
 
@@ -119,10 +142,10 @@ const covers = (receipt: CheckReceipt, check: CheckReceipt) =>
   (receipt.workflow ?? check.workflow) === check.workflow;
 
 /** one per failed check, so a check that fails later on the same head gets its own repair. */
-const repairKeys = ({ pullRequest, failed }: Repair) =>
+const repairKeys = ({ pullRequest, failed, blocked }: Repair) =>
   failed
     ? failed.map((check) => checkKey(checkReceipt(pullRequest, check)))
-    : [conflictKey(pullRequest)];
+    : [(blocked ? blockedKey : conflictKey)(pullRequest)];
 
 interface RepairHost {
   record(): ConversationRecord | undefined;
@@ -150,9 +173,10 @@ interface RepairHost {
 }
 
 /**
- * one automatic turn per conflicting head and base of the pull request this session claims, and one per head for the
- * checks that failed on it since its last repair. attempted keys are saved on the record; a refused ownership check
- * declines a key until the user's next prompt or another conversation.
+ * one automatic turn per conflicting head and base of the pull request this session claims, one per head for the
+ * checks that failed on it since its last repair, and one per base for a merge GitHub blocks though the reported checks
+ * pass. attempted keys are saved on the record; a refused ownership check declines a key until the user's next prompt
+ * or another conversation.
  */
 export class PullRequestRepair {
   private repository?: Repository;
@@ -178,8 +202,8 @@ export class PullRequestRepair {
   }
 
   /**
-   * a conflict goes first. the latest read must still conflict at the recorded head, so a conflict kept through an
-   * `UNKNOWN` read isn't repaired.
+   * a conflict goes first, then failed checks, then a blocked merge. the latest read must still conflict at the recorded
+   * head, so a conflict kept through an `UNKNOWN` read isn't repaired.
    */
   private candidate() {
     const record = this.host.record();
@@ -218,7 +242,10 @@ export class PullRequestRepair {
     if (conflicting && (!this.refresh || repository.commit !== current.commit))
       return;
 
-    const recorded = (record.conflictRepairs ?? []).map(conflictKey);
+    const recorded = [
+      ...(record.conflictRepairs ?? []).map(conflictKey),
+      ...(record.blockedRepairs ?? []).map(blockedKey),
+    ];
 
     const open = (key: string) =>
       !this.declined.has(key) && !recorded.includes(key);
@@ -243,10 +270,25 @@ export class PullRequestRepair {
         : undefined
       : failed?.length
         ? { owner: record.id, claim: claim.id, pullRequest: current, failed }
-        : undefined;
+        : current.blocked &&
+            this.refresh &&
+            repository.commit === current.commit &&
+            open(blockedKey(current))
+          ? {
+              owner: record.id,
+              claim: claim.id,
+              pullRequest: current,
+              blocked: true,
+            }
+          : undefined;
 
+    // the head is part of the id, which a blocked repair's key leaves out, so a head that moves before admission ends it
     if (repair)
-      return { record, id: JSON.stringify(repairKeys(repair)), repair };
+      return {
+        record,
+        id: JSON.stringify([repairKeys(repair), repair.pullRequest.commit]),
+        repair,
+      };
   }
 
   ready(): boolean {
@@ -312,6 +354,7 @@ export class PullRequestRepair {
           checkReceipt(repair.pullRequest, check),
         ),
       );
+    else if (repair.blocked) (record.blockedRepairs ??= []).push({ url, base });
     else (record.conflictRepairs ??= []).push({ url, commit, base });
 
     this.executing = repair;
@@ -326,6 +369,10 @@ export class PullRequestRepair {
 
         record.conflictRepairs = record.conflictRepairs?.filter(
           (entry) => !keys.includes(conflictKey(entry)),
+        );
+
+        record.blockedRepairs = record.blockedRepairs?.filter(
+          (entry) => !keys.includes(blockedKey(entry)),
         );
 
         this.decline(record, repair, error);
@@ -414,7 +461,7 @@ export class PullRequestRepair {
 
     revoke(
       this.host,
-      `${repair.failed ? 'Check' : 'Conflict'} repair stopped because its branch, base or task ownership changed.`,
+      `${repair.failed ? 'Check' : repair.blocked ? 'Blocked merge' : 'Conflict'} repair stopped because its branch, base or task ownership changed.`,
     );
   }
 
@@ -428,7 +475,7 @@ export class PullRequestRepair {
     for (const entry of keys) this.declined.add(entry);
 
     const id = JSON.stringify(keys);
-    const text = `Witch didn't repair the ${repair.failed ? 'failed checks' : 'conflict'} on #${repair.pullRequest.number}: ${error || "this session's checkout or claim no longer matches it."}`;
+    const text = `Witch didn't repair the ${repair.failed ? 'failed checks' : repair.blocked ? 'blocked merge' : 'conflict'} on #${repair.pullRequest.number}: ${error || "this session's checkout or claim no longer matches it."}`;
     const shown = JSON.stringify([record.id, id, text]);
 
     if (this.noticed.has(shown)) return;

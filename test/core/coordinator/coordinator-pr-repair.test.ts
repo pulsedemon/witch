@@ -150,24 +150,6 @@ test('a conflict on the claimed pull request starts one repair turn per head and
   await until('second repair', () => s.repairs().length === 2);
 });
 
-test('a claimed blocked pull request gets a notice without a repair turn', async (t) => {
-  const s = await setup(t);
-  const { stop } = s.watch(s.blockedRead());
-  t.onTestFinished(stop);
-
-  await when(s.c, () =>
-    s.notices().some((text) => text.startsWith('Merge blocked on')),
-  );
-
-  assert.equal(s.c.repair.ready(), false);
-  await s.c.send('check status');
-
-  assert.deepEqual(
-    s.x.a.inputs.map(({ prompt }) => prompt),
-    ['check status'],
-  );
-});
-
 test('a repair is flagged automatic from its admission read until it settles', async (t) => {
   const s = await setup(t);
   const refreshed = Promise.withResolvers<void>();
