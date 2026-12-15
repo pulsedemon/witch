@@ -31,11 +31,25 @@ test('a blocked repair merges the base only for a required result that never ran
   const instruction = repairInstruction(repair);
 
   const gate =
-    /gh pr view \S+ --json state,headRefOid,baseRefName,mergeable,mergeStateStatus,isDraft,reviewDecision,statusCheckRollup succeeds and shows the pull request open at head a1b2c3 into main, MERGEABLE, with mergeStateStatus BLOCKED, not a draft, with no awaited review or requested changes, and with a nonempty check rollup whose every entry is a check run with conclusion SUCCESS, NEUTRAL or SKIPPED, whatever its status field says, or a commit status whose state isn't FAILURE, ERROR, PENDING or EXPECTED/
+    /gh pr view \S+ --json state,headRefOid,baseRefName,mergeable,mergeStateStatus,isDraft,reviewDecision,statusCheckRollup succeeds and shows the pull request open at head a1b2c3 into main, MERGEABLE, with mergeStateStatus BLOCKED, isDraft false and reviewDecision either an empty string or APPROVED, and with a nonempty check rollup whose every entry is a check run with conclusion SUCCESS, NEUTRAL or SKIPPED, whatever its status field says, or a commit status whose state isn't FAILURE, ERROR, PENDING or EXPECTED/
       .source;
 
-  const merge = new RegExp(
-    `Without switching branches, fetch main from the repository of \\S+, by its URL or a remote verified to point at it, and use that exact fetched commit for the steps below, now and whenever main advances\\. When the branch already contains that commit and this repair has merged nothing, report the missing result and stop\\. Before each merge of main, run the control command with --merge-collisions [^.]*\\. [^.]*\\. Then merge that commit into the pull request branch without rebasing\\. Before each merge of main and immediately before pushing, confirm that ${gate}, that the required result is still missing on the commit GitHub evaluates for it, that no other requirement blocks the merge and that the checkout holds only this repair's merges on top of a1b2c3; stop, leaving any merge unpushed, when one of those fails\\. If a merge conflicts, abort it, report the conflict and stop\\. Push only this repair's merge commit, by its SHA, to refs/heads/feat/x in the pull request's head repository, as gh pr view \\S+ --json headRepositoryOwner,headRepository names it, by its URL or a remote verified to point at it\\. Before reporting the pull request ready, read gh pr view \\S+ --json mergeStateStatus and require a successful CLEAN or HAS_HOOKS result\\.`,
+  const stillBlocked = `confirm that ${gate}, that the required result is still missing on the commit GitHub evaluates for it, that no other requirement blocks the merge and that the checkout holds only this repair's merges on top of a1b2c3; stop, leaving any merge unpushed, when one of those fails\\.`;
+
+  // in running order: the pinned fetch, each merge behind the gate, the checks, then the gate and the push
+  const steps = new RegExp(
+    [
+      `Without switching branches, fetch main from the repository of \\S+, by its URL or a remote verified to point at it, and use that exact fetched commit for the steps below, now and whenever main advances\\.`,
+      `When the branch already contains that commit and this repair has merged nothing, report the missing result and stop\\.`,
+      `Before each merge of main, run the control command with --merge-collisions [^.]*\\. [^.]*\\.`,
+      `Before each merge of main, ${stillBlocked}`,
+      `Then merge that commit into the pull request branch without rebasing\\. If a merge conflicts, abort it, report the conflict and stop\\.`,
+      `Next run the checks the project requires before publishing, following its pre-publication procedure where it has one, with every fetch, merge and freshness command in it using main from the repository of \\S+ in place of main from origin; whenever main has advanced there, merge it as above and refresh the affected checks\\.`,
+      `Once those checks pass on the commit to push, and whether or not main advanced, ${stillBlocked}`,
+      `Then push only this repair's merge commit, by its SHA, to refs/heads/feat/x in the pull request's head repository, as gh pr view \\S+ --json headRepositoryOwner,headRepository names it, by its URL or a remote verified to point at it, once\\. Prove a1b2c3 is an ancestor of that commit with GIT_GRAFT_FILE=/dev/null git --no-replace-objects merge-base --is-ancestor, and pass --force-with-lease=refs/heads/feat/x:a1b2c3 only as the expected-old-value guard for that proven fast-forward, so a branch deleted or moved since the check refuses the push; when the lease fails, leave the merge unpushed and report it\\.`,
+      `After the push, before reporting the pull request ready, read gh pr view \\S+ --json mergeStateStatus and require a successful CLEAN or HAS_HOOKS result\\.`,
+      `Don't merge or edit the pull request`,
+    ].join(' '),
   );
 
   for (const expected of [
@@ -43,20 +57,21 @@ test('a blocked repair merges the base only for a required result that never ran
       `First confirm that ${gate} and that the local branch is at a1b2c3, and stop otherwise\\.`,
     ),
     /results on the commit GitHub evaluates for each, a1b2c3 or the pull request's test merge commit\. Continue only when the one thing blocking it is a required check or code scanning result with no result on the commit GitHub evaluates for it; for any other requirement, [^.]*, report it and stop\./,
-    merge,
-    /Push without force\. Don't merge or edit the pull request/,
+    steps,
   ])
     assert.match(instruction, expected);
 
+  assert.doesNotMatch(instruction, /Push without force\./);
   const continuation = repairContinuation(repair);
   assert.match(continuation, /to finish the blocked merge repair on /);
 
   assert.match(
     continuation,
-    /Whenever main has advanced again, merge it as follows and refresh the affected checks before pushing\. Without switching branches, fetch main from the repository of /,
+    /merge only when main has advanced again, and run the rest whether or not it has\. Without switching branches, fetch main from the repository of /,
   );
 
-  assert.match(continuation, merge);
+  assert.match(continuation, steps);
+  assert.doesNotMatch(continuation, /and push without force/);
   assert.doesNotMatch(continuation, /conflicts? (the repair )?resol/);
 });
 
