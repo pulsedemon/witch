@@ -30,6 +30,8 @@ const reviewGitEnv = () => ({
   LC_ALL: 'C',
   GIT_GRAFT_FILE: '/dev/null',
   GIT_NO_LAZY_FETCH: '1',
+  // older Git ignores GIT_NO_LAZY_FETCH, so transports stay disabled too
+  GIT_ALLOW_PROTOCOL: '',
   GIT_TERMINAL_PROMPT: '0',
 });
 
@@ -319,6 +321,16 @@ function pipeInterrupted(error: unknown, signal: AbortSignal) {
   );
 }
 
+export const patchOptions = [
+  '--patch',
+  '--text',
+  '--no-ext-diff',
+  '--no-textconv',
+  '--no-color',
+  '--no-renames',
+  '--ignore-submodules=none',
+];
+
 async function* gitRecords(
   root: string,
   args: readonly string[],
@@ -357,10 +369,17 @@ async function* treeEntries(
   tip: string,
   signal: AbortSignal,
   track?: (finished: Promise<void>) => void,
+  paths: readonly string[] = [],
 ) {
   for await (const record of gitRecords(
     root,
-    ['ls-tree', '-rz', tip],
+    [
+      '--literal-pathspecs',
+      'ls-tree',
+      '-rz',
+      tip,
+      ...(paths.length ? ['--', ...paths] : []),
+    ],
     signal,
     track,
   )) {
@@ -542,12 +561,19 @@ export async function checkCommittedTexts(
   texts: Texts,
   signal: AbortSignal,
 ) {
-  const entries = await committedEntries(
-    root,
-    tip,
-    new Set(Object.keys(texts)),
-    signal,
-  );
+  const paths = Object.keys(texts);
+  const entries = new Map<string, Entry>();
+
+  // listed by path, so an unrelated path Git can't give as UTF-8 doesn't stop the check
+  if (paths.length)
+    for await (const [path, entry] of treeEntries(
+      root,
+      tip,
+      signal,
+      undefined,
+      paths,
+    ))
+      if (Object.hasOwn(texts, path)) entries.set(path, entry);
 
   return checkTexts(root, entries, texts, signal);
 }
@@ -886,16 +912,6 @@ export async function expandedTargets(
       await close();
     }
   };
-
-  const patchOptions = [
-    '--patch',
-    '--text',
-    '--no-ext-diff',
-    '--no-textconv',
-    '--no-color',
-    '--no-renames',
-    '--ignore-submodules=none',
-  ];
 
   const history = await readPatch([
     'log',

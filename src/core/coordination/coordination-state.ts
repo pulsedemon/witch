@@ -69,16 +69,35 @@ const choiceSchema = z.object({
 });
 
 export const reviewDeclinesBytes = 64 * 1024;
+export const outgoingPatchBytes = 512 * 1024;
+
+const outgoingPatch = z
+  .string()
+  .refine(
+    (text) => Buffer.byteLength(text) <= outgoingPatchBytes,
+    `The outgoing patch must fit within ${outgoingPatchBytes / 1024} KiB.`,
+  )
+  .refine(
+    (text) => text.isWellFormed() && !text.includes('\0'),
+    'The outgoing patch must use UTF-8 without NUL bytes.',
+  )
+  .refine((text) => text.trim() !== '', 'The outgoing patch is blank.')
+  .optional();
 
 export const coordinationActionSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('preview'), document: previewDocumentSchema }),
   z.object({ kind: z.literal('preview-status') }),
   z.object({ kind: z.literal('preview-close'), preview: z.string().uuid() }),
-  z.object({ kind: z.literal('review'), files: z.string() }),
+  z.object({
+    kind: z.literal('review'),
+    files: z.string(),
+    outgoingPatch,
+  }),
   // its own kind, so a host from before it refuses the request instead of dropping the declines
   z.object({
     kind: z.literal('review-declined'),
     files: z.string(),
+    outgoingPatch,
     declined: z
       .string()
       .refine(
@@ -232,15 +251,17 @@ export type CoordinationAction = z.infer<typeof coordinationActionSchema>;
 
 export type RouteAction = Extract<CoordinationAction, { kind: 'route' }>;
 
-export const declinedIn = (
-  action: Extract<CoordinationAction, { kind: 'review' | 'review-declined' }>,
-) => ('declined' in action ? action.declined : undefined);
+/** the text a `--review` request carries for its one review. */
+export interface ReviewCarried {
+  declined?: string;
+  outgoingPatch?: string;
+}
 
 /** records an agent's `--review` request, or throws the reason it can't run. */
 export type RequestReview = (
   files: string,
   deadline?: number,
-  declined?: string,
+  carried?: ReviewCarried,
 ) => void | Promise<void>;
 
 export type SessionPresence = z.infer<typeof sessionPresenceSchema>;

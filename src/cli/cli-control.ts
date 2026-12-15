@@ -23,6 +23,7 @@ import { interruptibleRead, readBytes } from '../core/review/review-files.js';
 import { controlWindow } from '../persistence/control-window.js';
 import {
   coordinationActionSchema,
+  outgoingPatchBytes,
   reviewDeclinesBytes,
   selectionStatus,
 } from '../core/coordination/coordination-state.js';
@@ -178,7 +179,7 @@ function familiarMode(
 }
 
 function controlAction(
-  name: Exclude<(typeof actionOptions)[number], 'preview'>,
+  name: Exclude<(typeof actionOptions)[number], 'preview' | 'review'>,
   values: CommandValues,
 ): unknown {
   switch (name) {
@@ -187,9 +188,6 @@ function controlAction(
 
     case 'preview-close':
       return { kind: 'preview-close', preview: values['preview-close'] };
-
-    case 'review':
-      return { kind: 'review', files: values.review };
 
     case 'peers':
       return { kind: 'peers' };
@@ -346,6 +344,7 @@ export function parseCommand(args = process.argv.slice(2)) {
     ...bindingOptions,
     ...actionOptions,
     'declined',
+    'outgoing',
     'summary',
     'alias',
     'opened-pr',
@@ -372,8 +371,9 @@ export function parseCommand(args = process.argv.slice(2)) {
 
   const flags = actionOptions.map((name) => `--${name}`);
 
-  if (values.declined !== undefined && values.review === undefined)
-    throw new Error('--declined requires --review.');
+  for (const option of ['declined', 'outgoing'] as const)
+    if (values[option] !== undefined && values.review === undefined)
+      throw new Error(`--${option} requires --review.`);
 
   if (values.reference && values.release === undefined)
     throw new Error('--reference requires --release.');
@@ -461,11 +461,12 @@ export function parseCommand(args = process.argv.slice(2)) {
   const action =
     name === 'preview'
       ? { kind: 'preview-file' as const, file: resolve(values.preview!) }
-      : name === 'review' && values.declined !== undefined
+      : name === 'review'
         ? {
-            kind: 'review-declined-file' as const,
+            kind: 'review-files' as const,
             files: values.review!,
-            file: resolve(values.declined),
+            declined: values.declined,
+            outgoing: values.outgoing,
           }
         : coordinationActionSchema.parse(controlAction(name, values));
 
@@ -691,25 +692,29 @@ function describe(outcome: ControlOutcome): string {
   }
 }
 
-/** reads one byte past the limit so the caller can refuse a larger file. a stalled filesystem can hold any step, close included, so `expired` releases the command and leaves the request to settle. */
-export async function declinedBytes(
+/** the file's text, refused when it is not a regular file, over `limit`, not UTF-8 or blank. a stalled filesystem can hold any step, close included, so `expired` releases the command and leaves the request to settle. */
+export async function readReviewText(
   path: string,
+  limit: number,
+  option: string,
   expired = AbortSignal.timeout(controlWindow),
   openFile = open,
-): Promise<Buffer> {
+): Promise<string> {
+  const label = `The ${option} file`;
+  let bytes: Buffer | undefined;
+
   try {
-    return await interruptibleRead(async () => {
+    bytes = await interruptibleRead(async () => {
       // one nonblocking open, so a fifo or a file that grows can't stall or outgrow the read
       const file = await openFile(
-        path,
+        resolve(path),
         constants.O_RDONLY | constants.O_NONBLOCK,
       );
 
       try {
-        if (!(await file.stat()).isFile())
-          throw new Error('The --declined file must be a regular file.');
+        if (!(await file.stat()).isFile()) return undefined;
 
-        return await readBytes(file, reviewDeclinesBytes + 1);
+        return await readBytes(file, limit + 1);
       } finally {
         await file.close();
       }
@@ -718,10 +723,23 @@ export async function declinedBytes(
     if (error !== expired.reason) throw error;
 
     throw new Error(
-      `The --declined file could not be read within ${controlWindow / 1000} seconds.`,
+      `${label} could not be read within ${controlWindow / 1000} seconds.`,
       { cause: error },
     );
   }
+
+  if (!bytes) throw new Error(`${label} must be a regular file.`);
+
+  if (bytes.length > limit)
+    throw new Error(`${label} must fit within ${limit / 1024} KiB.`);
+
+  if (!isUtf8(bytes)) throw new Error(`${label} must use UTF-8.`);
+
+  const text = bytes.toString('utf8');
+
+  if (!text.trim()) throw new Error(`${label} is blank.`);
+
+  return text;
 }
 
 export function writeControl(outcome: ControlOutcome, json: boolean): number {
@@ -776,26 +794,30 @@ export async function runControl(
         kind: 'preview' as const,
         document: JSON.parse(bytes.toString('utf8')),
       };
-    } else if (call.action.kind === 'review-declined-file') {
-      const bytes = await declinedBytes(call.action.file);
+    } else if (call.action.kind === 'review-files') {
+      const { files, declined, outgoing } = call.action;
 
-      if (bytes.length > reviewDeclinesBytes)
-        throw new Error(
-          `The --declined file must fit within ${reviewDeclinesBytes / 1024} KiB.`,
-        );
+      const outgoingPatch =
+        outgoing === undefined
+          ? undefined
+          : await readReviewText(outgoing, outgoingPatchBytes, '--outgoing');
 
-      if (!isUtf8(bytes))
-        throw new Error('The --declined file must use UTF-8.');
+      if (outgoingPatch?.includes('\0'))
+        throw new Error('The --outgoing file contains a NUL byte.');
 
-      const declined = bytes.toString('utf8');
-
-      if (!declined.trim()) throw new Error('The --declined file is blank.');
-
-      action = {
-        kind: 'review-declined' as const,
-        files: call.action.files,
-        declined,
-      };
+      action =
+        declined === undefined
+          ? { kind: 'review' as const, files, outgoingPatch }
+          : {
+              kind: 'review-declined' as const,
+              files,
+              outgoingPatch,
+              declined: await readReviewText(
+                declined,
+                reviewDeclinesBytes,
+                '--declined',
+              ),
+            };
     } else action = call.action;
 
     let outcome: ControlOutcome = await send(action);

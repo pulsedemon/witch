@@ -22,6 +22,7 @@ import type { ConversationStore } from '../persistence/store.js';
 import type { Attachments } from './attachments.js';
 import type { Compaction } from './compaction.js';
 import type { SessionCoordination } from './coordination/coordination.js';
+import type { ReviewCarried } from './coordination/coordination-state.js';
 import type { ConversationPauses } from './coordination/conversation-pauses.js';
 import type { FeedbackController } from './review/feedback-controller.js';
 import {
@@ -149,8 +150,7 @@ export class PromptDelivery {
     private readonly coordination?: SessionCoordination,
   ) {
     if (coordination)
-      coordination.requestReview = (files, deadline, declined) =>
-        this.requestReview(files, deadline, declined);
+      coordination.requestReview = this.requestReview.bind(this);
   }
 
   get admitted(): Promise<unknown> {
@@ -239,7 +239,7 @@ export class PromptDelivery {
   requestReview(
     argument: string,
     deadline = Date.now() + controlWindow,
-    declined?: string,
+    { declined, outgoingPatch }: ReviewCarried = {},
   ): void | Promise<void> {
     const { phase } = this.host.snapshot();
 
@@ -286,7 +286,7 @@ export class PromptDelivery {
         'The control request ran out of time to capture the prepared commit.',
       );
 
-    this.host.reviews.request(argument, expansion !== undefined, declined);
+    this.host.reviews.request(argument, !!expansion, declined, outgoingPatch);
 
     const admission = batch
       ? this.captureReview(batch, expansion, deadline)
@@ -497,7 +497,8 @@ export class PromptDelivery {
       return true;
     }
 
-    const { argument, declined } = this.host.reviews.takeRequest()!;
+    const { argument, declined, outgoingPatch } = request;
+    this.host.reviews.takeRequest();
     this.feedback.reviewTaken();
     this.repair.reviewTaken();
     const outcome: string[] = [];
@@ -522,6 +523,7 @@ export class PromptDelivery {
       } else {
         const settled = await this.host.review(argument, {
           declined,
+          outgoingPatch,
           retain: (text) => outcome.push(text),
           finalCorrection: (digests) => (correctionDigests = digests),
           ...(pending &&
@@ -612,7 +614,7 @@ export class PromptDelivery {
 
     if (expansion && review) {
       this.expansionTurn = { batch: review, expansion };
-      instruction += `\n\nWitch requires expanded verification for this batch. This outcome does not authorize a push. Recheck the numbered blockers and the authority for each fix. Finish the authorized fixes, verify them, and commit only this batch's changes on ${expansion.tip}. Request /review from the checkout root. Cover the union of paths changed by outgoing commits outside the published base's history and paths changed from each merge base of the published base and prepared tip to that tip. Include paths in the published pull request's diff whose entries changed between its published head and the prepared tip. Outgoing merge commits contribute paths that differ from all parents. Name every path in that union still present at the tip, including paths changed on the published pull request before this batch. Use --review '' only when the union contains deletions and no paths still present at the tip. End this turn after admission without pushing, posting fix replies, or writing the receipt. If you cannot make the required fix or the request is refused, record the affected findings as blocked and give the reason.`;
+      instruction += `\n\nWitch requires expanded verification for this batch. This outcome does not authorize a push. Recheck the numbered blockers and the authority for each fix. Finish the authorized fixes, verify them, and commit only this batch's changes on ${expansion.tip}. Request /review from the checkout root. Cover the union of paths changed by outgoing commits outside the published base's history and paths changed from each merge base of the published base and prepared tip to that tip. Include paths in the published pull request's diff whose entries changed between its published head and the prepared tip. Outgoing merge commits contribute paths that differ from all parents. Name every path in that union still present at the tip, including paths changed on the published pull request before this batch. Use --review '' only when the union contains deletions and no paths still present at the tip. Pass no --outgoing, which this review ignores. End this turn after admission without pushing, posting fix replies, or writing the receipt. If you cannot make the required fix or the request is refused, record the affected findings as blocked and give the reason.`;
     } else if (verification)
       instruction += `\n\n${verificationInstruction(verification)}`;
 

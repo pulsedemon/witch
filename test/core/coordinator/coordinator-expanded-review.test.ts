@@ -51,6 +51,7 @@ type Fault =
   | 'missing initial commit'
   | 'working edit before discovery'
   | 'unchanged discovery checkout'
+  | 'declined on a CRLF checkout'
   | 'commit before discovery'
   | 'commit before verification'
   | 'working edit before verification'
@@ -101,6 +102,7 @@ async function expanding(
   const x = await setup(t, subdirectory);
   const root = join(x.f.root, 'A');
   const behavior = join(subdirectory, 'behavior.ts');
+  const outgoingPatch = `diff --git a/${behavior} b/${behavior}\n@@ -1 +1 @@\n-export const limit = 1;\n+export const limit = 2;\n`;
   const remote = await scratch('expanded-remote-');
   await git('init', '--bare', remote);
   const at = (...args: string[]) => git('-C', root, ...args);
@@ -129,7 +131,9 @@ async function expanding(
   const save = () =>
     record(x.f, x.a).then((state) => state.copilotReviews![0]!);
 
-  const request = (paths: string) => x.a.coordination.requestReview!(paths);
+  const request = (paths: string) =>
+    x.a.coordination.requestReview!(paths, undefined, { outgoingPatch });
+
   await mkdir(join(root, 'test'));
   await write(behavior, 'export const limit = 1;\n');
   await write('test/check.ts', 'export const expected = 1;\n');
@@ -147,8 +151,11 @@ async function expanding(
 
   const correctedCheck = 'export const expectedLimit = 2;\n';
 
-  if (fault === 'unchanged discovery checkout')
-    await write('.gitattributes', 'behavior.ts text eol=crlf\n');
+  const crlf =
+    fault === 'unchanged discovery checkout' ||
+    fault === 'declined on a CRLF checkout';
+
+  if (crlf) await write('.gitattributes', 'behavior.ts text eol=crlf\n');
 
   if (subdirectory) {
     await write('.gitattributes', 'guide.md text eol=crlf\n');
@@ -162,7 +169,7 @@ async function expanding(
     ...(deletions ? ['constructor'] : []),
     ...(fault === 'restored base deletion omitted' ? ['legacy.ts'] : []),
     ...(subdirectory ? ['.gitattributes', 'upstream.ts'] : []),
-    ...(fault === 'unchanged discovery checkout' ? ['.gitattributes'] : []),
+    ...(crlf ? ['.gitattributes'] : []),
   );
 
   await at('push', remote, initial + ':' + ref);
@@ -291,6 +298,13 @@ async function expanding(
     routes: [claudeRoute],
   });
 
+  const completed = (report: object | string) => ({
+    code: 0,
+    status: 'completed' as const,
+    model: claudeRoute.model,
+    report: typeof report === 'string' ? report : fenced(report),
+  });
+
   x.c.reviewers.run = async (input) => {
     const { cwd, reviewers, targets, verificationBlockers } = input;
     const first = ++phase === 1;
@@ -308,25 +322,25 @@ async function expanding(
 
     if (first) {
       assert.deepEqual(targets, ['behavior.ts']);
+      assert.ok(brief.includes(outgoingPatch));
 
-      return [
-        {
-          code: 0,
-          status: 'completed',
-          model: claudeRoute.model,
-          report: fenced({
-            findings: [
-              {
-                file: 'behavior.ts',
-                line: 1,
-                blocking: true,
-                summary: 'the old behavior and its checker disagree',
-                correction: 'update the checker together with the behavior',
-              },
-            ],
-          }),
-        },
-      ];
+      const finding = {
+        file: 'behavior.ts',
+        line: 1,
+        blocking: true,
+        summary: 'the old behavior and its checker disagree',
+        correction: 'update the checker together with the behavior',
+      };
+
+      return [completed({ findings: [finding] })];
+    }
+
+    if (fault === 'declined on a CRLF checkout') {
+      // discovery read the committed LF blob, and the checkout holds the same text as CRLF
+      assert.match(brief, /The targets are unchanged\./);
+      const verdict = { blocker: 1, verdict: 'blocking', evidence: 'unfixed' };
+
+      return [completed({ findings: [], verdicts: [verdict] })];
     }
 
     assert.deepEqual(
@@ -342,6 +356,12 @@ async function expanding(
 
     assert.equal(verificationBlockers, 1);
     assert.match(brief, /update the checker together with the behavior/);
+    assert.ok(!brief.includes(outgoingPatch));
+
+    assert.match(
+      brief,
+      /Mark a finding blocking only when the text would mislead or act wrongly\./,
+    );
 
     const result = fenced({
       findings: subdirectory
@@ -379,13 +399,7 @@ async function expanding(
     });
 
     if (fault === 'stale retained review') {
-      const outcome = {
-        code: 0,
-        status: 'completed' as const,
-        model: claudeRoute.model,
-        report: result,
-      };
-
+      const outcome = completed(result);
       vi.spyOn(x.c.reviewers, 'retain').mockReturnValueOnce(true);
       verificationStarted.resolve();
       await releaseVerification.promise;
@@ -523,14 +537,7 @@ async function expanding(
       t.onTestFinished(unsubscribe);
     }
 
-    return [
-      {
-        code: 0,
-        status: 'completed',
-        model: claudeRoute.model,
-        report: result,
-      },
-    ];
+    return [completed(result)];
   };
 
   const writeBlocked = blockedWriter(save);
@@ -541,6 +548,9 @@ async function expanding(
 
     if (fault === 'unchanged discovery checkout')
       return fenced({ declined: [] });
+
+    if (fault === 'declined on a CRLF checkout')
+      return fenced({ declined: [{ blocker: 1, reason: 'declined' }] });
 
     return fault === 'conflicting reply'
       ? fenced({
@@ -557,8 +567,7 @@ async function expanding(
       await write(behavior, 'export const limit = 2;\n');
       prepared = await commit('feedback fix', behavior);
 
-      if (fault === 'unchanged discovery checkout')
-        await write(behavior, 'export const limit = 2;\r\n');
+      if (crlf) await write(behavior, 'export const limit = 2;\r\n');
 
       if (fault === 'replacement tip') {
         await write(behavior, 'export const limit = 3;\n');
@@ -1104,33 +1113,19 @@ test.for([
   },
 );
 
-test('a HEAD capture timeout preserves the expansion turn receipt and retry flag', async (t) => {
-  const run = await expanding(t, { fault: 'HEAD capture timed out' });
-  assert.equal(run.phase, 1);
-
-  assert.ok(
-    run.state.items.every(
-      (item) =>
-        retryable(item) &&
-        item.reason === 'the HEAD capture timed out and can be retried',
-    ),
-  );
-
-  assert.equal(await run.published(), run.initial);
-});
-
-test('a failed successor HEAD lookup refuses admission and preserves the receipt', async (t) => {
-  const run = await expanding(t, { fault: 'successor HEAD unavailable' });
-  assert.equal(run.phase, 1);
-
-  assert.ok(
-    run.state.items.every(
-      (item) => retryable(item) && item.reason === 'successor HEAD unavailable',
-    ),
-  );
-
-  assert.equal(await run.published(), run.initial);
-});
+test.for([
+  ['HEAD capture timed out', 'the HEAD capture timed out and can be retried'],
+  ['successor HEAD unavailable', 'successor HEAD unavailable'],
+] as const)(
+  '%s refuses admission and preserves the receipt and retry flag',
+  async ([fault, reason], t) => {
+    const run = await expanding(t, { fault });
+    const { items } = run.state;
+    assert.equal(run.phase, 1);
+    assert.ok(items.every((item) => retryable(item) && item.reason === reason));
+    assert.equal(await run.published(), run.initial);
+  },
+);
 
 test('a feedback review with an expired control deadline never queues', async (t) => {
   const x = await setup(t);
@@ -1159,6 +1154,7 @@ test.for([
   ['missing initial commit', 0, /could not capture the prepared commit/],
   ['working edit before discovery', 0, /reviewed bytes do not match/],
   ['unchanged discovery checkout', 1, /blockers were not applied/],
+  ['declined on a CRLF checkout', 2, /unresolved or new blockers/],
   ['replacement tip', 0, /reviewed bytes do not match/],
   ['commit before discovery', 0, /prepared review commit changed/],
   ['commit before verification', 1, /prepared review commit changed/],
