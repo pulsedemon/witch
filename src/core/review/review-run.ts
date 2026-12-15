@@ -1421,7 +1421,8 @@ async function runReview(
       };
     }
 
-    verification = { texts, blockers: sentBlockers, declined };
+    // the checkout as discovery found it, so a CRLF checkout of the committed text shows no edit
+    verification = { texts: checkedOut, blockers: sentBlockers, declined };
 
     if (
       declined.length < sentBlockers.length &&
