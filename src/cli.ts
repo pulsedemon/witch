@@ -69,6 +69,8 @@ Agent control (use the prefix supplied in the current Witch context):
   --tier <tier>       strong, standard or cheap: the capability tier for work that names no model
   --sit-out <runtime> leave a runtime out of a review route; repeatable
   --ownership <owner>/<repo>  report whether the signed-in GitHub user owns or belongs to a repository
+  --merge-collisions <commit>  list the untracked and ignored files a merge of the commit into
+                      this directory's checkout would replace; answered without a session
   --json              print the control result as JSON
 
 Delegated tasks (use the familiar prefix supplied in the current Witch context):
@@ -114,6 +116,7 @@ try {
     spawn === undefined &&
     !values.help &&
     values['recover-directory'] === undefined &&
+    values['merge-collisions'] === undefined &&
     !(process.stdin.isTTY && process.stdout.isTTY)
   )
     throw new Error('Witch needs an interactive terminal.');
@@ -165,6 +168,14 @@ if (familiar) {
 } else if (spawn !== undefined) {
   const { runSpawn } = await import('./cli/spawn.js');
   process.exitCode = await runSpawn(process.cwd(), spawn, defaultState);
+} else if (values['merge-collisions'] !== undefined) {
+  const { runMergeCollisions } = await import('./cli/merge-collisions.js');
+
+  process.exitCode = await runMergeCollisions(
+    process.cwd(),
+    values['merge-collisions'],
+    values.json ?? false,
+  );
 } else if (values['recover-directory'] !== undefined) {
   const { runRecoverDirectory } = await import('./cli/recover-directory.js');
 
