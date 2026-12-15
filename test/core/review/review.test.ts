@@ -14,6 +14,7 @@ import { shellWords } from '../../../src/agents/tool-title.js';
 import { checkCommittedTexts } from '../../../src/core/review/expanded-review.js';
 import {
   brief,
+  committedReference,
   correctionPrompt,
   findingsResend,
   parseFileReview,
@@ -24,6 +25,7 @@ import {
   reviewDiff,
 } from '../../../src/core/review/review.js';
 import type { Finding } from '../../../src/core/review/review.js';
+import { identity } from '../../fixtures/git.js';
 import { git } from '../../fixtures/memory.js';
 import { scratch } from '../../fixtures/scratch.js';
 
@@ -594,7 +596,7 @@ test('both briefs show the requester-supplied patch and condition blockers on ca
 
   assert.match(
     verified,
-    /Report a new blocker only when the outgoing change or a correction causes it, including a correction that restores text from the base/,
+    /Report a new blocker only when the outgoing change or a correction introduces the defect or makes it worse, including a correction that restores text from the base/,
   );
 
   assert.match(
@@ -735,7 +737,7 @@ test("both briefs carry a request's earlier declines as fenced data with the rul
   // a feedback discovery can expand, so a fix outside the targets is no ground for a decline
   assert.match(
     brief({ texts, known: [], declined, expandable: true }),
-    /stands only when its reason also shows the fix cannot be completed within the task's authorization; this review can extend past its targets, so a fix outside them is no ground\. /,
+    /stands only when its reason also shows the fix cannot be completed within the review targets and the task's authorization; this review can extend past its targets for a blocker, so for a blocker a fix outside them is no ground\. /,
   );
 
   assert.match(
@@ -745,7 +747,7 @@ test("both briefs carry a request's earlier declines as fenced data with the rul
       declined,
       allowExpansion: true,
     }).instruction,
-    /cannot be completed within the task's authorization; a repeated blocker whose authorized fix falls outside these targets goes under "expand"\. /,
+    /cannot be completed within the review targets and the task's authorization; a repeated blocker whose authorized fix falls outside these targets goes under "expand" instead\. /,
   );
 
   assert.doesNotMatch(brief({ texts, known: [] }), /earlier review requests/);
@@ -961,5 +963,43 @@ test('the committed text check lists only the requested paths', async () => {
       new AbortController().signal,
     ),
     { 'plan.md': '', [magic]: 'other\n' },
+  );
+});
+
+test('a committed reference read never fetches an object a partial clone lacks', async () => {
+  const root = await scratch('witch-review-partial-');
+  const origin = join(root, 'origin');
+  const clone = join(root, 'clone');
+  await git(root, 'init', '-q', origin);
+  await writeFile(join(origin, 'guide.md'), '# Guide\n');
+  await git(origin, 'add', 'guide.md');
+  await git(origin, ...identity, 'commit', '-qm', 'guide');
+  await git(origin, 'config', 'uploadpack.allowFilter', 'true');
+
+  await git(
+    root,
+    'clone',
+    '-q',
+    '--filter=blob:none',
+    '--no-checkout',
+    `file://${origin}`,
+    clone,
+  );
+
+  await assert.rejects(committedReference(clone, 'HEAD', 'guide.md', true));
+
+  // a commit the repository lacks is unknown, not a missing file
+  assert.equal(
+    await committedReference(clone, '1'.repeat(40), 'guide.md', false),
+    undefined,
+  );
+
+  assert.deepEqual(await committedReference(clone, 'HEAD', 'no.md', false), {
+    missing: true,
+  });
+
+  assert.match(
+    await git(clone, 'rev-list', '--objects', '--missing=print', 'HEAD'),
+    /^\?[0-9a-f]+$/m,
   );
 });
