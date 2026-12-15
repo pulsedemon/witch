@@ -15,6 +15,7 @@ import { hunks, wholeFile } from '../../agents/file-diff.js';
 import { errorMessage } from '../../errors.js';
 import { unlessGone } from '../../persistence/json.js';
 import type { FileDiff } from '../../agents/types.js';
+import { outsideRepository } from './checkout-git.js';
 import { statusEnv } from './repository.js';
 import { execute } from './work-tree-git.js';
 import type { GitRun } from './work-tree-git.js';
@@ -498,15 +499,7 @@ export class WorkTreeChanges {
       // only Git's own newline goes: a directory's name can end in a space
       top = stdout.replace(/\n$/, '');
     } catch (error) {
-      const { stderr } = error as { stderr?: unknown };
-
-      if (
-        exitCode(error) === 128 &&
-        typeof stderr === 'string' &&
-        // a broken .git file says `not a git repository: <path>` instead
-        /^fatal: not a git repository \(/m.test(stderr)
-      )
-        return undefined;
+      if (outsideRepository(error)) return undefined;
 
       throw error;
     }

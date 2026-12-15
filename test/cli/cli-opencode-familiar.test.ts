@@ -1,16 +1,18 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import type { ChildProcessByStdio } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, parse } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
+import { promisify } from 'node:util';
 import { test } from 'vitest';
 import type { FamiliarAction } from '../../src/agents/familiar-report.js';
 import { parseCommand } from '../../src/cli/cli-control.js';
 import { startupDeadlineMs } from '../../src/cli/familiar-run.js';
 import { ControlHost } from '../../src/persistence/control.js';
 import type { ControlRequest } from '../../src/persistence/control.js';
+import { unlessGone } from '../../src/persistence/json.js';
 import { quote } from '../../src/shell.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
@@ -24,6 +26,11 @@ const pendingResponse = {
   prompt: "request.url.endsWith('/prompt') && prompts === 0",
   resend: "request.url.endsWith('/prompt') && prompts === 1",
 };
+
+/** the runner's environment less the variables a Git hook sets, which would point Git at the runner's repository. */
+const withoutGit = Object.fromEntries(
+  Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')),
+);
 
 /** a wrapper launched beside a host that registers it, with the stand-in server and a working directory apart from Witch's control directory. */
 async function fixture(
@@ -39,6 +46,10 @@ async function fixture(
     verificationBlockers?: number;
     /** files written into the working directory before launch. */
     files?: Record<string, string>;
+    /** lays out repositories around the working directory before launch; `root` holds it and the control directory. */
+    prepare?: (root: string, work: string) => Promise<void>;
+    /** variables the wrapper inherits on top of the fixture's. */
+    env?: Record<string, string>;
   } = {},
 ) {
   const root = await scratch('opencode-familiar-');
@@ -48,6 +59,8 @@ async function fixture(
 
   for (const [name, text] of Object.entries(options.files ?? {}))
     await writeFile(join(work, name), text);
+
+  await options.prepare?.(root, work);
 
   const script = await readFile(
     new URL('../fixtures/opencode.mjs', import.meta.url),
@@ -113,11 +126,16 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => {
 
   const requests: ControlRequest[] = [];
   const errors: unknown[] = [];
+  const locationAsked = join(work, 'opencode-location-asked');
+  let askedBeforeReport: boolean | undefined;
 
   const host = await ControlHost.open(
     binding.directory,
     async (request) => {
       requests.push(request);
+
+      if (request.action.kind === 'familiar-process')
+        askedBeforeReport = await exists(locationAsked);
 
       return request.action.kind === 'familiar-register'
         ? {
@@ -163,9 +181,10 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => {
     {
       cwd,
       env: {
-        ...process.env,
+        ...withoutGit,
         WITCH_OPENCODE_EXECUTABLE: executable,
         OPENCODE_CONFIG: decoy,
+        ...options.env,
       },
       stdio: ['pipe', 'pipe', 'pipe'],
     },
@@ -195,6 +214,9 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => {
     report,
     child,
     actions,
+    locationAsked,
+    /** whether the server had been asked its location when Witch received its process report. */
+    askedBeforeReport: () => askedBeforeReport,
     output: () => output,
     exit: async () => {
       const code = await closed;
@@ -212,7 +234,11 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => {
       },
     /** the complete records so far; the stand-in ends each with a newline, and a read can land before one is whole. */
     served: async () =>
-      (await readFile(join(work, 'opencode-requests.jsonl'), 'utf8'))
+      (
+        (await unlessGone(
+          readFile(join(work, 'opencode-requests.jsonl'), 'utf8'),
+        )) ?? ''
+      )
         .split('\n')
         .slice(0, -1)
         .map((line) => JSON.parse(line) as { path: string; body: unknown }),
@@ -443,9 +469,7 @@ test('stopping an opencode familiar stops its server', async ({ signal }) => {
 
   try {
     await eventually(signal, 'the prompt', async () =>
-      (await exists(join(f.work, 'opencode-requests.jsonl')))
-        ? (await f.served()).some(({ path }) => path.endsWith('/prompt'))
-        : false,
+      (await f.served()).some(({ path }) => path.endsWith('/prompt')),
     );
   } finally {
     f.child.kill('SIGTERM');
@@ -478,6 +502,144 @@ test("a familiar whose working directory holds Witch's control directory is refu
     await exists(join(f.root, 'control', 'opencode-launch.json')),
     false,
   );
+});
+
+/** a refusal that came before the stand-in server could write its launch marker. */
+async function refusedBeforeLaunch(
+  f: Awaited<ReturnType<typeof fixture>>,
+  message: RegExp,
+) {
+  assert.equal(await f.exit(), 1);
+  assert.match(f.output(), message);
+  assert.equal(await exists(join(f.work, 'opencode-launch.json')), false);
+}
+
+const overlapRefusal =
+  /can't keep grep and glob out of Witch's control directory/;
+
+test('a familiar whose checkout lookup fails is refused before opencode starts', async () => {
+  const f = await fixture({
+    prepare: (_root, work) =>
+      writeFile(join(work, '.git'), 'gitdir: /nonexistent/witch-test\n'),
+  });
+
+  await refusedBeforeLaunch(
+    f,
+    /Could not tell whether .* is in a Git checkout/,
+  );
+});
+
+test("a familiar whose Git checkout holds Witch's control directory is refused before opencode starts", async () => {
+  const f = await fixture({
+    prepare: async (root) => {
+      await promisify(execFile)('git', ['init', '--quiet', root], {
+        env: withoutGit,
+      });
+    },
+  });
+
+  await refusedBeforeLaunch(f, overlapRefusal);
+});
+
+test("a familiar whose opencode project holds Witch's control directory is refused before it has a session", async () => {
+  const f = await fixture({
+    prepare: (root, work) =>
+      writeFile(
+        join(work, 'opencode-location.json'),
+        JSON.stringify({ project: root }),
+      ),
+  });
+
+  assert.equal(await f.exit(), 1);
+  assert.match(f.output(), overlapRefusal);
+  assert.deepEqual(await f.served(), []);
+});
+
+test('a familiar whose opencode refuses to report its location fails before it has a session', async () => {
+  const f = await fixture({
+    files: { 'opencode-location.json': JSON.stringify({ status: 500 }) },
+  });
+
+  assert.equal(await f.exit(), 1);
+  assert.match(f.output(), /opencode answered \/api\/location with 500/);
+  assert.deepEqual(await f.served(), []);
+});
+
+test('the server is reported as the native child before its location is read', async ({
+  signal,
+}) => {
+  const f = await fixture({
+    processReport: true,
+    files: { 'opencode-location.json': JSON.stringify({ pending: true }) },
+  });
+
+  try {
+    await eventually(signal, 'the location read', () =>
+      exists(f.locationAsked),
+    );
+  } finally {
+    f.child.kill('SIGTERM');
+    await f.exit();
+  }
+
+  assert.equal(f.askedBeforeReport(), false);
+});
+
+for (const [field, location] of [
+  ['working directory', { directory: '' }],
+  ['project directory', { project: 'relative/project' }],
+] as const)
+  test(`a familiar whose opencode reports a ${field} that is no absolute path fails before it has a session`, async () => {
+    const f = await fixture({
+      files: { 'opencode-location.json': JSON.stringify(location) },
+    });
+
+    assert.equal(await f.exit(), 1);
+    assert.deepEqual(await f.served(), []);
+  });
+
+test('a familiar in a repository with no working tree still launches', async () => {
+  const f = await fixture({
+    prepare: async (_root, work) => {
+      await promisify(execFile)('git', ['init', '--quiet', '--bare', work], {
+        env: withoutGit,
+      });
+    },
+  });
+
+  assert.equal(await f.exit(), 0, f.output());
+});
+
+test("a familiar whose broken .git names Git's outside-a-repository answer after a line break is still refused", async () => {
+  const f = await fixture({
+    prepare: (_root, work) =>
+      writeFile(
+        join(work, '.git'),
+        'gitdir: /nonexistent/witch-test\nfatal: not a git repository (or any of the parent directories): .git\n',
+      ),
+  });
+
+  await refusedBeforeLaunch(
+    f,
+    /Could not tell whether .* is in a Git checkout/,
+  );
+});
+
+test('a familiar whose opencode project is the filesystem root still runs', async () => {
+  const f = await fixture({
+    prepare: (root, work) =>
+      writeFile(
+        join(work, 'opencode-location.json'),
+        JSON.stringify({ project: parse(root).root }),
+      ),
+  });
+
+  assert.equal(await f.exit(), 0, f.output());
+});
+
+test('a familiar that inherits a GIT_DIR opencode never sees still launches outside a repository', async () => {
+  const f = await fixture({ env: { GIT_DIR: 'no-such-repository' } });
+  assert.equal(await f.exit(), 0, f.output());
 });
 
 test('opencode selecting the model on a provider other than OpenRouter fails the familiar', async () => {
