@@ -400,7 +400,7 @@ test('the fixed push instructions require exact review or verified final non-blo
       /a conflict repair reviews the files whose conflicts it resolved/,
       /request the review with --review, end the turn, and push only from the turn that holds its settled outcome/,
       /Outside a review-feedback turn, a request with a patch gives its reviewers repository files from the checked-out HEAD in place of the working tree, so keep the commit the patch's head names checked out from the request until the review has read its targets\. The outcome names the commit whose files they read; push only if the commit you push matches it in every file outside the targets, and otherwise request a fresh review/,
-      /When Witch can't stage that commit's tree, the outcome says which round's reviewers read repository context from the checkout, and Witch records nothing of what the checkout held\. That outcome supports a push only if you confirmed before requesting the review that the working tree matched the commit outside the targets and no turn since changed a file there; otherwise use a spell that reviews the exact outgoing change, or report the blocker and leave the commits unpushed/,
+      /When the review stops because Witch can't stage that commit's tree, use the spell exception for that push/,
       /The outgoing commits must match exactly what the last round read/,
       /When the Witch-authored continuation instruction gives checked target SHA-256 digests for a final non-blocking correction, it may commit and push that round's content-only fixes without another review/,
       /Git file mode changes in those fixes still require a spell review of the exact outgoing change/,

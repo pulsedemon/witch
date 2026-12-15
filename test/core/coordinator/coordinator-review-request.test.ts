@@ -350,7 +350,7 @@ test.for([
   ['files that differ only in case', /cannot keep apart: /],
   ['directories that differ only in case', /cannot keep apart: /],
 ] as const)(
-  'a review with a patch falls back to the checkout and says so when staging refuses %s',
+  'a review with a patch stops, without reading the checkout, when staging refuses %s',
   async ([kind, reason], t) => {
     const h = await outgoingReview(t);
     const seen = await uncommittedContext(h);
@@ -404,16 +404,10 @@ test.for([
     );
 
     await requestAndContinue(h, suppliedPatch);
-    assert.deepEqual(seen, [fromCheckout]);
-    assert.equal(h.rounds[0]!.cwd, await realpath(h.cwd));
-    assert.ok(h.rounds[0]!.brief.includes(suppliedPatchSection));
-
-    const fallback =
-      "Round 1's reviewers read repository context from the checkout, not the commit: ";
-
-    assert.match(h.notice(fallback) ?? '', reason);
-    assert.ok(reported(h).includes(fallback));
-    assert.match(reported(h), /^Witch ran \/review plan\.md: settled: /m);
+    assert.deepEqual(seen, []);
+    assert.equal(h.rounds.length, 0);
+    assert.match(reported(h), /^Witch could not complete \/review plan\.md: /m);
+    assert.match(reported(h), reason);
   },
 );
 
