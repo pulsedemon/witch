@@ -137,7 +137,7 @@ export async function harness(
   };
 
   const rounds: {
-    /** the reviewers' working directory, which exists only while they run. */
+    /** the reviewers' working directory. a staged one is removed once they finish. */
     cwd: string;
     reviewers: Reviewer[];
     targets?: readonly string[];

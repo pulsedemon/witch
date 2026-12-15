@@ -860,6 +860,8 @@ async function runReview(
       `Witch ran /review ${argument}: ${stop} · ${counted(rounds, 'round')} · ${counted(blockers, 'blocker')} sent for correction · ${verification?.declined.length ?? 0} declined · ${counted(nonBlocking, 'non-blocking finding')} sent · ${counted(remaining, 'mechanical failure')} ${ok ? (remaining === 1 ? 'remains' : 'remain') : 'at the last completed check'} · reports in ${directory}`,
     );
 
+    for (const round of checkoutRounds) host.retain(round);
+
     if (committedFailures.length)
       host.retain(
         [
@@ -886,6 +888,8 @@ async function runReview(
     return outcome(reason, false);
   };
 
+  /** rounds whose reviewers launched on the checkout because staging refused the commit. the continuation decides whether the checkout matched what it pushes. */
+  const checkoutRounds: string[] = [];
   /** a patch review outside a feedback batch stages this commit for its reviewers in both passes. */
   let pushed: string | undefined;
 
@@ -893,6 +897,9 @@ async function runReview(
     try {
       pushed = await reviewTip(root, signal);
     } catch (error) {
+      // a stop that could not confirm Git's exit stays a failure
+      if (signal.aborted) throw error;
+
       return stopped(
         `the commit being pushed could not be read: ${errorMessage(error)}`,
       );
@@ -1053,10 +1060,15 @@ async function runReview(
         workerSignal,
       ).then((check) => async (checkSignal) => {
         const headProblem = async () => {
-          if (!committed) return;
+          // a pass that fell back to the checkout staged no commit
+          const staged = committed ? undefined : context?.tip;
+
+          if (!committed && !staged) return;
 
           try {
-            await preparedHead(checkSignal);
+            if (committed) await preparedHead(checkSignal);
+            else if ((await reviewTip(root, checkSignal)) !== staged)
+              return 'has a report whose staged commit is no longer checked out';
           } catch (error) {
             if (checkSignal.aborted) throw error;
 
@@ -1070,7 +1082,7 @@ async function runReview(
 
         const freshness = await check(checkSignal);
 
-        return committed && typeof freshness === 'function'
+        return (committed || context) && typeof freshness === 'function'
           ? async () => (await headProblem()) ?? freshness()
           : freshness;
       }));
@@ -1087,6 +1099,7 @@ async function runReview(
         const staged = context?.directory;
         let finishCleanup: ReturnType<ReviewHost['contextCleanup']> | undefined;
         let staging: Promise<void> | undefined;
+        let fallback: string | undefined;
 
         const stage = ({ directory, tip }: NonNullable<typeof context>) => {
           finishCleanup = host.contextCleanup();
@@ -1120,10 +1133,8 @@ async function runReview(
 
               if (!(error instanceof ExpandedReviewRefusal)) throw error;
 
-              host.notice(
-                `Reviewers read repository context from the checkout, not the commit: ${errorMessage(error)}`,
-              );
-
+              fallback = `Round ${number}'s reviewers read repository context from the checkout, not the commit: ${errorMessage(error)}`;
+              host.notice(fallback);
               context = undefined;
             }
           }
@@ -1181,6 +1192,9 @@ async function runReview(
 
           signal.throwIfAborted();
           lifetime.beginReviewerLaunch();
+
+          if (fallback) checkoutRounds.push(fallback);
+
           const reviewerCwd = context?.directory ?? cwd;
 
           return await host.reviewers.run({

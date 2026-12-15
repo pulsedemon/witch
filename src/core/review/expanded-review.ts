@@ -1,5 +1,5 @@
 import { isUtf8 } from 'node:buffer';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, realpath, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { joinStops, NativeStop, stopDeadline } from '../../agents/shutdown.js';
 import { errorMessage } from '../../errors.js';
@@ -399,6 +399,8 @@ export async function committedReviewContext(
 ) {
   signal.throwIfAborted();
   await mkdir(directory, { mode: 0o700 });
+  const base = await realpath(directory);
+  const directories = new Set<string>();
   let remainingBytes = 256 * 1024 * 1024;
 
   await withGitBlobs(
@@ -438,8 +440,31 @@ export async function committedReviewContext(
 
         remainingBytes -= size;
         const file = resolve(directory, path);
-        await mkdir(dirname(file), { recursive: true });
-        await writeFile(file, bytes, { flag: 'wx', mode: 0o400, signal });
+        const parent = dirname(file);
+
+        const collision = new ExpandedReviewRefusal(
+          `The committed review context has paths this filesystem cannot keep apart: ${path}`,
+        );
+
+        try {
+          if (!directories.has(parent)) {
+            await mkdir(parent, { recursive: true });
+
+            // a case-insensitive filesystem resolves a differently spelled directory to the one already staged
+            if ((await realpath(parent)) !== resolve(base, dirname(path)))
+              throw collision;
+
+            directories.add(parent);
+          }
+
+          await writeFile(file, bytes, { flag: 'wx', mode: 0o400, signal });
+        } catch (error) {
+          throw ['EEXIST', 'ENOTDIR'].includes(
+            (error as NodeJS.ErrnoException).code ?? '',
+          )
+            ? collision
+            : error;
+        }
       }
     },
     track,

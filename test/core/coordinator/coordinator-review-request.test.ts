@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFile, realpath, unlink, writeFile } from 'node:fs/promises';
+import { readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { Refusal } from '../../../src/errors.js';
@@ -311,7 +311,13 @@ test("verification of a review with a patch reads the commit's files beside the 
         : {}
       : resolved('line 15 was corrected');
 
-  h.corrections.push(() => h.setLines({ 15: corrected }));
+  // a later commit to the helper would show if verification read HEAD again
+  h.corrections.push(async () => {
+    await h.setLines({ 15: corrected });
+    await writeFile(join(h.cwd, 'helper.ts'), 'later\n');
+    await commit(h, '-am', 'later helper');
+  });
+
   await requestAndContinue(h, suppliedPatch);
   assert.deepEqual(seen, [fromCommit, fromCommit]);
   assert.ok(h.rounds[1]!.brief.includes(corrected));
@@ -335,50 +341,75 @@ test('a review with a patch stops when the commit being pushed cannot be read', 
   assert.match(reported(h), /the commit being pushed could not be read: /);
 });
 
-test('a review with a patch falls back to the checkout, with a notice, when staging refuses the commit', async (t) => {
-  const h = await outgoingReview(t);
-  const seen = await uncommittedContext(h);
+test.for([
+  ['an invalid path', /Invalid path in the committed review context: \.GIT/],
+  ['files that differ only in case', /cannot keep apart: /],
+  ['directories that differ only in case', /cannot keep apart: /],
+] as const)(
+  'a review with a patch falls back to the checkout and says so when staging refuses %s',
+  async ([kind, reason], t) => {
+    const h = await outgoingReview(t);
+    const seen = await uncommittedContext(h);
 
-  const run = async (...args: string[]) =>
-    (await git('-C', h.cwd, ...args)).stdout.trim();
+    if (
+      kind !== 'an invalid path' &&
+      !(await stat(join(h.cwd, 'HELPER.ts')).catch(() => undefined))
+    )
+      t.skip('requires case-insensitive paths');
 
-  const made = spawnSync('git', ['-C', h.cwd, 'mktree', '-z'], {
-    input: `${await run('ls-tree', '-z', 'HEAD')}100644 blob ${await run('rev-parse', 'HEAD:helper.ts')}\t.GIT\0`,
-    encoding: 'utf8',
-  });
+    const run = async (...args: string[]) =>
+      (await git('-C', h.cwd, ...args)).stdout.trim();
 
-  assert.equal(made.status, 0, made.stderr);
+    const tree = (entries: string) => {
+      const made = spawnSync('git', ['-C', h.cwd, 'mktree', '-z'], {
+        input: entries,
+        encoding: 'utf8',
+      });
 
-  await run(
-    'update-ref',
-    'HEAD',
+      assert.equal(made.status, 0, made.stderr);
+
+      return made.stdout.trim();
+    };
+
+    const blob = `100644 blob ${await run('rev-parse', 'HEAD:helper.ts')}`;
+
+    const extra =
+      kind === 'an invalid path'
+        ? `${blob}\t.GIT\0`
+        : kind === 'files that differ only in case'
+          ? `${blob}\tHELPER.ts\0`
+          : `040000 tree ${tree(`${blob}\tfirst.ts\0`)}\tLib\0${'040000'} tree ${tree(`${blob}\tsecond.ts\0`)}\tlib\0`;
+
     await run(
-      '-c',
-      'user.name=fixture',
-      '-c',
-      'user.email=fixture@example.invalid',
-      'commit-tree',
-      made.stdout.trim(),
-      '-p',
+      'update-ref',
       'HEAD',
-      '-m',
-      'a path staging refuses',
-    ),
-  );
+      await run(
+        '-c',
+        'user.name=fixture',
+        '-c',
+        'user.email=fixture@example.invalid',
+        'commit-tree',
+        tree(`${await run('ls-tree', '-z', 'HEAD')}${extra}`),
+        '-p',
+        'HEAD',
+        '-m',
+        'a tree staging refuses',
+      ),
+    );
 
-  await requestAndContinue(h, suppliedPatch);
-  assert.deepEqual(seen, [fromCheckout]);
-  assert.equal(h.rounds[0]!.cwd, await realpath(h.cwd));
-  assert.ok(h.rounds[0]!.brief.includes(suppliedPatchSection));
+    await requestAndContinue(h, suppliedPatch);
+    assert.deepEqual(seen, [fromCheckout]);
+    assert.equal(h.rounds[0]!.cwd, await realpath(h.cwd));
+    assert.ok(h.rounds[0]!.brief.includes(suppliedPatchSection));
 
-  assert.ok(
-    h.notice(
-      'Reviewers read repository context from the checkout, not the commit: Invalid path in the committed review context: .GIT',
-    ),
-  );
+    const fallback =
+      "Round 1's reviewers read repository context from the checkout, not the commit: ";
 
-  assert.match(reported(h), /settled: round 1 found no blockers/);
-});
+    assert.match(h.notice(fallback) ?? '', reason);
+    assert.ok(reported(h).includes(fallback));
+    assert.match(reported(h), /^Witch ran \/review plan\.md: settled: /m);
+  },
+);
 
 test('a blocker on untouched text settles after a based review declines it on cause', async (t) => {
   const h = await outgoingReview(t);
