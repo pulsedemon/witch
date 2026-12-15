@@ -247,9 +247,13 @@ async function uncommittedContext(h: Harness) {
 
     seen.push({
       helper: await readFile(join(cwd, 'helper.ts'), 'utf8'),
-      untracked: await readFile(join(cwd, 'untracked.ts')).then(
+      untracked: await stat(join(cwd, 'untracked.ts')).then(
         () => true,
-        () => false,
+        (error: NodeJS.ErrnoException) => {
+          if (error.code !== 'ENOENT') throw error;
+
+          return false;
+        },
       ),
     });
   };
@@ -351,6 +355,7 @@ test.for([
   ['files that differ only in case', /cannot keep apart: /],
   ['directories that differ only in case', /cannot keep apart: /],
   ['a name the filesystem rejects', /could not be staged: /],
+  ['a tree Git cannot read', /could not be staged: Command failed: git /],
 ] as const)(
   'a review with a patch stops, without reading the checkout, when staging refuses %s',
   async ([kind, reason], t) => {
@@ -401,11 +406,15 @@ test.for([
         ...['-m', 'a tree staging refuses'],
       );
 
-    await run(
-      'update-ref',
-      'HEAD',
-      await refused('HEAD', await refused('HEAD~1')),
-    );
+    if (kind === 'a tree Git cannot read') {
+      const oid = await run('rev-parse', 'HEAD^{tree}');
+      await unlink(join(h.cwd, '.git/objects', oid.slice(0, 2), oid.slice(2)));
+    } else
+      await run(
+        'update-ref',
+        'HEAD',
+        await refused('HEAD', await refused('HEAD~1')),
+      );
 
     await requestAndContinue(h, suppliedPatch);
     assert.deepEqual(seen, []);

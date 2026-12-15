@@ -4,7 +4,12 @@ import { realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { setImmediate as yieldToEvents } from 'node:timers/promises';
 import { opencodeConnected } from '../../agents/opencode/connection.js';
-import { joinStops, NativeStop, stopDeadline } from '../../agents/shutdown.js';
+import {
+  joinStops,
+  NativeStop,
+  NativeStopTimeout,
+  stopDeadline,
+} from '../../agents/shutdown.js';
 import type { AgentStopOptions } from '../../agents/types.js';
 import { ReviewLifetime } from './review-lifetime.js';
 import { errorMessage } from '../../errors.js';
@@ -1150,7 +1155,21 @@ async function runReview(
             context.directory,
             signal,
             (finished) => processes.push(finished),
-          );
+          ).catch((error: unknown) => {
+            if (
+              committed ||
+              signal.aborted ||
+              // Git's exit is unconfirmed, so nothing may continue as if staging had ended
+              error instanceof NativeStopTimeout ||
+              error instanceof ExpandedReviewRefusal
+            )
+              throw error;
+
+            // a Git failure reading the pushed commit's tree stops the review with a reason, as an unreadable HEAD does
+            throw new ExpandedReviewRefusal(
+              `The committed review context could not be staged: ${errorMessage(error)}`,
+            );
+          });
 
         try {
           if (staging) await bounded(() => staging);
