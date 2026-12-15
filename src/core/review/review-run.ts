@@ -22,8 +22,7 @@ import {
   ExpandedReviewRefusal,
   reviewTip,
 } from './expanded-review.js';
-import type { ReviewExpansion, ReviewVerification } from './expanded-review.js';
-import type { RequestBinding } from './request-binding.js';
+import type { ReviewExpansion } from './expanded-review.js';
 import type { ReviewBatch } from './feedback-receipts.js';
 import {
   interruptibleDirectory,
@@ -74,6 +73,9 @@ export interface ReviewRequest {
 
   finalCorrection(digests: ReviewCorrectionDigests): void;
 
+  /** the review ended unsettled with blockers its reviewers reported. */
+  blockerStop?(): void;
+
   feedback?: {
     batch: ReviewBatch;
     tip: string;
@@ -83,20 +85,6 @@ export interface ReviewRequest {
     verifiedBase(base: string): void;
   };
 }
-
-/** a finished review whose continuation waits for delivery to reopen. it holds the outcome, which goes with that turn. */
-export interface ReviewContinuation {
-  argument: string;
-  outcome: string[];
-  binding?: RequestBinding;
-  correctionDigests?: ReviewCorrectionDigests;
-  expansion?: ReviewExpansion;
-  verification?: ReviewVerification;
-}
-
-/** the outcome quotes reviewer output, so it reaches the agent only as an untrusted report. */
-export const reviewReport = ({ argument, outcome }: ReviewContinuation) =>
-  [`Outcome of /review ${argument}:`, ...outcome].join('\n');
 
 /** what a review needs from the coordinator. */
 interface ReviewHost {
@@ -133,6 +121,7 @@ interface ReviewHost {
   retain(text: string): void;
 
   finalCorrection?: ReviewRequest['finalCorrection'];
+  blockerStop?: ReviewRequest['blockerStop'];
   feedback?: ReviewRequest['feedback'];
   declined?: ReviewRequest['declined'];
   outgoingPatch?: ReviewRequest['outgoingPatch'];
@@ -1344,6 +1333,7 @@ async function runReview(
     if (verification && (sentBlockers.length || outstanding.length)) {
       const reason = 'verification found unresolved or new blockers';
       const outcome = stopped(reason, `${reason} · reports in ${directory}`);
+      host.blockerStop?.();
       retainVerification(verification, false);
 
       return outcome;
@@ -1492,7 +1482,10 @@ async function runReview(
     if (
       declined.length < sentBlockers.length &&
       same(corrected.texts, checkedOut)
-    )
+    ) {
+      host.blockerStop?.();
+
       return stopped('the blockers were not applied');
+    }
   }
 }

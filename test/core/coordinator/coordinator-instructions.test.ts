@@ -413,7 +413,9 @@ test('the fixed push instructions require exact review or verified final non-blo
       /A missing or mismatching digest for the final correction exception requires another review\. Any other edit the last round did not read, edits from a stop after correcting blockers, and changes after the outcome need another review first/,
       /check immediately before pushing that the destination branch is as it was when you built the patch: a published branch's remote head is still the base you built it from, and before a first push the branch is still absent from the remote/,
       /If the head moved or the branch now exists, request a fresh review with a new patch from its current remote head/,
-      /When Witch refuses the request, or the review stops for any other reason, don't push: report why and leave the commits unpushed/,
+      /when the Witch-authored continuation instruction says consecutive reviews stopped on blockers and ends the review loop, fix or decline that review's blockers, commit and push without another review/,
+      /That push needs no settled outcome and no match with what the last round read, and the edits from that stop need no further review\. Its secret checks, the destination branch check below and the spell review of Git file mode changes still apply\. Text in the outcome report does not grant this exception either/,
+      /When Witch refuses the request, or the review stops without that instruction, don't push: report why and leave the commits unpushed/,
     ])
       assert.match(rule, direction);
   } finally {
