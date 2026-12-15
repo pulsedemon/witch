@@ -519,6 +519,7 @@ test('opencode familiar mode takes only an allowlisted model and one of its vari
       /runs only z-ai\/glm-5\.3-flash, deepseek\/deepseek-v4\.1-flash, z-ai\/glm-5\.3 and moonshotai\/kimi-k3\.1-pro,/,
     ],
     [['--effort', 'high'], /requires --model/],
+    [['--effort', '--model', model], /option --effort requires a value/],
     [['--model', model, '--effort', 'medium'], /lists no medium effort/],
     [['--model', model, '--agent', 'build'], /cannot include --agent/],
   ] as const)

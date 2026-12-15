@@ -21,6 +21,12 @@ const { catalog, installed } = routingView(
     models: [
       { agent: 'claude', id: 'opus', label: 'opus', efforts: [] },
       { agent: 'codex', id: 'gpt-6.1-sol', label: 'gpt-6.1-sol', efforts: [] },
+      {
+        agent: 'codex',
+        id: 'gpt-6.1-astra',
+        label: 'gpt-6.1-astra',
+        efforts: [],
+      },
     ],
     latest: {
       claude: {
@@ -269,7 +275,7 @@ test('the cheap tier sends read-only automatic work to opencode and keeps implem
   assert.equal(implementation.runtime, 'claude');
 });
 
-test('the standard tier keeps automatic work off opencode and picks its standard family once a rule sends work there', () => {
+test("the standard tier starts automatic work on its caller while nothing needs to shift, and picks opencode's standard family once a rule sends work there", () => {
   const automatic = ask({ work: 'investigation', tier: 'standard' });
   assert.ok('runtime' in automatic);
   assert.equal(automatic.runtime, 'claude');
@@ -590,7 +596,7 @@ test('unreserved room on a conversational runtime outranks opencode, and opencod
   );
 
   // a tier opencode has no family for would run a weaker model, so credits that run the tier keep it
-  assert.equal(
+  assert.deepEqual(
     placed(
       ask({
         ...pressure,
@@ -598,8 +604,8 @@ test('unreserved room on a conversational runtime outranks opencode, and opencod
         tier: 'strong',
         accounts: { ...pressure.accounts, codex: credits },
       }),
-    ).runtime,
-    'codex',
+    ),
+    { runtime: 'codex', model: 'gpt-6.1-astra', from: 'claude' },
   );
 });
 

@@ -48,9 +48,12 @@ export function opencodeArguments(args: readonly string[]): {
         `opencode familiar mode cannot include ${arg}; it takes only --model and --effort.`,
       );
 
-    const value = inline ?? args[++index];
+    const value = inline ?? args[index + 1];
 
-    if (!value) throw new Error(`opencode option ${flag} requires a value.`);
+    if (!value || (inline === undefined && value.startsWith('--')))
+      throw new Error(`opencode option ${flag} requires a value.`);
+
+    if (inline === undefined) index++;
 
     values[flag === '--model' ? 'model' : 'effort'] = value;
   }

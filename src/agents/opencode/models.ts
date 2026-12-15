@@ -29,7 +29,7 @@ export const opencodeModels: readonly Model[] = [
   },
 ];
 
-/** one-word family names without a digit, since routing reads a name with a version as one model and matches a family against a name's dash-separated segments. */
+/** direct aliases, each without a digit, since routing reads a name with a version as one model. */
 export const opencodeFamilies: Readonly<Record<string, string>> = {
   glm: 'z-ai/glm-5.3-flash',
   deepseek: 'deepseek/deepseek-v4.1-flash',
