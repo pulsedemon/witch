@@ -210,10 +210,11 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => {
         pid: number;
         env: Record<string, string>;
       },
+    /** the complete records so far; the stand-in ends each with a newline, and a read can land before one is whole. */
     served: async () =>
       (await readFile(join(work, 'opencode-requests.jsonl'), 'utf8'))
-        .trim()
         .split('\n')
+        .slice(0, -1)
         .map((line) => JSON.parse(line) as { path: string; body: unknown }),
   };
 }
@@ -438,15 +439,20 @@ test('a run that ends before its prompt request returns still completes', async 
 
 test('stopping an opencode familiar stops its server', async ({ signal }) => {
   const f = await fixture({ mode: 'hang' });
+  let code: number | null;
 
-  await eventually(signal, 'the prompt', async () =>
-    (await exists(join(f.work, 'opencode-requests.jsonl')))
-      ? (await f.served()).some(({ path }) => path.endsWith('/prompt'))
-      : false,
-  );
+  try {
+    await eventually(signal, 'the prompt', async () =>
+      (await exists(join(f.work, 'opencode-requests.jsonl')))
+        ? (await f.served()).some(({ path }) => path.endsWith('/prompt'))
+        : false,
+    );
+  } finally {
+    f.child.kill('SIGTERM');
+    code = await f.exit();
+  }
 
-  f.child.kill('SIGTERM');
-  assert.equal(await f.exit(), 130);
+  assert.equal(code, 130);
   assert.ok(await exists(join(f.work, 'opencode-stopped')));
   assert.equal(f.actions('familiar-update').at(-1)!.progress.status, 'stopped');
 });
@@ -467,7 +473,11 @@ test("a familiar whose working directory holds Witch's control directory is refu
     /can't keep grep and glob out of Witch's control directory/,
   );
 
-  assert.equal(await exists(join(f.work, 'opencode-launch.json')), false);
+  // the stand-in writes its launch marker into its cwd, which this fixture puts in the control directory
+  assert.equal(
+    await exists(join(f.root, 'control', 'opencode-launch.json')),
+    false,
+  );
 });
 
 test('opencode selecting the model on a provider other than OpenRouter fails the familiar', async () => {
@@ -516,9 +526,10 @@ test('opencode familiar mode takes only an allowlisted model and one of its vari
   for (const [native, refusal] of [
     [
       ['--model', 'qwen/qwen3.8-flash'],
-      /runs only z-ai\/glm-5\.3-flash and deepseek\/deepseek-v4\.1-flash/,
+      /runs only z-ai\/glm-5\.3-flash, deepseek\/deepseek-v4\.1-flash, z-ai\/glm-5\.3 and moonshotai\/kimi-k3\.1-pro,/,
     ],
     [['--effort', 'high'], /requires --model/],
+    [['--effort', '--model', model], /option --effort requires a value/],
     [['--model', model, '--effort', 'medium'], /lists no medium effort/],
     [['--model', model, '--agent', 'build'], /cannot include --agent/],
   ] as const)

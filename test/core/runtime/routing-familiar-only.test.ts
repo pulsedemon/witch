@@ -21,8 +21,20 @@ const { catalog, installed } = routingView(
     models: [
       { agent: 'claude', id: 'opus', label: 'opus', efforts: [] },
       { agent: 'codex', id: 'gpt-6.1-sol', label: 'gpt-6.1-sol', efforts: [] },
+      {
+        agent: 'codex',
+        id: 'gpt-6.1-astra',
+        label: 'gpt-6.1-astra',
+        efforts: [],
+      },
     ],
-    latest: { claude: { opus: 'claude-opus-5-5', haiku: 'claude-haiku-5-5' } },
+    latest: {
+      claude: {
+        opus: 'claude-opus-5-5',
+        sonnet: 'claude-sonnet-5-5',
+        haiku: 'claude-haiku-5-5',
+      },
+    },
   },
   true,
   () => true,
@@ -209,6 +221,8 @@ test('opencode runs a named allowlisted model or family and refuses every other 
   for (const [model, expected] of [
     ['deepseek/deepseek-v4.1-flash', 'deepseek/deepseek-v4.1-flash'],
     ['glm', 'z-ai/glm-5.3-flash'],
+    ['glmfull', 'z-ai/glm-5.3'],
+    ['kimi', 'moonshotai/kimi-k3.1-pro'],
   ] as const) {
     assert.deepEqual(
       ask({
@@ -226,7 +240,7 @@ test('opencode runs a named allowlisted model or family and refuses every other 
     }),
     {
       refused:
-        'opencode runs only z-ai/glm-5.3-flash and deepseek/deepseek-v4.1-flash, the models it can run with zero retention',
+        'opencode runs only z-ai/glm-5.3-flash, deepseek/deepseek-v4.1-flash, z-ai/glm-5.3 and moonshotai/kimi-k3.1-pro, the models it can run with zero retention',
     },
   );
 });
@@ -253,12 +267,40 @@ test('the cheap tier sends read-only automatic work to opencode and keeps implem
     runtime: 'opencode',
     model: 'z-ai/glm-5.3-flash',
     reason:
-      'investigation at the cheap tier goes to opencode; opencode runs cheap models on OpenRouter credits',
+      'investigation at the cheap tier goes to opencode; opencode bills OpenRouter credits',
   });
 
   const implementation = ask({ tier: 'cheap' });
   assert.ok('runtime' in implementation);
   assert.equal(implementation.runtime, 'claude');
+});
+
+test("the standard tier starts automatic work on its caller while nothing needs to shift, and picks opencode's standard family once a rule sends work there", () => {
+  const automatic = ask({ work: 'investigation', tier: 'standard' });
+  assert.ok('runtime' in automatic);
+  assert.equal(automatic.runtime, 'claude');
+
+  for (const [family, model] of [
+    ['glm', 'z-ai/glm-5.3'],
+    ['kimi', 'moonshotai/kimi-k3.1-pro'],
+  ] as const)
+    assert.deepEqual(
+      ask({
+        work: 'investigation',
+        tier: 'standard',
+        policy: {
+          work: { investigation: 'opencode' },
+          families: { ...defaultPolicy.families, opencode: family },
+        },
+      }),
+      {
+        runtime: 'opencode',
+        model,
+        reason:
+          'the policy sends investigation to opencode; opencode bills OpenRouter credits',
+      },
+      family,
+    );
 });
 
 test('review on both or the other runtime leaves opencode out while no runtime needs to shift', () => {
@@ -309,7 +351,7 @@ test("a review on opencode takes its default effort and refuses one the routed m
           model: 'z-ai/glm-5.3-flash',
           effort: 'high',
           reason:
-            'the policy sends review of claude work to opencode; opencode runs cheap models on OpenRouter credits',
+            'the policy sends review of claude work to opencode; opencode bills OpenRouter credits',
         },
       ],
     },
@@ -367,6 +409,9 @@ const shifted = {
   from: 'claude',
 };
 
+/** the same shift at the standard tier, or from a tier that falls back to it. */
+const standard = { ...shifted, model: 'z-ai/glm-5.3' };
+
 test('read-only work moves onto opencode when its runtime needs to shift and no runtime has unreserved room, and implementation never does', () => {
   for (const work of ['planning', 'investigation'] as const) {
     const result = ask({ ...pressure, work });
@@ -375,7 +420,7 @@ test('read-only work moves onto opencode when its runtime needs to shift and no 
 
     assert.match(
       result.reason,
-      /claude needs a capacity reserve for its active coordinator; .*no eligible runtime has verified unreserved included usage, and opencode runs cheap models on OpenRouter credits$/,
+      /claude needs a capacity reserve for its active coordinator; .*no eligible runtime has verified unreserved included usage, and opencode bills OpenRouter credits$/,
     );
   }
 
@@ -440,14 +485,19 @@ const review = (tier: Tier, accounts: Record<string, AccountReading>) =>
   });
 
 test("a review on both at a tier opencode lacks runs one opencode familiar instead of spending Claude's reserve", () => {
-  const result = review('standard', pressure.accounts);
+  const result = review('strong', pressure.accounts);
   assert.ok('routes' in result);
 
   assert.deepEqual(
     [...result.routes, ...(result.folded ?? [])].map(
       ({ runtime, model, from }) => ({ runtime, model, from }),
     ),
-    [shifted, { ...shifted, from: 'codex' }],
+    [standard, { ...standard, from: 'codex' }],
+  );
+
+  assert.match(
+    result.routes[0]!.reason,
+    /; opencode has no strong family; using its standard family$/,
   );
 
   assert.equal(result.routes.length, 1);
@@ -533,7 +583,6 @@ test('unreserved room on a conversational runtime outranks opencode, and opencod
     shifted,
   );
 
-  // a tier opencode has no family for would run a weaker model, so credits that run the tier keep it
   assert.deepEqual(
     placed(
       ask({
@@ -543,22 +592,103 @@ test('unreserved room on a conversational runtime outranks opencode, and opencod
         accounts: { ...pressure.accounts, codex: credits },
       }),
     ),
-    { runtime: 'codex', model: 'gpt-6.1-sol', from: 'claude' },
+    standard,
+  );
+
+  // a current reading that the OpenRouter key can't spend, or that its balance is gone, keeps the work on credits that can
+  for (const [state, opencode] of [
+    ['key denied', { creditAccess: { state: 'unavailable', observedAt: now } }],
+    [
+      'balance gone',
+      {
+        funding: {
+          kind: 'credits',
+          unlimited: false,
+          available: false,
+          observedAt: now,
+        },
+        creditAccess: { state: 'available', observedAt: now },
+      },
+    ],
+  ] as const)
+    assert.deepEqual(
+      placed(
+        ask({
+          ...pressure,
+          work: 'planning',
+          tier: 'standard',
+          accounts: {
+            ...pressure.accounts,
+            codex: credits,
+            opencode: { limits: [], ...opencode },
+          },
+        }),
+      ),
+      { runtime: 'codex', model: 'gpt-6.1-sol', from: 'claude' },
+      state,
+    );
+
+  // a tier opencode has no family for would run a weaker model, so credits that run the tier keep it
+  assert.deepEqual(
+    placed(
+      ask({
+        ...pressure,
+        work: 'planning',
+        tier: 'strong',
+        accounts: { ...pressure.accounts, codex: credits },
+      }),
+    ),
+    { runtime: 'codex', model: 'gpt-6.1-astra', from: 'claude' },
   );
 });
 
-test("a shift reaches opencode at any unpinned tier, falling back to its cheap family, a pinned rule's only for a comparable model, and only while movement is on", () => {
-  for (const work of ['planning', 'investigation'] as const)
-    for (const tier of ['standard', 'strong'] as const) {
-      const result = ask({ ...pressure, work, tier });
-      assert.deepEqual(placed(result), shifted, `${work} ${tier}`);
-      assert.ok('reason' in result);
+test("a shift reaches opencode at any unpinned tier, falling back from strong to its standard family, a pinned rule's only for a comparable model, and only while movement is on", () => {
+  for (const work of ['planning', 'investigation'] as const) {
+    const same = ask({ ...pressure, work, tier: 'standard' });
+    assert.deepEqual(placed(same), standard, work);
+    assert.ok('reason' in same);
+    assert.ok(!same.reason.includes('family'), same.reason);
+    const weaker = ask({ ...pressure, work, tier: 'strong' });
+    assert.deepEqual(placed(weaker), standard, work);
+    assert.ok('reason' in weaker);
 
-      assert.match(
-        result.reason,
-        new RegExp(`; opencode has no ${tier} family; using its cheap family$`),
-      );
-    }
+    assert.match(
+      weaker.reason,
+      /; opencode has no strong family; using its standard family$/,
+    );
+  }
+
+  // the policy family leads its row, on the tier's own row and on the one a stronger tier falls back to
+  for (const tier of ['standard', 'strong'] as const)
+    assert.deepEqual(
+      placed(
+        ask({
+          ...pressure,
+          work: 'planning',
+          tier,
+          policy: {
+            families: { ...defaultPolicy.families, opencode: 'kimi' },
+          },
+        }),
+      ),
+      { ...shifted, model: 'moonshotai/kimi-k3.1-pro' },
+      tier,
+    );
+
+  // a rule pinned to a standard family takes the row's first family, whatever the policy family is
+  assert.deepEqual(
+    placed(
+      ask({
+        ...pressure,
+        work: 'planning',
+        policy: {
+          work: { planning: 'claude:sonnet' },
+          families: { ...defaultPolicy.families, opencode: 'kimi' },
+        },
+      }),
+    ),
+    standard,
+  );
 
   // a pinned rule keeps its model's capability whatever tier the request names
   for (const tier of [undefined, 'strong'] as const)
