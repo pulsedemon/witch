@@ -133,7 +133,7 @@ test('the claim instruction tells the agent to start the work under the solo and
   const a = await start();
 
   const startsWork =
-    /When your user asks you to claim an issue or pull request, they are asking you to take it and work it: claim it, then start its work in the same turn/;
+    /When your user asks you to claim an issue or pull request, they are asking you to take it and work it unless they say otherwise: claim it, then start its work in the same turn/;
 
   const solo = await a.coordination.context();
   assert.match(solo.context, /New work needs no claim/);
