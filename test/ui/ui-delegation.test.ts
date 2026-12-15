@@ -91,7 +91,7 @@ test('each /delegation change round-trips through the policy file', async () => 
 
 test('the policy page shows the rule each kind of work follows when it has none', () => {
   const page = delegationPage(defaultPolicy, catalog, {}, installed, 0);
-  assert.match(page, /^review +both$/m);
+  assert.match(page, /^review +both \(default\)$/m);
   assert.match(page, /^implementation +auto$/m);
   assert.match(page, /^planning +auto$/m);
   assert.match(page, /^investigation +auto$/m);
@@ -130,6 +130,26 @@ test('the policy page names a familiar-only runtime as a shift destination only 
     destination,
   );
 
+  const seat =
+    /A review with no rule gives opencode the seat of the conversational runtime with the highest usage at or over 50% in the current windows that apply to the model its own review seat runs, counting one that ran out of usage or allows no included usage as full whatever its percentage, when the request sits out neither a conversational runtime nor opencode, another seat stays on a conversational runtime and opencode has a model at the request's tier, the standard tier when it names none, that runs the review effort, even from a runtime whose usable credits would keep its work, unless opencode ran out of usage or a current reading shows it can't spend; \/delegation review both turns this off, and capacity shifts still apply\./;
+
+  for (const [policy, shown, row] of [
+    [defaultPolicy, true, /^review +both \(default\)$/m],
+    [{ ...defaultPolicy, work: { review: 'both' } }, false, /^review +both$/m],
+    [{ ...defaultPolicy, shiftAt: null }, false, /^review +both \(default\)$/m],
+  ] as const) {
+    const page = delegationPage(
+      policy,
+      connected.catalog,
+      {},
+      connected.installed,
+      0,
+    );
+
+    assert.equal(seat.test(page), shown);
+    assert.match(page, row);
+  }
+
   assert.match(
     delegationPage(
       { ...defaultPolicy, shiftAt: null },
@@ -138,7 +158,7 @@ test('the policy page names a familiar-only runtime as a shift destination only 
       connected.installed,
       0,
     ),
-    /^Capacity shifts are off: work stays where its rule places it, and a runtime that ran out refuses it\. Automatic planning and investigation at the cheap tier start on opencode unless it ran out\.$/m,
+    /^Capacity shifts are off: work stays where its rule places it, and a runtime that ran out refuses it\. Automatic planning and investigation at the cheap tier start on opencode unless it ran out or a current reading shows it can't spend\.$/m,
   );
 });
 
@@ -233,7 +253,7 @@ test('automatic placement accepts single work and review keeps its coverage rule
       catalog,
       installed,
     ) as string,
-    /Use both for automatic review coverage/,
+    /Use \/delegation review clear for default review coverage; both skips its seat handover/,
   );
 });
 

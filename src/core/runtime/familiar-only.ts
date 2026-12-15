@@ -35,6 +35,19 @@ const familiarOnlyRuntimes: readonly FamiliarOnlyRuntime[] = [
 
 export const familiarOnlyIds = familiarOnlyRuntimes.map(({ id }) => id);
 
+/** a familiar-only runtime's models and families whatever its provider's state, for asking what it could run once offered. */
+export function allowlistCatalog(runtime: string): Catalog {
+  const listed = familiarOnlyRuntimes.filter(({ id }) => id === runtime);
+
+  return {
+    models: listed.flatMap(({ id, models }) =>
+      models.map((model) => ({ ...model, agent: id })),
+    ),
+    latest: Object.fromEntries(listed.map(({ id, latest }) => [id, latest])),
+    familiarOnly: listed.map(({ id }) => id),
+  };
+}
+
 /** every familiar-only model, connected or not, since a running familiar names its model whatever the provider's state is now. */
 export const familiarOnlyModels: readonly ModelChoice[] =
   familiarOnlyRuntimes.flatMap(({ id, models }) =>

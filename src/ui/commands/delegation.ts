@@ -9,6 +9,7 @@ import {
   family,
   missing,
   readOnlyRefusal,
+  reviewSeatAt,
   resolve,
   ruleFor,
   work,
@@ -69,7 +70,7 @@ export function changeDelegation(
   if (!kind.success || !second || third) return `Use ${delegationUsage}.`;
 
   if (kind.data === 'review' && second === 'auto')
-    return 'Use both for automatic review coverage; auto is for planning, implementation and investigation.';
+    return 'Use /delegation review clear for default review coverage; both skips its seat handover, and auto is for planning, implementation and investigation.';
 
   const rules = { ...policy.work };
 
@@ -133,7 +134,11 @@ export function delegationPage(
   return [
     `With no rule, review requests a familiar on every runtime that drives conversations; other work ${policy.shiftAt === null ? 'is not moved for capacity' : 'balances remaining allowance, reset timing and active workload where their readings are known'}. Explicit rules set the intended placement.`,
     '',
-    ...work.options.map((kind) => `${kind.padEnd(16)}${ruleFor(policy, kind)}`),
+    // an unset review rule isn't the explicit `both`, which skips the seat handover
+    ...work.options.map(
+      (kind) =>
+        `${kind.padEnd(16)}${ruleFor(policy, kind)}${kind === 'review' && policy.work.review === undefined ? ' (default)' : ''}`,
+    ),
     '',
     'Families, each at its newest model',
     ...families,
@@ -147,7 +152,12 @@ export function delegationPage(
         : `At ${policy.shiftAt}% usage, protect the remaining allowance for active coordinators. Unknown activity keeps that protection. Usable credits keep a runtime's own work; shifted model rules use a comparable model.${familiarOnly ? ` When no eligible runtime has verified unreserved included usage, work other than implementation can move to ${familiarOnly} ahead of another runtime's credits or protected allowance; an unpinned request at a tier ${familiarOnly} has no family for takes those credits first.` : ''}`,
       ...(familiarOnly
         ? [
-            `Automatic planning and investigation at the cheap tier start on ${familiarOnly} unless it ran out.`,
+            `Automatic planning and investigation at the cheap tier start on ${familiarOnly} unless it ran out or a current reading shows it can't spend.`,
+            ...(policy.shiftAt === null || policy.work.review !== undefined
+              ? []
+              : [
+                  `A review with no rule gives ${familiarOnly} the seat of the conversational runtime with the highest usage at or over ${reviewSeatAt}% in the current windows that apply to the model its own review seat runs, counting one that ran out of usage or allows no included usage as full whatever its percentage, when the request sits out neither a conversational runtime nor ${familiarOnly}, another seat stays on a conversational runtime and ${familiarOnly} has a model at the request's tier, the standard tier when it names none, that runs the review effort, even from a runtime whose usable credits would keep its work, unless ${familiarOnly} ran out of usage or a current reading shows it can't spend; /delegation review both turns this off, and capacity shifts still apply.`,
+                ]),
           ]
         : []),
     ].join(' '),
