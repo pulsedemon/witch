@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
@@ -214,12 +215,7 @@ test('request attachments stay with the review that received them, even if it wa
 
 type Harness = Awaited<ReturnType<typeof harness>>;
 
-const author = [
-  '-c',
-  'user.name=fixture',
-  '-c',
-  'user.email=f@example.invalid',
-];
+const author = ['-c', 'user.name=f', '-c', 'user.email=f@example.invalid'];
 
 const commit = (h: Harness, ...args: string[]) =>
   git('-C', h.cwd, ...author, 'commit', '--quiet', ...args);
@@ -247,14 +243,7 @@ async function uncommittedContext(h: Harness) {
 
     seen.push({
       helper: await readFile(join(cwd, 'helper.ts'), 'utf8'),
-      untracked: await stat(join(cwd, 'untracked.ts')).then(
-        () => true,
-        (error: NodeJS.ErrnoException) => {
-          if (error.code !== 'ENOENT') throw error;
-
-          return false;
-        },
-      ),
+      untracked: existsSync(join(cwd, 'untracked.ts')),
     });
   };
 
@@ -265,8 +254,9 @@ const fromCommit = { helper: 'committed\n', untracked: false };
 const fromCheckout = { helper: 'uncommitted\n', untracked: true };
 
 async function requestAndContinue(
-  h: Awaited<ReturnType<typeof harness>>,
+  h: Harness,
   outgoingPatch?: string,
+  admitted?: () => Promise<unknown>,
 ) {
   const binding = await h.binding();
   const count = followUps(h).length;
@@ -283,6 +273,8 @@ async function requestAndContinue(
       files: 'plan.md',
       outgoingPatch,
     });
+
+    await admitted?.();
   };
 
   await h.coordinator.send('Work');
@@ -347,7 +339,20 @@ test('a review with a patch stops when the commit being pushed cannot be read', 
   const h = await harness(t);
   await requestAndContinue(h, suppliedPatch);
   assert.equal(h.rounds.length, 0);
-  assert.match(reported(h), /the commit being pushed could not be read: /);
+  assert.match(reported(h), /could not capture the checked-out commit for/);
+});
+
+test('a review with a patch stops when another commit is checked out after admission', async (t) => {
+  const h = await outgoingReview(t);
+  const seen = await uncommittedContext(h);
+
+  await requestAndContinue(h, suppliedPatch, () =>
+    commit(h, '--allow-empty', '-m', 'after admission'),
+  );
+
+  assert.deepEqual(seen, []);
+  assert.equal(h.rounds.length, 0);
+  assert.match(reported(h), /is not the commit the review was requested for/);
 });
 
 test.for([

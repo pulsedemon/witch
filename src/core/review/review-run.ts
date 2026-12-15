@@ -66,6 +66,8 @@ export type ReviewCorrectionDigests = Readonly<Record<string, string>>;
 export interface ReviewRequest {
   declined?: string;
   outgoingPatch?: string;
+  /** the commit checked out when a patch review outside a feedback batch was admitted. */
+  admittedHead?: string;
 
   retain(text: string): void;
 
@@ -132,6 +134,7 @@ interface ReviewHost {
   feedback?: ReviewRequest['feedback'];
   declined?: ReviewRequest['declined'];
   outgoingPatch?: ReviewRequest['outgoingPatch'];
+  admittedHead?: ReviewRequest['admittedHead'];
 
   retainedReport(
     name: string,
@@ -899,7 +902,7 @@ async function runReview(
   /** a patch review outside a feedback batch stages this commit for its reviewers in both passes. */
   let pushed: string | undefined;
 
-  if (!feedback && outgoingPatch !== undefined)
+  if (!feedback && outgoingPatch !== undefined) {
     try {
       pushed = await reviewTip(root, signal);
     } catch (error) {
@@ -910,6 +913,13 @@ async function runReview(
         `the commit being pushed could not be read: ${errorMessage(error)}`,
       );
     }
+
+    // queued prompts ran since admission, and the requester screened only the commit checked out then
+    if (pushed !== host.admittedHead)
+      return stopped(
+        `the checked-out commit ${pushed} is not the commit the review was requested for`,
+      );
+  }
 
   for (const number of prepared ? [2] : [1, 2]) {
     const verificationBlockers = verification?.blockers.length;
