@@ -13,6 +13,7 @@ import {
 import { reviewSource } from '../../fixtures/github-reviews.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { repositoryRead } from '../../fixtures/repository.js';
+import type { Repository } from '../../../src/core/repository/repository.js';
 
 type Fixture = Awaited<ReturnType<typeof unitCoordinationFixture>>;
 
@@ -459,3 +460,222 @@ for (const [change, past] of [
       true,
     );
   });
+
+/** a claimed open pull request on its branch, the binding a bound review's recheck checks, and a way to publish a view. */
+async function recheck(t: {
+  onTestFinished: Parameters<typeof orderedCleanup>[0];
+}) {
+  const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
+  const a = await f.start('A');
+  const source = reviewSource();
+  const cwd = await attach(f, a, source);
+  const claimed = await a.claim(source.pullRequest.url, 'review fixes');
+
+  if (claimed.kind !== 'claimed') assert.fail(JSON.stringify(claimed));
+
+  const { project } = await f.memory.scopePaths(cwd);
+  const { reviews } = a.coordination;
+  const conversation = a.coordinator.snapshot.conversation!.id;
+  const { branch } = source.pullRequest;
+
+  return {
+    a,
+    cwd,
+    memory: f.memory,
+    source,
+    claim: claimed.claim.id,
+    reviews,
+    publish: (fields: Partial<Repository> = {}) =>
+      a.coordination.updateRepository(repositoryRead({ branch, ...fields })),
+    bound: { pullRequest: source.pullRequest, pullRequestProject: project },
+    lost: (claim = claimed.claim.id, owner = conversation) =>
+      reviews.lost(
+        { owner, claim, pullRequest: source.pullRequest },
+        conversation,
+        new AbortController().signal,
+      ),
+  };
+}
+
+type Recheck = Awaited<ReturnType<typeof recheck>>;
+
+test("a bound review's recheck keeps a binding whose claim, branch and pull request match", async (t) => {
+  const p = await recheck(t);
+  assert.equal(await p.lost(), undefined);
+});
+
+test.for([
+  [
+    'no confirmed pull request read',
+    () => ({}),
+    () => 'the repository status has no confirmed pull request for its branch',
+  ],
+  [
+    "a refresh error with no pull request kept, whose recorded failure can quote gh's answer",
+    () => ({ pullRequestFailure: 'Unexpected token < in JSON at position 0' }),
+    () =>
+      'this checkout has no confirmed pull request and its last refresh reported an error',
+  ],
+  [
+    'an absence whose project lookup then failed',
+    () => ({ pullRequestAbsent: true, pullRequestFailure: 'gh: timed out' }),
+    () =>
+      'this checkout has no confirmed pull request and its last refresh reported an error',
+  ],
+  [
+    'a closed pull request',
+    (p) => ({
+      ...p.bound,
+      pullRequest: { ...p.source.pullRequest, state: 'CLOSED' },
+    }),
+    () => 'its pull request is no longer open',
+  ],
+  [
+    'a confirmed absence',
+    () => ({ pullRequestAbsent: true }),
+    () => 'the repository status shows no pull request for its branch',
+  ],
+  [
+    'another pull request',
+    (p) => ({
+      ...p.bound,
+      pullRequest: { ...p.source.pullRequest, url: 'https://x.test/9' },
+    }),
+    () => 'the repository status shows another pull request for its branch',
+  ],
+  [
+    'the same pull request read under another project',
+    (p) => ({ ...p.bound, pullRequestProject: 'projects/other' }),
+    () => 'its pull request was read under another project',
+  ],
+  [
+    'another branch while the checkout is on the bound one',
+    (p) => ({ ...p.bound, branch: 'other-work' }),
+    () => "the repository status shows another branch than its pull request's",
+  ],
+] as [string, (p: Recheck) => Partial<Repository>, () => string][])(
+  'a recheck on a repository status with %s refuses with that reason',
+  async ([, fields, reason], t) => {
+    const p = await recheck(t);
+    p.publish(fields(p));
+    assert.equal(await p.lost(), reason());
+    // the yes or no is the one an admission check gives
+    assert.equal(await p.reviews.owns(p.claim, p.source.pullRequest), false);
+    assert.equal(await p.reviews.bind(p.source.pullRequest, []), undefined);
+  },
+);
+
+test('a recheck with no repository status says the status could not be read', async (t) => {
+  const p = await recheck(t);
+  p.a.coordination.updateRepository(undefined);
+  assert.equal(await p.lost(), "the checkout's status could not be read");
+});
+
+test('a recheck names a live checkout on another branch the status has not caught up with', async (t) => {
+  const p = await recheck(t);
+  await git('-C', p.cwd, 'symbolic-ref', 'HEAD', 'refs/heads/other-work');
+
+  assert.equal(
+    await p.lost(),
+    "the checkout is on another branch than its pull request's",
+  );
+});
+
+test('a recheck tells a replaced claim, a claim without the pull request and a missing claim apart', async (t) => {
+  const p = await recheck(t);
+
+  assert.equal(
+    await p.lost('another-claim'),
+    "another claim replaced the review's own",
+  );
+
+  const { url } = p.source.pullRequest;
+
+  await callControl(await p.a.binding(), {
+    kind: 'claim',
+    input: {
+      reference: url,
+      summary: 'review fixes',
+      aliases: ['https://github.com/o/r/issues/1'],
+    },
+  });
+
+  await callControl(await p.a.binding(), {
+    kind: 'release-references',
+    claim: p.claim,
+    references: [url],
+  });
+
+  assert.equal(await p.lost(), 'its claim no longer holds its pull request');
+  await p.a.coordination.releaseTask();
+
+  assert.equal(
+    await p.lost(),
+    "this conversation has no active claim in this checkout's project",
+  );
+});
+
+test('a recheck whose fresh project read differs from the one it started with says so while the claim still exists', async (t) => {
+  const p = await recheck(t);
+  const scopePaths = p.memory.scopePaths.bind(p.memory);
+
+  vi.spyOn(p.memory, 'scopePaths').mockImplementationOnce(async (...args) => ({
+    ...(await scopePaths(...args)),
+    project: 'projects/other',
+  }));
+
+  assert.equal(
+    await p.lost(),
+    "this checkout's project differs from the one the check started with",
+  );
+});
+
+test.for([
+  [
+    'conversation',
+    (active) => ({ conversation: { ...active.conversation, id: 'another' } }),
+    'the conversation changed during the check',
+  ],
+  [
+    'project',
+    () => ({ project: 'projects/other' }),
+    "the conversation's project changed during the check",
+  ],
+] as [string, (active: { conversation: { id: string } }) => object, string][])(
+  'a recheck whose %s changes while it reads the claim says so',
+  async ([, change, reason], t) => {
+    const p = await recheck(t);
+    const active = p.a.coordination['active']!;
+    const before = { ...active };
+    const scopePaths = p.memory.scopePaths.bind(p.memory);
+
+    vi.spyOn(p.memory, 'scopePaths').mockImplementationOnce(async (...args) => {
+      const paths = await scopePaths(...args);
+      Object.assign(active, change(active));
+
+      return paths;
+    });
+
+    try {
+      assert.equal(await p.lost(), reason);
+    } finally {
+      Object.assign(active, before);
+    }
+  },
+);
+
+test('a recheck for a review another conversation requested, or one whose check names nothing, says what it can', async (t) => {
+  const p = await recheck(t);
+
+  assert.equal(
+    await p.lost(p.claim, 'another-conversation'),
+    'it was requested in another conversation',
+  );
+
+  vi.spyOn(p.reviews, 'owns').mockResolvedValue(false);
+
+  assert.equal(
+    await p.lost(),
+    "its pull request no longer holds this checkout's branch or task",
+  );
+});

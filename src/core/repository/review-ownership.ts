@@ -66,6 +66,71 @@ export interface PullRequestBinding {
   pullRequest: PullRequest;
 }
 
+/** what a lost binding's notice says when no check named the condition. */
+export const unbound =
+  "its pull request no longer holds this checkout's branch or task";
+
+const unclaimed =
+  "this conversation has no active claim in this checkout's project";
+
+const active = (
+  claim: TaskClaim | undefined,
+  { owner }: ReviewScope,
+): claim is TaskClaim =>
+  !!claim &&
+  !claim.suggestion &&
+  claim.owner.conversation === owner.conversation &&
+  claim.owner.project === owner.project;
+
+const reprojected =
+  "this checkout's project differs from the one the check started with";
+
+/**
+ * which condition of the current view fails a binding checked from `scope`, or nothing when it holds. the reasons reach
+ * the agent as Witch's own text, so they quote no branch name, URL or `gh` output.
+ */
+function mismatch(
+  { owner, repository }: ReviewScope,
+  scope: ReviewScope,
+  pr: PullRequest,
+): string | undefined {
+  if (pr.state !== 'OPEN') return 'its pull request is no longer open';
+
+  if (owner.conversation !== scope.owner.conversation)
+    return 'the conversation changed during the check';
+
+  if (owner.project !== scope.owner.project)
+    return "the conversation's project changed during the check";
+
+  if (!repository) return "the checkout's status could not be read";
+
+  // the checkout can be back on the bound branch by now, so this names what the status last read
+  if (repository.branch !== pr.branch)
+    return "the repository status shows another branch than its pull request's";
+
+  const cached = repository.pullRequest;
+
+  if (!cached) {
+    // a failed project lookup can sit beside an absence, and beside a read discarded for a commit that moved
+    if (repository.pullRequestFailure !== undefined)
+      return 'this checkout has no confirmed pull request and its last refresh reported an error';
+
+    if (repository.pullRequestAbsent)
+      return 'the repository status shows no pull request for its branch';
+
+    // in flight, discarded for a commit that moved, or failed while `gh` had no answer: the view doesn't say which
+    return 'the repository status has no confirmed pull request for its branch';
+  }
+
+  if (cached.url !== pr.url)
+    return 'the repository status shows another pull request for its branch';
+
+  if (repository.pullRequestProject !== scope.owner.project)
+    return 'its pull request was read under another project';
+
+  if (cached.state !== 'OPEN') return 'its pull request is no longer open';
+}
+
 /** a missing repository or pull request read, or a coordination error, leaves the binding in place. */
 export function bindingChanged(
   binding: PullRequestBinding,
@@ -126,20 +191,10 @@ export class ReviewOwnership {
   }
 
   private matches(scope: ReviewScope, pr: PullRequest): boolean {
-    const current = this.port.current();
-
-    return (
-      pr.state === 'OPEN' &&
-      current.owner.conversation === scope.owner.conversation &&
-      current.owner.project === scope.owner.project &&
-      current.repository?.pullRequestProject === scope.owner.project &&
-      current.repository.branch === pr.branch &&
-      current.repository.pullRequest?.url === pr.url &&
-      current.repository.pullRequest.state === 'OPEN'
-    );
+    return !mismatch(this.port.current(), scope, pr);
   }
 
-  /** preflight reads the current claim without leaving other turns or shutdown waiting for a shared refresh. */
+  /** preflight reads the current claim, or why the checkout has none to read, without leaving other turns or shutdown waiting for a shared refresh. */
   private async preflightClaim(scope: ReviewScope, signal: AbortSignal) {
     let git: Promise<unknown> | undefined;
 
@@ -154,11 +209,12 @@ export class ReviewOwnership {
 
       signal.throwIfAborted();
 
-      if (project === scope.owner.project)
-        return ownEntries(
-          await interruptibleRead(() => this.port.claims(), signal),
-          scope.owner.conversation,
-        ).active;
+      if (project !== scope.owner.project) return reprojected;
+
+      return ownEntries(
+        await interruptibleRead(() => this.port.claims(), signal),
+        scope.owner.conversation,
+      ).active;
     } catch (error) {
       if (signal.aborted && git)
         await beforeDeadline(git, stopDeadline(stopOptions(signal)?.deadline));
@@ -167,6 +223,7 @@ export class ReviewOwnership {
     }
   }
 
+  /** the binding's scope and claim, or which condition failed. */
   private async inspect(
     pr: PullRequest,
     project?: string,
@@ -175,8 +232,13 @@ export class ReviewOwnership {
     let scope = this.port.current();
     let claim: TaskClaim | undefined;
 
-    if (signal) claim = await this.preflightClaim(scope, signal);
-    else {
+    if (signal) {
+      const read = await this.preflightClaim(scope, signal);
+
+      if (read === reprojected) return reprojected;
+
+      claim = read;
+    } else {
       const { snapshot } = await this.port.context(project);
 
       if (snapshot.error) throw new Error(snapshot.error);
@@ -185,14 +247,11 @@ export class ReviewOwnership {
       claim = snapshot.ownClaim;
     }
 
-    if (
-      !claim ||
-      claim.suggestion ||
-      !this.matches(scope, pr) ||
-      claim.owner.conversation !== scope.owner.conversation ||
-      claim.owner.project !== scope.owner.project
-    )
-      return;
+    if (!active(claim, scope)) return unclaimed;
+
+    const changed = mismatch(this.port.current(), scope, pr);
+
+    if (changed) return changed;
 
     const { stdout } = await runCommand(
       'git',
@@ -200,28 +259,58 @@ export class ReviewOwnership {
       { cwd: scope.cwd, timeout: 10_000, signal },
     );
 
-    if (stdout.trim() !== `refs/heads/${pr.branch}` || !this.matches(scope, pr))
-      return;
+    if (stdout.trim() !== `refs/heads/${pr.branch}`)
+      return "the checkout is on another branch than its pull request's";
 
-    return { scope, claim };
+    return mismatch(this.port.current(), scope, pr) ?? { scope, claim };
   }
 
-  /** `project` is the one the caller's turn just read, which saves reading it again. */
+  /** `project` is the one the caller's turn just read, which saves reading it again. `report` gets the condition that failed. */
   async owns(
     id: string,
     pr: PullRequest,
     project?: string,
     signal?: AbortSignal,
+    report?: (reason: string) => void,
   ): Promise<boolean> {
     const found = await this.inspect(pr, project, signal);
+    let reason: string | undefined;
 
-    return (
-      !!found &&
-      found.claim.id === id &&
-      found.claim.references.includes(
+    if (typeof found === 'string') reason = found;
+    else if (found.claim.id !== id)
+      reason = "another claim replaced the review's own";
+    else if (
+      !found.claim.references.includes(
         taskReference(pr.url, found.scope.owner.project),
       )
+    )
+      reason = 'its claim no longer holds its pull request';
+
+    if (reason) report?.(reason);
+
+    return !reason;
+  }
+
+  /** why a review bound to a repair or feedback batch can't run or continue, or nothing while the binding holds. */
+  async lost(
+    bound: PullRequestBinding,
+    conversation: string,
+    signal: AbortSignal,
+  ): Promise<string | undefined> {
+    if (bound.owner !== conversation)
+      return 'it was requested in another conversation';
+
+    let reason = unbound;
+
+    const owned = await this.owns(
+      bound.claim,
+      bound.pullRequest,
+      undefined,
+      signal,
+      (why) => (reason = why),
     );
+
+    return owned ? undefined : reason;
   }
 
   async bind(
@@ -230,7 +319,7 @@ export class ReviewOwnership {
   ): Promise<{ claim: TaskClaim; warning?: string } | undefined> {
     const found = await this.inspect(pr);
 
-    if (!found) return;
+    if (typeof found === 'string') return;
 
     const { scope, claim } = found;
     const reference = taskReference(pr.url, scope.owner.project);

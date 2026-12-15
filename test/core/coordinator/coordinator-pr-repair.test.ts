@@ -1370,6 +1370,35 @@ test.for([
   },
 );
 
+test("a failed-check repair's review refused for a view with no pull request read says so while its branch and claim match", async (t) => {
+  const s = await setup(t);
+  const review = vi.spyOn(s.x.coordinator, 'review').mockResolvedValue(true);
+
+  s.x.a.onSend = async (prompt) => {
+    if (!prompt.startsWith(checkPrefix)) return;
+
+    // what the watcher publishes once the repair's commit discards the read in flight
+    s.x.coordination.updateRepository(repositoryRead({ commit: head(2) }));
+    await s.x.coordination.requestReview!('plan.md');
+  };
+
+  s.observe(failing(s));
+  const refusal = 'Witch did not run /review plan.md';
+
+  await s.afterAutomatic(() =>
+    s.notices().some((text) => text.startsWith(refusal)),
+  );
+
+  assert.deepEqual(
+    s.notices().filter((text) => text.startsWith(refusal)),
+    [
+      `${refusal}: the repository status has no confirmed pull request for its branch`,
+    ],
+  );
+
+  assert.equal(review.mock.calls.length, 0);
+});
+
 test("a base change while a repair's continuation is parked stops only that continuation", async (t) => {
   const s = await setup(t);
   const reviews = s.x.coordination.reviews;
