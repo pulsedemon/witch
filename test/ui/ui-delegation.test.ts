@@ -253,7 +253,7 @@ test('automatic placement accepts single work and review keeps its coverage rule
       catalog,
       installed,
     ) as string,
-    /Use both for automatic review coverage/,
+    /Use \/delegation review clear for default review coverage; both skips its seat handover/,
   );
 });
 

@@ -70,7 +70,7 @@ export function changeDelegation(
   if (!kind.success || !second || third) return `Use ${delegationUsage}.`;
 
   if (kind.data === 'review' && second === 'auto')
-    return 'Use both for automatic review coverage; auto is for planning, implementation and investigation.';
+    return 'Use /delegation review clear for default review coverage; both skips its seat handover, and auto is for planning, implementation and investigation.';
 
   const rules = { ...policy.work };
 

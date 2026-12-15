@@ -938,10 +938,17 @@ test('an unruled review hands opencode the seat of the conversational runtime wi
     codexSeat,
   ]);
 
-  assert.deepEqual(seats({ claude: weekly(34), codex: weekly(50) }), [
+  assert.deepEqual(seats({ claude: weekly(34), codex: weekly(49.4) }), [
     claudeSeat,
-    { runtime: 'opencode', model: 'z-ai/glm-5.3', from: 'codex' },
+    codexSeat,
   ]);
+
+  // 49.6% shows as 50% in the usage rows
+  for (const percent of [49.6, 50])
+    assert.deepEqual(seats({ claude: weekly(34), codex: weekly(percent) }), [
+      claudeSeat,
+      { runtime: 'opencode', model: 'z-ai/glm-5.3', from: 'codex' },
+    ]);
 
   assert.deepEqual(seats({ claude: weekly(70), codex: weekly(60) }), [
     codexSeat,
@@ -1188,7 +1195,10 @@ test('a refused runtime with no full window still gives opencode its review seat
 });
 
 test('the seat opencode takes skips a family that cannot run the review effort, and stays put when none can', () => {
-  const review = (opencode: string) =>
+  const review = (
+    opencode: string,
+    accounts: Record<string, AccountReading> = {},
+  ) =>
     route({
       work: 'review',
       caller: 'claude',
@@ -1196,7 +1206,7 @@ test('the seat opencode takes skips a family that cannot run the review effort, 
       policy: { ...defaultPolicy, efforts: { opencode } },
       installed,
       catalog,
-      accounts: { claude: weekly(34), codex: weekly(60) },
+      accounts: { claude: weekly(34), codex: weekly(60), ...accounts },
       now,
     });
 
@@ -1219,13 +1229,36 @@ test('the seat opencode takes skips a family that cannot run the review effort, 
     ],
   );
 
-  const unknown = review('minimal');
-  assert.ok('routes' in unknown, JSON.stringify(unknown));
+  // neither credits nor a pending connection is what keeps out a runtime with no model for the effort
+  for (const unknown of [
+    review('minimal'),
+    review('minimal', { opencode: outOfCredits() }),
+    route({
+      work: 'review',
+      caller: 'claude',
+      of: { runtime: 'claude', model: 'opus' },
+      policy: { ...defaultPolicy, efforts: { opencode: 'minimal' } },
+      installed: unfinished.installed,
+      catalog: unfinished.catalog,
+      accounts: { claude: weekly(34), codex: weekly(60) },
+      now,
+    }),
+  ]) {
+    assert.ok('routes' in unknown, JSON.stringify(unknown));
+    assert.equal(unknown.dropped, undefined);
 
-  assert.deepEqual(
-    unknown.routes.map(({ runtime }) => runtime),
-    ['claude', 'codex'],
-  );
+    assert.deepEqual(
+      unknown.routes.map(({ runtime }) => runtime),
+      ['claude', 'codex'],
+    );
+  }
+});
+
+test('the handover ranks runtimes by their readings, not by the rounded percentages it shows', () => {
+  assert.deepEqual(seats({ claude: weekly(60.4), codex: weekly(60) }), [
+    codexSeat,
+    { runtime: 'opencode', model: 'z-ai/glm-5.3', from: 'claude' },
+  ]);
 });
 
 test('a review that sits out a conversational runtime or opencode hands over no seat', () => {

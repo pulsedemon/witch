@@ -3,7 +3,7 @@ import type { AccountReading, Limit } from '../../agents/types.js';
 import { modelName, row, type ModelChoice } from './models.js';
 import { capacity } from './capacity.js';
 import { demandText, type Demand } from './demand.js';
-import { familiarOnlyIds } from './familiar-only.js';
+import { allowlistCatalog, familiarOnlyIds } from './familiar-only.js';
 import {
   activeRefusals,
   current,
@@ -534,7 +534,7 @@ function placement({
     if (kind === 'auto' && work === 'review')
       return {
         refused:
-          'auto is for planning, implementation and investigation; use both for review',
+          'auto is for planning, implementation and investigation; use /delegation review clear for default review coverage, or both to skip its seat handover',
       };
 
     if (
@@ -955,7 +955,8 @@ function placement({
 
       const full = conversational
         .map((id) => ({ id, ...usage(id) }))
-        .filter(({ percent }) => percent >= reviewSeatAt)
+        // rounded as the usage rows show it, so a reading shown at the level meets it; the ranking keeps the reading
+        .filter(({ percent }) => Math.round(percent) >= reviewSeatAt)
         .sort((left, right) => right.percent - left.percent)[0];
 
       // another seat has to stay on a conversational runtime, or the familiar-only model would review alone
@@ -968,18 +969,44 @@ function placement({
         );
 
       if (full && kept) {
-        const row = (id: string) => tiers[tier ?? 'standard'][id] ?? [];
-        // a runtime with no family at this tier, or sitting out, couldn't take the seat whatever its state
-        const eligible = (id: string) => row(id).length && !sitOut.includes(id);
+        /** the tier's first family `id` lists in `from` that resolves and can run the review effort, which a model that can't would refuse the whole review for. */
+        const reviewModel = (id: string, from: Catalog) => {
+          const row = tiers[tier ?? 'standard'][id] ?? [];
+          const preferred = policy.families[id];
+          const wanted = policy.efforts[id];
 
+          return (
+            preferred && row.includes(preferred)
+              ? [preferred, ...row.filter((name) => name !== preferred)]
+              : row
+          )
+            .map((name) => family(id, name, from))
+            .find(
+              (resolved): resolved is { model: string } =>
+                'model' in resolved &&
+                !(
+                  wanted &&
+                  'refused' in reviewEffort(id, resolved.model, wanted, from)
+                ),
+            );
+        };
+
+        // only a runtime that could run the review, once offered and funded, is kept out by its state
         const left = unavailable
-          .filter(([id]) => eligible(id))
+          .filter(
+            ([id]) =>
+              !sitOut.includes(id) && reviewModel(id, allowlistCatalog(id)),
+          )
           .map(([runtime, reason]) => ({ runtime, reason }));
 
         let taken = false;
 
         for (const id of familiarOnly) {
-          if (!installed.includes(id) || !eligible(id)) continue;
+          if (!installed.includes(id) || sitOut.includes(id)) continue;
+
+          const model = reviewModel(id, catalog);
+
+          if (!model) continue;
 
           const out = spent(id);
 
@@ -988,27 +1015,6 @@ function placement({
 
             continue;
           }
-
-          const preferred = policy.families[id];
-          const wanted = policy.efforts[id];
-
-          // a model that can't run the review effort would refuse the whole review
-          const model = (
-            preferred && row(id).includes(preferred)
-              ? [preferred, ...row(id).filter((name) => name !== preferred)]
-              : row(id)
-          )
-            .map((name) => family(id, name, catalog))
-            .find(
-              (resolved): resolved is { model: string } =>
-                'model' in resolved &&
-                !(
-                  wanted &&
-                  'refused' in reviewEffort(id, resolved.model, wanted, catalog)
-                ),
-            );
-
-          if (!model) continue;
 
           const taker: Routed = {
             runtime: id,
