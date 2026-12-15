@@ -16,6 +16,17 @@ const authorization = `Basic ${Buffer.from(`opencode:${process.env.OPENCODE_PASS
 const streams = new Set();
 const session = 'ses_fixture';
 
+/** what the server process can read of each path `opencode-reads.json` lists: the text, or the error code. */
+const reads = existsSync('opencode-reads.json')
+  ? JSON.parse(readFileSync('opencode-reads.json', 'utf8')).map((path) => {
+      try {
+        return readFileSync(path, 'utf8');
+      } catch (error) {
+        return error.code;
+      }
+    })
+  : [];
+
 writeFileSync(
   'opencode-launch.json',
   JSON.stringify({
@@ -23,6 +34,7 @@ writeFileSync(
     argv: process.argv.slice(3),
     env: process.env,
     cwd: process.cwd(),
+    reads,
   }),
 );
 

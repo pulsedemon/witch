@@ -234,6 +234,7 @@ export async function runOpencodeFamiliar(
       executable,
       cwd,
       model,
+      denied: control,
       signal: abort.signal,
     });
 

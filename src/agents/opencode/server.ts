@@ -20,6 +20,7 @@ const inherited = ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE'];
  * a read-only agent on `model`. denying everything else denies `external_directory`, which opencode asks for a path
  * outside the working directory and the project directory it resolves, by path name. grep and glob check only their
  * pattern inside those, so the wrapper refuses a launch where they overlap the directory holding Witch's control directory.
+ * a symlink inside them passes every one of these checks; the launch's read denial covers it.
  */
 export function familiarConfig(model: string) {
   const reference = `${opencodeProvider}/${model}`;
@@ -73,6 +74,26 @@ export function emptyConfigHome(): Promise<string> {
   return mkdtemp(join(tmpdir(), 'witch-opencode-'));
 }
 
+const sandboxExec = '/usr/bin/sandbox-exec';
+
+/** the kernel resolves symlinks before matching, which opencode's own path-name checks don't. */
+const readDenial =
+  '(version 1)(allow default)(deny file-read* (subpath (param "DENIED")))';
+
+/**
+ * the command and leading arguments that start `executable` unable to read beneath `denied`, by any path. macOS only;
+ * elsewhere the executable starts as it is.
+ */
+export function withoutReads(
+  executable: string,
+  denied: string,
+): [command: string, ...leading: string[]] {
+  return process.platform === 'darwin'
+    ? // a parameter, since a path spliced into the profile would need its quotes escaped
+      [sandboxExec, '-D', `DENIED=${denied}`, '-p', readDenial, executable]
+    : [executable];
+}
+
 export interface OpencodeServer {
   child: ChildProcess;
   exit: ChildExit;
@@ -81,16 +102,21 @@ export interface OpencodeServer {
   stop(): Promise<void>;
 }
 
-/** starts `opencode serve` on a free local port behind a per-launch password, resolving once it is listening. */
+/**
+ * starts `opencode serve` on a free local port behind a per-launch password, resolving once it is listening. on macOS
+ * the server and its children can't read beneath `denied`, a real path, and a launch that can't apply that fails.
+ */
 export async function startServer({
   executable,
   cwd,
   model,
+  denied,
   signal,
 }: {
   executable: string;
   cwd: string;
   model: string;
+  denied: string;
   signal: AbortSignal;
 }): Promise<OpencodeServer> {
   const configHome = await emptyConfigHome();
@@ -98,18 +124,24 @@ export async function startServer({
   let child: ChildProcess;
 
   try {
-    child = nativeLaunch(executable, (command) =>
-      spawn(command, ['serve', '--hostname', '127.0.0.1', '--port', '0'], {
-        cwd,
-        env: {
-          ...launchEnvironment(configHome),
-          OPENCODE_PASSWORD: password,
-          OPENCODE_CONFIG_CONTENT: JSON.stringify(familiarConfig(model)),
+    child = nativeLaunch(executable, (real) => {
+      const [command, ...leading] = withoutReads(real, denied);
+
+      return spawn(
+        command,
+        [...leading, 'serve', '--hostname', '127.0.0.1', '--port', '0'],
+        {
+          cwd,
+          env: {
+            ...launchEnvironment(configHome),
+            OPENCODE_PASSWORD: password,
+            OPENCODE_CONFIG_CONTENT: JSON.stringify(familiarConfig(model)),
+          },
+          stdio: ['ignore', 'pipe', 'pipe'],
+          detached: false,
         },
-        stdio: ['ignore', 'pipe', 'pipe'],
-        detached: false,
-      }),
-    );
+      );
+    });
   } catch (error) {
     await rm(configHome, { recursive: true, force: true });
 
@@ -137,13 +169,21 @@ export async function startServer({
       readLines(child.stdout!, ready);
       readLines(child.stderr!, ready);
 
-      void exit.closed.then(() =>
+      void exit.closed.then(() => {
+        const tail = exit.tail();
+
         reject(
           new Error(
-            withTail('opencode exited before it listened', exit.tail()),
+            withTail(
+              // seatbelt refuses a second sandbox inside one that is already applied
+              tail.includes('sandbox_apply')
+                ? "Witch couldn't deny opencode reads of its control directory, so opencode didn't start. Launch the familiar outside a native sandbox"
+                : 'opencode exited before it listened',
+              tail,
+            ),
           ),
-        ),
-      );
+        );
+      });
 
       if (signal.aborted) reject(signal.reason);
 

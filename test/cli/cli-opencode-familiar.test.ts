@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import type { ChildProcessByStdio } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import { join, parse } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { promisify } from 'node:util';
@@ -50,6 +50,8 @@ async function fixture(
     prepare?: (root: string, work: string) => Promise<void>;
     /** variables the wrapper inherits on top of the fixture's. */
     env?: Record<string, string>;
+    /** runs the wrapper inside a seatbelt sandbox that allows everything, as a native sandbox would hold it. */
+    sandboxed?: boolean;
   } = {},
 ) {
   const root = await scratch('opencode-familiar-');
@@ -158,8 +160,11 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => {
   const cwd = options.inControl ? join(root, 'control') : work;
 
   const child = spawn(
-    process.execPath,
+    options.sandboxed ? '/usr/bin/sandbox-exec' : process.execPath,
     [
+      ...(options.sandboxed
+        ? ['-p', '(version 1)(allow default)', process.execPath]
+        : []),
       ...preload,
       await compiledCli(),
       '--control-dir',
@@ -231,6 +236,7 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => {
       ) as {
         pid: number;
         env: Record<string, string>;
+        reads: string[];
       },
     /** the complete records so far; the stand-in ends each with a newline, and a read can land before one is whole. */
     served: async () =>
@@ -554,6 +560,50 @@ test("a familiar whose opencode project holds Witch's control directory is refus
   assert.match(f.output(), overlapRefusal);
   assert.deepEqual(await f.served(), []);
 });
+
+const onMac = process.platform === 'darwin';
+
+test.runIf(onMac)(
+  "a familiar's server can't read Witch's control directory through a symlink in its working directory",
+  async () => {
+    let direct = '';
+
+    const f = await fixture({
+      prepare: async (root, work) => {
+        const control = join(root, 'control');
+        direct = join(control, 'token');
+        await mkdir(control);
+        await writeFile(direct, 'held by Witch\n');
+        await symlink(control, join(work, 'alias'));
+
+        await writeFile(
+          join(work, 'opencode-reads.json'),
+          JSON.stringify(['alias/token', direct, 'notes.txt']),
+        );
+      },
+    });
+
+    assert.equal(await f.exit(), 0);
+
+    assert.deepEqual((await f.launch()).reads, [
+      'EPERM',
+      'EPERM',
+      'the probe word is ember\n',
+    ]);
+  },
+);
+
+test.runIf(onMac)(
+  "a familiar launched inside a native sandbox fails before opencode starts, since the read denial can't apply",
+  async () => {
+    const f = await fixture({ sandboxed: true });
+
+    await refusedBeforeLaunch(
+      f,
+      /couldn't deny opencode reads of its control directory.*Launch the familiar outside a native sandbox/,
+    );
+  },
+);
 
 test('a familiar whose opencode refuses to report its location fails before it has a session', async () => {
   const f = await fixture({
