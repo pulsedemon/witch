@@ -1004,7 +1004,7 @@ async function runReview(
     signal.addEventListener('abort', cancel, { once: true });
 
     const reply = await Promise.race([
-      router(action, signal),
+      router(action, signal, context ? directory : cwd),
       cancelled.promise,
     ]).finally(() => signal.removeEventListener('abort', cancel));
 

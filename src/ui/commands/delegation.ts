@@ -14,7 +14,12 @@ import {
   ruleFor,
   work,
 } from '../../core/runtime/routing.js';
-import { routingView } from '../../core/runtime/familiar-only.js';
+import {
+  familiarOnlyInstalled,
+  launchReason,
+  routingView,
+} from '../../core/runtime/familiar-only.js';
+import type { LaunchCheck } from '../../core/runtime/familiar-only.js';
 import { modelName } from '../../core/runtime/models.js';
 import type { Catalog, Policy } from '../../core/runtime/routing.js';
 import type { Coordinator } from '../../core/coordinator.js';
@@ -182,12 +187,26 @@ export async function delegation(
   checkConnection: (
     signal: AbortSignal,
   ) => Promise<boolean | undefined> = checkOpencodeConnection,
+  checkLaunch?: LaunchCheck,
 ): Promise<string | undefined> {
-  const connected = await checkConnection(AbortSignal.timeout(refreshWait));
+  const deadline = AbortSignal.timeout(refreshWait);
+  const cwd = coordinator.snapshot.conversation?.cwd;
+
+  const [connected, refusal] = await Promise.all([
+    checkConnection(deadline),
+    checkLaunch && cwd && familiarOnlyInstalled()
+      ? launchReason(checkLaunch, cwd, deadline)
+      : undefined,
+  ]);
 
   /** built at each use: the snapshot can change, and the shared check can succeed, during the file reads and writes. */
   const view = () =>
-    routingView(coordinator.snapshot, opencodeConnected() || connected);
+    routingView(
+      coordinator.snapshot,
+      opencodeConnected() || connected,
+      undefined,
+      refusal,
+    );
 
   // read after the connection wait, so a change another Witch saves during it isn't written back
   let current = (await policy?.read()) ?? defaultPolicy;

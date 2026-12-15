@@ -217,6 +217,103 @@ test('a capacity shift that would have reached opencode says it was left out, an
   assert.ok(!unaffected.routes[0]!.reason.includes(checking));
 });
 
+test("opencode is left out for a launch directory its familiar can't start in, whatever OpenRouter's state, on every path that would have reached it", () => {
+  const refusal = "opencode can't start in this directory";
+
+  for (const connected of [true, false, undefined]) {
+    const view = routingView(
+      { agents: [], models: [], latest: {} },
+      connected,
+      () => true,
+      refusal,
+    );
+
+    assert.deepEqual(view.installed, []);
+    assert.deepEqual(view.catalog.familiarOnly, []);
+    assert.deepEqual(view.catalog.unavailable, { opencode: refusal });
+  }
+
+  const refused = routingView(
+    {
+      agents: ['claude', 'codex'].map((id) => ({
+        id,
+        label: id,
+        installed: true,
+      })),
+      models: catalog.models.filter(({ agent }) => agent !== 'opencode'),
+      latest: { claude: catalog.latest.claude! },
+    },
+    true,
+    () => true,
+    refusal,
+  );
+
+  const asked = (
+    fields: { work: Work } & Partial<Parameters<typeof route>[0]>,
+  ) =>
+    route({
+      caller: 'claude',
+      policy: { ...defaultPolicy, efforts: {} },
+      installed: refused.installed,
+      catalog: refused.catalog,
+      accounts: {},
+      now,
+      ...fields,
+    });
+
+  const reasons = (result: Route) => {
+    assert.ok('routes' in result, JSON.stringify(result));
+
+    for (const { runtime } of result.routes)
+      assert.notEqual(runtime, 'opencode');
+
+    return result.routes.map(({ reason }) => reason).join('\n');
+  };
+
+  assert.deepEqual(
+    asked({ work: 'review', named: { runtime: 'opencode', model: 'glm' } }),
+    { refused: refusal },
+  );
+
+  assert.deepEqual(
+    asked({
+      work: 'investigation',
+      policy: {
+        ...defaultPolicy,
+        efforts: {},
+        work: { investigation: 'opencode' },
+      },
+    }),
+    { refused: refusal },
+  );
+
+  assert.ok(
+    reasons(asked({ work: 'investigation', tier: 'cheap' })).includes(refusal),
+  );
+
+  assert.ok(
+    reasons(
+      asked({
+        work: 'investigation',
+        accounts: { claude: weekly(93), codex: weekly(100) },
+        demand: { coordinators: { claude: 1 }, familiars: {}, unknown: [] },
+      }),
+    ).includes(refusal),
+  );
+
+  const review = asked({
+    work: 'review',
+    of: { runtime: 'claude', model: 'opus' },
+    accounts: { claude: weekly(34), codex: weekly(60) },
+  });
+
+  reasons(review);
+
+  assert.deepEqual('dropped' in review && review.dropped, [
+    { runtime: 'opencode', reason: refusal },
+  ]);
+});
+
 test('opencode runs a named allowlisted model or family and refuses every other model', () => {
   for (const [model, expected] of [
     ['deepseek/deepseek-v4.1-flash', 'deepseek/deepseek-v4.1-flash'],

@@ -34,6 +34,7 @@ export function useCommandViews({
   jobs,
   policy,
   checkConnection,
+  checkLaunch,
   onExit,
   onRestart,
   toEnd,
@@ -42,6 +43,7 @@ export function useCommandViews({
   jobs?: Pick<JobWatch, 'list' | 'stop'>;
   policy?: Parameters<typeof delegation>[1];
   checkConnection?: Parameters<typeof delegation>[3];
+  checkLaunch?: Parameters<typeof delegation>[4];
   onExit(): void;
 
   onRestart?(): void;
@@ -322,6 +324,7 @@ export function useCommandViews({
           policy,
           coordinator,
           checkConnection,
+          checkLaunch,
         );
 
         if (!text) return false;

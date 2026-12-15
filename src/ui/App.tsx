@@ -98,6 +98,7 @@ export function App({
   store,
   policy,
   checkConnection,
+  checkLaunch,
   copy,
 }: {
   coordinator: Coordinator;
@@ -115,6 +116,8 @@ export function App({
   policy?: Parameters<typeof delegation>[1];
   /** whether opencode's provider is connected, which /delegation asks the pinned opencode without it. */
   checkConnection?: Parameters<typeof delegation>[3];
+  /** why an opencode familiar can't start in a directory; without it, /delegation offers opencode whatever the conversation's directory. */
+  checkLaunch?: Parameters<typeof delegation>[4];
   onExit(): void;
 
   /** replaces Witch with a fresh one on this conversation; /restart does nothing without it. */
@@ -213,6 +216,7 @@ export function App({
     jobs,
     policy,
     checkConnection,
+    checkLaunch,
     onExit,
     onRestart,
     toEnd: () => setTop(null),

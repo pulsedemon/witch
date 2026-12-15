@@ -286,6 +286,46 @@ test('/delegation names the missing OpenRouter connection when it refuses openco
   assert.ok(page?.split('\n').includes(`opencode  ${connect}`), page);
 });
 
+test("/delegation names the launch refusal for the conversation's directory when it refuses opencode and on its page", async (t) => {
+  vi.stubEnv('WITCH_OPENCODE_EXECUTABLE', process.execPath);
+
+  t.onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const notices: string[] = [];
+  const policy = { read: async () => defaultPolicy, write: async () => {} };
+  const { snapshot } = fake({ agents: [], models: [], latest: {} }).app;
+  const cwd = '/holds/control';
+
+  const coordinator = {
+    snapshot: { ...snapshot, conversation: { ...snapshot.conversation!, cwd } },
+    notice: (text: string) => void notices.push(text),
+  };
+
+  const refusal = "opencode can't start in this directory";
+
+  const check = async (directory: string) =>
+    directory === cwd ? refusal : undefined;
+
+  const connected = async () => true;
+
+  assert.equal(
+    await delegation('review opencode', policy, coordinator, connected, check),
+    undefined,
+  );
+
+  assert.deepEqual(notices, [`${refusal}.`]);
+  const page = await delegation('', policy, coordinator, connected, check);
+  assert.ok(page?.split('\n').includes(`opencode  ${refusal}`), page);
+
+  const failing = await delegation('', policy, coordinator, connected, () =>
+    Promise.reject(new Error('no such directory')),
+  );
+
+  assert.ok(failing?.split('\n').includes('opencode  no such directory'));
+});
+
 test('the policy page shows a usage reading that lands during the connection check', async () => {
   const { snapshot } = fake({
     agents: [{ id: 'claude', label: 'claude', installed: true }],

@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { test } from 'vitest';
+import { dirname, join } from 'node:path';
+import { test, vi } from 'vitest';
 import {
   readRequestBinding,
   requestBindingLost,
 } from '../../../src/core/review/request-binding.js';
+import { router } from '../../../src/core/runtime/router.js';
+import { defaultPolicy } from '../../../src/core/runtime/routing.js';
 import { callControl } from '../../../src/persistence/control.js';
 import type { ControlOutcome } from '../../../src/persistence/control.js';
 import { TurnGate } from '../../fixtures/agent.js';
@@ -14,6 +16,7 @@ import { when } from '../../fixtures/coordinator.js';
 import {
   followUps,
   harness,
+  names,
   reported,
   settled,
 } from '../../fixtures/review-harness.js';
@@ -231,4 +234,81 @@ test("a request whose branch can't be read at admission does not run and says so
     reported(h),
     /Witch could not read the requesting checkout's branch\./,
   );
+});
+
+test('a request with a patch routes for the staging directory its reviewers launch under, and an ordinary one for the checkout', async (t) => {
+  const h = await committed(t);
+  const route = h.coordination.router!;
+  const launched: (string | undefined)[] = [];
+
+  h.coordination.router = (action, signal, directory) => {
+    launched.push(directory);
+
+    return route(action, signal);
+  };
+
+  (await request(h, {}, patch)).open();
+  await settled(h);
+  assert.equal(h.rounds.length, 1);
+  assert.notEqual(h.rounds[0]!.cwd, h.cwd);
+  assert.deepEqual(launched, [dirname(h.rounds[0]!.cwd)]);
+  assert.equal(await h.coordinator.review('plan.md'), true);
+  assert.equal(h.rounds[1]!.cwd, h.cwd);
+  assert.deepEqual(launched.slice(1), [h.cwd]);
+});
+
+test("a working-tree review from a directory where opencode can't launch keeps the seat opencode would take on its runtime", async (t) => {
+  // any launchable path installs opencode for routing, which never runs it here
+  vi.stubEnv('WITCH_OPENCODE_EXECUTABLE', process.execPath);
+
+  t.onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const h = await harness(t);
+
+  // a versioned model on each fixture runtime, which a family resolves to and which runs the review effort
+  for (const agent of [h.claude, h.codex])
+    agent.catalog.splice(0, 2, {
+      id: `${agent.id}-2-big`,
+      label: `${agent.id}-2-big`,
+      efforts: ['high'],
+    });
+
+  await h.coordinator.refreshModels();
+
+  h.coordinator.accountUsage.report('codex', {
+    limits: [{ window: '7D', percent: 60, observedAt: Date.now() }],
+  });
+
+  const policy = {
+    ...defaultPolicy,
+    families: { ...defaultPolicy.families, claude: 'big', codex: 'big' },
+  };
+
+  const refused = "opencode can't start in this directory";
+  const checked: string[] = [];
+
+  const routeWith = (refusal?: string) =>
+    router(
+      h.coordinator,
+      { read: async () => policy },
+      (deadline) => h.coordination.routingDemand(deadline),
+      async () => true,
+      undefined,
+      async (directory) => {
+        checked.push(directory);
+
+        return refusal;
+      },
+    );
+
+  h.coordination.router = routeWith();
+  assert.equal(await h.coordinator.review('plan.md'), true);
+  assert.deepEqual(names(h.rounds[0]!), ['claude', 'opencode']);
+  h.coordination.router = routeWith(refused);
+  assert.equal(await h.coordinator.review('plan.md'), true);
+  assert.deepEqual(names(h.rounds[1]!), ['claude', 'codex']);
+  assert.ok(h.notice(`Left opencode out of review: ${refused}`));
+  assert.deepEqual(checked, [h.cwd, h.cwd]);
 });
