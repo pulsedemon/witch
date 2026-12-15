@@ -52,7 +52,7 @@ The lifecycle, recovery rules and scope are defined in the [rules](docs/rules.md
 
 Checks run on macOS or Ubuntu 24.04 ARM without a native agent login. Witch remains a macOS application. Use the Node version in [.nvmrc](.nvmrc); [package.json](package.json) pins pnpm and owns the development scripts. On macOS, install the [native build prerequisites](#install). On Ubuntu, install `build-essential`, `python3`, `git`, `perl`, `procps`, `zsh` and `lsof`.
 
-Run checks as an ordinary user so permission assertions remain effective. Linux needs `/proc` mounted in the same PID namespace as the test processes. Give Linux containers an init process, such as Docker's `--init`, to reap orphaned test children. With nvm, run from the repository root:
+Run checks as an ordinary user so permission assertions remain effective. On macOS, run them outside a native sandbox, since the opencode familiar tests apply a seatbelt profile of their own. Linux needs `/proc` mounted in the same PID namespace as the test processes. Give Linux containers an init process, such as Docker's `--init`, to reap orphaned test children. With nvm, run from the repository root:
 
 ```sh
 nvm install
@@ -105,7 +105,7 @@ pnpm test:integration:background-exhaustion \
 
 Without the flag, the command records a blocked result before starting a native process. It refuses an existing output directory. Exit 0 means both native cases passed with verified cleanup; exit 2 means staging was blocked; exit 1 means failed or incomplete verification. The first case that cannot pass stops the run and names the unrun case. `result.json` contains the sanitized verdict and metadata, and each case retains a correlated private `events.jsonl` plus normalized wire captures. Those captures still need inspection before publication. Blocked output and offline regression tests do not establish [#435's live acceptance](https://github.com/pulsedemon/witch/issues/435).
 
-For native macOS verification, run `pnpm check` locally to exercise Darwin locks, boot/process identity and real `sips` conversion. Linux uses a fixture at the `sips` command boundary. The desktop CLI test uses command fixtures for link opening and clipboard writes on both platforms; actual desktop operations remain manual checks.
+For native macOS verification, run `pnpm check` locally to exercise Darwin locks, boot/process identity, the seatbelt read denial on an opencode familiar's server and real `sips` conversion. Linux uses a fixture at the `sips` command boundary. The desktop CLI test uses command fixtures for link opening and clipboard writes on both platforms; actual desktop operations remain manual checks.
 
 Then run both scratch-lifetime checks below. They use fixture agents and private tmux sessions with no account usage, and verify scratch retention, reclamation and uncertainty after exit and repeated `/restart`. They require Python 3, tmux and a writable `TMPDIR` short enough for a tmux socket, and wait through a maintenance interval. Use `--case` to select a scenario. Evidence is retained under `TMPDIR`; inspect it and the recorded processes before removing it.
 
