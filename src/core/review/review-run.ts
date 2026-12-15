@@ -1086,7 +1086,14 @@ async function runReview(
             else if ((await reviewTip(root, checkSignal)) !== context.tip)
               return 'has a report whose staged commit is no longer checked out';
           } catch (error) {
-            if (checkSignal.aborted) throw error;
+            const { reason } = checkSignal;
+
+            // an expected stop gives no verdict, so the report stays for the next prompt. a Git cleanup failure still surfaces
+            if (checkSignal.aborted) {
+              if (error === reason || (error as Error).cause === reason) return;
+
+              throw error;
+            }
 
             return `has a report whose prepared commit could not be verified: ${errorMessage(error)}`;
           }

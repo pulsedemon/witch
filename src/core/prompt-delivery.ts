@@ -289,6 +289,10 @@ export class PromptDelivery {
 
     this.host.reviews.request(argument, !!expansion, declined, outgoingPatch);
     const admission = bound && this.captureReview(batch, expansion, deadline);
+
+    // a stop during the hold's publication dropped the request, and its aborted capture refuses admission
+    if (admission && !this.pendingCapture) return admission;
+
     this.feedback.reviewRequested();
     this.repair.reviewRequested();
     this.host.notice(`Pending: /review ${argument}`);
@@ -342,12 +346,10 @@ export class PromptDelivery {
       throw error;
     });
 
-    this.pendingCapture = {
-      batch,
-      expansion,
-      capture: stop,
-      tip: admitted.catch(() => undefined),
-    };
+    const captured = admitted.catch(() => undefined);
+    this.pendingCapture = { batch, expansion, capture: stop, tip: captured };
+    // queued prompts wait for the capture, so none can move HEAD before it is read
+    void captured.finally(this.holdPromptDelivery());
 
     return admitted.then(() => {});
   }
