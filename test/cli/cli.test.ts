@@ -777,14 +777,18 @@ test('--review sends its file argument through the bound mailbox and prints the 
     const text = await run(`${prefix} --review c.md`);
     assert.equal(text.code, 0, text.stderr);
     assert.match(text.stdout, /Review admitted/);
-    const based = await run(`${prefix} --review c.md --base HEAD^ --json`);
+
+    const based = await run(
+      `${prefix} --review c.md --base HEAD^ --head HEAD --json`,
+    );
+
     assert.equal(based.code, 0, based.stderr);
     assert.equal(JSON.parse(based.stdout).admitted, true);
 
     assert.deepEqual(seen, [
       { kind: 'review', files: 'a b.md c.md' },
       { kind: 'review', files: 'c.md' },
-      { kind: 'review', files: 'c.md', base: 'HEAD^' },
+      { kind: 'review', files: 'c.md', base: 'HEAD^', head: 'HEAD' },
     ]);
 
     const declines = join(directory, 'declines.md');
@@ -797,7 +801,7 @@ test('--review sends its file argument through the bound mailbox and prints the 
     const declined = `${prefix} --review c.md --declined`;
 
     const carried = await run(
-      `${declined} ${quote(declines)} --base refs/remotes/origin/topic --json`,
+      `${declined} ${quote(declines)} --base refs/remotes/origin/topic --head abc123 --json`,
     );
 
     assert.equal(carried.code, 0, carried.stderr);
@@ -808,6 +812,7 @@ test('--review sends its file argument through the bound mailbox and prints the 
       files: 'c.md',
       declined: 'c.md:3: stale link. Declined: tracked in #12.\n',
       base: 'refs/remotes/origin/topic',
+      head: 'abc123',
     });
 
     const blank = join(directory, 'blank.md');
@@ -823,6 +828,8 @@ test('--review sends its file argument through the bound mailbox and prints the 
     for (const [command, reason] of [
       [`${prefix} --base HEAD`, /--base requires --review/],
       [`${prefix} --review c.md --base ${quote('   ')}`, /--base is blank/],
+      [`${prefix} --review c.md --base HEAD`, /--base requires --head/],
+      [`${prefix} --review c.md --head HEAD`, /--head requires --base/],
       [`${declined} ${quote(blank)}`, /is blank/],
       [`${declined} ${quote(binary)}`, /UTF-8/],
       [`${declined} ${quote(large)}`, /64 KiB/],

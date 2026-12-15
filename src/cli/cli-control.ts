@@ -189,7 +189,12 @@ function controlAction(
       return { kind: 'preview-close', preview: values['preview-close'] };
 
     case 'review':
-      return { kind: 'review', files: values.review, base: values.base };
+      return {
+        kind: 'review',
+        files: values.review,
+        base: values.base,
+        head: values.head,
+      };
 
     case 'peers':
       return { kind: 'peers' };
@@ -300,7 +305,10 @@ export function parseCommand(args = process.argv.slice(2)) {
       throw new Error('--base requires --review.');
 
     if (!values.base.trim()) throw new Error('--base is blank.');
-  }
+
+    if (!values.head?.trim()) throw new Error('--base requires --head.');
+  } else if (values.head !== undefined)
+    throw new Error('--head requires --base.');
 
   const reporting =
     familiarRuntimes.some(
@@ -474,6 +482,7 @@ export function parseCommand(args = process.argv.slice(2)) {
             files: values.review!,
             file: resolve(values.declined),
             base: values.base,
+            head: values.head,
           }
         : coordinationActionSchema.parse(controlAction(name, values));
 
@@ -804,6 +813,7 @@ export async function runControl(
         files: call.action.files,
         declined,
         base: call.action.base,
+        head: call.action.head,
       };
     } else action = call.action;
 

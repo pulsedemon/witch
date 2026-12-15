@@ -586,6 +586,9 @@ export const describeCheckFailure = (failure: CheckFailure) =>
 
 const mechanicalDiffLabel = 'Mechanical corrections before discovery.';
 
+const outgoingPatchLabel =
+  'Outgoing change the push sends. Use it only to judge cause.';
+
 /** the turn that applies a round's findings, or fixes the mechanical failures before any reviewer reads the text. */
 export function correctionPrompt(
   input: {
@@ -593,6 +596,7 @@ export function correctionPrompt(
     /** the request's text of findings earlier requests declined. */
     declined?: string;
     base?: string;
+    outgoingPatch?: string;
     mechanicalDiff?: string;
     allowExpansion?: boolean;
     checkoutRoot?: boolean;
@@ -630,7 +634,10 @@ export function correctionPrompt(
         ]
       : []),
     ...(input.base
-      ? ['', `The outgoing change starts at base commit ${input.base}.`]
+      ? [
+          '',
+          `The outgoing change starts at base commit ${input.base}. The report holds the patch the reviewers read.`,
+        ]
       : []),
     ...(blockers.length
       ? [
@@ -691,6 +698,9 @@ export function correctionPrompt(
           ...others.map((finding) => describeFinding(finding)),
         ]
       : []),
+    ...(input.outgoingPatch === undefined
+      ? []
+      : ['', outgoingPatchLabel, fenced(input.outgoingPatch, 'diff')]),
     ...(input.base && input.mechanicalDiff
       ? ['', mechanicalDiffLabel, fenced(input.mechanicalDiff, 'diff')]
       : []),
@@ -793,7 +803,7 @@ export function brief({
     ...(based
       ? [
           '',
-          'Outgoing change the push sends. Use it only to judge cause.',
+          outgoingPatchLabel,
           fenced(outgoingPatch, 'diff'),
           ...(mechanicalDiff
             ? ['', mechanicalDiffLabel, fenced(mechanicalDiff, 'diff')]

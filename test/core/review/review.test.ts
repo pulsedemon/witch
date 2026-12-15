@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { setImmediate } from 'node:timers/promises';
 import { Worker } from 'node:worker_threads';
 import { test, vi } from 'vitest';
@@ -8,6 +9,7 @@ import {
   ReviewPreflights,
 } from '../../../src/core/review/review-lifetime.js';
 import { shellWords } from '../../../src/agents/tool-title.js';
+import { checkCommittedTexts } from '../../../src/core/review/expanded-review.js';
 import {
   brief,
   correctionPrompt,
@@ -20,6 +22,8 @@ import {
   reviewDiff,
 } from '../../../src/core/review/review.js';
 import type { Finding } from '../../../src/core/review/review.js';
+import { git } from '../../fixtures/memory.js';
+import { scratch } from '../../fixtures/scratch.js';
 
 const finding = (
   line: number,
@@ -865,4 +869,45 @@ test('a capture cleanup failure reaches a stop that joined it, and is reported w
   }
 
   assert.deepEqual(unheard, [failure]);
+});
+
+test('the committed text check lists only the requested paths', async () => {
+  const cwd = await scratch('review-committed-');
+  await git(cwd, 'init', '-q');
+  const blob = (await git(cwd, 'hash-object', '-w', '/dev/null')).trim();
+
+  // a filename Git can't give as UTF-8, beside the one reviewed
+  const made = spawnSync('git', ['-C', cwd, 'mktree', '-z'], {
+    input: Buffer.concat([
+      Buffer.from(`100644 blob ${blob}\tplan.md\x00100644 blob ${blob}\tzz-`),
+      Buffer.from([0xff, 0]),
+    ]),
+    encoding: 'utf8',
+  });
+
+  assert.equal(made.status, 0, made.stderr);
+
+  const tip = (
+    await git(
+      cwd,
+      '-c',
+      'user.name=fixture',
+      '-c',
+      'user.email=fixture@example.com',
+      'commit-tree',
+      made.stdout.trim(),
+      '-m',
+      'tip',
+    )
+  ).trim();
+
+  assert.deepEqual(
+    await checkCommittedTexts(
+      cwd,
+      tip,
+      { 'plan.md': '' },
+      new AbortController().signal,
+    ),
+    { 'plan.md': '' },
+  );
 });

@@ -225,6 +225,7 @@ async function outgoingReview(t: Parameters<typeof harness>[0], plan?: string) {
 async function requestAndContinue(
   h: Awaited<ReturnType<typeof harness>>,
   base?: string,
+  head?: string,
 ) {
   const binding = await h.binding();
   const count = followUps(h).length;
@@ -240,6 +241,7 @@ async function requestAndContinue(
       kind: 'review',
       files: 'plan.md',
       base,
+      head,
     });
   };
 
@@ -287,6 +289,7 @@ test('a blocker on untouched text settles after a based review declines it on ca
   assert.equal(h.correctionPrompts().length, 1);
   const correction = h.correctionPrompts()[0]!;
   assert.ok(correction.includes(`base commit ${base}.`));
+  assert.equal(outgoingPatch(h.correctionReports()[0]!), patch);
 
   assert.match(
     correction,
@@ -337,9 +340,16 @@ test('a based review sends a non-blocking finding on untouched text for correcti
   );
 });
 
+test('a request whose head is no longer HEAD continues with the refusal before routing reviewers', async (t) => {
+  const { h, base } = await outgoingReview(t);
+  await requestAndContinue(h, base, base);
+  assert.equal(h.rounds.length, 0);
+  assert.match(reported(h), /HEAD changed since the review request/);
+});
+
 test('a request whose base names no commit continues with the refusal before routing reviewers', async (t) => {
-  const { h } = await outgoingReview(t);
-  await requestAndContinue(h, 'no-such-commit');
+  const { h, head } = await outgoingReview(t);
+  await requestAndContinue(h, 'no-such-commit', head);
   assert.equal(h.rounds.length, 0);
 
   assert.match(

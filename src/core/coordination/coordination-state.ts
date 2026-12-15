@@ -70,7 +70,7 @@ const choiceSchema = z.object({
 
 export const reviewDeclinesBytes = 64 * 1024;
 
-const reviewBase = z
+const reviewCommit = z
   .string()
   .max(256)
   .refine(
@@ -78,7 +78,7 @@ const reviewBase = z
       ref.trim() !== '' &&
       !/[\r\n\u2028\u2029]/.test(ref) &&
       !ref.includes('\0'),
-    'The review base must be a nonblank single line.',
+    'A review commit must be a nonblank single line.',
   )
   .optional();
 
@@ -86,12 +86,18 @@ export const coordinationActionSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('preview'), document: previewDocumentSchema }),
   z.object({ kind: z.literal('preview-status') }),
   z.object({ kind: z.literal('preview-close'), preview: z.string().uuid() }),
-  z.object({ kind: z.literal('review'), files: z.string(), base: reviewBase }),
+  z.object({
+    kind: z.literal('review'),
+    files: z.string(),
+    base: reviewCommit,
+    head: reviewCommit,
+  }),
   // its own kind, so a host from before it refuses the request instead of dropping the declines
   z.object({
     kind: z.literal('review-declined'),
     files: z.string(),
-    base: reviewBase,
+    base: reviewCommit,
+    head: reviewCommit,
     declined: z
       .string()
       .refine(
@@ -248,6 +254,8 @@ export type RouteAction = Extract<CoordinationAction, { kind: 'route' }>;
 export interface ReviewRequestOptions {
   declined?: string;
   base?: string;
+  /** the commit the requester checked the base against; a checkout that left it is refused. */
+  head?: string;
 }
 
 /** records an agent's `--review` request, or throws the reason it can't run. */

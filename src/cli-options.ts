@@ -12,6 +12,7 @@ export const cliOptions = {
   'preview-close': { type: 'string' },
   review: { type: 'string' },
   base: { type: 'string' },
+  head: { type: 'string' },
   declined: { type: 'string' },
   peers: { type: 'boolean' },
   claim: { type: 'string' },

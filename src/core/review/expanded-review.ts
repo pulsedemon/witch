@@ -62,6 +62,7 @@ export interface OutgoingReviewCommits {
 async function outgoingReviewCommits(
   root: string,
   revision: string,
+  requestedHead: string | undefined,
   signal: AbortSignal,
 ): Promise<OutgoingReviewCommits> {
   const git = reviewGit(root, signal);
@@ -78,9 +79,20 @@ async function outgoingReviewCommits(
       );
     });
 
+  const head = await commit('HEAD', 'Review HEAD');
+
+  if (
+    requestedHead !== undefined &&
+    (await commit(
+      requestedHead,
+      `Review head ${JSON.stringify(requestedHead)}`,
+    )) !== head
+  )
+    throw new ExpandedReviewRefusal('HEAD changed since the review request.');
+
   return {
     base: await commit(revision, `Review base ${JSON.stringify(revision)}`),
-    head: await commit('HEAD', 'Review HEAD'),
+    head,
   };
 }
 
@@ -376,9 +388,15 @@ const outgoingPatchKiB = 512;
 export async function readOutgoingPatch(
   root: string,
   revision: string,
+  requestedHead: string | undefined,
   signal: AbortSignal,
 ) {
-  const commits = await outgoingReviewCommits(root, revision, signal);
+  const commits = await outgoingReviewCommits(
+    root,
+    revision,
+    requestedHead,
+    signal,
+  );
 
   const { input, output, finished, close } = rawGit(
     root,
@@ -461,10 +479,11 @@ async function* treeEntries(
   tip: string,
   signal: AbortSignal,
   track?: (finished: Promise<void>) => void,
+  paths: readonly string[] = [],
 ) {
   for await (const record of gitRecords(
     root,
-    ['ls-tree', '-rz', tip],
+    ['ls-tree', '-rz', tip, ...(paths.length ? ['--', ...paths] : [])],
     signal,
     track,
   )) {
@@ -646,12 +665,19 @@ export async function checkCommittedTexts(
   texts: Texts,
   signal: AbortSignal,
 ) {
-  const entries = await committedEntries(
-    root,
-    tip,
-    new Set(Object.keys(texts)),
-    signal,
-  );
+  const paths = Object.keys(texts);
+  const entries = new Map<string, Entry>();
+
+  // listed by path, so an unrelated path Git can't give as UTF-8 doesn't stop the check
+  if (paths.length)
+    for await (const [path, entry] of treeEntries(
+      root,
+      tip,
+      signal,
+      undefined,
+      paths,
+    ))
+      if (Object.hasOwn(texts, path)) entries.set(path, entry);
 
   return checkTexts(root, entries, texts, signal);
 }

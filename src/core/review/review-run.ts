@@ -215,11 +215,10 @@ export class FileReviews {
     return this.pending;
   }
 
-  /** records the agent's request, or refuses with the reason. */
   request(
     argument: string,
     allowEmpty = false,
-    { declined, base }: ReviewRequestOptions = {},
+    { declined, base, head }: ReviewRequestOptions = {},
   ): void {
     if (this.busy)
       throw new Error(
@@ -237,7 +236,7 @@ export class FileReviews {
     )
       throw new Error('Name the files to review.');
 
-    this.pending = { argument, declined, base };
+    this.pending = { argument, declined, base, head };
   }
 
   takeRequest() {
@@ -785,7 +784,7 @@ async function runReview(
   const outgoing =
     host.base === undefined || expansion
       ? undefined
-      : await readOutgoingPatch(root, host.base, signal);
+      : await readOutgoingPatch(root, host.base, host.head, signal);
 
   if (!prepared && allowExpansion)
     await preparedHead(signal, outgoing?.commits.head);
@@ -1361,6 +1360,7 @@ async function runReview(
             findings,
             declined: host.declined,
             base: based?.commits.base,
+            outgoingPatch: based?.patch,
             mechanicalDiff,
             allowExpansion: allowExpansion && !verification,
             checkoutRoot: !!prepared,
