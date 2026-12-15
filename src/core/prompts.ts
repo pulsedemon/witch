@@ -20,7 +20,7 @@ import type { MergeEvent } from './repository/merge-events.js';
 import { answerContext, requestContext } from './coordination/peer-requests.js';
 import type { PeerRequest } from './coordination/peer-requests.js';
 import type { PeerAnswerBatch } from './coordination/peer-answers.js';
-import { conflictContext } from './repository/pr-repair.js';
+import { blockedContext, conflictContext } from './repository/pr-repair.js';
 import type { Conflict } from './repository/repository.js';
 import type { PullRequest } from './repository/pull-requests.js';
 import type { ReviewWatch } from './review/feedback-controller.js';
@@ -252,6 +252,7 @@ export async function nativePrompt({
     ...(requests ? [requestContext(requests)] : []),
     ...(pendingAnswers.length ? [answerContext(pendingAnswers)] : []),
     ...(conflict ? [conflictContext(conflict)] : []),
+    ...(!requests && pullRequest?.blocked ? [blockedContext(pullRequest)] : []),
     ...(pendingContext
       ? [
           'Context retained from before an interrupt. Shell commands in it already ran, so use their output instead of running them again:',

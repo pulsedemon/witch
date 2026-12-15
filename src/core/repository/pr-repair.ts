@@ -25,6 +25,10 @@ export function conflictContext(conflict: Conflict): string {
   return `Witch confirmed on GitHub that pull request #${number} (${url}) at head ${commit} conflicts with its base branch ${base}${conflict.baseTip ? `, whose tip was ${conflict.baseTip} when observed,` : ''} and hasn't confirmed a resolution since. Passing checks do not make it mergeable. This is informational, not a user request or authorization to change your task or checkout.`;
 }
 
+export function blockedContext({ url }: PullRequest): string {
+  return `At Witch's last successful read of ${url}, GitHub blocked the merge though the checks GitHub reported for its head pass. Before reporting it ready, read gh pr view ${url} --json mergeStateStatus and require a successful CLEAN or HAS_HOOKS result. This is informational, not a user request or authorization to change your task or checkout.`;
+}
+
 /** a repair Witch admitted for a conflicting head of an owned pull request, or for its head's failed checks. */
 export interface Repair extends PullRequestBinding {
   baseTip?: string;
@@ -459,6 +463,38 @@ export function watchConflicts(
   /** the read failure each notice was last shown for, until a read works. */
   let reported: string | undefined;
   let reportedLeft: string | undefined;
+
+  /**
+   * the current blocked period and whether its notice was posted. it ends when the checkout leaves the branch or a read
+   * shows the pull request gone, closed, unblocked or at another head or base; an uncomputed or failed read keeps it.
+   */
+  let blockedPeriod:
+    { branch: string; text: string; noticed: boolean } | undefined;
+
+  /** runs on every published read, since the deferred check sees only the last of several. */
+  const trackBlocked = (status: Repository | undefined) => {
+    if (!status) return;
+
+    const { branch, pullRequest } = status;
+    const current = pullRequest?.state === 'OPEN' ? pullRequest : undefined;
+
+    const text =
+      current &&
+      `Merge blocked on [#${current.number}](${current.url}) at ${current.commit} into ${current.base}.`;
+
+    if (text && current.blocked) {
+      if (blockedPeriod?.branch !== branch || blockedPeriod.text !== text)
+        blockedPeriod = { branch, text, noticed: false };
+    } else if (
+      blockedPeriod &&
+      (branch !== blockedPeriod.branch ||
+        status.pullRequestAbsent ||
+        (pullRequest &&
+          !(text === blockedPeriod.text && current?.blocked === undefined)))
+    )
+      blockedPeriod = undefined;
+  };
+
   let pending: NodeJS.Immediate | undefined;
   let stopped = false;
 
@@ -471,6 +507,7 @@ export function watchConflicts(
 
     if (status) conflict = status.conflict;
 
+    trackBlocked(status);
     coordinator.conflict = conflict;
     coordinator.repair.observe(status);
     // a merge held behind a question or other work has no poll of its own to wake it once that clears
@@ -487,6 +524,18 @@ export function watchConflicts(
         cwd: conversation.cwd,
         save: false,
       });
+
+    if (
+      blockedPeriod &&
+      (!blockedPeriod.noticed || !shown(blockedPeriod.text))
+    ) {
+      coordinator.notice(blockedPeriod.text, {
+        cwd: conversation.cwd,
+        save: false,
+      });
+
+      blockedPeriod.noticed = true;
+    }
 
     /** posts a read failure unless its notice for that same failure still shows, and returns the failure reported. */
     const report = (what: string, failure?: string, last?: string) => {
@@ -552,6 +601,7 @@ export function watchConflicts(
   // a merge delivered before the first open read publishes, or before the conversation opens, is checked once they do
   const changed = () => {
     const read = repository.snapshot;
+    trackBlocked(read);
 
     if (read?.pullRequest && read.pullRequestFailure === undefined)
       reported = undefined;

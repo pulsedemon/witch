@@ -96,6 +96,21 @@ test('a merge of a claimed pull request starts one turn while the claim holds ot
   assert.match(turn!.prompt, /Don't merge pull requests/);
 
   assert.match(
+    turn!.prompt,
+    /When that work continues with an open pull request, read its mergeStateStatus with gh pr view <its URL> --json mergeStateStatus and, when it belongs to the repository of this checkout, put this checkout on its branch when safe; for a pull request in another repository, use its own checkout when authorized/,
+  );
+
+  assert.match(
+    turn!.prompt,
+    /Before reporting any pull request as ready, read its mergeStateStatus\. Report it ready only when the read succeeds and shows CLEAN or HAS_HOOKS\. Treat every other state, including BLOCKED, BEHIND, DIRTY and UNKNOWN, and a failed read as unready/,
+  );
+
+  assert.doesNotMatch(
+    turn!.prompt,
+    /\b(?:git merge|git push|merge the base|push the base|merge main)\b/i,
+  );
+
+  assert.match(
     turn!.context!,
     /they don't limit work the user already authorized/,
   );
@@ -161,6 +176,11 @@ test('a sole opened PR waits for its brew and gets one release turn after merge'
     if (!prompt.startsWith(prefix)) return;
 
     assert.match(prompt, /This turn only releases finished work/);
+
+    assert.doesNotMatch(
+      prompt,
+      /mergeStateStatus|BLOCKED|UNKNOWN|CLEAN|put this checkout on its branch/,
+    );
 
     const outcome = await callControl(await s.x.binding(), {
       kind: 'release-references',

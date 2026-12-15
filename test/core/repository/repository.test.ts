@@ -612,6 +612,89 @@ test("a pull request's check rollup distinguishes no checks, running checks and 
   );
 });
 
+const passed = { __typename: 'StatusContext', context: 'ci', state: 'SUCCESS' };
+
+const blockedView = {
+  state: 'OPEN',
+  mergeStateStatus: 'BLOCKED',
+  reviewDecision: '',
+  isDraft: false,
+  statusCheckRollup: [passed],
+};
+
+test('a blocked merge with passing checks and no awaited review is blocked', () => {
+  assert.equal(parsePullRequest(view(blockedView)).blocked, true);
+});
+
+test.each([
+  {
+    name: 'a pending check',
+    fields: {
+      statusCheckRollup: [
+        passed,
+        { __typename: 'StatusContext', context: 'build', state: 'PENDING' },
+      ],
+    },
+  },
+  {
+    name: 'a failed check',
+    fields: {
+      statusCheckRollup: [
+        passed,
+        { __typename: 'StatusContext', context: 'build', state: 'FAILURE' },
+      ],
+    },
+  },
+  { name: 'an empty rollup', fields: { statusCheckRollup: [] } },
+  { name: 'required review', fields: { reviewDecision: 'REVIEW_REQUIRED' } },
+  {
+    name: 'requested changes',
+    fields: { reviewDecision: 'CHANGES_REQUESTED' },
+  },
+  { name: 'a draft', fields: { isDraft: true } },
+  ...[
+    { isDraft: true },
+    { reviewDecision: 'REVIEW_REQUIRED' },
+    { reviewDecision: 'CHANGES_REQUESTED' },
+    { statusCheckRollup: [] },
+  ].map((fields) => ({
+    name: `an uncomputed merge state and ${JSON.stringify(fields)}`,
+    fields: { ...fields, mergeable: 'UNKNOWN', mergeStateStatus: 'UNKNOWN' },
+  })),
+  { name: 'a conflict', fields: { mergeable: 'CONFLICTING' } },
+  { name: 'a clean merge state', fields: { mergeStateStatus: 'CLEAN' } },
+  {
+    name: 'an unrecognized merge state',
+    fields: { mergeStateStatus: 'NEW_STATE' },
+  },
+])('a merge is confirmed not blocked with $name', ({ fields }) => {
+  assert.equal(
+    parsePullRequest(view({ ...blockedView, ...fields })).blocked,
+    false,
+  );
+});
+
+test.each([
+  { name: 'uncomputed mergeability', fields: { mergeable: 'UNKNOWN' } },
+  {
+    name: 'an uncomputed merge state',
+    fields: { mergeStateStatus: 'UNKNOWN' },
+  },
+  {
+    name: 'a view without the new fields',
+    fields: {
+      mergeStateStatus: undefined,
+      reviewDecision: undefined,
+      isDraft: undefined,
+    },
+  },
+])('blocked stays unset with $name', ({ fields }) => {
+  assert.equal(
+    parsePullRequest(view({ ...blockedView, ...fields })).blocked,
+    undefined,
+  );
+});
+
 test.each<{
   name: string;
   expected: 'none' | 'pending';
@@ -980,7 +1063,7 @@ test('the watch reads the pull request once per branch, again when the branch ch
 
     assert.match(
       fields ?? '',
-      /,headRefName,headRefOid,baseRefName,mergeable,mergedAt$/,
+      /,headRefName,headRefOid,baseRefName,mergeable,mergeStateStatus,reviewDecision,isDraft,mergedAt$/,
     );
 
     const settled = published;

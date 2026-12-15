@@ -731,7 +731,7 @@ export class RepositoryWatch {
         'view',
         ...(selector === undefined ? [] : [selector]),
         '--json',
-        'number,state,statusCheckRollup,url,headRefName,headRefOid,baseRefName,mergeable,mergedAt',
+        'number,state,statusCheckRollup,url,headRefName,headRefOid,baseRefName,mergeable,mergeStateStatus,reviewDecision,isDraft,mergedAt',
       ],
       { cwd: this.cwd, timeout: 30_000, signal },
     );
