@@ -23,13 +23,13 @@ import type { Attachments } from './attachments.js';
 import type { Compaction } from './compaction.js';
 import type { SessionCoordination } from './coordination/coordination.js';
 import type { ConversationPauses } from './coordination/conversation-pauses.js';
+import type { ReviewRequestOptions } from './coordination/coordination-state.js';
 import type { FeedbackController } from './review/feedback-controller.js';
 import {
   reviewReport,
   type FileReviews,
   type RetainedReview,
   type ReviewContinuation,
-  type ReviewCorrectionDigests,
   type ReviewRequest,
 } from './review/review-run.js';
 import type { MergeContinuation } from './repository/merge-continuation.js';
@@ -149,8 +149,8 @@ export class PromptDelivery {
     private readonly coordination?: SessionCoordination,
   ) {
     if (coordination)
-      coordination.requestReview = (files, deadline, declined) =>
-        this.requestReview(files, deadline, declined);
+      coordination.requestReview = (files, deadline, options) =>
+        this.requestReview(files, deadline, options);
   }
 
   get admitted(): Promise<unknown> {
@@ -239,7 +239,7 @@ export class PromptDelivery {
   requestReview(
     argument: string,
     deadline = Date.now() + controlWindow,
-    declined?: string,
+    options?: ReviewRequestOptions,
   ): void | Promise<void> {
     const { phase } = this.host.snapshot();
 
@@ -286,7 +286,7 @@ export class PromptDelivery {
         'The control request ran out of time to capture the prepared commit.',
       );
 
-    this.host.reviews.request(argument, expansion !== undefined, declined);
+    this.host.reviews.request(argument, expansion !== undefined, options);
 
     const admission = batch
       ? this.captureReview(batch, expansion, deadline)
@@ -497,47 +497,47 @@ export class PromptDelivery {
       return true;
     }
 
-    const { argument, declined } = this.host.reviews.takeRequest()!;
+    const { argument, ...options } = this.host.reviews.takeRequest()!;
     this.feedback.reviewTaken();
     this.repair.reviewTaken();
-    const outcome: string[] = [];
-    let correctionDigests: ReviewCorrectionDigests | undefined;
-    let expansion: ReviewExpansion | undefined;
+    const continuation: ReviewContinuation = { argument, outcome: [] };
     let verifiedBase: string | undefined;
-    let verification: ReviewContinuation['verification'];
     this.pendingFeedbackReview = undefined;
 
     const keep = () => {
       if (record && this.host.record() === record)
-        this.turns.retainReport(record.id, reviewReport({ argument, outcome }));
+        this.turns.retainReport(record.id, reviewReport(continuation));
     };
 
     try {
       if (pending && !tip) {
-        outcome.push(
+        continuation.outcome.push(
           'Witch could not capture the prepared commit for the feedback review.',
         );
 
-        verification = { batch: pending.batch, tip: '' };
+        continuation.verification = { batch: pending.batch, tip: '' };
       } else {
         const settled = await this.host.review(argument, {
-          declined,
-          retain: (text) => outcome.push(text),
-          finalCorrection: (digests) => (correctionDigests = digests),
+          ...options,
+          retain: (text) => continuation.outcome.push(text),
+          finalCorrection: (digests) =>
+            (continuation.correctionDigests = digests),
+          reviewedCommits: (commits) =>
+            (continuation.outgoingCommits = commits),
           ...(pending &&
             tip && {
               feedback: {
                 batch: pending.batch,
                 tip,
                 expansion: pending.expansion,
-                handOff: (value) => (expansion = value),
+                handOff: (value) => (continuation.expansion = value),
                 verifiedBase: (value) => (verifiedBase = value),
               },
             }),
         });
 
         if (pending?.expansion && tip)
-          verification = {
+          continuation.verification = {
             batch: pending.batch,
             tip,
             base: settled ? verifiedBase : undefined,
@@ -563,16 +563,9 @@ export class PromptDelivery {
 
     this.feedback.reviewParked();
     this.repair.reviewParked();
+    this.continuing = continuation;
 
-    this.continuing = {
-      argument,
-      outcome,
-      ...(correctionDigests && { correctionDigests }),
-      ...(expansion && { expansion }),
-      ...(verification && { verification }),
-    };
-
-    return this.continueReview(this.continuing);
+    return this.continueReview(continuation);
   }
 
   /** recheck the binding after delivery holds, since a stop or /clear can drop the continuation. a queued prompt can restore the branch or claim, so the binding is judged only once the queue has drained. */
@@ -615,6 +608,10 @@ export class PromptDelivery {
       instruction += `\n\nWitch requires expanded verification for this batch. This outcome does not authorize a push. Recheck the numbered blockers and the authority for each fix. Finish the authorized fixes, verify them, and commit only this batch's changes on ${expansion.tip}. Request /review from the checkout root. Cover the union of paths changed by outgoing commits outside the published base's history and paths changed from each merge base of the published base and prepared tip to that tip. Include paths in the published pull request's diff whose entries changed between its published head and the prepared tip. Outgoing merge commits contribute paths that differ from all parents. Name every path in that union still present at the tip, including paths changed on the published pull request before this batch. Use --review '' only when the union contains deletions and no paths still present at the tip. End this turn after admission without pushing, posting fix replies, or writing the receipt. If you cannot make the required fix or the request is refused, record the affected findings as blocked and give the reason.`;
     } else if (verification)
       instruction += `\n\n${verificationInstruction(verification)}`;
+    else if (continuation.outgoingCommits) {
+      const { base, head } = continuation.outgoingCommits;
+      instruction += `\n\nWitch reviewed the outgoing change from base ${base} to HEAD ${head}.`;
+    }
 
     let result: TurnResult | undefined;
 

@@ -10,15 +10,21 @@ import { ReviewLifetime } from './review-lifetime.js';
 import { errorMessage } from '../../errors.js';
 import { gone } from '../../persistence/json.js';
 import type { SessionCoordination } from '../coordination/coordination.js';
+import type { ReviewRequestOptions } from '../coordination/coordination-state.js';
 import {
   checkCommittedTexts,
   checkoutTexts,
   committedReviewContext,
   expandedTargets,
   ExpandedReviewRefusal,
+  readOutgoingPatch,
   reviewTip,
 } from './expanded-review.js';
-import type { ReviewExpansion, ReviewVerification } from './expanded-review.js';
+import type {
+  OutgoingReviewCommits,
+  ReviewExpansion,
+  ReviewVerification,
+} from './expanded-review.js';
 import type { ReviewBatch } from './feedback-receipts.js';
 import {
   insideDirectory,
@@ -58,14 +64,14 @@ import { agentLabel, type Snapshot } from '../snapshot.js';
 import { untitled } from '../state.js';
 import type { ConversationRecord, DisplayUpdate } from '../state.js';
 
-export type ReviewCorrectionDigests = Readonly<Record<string, string>>;
+type ReviewCorrectionDigests = Readonly<Record<string, string>>;
 
-export interface ReviewRequest {
-  declined?: string;
-
+export interface ReviewRequest extends ReviewRequestOptions {
   retain(text: string): void;
 
   finalCorrection(digests: ReviewCorrectionDigests): void;
+
+  reviewedCommits?(commits: OutgoingReviewCommits): void;
 
   feedback?: {
     batch: ReviewBatch;
@@ -82,6 +88,7 @@ export interface ReviewContinuation {
   argument: string;
   outcome: string[];
   correctionDigests?: ReviewCorrectionDigests;
+  outgoingCommits?: OutgoingReviewCommits;
   expansion?: ReviewExpansion;
   verification?: ReviewVerification;
 }
@@ -90,8 +97,7 @@ export interface ReviewContinuation {
 export const reviewReport = ({ argument, outcome }: ReviewContinuation) =>
   [`Outcome of /review ${argument}:`, ...outcome].join('\n');
 
-/** what a review needs from the coordinator. */
-interface ReviewHost {
+interface ReviewHost extends ReviewRequestOptions {
   conversation: ConversationRecord;
 
   /** the agent asked for it, so a run that never started tells the agent why. */
@@ -125,8 +131,8 @@ interface ReviewHost {
   retain(text: string): void;
 
   finalCorrection?: ReviewRequest['finalCorrection'];
+  reviewedCommits?: ReviewRequest['reviewedCommits'];
   feedback?: ReviewRequest['feedback'];
-  declined?: ReviewRequest['declined'];
 
   retainedReport(
     name: string,
@@ -166,7 +172,7 @@ function reviewNames(argument: string): string[] {
 export class FileReviews {
   private current?: ReviewLifetime;
   private retained = new Set<ReviewLifetime>();
-  private pending?: { argument: string; declined?: string };
+  private pending?: { argument: string } & ReviewRequestOptions;
 
   constructor(
     private readonly failed: (error: unknown) => void,
@@ -210,7 +216,11 @@ export class FileReviews {
   }
 
   /** records the agent's request, or refuses with the reason. */
-  request(argument: string, allowEmpty = false, declined?: string): void {
+  request(
+    argument: string,
+    allowEmpty = false,
+    { declined, base }: ReviewRequestOptions = {},
+  ): void {
     if (this.busy)
       throw new Error(
         'A /review is already running. Request another once it ends.',
@@ -227,7 +237,7 @@ export class FileReviews {
     )
       throw new Error('Name the files to review.');
 
-    this.pending = { argument, declined };
+    this.pending = { argument, declined, base };
   }
 
   takeRequest() {
@@ -299,6 +309,7 @@ interface ReviewOutcome {
   remaining: number;
   directory: string;
   correctionDigests?: ReviewCorrectionDigests;
+  outgoingCommits?: OutgoingReviewCommits;
   expansion?: ReviewExpansion;
   verifiedBase?: string;
 }
@@ -349,6 +360,8 @@ async function runReviewCommand(
 
   if (outcome.correctionDigests)
     host.finalCorrection?.(outcome.correctionDigests);
+
+  if (outcome.outgoingCommits) host.reviewedCommits?.(outcome.outgoingCommits);
 
   return true;
 }
@@ -695,10 +708,9 @@ async function runReview(
   argument: string,
   host: ReviewHost,
 ): Promise<ReviewOutcome | undefined> {
-  const { conversation, coordination, lifetime } = host;
+  const { conversation, coordination, feedback, lifetime } = host;
   const { signal, workerSignal } = lifetime;
   const { cwd: requestedDirectory } = conversation;
-  const feedback = host.feedback;
   const expansion = feedback?.expansion;
   const router = coordination?.router;
 
@@ -762,12 +774,26 @@ async function runReview(
   const citations = prepared ? [...files, ...prepared.deleted] : files;
   const allowExpansion = !!feedback && !expansion;
 
-  const preparedHead = async (checkSignal: AbortSignal) => {
-    if (feedback && (await reviewTip(root, checkSignal)) !== feedback.tip)
+  const preparedHead = async (checkSignal: AbortSignal, head?: string) => {
+    if (
+      feedback &&
+      (head ?? (await reviewTip(root, checkSignal))) !== feedback.tip
+    )
       throw new ExpandedReviewRefusal('The prepared review commit changed.');
   };
 
-  if (!prepared && allowExpansion) await preparedHead(signal);
+  const outgoing =
+    host.base === undefined || expansion
+      ? undefined
+      : await readOutgoingPatch(root, host.base, signal);
+
+  if (!prepared && allowExpansion)
+    await preparedHead(signal, outgoing?.commits.head);
+
+  if (outgoing?.reason)
+    host.notice(`Outgoing change omitted. ${outgoing.reason}`);
+
+  const based = outgoing?.patch === undefined ? undefined : outgoing;
 
   if (conversation.title === untitled)
     conversation.title = `Review ${files.join(' ')}`.slice(0, 80);
@@ -882,6 +908,7 @@ async function runReview(
   };
 
   let verification = expansion?.discovery;
+  let mechanicalDiff = '';
   let rounds = 0;
   let blockers = 0;
   let nonBlocking = 0;
@@ -912,6 +939,7 @@ async function runReview(
       remaining,
       directory,
       ...(correctionDigests && { correctionDigests }),
+      outgoingCommits: based?.commits,
       ...(prepared && { verifiedBase: prepared.base }),
     };
   };
@@ -942,25 +970,31 @@ async function runReview(
     let snapshot = await read();
     const committedCheckout = committed ? snapshot.texts : undefined;
 
-    if (committed) {
-      await preparedHead(signal);
+    const checkedCommit =
+      committed ?? (number === 1 ? based?.commits.head : undefined);
+
+    if (checkedCommit) {
+      if (committed) await preparedHead(signal);
+
       const rooted = checkoutTexts(root, cwd, snapshot.texts);
 
       const exact = prepared
         ? await prepared.checkTexts(rooted)
-        : await checkCommittedTexts(root, committed, rooted, signal);
+        : await checkCommittedTexts(root, checkedCommit, rooted, signal);
 
-      snapshot = {
-        ...snapshot,
-        texts: Object.fromEntries(
-          files.map((file) => [
-            file,
-            exact[relative(root, resolve(cwd, file))]!,
-          ]),
-        ),
-      };
+      if (committed)
+        snapshot = {
+          ...snapshot,
+          texts: Object.fromEntries(
+            files.map((file) => [
+              file,
+              exact[relative(root, resolve(cwd, file))]!,
+            ]),
+          ),
+        };
     }
 
+    const beforeChecks = number === 1 && based ? snapshot.texts : undefined;
     let failures = await check(snapshot, committed);
     // before each correction, so one that doesn't settle still reports what the check found
     known = failures;
@@ -988,6 +1022,10 @@ async function runReview(
     }
 
     const { texts } = snapshot;
+
+    if (beforeChecks)
+      mechanicalDiff = await reviewDiff(beforeChecks, texts, signal);
+
     const checkedOut = committedCheckout ?? texts;
     const unreported = new Set(unsent(failures, texts).failures);
 
@@ -1104,6 +1142,8 @@ async function runReview(
           texts,
           known: reported,
           declined: host.declined,
+          outgoingPatch: based?.patch,
+          mechanicalDiff,
           ...(context && { citationDirectory: relative(root, cwd) }),
           ...(verification && {
             verification: {
@@ -1320,6 +1360,8 @@ async function runReview(
             targets: files,
             findings,
             declined: host.declined,
+            base: based?.commits.base,
+            mechanicalDiff,
             allowExpansion: allowExpansion && !verification,
             checkoutRoot: !!prepared,
           }),

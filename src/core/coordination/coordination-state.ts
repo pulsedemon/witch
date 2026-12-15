@@ -70,15 +70,28 @@ const choiceSchema = z.object({
 
 export const reviewDeclinesBytes = 64 * 1024;
 
+const reviewBase = z
+  .string()
+  .max(256)
+  .refine(
+    (ref) =>
+      ref.trim() !== '' &&
+      !/[\r\n\u2028\u2029]/.test(ref) &&
+      !ref.includes('\0'),
+    'The review base must be a nonblank single line.',
+  )
+  .optional();
+
 export const coordinationActionSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('preview'), document: previewDocumentSchema }),
   z.object({ kind: z.literal('preview-status') }),
   z.object({ kind: z.literal('preview-close'), preview: z.string().uuid() }),
-  z.object({ kind: z.literal('review'), files: z.string() }),
+  z.object({ kind: z.literal('review'), files: z.string(), base: reviewBase }),
   // its own kind, so a host from before it refuses the request instead of dropping the declines
   z.object({
     kind: z.literal('review-declined'),
     files: z.string(),
+    base: reviewBase,
     declined: z
       .string()
       .refine(
@@ -232,15 +245,16 @@ export type CoordinationAction = z.infer<typeof coordinationActionSchema>;
 
 export type RouteAction = Extract<CoordinationAction, { kind: 'route' }>;
 
-export const declinedIn = (
-  action: Extract<CoordinationAction, { kind: 'review' | 'review-declined' }>,
-) => ('declined' in action ? action.declined : undefined);
+export interface ReviewRequestOptions {
+  declined?: string;
+  base?: string;
+}
 
 /** records an agent's `--review` request, or throws the reason it can't run. */
 export type RequestReview = (
   files: string,
   deadline?: number,
-  declined?: string,
+  options?: ReviewRequestOptions,
 ) => void | Promise<void>;
 
 export type SessionPresence = z.infer<typeof sessionPresenceSchema>;

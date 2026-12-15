@@ -544,6 +544,137 @@ test('verification brief carries the checked text, correction diff, blockers and
   assert.doesNotMatch(full, /Discovery blockers/);
 });
 
+test('both based briefs show the push patch and condition blockers on cause', () => {
+  const inputs = { texts: { 'plan.md': 'outgoing text\n' }, known: [] };
+  const outgoingPatch = '@@ -1 +1 @@\n-base text\n+outgoing text\n';
+
+  const verification = {
+    diff: '@@ -1 +1 @@\n-outgoing text\n+final text\n',
+    blockers: [finding(1, true)],
+    declined: [],
+  };
+
+  const verifiedInputs = {
+    ...inputs,
+    texts: { 'plan.md': 'final text\n' },
+    verification,
+  };
+
+  const discovery = brief({ ...inputs, outgoingPatch });
+  const verified = brief({ ...verifiedInputs, outgoingPatch });
+  const section = `Outgoing change the push sends. Use it only to judge cause.\n\`\`\`diff\n${outgoingPatch}\`\`\``;
+
+  assert.ok(
+    discovery.includes(`plan.md\n\`\`\`\noutgoing text\n\`\`\`\n\n${section}`),
+  );
+
+  assert.ok(
+    verified.includes(`plan.md\n\`\`\`\nfinal text\n\`\`\`\n\n${section}`),
+  );
+
+  for (const text of [discovery, verified]) {
+    assert.match(
+      text,
+      /Mark a finding blocking only when the target text would mislead or act wrongly and the outgoing change[^\n]* introduces the defect or makes it worse, even on an unchanged line\. Report every other real defect as non-blocking\. Say what edit causes each blocker in its summary\./,
+    );
+  }
+
+  assert.match(
+    verified,
+    /the outgoing change or a review correction introduces the defect/,
+  );
+
+  assert.match(
+    verified,
+    /Report a new blocker only when the outgoing change or a correction causes it, including a correction that restores text from the base/,
+  );
+
+  assert.match(
+    verified,
+    /holds unless the outgoing patch or a review edit contradicts its reason/,
+  );
+
+  assert.match(
+    verified,
+    /^Corrections since discovery\.\n```diff\n@@ -1 \+1 @@\n-outgoing text\n\+final text\n```$/m,
+  );
+
+  for (const text of [
+    brief(inputs),
+    brief(verifiedInputs),
+    brief({
+      ...verifiedInputs,
+      expanded: {
+        added: [],
+        deleted: [],
+        omitted: [],
+        history: outgoingPatch,
+        removals: '',
+      },
+    }),
+  ]) {
+    assert.match(
+      text,
+      /Mark a finding blocking only when the text would mislead or act wrongly\./,
+    );
+
+    assert.doesNotMatch(
+      text,
+      /Outgoing change the push sends|Report a new blocker only when/,
+    );
+  }
+});
+
+test('a based correction can decline a blocker on cause and handle it as non-blocking', () => {
+  const inputs = { targets: ['plan.md'], findings: [finding(3, true)] };
+  const base = '71a1dfb2ba6b2c9fc52eda92505d7094dcf48ef6';
+
+  const correction = correctionPrompt({
+    ...inputs,
+    base,
+    mechanicalDiff: '@@ -1 +1 @@\n-broken link\n+working link\n',
+  });
+
+  assert.ok(correction.instruction.includes(`base commit ${base}.`));
+
+  assert.match(
+    correction.instruction,
+    /decline a blocker with evidence that neither the outgoing change nor an edit made during this review introduced the defect or made it worse/,
+  );
+
+  assert.match(
+    correction.instruction,
+    /Handle each one you decline on that ground as non-blocking/,
+  );
+
+  assert.match(
+    correction.instruction,
+    /Fix each other one whose change is small[^\n]* search open and closed issues/,
+  );
+
+  assert.match(
+    correction.report,
+    /^Mechanical corrections before discovery\.\n```diff\n@@ -1 \+1 @@\n-broken link\n\+working link\n```$/m,
+  );
+
+  const ordinary = correctionPrompt(inputs);
+
+  assert.match(
+    ordinary.instruction,
+    /Decline one only when you verify it is false or fails this bar/,
+  );
+
+  assert.doesNotMatch(
+    ordinary.instruction,
+    /base commit|outgoing change|^Non-blocking\./m,
+  );
+
+  assert.equal(
+    ordinary.report,
+    'Review targets:\n- plan.md\n\nBlocking:\n1. plan.md:3: summary 3\n  Correction: correction 3',
+  );
+});
+
 test("both briefs carry a request's earlier declines as fenced data with the rule that they stand", () => {
   const texts = { 'plan.md': '# Plan\n' };
 

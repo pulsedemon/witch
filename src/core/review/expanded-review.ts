@@ -39,8 +39,50 @@ const literalGit = (cwd: string, signal?: AbortSignal) => {
   return (...args: string[]) => git('--no-replace-objects', ...args);
 };
 
+const reviewGit =
+  (cwd: string, signal: AbortSignal) =>
+  async (...args: string[]) => {
+    const { stdout } = await runCommand(
+      'git',
+      ['--no-replace-objects', ...args],
+      { cwd, signal, timeout: 60_000, env: reviewGitEnv() },
+    );
+
+    return stdout.replace(/\n$/, '');
+  };
+
 export const reviewTip = (cwd: string, signal?: AbortSignal) =>
   commitAt(literalGit(cwd, signal), 'HEAD');
+
+export interface OutgoingReviewCommits {
+  base: string;
+  head: string;
+}
+
+async function outgoingReviewCommits(
+  root: string,
+  revision: string,
+  signal: AbortSignal,
+): Promise<OutgoingReviewCommits> {
+  const git = reviewGit(root, signal);
+
+  const commit = (ref: string, description: string) =>
+    commitAt(git, `${ref}^{commit}`).catch((error: unknown) => {
+      if ((error as { code?: unknown } | undefined)?.code !== 128) throw error;
+
+      throw new ExpandedReviewRefusal(
+        `${description} does not name a commit.`,
+        {
+          cause: error,
+        },
+      );
+    });
+
+  return {
+    base: await commit(revision, `Review base ${JSON.stringify(revision)}`),
+    head: await commit('HEAD', 'Review HEAD'),
+  };
+}
 
 export async function checkReviewTip(
   cwd: string,
@@ -317,6 +359,68 @@ function pipeInterrupted(error: unknown, signal: AbortSignal) {
     code === 'EPIPE' ||
     code === 'ERR_STREAM_DESTROYED'
   );
+}
+
+const patchOptions = [
+  '--patch',
+  '--text',
+  '--no-ext-diff',
+  '--no-textconv',
+  '--no-color',
+  '--no-renames',
+  '--ignore-submodules=none',
+];
+
+const outgoingPatchKiB = 512;
+
+export async function readOutgoingPatch(
+  root: string,
+  revision: string,
+  signal: AbortSignal,
+) {
+  const commits = await outgoingReviewCommits(root, revision, signal);
+
+  const { input, output, finished, close } = rawGit(
+    root,
+    ['diff', ...patchOptions, commits.base, commits.head, '--'],
+    signal,
+  );
+
+  input.end();
+
+  try {
+    const chunks: Buffer[] = [];
+    let size = 0;
+
+    for await (const chunk of output) {
+      size += chunk.byteLength;
+
+      if (size > outgoingPatchKiB * 1024)
+        return {
+          commits,
+          reason: `The patch exceeds ${outgoingPatchKiB} KiB.`,
+        };
+
+      chunks.push(chunk);
+    }
+
+    await finished;
+    const bytes = Buffer.concat(chunks, size);
+
+    if (!isUtf8(bytes) || bytes.includes(0))
+      return {
+        commits,
+        reason: 'The patch contains invalid UTF-8 or a NUL byte.',
+      };
+
+    return { commits, patch: bytes.toString('utf8') };
+  } catch (error) {
+    if (pipeInterrupted(error, signal)) await finished;
+
+    throw error;
+  } finally {
+    await close();
+  }
 }
 
 async function* gitRecords(
@@ -673,20 +777,7 @@ export async function expandedTargets(
   files: readonly string[],
   signal: AbortSignal,
 ) {
-  const git = async (...args: string[]) => {
-    const { stdout } = await runCommand(
-      'git',
-      ['--no-replace-objects', ...args],
-      {
-        cwd: root,
-        signal,
-        timeout: 60_000,
-        env: reviewGitEnv(),
-      },
-    );
-
-    return stdout.replace(/\n$/, '');
-  };
+  const git = reviewGit(root, signal);
 
   const reads = [
     reviewTip(root, signal),
@@ -886,16 +977,6 @@ export async function expandedTargets(
       await close();
     }
   };
-
-  const patchOptions = [
-    '--patch',
-    '--text',
-    '--no-ext-diff',
-    '--no-textconv',
-    '--no-color',
-    '--no-renames',
-    '--ignore-submodules=none',
-  ];
 
   const history = await readPatch([
     'log',
