@@ -3,8 +3,14 @@ import { randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
-import { watchClaimPolicy } from '../../../src/core/coordination/coordination-policy.js';
-import type { CoordinationSnapshot } from '../../../src/core/coordination/coordination-state.js';
+import {
+  coordinationInstructions,
+  watchClaimPolicy,
+} from '../../../src/core/coordination/coordination-policy.js';
+import {
+  emptySnapshot,
+  type CoordinationSnapshot,
+} from '../../../src/core/coordination/coordination-state.js';
 import {
   unitCoordinationFixture,
   git,
@@ -66,6 +72,25 @@ test('the control instructions keep report-only reviews separate from correcting
     context,
     /Use --review '<files>' --json when the task authorizes review corrections or when the push review rule requires it\./,
   );
+});
+
+test('the control instructions put the merge collision check before every base merge, with or without required claims', () => {
+  for (const snapshot of [
+    emptySnapshot,
+    { ...emptySnapshot, error: 'discovery failed' },
+  ]) {
+    const text = coordinationInstructions(snapshot, 'control');
+
+    assert.match(
+      text,
+      /Before every merge of a base branch into a session checkout, in any project, whether you or a familiar you launch would run the merge, fetch the base and run the control command with --merge-collisions <the fetched base commit> from that checkout/,
+    );
+
+    assert.match(
+      text,
+      /When the check lists a file or fails, stop before merging, leave those files where they are and report them\. Otherwise merge the commit you checked; don't git pull a base/,
+    );
+  }
 });
 
 test('a solo suggestion beside an active claim keeps the promotion text, and selection no longer requires releasing', async (t) => {
