@@ -1,7 +1,12 @@
 import { isUtf8 } from 'node:buffer';
 import { mkdir, realpath, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
-import { joinStops, NativeStop, stopDeadline } from '../../agents/shutdown.js';
+import {
+  joinStops,
+  NativeStop,
+  NativeStopTimeout,
+  stopDeadline,
+} from '../../agents/shutdown.js';
 import { errorMessage } from '../../errors.js';
 import {
   commitAt,
@@ -388,6 +393,10 @@ async function* treeEntries(
     yield [record.slice(tab + 1), { oid, mode }] as const;
   }
 }
+
+/** a staging failure that must not fall back to the checkout: the review stopped, or Git's exit could not be confirmed. */
+export const stagingStopped = (error: unknown, signal: AbortSignal) =>
+  signal.aborted || error instanceof NativeStopTimeout;
 
 /** stage raw regular blobs without checkout filters, archive attributes or links outside the commit. */
 export async function committedReviewContext(

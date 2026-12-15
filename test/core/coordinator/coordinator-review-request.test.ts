@@ -4,6 +4,7 @@ import { readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { Refusal } from '../../../src/errors.js';
+import * as expandedReview from '../../../src/core/review/expanded-review.js';
 import { pauseStatuses } from '../../../src/core/coordination/pauses.js';
 import { callControl } from '../../../src/persistence/control.js';
 import type { ControlOutcome } from '../../../src/persistence/control.js';
@@ -214,33 +215,30 @@ test('request attachments stay with the review that received them, even if it wa
 
 type Harness = Awaited<ReturnType<typeof harness>>;
 
-const commit = (h: Harness, ...args: string[]) =>
-  git(
-    '-C',
-    h.cwd,
-    '-c',
-    'user.name=fixture',
-    '-c',
-    'user.email=fixture@example.invalid',
-    'commit',
-    '--quiet',
-    ...args,
-  );
+const author = [
+  '-c',
+  'user.name=fixture',
+  '-c',
+  'user.email=f@example.invalid',
+];
 
-/** a review with a patch reads `HEAD`, which the harness checkout lacks. */
+const commit = (h: Harness, ...args: string[]) =>
+  git('-C', h.cwd, ...author, 'commit', '--quiet', ...args);
+
+/** a review with a patch reads `HEAD`, which the harness checkout lacks. commits the plan beside a file outside the targets, then the plan's change to line 15, the only change `suppliedPatch` shows. */
 async function outgoingReview(t: Parameters<typeof harness>[0], plan?: string) {
   const h = await harness(t, { plan });
-  await commit(h, '--allow-empty', '-m', 'base');
+  await writeFile(join(h.cwd, 'helper.ts'), 'committed\n');
+  await git('-C', h.cwd, 'add', 'plan.md', 'helper.ts');
+  await commit(h, '-m', 'base');
   await h.setLines({ 15: changedLine });
+  await commit(h, '-am', 'change line 15');
 
   return h;
 }
 
-/** commits a file outside the targets, then leaves an uncommitted edit to it and an untracked file beside it. */
+/** leaves an uncommitted edit to the committed file outside the targets and an untracked file beside it. */
 async function uncommittedContext(h: Harness) {
-  await writeFile(join(h.cwd, 'helper.ts'), 'committed\n');
-  await git('-C', h.cwd, 'add', 'helper.ts');
-  await commit(h, '-m', 'helper');
   await writeFile(join(h.cwd, 'helper.ts'), 'uncommitted\n');
   await writeFile(join(h.cwd, 'untracked.ts'), 'untracked\n');
   const seen: { helper: string; untracked: boolean }[] = [];
@@ -297,6 +295,34 @@ test("a review with a patch gives its reviewers the commit's files, not an uncom
   assert.deepEqual(seen, [fromCommit]);
   assert.notEqual(h.rounds[0]!.cwd, await realpath(h.cwd));
   assert.match(reported(h), /settled: round 1 found no blockers/);
+  const head = (await git('-C', h.cwd, 'rev-parse', 'HEAD')).stdout.trim();
+
+  assert.ok(
+    reported(h).includes(
+      `Reviewers read repository context outside the targets from commit ${head}.`,
+    ),
+  );
+});
+
+test('a review with a patch falls back to the checkout when staging fails without a refusal', async (t) => {
+  const h = await outgoingReview(t);
+  const seen = await uncommittedContext(h);
+
+  const staging = vi
+    .spyOn(expandedReview, 'committedReviewContext')
+    .mockRejectedValueOnce(new Error('ls-tree could not read a subtree'));
+
+  t.onTestFinished(() => void staging.mockRestore());
+  await requestAndContinue(h, suppliedPatch);
+  assert.deepEqual(seen, [fromCheckout]);
+
+  assert.ok(
+    reported(h).includes(
+      "Round 1's reviewers read repository context from the checkout, not the commit: ls-tree could not read a subtree",
+    ),
+  );
+
+  assert.doesNotMatch(reported(h), /from commit /);
 });
 
 test("verification of a review with a patch reads the commit's files beside the corrected target", async (t) => {
@@ -384,16 +410,10 @@ test.for([
       'update-ref',
       'HEAD',
       await run(
-        '-c',
-        'user.name=fixture',
-        '-c',
-        'user.email=fixture@example.invalid',
+        ...author,
         'commit-tree',
         tree(`${await run('ls-tree', '-z', 'HEAD')}${extra}`),
-        '-p',
-        'HEAD',
-        '-m',
-        'a tree staging refuses',
+        ...['-p', 'HEAD', '-m', 'a tree staging refuses'],
       ),
     );
 
