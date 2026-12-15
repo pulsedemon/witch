@@ -14,7 +14,12 @@ import {
   ruleFor,
   work,
 } from '../../core/runtime/routing.js';
-import { routingView } from '../../core/runtime/familiar-only.js';
+import {
+  familiarOnlyInstalled,
+  launchReason,
+  routingView,
+} from '../../core/runtime/familiar-only.js';
+import type { LaunchCheck } from '../../core/runtime/familiar-only.js';
 import { modelName } from '../../core/runtime/models.js';
 import type { Catalog, Policy } from '../../core/runtime/routing.js';
 import type { Coordinator } from '../../core/coordinator.js';
@@ -23,6 +28,10 @@ import type { DelegationStore } from '../../persistence/delegation.js';
 
 const delegationUsage =
   '/delegation <kind> <auto|same|other|both|runtime[:model or family]|clear>, /delegation family <runtime> <family>, /delegation effort <runtime> <effort> or /delegation shift <1-100|off>';
+
+/** why a runtime isn't offered, as a sentence; a launch refusal already ends in a period. */
+const absent = (runtime: string, catalog: Catalog) =>
+  missing(runtime, catalog).replace(/\.?$/, '.');
 
 /** the policy with one change from `/delegation`'s argument, or what is wrong with it. */
 export function changeDelegation(
@@ -46,7 +55,7 @@ export function changeDelegation(
   }
 
   if (first === 'family' && second && third) {
-    if (!installed.includes(second)) return `${missing(second, catalog)}.`;
+    if (!installed.includes(second)) return absent(second, catalog);
 
     const resolved = family(second, third, catalog);
 
@@ -56,7 +65,7 @@ export function changeDelegation(
   }
 
   if (first === 'effort' && second && third) {
-    if (!installed.includes(second)) return `${missing(second, catalog)}.`;
+    if (!installed.includes(second)) return absent(second, catalog);
 
     return catalog.models.some(
       ({ agent, efforts }) => agent === second && efforts.includes(third),
@@ -85,7 +94,7 @@ export function changeDelegation(
 
     if (!runtime || model === '') return `Use ${delegationUsage}.`;
 
-    if (!installed.includes(runtime)) return `${missing(runtime, catalog)}.`;
+    if (!installed.includes(runtime)) return absent(runtime, catalog);
 
     if (
       kind.data === 'implementation' &&
@@ -182,12 +191,26 @@ export async function delegation(
   checkConnection: (
     signal: AbortSignal,
   ) => Promise<boolean | undefined> = checkOpencodeConnection,
+  checkLaunch?: LaunchCheck,
 ): Promise<string | undefined> {
-  const connected = await checkConnection(AbortSignal.timeout(refreshWait));
+  const deadline = AbortSignal.timeout(refreshWait);
+  const cwd = coordinator.snapshot.conversation?.cwd;
+
+  const [connected, refusal] = await Promise.all([
+    checkConnection(deadline),
+    checkLaunch && cwd && familiarOnlyInstalled()
+      ? launchReason(checkLaunch, cwd, deadline)
+      : undefined,
+  ]);
 
   /** built at each use: the snapshot can change, and the shared check can succeed, during the file reads and writes. */
   const view = () =>
-    routingView(coordinator.snapshot, opencodeConnected() || connected);
+    routingView(
+      coordinator.snapshot,
+      opencodeConnected() || connected,
+      undefined,
+      refusal,
+    );
 
   // read after the connection wait, so a change another Witch saves during it isn't written back
   let current = (await policy?.read()) ?? defaultPolicy;
