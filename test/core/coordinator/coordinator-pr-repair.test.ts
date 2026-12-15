@@ -1,14 +1,12 @@
 import assert from 'node:assert/strict';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { test, vi } from 'vitest';
 import * as github from '../../../src/core/review/github-reviews.js';
 import { answerInstruction } from '../../../src/core/coordination/peer-requests.js';
-import { watchConflicts } from '../../../src/core/repository/pr-repair.js';
 import { conversationRecordSchema } from '../../../src/core/state.js';
 import type { Repository } from '../../../src/core/repository/repository.js';
-import type { PullRequest } from '../../../src/core/repository/pull-requests.js';
 import { parsePullRequest } from '../../../src/core/repository/pull-requests.js';
 import { callControl } from '../../../src/persistence/control.js';
 import { TurnGate } from '../../fixtures/agent.js';
@@ -21,7 +19,16 @@ import {
   repositoryRead,
   view,
 } from '../../fixtures/repository.js';
-import { head, repairPrefix, setup } from '../../fixtures/pr-repair.js';
+import {
+  checkPrefix,
+  checkRepairs,
+  failing,
+  gateOwnership,
+  head,
+  job,
+  repairPrefix,
+  setup,
+} from '../../fixtures/pr-repair.js';
 
 test("every turn carries the branch's pull request conflict until it clears", async () => {
   const f = await unitFixture();
@@ -50,6 +57,35 @@ test("every turn carries the branch's pull request conflict until it clears", as
   } finally {
     await f.coordinator.close();
   }
+});
+
+test('a turn names the blocked pull request the checkout left', async (t) => {
+  const s = await setup(t);
+  const { pullRequest, pullRequestProject } = s.blockedRead();
+
+  s.x.coordination.updateRepository(
+    repositoryRead({
+      branch: 'main',
+      pullRequestAbsent: true,
+      followed: [pullRequest!],
+      followedProject: pullRequestProject,
+    }),
+  );
+
+  await s.c.send('check the previous pull request');
+
+  assert.match(
+    s.x.a.inputs.at(-1)!.context!,
+    /https:\/\/github\.com\/o\/r\/pull\/7, GitHub blocked the merge/,
+  );
+
+  s.observe(s.blockedRead({ mergeStateStatus: 'CLEAN' }));
+  await s.c.send('check the current pull request');
+
+  assert.doesNotMatch(
+    s.x.a.inputs.at(-1)!.context ?? '',
+    /GitHub blocked the merge/,
+  );
 });
 
 test('a conflict on the claimed pull request starts one repair turn per head and base, with its own instruction', async (t) => {
@@ -88,6 +124,24 @@ test('a conflict on the claimed pull request starts one repair turn per head and
   assert.equal(s.repairs().length, 1);
   s.observe(s.read({ commit: head(2) }));
   await until('second repair', () => s.repairs().length === 2);
+});
+
+test('a claimed blocked pull request gets a notice without a repair turn', async (t) => {
+  const s = await setup(t);
+  const { stop } = s.watch(s.blockedRead());
+  t.onTestFinished(stop);
+
+  await when(s.c, () =>
+    s.notices().some((text) => text.startsWith('Merge blocked on')),
+  );
+
+  assert.equal(s.c.repair.ready(), false);
+  await s.c.send('check status');
+
+  assert.deepEqual(
+    s.x.a.inputs.map(({ prompt }) => prompt),
+    ['check status'],
+  );
 });
 
 test('a repair is flagged automatic from its admission read until it settles', async (t) => {
@@ -243,26 +297,35 @@ test('a failed repair keeps the queue for the composer and its head attempted', 
   assert.equal(s.c.repair.ready(), false);
 });
 
-test('a restart during the repair keeps its head attempted, and a new head still repairs', async (t) => {
+test('restarting a conflict repair keeps its head and base attempted while a new head or base still repairs', async (t) => {
   const s = await setup(t);
+  const { read } = s;
   const gate = new TurnGate();
   s.x.a.gate = gate;
-  s.observe(s.read());
-  await within(gate.entered, 5000, 'repair');
-  const id = s.c.snapshot.conversation!.id;
-  await s.c.close({ restart: true });
-  const reopened = await s.f.start('A', { conversation: id });
-  reopened.coordinator.repair.setRefresh(async () => {});
-  s.observe(s.read(), reopened);
-  await reopened.coordinator.send('after restart');
-  await until('idle', () => reopened.coordinator.snapshot.phase === 'idle');
-  assert.equal(s.repairs(reopened.a).length, 0);
-  s.observe(s.read({ commit: head(2) }), reopened);
+  s.observe(read());
+  await gate.entered;
+  const reopened = await s.restart();
+  const { coordinator: c, a } = reopened;
+  s.observe(read(), reopened);
+  assert.equal(c.repair.ready(), false);
+  await c.send('after restart');
 
-  await until(
-    'repair of the new head',
-    () => s.repairs(reopened.a).length === 1,
+  assert.deepEqual(
+    a.inputs.map(({ prompt }) => prompt),
+    ['after restart'],
   );
+
+  s.observe(read({ commit: head(2) }), reopened);
+  await s.afterAutomatic(() => a.inputs.length === 2, c);
+  s.observe(read({ commit: head(2), base: 'release' }), reopened);
+  await s.afterAutomatic(() => a.inputs.length === 3, c);
+  const { url } = s.pullRequest();
+
+  assert.deepEqual((await s.record(reopened)).conflictRepairs, [
+    { url, commit: head(1), base: 'main' },
+    { url, commit: head(2), base: 'main' },
+    { url, commit: head(2), base: 'release' },
+  ]);
 });
 
 test('a checkout on another branch declines the repair with one notice until the next prompt', async (t) => {
@@ -293,37 +356,27 @@ test('a checkout on another branch declines the repair with one notice until the
   await until('repair', () => s.repairs().length === 1);
 });
 
-test('an ownership check that refuses before native input declines the repair until the next prompt', async (t) => {
+test('a refused ownership check before native input declines the conflict repair until the next prompt', async (t) => {
   const s = await setup(t);
   const repository = s.read();
   await s.c.send('connect');
-  await s.idle();
-
-  vi.spyOn(
-    s.x.a.sessions.at(-1)!.session,
-    'contextUsage',
-  ).mockImplementationOnce(async () => {
-    s.x.coordination.updateRepository({
-      ...repository,
-      pullRequest: undefined,
-    });
-
-    return undefined;
-  });
-
+  s.losePullRequestBeforeInput(repository);
   s.observe(repository);
 
-  await until('declined notice', () =>
+  await s.afterAutomatic(() =>
     s.notices().some((text) => text.startsWith("Witch didn't repair")),
   );
 
-  await s.idle();
-  assert.equal(s.repairs().length, 0);
+  const declined = `Witch didn't repair the conflict on #7: this session's checkout or claim no longer matches it.`;
+  assert.ok(s.notices().includes(declined));
+  assert.equal(s.x.a.inputs.length, 1);
   assert.equal(s.c.snapshot.error, undefined);
   assert.deepEqual((await s.record()).conflictRepairs ?? [], []);
   s.observe(repository);
+  assert.equal(s.c.repair.ready(), false);
   await s.c.send('next prompt');
-  await until('repair', () => s.repairs().length === 1);
+  await s.afterAutomatic(() => s.x.a.inputs.length === 3);
+  assert.equal(s.x.a.inputs.at(-1)!.author, 'witch');
 });
 
 test('losing the claim or the base during a repair stops it once', async (t) => {
@@ -372,23 +425,6 @@ test('losing the claim or the base during a repair stops it once', async (t) => 
     );
   }
 });
-
-/** holds the next admission's ownership check until `release`, then runs the real one. */
-function gateOwnership(s: Awaited<ReturnType<typeof setup>>) {
-  const reviews = s.x.coordination.reviews;
-  const owns = reviews.owns.bind(reviews);
-  const entered = Promise.withResolvers<void>();
-  const released = Promise.withResolvers<void>();
-
-  vi.spyOn(reviews, 'owns').mockImplementationOnce(async (...args) => {
-    entered.resolve();
-    await released.promise;
-
-    return owns(...args);
-  });
-
-  return { entered: entered.promise, release: () => released.resolve() };
-}
 
 test('an admission overtaken by a prompt or a stop records nothing and repairs once they clear', async (t) => {
   for (const kind of ['prompt', 'stop'] as const) {
@@ -640,34 +676,15 @@ test('a conflict observed while a review-feedback admission reads GitHub repairs
 
 test('the wired conflict watch survives a conversation switch and a restart with a repair pending', async (t) => {
   const s = await setup(t);
-  const listeners = new Set<() => void>();
-
-  const repository = {
-    snapshot: s.read() as Repository | undefined,
-    subscribe: (listener: () => void) => {
-      listeners.add(listener);
-
-      return () => listeners.delete(listener);
-    },
-    refreshPullRequest: () => {},
-    pullRequestReadAt: 0,
-    readPullRequest: async () => {},
-  };
-
-  s.x.coordination.updateRepository(repository.snapshot);
   const release = s.c.holdPromptDelivery();
-  const stop = watchConflicts(repository, s.c);
+  const { changed, stop } = s.watch(s.read());
 
   try {
     await until('ready repair', () => s.c.repair.ready());
     await s.c.newConversation('a');
-
-    for (const listener of listeners) listener();
-
+    changed();
     await s.c.close({ restart: true });
-
-    for (const listener of listeners) listener();
-
+    changed();
     await setImmediate();
   } finally {
     release();
@@ -695,24 +712,6 @@ test('a new conflict does not steer prompts a replied turn refused', async (t) =
   s.x.a.gate = undefined;
   s.x.a.replied = false;
 });
-
-const checkPrefix = 'Witch started this turn to repair the failed checks';
-const job = (n: number) => `https://github.com/o/r/actions/runs/1/job/${n}`;
-
-/** a mergeable read whose `verify` check failed, as `parsePullRequest` publishes it. */
-const failing = (
-  s: Awaited<ReturnType<typeof setup>>,
-  fields: Partial<PullRequest> = {},
-) =>
-  s.read({
-    mergeable: 'MERGEABLE',
-    checks: 'failing',
-    failed: [{ name: 'verify', url: job(1) }],
-    ...fields,
-  });
-
-const checkRepairs = (s: Awaited<ReturnType<typeof setup>>) =>
-  s.x.a.inputs.filter(({ prompt }) => prompt.startsWith(checkPrefix));
 
 test.for(['IN_PROGRESS', 'COMPLETED'])(
   'a timestamp alone leaves the repair available for a later %s failure on the same head',
@@ -872,8 +871,7 @@ test('failed checks on the claimed pull request start one repair turn per head a
   s.observe(s.read({ mergeable: 'MERGEABLE', checks: 'passing' }));
   assert.equal(s.c.repair.ready(), false, 'passing');
   s.observe(failing(s));
-  await until('check repair', () => checkRepairs(s).length === 1);
-  await s.idle();
+  await s.afterAutomatic(() => checkRepairs(s).length === 1);
   const [repair] = checkRepairs(s);
   assert.equal(repair!.author, 'witch');
 
@@ -913,7 +911,6 @@ test('failed checks on the claimed pull request start one repair turn per head a
   s.observe(failing(s, { failed: [{ name: 'verify', url: job(2) }] }));
   assert.equal(s.c.repair.ready(), false, 'a rerun that failed the same way');
   await s.c.send('continue');
-  await s.idle();
   assert.equal(checkRepairs(s).length, 1);
 
   s.observe(
@@ -925,12 +922,11 @@ test('failed checks on the claimed pull request start one repair turn per head a
     }),
   );
 
-  await until('repair of the later check', () => checkRepairs(s).length === 2);
-  await s.idle();
+  await s.afterAutomatic(() => checkRepairs(s).length === 2);
   assert.match(checkRepairs(s)[1]!.prompt, new RegExp(`${head(1)}: lint \\(`));
   assert.doesNotMatch(checkRepairs(s)[1]!.prompt, /verify/);
   s.observe(failing(s, { commit: head(2) }));
-  await until('repair of the new head', () => checkRepairs(s).length === 3);
+  await s.afterAutomatic(() => checkRepairs(s).length === 3);
   assert.match(checkRepairs(s)[2]!.prompt, new RegExp(`at head ${head(2)}:`));
 });
 
@@ -1010,21 +1006,16 @@ test('a check run repair receipt saved without a workflow covers check runs of i
   const s = await setup(t);
   await s.c.send('connect');
   await s.idle();
-  const id = s.c.snapshot.conversation!.id;
-  await s.c.close({ restart: true });
-  const file = join(s.f.store.root, 'conversations', id, 'state.json');
   const { url } = s.pullRequest();
-  const saved = { url, commit: head(1), check: 'build', source: 'check' };
 
-  await writeFile(
-    file,
-    JSON.stringify({
-      ...JSON.parse(await readFile(file, 'utf8')),
-      checkRepairs: [saved],
-    }),
-  );
+  const saved = {
+    url,
+    commit: head(1),
+    check: 'build',
+    source: 'check',
+  } as const;
 
-  const reopened = await s.f.start('A', { conversation: id });
+  const reopened = await s.restart({ checkRepairs: [saved] });
   const c = reopened.coordinator;
   const ci = { name: 'build', url: job(1), workflow: 'CI' };
   const release = { name: 'build', url: job(2), workflow: 'Release' };
@@ -1057,21 +1048,9 @@ test('a check repair receipt saved without a source covers both sources on its h
   const s = await setup(t);
   await s.c.send('connect');
   await s.idle();
-  const id = s.c.snapshot.conversation!.id;
-  await s.c.close({ restart: true });
-  const file = join(s.f.store.root, 'conversations', id, 'state.json');
   const { url } = s.pullRequest();
   const legacy = { url, commit: head(1), check: 'verify' };
-
-  await writeFile(
-    file,
-    JSON.stringify({
-      ...JSON.parse(await readFile(file, 'utf8')),
-      checkRepairs: [legacy],
-    }),
-  );
-
-  const reopened = await s.f.start('A', { conversation: id });
+  const reopened = await s.restart({ checkRepairs: [legacy] });
   const c = reopened.coordinator;
   const status = { name: 'verify', url: job(1), status: true as const };
   const run = { name: 'verify', url: job(2) };
@@ -1082,19 +1061,7 @@ test('a check repair receipt saved without a source covers both sources on its h
   const next = failing(s, { commit: head(2), failed: [status, run] });
   await c.send('connect');
   await s.idle(c);
-
-  vi.spyOn(
-    reopened.a.sessions.at(-1)!.session,
-    'contextUsage',
-  ).mockImplementationOnce(async () => {
-    reopened.coordination.updateRepository({
-      ...next,
-      pullRequest: undefined,
-    });
-
-    return undefined;
-  });
-
+  s.losePullRequestBeforeInput(next, reopened);
   s.observe(next, reopened);
 
   await until('declined notice', () =>
@@ -1347,14 +1314,7 @@ test("losing the claim during a repair's pre-push review stops it before its con
 
   s.observe(s.read());
   await reviewed.promise;
-
-  await until(
-    'review settled',
-    () =>
-      s.x.coordinator.snapshot.phase === 'idle' &&
-      !s.x.coordinator.snapshot.automatic,
-  );
-
+  await s.afterAutomatic();
   assert.equal(followUps, 0);
 
   assert.equal(
@@ -1390,12 +1350,8 @@ test.for([
 
     s.observe(kind === 'check' ? failing(s) : s.read());
 
-    await until(
-      'continuation settled',
-      () =>
-        prompts.some((prompt) => prompt.startsWith(follow)) &&
-        s.x.coordinator.snapshot.phase === 'idle' &&
-        !s.x.coordinator.snapshot.automatic,
+    await s.afterAutomatic(() =>
+      prompts.some((prompt) => prompt.startsWith(follow)),
     );
 
     const continuation = prompts.find((prompt) => prompt.startsWith(follow))!;
@@ -1465,13 +1421,7 @@ test("a base change while a repair's continuation is parked stops only that cont
       ),
   );
 
-  await until(
-    'review settled',
-    () =>
-      s.x.coordinator.snapshot.phase === 'idle' &&
-      !s.x.coordinator.snapshot.automatic,
-  );
-
+  await s.afterAutomatic();
   assert.equal(followUps, 0);
 
   assert.ok(

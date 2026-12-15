@@ -1,20 +1,32 @@
-import type { TestContext } from 'vitest';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { vi, type TestContext } from 'vitest';
+import { watchConflicts } from '../../src/core/repository/pr-repair.js';
 import type { Repository } from '../../src/core/repository/repository.js';
+import { parsePullRequest } from '../../src/core/repository/pull-requests.js';
 import type { PullRequest } from '../../src/core/repository/pull-requests.js';
+import type { ConversationRecord } from '../../src/core/state.js';
 import { orderedCleanup } from './cleanup.js';
-import { notices, quiescent } from './coordinator.js';
+import { notices, quiescent, when } from './coordinator.js';
 import { git, unitCoordinationFixture } from './coordination.js';
 import { until } from './within.js';
 import { record as savedRecord } from './feedback-reviews.js';
 import {
   pullRequest as openPullRequest,
   repositoryRead,
+  view,
 } from './repository.js';
 
 export const head = (n: number) => String(n).repeat(40);
 
 export const repairPrefix =
   'Witch started this turn to repair the merge conflict';
+
+export const checkPrefix =
+  'Witch started this turn to repair the failed checks';
+
+export const job = (n: number) =>
+  `https://github.com/o/r/actions/runs/1/job/${n}`;
 
 /** a session that claims pull request #7 on `feat/x`, with a way to feed it repository reads. */
 export async function setup(t: TestContext, name = 'A') {
@@ -51,6 +63,35 @@ export async function setup(t: TestContext, name = 'A') {
     });
   };
 
+  const blockedRead = ({ mergeStateStatus = 'BLOCKED' } = {}) => {
+    const { url, number, branch } = pullRequest();
+
+    return read(
+      parsePullRequest(
+        view({
+          number,
+          url,
+          state: 'OPEN',
+          headRefName: branch,
+          headRefOid: head(1),
+          baseRefName: 'main',
+          mergeStateStatus,
+          reviewDecision: '',
+          isDraft: false,
+          statusCheckRollup: [
+            {
+              __typename: 'CheckRun',
+              name: 'verify',
+              detailsUrl: job(1),
+              status: 'COMPLETED',
+              conclusion: 'SUCCESS',
+            },
+          ],
+        }),
+      ),
+    );
+  };
+
   const observe = (
     repository: Repository,
     client: { coordinator: typeof c; coordination: typeof x.coordination } = x,
@@ -58,6 +99,70 @@ export async function setup(t: TestContext, name = 'A') {
     client.coordination.updateRepository(repository);
     client.coordinator.conflict = repository.conflict;
     client.coordinator.repair.observe(repository);
+  };
+
+  const watch = (snapshot: Repository) => {
+    const listeners = new Set<() => void>();
+
+    const repository = {
+      snapshot,
+      subscribe: (listener: () => void) => {
+        listeners.add(listener);
+
+        return () => listeners.delete(listener);
+      },
+      refreshPullRequest: () => {},
+      pullRequestReadAt: 0,
+      readPullRequest: async () => {},
+    };
+
+    x.coordination.updateRepository(snapshot);
+
+    return {
+      stop: watchConflicts(repository, c),
+      changed: () => {
+        for (const listener of listeners) listener();
+      },
+    };
+  };
+
+  const restart = async (edits?: Partial<ConversationRecord>) => {
+    const conversation = c.snapshot.conversation!.id;
+    await c.close({ restart: true });
+
+    if (edits) {
+      const file = join(
+        f.store.root,
+        'conversations',
+        conversation,
+        'state.json',
+      );
+
+      const saved = JSON.parse(
+        await readFile(file, 'utf8'),
+      ) as ConversationRecord;
+
+      await writeFile(file, JSON.stringify({ ...saved, ...edits }));
+    }
+
+    const reopened = await f.start(name, { conversation });
+    reopened.coordinator.repair.setRefresh(async () => {});
+
+    return reopened;
+  };
+
+  const losePullRequestBeforeInput = (repository: Repository, client = x) => {
+    vi.spyOn(
+      client.a.sessions.at(-1)!.session,
+      'contextUsage',
+    ).mockImplementationOnce(async () => {
+      client.coordination.updateRepository({
+        ...repository,
+        pullRequest: undefined,
+      });
+
+      return undefined;
+    });
   };
 
   c.repair.setRefresh(async () => {});
@@ -68,6 +173,15 @@ export async function setup(t: TestContext, name = 'A') {
 
   const idle = (coordinator = c) =>
     until('idle', () => coordinator.snapshot.phase === 'idle');
+
+  const afterAutomatic = (ready = () => true, coordinator = c) =>
+    when(
+      coordinator,
+      () =>
+        coordinator.snapshot.phase === 'idle' &&
+        !coordinator.snapshot.automatic &&
+        ready(),
+    );
 
   /** waits until the coordinator has acted on every event so far. */
   const quiet = (coordinator = c) =>
@@ -80,11 +194,48 @@ export async function setup(t: TestContext, name = 'A') {
     cwd,
     pullRequest,
     read,
+    blockedRead,
     observe,
+    watch,
+    restart,
+    losePullRequestBeforeInput,
     repairs,
     idle,
+    afterAutomatic,
     quiet,
     record: (client = x) => savedRecord(f, client),
     notices: (coordinator = c) => notices(coordinator),
   };
 }
+
+/** holds the next admission's ownership check until `release`, then runs the real one. */
+export function gateOwnership(s: Awaited<ReturnType<typeof setup>>) {
+  const reviews = s.x.coordination.reviews;
+  const owns = reviews.owns.bind(reviews);
+  const entered = Promise.withResolvers<void>();
+  const released = Promise.withResolvers<void>();
+
+  vi.spyOn(reviews, 'owns').mockImplementationOnce(async (...args) => {
+    entered.resolve();
+    await released.promise;
+
+    return owns(...args);
+  });
+
+  return { entered: entered.promise, release: () => released.resolve() };
+}
+
+/** a mergeable read whose `verify` check failed, as `parsePullRequest` publishes it. */
+export const failing = (
+  s: Awaited<ReturnType<typeof setup>>,
+  fields: Partial<PullRequest> = {},
+) =>
+  s.read({
+    mergeable: 'MERGEABLE',
+    checks: 'failing',
+    failed: [{ name: 'verify', url: job(1) }],
+    ...fields,
+  });
+
+export const checkRepairs = (s: Awaited<ReturnType<typeof setup>>) =>
+  s.x.a.inputs.filter(({ prompt }) => prompt.startsWith(checkPrefix));
