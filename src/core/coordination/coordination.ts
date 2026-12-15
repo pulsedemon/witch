@@ -25,7 +25,6 @@ import type { StateStore } from '../../persistence/store.js';
 import {
   checkTaskRelease,
   checkTaskTake,
-  declinedIn,
   emptySnapshot,
   type ClaimOwner,
   type CoordinationAction,
@@ -1168,7 +1167,7 @@ export class SessionCoordination {
         throw new Error('This Witch cannot run reviews.');
 
       return Promise.resolve(
-        this.requestReview(action.files, request.deadline, declinedIn(action)),
+        this.requestReview(action.files, request.deadline, action),
       ).then(() => ({ kind: 'review', admitted: true }));
     }
 

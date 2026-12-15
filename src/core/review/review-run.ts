@@ -8,7 +8,6 @@ import { joinStops, NativeStop, stopDeadline } from '../../agents/shutdown.js';
 import type { AgentStopOptions } from '../../agents/types.js';
 import { ReviewLifetime } from './review-lifetime.js';
 import { errorMessage } from '../../errors.js';
-import { gone } from '../../persistence/json.js';
 import type { SessionCoordination } from '../coordination/coordination.js';
 import {
   checkCommittedTexts,
@@ -21,12 +20,11 @@ import {
 import type { ReviewExpansion, ReviewVerification } from './expanded-review.js';
 import type { ReviewBatch } from './feedback-receipts.js';
 import {
-  insideDirectory,
   interruptibleDirectory,
   interruptibleRead,
   openReviewFile,
   reviewDirectory,
-  ReviewInputError,
+  reviewTargets,
   snapshotTargets,
 } from './review-files.js';
 import {
@@ -62,6 +60,7 @@ export type ReviewCorrectionDigests = Readonly<Record<string, string>>;
 
 export interface ReviewRequest {
   declined?: string;
+  outgoingPatch?: string;
 
   retain(text: string): void;
 
@@ -127,6 +126,7 @@ interface ReviewHost {
   finalCorrection?: ReviewRequest['finalCorrection'];
   feedback?: ReviewRequest['feedback'];
   declined?: ReviewRequest['declined'];
+  outgoingPatch?: ReviewRequest['outgoingPatch'];
 
   retainedReport(
     name: string,
@@ -166,7 +166,11 @@ function reviewNames(argument: string): string[] {
 export class FileReviews {
   private current?: ReviewLifetime;
   private retained = new Set<ReviewLifetime>();
-  private pending?: { argument: string; declined?: string };
+  private pending?: {
+    argument: string;
+    declined?: string;
+    outgoingPatch?: string;
+  };
 
   constructor(
     private readonly failed: (error: unknown) => void,
@@ -210,7 +214,12 @@ export class FileReviews {
   }
 
   /** records the agent's request, or refuses with the reason. */
-  request(argument: string, allowEmpty = false, declined?: string): void {
+  request(
+    argument: string,
+    allowEmpty = false,
+    declined?: string,
+    outgoingPatch?: string,
+  ): void {
     if (this.busy)
       throw new Error(
         'A /review is already running. Request another once it ends.',
@@ -227,7 +236,7 @@ export class FileReviews {
     )
       throw new Error('Name the files to review.');
 
-    this.pending = { argument, declined };
+    this.pending = { argument, declined, outgoingPatch };
   }
 
   takeRequest() {
@@ -351,53 +360,6 @@ async function runReviewCommand(
     host.finalCorrection?.(outcome.correctionDigests);
 
   return true;
-}
-
-async function reviewTargets(
-  named: readonly string[],
-  cwd: string,
-  roots: readonly string[],
-  signal: AbortSignal,
-  control: string,
-  literal = false,
-): Promise<string[] | { refused: string }> {
-  const files: string[] = [];
-
-  for (const file of named) {
-    signal.throwIfAborted();
-    // file completion inserts `@path`
-    const path = resolve(cwd, literal ? file : file.replace(/^@/, ''));
-    const inside = relative(cwd, path);
-
-    if (!insideDirectory(cwd, path))
-      return { refused: `Review refused: ${file} is not a file in ${cwd}` };
-
-    // the brief and the correction prompt list targets one per line
-    if (/[\n\r]/.test(inside))
-      return {
-        refused: `Review refused: ${JSON.stringify(inside)} has a line break in its name`,
-      };
-
-    try {
-      const opened = await openReviewFile(path, roots, control);
-      await opened.file.close();
-    } catch (error) {
-      if (gone(error))
-        return {
-          refused: `Review refused: ${file} is not a file in ${cwd}. ${errorMessage(error)}`,
-        };
-
-      if (!(error instanceof ReviewInputError)) throw error;
-
-      return {
-        refused: `Review refused: ${file}. ${errorMessage(error)}`,
-      };
-    }
-
-    files.push(inside);
-  }
-
-  return files;
 }
 
 /** retained reports use the same verdict contract but keep their raw citations. */
@@ -695,11 +657,11 @@ async function runReview(
   argument: string,
   host: ReviewHost,
 ): Promise<ReviewOutcome | undefined> {
-  const { conversation, coordination, lifetime } = host;
+  const { conversation, coordination, feedback, lifetime } = host;
   const { signal, workerSignal } = lifetime;
   const { cwd: requestedDirectory } = conversation;
-  const feedback = host.feedback;
   const expansion = feedback?.expansion;
+  const outgoingPatch = expansion ? undefined : host.outgoingPatch;
   const router = coordination?.router;
 
   if (!coordination || !router) {
@@ -882,6 +844,7 @@ async function runReview(
   };
 
   let verification = expansion?.discovery;
+  let mechanicalDiff = '';
   let rounds = 0;
   let blockers = 0;
   let nonBlocking = 0;
@@ -961,6 +924,9 @@ async function runReview(
       };
     }
 
+    const beforeChecks =
+      number === 1 && outgoingPatch !== undefined ? snapshot.texts : undefined;
+
     let failures = await check(snapshot, committed);
     // before each correction, so one that doesn't settle still reports what the check found
     known = failures;
@@ -988,6 +954,10 @@ async function runReview(
     }
 
     const { texts } = snapshot;
+
+    if (beforeChecks)
+      mechanicalDiff = await reviewDiff(beforeChecks, texts, signal);
+
     const checkedOut = committedCheckout ?? texts;
     const unreported = new Set(unsent(failures, texts).failures);
 
@@ -1104,6 +1074,9 @@ async function runReview(
           texts,
           known: reported,
           declined: host.declined,
+          outgoingPatch,
+          mechanicalDiff,
+          expandable: allowExpansion,
           ...(context && { citationDirectory: relative(root, cwd) }),
           ...(verification && {
             verification: {
@@ -1320,6 +1293,8 @@ async function runReview(
             targets: files,
             findings,
             declined: host.declined,
+            outgoingPatch,
+            mechanicalDiff,
             allowExpansion: allowExpansion && !verification,
             checkoutRoot: !!prepared,
           }),
@@ -1447,7 +1422,8 @@ async function runReview(
       };
     }
 
-    verification = { texts, blockers: sentBlockers, declined };
+    // the checkout as discovery found it, so a CRLF checkout of the committed text shows no edit
+    verification = { texts: checkedOut, blockers: sentBlockers, declined };
 
     if (
       declined.length < sentBlockers.length &&

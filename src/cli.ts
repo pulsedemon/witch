@@ -40,6 +40,7 @@ Agent control (use the prefix supplied in the current Witch context):
   --preview-status    report the current preview and its layout placement
   --preview-close <id> close that preview if it is still current
   --review <files>    ask Witch to run /review on these files after this turn
+  --outgoing <file>   carry the outgoing patch into --review
   --declined <file>   carry earlier declined findings and reasons into --review
   --peers             list this project's sessions and reservations
   --claim <ref>       claim an issue/pr URL or task:<name>
