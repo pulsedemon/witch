@@ -398,8 +398,22 @@ export async function committedReviewContext(
   track?: (finished: Promise<void>) => void,
 ) {
   signal.throwIfAborted();
-  await mkdir(directory, { mode: 0o700 });
-  const base = await realpath(directory);
+
+  /** a filesystem failure such as a full disk stops the review with a reason its requester receives. Git stream errors keep their own path, which reports the process result. */
+  const unstaged = (error: unknown) =>
+    !signal.aborted &&
+    typeof (error as NodeJS.ErrnoException).syscall === 'string'
+      ? new ExpandedReviewRefusal(
+          `The committed review context could not be staged: ${errorMessage(error)}`,
+        )
+      : error;
+
+  const base = await mkdir(directory, { mode: 0o700 })
+    .then(() => realpath(directory))
+    .catch((error: unknown) => {
+      throw unstaged(error);
+    });
+
   const directories = new Set<string>();
   let remainingBytes = 256 * 1024 * 1024;
 
@@ -457,13 +471,18 @@ export async function committedReviewContext(
             directories.add(parent);
           }
 
-          await writeFile(file, bytes, { flag: 'wx', mode: 0o400, signal });
+          await writeFile(file, bytes, {
+            flag: 'wx',
+            // reviewers can still run a helper Git records as executable
+            mode: mode === '100755' ? 0o500 : 0o400,
+            signal,
+          });
         } catch (error) {
-          throw ['EEXIST', 'ENOTDIR'].includes(
-            (error as NodeJS.ErrnoException).code ?? '',
-          )
+          const { code } = error as NodeJS.ErrnoException;
+
+          throw !signal.aborted && (code === 'EEXIST' || code === 'ENOTDIR')
             ? collision
-            : error;
+            : unstaged(error);
         }
       }
     },

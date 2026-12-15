@@ -324,7 +324,8 @@ test("verification of a review with a patch reads the commit's files beside the 
 
   await requestAndContinue(h, suppliedPatch);
   assert.deepEqual(seen, [fromCommit, fromCommit]);
-  assert.ok(h.rounds[1]!.brief.includes(corrected));
+  // only the frozen block holds the line between its neighbors without a diff prefix
+  assert.ok(h.rounds[1]!.brief.includes(`\nline 14\n${corrected}\nline 16\n`));
   assert.notEqual(h.rounds[1]!.cwd, await realpath(h.cwd));
   assert.notEqual(h.rounds[1]!.cwd, h.rounds[0]!.cwd);
   assert.match(reported(h), /settled: round 2 found no blockers/);
@@ -349,6 +350,7 @@ test.for([
   ['an invalid path', /Invalid path in the committed review context: \.GIT/],
   ['files that differ only in case', /cannot keep apart: /],
   ['directories that differ only in case', /cannot keep apart: /],
+  ['a name the filesystem rejects', /could not be staged: /],
 ] as const)(
   'a review with a patch stops, without reading the checkout, when staging refuses %s',
   async ([kind, reason], t) => {
@@ -356,7 +358,7 @@ test.for([
     const seen = await uncommittedContext(h);
 
     if (
-      kind !== 'an invalid path' &&
+      kind.includes('differ only in case') &&
       !(await stat(join(h.cwd, 'HELPER.ts')).catch(() => undefined))
     )
       t.skip('requires case-insensitive paths');
@@ -382,10 +384,12 @@ test.for([
         ? `${blob}\t.GIT\0`
         : kind === 'files that differ only in case'
           ? `${blob}\tHELPER.ts\0`
-          : [
-              `040000 tree ${tree(`${blob}\tfirst.ts\0`)}\tLib\0`,
-              `040000 tree ${tree(`${blob}\tsecond.ts\0`)}\tlib\0`,
-            ].join('');
+          : kind === 'a name the filesystem rejects'
+            ? `${blob}\t${'x'.repeat(300)}\0`
+            : [
+                `040000 tree ${tree(`${blob}\tfirst.ts\0`)}\tLib\0`,
+                `040000 tree ${tree(`${blob}\tsecond.ts\0`)}\tlib\0`,
+              ].join('');
 
     // both commits carry the entries, so the supplied patch still shows the whole outgoing change
     const refused = async (commit: string, ...parent: string[]) =>
