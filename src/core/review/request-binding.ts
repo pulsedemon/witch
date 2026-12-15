@@ -20,7 +20,7 @@ export interface RequestBinding {
   head?: string;
 }
 
-const branchPrefix = 'refs/heads/';
+export const branchPrefix = 'refs/heads/';
 
 async function headIdentity(cwd: string, signal: AbortSignal) {
   const git = gitIn(cwd, signal, 'C');

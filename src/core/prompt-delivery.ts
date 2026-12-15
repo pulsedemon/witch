@@ -11,7 +11,6 @@ import { controlWindow } from '../persistence/control-window.js';
 import {
   checkReviewTip,
   checkExpandedReviewBinding,
-  verificationInstruction,
   type ReviewExpansion,
 } from './review/expanded-review.js';
 import {
@@ -35,13 +34,17 @@ import type { ReviewCarried } from './coordination/coordination-state.js';
 import type { ConversationPauses } from './coordination/conversation-pauses.js';
 import type { FeedbackController } from './review/feedback-controller.js';
 import {
+  continuationInstruction,
   reviewReport,
-  type FileReviews,
-  type RetainedReview,
   type ReviewContinuation,
-  type ReviewCorrectionDigests,
-  type ReviewRequest,
+} from './review/review-continuation.js';
+import type {
+  FileReviews,
+  RetainedReview,
+  ReviewCorrectionDigests,
+  ReviewRequest,
 } from './review/review-run.js';
+import { ReviewStreak } from './review/review-streak.js';
 import type { MergeContinuation } from './repository/merge-continuation.js';
 import type { PullRequestRepair } from './repository/pr-repair.js';
 import { unbound } from './repository/review-ownership.js';
@@ -127,6 +130,7 @@ export class PromptDelivery {
   /** the halt count of an idle submission waiting for an older drain to settle before it drains again. */
   private waiting?: number;
   private continuing?: ReviewContinuation;
+  private readonly streak = new ReviewStreak();
   private readonly reviewPreflights = new ReviewPreflights((id, text) =>
     this.turns.retain(id, [text]),
   );
@@ -183,6 +187,7 @@ export class PromptDelivery {
     this.deferred = undefined;
     this.waiting = undefined;
     this.relinquished = false;
+    this.streak.reset();
   }
 
   /** whether delivery will send `snapshot`'s queue without the user acting, so the composer leaves it queued. */
@@ -425,6 +430,7 @@ export class PromptDelivery {
     try {
       await clear(() => {
         this.turns.forget(id);
+        this.streak.reset();
         why = 'the context was cleared';
       });
     } catch (error) {
@@ -487,6 +493,8 @@ export class PromptDelivery {
     let expansion: ReviewExpansion | undefined;
     let verifiedBase: string | undefined;
     let verification: ReviewContinuation['verification'];
+    let settled = false;
+    let blocked = false;
     this.pendingCapture = undefined;
 
     const keep = () => {
@@ -504,11 +512,12 @@ export class PromptDelivery {
 
         if (pending?.batch) verification = { batch: pending.batch, tip: '' };
       } else {
-        const settled = await this.host.review(argument, {
+        settled = await this.host.review(argument, {
           declined,
           outgoingPatch,
           retain: (text) => outcome.push(text),
           finalCorrection: (digests) => (correctionDigests = digests),
+          blockerStop: () => (blocked = true),
           ...(tipped && !pending?.batch && { admittedHead: tip }),
           ...(pending?.batch &&
             tip && {
@@ -554,6 +563,11 @@ export class PromptDelivery {
       argument,
       outcome,
       binding: captured?.binding,
+      ...(this.streak.record(
+        !pending?.batch && !this.repair.reviewBinding() && captured?.binding,
+        settled,
+        blocked,
+      ) && { limit: true }),
       ...(correctionDigests && { correctionDigests }),
       ...(expansion && { expansion }),
       ...(verification && { verification }),
@@ -593,27 +607,18 @@ export class PromptDelivery {
     this.feedback.reviewResumed();
     this.repair.reviewResumed();
     const review = this.feedback.reviewBinding();
-    const { correctionDigests, expansion, verification } = continuation;
+    const { expansion, verification } = continuation;
     const tip = (verification?.base ? verification : expansion)?.tip;
     const { id, cwd } = this.host.current();
 
-    let instruction =
-      'Continue the task that requested /review, using its outcome in the attached report.';
-
-    if (expansion && review) {
-      this.expansionTurn = { batch: review, expansion };
-      instruction += `\n\nWitch requires expanded verification for this batch. This outcome does not authorize a push. Recheck the numbered blockers and the authority for each fix. Finish the authorized fixes, verify them, and commit only this batch's changes on ${expansion.tip}. Request /review from the checkout root. Cover the union of paths changed by outgoing commits outside the published base's history and paths changed from each merge base of the published base and prepared tip to that tip. Include paths in the published pull request's diff whose entries changed between its published head and the prepared tip. Outgoing merge commits contribute paths that differ from all parents. Name every path in that union still present at the tip, including paths changed on the published pull request before this batch. Use --review '' only when the union contains deletions and no paths still present at the tip. Pass no --outgoing, which this review ignores. End this turn after admission without pushing, posting fix replies, or writing the receipt. If you cannot make the required fix or the request is refused, record the affected findings as blocked and give the reason.`;
-    } else if (verification)
-      instruction += `\n\n${verificationInstruction(verification)}`;
+    if (expansion && review) this.expansionTurn = { batch: review, expansion };
 
     let result: TurnResult | undefined;
 
     try {
       // the outcome quotes reviewer output, so it goes as an untrusted report beside Witch's own instruction
       result = await this.turns.continueReview(
-        correctionDigests
-          ? `${instruction}\n\nWitch mechanically checked the final target snapshot. Before pushing without another review, verify that each edit since the reviewers read the targets fixes a non-blocking finding from that round. Checked target SHA-256 digests by checkout-relative path: ${JSON.stringify(correctionDigests)}`
-          : instruction,
+        continuationInstruction(continuation, !!review),
         {
           report: reviewReport(continuation),
           checkTip:
