@@ -127,7 +127,7 @@ test('policy overrides survive fixed-instruction caching and ignore other projec
   await send('Still solo', false, false);
 });
 
-test('a request to claim an issue starts its work under the solo and the claim-required policy', async (t) => {
+test('the claim instruction tells the agent to start the work under the solo and the claim-required policy', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
   const { start } = await unitCoordinationFixture(cleanup);
   const a = await start();
@@ -139,13 +139,9 @@ test('a request to claim an issue starts its work under the solo and the claim-r
   assert.match(solo.context, /New work needs no claim/);
   assert.match(solo.instructions, startsWork);
   await start('B');
-
-  await until(
-    'the peer is listed',
-    async () => (await a.query()).peers.length === 1,
-  );
-
   const required = await a.coordination.context();
+  assert.equal(required.snapshot.error, undefined);
+  assert.equal(required.snapshot.peers.length, 1);
   assert.match(required.context, /Claim coordination is required/);
   assert.match(required.instructions, startsWork);
 });
