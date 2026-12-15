@@ -453,11 +453,19 @@ function placement({
 
   const familiarOnly = catalog.familiarOnly ?? [];
 
-  /** an active account-wide refusal blocks every model on a familiar-only runtime. */
-  const spent = (id: string) =>
-    familiarOnly.includes(id)
-      ? outOfUsage(id, accounts[id], undefined, now)
-      : '';
+  /** an active account-wide refusal blocks every model on a familiar-only runtime, and so does a current reading that its key can't spend. */
+  const spent = (id: string) => {
+    if (!familiarOnly.includes(id)) return '';
+
+    const access = accounts[id]?.creditAccess;
+
+    return (
+      outOfUsage(id, accounts[id], undefined, now) ||
+      (access?.state === 'unavailable' && current(access, now)
+        ? `${id} has no usable credits`
+        : '')
+    );
+  };
 
   if (named) {
     if (!installed.includes(named.runtime))

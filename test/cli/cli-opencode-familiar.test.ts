@@ -472,7 +472,11 @@ test("a familiar whose working directory holds Witch's control directory is refu
     /can't keep grep and glob out of Witch's control directory/,
   );
 
-  assert.equal(await exists(join(f.work, 'opencode-launch.json')), false);
+  // the stand-in writes its launch marker into its cwd, which this fixture puts in the control directory
+  assert.equal(
+    await exists(join(f.root, 'control', 'opencode-launch.json')),
+    false,
+  );
 });
 
 test('opencode selecting the model on a provider other than OpenRouter fails the familiar', async () => {
