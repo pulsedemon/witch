@@ -529,7 +529,7 @@ test('Codex turn text keeps message order and empty replacements', async () => {
   }
 });
 
-test('a retried native error posts a notice, and the final one only fails the turn', async () => {
+test('a retried native error posts a notice with its reason, and the final one only fails the turn', async () => {
   const notices: string[] = [];
 
   const { session, cwd } = await fixture((event) => {
@@ -539,7 +539,7 @@ test('a retried native error posts a notice, and the final one only fails the tu
   try {
     const result = await session.send('error');
     assert.deepEqual([result.status, result.error], ['failed', 'native error']);
-    assert.deepEqual(notices, ['retrying']);
+    assert.deepEqual(notices, ['retry 1/2: at capacity now', 'retry 2/2']);
   } finally {
     await close(session, cwd);
   }

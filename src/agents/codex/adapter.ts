@@ -6,6 +6,7 @@ import {
   AnswerUsage,
 } from './answer.js';
 import { object, readConfig, withoutMcp } from './config.js';
+import { errorNoticeText } from './error-notice.js';
 import { CodexModelSettings } from './model-settings.js';
 import { readModels } from './models.js';
 import {
@@ -1288,10 +1289,7 @@ class CodexSession implements AgentSession {
           reportReviewError(data, this.options.onEvent);
         // a final error comes back as the failed turn's error, which the coordinator posts
         else if (data.willRetry || !this.turn)
-          this.options.onEvent({
-            type: 'notice',
-            text: stringValue.parse(object.parse(data.error).message),
-          });
+          this.options.onEvent({ type: 'notice', text: errorNoticeText(data) });
     }
   }
 

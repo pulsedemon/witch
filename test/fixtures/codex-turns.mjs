@@ -705,21 +705,22 @@ function turnText(context) {
 function error(context) {
   const { notify, finish } = context;
 
-  const error = (message) => ({
+  const error = (message, additionalDetails = null) => ({
     message,
     codexErrorInfo: null,
-    additionalDetails: null,
+    additionalDetails,
   });
 
-  for (const [willRetry, message] of [
-    [true, 'retrying'],
+  for (const [willRetry, message, details] of [
+    [true, 'retry 1/2', 'at capacity\nnow'],
+    [true, 'retry 2/2'],
     [false, 'native error'],
   ])
     notify('error', {
       threadId: 'native-thread',
       turnId: 'turn-1',
       willRetry,
-      error: error(message),
+      error: error(message, details),
     });
 
   finish('failed', error('native error'));
