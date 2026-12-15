@@ -29,7 +29,7 @@ export function controlOverlap(
 
 /**
  * why an opencode familiar can't start in `directory`, known before its server runs: the directory or Git's working tree
- * for it overlaps `control`, or neither could be read. routing asks this for the directory a route's familiar launches from,
+ * for it overlaps `control`, or either could not be read. routing asks this for the directory a route's familiar launches from,
  * so it offers no route the wrapper refuses here. rejects only once `signal` aborts.
  */
 export async function launchRefusal(

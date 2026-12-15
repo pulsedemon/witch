@@ -29,6 +29,10 @@ import type { DelegationStore } from '../../persistence/delegation.js';
 const delegationUsage =
   '/delegation <kind> <auto|same|other|both|runtime[:model or family]|clear>, /delegation family <runtime> <family>, /delegation effort <runtime> <effort> or /delegation shift <1-100|off>';
 
+/** why a runtime isn't offered, as a sentence; a launch refusal already ends in a period. */
+const absent = (runtime: string, catalog: Catalog) =>
+  missing(runtime, catalog).replace(/\.?$/, '.');
+
 /** the policy with one change from `/delegation`'s argument, or what is wrong with it. */
 export function changeDelegation(
   argument: string,
@@ -51,7 +55,7 @@ export function changeDelegation(
   }
 
   if (first === 'family' && second && third) {
-    if (!installed.includes(second)) return `${missing(second, catalog)}.`;
+    if (!installed.includes(second)) return absent(second, catalog);
 
     const resolved = family(second, third, catalog);
 
@@ -61,7 +65,7 @@ export function changeDelegation(
   }
 
   if (first === 'effort' && second && third) {
-    if (!installed.includes(second)) return `${missing(second, catalog)}.`;
+    if (!installed.includes(second)) return absent(second, catalog);
 
     return catalog.models.some(
       ({ agent, efforts }) => agent === second && efforts.includes(third),
@@ -90,7 +94,7 @@ export function changeDelegation(
 
     if (!runtime || model === '') return `Use ${delegationUsage}.`;
 
-    if (!installed.includes(runtime)) return `${missing(runtime, catalog)}.`;
+    if (!installed.includes(runtime)) return absent(runtime, catalog);
 
     if (
       kind.data === 'implementation' &&

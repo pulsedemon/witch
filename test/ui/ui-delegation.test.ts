@@ -303,7 +303,8 @@ test("/delegation names the launch refusal for the conversation's directory when
     notice: (text: string) => void notices.push(text),
   };
 
-  const refusal = "opencode can't start in this directory";
+  // ends in a period, as the wrapper's refusal does, which the notice must not double
+  const refusal = "opencode can't start in this directory.";
 
   const check = async (directory: string) =>
     directory === cwd ? refusal : undefined;
@@ -315,7 +316,7 @@ test("/delegation names the launch refusal for the conversation's directory when
     undefined,
   );
 
-  assert.deepEqual(notices, [`${refusal}.`]);
+  assert.deepEqual(notices, [refusal]);
   const page = await delegation('', policy, coordinator, connected, check);
   assert.ok(page?.split('\n').includes(`opencode  ${refusal}`), page);
 
