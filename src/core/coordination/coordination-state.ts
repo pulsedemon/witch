@@ -69,9 +69,20 @@ const choiceSchema = z.object({
 });
 
 export const reviewDeclinesBytes = 64 * 1024;
-/** a full object ID, since a ref could move between the request and the review. */
-export const commitId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-const reviewCommit = z.string().regex(commitId).optional();
+export const outgoingPatchBytes = 512 * 1024;
+
+const outgoingPatch = z
+  .string()
+  .refine(
+    (text) => Buffer.byteLength(text) <= outgoingPatchBytes,
+    `The outgoing patch must fit within ${outgoingPatchBytes / 1024} KiB.`,
+  )
+  .refine(
+    (text) => text.isWellFormed() && !text.includes('\0'),
+    'The outgoing patch must use UTF-8 without NUL bytes.',
+  )
+  .refine((text) => text.trim() !== '', 'The outgoing patch is blank.')
+  .optional();
 
 export const coordinationActionSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('preview'), document: previewDocumentSchema }),
@@ -80,15 +91,13 @@ export const coordinationActionSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('review'),
     files: z.string(),
-    base: reviewCommit,
-    head: reviewCommit,
+    outgoingPatch,
   }),
   // its own kind, so a host from before it refuses the request instead of dropping the declines
   z.object({
     kind: z.literal('review-declined'),
     files: z.string(),
-    base: reviewCommit,
-    head: reviewCommit,
+    outgoingPatch,
     declined: z
       .string()
       .refine(
@@ -242,18 +251,17 @@ export type CoordinationAction = z.infer<typeof coordinationActionSchema>;
 
 export type RouteAction = Extract<CoordinationAction, { kind: 'route' }>;
 
-export interface ReviewRequestOptions {
+/** the text a `--review` request carries for its one review. */
+export interface ReviewCarried {
   declined?: string;
-  base?: string;
-  /** the commit the requester checked the base against; a checkout that left it is refused. */
-  head?: string;
+  outgoingPatch?: string;
 }
 
 /** records an agent's `--review` request, or throws the reason it can't run. */
 export type RequestReview = (
   files: string,
   deadline?: number,
-  options?: ReviewRequestOptions,
+  carried?: ReviewCarried,
 ) => void | Promise<void>;
 
 export type SessionPresence = z.infer<typeof sessionPresenceSchema>;

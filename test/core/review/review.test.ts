@@ -550,7 +550,7 @@ test('verification brief carries the checked text, correction diff, blockers and
   assert.doesNotMatch(full, /Discovery blockers/);
 });
 
-test('both based briefs show the push patch and condition blockers on cause', () => {
+test('both briefs show the requester-supplied patch and condition blockers on cause', () => {
   const inputs = { texts: { 'plan.md': 'outgoing text\n' }, known: [] };
   const outgoingPatch = '@@ -1 +1 @@\n-base text\n+outgoing text\n';
 
@@ -568,7 +568,7 @@ test('both based briefs show the push patch and condition blockers on cause', ()
 
   const discovery = brief({ ...inputs, outgoingPatch });
   const verified = brief({ ...verifiedInputs, outgoingPatch });
-  const section = `Outgoing change the push sends. Use it only to judge cause.\n\`\`\`diff\n${outgoingPatch}\`\`\``;
+  const section = `Outgoing patch supplied by the requester. Use it only to judge cause.\n\`\`\`diff\n${outgoingPatch}\`\`\``;
 
   assert.ok(
     discovery.includes(`plan.md\n\`\`\`\noutgoing text\n\`\`\`\n\n${section}`),
@@ -579,6 +579,8 @@ test('both based briefs show the push patch and condition blockers on cause', ()
   );
 
   for (const text of [discovery, verified]) {
+    assert.doesNotMatch(text, /Outgoing patch has no final newline/);
+
     assert.match(
       text,
       /Mark a finding blocking only when the target text would mislead or act wrongly and the outgoing change[^\n]* introduces the defect or makes it worse, even on an unchanged line\. Report every other real defect as non-blocking\. Say what edit causes each blocker in its summary\./,
@@ -626,22 +628,46 @@ test('both based briefs show the push patch and condition blockers on cause', ()
 
     assert.doesNotMatch(
       text,
-      /Outgoing change the push sends|Report a new blocker only when/,
+      /Outgoing patch supplied by the requester|Report a new blocker only when/,
     );
   }
 });
 
-test('a based correction can decline a blocker on cause and handle it as non-blocking', () => {
+test('both the brief and the correction report mark a patch without a final newline', () => {
+  const outgoingPatch = '@@ -1 +1 @@\r\n-old\r\n+```\t';
+
+  const section = [
+    'Outgoing patch supplied by the requester. Use it only to judge cause.',
+    '````diff',
+    outgoingPatch,
+    '````',
+    'Outgoing patch has no final newline.',
+  ].join('\n');
+
+  const discovery = brief({
+    texts: { 'plan.md': '```\t' },
+    known: [],
+    outgoingPatch,
+  });
+
+  const { report } = correctionPrompt({
+    targets: ['plan.md'],
+    findings: [finding(1, true)],
+    outgoingPatch,
+  });
+
+  assert.ok(discovery.includes(section));
+  assert.ok(report.includes(section));
+});
+
+test('a correction with an outgoing patch can decline a blocker on cause and handle it as non-blocking', () => {
   const inputs = { targets: ['plan.md'], findings: [finding(3, true)] };
-  const base = '71a1dfb2ba6b2c9fc52eda92505d7094dcf48ef6';
 
   const correction = correctionPrompt({
     ...inputs,
-    base,
+    outgoingPatch: '@@ -1 +1 @@\n-old\n+new\n',
     mechanicalDiff: '@@ -1 +1 @@\n-broken link\n+working link\n',
   });
-
-  assert.ok(correction.instruction.includes(`base commit ${base}.`));
 
   assert.match(
     correction.instruction,
@@ -670,10 +696,7 @@ test('a based correction can decline a blocker on cause and handle it as non-blo
     /Decline one only when you verify it is false or fails this bar/,
   );
 
-  assert.doesNotMatch(
-    ordinary.instruction,
-    /base commit|outgoing change|^Non-blocking\./m,
-  );
+  assert.doesNotMatch(ordinary.instruction, /outgoing change|^Non-blocking\./m);
 
   assert.equal(
     ordinary.report,

@@ -586,8 +586,14 @@ export const describeCheckFailure = (failure: CheckFailure) =>
 
 const mechanicalDiffLabel = 'Mechanical corrections before discovery.';
 
-const outgoingPatchLabel =
-  'Outgoing change the push sends. Use it only to judge cause.';
+function outgoingPatchSection(patch: string): string[] {
+  return [
+    '',
+    'Outgoing patch supplied by the requester. Use it only to judge cause.',
+    fenced(patch, 'diff'),
+    ...(patch.endsWith('\n') ? [] : ['Outgoing patch has no final newline.']),
+  ];
+}
 
 /** the turn that applies a round's findings, or fixes the mechanical failures before any reviewer reads the text. */
 export function correctionPrompt(
@@ -595,7 +601,6 @@ export function correctionPrompt(
     targets: readonly string[];
     /** the request's text of findings earlier requests declined. */
     declined?: string;
-    base?: string;
     outgoingPatch?: string;
     mechanicalDiff?: string;
     allowExpansion?: boolean;
@@ -625,6 +630,8 @@ export function correctionPrompt(
 
   const blockers = input.findings.filter(({ blocking }) => blocking);
   const others = input.findings.filter(({ blocking }) => !blocking);
+  const { outgoingPatch, mechanicalDiff } = input;
+  const hasPatch = outgoingPatch !== undefined;
 
   const instruction = [
     "Witch review: this round's reviewers reported findings, attached as a report. Edit only the review targets listed in the report, and start no review of your own.",
@@ -633,17 +640,12 @@ export function correctionPrompt(
           'Resolve all review targets and citations relative to the checkout root.',
         ]
       : []),
-    ...(input.base
-      ? [
-          '',
-          `The outgoing change starts at base commit ${input.base}. The report holds the patch the reviewers read.`,
-        ]
-      : []),
+    ...(hasPatch ? ['', 'The report holds the patch the reviewers read.'] : []),
     ...(blockers.length
       ? [
           '',
           `Blocking, numbered from 1 in the report. Verify each one against the code it cites and apply it. Decline one only when you verify it is false or fails this bar: ${findingBar} You may also decline one whose matter your user decided in this conversation, or a real one that an issue tracks when its fix can't be completed within the review targets and the task's authorization. In the reason, name the decision, or name the issue and what keeps the fix out of the targets or your authorization.`,
-          ...(input.base
+          ...(hasPatch
             ? [
                 'You may also decline a blocker with evidence that neither the outgoing change nor an edit made during this review introduced the defect or made it worse. Handle each one you decline on that ground as non-blocking.',
               ]
@@ -655,7 +657,7 @@ export function correctionPrompt(
             : []),
         ]
       : []),
-    ...(others.length || (input.base && blockers.length)
+    ...(others.length || (hasPatch && blockers.length)
       ? [
           '',
           `Non-blocking. Decline in one line each one that fails ${blockers.length ? 'the bar above.' : `this bar: ${findingBar}`} Fix each other one whose change is small and fits the review targets and the task's authorization. For any other, search open and closed issues in this repository first and reuse a match; otherwise create one issue naming the location, the finding and a checkable completion condition.`,
@@ -698,11 +700,9 @@ export function correctionPrompt(
           ...others.map((finding) => describeFinding(finding)),
         ]
       : []),
-    ...(input.outgoingPatch === undefined
-      ? []
-      : ['', outgoingPatchLabel, fenced(input.outgoingPatch, 'diff')]),
-    ...(input.base && input.mechanicalDiff
-      ? ['', mechanicalDiffLabel, fenced(input.mechanicalDiff, 'diff')]
+    ...(hasPatch ? outgoingPatchSection(outgoingPatch) : []),
+    ...(hasPatch && mechanicalDiff
+      ? ['', mechanicalDiffLabel, fenced(mechanicalDiff, 'diff')]
       : []),
     ...(input.declined
       ? ['', 'Declines recorded in earlier requests:', fenced(input.declined)]
@@ -773,9 +773,9 @@ export function brief({
     removals: string;
   };
 }): string {
-  const based = outgoingPatch !== undefined;
+  const hasPatch = outgoingPatch !== undefined;
 
-  const blocking = based
+  const blocking = hasPatch
     ? `Mark a finding blocking only when the target text would mislead or act wrongly and the outgoing change${mechanicalDiff || verification ? ' or a review correction' : ''} introduces the defect or makes it worse, even on an unchanged line. Report every other real defect as non-blocking. Say what edit causes each blocker in its summary.`
     : 'Mark a finding blocking only when the text would mislead or act wrongly.';
 
@@ -800,11 +800,9 @@ export function brief({
       fenced(text),
       ...(text.endsWith('\n') ? [] : ['Target has no final newline.']),
     ]),
-    ...(based
+    ...(hasPatch
       ? [
-          '',
-          outgoingPatchLabel,
-          fenced(outgoingPatch, 'diff'),
+          ...outgoingPatchSection(outgoingPatch),
           ...(mechanicalDiff
             ? ['', mechanicalDiffLabel, fenced(mechanicalDiff, 'diff')]
             : []),
@@ -827,11 +825,11 @@ export function brief({
     '',
     ...(verification
       ? [
-          `Verify the discovery blockers below against the current targets and relevant code. Check the effects of every edit and report any regressions, including ones that appear on unchanged lines. ${based ? 'Report a new blocker only when the outgoing change or a correction causes it, including a correction that restores text from the base.' : 'Report any other real blocker you find.'}`,
-          `For each numbered blocker give exactly one verdict with evidence. Use resolved if the blocker was fixed, declined if the recorded reason holds, or blocking if it still needs work. Treat a cited user decision or tracking issue as reported. A reason that cites a user decision holds unless evidence in the current targets or code contradicts it. A reason that cites a tracking issue holds only when it also shows the fix cannot be completed within the review targets and the task's authorization, and nothing in the current targets or code contradicts that.${based ? ' A decline based on what caused the defect holds unless the outgoing patch or a review edit contradicts its reason.' : ''} Otherwise use blocking.`,
+          `Verify the discovery blockers below against the current targets and relevant code. Check the effects of every edit and report any regressions, including ones that appear on unchanged lines. ${hasPatch ? 'Report a new blocker only when the outgoing change or a correction causes it, including a correction that restores text from the base.' : 'Report any other real blocker you find.'}`,
+          `For each numbered blocker give exactly one verdict with evidence. Use resolved if the blocker was fixed, declined if the recorded reason holds, or blocking if it still needs work. Treat a cited user decision or tracking issue as reported. A reason that cites a user decision holds unless evidence in the current targets or code contradicts it. A reason that cites a tracking issue holds only when it also shows the fix cannot be completed within the review targets and the task's authorization, and nothing in the current targets or code contradicts that.${hasPatch ? ' A decline based on what caused the defect holds unless the outgoing patch or a review edit contradicts its reason.' : ''} Otherwise use blocking.`,
           ...(verification.diff
             ? [
-                ...(based ? ['Corrections since discovery.'] : []),
+                ...(hasPatch ? ['Corrections since discovery.'] : []),
                 fenced(verification.diff, 'diff'),
               ]
             : [

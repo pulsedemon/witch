@@ -101,6 +101,7 @@ async function expanding(
   const x = await setup(t, subdirectory);
   const root = join(x.f.root, 'A');
   const behavior = join(subdirectory, 'behavior.ts');
+  const outgoingPatch = `diff --git a/${behavior} b/${behavior}\n@@ -1 +1 @@\n-export const limit = 1;\n+export const limit = 2;\n`;
   const remote = await scratch('expanded-remote-');
   await git('init', '--bare', remote);
   const at = (...args: string[]) => git('-C', root, ...args);
@@ -129,7 +130,9 @@ async function expanding(
   const save = () =>
     record(x.f, x.a).then((state) => state.copilotReviews![0]!);
 
-  const request = (paths: string) => x.a.coordination.requestReview!(paths);
+  const request = (paths: string) =>
+    x.a.coordination.requestReview!(paths, undefined, { outgoingPatch });
+
   await mkdir(join(root, 'test'));
   await write(behavior, 'export const limit = 1;\n');
   await write('test/check.ts', 'export const expected = 1;\n');
@@ -308,6 +311,7 @@ async function expanding(
 
     if (first) {
       assert.deepEqual(targets, ['behavior.ts']);
+      assert.ok(brief.includes(outgoingPatch));
 
       return [
         {
@@ -342,6 +346,12 @@ async function expanding(
 
     assert.equal(verificationBlockers, 1);
     assert.match(brief, /update the checker together with the behavior/);
+    assert.ok(!brief.includes(outgoingPatch));
+
+    assert.match(
+      brief,
+      /Mark a finding blocking only when the text would mislead or act wrongly\./,
+    );
 
     const result = fenced({
       findings: subdirectory
@@ -1104,33 +1114,19 @@ test.for([
   },
 );
 
-test('a HEAD capture timeout preserves the expansion turn receipt and retry flag', async (t) => {
-  const run = await expanding(t, { fault: 'HEAD capture timed out' });
-  assert.equal(run.phase, 1);
-
-  assert.ok(
-    run.state.items.every(
-      (item) =>
-        retryable(item) &&
-        item.reason === 'the HEAD capture timed out and can be retried',
-    ),
-  );
-
-  assert.equal(await run.published(), run.initial);
-});
-
-test('a failed successor HEAD lookup refuses admission and preserves the receipt', async (t) => {
-  const run = await expanding(t, { fault: 'successor HEAD unavailable' });
-  assert.equal(run.phase, 1);
-
-  assert.ok(
-    run.state.items.every(
-      (item) => retryable(item) && item.reason === 'successor HEAD unavailable',
-    ),
-  );
-
-  assert.equal(await run.published(), run.initial);
-});
+test.for([
+  ['HEAD capture timed out', 'the HEAD capture timed out and can be retried'],
+  ['successor HEAD unavailable', 'successor HEAD unavailable'],
+] as const)(
+  '%s refuses admission and preserves the receipt and retry flag',
+  async ([fault, reason], t) => {
+    const run = await expanding(t, { fault });
+    const { items } = run.state;
+    assert.equal(run.phase, 1);
+    assert.ok(items.every((item) => retryable(item) && item.reason === reason));
+    assert.equal(await run.published(), run.initial);
+  },
+);
 
 test('a feedback review with an expired control deadline never queues', async (t) => {
   const x = await setup(t);

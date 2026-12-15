@@ -15,7 +15,8 @@ import { CoordinationStore } from '../../src/persistence/coordination.js';
 import { ClaimConflict } from '../../src/persistence/claim-ledger.js';
 import { StateStore } from '../../src/persistence/store.js';
 import { identifyProcess } from '../../src/persistence/process.js';
-import { controlPrefix, declinedBytes } from '../../src/cli/cli-control.js';
+import { controlPrefix, readReviewText } from '../../src/cli/cli-control.js';
+import { reviewDeclinesBytes } from '../../src/core/coordination/coordination-state.js';
 import { quote } from '../../src/shell.js';
 
 const identity = (await identifyProcess(process.pid))!;
@@ -777,48 +778,37 @@ test('--review sends its file argument through the bound mailbox and prints the 
     const text = await run(`${prefix} --review c.md`);
     assert.equal(text.code, 0, text.stderr);
     assert.match(text.stdout, /Review admitted/);
+    const declines = join(directory, 'declines.md');
+    const declinedText = 'c.md:3: stale link. Declined: tracked in #12.\n';
+    await writeFile(declines, declinedText);
+    const declined = `${prefix} --review c.md --declined`;
+    const patch = join(directory, 'outgoing change.diff');
+    const outgoingPatch = '@@ -1 +1 @@\r\n-before\r\n+café \t';
+    await writeFile(patch, outgoingPatch);
+    const outgoing = `${prefix} --review c.md --outgoing`;
 
-    const based = await run(
-      `${prefix} --review c.md --base aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --head bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb --json`,
-    );
-
-    assert.equal(based.code, 0, based.stderr);
-    assert.equal(JSON.parse(based.stdout).admitted, true);
+    for (const command of [
+      `${outgoing} ${quote(patch)}`,
+      `${declined} ${quote(declines)}`,
+      `${declined} ${quote(declines)} --outgoing ${quote(patch)}`,
+    ]) {
+      const carried = await run(`${command} --json`);
+      assert.equal(carried.code, 0, carried.stderr);
+      assert.equal(JSON.parse(carried.stdout).admitted, true);
+    }
 
     assert.deepEqual(seen, [
       { kind: 'review', files: 'a b.md c.md' },
       { kind: 'review', files: 'c.md' },
+      { kind: 'review', files: 'c.md', outgoingPatch },
+      { kind: 'review-declined', files: 'c.md', declined: declinedText },
       {
-        kind: 'review',
+        kind: 'review-declined',
         files: 'c.md',
-        base: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-        head: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        declined: declinedText,
+        outgoingPatch,
       },
     ]);
-
-    const declines = join(directory, 'declines.md');
-
-    await writeFile(
-      declines,
-      'c.md:3: stale link. Declined: tracked in #12.\n',
-    );
-
-    const declined = `${prefix} --review c.md --declined`;
-
-    const carried = await run(
-      `${declined} ${quote(declines)} --base aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --head bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb --json`,
-    );
-
-    assert.equal(carried.code, 0, carried.stderr);
-    assert.equal(JSON.parse(carried.stdout).admitted, true);
-
-    assert.deepEqual(seen.at(-1), {
-      kind: 'review-declined',
-      files: 'c.md',
-      declined: 'c.md:3: stale link. Declined: tracked in #12.\n',
-      base: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-      head: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
-    });
 
     const blank = join(directory, 'blank.md');
     await writeFile(blank, ' \n');
@@ -826,43 +816,38 @@ test('--review sends its file argument through the bound mailbox and prints the 
     await writeFile(binary, Buffer.from([0xff]));
     const large = join(directory, 'large.md');
     await writeFile(large, 'a'.repeat(64 * 1024 + 1));
+    const largePatch = join(directory, 'large.diff');
+    await writeFile(largePatch, 'é'.repeat(256 * 1024 + 1));
+    const nul = join(directory, 'nul.diff');
+    await writeFile(nul, 'contains\0a NUL byte');
+    const missing = join(directory, 'missing.md');
     // nothing writes to it, so a blocking open would never return
     const fifo = join(directory, 'fifo');
     await once(spawn('mkfifo', [fifo]), 'exit');
 
     for (const [command, reason] of [
-      [
-        `${prefix} --base aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`,
-        /--base requires --review/,
-      ],
-      [
-        `${prefix} --review c.md --base aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`,
-        /--base requires --head/,
-      ],
-      [
-        `${prefix} --review c.md --head bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb`,
-        /--head requires --base/,
-      ],
-      [
-        `${prefix} --review c.md --base HEAD --head bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb`,
-        /--base needs a full lowercase commit ID/,
-      ],
-      [
-        `${prefix} --review c.md --base aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --head HEAD`,
-        /--head needs a full lowercase commit ID/,
-      ],
+      [`${prefix} --outgoing ${quote(patch)}`, /--outgoing requires --review/],
+      [`${outgoing} ${quote(blank)}`, /--outgoing file is blank/],
+      [`${outgoing} ${quote(binary)}`, /--outgoing file must use UTF-8/],
+      [`${outgoing} ${quote(nul)}`, /--outgoing file contains a NUL byte/],
+      [`${outgoing} ${quote(largePatch)}`, /--outgoing file .*512 KiB/],
+      [`${outgoing} ${quote(directory)}`, /--outgoing file .*regular file/],
+      [`${outgoing} ${quote(fifo)}`, /--outgoing file .*regular file/],
+      [`${outgoing} ${quote(missing)}`, /ENOENT/],
       [`${declined} ${quote(blank)}`, /is blank/],
       [`${declined} ${quote(binary)}`, /UTF-8/],
       [`${declined} ${quote(large)}`, /64 KiB/],
       [`${declined} ${quote(directory)}`, /regular file/],
       [`${declined} ${quote(fifo)}`, /regular file/],
-      [`${declined} ${quote(join(directory, 'missing.md'))}`, /ENOENT/],
+      [`${declined} ${quote(missing)}`, /ENOENT/],
       [`${prefix} --peers --declined ${quote(declines)}`, /requires --review/],
     ] as const) {
       const refused = await run(command);
       assert.equal(refused.code, 1, command);
       assert.match(refused.stdout + refused.stderr, reason);
     }
+
+    assert.equal(seen.length, 5);
 
     // the second host predates `--review` too
     for (const kinds of [['review'], ['preview-status']] as const) {
@@ -885,7 +870,7 @@ test('--review sends its file argument through the bound mailbox and prints the 
     assert.equal(pending.code, 1);
     assert.match(pending.stdout + pending.stderr, /That request stands/);
     assert.doesNotMatch(pending.stdout + pending.stderr, /restart/);
-    assert.equal(seen.length, 4);
+    assert.equal(seen.length, 5);
   } finally {
     await host.close();
   }
@@ -895,19 +880,30 @@ test('a --declined file read that outlasts its deadline is refused', async () =>
   const directory = await scratch('witch-cli-declined-');
   const declines = join(directory, 'declines.md');
   await writeFile(declines, 'a.md:1: declined\n');
-  assert.equal(String(await declinedBytes(declines)), 'a.md:1: declined\n');
+
+  assert.equal(
+    await readReviewText(declines, reviewDeclinesBytes, '--declined'),
+    'a.md:1: declined\n',
+  );
+
   const deadline = new AbortController();
   const started = Promise.withResolvers<void>();
   const stalled = Promise.withResolvers<void>();
   let settled = false;
 
-  const read = declinedBytes(declines, deadline.signal, async (...args) => {
-    started.resolve();
-    await stalled.promise;
-    settled = true;
+  const read = readReviewText(
+    declines,
+    reviewDeclinesBytes,
+    '--declined',
+    deadline.signal,
+    async (...args) => {
+      started.resolve();
+      await stalled.promise;
+      settled = true;
 
-    return open(...args);
-  });
+      return open(...args);
+    },
+  );
 
   await started.promise;
   deadline.abort();
