@@ -4,7 +4,6 @@ import { readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { Refusal } from '../../../src/errors.js';
-import * as expandedReview from '../../../src/core/review/expanded-review.js';
 import { pauseStatuses } from '../../../src/core/coordination/pauses.js';
 import { callControl } from '../../../src/persistence/control.js';
 import type { ControlOutcome } from '../../../src/persistence/control.js';
@@ -304,27 +303,6 @@ test("a review with a patch gives its reviewers the commit's files, not an uncom
   );
 });
 
-test('a review with a patch falls back to the checkout when staging fails without a refusal', async (t) => {
-  const h = await outgoingReview(t);
-  const seen = await uncommittedContext(h);
-
-  const staging = vi
-    .spyOn(expandedReview, 'committedReviewContext')
-    .mockRejectedValueOnce(new Error('ls-tree could not read a subtree'));
-
-  t.onTestFinished(() => void staging.mockRestore());
-  await requestAndContinue(h, suppliedPatch);
-  assert.deepEqual(seen, [fromCheckout]);
-
-  assert.ok(
-    reported(h).includes(
-      "Round 1's reviewers read repository context from the checkout, not the commit: ls-tree could not read a subtree",
-    ),
-  );
-
-  assert.doesNotMatch(reported(h), /from commit /);
-});
-
 test("verification of a review with a patch reads the commit's files beside the corrected target", async (t) => {
   const h = await outgoingReview(t);
   const seen = await uncommittedContext(h);
@@ -404,17 +382,25 @@ test.for([
         ? `${blob}\t.GIT\0`
         : kind === 'files that differ only in case'
           ? `${blob}\tHELPER.ts\0`
-          : `040000 tree ${tree(`${blob}\tfirst.ts\0`)}\tLib\0${'040000'} tree ${tree(`${blob}\tsecond.ts\0`)}\tlib\0`;
+          : [
+              `040000 tree ${tree(`${blob}\tfirst.ts\0`)}\tLib\0`,
+              `040000 tree ${tree(`${blob}\tsecond.ts\0`)}\tlib\0`,
+            ].join('');
+
+    // both commits carry the entries, so the supplied patch still shows the whole outgoing change
+    const refused = async (commit: string, ...parent: string[]) =>
+      run(
+        ...author,
+        'commit-tree',
+        tree(`${await run('ls-tree', '-z', commit)}${extra}`),
+        ...parent.flatMap((oid) => ['-p', oid]),
+        ...['-m', 'a tree staging refuses'],
+      );
 
     await run(
       'update-ref',
       'HEAD',
-      await run(
-        ...author,
-        'commit-tree',
-        tree(`${await run('ls-tree', '-z', 'HEAD')}${extra}`),
-        ...['-p', 'HEAD', '-m', 'a tree staging refuses'],
-      ),
+      await refused('HEAD', await refused('HEAD~1')),
     );
 
     await requestAndContinue(h, suppliedPatch);

@@ -13,7 +13,6 @@ import {
   checkCommittedTexts,
   checkoutTexts,
   committedReviewContext,
-  stagingStopped,
   expandedTargets,
   ExpandedReviewRefusal,
   reviewTip,
@@ -1130,8 +1129,8 @@ async function runReview(
             } catch (error) {
               await removeContext(attempt);
 
-              // any tree staging can't produce, such as one with an unfetched subtree, leaves the checkout. only a stop is not a fallback
-              if (stagingStopped(error, signal)) throw error;
+              // only a tree staging itself refuses leaves the checkout. a Git or filesystem failure may be a stop whose cleanup is unconfirmed
+              if (!(error instanceof ExpandedReviewRefusal)) throw error;
 
               fallback = `Round ${number}'s reviewers read repository context from the checkout, not the commit: ${errorMessage(error)}`;
               context = undefined;
