@@ -9,14 +9,23 @@ import { errorMessage } from '../errors.js';
 import { replyMargin } from '../persistence/control.js';
 import { controlWindow } from '../persistence/control-window.js';
 import {
-  captureTip,
   checkReviewTip,
   checkExpandedReviewBinding,
   verificationInstruction,
   type ReviewExpansion,
 } from './review/expanded-review.js';
+import {
+  captureRequest,
+  requestBindingLost,
+  type PendingCapture,
+  type RequestBinding,
+} from './review/request-binding.js';
 import type { ReviewBatch } from './review/feedback-receipts.js';
-import { ReviewCaptures, ReviewPreflights } from './review/review-lifetime.js';
+import {
+  droppedLines,
+  ReviewCaptures,
+  ReviewPreflights,
+} from './review/review-lifetime.js';
 import { interruptibleRead } from './review/review-files.js';
 import type { ConversationStore } from '../persistence/store.js';
 import type { Attachments } from './attachments.js';
@@ -93,14 +102,6 @@ interface DeliveryHost {
 
   /** the requested review reports its outcome even when it never ran. */
   review(argument: string, request: ReviewRequest): Promise<boolean>;
-}
-
-/** the commit a waiting review binds at admission: a feedback batch's prepared commit, or the one a patch review outside a batch stages. */
-interface PendingCapture {
-  batch?: ReviewBatch;
-  tip: Promise<string | undefined>;
-  expansion?: ReviewExpansion;
-  capture: AbortController;
 }
 
 export class PromptDelivery {
@@ -239,7 +240,7 @@ export class PromptDelivery {
     argument: string,
     deadline = Date.now() + controlWindow,
     { declined, outgoingPatch }: ReviewCarried = {},
-  ): void | Promise<void> {
+  ): Promise<void> {
     const { phase } = this.host.snapshot();
 
     if (this.host.opening() || (phase !== 'idle' && phase !== 'running'))
@@ -280,38 +281,38 @@ export class PromptDelivery {
         ? this.expansionTurn?.expansion
         : undefined;
 
-    const bound = batch !== undefined || outgoingPatch !== undefined;
-
-    if (bound && Date.now() + replyMargin >= deadline)
+    if (Date.now() + replyMargin >= deadline)
       throw new Error('The control request ran out of time to capture HEAD.');
 
     this.host.reviews.request(argument, !!expansion, declined, outgoingPatch);
-    const admission = bound && this.captureReview(batch, expansion, deadline);
+    const tipped = batch !== undefined || outgoingPatch !== undefined;
+    const admission = this.captureReview(batch, expansion, deadline, tipped);
 
     // a stop during the hold's publication dropped the request, and its aborted capture refuses admission
-    if (admission && !this.pendingCapture) return admission;
+    if (!this.pendingCapture) return admission;
 
     this.feedback.reviewRequested();
     this.repair.reviewRequested();
     this.host.notice(`Pending: /review ${argument}`);
     this.drainAfter();
 
-    return admission || undefined;
+    return admission;
   }
 
   private captureReview(
     batch: ReviewBatch | undefined,
     expansion: ReviewExpansion | undefined,
     deadline: number,
+    tipped: boolean,
   ) {
     const { cwd, id } = this.host.current();
     const stop = new AbortController();
 
-    const timeout = AbortSignal.timeout(
-      Math.max(0, deadline - Date.now() - replyMargin),
+    const { timeout, signal, value, cleanup } = captureRequest(
+      { cwd, tipped, deadline },
+      stop.signal,
     );
 
-    const { signal, tip, cleanup } = captureTip(cwd, timeout, stop.signal);
     const inbox = this.turns.beginReport(id);
 
     const failed = (error: unknown) =>
@@ -325,7 +326,7 @@ export class PromptDelivery {
     );
 
     const admitted = interruptibleRead(async () => {
-      const bound = await (expansion ? tip : tip.catch(() => undefined));
+      const bound = await (expansion ? value : value.catch(() => undefined));
       signal.throwIfAborted();
 
       if (expansion) await this.feedback.prepareVerification(batch!, signal);
@@ -345,7 +346,7 @@ export class PromptDelivery {
     });
 
     const captured = admitted.catch(() => undefined);
-    this.pendingCapture = { batch, expansion, capture: stop, tip: captured };
+    this.pendingCapture = { batch, expansion, capture: stop, read: captured };
     // queued prompts wait for the capture, so none can move HEAD before it is read
     void captured.finally(this.holdPromptDelivery());
 
@@ -396,26 +397,7 @@ export class PromptDelivery {
     }
 
     const record = this.host.record();
-
-    // the agent's argument shows only in the transcript; the agent hears which request through its own context
-    const dropped = [
-      ...(continuing
-        ? [
-            {
-              shown: `Witch did not continue after /review ${continuing.argument}: ${why}`,
-              retained: `Witch did not continue after the requested /review: ${why}`,
-            },
-          ]
-        : []),
-      ...(argument === undefined
-        ? []
-        : [
-            {
-              shown: `Witch did not run /review ${argument}: ${why}`,
-              retained: `Witch did not run the requested /review: ${why}`,
-            },
-          ]),
-    ];
+    const dropped = droppedLines(why, argument, continuing?.argument);
 
     if (!dropped.length || !record || this.host.closed()) return;
 
@@ -469,8 +451,8 @@ export class PromptDelivery {
     const epoch = this.reviewEpoch;
     const pending = this.pendingCapture;
     // the request stays pending through this read, so a stop, a pause or a prompt meanwhile still finds it
-    const binding = await this.checkReviewBinding();
-    const tip = await pending?.tip;
+    const captured = await pending?.read;
+    const binding = await this.checkReviewBinding(captured?.binding);
 
     if (
       this.host.record() !== record ||
@@ -495,6 +477,8 @@ export class PromptDelivery {
     }
 
     const { argument, declined, outgoingPatch } = request;
+    const tip = captured?.tip;
+    const tipped = !!pending?.batch || outgoingPatch !== undefined;
     this.host.reviews.takeRequest();
     this.feedback.reviewTaken();
     this.repair.reviewTaken();
@@ -511,19 +495,21 @@ export class PromptDelivery {
     };
 
     try {
-      if (pending && !tip) {
+      if (!captured?.binding || (tipped && !tip)) {
         outcome.push(
-          `Witch could not capture the ${pending.batch ? 'prepared commit for the feedback review' : 'checked-out commit for the patch review'}.`,
+          tipped && !tip
+            ? `Witch could not capture the ${pending?.batch ? 'prepared commit for the feedback review' : 'checked-out commit for the patch review'}.`
+            : "Witch could not read the requesting checkout's branch.",
         );
 
-        if (pending.batch) verification = { batch: pending.batch, tip: '' };
+        if (pending?.batch) verification = { batch: pending.batch, tip: '' };
       } else {
         const settled = await this.host.review(argument, {
           declined,
           outgoingPatch,
           retain: (text) => outcome.push(text),
           finalCorrection: (digests) => (correctionDigests = digests),
-          ...(pending && !pending.batch && { admittedHead: tip }),
+          ...(tipped && !pending?.batch && { admittedHead: tip }),
           ...(pending?.batch &&
             tip && {
               feedback: {
@@ -567,6 +553,7 @@ export class PromptDelivery {
     this.continuing = {
       argument,
       outcome,
+      binding: captured?.binding,
       ...(correctionDigests && { correctionDigests }),
       ...(expansion && { expansion }),
       ...(verification && { verification }),
@@ -582,8 +569,11 @@ export class PromptDelivery {
     if (!this.automaticReady() || this.host.snapshot().queue.length)
       return false;
 
+    const { binding } = continuation;
+
     const lost =
-      (await this.checkReviewBinding(continuation)) ?? this.revokedReview();
+      (await this.checkReviewBinding(binding, continuation)) ??
+      this.revokedReview();
 
     if (this.continuing !== continuation) return true;
 
@@ -626,12 +616,18 @@ export class PromptDelivery {
           : instruction,
         {
           report: reviewReport(continuation),
-          checkTip: tip
-            ? () =>
-                this.reviewPreflights.run(id, (signal) =>
-                  checkReviewTip(cwd, tip, signal),
-                )
-            : undefined,
+          checkTip:
+            tip || binding
+              ? () =>
+                  this.reviewPreflights.run(
+                    id,
+                    async (signal) =>
+                      (tip
+                        ? await checkReviewTip(cwd, tip, signal)
+                        : undefined) ??
+                      (binding && requestBindingLost(binding, cwd, signal)),
+                  )
+              : undefined,
           review,
           repair: review ? undefined : this.repair.reviewBinding(),
           refused: (error) =>
@@ -699,11 +695,19 @@ export class PromptDelivery {
   }
 
   /** a queued prompt can change the branch or claim before the repository watcher catches up. */
-  private checkReviewBinding(continuation?: ReviewContinuation) {
+  private checkReviewBinding(
+    binding?: RequestBinding,
+    continuation?: ReviewContinuation,
+  ) {
+    const record = this.host.record();
+
     return this.reviewPreflights.run(
-      this.host.record()?.id,
+      record?.id,
       async (signal) =>
         (await this.bindingLost(signal)) ??
+        (binding &&
+          record &&
+          (await requestBindingLost(binding, record.cwd, signal))) ??
         (continuation && this.expandedReviewLost(continuation, signal)),
       () => this.host.record()?.id,
     );

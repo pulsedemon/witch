@@ -65,9 +65,9 @@ export async function checkReviewTip(
   if (signal.aborted) return 'the prepared commit check was stopped';
 }
 
-/** let admission expire independently of Git, whose stop must still report cleanup failures. */
-export function captureTip(
-  cwd: string,
+/** let admission expire independently of the Git `read`, whose stop must still report cleanup failures. */
+export function captureRead<T>(
+  read: (signal: AbortSignal) => Promise<T>,
   timeout: AbortSignal,
   stop: AbortSignal,
 ) {
@@ -81,14 +81,14 @@ export function captureTip(
 
   signal.addEventListener('abort', cancel, { once: true });
 
-  const tip = reviewTip(cwd, git.signal).finally(() =>
+  const value = read(git.signal).finally(() =>
     signal.removeEventListener('abort', cancel),
   );
 
   return {
     signal,
-    tip,
-    cleanup: tip
+    value,
+    cleanup: value
       .then(() => {})
       .catch((error: unknown) => {
         if (
