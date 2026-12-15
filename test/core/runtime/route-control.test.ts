@@ -15,6 +15,8 @@ import { until } from '../../fixtures/within.js';
 const policy: Policy = {
   ...defaultPolicy,
   families: { a: 'model', b: 'model' },
+  // keeps both review seats on the fixture runtimes, which the pinned opencode would otherwise take one of
+  work: { review: 'both' },
 };
 
 const labels: Record<string, string> = {
@@ -109,6 +111,7 @@ test('a route answers during a running turn with no selection turn, and shows it
 test("a review with no rule answers a route for each runtime with its policy effort, and shows each in the transcript and the command's text", async (t) => {
   const f = await start(t.onTestFinished, {
     ...policy,
+    work: {},
     efforts: { a: 'low', b: 'medium' },
   });
 
@@ -549,7 +552,7 @@ test('a route right after opencode ran out of credits reads its balance again, a
         funding: {
           kind: 'credits',
           unlimited: false,
-          available: true,
+          available: Number(source.balance) > 0,
           observedAt,
         },
         creditBalance: { amount: source.balance, observedAt },

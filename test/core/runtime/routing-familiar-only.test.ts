@@ -906,3 +906,378 @@ test('a named opencode model runs as named and its reason says it ran out', () =
     },
   );
 });
+
+/** an unruled review of Claude work, as the runtime and passed-over runtime of each route. */
+function seats(
+  accounts: Record<string, AccountReading>,
+  fields: Omit<Parameters<typeof ask>[0], 'accounts'> = {},
+) {
+  const result = ask({
+    work: 'review',
+    of: { runtime: 'claude', model: 'opus' },
+    accounts,
+    ...fields,
+  });
+
+  assert.ok(Array.isArray(result), JSON.stringify(result));
+
+  return result.map(({ runtime, model, from }) => ({ runtime, model, from }));
+}
+
+const claudeSeat = {
+  runtime: 'claude',
+  model: 'claude-opus-5-5',
+  from: undefined,
+};
+
+const codexSeat = { runtime: 'codex', model: 'gpt-6.1-sol', from: undefined };
+
+test('an unruled review hands opencode the seat of the conversational runtime with the highest usage at or over 50%', () => {
+  assert.deepEqual(seats({ claude: weekly(34), codex: weekly(49) }), [
+    claudeSeat,
+    codexSeat,
+  ]);
+
+  assert.deepEqual(seats({ claude: weekly(34), codex: weekly(50) }), [
+    claudeSeat,
+    { runtime: 'opencode', model: 'z-ai/glm-5.3', from: 'codex' },
+  ]);
+
+  assert.deepEqual(seats({ claude: weekly(70), codex: weekly(60) }), [
+    codexSeat,
+    { runtime: 'opencode', model: 'z-ai/glm-5.3', from: 'claude' },
+  ]);
+
+  const result = ask({
+    work: 'review',
+    of: { runtime: 'claude', model: 'opus' },
+    accounts: { claude: weekly(34), codex: weekly(60) },
+  });
+
+  assert.ok(Array.isArray(result));
+
+  assert.equal(
+    result[1]!.reason,
+    "review of claude work requests a familiar on each runtime; codex's 7D usage of 60% is the highest at or over 50%, so opencode takes its seat; opencode bills OpenRouter credits",
+  );
+});
+
+test("the seat opencode takes runs the requested tier's family, the policy family first, and stays put at a tier opencode lacks", () => {
+  const accounts = { claude: weekly(34), codex: weekly(60) };
+
+  assert.deepEqual(
+    seats(accounts, {
+      tier: 'standard',
+      policy: {
+        families: { ...defaultPolicy.families, opencode: 'kimi' },
+      },
+    })[1],
+    { runtime: 'opencode', model: 'moonshotai/kimi-k3.1-pro', from: 'codex' },
+  );
+
+  assert.deepEqual(seats(accounts, { tier: 'cheap' })[1], {
+    runtime: 'opencode',
+    model: 'z-ai/glm-5.3-flash',
+    from: 'codex',
+  });
+
+  assert.deepEqual(
+    seats(accounts, { tier: 'strong' }).map(({ runtime }) => runtime),
+    ['claude', 'codex'],
+  );
+});
+
+test('an explicit both rule, shifts turned off and a stale reading each keep both review seats on the conversational runtimes', () => {
+  const accounts = { claude: weekly(34), codex: weekly(60) };
+
+  for (const policy of [{ work: { review: 'both' } }, { shiftAt: null }])
+    assert.deepEqual(
+      seats(accounts, { policy }).map(({ runtime }) => runtime),
+      ['claude', 'codex'],
+    );
+
+  const stale = weekly(60);
+  stale.limits[0]!.observedAt = now - USAGE_CURRENT_MS - 1;
+
+  assert.deepEqual(
+    seats({ claude: weekly(34), codex: stale }).map(({ runtime }) => runtime),
+    ['claude', 'codex'],
+  );
+});
+
+test('a review seat opencode would take stays on its runtime while opencode is out of credits or left out, and the route leaves opencode out with the reason', () => {
+  const review = (
+    view: { installed: readonly string[]; catalog: typeof catalog },
+    extra: { tier?: Tier; sitOut?: string[] } = {},
+  ) => {
+    const result = route({
+      work: 'review',
+      caller: 'claude',
+      of: { runtime: 'claude', model: 'opus' },
+      policy: { ...defaultPolicy, efforts: {} },
+      installed: view.installed,
+      catalog: view.catalog,
+      accounts: {
+        claude: weekly(34),
+        codex: weekly(60),
+        opencode: outOfCredits(),
+      },
+      now,
+      ...extra,
+    });
+
+    assert.ok('routes' in result, JSON.stringify(result));
+
+    for (const { reason } of result.routes)
+      assert.doesNotMatch(reason, /opencode|OpenRouter/);
+
+    return {
+      routes: result.routes.map(({ runtime }) => runtime),
+      dropped: result.dropped,
+    };
+  };
+
+  assert.deepEqual(review({ installed, catalog }), {
+    routes: ['claude', 'codex'],
+    dropped: [{ runtime: 'opencode', reason: ranOut }],
+  });
+
+  assert.deepEqual(review(unfinished), {
+    routes: ['claude', 'codex'],
+    dropped: [{ runtime: 'opencode', reason: checking }],
+  });
+
+  assert.deepEqual(review(unfinished, { sitOut: ['codex'] }), {
+    routes: ['claude'],
+    dropped: undefined,
+  });
+
+  for (const extra of [{ tier: 'strong' as const }, { sitOut: ['opencode'] }])
+    for (const view of [unfinished, { installed, catalog }])
+      assert.deepEqual(review(view, extra), {
+        routes: ['claude', 'codex'],
+        dropped: undefined,
+      });
+});
+
+test('a runtime that allows no included usage counts as full without its route saying it ran out', () => {
+  const denied: AccountReading = {
+    limits: [],
+    ordinaryUsage: { allowed: false, observedAt: now },
+    creditAccess: { state: 'unavailable', observedAt: now },
+  };
+
+  const result = route({
+    work: 'review',
+    caller: 'claude',
+    of: { runtime: 'claude', model: 'opus' },
+    policy: { ...defaultPolicy, efforts: {} },
+    installed,
+    catalog,
+    accounts: { claude: weekly(34), codex: denied },
+    demand: { coordinators: {}, familiars: {}, unknown: [] },
+    now,
+  });
+
+  assert.ok('routes' in result, JSON.stringify(result));
+  const taken = result.routes.find(({ runtime }) => runtime === 'opencode');
+  assert.ok(taken, JSON.stringify(result));
+  assert.equal(taken.from, 'codex');
+
+  assert.match(
+    taken.reason,
+    /; codex allows no included usage and counts as full, so opencode takes its seat;/,
+  );
+});
+
+test('opencode takes the review seat of a runtime that ran out, and never the only conversational seat', () => {
+  const exhausted: AccountReading = {
+    ...weekly(100),
+    exhausted: [
+      {
+        at: now - 60_000,
+        windowRecovery: false,
+        limit: { window: '7D', resetsAt: now / 1000 + 3600 },
+        balance: null,
+      },
+    ],
+  };
+
+  const result = route({
+    work: 'review',
+    caller: 'claude',
+    of: { runtime: 'claude', model: 'opus' },
+    policy: { ...defaultPolicy, efforts: {} },
+    installed,
+    catalog,
+    accounts: { claude: weekly(34), codex: exhausted },
+    now,
+  });
+
+  assert.ok('routes' in result, JSON.stringify(result));
+  assert.equal(result.dropped, undefined);
+  assert.equal(result.folded, undefined);
+
+  assert.deepEqual(
+    result.routes.map(({ runtime, from }) => ({ runtime, from })),
+    [
+      { runtime: 'claude', from: undefined },
+      { runtime: 'opencode', from: 'codex' },
+    ],
+  );
+
+  const alone = route({
+    work: 'review',
+    caller: 'claude',
+    of: { runtime: 'claude', model: 'opus' },
+    policy: { ...defaultPolicy, efforts: {} },
+    installed: ['claude', 'opencode'],
+    catalog,
+    accounts: { claude: weekly(60) },
+    now,
+  });
+
+  assert.ok('routes' in alone, JSON.stringify(alone));
+
+  assert.deepEqual(
+    alone.routes.map(({ runtime }) => runtime),
+    ['claude'],
+  );
+});
+
+test('a refused runtime with no full window still gives opencode its review seat', () => {
+  const refusedCodex: AccountReading = {
+    limits: [],
+    exhausted: [
+      {
+        at: now - 60_000,
+        windowRecovery: false,
+        limit: { window: '7D', resetsAt: now / 1000 + 3600 },
+        balance: null,
+      },
+    ],
+  };
+
+  const result = route({
+    work: 'review',
+    caller: 'claude',
+    of: { runtime: 'claude', model: 'opus' },
+    policy: { ...defaultPolicy, efforts: {} },
+    installed,
+    catalog,
+    accounts: { claude: weekly(34), codex: refusedCodex },
+    demand: { coordinators: {}, familiars: {}, unknown: [] },
+    now,
+  });
+
+  assert.ok('routes' in result, JSON.stringify(result));
+  assert.equal(result.folded, undefined);
+
+  assert.deepEqual(
+    result.routes.map(({ runtime, from }) => ({ runtime, from })),
+    [
+      { runtime: 'claude', from: undefined },
+      { runtime: 'opencode', from: 'codex' },
+    ],
+  );
+
+  assert.equal(
+    result.routes[1]!.reason,
+    'review of claude work requests a familiar on each runtime; codex ran out of usage and counts as full, so opencode takes its seat; opencode bills OpenRouter credits',
+  );
+});
+
+test('the seat opencode takes skips a family that cannot run the review effort, and stays put when none can', () => {
+  const review = (opencode: string) =>
+    route({
+      work: 'review',
+      caller: 'claude',
+      of: { runtime: 'claude', model: 'opus' },
+      policy: { ...defaultPolicy, efforts: { opencode } },
+      installed,
+      catalog,
+      accounts: { claude: weekly(34), codex: weekly(60) },
+      now,
+    });
+
+  const none = review('none');
+  assert.ok('routes' in none, JSON.stringify(none));
+
+  assert.deepEqual(
+    none.routes.map(({ runtime, model, effort }) => ({
+      runtime,
+      model,
+      effort,
+    })),
+    [
+      { runtime: 'claude', model: 'claude-opus-5-5', effort: undefined },
+      {
+        runtime: 'opencode',
+        model: 'moonshotai/kimi-k3.1-pro',
+        effort: 'none',
+      },
+    ],
+  );
+
+  const unknown = review('minimal');
+  assert.ok('routes' in unknown, JSON.stringify(unknown));
+
+  assert.deepEqual(
+    unknown.routes.map(({ runtime }) => runtime),
+    ['claude', 'codex'],
+  );
+});
+
+test('a review that sits out a conversational runtime or opencode hands over no seat', () => {
+  const routed = (sitOut: string[], claude = 34) => {
+    const result = route({
+      work: 'review',
+      caller: 'claude',
+      of: { runtime: 'claude', model: 'opus' },
+      policy: { ...defaultPolicy, efforts: {} },
+      installed,
+      catalog,
+      accounts: { claude: weekly(claude), codex: weekly(60) },
+      sitOut,
+      now,
+    });
+
+    assert.ok('routes' in result, JSON.stringify(result));
+
+    return result.routes.map(({ runtime }) => runtime);
+  };
+
+  assert.deepEqual(routed([]), ['claude', 'opencode']);
+  assert.deepEqual(routed(['claude']), ['codex']);
+  assert.deepEqual(routed(['claude'], 70), ['codex']);
+  assert.deepEqual(routed(['codex']), ['claude']);
+  assert.deepEqual(routed(['opencode']), ['claude', 'codex']);
+});
+
+test("the handover reads only the windows of the model a runtime's own review seat runs", () => {
+  const claude = (model: string): AccountReading => ({
+    ...weekly(34),
+    modelLimits: [
+      {
+        model,
+        window: '7D',
+        percent: 80,
+        observedAt: now,
+        resetsAt: now / 1000 + 72 * 3600,
+      },
+    ],
+  });
+
+  const routed = (model: string) =>
+    seats(
+      { claude: claude(model), codex: weekly(40) },
+      { of: { runtime: 'claude', model: 'claude-fable-5-2' } },
+    );
+
+  assert.deepEqual(routed('Fable'), [claudeSeat, codexSeat]);
+
+  assert.deepEqual(routed('Opus'), [
+    codexSeat,
+    { runtime: 'opencode', model: 'z-ai/glm-5.3', from: 'claude' },
+  ]);
+});

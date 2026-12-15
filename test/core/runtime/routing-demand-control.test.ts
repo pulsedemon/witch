@@ -46,6 +46,8 @@ async function setup(
   const policy: Policy = {
     ...defaultPolicy,
     families: { a: 'model', b: 'model' },
+    // keeps both review seats on the fixture runtimes, which the pinned opencode would otherwise take one of
+    work: { review: 'both' },
   };
 
   session.coordination.router = router(
