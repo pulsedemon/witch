@@ -14,6 +14,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { join } from 'node:path';
+import { writeMarker } from '../fixtures/codex-markers.js';
 import { fileURLToPath } from 'node:url';
 import { test } from 'vitest';
 import { codexArguments } from '../../src/cli/cli-codex-familiar.js';
@@ -550,7 +551,7 @@ test('a Codex familiar relays only live bound command markers', async ({
     assert.equal(f.child.exitCode, null);
     assert.equal(f.output().stdout.includes('Saved report:'), false);
     assert.equal(f.output().stdout.includes('ordinary command output'), false);
-    await writeFile(join(f.root, 'release'), 'finish');
+    await writeMarker(f.root, 'release');
     assert.equal(await f.closed, 0);
     const prefix = 'WITCH_FAMILIAR ';
 

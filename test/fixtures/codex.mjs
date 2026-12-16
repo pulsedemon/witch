@@ -12,7 +12,7 @@ import {
   exitWithScratch,
 } from './codex-turns.mjs';
 import { peerAnswer } from './peer-answer.mjs';
-import { marker } from './native-markers.mjs';
+import { marker, watchMarkerWrites } from './native-markers.mjs';
 import { clearInterval, setInterval, setTimeout } from 'node:timers';
 import process from 'node:process';
 import readline from 'node:readline';
@@ -369,15 +369,18 @@ const deferReply = (kind, index, request) => {
   })();
 };
 
-if (
-  [
-    'brews',
-    'identity',
-    'file-approvals',
-    'compaction',
-    'initial-account',
-  ].includes(mode)
-)
+const scriptedFrames = [
+  'brews',
+  'identity',
+  'file-approvals',
+  'compaction',
+  'initial-account',
+].includes(mode);
+
+if (scriptedFrames || process.channel || familiar === 'nested-markers')
+  watchMarkerWrites();
+
+if (scriptedFrames)
   void (async () => {
     for (let index = 1; ; index++) {
       for (const message of await scripted(`events-${index}.json`)) {

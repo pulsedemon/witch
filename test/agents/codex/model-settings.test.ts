@@ -1,15 +1,11 @@
 import assert from 'node:assert/strict';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { writeMarker } from '../../fixtures/codex-markers.js';
 import { test } from 'vitest';
-import type { AgentEvent, TurnResult } from '../../../src/agents/types.js';
+import type { TurnResult } from '../../../src/agents/types.js';
 import type { RpcMessage } from '../../../src/agents/codex/json-rpc.js';
-import {
-  close,
-  fixture,
-  frameWriter,
-  turnFrame,
-} from '../../fixtures/codex-adapter.js';
+import { close, fixture, turnFrame } from '../../fixtures/codex-adapter.js';
 import { eventLog, within } from '../../fixtures/within.js';
 
 const catalog = async () => ({
@@ -37,13 +33,12 @@ const catalog = async () => ({
 
 /** a Codex session whose turns stay open until the test completes them, with the wire in the order it crossed. */
 async function codex(files: string[] = [], compaction = false) {
-  const { record, received } = eventLog<AgentEvent>();
   const sending = eventLog<RpcMessage>();
   const sent = sending.events;
   const wire: string[] = [];
   const replies = eventLog<RpcMessage>();
 
-  const f = await fixture(record, {
+  const f = await fixture(undefined, {
     mode: 'brews',
     onClient(message) {
       sending.record(message);
@@ -65,10 +60,6 @@ async function codex(files: string[] = [], compaction = false) {
   });
 
   for (const name of files) await writeFile(join(f.cwd, name), 'yes');
-
-  const emit = frameWriter(f.cwd, (text) =>
-    received((event) => event.type === 'notice' && event.text === text, text),
-  );
 
   const requests = (method: string) =>
     sent.filter((message) => message.method === method);
@@ -98,7 +89,7 @@ async function codex(files: string[] = [], compaction = false) {
       );
     });
 
-    await emit();
+    await f.emit();
   };
 
   /** starts an ordinary turn and waits until Codex has named it and the session has read the feature. */
@@ -114,7 +105,6 @@ async function codex(files: string[] = [], compaction = false) {
     ...f,
     sent,
     wire,
-    emit,
     requests,
     assertChoiceRefused,
     turn,
@@ -338,7 +328,7 @@ test('a turn that starts while Codex is refusing a choice still runs', async () 
     await f.emit(turnFrame());
     await within(running, 2000, 'the first turn');
     const next = f.session.send('turn 2');
-    await writeFile(join(f.cwd, 'release'), 'yes');
+    await writeMarker(f.cwd, 'release');
     await refused;
     await f.written('turn-2.json');
     await f.emit(turnFrame('turn-2'));
@@ -494,7 +484,7 @@ for (const next of ['send', 'compact'] as const)
         next === 'send' ? f.session.send('turn 2') : f.session.compact();
 
       const method = next === 'send' ? 'turn/start' : 'thread/compact/start';
-      await writeFile(join(f.cwd, 'release'), 'yes');
+      await writeMarker(f.cwd, 'release');
       await within(selecting, 2000, 'the choice');
       await f.written(next === 'send' ? 'turn-2.json' : 'compact.json');
       const updated = f.wire.indexOf('received thread/settings/updated');

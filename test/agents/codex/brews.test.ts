@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { access, readFile, writeFile } from 'node:fs/promises';
+import { access, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { writeMarker } from '../../fixtures/codex-markers.js';
 import { describe, test, vi } from 'vitest';
-import { appears, until, within } from '../../fixtures/within.js';
+import { within } from '../../fixtures/within.js';
 import {
   fixture,
   close,
@@ -24,13 +25,48 @@ const terminals = (...entries: [string, string][]) => ({
   nextCursor: null,
 });
 
+test('scripted Codex delivers each batch once and in order without directory notifications', async (t) => {
+  const preload = `
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    const watch = fs.watch;
+    fs.watch = (path, ...args) => fs.statSync(path).isDirectory()
+      ? { ref() {}, unref() {} }
+      : watch(path, ...args);
+    syncBuiltinESMExports();
+  `;
+
+  vi.stubEnv(
+    'NODE_OPTIONS',
+    `${process.env.NODE_OPTIONS ?? ''} --import=data:text/javascript,${encodeURIComponent(preload)}`,
+  );
+
+  t.onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const f = await fixture(undefined, { mode: 'brews' });
+  t.onTestFinished(() => close(f.session, f.cwd));
+
+  for (const message of ['first batch', 'second batch'])
+    await f.emit({
+      method: 'error',
+      params: { error: { message }, willRetry: true },
+    });
+
+  assert.deepEqual(
+    f.events.flatMap((event) => (event.type === 'notice' ? [event.text] : [])),
+    ['first batch', 'fixture barrier 1', 'second batch', 'fixture barrier 2'],
+  );
+});
+
 test('Codex commands become brews only after their originating turn ends, timed from when they started', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
   const f = await controlledFixture();
 
   try {
     const first = f.session.send('first');
-    await appears(join(f.cwd, 'turn-1.json'));
+    await f.written('turn-1.json');
     vi.setSystemTime(10_000);
     await f.emit(commandFrame('short'), commandFrame('long'));
     vi.setSystemTime(20_000);
@@ -46,9 +82,9 @@ test('Codex commands become brews only after their originating turn ends, timed 
     );
 
     assert.equal((await within(first, 2000, 'first turn')).status, 'completed');
-    await appears(join(f.cwd, 'list-1.json'));
+    await f.written('list-1.json');
     const second = f.session.send('second');
-    await appears(join(f.cwd, 'turn-2.json'));
+    await f.written('turn-2.json');
     await f.emit(turnFrame('turn-2'));
 
     assert.equal(
@@ -56,7 +92,7 @@ test('Codex commands become brews only after their originating turn ends, timed 
       'completed',
     );
 
-    await appears(join(f.cwd, 'list-2.json'));
+    await f.written('list-2.json');
     assert.deepEqual(f.commands(), []);
     await f.reply(2, { result: terminals(['long', 'run the long command']) });
     await f.reply(1, { result: terminals(['long', 'run the long command']) });
@@ -89,7 +125,7 @@ test('Codex brew order follows command starts', async () => {
 
   try {
     const sending = f.session.send('order');
-    await appears(join(f.cwd, 'turn-1.json'));
+    await f.written('turn-1.json');
     await f.emit(commandFrame('a'), commandFrame('b'), turnFrame());
     await sending;
 
@@ -118,7 +154,7 @@ test('a Codex brew listed on a later terminal page still becomes a brew', async 
 
   try {
     const sending = f.session.send('paged');
-    await appears(join(f.cwd, 'turn-1.json'));
+    await f.written('turn-1.json');
     await f.emit(commandFrame('late'), turnFrame());
     await sending;
 
@@ -129,7 +165,7 @@ test('a Codex brew listed on a later terminal page still becomes a brew', async 
       },
     });
 
-    await appears(join(f.cwd, 'list-2.json'));
+    await f.written('list-2.json');
 
     const request = JSON.parse(
       await readFile(join(f.cwd, 'list-2.json'), 'utf8'),
@@ -159,14 +195,14 @@ describe('a stale terminal list cannot revive a completed command or admit a lat
 
       try {
         const first = f.session.send('first');
-        await appears(join(f.cwd, 'turn-1.json'));
+        await f.written('turn-1.json');
         await f.emit(commandFrame('live'));
 
         if (stale) await f.emit(commandFrame('gone'), commandFrame('reused'));
 
         await f.emit(turnFrame());
         await first;
-        await appears(join(f.cwd, 'list-1.json'));
+        await f.written('list-1.json');
 
         if (stale)
           await f.emit(
@@ -175,7 +211,7 @@ describe('a stale terminal list cannot revive a completed command or admit a lat
           );
 
         const second = f.session.send('second');
-        await appears(join(f.cwd, 'turn-2.json'));
+        await f.written('turn-2.json');
         const laterId = stale ? 'reused' : 'new';
         await f.emit(commandFrame(laterId, 'turn-2'));
         const listing: [string, string][] = [['live', 'survivor']];
@@ -220,7 +256,7 @@ describe('Codex brews survive turn interruption and retain native terminal resul
 
       try {
         const sending = f.session.send('status');
-        await appears(join(f.cwd, 'turn-1.json'));
+        await f.written('turn-1.json');
         await f.emit(commandFrame('command'), turnFrame('turn-1', turnStatus));
         assert.equal((await sending).status, turnStatus);
 
@@ -235,7 +271,7 @@ describe('Codex brews survive turn interruption and retain native terminal resul
 
         if (turnStatus === 'interrupted') {
           const later = f.session.send('later');
-          await appears(join(f.cwd, 'turn-2.json'));
+          await f.written('turn-2.json');
           await f.emit(turnFrame('turn-2', 'interrupted'));
           assert.equal((await later).status, 'interrupted');
 
@@ -320,7 +356,7 @@ test('terminal discovery failure preserves the turn and retries at the next turn
   try {
     for (let index = 1; index <= 3; index++) {
       const sending = f.session.send(`turn ${index}`);
-      await appears(join(f.cwd, `turn-${index}.json`));
+      await f.written(`turn-${index}.json`);
 
       if (index === 1) await f.emit(commandFrame('command'));
 
@@ -366,26 +402,27 @@ describe('closing or losing Codex clears brews and ignores pending discovery', (
 
       try {
         const first = f.session.send('first');
-        await appears(join(f.cwd, 'turn-1.json'));
+        await f.written('turn-1.json');
         await f.emit(commandFrame('listed'), turnFrame());
         await first;
         await f.reply(1, { result: terminals(['listed', 'listed command']) });
         const second = f.session.send('second');
-        await appears(join(f.cwd, 'turn-2.json'));
+        await f.written('turn-2.json');
         await f.emit(commandFrame('pending', 'turn-2'), turnFrame('turn-2'));
         await second;
-        await appears(join(f.cwd, 'list-2.json'));
+        await f.written('list-2.json');
 
         if (loss) {
-          await writeFile(join(f.cwd, 'exit'), '');
-          await until('the lost session', () => f.session.closed);
+          await writeMarker(f.cwd, 'exit');
+          await f.received((event) => event.type === 'closed');
+          assert.equal(f.session.closed, true);
         } else {
           const third = f.session.send('third');
-          await appears(join(f.cwd, 'turn-3.json'));
+          await f.written('turn-3.json');
           const closing = f.session.close();
-          await appears(join(f.cwd, 'interrupt.json'));
+          await f.written('interrupt.json');
           await f.reply(2, { result: terminals(['pending', 'late command']) });
-          await writeFile(join(f.cwd, 'allow-interrupt'), '');
+          await writeMarker(f.cwd, 'allow-interrupt');
           await within(closing, 2000, 'closing without discovery');
           await third;
         }

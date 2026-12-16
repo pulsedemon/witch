@@ -1,6 +1,5 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { writeFile } from 'node:fs/promises';
 import { setImmediate } from 'node:timers/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,7 +14,9 @@ import type {
 } from '../../src/agents/types.js';
 import type { RpcMessage } from '../../src/agents/codex/json-rpc.js';
 import { writeJson } from '../../src/persistence/json.js';
-import { eventLog, until, within } from './within.js';
+import { eventLog, onChange, within } from './within.js';
+import { writeMarker } from './codex-markers.js';
+import type { Coordinator } from '../../src/core/coordinator.js';
 import { scratch } from './scratch.js';
 import type { ControlBinding } from '../../src/persistence/control.js';
 import type { CommandPrefixes } from '../../src/agents/tool-title.js';
@@ -72,6 +73,7 @@ export async function fixture(
 
   let child: ChildProcessWithoutNullStreams;
   const files = eventLog<string>();
+  const { events, record, received } = eventLog<AgentEvent>();
 
   const adapter = new CodexAdapter((_, directory, signal) => {
     child = spawn(process.execPath, [codex, ...(mode ? [mode] : [])], {
@@ -110,7 +112,10 @@ export async function fixture(
     resume,
     signal,
     memoryDirectories: ['/shared/global', '/shared/project'],
-    onEvent,
+    onEvent(event) {
+      record(event);
+      onEvent(event);
+    },
     onProcess: async () => {},
     onAnswerProcess,
     onAnswerUsage,
@@ -125,6 +130,11 @@ export async function fixture(
     cwd,
     child: child!,
     adapter,
+    events,
+    received,
+    emit: frameWriter(cwd, (text) =>
+      received((event) => event.type === 'notice' && event.text === text, text),
+    ),
     written: (path: string, signal?: AbortSignal) =>
       files.received((name) => name === path, signal ?? path),
   };
@@ -132,7 +142,7 @@ export async function fixture(
 
 /** lets a held fixture event go, so a reverted guard can't hang cleanup. */
 export async function close(session: AgentSession, cwd: string) {
-  await writeFile(join(cwd, 'release'), 'yes');
+  await writeMarker(cwd, 'release');
   await session.close();
 }
 
@@ -177,10 +187,10 @@ export const turnFrame = (
   params: { threadId, turn: { id, status, error: null } },
 });
 
-/** writes each batch of native frames as the fixture's next events file, then waits until its barrier notice is `noticed`. */
-export function frameWriter(
+/** wait for the consumer to process the notice following the entire batch. */
+function frameWriter(
   cwd: string,
-  noticed: (text: string) => boolean | Promise<boolean>,
+  noticed: (text: string) => Promise<unknown>,
 ): (...frames: RpcMessage[]) => Promise<void> {
   let sequence = 0;
 
@@ -188,7 +198,7 @@ export function frameWriter(
     const index = ++sequence;
     const text = `fixture barrier ${index}`;
 
-    await writeJson(join(cwd, `events-${index}.json`), [
+    await writeMarker(cwd, `events-${index}.json`, [
       ...frames,
       {
         method: 'error',
@@ -196,8 +206,21 @@ export function frameWriter(
       },
     ]);
 
-    await until(text, () => noticed(text));
+    await noticed(text);
   };
+}
+
+export function coordinatorFrames(cwd: string, coordinator: Coordinator) {
+  return frameWriter(cwd, (text) =>
+    onChange(
+      coordinator.subscribe,
+      () =>
+        coordinator.snapshot.items.some(
+          (item) => item.kind === 'notice' && item.text === text,
+        ),
+      text,
+    ),
+  );
 }
 
 export async function controlledFixture(
@@ -205,38 +228,28 @@ export async function controlledFixture(
   commandPrefixes?: CommandPrefixes,
   familiarBinding?: ControlBinding,
 ) {
-  const { events, record, received } = eventLog<AgentEvent>();
-
-  const context = await fixture(record, {
+  const context = await fixture(undefined, {
     mode,
     commandPrefixes,
     familiarBinding,
   });
 
-  const { session, cwd } = context;
-
-  const write = (name: string, value: unknown) =>
-    writeJson(join(cwd, name), value);
-
-  const frames = frameWriter(cwd, (text) =>
-    received((event) => event.type === 'notice' && event.text === text, text),
-  );
+  const { session, cwd, events } = context;
 
   const emit = async (...batch: RpcMessage[]) => {
-    await frames(...batch);
+    await context.emit(...batch);
     await session.skills();
   };
 
   const reply = async (index: number, response: unknown, kind = 'list') => {
     await context.written(`${kind}-${index}.json`);
-    await write(`${kind}-reply-${index}.json`, response);
+    await writeMarker(cwd, `${kind}-reply-${index}.json`, response);
     await context.written(`${kind}-replied-${index}`);
     await emit();
   };
 
   return {
     ...context,
-    events,
     emit,
     reply,
     commands: () =>

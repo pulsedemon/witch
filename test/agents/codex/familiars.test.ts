@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import type { FileHandle } from 'node:fs/promises';
 import { open, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { writeMarker } from '../../fixtures/codex-markers.js';
 import { fileURLToPath } from 'node:url';
 import { test, vi } from 'vitest';
 import { JsonRpc } from '../../../src/agents/codex/json-rpc.js';
@@ -15,53 +16,26 @@ import {
   receiptFile,
   reviewDirectory,
 } from '../../../src/core/review/review-files.js';
-import { writeJson } from '../../../src/persistence/json.js';
 import { fixture, stopCommands } from '../../fixtures/codex-adapter.js';
 import { scratch } from '../../fixtures/scratch.js';
-import {
-  eventLog,
-  settled,
-  unlessAborted,
-  within,
-} from '../../fixtures/within.js';
+import { settled, unlessAborted, within } from '../../fixtures/within.js';
 
 vi.mock('../../../src/core/review/review-files.js', { spy: true });
 
 async function reportedFixture(root?: string) {
-  const { events, record, received } = eventLog<AgentEvent>();
-
   const binding = {
     directory: root ? join(root, 'control', 'familiars') : '/control/familiars',
     conversation: 'conversation',
     activation: randomUUID(),
   };
 
-  const { session, cwd, child, written } = await fixture(record, {
+  const f = await fixture(undefined, {
     mode: 'brews',
     familiarBinding: binding,
   });
 
+  const { cwd, session, events } = f;
   const review = root ? await reviewDirectory(cwd) : undefined;
-  let sequence = 0;
-
-  const emit = async (...messages: unknown[]) => {
-    const index = ++sequence;
-    const text = `reported fixture barrier ${index}`;
-
-    await writeJson(join(cwd, `events-${index}.json`), [
-      ...messages,
-      {
-        method: 'error',
-        params: { error: { message: text }, willRetry: true },
-      },
-    ]);
-
-    await received(
-      (event) => event.type === 'notice' && event.text === text,
-      text,
-    );
-  };
-
   const run = randomUUID();
   const marker = `WITCH_FAMILIAR ${JSON.stringify({ version: 1, conversation: binding.conversation, activation: binding.activation, run })}\r\n`;
   const params = { threadId: 'native-thread', turnId: 'reported-turn' };
@@ -108,7 +82,7 @@ async function reportedFixture(root?: string) {
     index: number,
     ...data: { itemId: string; processId: string; command: string }[]
   ) =>
-    writeJson(join(cwd, `list-reply-${index}.json`), {
+    writeMarker(cwd, `list-reply-${index}.json`, {
       result: { data, nextCursor: null },
     });
 
@@ -122,19 +96,13 @@ async function reportedFixture(root?: string) {
     );
 
   return {
-    session,
-    cwd,
-    child,
-    events,
+    ...f,
     binding,
     run,
     marker,
     params,
     item,
     started: { method: 'item/started', params: { ...params, item } },
-    written,
-    received,
-    emit,
     output,
     register,
     list,
@@ -207,7 +175,7 @@ test('the read-only Codex fixture interrupts the requested turn and respects the
         assert.deepEqual(JSON.parse(record).params, params);
         assert.equal(acknowledged(), false);
         assert.equal(ended(), false);
-        await writeFile(join(cwd, 'allow-interrupt'), '');
+        await writeMarker(cwd, 'allow-interrupt');
       }
 
       await within(interrupt, 3000, 'the interrupt reply');
@@ -386,7 +354,7 @@ test('a registration accepted during native background listing cannot become a d
     await f.emit(f.output(f.marker));
     assert.equal((await f.register()).kind, 'familiar-registered');
 
-    await writeJson(join(f.cwd, 'list-reply-1.json'), {
+    await writeMarker(f.cwd, 'list-reply-1.json', {
       result: {
         data: [{ itemId: f.item.id, command: 'review' }],
         nextCursor: null,
@@ -484,7 +452,7 @@ test('registration requires a live native process handle and cannot adopt an end
 
     assert.equal((await f.register()).kind, 'familiar-pending');
 
-    await writeJson(join(f.cwd, 'list-reply-1.json'), {
+    await writeMarker(f.cwd, 'list-reply-1.json', {
       result: { data: [], nextCursor: null },
     });
 
@@ -553,7 +521,7 @@ test('an approval-first start resolves only its own native handle before admitti
     assert.equal((await f.register()).kind, 'familiar-pending');
     assert.deepEqual(f.familiarEvents(), []);
 
-    await writeJson(join(f.cwd, 'list-reply-1.json'), {
+    await writeMarker(f.cwd, 'list-reply-1.json', {
       result: {
         data: [{ itemId: 'unrelated', processId: '99', command: 'other' }],
         nextCursor: 'second-page',
@@ -567,7 +535,7 @@ test('an approval-first start resolves only its own native handle before admitti
       { threadId: 'native-thread', cursor: 'second-page' },
     );
 
-    await writeJson(join(f.cwd, 'list-reply-2.json'), {
+    await writeMarker(f.cwd, 'list-reply-2.json', {
       result: {
         data: [{ itemId: f.item.id, processId: '73', command: 'review' }],
         nextCursor: null,
@@ -670,11 +638,11 @@ test('closing a native connection reports stopped even when command completion a
     });
 
     assert.equal(f.familiarEvents().at(-1)!.status, 'stopped');
-    await writeFile(join(f.cwd, 'release-termination'), 'yes');
+    await writeMarker(f.cwd, 'release-termination');
     await closing;
     assert.equal((await terminateRequests(f.cwd)).length, 1);
   } finally {
-    await writeFile(join(f.cwd, 'release-termination'), 'yes');
+    await writeMarker(f.cwd, 'release-termination');
     await (closing ?? f.session.close());
   }
 });
@@ -1135,7 +1103,7 @@ test('a failed list read leaves the familiar unterminated and reports cleanup', 
     await f.emit(f.started, f.output(f.marker));
     assert.equal((await f.register()).kind, 'familiar-registered');
 
-    await writeJson(join(f.cwd, 'list-reply-1.json'), {
+    await writeMarker(f.cwd, 'list-reply-1.json', {
       error: { code: -32603, message: 'list failed' },
     });
 
@@ -1171,7 +1139,7 @@ test('a familiar command that exits 0 while close is cleaning it up keeps the cl
       },
     });
 
-    await writeFile(join(f.cwd, 'release-termination'), '');
+    await writeMarker(f.cwd, 'release-termination');
     await closing;
     assert.equal((await terminateRequests(f.cwd)).length, 1);
 
@@ -1179,7 +1147,7 @@ test('a familiar command that exits 0 while close is cleaning it up keeps the cl
       'Witch could not confirm cleanup of plan review: The native terminal was not found; check remaining jobs.',
     ]);
   } finally {
-    await writeFile(join(f.cwd, 'release-termination'), '');
+    await writeMarker(f.cwd, 'release-termination');
     await (closing ?? f.session.close());
   }
 });
@@ -1237,7 +1205,7 @@ test('registration transfers an existing brew and leaves an unrelated background
 
     await f.written('list-1.json');
 
-    await writeJson(join(f.cwd, 'list-reply-1.json'), {
+    await writeMarker(f.cwd, 'list-reply-1.json', {
       result: {
         data: [
           { itemId: f.item.id, command: 'review' },

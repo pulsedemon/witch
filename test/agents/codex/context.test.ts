@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { access, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { writeMarker } from '../../fixtures/codex-markers.js';
 import { test } from 'vitest';
 import type { AgentEvent, AgentSession } from '../../../src/agents/types.js';
 import {
@@ -201,7 +202,7 @@ test('Codex inserts complete context before the exact user request', async () =>
     const prompt = '  review target 17\nonly the selected files  ';
     const report = `first ${'🌒'.repeat(1300)} last`;
     const context = `context 29\n${'é'.repeat(5000)}\ncontext 41`;
-    await writeFile(join(cwd, 'release'), 'yes');
+    await writeMarker(cwd, 'release');
 
     const sending = session.send(prompt, {
       context,
@@ -210,7 +211,7 @@ test('Codex inserts complete context before the exact user request', async () =>
 
     await written('context.json');
     await assert.rejects(access(join(cwd, 'prompt.json')));
-    await writeFile(join(cwd, 'release-context'), 'yes');
+    await writeMarker(cwd, 'release-context');
 
     assert.deepEqual(await within(sending, 5000, 'contextual turn'), {
       status: 'completed',
@@ -247,7 +248,7 @@ test('Codex inserts complete context before the exact user request', async () =>
 
     assert.equal(await readFile(join(cwd, 'approved.txt'), 'utf8'), 'approved');
   } finally {
-    await writeFile(join(cwd, 'release-context'), 'yes');
+    await writeMarker(cwd, 'release-context');
     await close(session, cwd);
   }
 });
@@ -280,8 +281,8 @@ test('an edit during context insertion leaves the stale report out of the native
     await written('context.json');
     assert.equal(checks, 0);
     current = false;
-    await writeFile(join(cwd, 'release'), 'yes');
-    await writeFile(join(cwd, 'release-context'), 'yes');
+    await writeMarker(cwd, 'release');
+    await writeMarker(cwd, 'release-context');
     const result = await sending;
     assert.equal(result.status, 'completed');
     assert.equal(result.familiarReportDelivery, undefined);
@@ -289,7 +290,7 @@ test('an edit during context insertion leaves the stale report out of the native
     assert.deepEqual(writes, ['context', 'input']);
     assert.deepEqual(await turnReports(cwd), []);
   } finally {
-    await writeFile(join(cwd, 'release-context'), 'yes');
+    await writeMarker(cwd, 'release-context');
     await close(session, cwd);
   }
 });
@@ -356,7 +357,7 @@ for (const action of ['interrupt', 'close'] as const) {
       ]);
 
       const stopping = session[action]();
-      await writeFile(join(cwd, 'release-context'), 'yes');
+      await writeMarker(cwd, 'release-context');
 
       assert.deepEqual(await within(sending, 5000, 'canceled input'), {
         status: 'interrupted',
@@ -379,7 +380,7 @@ for (const action of ['interrupt', 'close'] as const) {
           onProcess: async () => {},
         });
 
-      await writeFile(join(cwd, 'release'), 'yes');
+      await writeMarker(cwd, 'release');
 
       const retry = await active.send('next request', {
         context: 'new context',
@@ -399,7 +400,7 @@ for (const action of ['interrupt', 'close'] as const) {
 
       assert.deepEqual(await turnReports(cwd), ['report 41', 'new report']);
     } finally {
-      await writeFile(join(cwd, 'release-context'), 'yes');
+      await writeMarker(cwd, 'release-context');
       await close(active, cwd);
     }
   });
