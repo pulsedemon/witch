@@ -189,6 +189,34 @@ test.for([
   },
 );
 
+test('an admission read that reuses its query still ends on a status read begun after the answer', async ({
+  onTestFinished,
+}) => {
+  const w = watching(onTestFinished);
+  const read = w.watch.readPullRequest();
+  await w.pending(1);
+  // the watcher has not seen this commit when the query answers
+  w.checkout.commit = 'c2';
+  w.views[0]!.resolve(open());
+  await read;
+  assert.equal(w.watch.snapshot?.commit, 'c2');
+});
+
+test('an admission read whose own query was asked to run again waits for the replacement', async ({
+  onTestFinished,
+}) => {
+  const w = watching(onTestFinished);
+  const read = w.watch.readPullRequest();
+  await w.pending(1);
+  // as when the watcher sees the base move during the query
+  w.watch.refreshPullRequest();
+  w.views[0]!.resolve(open({ url: 'https://x.test/5' }));
+  await w.pending(2);
+  w.views[1]!.resolve(open());
+  await read;
+  assert.equal(w.watch.snapshot?.pullRequest?.url, 'https://x.test/4');
+});
+
 test('an admission read waits out a query already running and runs one more', async ({
   onTestFinished,
 }) => {
@@ -222,6 +250,15 @@ test.for([
     'is discarded for a project that changed during it',
     (w) => w.views[0]!.resolve(open({ url: 'https://x.test/5' })),
     (call) => (call === 1 ? 'projects/q' : 'projects/p'),
+  ],
+  [
+    'answers no pull request beside a project lookup that fails',
+    (w) => w.views[0]!.reject(none),
+    (call) => {
+      if (call === 1) throw new Error('project lookup failed');
+
+      return 'projects/p';
+    },
   ],
 ] as [
   string,

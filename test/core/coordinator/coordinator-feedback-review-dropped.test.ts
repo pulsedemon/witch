@@ -10,8 +10,8 @@ const followUp = 'Continue the task that requested /review,';
 const lost = 'its review handling lost its branch or task';
 
 /**
- * a feedback batch whose turn publishes a read a moved commit dropped, answering the batch's pull request changed by
- * `answer`, and then requests its pre-push /review when `request` says so.
+ * a feedback batch whose turn requests its pre-push /review when `request` says so, and then publishes a read a moved
+ * commit dropped, answering the batch's pull request changed by `answer`.
  */
 async function dropping(
   t: TestContext,
@@ -50,6 +50,7 @@ async function dropping(
   );
 
   return {
+    x,
     review,
     notices: x.c.snapshot.items.map(({ text }) => text),
     continuation: x.a.a.inputs.find(({ prompt }) =>
@@ -91,4 +92,35 @@ test('a dropped read that answered a closed pull request leaves a feedback turn 
     !r.notices.some((text) => text.startsWith('Review handling stopped')),
     r.notices.join('\n'),
   );
+});
+
+test('a turn gets no review watch for a pull request its kept read reports closed', async (t) => {
+  const { x } = await dropping(t);
+
+  for (const [state, watched] of [
+    ['OPEN', true],
+    ['CLOSED', false],
+  ] as const) {
+    const view = {
+      ...x.repository,
+      pullRequest: { ...x.repository.pullRequest!, state },
+    };
+
+    x.a.coordination.updateRepository(view);
+    x.c.feedback.updateRepository(view);
+    await x.c.send(`while ${state}`);
+
+    await until(
+      'the turn',
+      () =>
+        x.c.snapshot.phase === 'idle' &&
+        x.a.a.inputs.at(-1)?.prompt === `while ${state}`,
+    );
+
+    assert.equal(
+      !!x.a.a.inputs.at(-1)!.context?.includes('Review watch:'),
+      watched,
+      state,
+    );
+  }
 });

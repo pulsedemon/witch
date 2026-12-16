@@ -478,7 +478,9 @@ export class FeedbackController {
   context(bound = false): ReviewWatch | undefined {
     const state = this.current(bound);
 
-    return state && { state, unrequested: this.unrequested(state) };
+    // a closed or merged pull request has no feedback left to watch
+    if (state && confirmed(this.repository, bound)?.state === 'OPEN')
+      return { state, unrequested: this.unrequested(state) };
   }
 
   private current(bound = false): FeedbackState | undefined {

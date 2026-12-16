@@ -846,7 +846,7 @@ export class TurnRunner {
               : this.host.conflict(),
           blockedRepair: repair?.blocked,
           usage: this.usage.context(this.host.snapshot().agents),
-          reviewWatch: this.feedback.context(bound),
+          reviewWatch: this.feedback.context(bound && !!review),
           pullRequest: this.coordination?.observedPullRequest(scope.project),
         });
 
@@ -855,6 +855,7 @@ export class TurnRunner {
 
       if (owned) {
         let refusal: string | undefined;
+        let reason = '';
 
         try {
           if (
@@ -864,11 +865,12 @@ export class TurnRunner {
               owned.pullRequest,
               scope.project,
               undefined,
-              undefined,
+              // an initial turn's refusal keeps its general notice
+              bound && ((why) => (reason = why)),
               bound && (review ? 'feedback' : 'repair'),
             ))
           )
-            refusal = '';
+            refusal = reason;
         } catch (error) {
           if (!refused) throw error;
 

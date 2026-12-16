@@ -219,3 +219,34 @@ test.for([
 test('a dropped read that answered another base leaves a repair turn that requested no review running', async (t) => {
   assert.equal(await dropping(await setup(t), { base: 'release' }, false), 0);
 });
+
+test('a repair continuation refused at its own ownership check for a changed base says so', async (t) => {
+  const s = await setup(t);
+  const reviews = s.x.coordination.reviews;
+  const owns = reviews.owns.bind(reviews);
+  const review = await reviewOn(s, repairPrefix, () => s.read());
+  let checks = 0;
+
+  // after the review, delivery's recheck comes first and the continuation turn's own check second
+  vi.spyOn(reviews, 'owns').mockImplementation(async (...args) => {
+    if (review.mock.calls.length && ++checks === 2)
+      s.x.coordination.updateRepository(s.read({ base: 'release' }));
+
+    return owns(...args);
+  });
+
+  s.observe(s.read());
+
+  await s.afterAutomatic(() =>
+    s.notices().some((text) => text.startsWith('Witch stopped /review')),
+  );
+
+  assert.deepEqual(
+    s.notices().filter((text) => text.startsWith('Witch stopped /review')),
+    [
+      "Witch stopped /review plan.md before its continuation: its pull request's base changed",
+    ],
+  );
+
+  assert.equal(continued(s), 0);
+});
