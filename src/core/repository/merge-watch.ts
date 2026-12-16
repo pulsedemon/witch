@@ -1,5 +1,6 @@
 import type { Coordinator } from '../coordinator.js';
 import { changed } from './checkout-git.js';
+import { retryDue, retryRefresh } from './install-refresh.js';
 import type { MergeCleanup } from './merged.js';
 import type { Repository, RepositoryWatch } from './repository.js';
 import type { PullRequest } from './pull-requests.js';
@@ -47,9 +48,10 @@ export function watchMerges(
   repository: Pick<RepositoryWatch, 'snapshot' | 'subscribe' | 'unfollow'>,
   coordinator: Pick<
     Coordinator,
-    'snapshot' | 'subscribe' | 'cleanUpMerge' | 'notice'
+    'snapshot' | 'subscribe' | 'cleanUpMerge' | 'cleaning' | 'notice'
   >,
   install?: string,
+  due: typeof retryDue = retryDue,
 ): () => void {
   const merges = new Map<string, Merge>();
   let pending: NodeJS.Immediate | undefined;
@@ -293,12 +295,48 @@ export function watchMerges(
     schedule();
   };
 
+  let refreshing = false;
+  let failed: string | undefined;
+
+  /**
+   * retries a recorded refresh of the checkout Witch runs from. only this timer starts one, so a retry's own publishes
+   * can't schedule the next, and a tick that finds none due leaves the conversation alone.
+   */
+  const refresh = async () => {
+    // the session checkout's own changes say nothing about the install checkout
+    if (!install || refreshing || gate(undefined) || unsaveable()) return;
+
+    refreshing = true;
+
+    try {
+      const base = await due(install).catch(() => undefined);
+
+      if (!base || stopped || gate(undefined) || unsaveable()) return;
+
+      const failure = await coordinator.cleaning(undefined, (signal) =>
+        retryRefresh(install, base, signal, coordinator.notice),
+      );
+
+      if (failure && failure !== failed && !stopped && !unsaveable())
+        coordinator.notice(failure);
+
+      failed = failure;
+    } finally {
+      refreshing = false;
+    }
+  };
+
+  const refreshes = install
+    ? setInterval(() => void refresh().catch(() => undefined), 30_000).unref()
+    : undefined;
+
   const stops = [repository.subscribe(retry), coordinator.subscribe(schedule)];
   schedule();
 
   return () => {
     stopped = true;
     clearImmediate(pending);
+    clearInterval(refreshes);
 
     for (const { timer, held } of merges.values()) {
       clearTimeout(timer);

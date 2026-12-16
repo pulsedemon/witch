@@ -61,7 +61,7 @@ test('the install pulls, installs and builds when clean on the base, and stays p
     ],
   ]);
 
-  const kept = `Witch's checkout at ${install} isn't clean on main, so it wasn't rebuilt.`;
+  const kept = `Witch's checkout at ${install} isn't clean on main, so it wasn't rebuilt. Witch rebuilds it once it is clean on main.`;
   await writeFile(join(install, 'a.txt'), 'changed\n');
   assert.equal(await refreshInstall(install, 'main', run), kept);
   await git(install, 'checkout', '--', 'a.txt');
@@ -125,7 +125,7 @@ test('a busy install is skipped before fetching', async () => {
 
     assert.equal(
       result,
-      `Witch's checkout at ${install} is busy, so it wasn't rebuilt.`,
+      `Witch's checkout at ${install} is busy, so it wasn't rebuilt. Witch rebuilds it once it is clean on main.`,
     );
 
     assert.deepEqual(calls, []);
@@ -477,7 +477,7 @@ test("an edit made during the install's fetch keeps it from being pulled and bui
 
   assert.equal(
     await refreshInstall(install, 'main', run),
-    `Witch's checkout at ${install} isn't clean on main, so it wasn't rebuilt.`,
+    `Witch's checkout at ${install} isn't clean on main, so it wasn't rebuilt. Witch rebuilds it once it is clean on main.`,
   );
 
   assert.deepEqual(calls, []);
@@ -515,7 +515,7 @@ test('a branch switched to during the install fetch is left as it was and skips 
 
   assert.equal(
     result,
-    `Witch's checkout at ${install} isn't clean on main, so it wasn't rebuilt.`,
+    `Witch's checkout at ${install} isn't clean on main, so it wasn't rebuilt. Witch rebuilds it once it is clean on main.`,
   );
 
   assert.deepEqual(calls, []);

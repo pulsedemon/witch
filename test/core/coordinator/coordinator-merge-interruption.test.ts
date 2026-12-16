@@ -286,7 +286,7 @@ test('a busy continuation after interrupted revision reporting waits without cac
 
     assert.equal(
       notices(coordinator).at(-1),
-      `Witch's checkout at ${install} is busy, so it wasn't rebuilt.`,
+      `Witch's checkout at ${install} is busy, so it wasn't rebuilt. Witch rebuilds it once it is clean on main.`,
     );
   } finally {
     await lock.close();
@@ -499,7 +499,8 @@ for (const stage of ['delete', 'install'])
           : [
               '#7 merged: switched to main and pulled, deleted branches feat/x and feat/y.',
               'Merge cleanup interrupted.',
-              "Witch couldn't confirm how far merge cleanup got, so it won't resume. Left to check: updating and rebuilding Witch's checkout.",
+              // the rebuild stays recorded for a running Witch to retry, so it isn't left to check
+              "Witch couldn't confirm how far merge cleanup got, so it won't resume.",
             ],
       );
 

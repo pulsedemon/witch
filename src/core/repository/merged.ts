@@ -28,7 +28,7 @@ import {
   unlessExit1,
 } from './checkout-git.js';
 import type { CheckoutProgress, Git } from './checkout-git.js';
-import { refreshInstall } from './install-refresh.js';
+import { refreshInstall, unposted } from './install-refresh.js';
 import type { InstallProgress } from './install-refresh.js';
 import {
   baseHeadProblem,
@@ -144,7 +144,7 @@ export async function runMergeCleanup(
         }),
       );
 
-      if (resuming && !progress.install.result) acted = false;
+      if (resuming && unposted(progress.install)) acted = false;
     }
 
     signal.throwIfAborted();
@@ -218,7 +218,7 @@ function unconfirmedSteps(
 
   // without install progress, cleanup stopped before checking whether the rebuild applies
   if (progress.install) {
-    if (!progress.install.built)
+    if (!progress.install.built && !progress.install.recorded)
       steps.push("updating and rebuilding Witch's checkout");
   } else if (install)
     steps.push("whether Witch's checkout needs updating and rebuilding");

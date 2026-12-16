@@ -104,6 +104,13 @@ function fixture(
   const progress: MergeCleanup[] = [];
   const notices: string[] = [];
 
+  const retry = {
+    base: undefined as string | undefined,
+    probes: 0,
+    runs: 0,
+    failures: [] as (string | undefined)[],
+  };
+
   const coordinator = {
     snapshot: {
       phase: 'idle',
@@ -140,6 +147,11 @@ function fixture(
 
       return pending.promise;
     },
+    cleaning: <T>() => {
+      retry.runs++;
+
+      return Promise.resolve(retry.failures.shift() as T);
+    },
   };
 
   const publishRepository = async (snapshot = repository.snapshot) => {
@@ -170,10 +182,16 @@ function fixture(
     await tick();
   };
 
-  const stop = watchMerges(repository, coordinator, '/install');
+  const stop = watchMerges(repository, coordinator, '/install', async () => {
+    retry.probes++;
+
+    return retry.base;
+  });
+
   register(stop);
 
   return {
+    retry,
     calls,
     notices,
     progress,
@@ -696,6 +714,7 @@ test('a merge that lands with the checkout on the base is cleaned up through the
       return () => {};
     },
     notice: () => {},
+    cleaning: async (result) => result,
     cleanUpMerge: async (pullRequest, _install, progress = {}) => {
       coordinator.snapshot = { ...coordinator.snapshot, phase: 'cleaning' };
       coordinator.publish();
@@ -1232,4 +1251,57 @@ test('no hold is reported while a conversation opens or closes, for a conversati
     await advance(60_000);
     assert.deepEqual(notices, []);
   }
+});
+
+const refreshTimers = () =>
+  vi.useFakeTimers({
+    toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+  });
+
+/** one firing of the 30 s refresh timer, settled. */
+const refreshTick = async () => {
+  vi.advanceTimersByTime(30_000);
+  await tick();
+  await tick();
+};
+
+test('only the 30 s timer starts a recorded refresh, when one is due and nothing holds the conversation', async (t) => {
+  refreshTimers();
+  const { retry, publish, stop } = fixture(t.onTestFinished);
+  await refreshTick();
+  assert.deepEqual([retry.probes, retry.runs], [1, 0], 'none due');
+  retry.base = 'main';
+  await publish();
+  await publish();
+  assert.deepEqual([retry.probes, retry.runs], [1, 0], 'publishes alone');
+  await refreshTick();
+  assert.deepEqual([retry.probes, retry.runs], [2, 1], 'a due one');
+  await publish();
+  assert.equal(retry.runs, 1, "the retry's own publishes");
+  await refreshTick();
+  assert.equal(retry.runs, 2, 'the next tick, still due');
+  await publish({ phase: 'running' });
+  await refreshTick();
+  assert.deepEqual([retry.probes, retry.runs], [3, 2], 'a turn running');
+  await publish({ phase: 'idle', conversation: undefined });
+  await refreshTick();
+  assert.deepEqual([retry.probes, retry.runs], [3, 2], 'no conversation');
+  await publish({ conversation: { id: 'c' } as Snapshot['conversation'] });
+  await refreshTick();
+  assert.equal(retry.runs, 3, 'idle and saveable again');
+  stop();
+  await refreshTick();
+  assert.deepEqual([retry.probes, retry.runs], [4, 3], 'after the stop');
+});
+
+test('a recorded refresh that keeps failing the same way says so once', async (t) => {
+  refreshTimers();
+  const { retry, notices } = fixture(t.onTestFinished);
+  retry.base = 'main';
+  retry.failures = ['boom', 'boom', 'other', undefined, 'other'];
+
+  for (let fired = 0; fired < 5; fired++) await refreshTick();
+
+  assert.equal(retry.runs, 5);
+  assert.deepEqual(notices, ['boom', 'other', 'other']);
 });

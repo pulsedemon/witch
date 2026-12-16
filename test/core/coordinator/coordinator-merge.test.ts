@@ -665,12 +665,12 @@ test('merge cleanup preserves its notice when the install is absent, belongs to 
         variant === 'a'
           ? [
               cleaned,
-              `Witch's checkout at ${install} isn't clean on main, so it wasn't rebuilt.`,
+              `Witch's checkout at ${install} isn't clean on main, so it wasn't rebuilt. Witch rebuilds it once it is clean on main.`,
             ]
           : variant === 'busy'
             ? [
                 cleaned,
-                `Witch's checkout at ${install} is busy, so it wasn't rebuilt.`,
+                `Witch's checkout at ${install} is busy, so it wasn't rebuilt. Witch rebuilds it once it is clean on main.`,
               ]
             : [cleaned],
       );

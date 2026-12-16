@@ -992,33 +992,33 @@ export class Coordinator {
     });
   }
 
-  async cleanUpMerge(
-    pullRequest: PullRequest,
-    install?: string,
-    progress: MergeCleanup = {},
-  ): Promise<CleanupResult> {
-    let acted: CleanupResult = false;
-
-    await this.operate('cleaning', async () => {
+  cleaning<T>(result: T, work: (signal: AbortSignal) => Promise<T>) {
+    return this.operate('cleaning', async () => {
       const abort = (this.cleanupCancellation = new AbortController());
 
       if (this.cancelled) abort.abort();
 
-      try {
-        acted = await runMergeCleanup(pullRequest, progress, {
-          store: this.store,
-          memory: this.memory,
-          conversation: this.current(),
-          install,
-          signal: abort.signal,
-          notice: this.notice,
-        });
-      } finally {
-        this.cleanupCancellation = undefined;
-      }
-    });
+      result = await work(abort.signal).finally(
+        () => (this.cleanupCancellation = undefined),
+      );
+    }).then(() => result);
+  }
 
-    return acted;
+  cleanUpMerge(
+    pullRequest: PullRequest,
+    install?: string,
+    progress: MergeCleanup = {},
+  ): Promise<CleanupResult> {
+    return this.cleaning<CleanupResult>(false, (signal) =>
+      runMergeCleanup(pullRequest, progress, {
+        store: this.store,
+        memory: this.memory,
+        conversation: this.current(),
+        install,
+        signal,
+        notice: this.notice,
+      }),
+    );
   }
 
   async review(argument: string, request?: ReviewRequest) {
