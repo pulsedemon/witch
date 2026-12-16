@@ -7,14 +7,15 @@ import {
   controlledFixture,
   turnFrame,
 } from '../../fixtures/codex-adapter.js';
-import { appears, exists, settled, within } from '../../fixtures/within.js';
+import { exists, settled, within } from '../../fixtures/within.js';
 
 test('a refused Codex report is unread and an ambiguous reply stays unconfirmed', async () => {
-  const { session, cwd, emit, reply, events } = await controlledFixture();
+  const { session, cwd, written, emit, reply, events } =
+    await controlledFixture();
 
   try {
     const turn = session.send('hold');
-    await appears(join(cwd, 'turn-1.json'));
+    await written('turn-1.json');
     await emit();
     assert.equal(await session.steerReport!('owner@example.test'), 'unread');
     assert.equal(await session.steerReport!('cost $20'), 'unread');
@@ -59,13 +60,13 @@ test('a refused Codex report is unread and an ambiguous reply stays unconfirmed'
 });
 
 test('Codex leaves a report unread while turn start is unacknowledged', async () => {
-  const { session, cwd, emit } = await controlledFixture();
+  const { session, cwd, written, emit } = await controlledFixture();
 
   try {
     await writeFile(join(cwd, 'hold-start'), '');
     const turn = session.send('hold');
     const prompt = join(cwd, 'prompt.json');
-    await appears(prompt);
+    await written('prompt.json');
     const { id } = JSON.parse(await readFile(prompt, 'utf8')) as { id: number };
 
     assert.equal(
@@ -86,16 +87,16 @@ test('Codex leaves a report unread while turn start is unacknowledged', async ()
 });
 
 test('an unacknowledged Codex report expires after its turn ends', async () => {
-  const { session, cwd, emit, reply } = await controlledFixture();
+  const { session, cwd, written, emit, reply } = await controlledFixture();
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
   try {
     const turn = session.send('hold');
-    await appears(join(cwd, 'turn-1.json'));
+    await written('turn-1.json');
     await emit();
     const receipt = session.steerReport!('deferred report');
     const confirmed = settled(receipt);
-    await appears(join(cwd, 'steer-1.json'));
+    await written('steer-1.json');
     await emit(turnFrame());
     assert.equal((await turn).status, 'completed');
     assert.equal(confirmed(), false);

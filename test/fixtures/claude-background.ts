@@ -115,6 +115,7 @@ export async function background(sessionState = true) {
   return {
     ...f,
     events,
+    received,
     /** runs `next` on each later event, as the session's caller would. */
     listen: (next: (event: AgentEvent) => void) => {
       listener = next;

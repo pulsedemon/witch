@@ -31,7 +31,6 @@ import { reroute, settings } from './codex-native.js';
 import { reviewArgs } from './plan-review-args.js';
 import type { Fault } from './plan-review-faults.js';
 import { scratch } from './scratch.js';
-import { until } from './within.js';
 
 export const draft = '# Review probe\n\nCheck exact bytes.\n';
 
@@ -134,6 +133,7 @@ async function stageInputs(
 
 const probeFaults = new Set<Fault>([
   'unacknowledged-start',
+  'send-deadline',
   'held-receipt-handle',
   'stop-at-check',
   'stop-at-publication',
@@ -185,15 +185,16 @@ export async function launch(
     await mkdir(cwd);
   }
 
-  if (fault === 'stalled-checkout')
+  if (fault === 'stalled-checkout') {
+    const pid = join(root, 'git-started');
+    await writeFile(pid, '');
+
     await writeFile(
       join(root, 'git'),
-      // renamed into place, so a reader that sees the marker also sees the pid
-      `#!/bin/sh\nprintf '%s\\n' "$$" > ${quote(join(root, 'git-starting'))}\nmv ${quote(join(root, 'git-starting'))} ${quote(join(root, 'git-started'))}\nexec /bin/sleep 1000\n`,
-      {
-        mode: 0o700,
-      },
+      `#!/bin/sh\nprintf '%s\\n' "$$" > ${quote(pid)}\nexec /bin/sleep 1000\n`,
+      { mode: 0o700 },
     );
+  }
 
   const native = join(root, runtime);
 
@@ -253,13 +254,27 @@ export async function launch(
 
   const probe = fault && probeFaults.has(fault);
 
+  if (fault === 'stalled-mailbox-stop')
+    await writeFile(join(root, 'directory-check-stalled'), '');
+
+  if (fault === 'stalled-draft-check-unreplaced')
+    await writeFile(join(root, 'exit-ran'), '');
+
+  if (fault === 'stop-at-check' || fault === 'stop-at-publication')
+    await writeFile(join(root, 'stop-observed'), '');
+
+  if (fault === 'edited' || fault === 'stopped')
+    await writeFile(join(checkout, 'result-sent'), '');
+
   const deadline = fault?.startsWith('stalled-draft-check')
     ? 'draft-check'
     : fault === 'stalled-receipt-check' || fault === 'held-receipt-handle'
       ? 'receipt-check'
       : fault === 'send-deadline'
         ? 'send-deadline'
-        : undefined;
+        : fault === 'claude-closed-input'
+          ? 'closed-input'
+          : undefined;
 
   if (fault === 'aliased-receipt')
     await symlink(checkout, join(root, 'receipt-link'));
@@ -519,23 +534,25 @@ export async function launch(
   child.stderr.on('data', (chunk: Buffer) => (stderr += chunk.toString()));
   child.stdout.on('data', (chunk: Buffer) => (stdout += chunk.toString()));
 
-  const end = (code: number | null) =>
+  const end = async (code: number | null) => {
     familiar?.end(
       code === 0 ? 'completed' : code === 130 ? 'stopped' : 'failed',
     );
+
+    await familiar?.pendingVerification;
+  };
 
   const closed = new Promise<number | null>((resolve, reject) => {
     child.once('close', (code) => {
       if (fault === 'hold-carrying-exit') return resolve(code);
 
-      end(code);
+      void end(code)
+        .then(() => {
+          if (code === 0) assert.equal(familiar?.subagent.status, 'completed');
 
-      if (code === 0)
-        void until(
-          'the published plan review',
-          () => familiar?.subagent.status === 'completed',
-        ).then(() => resolve(code), reject);
-      else resolve(code);
+          resolve(code);
+        })
+        .catch(reject);
     });
   });
 

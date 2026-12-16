@@ -11,7 +11,7 @@ import { writeJson } from '../../src/persistence/json.js';
 import { ClaudeAdapter } from '../../src/agents/claude/adapter.js';
 import type { AgentEvent, SessionOptions } from '../../src/agents/types.js';
 import { scratch } from './scratch.js';
-import { until } from './within.js';
+import { eventLog, until, written } from './within.js';
 
 const claude = fileURLToPath(new URL('./claude.mjs', import.meta.url));
 
@@ -23,18 +23,86 @@ export function stubClaudeSideQueries(adapter: ClaudeAdapter): void {
   );
 }
 
+export interface Control {
+  type: string;
+  request_id: string;
+  request: { subtype: string; skip_behaviors?: boolean };
+}
+
+function launch(
+  executable: string,
+  args: string[],
+  cwd: string,
+  signal?: AbortSignal,
+) {
+  const child = spawn(executable, args, {
+    cwd,
+    stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+    signal,
+  }) as ChildProcessWithoutNullStreams;
+
+  const markers = eventLog<string>();
+  const requests = eventLog<Control>();
+
+  child.on('message', (message: string | Control) => {
+    if (typeof message === 'string') markers.record(message);
+    else requests.record(message);
+  });
+
+  const reached = (name: string) =>
+    markers.received((event) => event === name, name);
+
+  return Object.assign(child, {
+    reached,
+    finished: new Promise<void>((resolve) =>
+      child.once('close', () => resolve()),
+    ),
+    async pending(subtype: 'get_usage' | 'get_context_usage', previous = '') {
+      const latest = () =>
+        requests.events.findLast(
+          (message) => message.request.subtype === subtype,
+        );
+
+      await requests.received(
+        (message) => message === latest() && message.request_id !== previous,
+        subtype,
+      );
+
+      return latest()!;
+    },
+    /** wait for the first append before subscribing to the file's inode. reconnects share the log. */
+    async inputs(count: number) {
+      await reached('inputs.jsonl');
+      const path = join(cwd, 'inputs.jsonl');
+      let messages: SDKUserMessage[] = [];
+
+      await written(path, async () => {
+        messages = (await jsonLines(path)) as SDKUserMessage[];
+
+        return messages.length >= count;
+      });
+
+      assert.equal(messages.length, count);
+
+      return messages;
+    },
+  });
+}
+
+export type ClaudeChild = ReturnType<typeof launch>;
+
 export async function launcher(
   mode?: string,
   usageMode = 'background',
   { sessionState = true } = {},
 ) {
   const cwd = await scratch('witch-claude-');
-  const children: ChildProcessWithoutNullStreams[] = [];
+  const children: ClaudeChild[] = [];
   const args: string[][] = [];
   const envs: NodeJS.ProcessEnv[] = [];
 
   const sideChildren: {
-    child: ChildProcessWithoutNullStreams;
+    child: ClaudeChild;
     cwd: string;
     args: string[];
     env: NodeJS.ProcessEnv;
@@ -54,11 +122,12 @@ export async function launcher(
           ? join(directory, 'missing-claude')
           : process.execPath;
 
-      const child = spawn(executable, [claude, usageMode], {
-        cwd: directory,
-        stdio: 'pipe',
-        signal: options.signal,
-      });
+      const child = launch(
+        executable,
+        [claude, usageMode],
+        directory,
+        options.signal,
+      );
 
       sideChildren.push({
         child,
@@ -75,7 +144,7 @@ export async function launcher(
     args.push(options.args);
     envs.push(options.env);
 
-    const child = spawn(
+    const child = launch(
       process.execPath,
       [
         claude,
@@ -85,7 +154,8 @@ export async function launcher(
         ...(!sessionState ? ['--no-session-state'] : []),
         ...options.args.filter((arg) => arg.startsWith('--session-id')),
       ],
-      { cwd, stdio: 'pipe', signal: options.signal },
+      cwd,
+      options.signal,
     );
 
     children.push(child);
@@ -120,6 +190,24 @@ export async function fixture(
   const session = await connect({ onEvent });
 
   return { session, cwd, child: children[0]! };
+}
+
+export async function scriptedFixture(
+  mode: 'background' | 'compaction' | 'hold-initial',
+  sessionState = true,
+) {
+  const { events, record, received } = eventLog<AgentEvent>();
+  const f = await fixture(record, mode, { sessionState });
+
+  const reported = (name: string) =>
+    received(
+      (event) => event.type === 'skills' && event.skills[0]?.name === name,
+      name,
+    );
+
+  const emit = frameWriter(f.cwd, reported, f.child);
+
+  return { ...f, events, received, reported, emit };
 }
 
 /** resolves on the first text event, so an interrupt can't land ahead of the queued prompt. */

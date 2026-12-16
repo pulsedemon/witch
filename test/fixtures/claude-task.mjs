@@ -5,12 +5,34 @@ import {
   readFileSync,
   writeFileSync,
   existsSync,
+  watch,
 } from 'node:fs';
 import { join } from 'node:path';
 import process from 'node:process';
 import { createInterface } from 'node:readline';
-import { clearInterval, setInterval, setTimeout } from 'node:timers';
+import { setInterval } from 'node:timers';
 import { execFileSync, spawn } from 'node:child_process';
+
+// this executable is copied on its own. keep one watch open across successive gates on macOS.
+let watcher;
+
+function marker(file) {
+  watcher ??= watch('.', { persistent: false });
+  watcher.ref();
+
+  return new Promise((resolve) => {
+    const check = () => {
+      if (!existsSync(file)) return;
+
+      watcher.off('change', check);
+      watcher.unref();
+      resolve();
+    };
+
+    watcher.on('change', check);
+    check();
+  });
+}
 
 const mode = process.env.WITCH_FAMILIAR_FIXTURE;
 // written before reading input, so a test can tell the wrapper never started Claude
@@ -56,8 +78,8 @@ if (mode === 'claude-signaled' || mode === 'claude-exit-mid-prompt') {
 
   // the broken pipe reaches the wrapper before the exit, as when a loaded host delivers the exit late
   closeSync(0);
-  setTimeout(() => process.kill(process.pid, 'SIGTERM'), 300);
-  await new Promise(() => {});
+  await marker('broken-pipe');
+  process.kill(process.pid, 'SIGTERM');
 }
 
 const emit = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
@@ -236,9 +258,7 @@ const { hooks } = JSON.parse(
 
 // a hooked launch runs the wrapper's own Stop hook as Claude would, once the test has seen the turn without a report
 if (mode === 'claude-effort-gated' && hooks) {
-  while (!existsSync('report'))
-    await new Promise((resolve) => setTimeout(resolve, 10));
-
+  await marker('report');
   const [{ command, args }] = hooks.Stop[0].hooks;
 
   const stdout = execFileSync(command, args, {
@@ -270,14 +290,10 @@ if (mode === 'claude-effort-gated' && hooks) {
   });
 }
 
-if (mode === 'claude-effort-gated')
-  while (!existsSync('release'))
-    await new Promise((resolve) => setTimeout(resolve, 10));
+if (mode === 'claude-effort-gated') await marker('release');
 
 // a plan review's send deadline fires while its result is still pending
-if (mode === 'send-deadline')
-  while (!existsSync('send-deadline-fired'))
-    await new Promise((resolve) => setTimeout(resolve, 10));
+if (mode === 'send-deadline') await marker('send-deadline-fired');
 
 emit(result);
 
@@ -361,11 +377,7 @@ else if (mode === 'held-pipe') {
   ].includes(mode)
 ) {
   // exits once stdout drains: on macOS pipe writes are async, so process.exit would drop an unread result
-  const timer = setInterval(() => {
-    if (!existsSync('exit')) return;
-
-    clearInterval(timer);
-
+  void marker('exit').then(() => {
     // a finished background task starts a turn after the first result
     if (mode === 'later-turn' || mode === 'repeat-turn')
       emit({
@@ -376,7 +388,7 @@ else if (mode === 'held-pipe') {
         result: answer,
         permission_denials: [],
       });
-  }, 10);
+  });
 }
 
 // a plan review's resend request gets review-resend.txt, or the first reply again

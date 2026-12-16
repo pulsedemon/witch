@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
-import type { ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
@@ -17,7 +16,8 @@ import {
   jsonLines,
   launcher,
 } from '../../fixtures/claude-adapter.js';
-import { until, within } from '../../fixtures/within.js';
+import type { ClaudeChild } from '../../fixtures/claude-adapter.js';
+import { eventLog, within } from '../../fixtures/within.js';
 import { lifecycle } from '../../fixtures/claude-background.js';
 import { running } from '../../../src/agents/shutdown.js';
 
@@ -55,28 +55,21 @@ const assistant = (
 
 /** a `background` session whose first turn has replied and stays open, with lifecycle acknowledgements on. */
 async function background(initial = 'initial', initialSkill?: SkillCall) {
-  const events: AgentEvent[] = [];
+  const { events, record, received } = eventLog<AgentEvent>();
   const f = await launcher('background');
-  const session = await f.connect({ onEvent: (event) => events.push(event) });
+  const session = await f.connect({ onEvent: record });
 
-  const received = (name: string) =>
-    events.some((e) => e.type === 'skills' && e.skills[0]?.name === name);
+  const reported = (name: string) =>
+    received((e) => e.type === 'skills' && e.skills[0]?.name === name, name);
 
-  const emit = frameWriter(f.cwd, received, f.children[0]!);
+  const emit = frameWriter(f.cwd, reported, f.children[0]!);
   const turn = session.send(initial, { skill: initialSkill });
-  await until('initial reply', () => received('result-1'));
+  await reported('result-1');
 
-  const inputs = async () =>
-    (await jsonLines(join(f.cwd, 'inputs.jsonl'))) as SDKUserMessage[];
+  const pushed = async (count: number) =>
+    (await f.children.at(-1)!.inputs(count))[count - 1]!.uuid!;
 
-  /** the uuid of the `count`th input, once Claude Code has it. */
-  const pushed = async (count: number) => {
-    await until('pushed input', async () => (await inputs()).length >= count);
-
-    return (await inputs())[count - 1]!.uuid!;
-  };
-
-  return { ...f, session, events, emit, turn, inputs, pushed };
+  return { ...f, session, events, emit, turn, pushed };
 }
 
 test('a sent spell is announced once with its input uuid when Claude Code starts it, ahead of init, and a native command is not', async () => {
@@ -194,16 +187,14 @@ test('a steered spell an interrupt reports still queued comes back unread unanno
     await f.session.close();
   }
 
-  const rerun: AgentEvent[] = [];
-  const session = await f.connect({ onEvent: (event) => rerun.push(event) });
+  const { events: rerun, record, received } = eventLog<AgentEvent>();
+  const session = await f.connect({ onEvent: record });
 
   try {
     void session.send('/probe later', { skill: probe });
 
-    await until('rerun reply', () =>
-      rerun.some(
-        (e) => e.type === 'skills' && e.skills[0]?.name === 'result-1',
-      ),
+    await received(
+      (e) => e.type === 'skills' && e.skills[0]?.name === 'result-1',
     );
 
     assert.deepEqual(spells(rerun), [{ id: await f.pushed(3), name: 'probe' }]);
@@ -326,6 +317,8 @@ test('a forked native command Witch sends is a running row until its task ends, 
     f.events.flatMap((event) => (event.type === 'text' ? [event.text] : []));
 
   try {
+    const original = await f.pushed(1);
+
     assert.equal(
       await f.session.steer('/code-review high', { skill: review }),
       true,
@@ -340,7 +333,7 @@ test('a forked native command Witch sends is a running row until its task ends, 
       {
         type: 'result',
         result: 'Other.',
-        user_message_uuids: [await f.pushed(1)],
+        user_message_uuids: [original],
       },
       fork('fork', '/code-review'),
     );
@@ -458,32 +451,21 @@ const named = (skills: Skill[], name: string) =>
 const listed = (events: AgentEvent[]) =>
   events.flatMap((event) => (event.type === 'skills' ? [event.skills] : []));
 
-const held = (children: { cwd: string }[]) =>
-  !!children[0] && existsSync(join(children[0].cwd, 'reload-held'));
+/** the SDK schedules SIGTERM once the stopped query ends its input. */
+async function finishReload(child: ClaudeChild) {
+  if (!child.stdin.writableFinished) await once(child.stdin, 'finish');
 
-/** the Claude SDK waits this long after ending a stopped query's input before it sends SIGTERM. */
-const sdkStopGrace = 2000;
-
-/** runs the side process's stop on a clock that keeps real pace, stepping the SDK's grace once its input has ended. */
-function steppedStop(reload: () => ChildProcess) {
-  vi.useFakeTimers({
-    toFake: ['setTimeout', 'clearTimeout'],
-    shouldAdvanceTime: true,
-  });
-
-  return async () => {
-    await until('the reload input ended', () => reload().stdin!.writableEnded);
-    vi.advanceTimersByTime(sdkStopGrace);
-  };
+  await vi.advanceTimersByTimeAsync(2000);
+  await child.finished;
 }
 
 test("a built-in the session's skill reload lists is marked bundled before the first turn", async () => {
-  const events: AgentEvent[] = [];
+  const { events, record, received } = eventLog<AgentEvent>();
   const f = await launcher('reload-skills', 'reload-skills');
-  const session = await f.connect({ onEvent: (event) => events.push(event) });
+  const session = await f.connect({ onEvent: record });
 
   try {
-    await until('the reloaded skills', () => listed(events).length > 0);
+    await received((event) => event.type === 'skills');
     const [skills] = listed(events);
 
     assert.deepEqual(named(skills!, 'simplify'), {
@@ -504,8 +486,10 @@ test("a built-in the session's skill reload lists is marked bundled before the f
     // the first turn's init names no bundled skills, so it replaces the reload's set
     assert.equal((await session.send('hello')).status, 'completed');
 
-    await until('the init catalog', () =>
-      listed(events).some((list) => named(list, 'simplify')?.bundled !== true),
+    await received(
+      (event) =>
+        event.type === 'skills' &&
+        named(event.skills, 'simplify')?.bundled !== true,
     );
 
     const replaced = listed(events).find(
@@ -519,20 +503,22 @@ test("a built-in the session's skill reload lists is marked bundled before the f
 });
 
 test("a resumed session's skill reload marks a built-in bundled before the first turn", async () => {
-  const events: AgentEvent[] = [];
+  const { record, received } = eventLog<AgentEvent>();
   const f = await launcher('reload-skills', 'reload-skills');
   const resume = randomUUID();
 
   const session = await f.connect({
     resume,
-    onEvent: (event) => events.push(event),
+    onEvent: record,
   });
 
   try {
     assert.ok(f.args[0]!.includes(`--resume=${resume}`));
 
-    await until('the reloaded skills', () =>
-      listed(events).some((list) => named(list, 'simplify')?.bundled),
+    await received(
+      (event) =>
+        event.type === 'skills' &&
+        named(event.skills, 'simplify')?.bundled === true,
     );
   } finally {
     await session.close();
@@ -541,14 +527,13 @@ test("a resumed session's skill reload marks a built-in bundled before the first
 
 test("a turn's init stops a skill reload Claude Code has not answered", async () => {
   const f = await launcher('reload-late', 'reload-late');
-  const stopped = steppedStop(() => f.sideChildren[0]!.child);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   const session = await f.connect();
 
   try {
-    await until('the held reload', () => held(f.sideChildren));
+    await f.sideChildren[0]!.child.reached('reload-held');
     assert.equal((await session.send('hello')).status, 'completed');
-    await stopped();
-    await until('reload stop', () => !running(f.sideChildren[0]!.child));
+    await finishReload(f.sideChildren[0]!.child);
     const skills = await session.skills();
     assert.equal(named(skills, 'autocompact')?.bundled, true);
     assert.equal(named(skills, 'simplify')?.bundled, undefined);
@@ -560,26 +545,21 @@ test("a turn's init stops a skill reload Claude Code has not answered", async ()
 test("a skill reload that finishes after an empty turn init leaves that init's set", async () => {
   const events: AgentEvent[] = [];
   const f = await launcher('reload-skills', 'reload-linger');
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   const session = await f.connect({ onEvent: (event) => events.push(event) });
+  const reload = f.sideChildren[0]!;
 
   try {
-    // an answered reload whose input then closed has settled its read, so its answer predates the init
-    await until('the answered reload', () =>
-      ['reload-answered', 'reload-closing'].every((marker) =>
-        existsSync(join(f.sideChildren[0]?.cwd ?? '', marker)),
-      ),
-    );
+    try {
+      await reload.child.reached('reload-answered');
+      await reload.child.reached('reload-closing');
+      assert.equal((await session.send('hello')).status, 'completed');
+    } finally {
+      await writeFile(join(reload.cwd, 'release-reload'), '');
+    }
 
-    const reload = f.sideChildren[0]!;
-
-    // listening before the turn, since the SDK starts stopping the process once it closes the answered query
-    const reloadClosed = new Promise((resolve) =>
-      reload.child.once('close', resolve),
-    );
-
-    assert.equal((await session.send('hello')).status, 'completed');
-    await writeFile(join(reload.cwd, 'release-reload'), '');
-    await reloadClosed;
+    await reload.child.finished;
+    assert.equal(reload.child.exitCode, 0);
     // a second turn leaves the settled reload time to publish a set it must not
     assert.equal((await session.send('again')).status, 'completed');
     assert.ok(!listed(events).some((list) => named(list, 'simplify')?.bundled));
@@ -589,22 +569,20 @@ test("a skill reload that finishes after an empty turn init leaves that init's s
 });
 
 test("a refused skill reload leaves the first turn's init to name the bundled skills", async () => {
-  const events: AgentEvent[] = [];
+  const { events, record, received } = eventLog<AgentEvent>();
   const f = await launcher('reload-refused', 'reload-refused');
-  const session = await f.connect({ onEvent: (event) => events.push(event) });
+  const session = await f.connect({ onEvent: record });
 
   try {
-    // the side process ends once its refusal has been answered
-    await until(
-      'the refused reload',
-      () => !!f.sideChildren[0] && !running(f.sideChildren[0].child),
-    );
-
+    await f.sideChildren[0]!.child.finished;
+    assert.equal(f.sideChildren[0]!.child.exitCode, 0);
     assert.ok(!listed(events).some((list) => list.some((s) => s.bundled)));
     assert.equal((await session.send('hello')).status, 'completed');
 
-    await until('the init catalog', () =>
-      listed(events).some((list) => named(list, 'autocompact')?.bundled),
+    await received(
+      (event) =>
+        event.type === 'skills' &&
+        named(event.skills, 'autocompact')?.bundled === true,
     );
   } finally {
     await session.close();
@@ -613,13 +591,13 @@ test("a refused skill reload leaves the first turn's init to name the bundled sk
 
 test('closing a session stops a skill reload Claude Code has not answered', async () => {
   const f = await launcher('', 'reload-late');
-  const stopped = steppedStop(() => f.sideChildren[0]!.child);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   const session = await f.connect();
 
   try {
-    await until('the held reload', () => held(f.sideChildren));
+    await f.sideChildren[0]!.child.reached('reload-held');
     const closing = session.close();
-    await stopped();
+    await finishReload(f.sideChildren[0]!.child);
     await closing;
   } finally {
     await session.close();
@@ -634,20 +612,15 @@ test('a skill reload Claude Code leaves unanswered stops at its deadline', async
   const session = await f.connect();
 
   try {
-    await until('the held reload', () => held(f.sideChildren));
+    await f.sideChildren[0]!.child.reached('reload-held');
     const reload = f.sideChildren[0]!.child;
     // the SDK ends the reload's input as soon as it aborts
     vi.advanceTimersByTime(59_999);
     assert.equal(reload.stdin.writableEnded, false);
     vi.advanceTimersByTime(1);
     assert.equal(reload.stdin.writableEnded, true);
-
-    await until('the reload deadline', () => {
-      vi.advanceTimersByTime(100);
-
-      return !running(reload);
-    });
-
+    await finishReload(reload);
+    assert.ok(!running(reload));
     assert.equal(session.closed, false);
   } finally {
     vi.useRealTimers();
@@ -658,7 +631,7 @@ test('a skill reload Claude Code leaves unanswered stops at its deadline', async
 test('a skill reload Claude Code has not answered stops when Claude Code exits cleanly', async () => {
   const closed = Promise.withResolvers<void>();
   const f = await launcher('', 'reload-late');
-  const stopped = steppedStop(() => f.sideChildren[0]!.child);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
   const session = await f.connect({
     onEvent: (event) => {
@@ -667,13 +640,13 @@ test('a skill reload Claude Code has not answered stops when Claude Code exits c
   });
 
   try {
-    await until('the held reload', () => held(f.sideChildren));
+    await f.sideChildren[0]!.child.reached('reload-held');
     // ending its input exits Claude Code with status 0 before any turn's init can stop the reload
     f.children[0]!.stdin.end();
     await within(closed.promise, 5000, 'session exit');
-    await until('the clean exit', () => f.children[0]!.exitCode === 0);
-    await stopped();
-    await until('reload stop', () => !running(f.sideChildren[0]!.child));
+    await f.children[0]!.finished;
+    assert.equal(f.children[0]!.exitCode, 0);
+    await finishReload(f.sideChildren[0]!.child);
   } finally {
     await session.close();
   }

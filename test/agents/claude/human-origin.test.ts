@@ -9,10 +9,9 @@ import {
   unreadInput,
   unwrittenInput,
 } from '../../../src/agents/claude/turn.js';
-import type { AgentEvent } from '../../../src/agents/types.js';
 import {
   fixture,
-  frameWriter,
+  scriptedFixture,
   jsonLines,
 } from '../../fixtures/claude-adapter.js';
 import {
@@ -22,7 +21,7 @@ import {
   runInit,
   state,
 } from '../../fixtures/claude-background.js';
-import { until, within } from '../../fixtures/within.js';
+import { within } from '../../fixtures/within.js';
 import { join } from 'node:path';
 
 const human = { kind: 'human' };
@@ -128,15 +127,8 @@ test("the context message's zero-turn result doesn't finish the turn, and the ty
 });
 
 test('familiar reports on a typed send are consumed once the context result names them', async () => {
-  const events: AgentEvent[] = [];
-  const f = await fixture((event) => events.push(event), 'hold-initial');
-
-  const emit = frameWriter(
-    f.cwd,
-    (name) =>
-      events.some((e) => e.type === 'skills' && e.skills[0]?.name === name),
-    f.child,
-  );
+  const f = await scriptedFixture('hold-initial');
+  const { emit } = f;
 
   try {
     const sending = f.session.send('Ask', {
@@ -144,12 +136,7 @@ test('familiar reports on a typed send are consumed once the context result name
       familiarReports: ['a report'],
     });
 
-    await until(
-      'both messages written',
-      async () => (await readInputs(f.cwd)).length === 2,
-    );
-
-    const [context] = await readInputs(f.cwd);
+    const [context] = await f.child.inputs(2);
     await emit(result('', [context!.uuid!]));
     f.child.kill();
     const outcome = await within(sending, 2000, 'the split turn');
@@ -315,15 +302,8 @@ test('a typed send puts records, reports and Witch context in the context messag
 });
 
 test('a refused context message fails the typed turn and leaves its reports unread', async () => {
-  const events: AgentEvent[] = [];
-  const f = await fixture((event) => events.push(event), 'hold-initial');
-
-  const emit = frameWriter(
-    f.cwd,
-    (name) =>
-      events.some((e) => e.type === 'skills' && e.skills[0]?.name === name),
-    f.child,
-  );
+  const f = await scriptedFixture('hold-initial');
+  const { emit } = f;
 
   try {
     const sending = f.session.send('Ask', {
@@ -332,12 +312,7 @@ test('a refused context message fails the typed turn and leaves its reports unre
       familiarReports: ['a report'],
     });
 
-    await until(
-      'both messages written',
-      async () => (await readInputs(f.cwd)).length === 2,
-    );
-
-    const [context, typed] = (await readInputs(f.cwd)).map(({ uuid }) => uuid!);
+    const [context, typed] = (await f.child.inputs(2)).map(({ uuid }) => uuid!);
 
     await emit(
       state('running'),
@@ -359,15 +334,8 @@ test('a refused context message fails the typed turn and leaves its reports unre
 });
 
 test("a failed result for the context message fails the typed turn, though the prompt's own result succeeds", async () => {
-  const events: AgentEvent[] = [];
-  const f = await fixture((event) => events.push(event), 'hold-initial');
-
-  const emit = frameWriter(
-    f.cwd,
-    (name) =>
-      events.some((e) => e.type === 'skills' && e.skills[0]?.name === name),
-    f.child,
-  );
+  const f = await scriptedFixture('hold-initial');
+  const { emit } = f;
 
   try {
     const sending = f.session.send('Ask', {
@@ -375,12 +343,7 @@ test("a failed result for the context message fails the typed turn, though the p
       context: 'Witch context',
     });
 
-    await until(
-      'both messages written',
-      async () => (await readInputs(f.cwd)).length === 2,
-    );
-
-    const [context, typed] = (await readInputs(f.cwd)).map(({ uuid }) => uuid!);
+    const [context, typed] = (await f.child.inputs(2)).map(({ uuid }) => uuid!);
     const id = f.session.info.id;
 
     await emit(
@@ -410,15 +373,8 @@ test("a failed result for the context message fails the typed turn, though the p
 });
 
 test('a split send keeps the run owned through both results', async () => {
-  const events: AgentEvent[] = [];
-  const f = await fixture((event) => events.push(event), 'hold-initial');
-
-  const emit = frameWriter(
-    f.cwd,
-    (name) =>
-      events.some((e) => e.type === 'skills' && e.skills[0]?.name === name),
-    f.child,
-  );
+  const f = await scriptedFixture('hold-initial');
+  const { emit, events } = f;
 
   try {
     const sending = f.session.send('Ask', {
@@ -426,12 +382,7 @@ test('a split send keeps the run owned through both results', async () => {
       context: 'Witch context',
     });
 
-    await until(
-      'both messages written',
-      async () => (await readInputs(f.cwd)).length === 2,
-    );
-
-    const [context, typed] = (await readInputs(f.cwd)).map(({ uuid }) => uuid!);
+    const [context, typed] = (await f.child.inputs(2)).map(({ uuid }) => uuid!);
     const id = f.session.info.id;
 
     await emit(
