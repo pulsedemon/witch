@@ -34,7 +34,6 @@ import type { ReviewCarried } from './coordination/coordination-state.js';
 import type { ConversationPauses } from './coordination/conversation-pauses.js';
 import type { FeedbackController } from './review/feedback-controller.js';
 import {
-  continuationInstruction,
   reviewReport,
   type ReviewContinuation,
 } from './review/review-continuation.js';
@@ -558,15 +557,18 @@ export class PromptDelivery {
 
     this.feedback.reviewParked();
     this.repair.reviewParked();
+    const repair = this.repair.reviewBinding();
 
     this.continuing = {
       argument,
       outcome,
       binding: captured?.binding,
       ...(this.streak.record(
-        !pending?.batch && !this.repair.reviewBinding() && captured?.binding,
+        // a blocked-merge repair pushes only its merges, so no loop end has it commit fixes
+        !pending?.batch && !repair?.blocked && captured?.binding,
         settled,
         blocked,
+        repair,
       ) && { limit: true }),
       ...(correctionDigests && { correctionDigests }),
       ...(expansion && { expansion }),
@@ -616,29 +618,24 @@ export class PromptDelivery {
     let result: TurnResult | undefined;
 
     try {
-      // the outcome quotes reviewer output, so it goes as an untrusted report beside Witch's own instruction
-      result = await this.turns.continueReview(
-        continuationInstruction(continuation, !!review),
-        {
-          report: reviewReport(continuation),
-          checkTip:
-            tip || binding
-              ? () =>
-                  this.reviewPreflights.run(
-                    id,
-                    async (signal) =>
-                      (tip
-                        ? await checkReviewTip(cwd, tip, signal)
-                        : undefined) ??
-                      (binding && requestBindingLost(binding, cwd, signal)),
-                  )
-              : undefined,
-          review,
-          repair: review ? undefined : this.repair.reviewBinding(),
-          refused: (error) =>
-            this.stopNotice(continuation.argument, error || unbound),
-        },
-      );
+      result = await this.turns.continueReview(continuation, {
+        checkTip:
+          tip || binding
+            ? () =>
+                this.reviewPreflights.run(
+                  id,
+                  async (signal) =>
+                    (tip
+                      ? await checkReviewTip(cwd, tip, signal)
+                      : undefined) ??
+                    (binding && requestBindingLost(binding, cwd, signal)),
+                )
+            : undefined,
+        review,
+        repair: review ? undefined : this.repair.reviewBinding(),
+        refused: (error) =>
+          this.stopNotice(continuation.argument, error || unbound),
+      });
     } finally {
       this.expansionTurn = undefined;
       await this.endReview(result, !!this.pendingCapture?.expansion);
@@ -1089,7 +1086,7 @@ export class PromptDelivery {
       phase === 'running' &&
       !sourceReserved &&
       !answering &&
-      // a repair, review-feedback or merge turn takes only an ordinary prompt the user sends with nothing queued, so queued input keeps its order
+      // a repair, review-feedback, merge-continuation or /review-continuation turn takes only an ordinary prompt the user sends with nothing queued, so queued input keeps its order
       (!this.turns.steerable || (ordinary && !queue.length)) &&
       !this.runtimes.continuing &&
       !this.runtimes.backgroundPending &&

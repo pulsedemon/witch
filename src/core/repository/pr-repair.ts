@@ -92,8 +92,11 @@ function blockedRepairInstruction({ pullRequest }: Repair): string {
   return `Witch started this turn to repair the blocked merge on your existing task's pull request ${url}: at head ${commit}, GitHub blocks the merge into ${base} though the checks it reported pass. This is not a new user request. First confirm that ${blockedGate(pullRequest)} and that the local branch is at ${commit}, and stop otherwise. Find every requirement that blocks the merge from the rules for ${base} and the check and code scanning results on the commit GitHub evaluates for each, ${commit} or the pull request's test merge commit. Continue only when the one thing blocking it is a required check or code scanning result with no result on the commit GitHub evaluates for it; for any other requirement, such as an approval, unresolved conversations, a deployment or a merge queue, or a result you can't verify there, report it and stop. ${untouched} ${blockedSteps(pullRequest)} ${boundaries} A merge of ${base} without conflict edits needs no /review. When the repair can't finish, keep the merge in the checkout unpushed and report the specific blocker. Report the missing result, the merge commit and the check results.`;
 }
 
-/** the repair's turn after its requested /review: it pushes the change already prepared in place of the initial head guard. */
-export function repairContinuation(repair: Repair): string {
+/**
+ * the repair's turn after its requested /review: it pushes the change already prepared in place of the initial head
+ * guard. `limit` is true when Witch's own instruction, which precedes this text, ends the review loop.
+ */
+export function repairContinuation(repair: Repair, limit = false): string {
   const { url, commit, base } = repair.pullRequest;
   const merge = !repair.failed;
   const conflict = merge && !repair.blocked;
@@ -106,12 +109,21 @@ export function repairContinuation(repair: Repair): string {
     'Run the checks the project requires before publishing, following its pre-publication procedure where it has one, and push without force.';
 
   const steps = conflict
-    ? `Whenever ${base} has advanced again, merge it without rebasing, refresh the affected checks and review any conflict resolutions that merge adds before pushing. ${collisionCheck(base)} ${checks}`
+    ? `Whenever ${base} has advanced again, merge it without rebasing, refresh the affected checks and review any conflict resolutions that merge adds before pushing. ${collisionCheck(base)} Run the checks the project requires before publishing, following its pre-publication procedure where it has one and substituting ${base} for main in its fetch, merge and freshness commands, and push without force.`
     : repair.blocked
       ? `The repair's merge is already in the checkout, so of the steps that follow, merge only when ${base} has advanced again, and run the rest whether or not it has. ${blockedSteps(repair.pullRequest)}`
       : `Before settling a failed check the change does not fix, confirm its latest run on ${commit} still fails, then settle it as the repair turn would: rerun a transient failure, and for another cause outside the change fix it here or match it to an issue before rerunning. ${checks}`;
 
-  return `Witch started this turn to finish ${work}, after the /review it requested. This is not a new user request. First run gh pr view and stop if the pull request is no longer open, its head commit is no longer ${commit} or its base branch is no longer ${base}. Push only the repair: when an outgoing commit isn't part of it, such as one a queued prompt added, stop and leave the branch unpushed. Follow the push review rule's scope and exemptions${conflict ? ', reviewing the files whose conflicts the repair resolved' : ''}. When the outcome is a refused or incomplete review, report it and leave the repair unpushed, unless the review stopped because Witch can't stage the commit's tree, which the push review rule sends to a spell review of the exact outgoing change; when a settled review's last round no longer matches what the repair would push, request another /review and end this turn. Leave uncommitted changes not made by the repair untouched. ${steps} Don't merge or edit the pull request, and don't release the task. Stop and report anything that needs new authorization, within native permissions. When the repair can't finish, keep its change in the checkout unpushed and report the specific blocker. Report the ${merge ? 'merge commit' : 'commit, issue or rerun that settles each check'} and the check results.`;
+  // the push review rule owns when a change needs /review, a spell review or a stop, so these only send the agent to it
+  const again = repair.blocked
+    ? ''
+    : " When the review stopped on blockers and Witch's instruction above doesn't end the review loop, fix or decline each outstanding blocker, commit any fixes, apply the push review rule to the resulting change, and end this turn once Witch admits a /review that rule calls for.";
+
+  const outcome = limit
+    ? `Witch's instruction above ends the review loop for this repair, within the scope it states.${conflict ? ` A merge of ${base} made after that review that adds conflict resolutions is outside that scope, so the whole repair goes through the push review rule's ordinary review again.` : ''}`
+    : `When the outcome is a refused or incomplete review, report it and leave the repair unpushed, unless the review stopped because Witch can't stage the commit's tree, which the push review rule sends to a spell review of the exact outgoing change; when a settled review's last round no longer matches what the repair would push, apply the push review rule to the updated outgoing change, and end this turn once Witch admits a /review that rule calls for.${again}`;
+
+  return `Witch started this turn to finish ${work}, after the /review it requested. This is not a new user request. First run gh pr view and stop if the pull request is no longer open, its head commit is no longer ${commit} or its base branch is no longer ${base}. Push only the repair: when an outgoing commit isn't part of it, such as one a queued prompt added, stop and leave the branch unpushed. Follow the push review rule's scope and exemptions${conflict ? ', reviewing the files whose conflicts the repair resolved' : ''}. ${outcome} Leave uncommitted changes not made by the repair untouched. ${steps} Don't merge or edit the pull request, and don't release the task. Stop and report anything that needs new authorization, within native permissions. When the repair can't finish, keep its change in the checkout unpushed and report the specific blocker. Report the ${merge ? 'merge commit' : 'commit, issue or rerun that settles each check'} and the check results.`;
 }
 
 /** names a failed check as GitHub's checks page does, marking a commit status apart from a same-named check run. */
