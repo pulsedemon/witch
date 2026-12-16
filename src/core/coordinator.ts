@@ -35,7 +35,7 @@ import {
 } from './coordination/coordination-state.js';
 import { MergeContinuation } from './repository/merge-continuation.js';
 import { runMergeCleanup } from './repository/merged.js';
-import type { CleanupResult, MergeCleanup } from './repository/merged.js';
+import type { MergeCleanup } from './repository/merged.js';
 import { PentacleActivity } from './pentacle-activity.js';
 import {
   adoptMoved,
@@ -992,26 +992,26 @@ export class Coordinator {
     });
   }
 
-  cleaning<T>(result: T, work: (signal: AbortSignal) => Promise<T>) {
+  cleaning<T>(work: (signal: AbortSignal, store: StateStore) => Promise<T>) {
+    let result: T;
+
     return this.operate('cleaning', async () => {
       const abort = (this.cleanupCancellation = new AbortController());
 
       if (this.cancelled) abort.abort();
 
-      result = await work(abort.signal).finally(
-        () => (this.cleanupCancellation = undefined),
-      );
+      try {
+        result = await work(abort.signal, this.store);
+      } finally {
+        this.cleanupCancellation = undefined;
+      }
     }).then(() => result);
   }
 
-  cleanUpMerge(
-    pullRequest: PullRequest,
-    install?: string,
-    progress: MergeCleanup = {},
-  ): Promise<CleanupResult> {
-    return this.cleaning<CleanupResult>(false, (signal) =>
-      runMergeCleanup(pullRequest, progress, {
-        store: this.store,
+  cleanUpMerge(pr: PullRequest, install?: string, progress?: MergeCleanup) {
+    return this.cleaning((signal, store) =>
+      runMergeCleanup(pr, progress ?? {}, {
+        store,
         memory: this.memory,
         conversation: this.current(),
         install,
@@ -1347,7 +1347,7 @@ export class Coordinator {
     this.operations++;
     this.compaction.beginActivity();
 
-    if (expected === 'idle') this.turnFailed = false;
+    if (expected === 'idle' && phase !== 'cleaning') this.turnFailed = false;
 
     this.publish({ phase, error: undefined });
 

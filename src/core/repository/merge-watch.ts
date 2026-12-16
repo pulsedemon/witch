@@ -1,6 +1,7 @@
 import type { Coordinator } from '../coordinator.js';
 import { changed } from './checkout-git.js';
 import { retryDue, retryRefresh } from './install-refresh.js';
+import { peerTurnIn } from './merged.js';
 import type { MergeCleanup } from './merged.js';
 import type { Repository, RepositoryWatch } from './repository.js';
 import type { PullRequest } from './pull-requests.js';
@@ -314,8 +315,12 @@ export function watchMerges(
 
       if (!base || stopped || gate(undefined) || unsaveable()) return;
 
-      const failure = await coordinator.cleaning(undefined, (signal) =>
-        retryRefresh(install, base, signal, coordinator.notice),
+      const { id } = coordinator.snapshot.conversation!;
+
+      const failure = await coordinator.cleaning((signal, store) =>
+        retryRefresh(install, base, signal, coordinator.notice, {
+          held: () => peerTurnIn(store, id, install, signal),
+        }),
       );
 
       if (failure && failure !== failed && !stopped && !unsaveable())

@@ -18,7 +18,11 @@ const attemptSchema = z.object({
   id: z.uuid(),
 });
 
-const resultSchema = z.object({ text: z.string(), built: z.boolean() });
+const resultSchema = z.object({
+  text: z.string(),
+  built: z.boolean(),
+  retrying: z.boolean().optional(),
+});
 
 const receiptSchema = z.union([
   z.object({ result: resultSchema }),
@@ -116,11 +120,15 @@ export async function sharedRebuild(
     signal,
     waiting,
     failure,
+    settle,
   }: {
     signal?: AbortSignal;
     waiting(): void;
 
     failure(error: unknown): Error;
+
+    /** finish the builder's pending work while no new caller can join this attempt. */
+    settle?(): Promise<void>;
   },
 ): Promise<RebuildResult> {
   const state = join(directory, 'witch-rebuild.json');
@@ -217,7 +225,8 @@ export async function sharedRebuild(
 
     try {
       lock = await admission(directory);
-      // the final newline publishes a complete receipt; already-open readers survive its unlink.
+      await settle?.();
+      // the final newline publishes a complete receipt. already-open readers survive its unlink.
       await receipt.writeFile(`${JSON.stringify(outcome)}\n`);
     } catch (cause) {
       throw 'error' in outcome ? error : cause;

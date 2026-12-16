@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmod, readFile } from 'node:fs/promises';
+import { chmod, open, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
 import { Memory } from '../../../src/memory/memory.js';
@@ -20,8 +20,11 @@ import {
   withGit,
   write,
 } from '../../fixtures/merged.js';
-import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
-import { exists, until } from '../../fixtures/within.js';
+import {
+  configureGitEnvironment,
+  execute,
+} from '../../fixtures/merged-environment.js';
+import { exists } from '../../fixtures/within.js';
 import { quote } from '../../../src/shell.js';
 
 configureGitEnvironment();
@@ -55,7 +58,7 @@ const mismatch = (ref = 'refs/remotes/origin/main') =>
 const batchedMismatch = (ref = 'refs/remotes/origin/main') =>
   `error: fetching ref ${ref} failed: incorrect old value provided\n`;
 
-test('a cleanup losing a real fetch race retries after the sibling cleanup and removes both branches and plans', async () => {
+test('a cleanup losing a real fetch race retries after the sibling cleanup and removes both branches and plans', async (t) => {
   const { root, origin, launcher, checkout, other, tip } = await merged(
     {},
     [],
@@ -76,6 +79,11 @@ test('a cleanup losing a real fetch race retries after the sibling cleanup and r
   const expected = await git(origin, 'rev-parse', 'main');
   const entered = join(root, 'entered');
   const release = join(root, 'release');
+  await execute('mkfifo', [entered, release]);
+  const ready = await open(entered, 'r+');
+  const resume = await open(release, 'r+');
+  t.onTestFinished(() => ready.close());
+  t.onTestFinished(() => resume.close());
   const once = join(root, 'once');
   const output = join(root, 'fetch.json');
   const upload = join(root, 'upload.mjs');
@@ -83,17 +91,16 @@ test('a cleanup losing a real fetch race retries after the sibling cleanup and r
   await write(
     upload,
     `#!${process.execPath}
-import { existsSync, writeFileSync } from 'node:fs';
+import { openSync, readSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
-import { setTimeout } from 'node:timers/promises';
 const child = spawn('git', ['upload-pack', ...process.argv.slice(2)], { stdio: ['pipe', 'inherit', 'inherit'] });
 child.on('exit', (code) => process.exit(code ?? 1));
 let held = false;
 for await (const bytes of process.stdin) {
   if (!held && bytes.includes('want ')) {
     held = true;
-    writeFileSync(${JSON.stringify(entered)}, '');
-    while (!existsSync(${JSON.stringify(release)})) await setTimeout(10);
+    writeFileSync(${JSON.stringify(entered)}, '1');
+    readSync(openSync(${JSON.stringify(release)}, 'r'), Buffer.alloc(1));
   }
   child.stdin.write(bytes);
 }
@@ -124,7 +131,12 @@ if (process.cwd() === ${JSON.stringify(checkout)} && args.includes('fetch') && !
       const pending = first.run(pullRequest(tip), progress, controller.signal);
 
       try {
-        await until('the first fetch wants its objects', () => exists(entered));
+        await Promise.race([
+          ready.read(Buffer.alloc(1)),
+          pending.then(() =>
+            assert.fail('the first fetch ended before the peer started'),
+          ),
+        ]);
 
         assert.equal(
           await second.run({
@@ -137,7 +149,7 @@ if (process.cwd() === ${JSON.stringify(checkout)} && args.includes('fetch') && !
         );
 
         assert.equal(await git(checkout, 'rev-parse', 'origin/main'), expected);
-        await write(release, '');
+        await resume.write('1');
         assert.equal(await pending, 'retry');
         assert.deepEqual(first.notices, []);
         assert.equal(await exists(plan(checkout)), true);
@@ -157,7 +169,8 @@ if (process.cwd() === ${JSON.stringify(checkout)} && args.includes('fetch') && !
 
         assert.equal(await first.run(pullRequest(tip), progress), true);
       } finally {
-        await write(release, '');
+        // unblock the reader even if the fetch failed before asking for objects
+        await ready.write('1');
         controller.abort();
         await pending.catch(() => {});
       }

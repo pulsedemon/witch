@@ -721,7 +721,7 @@ test('a merge that lands with the checkout on the base is cleaned up through the
       return () => {};
     },
     notice: () => {},
-    cleaning: async (result) => result,
+    cleaning: async () => assert.fail('no install to retry'),
     cleanUpMerge: async (pullRequest, _install, progress = {}) => {
       coordinator.snapshot = { ...coordinator.snapshot, phase: 'cleaning' };
       coordinator.publish();

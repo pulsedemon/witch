@@ -139,16 +139,26 @@ export const read = async (git: Git) => parseStatus(await git(...statusArgs));
 export const changed = ({ staged, modified, conflicts }: Repository) =>
   !!(staged || modified || conflicts);
 
-/**
- * checks after fetching because another terminal can switch or edit the checkout meanwhile. the second status read is the
- * last read before the merge, which lands on whatever is checked out by then.
- */
+export const upstreamCommit = (git: Git, base: string) =>
+  unlessExit1(
+    git(
+      'rev-parse',
+      '--verify',
+      '--quiet',
+      '--end-of-options',
+      `${base}@{upstream}^{commit}`,
+    ),
+    undefined,
+  );
+
+/** an install fetches separately to recheck peer turns before moving files. both paths recheck the checkout before merging. */
 export async function fastForward(
   git: Git,
   base: string,
   progress: CheckoutProgress = {},
+  fetched?: string,
 ): Promise<boolean> {
-  await fetchRemote(git);
+  if (!fetched) await fetchRemote(git);
 
   const left = (status: Repository) =>
     status.branch !== base || changed(status);
@@ -157,7 +167,8 @@ export async function fastForward(
 
   if (left(before) || !before.commit) return false;
 
-  const target = await commitAt(git, `${base}@{upstream}^{commit}`);
+  const target =
+    fetched ?? (await commitAt(git, `${base}@{upstream}^{commit}`));
 
   const ahead =
     target !== before.commit && (await isAncestor(git, target, before.commit));

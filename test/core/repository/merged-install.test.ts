@@ -5,7 +5,6 @@ import { join } from 'node:path';
 import { test } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import { quote } from '../../../src/shell.js';
-import { runCommand } from '../../../src/core/repository/command.js';
 import { cleanUpMerge } from '../../../src/core/repository/merged.js';
 import { refreshInstall } from '../../../src/core/repository/install-refresh.js';
 import type { Run } from '../../../src/core/repository/repository.js';
@@ -40,10 +39,11 @@ test('the install pulls, installs and builds when clean on the base, and stays p
   };
 
   const head = await git(origin, 'rev-parse', 'main');
+  const short = await git(origin, 'rev-parse', '--short', head);
 
   assert.equal(
     await refreshInstall(install, 'main', run),
-    `Rebuilt Witch at ${head.slice(0, 7)}, for its next start.`,
+    `Rebuilt Witch at ${short}, for its next start.`,
   );
 
   assert.equal(await git(install, 'rev-parse', 'HEAD'), head);
@@ -73,7 +73,7 @@ test('the install pulls, installs and builds when clean on the base, and stays p
 
   assert.equal(
     await refreshInstall(install, 'main', run),
-    `Rebuilt Witch at ${head.slice(0, 7)}, for its next start.`,
+    `Rebuilt Witch at ${short}, for its next start.`,
   );
 
   assert.deepEqual(calls.slice(2), [
@@ -144,7 +144,8 @@ test('an install stays locked through install and build, aliases share it, and a
   await git(root, 'clone', origin, independent);
   await symlink(install, alias);
   const head = await git(origin, 'rev-parse', 'main');
-  const rebuilt = `Rebuilt Witch at ${head.slice(0, 7)}, for its next start.`;
+  const short = await git(install, 'rev-parse', '--short', head);
+  const rebuilt = `Rebuilt Witch at ${short}, for its next start.`;
   const request = { ...pullRequest(head), branch: 'main' };
 
   const gates = {
@@ -406,36 +407,34 @@ test("a failed rebuild names the install and keeps tsc's errors", async () => {
     message: `Witch's checkout at ${install} wasn't rebuilt: Command failed: pnpm build\nsrc/a.ts(1,7): error TS2322: Type 'number' is not assignable to type 'string'.`,
   });
 
-  await assert.rejects(
-    refreshInstall(install, 'main', (_, args, options) =>
-      args[0] === 'build'
-        ? runCommand(
-            process.execPath,
-            [
-              '-e',
-              "process.stdout.write('build stdout'); process.stderr.write('build stderr'); setTimeout(() => process.exit(29), 10000)",
-            ],
-            { ...options, timeout: 1500 },
-          )
-        : Promise.resolve({ stdout: '' }),
+  const timeout = Object.assign(
+    new Error(
+      'Timed out after 1500 ms: Command failed: pnpm build\nbuild stderr\n',
     ),
+    { stdout: 'build stdout', killed: true },
+  );
+
+  await assert.rejects(
+    refreshInstall(install, 'main', async (_, args) => {
+      if (args[0] === 'build') throw timeout;
+
+      return { stdout: '' };
+    }),
     (error: unknown) => {
       assert.ok(error instanceof Error);
 
-      assert.ok(
-        error.message.startsWith(
-          `Witch's checkout at ${install} wasn't rebuilt: Timed out after 1500 ms: Command failed:`,
-        ),
+      assert.equal(
+        error.message,
+        `Witch's checkout at ${install} wasn't rebuilt: Timed out after 1500 ms: Command failed: pnpm build\nbuild stderr\nbuild stdout`,
       );
 
-      assert.match(error.message, /build stderr\nbuild stdout$/);
-      assert.equal((error.cause as { killed: boolean }).killed, true);
+      assert.equal(error.cause, timeout);
 
       return true;
     },
   );
 
-  const head = await git(origin, 'rev-parse', 'main');
+  const short = await git(install, 'rev-parse', '--short', 'HEAD');
   const calls: string[][] = [];
 
   assert.equal(
@@ -444,7 +443,7 @@ test("a failed rebuild names the install and keeps tsc's errors", async () => {
 
       return { stdout: '' };
     }),
-    `Rebuilt Witch at ${head.slice(0, 7)}, for its next start.`,
+    `Rebuilt Witch at ${short}, for its next start.`,
   );
 
   assert.deepEqual(calls, [['install', '--frozen-lockfile'], ['build']]);

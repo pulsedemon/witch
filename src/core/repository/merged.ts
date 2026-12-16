@@ -25,10 +25,10 @@ import {
   refHead,
   symbolicTarget,
   topLevel,
-  unlessExit1,
+  upstreamCommit,
 } from './checkout-git.js';
 import type { CheckoutProgress, Git } from './checkout-git.js';
-import { refreshInstall, unposted } from './install-refresh.js';
+import { refreshInstall } from './install-refresh.js';
 import type { InstallProgress } from './install-refresh.js';
 import {
   baseHeadProblem,
@@ -125,31 +125,26 @@ export async function runMergeCleanup(
     // first, so a failed rebuild doesn't lose the completed cleanup's notice
     if (!reported) notice(outcome.text);
 
-    let acted = true;
-
     if (
       outcome.cleaned &&
       install &&
       (await memory.scopePaths(cwd)).project ===
         (await memory.scopePaths(install)).project
     ) {
-      const resuming = !!progress.install;
-      progress.install ??= {};
-
       notice(
         await refreshInstall(install, pullRequest.base, undefined, {
           signal,
-          progress: progress.install,
+          progress: (progress.install ??= {}),
+          held: () => peerTurnIn(store, id, install, signal),
           notice,
         }),
       );
-
-      if (resuming && unposted(progress.install)) acted = false;
     }
 
     signal.throwIfAborted();
 
-    return acted;
+    // a completed build interrupted during reporting still owes its revision notice
+    return !progress.install?.built || !!progress.install.result;
   } catch (error) {
     if (error !== signal.reason) {
       if (isFetchRefConflict(error)) {
@@ -227,7 +222,7 @@ function unconfirmedSteps(
 }
 
 /** why another conversation holds `cwd`'s checkout, or nothing: its turn runs there, or a record that could be one is unreadable. */
-async function peerTurnIn(
+export async function peerTurnIn(
   store: StateStore,
   id: string,
   cwd: string,
@@ -846,17 +841,7 @@ async function resumeCheck(
 
 /** switching to the stale base would check out files the merge stopped tracking over their ignored replacements. */
 async function advanceBase(git: Git, base: string, commonDir: string) {
-  const upstream = await unlessExit1(
-    git(
-      'rev-parse',
-      '--verify',
-      '--quiet',
-      '--end-of-options',
-      `${base}@{upstream}^{commit}`,
-    ),
-    undefined,
-  );
-
+  const upstream = await upstreamCommit(git, base);
   const local = await refHead(git, base);
 
   if (!local || !upstream || local === upstream) return;

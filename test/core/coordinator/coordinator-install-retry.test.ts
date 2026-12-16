@@ -1,28 +1,40 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { watch } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
-import type { Coordinator } from '../../../src/core/coordinator.js';
+import { identifyProcess } from '../../../src/persistence/process.js';
 import {
   refreshInstall,
   retryDue,
 } from '../../../src/core/repository/install-refresh.js';
 import { watchMerges } from '../../../src/core/repository/merge-watch.js';
 import type { MergeCleanup } from '../../../src/core/repository/merged.js';
-import { fixture, notices } from '../../fixtures/coordinator.js';
+import {
+  activity,
+  fixture,
+  notices,
+  when,
+} from '../../fixtures/coordinator.js';
+import { record } from '../../fixtures/store.js';
+import type { RegisterCleanup } from '../../fixtures/cleanup.js';
+import {
+  answerTurns,
+  ask,
+  owners,
+  refreshed,
+  stored,
+} from '../../fixtures/coordinator-peer-requests.js';
 import { git } from '../../fixtures/git.js';
-import { mergedOrigin, pullRequest } from '../../fixtures/merged.js';
-import { exists, until } from '../../fixtures/within.js';
+import { mergedOrigin, pullRequest, withGit } from '../../fixtures/merged.js';
+import { exists } from '../../fixtures/within.js';
 
-/**
- * an install checkout whose refresh was skipped off its base and that is back clean on it, a `pnpm` on the path
- * running `script`, and a watch whose 30 s timer `fire` advances.
- */
-async function recorded(
-  register: (cleanup: () => Promise<void> | void) => void,
-  script: string,
-) {
-  const { coordinator, root } = await fixture();
+async function watched(register: RegisterCleanup, script = '') {
+  const { coordinator, root, store, project } = await fixture();
+  const { origin, tip } = await mergedOrigin(root, project);
+  const install = join(root, 'install');
+  await git(root, 'clone', '-q', origin, install);
   const previousPath = process.env.PATH;
 
   register(async () => {
@@ -33,19 +45,6 @@ async function recorded(
     else process.env.PATH = previousPath;
   });
 
-  const origin = join(root, 'origin.git');
-  const install = join(root, 'install');
-  await git(root, 'init', '-q', '--bare', origin);
-  await git(root, 'clone', '-q', origin, install);
-  await git(install, 'commit', '-q', '--allow-empty', '-m', 'base');
-  await git(install, 'push', '-q', '-u', 'origin', 'main');
-  await git(install, 'switch', '-q', '-c', 'elsewhere');
-
-  await refreshInstall(install, 'main', () =>
-    Promise.reject(new Error('a skipped refresh ran a command')),
-  );
-
-  await git(install, 'switch', '-q', 'main');
   const bin = join(root, 'bin');
   const calls = join(root, 'pnpm-calls');
   await mkdir(bin);
@@ -67,37 +66,40 @@ async function recorded(
     ),
   );
 
-  return {
-    coordinator,
-    install,
-    calls,
-    fire: () => vi.advanceTimersByTime(30_000),
+  const fire = async () => {
+    vi.advanceTimersByTime(30_000);
+    await when(coordinator, () => coordinator.snapshot.phase === 'cleaning');
+    await when(coordinator, () => coordinator.snapshot.phase === 'idle');
   };
+
+  return { coordinator, root, store, tip, install, calls, fire };
 }
 
-const phases = (coordinator: Coordinator) => {
-  const seen = new Set<string>();
-  coordinator.subscribe(() => seen.add(coordinator.snapshot.phase));
+async function recorded(register: RegisterCleanup, script = '') {
+  const session = await watched(register, script);
+  const { install } = session;
+  await git(install, 'switch', '-q', '-c', 'elsewhere');
 
-  return seen;
-};
+  await refreshInstall(install, 'main', async () =>
+    assert.fail('off the base'),
+  );
+
+  await git(install, 'switch', '-q', 'main');
+
+  return session;
+}
 
 test('a running Witch rebuilds a recorded checkout as a cleaning operation once it is clean on its base', async (t) => {
   const { coordinator, install, calls, fire } = await recorded(
     t.onTestFinished,
-    '',
   );
 
-  const seen = phases(coordinator);
-  fire();
-  await until('the rebuild notice', () => notices(coordinator).length > 0);
+  await fire();
 
   assert.deepEqual(notices(coordinator), [
     `Rebuilt Witch at ${await git(install, 'rev-parse', '--short', 'HEAD')}, for its next start.`,
   ]);
 
-  assert.ok(seen.has('cleaning'));
-  await until('idle', () => coordinator.snapshot.phase === 'idle');
   assert.equal(coordinator.snapshot.error, undefined);
 
   assert.equal(
@@ -114,9 +116,8 @@ test("a recorded rebuild that fails posts its failure without becoming the conve
     'exit 1',
   );
 
-  fire();
-  await until('the failure notice', () => notices(coordinator).length > 0);
-  await until('idle', () => coordinator.snapshot.phase === 'idle');
+  await fire();
+  await when(coordinator, () => notices(coordinator).length > 0);
   const [failure, ...rest] = notices(coordinator);
   assert.deepEqual(rest, []);
 
@@ -129,41 +130,180 @@ test("a recorded rebuild that fails posts its failure without becoming the conve
 });
 
 test('closing stops a recorded rebuild in flight and leaves it recorded', async (t) => {
-  const { coordinator, install, calls, fire } = await recorded(
+  const { coordinator, install, root } = await recorded(
     t.onTestFinished,
-    'while :; do sleep 0.05; done',
+    `exec "${process.execPath}" -e "require('node:fs').watch('.')"`,
   );
 
-  fire();
-  await until('the held install', () => exists(calls));
+  const running = Promise.withResolvers<void>();
+
+  const watcher = watch(root, (_, file) => {
+    if (file === 'pnpm-calls') running.resolve();
+  });
+
+  t.onTestFinished(() => watcher.close());
+  vi.advanceTimersByTime(30_000);
+  await running.promise;
   await coordinator.close();
   assert.deepEqual(notices(coordinator), []);
   assert.equal(await retryDue(install), 'main');
 });
 
-test('a resumed cleanup whose refresh is skipped settles, leaving the rebuild to the record', async () => {
-  const { coordinator, root, project } = await fixture();
+test('a resumed cleanup whose refresh is skipped settles, leaving the rebuild to the record', async (t) => {
+  const { coordinator, tip, install } = await watched(t.onTestFinished);
+  await git(install, 'switch', '-q', '-c', 'elsewhere');
+  const progress: MergeCleanup = { install: {} };
 
-  try {
-    const { origin, tip } = await mergedOrigin(root, project);
-    const install = join(root, 'install');
-    await git(root, 'clone', '-q', origin, install);
-    await git(install, 'switch', '-q', '-c', 'elsewhere');
-    const progress: MergeCleanup = { install: {} };
+  assert.equal(
+    await coordinator.cleanUpMerge(pullRequest(tip), install, progress),
+    true,
+  );
 
-    assert.equal(
-      await coordinator.cleanUpMerge(pullRequest(tip), install, progress),
-      true,
-    );
+  assert.equal(
+    notices(coordinator).at(-1),
+    `Witch's checkout at ${install} isn't clean on main, so it wasn't rebuilt. Witch rebuilds it once it is clean on main.`,
+  );
 
-    assert.equal(
-      notices(coordinator).at(-1),
-      `Witch's checkout at ${install} isn't clean on main, so it wasn't rebuilt. Witch rebuilds it once it is clean on main.`,
-    );
+  await git(install, 'switch', '-q', 'main');
+  assert.equal(await retryDue(install), 'main');
+});
 
-    await git(install, 'switch', '-q', 'main');
-    assert.equal(await retryDue(install), 'main');
-  } finally {
-    await coordinator.close();
-  }
+test('merge cleanup and the timer leave an install with an active peer alone until its turn ends', async (t) => {
+  const { coordinator, tip, store, install, calls, fire } = await watched(
+    t.onTestFinished,
+  );
+
+  const peer = await store.create(record(randomUUID(), install));
+  t.onTestFinished(() => peer.close());
+  peer.record.activity = activity();
+  peer.record.process = await identifyProcess(process.pid);
+  await peer.save(peer.record);
+  assert.equal(await coordinator.cleanUpMerge(pullRequest(tip), install), true);
+  const held = notices(coordinator);
+  assert.match(held.at(-1)!, /another Witch conversation has a turn running/);
+  await fire();
+  assert.deepEqual(notices(coordinator), held);
+  assert.equal(await exists(calls), false);
+  assert.equal(await retryDue(install), 'main');
+  delete peer.record.activity;
+  await peer.save(peer.record);
+  await fire();
+
+  assert.equal(
+    await readFile(calls, 'utf8'),
+    'install --frozen-lockfile\nbuild\n',
+  );
+
+  assert.equal(await retryDue(install), undefined);
+});
+
+test('an install fetch failure at merge time leaves the conversation ready to retry', async (t) => {
+  const { coordinator, tip, install, calls, fire } = await watched(
+    t.onTestFinished,
+  );
+
+  await git(install, 'config', 'remote.origin.uploadpack', 'false');
+  assert.equal(await coordinator.cleanUpMerge(pullRequest(tip), install), true);
+  assert.equal(coordinator.snapshot.error, undefined);
+  assert.match(notices(coordinator).at(-1)!, /Witch will retry the fetch\./);
+  assert.equal(await retryDue(install), 'main');
+  assert.equal(await exists(calls), false);
+  await git(install, 'config', '--unset', 'remote.origin.uploadpack');
+  await fire();
+  assert.match(notices(coordinator).at(-1)!, /^Rebuilt Witch at /);
+  assert.equal(await retryDue(install), undefined);
+});
+
+test('a retry after a failed turn keeps a peer answer held until the next prompt', async (t) => {
+  const { f, a, b, claim } = await owners(t.onTestFinished);
+  b.a.failNext = true;
+  await b.coordinator.send('fail');
+  const pending = await ask(a, claim, 'Which branch?');
+  await refreshed(b);
+  const install = join(f.root, 'install');
+  const origin = join(f.root, 'install.git');
+  await git(f.root, 'init', '--bare', origin);
+  await git(f.root, 'clone', origin, install);
+  await git(install, 'commit', '--allow-empty', '-m', 'base');
+  await git(install, 'push', '-u', 'origin', 'main');
+  await git(install, 'switch', '-c', 'elsewhere');
+  await refreshInstall(install, 'main');
+  await git(install, 'switch', 'main');
+  await git(install, 'config', 'remote.origin.uploadpack', 'false');
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+
+  t.onTestFinished(() => {
+    vi.useRealTimers();
+  });
+
+  const stop = watchMerges(
+    { snapshot: undefined, subscribe: () => () => {}, unfollow: () => {} },
+    b.coordinator,
+    install,
+  );
+
+  t.onTestFinished(stop);
+  vi.advanceTimersByTime(30_000);
+
+  await when(b.coordinator, () =>
+    notices(b.coordinator).some((text) => text.includes('retry the fetch')),
+  );
+
+  stop();
+  vi.useRealTimers();
+  await refreshed(b);
+  assert.equal((await stored(f, pending)).attemptedAt, undefined);
+  assert.equal(answerTurns(b).length, 0);
+  await b.coordinator.send('next');
+
+  await when(
+    b.coordinator,
+    () =>
+      answerTurns(b).length === 1 && b.coordinator.snapshot.phase === 'idle',
+  );
+
+  assert.deepEqual(
+    b.a.inputs.map(({ prompt, author }) => (author ? 'answer' : prompt)),
+    ['fail', 'next', 'answer'],
+  );
+});
+
+test('a recurring ref conflict gets one notice and leaves the timer free to rebuild', async (t) => {
+  const { coordinator, root, install, fire, calls } = await recorded(
+    t.onTestFinished,
+  );
+
+  const fetches = join(root, 'fetches');
+  const diagnostic = `error: cannot lock ref 'refs/remotes/origin/main': is at ${'a'.repeat(40)} but expected ${'b'.repeat(40)}\n`;
+
+  await withGit(
+    join(root, 'conflict'),
+    ['fetch'],
+    `
+writeFileSync(${JSON.stringify(fetches)}, 'x', {flag:'a'});
+process.stderr.write(${JSON.stringify(diagnostic)});
+process.exit(1);
+`,
+    async () => {
+      await fire();
+      await when(coordinator, () => notices(coordinator).length > 0);
+      await fire();
+      assert.equal(await readFile(fetches, 'utf8'), 'xx');
+      assert.equal(coordinator.snapshot.error, undefined);
+      assert.equal(await exists(calls), false);
+      assert.equal(await retryDue(install), 'main');
+      assert.equal(notices(coordinator).length, 1);
+      assert.match(notices(coordinator)[0]!, /cannot lock ref/);
+    },
+  );
+
+  await fire();
+
+  assert.equal(
+    await readFile(calls, 'utf8'),
+    'install --frozen-lockfile\nbuild\n',
+  );
+
+  assert.equal(notices(coordinator).length, 2);
+  assert.equal(await retryDue(install), undefined);
 });
