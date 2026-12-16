@@ -24,29 +24,39 @@ type Requesting = Awaited<ReturnType<typeof requesting>>;
 const limit =
   /\n\n3 \/review requests for this (branch|repair) have stopped on blockers with no settled review between them, so Witch ends the review loop here\. [^\n]* push without another review[.:]/;
 
-/** scripts one single-round review per entry of `ends`, each requested by the turn before it. */
+/** scripts one single-round review per entry of `ends`, each requested by the turn before it, counting from the reviews and continuations already run. */
 function script({ h, binding }: Requesting, ends: End[]) {
+  const ran = h.rounds.length;
+  const continued = followUps(h).length;
+  const end = (round: number) => ends[round - ran - 1];
+
   // an unapplied discovery blocker is a blocker stop, and a failed reviewer stops the review for another reason
   h.state.outcome = (round) =>
-    ends[round - 1] === 'blocked'
+    end(round) === 'blocked'
       ? { findings: [{ line: 5, blocking: true }] }
-      : ends[round - 1] === 'failed'
+      : end(round) === 'failed'
         ? { status: 'failed', code: 1 }
         : {};
 
   const correct = h.claude.onSend;
 
   h.claude.onSend = async (prompt) => {
-    if (prompt.startsWith(follow) && h.rounds.length < ends.length)
+    if (prompt.startsWith(follow) && h.rounds.length - ran < ends.length)
       await callControl(binding, { kind: 'review', files: 'plan.md' });
     else await correct?.(prompt);
   };
 
   return async () => {
-    await when(h.coordinator, () => followUps(h).length === ends.length);
+    await when(
+      h.coordinator,
+      () => followUps(h).length - continued === ends.length,
+    );
+
     await settled(h);
 
-    return followUps(h).map(({ prompt }) => limit.test(prompt));
+    return followUps(h)
+      .slice(continued)
+      .map(({ prompt }) => limit.test(prompt));
   };
 }
 
@@ -137,19 +147,19 @@ test('a settled review after two blocker stops starts the count over', async (t)
 test('/clear after two blocker stops starts the count over', async (t) => {
   const r = await reviews(t, ['blocked', 'blocked']);
   await r.h.coordinator.clear();
-  // the third stop overall would reach the limit had the count carried over
+  // the first new stop would reach the limit had the count carried over
   const ended = await again(r, ['blocked', 'blocked', 'blocked', 'blocked']);
   await r.h.coordinator.send('Work');
-  assert.deepEqual(await ended(), [false, false, false, false]);
+  assert.deepEqual(await ended(), [false, false, true, false]);
 });
 
 test('a conversation switch after two blocker stops starts the count over', async (t) => {
   const r = await reviews(t, ['blocked', 'blocked']);
   await r.h.coordinator.newConversation();
-  // the third stop overall would reach the limit had the count carried over
+  // the first new stop would reach the limit had the count carried over
   const ended = await again(r, ['blocked', 'blocked', 'blocked', 'blocked']);
   await r.h.coordinator.send('Work');
-  assert.deepEqual(await ended(), [false, false, false, false]);
+  assert.deepEqual(await ended(), [false, false, true, false]);
 });
 
 test('blocker stops of reviews in a feedback batch are not counted', async (t) => {
@@ -207,7 +217,7 @@ test.for(['conflict', 'check'] as const)(
     await s.afterAutomatic(() => continuations.length === 3);
 
     const rule =
-      / When the review stopped on blockers and Witch's instruction above doesn't end the review loop, fix or decline each outstanding blocker, commit any fixes, apply the push review rule to the resulting change, and end this turn once Witch admits a \/review that rule calls for\. /;
+      / When the review stopped on blockers and Witch's instruction above doesn't end the review loop, that outcome authorizes no push: fix or decline each outstanding blocker, commit any fixes and apply the push review rule to the resulting change\. End this turn once Witch admits a \/review that rule calls for, and where the rule sends the change to a spell review of the exact outgoing change, push only after that review\. /;
 
     const [first, second, third] = continuations as [string, string, string];
 
