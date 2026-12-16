@@ -30,8 +30,8 @@ export async function checkout(name = 'repo', lockfile = true) {
 }
 
 /**
- * runs git, cp and find for real and records `pnpm` and `osascript`. a call `fail` returns output for rejects as execFile does, with
- * the command line in its message; one it returns an error for rejects with that error.
+ * runs git, cp and find for real and records `pnpm` and `osascript`. a call that `fail` returns output for rejects as
+ * execFile does, with the command line in its message; a call that it returns an Error for rejects with that Error.
  */
 export function recording(
   fail: (

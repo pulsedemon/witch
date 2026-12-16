@@ -1,10 +1,21 @@
-import { lstat, mkdir, readdir, realpath, rm, stat } from 'node:fs/promises';
+import {
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
 import { basename, dirname, join, relative } from 'node:path';
 import { errorMessage } from '../errors.js';
 import { within } from '../paths.js';
 import { runCommand } from '../core/repository/command.js';
 import { planDirectories } from '../core/repository/merged-plans.js';
 import type { Run } from '../core/repository/repository.js';
+import { processIdentity } from '../core/state.js';
 import {
   describeMoves,
   repairMoves,
@@ -22,8 +33,8 @@ import {
   updateLedger,
 } from '../persistence/directories.js';
 import { unlessGone } from '../persistence/json.js';
+import { identifyProcess, runs } from '../persistence/process.js';
 import { StateStore } from '../persistence/store.js';
-import { quote } from '../shell.js';
 import { oneLine } from '../ui/links.js';
 
 interface Spawned {
@@ -35,16 +46,18 @@ interface Spawned {
   error?: string;
 }
 
-// the launch line and paths arrive as arguments to keep prompt and path text out of the script
+// paths arrive as argv, so a space or quote in one never becomes script text. the first argument is an environment
+// entry for the tabs, or empty
 const openTabs = `on run argv
-  set commandLine to item 1 of argv
+  set entry to item 1 of argv
   tell application "Ghostty"
     set destination to missing value
     if (count of windows) > 0 then set destination to front window
     repeat with directory in (rest of argv)
       set surface to new surface configuration
       set initial working directory of surface to contents of directory
-      set initial input of surface to commandLine & return
+      if entry is not "" then set environment variables of surface to {entry}
+      set initial input of surface to "witch" & return
       if destination is missing value then
         set destination to new window with configuration surface
       else
@@ -55,6 +68,73 @@ const openTabs = `on run argv
 end run`;
 
 const failure = (error: unknown) => oneLine(errorMessage(error)).trim();
+const promptFile = 'witch-spawn-prompt';
+const takenPrefix = `${promptFile}.taken.`;
+
+/** the Git directory of the worktree holding `cwd`, which no other worktree, checkout or copy of ignored files shares. */
+const gitDirectory = async (run: Run, cwd: string) =>
+  (
+    await run('git', ['rev-parse', '--absolute-git-dir'], {
+      cwd,
+      timeout: 60_000,
+    })
+  ).stdout.trim();
+
+/**
+ * the prompt a spawn left for the worktree holding `cwd`, taken once however many Witches start there. its marker
+ * stays, so a spawn sees this Witch starting before its conversation shows as open.
+ */
+export async function takePrompt(
+  cwd: string,
+  run: Run = runCommand,
+): Promise<string | undefined> {
+  try {
+    const directory = await gitDirectory(run, cwd);
+    const identity = await identifyProcess(process.pid);
+
+    if (!identity) return undefined;
+
+    const marker = join(directory, `${takenPrefix}${identity.pid}`);
+    const mine = join(directory, `${promptFile}.${identity.pid}`);
+    // marked before the take, so no spawn finds the prompt gone and nobody starting
+    await writeFile(marker, JSON.stringify(identity));
+
+    try {
+      await rename(join(directory, promptFile), mine);
+    } catch {
+      await rm(marker, { force: true });
+
+      return undefined;
+    }
+
+    const prompt = await readFile(mine, 'utf8');
+    await rm(mine);
+
+    return prompt;
+  } catch {
+    return undefined;
+  }
+}
+
+/** whether a Witch that took the worktree's prompt still runs, removing the markers of those that don't. */
+async function taken(directory: string): Promise<boolean> {
+  let starting = false;
+
+  for (const name of await readdir(directory)) {
+    if (!name.startsWith(takenPrefix)) continue;
+
+    const file = join(directory, name);
+
+    const identity = processIdentity.parse(
+      JSON.parse(await readFile(file, 'utf8')),
+    );
+
+    if (await runs(identity)) starting = true;
+    else await rm(file, { force: true });
+  }
+
+  return starting;
+}
 
 /** adds to a slot's error, since its copies, session check, install and tab can each fail. */
 const report = (spawned: Spawned, message: string) => {
@@ -229,8 +309,8 @@ async function seed(
  * worktree `slots` names, wherever it moved, else a new `<main>-<i>`, or `<main>-<i>-2` and on when another slot holds
  * that name. a new one gets copies of the main checkout's ignored files and directories, except what `seed` leaves
  * behind, then loses any copy its own rules don't ignore. in each one where `live` finds no session, runs `pnpm install`
- * if it has a `pnpm-lock.yaml` and opens a Ghostty tab, passing the launch line with its optional prompt as an argument.
- * never removes or moves a worktree.
+ * if it has a `pnpm-lock.yaml` and opens a Ghostty tab. a `prompt` is left in each such slot's Git directory for the
+ * Witch its tab starts, and withheld from a slot with an error. never removes or moves a worktree.
  */
 export async function spawnWorktrees(
   cwd: string,
@@ -421,17 +501,57 @@ export async function spawnWorktrees(
 
   // asked again, since a session can open in a slot while a later one installs
   const awaiting: Spawned[] = [];
+  const left: string[] = [];
 
-  for (const spawned of installed)
-    if (await idle(spawned)) awaiting.push(spawned);
+  const leave = async (spawned: Spawned) => {
+    try {
+      const file = join(await gitDirectory(run, spawned.path), promptFile);
 
-  const line = prompt ? `witch -- ${quote(prompt)}` : 'witch';
+      if (!spawned.error) {
+        await writeFile(file, prompt);
+
+        return file;
+      }
+
+      // an earlier spawn's prompt would otherwise start in this tab
+      await rm(file, { force: true });
+      report(spawned, 'prompt withheld');
+    } catch (error) {
+      report(spawned, `prompt withheld: ${failure(error)}`);
+    }
+
+    return undefined;
+  };
+
+  for (const spawned of installed) {
+    // left before the checks, so a Witch another spawn started either takes this prompt or shows in them
+    const file = prompt ? await leave(spawned) : undefined;
+
+    const free = await (async () =>
+      (await idle(spawned)) && !(file && (await taken(dirname(file)))))().catch(
+      (error: unknown) => {
+        report(spawned, failure(error));
+
+        return false;
+      },
+    );
+
+    if (free) awaiting.push(spawned);
+
+    if (file && free) left.push(file);
+    else if (file) await rm(file, { force: true });
+  }
 
   if (awaiting.length)
     // no timeout, since the first Apple Events permission prompt waits for the user
     await run(
       'osascript',
-      ['-e', openTabs, line, ...awaiting.map(({ path }) => path)],
+      [
+        '-e',
+        openTabs,
+        prompt ? 'WITCH_SPAWNED=1' : '',
+        ...awaiting.map(({ path }) => path),
+      ],
       {
         cwd: main,
         timeout: 0,
@@ -440,10 +560,12 @@ export async function spawnWorktrees(
       () => {
         for (const spawned of awaiting) spawned.opened = true;
       },
-      (error: unknown) => {
+      async (error: unknown) => {
         const reason = commandFailure('osascript', error);
 
         for (const spawned of awaiting) report(spawned, reason);
+
+        for (const file of left) await rm(file, { force: true });
       },
     );
 

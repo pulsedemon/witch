@@ -30,10 +30,10 @@ Options:
                        for a move Witch can't find by itself
   --apply              apply the directory recovery
   --spawn <n> [prompt...]  fill slots 1 to n with worktrees, creating <checkout>-<i>
-                       beside the main checkout for a slot whose worktree is gone
-                       and reusing one wherever it moved, and open a Ghostty tab
-                       in each one without an open session, starting witch with
-                       the prompt if given
+                       beside the main checkout for a slot Git registers no
+                       worktree for and reusing one wherever it moved, and open a
+                       Ghostty tab running witch in each one without an open
+                       session, on the prompt if given
   -h, --help           show this help
 
 Agent control (use the prefix supplied in the current Witch context):
@@ -101,6 +101,9 @@ const handover = {
 delete process.env.WITCH_CONVERSATION;
 delete process.env.WITCH_SCRATCH;
 delete process.env.WITCH_JOBS_RESUME;
+// set in the tabs of a spawn with a prompt, so only a Witch started in one takes the prompt left for its worktree
+const spawned = process.env.WITCH_SPAWNED !== undefined;
+delete process.env.WITCH_SPAWNED;
 let command;
 
 try {
@@ -202,8 +205,14 @@ if (familiar) {
     if (production) delete process.env.NODE_ENV;
   });
 
+  // a tab of a spawn with a prompt takes the one left for its worktree
+  const prompt =
+    spawned && !command.positionals.length
+      ? await (await import('./cli/spawn.js')).takePrompt(process.cwd())
+      : undefined;
+
   await runWitch(
-    command,
+    prompt === undefined ? command : { ...command, positionals: [prompt] },
     resolve(values['state-dir'] ?? defaultState),
     fileURLToPath(import.meta.url),
     handover,

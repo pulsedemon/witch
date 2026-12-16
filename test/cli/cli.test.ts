@@ -72,9 +72,6 @@ async function run(
 
 const spawnOptionsError = /--spawn cannot include other options\./;
 
-const spawnPromptError =
-  /--spawn's prompt cannot contain a newline or other control character\./;
-
 for (const [args, expected] of [
   [['--state-dir'], /--state-dir/],
   [['--state-dir', ''], /--state-dir/],
@@ -88,10 +85,9 @@ for (const [args, expected] of [
   [['hi'], /^witch: Witch needs an interactive terminal\.\n$/],
   [['--spawn', '0'], /--spawn needs a positive number/],
   [['--spawn', 'x'], /--spawn needs a positive number/],
+  [['--spawn', '9007199254740993'], /--spawn needs a positive number/],
   [['--spawn', '2', '--state-dir', '/s'], spawnOptionsError],
   [['--spawn', '2', '--peers'], spawnOptionsError],
-  [['--spawn', '2', 'first\nsecond'], spawnPromptError],
-  [['--spawn', '2', 'first\u001bsecond'], spawnPromptError],
 ] as const) {
   test(`witch ${JSON.stringify(args)} exits 1 with a one-line error before opening the store`, async () => {
     const { code, stderr, files } = await run(args);
@@ -130,7 +126,7 @@ for (const [description, prompt] of [
   });
 }
 
-test('witch --spawn passes the joined prompt to osascript', async () => {
+test('witch --spawn leaves the joined prompt for the tab it opens', async () => {
   const { root, main } = await checkout('repo', false);
   const shim = join(root, 'osascript');
 
@@ -145,10 +141,14 @@ test('witch --spawn passes the joined prompt to osascript', async () => {
   );
 
   assert.equal(code, 0, stderr);
+  assert.equal(await readFile(`${shim}.line`, 'utf8'), 'WITCH_SPAWNED=1\n');
 
   assert.equal(
-    await readFile(`${shim}.line`, 'utf8'),
-    "witch -- 'plan the next task'\n",
+    await readFile(
+      join(main, '.git/worktrees/repo-1/witch-spawn-prompt'),
+      'utf8',
+    ),
+    'plan the next task',
   );
 });
 
