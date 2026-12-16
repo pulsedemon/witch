@@ -112,7 +112,7 @@ test('only a conflict or check repair says what follows a blocker stop that leav
   const binding = { owner: 'o', claim: 'c', pullRequest: openPullRequest() };
 
   const again =
-    " When the review stopped on blockers and Witch's instruction above doesn't end the review loop, fix or decline each outstanding blocker, commit any fixes, apply the push review rule to the resulting change, and end this turn once Witch admits a /review that rule calls for. ";
+    " When the review stopped on blockers and Witch's instruction above doesn't end the review loop, that outcome authorizes no push: fix or decline each outstanding blocker, commit any fixes and apply the push review rule to the resulting change. End this turn once Witch admits a /review that rule calls for, and where the rule sends the change to a spell review of the exact outgoing change, push only after that review. ";
 
   for (const repair of [binding, { ...binding, failed: [{ name: 'verify' }] }])
     assert.ok(repairContinuation(repair).includes(again));
@@ -1345,7 +1345,7 @@ test("losing the claim during a repair's pre-push review stops it before its con
 test.for([
   [
     'conflict',
-    "Follow the push review rule's scope and exemptions, reviewing the files whose conflicts the repair resolved.",
+    "Follow the push review rule's scope and exemptions, reviewing the files whose conflicts the repair resolved and every other file the repair edited.",
   ],
   [
     'check',
@@ -1378,7 +1378,7 @@ test.for([
       `${kind} repair on your existing task's pull request https://github.com/o/r/pull/7`,
       `stop if the pull request is no longer open, its head commit is no longer ${head(1)} or its base branch is no longer main.`,
       "Push only the repair: when an outgoing commit isn't part of it, such as one a queued prompt added, stop and leave the branch unpushed.",
-      "When the outcome is a refused or incomplete review, report it and leave the repair unpushed, unless the review stopped because Witch can't stage the commit's tree, which the push review rule sends to a spell review of the exact outgoing change;",
+      "When the outcome is a refused review, or one left incomplete by anything but its blockers, report it and leave the repair unpushed, unless the review stopped because Witch can't stage the commit's tree, which the push review rule sends to a spell review of the exact outgoing change;",
       'push without force',
       rule,
     ])

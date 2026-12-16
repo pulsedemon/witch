@@ -1,97 +1,16 @@
 import assert from 'node:assert/strict';
-import { readFile, writeFile } from 'node:fs/promises';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
-import type { AgentEvent } from '../../../src/agents/types.js';
-import {
-  frameWriter,
-  jsonLines,
-  launcher,
-} from '../../fixtures/claude-adapter.js';
+import { hookSession } from '../../fixtures/claude-hooks.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { until } from '../../fixtures/within.js';
-
-interface Registration {
-  hookCallbackIds: string[];
-}
-
-/** a session with the given memory directories, whose test sends `PreToolUse` callbacks as Claude Code would. */
-async function session(memoryDirectories: string[]) {
-  const events: AgentEvent[] = [];
-  const { cwd, children, connect } = await launcher('background');
-
-  const agent = await connect({
-    memoryDirectories,
-    onEvent: (event) => events.push(event),
-  });
-
-  const emit = frameWriter(
-    cwd,
-    (name) =>
-      events.some(
-        (event) =>
-          event.type === 'skills' &&
-          event.skills.some((skill) => skill.name === name),
-      ),
-    children[0]!,
-  );
-
-  const matchers = (
-    JSON.parse(await readFile(join(cwd, 'initialize.json'), 'utf8')) as {
-      hooks: Record<string, Registration[]>;
-    }
-  ).hooks.PreToolUse!;
-
-  let requests = 0;
-
-  const preToolUse = async (matcher: number, input: object) => {
-    const id = `hook-request-${++requests}`;
-
-    await emit({
-      type: 'control_request',
-      request_id: id,
-      request: {
-        subtype: 'hook_callback',
-        callback_id: matchers[matcher]!.hookCallbackIds[0],
-        input: {
-          hook_event_name: 'PreToolUse',
-          session_id: 'session',
-          transcript_path: '',
-          cwd,
-          tool_use_id: `tool-${requests}`,
-          ...input,
-        },
-      },
-    });
-
-    let response: unknown;
-
-    await until('hook response', async () => {
-      response = (
-        (await jsonLines(join(cwd, 'wire.jsonl'))) as {
-          type: string;
-          response?: { request_id: string; response?: unknown };
-        }[]
-      ).find(
-        (line) =>
-          line.type === 'control_response' && line.response?.request_id === id,
-      )?.response?.response;
-
-      return response !== undefined;
-    });
-
-    return response;
-  };
-
-  return { agent, events, emit, matchers, preToolUse };
-}
 
 const lockfile = '---\nwarn-path: **/pnpm-lock.yaml\n---\nlet pnpm write it\n';
 
 test('a matching call is refused once with the note, and its retry runs even with reordered input keys, while different content is refused again', async () => {
   const memory = await scratch('witch-claude-warnings-');
   await writeFile(join(memory, 'lock.md'), lockfile);
-  const s = await session([memory]);
+  const s = await hookSession({ memoryDirectories: [memory] });
 
   try {
     const write = {
@@ -146,10 +65,35 @@ test('a matching call is refused once with the note, and its retry runs even wit
   }
 });
 
+test.for(['Bash', 'PowerShell', 'Monitor'])(
+  'a command warning refuses a matching %s command',
+  async (tool_name) => {
+    const memory = await scratch('witch-claude-warnings-');
+
+    await writeFile(
+      join(memory, 'push.md'),
+      '---\nwarn-command: ^git push\n---\nreview first\n',
+    );
+
+    const s = await hookSession({ memoryDirectories: [memory] });
+
+    try {
+      const refused = (await s.preToolUse(1, {
+        tool_name,
+        tool_input: { command: 'git push' },
+      })) as { hookSpecificOutput: Record<string, string> };
+
+      assert.equal(refused.hookSpecificOutput.permissionDecision, 'deny');
+    } finally {
+      await s.agent.close();
+    }
+  },
+);
+
 test('an invalid trigger is reported as context without refusing the call', async () => {
   const memory = await scratch('witch-claude-warnings-');
   await writeFile(join(memory, 'bad.md'), '---\nwarn-command: ([bad\n---\nx\n');
-  const s = await session([memory]);
+  const s = await hookSession({ memoryDirectories: [memory] });
 
   try {
     assert.deepEqual(
@@ -172,7 +116,7 @@ test('an invalid trigger is reported as context without refusing the call', asyn
 test("warnings keep the subagent effort report and stay off a session without memory, such as a familiar's", async () => {
   const memory = await scratch('witch-claude-warnings-');
   await writeFile(join(memory, 'lock.md'), lockfile);
-  const s = await session([memory]);
+  const s = await hookSession({ memoryDirectories: [memory] });
 
   try {
     await s.emit({
@@ -203,7 +147,7 @@ test("warnings keep the subagent effort report and stay off a session without me
     await s.agent.close();
   }
 
-  const bare = await session([]);
+  const bare = await hookSession({ memoryDirectories: [] });
 
   try {
     assert.equal(bare.matchers.length, 1);
