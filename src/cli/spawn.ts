@@ -259,13 +259,14 @@ function commandFailure(command: string, error: unknown): string {
  * as the original: a Godot `.godot`, where a project's tooling can mark the main checkout's running engine, a worktree
  * or submodule, whose `.git` file names a git directory the copy doesn't own, and a virtualenv, whose scripts run the
  * main checkout's interpreter. a nested clone with its own `.git` directory comes along. the merge cleanup's plans and
- * ledgers stay with their checkout.
+ * ledgers stay with their checkout. `copied` gains where in the worktree each copy lands, whether or not it finishes.
  */
 async function seed(
   run: Run,
   main: string,
   worktree: string,
   path: string,
+  copied: string[],
 ): Promise<void> {
   const source = join(main, path).replace(/\/$/, '');
   const target = join(worktree, path).replace(/\/$/, '');
@@ -285,8 +286,9 @@ async function seed(
 
   if (!listed) return;
 
-  // lstat, since a symlink the upstream tracks would carry the copy outside the worktree
-  const placed = await lstat(target).catch(() => undefined);
+  // lstat, since a symlink the upstream tracks would carry the copy outside the worktree. a target that can't be looked
+  // at is reported, not copied over, since a copy is later removed as one
+  const placed = await unlessGone(lstat(target));
 
   if (placed) {
     // the upstream tracks something in this directory, so its other contents go in one by one
@@ -299,6 +301,7 @@ async function seed(
           main,
           worktree,
           `${path}${entry.name}${entry.isDirectory() ? '/' : ''}`,
+          copied,
         ).catch((error: unknown) => {
           failed.push(commandFailure('copy', error));
         });
@@ -330,6 +333,8 @@ async function seed(
     throw new Error(`${path} would land outside the worktree, at ${real}`);
 
   await mkdir(dirname(target), { recursive: true });
+  // through the resolved parent, so a copy behind a symlink the upstream tracks goes by the name git lists it under
+  copied.push(join(relative(root, real), relative(parent, target)));
 
   // node's copyFile can't clone on macOS, so cp -c does, and dependencies and assets cost no space until a copy changes
   const copy = run('cp', ['-c', '-R', source, target], {
@@ -396,8 +401,9 @@ async function seed(
 /**
  * fetches the main worktree's upstream and fills slots 1 to `count` with worktrees detached at it: the registered
  * worktree `slots` names, wherever it moved, else a new `<main>-<i>`, or `<main>-<i>-2` and on when another slot holds
- * that name. a new one gets copies of the main checkout's ignored files and directories, except what `seed` leaves
- * behind, then loses any copy its own rules don't ignore. a slot where `live` finds a session, or where a Witch holds
+ * that name. a new one, or one git left registered when its post-checkout hook failed the add, gets copies of the main
+ * checkout's ignored files and directories, except what `seed` leaves behind, then loses any copy its own rules don't
+ * ignore, and keeps what the hook wrote. a slot where `live` finds a session, or where a Witch holds
  * the lock of a prompt it took or is the process that took one, or where an earlier spawn's prompt still awaits its
  * tab, gets nothing more. each other one gets `pnpm install` if it has a `pnpm-lock.yaml` and a Ghostty tab, with a
  * `prompt` left in its Git directory for the Witch that tab starts, withheld from a slot with an error. never removes
@@ -468,6 +474,115 @@ async function fillSlots(
   const selected = new Map<Spawned, Identity>();
   const held = new Set(slots.values());
 
+  /** false where another command registered the path since the first listing; that worktree is reused, not seeded. */
+  const add = async (path: string) => {
+    if ((await listWorktrees(run, cwd)).includes(path)) return false;
+
+    await git(main, 'worktree', 'add', '--detach', path, ref);
+
+    return true;
+  };
+
+  /**
+   * whether a failed add left its worktree behind, as git does when the post-checkout hook fails. an add that timed out
+   * or was signaled doesn't count, since its hook may still be writing there.
+   */
+  const leftBy = async (error: unknown, path: string) => {
+    const { code, killed, signal } = error as {
+      code?: unknown;
+      killed?: unknown;
+      signal?: unknown;
+    };
+
+    if (typeof code !== 'number' || killed === true || signal) return false;
+
+    try {
+      return (
+        (await listWorktrees(run, cwd)).includes(path) &&
+        line(
+          await run('git', ['rev-parse', '--show-toplevel'], {
+            cwd: path,
+            timeout: 60_000,
+          }),
+        ) === (await realpath(path))
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  /** seeds a worktree this spawn added, then removes the copies its own rules don't ignore. */
+  const fill = async (spawned: Spawned) => {
+    if (unread) report(spawned, `ignored files may be missing: ${unread}`);
+
+    const copied: string[] = [];
+
+    for (const path of local)
+      await seed(run, main, spawned.path, path, copied).catch(
+        (error: unknown) => {
+          report(spawned, commandFailure('copy', error));
+        },
+      );
+
+    const removed: string[] = [];
+    const warnings = new Set<string>();
+
+    // the worktree's ignore rules are the upstream's, so a copy they don't cover, such as a secret, could get committed.
+    // what a post-checkout hook left untracked is listed too, and stays
+    try {
+      // removing a copied .gitignore uncovers what it ignored, so the listing repeats while a pass removes a copy
+      for (;;) {
+        const scan = await run(
+          'git',
+          ['ls-files', '--others', '--exclude-standard', '-z'],
+          { cwd: spawned.path, timeout: 60_000 },
+        );
+
+        // git exits 0 when it can't read a directory, and a later pass can fall silent once an ignore rule covers it
+        const warning = oneLine(scan.stderr ?? '').trim();
+
+        if (warning) warnings.add(warning);
+
+        const doomed: string[] = [];
+
+        for (const listed of scan.stdout.split('\0').filter(Boolean)) {
+          // a nested clone is listed as its directory, and nothing inside it is
+          const path = listed.replace(/\/$/, '');
+
+          if (copied.some((copy) => within(path, copy))) doomed.push(listed);
+          else if (listed.endsWith('/'))
+            for (const copy of copied)
+              if (
+                within(copy, path) &&
+                (await unlessGone(lstat(join(spawned.path, copy))))
+              )
+                doomed.push(copy);
+        }
+
+        if (!doomed.length) break;
+
+        for (const path of doomed)
+          await rm(join(spawned.path, path), { recursive: true, force: true });
+
+        removed.push(...doomed);
+      }
+    } catch (error) {
+      warnings.add(commandFailure('ls-files', error));
+    }
+
+    if (removed.length)
+      report(
+        spawned,
+        `removed copies the worktree doesn't ignore: ${removed.join(', ')}`,
+      );
+
+    if (warnings.size)
+      report(
+        spawned,
+        `copies the worktree doesn't ignore may remain: ${[...warnings].join(', ')}`,
+      );
+  };
+
   for (let index = 1; index <= count; index++) {
     let path = slots.get(index);
 
@@ -489,63 +604,21 @@ async function fillSlots(
     results.push(spawned);
 
     if (!registered.includes(spawned.path)) {
+      let added: boolean;
+
       try {
-        await git(main, 'worktree', 'add', '--detach', spawned.path, ref);
-        spawned.created = true;
+        added = await add(spawned.path);
       } catch (error) {
         spawned.error = failure(error);
 
-        continue;
+        if (!(await leftBy(error, spawned.path))) continue;
+
+        added = true;
       }
 
-      if (unread) report(spawned, `ignored files may be missing: ${unread}`);
-
-      for (const path of local)
-        await seed(run, main, spawned.path, path).catch((error: unknown) => {
-          report(spawned, commandFailure('copy', error));
-        });
-
-      // the worktree's ignore rules are the upstream's, so a copy they don't cover, such as a secret, could get committed.
-      // a new worktree has nothing untracked of its own
-      try {
-        const removed: string[] = [];
-
-        // removing a copied .gitignore uncovers what it ignored, so the listing repeats until it's empty
-        for (;;) {
-          const unignored = (
-            await git(
-              spawned.path,
-              'ls-files',
-              '--others',
-              '--exclude-standard',
-              '-z',
-            )
-          )
-            .split('\0')
-            .filter(Boolean);
-
-          if (!unignored.length) break;
-
-          // a nested clone is listed as its directory
-          for (const path of unignored)
-            await rm(join(spawned.path, path), {
-              recursive: true,
-              force: true,
-            });
-
-          removed.push(...unignored);
-        }
-
-        if (removed.length)
-          report(
-            spawned,
-            `removed copies the worktree doesn't ignore: ${removed.join(', ')}`,
-          );
-      } catch (error) {
-        report(
-          spawned,
-          `copies the worktree doesn't ignore may remain: ${commandFailure('ls-files', error)}`,
-        );
+      if (added) {
+        spawned.created = true;
+        await fill(spawned);
       }
     }
 
