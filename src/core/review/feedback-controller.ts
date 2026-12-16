@@ -28,6 +28,7 @@ import {
 import type { GitHubReviews } from './github-reviews.js';
 import type { SessionCoordination } from '../coordination/coordination.js';
 import { taskReference } from '../coordination/coordination-state.js';
+import { confirmed } from '../repository/repository.js';
 import type { Repository } from '../repository/repository.js';
 import { bindingChanged, revoke } from '../repository/review-ownership.js';
 import { FollowedReview } from './followed-review.js';
@@ -118,6 +119,7 @@ export class FeedbackController {
         this.host.record()?.id,
         this.repository,
         this.host.coordination(),
+        this.reviewBinding() === batch,
       )
     ) {
       this.revoked = batch.id;
@@ -472,17 +474,21 @@ export class FeedbackController {
     );
   }
 
-  context(): ReviewWatch | undefined {
-    const state = this.current();
+  /** `bound` is whether the turn continues the batch's /review, which a read dropped for a moved commit still confirms. */
+  context(bound = false): ReviewWatch | undefined {
+    const state = this.current(bound);
 
-    return state && { state, unrequested: this.unrequested(state) };
+    // a closed or merged pull request has no feedback left to watch
+    if (state && confirmed(this.repository, bound)?.state === 'OPEN')
+      return { state, unrequested: this.unrequested(state) };
   }
 
-  private current(): FeedbackState | undefined {
+  private current(bound = false): FeedbackState | undefined {
     if (this.abort.signal.aborted) return;
 
     const record = this.host.record();
-    const state = record && this.state(record);
+    const read = confirmed(this.repository, bound);
+    const state = record && this.state(record, read?.url);
     const coordination = this.host.coordination();
     const claim = coordination?.snapshot.ownClaim;
 
@@ -493,8 +499,7 @@ export class FeedbackController {
       claim.references.includes(
         taskReference(state.pullRequest.url, claim.owner.project),
       ) &&
-      this.repository?.branch === state.pullRequest.branch &&
-      this.repository.pullRequest?.url === state.pullRequest.url
+      this.repository?.branch === state.pullRequest.branch
       ? state
       : undefined;
   }

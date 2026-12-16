@@ -32,6 +32,11 @@ export interface Repository {
   /** the branch's last read answered that it has no pull request, or `HEAD` is detached. unset while a read is pending or failed. */
   pullRequestAbsent?: true;
   pullRequestProject?: string;
+  /**
+   * what the branch's last read answered when a commit that moved during it took the answer out of `pullRequest`. it
+   * still names the pull request, its state, base and the head GitHub reported; its checks and mergeability admit nothing.
+   */
+  pullRequestDropped?: PullRequest;
   /** why the branch's last pull request read, or its checks or base tip read, failed unexpectedly; unset once they work or while `gh` has no answer. */
   pullRequestFailure?: string;
   /** the branch's pull request as last read conflicting, with its base's tip when that read looked it up. */
@@ -52,16 +57,27 @@ export interface Conflict {
   baseTip?: string;
 }
 
+/** the pull request a status confirms: its kept read, or for an already-bound review the one a moved commit dropped. */
+export const confirmed = (
+  repository: Repository | undefined,
+  bound: boolean,
+): PullRequest | undefined =>
+  repository?.pullRequest ??
+  (bound ? repository?.pullRequestDropped : undefined);
+
 /** a cached conflict or an inconclusive branch read keeps the followed PR out of view. */
 export function pullRequestForStatus(
   repository?: Repository,
   project?: string,
+  bound = false,
 ): PullRequest | undefined {
   if (!repository) return;
 
-  if (repository.pullRequest)
+  const read = confirmed(repository, bound);
+
+  if (read)
     return project === undefined || repository.pullRequestProject === project
-      ? repository.pullRequest
+      ? read
       : undefined;
 
   if (
@@ -285,7 +301,11 @@ export class RepositoryWatch {
     at: number;
     /** when the read began, so a merge recorded while it ran counts as after it */
     started: number;
+    /** which of the watcher's reads this was, so a caller can tell one begun after it asked. */
+    read: number;
     value?: PullRequest;
+    /** the answer a commit that moved during the read took out of `value`. */
+    dropped?: PullRequest;
     absent: boolean;
     project?: string;
     failure?: string;
@@ -316,6 +336,7 @@ export class RepositoryWatch {
   private recallFailure?: string;
   private following?: Promise<void>;
   private requested = false;
+  private reads = 0;
   private fetching?: Promise<void>;
   private refreshing?: Promise<void>;
   private closed = false;
@@ -404,6 +425,7 @@ export class RepositoryWatch {
 
   /** an admission needs a read started after its request, including when an older read is still running. */
   async readPullRequest(): Promise<void> {
+    const asked = this.reads;
     await this.refreshing;
     await this.refresh();
     await this.fetching;
@@ -411,7 +433,19 @@ export class RepositoryWatch {
 
     if (this.closed || !branch || branch === 'HEAD') return;
 
-    await this.fetchPullRequest(branch);
+    const known = this.pullRequest;
+
+    // the status read above already started one, and a second could fail over its answer. a refresh asked for during
+    // the query is still owed
+    const settled =
+      known &&
+      !this.requested &&
+      known.read > asked &&
+      known.branch === branch &&
+      (known.value || known.absent);
+
+    if (!settled) await this.fetchPullRequest(branch);
+
     await this.refreshing;
     await this.refresh();
   }
@@ -564,6 +598,8 @@ export class RepositoryWatch {
     if (repository && known?.branch === repository.branch) {
       repository.pullRequest = known.value;
 
+      if (known.dropped) repository.pullRequestDropped = known.dropped;
+
       if (known.absent) repository.pullRequestAbsent = true;
 
       if (known.project !== undefined)
@@ -599,8 +635,10 @@ export class RepositoryWatch {
   private async fetch(branch: string): Promise<void> {
     this.requested = false;
     const started = Date.now();
+    const ordinal = ++this.reads;
     const commit = this.snapshot?.commit;
     let value: PullRequest | undefined;
+    let dropped: PullRequest | undefined;
     /** the value before a checkout that moved meanwhile drops it */
     let read: PullRequest | undefined;
     let absent = false;
@@ -654,6 +692,8 @@ export class RepositoryWatch {
           this.snapshot?.branch !== branch ||
           this.snapshot.commit !== commit
         ) {
+          if (!this.closed && this.snapshot?.branch === branch) dropped = value;
+
           value = undefined;
           this.refreshPullRequest();
         }
@@ -662,6 +702,8 @@ export class RepositoryWatch {
       }
     } catch (error) {
       value = undefined;
+      // the project check after a no-pull-request answer threw, so the absence isn't confirmed
+      absent = false;
       failures.add(failureText(error));
     } finally {
       this.fetching = undefined;
@@ -697,7 +739,9 @@ export class RepositoryWatch {
       branch,
       at: Date.now(),
       started,
+      read: ordinal,
       value,
+      dropped,
       absent,
       project,
       failure,
@@ -709,6 +753,9 @@ export class RepositoryWatch {
 
     if (project === undefined) delete repository.pullRequestProject;
     else repository.pullRequestProject = project;
+
+    if (dropped) repository.pullRequestDropped = dropped;
+    else delete repository.pullRequestDropped;
 
     if (absent) repository.pullRequestAbsent = true;
     else delete repository.pullRequestAbsent;
