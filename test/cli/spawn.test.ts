@@ -17,6 +17,7 @@ import { basename, dirname, join } from 'node:path';
 import { test } from 'vitest';
 import type { Run } from '../../src/core/repository/repository.js';
 import { identify } from '../../src/persistence/directories.js';
+import { identifyProcess } from '../../src/persistence/process.js';
 import { StateStore } from '../../src/persistence/store.js';
 import {
   runSpawn,
@@ -290,7 +291,7 @@ test('spawn passes paths with spaces and quotes to osascript as arguments', asyn
 });
 
 const tokenOf = (line: string) =>
-  line.slice('WITCH_SPAWNED='.length, -' witch'.length);
+  line.slice('env WITCH_SPAWNED='.length, -' witch'.length);
 
 const idle = async () => false;
 
@@ -325,7 +326,7 @@ test('a prompt reaches only a Witch started in its slot with its token, once', a
   await spawnWorktrees(main, 1, { run, live: async () => false, prompt });
   const [, , line, path] = osascriptArgs()[0]!;
   // on the command alone, so the tab's shell keeps no token
-  assert.match(line!, /^WITCH_SPAWNED=[0-9a-f-]{36} witch$/);
+  assert.match(line!, /^env WITCH_SPAWNED=[0-9a-f-]{36} witch$/);
   const token = tokenOf(line!);
   const name = `witch-spawn-prompt.${token}`;
   const file = join(main, '.git/worktrees', basename(slot(1)), name);
@@ -392,6 +393,33 @@ test('a slot whose Witch took a prompt gets no install, tab or second prompt whi
 
   await assert.rejects(takePrompt(slot(1), other, idle), /still runs/);
   assert.deepEqual(await leftPrompts(main), { [name]: left });
+});
+
+test('a slot stays taken across a restart, which keeps the process and drops its lock', async () => {
+  const { main, slot } = await checkout();
+  const { run, osascriptArgs } = recording();
+  const options = { run, live: idle, prompt: 'first' };
+  await spawnWorktrees(main, 1, options);
+  const directory = join(main, '.git/worktrees', basename(slot(1)));
+  const taker = join(directory, 'witch-spawn-taker');
+  const running = await identifyProcess(process.pid);
+  await writeFile(taker, JSON.stringify(running));
+
+  await assert.rejects(
+    takePrompt(slot(1), tokenOf(osascriptArgs()[0]![2]!), idle),
+    /still runs/,
+  );
+
+  assert.equal(
+    (await spawnWorktrees(main, 1, options)).slots[0]!.opened,
+    false,
+  );
+
+  // the same pid in a later process, and a file its writer never finished
+  await writeFile(taker, JSON.stringify({ ...running, started: 'earlier' }));
+  assert.equal((await spawnWorktrees(main, 1, options)).slots[0]!.opened, true);
+  await writeFile(taker, '{"pid":');
+  assert.equal((await spawnWorktrees(main, 1, options)).slots[0]!.opened, true);
 });
 
 test('a slot replaced after spawn selected it gets its tab without the prompt', async () => {

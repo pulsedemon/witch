@@ -18,6 +18,7 @@ import { within } from '../paths.js';
 import { runCommand } from '../core/repository/command.js';
 import { planDirectories } from '../core/repository/merged-plans.js';
 import type { Run } from '../core/repository/repository.js';
+import { processIdentity } from '../core/state.js';
 import type { Identity } from '../persistence/directories.js';
 import {
   describeMoves,
@@ -37,7 +38,8 @@ import {
   updateLedger,
 } from '../persistence/directories.js';
 import { gone, unlessGone, writeJson } from '../persistence/json.js';
-import { lockedFiles, tryOpenLocked } from '../persistence/lock.js';
+import { lockedFiles, openLocked, tryOpenLocked } from '../persistence/lock.js';
+import { identifyProcess, runs } from '../persistence/process.js';
 import { StateStore } from '../persistence/store.js';
 import { oneLine } from '../ui/links.js';
 
@@ -80,10 +82,22 @@ const promptFile = (directory: string, token: string) =>
   join(directory, `witch-spawn-prompt.${token}`);
 
 /**
- * locked by the Witch that took a slot's prompt until it exits or restarts, by when its conversation shows as open, so
- * a slot works on one spawned prompt at a time.
+ * locked by the Witch that took a slot's prompt, and naming its process, which a restart keeps while it drops the lock,
+ * so a slot works on one spawned prompt at a time.
  */
 const takerFile = (directory: string) => join(directory, 'witch-spawn-taker');
+
+/** whether the process the slot's taker file names still runs. a file cut short by its writer's exit names none. */
+async function takerRuns(directory: string): Promise<boolean> {
+  const text = await unlessGone(readFile(takerFile(directory), 'utf8'));
+
+  try {
+    return await runs(processIdentity.parse(JSON.parse(text ?? '')));
+  } catch {
+    return false;
+  }
+}
+
 const leftPrompt = z.object({ directory: identitySchema, prompt: z.string() });
 // kept open, since closing one releases its lock
 const takers: FileHandle[] = [];
@@ -123,23 +137,28 @@ export async function takePrompt(
     { mode: 0o600 },
   );
 
-  if (!taker)
-    throw new Error(
-      `a Witch that took an earlier prompt still runs in this worktree; this prompt stays in ${file}`,
-    );
-
   const claimed = `${file}.taken`;
 
   try {
-    // a session can open here after the spawn looked and before its tab starts this Witch
-    if (await live(cwd))
+    if (!taker || (await takerRuns(directory)))
       throw new Error(
-        `a session is already open in this worktree; this prompt stays in ${file}`,
+        `a Witch that took an earlier prompt still runs in this worktree; this prompt stays in ${file}`,
       );
 
     const left = leftPrompt.parse(JSON.parse(await readFile(file, 'utf8')));
 
     if (sameIdentity(left.directory, await identify(cwd))) {
+      // asked last, since a session can open here after the spawn looked and before its tab starts this Witch
+      if (await live(cwd))
+        throw new Error(
+          `a session is already open in this worktree; this prompt stays in ${file}`,
+        );
+
+      const identity = await identifyProcess(process.pid);
+      await taker.truncate(0);
+
+      if (identity) await taker.write(JSON.stringify(identity), 0);
+
       await rename(file, claimed);
       takers.push(taker);
       // the claim is what counts, so one that stays costs nothing
@@ -148,7 +167,7 @@ export async function takePrompt(
       return left.prompt;
     }
   } catch (error) {
-    await taker.close();
+    await taker?.close();
 
     // the spawn took the file back after its tab failed to open
     if (gone(error)) return undefined;
@@ -159,6 +178,29 @@ export async function takePrompt(
   await taker.close();
 
   return undefined;
+}
+
+/** one spawn at a time fills a repository's slots, so none starts an agent in a worktree another is still seeding. */
+export async function spawnWorktrees(
+  ...[cwd, count, options]: Parameters<typeof fillSlots>
+): ReturnType<typeof fillSlots> {
+  const { stdout } = await options.run(
+    'git',
+    ['rev-parse', '--path-format=absolute', '--git-common-dir'],
+    { cwd, timeout: 60_000 },
+  );
+
+  const lock = await openLocked(
+    join(stdout.trim(), 'witch-spawn'),
+    constants.O_RDWR | constants.O_CREAT,
+    { mode: 0o600 },
+  );
+
+  try {
+    return await fillSlots(cwd, count, options);
+  } finally {
+    await lock.close();
+  }
 }
 
 /** adds to a slot's error, since its copies, session check, install and tab can each fail. */
@@ -334,11 +376,11 @@ async function seed(
  * worktree `slots` names, wherever it moved, else a new `<main>-<i>`, or `<main>-<i>-2` and on when another slot holds
  * that name. a new one gets copies of the main checkout's ignored files and directories, except what `seed` leaves
  * behind, then loses any copy its own rules don't ignore. a slot where `live` finds a session, or where a Witch holds
- * the lock of a prompt it took, gets nothing more. each other one gets `pnpm install` if it has a `pnpm-lock.yaml` and
+ * the lock of a prompt it took or is the process that took one, gets nothing more. each other one gets `pnpm install` if it has a `pnpm-lock.yaml` and
  * a Ghostty tab, with a `prompt` left in its Git directory for the Witch that tab starts, withheld from a slot with an
  * error. never removes or moves a worktree.
  */
-export async function spawnWorktrees(
+async function fillSlots(
   cwd: string,
   count: number,
   {
@@ -499,9 +541,13 @@ export async function spawnWorktrees(
 
   const idle = async (spawned: Spawned) => {
     try {
-      const taking = takerFile(await gitDirectory(run, spawned.path));
+      const directory = await gitDirectory(run, spawned.path);
 
-      return !(await live(spawned.path)) && !(await lockedFiles([taking])).size;
+      return (
+        !(await live(spawned.path)) &&
+        !(await lockedFiles([takerFile(directory)])).size &&
+        !(await takerRuns(directory))
+      );
     } catch (error) {
       report(spawned, failure(error));
 
@@ -563,8 +609,9 @@ export async function spawnWorktrees(
       [
         '-e',
         openTab,
-        // on the command alone, so no later witch in the tab's shell holds the token
-        file ? `WITCH_SPAWNED=${token} witch` : 'witch',
+        // on the command alone, so no later witch in the tab's shell holds the token. env, since tcsh has no
+        // assignment prefix
+        file ? `env WITCH_SPAWNED=${token} witch` : 'witch',
         spawned.path,
       ],
       { cwd: main, timeout: 0 },
