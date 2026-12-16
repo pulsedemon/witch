@@ -302,7 +302,7 @@ async function leftPrompts(main: string) {
   return Object.fromEntries(
     await Promise.all(
       (await readdir(directory))
-        .filter((name) => name.startsWith('witch-spawn-prompt.'))
+        .filter((name) => /^witch-spawn-prompt\.[0-9a-f-]{36}$/.test(name))
         .map(async (name) => [
           name,
           JSON.parse(await readFile(join(directory, name), 'utf8')) as unknown,
@@ -357,9 +357,45 @@ test('a prompt reaches only a Witch started in its slot with its token, once', a
   );
 
   assert.deepEqual(await leftPrompts(main), { [name]: left });
-  assert.equal(await takePrompt(slot(1), token, idle), prompt);
+
+  // the refused take left no record of itself to hold the slot
+  assert.equal(
+    await readFile(join(dirname(file), 'witch-spawn-taker'), 'utf8'),
+    '',
+  );
+
+  // kept for a Witch whose startup fails before it saves the prompt
+  assert.deepEqual(await takePrompt(slot(1), token, idle), {
+    prompt,
+    kept: `${file}.taken`,
+  });
+
+  assert.deepEqual(JSON.parse(await readFile(`${file}.taken`, 'utf8')), left);
   assert.equal(await takePrompt(slot(1), token, idle), undefined);
   assert.deepEqual(await leftPrompts(main), {});
+});
+
+test('a slot whose prompt still awaits its tab gets no install or tab from a later spawn', async () => {
+  const { main, slot } = await checkout();
+  const { run, osascriptArgs, installs } = recording();
+  const options = { run, live: idle, prompt: 'first' };
+  await spawnWorktrees(main, 1, options);
+  const [name] = Object.keys(await leftPrompts(main));
+  const file = join(main, '.git/worktrees', basename(slot(1)), name!);
+
+  assert.deepEqual((await spawnWorktrees(main, 1, options)).slots, [
+    {
+      path: slot(1),
+      slot: true,
+      created: false,
+      opened: false,
+      error: `the prompt in ${file} awaits its tab; remove it to reuse the slot`,
+    },
+  ]);
+
+  assert.equal(osascriptArgs().length, 1);
+  assert.deepEqual(installs(), [slot(1)]);
+  assert.deepEqual(Object.keys(await leftPrompts(main)), [name]);
 });
 
 test('a slot whose Witch took a prompt gets no install, tab or second prompt while it runs', async () => {
@@ -368,7 +404,7 @@ test('a slot whose Witch took a prompt gets no install, tab or second prompt whi
   const options = { run, live: async () => false, prompt: 'first' };
   await spawnWorktrees(main, 1, options);
   const token = tokenOf(osascriptArgs()[0]![2]!);
-  assert.equal(await takePrompt(slot(1), token, idle), 'first');
+  assert.equal((await takePrompt(slot(1), token, idle))?.prompt, 'first');
 
   for (const prompt of ['second', '']) {
     const { slots } = await spawnWorktrees(main, 1, { ...options, prompt });
@@ -398,17 +434,16 @@ test('a slot whose Witch took a prompt gets no install, tab or second prompt whi
 test('a slot stays taken across a restart, which keeps the process and drops its lock', async () => {
   const { main, slot } = await checkout();
   const { run, osascriptArgs } = recording();
-  const options = { run, live: idle, prompt: 'first' };
-  await spawnWorktrees(main, 1, options);
+  const options = { run, live: idle };
+  await spawnWorktrees(main, 1, { ...options, prompt: 'first' });
   const directory = join(main, '.git/worktrees', basename(slot(1)));
   const taker = join(directory, 'witch-spawn-taker');
   const running = await identifyProcess(process.pid);
   await writeFile(taker, JSON.stringify(running));
-
-  await assert.rejects(
-    takePrompt(slot(1), tokenOf(osascriptArgs()[0]![2]!), idle),
-    /still runs/,
-  );
+  const token = tokenOf(osascriptArgs()[0]![2]!);
+  await assert.rejects(takePrompt(slot(1), token, idle), /still runs/);
+  // the restarted Witch's record alone holds the slot
+  await rm(join(directory, `witch-spawn-prompt.${token}`));
 
   assert.equal(
     (await spawnWorktrees(main, 1, options)).slots[0]!.opened,

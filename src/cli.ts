@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -33,7 +34,8 @@ Options:
                        beside the main checkout for a slot Git registers no
                        worktree for and reusing one wherever it moved, and open a
                        Ghostty tab running witch in each one without an open
-                       session, on the prompt if given
+                       session, on the prompt if given; a slot whose setup or
+                       prompt handoff failed opens without the prompt
   -h, --help           show this help
 
 Agent control (use the prefix supplied in the current Witch context):
@@ -216,11 +218,29 @@ if (familiar) {
     try {
       const { sessionsIn, takePrompt } = await import('./cli/spawn.js');
 
-      prompt = await takePrompt(
+      const taken = await takePrompt(
         process.cwd(),
         spawned,
         sessionsIn(resolve(values['state-dir'] ?? defaultState)),
       );
+
+      if (taken) {
+        prompt = taken.prompt;
+
+        // startup can fail before the session saves the prompt, so its file goes only on a clean exit
+        process.once('exit', (code) => {
+          if (code)
+            process.stderr.write(
+              `witch: the spawn prompt stays in ${taken.kept}\n`,
+            );
+          else
+            try {
+              rmSync(taken.kept, { force: true });
+            } catch {
+              // the next Witch to take a prompt here removes it
+            }
+        });
+      }
     } catch (error) {
       process.stderr.write(
         `witch: could not take the spawn prompt: ${errorMessage(error)}\n`,
