@@ -1,5 +1,5 @@
 import { turns } from './claude-turns.mjs';
-import { marker, once } from './native-markers.mjs';
+import { checkMarkers, marker, once } from './native-markers.mjs';
 import { peerAnswer } from './peer-answer.mjs';
 import { setInterval, clearInterval, setImmediate } from 'node:timers';
 import process from 'node:process';
@@ -141,6 +141,11 @@ const task = (subtype, fields) =>
   send({ type: 'system', subtype, ...fields, uuid: randomUUID(), session_id });
 
 function startScriptedFrames() {
+  if (process.channel) {
+    process.on('message', checkMarkers);
+    process.channel.unref();
+  }
+
   const read = (index) =>
     once(`events-${index}.json`, () => {
       for (const frame of JSON.parse(

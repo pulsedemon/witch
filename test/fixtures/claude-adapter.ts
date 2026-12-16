@@ -4,6 +4,7 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setImmediate as tick } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { vi } from 'vitest';
 import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
@@ -11,7 +12,7 @@ import { writeJson } from '../../src/persistence/json.js';
 import { ClaudeAdapter } from '../../src/agents/claude/adapter.js';
 import type { AgentEvent, SessionOptions } from '../../src/agents/types.js';
 import { scratch } from './scratch.js';
-import { eventLog, until, written } from './within.js';
+import { eventLog, onChange, written } from './within.js';
 
 const claude = fileURLToPath(new URL('./claude.mjs', import.meta.url));
 
@@ -262,7 +263,7 @@ export function frameWriter(
   cwd: string,
   received: (name: string) => boolean | Promise<boolean>,
   child: ChildProcessWithoutNullStreams,
-  attempts?: number,
+  signal?: AbortSignal,
 ) {
   let stdout = '';
   let stderr = '';
@@ -291,10 +292,27 @@ export function frameWriter(
     const started = performance.now();
 
     try {
-      await until(
-        'native frame barrier',
-        () => received(`barrier-${index}`),
-        attempts,
+      // the directory watcher can miss the rename on macOS. both signals consume the same marker once.
+      if (child.connected)
+        await new Promise<void>((resolve, reject) => {
+          child.send('frame-written', (error) =>
+            error ? reject(error) : resolve(),
+          );
+        });
+
+      await onChange(
+        (notify) => {
+          child.stdout.on('data', notify);
+
+          return () => child.stdout.off('data', notify);
+        },
+        async () => {
+          // let the adapter consume the entire chunk before checking the barrier.
+          await tick();
+
+          return received(`barrier-${index}`);
+        },
+        signal ?? 'native frame barrier',
       );
     } catch (cause) {
       throw new Error(

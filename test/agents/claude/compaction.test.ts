@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import { content, scriptedFixture } from '../../fixtures/claude-adapter.js';
 import { settled, within } from '../../fixtures/within.js';
 import { state } from '../../fixtures/claude-background.js';
@@ -25,6 +25,38 @@ async function scripted(sessionState = true) {
 }
 
 const idle = state('idle');
+
+test('scripted Claude delivers each frame batch once without directory notifications', async (t) => {
+  const preload = `
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    fs.watch = () => ({ ref() {}, unref() {} });
+    syncBuiltinESMExports();
+  `;
+
+  vi.stubEnv(
+    'NODE_OPTIONS',
+    `${process.env.NODE_OPTIONS ?? ''} --import=data:text/javascript,${encodeURIComponent(preload)}`,
+  );
+
+  t.onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const f = await scriptedFixture('compaction');
+  t.onTestFinished(() => f.session.close());
+  await f.emit(idle);
+  await f.emit(idle);
+
+  assert.deepEqual(
+    f.events.flatMap((event) =>
+      event.type === 'skills' && event.skills[0]?.name.startsWith('barrier-')
+        ? [event.skills[0].name]
+        : [],
+    ),
+    ['barrier-1', 'barrier-2'],
+  );
+});
 
 const boundary = {
   type: 'system',

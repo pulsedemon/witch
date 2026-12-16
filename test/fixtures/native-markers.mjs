@@ -4,11 +4,11 @@ import process from 'node:process';
 // macOS rebuilds the process's event stream when a directory watch opens or closes, losing pending notifications.
 const waiting = new Set();
 
-const changed = () => {
+export const checkMarkers = () => {
   for (const check of [...waiting]) check();
 };
 
-const watcher = watch(process.cwd(), { persistent: false }, changed);
+const watcher = watch(process.cwd(), { persistent: false }, checkMarkers);
 let holds = 0;
 
 export function once(file, then, persistent = false) {
