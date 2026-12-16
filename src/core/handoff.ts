@@ -1,9 +1,21 @@
 import type { AgentSession, Subagent } from '../agents/types.js';
+import { NativeStopTimeout } from '../agents/shutdown.js';
 import { errorMessage, Refusal } from '../errors.js';
+import { nativeProcessKeys } from '../persistence/process.js';
+import type { ConversationStore } from '../persistence/store.js';
+import { readSubmission } from '../persistence/submission.js';
 import { familiarIdentity } from './familiars.js';
 import type { ModelSelection } from './runtime/models.js';
 import type { SwitchHost } from './runtime-switch.js';
-import { contextStart, stagedSession } from './state.js';
+import { clearDelivery, contextStart, stagedSession } from './state.js';
+import {
+  answers,
+  holdFollowers,
+  joining,
+  openingReply,
+  questionDue,
+} from './queue.js';
+import { shellCommand } from './prompts.js';
 import type { ConversationRecord, DisplayItem } from './state.js';
 
 /**
@@ -55,6 +67,7 @@ export interface PreparedSummary {
 
 interface HandoffOptions {
   prepared?: PreparedSummary;
+  balancing?: HandoffReplies;
   /** false skips asking the source, which usage exhaustion leaves unable to answer. */
   summarize?: boolean;
   continueTask?: true;
@@ -66,21 +79,155 @@ interface HandoffOptions {
   stillRequested?(): boolean;
 }
 
+interface ProvisionalHandoff {
+  state: Handoff;
+  rollback(ready: () => boolean): Promise<boolean>;
+}
+
+type Handoff = NonNullable<ConversationRecord['handoff']>;
+
+/** the shown batch leaves the recorded queue, which still includes prompts awaiting admission. */
+export class HandoffReplies {
+  private readonly batchAnswers: boolean;
+  private readonly shell: boolean;
+  questionIncluded = false;
+  refused = false;
+
+  constructor(
+    prompts: readonly string[],
+    private readonly conversation: ConversationRecord,
+  ) {
+    this.batchAnswers = prompts.some(answers);
+    this.shell = shellCommand(prompts[0] ?? '') !== undefined;
+  }
+
+  get needsQuestion(): boolean {
+    return this.batchAnswers || !!this.conversation.queue?.some(answers);
+  }
+
+  get missingQuestion(): boolean {
+    return !this.questionIncluded && this.needsQuestion;
+  }
+
+  get blocked(): boolean {
+    return (
+      this.batchAnswers ||
+      (!this.shell && joining(this.conversation.queue ?? []).some(answers))
+    );
+  }
+
+  get due(): boolean {
+    return questionDue(this.conversation);
+  }
+
+  check(): boolean {
+    this.refused ||= this.missingQuestion;
+
+    return !this.refused;
+  }
+}
+
+export function activate(move: Handoff, input = false): void {
+  delete move.previous;
+  delete move.previousSession;
+  move.activated = true;
+
+  if (input) {
+    delete move.awaitingInput;
+    delete move.unsubmitted;
+  }
+}
+
+/** a reopened conversation has already stopped its old native processes. */
+export async function recoverHandoff(files: ConversationStore): Promise<void> {
+  const { record } = files;
+  const move = record.handoff;
+  const session = record.sessions[record.agent];
+  const choice = session?.nextTurnChoice;
+
+  const receipt =
+    choice || move?.submission ? await readSubmission(files) : undefined;
+
+  if (choice && receipt?.kind === 'input' && receipt.choice === choice)
+    delete session.nextTurnChoice;
+
+  if (!move) return;
+
+  if (move.balanced && record.agent === move.to) {
+    const submission = move.submission;
+    const attempted = receipt && receipt.id === submission?.id;
+
+    if (attempted && submission && session?.id === submission.session) {
+      if (
+        receipt.kind === 'input' &&
+        move.awaitingInput &&
+        !questionDue(record)
+      )
+        holdFollowers(record);
+
+      activate(move, receipt.kind === 'input');
+      session.hasHistory = true;
+
+      if (receipt.kind === 'compact') clearDelivery(session);
+      else if (receipt.context) move.contextSession = session.id;
+    }
+
+    const retract = (id: string) =>
+      files.append({
+        id,
+        kind: 'user',
+        cwd: record.cwd,
+        text: '',
+        retracted: true,
+      });
+
+    if (submission?.steer) {
+      const { row, index } = submission.steer;
+
+      if (attempted && receipt.kind === 'steer') {
+        record.queue?.splice(index, 1);
+
+        if (!record.queue?.length) delete record.queue;
+      } else await retract(row);
+    }
+
+    delete move.submission;
+
+    if (move.unsubmitted) {
+      const { row, prompts } = move.unsubmitted;
+      record.queue = [...prompts, ...(record.queue ?? [])];
+      await retract(row);
+      delete move.unsubmitted;
+    }
+
+    if (move.activated) return;
+
+    record.agent = move.from;
+
+    if (move.previousSession) record.sessions[move.to] = move.previousSession;
+    else delete record.sessions[move.to];
+  }
+
+  if (!move.activated) record.handoff = move.previous;
+}
+
 export async function handoff(
   host: HandoffHost,
   selection: ModelSelection,
   {
-    summarize = true,
+    balancing,
+    summarize = !balancing,
     continueTask,
     ready,
     stillRequested,
     workers,
     prepared,
   }: HandoffOptions = {},
-): Promise<void> {
+): Promise<void | ProvisionalHandoff> {
   const { agent } = selection;
   const conversation = host.conversation();
   const from = conversation.agent;
+  const source = balancing && host.session();
   const lastTurn = conversation.lastTurn;
 
   const resumeTurn =
@@ -89,14 +236,14 @@ export async function handoff(
 
   const unfinished = continueTask || resumeTurn;
   const previous = conversation.sessions[agent];
-  let activated = false;
+  let destinationSaved = false;
   // the handoff this one replaced, which the source may already have consumed while summarizing
   let replaced: ConversationRecord['handoff'];
   let overwritten = false;
 
   try {
     let summary = prepared?.summary ?? '';
-    let fallback = prepared?.fallback ?? false;
+    let fallback = prepared?.fallback ?? !!balancing;
     let summaryRows = prepared?.summaryRows;
     const { items } = host.snapshot();
     const context = items.slice(contextStart(items));
@@ -139,12 +286,56 @@ export async function handoff(
       else throw new Error(result.error ?? 'Handoff was interrupted');
     }
 
+    let preview: { items: readonly DisplayItem[]; text: string } | undefined;
+
+    const transcript = (
+      items: readonly DisplayItem[],
+      budget = transcriptLimit,
+      positions?: ReadonlyMap<string, { length: number }>,
+    ) => {
+      if (
+        preview?.items === items &&
+        budget === transcriptLimit &&
+        !balancing?.missingQuestion
+      )
+        return preview.text;
+
+      const text = transcriptContext(
+        items.slice(contextStart(items)),
+        budget,
+        positions,
+        balancing,
+      );
+
+      preview = { items, text };
+
+      return text;
+    };
+
+    let canConnect = ready;
+
+    if (balancing) {
+      canConnect = () => {
+        if (ready?.() === false) return false;
+
+        transcript(host.snapshot().items);
+
+        return balancing.check();
+      };
+
+      if (!canConnect()) return;
+    }
+
     replaced = conversation.handoff;
     overwritten = true;
 
     const pending = {
       from,
       to: agent,
+      ...(balancing && {
+        balanced: true as const,
+        awaitingInput: true as const,
+      }),
       summary,
       ...(summaryRows && { summaryRows }),
       activated: false,
@@ -156,7 +347,7 @@ export async function handoff(
 
     if (host.cancelled()) throw new Error('Handoff was interrupted');
 
-    const session = await host.connect(selection, ready, () => ({
+    const session = await host.connect(selection, canConnect, () => ({
       summary: pending.summary,
       fallback,
       ...(summaryRows && { summaryRows }),
@@ -174,6 +365,13 @@ export async function handoff(
 
     if (stillRequested?.() === false)
       throw new Refusal('Usage switch canceled', true);
+
+    const selected = await host.select(session, selection);
+
+    if (stillRequested?.() === false)
+      throw new Refusal('Usage switch canceled', true);
+
+    if (host.cancelled()) throw new Error('Handoff was interrupted');
 
     if (fallback) {
       const { items } = host.snapshot();
@@ -273,8 +471,8 @@ export async function handoff(
       conversation.handoff.summary = [
         carried,
         omission,
-        transcriptContext(
-          items.slice(contextStart(items)),
+        transcript(
+          items,
           transcriptLimit - carried.length - omission.length,
           positions,
         ),
@@ -282,13 +480,6 @@ export async function handoff(
         .filter(Boolean)
         .join('\n\n');
     }
-
-    const selected = await host.select(session, selection);
-
-    if (stillRequested?.() === false)
-      throw new Refusal('Usage switch canceled', true);
-
-    if (host.cancelled()) throw new Error('Handoff was interrupted');
 
     conversation.agent = agent;
     const staged = stagedSession(conversation);
@@ -298,16 +489,42 @@ export async function handoff(
           ...staged,
           model: selected.model,
           requestedModel: selected.requestedModel,
+          nextTurnChoice: selected.nextTurnChoice,
           effort: selected.effort,
           contextWindow: selected.contextWindow ?? staged.contextWindow,
         }
       : selected;
 
-    delete conversation.handoff.previous;
-    conversation.handoff.activated = true;
+    const move = conversation.handoff;
+
+    if (balancing) {
+      move.previousSession = previous;
+
+      if (balancing.questionIncluded) move.questionIncluded = true;
+    } else activate(move);
+
     await host.save();
-    activated = true;
+    destinationSaved = true;
     host.publish({ conversation, native: host.session()?.info });
+
+    if (balancing)
+      return {
+        state: move,
+        async rollback(ready) {
+          const restore = await host.coordination()?.quiesce();
+
+          if (!ready()) {
+            restore?.();
+
+            return false;
+          }
+
+          await recover(true, !!restore);
+
+          return true;
+        },
+      };
+
     const readyToContinue = stillRequested?.() !== false;
     host.activated?.(readyToContinue);
     const finalSummary = conversation.handoff.summary;
@@ -337,7 +554,39 @@ export async function handoff(
 
     await host.save();
   } catch (error) {
-    if (!activated) {
+    await recover(!destinationSaved || !!balancing);
+
+    if (
+      !balancing ||
+      destinationSaved ||
+      error instanceof NativeStopTimeout ||
+      error instanceof AggregateError ||
+      (!host.session() && nativeProcessKeys.some((key) => conversation[key]))
+    )
+      throw error;
+
+    if (!host.cancelled())
+      host.notice(
+        `Could not move this turn to ${selection.id}: ${errorMessage(error)}`,
+      );
+  }
+
+  async function recover(rollback: boolean, quiesced = false): Promise<void> {
+    let failure: Error | undefined;
+
+    const failed = (operation: string, error: unknown) => {
+      const message = `${operation} after the failed runtime switch also failed: ${errorMessage(error)}`;
+      failure ??= new Error(message, { cause: error });
+      host.notice(message);
+    };
+
+    // the live destination owns the conversation until shutdown is confirmed.
+    if (rollback && destinationSaved)
+      await host
+        .disconnect(quiesced)
+        .catch((error: unknown) => failed('Closing the session', error));
+
+    if (rollback && !failure) {
       conversation.agent = from;
 
       if (overwritten) {
@@ -345,14 +594,15 @@ export async function handoff(
         else delete conversation.handoff;
       }
 
-      if (host.session()?.info.agent === agent)
-        await host
-          .disconnect()
-          .catch((disconnectError: unknown) =>
-            host.notice(
-              `Closing the session after the failed runtime switch also failed: ${errorMessage(disconnectError)}`,
-            ),
-          );
+      if (!destinationSaved) {
+        try {
+          if (host.session()?.info.agent === agent) await host.disconnect();
+          // disconnect drops the link before close settles. both adapters retain the original close promise.
+          else if (source && !host.session()) await source.close();
+        } catch (error) {
+          failed('Closing the session', error);
+        }
+      }
 
       if (previous) conversation.sessions[agent] = previous;
       else delete conversation.sessions[agent];
@@ -360,11 +610,7 @@ export async function handoff(
 
     await host
       .save()
-      .catch((saveError: unknown) =>
-        host.notice(
-          `Saving the conversation after the failed runtime switch also failed: ${errorMessage(saveError)}`,
-        ),
-      );
+      .catch((error: unknown) => failed('Saving the conversation', error));
 
     host.publish({
       conversation,
@@ -374,19 +620,17 @@ export async function handoff(
 
     const coordination = host.coordination();
 
-    if (!activated && coordination) {
+    if (rollback && coordination) {
       try {
         const { project } = await host.memory().scopePaths(conversation.cwd);
 
         if (!host.closed()) await coordination.activate(conversation, project);
-      } catch (recoveryError) {
-        host.notice(
-          `Restoring coordination after the failed runtime switch also failed: ${errorMessage(recoveryError)}`,
-        );
+      } catch (error) {
+        failed('Restoring coordination', error);
       }
     }
 
-    throw error;
+    if (balancing && failure) throw failure;
   }
 }
 
@@ -411,13 +655,14 @@ export function interruptedFamiliarContext(
 }
 
 /**
- * handoff context rebuilt from the transcript when the source can't summarize. unread prompts are left out, since the queue sends them again.
- * earlier user messages and the agent message each replies to outrank older output, since rerunning a tool can't recover them.
+ * rebuild from the transcript when the source can't summarize or balancing skips the summary request.
+ * the queue resends unread prompts. earlier user messages and their questions outrank recoverable tool output.
  */
 export function transcriptContext(
   items: readonly DisplayItem[],
   budget = transcriptLimit,
   carriedRows: ReadonlyMap<string, { length: number }> = new Map(),
+  balancing?: HandoffOptions['balancing'],
 ): string {
   const rows = items
     .toReversed()
@@ -431,7 +676,14 @@ export function transcriptContext(
   const texts = rows.map((item) => {
     const body = item.reportRun === undefined ? item.text : '';
 
-    if (item.kind === 'user') return `User: ${body}`;
+    if (item.kind === 'user') {
+      const images =
+        balancing && item.images?.length
+          ? ` (saved images: ${JSON.stringify(item.images)})`
+          : '';
+
+      return `User${images}: ${body}`;
+    }
 
     if (item.kind === 'assistant')
       return `${item.title ?? 'Assistant'}: ${body}`;
@@ -505,13 +757,8 @@ export function transcriptContext(
     );
   };
 
-  // the remainder is a separate user instruction when the opening answer loses its question.
   const replies = rows.map((row) =>
-    row.kind === 'user'
-      ? /^(?:yes|no|nope|ok(?:ay)?|sure|go ahead|proceed|do it)(?:[,.!]?\s+(?:please|go ahead(?: and)?|proceed|do it|do that|thanks|thank you|(?:that )?sounds good))*(?:[,.!]+(?:\s+|$)|$)/iu.exec(
-          row.text.trim(),
-        )
-      : null,
+    row.kind === 'user' ? openingReply(row.text.trim()) : undefined,
   );
 
   let anchor: number | 'unavailable' | undefined;
@@ -539,11 +786,21 @@ export function transcriptContext(
     }
   }
 
+  // the incoming reply travels as native input, so it isn't among the rows that reserve their question below.
+  if (
+    balancing &&
+    typeof anchor === 'number' &&
+    texts[anchor]!.length <= room()
+  )
+    keep(anchor);
+
   const latestQuestion = questions.get(request);
   const skippedReplies = new Set<number>();
   const carried = (index: number) => carriedRows.has(rows[index]!.id);
 
   const resultTexts = rows.map((row, index) => {
+    if (kept.has(index)) return;
+
     const prefix = carriedRows.get(row.id);
 
     if (!prefix) return texts[index];
@@ -553,9 +810,7 @@ export function transcriptContext(
   });
 
   const omitAnswer = (index: number, available: number) => {
-    const rest = rows[index]!.text.trim()
-      .slice(replies[index]![0].length)
-      .trim();
+    const rest = rows[index]!.text.trim().slice(replies[index]!.length).trim();
 
     if (!rest) {
       skippedReplies.add(index);
@@ -596,7 +851,7 @@ export function transcriptContext(
 
   if (latestQuestion === 'unavailable' && replies[request]) {
     omitAnswer(request, room());
-  } else if (typeof latestQuestion !== 'number') {
+  } else if (typeof latestQuestion !== 'number' || kept.has(latestQuestion)) {
     if (request !== -1) fillTruncating([request]);
   } else if (
     texts[request]!.length + texts[latestQuestion]!.length + 2 <=
@@ -644,13 +899,19 @@ export function transcriptContext(
 
   fillTruncating(remaining, resultTexts);
 
+  if (balancing)
+    balancing.questionIncluded =
+      typeof anchor === 'number' && kept.get(anchor) === texts[anchor];
+
   const omitted =
     remaining.some((index) => !kept.has(index)) || skippedReplies.size
       ? ' Some transcript rows are omitted.'
       : '';
 
   return [
-    `The previous runtime could not summarize, so Witch rebuilt this from the conversation transcript.${omitted}`,
+    balancing
+      ? `Witch moved this turn for capacity and rebuilt context from the conversation transcript.${omitted}`
+      : `The previous runtime could not summarize, so Witch rebuilt this from the conversation transcript.${omitted}`,
     ...[...kept]
       .sort(([left], [right]) => right - left)
       .map(([, text]) => text),

@@ -1,6 +1,6 @@
 import { waitWhile } from './snapshot.js';
 import { errorMessage } from '../errors.js';
-import type { AgentSession, TurnResult } from '../agents/types.js';
+import type { AgentSession, SendOptions, TurnResult } from '../agents/types.js';
 import type { Phase } from './state.js';
 
 interface Request {
@@ -16,6 +16,7 @@ interface Owner {
     closed: boolean;
     halted: boolean;
     replied: boolean;
+    awaitingInput?: boolean;
     reserved?: boolean;
     agent?: string;
     parent?: Promise<unknown>;
@@ -44,13 +45,14 @@ export async function compactSession(
   cancelled: () => boolean,
   notice: (text: string) => void,
   admitted: () => boolean,
+  prepare: (session: AgentSession) => Pick<SendOptions, 'canStart' | 'onWrite'>,
 ): Promise<TurnResult> {
   const interrupted: TurnResult = { status: 'interrupted', text: '' };
   const unsent: TurnResult = { ...interrupted, inputUnsent: true };
 
   if (!admitted()) return unsent;
 
-  let result = interrupted;
+  let result: TurnResult;
   let session: AgentSession | undefined;
 
   try {
@@ -58,14 +60,15 @@ export async function compactSession(
 
     if (!admitted()) return unsent;
 
-    if (!session) return interrupted;
+    if (!session || cancelled() || session.closed) return interrupted;
 
-    if (!cancelled() && !session.closed)
-      if (session.info.hasHistory) result = await session.compact();
-      else {
-        notice('No conversation history to compact');
-        result = { status: 'completed', text: '' };
-      }
+    if (session.info.hasHistory) {
+      const { canStart, onWrite } = prepare(session);
+      result = await session.compact(canStart, onWrite);
+    } else {
+      notice('No conversation history to compact');
+      result = { status: 'completed', text: '' };
+    }
   } catch (error) {
     if (!session && !admitted()) return unsent;
 
@@ -162,7 +165,10 @@ export class Compaction {
 
     if (this.running) {
       const result = await this.running.catch(() => undefined);
-      success = result?.status === 'completed';
+
+      success = result?.inputUnsent
+        ? undefined
+        : result?.status === 'completed';
 
       joinedExhaustion =
         result?.exhausted === true ||
@@ -172,6 +178,7 @@ export class Compaction {
     } else if (
       !request.cancelled &&
       !state.reserved &&
+      !state.awaitingInput &&
       state.phase === 'running'
     ) {
       const native = state.session?.compactDuringTurn?.();

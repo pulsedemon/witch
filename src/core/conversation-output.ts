@@ -7,6 +7,73 @@ import {
   type ConversationRecord,
   type DisplayUpdate,
 } from './state.js';
+import {
+  answerNotice,
+  type PeerRequest,
+} from './coordination/peer-requests.js';
+import {
+  checkLabel,
+  repairContinuation,
+  type Repair,
+} from './repository/pr-repair.js';
+import type { MergeFollowup } from './repository/merge-continuation.js';
+import {
+  continuationInstruction,
+  type ReviewContinuation,
+} from './review/review-continuation.js';
+import {
+  reviewInstruction,
+  type ReviewBatch,
+} from './review/feedback-receipts.js';
+
+export interface TurnNotice {
+  requests?: readonly PeerRequest[];
+  review?: ReviewBatch;
+  repair?: Repair;
+  merge?: MergeFollowup;
+}
+
+export function turnNotice(
+  prompt: string,
+  { requests, review, repair, merge }: TurnNotice,
+): string {
+  if (requests) return answerNotice(requests);
+
+  if (review)
+    return `Handling ${review.items.length} review findings on #${review.pullRequest.number}.`;
+
+  if (repair) {
+    if (repair.failed)
+      return `Repairing failed checks on #${repair.pullRequest.number}: ${repair.failed.map((check) => checkLabel(check)).join(', ')}.`;
+
+    if (repair.blocked)
+      return `Repairing the blocked merge on #${repair.pullRequest.number} into ${repair.pullRequest.base}.`;
+
+    return `Repairing the conflict on #${repair.pullRequest.number} with ${repair.pullRequest.base}.`;
+  }
+
+  if (merge)
+    return merge.release?.only
+      ? `Releasing finished work for #${merge.pullRequest.number}.`
+      : `Continuing after #${merge.pullRequest.number} merged.`;
+
+  return prompt;
+}
+
+/** Witch's instruction for a review's continuation. it repeats the parked feedback turn's instruction, or gives a repair its pre-push steps, so a handoff meanwhile can't lose its pull request, batch or publication rules. */
+export function resumed(
+  continuation: ReviewContinuation,
+  { review, repair }: TurnNotice,
+): string {
+  const prompt = continuationInstruction(continuation, !!review, !!repair);
+
+  if (review)
+    return `${prompt}\n\nThe review-feedback turn this continues had this instruction:\n${reviewInstruction(review)}`;
+
+  return repair
+    ? `${prompt}\n\n${repairContinuation(repair, continuation.limit)}`
+    : prompt;
+}
 
 interface OutputHost {
   snapshot(): Snapshot;
@@ -87,9 +154,13 @@ export class ConversationOutput {
   };
 
   /** returns a function that takes the row back out of the transcript. */
-  readonly userRow = (text: string, images?: string[]): (() => void) => {
+  readonly userRow = (
+    text: string,
+    images?: string[],
+    id: string = randomUUID(),
+  ): (() => void) => {
     const row = {
-      id: randomUUID(),
+      id,
       kind: 'user' as const,
       text,
       cwd: this.cwd(),

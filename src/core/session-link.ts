@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { errorMessage } from '../errors.js';
 import { FamiliarCleanup } from '../agents/familiar-process.js';
+import { NativeStopTimeout } from '../agents/shutdown.js';
 import type {
   AgentEvent,
   AgentSession,
@@ -11,7 +12,7 @@ import type {
 } from '../agents/types.js';
 import type { MemoryScope } from '../memory/memory.js';
 import type { Workspace } from '../memory/workspace.js';
-import { processReports } from '../persistence/process.js';
+import { nativeProcessKeys, processReports } from '../persistence/process.js';
 import type { ConversationStore, StateStore } from '../persistence/store.js';
 import { stoppedActivity } from './background-activity.js';
 import { interruptedFamiliarContext } from './handoff.js';
@@ -28,8 +29,8 @@ import type { Snapshot } from './snapshot.js';
 import { castRow } from './spells.js';
 import {
   agentDisplay,
-  clearDelivery,
   clearConversationContext,
+  recordCompaction,
   recordSession,
   type ConversationRecord,
 } from './state.js';
@@ -92,11 +93,33 @@ interface LinkHost {
 /** the open conversation's native session: connecting it, closing it and taking in its events. */
 export class SessionLink {
   private connected?: AgentSession;
+  private unconfirmed?: Error;
   private connection?: object;
   private aborter?: AbortController;
   private compactions = 0;
   private independentWrites = 0;
   private pendingTurnOwnership?: () => boolean;
+
+  get shutdownError(): Error | undefined {
+    return this.unconfirmed;
+  }
+
+  private shutdownFailed(error: unknown): void {
+    const record = this.host.record();
+
+    const timedOut = (failure: unknown): boolean =>
+      failure instanceof NativeStopTimeout ||
+      (failure instanceof AggregateError && failure.errors.some(timedOut));
+
+    if (!timedOut(error) && !nativeProcessKeys.some((key) => record?.[key]))
+      return;
+
+    this.unconfirmed ??= new Error(`Restart Witch: ${errorMessage(error)}`, {
+      cause: error,
+    });
+
+    this.host.publish({ phase: 'error', error: this.unconfirmed.message });
+  }
 
   /** tracks independent writes through staging; later worktree edits cannot change the captured tree. */
   memoryOwner(): () => boolean {
@@ -307,6 +330,8 @@ export class SessionLink {
     ready?: () => boolean,
     pendingMemory?: () => void,
   ): Promise<AgentSession | undefined> {
+    if (this.unconfirmed) throw this.unconfirmed;
+
     const live = this.live(agent);
 
     if (live && (!scope || scope.project === this.sessionProject)) return live;
@@ -503,6 +528,10 @@ export class SessionLink {
       this.usage.connected(session, conversation.cwd);
 
       return session;
+    } catch (error) {
+      if (!this.connected) this.shutdownFailed(error);
+
+      throw error;
     } finally {
       this.aborter = undefined;
     }
@@ -591,7 +620,16 @@ export class SessionLink {
     });
 
     try {
-      await session?.close(stop);
+      if (!session) return;
+
+      try {
+        await session.close(stop);
+      } catch (error) {
+        this.shutdownFailed(error);
+
+        throw error;
+      }
+
       const record = this.host.record();
 
       if (!record) return;
@@ -691,10 +729,7 @@ export class SessionLink {
         host.publish({ native: event.info, conversation });
     } else if (event.type === 'compacted') {
       this.compactions++;
-      const reference = conversation.sessions[agent];
-
-      if (reference) clearDelivery(reference);
-
+      recordCompaction(conversation, agent);
       host.persist(host.save());
       host.notice('Conversation compacted');
 
