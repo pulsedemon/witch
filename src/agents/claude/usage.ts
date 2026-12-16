@@ -211,6 +211,23 @@ export function accountReading(
   };
 }
 
+function usageReport(query: Query) {
+  return query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({
+    skipBehaviors: true,
+  });
+}
+
+export async function readAccount(
+  query: Query,
+  previous: AccountReading,
+): Promise<AccountReading> {
+  const account = accountReading(await usageReport(query), previous);
+
+  if (!account) throw new Error('Claude Code sent an unreadable usage report.');
+
+  return account;
+}
+
 interface Helper {
   input: InputQueue<SDKUserMessage>;
   abort: AbortController;
@@ -242,14 +259,14 @@ export class ClaudeUsage {
     private readonly onReport: (report: unknown, source: UsageSource) => void,
   ) {}
 
-  refresh(): void {
+  refresh(): Promise<void> | undefined {
     if (this.closed) return;
 
     clearTimeout(this.timer);
     this.timer = undefined;
     this.requested = true;
 
-    if (!this.busy) void this.read('main');
+    if (!this.busy) return this.read('main');
   }
 
   close(options: AgentStopOptions = {}): Promise<void> {
@@ -278,10 +295,7 @@ export class ClaudeUsage {
           if (this.closed) break;
 
           if (stream) {
-            const report =
-              await stream.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET(
-                { skipBehaviors: true },
-              );
+            const report = await usageReport(stream);
 
             if (!this.closed) this.onReport(report, source);
           }

@@ -299,9 +299,13 @@ export class FixtureAgent implements AgentAdapter {
         !shell &&
         (!turn || ((this.takesModel || replied()) && !this.reloads.has(model))),
       contextUsage: async () => usage.context,
-      compact: async () => {
+      compact: async (canStart, onWrite) => {
         if (closed) throw new Error('Session closed');
 
+        if (canStart && !(await canStart()))
+          return { status: 'interrupted', text: '', inputUnsent: true };
+
+        onWrite?.('compact');
         this.compactions.push(info.id);
         turn = Promise.withResolvers<TurnResult>();
         const held = this.gate ? await this.gate.hold(turn.promise) : undefined;
@@ -377,9 +381,10 @@ export class FixtureAgent implements AgentAdapter {
       respond: (id, response) => {
         this.responses.push([id, response]);
       },
-      shell: async (command): Promise<TurnResult> => {
+      shell: async (command, onWrite): Promise<TurnResult> => {
         if (closed) throw new Error('Session closed');
 
+        onWrite?.();
         this.shells.push(command);
         shellRow(command);
         shell = Promise.withResolvers<TurnResult>();
@@ -402,7 +407,7 @@ export class FixtureAgent implements AgentAdapter {
       },
       steer: async (
         prompt,
-        { command, skill, contextOnly, images = [], typed } = {},
+        { command, skill, contextOnly, images = [], typed, onWrite } = {},
       ) => {
         if (
           !turn ||
@@ -411,6 +416,8 @@ export class FixtureAgent implements AgentAdapter {
           (skill && this.refuseSkillSteer)
         )
           return false;
+
+        onWrite?.();
 
         if (contextOnly) this.contextSteers.push(prompt);
         else {
@@ -471,9 +478,26 @@ export class FixtureAgent implements AgentAdapter {
           answer,
           images = [],
           typed,
+          canStart,
+          onWrite,
+          canDispatch,
         } = {},
       ): Promise<TurnResult> => {
         if (closed) throw new Error('Session closed');
+
+        const beforeReports = this.id === 'codex' && context !== undefined;
+
+        const unsent = {
+          status: 'interrupted',
+          text: '',
+          inputUnsent: true,
+        } as const;
+
+        if (beforeReports) {
+          if (canStart && !(await canStart())) return unsent;
+
+          onWrite?.('context');
+        }
 
         const familiarReports =
           typeof pendingReports === 'function'
@@ -487,6 +511,17 @@ export class FixtureAgent implements AgentAdapter {
             inputUnsent: true,
             familiarReportDelivery: 'unread',
           };
+
+        if (
+          (!beforeReports && canStart && !(await canStart())) ||
+          (onWrite && canDispatch?.() === false)
+        )
+          return unsent;
+
+        if (!beforeReports && typed && context !== undefined)
+          onWrite?.('context');
+
+        onWrite?.('input');
 
         this.inputs.push({
           session: info.id,

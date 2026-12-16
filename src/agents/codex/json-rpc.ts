@@ -108,7 +108,9 @@ export class JsonRpc {
     {
       accept,
       deadline,
+      onWrite,
     }: {
+      onWrite?: () => void;
       accept?: (result: unknown) => void;
       deadline?: {
         milliseconds: number;
@@ -136,7 +138,7 @@ export class JsonRpc {
     this.pending.set(id, { result, accept, timer });
 
     try {
-      this.write({ id, method, params });
+      this.write({ id, method, params }, onWrite);
     } catch (error) {
       this.pending.delete(id);
       clearTimeout(timer);
@@ -180,10 +182,12 @@ export class JsonRpc {
     return false;
   }
 
-  private write(message: RpcMessage): void {
+  private write(message: RpcMessage, onWrite?: () => void): void {
     if (this.failure) throw this.failure;
 
-    this.process.stdin.write(`${JSON.stringify(message)}\n`);
+    const line = `${JSON.stringify(message)}\n`;
+    onWrite?.();
+    this.process.stdin.write(line);
   }
 
   private receive(line: string): void {

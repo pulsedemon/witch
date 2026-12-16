@@ -33,11 +33,10 @@ import {
   type RpcMessage,
 } from './json-rpc.js';
 import {
-  injectContext,
-  reportContext,
+  prepareInput,
+  startInput,
   reportErrorDelivery,
   steerTurn,
-  turnInput,
   type SteeringInput,
 } from './input.js';
 import { TurnText } from '../turn-text.js';
@@ -50,7 +49,6 @@ import {
   FileChangeProposals,
   messageQuestions,
   itemTool,
-  readTurnStart,
   turnErrorCodes,
   turnId,
   untooled,
@@ -58,7 +56,6 @@ import {
 import { parseRequest, requestResult } from './requests.js';
 import {
   checkLateReviewAnswer,
-  reviewDispatchDeadline,
   checkReviewTurn,
   reportReviewError,
   readReviewMessage,
@@ -193,6 +190,7 @@ class CodexSession implements AgentSession {
   readonly answerUsage?: AnswerUsage;
   info: SessionInfo;
   usage: Usage = {};
+  initialUsage?: Promise<void>;
   closed = false;
   /** a turn ends at its own `turn/completed`, which no familiar holds back. */
   readonly replied = false;
@@ -379,7 +377,7 @@ class CodexSession implements AgentSession {
     this.connected = true;
     this.publishContext();
 
-    if (!answer) void this.readAccountUsage();
+    if (!answer) this.initialUsage = this.readAccountUsage();
   }
 
   async models(): Promise<Model[]> {
@@ -529,9 +527,12 @@ class CodexSession implements AgentSession {
   }
 
   async send(prompt: string, options: SendOptions = {}): Promise<TurnResult> {
-    const { skill, context, purpose = 'user', answer, images = [] } = options;
-    const pendingReports = options.familiarReports;
-    const receipt = pendingReportReceipt(pendingReports);
+    const { skill, context, purpose = 'user', answer } = options;
+
+    const receipt: Pick<
+      TurnResult,
+      'familiarReportDelivery' | 'contextUnread'
+    > = pendingReportReceipt(options.familiarReports);
 
     if (purpose === 'peer-answer' && !this.options.answer) {
       const result = await this.answers.run(
@@ -559,20 +560,22 @@ class CodexSession implements AgentSession {
 
     try {
       await this.settings.saved;
-
-      if ((await this.configureCompaction(turn)) && context !== undefined) {
-        await injectContext(this.rpc, thread, context);
-        this.recordHistory();
-      }
+      const ready = await this.configureCompaction(turn);
+      const start = context === undefined && options.canStart;
+      const active = () => this.turn === turn && !turn.interrupted;
 
       const reports =
-        typeof pendingReports === 'function'
-          ? await pendingReports()
-          : (pendingReports ?? []);
+        ready &&
+        (await prepareInput(this.rpc, thread, options, receipt, active, () =>
+          this.recordHistory(),
+        ));
 
-      const active = this.turn === turn && !turn.interrupted;
-
-      if (reports === false || !active || options.canDispatch?.() === false) {
+      if (
+        reports === false ||
+        (start && !(await start())) ||
+        !active() ||
+        options.canDispatch?.() === false
+      ) {
         if (this.turn === turn) this.finish('interrupted');
 
         return {
@@ -582,41 +585,21 @@ class CodexSession implements AgentSession {
         };
       }
 
-      submitted = true;
-
-      if (reports.length) receipt.familiarReportDelivery = 'unconfirmed';
-      else delete receipt.familiarReportDelivery;
-
-      await this.rpc.request(
-        'turn/start',
-        {
-          threadId: thread,
-          additionalContext: reportContext(reports),
-          input: turnInput(
-            prompt,
-            images,
-            skill && path ? { name: skill.name, path } : undefined,
-          ),
-          effort: this.info.effort,
-          ...(this.options.answer
-            ? { outputSchema: this.options.answer.outputSchema }
-            : {}),
+      await startInput(this.rpc, turn, {
+        thread,
+        prompt,
+        input: options,
+        path,
+        reports,
+        receipt,
+        info: this.info,
+        review,
+        answer: this.options.answer,
+        onWrite: () => {
+          options.onWrite?.('input');
+          submitted = true;
         },
-        {
-          // the turn's own records can share the reply's chunk, so its id is known before they run
-          accept: (reply) => {
-            const id = readTurnStart(reply, review && this.info.id);
-
-            if (review) recordReviewStart(turn, 'repliedId', id);
-
-            turn.id = id;
-            turn.started.resolve(id);
-
-            if (reports.length) receipt.familiarReportDelivery = 'consumed';
-          },
-          ...(review && { deadline: reviewDispatchDeadline }),
-        },
-      );
+      });
 
       this.recordHistory();
     } catch (error) {
@@ -683,18 +666,34 @@ class CodexSession implements AgentSession {
       this.report({ context: undefined, contextWindow });
   }
 
-  async compact(): Promise<TurnResult> {
+  async compact(
+    canStart?: SendOptions['canStart'],
+    onWrite?: SendOptions['onWrite'],
+  ): Promise<TurnResult> {
     const turn = this.beginTurn();
     turn.compaction = { completed: false };
 
     try {
       await this.settings.saved;
 
-      if (!(await this.configureCompaction(turn))) return turn.finished.promise;
+      if (
+        !(await this.configureCompaction(turn)) ||
+        (canStart && !(await canStart())) ||
+        this.turn !== turn ||
+        turn.interrupted
+      ) {
+        if (this.turn === turn) this.finish('interrupted');
 
-      await this.rpc.request('thread/compact/start', {
-        threadId: this.info.id,
-      });
+        return { ...(await turn.finished.promise), inputUnsent: true };
+      }
+
+      await this.rpc.request(
+        'thread/compact/start',
+        {
+          threadId: this.info.id,
+        },
+        { onWrite: () => onWrite?.('compact') },
+      );
     } catch (error) {
       if (this.turn === turn) this.finish('failed', errorMessage(error));
     }
@@ -703,17 +702,18 @@ class CodexSession implements AgentSession {
   }
 
   /** Codex records the command and its output in the thread, and its turn ends without a reply. */
-  async shell(command: string): Promise<TurnResult> {
+  async shell(command: string, onWrite?: () => void): Promise<TurnResult> {
     const turn = this.beginTurn();
     turn.command = command;
 
     try {
       if (!(await this.configureCompaction(turn))) return turn.finished.promise;
 
-      await this.rpc.request('thread/shellCommand', {
-        threadId: this.info.id,
-        command,
-      });
+      await this.rpc.request(
+        'thread/shellCommand',
+        { threadId: this.info.id, command },
+        { onWrite },
+      );
 
       this.recordHistory();
     } catch (error) {
@@ -731,10 +731,16 @@ class CodexSession implements AgentSession {
     prompt: string,
     options: Parameters<AgentSession['steer']>[1] = {},
   ): Promise<boolean> {
+    if (options.skill) return false;
+
+    const outcome = await this.steerInput({
+      text: prompt,
+      images: options.images,
+      onWrite: options.onWrite,
+    });
+
     return (
-      !options.skill &&
-      (await this.steerInput({ text: prompt, images: options.images })) ===
-        'consumed'
+      outcome === 'consumed' || (!!options.onWrite && outcome === 'unconfirmed')
     );
   }
 
@@ -753,7 +759,8 @@ class CodexSession implements AgentSession {
 
     const id = input.report ? turn.id : await turn.started.promise;
 
-    if (!id || this.turn !== turn) return 'unread';
+    if (!id || this.turn !== turn || (input.onWrite && turn.interrupted))
+      return 'unread';
 
     return steerTurn(this.rpc, this.info.id, id, input, this.options.onEvent);
   }
@@ -1386,25 +1393,23 @@ class CodexSession implements AgentSession {
       return;
     }
 
+    const refuse = (text: string) => {
+      this.rpc.reject(message.id!, text);
+      this.options.onEvent({ type: 'notice', text, protocolError: true });
+    };
+
     let request;
 
     try {
       request = parseRequest(message, this.proposals);
     } catch (error) {
-      const text = `Witch could not read Codex's ${message.method} request: ${errorMessage(error)}`;
-      this.rpc.reject(message.id!, text);
-      this.options.onEvent({ type: 'notice', text, protocolError: true });
-
-      return;
+      return refuse(
+        `Witch could not read Codex's ${message.method} request: ${errorMessage(error)}`,
+      );
     }
 
-    if (!request) {
-      const text = `Unsupported native request: ${message.method}`;
-      this.rpc.reject(message.id!, text);
-      this.options.onEvent({ type: 'notice', text, protocolError: true });
-
-      return;
-    }
+    if (!request)
+      return refuse(`Unsupported native request: ${message.method}`);
 
     this.requests.set(request.id, message);
     this.options.onEvent({ type: 'request', request });
@@ -1416,19 +1421,15 @@ class CodexSession implements AgentSession {
   }
 
   readAccountUsage(): Promise<void> {
-    return (this.limitsRead ??= this.readLimitsOnce().finally(() => {
-      this.limitsRead = undefined;
-    }));
-  }
-
-  private async readLimitsOnce(): Promise<void> {
-    try {
-      const account = await this.account.read(this.rpc);
-
-      if (account) this.report({ account });
-    } catch {
-      // limits stay unreported
-    }
+    return (this.limitsRead ??= this.account
+      .read(this.rpc)
+      .then((account) => {
+        if (account) this.report({ account });
+      })
+      .catch(() => {})
+      .finally(() => {
+        this.limitsRead = undefined;
+      }));
   }
 
   private finish(

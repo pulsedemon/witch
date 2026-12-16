@@ -33,8 +33,10 @@ export interface Turn {
   spent?: boolean;
   commandRecords: Map<string, { records: string[]; writeAttempted: boolean }>;
   initialInput?: string;
-  /** the Witch context message sent ahead of a typed `initialInput`; its result isn't the turn's answer. */
+  inputUnread?: true;
+  /** Witch context precedes typed input and shares the initial input for automatic turns. */
   context?: string;
+  contextUnread?: true;
   initialReportDelivery?: ReportDelivery;
   /** keep native idle from settling the turn before the steered command's reply is queued. */
   held: boolean;
@@ -246,7 +248,10 @@ export function claudeResult(
 export function unreadInput(
   turn: Turn,
   queued: readonly string[],
-): Pick<TurnResult, 'unread' | 'unreadContext' | 'inputUnread'> {
+): Pick<
+  TurnResult,
+  'unread' | 'unreadContext' | 'inputUnread' | 'contextUnread'
+> {
   const unreadContext = queued.flatMap(
     (uuid) => turn.commandRecords.get(uuid)?.records ?? [],
   );
@@ -255,6 +260,9 @@ export function unreadInput(
 
   return {
     unread: queued.flatMap((uuid) => turn.inputs.get(uuid)?.prompt ?? []),
+    ...(turn.context && queued.includes(turn.context)
+      ? { contextUnread: true }
+      : {}),
     ...(queued.includes(turn.initialInput!) ? { inputUnread: true } : {}),
     ...(unreadContext.length ? { unreadContext } : {}),
   };
@@ -375,7 +383,12 @@ export function recordResult(
         turn.inputError ??= result.error;
     }
 
-  if (turn.context && uuids.every((uuid) => uuid === turn.context)) return;
+  if (
+    turn.context &&
+    turn.context !== turn.initialInput &&
+    uuids.every((uuid) => uuid === turn.context)
+  )
+    return;
 
   // Claude Code answers an interrupt with an error result whose text is its own diagnostic
   turn.result =
@@ -439,6 +452,12 @@ export function acknowledgeInput(
   run.acknowledge(turn, uuid, state);
   const delivery = reportDisposition(state);
 
+  if (delivery === 'unread' && input.pending) {
+    if (uuid === turn.initialInput) turn.inputUnread = true;
+
+    if (uuid === turn.context) turn.contextUnread = true;
+  }
+
   if (
     uuid === reportInput(turn) &&
     turn.initialReportDelivery &&
@@ -471,6 +490,8 @@ export function resolveTurn(
 
   turn.finished.resolve({
     ...result,
+    ...(turn.inputUnread && { inputUnread: true }),
+    ...(turn.contextUnread && { contextUnread: true }),
     ...(turn.interrupted && { status: 'interrupted' }),
     ...(result.exhausted &&
       (turn.mixedMemory || !sessionLifecycle) && { mixedMemory: true }),
