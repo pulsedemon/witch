@@ -6,7 +6,7 @@ import { createElement, useLayoutEffect } from 'react';
 import { App } from '../../src/ui/App.js';
 import { composer } from '../fixtures/composer.js';
 import { TurnGate } from '../fixtures/agent.js';
-import { fixture, readRecord, turns, when } from '../fixtures/coordinator.js';
+import { fixture, readRecord, turns } from '../fixtures/coordinator.js';
 import { png } from '../fixtures/png.js';
 import {
   show,
@@ -21,7 +21,7 @@ import {
   draft,
   settle,
 } from '../fixtures/ui.js';
-import { within } from '../fixtures/within.js';
+import { settled } from '../fixtures/within.js';
 
 /** a small PNG written into `directory`, with the bracketed paste a terminal sends for its path. */
 async function image(directory: string) {
@@ -35,6 +35,36 @@ async function image(directory: string) {
 /** the bytes of the images a turn was sent with. */
 const delivered = (images: readonly string[] = []) =>
   Promise.all(images.map((path) => readFile(path)));
+
+test('missing composer events time out independently of the app clock', async () => {
+  const ui = composer(fake({}).app);
+  const deadline = new AbortController();
+  vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
+
+  try {
+    const missing = Promise.withResolvers<void>();
+
+    const checks = Promise.all([
+      assert.rejects(
+        ui.rendered('frame', () => false),
+        /frame timed out/,
+      ),
+      assert.rejects(ui.turn('turn', missing.promise), /turn timed out/),
+      assert.rejects(
+        ui.when('update', () => false),
+        /update timed out/,
+      ),
+    ]);
+
+    const finished = settled(checks);
+    deadline.abort();
+    await settle();
+    assert.ok(finished());
+    await checks;
+  } finally {
+    ui.unmount();
+  }
+});
 
 test('Escape returns a quiet reserved queue to the live composer', async () => {
   const { coordinator, a } = await fixture();
@@ -142,7 +172,7 @@ test('a queued prompt with an image marker, taken back with ↑ and sent again, 
   const sending = coordinator.send('held turn');
 
   try {
-    await within(gate.entered, 3000, 'the gated turn');
+    await ui.turn('the gated turn', gate.entered);
     ui.stdin.write('look');
     await ui.rendered('the draft', () => ui.text().includes('┃ look'));
     ui.stdin.write(paste);
@@ -174,8 +204,10 @@ test('a queued prompt with an image marker, taken back with ↑ and sent again, 
     );
 
     gate.open();
-    await within(sending, 5000, 'the queued turn');
-    await coordinator['delivery'].drained;
+    await ui.turn('the queued turn', sending, 5000);
+    const drain = coordinator['delivery'].drained;
+
+    if (drain) await ui.turn('the image queue to drain', drain, 5000);
 
     assert.deepEqual(turns(a), [
       ['held turn', undefined],
@@ -186,9 +218,8 @@ test('a queued prompt with an image marker, taken back with ↑ and sent again, 
     assert.deepEqual(a.steers, []);
   } finally {
     gate.open();
-    await sending;
     ui.unmount();
-    await coordinator.close();
+    await Promise.all([sending, coordinator.close()]);
   }
 });
 
@@ -206,7 +237,7 @@ for (const [command, message] of [
     const sending = coordinator.send('held turn');
 
     try {
-      await within(gate.entered, 3000, 'the gated turn');
+      await ui.turn('the gated turn', gate.entered);
       await coordinator.send('queued followup');
 
       await ui.rendered('the queued followup', () =>
@@ -222,7 +253,7 @@ for (const [command, message] of [
       ui.stdin.write(ENTER);
       await ui.rendered('the notice', () => ui.text().includes(message));
       gate.open();
-      await within(sending, 5000, 'the queued turns');
+      await ui.turn('the queued turns', sending, 5000);
 
       assert.deepEqual(turns(a), [
         ['held turn', undefined],
@@ -241,9 +272,8 @@ for (const [command, message] of [
       assert.ok(ui.text().includes(message), ui.text());
     } finally {
       gate.open();
-      await sending;
       ui.unmount();
-      await coordinator.close();
+      await Promise.all([sending, coordinator.close()]);
     }
   });
 
@@ -263,7 +293,7 @@ test('/model during a turn with a familiar running shows its pending choice and 
     });
 
   try {
-    await within(gate.entered, 3000, 'the gated turn');
+    await ui.turn('the gated turn', gate.entered);
     familiar('running');
     ui.stdin.write('/model b:b-big');
 
@@ -287,15 +317,15 @@ test('/model during a turn with a familiar running shows its pending choice and 
 
     ui.stdin.write(ENTER);
 
-    await when(coordinator, () =>
+    await ui.when('the queued followup', () =>
       coordinator.snapshot.queue.includes('queued followup'),
     );
 
     familiar('completed');
     gate.open();
 
-    await when(
-      coordinator,
+    await ui.when(
+      'the destination turn',
       () =>
         b.inputs.some(({ prompt }) => prompt === 'queued followup') &&
         coordinator.snapshot.phase === 'idle' &&
@@ -310,9 +340,8 @@ test('/model during a turn with a familiar running shows its pending choice and 
     assert.equal(coordinator.snapshot.error, undefined);
   } finally {
     gate.open();
-    await sending;
     ui.unmount();
-    await coordinator.close();
+    await Promise.all([sending, coordinator.close()]);
   }
 });
 
@@ -328,7 +357,7 @@ test('a /sessions choice refused during a turn leaves queued prompts runnable', 
   const sending = coordinator.send('held turn');
 
   try {
-    await within(gate.entered, 3000, 'the gated turn');
+    await ui.turn('the gated turn', gate.entered);
     await coordinator.send('queued followup');
 
     await ui.rendered('the queued followup', () =>
@@ -356,7 +385,7 @@ test('a /sessions choice refused during a turn leaves queued prompts runnable', 
 
     assert.equal(coordinator.snapshot.error, undefined);
     gate.open();
-    await within(sending, 5000, 'the queued turns');
+    await ui.turn('the queued turns', sending, 5000);
     assert.equal(coordinator.snapshot.conversation!.id, id);
 
     assert.deepEqual(turns(a), [
@@ -366,9 +395,8 @@ test('a /sessions choice refused during a turn leaves queued prompts runnable', 
     ]);
   } finally {
     gate.open();
-    await sending;
     ui.unmount();
-    await coordinator.close();
+    await Promise.all([sending, coordinator.close()]);
   }
 });
 
@@ -386,13 +414,13 @@ test('accepting failed-turn memory returns queued prompts ahead of the draft', a
     a.failNext = true;
     a.refuseSteer = true;
     const sending = coordinator.send('remember-port');
-    await within(gate.entered, 3000, 'the gated turn');
+    await ui.turn('the gated turn', gate.entered);
     await coordinator.send('/audit');
     await coordinator.send('queued followup');
     ui.stdin.write('unsent draft');
     await ui.rendered('the draft', () => ui.text().includes('┃ unsent draft'));
     gate.open();
-    await sending;
+    await ui.turn('the failed turn', sending, 5000);
 
     await ui.rendered('the recovery page', () =>
       ui.text().includes('Unfinished memory changes'),
@@ -419,8 +447,8 @@ test('accepting failed-turn memory returns queued prompts ahead of the draft', a
     assert.deepEqual(turns(a), [['remember-port', undefined]]);
     ui.stdin.write(ENTER);
 
-    await when(
-      coordinator,
+    await ui.when(
+      'the restored submission',
       () => a.inputs.length > 1 && coordinator.snapshot.phase === 'idle',
     );
 
@@ -603,8 +631,8 @@ test('a prompt with an image marker recalled with ↑ delivers its image again',
 
     ui.stdin.write(ENTER);
 
-    await when(
-      coordinator,
+    await ui.when(
+      'the initial image turn',
       () => a.inputs.length === 1 && coordinator.snapshot.phase === 'idle',
     );
 
@@ -616,8 +644,8 @@ test('a prompt with an image marker recalled with ↑ delivers its image again',
 
     ui.stdin.write(ENTER);
 
-    await when(
-      coordinator,
+    await ui.when(
+      'the recalled image turn',
       () => a.inputs.length === 2 && coordinator.snapshot.phase === 'idle',
     );
 
@@ -905,8 +933,8 @@ test('a draft holding an image marker, left for another conversation and back, d
 
     ui.stdin.write(ENTER);
 
-    await when(
-      coordinator,
+    await ui.when(
+      'the restored image turn',
       () => a.inputs.length === 1 && coordinator.snapshot.phase === 'idle',
     );
 

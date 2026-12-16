@@ -4,16 +4,45 @@ import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
+import { setImmediate as tick } from 'node:timers/promises';
 import { test, vi } from 'vitest';
 import { Memory } from '../../../src/memory/memory.js';
 import { ConversationStore } from '../../../src/persistence/store.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { fixture, unitFixture, turns } from '../../fixtures/coordinator.js';
+import { idleClaude } from '../../fixtures/idle-claude.js';
 import { png } from '../../fixtures/png.js';
 import { within } from '../../fixtures/within.js';
 import { hangingSips } from '../../fixtures/sips.js';
 
 const review = { name: 'review', description: 'Review changes' };
+
+test('idle Claude settles when delivery finishes without publishing another snapshot', async (t) => {
+  const f = await idleClaude(t);
+  const drain = Promise.withResolvers<void>();
+  const observed = Promise.withResolvers<void>();
+  const delivery = f.coordinator['delivery'];
+
+  const pending = vi
+    .spyOn(delivery, 'drained', 'get')
+    .mockImplementation(() => {
+      observed.resolve();
+
+      return drain.promise;
+    });
+
+  const quiet = f.quiet();
+
+  try {
+    await within(observed.promise, 3000, 'the busy check');
+    await tick();
+  } finally {
+    pending.mockRestore();
+    drain.resolve();
+  }
+
+  await within(quiet, 3000, 'idle after delivery');
+});
 
 type Context = Awaited<ReturnType<typeof fixture>>;
 

@@ -291,7 +291,7 @@ test('a compaction inside a turn resends once a refused steer is admitted after 
     f.a.refuseSteer = true;
     const compact = c.compact();
     native.options.onEvent({ type: 'compacted' });
-    await refused.promise;
+    await within(refused.promise, 3000, 'refused context resend');
     assert.deepEqual(f.a.contextSteers, []);
     f.a.refuseSteer = false;
     completed.resolve({ status: 'completed', text: '' });

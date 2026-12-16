@@ -178,6 +178,13 @@ test('a batch is saved until its row is, through pre-turn compaction, and comes 
     compaction.open();
     await within(turn.entered, 2000, 'the queued turn');
     assert.equal((await saved(f)).queue, undefined);
+    const history = await f.coordinator['files']!.history();
+
+    assert.deepEqual(
+      history.filter(({ kind }) => kind === 'user').map(({ text }) => text),
+      ['Start', 'A'],
+    );
+
     turn.open();
     await sending;
     const failing = new TurnGate();
@@ -231,13 +238,10 @@ for (const unread of [['follow'], undefined])
       await within(sending, 2000, 'the failed turn');
       const expected = ['Start', ...(unread ?? []), 'later'];
       assert.deepEqual(f.coordinator.snapshot.queue, expected);
-      const after = saves.records.slice(from).map(({ queue }) => queue);
+      const after = saves.records.slice(from);
       assert.ok(after.length > 0);
 
-      assert.ok(
-        after.every((queue) => queue?.join() === expected.join()),
-        JSON.stringify(after),
-      );
+      for (const { queue } of after) assert.deepEqual(queue, expected);
     } finally {
       saves.restore();
       gate.open();

@@ -14,6 +14,23 @@ import { Sidebar } from '../../src/ui/status/Sidebar.js';
 import { sidebarWidth } from '../../src/ui/status/sidebar-layout.js';
 import { onChange } from './within.js';
 
+/** the app clock can stop advancing when the expected event never arrives. */
+export async function uiDeadline(
+  what: string,
+  wait: (signal: AbortSignal) => Promise<unknown>,
+  milliseconds = 3000,
+) {
+  const signal = AbortSignal.timeout(milliseconds);
+
+  try {
+    await wait(signal);
+  } catch (cause) {
+    if (!signal.aborted || cause !== signal.reason) throw cause;
+
+    throw new Error(`${what} timed out`, { cause });
+  }
+}
+
 /** not a TTY, so every write is a whole frame. */
 class Terminal extends EventEmitter {
   readonly frames: string[] = [];
@@ -62,6 +79,12 @@ export function show(element: ReactElement, columns = 100, rows = 40) {
   const stdout = new Terminal(columns, rows);
   const stdin = new Keys();
 
+  const frames = (notify: () => void) => {
+    stdout.on('frame', notify);
+
+    return () => stdout.off('frame', notify);
+  };
+
   const instance = render(element, {
     stdout: stdout as unknown as NodeJS.WriteStream,
     stderr: stdout as unknown as NodeJS.WriteStream,
@@ -78,16 +101,7 @@ export function show(element: ReactElement, columns = 100, rows = 40) {
     frames: (): readonly string[] => stdout.frames,
     text: () => stripAnsi(stdout.frames.at(-1) ?? ''),
     async rendered(what: string, ready: () => boolean) {
-      await onChange(
-        (notify) => {
-          stdout.on('frame', notify);
-
-          return () => stdout.off('frame', notify);
-        },
-        ready,
-        what,
-      );
-
+      await uiDeadline(what, (signal) => onChange(frames, ready, signal));
       // Ink attaches the new view's input listeners in an effect after the frame.
       await setImmediate();
     },

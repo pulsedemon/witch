@@ -79,7 +79,7 @@ for (const success of [true, false]) {
       await c.send('remember-port');
       f.a.gate = gate;
       const parent = c.send('parent result');
-      await gate.entered;
+      await within(gate.entered, 3000, 'turn start');
       f.a.replied = true;
 
       const native = f.a.sessions.at(-1)!,
@@ -120,10 +120,10 @@ for (const success of [true, false]) {
         await c.selectModel({ agent: 'a', id: 'a-big', effort: 'high' });
 
       release();
-      release();
       assert.equal(c.snapshot.commandsPending, false);
 
-      if (success) await both.promise;
+      if (success)
+        await within(both.promise, 3000, 'context resend and new-model steer');
 
       gate.open();
       await parent;

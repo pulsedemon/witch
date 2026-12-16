@@ -27,7 +27,7 @@ import type {
   DisplayUpdate,
 } from '../../src/core/state.js';
 import { scratch } from '../fixtures/scratch.js';
-import { within } from '../fixtures/within.js';
+import { settled, within } from '../fixtures/within.js';
 import { record } from '../fixtures/store.js';
 
 async function recordedHistory(directory: string): Promise<DisplayUpdate[]> {
@@ -304,11 +304,13 @@ for (const boundary of [
       } as const;
 
       const writing = held.append(update);
+      const written = settled(writing);
 
       if (boundary === 'save')
         await held.save({ ...held.record, title: 'saved' });
       else await held[boundary]();
 
+      assert.ok(written(), `${boundary} returned before the append settled`);
       await writing;
       assert.equal((await recordedHistory(held.directory))[0]?.text, 'pending');
 

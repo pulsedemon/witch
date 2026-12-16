@@ -2,7 +2,8 @@ import { createElement } from 'react';
 import type { ComponentProps } from 'react';
 import { vi } from 'vitest';
 import { App } from '../../src/ui/App.js';
-import { show } from './ui.js';
+import { show, uiDeadline } from './ui.js';
+import { onChange, unlessAborted } from './within.js';
 
 type Props = ComponentProps<typeof App>;
 
@@ -31,6 +32,18 @@ export function composer(
 
   return {
     ...ui,
+    turn(what: string, pending: Promise<unknown>, milliseconds = 3000) {
+      return uiDeadline(
+        what,
+        (signal) => unlessAborted(pending, signal),
+        milliseconds,
+      );
+    },
+    when(what: string, ready: () => boolean) {
+      return uiDeadline(what, (signal) =>
+        onChange(coordinator.subscribe, ready, signal),
+      );
+    },
     unmount() {
       unsubscribe();
       clearImmediate(scheduled);

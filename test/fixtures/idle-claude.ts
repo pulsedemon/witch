@@ -221,7 +221,22 @@ export async function idleClaude(
 
   /** waits until the coordinator has acted on every event so far. */
   const quiet = () =>
-    eventually('the coordinator settles', () => quiescent(coordinator));
+    eventually('the coordinator settles', async () => {
+      const delivery = coordinator['delivery'];
+
+      for (;;) {
+        // a drain can finish without publishing another snapshot, even during the idle check.
+        const before = delivery.drained;
+
+        if (await quiescent(coordinator)) return true;
+
+        const pending = before ?? delivery.drained;
+
+        if (!pending) return false;
+
+        await unlessAborted(pending, signal);
+      }
+    });
 
   /** closes this coordinator and opens the conversation again on a new one, as a restart does. */
   const reopen = async () => {

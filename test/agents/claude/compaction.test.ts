@@ -45,16 +45,25 @@ test('scripted Claude delivers each frame batch once without directory notificat
 
   const f = await scriptedFixture('compaction');
   t.onTestFinished(() => f.session.close());
-  await f.emit(idle);
-  await f.emit(idle);
+
+  for (const name of ['first-frame', 'second-frame'])
+    await f.emit({
+      type: 'system',
+      subtype: 'commands_changed',
+      commands: [{ name, description: '', argumentHint: '' }],
+    });
 
   assert.deepEqual(
     f.events.flatMap((event) =>
-      event.type === 'skills' && event.skills[0]?.name.startsWith('barrier-')
-        ? [event.skills[0].name]
+      event.type === 'skills'
+        ? event.skills
+            .map(({ name }) => name)
+            .filter(
+              (name) => name.endsWith('-frame') || name.startsWith('barrier-'),
+            )
         : [],
     ),
-    ['barrier-1', 'barrier-2'],
+    ['first-frame', 'barrier-1', 'second-frame', 'barrier-2'],
   );
 });
 
