@@ -125,7 +125,11 @@ try {
   )
     throw new Error('Witch needs an interactive terminal.');
 } catch (error) {
-  if (process.argv.includes('--json'))
+  const args = process.argv.slice(2);
+  const separator = args.indexOf('--');
+
+  // a prompt after -- can hold the word
+  if (args.slice(0, separator < 0 ? undefined : separator).includes('--json'))
     writeControl({ kind: 'error', message: errorMessage(error) }, true);
   else process.stderr.write(`witch: ${errorMessage(error)}\n`);
 

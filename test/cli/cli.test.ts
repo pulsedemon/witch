@@ -83,6 +83,7 @@ for (const [args, expected] of [
   [['--recover-directory', '/old', 'prompt'], /cannot include/],
   [['--recover-directory', '/old'], /ENOENT/],
   [['hi'], /^witch: Witch needs an interactive terminal\.\n$/],
+  [['--', '--json'], /^witch: Witch needs an interactive terminal\.\n$/],
   [['--spawn', '0'], /--spawn needs a positive number/],
   [['--spawn', 'x'], /--spawn needs a positive number/],
   [['--spawn', '9007199254740993'], /--spawn needs a positive number/],

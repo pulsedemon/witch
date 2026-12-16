@@ -684,19 +684,22 @@ for (const wheels of [2, 100]) {
 
       ui.stdin.write('\u001b[111;5u\u001b[<65;3;4M');
 
-      await until('the expanded approval', () =>
-        ui.text().includes('CTRL+O SHOW PREVIEW'),
-      );
-
-      assert.deepEqual(
+      const rows = () =>
         ui
           .text()
           .split('\n')
           .slice(top, top + 3)
-          .map((row) => row.trim()),
-        ['', '', 'Create ./a +45'],
+          .map((row) => row.trim());
+
+      // the expanded view renders before the wheel step that follows it in the same write
+      await until(
+        'the expanded approval one step down',
+        () =>
+          ui.text().includes('CTRL+O SHOW PREVIEW') &&
+          rows()[0] !== 'Approval title',
       );
 
+      assert.deepEqual(rows(), ['', '', 'Create ./a +45']);
       await copy(mounted, dragText(ui, 'line 1'), 'line 1');
       assert.deepEqual(mounted.calls, []);
     } finally {

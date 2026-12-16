@@ -7,6 +7,7 @@ import {
   readdir,
   readFile,
   realpath,
+  rename,
   rm,
   stat,
 } from 'node:fs/promises';
@@ -17,6 +18,7 @@ import { within } from '../paths.js';
 import { runCommand } from '../core/repository/command.js';
 import { planDirectories } from '../core/repository/merged-plans.js';
 import type { Run } from '../core/repository/repository.js';
+import type { Identity } from '../persistence/directories.js';
 import {
   describeMoves,
   repairMoves,
@@ -34,7 +36,7 @@ import {
   sameIdentity,
   updateLedger,
 } from '../persistence/directories.js';
-import { unlessGone, writeJson } from '../persistence/json.js';
+import { gone, unlessGone, writeJson } from '../persistence/json.js';
 import { lockedFiles, tryOpenLocked } from '../persistence/lock.js';
 import { StateStore } from '../persistence/store.js';
 import { oneLine } from '../ui/links.js';
@@ -86,9 +88,10 @@ const leftPrompt = z.object({ directory: identitySchema, prompt: z.string() });
 const takers: FileHandle[] = [];
 
 /**
- * the prompt a spawn left for the directory `cwd`, for the Witch its tab starts with that spawn's `token`. undefined
- * without one, in any other directory, such as a copy that replaced the slot, and while a Witch that took an earlier
- * prompt still runs there. any other failure throws.
+ * the prompt a spawn left for the directory `cwd`, for the Witch its tab starts with that spawn's `token`, claimed
+ * under the slot's lock so it is taken once. undefined without one, and in any other directory, such as a copy that
+ * replaced the slot. throws while a Witch that took an earlier prompt still runs there, leaving this one in place, and
+ * on any other failure.
  */
 export async function takePrompt(
   cwd: string,
@@ -97,19 +100,20 @@ export async function takePrompt(
   // it becomes part of a path
   if (!/^[0-9a-f-]{36}$/.test(token)) return undefined;
 
-  // a tab whose directory was gone opens outside any repository
-  const directory = await gitDirectory(runCommand, cwd).catch(() => undefined);
+  const directory = await gitDirectory(runCommand, cwd).catch(
+    (error: unknown) => {
+      // a tab whose directory was gone opens outside any repository
+      if (/not a git repository/i.test(errorMessage(error))) return undefined;
+
+      throw error;
+    },
+  );
 
   if (!directory) return undefined;
 
   const file = promptFile(directory, token);
-  const text = await unlessGone(readFile(file, 'utf8'));
 
-  if (text === undefined) return undefined;
-
-  const left = leftPrompt.parse(JSON.parse(text));
-
-  if (!sameIdentity(left.directory, await identify(cwd))) return undefined;
+  if (!(await present(file))) return undefined;
 
   const taker = await tryOpenLocked(
     takerFile(directory),
@@ -117,12 +121,36 @@ export async function takePrompt(
     { mode: 0o600 },
   );
 
-  if (taker) takers.push(taker);
+  if (!taker)
+    throw new Error(
+      `a Witch that took an earlier prompt still runs in this worktree; this prompt stays in ${file}`,
+    );
 
-  // the prompt was read, so a file that stays costs less than losing it
-  await rm(file, { force: true }).catch(() => {});
+  const claimed = `${file}.taken`;
 
-  return taker && left.prompt;
+  try {
+    const left = leftPrompt.parse(JSON.parse(await readFile(file, 'utf8')));
+
+    if (sameIdentity(left.directory, await identify(cwd))) {
+      await rename(file, claimed);
+      takers.push(taker);
+      // the claim is what counts, so one that stays costs nothing
+      await rm(claimed, { force: true }).catch(() => {});
+
+      return left.prompt;
+    }
+  } catch (error) {
+    await taker.close();
+
+    // another Witch with the token claimed it first
+    if (gone(error)) return undefined;
+
+    throw error;
+  }
+
+  await taker.close();
+
+  return undefined;
 }
 
 /** adds to a slot's error, since its copies, session check, install and tab can each fail. */
@@ -363,6 +391,8 @@ export async function spawnWorktrees(
   // git exits 0 when it can't read a directory, and says so only on stderr
   const unread = oneLine(listing.stderr ?? '').trim();
   const results: Spawned[] = [];
+  // each slot as it was selected, so a prompt is left only for that directory
+  const selected = new Map<Spawned, Identity>();
   const held = new Set(slots.values());
 
   for (let index = 1; index <= count; index++) {
@@ -447,8 +477,12 @@ export async function spawnWorktrees(
     }
 
     try {
-      if (await present(spawned.path)) spawned.slot = true;
-      else
+      const identity = await identify(spawned.path);
+
+      if (identity) {
+        spawned.slot = true;
+        selected.set(spawned, identity);
+      } else
         report(spawned, 'registered but missing; start Witch where it moved');
     } catch (error) {
       report(spawned, failure(error));
@@ -502,12 +536,13 @@ export async function spawnWorktrees(
     if (prompt && spawned.error) report(spawned, 'prompt withheld');
     else if (prompt)
       try {
-        file = promptFile(await gitDirectory(run, spawned.path), token);
+        const directory = selected.get(spawned)!;
 
-        await writeJson(file, {
-          directory: await identify(spawned.path),
-          prompt,
-        });
+        if (!sameIdentity(directory, await identify(spawned.path)))
+          throw new Error('the slot was replaced');
+
+        file = promptFile(await gitDirectory(run, spawned.path), token);
+        await writeJson(file, { directory, prompt });
       } catch (error) {
         file = undefined;
         report(spawned, `prompt withheld: ${failure(error)}`);
@@ -526,7 +561,10 @@ export async function spawnWorktrees(
       async (error: unknown) => {
         report(spawned, commandFailure('osascript', error));
 
-        if (file) await rm(file, { force: true });
+        if (file)
+          await rm(file, { force: true }).catch((left: unknown) => {
+            report(spawned, `its prompt stays in ${file}: ${failure(left)}`);
+          });
       },
     );
   }

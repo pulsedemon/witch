@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import {
   chmod,
+  cp,
   mkdir,
   readdir,
   readFile,
   readlink,
+  rename,
   rm,
   stat,
   symlink,
@@ -365,6 +367,46 @@ test('a slot whose Witch took a prompt gets no install, tab or second prompt whi
 
   assert.equal(osascriptArgs().length, 1);
   assert.deepEqual(installs(), [slot(1)]);
+  assert.deepEqual(await leftPrompts(main), {});
+  // a tab an overlapping spawn opened before this Witch took the slot
+  const other = randomUUID();
+  const name = `witch-spawn-prompt.${other}`;
+  const left = { directory: await identify(slot(1)), prompt: 'other' };
+
+  await writeFile(
+    join(main, '.git/worktrees', basename(slot(1)), name),
+    JSON.stringify(left),
+  );
+
+  await assert.rejects(takePrompt(slot(1), other), /still runs/);
+  assert.deepEqual(await leftPrompts(main), { [name]: left });
+});
+
+test('a slot replaced after spawn selected it gets its tab without the prompt', async () => {
+  const { main, slot } = await checkout('repo', false);
+  const { run, osascriptArgs } = recording();
+  let asked = 0;
+
+  const { slots } = await spawnWorktrees(main, 1, {
+    run,
+    prompt: 'commit the changes',
+    live: async () => {
+      if (++asked === 2) {
+        await rename(slot(1), `${slot(1)}.moved`);
+        await cp(`${slot(1)}.moved`, slot(1), { recursive: true });
+      }
+
+      return false;
+    },
+  });
+
+  assert.equal(slots[0]!.error, 'prompt withheld: the slot was replaced');
+
+  assert.deepEqual(
+    osascriptArgs().map((args) => args.slice(2)),
+    [['', slot(1)]],
+  );
+
   assert.deepEqual(await leftPrompts(main), {});
 });
 
