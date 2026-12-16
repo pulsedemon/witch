@@ -27,8 +27,14 @@ const resultSchema = z.object({
 
 const receiptSchema = z.union([
   z.object({ result: resultSchema }),
-  z.object({ error: z.string(), fetchRefConflict: z.literal(true).optional() }),
+  z.object({
+    error: z.string(),
+    fetchRefConflict: z.literal(true).optional(),
+    interrupted: z.literal(true).optional(),
+  }),
 ]);
+
+export class InterruptedRebuild extends Error {}
 
 export type RebuildResult = z.infer<typeof resultSchema>;
 
@@ -98,10 +104,12 @@ async function waitForResult(
     if (text.endsWith('\n')) {
       const outcome = receiptSchema.parse(JSON.parse(text));
 
-      if ('error' in outcome)
-        throw outcome.fetchRefConflict
-          ? new FetchRefConflict(outcome.error)
-          : new Error(outcome.error);
+      if ('error' in outcome) {
+        if (outcome.interrupted) throw new InterruptedRebuild(outcome.error);
+        if (outcome.fetchRefConflict) throw new FetchRefConflict(outcome.error);
+
+        throw new Error(outcome.error);
+      }
 
       return outcome.result;
     }
@@ -226,14 +234,16 @@ export async function sharedRebuild(
     } catch (cause) {
       error = cause === signal?.reason ? cause : failure(cause);
 
-      outcome = {
-        ...(cause !== signal?.reason &&
-          isFetchRefConflict(cause) && { fetchRefConflict: true }),
-        error:
-          cause === signal?.reason
-            ? "Another Witch's rebuild was interrupted."
-            : errorMessage(error),
-      };
+      outcome =
+        cause === signal?.reason
+          ? {
+              error: "Another Witch's rebuild was interrupted.",
+              interrupted: true,
+            }
+          : {
+              error: errorMessage(error),
+              ...(isFetchRefConflict(cause) && { fetchRefConflict: true }),
+            };
     }
 
     try {

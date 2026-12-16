@@ -2,10 +2,10 @@ import { constants } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
+import { joinStops } from '../../agents/shutdown.js';
 import { aborted, errorMessage, Refusal } from '../../errors.js';
 import { tryOpenLocked } from '../../persistence/lock.js';
 import { escapeRegExp } from '../../regexp.js';
-import type { Snapshot } from '../snapshot.js';
 import { parseStatus, statusArgs } from './repository.js';
 import type { Repository } from './repository.js';
 import { branchInOperation } from './branch-operations.js';
@@ -159,24 +159,31 @@ export const upstreamCommit = (git: Git, base: string) =>
     undefined,
   );
 
+interface FetchedUpstream {
+  upstream: string;
+  target: string;
+}
+
 /** an install fetches separately to recheck peer turns before moving files. both paths recheck the checkout before merging. */
 export async function fastForward(
   git: Git,
   base: string,
   progress: CheckoutProgress = {},
-  fetched?: string,
+  fetched?: FetchedUpstream,
 ): Promise<boolean> {
   if (!fetched) await fetchRemote(git);
 
   const left = (status: Repository) =>
-    status.branch !== base || changed(status);
+    status.branch !== base ||
+    changed(status) ||
+    (fetched && status.upstream !== fetched.upstream);
 
   const before = await read(git);
 
   if (left(before) || !before.commit) return false;
 
   const target =
-    fetched ?? (await commitAt(git, `${base}@{upstream}^{commit}`));
+    fetched?.target ?? (await commitAt(git, `${base}@{upstream}^{commit}`));
 
   const ahead =
     target !== before.commit && (await isAncestor(git, target, before.commit));
@@ -212,33 +219,50 @@ export const symbolicTarget = (git: Git, branch: string) =>
     undefined,
   );
 
-/** a directory lock leaves no file behind and distinguishes linked worktrees. */
-export async function lockCheckout(git: Git): Promise<FileHandle | undefined> {
-  return tryOpenLocked(
-    await git('rev-parse', '--absolute-git-dir'),
-    constants.O_RDONLY,
-  );
+/** serialize cleanup in the git directory. only exclude readers of the work tree once the operation needs to write. */
+export async function lockCheckout(git: Git) {
+  // separate reads keep newlines in either path from becoming separators
+  const [gitDir, top] = await Promise.all([
+    git('rev-parse', '--absolute-git-dir'),
+    git('rev-parse', '--path-format=absolute', '--show-toplevel'),
+  ]);
+
+  const metadata = await tryOpenLocked(gitDir, constants.O_RDONLY);
+
+  if (!metadata) return;
+
+  let writer: FileHandle | undefined;
+
+  return {
+    gitDir,
+    top,
+    async write() {
+      writer ??= await tryOpenLocked(top, constants.O_RDONLY);
+
+      return !!writer;
+    },
+    close: () => joinStops([writer?.close(), metadata.close()]),
+  };
 }
 
-/** ordinary merge cleanup lets a turn preempt its fetch, so only a rebuild excludes turns on the work tree. */
-export const lockInstall = (root: string, shared = false) =>
-  tryOpenLocked(root, constants.O_RDONLY, { shared });
+interface CheckoutAccess {
+  controller: AbortController;
+  lock: Promise<FileHandle | undefined>;
+  ready: Promise<boolean>;
+  users: number;
+}
 
-/** a native run can start without a turn or outlive one. both share the checkout until the last user leaves. */
+/** turns and native work share a lock, but Escape cancels only the turn's wait for it. */
 export class CheckoutUse {
-  private turn = false;
+  private turn?: PromiseWithResolvers<never>;
   private native = false;
-  private access?: {
-    controller: AbortController;
-    lock: Promise<FileHandle | undefined>;
-    ready: Promise<boolean>;
-  };
+  private access?: CheckoutAccess;
 
   constructor(private readonly notice: (text: string) => void) {}
 
   async enter(cwd: string): Promise<void> {
-    this.turn = true;
-    await this.acquire(cwd);
+    const turn = (this.turn ??= Promise.withResolvers<never>());
+    await Promise.race([this.acquire(cwd), turn.promise]);
   }
 
   /** a notification can start Claude without waiting for enter. refuse its tools while the writer holds the checkout. */
@@ -248,27 +272,33 @@ export class CheckoutUse {
     return !!access && (await access.ready) && access === this.access;
   }
 
-  observe({
-    nativeRunning,
-    conversation,
-  }: Pick<Snapshot, 'nativeRunning' | 'conversation'>): void {
-    if (this.native === !!nativeRunning) return;
+  /** a worker can outlive its turn and connection. its exit releases only the checkout it started in. */
+  retainUntil(exit: Promise<unknown>): void {
+    const access = this.access;
 
-    this.native = !!nativeRunning;
+    if (!access) return;
+
+    access.users++;
+    const release = () => this.drop(access);
+    void exit.then(release, release).catch(this.failed);
+  }
+
+  private readonly failed = (error: unknown) => {
+    if (!aborted(error))
+      this.notice(
+        `Witch couldn't update the checkout lock: ${errorMessage(error)}`,
+      );
+  };
+
+  observe(cwd: string | undefined): void {
+    if (this.native === !!cwd) return;
+
+    this.native = !!cwd;
 
     if (this.turn) return;
 
-    const change =
-      this.native && conversation
-        ? this.acquire(conversation.cwd)
-        : this.close();
-
-    void change?.catch((error: unknown) => {
-      if (!aborted(error))
-        this.notice(
-          `Witch couldn't update the checkout lock: ${errorMessage(error)}`,
-        );
-    });
+    const change = cwd ? this.acquire(cwd) : this.close();
+    void change?.catch(this.failed);
   }
 
   private acquire(cwd: string) {
@@ -280,7 +310,7 @@ export class CheckoutUse {
         first.resolve(false),
       );
 
-      const access = { controller, lock, ready: first.promise };
+      const access = { controller, lock, ready: first.promise, users: 1 };
       this.access = access;
 
       void lock.then(
@@ -307,7 +337,10 @@ export class CheckoutUse {
 
       for (;;) {
         signal.throwIfAborted();
-        const lock = await lockInstall(root, true);
+
+        const lock = await tryOpenLocked(root, constants.O_RDONLY, {
+          shared: true,
+        });
 
         if (lock) return lock;
 
@@ -333,14 +366,13 @@ export class CheckoutUse {
   }
 
   cancel(): void {
-    if (!this.native)
-      this.access?.controller.abort(
-        new Refusal('Turn interrupted while waiting for the checkout.'),
-      );
+    this.turn?.reject(
+      new Refusal('Turn interrupted while waiting for the checkout.'),
+    );
   }
 
   release(): Promise<void> | undefined {
-    this.turn = false;
+    this.turn = undefined;
 
     if (!this.native) return this.close();
   }
@@ -348,10 +380,17 @@ export class CheckoutUse {
   private close() {
     const access = this.access;
     this.access = undefined;
-    access?.controller.abort();
+
+    if (access) return this.drop(access);
+  }
+
+  private drop(access: CheckoutAccess) {
+    if (--access.users) return;
+
+    access.controller.abort();
 
     // enter or observe reports any acquisition failure
-    return access?.lock.then(
+    return access.lock.then(
       (lock) => lock?.close(),
       () => {},
     );

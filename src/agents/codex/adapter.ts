@@ -189,6 +189,7 @@ export class CodexAdapter implements AgentAdapter {
 }
 
 class CodexSession implements AgentSession {
+  readonly checkoutStopped: Promise<void>;
   private readonly answers: AnswerTurn;
   readonly answerUsage?: AnswerUsage;
   info: SessionInfo;
@@ -240,6 +241,7 @@ class CodexSession implements AgentSession {
     connect: (options: SessionOptions) => Promise<AgentSession>,
     private readonly contextCatalog: typeof readContextCatalog,
   ) {
+    this.checkoutStopped = rpc.closed;
     this.answers = new AnswerTurn(options, connect);
     this.settings = new CodexModelSettings(rpc, () => this.info.id);
     this.answerUsage = options.answer ? new AnswerUsage() : undefined;

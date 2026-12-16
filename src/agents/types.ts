@@ -516,6 +516,8 @@ export interface AgentSession {
   readAccountUsage?(): Promise<void>;
 
   readonly closed: boolean;
+  /** resolves on actual native process and shell exit, even when close times out first. */
+  readonly checkoutStopped: Promise<unknown>;
   /** the turn in flight has replied and stays open only while familiars or workflows run, as Claude Code's does. it then takes a command. */
   readonly replied: boolean;
   /** the turn in flight takes a model change before it ends. */

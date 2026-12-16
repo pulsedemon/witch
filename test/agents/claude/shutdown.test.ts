@@ -11,32 +11,47 @@ import {
   jsonLines,
   launcher,
 } from '../../fixtures/claude-adapter.js';
-import { until, within } from '../../fixtures/within.js';
+import { settled, within } from '../../fixtures/within.js';
+
+function nativeEvents() {
+  const events: AgentEvent[] = [];
+  const skills = new Map<string, PromiseWithResolvers<true>>();
+
+  function skill(name: string) {
+    const seen = skills.get(name) ?? Promise.withResolvers<true>();
+    skills.set(name, seen);
+
+    return seen;
+  }
+
+  return {
+    events,
+    onEvent(event: AgentEvent) {
+      events.push(event);
+
+      if (event.type === 'skills' && event.skills[0])
+        skill(event.skills[0].name).resolve(true);
+    },
+    received: (name: string) => skill(name).promise,
+  };
+}
 
 for (const phase of ['dispatch', 'response', 'idle', 'late response'])
   test(`Claude interruption bounds missing input ${phase} without replaying uncertain input`, async () => {
     const f = await launcher('background');
-    const events: AgentEvent[] = [];
-    const session = await f.connect({ onEvent: (event) => events.push(event) });
+    const { events, onEvent, received } = nativeEvents();
+    const session = await f.connect({ onEvent });
+    const exited = settled(session.checkoutStopped);
 
     try {
       const turn = session.send('initial');
-
-      await until('initial result', () =>
-        events.some(
-          (event) =>
-            event.type === 'skills' && event.skills[0]?.name === 'result-1',
-        ),
-      );
+      await received('result-1');
+      assert.equal(exited(), false);
 
       if (phase !== 'idle') {
         assert.equal(await session.steer('uncertain follow-up'), true);
-
-        await until(
-          'written follow-up',
-          async () =>
-            (await jsonLines(join(f.cwd, 'inputs.jsonl'))).length === 2,
-        );
+        await session.contextUsage();
+        assert.equal((await jsonLines(join(f.cwd, 'inputs.jsonl'))).length, 2);
       }
 
       if (phase === 'dispatch')
@@ -52,8 +67,17 @@ for (const phase of ['dispatch', 'response', 'idle', 'late response'])
       if (phase === 'late response')
         await writeFile(join(f.cwd, 'late-interrupt'), '');
 
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      });
+
       const first = session.interrupt({ deadline: performance.now() + 3200 });
       const second = session.interrupt();
+
+      if (phase !== 'dispatch') await session.contextUsage();
+
+      await vi.advanceTimersByTimeAsync(201);
+      vi.useRealTimers();
 
       await within(
         Promise.all([first, second]),
@@ -74,6 +98,7 @@ for (const phase of ['dispatch', 'response', 'idle', 'late response'])
       assert.deepEqual(result.unread ?? [], []);
       assert.equal(result.inputUnsent, undefined);
       assert.equal(session.closed, true);
+      assert.equal(exited(), true);
 
       assert.ok(
         f.children[0]!.exitCode !== null || f.children[0]!.signalCode !== null,
@@ -91,6 +116,7 @@ for (const phase of ['dispatch', 'response', 'idle', 'late response'])
 
       await within(session.close(), 1000, 'repeated close');
     } finally {
+      vi.useRealTimers();
       vi.restoreAllMocks();
       await session.close();
     }
@@ -98,7 +124,7 @@ for (const phase of ['dispatch', 'response', 'idle', 'late response'])
 
 test('Claude closure bounds a missing familiar stop acknowledgment and resolves its request', async () => {
   const f = await launcher('background');
-  const events: AgentEvent[] = [];
+  const { events, onEvent, received } = nativeEvents();
 
   const binding = {
     directory: '/control',
@@ -108,29 +134,15 @@ test('Claude closure bounds a missing familiar stop acknowledgment and resolves 
 
   const session = await f.connect({
     familiarBinding: binding,
-    onEvent: (event) => events.push(event),
+    onEvent,
   });
 
-  const emit = frameWriter(
-    f.cwd,
-    (name) =>
-      events.some(
-        (event) => event.type === 'skills' && event.skills[0]?.name === name,
-      ),
-    f.children[0]!,
-  );
-
+  const emit = frameWriter(f.cwd, received, f.children[0]!);
   const run = randomUUID();
 
   try {
     const turn = session.send('initial');
-
-    await until('initial result', () =>
-      events.some(
-        (event) =>
-          event.type === 'skills' && event.skills[0]?.name === 'result-1',
-      ),
-    );
+    await received('result-1');
 
     await emit({
       type: 'system',
@@ -192,13 +204,11 @@ test('Claude closure bounds a missing familiar stop acknowledgment and resolves 
     const request = events.find((event) => event.type === 'request');
     assert.ok(request?.type === 'request');
     await writeFile(join(f.cwd, 'hold-stop'), '');
-
-    await within(
-      session.close({ deadline: performance.now() + 3200 }),
-      2500,
-      'bounded familiar cleanup',
-    );
-
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const closing = session.close({ deadline: performance.now() + 3200 });
+    await vi.advanceTimersByTimeAsync(200);
+    vi.useRealTimers();
+    await within(closing, 2500, 'bounded familiar cleanup');
     assert.equal(session.closed, true);
 
     assert.ok(
@@ -219,6 +229,7 @@ test('Claude closure bounds a missing familiar stop acknowledgment and resolves 
       f.children[0]!.exitCode !== null || f.children[0]!.signalCode !== null,
     );
   } finally {
+    vi.useRealTimers();
     await session.close();
   }
 });

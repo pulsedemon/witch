@@ -1,9 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, readdir, readFile, rm } from 'node:fs/promises';
-import type { FileHandle } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { z } from 'zod';
-import { joinStops } from '../../agents/shutdown.js';
 import { errorMessage } from '../../errors.js';
 import { replaceFile, unlessGone } from '../../persistence/json.js';
 import {
@@ -13,14 +11,14 @@ import {
   gitIn,
   isFetchRefConflict,
   lockCheckout,
-  lockInstall,
   read,
   reconcilePull,
-  topLevel,
+  unlessExit1,
   upstreamCommit,
 } from './checkout-git.js';
-import type { CheckoutProgress } from './checkout-git.js';
+import type { CheckoutProgress, Git } from './checkout-git.js';
 import { runCommand } from './command.js';
+import { branchRemote } from './head-retention.js';
 import {
   parseStatus,
   statusArgs,
@@ -30,10 +28,21 @@ import {
 import { sharedRebuild } from './shared-rebuild.js';
 import type { RebuildResult } from './shared-rebuild.js';
 
+/** a fetch refspec can map a different remote branch onto the same local tracking ref. */
+async function upstreamBinding(git: Git, base: string, upstream: string) {
+  const [remote, source] = await Promise.all([
+    branchRemote(git, base),
+    unlessExit1(git('config', '--get-all', `branch.${base}.merge`), ''),
+  ]);
+
+  return { remote, source, upstream };
+}
+
 export interface InstallProgress {
   result?: string;
   root?: string;
   checkout?: CheckoutProgress;
+  binding?: Awaited<ReturnType<typeof upstreamBinding>>;
   /** the generation covered by this checkout, or true for a retry that hasn't read its record yet. */
   recorded?: string | true;
   /** report the failure even though the refresh stays pending. */
@@ -268,7 +277,6 @@ export async function refreshInstall(
 
     if (!lock) return busy;
 
-    let writing: FileHandle | undefined;
     let failed = false;
 
     const occupied = async () => {
@@ -291,11 +299,9 @@ export async function refreshInstall(
 
       if (taken) return taken;
 
-      writing = await lockInstall(root);
+      if (!(await lock.write())) return busy;
 
-      if (!writing) return busy;
-
-      progress.root ??= await topLevel(git);
+      progress.root ??= lock.top;
       const checkout = (progress.checkout ??= {});
       const status = await read(git);
 
@@ -308,17 +314,21 @@ export async function refreshInstall(
       )
         return moved;
 
-      let target: string | undefined;
+      const rebound = {
+        text: `The upstream of ${base} changed during the refresh. Witch will try again.`,
+        built: false,
+      };
+
+      const missing = {
+        text: `Witch's checkout at ${root} wasn't rebuilt. Witch will try again once ${base} has an upstream commit.`,
+        built: false,
+      };
 
       if (!checkout.done) {
-        const missing = {
-          text: `Witch's checkout at ${root} wasn't rebuilt. Witch will try again once ${base} has an upstream commit.`,
-          built: false,
-        };
-
         if (!status.upstream) return missing;
 
         try {
+          progress.binding = await upstreamBinding(git, base, status.upstream);
           await fetchRemote(git);
         } catch (error) {
           if (error === signal?.reason || isFetchRefConflict(error))
@@ -331,23 +341,52 @@ export async function refreshInstall(
           };
         }
 
-        target = await upstreamCommit(git, base);
-
-        if (!target) return missing;
-
         // a peer can start a turn during the fetch. check before moving its files.
         const entered = await occupied();
 
         if (entered) return entered;
       }
 
+      // a resumed install must still belong to the upstream its fast-forward used
+      const binding = progress.binding;
+
+      const active = status.upstream
+        ? await upstreamBinding(git, base, status.upstream)
+        : undefined;
+
+      const matches =
+        active &&
+        binding &&
+        active.upstream === binding.upstream &&
+        active.source === binding.source &&
+        active.remote?.name === binding.remote?.name &&
+        active.remote?.url === binding.remote?.url;
+
+      const target = matches ? await upstreamCommit(git, base) : undefined;
+
+      if (!active || !target) {
+        // an interrupted revision notice still belongs to the build that finished, but can't clear the new request
+        if (progress.built) return await report();
+
+        return active && !matches ? rebound : missing;
+      }
+
       // failed fast-forwards, installs and builds are terminal. a changed checkout or a stop still needs a retry.
       settled = true;
 
-      if (target && !(await fastForward(git, base, checkout, target))) {
+      if (
+        !checkout.done &&
+        !(await fastForward(git, base, checkout, {
+          upstream: active.upstream,
+          target,
+        }))
+      ) {
         settled = false;
+        const after = await read(git);
 
-        return moved;
+        return after.branch === base && after.upstream !== active.upstream
+          ? rebound
+          : moved;
       }
 
       if (!progress.installed) {
@@ -372,10 +411,7 @@ export async function refreshInstall(
         progress.built = true;
       }
 
-      return {
-        text: `Rebuilt Witch at ${await git('rev-parse', '--short', 'HEAD')}, for its next start.`,
-        built: true,
-      };
+      return await report();
     } catch (error) {
       failed = true;
 
@@ -390,12 +426,17 @@ export async function refreshInstall(
 
       throw error;
     } finally {
-      await joinStops([writing?.close(), lock.close()]).catch(
-        (error: unknown) => {
-          if (!failed) throw error;
-        },
-      );
+      await lock.close().catch((error: unknown) => {
+        if (!failed) throw error;
+      });
     }
+  }
+
+  async function report(): Promise<RebuildResult> {
+    return {
+      text: `Rebuilt Witch at ${await git('rev-parse', '--short', 'HEAD')}, for its next start.`,
+      built: true,
+    };
   }
 }
 

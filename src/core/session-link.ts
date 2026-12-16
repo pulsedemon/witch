@@ -94,6 +94,8 @@ interface LinkHost {
 export class SessionLink {
   private connected?: AgentSession;
   private connection?: object;
+  private disconnecting = false;
+  private stopWatchingBackground?: () => void;
   private aborter?: AbortController;
   private compactions = 0;
   private independentWrites = 0;
@@ -139,6 +141,38 @@ export class SessionLink {
   /** watches accepted Claude familiars' native children past each session's close. */
   readonly familiarCleanup = new FamiliarCleanup(() => this.postCleanups());
   readonly checkout = new CheckoutUse((text) => this.host.notice(text));
+
+  /** Codex can finish its turn before it lists a background command. the adapter already knows it is running. */
+  observeCheckout(state = this.host.snapshot()): void {
+    if (this.disconnecting) return;
+
+    const session = this.connected;
+
+    const active =
+      state.nativeRunning ||
+      state.backgroundCommands.length ||
+      (session &&
+        !session.closed &&
+        (session.commandActive || session.backgroundActive));
+
+    this.checkout.observe(active ? state.conversation?.cwd : undefined);
+  }
+
+  releaseCheckout() {
+    this.observeCheckout();
+
+    return this.checkout.release();
+  }
+
+  trackWorker(
+    group: number,
+    stopped: (signal: NodeJS.Signals) => void,
+    exit: Promise<unknown>,
+  ) {
+    this.checkout.retainUntil(exit);
+
+    return this.jobs?.track(group, stopped);
+  }
 
   constructor(
     private readonly host: LinkHost,
@@ -478,6 +512,11 @@ export class SessionLink {
       });
 
       this.connected = session;
+
+      this.stopWatchingBackground = session.onBackgroundSettled?.(() => {
+        this.observeCheckout();
+      });
+
       this.sessionProject = scope.project;
       recordSession(conversation, agent, session.info);
       await this.host.save();
@@ -580,6 +619,12 @@ export class SessionLink {
         .map(({ id }) => id),
     );
 
+    // close can reject before the process exits. the UI stops listing its tools even earlier.
+    if (session) this.checkout.retainUntil(session.checkoutStopped);
+
+    this.disconnecting = true;
+    this.stopWatchingBackground?.();
+    this.stopWatchingBackground = undefined;
     this.connected = undefined;
     const keep = (id: string) => this.ownsFamiliar(id) || reviews.has(id);
     const ended = this.ended(keep);
@@ -603,6 +648,8 @@ export class SessionLink {
       delete record.process;
       await this.host.save();
     } finally {
+      this.disconnecting = false;
+      this.checkout.observe(undefined);
       this.connection = undefined;
       await Promise.all(this.answerUsage);
 
@@ -708,6 +755,9 @@ export class SessionLink {
 
       host.publish({ requests: [...host.snapshot().requests, event.request] });
     } else if (event.type === 'closed') {
+      if (this.connected)
+        this.checkout.retainUntil(this.connected.checkoutStopped);
+
       const ended = this.ended();
 
       host.publish({

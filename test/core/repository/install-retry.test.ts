@@ -447,6 +447,132 @@ test('a turn starting during the fetch prevents both the fast-forward and the bu
   assert.equal(await retryDue(install), 'main');
 });
 
+test.each(['branch', 'url', 'source ref'])(
+  'an upstream %s change during the peer check requires a fresh fetch',
+  async (change) => {
+    const { install, other, run, calls, recorded } = await installed();
+    const before = await git(install, 'rev-parse', 'HEAD');
+    await git(other, 'push', 'origin', 'HEAD:alternate');
+    await git(other, 'commit', '--allow-empty', '-m', 'old upstream');
+    await git(other, 'push');
+    const old = await git(other, 'rev-parse', 'HEAD');
+    let changed = false;
+
+    const text = await refreshInstall(install, 'main', run, {
+      held: async () => {
+        if ((await git(install, 'rev-parse', 'origin/main')) !== old)
+          return undefined;
+
+        if (change === 'branch')
+          await git(install, 'branch', '--set-upstream-to', 'origin/alternate');
+        else if (change === 'source ref') {
+          await git(
+            install,
+            'config',
+            'branch.main.merge',
+            'refs/heads/alternate',
+          );
+
+          await git(
+            install,
+            'config',
+            'remote.origin.fetch',
+            '+refs/heads/alternate:refs/remotes/origin/main',
+          );
+
+          assert.equal(
+            await git(
+              install,
+              'rev-parse',
+              '--symbolic-full-name',
+              '@{upstream}',
+            ),
+            'refs/remotes/origin/main',
+          );
+        } else await git(install, 'remote', 'set-url', 'origin', other);
+
+        changed = true;
+
+        return undefined;
+      },
+    });
+
+    assert.ok(changed);
+    assert.match(text, /upstream of main changed/);
+    assert.equal(await git(install, 'rev-parse', 'HEAD'), before);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(await recorded(), ['main']);
+    await git(other, 'commit', '--allow-empty', '-m', 'new upstream');
+
+    if (change !== 'url') await git(other, 'push', 'origin', 'HEAD:alternate');
+
+    await retried(install, run);
+
+    assert.equal(
+      await git(install, 'rev-parse', 'HEAD'),
+      await git(other, 'rev-parse', 'HEAD'),
+    );
+
+    assert.deepEqual(calls, ['install', 'build']);
+    assert.deepEqual(await recorded(), []);
+  },
+);
+
+test.each(['install', 'revision notice'])(
+  'an interrupted %s cannot settle a different upstream on resume',
+  async (stage) => {
+    const { install, other, run, calls, recorded, rebuilt } = await installed();
+    await git(other, 'push', 'origin', 'HEAD:release');
+    const progress: InstallProgress = {};
+    const abort = new AbortController();
+
+    await assert.rejects(
+      refreshInstall(
+        install,
+        'main',
+        async (_, args) => {
+          if (stage === 'install') {
+            assert.equal(args[0], 'install');
+            abort.abort();
+
+            throw abort.signal.reason;
+          }
+
+          if (args[0] === 'build') abort.abort();
+
+          return { stdout: '' };
+        },
+        { progress, signal: abort.signal },
+      ),
+      (error) => error === abort.signal.reason,
+    );
+
+    assert.equal(progress.checkout?.done, true);
+    await git(install, 'branch', '--set-upstream-to', 'origin/release');
+    await git(other, 'commit', '--allow-empty', '-m', 'new release');
+    await git(other, 'push', 'origin', 'HEAD:release');
+    const result = await refreshInstall(install, 'main', run, { progress });
+
+    if (stage === 'install') assert.match(result, /upstream of main changed/);
+    else {
+      assert.equal(result, await rebuilt());
+      assert.equal(progress.result, result);
+    }
+
+    assert.deepEqual(calls, []);
+    assert.deepEqual(await recorded(), ['main']);
+    await retried(install, run);
+
+    assert.equal(
+      await git(install, 'rev-parse', 'HEAD'),
+      await git(other, 'rev-parse', 'HEAD'),
+    );
+
+    assert.deepEqual(calls, ['install', 'build']);
+    assert.deepEqual(await recorded(), []);
+  },
+);
+
 test('a build cannot settle a newer request stopped before admission', async () => {
   const { install, other, run, calls, recorded, rebuilt } = await installed();
   const entered = Promise.withResolvers<void>();

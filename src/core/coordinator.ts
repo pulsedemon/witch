@@ -78,6 +78,7 @@ export class Coordinator {
   private cancelled = false;
   /** memory recovery must keep a failed turn's queue held for the composer. */
   private turnFailed = false;
+  private readonly halted = () => !!this.snapshot.error || this.turnFailed;
   /** counts admitted operations, so a waiting choice can tell another one ran. */
   private operations = 0;
   private stops = 0;
@@ -208,7 +209,7 @@ export class Coordinator {
     notice: this.notice,
     operate: (operation) => this.operate('switching', operation),
     failed: (failed) => this.fail(failed),
-    halted: () => this.halted(),
+    halted: this.halted,
     resumeSelection: (selection) => this.selectModel(selection),
     prepareBackground: () => this.operate('switching', async () => {}),
     changed: () => this.delivery.drainAfter(),
@@ -268,6 +269,7 @@ export class Coordinator {
     workspaceFamiliarExecutable?: string,
   ) {
     this.attachments = new Attachments(staging);
+    const snapshot = () => this.snapshot;
 
     if (coordination && workspaceFamiliarExecutable) {
       const launches = new FamiliarLaunches(
@@ -275,7 +277,7 @@ export class Coordinator {
         (event) => {
           if (this.files?.closed === false) this.output.launchEvent(event);
         },
-        (group, stopped) => this.jobs?.track(group, stopped),
+        (...args) => this.link.trackWorker(...args),
         (error) => this.notice(errorMessage(error), { warning: true }),
       );
 
@@ -324,7 +326,7 @@ export class Coordinator {
         record: () => this.record,
         files: () => this.files!,
         workspace: () => this.workspace!,
-        snapshot: () => this.snapshot,
+        snapshot,
         cancelled: () => this.cancelled,
         exhausted: (session, limit) => {
           if (this.delivery.automaticHeld || this.pauses.held || this.closed)
@@ -358,7 +360,7 @@ export class Coordinator {
         conversation: () => this.current(),
         workspace: () => this.workspace!,
         files: () => this.files!,
-        snapshot: () => this.snapshot,
+        snapshot,
         conflict: () => this.conflict,
         cancelled: () => this.cancelled,
         deliveryHeld: (joiningCompaction) =>
@@ -392,7 +394,7 @@ export class Coordinator {
 
     this.delivery = new PromptDelivery(
       {
-        snapshot: () => this.snapshot,
+        snapshot,
         record: () => this.record,
         current: () => this.current(),
         files: () => this.files,
@@ -402,7 +404,7 @@ export class Coordinator {
         cancelled: () => this.cancelled,
         stopAsked: () => this.stoppedStart === this.nativeStarts,
         replied: () => this.replied,
-        halted: () => this.halted(),
+        halted: this.halted,
         publish: (update) => this.publish(update),
         persist: (operation) => this.persist(operation),
         save: () => this.save(),
@@ -429,13 +431,9 @@ export class Coordinator {
     this.coordination?.attach(() => this.link.session, this.save);
     this.publish({});
 
-    watchEventNotices(
-      coordination,
-      () => this.snapshot,
-      (notice) => {
-        if (!this.closed) this.output.display(notice);
-      },
-    );
+    watchEventNotices(coordination, snapshot, (notice) => {
+      if (!this.closed) this.output.display(notice);
+    });
 
     coordination?.subscribe(() => {
       this.pauses.apply();
@@ -604,8 +602,14 @@ export class Coordinator {
     }
   }
 
-  send = (prompt: string, options: { composer?: boolean } = {}) =>
-    this.delivery.send(prompt, options);
+  send = (prompt: string, options: { composer?: boolean } = {}) => {
+    const { phase, queue } = this.snapshot;
+
+    if (phase === 'cleaning' && !queue.length && prompt.trim())
+      this.turnFailed = false;
+
+    return this.delivery.send(prompt, options);
+  };
 
   unqueue = (id: string, draft: string): string[] =>
     this.delivery.unqueue(id, draft);
@@ -655,10 +659,6 @@ export class Coordinator {
     this.turnFailed = failed;
 
     if (failed) this.delivery.haltRaised();
-  }
-
-  private halted(): boolean {
-    return !!this.snapshot.error || this.turnFailed;
   }
 
   /** without an agent, continues on this conversation's agent, model and effort. */
@@ -1043,7 +1043,7 @@ export class Coordinator {
       retain:
         request?.retain ?? ((text) => this.turns.retain(record.id, [text])),
       turn: (correction, delivered) =>
-        this.turns.reviewCorrection(correction, () => this.halted(), delivered),
+        this.turns.reviewCorrection(correction, this.halted, delivered),
       operate: (rounds) => this.operate('running', rounds),
       idle: () => !this.snapshot.error && this.snapshot.phase === 'idle',
     });
@@ -1355,7 +1355,7 @@ export class Coordinator {
       let failure: unknown;
 
       try {
-        await operation().finally(() => this.link.checkout.release());
+        await operation().finally(() => this.link.releaseCheckout());
       } catch (error) {
         failure = error;
         this.report(error);
@@ -1476,7 +1476,7 @@ export class Coordinator {
     if ('queue' in update) this.delivery.saveQueue();
 
     this.pentacle.set(localActivity, witchWorking(this.snapshot));
-    this.link.checkout.observe(next);
+    this.link.observeCheckout(next);
     this.jobs?.setActive(sessionWorking(this.snapshot));
     this.coordination?.update(this.snapshot);
 

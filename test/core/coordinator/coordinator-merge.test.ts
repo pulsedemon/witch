@@ -735,6 +735,43 @@ test('a merge cleanup reports the shared rebuild waiting notice and its complete
   }
 });
 
+test.for(['feat/x', 'main'])(
+  'ordinary cleanup leaves %s alone during a peer notification run',
+  async (branch, t) => {
+    const { coordinator, store, memory, root, project } = await fixture();
+    const agent = new FixtureAgent('a');
+
+    const peer = new Coordinator(store, memory, [
+      { adapter: agent, executable: 'a' },
+    ]);
+
+    t.onTestFinished(() => coordinator.close());
+    t.onTestFinished(() => peer.close());
+    const { tip, base } = await mergedOrigin(root, project);
+
+    if (branch === 'main') await git(project, 'switch', 'main');
+
+    await peer.initialize(project);
+    const { options } = agent.sessions.at(-1)!;
+    options.onEvent({ type: 'running', running: true });
+    assert.equal(await options.checkoutReady!(), true);
+    assert.equal(await coordinator.cleanUpMerge(pullRequest(tip)), false);
+    assert.equal(await git(project, 'branch', '--show-current'), branch);
+    assert.equal(await git(project, 'rev-parse', 'main'), base);
+    assert.equal(await git(project, 'rev-parse', 'feat/x'), tip);
+    options.onEvent({ type: 'running', running: false, run: 'completed' });
+
+    await when(
+      peer,
+      () => !peer.snapshot.nativeRunning && peer.snapshot.phase === 'idle',
+    );
+
+    assert.equal(await coordinator.cleanUpMerge(pullRequest(tip)), true);
+    assert.equal(await git(project, 'branch', '--show-current'), 'main');
+    assert.equal(await git(project, 'rev-parse', 'HEAD'), tip);
+  },
+);
+
 test("a merge cleanup stops before switching when another Witch's turn starts in its checkout during the fetch", async () => {
   const { coordinator, store, memory, root, project } = await fixture();
   const agent = new FixtureAgent('a');

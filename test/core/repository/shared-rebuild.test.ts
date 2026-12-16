@@ -15,7 +15,7 @@ import { git } from '../../fixtures/git.js';
 import { merged } from '../../fixtures/merged.js';
 import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { until, within } from '../../fixtures/within.js';
+import { within } from '../../fixtures/within.js';
 
 configureGitEnvironment();
 
@@ -37,16 +37,20 @@ function worker(install: string, failing = false) {
     },
   );
 
-  const stages = new Set<string>();
+  const stages = {
+    build: Promise.withResolvers<void>(),
+    waiting: Promise.withResolvers<void>(),
+  };
+
   const result = Promise.withResolvers<WorkerResult>();
   const closed = Promise.withResolvers<void>();
   let stderr = '';
   child.stderr!.on('data', (data: Buffer) => (stderr += data.toString()));
 
   child.on('message', (message: { kind: string } & WorkerResult) => {
-    stages.add(message.kind);
-
     if (message.kind === 'result') result.resolve(message);
+    else if (message.kind === 'build' || message.kind === 'waiting')
+      stages[message.kind].resolve();
   });
 
   child.once('error', result.reject);
@@ -74,7 +78,13 @@ function worker(install: string, failing = false) {
     child,
     closed: closed.promise,
     result: outcome,
-    stage: (stage: string) => until(stage, () => stages.has(stage), 500),
+    stage: (stage: keyof typeof stages) =>
+      Promise.race([
+        stages[stage].promise,
+        outcome.then((report) =>
+          assert.fail(report.error ?? `no ${stage} message`),
+        ),
+      ]),
   };
 }
 
@@ -88,7 +98,7 @@ async function installation() {
     ...fixture,
     install,
     head,
-    rebuilt: `Rebuilt Witch at ${head.slice(0, 7)}, for its next start.`,
+    rebuilt: `Rebuilt Witch at ${await git(install, 'rev-parse', '--short', head)}, for its next start.`,
   };
 }
 

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
 import {
   mkdir,
   readFile,
@@ -16,16 +17,18 @@ import * as shutdown from '../../../src/agents/shutdown.js';
 import { FamiliarLaunches } from '../../../src/core/familiar-launches.js';
 import { JobWatch } from '../../../src/core/jobs/jobs.js';
 import { callControl } from '../../../src/persistence/control.js';
+import * as json from '../../../src/persistence/json.js';
+import { tryOpenLocked } from '../../../src/persistence/lock.js';
 import { identifyProcess, runs } from '../../../src/persistence/process.js';
 import { App } from '../../../src/ui/App.js';
 import { sidebarWidth } from '../../../src/ui/status/sidebar-layout.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { unitCoordinationFixture } from '../../fixtures/coordination.js';
-import { listed } from '../../fixtures/jobs.js';
+import { when } from '../../fixtures/coordinator.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { DOWN, show } from '../../fixtures/ui.js';
-import { appears, eventually, until, within } from '../../fixtures/within.js';
+import { DOWN, requestReady, settle, show } from '../../fixtures/ui.js';
+import { within } from '../../fixtures/within.js';
 
 const receipt = 'Finished the workspace task.';
 
@@ -40,9 +43,8 @@ async function fixture(t: TestContext, enabled = true, workspace = 'A') {
   await writeFile(
     executable,
     String.raw`#!${process.execPath}
-import { writeFileSync } from 'node:fs';
-import { access, rename, writeFile } from 'node:fs/promises';
-import { setTimeout as delay } from 'node:timers/promises';
+import { watch, writeFileSync } from 'node:fs';
+import { rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 await writeFile(join(${JSON.stringify(directory)}, String(process.pid)), '');
 let input = '';
@@ -59,15 +61,21 @@ const result = JSON.stringify({type: 'result', subtype: 'success', session_id,
 });
 process.on('exit', code => writeFileSync(join(${JSON.stringify(inputs)}, process.pid + '.exit'), String(code)));
 process.on('SIGTERM', () => process.stdout.write(result + '\n', () => process.exit(143)));
+const gate = ${JSON.stringify(release)} + '.' + process.pid;
+await writeFile(gate, '');
+const released = new Promise(resolve => {
+  const watcher = watch(gate, () => {
+    watcher.close();
+    resolve();
+  });
+});
 console.log(JSON.stringify({type: 'system', subtype: 'init', session_id, model: message.content === 'wrong model' ? 'claude-other' : 'claude-sonnet',
   cwd: process.cwd(), tools: message.content === 'invalid preset' ? ['Read'] : ['Read', 'Write'], mcp_servers: [], permissionMode: 'dontAsk',
 }));
-const released = path => access(path).then(() => true, () => false);
-while (!(await released(${JSON.stringify(release)})) && !(await released(${JSON.stringify(release)} + '.' + process.pid))) await delay(20);
+await released;
 if (message.content === 'malformed stream') {
   console.log('invalid JSON');
-  // held until the parent kills it, or a minute if a failed test never does
-  setTimeout(() => {}, 60_000);
+  watch(gate, () => {});
   await new Promise(() => {});
 }
 console.log(result);
@@ -113,7 +121,7 @@ console.log(result);
   const pending = () => state().requests[0];
 
   const approval = async () => {
-    await eventually(t.signal, 'familiar launch approval', () => !!pending());
+    await when(coordinator, () => !!pending());
 
     return pending()!;
   };
@@ -169,7 +177,6 @@ console.log(result);
     exitCode: (pid: number) => readFile(join(inputs, `${pid}.exit`), 'utf8'),
     inputs: async (pid: number) => {
       const path = join(inputs, String(pid));
-      await appears(path);
 
       return JSON.parse(await readFile(path, 'utf8')) as {
         cwd: string;
@@ -177,8 +184,13 @@ console.log(result);
         prompt: string;
       };
     },
-    finish: (pid?: string) =>
-      writeFile(pid ? release + '.' + pid : release, ''),
+    finish: async (pid?: string) => {
+      const targets = pid ? [pid] : await readdir(directory);
+
+      await Promise.all(
+        targets.map((id) => writeFile(release + '.' + id, 'go')),
+      );
+    },
   };
 }
 
@@ -253,14 +265,22 @@ test('unanswered workspace launches wait in the mailbox while peer reads continu
   const { sending, turn } = await f.userTurn();
   const first = f.request(turn, 'First launch.');
   const approval = await f.approval();
-  const second = f.request(turn, 'Second launch.');
+  const posted = Promise.withResolvers<void>();
+  const write = json.writeJson;
+  const inbox = join(f.bound.directory, 'inbox');
 
-  await until(
-    'both requests posted',
-    async () =>
-      (await readdir(join(f.bound.directory, 'inbox'))).filter((name) =>
-        name.endsWith('.json'),
-      ).length >= 2,
+  vi.spyOn(json, 'writeJson').mockImplementation(async (...args) => {
+    await write(...args);
+
+    if (dirname(args[0]) === inbox) posted.resolve();
+  });
+
+  const second = f.request(turn, 'Second launch.');
+  await posted.promise;
+
+  assert.equal(
+    (await readdir(inbox)).filter((name) => name.endsWith('.json')).length,
+    2,
   );
 
   const peers = await callControl(
@@ -322,7 +342,7 @@ test('a running native task holds a model switch even with an admitted workspace
   const switching = f.coordinator.selectModel({ agent: 'b', id: 'b-model' });
 
   try {
-    await until('model pending', () => !!f.coordinator.snapshot.pendingModel);
+    await when(f.coordinator, () => !!f.coordinator.snapshot.pendingModel);
     f.a.gate!.open();
     await sending;
     assert.equal(source.session.closed, false);
@@ -525,16 +545,12 @@ test('a failed stop reports the stream error and leaves the worker tracked until
     );
 
   await f.finish();
-  await eventually(t.signal, 'worker stop diagnostic', () => !!diagnostic());
+  await when(coordinator, () => !!diagnostic());
   const warning = diagnostic()!;
   assert.equal(warning.warning, true);
   assert.match(warning.text, /JSON/);
   assert.match(warning.text, /Native agent shutdown timed out/);
-
-  await listed(t.signal, jobs, (list) =>
-    list.some(({ group }) => group === pid),
-  );
-
+  assert.ok((await jobs.list()).some(({ group }) => group === pid));
   assert.equal(await runs(identity), true);
   await coordinator.close();
   await sending;
@@ -569,6 +585,12 @@ test('the request view grants the fixed workspace preset and its report reaches 
     ),
   );
 
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+  t.onTestFinished(() => {
+    vi.useRealTimers();
+  });
+
   const ui = show(
     createElement(App, { coordinator, onExit() {} }),
     columns,
@@ -582,11 +604,9 @@ test('the request view grants the fixed workspace preset and its report reaches 
 
   const launching = f.request(turn, message);
   await f.approval();
-
-  await until('rendered grant', () =>
-    ui.text().includes('Launch a Claude workspace familiar'),
-  );
-
+  await vi.advanceTimersByTimeAsync(40);
+  await settle();
+  assert.ok(ui.text().includes('Launch a Claude workspace familiar'));
   assert.ok(ui.text().includes(`Workspace: ${cwd}`));
 
   for (const path of exclusions)
@@ -601,19 +621,15 @@ test('the request view grants the fixed workspace preset and its report reaches 
   );
 
   assert.deepEqual(await f.started(), []);
-
-  await until('approval accepts navigation', () => {
-    if (ui.text().includes('› Cancel turn')) return true;
-
-    ui.stdin.write(DOWN);
-
-    return false;
-  });
-
+  await requestReady();
+  ui.stdin.write(DOWN + DOWN);
+  await settle();
+  assert.ok(ui.text().includes('› Cancel turn'));
   ui.stdin.write('y');
+  vi.useRealTimers();
   const launched = await launching;
   assert.equal(launched.kind, 'familiar-launched');
-  await until('native startup', async () => (await f.started()).length === 1);
+  assert.equal((await f.started()).length, 1);
   const [pid] = (await f.started()).map(Number);
   assert.ok(pid);
   const identity = await identifyProcess(pid);
@@ -658,13 +674,10 @@ test('the request view grants the fixed workspace preset and its report reaches 
     'running',
   );
 
-  await listed(t.signal, f.jobs, (list) =>
-    list.some(({ group }) => group === pid),
-  );
-
+  assert.ok((await f.jobs.list()).some(({ group }) => group === pid));
   await f.finish();
 
-  await until('report in the destination', () =>
+  await when(coordinator, () =>
     f.b.inputs.some(({ familiarReports }) =>
       familiarReports?.some((text) => text.includes(receipt)),
     ),
@@ -743,8 +756,8 @@ test.for(['unread', 'unconfirmed'] as const)(
     await coordinator.selectConversation(f.bound.conversation);
     await coordinator.send('Continue the original task');
 
-    await until(
-      'reopened conversation settled',
+    await when(
+      coordinator,
       () =>
         f.a.inputs.length > 1 &&
         coordinator.snapshot.phase === 'idle' &&
@@ -809,13 +822,13 @@ test('automatic report turns refuse new launches and drain a second completion',
   assert.equal((await f.started()).length, workers.length);
   await f.finish(second.pid);
 
-  await until('second completion while native report turn is busy', () =>
+  await when(f.coordinator, () =>
     f.coordinator.snapshot.items.some((item) => item.text === second.report),
   );
 
   gate.open();
 
-  await until('both automatic deliveries', () =>
+  await when(f.coordinator, () =>
     workers.every((worker) =>
       f.a.inputs.some((input) =>
         input.familiarReports?.some((text) => text.includes(worker.report)),
@@ -886,12 +899,8 @@ test('jobs stop a granted worker after switching and conversation close reaps th
     assert.equal(launched.kind, 'familiar-launched');
   }
 
-  await until(
-    'both processes started',
-    async () => (await f.started()).length === 2,
-  );
-
   const groups = (await f.started()).map(Number);
+  assert.equal(groups.length, 2);
 
   const identities = await Promise.all(
     groups.map((pid) => identifyProcess(pid)),
@@ -907,11 +916,10 @@ test('jobs stop a granted worker after switching and conversation close reaps th
   );
 
   await sending;
-
-  const listing = await listed(t.signal, jobs, (list) =>
-    list.some(({ group }) => group === first.pid),
-  );
-
+  const cwd = coordinator.snapshot.conversation!.cwd;
+  const writer = () => tryOpenLocked(cwd, constants.O_RDONLY);
+  assert.equal(await writer(), undefined);
+  const listing = await jobs.list();
   await jobs.stop(listing.find(({ group }) => group === first.pid)!);
 
   const stops = () =>
@@ -920,10 +928,11 @@ test('jobs stop a granted worker after switching and conversation close reaps th
         item.kind === 'tool' && item.title?.startsWith('Familiar stopped'),
     );
 
-  await until('stopped worker report', () => stops().length === 1);
+  await when(coordinator, () => stops().length === 1);
   assert.equal(await f.exitCode(first.pid), '143');
   assert.equal(await runs(first), false);
   assert.equal(await runs(second), true);
+  assert.equal(await writer(), undefined);
 
   assert.equal(
     f.b.inputs.some(({ familiarReports }) =>
@@ -935,4 +944,7 @@ test('jobs stop a granted worker after switching and conversation close reaps th
   await within(coordinator.close(), 10_000, 'conversation shutdown');
   assert.equal(await runs(second), false);
   assert.equal(stops().length, 2);
+  const available = await writer();
+  assert.ok(available);
+  await available.close();
 });

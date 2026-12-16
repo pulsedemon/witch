@@ -426,6 +426,10 @@ class ClaudeSession implements AgentSession {
     return this.commands.backgroundRunning(false);
   }
 
+  get checkoutStopped() {
+    return Promise.all([this.child?.closed, this.userShell.finished]);
+  }
+
   get backgroundActive(): boolean {
     return this.projection.holding;
   }
@@ -889,7 +893,7 @@ class ClaudeSession implements AgentSession {
   }
 
   private async closeSession(deadline: number): Promise<void> {
-    const shellFinished = this.userShell.finished;
+    const tools = this.checkoutStopped;
     this.userShell.abort();
     const usageClosed = this.markClosed();
     void usageClosed.catch(() => {});
@@ -913,8 +917,7 @@ class ClaudeSession implements AgentSession {
       }
 
       await this.reading;
-      await this.child?.closed;
-      await shellFinished;
+      await tools;
       await this.reloaded;
       await usageClosed;
 
@@ -946,7 +949,7 @@ class ClaudeSession implements AgentSession {
       }
 
       await beforeDeadline(
-        Promise.all([this.reading, usageClosed, shellFinished, reloadStopped]),
+        Promise.all([this.reading, usageClosed, tools, reloadStopped]),
         deadline,
       );
     } finally {

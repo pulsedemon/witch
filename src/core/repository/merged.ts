@@ -30,6 +30,7 @@ import {
 import type { CheckoutProgress, Git } from './checkout-git.js';
 import { refreshInstall } from './install-refresh.js';
 import type { installNotices, InstallProgress } from './install-refresh.js';
+import { InterruptedRebuild } from './shared-rebuild.js';
 import {
   baseHeadProblem,
   baseTracking,
@@ -169,6 +170,9 @@ export async function runMergeCleanup(
           ? message
           : `#${pullRequest.number} merged, but its cleanup failed: ${message}`,
       );
+
+      // the joiner's recorded refresh needs an idle conversation to retry
+      if (error instanceof InterruptedRebuild) return true;
 
       throw error;
     }
@@ -322,6 +326,16 @@ export async function cleanUpMerge(
     return deferred();
   }
 
+  const occupied = async () => {
+    if (await blocked()) return true;
+
+    if (await lock.write()) return false;
+
+    progress.deferred = 'another Witch is using this checkout';
+
+    return true;
+  };
+
   try {
     const stopped = stopping(pullRequest, signal);
 
@@ -346,18 +360,12 @@ export async function cleanUpMerge(
       (!progress.deleted &&
         (await read(git).catch(stopped)).branch === pullRequest.branch);
 
-    if (!onBranch)
-      return (
-        (await cleanLeft(git, cwd, pullRequest, blocked, progress, signal)) ??
-        deferred()
-      );
+    if (onBranch) delete progress.left;
 
-    delete progress.left;
+    const run = onBranch ? clean : cleanLeft;
+    const result = await run(git, lock, pullRequest, occupied, progress);
 
-    return (
-      (await clean(git, cwd, pullRequest, blocked, progress, signal)) ??
-      deferred()
-    );
+    return result ?? deferred();
   } catch (error) {
     if (error === signal?.reason && progress.switchHead) {
       const reconcile = AbortSignal.timeout(1000);
@@ -661,14 +669,16 @@ async function removeLeftovers(
   };
 }
 
+type CheckoutLock = NonNullable<Awaited<ReturnType<typeof lockCheckout>>>;
+
 async function clean(
   git: Git,
-  cwd: string,
+  lock: CheckoutLock,
   pullRequest: PullRequest,
   blocked: () => Promise<boolean>,
   progress: MergeCleanup,
-  signal?: AbortSignal,
 ): Promise<{ text: string; cleaned: boolean } | 'changed' | undefined> {
+  const { cwd, signal } = git;
   const { number, branch, base } = pullRequest;
   let retention: ReturnType<typeof headRetention> | undefined;
   const policy = () => (retention ??= headRetention(pullRequest, cwd, signal));
@@ -677,9 +687,12 @@ async function clean(
 
   if (progress.result) return progress.result;
 
+  if (progress.moved && (await blocked())) return;
+
   if (!progress.moved) {
     const result = await leaveBranch(
       git,
+      lock,
       pullRequest,
       blocked,
       progress,
@@ -873,6 +886,7 @@ async function advanceBase(git: Git, base: string, commonDir: string) {
 
 async function leaveBranch(
   git: Git,
+  { gitDir, top }: CheckoutLock,
   pullRequest: PullRequest,
   blocked: () => Promise<boolean>,
   progress: MergeCleanup,
@@ -894,12 +908,6 @@ async function leaveBranch(
   // checkout detaches only while the base is held, rebased or bisected in a worktree, or symbolic, and keeps that
   // decision, so a retry after it lets go still detaches
   if (progress.detached === undefined) {
-    // separate reads keep newlines inside paths from becoming separators between them
-    const [gitDir, top] = await Promise.all([
-      git('rev-parse', '--path-format=absolute', '--git-dir'),
-      git('rev-parse', '--path-format=absolute', '--show-toplevel'),
-    ]).catch(stopped);
-
     const holder = await git(
       'for-each-ref',
       '--format=%(worktreepath)',
@@ -940,8 +948,7 @@ async function leaveBranch(
 
   if (problem) return keepBranch(pullRequest, problem);
 
-  // the base's own remote is fetched and the base advanced before the checks below, since a slow fetch gives another
-  // terminal time to switch or edit
+  // fetch before excluding peers so a turn can still preempt a slow fetch
   const [local, tracking] = await Promise.all([
     refHead(git, base),
     git(
@@ -953,18 +960,20 @@ async function leaveBranch(
 
   const [upstream, upstreamName, upstreamRemote] = tracking.split('\t');
 
-  if (local && upstream) {
-    if (
-      upstreamRemote &&
-      upstreamRemote !== '.' &&
-      upstreamRemote !==
-        (await configValue(git, `branch.${branch}.remote`).catch(stopped))
-    )
-      await fetchRemote(git, upstreamRemote).catch(stopped);
+  if (
+    local &&
+    upstream &&
+    upstreamRemote &&
+    upstreamRemote !== '.' &&
+    upstreamRemote !==
+      (await configValue(git, `branch.${branch}.remote`).catch(stopped))
+  )
+    await fetchRemote(git, upstreamRemote).catch(stopped);
 
-    if (!progress.detached)
-      await advanceBase(git, base, commonDir).catch(stopped);
-  }
+  if (await blocked()) return 'blocked';
+
+  if (local && upstream && !progress.detached)
+    await advanceBase(git, base, commonDir).catch(stopped);
 
   if ('baseTracking' in remote)
     remote = await checkBaseHead(git, pullRequest, progress, signal).catch(
@@ -984,9 +993,6 @@ async function leaveBranch(
   );
 
   if (stays) return stays;
-
-  // again: a turn that started during the fetch changes nothing the status shows
-  if (await blocked()) return 'blocked';
 
   let created: string | undefined;
 
@@ -1064,12 +1070,12 @@ async function leaveBranch(
  */
 async function cleanLeft(
   git: Git,
-  cwd: string,
+  { gitDir, top }: CheckoutLock,
   pullRequest: PullRequest,
   blocked: () => Promise<boolean>,
   progress: MergeCleanup,
-  signal?: AbortSignal,
 ): ReturnType<typeof clean> {
+  const { cwd, signal } = git;
   const { number, branch, base } = pullRequest;
 
   // a run that resumes after its deletion can't say the branch is still there
@@ -1121,11 +1127,11 @@ async function cleanLeft(
       cleaned: false,
     };
 
-  if (!progress.deleted) {
-    const own = await git('rev-parse', '--absolute-git-dir').catch(stopped);
+  if (progress.deleted && (await blocked())) return;
 
+  if (!progress.deleted) {
     // the checkout is still the branch's while it rebases or bisects it, so its cleanup waits for it to come back
-    if (await operationIn(own, branch).catch(stopped)) return 'changed';
+    if (await operationIn(gitDir, branch).catch(stopped)) return 'changed';
 
     const name = await configValue(git, `branch.${branch}.remote`).catch(
       stopped,
@@ -1158,7 +1164,6 @@ async function cleanLeft(
       '--git-common-dir',
     ).catch(stopped);
 
-    const top = await topLevel(git).catch(stopped);
     const tip = await refHead(git, branch).catch(stopped);
 
     if (await symbolicTarget(git, branch).catch(stopped))
@@ -1174,7 +1179,7 @@ async function cleanLeft(
       if (changed(status) || status.branch === branch) return 'changed';
 
       // again: one this checkout started during the fetch is its own to finish, not a worktree's hold
-      if (await operationIn(own, branch).catch(stopped)) return 'changed';
+      if (await operationIn(gitDir, branch).catch(stopped)) return 'changed';
 
       if (await branchInOperation(common, branch).catch(stopped)) return held;
 

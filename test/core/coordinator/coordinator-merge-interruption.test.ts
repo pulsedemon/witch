@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { constants } from 'node:fs';
+import { constants, watch } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
@@ -11,7 +11,7 @@ import type { MergeCleanup } from '../../../src/core/repository/merged.js';
 import { openLocked } from '../../../src/persistence/lock.js';
 import { quote } from '../../../src/shell.js';
 import { fixture, notices } from '../../fixtures/coordinator.js';
-import { eventually, exists, until, within } from '../../fixtures/within.js';
+import { within } from '../../fixtures/within.js';
 import type { RegisterCleanup } from '../../fixtures/cleanup.js';
 import { git } from '../../fixtures/git.js';
 import { psEach } from '../../fixtures/processes.js';
@@ -74,6 +74,24 @@ async function interruptedCleanup(
   const hook = join(bin, 'intercept.cjs');
   await mkdir(bin);
 
+  const marker = async (name: string) => {
+    const path = join(root, name);
+    await writeFile(path, '');
+    const signalled = Promise.withResolvers<void>();
+
+    const watcher = watch(path, () => signalled.resolve()).on(
+      'error',
+      signalled.reject,
+    );
+
+    register(() => watcher.close());
+
+    return { path, ready: signalled.promise };
+  };
+
+  const command = await marker('command-started');
+  const reconcile = await marker('reconcile-started');
+
   await writeFile(
     hook,
     `const { spawn } = require('node:child_process');
@@ -81,14 +99,16 @@ const { writeFileSync } = require('node:fs');
 const action = process.argv[2];
 if (action === 'reconcile') {
   writeFileSync(${JSON.stringify(reconciling)}, String(process.pid));
+  writeFileSync(${JSON.stringify(reconcile.path)}, '1');
   setInterval(() => {}, 1000);
   return;
 }
 // the build and ref transaction receive SIGTERM so they can release their locks
 ${stage === 'build' || stage === 'delete' || stage === 'prune' ? '' : "process.on('SIGTERM', () => {});"}
-if (action === 'child')
+if (action === 'child') {
   writeFileSync(${JSON.stringify(ready)}, JSON.stringify([process.ppid, process.pid]));
-else
+  writeFileSync(${JSON.stringify(command.path)}, '1');
+} else
   spawn(process.execPath, [__filename, 'child'], { stdio: 'ignore' });
 setInterval(() => {}, 1000);
 `,
@@ -196,19 +216,18 @@ exec "$real_git" "$@"
   });
 
   const entered = async () => {
-    await until(
-      `the ${stage} command`,
-      async () => {
-        if (coordinator.snapshot.error) assert.fail(coordinator.snapshot.error);
+    const failure = Promise.withResolvers<never>();
 
-        pids = await readFile(ready, 'utf8')
-          .then((text) => JSON.parse(text) as number[])
-          .catch(() => []);
+    const check = () => {
+      if (coordinator.snapshot.error)
+        failure.reject(new Error(coordinator.snapshot.error));
+    };
 
-        return pids.length > 0;
-      },
-      1500,
-    );
+    const off = coordinator.subscribe(check);
+    check();
+    await Promise.race([command.ready, failure.promise]).finally(off);
+    pids = JSON.parse(await readFile(ready, 'utf8')) as number[];
+    assert.ok(pids.length);
   };
 
   return {
@@ -224,7 +243,7 @@ exec "$real_git" "$@"
       const interrupting = coordinator.interrupt();
       // observed now, so a failed wait below reports that failure alone
       void interrupting.catch(() => {});
-      await until('the held reconcile', () => exists(reconciling), 1500);
+      await reconcile.ready;
       const heldDeadline = deadlines.at(-1);
       assert.ok(heldDeadline, 'the held reconcile requested no 1 s deadline');
       heldDeadline.abort(new DOMException('timed out', 'TimeoutError'));
@@ -461,15 +480,7 @@ for (const stage of ['delete', 'install'])
     const { coordinator, install, tip, entered, interrupt, stopped, commands } =
       await interruptedCleanup(stage, t.onTestFinished, false, true);
 
-    const results: Awaited<ReturnType<Coordinator['cleanUpMerge']>>[] = [];
-    const cleanup = coordinator.cleanUpMerge.bind(coordinator);
-
-    coordinator.cleanUpMerge = async (...args) => {
-      const result = await cleanup(...args);
-      results.push(result);
-
-      return result;
-    };
+    const cleanup = vi.spyOn(coordinator, 'cleanUpMerge');
 
     const stop = watchMerges(
       {
@@ -484,9 +495,9 @@ for (const stage of ['delete', 'install'])
     try {
       await entered();
       await interrupt();
-      await eventually(t.signal, 'cleanup settles', () => results.length > 0);
+      assert.equal(await cleanup.mock.results[0]!.value, true);
       await stopped();
-      assert.deepEqual(results, [true]);
+      assert.equal(cleanup.mock.calls.length, 1);
       assert.equal(coordinator.snapshot.error, undefined);
       assert.equal(coordinator.snapshot.phase, 'idle');
 
@@ -531,15 +542,7 @@ for (const branch of ['feat/y', 'main'])
     } = await interruptedCleanup('delete', t.onTestFinished, false, true);
 
     await git(project, 'switch', branch);
-    const results: Awaited<ReturnType<Coordinator['cleanUpMerge']>>[] = [];
-    const cleanup = coordinator.cleanUpMerge.bind(coordinator);
-
-    coordinator.cleanUpMerge = async (...args) => {
-      const result = await cleanup(...args);
-      results.push(result);
-
-      return result;
-    };
+    const cleanup = vi.spyOn(coordinator, 'cleanUpMerge');
 
     const stop = watchMerges(
       {
@@ -558,9 +561,9 @@ for (const branch of ['feat/y', 'main'])
     try {
       await entered();
       await interrupt();
-      await eventually(t.signal, 'cleanup settles', () => results.length > 0);
+      assert.equal(await cleanup.mock.results[0]!.value, true);
       await stopped();
-      assert.deepEqual(results, [true]);
+      assert.equal(cleanup.mock.calls.length, 1);
       assert.equal(coordinator.snapshot.error, undefined);
 
       assert.deepEqual(notices(coordinator), [
