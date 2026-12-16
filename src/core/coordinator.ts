@@ -78,6 +78,7 @@ export class Coordinator {
   private cancelled = false;
   /** memory recovery must keep a failed turn's queue held for the composer. */
   private turnFailed = false;
+  private readonly halted = () => !!this.snapshot.error || this.turnFailed;
   /** counts admitted operations, so a waiting choice can tell another one ran. */
   private operations = 0;
   private stops = 0;
@@ -152,8 +153,7 @@ export class Coordinator {
     record: () => this.record,
     coordination: () => this.coordination,
     ready: () =>
-      this.delivery.automaticReady() &&
-      !this.snapshot.queue.length &&
+      this.delivery.automaticTurnReady() &&
       !this.delivery.answerReady() &&
       !this.repair.ready(),
     save: () => this.save(),
@@ -166,7 +166,7 @@ export class Coordinator {
   readonly repair = new PullRequestRepair({
     record: () => this.record,
     coordination: () => this.coordination,
-    ready: () => this.delivery.automaticReady() && !this.snapshot.queue.length,
+    ready: () => this.delivery.automaticTurnReady(),
     queued: () => !!this.snapshot.queue.length,
     notice: this.noticeWhileOpen,
     changed: () => this.delivery.drainAfter(),
@@ -177,7 +177,7 @@ export class Coordinator {
   readonly merges = new MergeContinuation({
     record: () => this.record,
     coordination: () => this.coordination,
-    ready: () => this.delivery.automaticReady() && !this.snapshot.queue.length,
+    ready: () => this.delivery.automaticTurnReady(),
     queued: () => !!this.snapshot.queue.length,
     canRelease: () => !taskActivity(this.snapshot).running,
     notice: this.noticeWhileOpen,
@@ -208,7 +208,7 @@ export class Coordinator {
     notice: this.notice,
     operate: (operation) => this.operate('switching', operation),
     failed: (failed) => this.fail(failed),
-    halted: () => this.halted(),
+    halted: this.halted,
     resumeSelection: (selection) => this.selectModel(selection),
     prepareBackground: () => this.operate('switching', async () => {}),
     changed: () => this.delivery.drainAfter(),
@@ -402,7 +402,7 @@ export class Coordinator {
         cancelled: () => this.cancelled,
         stopAsked: () => this.stoppedStart === this.nativeStarts,
         replied: () => this.replied,
-        halted: () => this.halted(),
+        halted: this.halted,
         publish: (update) => this.publish(update),
         persist: (operation) => this.persist(operation),
         save: () => this.save(),
@@ -657,8 +657,8 @@ export class Coordinator {
     if (failed) this.delivery.haltRaised();
   }
 
-  private halted(): boolean {
-    return !!this.snapshot.error || this.turnFailed;
+  get reviewFollowUpActive(): boolean {
+    return this.delivery.reviewFollowUpActive;
   }
 
   /** without an agent, continues on this conversation's agent, model and effort. */
@@ -1041,7 +1041,7 @@ export class Coordinator {
       retain:
         request?.retain ?? ((text) => this.turns.retain(record.id, [text])),
       turn: (correction, delivered) =>
-        this.turns.reviewCorrection(correction, () => this.halted(), delivered),
+        this.turns.reviewCorrection(correction, this.halted, delivered),
       operate: (rounds) => this.operate('running', rounds),
       idle: () => !this.snapshot.error && this.snapshot.phase === 'idle',
     });

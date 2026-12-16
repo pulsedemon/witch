@@ -57,7 +57,8 @@ interface HandoffOptions {
   prepared?: PreparedSummary;
   /** false skips asking the source, which usage exhaustion leaves unable to answer. */
   summarize?: boolean;
-  continueTask?: true;
+  /** a parked review supplies its own continuation, even if the last user turn was unfinished. */
+  continueTask?: boolean;
   workers?: WorkerContinuation;
   /** rechecks background idleness immediately before the source disconnects. */
   ready?(): boolean;
@@ -87,7 +88,7 @@ export async function handoff(
     !lastTurn?.continued &&
     (lastTurn?.status === 'interrupted' || lastTurn?.status === 'failed');
 
-  const unfinished = continueTask || resumeTurn;
+  const unfinished = continueTask ?? resumeTurn;
   const previous = conversation.sessions[agent];
   let activated = false;
   // the handoff this one replaced, which the source may already have consumed while summarizing
@@ -96,7 +97,7 @@ export async function handoff(
 
   try {
     let summary = prepared?.summary ?? '';
-    let fallback = prepared?.fallback ?? false;
+    let fallback = prepared?.fallback ?? continueTask === false;
     let summaryRows = prepared?.summaryRows;
     const { items } = host.snapshot();
     const context = items.slice(contextStart(items));
