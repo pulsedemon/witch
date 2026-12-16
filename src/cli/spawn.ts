@@ -7,6 +7,7 @@ import {
   readdir,
   readFile,
   realpath,
+  utimes,
   rename,
   rm,
   stat,
@@ -108,15 +109,17 @@ async function takerRuns(directory: string): Promise<boolean> {
 
 const leftPrompt = z.object({ directory: identitySchema, prompt: z.string() });
 const untaken = /^witch-spawn-prompt\.[0-9a-f-]{36}$/;
+/** how long a prompt holds its slot for the tab that was opened on it, which starts its Witch within seconds. */
+const tabStart = 60_000;
 // kept open, since closing one releases its lock
 const takers: FileHandle[] = [];
 
 /**
  * the prompt a spawn left for the directory `cwd`, for the Witch its tab starts with that slot's `token`, claimed
- * under the slot's lock so it is taken once, with the file that keeps it, which the caller removes once the prompt
- * is no longer needed. undefined without one, and in any other directory, such as a copy that replaced the slot.
- * throws while a Witch that took an earlier prompt runs there or `live` finds a session open there, leaving this one
- * in place, and on any other failure.
+ * under the slot's lock so it is taken once, with the file that keeps it until the slot's next prompt is taken, since
+ * startup can fail before the session saves it. undefined without one, and in any other directory, such as a copy that
+ * replaced the slot. throws while a Witch that took an earlier prompt runs there or `live` finds a session open there,
+ * moving this one aside so it no longer holds the slot, and on any other failure.
  */
 export async function takePrompt(
   cwd: string,
@@ -147,23 +150,25 @@ export async function takePrompt(
     { mode: 0o600 },
   );
 
-  const claimed = `${file}.taken`;
+  const claimed = join(directory, 'witch-spawn-taken');
   let recorded = false;
+
+  const refuse = async (reason: string) => {
+    const refused = `${file}.refused`;
+    await rename(file, refused);
+
+    return new Error(`${reason}; this prompt stays in ${refused}`);
+  };
 
   try {
     if (!taker || (await takerRuns(directory)))
-      throw new Error(
-        `a Witch that took an earlier prompt still runs in this worktree; this prompt stays in ${file}`,
+      throw await refuse(
+        'a Witch that took an earlier prompt still runs in this worktree',
       );
 
     const left = leftPrompt.parse(JSON.parse(await readFile(file, 'utf8')));
 
     if (sameIdentity(left.directory, await identify(cwd))) {
-      // prompts kept by takers that no longer run
-      for (const name of await readdir(directory))
-        if (name.startsWith('witch-spawn-prompt.') && name.endsWith('.taken'))
-          await rm(join(directory, name), { force: true });
-
       const identity = await identifyProcess(process.pid);
       await taker.truncate(0);
       recorded = true;
@@ -172,9 +177,7 @@ export async function takePrompt(
 
       // asked directly before the claim, since a session can open here after the spawn looked
       if (await live(cwd))
-        throw new Error(
-          `a session is already open in this worktree; this prompt stays in ${file}`,
-        );
+        throw await refuse('a session is already open in this worktree');
 
       await rename(file, claimed);
       takers.push(taker);
@@ -562,19 +565,22 @@ async function fillSlots(
   const idle = async (spawned: Spawned) => {
     try {
       const directory = await gitDirectory(run, spawned.path);
+      const now = Date.now();
 
-      const awaited = (await readdir(directory)).find((name) =>
-        untaken.test(name),
-      );
+      for (const name of await readdir(directory)) {
+        if (!untaken.test(name)) continue;
 
-      // its tab may still be starting the Witch that takes it
-      if (awaited) {
-        report(
-          spawned,
-          `the prompt in ${join(directory, awaited)} awaits its tab; remove it to reuse the slot`,
-        );
+        const left = await unlessGone(stat(join(directory, name)));
 
-        return false;
+        // its tab may still be starting the Witch that takes it. one a tab never took stays for its user
+        if (left && now - left.mtimeMs < tabStart) {
+          report(
+            spawned,
+            `the prompt in ${join(directory, name)} awaits its tab`,
+          );
+
+          return false;
+        }
       }
 
       return (
@@ -650,8 +656,11 @@ async function fillSlots(
       ],
       { cwd: main, timeout: 0 },
     ).then(
-      () => {
+      async () => {
         spawned.opened = true;
+
+        // the tab starts now, however long the Apple Events prompt waited. gone once its Witch took it
+        if (file) await utimes(file, new Date(), new Date()).catch(() => {});
       },
       async (error: unknown) => {
         report(spawned, commandFailure('osascript', error));

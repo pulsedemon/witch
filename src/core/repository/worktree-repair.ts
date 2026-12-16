@@ -175,7 +175,7 @@ async function repairWorktrees(
         ['rev-parse', '--path-format=absolute', '--git-common-dir'],
         { cwd: main, timeout: 60_000 },
       )
-    ).stdout.trim(),
+    ).stdout.replace(/\n$/, ''),
   );
 
   const moved: string[] = [];

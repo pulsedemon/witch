@@ -11,6 +11,7 @@ import {
   rm,
   stat,
   symlink,
+  utimes,
   writeFile,
 } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
@@ -356,21 +357,20 @@ test('a prompt reaches only a Witch started in its slot with its token, once', a
     /already open/,
   );
 
-  assert.deepEqual(await leftPrompts(main), { [name]: left });
+  // the refused take holds the slot with neither its prompt nor a record of itself
+  assert.deepEqual(await leftPrompts(main), {});
+  assert.deepEqual(JSON.parse(await readFile(`${file}.refused`, 'utf8')), left);
 
-  // the refused take left no record of itself to hold the slot
   assert.equal(
     await readFile(join(dirname(file), 'witch-spawn-taker'), 'utf8'),
     '',
   );
 
+  await rename(`${file}.refused`, file);
+  const kept = join(dirname(file), 'witch-spawn-taken');
   // kept for a Witch whose startup fails before it saves the prompt
-  assert.deepEqual(await takePrompt(slot(1), token, idle), {
-    prompt,
-    kept: `${file}.taken`,
-  });
-
-  assert.deepEqual(JSON.parse(await readFile(`${file}.taken`, 'utf8')), left);
+  assert.deepEqual(await takePrompt(slot(1), token, idle), { prompt, kept });
+  assert.deepEqual(JSON.parse(await readFile(kept, 'utf8')), left);
   assert.equal(await takePrompt(slot(1), token, idle), undefined);
   assert.deepEqual(await leftPrompts(main), {});
 });
@@ -389,13 +389,22 @@ test('a slot whose prompt still awaits its tab gets no install or tab from a lat
       slot: true,
       created: false,
       opened: false,
-      error: `the prompt in ${file} awaits its tab; remove it to reuse the slot`,
+      error: `the prompt in ${file} awaits its tab`,
     },
   ]);
 
   assert.equal(osascriptArgs().length, 1);
   assert.deepEqual(installs(), [slot(1)]);
   assert.deepEqual(Object.keys(await leftPrompts(main)), [name]);
+  // a tab that never started its Witch
+  const earlier = new Date(Date.now() - 61_000);
+  await utimes(file, earlier, earlier);
+
+  assert.equal(
+    (await spawnWorktrees(main, 1, { ...options, prompt: '' })).slots[0]!
+      .opened,
+    true,
+  );
 });
 
 test('a slot whose Witch took a prompt gets no install, tab or second prompt while it runs', async () => {
@@ -428,7 +437,17 @@ test('a slot whose Witch took a prompt gets no install, tab or second prompt whi
   );
 
   await assert.rejects(takePrompt(slot(1), other, idle), /still runs/);
-  assert.deepEqual(await leftPrompts(main), { [name]: left });
+  assert.deepEqual(await leftPrompts(main), {});
+
+  assert.deepEqual(
+    JSON.parse(
+      await readFile(
+        join(main, '.git/worktrees', basename(slot(1)), `${name}.refused`),
+        'utf8',
+      ),
+    ),
+    left,
+  );
 });
 
 test('a slot stays taken across a restart, which keeps the process and drops its lock', async () => {
@@ -441,9 +460,8 @@ test('a slot stays taken across a restart, which keeps the process and drops its
   const running = await identifyProcess(process.pid);
   await writeFile(taker, JSON.stringify(running));
   const token = tokenOf(osascriptArgs()[0]![2]!);
+  // the refused prompt no longer holds the slot, so the restarted Witch's record alone does
   await assert.rejects(takePrompt(slot(1), token, idle), /still runs/);
-  // the restarted Witch's record alone holds the slot
-  await rm(join(directory, `witch-spawn-prompt.${token}`));
 
   assert.equal(
     (await spawnWorktrees(main, 1, options)).slots[0]!.opened,

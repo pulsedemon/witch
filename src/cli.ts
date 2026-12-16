@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -35,7 +34,8 @@ Options:
                        worktree for and reusing one wherever it moved, and open a
                        Ghostty tab running witch in each one without an open
                        session, on the prompt if given; a slot whose setup or
-                       prompt handoff failed opens without the prompt
+                       prompt staging failed opens without the prompt, and a
+                       tab's witch exits when it can't take its prompt
   -h, --help           show this help
 
 Agent control (use the prefix supplied in the current Witch context):
@@ -227,18 +227,12 @@ if (familiar) {
       if (taken) {
         prompt = taken.prompt;
 
-        // startup can fail before the session saves the prompt, so its file goes only on a clean exit
+        // startup can fail before the session saves the prompt
         process.once('exit', (code) => {
           if (code)
             process.stderr.write(
               `witch: the spawn prompt stays in ${taken.kept}\n`,
             );
-          else
-            try {
-              rmSync(taken.kept, { force: true });
-            } catch {
-              // the next Witch to take a prompt here removes it
-            }
         });
       }
     } catch (error) {
