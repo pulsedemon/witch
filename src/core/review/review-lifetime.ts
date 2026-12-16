@@ -1,5 +1,6 @@
 import { beforeDeadline, joinStops } from '../../agents/shutdown.js';
 import { errorMessage } from '../../errors.js';
+import type { ReviewHold } from '../../agents/types.js';
 
 /** the reason a conversation switch gives for dropping a review. */
 export const conversationChanged = 'the conversation changed';
@@ -130,6 +131,9 @@ export class ReviewLifetime {
   private batch?: Promise<unknown>;
   private reviewersStarted = false;
   private isRetained = false;
+
+  /** the targets as the review last read them; a review with no live target holds none. */
+  held?: ReviewHold;
 
   get retained(): boolean {
     return this.isRetained;

@@ -1,4 +1,4 @@
-import type { HookCallbackMatcher } from '@anthropic-ai/claude-agent-sdk';
+import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import type { ToolTarget } from '../../memory/warnings.js';
 import { loadWarnings, warningContext } from '../../memory/warnings.js';
@@ -10,15 +10,20 @@ const toolInput = z.object({
 });
 
 const edits = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+/** Monitor's command form starts a shell too; its WebSocket form has no command. */
+const shells = new Set(['Bash', 'PowerShell', 'Monitor']);
 
-function toolTarget(name: string, input: unknown): ToolTarget | undefined {
+export function toolTarget(
+  name: string,
+  input: unknown,
+): ToolTarget | undefined {
   const parsed = toolInput.safeParse(input);
 
   if (!parsed.success) return undefined;
 
   const { command, file_path, notebook_path } = parsed.data;
 
-  if (name === 'Bash') return command === undefined ? undefined : { command };
+  if (shells.has(name)) return command === undefined ? undefined : { command };
 
   const path = edits.has(name) ? (file_path ?? notebook_path) : undefined;
 
@@ -49,53 +54,47 @@ export function memoryWarnings({
 }: {
   memoryDirectories: readonly string[];
   cwd: string;
-}): HookCallbackMatcher[] {
-  if (!directories.length) return [];
+}): HookCallback | undefined {
+  if (!directories.length) return undefined;
 
   const refused = new Set<string>();
 
-  return [
-    {
-      hooks: [
-        async (input) => {
-          if (input.hook_event_name !== 'PreToolUse') return {};
+  return async (input) => {
+    if (input.hook_event_name !== 'PreToolUse') return {};
 
-          const target = toolTarget(input.tool_name, input.tool_input);
+    const target = toolTarget(input.tool_name, input.tool_input);
 
-          const call = JSON.stringify([
-            input.tool_name,
-            input.cwd,
-            sortedKeys(input.tool_input),
-          ]);
+    const call = JSON.stringify([
+      input.tool_name,
+      input.cwd,
+      sortedKeys(input.tool_input),
+    ]);
 
-          if (!target || refused.has(call)) return {};
+    if (!target || refused.has(call)) return {};
 
-          const context = await loadWarnings(directories).then(
-            (notes) => warningContext(notes, target, cwd),
-            () => undefined,
-          );
+    const context = await loadWarnings(directories).then(
+      (notes) => warningContext(notes, target, cwd),
+      () => undefined,
+    );
 
-          if (!context) return {};
+    if (!context) return {};
 
-          if (!context.refuse)
-            return {
-              hookSpecificOutput: {
-                hookEventName: 'PreToolUse',
-                additionalContext: context.text,
-              },
-            };
-
-          refused.add(call);
-
-          return {
-            hookSpecificOutput: {
-              hookEventName: 'PreToolUse',
-              permissionDecision: 'deny',
-              permissionDecisionReason: context.text,
-            },
-          };
+    if (!context.refuse)
+      return {
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          additionalContext: context.text,
         },
-      ],
-    },
-  ];
+      };
+
+    refused.add(call);
+
+    return {
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: context.text,
+      },
+    };
+  };
 }

@@ -11,7 +11,7 @@ import { RunInputs } from './run-inputs.js';
 import { content, readImages, userMessage } from './content.js';
 import type { MessageRole } from './content.js';
 import { pushInitialInput } from './initial-input.js';
-import { memoryWarnings } from './memory-warnings.js';
+import { toolGuards } from './review-hold.js';
 import { spawn } from 'node:child_process';
 import { nativeLaunch } from '../native-launch.js';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -290,7 +290,7 @@ class ClaudeSession implements AgentSession {
           ? undefined
           : {
               ...(options.automaticCompaction && this.context.hooks),
-              PreToolUse: [...reportEffort, ...memoryWarnings(options)],
+              ...toolGuards(options, () => !!this.turn, reportEffort),
               SubagentStop: reportEffort,
             },
         // a familiar's last message is its report, which the sidebar and transcript show

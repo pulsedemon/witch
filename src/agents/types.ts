@@ -670,6 +670,8 @@ export interface SessionOptions {
   /** the effort to start with; omitted keeps the native default. */
   effort?: string;
   memoryDirectories: string[];
+  /** Claude only: the files a running /review reads, which a run outside a turn may not change. */
+  reviewHold?: () => ReviewHold | undefined;
   /** owned conversations use Witch's policy; isolated probes and answers retain native defaults. */
   automaticCompaction?: true;
   /** Codex only: starts the thread with no MCP server and every spell disabled, and fails if it can't list the spells or Codex still exposes a server. */
@@ -719,4 +721,10 @@ export interface AgentAdapter {
 
   /** cancellation rejects with an `Error` named `AbortError`. */
   connect(options: SessionOptions): Promise<AgentSession>;
+}
+
+/** a running /review's files: `names` as the review lists them, `paths` as the files they resolve to. */
+export interface ReviewHold {
+  names: readonly string[];
+  paths: readonly string[];
 }
