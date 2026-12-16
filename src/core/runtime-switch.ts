@@ -105,6 +105,7 @@ interface PendingSwitch {
   source: AgentSession | undefined;
   stopWatchingBackground?: () => void;
   background: boolean;
+  review?: 'initial' | 'resumed';
   recovering: boolean;
   moving: boolean;
   destinationRefusal?: { limit?: ExhaustedLimit };
@@ -421,8 +422,20 @@ export class RuntimeSwitch {
       this.host.failed(true);
   }
 
-  private async run(request: PendingSwitch): Promise<boolean> {
+  private async run(
+    request: PendingSwitch,
+    prepare?: () => Promise<boolean>,
+  ): Promise<boolean> {
     try {
+      // failed review checks must hold the source queue just like a failed switch.
+      if (
+        prepare &&
+        (!(await prepare()) ||
+          this.pending !== request ||
+          this.host.cancelled())
+      )
+        return false;
+
       return await this.attempt(request);
     } finally {
       if (request.waiting && this.host.snapshot().phase === 'recovery')
@@ -777,7 +790,9 @@ export class RuntimeSwitch {
         summarize: !workers && !request && !host.snapshot().sourceReserved,
         workers,
         prepared: prepared ?? request?.prepared,
-        continueTask: request?.background ? true : undefined,
+        continueTask: request?.review
+          ? false
+          : request?.background || undefined,
         ready: request
           ? () => stillRequested?.() === true && !this.deferBackground(request)
           : undefined,
@@ -799,15 +814,29 @@ export class RuntimeSwitch {
     });
   }
 
-  /** after an ordinary turn, or the compaction before it, fails exhausted; true when the conversation continues on another runtime. */
-  continueAfterExhaustion(result: TurnResult): Promise<boolean> {
+  /** a requested review resumes through prompt delivery after activation, with its own instruction and report. */
+  continueAfterExhaustion(
+    result: TurnResult,
+    review?: {
+      phase: NonNullable<PendingSwitch['review']>;
+      prepare(): Promise<boolean>;
+    },
+  ): Promise<boolean> {
     const request = unreadAfterBackgroundExhaustion(result)
       ? this.backgroundPending
         ? this.pending
         : undefined
       : this.request(false, result.limit);
 
-    return request ? this.run(request) : Promise.resolve(false);
+    if (!request) {
+      if (review) this.host.failed(true);
+
+      return Promise.resolve(false);
+    }
+
+    request.review = review?.phase;
+
+    return this.run(request, review?.prepare);
   }
 
   /** runs a switch the memory decision held once `recovering` succeeds and leaves the conversation idle. */
@@ -899,7 +928,7 @@ export class RuntimeSwitch {
 
     if (host.closed() || error) return false;
 
-    if (this.hopped) {
+    if (this.hopped || request.review === 'resumed') {
       this.alsoExhausted(from, request.limit);
 
       return false;
@@ -922,7 +951,9 @@ export class RuntimeSwitch {
           this.stopping = undefined;
           request.moving = false;
 
-          if (!request.waiting) this.holdSourceQueue(request);
+          // recovery holds delivery itself. failing a parked review here would discard its outcome before the retry.
+          if (!request.waiting && !(request.review && request.recovering))
+            this.holdSourceQueue(request);
         }
       })
       .catch(() => {});

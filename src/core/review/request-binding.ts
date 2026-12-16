@@ -8,10 +8,13 @@ import {
 } from '../repository/checkout-git.js';
 import {
   captureRead,
+  checkExpandedReviewBinding,
+  checkReviewTip,
   reviewTip,
   type ReviewExpansion,
 } from './expanded-review.js';
 import type { ReviewBatch } from './feedback-receipts.js';
+import type { ReviewContinuation } from './review-continuation.js';
 
 /** where an agent's `--review` request was made. queued prompts run before the review and before its continuation, and either may leave it. */
 export interface RequestBinding {
@@ -46,6 +49,7 @@ export interface PendingCapture {
   batch?: ReviewBatch;
   read: Promise<{ binding?: RequestBinding; tip?: string } | undefined>;
   expansion?: ReviewExpansion;
+  priorOutcome?: string;
   capture: AbortController;
 }
 
@@ -104,4 +108,57 @@ export async function requestBindingLost(
   return bound.head.startsWith(branchPrefix)
     ? `the checkout left ${bound.head.slice(branchPrefix.length)}, the branch that requested the review`
     : `the checkout left ${bound.head}, the detached commit that requested the review`;
+}
+
+export function expandedReview({
+  expansion,
+  verification,
+}: ReviewContinuation) {
+  return expansion ?? (verification?.base ? verification : undefined);
+}
+
+/** check the requesting branch before reading the expanded review's targets or published refs. */
+export async function reviewCheckoutLost(
+  cwd: string,
+  signal: AbortSignal,
+  continuation: ReviewContinuation,
+  control: () => string | undefined,
+) {
+  const { binding } = continuation;
+  const lost = binding && (await requestBindingLost(binding, cwd, signal));
+
+  if (lost || !expandedReview(continuation)) return lost;
+
+  return checkExpandedReviewBinding(
+    { ...continuation, cwd, control: control() },
+    signal,
+  );
+}
+
+/** an expansion can advance the branch before a refusal. subsequent changes still invalidate dispatch. */
+export function dispatchCheck(
+  continuation: ReviewContinuation,
+  cwd: string,
+  control?: string,
+) {
+  const { binding, handoff } = continuation;
+  const expanded = expandedReview(continuation);
+
+  const tip =
+    (handoff?.kind === 'successor' ? handoff.tip : handoff?.checkout?.tip) ??
+    expanded?.tip;
+
+  if (!tip && !binding) return;
+
+  return async (signal: AbortSignal) => {
+    const lost =
+      handoff && expanded
+        ? await checkExpandedReviewBinding(
+            { ...continuation, cwd, control },
+            signal,
+          )
+        : tip && (await checkReviewTip(cwd, tip, signal));
+
+    return lost ?? (binding && requestBindingLost(binding, cwd, signal));
+  };
 }
