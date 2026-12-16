@@ -3,12 +3,13 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, readdir, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { test } from 'vitest';
 import { z } from 'zod';
 import { fileURLToPath } from 'node:url';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
+import { checkout } from '../fixtures/spawn.js';
 import { Preview } from '../../src/core/preview.js';
 import { ControlHost } from '../../src/persistence/control.js';
 import { CoordinationStore } from '../../src/persistence/coordination.js';
@@ -23,9 +24,13 @@ const identity = (await identifyProcess(process.pid))!;
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const sourceCli = join(repository, 'src/cli.ts');
 
-/** runs the CLI in an empty directory that is also its HOME, so a store opened at the default ~/.witch shows in `files`. */
-async function run(args: readonly string[] | string, entry?: string) {
-  const directory = await scratch('witch-cli-');
+/** uses a scratch HOME so writes to the default state directory show in `files`. */
+async function run(
+  args: readonly string[] | string,
+  entry?: string,
+  { cwd, path }: { cwd?: string; path?: string } = {},
+) {
+  const home = await scratch('witch-cli-');
 
   const child = spawn(
     typeof args === 'string' ? '/bin/zsh' : process.execPath,
@@ -39,8 +44,8 @@ async function run(args: readonly string[] | string, entry?: string) {
           ...args,
         ],
     {
-      cwd: directory,
-      env: { ...process.env, HOME: directory },
+      cwd: cwd ?? home,
+      env: { ...process.env, HOME: home, PATH: path ?? process.env.PATH },
       stdio: ['ignore', 'pipe', 'pipe'],
     },
   );
@@ -62,8 +67,10 @@ async function run(args: readonly string[] | string, entry?: string) {
     for (const marker of ['\u001b]2;', '\u001b]777;', '\u0007'])
       assert.equal(output.includes(marker), false);
 
-  return { code, stdout, stderr, files: await readdir(directory) };
+  return { code, stdout, stderr, files: await readdir(home) };
 }
+
+const spawnOptionsError = /--spawn cannot include other options\./;
 
 for (const [args, expected] of [
   [['--state-dir'], /--state-dir/],
@@ -76,10 +83,12 @@ for (const [args, expected] of [
   [['--recover-directory', '/old', 'prompt'], /cannot include/],
   [['--recover-directory', '/old'], /ENOENT/],
   [['hi'], /^witch: Witch needs an interactive terminal\.\n$/],
+  [['--', '--json'], /^witch: Witch needs an interactive terminal\.\n$/],
   [['--spawn', '0'], /--spawn needs a positive number/],
   [['--spawn', 'x'], /--spawn needs a positive number/],
-  [['--spawn', '2', '--state-dir', '/s'], /--spawn cannot include/],
-  [['--spawn', '2', '--peers'], /--spawn cannot include/],
+  [['--spawn', '9007199254740993'], /--spawn needs a positive number/],
+  [['--spawn', '2', '--state-dir', '/s'], spawnOptionsError],
+  [['--spawn', '2', '--peers'], spawnOptionsError],
 ] as const) {
   test(`witch ${JSON.stringify(args)} exits 1 with a one-line error before opening the store`, async () => {
     const { code, stderr, files } = await run(args);
@@ -100,12 +109,55 @@ test('witch --help with stdout piped prints the usage and exits 0 before opening
   }
 });
 
-test("witch --spawn outside a repository exits 1 with git's error, without a terminal", async () => {
-  const { code, stdout, stderr, files } = await run(['--spawn', '2']);
-  assert.equal(code, 1);
-  assert.equal(stdout, '');
-  assert.match(stderr, /^witch: [^\n]*not a git repository[^\n]*\n$/);
-  assert.deepEqual(files, []);
+for (const [description, prompt] of [
+  ['outside a repository', []],
+  ['with a prompt outside a repository', ['plan', 'the', 'next', 'task']],
+] as const) {
+  test(`witch --spawn ${description} exits 1 with git's error, without a terminal`, async () => {
+    const { code, stdout, stderr, files } = await run([
+      '--spawn',
+      '2',
+      ...prompt,
+    ]);
+
+    assert.equal(code, 1);
+    assert.equal(stdout, '');
+    assert.match(stderr, /^witch: [^\n]*not a git repository[^\n]*\n$/);
+    assert.deepEqual(files, []);
+  });
+}
+
+test('witch --spawn leaves the joined prompt for the tab it opens', async () => {
+  const { root, main } = await checkout('repo', false);
+  const shim = join(root, 'osascript');
+
+  await writeFile(shim, `#!/bin/sh\nprintf '%s\\n' "$3" > "$0.line"\n`, {
+    mode: 0o755,
+  });
+
+  const { code, stderr } = await run(
+    ['--spawn', '1', 'plan', 'the next', 'task'],
+    undefined,
+    { cwd: main, path: `${root}${delimiter}${process.env.PATH}` },
+  );
+
+  assert.equal(code, 0, stderr);
+  const line = (await readFile(`${shim}.line`, 'utf8')).trimEnd();
+  assert.match(line, /^env WITCH_SPAWNED=[0-9a-f-]{36} witch$/);
+  const token = line.slice('env WITCH_SPAWNED='.length, -' witch'.length);
+
+  const left = z
+    .object({ prompt: z.string() })
+    .parse(
+      JSON.parse(
+        await readFile(
+          join(main, `.git/worktrees/repo-1/witch-spawn-prompt.${token}`),
+          'utf8',
+        ),
+      ),
+    );
+
+  assert.equal(left.prompt, 'plan the next task');
 });
 
 test('witch --recover-directory previews, applies and reports a blocked record without loading the app or launching an agent', async () => {

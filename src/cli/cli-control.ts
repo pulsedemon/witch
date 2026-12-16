@@ -310,13 +310,16 @@ export function parseCommand(args = process.argv.slice(2)) {
     };
   }
 
-  // the tabs start Witch on the default state directory, so nothing else applies
+  // the tabs start Witch on its default state directory and take only the prompt
   if (values.spawn !== undefined) {
-    if (!/^[1-9]\d*$/.test(values.spawn))
+    if (
+      !/^[1-9]\d*$/.test(values.spawn) ||
+      !Number.isSafeInteger(Number(values.spawn))
+    )
       throw new Error('--spawn needs a positive number of worktrees.');
 
-    if (positionals.length || Object.keys(values).length > 1)
-      throw new Error('--spawn cannot include prompts or other options.');
+    if (Object.keys(values).length > 1)
+      throw new Error('--spawn cannot include other options.');
 
     return {
       ...parsed,

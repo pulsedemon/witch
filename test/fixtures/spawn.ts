@@ -30,8 +30,8 @@ export async function checkout(name = 'repo', lockfile = true) {
 }
 
 /**
- * runs git, cp and find for real and records `pnpm` and `osascript`. a call `fail` returns output for rejects as execFile does, with
- * the command line in its message; one it returns an error for rejects with that error.
+ * runs git, cp and find for real and records `pnpm` and `osascript`. a call that `fail` returns output for rejects as
+ * execFile does, with the command line in its message; a call that it returns an Error for rejects with that Error.
  */
 export function recording(
   fail: (
@@ -70,14 +70,17 @@ export function recording(
     return { stdout: '', stderr: '' };
   };
 
+  const osascriptArgs = () =>
+    calls
+      .filter(({ command }) => command === 'osascript')
+      .map(({ args }) => args);
+
   return {
     run,
     installs: () =>
       calls.filter(({ command }) => command === 'pnpm').map(({ cwd }) => cwd),
-    tabs: () =>
-      calls
-        .filter(({ command }) => command === 'osascript')
-        .map(({ args }) => args.slice(2)),
+    tabs: () => osascriptArgs().map((args) => args.slice(3)),
+    osascriptArgs,
     calls,
   };
 }
