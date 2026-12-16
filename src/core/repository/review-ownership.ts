@@ -119,7 +119,7 @@ function mismatch(
   const cached = confirmed(repository, !!bound);
 
   if (!cached) {
-    // a failed project lookup can sit beside an absence, and beside a read a moved commit dropped when the check needs a kept one
+    // a failed checks or base tip read can sit beside a read a moved commit dropped, which a check that needs a kept one reaches
     if (repository.pullRequestFailure !== undefined)
       return 'this checkout has no confirmed pull request and its last refresh reported an error';
 

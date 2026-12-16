@@ -524,12 +524,6 @@ test.for([
       'this checkout has no confirmed pull request and its last refresh reported an error',
   ],
   [
-    'an absence whose project lookup then failed',
-    () => ({ pullRequestAbsent: true, pullRequestFailure: 'gh: timed out' }),
-    () =>
-      'this checkout has no confirmed pull request and its last refresh reported an error',
-  ],
-  [
     'a closed pull request',
     (p) => ({
       ...p.bound,

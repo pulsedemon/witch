@@ -108,24 +108,6 @@ test("only a repair that merges the base names the merge collision check, in its
     assert.doesNotMatch(text, /merge-collisions/);
 });
 
-test("only a conflict repair's continuation puts the pull request's base in the project's own publication commands", () => {
-  const pullRequest = openPullRequest({ base: 'release' });
-  const binding = { owner: 'o', claim: 'c', pullRequest };
-
-  const substitution =
-    'substituting release for main in its fetch, merge and freshness commands';
-
-  assert.ok(repairContinuation(binding).includes(substitution));
-
-  for (const other of [
-    { failed: [{ name: 'verify' }] },
-    { blocked: true as const },
-  ])
-    assert.ok(
-      !repairContinuation({ ...binding, ...other }).includes(substitution),
-    );
-});
-
 test('a conflict on the claimed pull request starts one repair turn per head and base, with its own instruction', async (t) => {
   const s = await setup(t);
   s.observe(s.read());

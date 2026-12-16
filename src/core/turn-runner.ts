@@ -44,6 +44,8 @@ import {
   repairInstruction,
   type Repair,
 } from './repository/pr-repair.js';
+import type { PullRequest } from './repository/pull-requests.js';
+import { unbound } from './repository/review-ownership.js';
 import type { Conflict } from './repository/repository.js';
 import type { SessionLink } from './session-link.js';
 import type { Snapshot } from './snapshot.js';
@@ -210,6 +212,23 @@ async function settleSteers(
 }
 
 /** repeats the parked feedback turn's instruction, or gives a repair its pre-push steps, so a handoff meanwhile can't lose its pull request, batch or publication rules. */
+const headMoved = "its pull request's head changed";
+
+/** why the status no longer confirms a blocked-merge repair's open pull request, base and published head, or nothing while it does. */
+function blockedLost(
+  { pullRequest }: Repair,
+  read?: PullRequest,
+): string | undefined {
+  if (
+    read?.url !== pullRequest.url ||
+    read.state !== 'OPEN' ||
+    read.base !== pullRequest.base
+  )
+    return unbound;
+
+  if (read.commit !== pullRequest.commit) return headMoved;
+}
+
 function resumed(
   prompt: string,
   { review, repair }: { review?: ReviewBatch; repair?: Repair },
@@ -886,7 +905,7 @@ export class TurnRunner {
 
         if (refusal !== undefined || moved) {
           // a stop or restart also fails the check, and leaves the repair attempted
-          if (!over()) refused?.(refusal ?? '', moved);
+          if (!over()) refused?.(refusal ?? (bound ? headMoved : ''), moved);
 
           return { status: 'interrupted', text: '' };
         }
@@ -957,10 +976,20 @@ export class TurnRunner {
           if (silent === 'reports' && !eligible)
             return { status: 'interrupted', text: '', inputUnsent: true };
 
-          const refusal =
+          const tip =
             options.checkTip && !over() && !checking.aborted
               ? await options.checkTip()
               : undefined;
+
+          // a read published during the checks above can have replaced the one the head guard compared
+          const refusal =
+            tip ??
+            (bound && repair?.blocked
+              ? blockedLost(
+                  repair,
+                  this.coordination?.observedPullRequest(scope.project, bound),
+                )
+              : undefined);
 
           if (refusal !== undefined && !over() && !checking.aborted)
             refused?.(refusal);

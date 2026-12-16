@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { RepositoryWatch } from '../../../src/core/repository/repository.js';
 import { view } from '../../fixtures/repository.js';
+import { scratch } from '../../fixtures/scratch.js';
 import { until } from '../../fixtures/within.js';
 
 type Answer = PromiseWithResolvers<{ stdout: string }>;
@@ -19,7 +21,7 @@ const none = rejection('no pull requests found for branch "feat/x"');
  * a polling watch on `feat/x` whose `gh pr view` calls wait in `views` for their answers. `checkout` is what the next
  * status read finds, and `tick` runs that read.
  */
-function watching(
+async function watching(
   onTestFinished: (cleanup: () => void) => void,
   project: () => Promise<string> = async () => 'projects/p',
 ) {
@@ -31,8 +33,9 @@ function watching(
   const checkout = { branch: 'feat/x', commit: 'c1' };
   const views: Answer[] = [];
 
+  // a missing directory, so the watch polls on every platform
   const watch = new RepositoryWatch(
-    '/work',
+    join(await scratch('witch-dropped-'), 'missing'),
     (command, args) => {
       if (command === 'gh') {
         const answer = Promise.withResolvers<{ stdout: string }>();
@@ -85,7 +88,7 @@ function watching(
   };
 }
 
-type Watching = ReturnType<typeof watching>;
+type Watching = Awaited<ReturnType<typeof watching>>;
 
 /** the first read answers an open pull request after the watch saw the commit move. */
 async function dropFirst(w: Watching) {
@@ -110,7 +113,7 @@ test.for([
 ][])(
   'a read a moved commit dropped keeps its answer on every publication until %s replaces it',
   async ([, next, after], { onTestFinished }) => {
-    const w = watching(onTestFinished);
+    const w = await watching(onTestFinished);
     const seen = () => w.watch.snapshot;
     await dropFirst(w);
     assert.equal(seen()?.pullRequest, undefined);
@@ -149,7 +152,7 @@ test('a read discarded for a project that changed during it keeps no answer, mov
 }) => {
   const projects = ['projects/p', 'projects/q'];
 
-  const w = watching(
+  const w = await watching(
     onTestFinished,
     async () => projects.shift() ?? 'projects/q',
   );
@@ -162,7 +165,7 @@ test('a read discarded for a project that changed during it keeps no answer, mov
 test('a read that ends after the checkout left its branch keeps no answer for either branch', async ({
   onTestFinished,
 }) => {
-  const w = watching(onTestFinished);
+  const w = await watching(onTestFinished);
   await w.pending(1);
   Object.assign(w.checkout, { branch: 'other', commit: 'c2' });
   await w.tick();
@@ -180,7 +183,7 @@ test.for([
 ] as [string, (answer: Answer) => void][])(
   'an admission read whose own status read starts a query answering %s runs no second one',
   async ([, first], { onTestFinished }) => {
-    const w = watching(onTestFinished);
+    const w = await watching(onTestFinished);
     const read = w.watch.readPullRequest();
     await w.pending(1);
     first(w.views[0]!);
@@ -192,7 +195,7 @@ test.for([
 test('an admission read that reuses its query still ends on a status read begun after the answer', async ({
   onTestFinished,
 }) => {
-  const w = watching(onTestFinished);
+  const w = await watching(onTestFinished);
   const read = w.watch.readPullRequest();
   await w.pending(1);
   // the watcher has not seen this commit when the query answers
@@ -205,7 +208,7 @@ test('an admission read that reuses its query still ends on a status read begun 
 test('an admission read whose own query was asked to run again waits for the replacement', async ({
   onTestFinished,
 }) => {
-  const w = watching(onTestFinished);
+  const w = await watching(onTestFinished);
   const read = w.watch.readPullRequest();
   await w.pending(1);
   // as when the watcher sees the base move during the query
@@ -220,7 +223,7 @@ test('an admission read whose own query was asked to run again waits for the rep
 test('an admission read waits out a query already running and runs one more', async ({
   onTestFinished,
 }) => {
-  const w = watching(onTestFinished);
+  const w = await watching(onTestFinished);
   await w.pending(1);
   const read = w.watch.readPullRequest();
   w.views[0]!.resolve(open({ url: 'https://x.test/5' }));
@@ -268,7 +271,7 @@ test.for([
   'an admission read whose own query %s runs a replacement and ends on its pull request',
   async ([, first, project], { onTestFinished }) => {
     let calls = 0;
-    const w = watching(onTestFinished, async () => project(calls++));
+    const w = await watching(onTestFinished, async () => project(calls++));
     const read = w.watch.readPullRequest();
     await w.pending(1);
     await first(w);

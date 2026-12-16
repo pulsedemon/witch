@@ -435,14 +435,14 @@ export class RepositoryWatch {
 
     const known = this.pullRequest;
 
-    // the status read above already started one, and a second could fail over its answer. an absence beside a failure
-    // isn't confirmed, and a refresh asked for during the query is still owed
+    // the status read above already started one, and a second could fail over its answer. a refresh asked for during
+    // the query is still owed
     const settled =
       known &&
       !this.requested &&
       known.read > asked &&
       known.branch === branch &&
-      (known.value || (known.absent && known.failure === undefined));
+      (known.value || known.absent);
 
     if (!settled) await this.fetchPullRequest(branch);
 
@@ -702,6 +702,8 @@ export class RepositoryWatch {
       }
     } catch (error) {
       value = undefined;
+      // the project check after a no-pull-request answer threw, so the absence isn't confirmed
+      absent = false;
       failures.add(failureText(error));
     } finally {
       this.fetching = undefined;

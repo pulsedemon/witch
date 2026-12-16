@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
 import { test, vi } from 'vitest';
+import * as checkoutGit from '../../../src/core/repository/checkout-git.js';
 import { watchConflicts } from '../../../src/core/repository/pr-repair.js';
 import { RepositoryWatch } from '../../../src/core/repository/repository.js';
 import type { Repository } from '../../../src/core/repository/repository.js';
@@ -22,8 +24,9 @@ test("a repair's review and its continuation run on the real watcher's view of a
   let held: PromiseWithResolvers<void> | undefined;
   const asked: number[] = [];
 
+  // a missing directory, so the watch polls on every platform
   const watch = new RepositoryWatch(
-    '/work',
+    join(s.cwd, 'missing'),
     async (command, args) => {
       if (command !== 'gh')
         return {
@@ -157,6 +160,15 @@ test.for([
     s.observe(blocked);
     await s.afterAutomatic(() => review.mock.calls.length === 1);
     assert.equal(continued(s), expected, s.notices().join('\n'));
+
+    assert.deepEqual(
+      s.notices().filter((text) => text.startsWith('Witch stopped /review')),
+      expected
+        ? []
+        : [
+            "Witch stopped /review plan.md before its continuation: its pull request's head changed",
+          ],
+    );
   },
 );
 
@@ -245,6 +257,54 @@ test('a repair continuation refused at its own ownership check for a changed bas
     s.notices().filter((text) => text.startsWith('Witch stopped /review')),
     [
       "Witch stopped /review plan.md before its continuation: its pull request's base changed",
+    ],
+  );
+
+  assert.equal(continued(s), 0);
+});
+
+test("a blocked-merge repair's continuation stops when a read changes the head during its final checkout check", async (t) => {
+  const s = await setup(t);
+  const blocked = s.blockedRead();
+  const reviews = s.x.coordination.reviews;
+  const owns = reviews.owns.bind(reviews);
+  const gitIn = checkoutGit.gitIn;
+  const review = await reviewOn(s, blockedPrefix, () => blocked);
+  let checks = 0;
+  let guarded = false;
+
+  // after the review, delivery's recheck comes first and the continuation turn's own check, with its head guard, second
+  vi.spyOn(reviews, 'owns').mockImplementation(async (...args) => {
+    const owned = await owns(...args);
+
+    if (review.mock.calls.length && ++checks === 2) guarded = true;
+
+    return owned;
+  });
+
+  vi.spyOn(checkoutGit, 'gitIn').mockImplementation((...args) => {
+    if (guarded) {
+      guarded = false;
+
+      s.x.coordination.updateRepository({
+        ...blocked,
+        pullRequest: { ...blocked.pullRequest!, commit: head(3) },
+      });
+    }
+
+    return gitIn(...args);
+  });
+
+  s.observe(blocked);
+
+  await s.afterAutomatic(() =>
+    s.notices().some((text) => text.startsWith('Witch stopped /review')),
+  );
+
+  assert.deepEqual(
+    s.notices().filter((text) => text.startsWith('Witch stopped /review')),
+    [
+      "Witch stopped /review plan.md before its continuation: its pull request's head changed",
     ],
   );
 

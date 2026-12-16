@@ -103,7 +103,8 @@ export function repairContinuation(repair: Repair): string {
     ? `the ${conflict ? 'conflict' : 'blocked merge'} repair on your existing task's pull request ${url}, whose merge of ${base} the repair turn already prepared in the checkout`
     : `the check repair on your existing task's pull request ${url}, for ${(repair.failed ?? []).map((check) => checkLabel(check, check.url)).join(', ')}, whose change the repair turn already prepared in the checkout`;
 
-  const checks = `Run the checks the project requires before publishing, following its pre-publication procedure where it has one${conflict ? ` and substituting ${base} for main in its fetch, merge and freshness commands` : ''}, and push without force.`;
+  const checks =
+    'Run the checks the project requires before publishing, following its pre-publication procedure where it has one, and push without force.';
 
   const steps = conflict
     ? `Whenever ${base} has advanced again, merge it without rebasing, refresh the affected checks and review any conflict resolutions that merge adds before pushing. ${collisionCheck(base)} ${checks}`
