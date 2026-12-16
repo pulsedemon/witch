@@ -13,6 +13,8 @@ export const cliOptions = {
   'preview-close': { type: 'string' },
   review: { type: 'string' },
   outgoing: { type: 'string' },
+  'repair-head': { type: 'string' },
+  'repair-context': { type: 'string' },
   declined: { type: 'string' },
   peers: { type: 'boolean' },
   claim: { type: 'string' },

@@ -260,7 +260,7 @@ export class PromptDelivery {
   requestReview(
     argument: string,
     deadline = Date.now() + controlWindow,
-    { declined, outgoingPatch }: ReviewCarried = {},
+    evidence: ReviewCarried = {},
   ): Promise<void> {
     const { phase } = this.host.snapshot();
 
@@ -295,18 +295,20 @@ export class PromptDelivery {
         "A finished /review waits to continue with expanded targets, so Witch can't take another request until it has.",
       );
 
+    const { declined, outgoingPatch } = evidence;
+    const conflict = this.repair.conflictReview(evidence);
     const batch = this.feedback.reviewRequester();
     const turn = this.reviewStep?.turn;
 
     const origin: ReviewOrigin =
-      batch && turn?.batch === batch ? turn : { batch };
+      batch && turn?.batch === batch ? turn : { batch, conflict };
 
     if (Date.now() + replyMargin >= deadline)
       throw new Error('The control request ran out of time to capture HEAD.');
 
     const expanding = !!origin.expansion;
     this.host.reviews.request(argument, expanding, declined, outgoingPatch);
-    const tipped = batch !== undefined || outgoingPatch !== undefined;
+    const tipped = !!batch || !!origin.conflict || outgoingPatch !== undefined;
     const admission = this.captureReview(origin, deadline, tipped);
 
     // a stop during the hold's publication dropped the request, and its aborted capture refuses admission

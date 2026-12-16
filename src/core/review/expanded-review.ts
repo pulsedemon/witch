@@ -12,6 +12,8 @@ import {
   unlessExit1,
 } from '../repository/checkout-git.js';
 import { runCommand, streamCommand } from '../repository/command.js';
+import { repairHead } from '../coordination/coordination-state.js';
+import type { ConflictReview } from '../repository/pr-repair.js';
 import type { PullRequest } from '../repository/pull-requests.js';
 import type { ReviewBatch } from './feedback-receipts.js';
 import type { ReviewContinuation } from './review-continuation.js';
@@ -534,6 +536,135 @@ export const patchOptions = [
   '--no-renames',
   '--ignore-submodules=none',
 ];
+
+export const repairHistory = [
+  'rev-list',
+  '--reverse',
+  '--first-parent',
+  '--parents',
+];
+
+export const repairDiff = [...patchOptions, '--no-relative', '--unified=0'];
+
+/** compare raw Git bytes locally. only the requester's screened text may reach a reviewer. */
+async function matchDiff(
+  root: string,
+  args: string[],
+  bytes: Buffer,
+  signal: AbortSignal,
+) {
+  const { input, output, finished, close } = rawGit(
+    root,
+    ['diff', ...args],
+    signal,
+  );
+
+  input.end();
+
+  try {
+    for await (const part of output) {
+      if (!bytes.subarray(0, part.length).equals(part))
+        throw new ExpandedReviewRefusal(
+          'The conflict repair comparison does not match Git.',
+        );
+
+      bytes = bytes.subarray(part.length);
+    }
+
+    await finished;
+
+    return bytes;
+  } catch (error) {
+    if (pipeInterrupted(error, signal)) await finished;
+
+    throw error;
+  } finally {
+    await close();
+  }
+}
+
+export async function checkRepairComparisons(
+  root: string,
+  { published, head, context }: ConflictReview,
+  outgoing: string | undefined,
+  signal: AbortSignal,
+) {
+  const git = historyGit(root, signal);
+
+  const invalid = () =>
+    new ExpandedReviewRefusal(
+      'The conflict repair must start with a two-parent merge onto the published head.',
+    );
+
+  if (!repairHead.safeParse(published).success) throw invalid();
+
+  const history = await git(...repairHistory, `${published}..${head}`, '--');
+  let previous = published;
+  let base: string | undefined;
+  let lastMerge: string | undefined;
+
+  let remaining: Buffer | undefined =
+    context === undefined ? undefined : Buffer.from(context);
+
+  const compare = async (role: string, from: string, to: string) => {
+    if (!remaining) return;
+
+    const header = Buffer.from(`${role} ${from} ${to}\n`);
+
+    if (!remaining.subarray(0, header.length).equals(header))
+      throw new ExpandedReviewRefusal(
+        'The conflict repair comparison is missing or out of order.',
+      );
+
+    remaining = await matchDiff(
+      root,
+      [...repairDiff, from, to, '--'],
+      remaining.subarray(header.length),
+      signal,
+    );
+  };
+
+  for (const row of history.split('\n')) {
+    const [commit, first, second, extra] = row.split(' ');
+
+    if (!commit || first !== previous || extra || (!base && !second))
+      throw invalid();
+
+    if (previous !== published || outgoing === undefined)
+      await compare('first-parent', first, commit);
+
+    if (second) {
+      base = second;
+      lastMerge = commit;
+      await compare('merged-base', second, commit);
+    }
+
+    previous = commit;
+  }
+
+  if (!base || previous !== head) throw invalid();
+
+  if (lastMerge !== head) await compare('latest-base', base, head);
+
+  if (remaining?.length)
+    throw new ExpandedReviewRefusal(
+      'The conflict repair comparison contains unexpected data.',
+    );
+
+  if (outgoing !== undefined) {
+    const rest = await matchDiff(
+      root,
+      [...patchOptions, '--no-relative', published, head, '--'],
+      Buffer.from(outgoing),
+      signal,
+    );
+
+    if (rest.length)
+      throw new ExpandedReviewRefusal(
+        'The outgoing repair patch does not match Git.',
+      );
+  }
+}
 
 async function* gitRecords(
   root: string,
