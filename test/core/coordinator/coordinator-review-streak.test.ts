@@ -209,12 +209,16 @@ test.for(['conflict', 'check'] as const)(
     const rule =
       / When the review stopped on blockers and Witch's instruction above doesn't end the review loop, fix or decline each outstanding blocker, commit any fixes, apply the push review rule to the resulting change, and end this turn once Witch admits a \/review that rule calls for\. /;
 
-    const [first, , third] = continuations as [string, string, string];
-    assert.match(first, rule);
+    const [first, second, third] = continuations as [string, string, string];
+
+    for (const early of [first, second]) {
+      assert.match(early, rule);
+      assert.doesNotMatch(early, /ends the review loop here/);
+    }
 
     assert.match(
       third,
-      /\n\n3 \/review requests for this repair have stopped on blockers with no settled review between them, so Witch ends the review loop here\. [^\n]* The reviewer reports in that directory carry each finding's blocking flag and, when verification ran, its verdicts\. Together with the declines the review's correction turns recorded in their replies, [^\n]* Commit\. This loop end covers only the repair as this review read it, the fixes to its outstanding blockers and merges of the base without conflict edits\. When the outgoing change holds nothing else, push without another review: [^\n]* When it holds anything else within the repair, such as conflict resolutions from a later merge, [^.]*, as when you can't tell which blockers remain outstanding, this instruction ends no review loop for that push and grants it no exception: take it through the push review rule's ordinary review before pushing\. An outgoing commit outside the repair, such as one a queued prompt added, still stops this turn with the branch unpushed, as the repair's instruction below says\. [^\n]* List each finding you leave unresolved or decline in your reply with its reason, since a repair doesn't edit the pull request\. [^\n]* link it in the reply\.\n\nWitch started this turn to finish the /,
+      /\n\n3 \/review requests for this repair have stopped on blockers with no settled review between them, so Witch ends the review loop here\. [^\n]* The reviewer reports in that directory carry each finding's blocking flag and, when verification ran, its verdicts\. Together with the declines the review's correction turns recorded in their replies, [^\n]* Commit\. This loop end covers only the repair as this review read it, the fixes to its outstanding blockers and merges of the base without conflict edits\. When the outgoing change holds nothing else, push without another review: [^\n]* When it holds anything else within the repair, such as conflict resolutions from a later merge, [^.]*, as when you can't tell which blockers remain outstanding, this instruction ends no review loop for that push and grants it no exception: take it through the push review rule's ordinary review before pushing, of every file those edits change as well as the files whose conflicts the repair resolved\. An outgoing commit outside the repair, such as one a queued prompt added, still stops this turn with the branch unpushed, as the repair's instruction below says\. [^\n]* List each finding you leave unresolved or decline in your reply with its reason, since a repair doesn't edit the pull request\. [^\n]* link it in the reply\.\n\nWitch started this turn to finish the /,
     );
 
     for (const guard of [
