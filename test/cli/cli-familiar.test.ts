@@ -19,6 +19,7 @@ import { identifyProcess, runs } from '../../src/persistence/process.js';
 import {
   assertEffortHooks,
   claudeFamiliar,
+  releaseClaude,
   launchedSettings,
 } from '../fixtures/claude-familiar.js';
 import {
@@ -203,7 +204,7 @@ test("the wrapper retries a lost marker, preserves native inputs and saves the l
 
     assert.equal(launch.mark, 'kept');
     assert.equal(launch.tmp, process.env.TMPDIR);
-    await writeFile(join(f.root, 'exit'), 'yes');
+    await releaseClaude(f.root, 'exit');
     assert.equal(await f.closed, 0, f.output().stderr);
     assert.equal(f.requests[0]!.deadline, f.requests[1]!.deadline);
 
@@ -248,7 +249,7 @@ test('an answer the familiar repeats after a background turn is saved once', asy
 
   try {
     await f.ready();
-    await writeFile(join(f.root, 'exit'), 'yes');
+    await releaseClaude(f.root, 'exit');
     assert.equal(await f.closed, 0, f.output().stderr);
 
     assert.equal(
@@ -438,24 +439,22 @@ test('a Claude familiar whose prompt was sent keeps running past the startup dea
   );
 
   try {
-    await writeFile(join(f.root, 'report'), '');
-
-    await eventually(signal, 'a running update after the prompt was sent', () =>
-      f
-        .updates()
-        .some(
-          ({ progress }) =>
-            progress.status === 'running' && progress.tools === 2,
-        ),
+    await f.received(
+      ({ action }) =>
+        action.kind === 'familiar-update' &&
+        action.progress.status === 'running' &&
+        action.progress.tools === 2,
+      signal,
     );
 
+    await releaseClaude(f.root, 'report');
     await writeFile(join(f.root, 'go'), '');
 
     await eventually(signal, 'the send deadline', () =>
       exists(join(f.root, 'fired')),
     );
 
-    await writeFile(join(f.root, 'release'), 'yes');
+    await releaseClaude(f.root, 'release');
     assert.equal(await f.closed, 0, f.output().stderr);
     assert.equal(f.updates().at(-1)!.progress.status, 'completed');
   } finally {
@@ -774,7 +773,7 @@ test('a lean familiar starts Claude with hooks, MCP servers and slash commands o
 
   try {
     await f.ready();
-    await writeFile(join(f.root, 'exit'), 'yes');
+    await releaseClaude(f.root, 'exit');
     assert.equal(await f.closed, 0, f.output().stderr);
 
     assert.deepEqual((await f.launch()).argv, [
@@ -1053,7 +1052,7 @@ test('an exhausted progress timeout leaves the child running and delivers its fi
     await eventually(signal, 'the progress timeout', () => exists(timedOut));
     assert.equal(f.child.exitCode, null);
     assert.deepEqual(await identifyProcess(launch.pid), native);
-    await writeFile(join(f.root, 'exit'), 'yes');
+    await releaseClaude(f.root, 'exit');
     const expected = 'Full review.\n'.repeat(7000);
 
     await until(
@@ -1076,7 +1075,6 @@ test('an exhausted progress timeout leaves the child running and delivers its fi
     assert.equal(await identifyProcess(launch.pid), undefined);
   } finally {
     gate.resolve();
-    await writeFile(join(f.root, 'exit'), 'yes');
     await f.close();
   }
 });

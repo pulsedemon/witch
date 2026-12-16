@@ -21,6 +21,7 @@ import {
   model,
   planSha256,
 } from '../fixtures/plan-review-launch.js';
+import { releaseClaude } from '../fixtures/claude-familiar.js';
 import { scratch } from '../fixtures/scratch.js';
 import { exists, within, written } from '../fixtures/within.js';
 
@@ -1147,7 +1148,7 @@ test('editing the submitted draft invalidates its review', async (t) => {
   const { root, checkout, outcome } = await launch(t, 'claude', 'edited');
   await signaled(join(checkout, 'result-sent'), t.signal);
   await writeFile(join(root, 'plan.md'), 'Changed draft');
-  await writeFile(join(checkout, 'exit'), 'yes');
+  await releaseClaude(checkout, 'exit');
   const result = await outcome(1);
   assert.equal(result.planSha256, planSha256);
   assert.equal(result.status, 'failed');

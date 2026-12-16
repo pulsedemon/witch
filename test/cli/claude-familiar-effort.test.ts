@@ -1,15 +1,15 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
 import { claudeArguments } from '../../src/cli/cli-familiar.js';
 import {
   assertEffortHooks,
   claudeFamiliar,
+  releaseClaude,
   launchedSettings,
 } from '../fixtures/claude-familiar.js';
-import { eventually, until } from '../fixtures/within.js';
 
 test("the effort hook reports the main thread's effort, nothing for a subagent and none for a skill call", () => {
   const argv = claudeArguments([], false, 'witch-effort-test:');
@@ -82,12 +82,12 @@ test('an empty later result leaves the saved answer attributed to its original m
 
 /** waits for the turn's tool calls, checks they showed no effort before the hook reported, then releases the hook's report. */
 async function reportEffort(f: Awaited<ReturnType<typeof claudeFamiliar>>) {
-  await until('the running turn before its hook report', () =>
-    f
-      .updates()
-      .some(
-        ({ progress }) => progress.status === 'running' && progress.tools === 2,
-      ),
+  await f.received(
+    ({ action }) =>
+      action.kind === 'familiar-update' &&
+      action.progress.status === 'running' &&
+      action.progress.tools === 2,
+    'the running turn before its hook report',
   );
 
   assert.equal(
@@ -95,15 +95,14 @@ async function reportEffort(f: Awaited<ReturnType<typeof claudeFamiliar>>) {
     false,
   );
 
-  await writeFile(join(f.root, 'report'), '');
+  await releaseClaude(f.root, 'report');
 
-  await until("a running update with the hook's effort", () =>
-    f
-      .updates()
-      .some(
-        ({ progress }) =>
-          progress.status === 'running' && progress.effort === 'medium',
-      ),
+  await f.received(
+    ({ action }) =>
+      action.kind === 'familiar-update' &&
+      action.progress.status === 'running' &&
+      action.progress.effort === 'medium',
+    "a running update with the hook's effort",
   );
 }
 
@@ -112,7 +111,7 @@ test('a Claude familiar shows the effort its hook reports for the turn, not a la
 
   try {
     await reportEffort(f);
-    await writeFile(join(f.root, 'release'), 'yes');
+    await releaseClaude(f.root, 'release');
     assert.equal(await f.closed, 0, f.output().stderr);
     assert.equal(f.updates().at(-1)!.progress.status, 'completed');
     // a hook report describes only a running turn
@@ -142,7 +141,7 @@ test("a non-lean read-only Claude review keeps its effort hooks and ends without
     await reportEffort(f);
     // a review rebuilds its settings to keep the control directory unreadable
     assertEffortHooks(launchedSettings((await f.launch()).argv).hooks);
-    await writeFile(join(f.root, 'release'), 'yes');
+    await releaseClaude(f.root, 'release');
     assert.equal(await f.closed, 0, f.output().stderr);
     assert.equal(f.updates().at(-1)!.progress.status, 'completed');
     assert.equal(f.updates().at(-1)!.progress.model, 'claude-observed');
@@ -167,11 +166,13 @@ test("a lean read-only Claude review's final update keeps the effort Claude appl
   );
 
   try {
-    await eventually(signal, 'a running update with the applied effort', () =>
-      f.updates().some(({ progress }) => progress.effort === 'xhigh'),
+    await f.received(
+      ({ action }) =>
+        action.kind === 'familiar-update' && action.progress.effort === 'xhigh',
+      signal,
     );
 
-    await writeFile(join(f.root, 'release'), 'yes');
+    await releaseClaude(f.root, 'release');
     assert.equal(await f.closed, 0, f.output().stderr);
     assert.equal(f.updates().at(-1)!.progress.status, 'completed');
     assert.equal(f.updates().at(-1)!.progress.model, 'claude-observed');

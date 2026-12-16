@@ -5,33 +5,42 @@ import {
   readFileSync,
   writeFileSync,
   existsSync,
+  openSync,
   watch,
 } from 'node:fs';
+import { once } from 'node:events';
+import { Socket } from 'node:net';
 import { join } from 'node:path';
 import process from 'node:process';
 import { createInterface } from 'node:readline';
 import { setInterval } from 'node:timers';
 import { execFileSync, spawn } from 'node:child_process';
 
-// this executable is copied on its own. keep one watch open across successive gates on macOS.
-let watcher;
-
 function marker(file) {
-  watcher ??= watch('.', { persistent: false });
-  watcher.ref();
-
   return new Promise((resolve) => {
     const check = () => {
       if (!existsSync(file)) return;
 
-      watcher.off('change', check);
-      watcher.unref();
+      watcher.close();
       resolve();
     };
 
-    watcher.on('change', check);
+    const watcher = watch('.', check);
     check();
   });
+}
+
+/** open both ends before publishing the launch. a release can arrive before its turn reads it. */
+function gate(file) {
+  execFileSync('mkfifo', [file]);
+
+  const pipe = new Socket({
+    fd: openSync(file, 'r+'),
+    readable: true,
+    writable: false,
+  });
+
+  return once(pipe, 'data').finally(() => pipe.destroy());
 }
 
 const mode = process.env.WITCH_FAMILIAR_FIXTURE;
@@ -133,7 +142,24 @@ const launch = {
   tmp: process.env.TMPDIR,
 };
 
-writeFileSync('launched.json', JSON.stringify(launch));
+const { hooks } = JSON.parse(
+  launch.argv[launch.argv.indexOf('--settings') + 1],
+);
+
+const effort = mode === 'claude-effort-gated';
+const report = effort && hooks && gate('report');
+const release = effort && gate('release');
+
+const exit =
+  [
+    'gated',
+    'ignore-term',
+    'later-turn',
+    'repeat-turn',
+    'claude-bad-state',
+  ].includes(mode) && gate('exit');
+
+writeFileSync('launched.json', JSON.stringify(launch) + '\n');
 
 if (mode === 'ignore-term') process.on('SIGTERM', () => {});
 
@@ -252,13 +278,9 @@ if (mode !== 'claude-unreported-model')
     },
   });
 
-const { hooks } = JSON.parse(
-  launch.argv[launch.argv.indexOf('--settings') + 1],
-);
-
 // a hooked launch runs the wrapper's own Stop hook as Claude would, once the test has seen the turn without a report
-if (mode === 'claude-effort-gated' && hooks) {
-  await marker('report');
+if (report) {
+  await report;
   const [{ command, args }] = hooks.Stop[0].hooks;
 
   const stdout = execFileSync(command, args, {
@@ -290,7 +312,7 @@ if (mode === 'claude-effort-gated' && hooks) {
   });
 }
 
-if (mode === 'claude-effort-gated') await marker('release');
+if (release) await release;
 
 // a plan review's send deadline fires while its result is still pending
 if (mode === 'send-deadline') await marker('send-deadline-fired');
@@ -367,17 +389,9 @@ else if (mode === 'held-pipe') {
 
   writeFileSync('descendant.pid', String(child.pid));
   child.unref();
-} else if (
-  [
-    'gated',
-    'ignore-term',
-    'later-turn',
-    'repeat-turn',
-    'claude-bad-state',
-  ].includes(mode)
-) {
-  // exits once stdout drains: on macOS pipe writes are async, so process.exit would drop an unread result
-  void marker('exit').then(() => {
+} else if (exit) {
+  // let stdout drain before exit so the wrapper receives the full result.
+  void exit.then(() => {
     // a finished background task starts a turn after the first result
     if (mode === 'later-turn' || mode === 'repeat-turn')
       emit({

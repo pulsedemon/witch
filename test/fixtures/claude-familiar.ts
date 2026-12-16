@@ -14,7 +14,15 @@ import type {
 import { compiledCli } from './compiled-cli.js';
 import { scratch } from './scratch.js';
 import { cliDeadlineHook } from './cli-deadline.js';
-import { written, within } from './within.js';
+import { eventLog, written, within } from './within.js';
+
+/** keep a reader open during the write so a child that already exited cannot block cleanup. */
+export function releaseClaude(
+  root: string,
+  gate: 'exit' | 'report' | 'release',
+) {
+  return writeFile(join(root, gate), 'yes', { flag: 'r+' });
+}
 
 /** runs the compiled familiar wrapper for Claude against the scripted `claude-task.mjs`, with a control host answering its reports. */
 export async function claudeFamiliar(
@@ -48,13 +56,13 @@ export async function claudeFamiliar(
     activation: randomUUID(),
   };
 
-  const requests: ControlRequest[] = [];
+  const { events: requests, record, received } = eventLog<ControlRequest>();
   const errors: unknown[] = [];
 
   const host = await ControlHost.open(
     binding.directory,
     async (request) => {
-      requests.push(request);
+      record(request);
 
       if (handle) return handle(request);
 
@@ -136,6 +144,7 @@ export async function claudeFamiliar(
     root,
     child,
     requests,
+    received,
     closed,
     output: () => ({ stdout, stderr }),
     updates: () =>
