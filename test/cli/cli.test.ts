@@ -142,9 +142,9 @@ test('witch --spawn leaves the joined prompt for the tab it opens', async () => 
   );
 
   assert.equal(code, 0, stderr);
-  const entry = (await readFile(`${shim}.line`, 'utf8')).trimEnd();
-  assert.match(entry, /^WITCH_SPAWNED=[0-9a-f-]{36}$/);
-  const token = entry.slice('WITCH_SPAWNED='.length);
+  const line = (await readFile(`${shim}.line`, 'utf8')).trimEnd();
+  assert.match(line, /^WITCH_SPAWNED=[0-9a-f-]{36} witch$/);
+  const token = line.slice('WITCH_SPAWNED='.length, -' witch'.length);
 
   const left = z
     .object({ prompt: z.string() })

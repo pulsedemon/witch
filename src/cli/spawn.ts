@@ -50,14 +50,12 @@ interface Spawned {
   error?: string;
 }
 
-// the path arrives as an argument, so a space or quote in it never becomes script text, with an environment entry for
-// the tab, or an empty one
-const openTab = `on run {entry, directory}
+// the path arrives as an argument, so a space or quote in it never becomes script text, with the line the tab types
+const openTab = `on run {typed, directory}
   tell application "Ghostty"
     set surface to new surface configuration
     set initial working directory of surface to directory
-    if entry is not "" then set environment variables of surface to {entry}
-    set initial input of surface to "witch" & return
+    set initial input of surface to typed & return
     if (count of windows) > 0 then
       new tab in front window with configuration surface
     else
@@ -77,25 +75,29 @@ const gitDirectory = async (run: Run, cwd: string) =>
     })
   ).stdout.trim();
 
-/** one spawn's prompt for one slot, named for the token its tab holds, so overlapping spawns never share a file. */
+/** one spawn's prompt for one slot, named for the token its tab's first witch holds, so no two share a file. */
 const promptFile = (directory: string, token: string) =>
   join(directory, `witch-spawn-prompt.${token}`);
 
-/** locked by the Witch that took a slot's prompt until it exits, so a slot works on one spawned prompt at a time. */
+/**
+ * locked by the Witch that took a slot's prompt until it exits or restarts, by when its conversation shows as open, so
+ * a slot works on one spawned prompt at a time.
+ */
 const takerFile = (directory: string) => join(directory, 'witch-spawn-taker');
 const leftPrompt = z.object({ directory: identitySchema, prompt: z.string() });
 // kept open, since closing one releases its lock
 const takers: FileHandle[] = [];
 
 /**
- * the prompt a spawn left for the directory `cwd`, for the Witch its tab starts with that spawn's `token`, claimed
+ * the prompt a spawn left for the directory `cwd`, for the Witch its tab starts with that slot's `token`, claimed
  * under the slot's lock so it is taken once. undefined without one, and in any other directory, such as a copy that
- * replaced the slot. throws while a Witch that took an earlier prompt still runs there, leaving this one in place, and
- * on any other failure.
+ * replaced the slot. throws while a Witch that took an earlier prompt runs there or `live` finds a session open
+ * there, leaving this one in place, and on any other failure.
  */
 export async function takePrompt(
   cwd: string,
   token: string,
+  live: (path: string) => Promise<boolean>,
 ): Promise<string | undefined> {
   // it becomes part of a path
   if (!/^[0-9a-f-]{36}$/.test(token)) return undefined;
@@ -129,6 +131,12 @@ export async function takePrompt(
   const claimed = `${file}.taken`;
 
   try {
+    // a session can open here after the spawn looked and before its tab starts this Witch
+    if (await live(cwd))
+      throw new Error(
+        `a session is already open in this worktree; this prompt stays in ${file}`,
+      );
+
     const left = leftPrompt.parse(JSON.parse(await readFile(file, 'utf8')));
 
     if (sameIdentity(left.directory, await identify(cwd))) {
@@ -142,7 +150,7 @@ export async function takePrompt(
   } catch (error) {
     await taker.close();
 
-    // another Witch with the token claimed it first
+    // the spawn took the file back after its tab failed to open
     if (gone(error)) return undefined;
 
     throw error;
@@ -325,9 +333,9 @@ async function seed(
  * fetches the main worktree's upstream and fills slots 1 to `count` with worktrees detached at it: the registered
  * worktree `slots` names, wherever it moved, else a new `<main>-<i>`, or `<main>-<i>-2` and on when another slot holds
  * that name. a new one gets copies of the main checkout's ignored files and directories, except what `seed` leaves
- * behind, then loses any copy its own rules don't ignore. in each one where `live` finds no session,
- * or a Witch that took an earlier prompt, runs `pnpm install` if it has a `pnpm-lock.yaml` and opens a Ghostty tab. a
- * `prompt` is left in each such slot's Git directory for the Witch its tab starts, and withheld from a slot with an
+ * behind, then loses any copy its own rules don't ignore. a slot where `live` finds a session, or where a Witch holds
+ * the lock of a prompt it took, gets nothing more. each other one gets `pnpm install` if it has a `pnpm-lock.yaml` and
+ * a Ghostty tab, with a `prompt` left in its Git directory for the Witch that tab starts, withheld from a slot with an
  * error. never removes or moves a worktree.
  */
 export async function spawnWorktrees(
@@ -525,12 +533,12 @@ export async function spawnWorktrees(
       });
   }
 
-  const token = randomUUID();
-
   for (const spawned of installed) {
     // asked again, since a session can open in a slot while a later one installs
     if (!(await idle(spawned))) continue;
 
+    // one a slot, so a tab's token takes no other slot's prompt
+    const token = randomUUID();
     let file: string | undefined;
 
     if (prompt && spawned.error) report(spawned, 'prompt withheld');
@@ -552,7 +560,13 @@ export async function spawnWorktrees(
     // permission prompt waits for the user
     await run(
       'osascript',
-      ['-e', openTab, file ? `WITCH_SPAWNED=${token}` : '', spawned.path],
+      [
+        '-e',
+        openTab,
+        // on the command alone, so no later witch in the tab's shell holds the token
+        file ? `WITCH_SPAWNED=${token} witch` : 'witch',
+        spawned.path,
+      ],
       { cwd: main, timeout: 0 },
     ).then(
       () => {
