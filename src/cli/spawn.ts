@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   lstat,
   mkdir,
@@ -10,6 +11,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { basename, dirname, join, relative } from 'node:path';
+import { z } from 'zod';
 import { errorMessage } from '../errors.js';
 import { within } from '../paths.js';
 import { runCommand } from '../core/repository/command.js';
@@ -80,12 +82,16 @@ const gitDirectory = async (run: Run, cwd: string) =>
     })
   ).stdout.trim();
 
+const leftPrompt = z.object({ token: z.string(), prompt: z.string() });
+
 /**
- * the prompt a spawn left for the worktree holding `cwd`, taken once however many Witches start there. its marker
- * stays, so a spawn sees this Witch starting before its conversation shows as open.
+ * the prompt a spawn left for the worktree holding `cwd`, taken once however many Witches start there, and only by a
+ * Witch holding the `token` that spawn gave its tabs, so no other file at that path is ever submitted. its marker stays,
+ * so a spawn sees this Witch starting before its conversation shows as open.
  */
 export async function takePrompt(
   cwd: string,
+  token: string,
   run: Run = runCommand,
 ): Promise<string | undefined> {
   try {
@@ -94,23 +100,38 @@ export async function takePrompt(
 
     if (!identity) return undefined;
 
+    const file = join(directory, promptFile);
     const marker = join(directory, `${takenPrefix}${identity.pid}`);
     const mine = join(directory, `${promptFile}.${identity.pid}`);
+
+    const read = async (path: string) =>
+      leftPrompt.parse(JSON.parse(await readFile(path, 'utf8')));
+
+    // another spawn's prompt stays for its own tab
+    if ((await read(file)).token !== token) return undefined;
+
     // marked before the take, so no spawn finds the prompt gone and nobody starting
     await writeFile(marker, JSON.stringify(identity));
 
     try {
-      await rename(join(directory, promptFile), mine);
-    } catch {
-      await rm(marker, { force: true });
+      await rename(file, mine);
+      const { token: taken, prompt } = await read(mine);
 
-      return undefined;
+      if (taken === token) {
+        await rm(mine);
+
+        return prompt;
+      }
+
+      // a later spawn replaced it between the read and the take
+      await rename(mine, file);
+    } catch {
+      // taken by another Witch of the same spawn
     }
 
-    const prompt = await readFile(mine, 'utf8');
-    await rm(mine);
+    await rm(marker, { force: true });
 
-    return prompt;
+    return undefined;
   } catch {
     return undefined;
   }
@@ -502,13 +523,14 @@ export async function spawnWorktrees(
   // asked again, since a session can open in a slot while a later one installs
   const awaiting: Spawned[] = [];
   const left: string[] = [];
+  const token = randomUUID();
 
   const leave = async (spawned: Spawned) => {
     try {
       const file = join(await gitDirectory(run, spawned.path), promptFile);
 
       if (!spawned.error) {
-        await writeFile(file, prompt);
+        await writeFile(file, JSON.stringify({ token, prompt }));
 
         return file;
       }
@@ -549,7 +571,7 @@ export async function spawnWorktrees(
       [
         '-e',
         openTabs,
-        prompt ? 'WITCH_SPAWNED=1' : '',
+        prompt ? `WITCH_SPAWNED=${token}` : '',
         ...awaiting.map(({ path }) => path),
       ],
       {

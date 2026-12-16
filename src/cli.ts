@@ -101,8 +101,8 @@ const handover = {
 delete process.env.WITCH_CONVERSATION;
 delete process.env.WITCH_SCRATCH;
 delete process.env.WITCH_JOBS_RESUME;
-// set in the tabs of a spawn with a prompt, so only a Witch started in one takes the prompt left for its worktree
-const spawned = process.env.WITCH_SPAWNED !== undefined;
+// the token a spawn with a prompt gives its tabs, so only a Witch started in one takes the prompt it left there
+const spawned = process.env.WITCH_SPAWNED;
 delete process.env.WITCH_SPAWNED;
 let command;
 
@@ -208,7 +208,9 @@ if (familiar) {
   // a tab of a spawn with a prompt takes the one left for its worktree
   const prompt =
     spawned && !command.positionals.length
-      ? await (await import('./cli/spawn.js')).takePrompt(process.cwd())
+      ? await (
+          await import('./cli/spawn.js')
+        ).takePrompt(process.cwd(), spawned)
       : undefined;
 
   await runWitch(

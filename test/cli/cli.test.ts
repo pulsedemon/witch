@@ -141,14 +141,20 @@ test('witch --spawn leaves the joined prompt for the tab it opens', async () => 
   );
 
   assert.equal(code, 0, stderr);
-  assert.equal(await readFile(`${shim}.line`, 'utf8'), 'WITCH_SPAWNED=1\n');
+  const entry = (await readFile(`${shim}.line`, 'utf8')).trimEnd();
+  assert.match(entry, /^WITCH_SPAWNED=[0-9a-f-]{36}$/);
 
-  assert.equal(
-    await readFile(
-      join(main, '.git/worktrees/repo-1/witch-spawn-prompt'),
-      'utf8',
+  assert.deepEqual(
+    JSON.parse(
+      await readFile(
+        join(main, '.git/worktrees/repo-1/witch-spawn-prompt'),
+        'utf8',
+      ),
     ),
-    'plan the next task',
+    {
+      token: entry.slice('WITCH_SPAWNED='.length),
+      prompt: 'plan the next task',
+    },
   );
 });
 
