@@ -1,11 +1,20 @@
 import process from 'node:process';
+import { performance } from 'node:perf_hooks';
 import childProcess from 'node:child_process';
-import { existsSync, realpathSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+  watch,
+} from 'node:fs';
 import files from 'node:fs/promises';
 import { appendFile, open, readFile, stat, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
-import { clearInterval, setImmediate, setInterval } from 'node:timers';
+import { setImmediate, setInterval } from 'node:timers';
+import timers from 'node:timers/promises';
+import { marker as nativeMarker } from './native-markers.mjs';
 
 const { fault, root, draftFile, checkout } = JSON.parse(
   process.env.WITCH_TEST_PLAN_REVIEW,
@@ -13,8 +22,64 @@ const { fault, root, draftFile, checkout } = JSON.parse(
 
 /** more than a pipe buffer holds, so the output stays queued until the test reads it. */
 const backpressured = 1024 * 1024;
+const stalled = Promise.withResolvers();
+const schedule = globalThis.setTimeout;
+const cancel = globalThis.clearTimeout;
+const held = new Set();
 
-if (fault.startsWith('stalled-')) {
+function after(gate, callback) {
+  const handle = {};
+  held.add(handle);
+
+  void gate.then(() => {
+    if (held.delete(handle)) callback();
+  });
+
+  return handle;
+}
+
+globalThis.clearTimeout = (timer) => {
+  if (!held.delete(timer)) cancel(timer);
+};
+
+// the preload marks the specific beforeDeadline call. other native shutdown timers keep their own clocks
+let checking = false;
+
+globalThis.reviewDeadline = (deadline) => {
+  checking = true;
+
+  return deadline;
+};
+
+globalThis.setTimeout = (callback, ms, ...args) => {
+  if (checking) {
+    checking = false;
+
+    return after(stalled.promise, () => callback(...args));
+  }
+
+  if (
+    ms === 180_000 &&
+    fault.startsWith('stalled-') &&
+    !fault.startsWith('stalled-draft-check') &&
+    fault !== 'stalled-receipt-check' &&
+    fault !== 'stalled-mailbox-stop'
+  )
+    return after(stalled.promise, () => callback(...args));
+
+  if (ms === 120_000 && fault === 'unacknowledged-start')
+    return after(nativeMarker('prompt.json'), () => callback(...args));
+
+  return schedule(callback, ms, ...args);
+};
+
+if (fault === 'send-deadline') {
+  globalThis.sendDeadline = (callback) =>
+    after(nativeMarker('launched.json'), () => {
+      callback();
+      writeFileSync('send-deadline-fired', 'yes');
+    });
+} else if (fault.startsWith('stalled-')) {
   process.on('exit', () => writeFileSync(join(root, 'exit-ran'), 'yes'));
 
   const marker = join(
@@ -22,7 +87,14 @@ if (fault.startsWith('stalled-')) {
     fault === 'stalled-checkout' ? 'git-started' : 'directory-check-stalled',
   );
 
-  if (fault !== 'stalled-checkout') {
+  if (fault === 'stalled-checkout') {
+    const started = watch(marker, () => {
+      if (!readFileSync(marker, 'utf8').trim()) return;
+
+      started.close();
+      stalled.resolve();
+    });
+  } else {
     const realpath = files.realpath;
     const checkingReceipt = fault === 'stalled-receipt-check';
     const brief = join(root, 'brief.md');
@@ -59,6 +131,13 @@ if (fault.startsWith('stalled-')) {
       fault === 'stalled-draft-check-native' ||
       fault === 'stalled-draft-check-unreplaced';
 
+    if (fault.startsWith('stalled-draft-check-')) {
+      const delay = timers.setTimeout;
+
+      timers.setTimeout = (ms, ...args) =>
+        ms === 10 ? timers.setImmediate() : delay(ms, ...args);
+    }
+
     const backpressure = () => {
       process.stdout.write('o'.repeat(backpressured));
       process.stderr.write('e'.repeat(backpressured));
@@ -83,6 +162,11 @@ if (fault.startsWith('stalled-')) {
           written = true;
 
           if (late) void readFile(fifo);
+          else {
+            // the FIFO stays blocked for the entire file settlement window
+            const now = performance.now.bind(performance);
+            performance.now = () => now() + 1000;
+          }
 
           backpressure();
         }
@@ -99,6 +183,7 @@ if (fault.startsWith('stalled-')) {
           return opening(path, ...args);
 
         writeFileSync(marker, 'yes');
+        stalled.resolve();
         setInterval(() => {}, 1000);
 
         return new Promise(() => {});
@@ -110,6 +195,7 @@ if (fault.startsWith('stalled-')) {
 
       if (path === blocked && inputsRead && (!gate || existsSync(gate))) {
         writeFileSync(marker, 'yes');
+        stalled.resolve();
 
         if (fault === 'stalled-draft-check-unreplaced') backpressure();
 
@@ -142,32 +228,6 @@ if (fault.startsWith('stalled-')) {
 
     syncBuiltinESMExports();
   }
-
-  const timer = globalThis.setTimeout;
-
-  globalThis.setTimeout = (callback, milliseconds, ...args) => {
-    if (
-      milliseconds !== 180_000 ||
-      fault.startsWith('stalled-draft-check') ||
-      fault === 'stalled-receipt-check' ||
-      fault === 'stalled-mailbox-stop'
-    )
-      return timer(callback, milliseconds, ...args);
-
-    const startup = setInterval(() => {
-      if (!existsSync(marker)) return;
-
-      clearInterval(startup);
-      callback(...args);
-    }, 20);
-
-    return startup;
-  };
-} else if (fault === 'unacknowledged-start') {
-  const timer = globalThis.setTimeout;
-
-  globalThis.setTimeout = (callback, milliseconds, ...args) =>
-    timer(callback, milliseconds === 120_000 ? 1000 : milliseconds, ...args);
 } else if (fault === 'stop-at-check' || fault === 'stop-at-publication') {
   process.on('SIGTERM', () =>
     setImmediate(() => writeFileSync(join(root, 'stop-observed'), 'yes')),
@@ -214,10 +274,11 @@ if (fault.startsWith('stalled-')) {
 
       // the pending native request keeps the process alive
       setInterval(() => {}, 1000);
-      const stalled = new Promise(() => {});
-      pending.set(this, stalled);
+      const blocked = new Promise(() => {});
+      pending.set(this, blocked);
+      stalled.resolve();
 
-      return stalled;
+      return blocked;
     };
 
     prototype.close = async function () {

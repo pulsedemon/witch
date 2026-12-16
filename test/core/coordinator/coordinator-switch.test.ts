@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
@@ -22,7 +23,7 @@ import {
 } from '../../fixtures/coordinator.js';
 import { exhaustion } from '../../fixtures/coordinator-exhaustion.js';
 import { record } from '../../fixtures/store.js';
-import { until, within } from '../../fixtures/within.js';
+import { within } from '../../fixtures/within.js';
 
 test('an oversized tool row is truncated without displacing earlier constraints and their question', () => {
   const row = (kind: 'user' | 'assistant' | 'tool', text: string) => ({
@@ -609,6 +610,7 @@ test('handoff preference and activation are durable together before continuation
     assert.equal(activated.sessions.b.effort, 'high');
     continueTurn.resolve();
     await switching;
+    assert.equal(b.inputs.length, 1);
     await coordinator.close();
 
     for (const [snapshot, agent, model, effort] of [
@@ -965,7 +967,8 @@ test('a late event from a released session reaches neither conversation', async 
   const { coordinator, root, previous, released, target } =
     await failedCloseSwitch();
 
-  const sleeper = spawn('/bin/sleep', ['5'], { stdio: 'ignore' });
+  const child = spawn('/bin/cat', [], { stdio: ['pipe', 'ignore', 'ignore'] });
+  const closed = once(child, 'close');
 
   try {
     const reported = coordinator.snapshot.error;
@@ -986,29 +989,27 @@ test('a late event from a released session reaches neither conversation', async 
     const adopted = await files(target);
     const items = coordinator.snapshot.items;
     released.onEvent({ type: 'text', id: 'late', text: 'Late text' });
-    let rejection: unknown;
+    assert.ok(child.pid);
 
     await within(
-      released.onProcess(sleeper.pid).catch((error: unknown) => {
-        rejection = error;
-      }),
+      released.onProcess(child.pid),
       2000,
       'the late process report',
     );
 
-    assert.equal(rejection, undefined);
     await coordinator['files']!.flush();
     assert.deepEqual(await files(previous), before);
     assert.deepEqual(await files(target), adopted);
     assert.equal(coordinator.snapshot.items, items);
-    assert.notEqual((await readRecord(root, target)).process?.pid, sleeper.pid);
+    assert.notEqual((await readRecord(root, target)).process?.pid, child.pid);
 
     assert.deepEqual(
       errors.filter((error) => error !== reported),
       [],
     );
   } finally {
-    sleeper.kill('SIGKILL');
+    child.stdin.end();
+    await closed;
     await coordinator.close();
   }
 });
@@ -1242,8 +1243,11 @@ test('a prompt sent during a handoff waits and goes to the destination', async (
     gate.open();
     await within(switching, 2000, 'the handoff');
 
-    await until('the queued prompt', () =>
-      b.inputs.some(({ prompt }) => prompt === 'During'),
+    await waitWhile(
+      coordinator.subscribe,
+      () =>
+        !b.inputs.length ||
+        coordinator.snapshot.conversation!.handoff !== undefined,
     );
 
     assert.deepEqual(
@@ -1252,11 +1256,6 @@ test('a prompt sent during a handoff waits and goes to the destination', async (
     );
 
     assert.match(b.inputs[0]!.context!, /a: finish the migration/);
-
-    await until(
-      'the handoff to clear',
-      () => coordinator.snapshot.conversation!.handoff === undefined,
-    );
   } finally {
     gate.open();
     await coordinator.close();
@@ -1275,7 +1274,13 @@ test('a /model switch whose summary fails activates with transcript context and 
     await coordinator.send('During');
     gate.open();
     await within(switching, 2000, 'the handoff');
-    await until('the queued prompt', () => b.inputs.length === 1);
+
+    await waitWhile(
+      coordinator.subscribe,
+      () => !b.inputs.length || coordinator.snapshot.phase !== 'idle',
+    );
+
+    assert.equal(b.inputs.length, 1);
     assert.equal(b.inputs[0]!.prompt, 'During');
     assert.match(b.inputs[0]!.context!, /could not summarize/);
     assert.match(b.inputs[0]!.context!, /User: Start the migration/);

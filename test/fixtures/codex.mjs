@@ -12,6 +12,7 @@ import {
   exitWithScratch,
 } from './codex-turns.mjs';
 import { peerAnswer } from './peer-answer.mjs';
+import { marker, watchMarkerWrites } from './native-markers.mjs';
 import { clearInterval, setInterval, setTimeout } from 'node:timers';
 import process from 'node:process';
 import readline from 'node:readline';
@@ -25,7 +26,6 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 
 if (process.argv.includes('debug') && process.argv.includes('models')) {
   process.stdout.write('{"models":[]}\n');
@@ -121,10 +121,11 @@ const configuration = () =>
     ? JSON.parse(readFileSync(file('config.json'), 'utf8'))
     : {};
 
-// whole, through a rename, since a test polling for a record would read one half written
+// publish atomically so the reader always sees a complete record
 const record = (name, value) => {
   writeFileSync(file(`${name}.next`), JSON.stringify(value));
   renameSync(file(`${name}.next`), file(name));
+  process.send?.(name);
 };
 
 const session = () => ({
@@ -163,16 +164,16 @@ const session = () => ({
       : {}),
 });
 
-const finish = (status, error = null) =>
+const finish = (status, error = null, id = 'turn-1') =>
   notify('turn/completed', {
     threadId: 'native-thread',
-    turn: { id: 'turn-1', status, error, items: [] },
+    turn: { id, status, error, items: [] },
   });
 
 const held = async () => {
   writeFileSync(file('replied'), 'yes');
-
-  while (!existsSync(file('release'))) await delay(5);
+  process.send?.('replied');
+  await marker(file('release'));
 };
 
 // `spell-reads` lists one spell, `a`, which its turns cast by reading its SKILL.md
@@ -336,53 +337,58 @@ const finishQuestion = () => {
 
 const reportedTerminals = new Set();
 
-const waitFor = async (name) => {
-  while (!existsSync(file(name))) {
-    if (existsSync(file('exit'))) process.exit(1);
+const reportTerminal = (threadId, item) => {
+  if (item?.processId) reportedTerminals.add(`${threadId}/${item.processId}`);
+};
 
-    await delay(5);
-  }
+const waitFor = async (name) => {
+  if ((await marker(file(name), file('exit'))) === file('exit'))
+    process.exit(1);
+};
+
+const scripted = async (name) => {
+  await waitFor(name);
+
+  return JSON.parse(readFileSync(file(name), 'utf8'));
 };
 
 const deferReply = (kind, index, request) => {
   record(`${kind}-${index}.json`, request);
 
   void (async () => {
-    await waitFor(`${kind}-reply-${index}.json`);
+    const response = await scripted(`${kind}-reply-${index}.json`);
 
-    send({
-      id: request.id,
-      ...JSON.parse(readFileSync(file(`${kind}-reply-${index}.json`), 'utf8')),
-    });
+    if (kind === 'list' && Array.isArray(response.result?.data))
+      for (const item of response.result.data)
+        reportTerminal(request.params.threadId, item);
 
-    writeFileSync(file(`${kind}-replied-${index}`), '');
+    send({ id: request.id, ...response });
+    const replied = `${kind}-replied-${index}`;
+    writeFileSync(file(replied), '');
+    process.send?.(replied);
   })();
 };
 
-if (
-  [
-    'brews',
-    'identity',
-    'file-approvals',
-    'compaction',
-    'initial-account',
-  ].includes(mode)
-)
+const scriptedFrames = [
+  'brews',
+  'identity',
+  'file-approvals',
+  'compaction',
+  'initial-account',
+].includes(mode);
+
+if (scriptedFrames || process.channel || familiar === 'nested-markers')
+  watchMarkerWrites();
+
+if (scriptedFrames)
   void (async () => {
     for (let index = 1; ; index++) {
-      await waitFor(`events-${index}.json`);
-
-      for (const message of JSON.parse(
-        readFileSync(file(`events-${index}.json`), 'utf8'),
-      )) {
+      for (const message of await scripted(`events-${index}.json`)) {
         if (
           message.method === 'item/started' &&
-          message.params.item?.type === 'commandExecution' &&
-          message.params.item.processId
+          message.params.item?.type === 'commandExecution'
         )
-          reportedTerminals.add(
-            `${message.params.threadId}/${message.params.item.processId}`,
-          );
+          reportTerminal(message.params.threadId, message.params.item);
 
         send(message);
       }
@@ -565,10 +571,9 @@ for await (const line of lines) {
   }
 
   if (request.method === 'thread/backgroundTerminals/terminate') {
-    appendFileSync(
-      file('terminated.jsonl'),
-      `${JSON.stringify(request.params)}\n`,
-    );
+    const name = 'terminated.jsonl';
+    appendFileSync(file(name), `${JSON.stringify(request.params)}\n`);
+    process.send?.(name);
 
     if (existsSync(file('hold-termination')))
       await waitFor('release-termination');
@@ -1441,30 +1446,23 @@ for await (const line of lines) {
   }
 
   if (request.method === 'turn/interrupt') {
-    if (familiar) {
-      reply({});
-      finish('interrupted');
-
-      continue;
-    }
+    const { turnId } = request.params;
 
     if (mode === 'brews') {
       record('interrupt.json', request);
 
       void (async () => {
-        while (
-          !existsSync(file('allow-interrupt')) &&
-          !existsSync(file('release'))
-        )
-          await delay(5);
-
+        await marker(file('allow-interrupt'), file('release'));
         reply({});
-
-        notify('turn/completed', {
-          threadId: 'native-thread',
-          turn: { id: `turn-${brewTurn}`, status: 'interrupted', error: null },
-        });
+        finish('interrupted', null, turnId);
       })();
+
+      continue;
+    }
+
+    if (familiar || readOnlyReview) {
+      reply({});
+      finish('interrupted', null, turnId);
 
       continue;
     }
@@ -1472,7 +1470,7 @@ for await (const line of lines) {
     if (lastPrompt === 'die on interrupt') process.exit(1);
 
     if (lastPrompt === 'complete before interrupt') {
-      finish('completed');
+      finish('completed', null, turnId);
       reject(-32600, 'no active turn to interrupt');
 
       continue;
@@ -1481,7 +1479,7 @@ for await (const line of lines) {
     if (lastPrompt === 'refuse interrupt') {
       reject(-32600, 'no active turn to interrupt');
       await held();
-      finish('completed');
+      finish('completed', null, turnId);
 
       continue;
     }
@@ -1495,6 +1493,6 @@ for await (const line of lines) {
     }
 
     await held();
-    finish('interrupted');
+    finish('interrupted', null, turnId);
   }
 }

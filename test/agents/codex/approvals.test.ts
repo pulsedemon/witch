@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { writeMarker } from '../../fixtures/codex-markers.js';
 import { test } from 'vitest';
-import type { AgentEvent, UserRequest } from '../../../src/agents/types.js';
+import type { UserRequest } from '../../../src/agents/types.js';
 import type { RpcMessage } from '../../../src/agents/codex/json-rpc.js';
-import { close, fixture, frameWriter } from '../../fixtures/codex-adapter.js';
-import { until } from '../../fixtures/within.js';
+import { close, fixture } from '../../fixtures/codex-adapter.js';
 
 const proposal = (
   threadId: string,
@@ -58,15 +58,8 @@ const elicitation = (id: number): RpcMessage => ({
 });
 
 async function approvalsFixture() {
-  const events: AgentEvent[] = [];
-
-  const context = await fixture((event) => events.push(event), {
-    mode: 'file-approvals',
-  });
-
-  const emit = frameWriter(context.cwd, (text) =>
-    events.some((event) => event.type === 'notice' && event.text === text),
-  );
+  const context = await fixture(undefined, { mode: 'file-approvals' });
+  const { events } = context;
 
   const request = (id: number): UserRequest => {
     const event = events.find(
@@ -79,19 +72,15 @@ async function approvalsFixture() {
   };
 
   const receipt = async (id: number): Promise<unknown> => {
-    const file = join(context.cwd, `response-${id}.json`);
+    const name = `response-${id}.json`;
+    await context.written(name);
 
-    await until(`receipt ${id}`, () =>
-      readFile(file).then(
-        () => true,
-        () => false,
-      ),
-    );
-
-    return JSON.parse(await readFile(file, 'utf8')) as unknown;
+    return JSON.parse(
+      await readFile(join(context.cwd, name), 'utf8'),
+    ) as unknown;
   };
 
-  return { ...context, events, emit, request, receipt };
+  return { ...context, request, receipt };
 }
 
 test('file approvals use their exact thread, turn and item proposal', async () => {
@@ -443,10 +432,11 @@ for (const loss of [false, true])
         false,
       );
 
-      if (loss) await writeFile(join(f.cwd, 'exit'), '');
+      if (loss) await writeMarker(f.cwd, 'exit');
       else await f.session.close();
 
-      await until('the closed session', () => f.session.closed);
+      await f.received((event) => event.type === 'closed');
+      assert.equal(f.session.closed, true);
 
       assert.deepEqual(
         f.events.flatMap((event) =>

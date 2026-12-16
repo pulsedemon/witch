@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { AgentEvent, SessionOptions } from '../../src/agents/types.js';
 import { frameWriter, jsonLines, launcher } from './claude-adapter.js';
-import { until } from './within.js';
+import { eventLog, written } from './within.js';
 
 interface Registration {
   hookCallbackIds: string[];
@@ -13,7 +13,7 @@ interface Registration {
 export async function hookDriver(
   cwd: string,
   child: ChildProcessWithoutNullStreams,
-  received: (name: string) => boolean,
+  received: (name: string) => boolean | Promise<boolean>,
 ) {
   const emit = frameWriter(cwd, received, child);
 
@@ -45,7 +45,7 @@ export async function hookDriver(
 
     let response: unknown;
 
-    await until('hook response', async () => {
+    await written(join(cwd, 'wire.jsonl'), async () => {
       response = (
         (await jsonLines(join(cwd, 'wire.jsonl'))) as {
           type: string;
@@ -67,16 +67,16 @@ export async function hookDriver(
 
 /** a session whose test sends hook callbacks to it. */
 export async function hookSession(options: Partial<SessionOptions>) {
-  const events: AgentEvent[] = [];
+  const { events, record, received } = eventLog<AgentEvent>();
   const { cwd, children, connect } = await launcher('background');
 
   const agent = await connect({
     ...options,
-    onEvent: (event) => events.push(event),
+    onEvent: record,
   });
 
   const driver = await hookDriver(cwd, children[0]!, (name) =>
-    events.some(
+    received(
       (event) =>
         event.type === 'skills' &&
         event.skills.some((skill) => skill.name === name),

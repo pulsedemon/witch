@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { once } from 'node:events';
+import { execFileSync } from 'node:child_process';
+import { getEventListeners, once } from 'node:events';
 import { access, readFile, realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'vitest';
+import { fileURLToPath } from 'node:url';
+import { onTestFinished, test, vi } from 'vitest';
 import { setImmediate as tick } from 'node:timers/promises';
-import { isDeepStrictEqual, promisify } from 'node:util';
 import type {
   SDKControlRequest,
   SDKUserMessage,
@@ -19,19 +19,14 @@ import {
   content,
 } from '../../fixtures/claude-adapter.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { until, within } from '../../fixtures/within.js';
-
-const execute = promisify(execFile);
-
-/** pgrep exits 1 when nothing matches. */
-const running = (pattern: string) =>
-  execute('pgrep', ['-f', pattern]).then(
-    () => true,
-    () => false,
-  );
-
-const stop = (pattern: string) =>
-  execute('pkill', ['-f', pattern]).catch(() => {});
+import { drainShell, shellGate } from '../../fixtures/shell-gate.js';
+import {
+  eventLog,
+  onChange,
+  settled,
+  within,
+  written,
+} from '../../fixtures/within.js';
 
 test("a shell command runs in the session's directory as one open tool row, sends Claude nothing, and its record goes ahead of the next prompt once", async () => {
   const tools: Extract<AgentEvent, { type: 'tool' }>[] = [];
@@ -49,8 +44,10 @@ test("a shell command runs in the session's directory as one open tool row, send
     assert.equal(new Set(tools.map(({ id }) => id)).size, 1);
     assert.equal(tools[0]!.title, 'pwd -P');
     assert.equal(tools[0]!.shell, true);
+    assert.equal(tools[0]!.done, false);
     assert.equal(tools.at(-1)!.done, true);
-    await assert.rejects(access(join(cwd, 'content.json')));
+    assert.equal(await session.contextUsage(), 12.5);
+    await assert.rejects(access(join(cwd, 'inputs.jsonl')), { code: 'ENOENT' });
     await session.send('next');
 
     assert.deepEqual(await content(cwd), [
@@ -153,20 +150,25 @@ for (const condition of [
         child.stdin._write = (chunk, encoding, callback) => {
           const frame = JSON.parse(String(chunk)) as SDKUserMessage;
 
-          if (frame.type === 'user') throw new Error('fixture write failure');
+          if (frame.type === 'user') {
+            // release the pending write so the SDK can end stdin during shutdown.
+            callback();
+
+            throw new Error('fixture write failure');
+          }
 
           write(chunk, encoding, callback);
         };
       }
 
+      const held = join(cwd, 'held.json');
+      await writeFile(held, '');
       const turn = session.send('reply');
 
       if (condition === 'control before input') await session.contextUsage();
       else if (condition !== 'throwing writer') {
-        await until('the written command frame', async () => {
-          const frames = (await jsonLines(
-            join(cwd, 'held.json'),
-          )) as SDKUserMessage[];
+        await written(held, async () => {
+          const frames = (await jsonLines(held)) as SDKUserMessage[];
 
           return frames.some((frame) =>
             JSON.stringify(frame.message.content).includes('<bash-input>'),
@@ -178,6 +180,9 @@ for (const condition of [
 
       const result = await within(turn, 5000, 'the failed command reply');
       assert.equal(result.status, 'failed');
+
+      if (condition === 'throwing writer')
+        assert.match(result.error ?? '', /fixture write failure/);
 
       assert.deepEqual(
         result.unreadContext ?? [],
@@ -191,17 +196,56 @@ for (const condition of [
 
       assert.deepEqual(session.takeUnreadContext!(), []);
     } finally {
+      if (
+        condition === 'throwing writer' &&
+        child.exitCode === null &&
+        child.signalCode === null
+      )
+        child.kill('SIGTERM');
+
       await session.close();
       assert.ok(child.exitCode !== null || child.signalCode !== null);
     }
   });
 }
 
+test('the held Claude fixture can start with a result already waiting', async () => {
+  const cwd = await scratch('witch-claude-result-');
+
+  const cli = fileURLToPath(
+    new URL('../../fixtures/claude.mjs', import.meta.url),
+  );
+
+  await writeFile(
+    join(cwd, 'events-1.json'),
+    JSON.stringify([{ type: 'result', result: 'pre-staged' }]),
+  );
+
+  const output = execFileSync(process.execPath, [cli, 'hold-initial'], {
+    cwd,
+    input: '',
+    encoding: 'utf8',
+    timeout: 3000,
+  });
+
+  const first = JSON.parse(output.split('\n')[0]!) as {
+    type: string;
+    result: string;
+  };
+
+  assert.equal(first.type, 'result');
+  assert.equal(first.result, 'pre-staged');
+});
+
 test('dispatch failure recovers only the later unsent command in a turn', async () => {
   const { connect, children, cwd } = await launcher();
   let commands = 0;
+  const seen = observe();
+  const steered = join(cwd, 'steered.jsonl');
+  await writeFile(steered, '');
 
   const session = await connect({
+    onEvent: seen.onEvent,
     onShell: async (pid) => {
       if (pid === undefined && ++commands === 2)
         assert.equal(children[0]!.kill('SIGTERM'), true);
@@ -210,18 +254,14 @@ test('dispatch failure recovers only the later unsent command in a turn', async 
 
   try {
     const turn = session.send('reporting familiar');
-    await until('the first reply', () => session.replied);
+    await seen.received(() => seen.skills.includes('result-1'));
 
     assert.equal(
       await session.steer('first reply', { command: 'printf alpha' }),
       true,
     );
 
-    await until(
-      'the written first command',
-      async () => (await jsonLines(join(cwd, 'steered.jsonl'))).length === 1,
-    );
-
+    await written(steered, async () => (await jsonLines(steered)).length === 1);
     await session.contextUsage();
 
     assert.equal(
@@ -238,7 +278,7 @@ test('dispatch failure recovers only the later unsent command in a turn', async 
     ]);
 
     assert.deepEqual(session.takeUnreadContext!(), []);
-    assert.equal((await jsonLines(join(cwd, 'steered.jsonl'))).length, 1);
+    assert.equal((await jsonLines(steered)).length, 1);
   } finally {
     await session.close();
 
@@ -251,19 +291,12 @@ test('dispatch failure recovers only the later unsent command in a turn', async 
 });
 
 test("a shell command refuses steering, and an interrupt kills it, ends it interrupted and keeps its record for the next prompt with the next command's", async () => {
-  const output: string[] = [];
-
-  const { session, cwd } = await fixture((event) => {
-    if (event.type === 'tool') output.push(event.text);
-  });
+  const seen = observe();
+  const { session, cwd } = await gatedFixture(seen);
 
   try {
-    const shell = session.shell('echo started; sleep 60.139');
-
-    await until('the command starts', () =>
-      output.join('').includes('started'),
-    );
-
+    const shell = session.shell(waiting);
+    const pid = await shellStarted(seen, cwd);
     assert.equal(await session.steer('more'), false);
     await session.interrupt();
 
@@ -272,7 +305,7 @@ test("a shell command refuses steering, and an interrupt kills it, ends it inter
       'interrupted',
     );
 
-    await until('the sleep ends', async () => !(await running('sleep 60.139')));
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
 
     assert.equal(
       (await within(session.shell('echo second'), 3000, 'the next command'))
@@ -302,62 +335,58 @@ test("a shell command refuses steering, and an interrupt kills it, ends it inter
 
     assert.equal(blocks[2]!.text, 'next');
   } finally {
-    await stop('sleep 60.139');
     await session.close();
   }
 });
 
 test('closing the session during a shell command kills it, and the shell settles without throwing', async () => {
-  const tools: Extract<AgentEvent, { type: 'tool' }>[] = [];
-
-  const { session } = await fixture((event) => {
-    if (event.type === 'tool') tools.push(event);
-  });
+  const seen = observe();
+  const { session, cwd, gate } = await gatedFixture(seen);
 
   try {
-    const shell = session.shell('sleep 60.141');
-    await until('the command row', () => tools.length > 0);
+    const shell = session.shell(waiting);
+    const pid = await shellStarted(seen, cwd);
+    assert.ok(gate.groups.has(pid));
     await session.close();
     await within(shell, 3000, 'the closed command');
-    await until('the sleep ends', async () => !(await running('sleep 60.141')));
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+    assert.equal(gate.groups.size, 0);
   } finally {
-    await stop('sleep 60.141');
-
     if (!session.closed) await session.close();
   }
 });
 
 test('close waits for the interrupted command record when a detached child holds its output pipe', async () => {
-  let output = '';
-
-  const { session, cwd } = await fixture((event) => {
-    if (event.type === 'tool') output += event.text;
-  });
-
+  const seen = observe();
+  const { session, cwd, child, gate } = await gatedFixture(seen);
+  const done = join(cwd, 'done');
   const command = `'${process.execPath.replaceAll("'", "'\\''")}' pipe-holder.cjs`;
   let shell: ReturnType<typeof session.shell> | undefined;
-  let pipePid: number | undefined;
+  let started = false;
 
   try {
+    await writeFile(done, '');
+
     await writeFile(
       join(cwd, 'pipe-holder.cjs'),
       `const { spawn } = require('node:child_process');
-const { writeFileSync } = require('node:fs');
-const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 700)'], {
+const { openSync } = require('node:fs');
+spawn('/bin/sh', ['-c', 'echo partial-output; read -r answer <&3; echo done >done'], {
   detached: true,
-  stdio: ['ignore', 'inherit', 'inherit'],
+  stdio: ['ignore', 'inherit', 'inherit', openSync('go', 'r')],
 });
-writeFileSync('pipe.pid', String(child.pid));
-child.unref();
-process.stdout.write('partial-output\\n');
-setInterval(() => {}, 1000);
 `,
     );
 
     shell = session.shell(command);
-    await until('the command output', () => output.includes('partial-output'));
-    pipePid = Number(await readFile(join(cwd, 'pipe.pid'), 'utf8'));
-    await within(session.close(), 3000, 'session close');
+
+    await seen.received(() =>
+      seen.output(command).includes('partial-output\n'),
+    );
+
+    started = true;
+    const exited = Promise.all([gate.exited, once(child, 'close')]);
+    await drainShell(session.close(), exited, 3000);
 
     assert.deepEqual(session.takeUnreadContext!(), [
       `<bash-input>${command}</bash-input>\n<bash-stdout></bash-stdout><bash-stderr>partial-output\n[Request interrupted by user]</bash-stderr>`,
@@ -366,24 +395,16 @@ setInterval(() => {}, 1000);
     assert.equal((await shell).status, 'interrupted');
     assert.deepEqual(session.takeUnreadContext!(), []);
   } finally {
+    await allow(cwd, 'go');
     await session.close();
 
     if (shell) await within(shell, 3000, 'the interrupted command');
 
-    const pid = pipePid;
-
-    if (pid)
-      await until('the pipe holder exits', () => {
-        try {
-          process.kill(pid, 0);
-
-          return false;
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === 'ESRCH') return true;
-
-          throw error;
-        }
-      });
+    if (started)
+      await written(
+        done,
+        async () => (await readFile(done, 'utf8')) === 'done\n',
+      );
   }
 });
 
@@ -471,31 +492,109 @@ test("a shell command reports its shell's pid as it starts and undefined once it
 
 test('a shell report that rejects fails the command once it ends, without an unhandled rejection', async () => {
   const texts: string[] = [];
-  const { connect } = await launcher();
+  const { connect, cwd } = await launcher();
+  const pipe = await shellGate(cwd);
+  onTestFinished(pipe.close);
 
   const session = await connect({
     onEvent: (event) => {
       if (event.type === 'tool') texts.push(event.text);
     },
     onShell: async (pid) => {
-      if (pid !== undefined) throw new Error('no shell record');
+      if (pid === undefined) return;
+
+      pipe.onSpawn(pid);
+
+      throw new Error('no shell record');
     },
   });
 
   try {
-    await assert.rejects(
-      session.shell('sleep 0.3; echo ended'),
+    const rejected = assert.rejects(
+      session.shell('read -r answer <go; echo ended'),
       /no shell record/,
     );
 
+    const finished = settled(rejected);
+    assert.equal(pipe.groups.size, 1);
+    await tick();
+    assert.equal(finished(), false);
+    await allow(cwd, 'go');
+    await within(rejected, 3000, 'rejected shell report');
+    assert.equal(pipe.groups.size, 0);
     assert.equal(texts.join(''), 'ended\n');
   } finally {
     await session.close();
   }
 });
 
+test('missing shell events and file writes release the waiting test before teardown', async () => {
+  const file = join(await scratch('witch-missing-event-'), 'output');
+  await writeFile(file, '');
+  const log = eventLog<string>();
+  const matches = vi.fn(() => false);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+  try {
+    const event = assert.rejects(log.received(matches), /timed out/);
+
+    const output = assert.rejects(
+      written(file, async () => false),
+      /output timed out/,
+    );
+
+    await vi.runOnlyPendingTimersAsync();
+    await Promise.all([event, output]);
+    log.record('late');
+    await tick();
+    assert.equal(matches.mock.calls.length, 0);
+    assert.equal(vi.getTimerCount(), 0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('an already cancelled wait skips the file watch and the first read', async () => {
+  const file = join(await scratch('witch-cancelled-'), 'missing');
+  const reason = new Error('cancelled');
+  const ready = vi.fn(async () => true);
+
+  await assert.rejects(
+    written(file, ready, AbortSignal.abort(reason)),
+    (error) => error === reason,
+  );
+
+  assert.equal(ready.mock.calls.length, 0);
+});
+
+test('a cancelled event wait releases the subscription and a completed wait drops its abort listener', async () => {
+  const stop = new AbortController();
+  const source = new EventTarget();
+
+  const waiting = onChange(
+    (notify) => {
+      source.addEventListener('change', notify);
+
+      return () => source.removeEventListener('change', notify);
+    },
+    () => false,
+    stop.signal,
+  );
+
+  assert.equal(getEventListeners(source, 'change').length, 1);
+  const log = eventLog<string>();
+  log.record('ready');
+  await log.received((event) => event === 'ready', stop.signal);
+  assert.equal(getEventListeners(stop.signal, 'abort').length, 1);
+  stop.abort(new Error('cancelled'));
+  await assert.rejects(waiting, /cancelled/);
+  assert.equal(getEventListeners(source, 'change').length, 0);
+  assert.equal(getEventListeners(stop.signal, 'abort').length, 0);
+});
+
 /** what a session reports, for the commands steered after a reply. */
 function observe() {
+  const { record, received } = eventLog<AgentEvent>();
   const texts: string[] = [];
   const tools: Extract<AgentEvent, { type: 'tool' }>[] = [];
   const skills: string[] = [];
@@ -507,16 +606,24 @@ function observe() {
     else if (event.type === 'skills')
       skills.push(...event.skills.map(({ name }) => name));
     else if (event.type === 'notice') notices.push(event.text);
+
+    record(event);
   };
 
-  /** whether the shell row the command opened is done. */
-  const ended = (command: string) => {
+  const row = (command: string) => {
     const id = tools.find(({ title }) => title === command)?.id;
 
-    return tools.some((tool) => tool.id === id && tool.done);
+    return tools.filter((tool) => tool.id === id);
   };
 
-  return { texts, tools, skills, notices, onEvent, ended };
+  const ended = (command: string) => row(command).some((tool) => tool.done);
+
+  const output = (command: string) =>
+    row(command)
+      .map(({ text }) => text)
+      .join('');
+
+  return { texts, skills, notices, onEvent, ended, output, received };
 }
 
 /** the blocks a steered command's reply goes as, its record first. */
@@ -529,19 +636,50 @@ const replyBlocks = (command: string, stdout: string) => [
 ];
 
 const allow = (cwd: string, ...names: string[]) =>
-  Promise.all(names.map((name) => writeFile(join(cwd, name), 'yes')));
+  Promise.all(names.map((name) => writeFile(join(cwd, name), 'yes\n')));
 
-const gated = 'until [ -e go ]; do sleep 0.05; done; echo held';
+const gated = 'read -r answer <go; echo held';
+const waiting = 'echo $$ >shell.pid; echo started; read -r answer <go';
+
+async function shellStarted(seen: ReturnType<typeof observe>, cwd: string) {
+  await seen.received(() => seen.output(waiting).includes('started\n'));
+  const pid = Number(await readFile(join(cwd, 'shell.pid'), 'utf8'));
+  process.kill(pid, 0);
+
+  return pid;
+}
+
+async function gatedFixture(seen: ReturnType<typeof observe>) {
+  const { cwd, children, connect } = await launcher();
+  const gate = await shellGate(cwd);
+  onTestFinished(gate.close);
+
+  const session = await connect({
+    onEvent: seen.onEvent,
+    onShell: async (pid) => {
+      if (pid !== undefined) gate.onSpawn(pid);
+    },
+  });
+
+  const flushShellInput = async () => {
+    await seen.received(() => seen.ended(gated));
+    // let a released reply reach stdin before the control request. the row ends before the shell reports settle.
+    await tick();
+    assert.equal(await session.contextUsage(), 12.5);
+  };
+
+  return { session, cwd, child: children[0]!, gate, flushShellInput };
+}
 
 test('a model change waits while a foreground shell command runs outside a turn', async () => {
   const seen = observe();
-  const { session, cwd } = await fixture(seen.onEvent);
+  const { session, cwd } = await gatedFixture(seen);
 
   try {
     const command = session.shell(gated);
 
-    await until('the command row', () =>
-      seen.tools.some(({ title }) => title === gated),
+    await seen.received(
+      (event) => event.type === 'tool' && event.title === gated,
     );
 
     assert.equal(session.canSelectModel('claude-b'), false);
@@ -563,15 +701,15 @@ test('a model change waits while a foreground shell command runs outside a turn'
 
 test('a command steered after the result runs, refuses other prompts while it runs, then steers its record and reply', async () => {
   const seen = observe();
-  const { session, cwd } = await fixture(seen.onEvent);
+  const { session, cwd } = await gatedFixture(seen);
 
   try {
     const turn = session.send('background familiar');
-    await until('the result', () => seen.skills.includes('result-1'));
+    await seen.received(() => seen.skills.includes('result-1'));
     assert.equal(await session.steer('reply', { command: gated }), true);
 
-    await until('the command row', () =>
-      seen.tools.some(({ title }) => title === gated),
+    await seen.received(
+      (event) => event.type === 'tool' && event.title === gated,
     );
 
     assert.equal(session.replied, false);
@@ -586,11 +724,7 @@ test('a command steered after the result runs, refuses other prompts while it ru
     await allow(cwd, 'go');
     const steered = join(cwd, 'steered.jsonl');
     const expected = [replyBlocks(gated, 'held\n')];
-
-    await until('the reply', async () =>
-      isDeepStrictEqual(await jsonLines(steered), expected),
-    );
-
+    await seen.received(() => seen.texts.includes('Answered.'));
     await allow(cwd, 'allow-idle');
     assert.equal((await within(turn, 2000, 'turn')).status, 'completed');
     assert.deepEqual(await jsonLines(steered), expected);
@@ -601,7 +735,7 @@ test('a command steered after the result runs, refuses other prompts while it ru
 
 test("a turn whose familiar reports while a steered command runs stays open through Claude Code's idle until the command's reply is answered", async () => {
   const seen = observe();
-  const { session, cwd } = await fixture(seen.onEvent);
+  const { session, cwd } = await gatedFixture(seen);
 
   try {
     let finished = false;
@@ -612,10 +746,10 @@ test("a turn whose familiar reports while a steered command runs stays open thro
       return result;
     });
 
-    await until('the result', () => seen.skills.includes('result-1'));
+    await seen.received(() => seen.skills.includes('result-1'));
     assert.equal(await session.steer('reply', { command: gated }), true);
     await allow(cwd, 'allow-report', 'allow-idle');
-    await until('idle', () => seen.skills.includes('after-idle'));
+    await seen.received(() => seen.skills.includes('after-idle'));
     assert.equal(finished, false);
     await allow(cwd, 'go');
     assert.equal((await within(turn, 3000, 'turn')).status, 'completed');
@@ -627,22 +761,20 @@ test("a turn whose familiar reports while a steered command runs stays open thro
 
 test("a command that ends while Claude Code answers the familiar's report sends its reply only once Claude Code is idle", async () => {
   const seen = observe();
-  const { session, cwd } = await fixture(seen.onEvent);
+  const { session, cwd, flushShellInput } = await gatedFixture(seen);
 
   try {
     const turn = session.send('reporting familiar');
-    await until('the result', () => seen.skills.includes('result-1'));
+    await seen.received(() => seen.skills.includes('result-1'));
     assert.equal(await session.steer('reply', { command: gated }), true);
     await allow(cwd, 'allow-report');
-    await until('the report', () => seen.texts.includes('Reported.'));
+    await seen.received(() => seen.texts.includes('Reported.'));
     await allow(cwd, 'go');
-    await until('the command ends', () => seen.ended(gated));
-    // Claude Code answers this request in stdin order, so it has read any reply sent before it
-    await session.contextUsage();
+    await flushShellInput();
     await allow(cwd, 'allow-idle');
     assert.equal((await within(turn, 3000, 'turn')).status, 'completed');
     assert.deepEqual(await content(cwd), replyBlocks(gated, 'held\n'));
-    await assert.rejects(access(join(cwd, 'early.jsonl')));
+    await assert.rejects(access(join(cwd, 'early.jsonl')), { code: 'ENOENT' });
   } finally {
     await session.close();
   }
@@ -650,24 +782,22 @@ test("a command that ends while Claude Code answers the familiar's report sends 
 
 test('a command that ends while Claude Code runs again after idle sends its reply only once Claude Code is idle again', async () => {
   const seen = observe();
-  const { session, cwd } = await fixture(seen.onEvent);
+  const { session, cwd, flushShellInput } = await gatedFixture(seen);
 
   try {
     const turn = session.send('reporting familiar');
-    await until('the result', () => seen.skills.includes('result-1'));
+    await seen.received(() => seen.skills.includes('result-1'));
     assert.equal(await session.steer('reply', { command: gated }), true);
     await allow(cwd, 'allow-report', 'allow-idle');
-    await until('idle', () => seen.skills.includes('after-idle'));
+    await seen.received(() => seen.skills.includes('after-idle'));
     await allow(cwd, 'allow-run');
-    await until('the run', () => seen.texts.includes('Brewed.'));
+    await seen.received(() => seen.texts.includes('Brewed.'));
     await allow(cwd, 'go');
-    await until('the command ends', () => seen.ended(gated));
-    // Claude Code answers this request in stdin order, so it has read any reply sent before it
-    await session.contextUsage();
+    await flushShellInput();
     await allow(cwd, 'allow-rest');
     assert.equal((await within(turn, 3000, 'turn')).status, 'completed');
     assert.deepEqual(await content(cwd), replyBlocks(gated, 'held\n'));
-    await assert.rejects(access(join(cwd, 'early.jsonl')));
+    await assert.rejects(access(join(cwd, 'early.jsonl')), { code: 'ENOENT' });
   } finally {
     await session.close();
   }
@@ -675,25 +805,22 @@ test('a command that ends while Claude Code runs again after idle sends its repl
 
 test("a reply waiting for Claude Code's idle goes once Claude Code starts another familiar", async () => {
   const seen = observe();
-  const { session, cwd } = await fixture(seen.onEvent);
+  const { session, cwd } = await gatedFixture(seen);
 
   try {
     const turn = session.send('reporting familiar');
-    await until('the result', () => seen.skills.includes('result-1'));
+    await seen.received(() => seen.skills.includes('result-1'));
     assert.equal(await session.steer('reply', { command: gated }), true);
     await allow(cwd, 'allow-report');
-    await until('the report', () => seen.texts.includes('Reported.'));
+    await seen.received(() => seen.texts.includes('Reported.'));
     await allow(cwd, 'go');
-    await until('the command ends', () => seen.ended(gated));
+    await seen.received(() => seen.ended(gated));
     await allow(cwd, 'allow-second');
-
-    await until('the reply', async () =>
-      isDeepStrictEqual(await jsonLines(join(cwd, 'early.jsonl')), [
-        replyBlocks(gated, 'held\n'),
-      ]),
-    );
-
     assert.equal((await within(turn, 3000, 'turn')).status, 'completed');
+
+    assert.deepEqual(await jsonLines(join(cwd, 'early.jsonl')), [
+      replyBlocks(gated, 'held\n'),
+    ]);
   } finally {
     await session.close();
   }
@@ -701,27 +828,22 @@ test("a reply waiting for Claude Code's idle goes once Claude Code starts anothe
 
 test('an interrupt during a steered command after Claude Code is idle kills it and ends the turn interrupted, sending the idle CLI no interrupt and no reply', async () => {
   const seen = observe();
-  const { session, cwd } = await fixture(seen.onEvent);
+  const { session, cwd } = await gatedFixture(seen);
 
   try {
     const turn = session.send('reporting familiar');
-    await until('the result', () => seen.skills.includes('result-1'));
-
-    assert.equal(
-      await session.steer('reply', { command: 'sleep 60.38' }),
-      true,
-    );
-
-    await until('the sleep starts', () => running('sleep 60.38'));
+    await seen.received(() => seen.skills.includes('result-1'));
+    assert.equal(await session.steer('reply', { command: waiting }), true);
+    const pid = await shellStarted(seen, cwd);
     await allow(cwd, 'allow-report', 'allow-idle');
-    await until('idle', () => seen.skills.includes('after-idle'));
+    await seen.received(() => seen.skills.includes('after-idle'));
     await within(session.interrupt(), 3000, 'interrupt');
     assert.equal((await within(turn, 2000, 'turn')).status, 'interrupted');
     await assert.rejects(access(join(cwd, 'interrupts.log')));
     assert.equal(await content(cwd), 'reporting familiar');
-    await until('the sleep ends', async () => !(await running('sleep 60.38')));
+    await seen.received(() => seen.ended(waiting));
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
   } finally {
-    await stop('sleep 60.38');
     await session.close();
   }
 });
@@ -732,7 +854,7 @@ test('an interrupt after the reply while a familiar holds the turn open ends the
 
   try {
     const turn = session.send('background familiar');
-    await until('the result', () => seen.skills.includes('result-1'));
+    await seen.received(() => seen.skills.includes('result-1'));
     await within(session.interrupt(), 2000, 'interrupt');
 
     assert.deepEqual(await within(turn, 2000, 'turn'), {
@@ -779,7 +901,7 @@ test('a model change reaches Claude during a turn before and after its reply', a
     assert.equal(await session.steer('wrap up'), true);
     await within(first, 2000, 'the first turn');
     const second = session.send('background familiar');
-    await until('the result', () => seen.skills.includes('result-2'));
+    await seen.received(() => seen.skills.includes('result-2'));
     assert.equal(session.replied, true);
     await session.selectModel('claude-c');
     assert.deepEqual(models, ['claude-b', 'claude-c']);
@@ -798,7 +920,9 @@ for (const mode of [undefined, 'first-reply-read']) {
       ? 'an interrupt recovers only command records named by its receipt'
       : 'an interrupt returns unread command records separately from ordinary prompts',
     async () => {
-      const { session, cwd } = await fixture(undefined, mode);
+      const seen = observe();
+      const { session, cwd } = await fixture(seen.onEvent, mode);
+      const steered = join(cwd, 'steered.jsonl');
 
       const records = [
         "<bash-input>printf 'alpha\\n'</bash-input>\n<bash-stdout>alpha\n</bash-stdout><bash-stderr></bash-stderr>",
@@ -806,8 +930,9 @@ for (const mode of [undefined, 'first-reply-read']) {
       ];
 
       try {
+        await writeFile(steered, '');
         const turn = session.send('reporting familiar');
-        await until('the first reply', () => session.replied);
+        await seen.received(() => seen.skills.includes('result-1'));
         const first = "printf 'alpha\\n'";
 
         assert.equal(
@@ -817,10 +942,9 @@ for (const mode of [undefined, 'first-reply-read']) {
           true,
         );
 
-        await until(
-          'the first command reply',
-          async () =>
-            (await jsonLines(join(cwd, 'steered.jsonl'))).length === 1,
+        await written(
+          steered,
+          async () => (await jsonLines(steered)).length === 1,
         );
 
         assert.equal(await session.steer('between'), true);
@@ -833,10 +957,9 @@ for (const mode of [undefined, 'first-reply-read']) {
           true,
         );
 
-        await until(
-          'the second command reply',
-          async () =>
-            (await jsonLines(join(cwd, 'steered.jsonl'))).length === 3,
+        await written(
+          steered,
+          async () => (await jsonLines(steered)).length === 3,
         );
 
         await within(session.interrupt(), 3000, 'interrupt');
@@ -861,16 +984,12 @@ test('an interrupt recovers a completed idle command from its initial reply', as
   try {
     assert.equal((await session.shell(command)).status, 'completed');
     const prompt = `!${command}\n\nReply without running it again.`;
+    const held = join(cwd, 'held.json');
+    await writeFile(held, '');
     const turn = session.send(prompt);
+    await written(held, async () => (await jsonLines(held)).length === 1);
 
-    await until(
-      'the initial reply',
-      async () => (await jsonLines(join(cwd, 'held.json'))).length === 1,
-    );
-
-    const input = JSON.parse(
-      await readFile(join(cwd, 'held.json'), 'utf8'),
-    ) as {
+    const input = JSON.parse(await readFile(held, 'utf8')) as {
       message: { content: unknown };
     };
 
@@ -897,12 +1016,10 @@ for (const steers of [[], ['a steer']])
     const { session, cwd } = await fixture(undefined, 'hold-initial');
 
     try {
+      const held = join(cwd, 'held.json');
+      await writeFile(held, '');
       const turn = session.send('an ordinary prompt');
-
-      await until(
-        'the held prompt',
-        async () => (await jsonLines(join(cwd, 'held.json'))).length === 1,
-      );
+      await written(held, async () => (await jsonLines(held)).length === 1);
 
       for (const steer of steers)
         assert.equal(await session.steer(steer), true);
@@ -939,16 +1056,16 @@ test("a turn stays open while a steered command's end report is still settling",
       return result;
     });
 
-    await until('the result', () => seen.skills.includes('result-1'));
+    await seen.received(() => seen.skills.includes('result-1'));
 
     assert.equal(
       await session.steer('reply', { command: 'echo settled' }),
       true,
     );
 
-    await until('the command ends', () => seen.ended('echo settled'));
+    await seen.received(() => seen.ended('echo settled'));
     await allow(cwd, 'allow-report', 'allow-idle');
-    await until('idle', () => seen.skills.includes('after-idle'));
+    await seen.received(() => seen.skills.includes('after-idle'));
     assert.equal(finished, false);
     settled.resolve();
     assert.equal((await within(turn, 3000, 'turn')).status, 'completed');
@@ -976,14 +1093,14 @@ test('a steered command that fails posts its error and sends no reply', async ()
 
   try {
     const turn = session.send('background familiar');
-    await until('the result', () => seen.skills.includes('result-1'));
+    await seen.received(() => seen.skills.includes('result-1'));
 
     assert.equal(
       await session.steer('reply', { command: 'echo failed' }),
       true,
     );
 
-    await until('the notice', () =>
+    await seen.received(() =>
       seen.notices.some((text) => /no shell record/.test(text)),
     );
 
@@ -1002,51 +1119,48 @@ test('a steered command that fails posts its error and sends no reply', async ()
 
 test('a held turn fails when the CLI dies after idle, and its steered command stops', async () => {
   const seen = observe();
-  const { session, cwd } = await fixture(seen.onEvent);
+  const { session, cwd } = await gatedFixture(seen);
 
   try {
     const turn = session.send('reporting familiar');
-    await until('the result', () => seen.skills.includes('result-1'));
-
-    assert.equal(
-      await session.steer('reply', { command: 'sleep 60.39' }),
-      true,
-    );
-
-    await until('the sleep starts', () => running('sleep 60.39'));
+    await seen.received(() => seen.skills.includes('result-1'));
+    assert.equal(await session.steer('reply', { command: waiting }), true);
+    const pid = await shellStarted(seen, cwd);
     await allow(cwd, 'allow-report', 'allow-idle');
-    await until('idle', () => seen.skills.includes('after-idle'));
+    await seen.received(() => seen.skills.includes('after-idle'));
     await allow(cwd, 'allow-die');
     const result = await within(turn, 3000, 'turn');
     assert.equal(result.status, 'failed');
     // only end() adds the stderr tail
     assert.match(result.error ?? '', /grandchild line/);
-    await until('the sleep ends', async () => !(await running('sleep 60.39')));
+    await seen.received(() => seen.ended(waiting));
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
   } finally {
-    await stop('sleep 60.39');
     await session.close();
   }
 });
 
 test('a shell command run with no turn open keeps running when the CLI dies', async () => {
   const seen = observe();
-  const { session, cwd } = await fixture(seen.onEvent);
+  const { session, cwd } = await gatedFixture(seen);
 
   try {
     const turn = session.send('reporting familiar');
-    await until('the result', () => seen.skills.includes('result-1'));
+    await seen.received(() => seen.skills.includes('result-1'));
     await allow(cwd, 'allow-report', 'allow-idle');
     assert.equal((await within(turn, 2000, 'turn')).status, 'completed');
-    const shell = session.shell('sleep 1; echo done');
+    const shell = session.shell(gated);
 
-    await until('the command row', () =>
-      seen.tools.some(({ title }) => title === 'sleep 1; echo done'),
+    await seen.received(
+      (event) => event.type === 'tool' && event.title === gated,
     );
 
     await allow(cwd, 'allow-die');
-    await until('the CLI dies', () => session.closed);
+    await seen.received((event) => event.type === 'closed');
+    assert.ok(session.closed);
+    await allow(cwd, 'go');
     assert.equal((await within(shell, 3000, 'command')).status, 'completed');
-    assert.match(seen.tools.map(({ text }) => text).join(''), /done/);
+    assert.match(seen.output(gated), /held/);
   } finally {
     await session.close();
   }
@@ -1054,16 +1168,16 @@ test('a shell command run with no turn open keeps running when the CLI dies', as
 
 test('an interrupt while a command that ended waits for idle sends no reply', async () => {
   const seen = observe();
-  const { session, cwd } = await fixture(seen.onEvent);
+  const { session, cwd } = await gatedFixture(seen);
 
   try {
     const turn = session.send('reporting familiar');
-    await until('the result', () => seen.skills.includes('result-1'));
+    await seen.received(() => seen.skills.includes('result-1'));
     assert.equal(await session.steer('reply', { command: gated }), true);
     await allow(cwd, 'allow-report');
-    await until('the report', () => seen.texts.includes('Reported.'));
+    await seen.received(() => seen.texts.includes('Reported.'));
     await allow(cwd, 'go');
-    await until('the command ends', () => seen.ended(gated));
+    await seen.received(() => seen.ended(gated));
     await within(session.interrupt(), 3000, 'interrupt');
     assert.equal((await within(turn, 2000, 'turn')).status, 'interrupted');
     await assert.rejects(access(join(cwd, 'early.jsonl')));

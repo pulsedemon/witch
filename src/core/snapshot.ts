@@ -7,6 +7,7 @@ import type {
   Usage,
   UserRequest,
 } from '../agents/types.js';
+import { agentActive } from './coordination/coordination-state.js';
 import type { Conversation, DisplayItem, Phase } from './state.js';
 import type { ModelChoice, ModelSelection } from './runtime/models.js';
 
@@ -32,6 +33,9 @@ export interface Snapshot {
   pendingCompaction: boolean;
   /** the queue waits for delivery to send it without the user acting, so the composer leaves it queued. */
   queueOwned: boolean;
+  /** the queued reply whose original question could not reach the destination. */
+  heldAnswer?: number;
+  waitingForUsage?: boolean;
   /** a selection waiting for the operation or background work it would discard. */
   pendingModel?: ModelSelection;
   /** a memory edit or restore waiting for a native run the agent started on its own and its notes' save; `note` is unset when an edit names no path and so opens the project essentials. */
@@ -89,6 +93,18 @@ export function agentLabel(
   id: string,
 ): string {
   return agents.find((agent) => agent.id === id)?.label ?? id;
+}
+
+export function updatedSnapshot(
+  previous: Snapshot,
+  update: Partial<Snapshot>,
+): Snapshot {
+  const next = { ...previous, ...update };
+
+  if (agentActive(next) && !agentActive(previous))
+    next.activityStartedAt = Date.now();
+
+  return next;
 }
 
 export function initialSnapshot(agents: Snapshot['agents']): Snapshot {

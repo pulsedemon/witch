@@ -1,13 +1,15 @@
+import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { AccountReading } from '../../src/agents/types.js';
 import { Coordinator } from '../../src/core/coordinator.js';
 import { StateStore } from '../../src/persistence/store.js';
 import { FixtureAgent } from './agent.js';
+import type { TurnGate } from './agent.js';
 import { hookedGit, passThrough } from './git.js';
 import { scratch } from './scratch.js';
 import { seededMemory } from './seeded-memory.js';
-import { until } from './within.js';
+import { onChange, within } from './within.js';
 
 export const continuation =
   'Continue the task described by the handoff context. Check the working files before relying on statements about their state.';
@@ -20,6 +22,23 @@ export const reading =
 
 export const models = (ids: string[]) =>
   ids.map((id) => ({ id, label: id, efforts: [] }));
+
+/** sends `First`, which runs out of usage, with `Queued` waiting behind it. */
+export async function exhaustWithQueue(
+  coordinator: Coordinator,
+  claude: FixtureAgent,
+  gate: TurnGate,
+) {
+  claude.gate = gate;
+  claude.refuseSteer = true;
+  claude.exhaust = (prompt) => prompt.includes('First');
+  const sending = coordinator.send('First');
+  await within(gate.entered, 2000, 'the exhausted turn');
+  await coordinator.send('Queued');
+  assert.deepEqual(coordinator.snapshot.queue, ['Queued']);
+
+  return { sending };
+}
 
 /** a conversation on Claude's opus, whose CLI reports family aliases, beside a Codex with room that lists two astra versions. */
 export async function exhaustion(
@@ -65,20 +84,50 @@ export async function exhaustion(
     executable: adapter.id,
   }));
 
-  const coordinator = new Coordinator(store, memory, agents);
-  await coordinator.initialize(project);
-  await coordinator.selectModel({ agent: 'claude', id: 'claude-opus-5-5' });
+  const open = async (resume: boolean) => {
+    const coordinator = new Coordinator(store, memory, agents);
 
-  await until('the connect read of codex', () =>
-    Boolean(coordinator.snapshot.accounts.codex),
-  );
+    try {
+      await coordinator.initialize(project, { continue: resume });
 
-  const reopen = async () => {
-    const reopened = new Coordinator(store, memory, agents);
-    await reopened.initialize(project, { continue: true });
+      if (!resume) {
+        await coordinator.selectModel({
+          agent: 'claude',
+          id: 'claude-opus-5-5',
+        });
 
-    return reopened;
+        await onChange(
+          coordinator.subscribe,
+          () => Boolean(coordinator.snapshot.accounts.codex),
+          'the connect read of codex',
+        );
+      }
+
+      return coordinator;
+    } catch (error) {
+      try {
+        await coordinator.close();
+      } catch (cleanup) {
+        throw new AggregateError(
+          [error, cleanup],
+          'Coordinator setup and cleanup failed',
+          { cause: cleanup },
+        );
+      }
+
+      throw error;
+    }
   };
 
-  return { coordinator, claude, codex, store, memory, hook, reopen };
+  const coordinator = await open(false);
+
+  return {
+    coordinator,
+    claude,
+    codex,
+    store,
+    memory,
+    hook,
+    reopen: () => open(true),
+  };
 }

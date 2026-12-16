@@ -12,6 +12,16 @@ export function modelsOf(models: readonly ModelInfo[]): Model[] {
   }));
 }
 
+export function aliases(models: readonly ModelInfo[]): Record<string, string> {
+  return Object.fromEntries(
+    models.flatMap(({ value, resolvedModel }) =>
+      value !== 'default' && !value.startsWith('claude-') && resolvedModel
+        ? [[value, resolvedModel]]
+        : [],
+    ),
+  );
+}
+
 export function fallbackModel(change: {
   direction: string;
   scope?: string;

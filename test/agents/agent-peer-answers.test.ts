@@ -26,7 +26,6 @@ import {
   controlledFixture,
 } from '../fixtures/codex-adapter.js';
 import { launcher as claude } from '../fixtures/claude-adapter.js';
-import { until } from '../fixtures/within.js';
 import { scratch } from '../fixtures/scratch.js';
 import type { ControlBinding } from '../../src/persistence/control.js';
 
@@ -81,6 +80,59 @@ async function answer(session: AgentSession, cwd: string) {
 }
 
 for (const runtime of ['codex', 'claude']) {
+  test(`${runtime} preserves the isolated answer's delivery receipt when placement is interrupted`, async (t) => {
+    const f =
+      runtime === 'codex'
+        ? await codex(undefined, { familiarBinding: await owner() })
+        : await claude();
+
+    const session = 'session' in f ? f.session : await f.connect();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<boolean>();
+
+    t.onTestFinished(async () => {
+      release.resolve(false);
+      await session.close();
+    });
+
+    const batch = await input(f.cwd);
+    const writes: string[] = [];
+
+    const send = (canStart: () => boolean | Promise<boolean>) =>
+      session.send(answerInstruction, {
+        purpose: 'peer-answer',
+        context: batch.context,
+        answer: {
+          requestFile: batch.file,
+          outputSchema: peerAnswerOutputSchema,
+        },
+        canStart,
+        onWrite: (kind) => writes.push(kind),
+      });
+
+    assert.equal((await send(() => false)).inputUnsent, true);
+
+    const pending = send(() => {
+      entered.resolve();
+
+      return release.promise;
+    });
+
+    await entered.promise;
+    await session.interrupt({ restart: true });
+    const interrupted = await pending;
+    assert.equal(interrupted.status, 'interrupted');
+    assert.equal(interrupted.inputUnsent, true);
+    release.resolve(true);
+    assert.deepEqual(writes, []);
+    assert.equal((await send(() => true)).status, 'completed');
+
+    assert.deepEqual(
+      writes,
+      runtime === 'claude' ? ['input'] : ['context', 'input'],
+    );
+  });
+
   test(`${runtime} reviews use the ordinary session without peer-answer restrictions`, async (t) => {
     const processes: (number | undefined)[] = [];
     const requests: string[] = [];
@@ -700,7 +752,7 @@ test('Claude allows its exact request file when the native read needs approval',
   const events: AgentEvent[] = [];
   const session = await f.connect({ onEvent: (event) => events.push(event) });
   t.onTestFinished(() => session.close());
-  await until('the owner skill reload', () => f.sideChildren.length === 1);
+  assert.equal(f.sideChildren.length, 1);
   const batch = await input(f.cwd);
   await writeFile(join(f.cwd, 'answer-approval'), batch.file);
 
@@ -772,8 +824,6 @@ test('Claude closes a child whose process registration fails and keeps its owner
 });
 
 test('Codex owner shutdown collects its familiar after answer cleanup rejects', async () => {
-  const events: AgentEvent[] = [];
-
   const binding = {
     directory: '/control/familiars',
     conversation: 'conversation',
@@ -781,11 +831,8 @@ test('Codex owner shutdown collects its familiar after answer cleanup rejects', 
   };
 
   const run = randomUUID();
-
-  const f = await codex((event) => events.push(event), {
-    mode: 'brews',
-    familiarBinding: binding,
-  });
+  const f = await controlledFixture('brews', undefined, binding);
+  const { events } = f;
 
   const interrupted = vi
     .spyOn(AnswerTurn.prototype, 'interrupt')
@@ -794,7 +841,7 @@ test('Codex owner shutdown collects its familiar after answer cleanup rejects', 
   try {
     const params = { threadId: 'native-thread', turnId: 'reported-turn' };
 
-    await writeJson(join(f.cwd, 'events-1.json'), [
+    await f.emit(
       {
         method: 'item/started',
         params: {
@@ -822,23 +869,19 @@ test('Codex owner shutdown collects its familiar after answer cleanup rejects', 
           delta: `WITCH_FAMILIAR ${JSON.stringify({ version: 1, conversation: binding.conversation, activation: binding.activation, run })}\r\n`,
         },
       },
-    ]);
-
-    await until(
-      'registered familiar',
-      async () =>
-        (
-          await f.session.familiar!.report(
-            {
-              kind: 'familiar-register',
-              run,
-              name: 'cleanup check',
-              runtime: 'claude',
-            },
-            Date.now() + 5000,
-          )
-        ).kind === 'familiar-registered',
     );
+
+    const registration = await f.session.familiar!.report(
+      {
+        kind: 'familiar-register',
+        run,
+        name: 'cleanup check',
+        runtime: 'claude',
+      },
+      Date.now() + 5000,
+    );
+
+    assert.equal(registration.kind, 'familiar-registered');
 
     await writeJson(join(f.cwd, 'list-reply-1.json'), {
       result: {

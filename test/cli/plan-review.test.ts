@@ -21,8 +21,12 @@ import {
   model,
   planSha256,
 } from '../fixtures/plan-review-launch.js';
+import { releaseClaude } from '../fixtures/claude-familiar.js';
 import { scratch } from '../fixtures/scratch.js';
-import { appears, exists, until, within } from '../fixtures/within.js';
+import { exists, within, written } from '../fixtures/within.js';
+
+const signaled = (path: string, signal: AbortSignal) =>
+  written(path, async () => (await readFile(path)).length > 0, signal);
 
 for (const runtime of ['claude', 'codex', 'opencode'] as const) {
   test(`${runtime} reviews the frozen draft with read-only settings and reports validated findings`, async (t) => {
@@ -367,8 +371,8 @@ for (const change of [
       await writeFile(receipt, original);
     } else await unlink(receipt);
 
-    end(0);
-    await until('the failed receipt verification', () => status() === 'failed');
+    await end(0);
+    assert.equal(status(), 'failed');
   });
 }
 
@@ -387,13 +391,8 @@ test('host receipt confirmation rejects a checkout replaced after the wrapper ex
   await mkdir(checkout);
 
   try {
-    end(0);
-
-    await until(
-      'host refusal of the replaced checkout',
-      () => status() === 'failed',
-    );
-
+    await end(0);
+    assert.equal(status(), 'failed');
     assert.equal(await readFile(receipt, 'utf8'), contents);
   } finally {
     await rename(checkout, `${previous}-replacement`);
@@ -472,7 +471,7 @@ for (const fault of ['stalled-mailbox', 'stalled-receipt-open'] as const)
 
 test('stopping a Claude review releases a stalled mailbox lookup', async (t) => {
   const run = await launch(t, 'claude', 'stalled-mailbox-stop');
-  await appears(join(run.root, 'directory-check-stalled'));
+  await signaled(join(run.root, 'directory-check-stalled'), t.signal);
   run.child.kill('SIGTERM');
   await run.errors(130);
 });
@@ -488,15 +487,9 @@ for (const [fault, marker] of [
 ] as const)
   test(`a Claude ${fault} fails at the startup deadline without launching`, async (t) => {
     const run = await launch(t, 'claude', fault);
-    // a hang before the stall fails here rather than at the exit window
-    await appears(join(run.root, marker));
-
-    const git =
-      fault === 'stalled-checkout' &&
-      Number(await readFile(join(run.root, marker), 'utf8'));
-
     const stderr = await within(run.errors(1), 20_000, 'deadline exit');
     assert.match(stderr, startupDeadline);
+    await access(join(run.root, marker));
 
     // the settings lookup stalls before the receipt opens
     if (fault === 'stalled-mailbox')
@@ -507,7 +500,11 @@ for (const [fault, marker] of [
       assert.match(result.reason, startupDeadline);
     }
 
-    if (git) assert.throws(() => process.kill(git, 0), { code: 'ESRCH' });
+    if (fault === 'stalled-checkout') {
+      const git = Number(await readFile(join(run.root, marker), 'utf8'));
+      assert.ok(Number.isInteger(git) && git > 0);
+      assert.throws(() => process.kill(git, 0), { code: 'ESRCH' });
+    }
 
     for (const launched of [
       join(run.checkout, 'started'),
@@ -547,7 +544,7 @@ for (const fault of [
     t.onTestFinished(release);
 
     if (unreplaced) {
-      await until('the exit event', () => exists(exitRan), 1000);
+      await signaled(exitRan, t.signal);
       release();
     }
 
@@ -1149,9 +1146,9 @@ test('editing the draft during the staged reply prevents publication', async (t)
 
 test('editing the submitted draft invalidates its review', async (t) => {
   const { root, checkout, outcome } = await launch(t, 'claude', 'edited');
-  await appears(join(checkout, 'result-sent'));
+  await signaled(join(checkout, 'result-sent'), t.signal);
   await writeFile(join(root, 'plan.md'), 'Changed draft');
-  await writeFile(join(checkout, 'exit'), 'yes');
+  await releaseClaude(checkout, 'exit');
   const result = await outcome(1);
   assert.equal(result.planSha256, planSha256);
   assert.equal(result.status, 'failed');
@@ -1183,7 +1180,7 @@ for (const runtime of ['claude', 'codex'] as const) {
       await pending;
       assert.equal(status(), 'running');
       assert.ok(child.kill('SIGTERM'));
-      await appears(join(root, 'stop-observed'));
+      await signaled(join(root, 'stop-observed'), t.signal);
       release();
       const result = await outcome(130);
       assert.equal(result.status, 'stopped');
@@ -1195,7 +1192,7 @@ for (const runtime of ['claude', 'codex'] as const) {
 
 test('interrupting a reviewer with a draft answer leaves a stopped receipt', async (t) => {
   const { checkout, child, outcome } = await launch(t, 'claude', 'stopped');
-  await appears(join(checkout, 'result-sent'));
+  await signaled(join(checkout, 'result-sent'), t.signal);
   child.kill('SIGTERM');
   const result = await outcome(130);
   assert.equal(result.status, 'stopped');

@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { mkdir, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setImmediate as tick } from 'node:timers/promises';
 import { vi, type TestContext } from 'vitest';
 import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { Coordinator } from '../../src/core/coordinator.js';
 import { main } from '../../src/memory/names.js';
-import type { Workspace } from '../../src/memory/workspace.js';
 import { StateStore } from '../../src/persistence/store.js';
 import { result, state } from './claude-background.js';
 import {
@@ -17,7 +17,7 @@ import {
 import { quiescent } from './coordinator.js';
 import { seededMemory } from './seeded-memory.js';
 import { scratch } from './scratch.js';
-import { eventually as polled } from './within.js';
+import { onChange, unlessAborted, written } from './within.js';
 
 export const failed = {
   ...result('Failed.'),
@@ -38,23 +38,9 @@ export async function idleClaude(
   /** runs `start` unless the test has aborted, and rejects once it aborts, even if the work settles afterwards. */
   const reached = async (start: () => Promise<unknown>): Promise<void> => {
     signal.throwIfAborted();
-    const work = start();
-    const aborted = Promise.withResolvers<never>();
-    const abort = () => aborted.reject(signal.reason);
-    signal.addEventListener('abort', abort);
-
-    try {
-      await Promise.race([work, aborted.promise]);
-    } finally {
-      signal.removeEventListener('abort', abort);
-      signal.throwIfAborted();
-    }
+    await unlessAborted(start(), signal);
+    signal.throwIfAborted();
   };
-
-  const eventually = (
-    what: string,
-    predicate: () => boolean | Promise<boolean>,
-  ) => reached(() => polled(signal, what, predicate));
 
   const root = await scratch('witch-background-memory-');
   const project = join(root, 'project');
@@ -91,6 +77,37 @@ export async function idleClaude(
     undefined,
     editFile,
   );
+
+  const reading = new Set<() => void>();
+
+  const eventually = async (
+    what: string,
+    predicate: () => boolean | Promise<boolean>,
+  ) => {
+    await onChange(
+      (notify) => {
+        const off = coordinator.subscribe(notify);
+        reading.add(notify);
+
+        return () => {
+          reading.delete(notify);
+          off();
+        };
+      },
+      async () => {
+        // admission and the worktree read settle in continuations of the observed events.
+        await tick();
+        signal.throwIfAborted();
+
+        return predicate();
+      },
+      signal,
+    ).catch((cause: unknown) => {
+      signal.throwIfAborted();
+
+      throw new Error(`Failed waiting for ${what}`, { cause });
+    });
+  };
 
   let closing: Promise<void> | undefined;
   // a second close returns before the first finishes, so the test and its hook share one
@@ -131,7 +148,7 @@ export async function idleClaude(
       });
     },
     child,
-    Infinity,
+    signal,
   );
 
   const emit = (...frames: object[]) => reached(() => barrier(...frames));
@@ -146,23 +163,35 @@ export async function idleClaude(
 
   const [, notes] = await coordinator.memoryDirectories();
   // the coordinator replaces its workspace only on opening a conversation, so its spies stay with this test
-  const { workspace } = coordinator as unknown as { workspace: Workspace };
-  const reads = vi.spyOn(workspace, 'isDirty');
+  const workspace = coordinator['workspace']!;
+
+  // isClean starts isDirty after exists resolves. a clean read at the end can finish without a snapshot.
+  const observe = (method: 'exists' | 'isDirty') => {
+    const read = workspace[method].bind(workspace);
+
+    return vi.spyOn(workspace, method).mockImplementation(() =>
+      read().finally(() => {
+        for (const notify of reading) notify();
+      }),
+    );
+  };
+
+  observe('exists');
+  const reads = observe('isDirty');
 
   /** starts a run with no turn open and waits for the coordinator's read of the worktree at its start. */
   const run = async () => {
     const read = reads.mock.calls.length;
     await emit(state('running'));
+    const current = coordinator['runs'].current;
+    assert.ok(current);
+    await reached(() => current.clean);
+    // the coordinator turns a failed read into a dirty start. let the test see the original failure.
+    const settled = reads.mock.settledResults[read];
 
-    await eventually('start read', () => {
-      // vitest records an incomplete entry when the call starts
-      const settled = reads.mock.settledResults[read];
+    if (settled?.type === 'rejected') throw settled.value;
 
-      // the coordinator turns a failed read into a dirty start, so the wait reports the failure itself
-      if (settled?.type === 'rejected') throw settled.value;
-
-      return settled?.type === 'fulfilled';
-    });
+    assert.equal(settled?.type, 'fulfilled');
   };
 
   const published = () => memory.resolve(main);
@@ -179,9 +208,10 @@ export async function idleClaude(
   /** waits until the scripted Claude sessions have recorded `count` inputs between them, then checks there are exactly `count` and the last matches `prompt`. */
   const delivered = (count: number, prompt: RegExp) =>
     reached(async () => {
-      await eventually(
-        `input ${count}`,
+      await written(
+        join(source.cwd, 'inputs.jsonl'),
         async () => (await inputs()).length >= count,
+        signal,
       );
 
       const received = (await inputs()) as { message: { content: string } }[];
@@ -191,7 +221,22 @@ export async function idleClaude(
 
   /** waits until the coordinator has acted on every event so far. */
   const quiet = () =>
-    eventually('the coordinator settles', () => quiescent(coordinator));
+    eventually('the coordinator settles', async () => {
+      const delivery = coordinator['delivery'];
+
+      for (;;) {
+        // a drain can finish without publishing another snapshot, even during the idle check.
+        const before = delivery.drained;
+
+        if (await quiescent(coordinator)) return true;
+
+        const pending = before ?? delivery.drained;
+
+        if (!pending) return false;
+
+        await unlessAborted(pending, signal);
+      }
+    });
 
   /** closes this coordinator and opens the conversation again on a new one, as a restart does. */
   const reopen = async () => {
