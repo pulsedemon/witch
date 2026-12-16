@@ -10,7 +10,7 @@ import { ConversationStore } from '../../../src/persistence/store.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { fixture, unitFixture, turns } from '../../fixtures/coordinator.js';
 import { png } from '../../fixtures/png.js';
-import { until, within } from '../../fixtures/within.js';
+import { within } from '../../fixtures/within.js';
 import { hangingSips } from '../../fixtures/sips.js';
 
 const review = { name: 'review', description: 'Review changes' };
@@ -68,7 +68,7 @@ for (const [source, expectedError] of [
   ['spell discovery', 'Skills unavailable'],
   ['inactive discovery', 'b: Discovery failed'],
 ] as const)
-  test(`a ${source} failure during reconnect leaves queued prompts runnable`, async () => {
+  test(`${source} failure during reconnect leaves queued prompts runnable`, async () => {
     const { coordinator, a } = await unitFixture(undefined, (_a, b) => {
       b.failDiscovery = source === 'inactive discovery';
     });
@@ -256,7 +256,7 @@ test('prompts queued behind a queued prompt steer into the turn it starts, and a
     a.replied = true;
     first.open();
     await within(second.entered, 2000, "the spell's turn");
-    await until('the steer behind it', () => a.steers.length > 0);
+    await coordinator['delivery'].admitted;
     assert.deepEqual(a.steers, ['B']);
     assert.deepEqual(coordinator.snapshot.queue, ['!ls', 'C']);
     second.open();
@@ -299,7 +299,7 @@ test('a spell refused behind a queued turn stays queued while the prompts after 
     a.gate = second;
     first.open();
     await within(second.entered, 2000, "A's turn");
-    await until('the steer behind it', () => a.steers.length > 0);
+    await coordinator['delivery'].admitted;
     assert.deepEqual(a.steers, ['B']);
     assert.deepEqual(coordinator.snapshot.queue, ['/review now']);
     second.open();
@@ -348,7 +348,8 @@ test('an ordinary prompt refused behind a queued turn keeps the prompts after it
     a.refuseSteer = false;
     first.open();
     await within(second.entered, 2000, "the spell's turn");
-    await until('the refused steer', () => asked.length > 0);
+    await coordinator['delivery'].admitted;
+    assert.deepEqual(asked, ['B']);
     assert.deepEqual(a.steers, []);
     assert.deepEqual(coordinator.snapshot.queue, ['B', 'C']);
     second.open();
@@ -721,7 +722,7 @@ test('a delivery hold that starts while a steer saves its image refuses the stee
     release();
     gate.open();
     await within(sending, 2000, 'the first turn');
-    await until('the queued turn', () => f.a.inputs.length === 2);
+    await f.coordinator['delivery'].drained;
 
     assert.deepEqual(turns(f.a), [
       ['Start', undefined],
