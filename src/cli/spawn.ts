@@ -54,7 +54,7 @@ interface Spawned {
   error?: string;
 }
 
-// the path arrives as an argument, so a space or quote in it never becomes script text, with the line the tab types
+// AppleScript receives the directory and the line the tab types as arguments, so neither's spaces or quotes become script text
 const openTab = `on run {typed, directory}
   tell application "Ghostty"
     set surface to new surface configuration
@@ -530,19 +530,33 @@ async function fillSlots(
         },
       );
 
-    /** whether a directory above a copy can't be listed. */
+    /** whether a copied directory or one above a copy can't be listed, where the worktree's rules don't ignore it. */
     const hidden = async () => {
       const above = new Set<string>();
 
-      for (const copy of landed)
+      for (const copy of landed) {
         for (let at = dirname(copy); at !== '.'; at = dirname(at))
           above.add(at);
+
+        // a copied directory can land without its owner's read bit
+        if (
+          (
+            await lstat(join(spawned.path, copy)).catch(() => undefined)
+          )?.isDirectory()
+        )
+          above.add(copy);
+      }
 
       for (const directory of above)
         try {
           await (await opendir(join(spawned.path, directory))).close();
         } catch {
-          return true;
+          // check-ignore exits 1 for a path no rule covers
+          try {
+            await git(spawned.path, 'check-ignore', '-q', '--', directory);
+          } catch {
+            return true;
+          }
         }
 
       return false;
@@ -589,9 +603,13 @@ async function fillSlots(
 
           copies.add(own);
 
-          for (const directory of above)
-            if (directory)
-              holding.set(directory, [...(holding.get(directory) ?? []), copy]);
+          for (const directory of above) {
+            if (!directory) continue;
+
+            if (!holding.has(directory)) holding.set(directory, []);
+
+            holding.get(directory)!.push(copy);
+          }
         }
 
         const scan = await run(
@@ -622,7 +640,7 @@ async function fillSlots(
         const fresh = doomed.filter((path) => !tried.has(path));
 
         if (!fresh.length) {
-          // a name git's output can't carry, such as one that isn't UTF-8, addresses nothing, so removing it changes nothing
+          // a name git's output respelled can answer to another file, which went in its place
           const back = doomed.filter((path) => removed.includes(path));
 
           if (back.length)
@@ -633,14 +651,17 @@ async function fillSlots(
 
         for (const path of fresh) {
           tried.add(path);
+          const file = join(spawned.path, path);
 
-          await rm(join(spawned.path, path), {
-            recursive: true,
-            force: true,
-          }).then(
-            () => removed.push(path),
-            (error: unknown) => warnings.add(failure(error)),
-          );
+          try {
+            // a name git's output can't carry, such as one that isn't UTF-8, addresses nothing
+            if (await unlessGone(lstat(file))) {
+              await rm(file, { recursive: true, force: true });
+              removed.push(path);
+            } else warnings.add(`git lists ${path}, which names no file`);
+          } catch (error) {
+            warnings.add(failure(error));
+          }
         }
       }
     } catch (error) {

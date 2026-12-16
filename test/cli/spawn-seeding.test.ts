@@ -10,9 +10,12 @@ import { exists } from '../fixtures/within.js';
 
 const live = async () => false;
 
-/** the main checkout's post-checkout hook, which git runs in each worktree it adds. */
+/** the main checkout's post-checkout hook, which git runs in each worktree it adds, in a directory no global hooks path replaces. */
 async function hook(main: string, script: string) {
-  const file = join(main, '.git', 'hooks', 'post-checkout');
+  const hooks = join(main, '.git', 'fixture-hooks');
+  await mkdir(hooks, { recursive: true });
+  await git(main, 'config', 'core.hooksPath', hooks);
+  const file = join(hooks, 'post-checkout');
   await writeFile(file, `#!/bin/sh\n${script}\n`);
   await chmod(file, 0o755);
 }
@@ -276,7 +279,7 @@ test('a warning from a pass that removes a copy is still reported when the next 
   }
 });
 
-test('a path in a copy that git still lists after its removal is reported, and the cleanup ends', async () => {
+test('a path in a copy that git lists and no file answers to is reported, and the cleanup ends', async () => {
   const { main, slot } = await checkout();
   await writeFile(join(main, '.gitignore'), 'out/\n');
   await mkdir(join(main, 'out'));
@@ -296,7 +299,7 @@ test('a path in a copy that git still lists after its removal is reported, and t
 
   assert.equal(
     spawned!.error,
-    "removed copies the worktree doesn't ignore: out/ghost, copies the worktree doesn't ignore may remain: still listed after removal: out/ghost",
+    "copies the worktree doesn't ignore may remain: git lists out/ghost, which names no file",
   );
 });
 
@@ -319,10 +322,18 @@ test('a worktree whose post-checkout hook failed is seeded by the spawn that add
 test('a worktree whose failing hook moved HEAD off the upstream commit is not seeded or opened', async () => {
   const { main, slot } = await checkout();
   await ignoredEnv(main);
-  await hook(main, 'git checkout -q --detach HEAD~1; exit 3');
+  const earlier = await git(main, 'rev-parse', 'HEAD~1');
+
+  // without hooks, or the checkout would run this one again
+  await hook(
+    main,
+    'git -c core.hooksPath=/dev/null checkout -q --detach HEAD~1; exit 3',
+  );
+
   const { run, tabs } = recording();
   const [spawned] = (await spawnWorktrees(main, 1, { run, live })).slots;
   assert.match(spawned!.error!, /git worktree add /);
+  assert.equal(await git(slot(1), 'rev-parse', 'HEAD'), earlier);
   assert.equal(spawned!.slot, false);
   assert.equal(await exists(join(slot(1), '.env.local')), false);
   assert.deepEqual(tabs(), []);
@@ -454,4 +465,28 @@ test('an upstream commit that cannot be resolved costs only the slots that need 
   });
 
   assert.deepEqual(tabs(), [[slot(1)]]);
+});
+
+test("a warning about the hook's directory is no error when the only directory hiding a copy is one the worktree ignores", async () => {
+  const { main, slot } = await checkout();
+  await writeFile(join(main, '.gitignore'), 'out/\n');
+  await git(main, 'add', '.');
+  await git(main, 'commit', '-m', 'ignores');
+  await git(main, 'push');
+  await mkdir(join(main, 'out'));
+  await writeFile(join(main, 'out', 'a.bin'), 'cache');
+  await hook(main, 'mkdir out locked && chmod 300 out && chmod 000 locked');
+
+  try {
+    assert.deepEqual(
+      (await spawnWorktrees(main, 1, { run: recording().run, live })).slots,
+      [{ path: slot(1), slot: true, created: true, opened: true }],
+    );
+
+    await chmod(join(slot(1), 'out'), 0o755);
+    assert.deepEqual(await readdir(join(slot(1), 'out')), ['a.bin']);
+  } finally {
+    await chmod(join(slot(1), 'out'), 0o755);
+    await chmod(join(slot(1), 'locked'), 0o755);
+  }
 });
