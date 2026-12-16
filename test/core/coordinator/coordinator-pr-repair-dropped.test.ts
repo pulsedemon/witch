@@ -100,7 +100,7 @@ test("a repair's review and its continuation run on the real watcher's view of a
     answered.resolve();
     await until('the dropped read', () => !!watch.snapshot?.pullRequestDropped);
     asked.push(queries);
-    await s.x.coordination.requestReview!('plan.md');
+    await s.requestReview();
   };
 
   await until('the repair', () => s.repairs().length === 1);
@@ -139,7 +139,7 @@ async function reviewOn(
 
     requested = true;
     s.x.coordination.updateRepository(view());
-    await s.x.coordination.requestReview!('plan.md');
+    await s.requestReview(prefix === repairPrefix);
   };
 
   return review;
@@ -207,7 +207,7 @@ async function dropping(
   s.x.a.onSend = async (prompt) => {
     if (!prompt.startsWith(repairPrefix)) return;
 
-    if (request) await s.x.coordination.requestReview!('plan.md');
+    if (request) await s.requestReview();
 
     s.observe({
       ...read,

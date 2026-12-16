@@ -209,8 +209,7 @@ test.for(['conflict', 'check'] as const)(
       )
         return;
 
-      if (continuations.length < 3)
-        await s.x.coordination.requestReview!('plan.md');
+      if (continuations.length < 3) await s.requestReview(kind === 'conflict');
     };
 
     s.observe(kind === 'check' ? failing(s) : s.read());
@@ -244,6 +243,12 @@ test.for(['conflict', 'check'] as const)(
       third,
       /the updated outgoing change|the resulting change/,
     );
+
+    if (kind === 'conflict')
+      assert.match(
+        third,
+        /If Witch explicitly ends the review loop and its stated exception covers the entire push, follow that instruction without another review\. Otherwise, push only the exact reviewed repair and request fresh review of the whole repair after committing any later edits\./,
+      );
 
     // the conflict continuation spells out what later conflict resolutions do to the loop end; a check repair's leaves merges to the project's procedure
     assert.equal(

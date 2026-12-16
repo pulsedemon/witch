@@ -9,6 +9,7 @@ import type { ConversationRecord } from '../../src/core/state.js';
 import { orderedCleanup } from './cleanup.js';
 import { notices, quiescent, when } from './coordinator.js';
 import { git, unitCoordinationFixture } from './coordination.js';
+import { identity } from './git.js';
 import { until } from './within.js';
 import { record as savedRecord } from './feedback-reviews.js';
 import {
@@ -174,6 +175,21 @@ export async function setup(t: TestContext, name = 'A') {
 
   c.repair.setRefresh(async () => {});
   await x.claim(pullRequest().url, 'repair task');
+  let repairHead: string | undefined;
+
+  /** even a stubbed review needs a real HEAD to capture at admission. */
+  const requestReview = async (conflict = true) => {
+    if (!conflict) return x.coordination.requestReview!('plan.md');
+
+    if (!repairHead) {
+      await writeFile(join(cwd, 'plan.md'), 'Resolved.\n');
+      await git('-C', cwd, 'add', 'plan.md');
+      await git('-C', cwd, ...identity, 'commit', '-m', 'resolve');
+      repairHead = (await git('-C', cwd, 'rev-parse', 'HEAD')).stdout.trim();
+    }
+
+    await x.coordination.requestReview!('plan.md', undefined, { repairHead });
+  };
 
   const repairs = (agent = x.a) =>
     agent.inputs.filter(({ prompt }) => prompt.startsWith(repairPrefix));
@@ -207,6 +223,7 @@ export async function setup(t: TestContext, name = 'A') {
     restart,
     losePullRequestBeforeInput,
     repairs,
+    requestReview,
     idle,
     afterAutomatic,
     quiet,
