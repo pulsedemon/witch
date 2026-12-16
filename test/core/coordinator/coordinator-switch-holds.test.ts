@@ -122,7 +122,7 @@ test('a queued turn rechecks a compaction hold after native setup', async () => 
 test('a denial during the activation save leaves the saved destination active', async () => {
   const { coordinator, claude, codex, store } = await exhaustion();
   const save = ConversationStore.prototype.save;
-  const entered = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<true>();
   const proceed = Promise.withResolvers<void>();
   const saving = vi.spyOn(ConversationStore.prototype, 'save');
 
@@ -132,14 +132,19 @@ test('a denial during the activation save leaves the saved destination active', 
 
     saving.mockRestore();
     await save.call(this, record);
-    entered.resolve();
+    entered.resolve(true);
     await proceed.promise;
   });
 
   try {
     claude.exhaust = () => true;
     const sending = coordinator.send('Start');
-    await entered.promise;
+
+    assert.equal(
+      await Promise.race([entered.promise, sending]),
+      true,
+      'The turn ended before saving the activation.',
+    );
 
     codex.sessions.at(-1)!.options.onEvent({
       type: 'usage',

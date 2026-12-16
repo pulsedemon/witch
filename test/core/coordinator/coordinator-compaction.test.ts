@@ -9,7 +9,7 @@ import {
   unitFixture,
 } from '../../fixtures/coordinator.js';
 import { TurnGate } from '../../fixtures/agent.js';
-import { until, within } from '../../fixtures/within.js';
+import { within } from '../../fixtures/within.js';
 import type { TurnResult } from '../../../src/agents/types.js';
 
 test('manual compaction preserves the conversation and makes persisted resume receive full accepted memory', async () => {
@@ -161,7 +161,8 @@ test('a compaction inside a turn steers memory and the fixed instructions back i
     await within(gate.entered, 3000, 'turn start');
     assert.equal(f.a.inputs.at(-1)!.context, undefined);
     f.a.sessions.at(-1)!.options.onEvent({ type: 'compacted' });
-    await until('resent context', () => f.a.contextSteers.length === 1);
+    await c['turns'].contextResent;
+    assert.equal(f.a.contextSteers.length, 1);
     const [resent] = f.a.contextSteers;
     assert.match(resent!, /^Witch context, sent again after/);
     assert.match(resent!, /You are running inside Witch/);
@@ -264,7 +265,8 @@ test('a turn that ends while the compaction resend builds its context releases t
 test('a compaction inside a turn resends once a refused steer is admitted after the compaction completes', async () => {
   const f = await fixture(),
     c = f.coordinator,
-    gate = new TurnGate();
+    gate = new TurnGate(),
+    completed = Promise.withResolvers<TurnResult>();
 
   try {
     await c.send('remember-port');
@@ -272,35 +274,36 @@ test('a compaction inside a turn resends once a refused steer is admitted after 
     const parent = c.send('parent result');
     await within(gate.entered, 3000, 'turn start');
     f.a.replied = true;
-
-    const native = f.a.sessions.at(-1)!,
-      completed = Promise.withResolvers<TurnResult>();
-
+    const native = f.a.sessions.at(-1)!;
+    const refused = Promise.withResolvers<void>();
     native.session.compactDuringTurn = () => completed.promise;
-    let refused = 0;
     const steer = native.session.steer.bind(native.session);
 
     native.session.steer = async (prompt, options) => {
-      if (f.a.refuseSteer && options?.contextOnly) refused++;
+      const accepted = await steer(prompt, options);
 
-      return steer(prompt, options);
+      if (!accepted && options?.contextOnly) refused.resolve();
+
+      return accepted;
     };
 
     // Claude refuses steering while its manual compaction runs
     f.a.refuseSteer = true;
     const compact = c.compact();
     native.options.onEvent({ type: 'compacted' });
-    await until('refused resend', () => refused === 1);
+    await refused.promise;
     assert.deepEqual(f.a.contextSteers, []);
     f.a.refuseSteer = false;
     completed.resolve({ status: 'completed', text: '' });
     assert.equal(await within(compact, 3000, 'busy compact'), true);
-    await until('resent context', () => f.a.contextSteers.length === 1);
+    await c['turns'].contextResent;
+    assert.equal(f.a.contextSteers.length, 1);
     assert.match(f.a.contextSteers[0]!, /You are running inside Witch/);
     assert.match(f.a.contextSteers[0]!, /Use port 4567/);
     gate.open();
     await parent;
   } finally {
+    completed.resolve({ status: 'interrupted', text: '' });
     gate.open();
     await c.close();
   }

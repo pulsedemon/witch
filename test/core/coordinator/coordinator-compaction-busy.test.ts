@@ -8,9 +8,10 @@ import {
   holdSettlement,
   readRecord,
   unitFixture,
+  when,
 } from '../../fixtures/coordinator.js';
 import { TurnGate } from '../../fixtures/agent.js';
-import { settled, until, within } from '../../fixtures/within.js';
+import { settled, within } from '../../fixtures/within.js';
 import type { TurnResult } from '../../../src/agents/types.js';
 
 test('a direct busy compact coalesces callers and holds later input until the original turn and compact finish', async () => {
@@ -52,11 +53,7 @@ test('a direct busy compact coalesces callers and holds later input until the or
     gate.open();
     assert.equal(await within(first, 3000, 'deferred compact'), true);
     await parent;
-
-    await until(
-      'later prompt completion',
-      () => f.a.inputs.length === 2 && c.snapshot.phase === 'idle',
-    );
+    await when(c, () => f.a.inputs.length === 2 && c.snapshot.phase === 'idle');
 
     assert.deepEqual(order, [
       'original parent',
@@ -95,12 +92,14 @@ for (const success of [true, false]) {
       const note = await f.note();
       await writeFile(join(f.workspace().root, note), 'unfinished hook note');
       assert.deepEqual(f.a.steers, []);
-      // the context resend is detached, so it can be offered before or after the queued prompt
       const steered: [string, string][] = [];
+      const both = Promise.withResolvers<void>();
       const steer = native.session.steer.bind(native.session);
 
       native.session.steer = async (prompt, options) => {
         steered.push([prompt, native.session.info.model]);
+
+        if (steered.length === 2) both.resolve();
 
         return steer(prompt, options);
       };
@@ -124,11 +123,7 @@ for (const success of [true, false]) {
       release();
       assert.equal(c.snapshot.commandsPending, false);
 
-      if (success)
-        await until(
-          'resend and new-model steering',
-          () => steered.length === 2,
-        );
+      if (success) await both.promise;
 
       gate.open();
       await parent;
@@ -142,12 +137,8 @@ for (const success of [true, false]) {
         const [resend] = f.a.contextSteers;
         assert.match(resend!, /^Witch context, sent again after/);
         assert.equal(steered.length, 2);
-
-        assert.deepEqual(
-          steered.filter(([prompt]) => prompt !== resend),
-          [['later under new model', 'a-big']],
-        );
-
+        assert.equal(steered[0]![0], resend);
+        assert.deepEqual(steered[1], ['later under new model', 'a-big']);
         assert.equal(record.sessions.a!.deliveredRevision, undefined);
         assert.equal(await f.memory.read('main', note), 'unfinished hook note');
       } else {
@@ -263,12 +254,7 @@ test('manual compact joins an automatic compact and restores the removed batch b
 
     await c.selectModel({ agent: 'a', id: 'a-big' });
     release();
-
-    await until(
-      'restored batch completion',
-      () => c.snapshot.phase === 'idle' && f.a.inputs.length === 2,
-    );
-
+    await when(c, () => c.snapshot.phase === 'idle' && f.a.inputs.length === 2);
     assert.deepEqual(observed, [['dequeued original\nlater', 'a-big']]);
   } finally {
     gate.open();
@@ -386,8 +372,8 @@ for (const closed of [false, true])
         assert.deepEqual(c.snapshot.queue, ['original awaiting delivery']);
         assert.equal(f.a.inputs.length, 0);
       } else {
-        await until(
-          'restored original resumed',
+        await when(
+          c,
           () => f.a.inputs.length === 1 && c.snapshot.phase === 'idle',
         );
 
