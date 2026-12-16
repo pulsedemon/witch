@@ -49,7 +49,12 @@ export function watchMerges(
   repository: Pick<RepositoryWatch, 'snapshot' | 'subscribe' | 'unfollow'>,
   coordinator: Pick<
     Coordinator,
-    'snapshot' | 'subscribe' | 'cleanUpMerge' | 'cleaning' | 'notice'
+    | 'snapshot'
+    | 'subscribe'
+    | 'cleanUpMerge'
+    | 'cleaning'
+    | 'notice'
+    | 'installNotice'
   >,
   install?: string,
   due: typeof retryDue = retryDue,
@@ -298,7 +303,6 @@ export function watchMerges(
 
   let refreshing = false;
   const probing = new AbortController();
-  let failed: string | undefined;
 
   /**
    * retries a recorded refresh of the checkout Witch runs from. only this timer starts one, so a retry's own publishes
@@ -312,21 +316,24 @@ export function watchMerges(
 
     try {
       const base = await due(install, probing.signal).catch(() => undefined);
+      const { conversation } = coordinator.snapshot;
 
-      if (!base || stopped || gate(undefined) || unsaveable()) return;
-
-      const { id } = coordinator.snapshot.conversation!;
+      if (!base || !conversation || stopped || gate(undefined)) return;
 
       const failure = await coordinator.cleaning((signal, store) =>
-        retryRefresh(install, base, signal, coordinator.notice, {
-          held: () => peerTurnIn(store, id, install, signal),
-        }),
+        retryRefresh(
+          install,
+          base,
+          signal,
+          (text) => coordinator.installNotice(base, text, 'built'),
+          {
+            held: () => peerTurnIn(store, conversation.id, install, signal),
+          },
+        ),
       );
 
-      if (failure && failure !== failed && !stopped && !unsaveable())
-        coordinator.notice(failure);
-
-      failed = failure;
+      if (failure && !stopped && !unsaveable())
+        coordinator.installNotice(base, failure, 'failed');
     } finally {
       refreshing = false;
     }

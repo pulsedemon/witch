@@ -13,6 +13,7 @@ import {
   writeJson,
 } from '../../persistence/json.js';
 import { openLocked, tryOpenLocked } from '../../persistence/lock.js';
+import { FetchRefConflict, isFetchRefConflict } from './checkout-git.js';
 
 const attemptSchema = z.object({
   id: z.uuid(),
@@ -26,7 +27,7 @@ const resultSchema = z.object({
 
 const receiptSchema = z.union([
   z.object({ result: resultSchema }),
-  z.object({ error: z.string() }),
+  z.object({ error: z.string(), fetchRefConflict: z.literal(true).optional() }),
 ]);
 
 export type RebuildResult = z.infer<typeof resultSchema>;
@@ -97,7 +98,10 @@ async function waitForResult(
     if (text.endsWith('\n')) {
       const outcome = receiptSchema.parse(JSON.parse(text));
 
-      if ('error' in outcome) throw new Error(outcome.error);
+      if ('error' in outcome)
+        throw outcome.fetchRefConflict
+          ? new FetchRefConflict(outcome.error)
+          : new Error(outcome.error);
 
       return outcome.result;
     }
@@ -120,6 +124,7 @@ export async function sharedRebuild(
     signal,
     waiting,
     failure,
+    record,
     settle,
   }: {
     signal?: AbortSignal;
@@ -127,7 +132,9 @@ export async function sharedRebuild(
 
     failure(error: unknown): Error;
 
-    /** finish the builder's pending work while no new caller can join this attempt. */
+    /** recording and settling share the admission lock so a newer write cannot race a removal. */
+    record?(): Promise<void>;
+
     settle?(): Promise<void>;
   },
 ): Promise<RebuildResult> {
@@ -166,11 +173,15 @@ export async function sharedRebuild(
     let attempt: Attempt;
     let joined = false;
 
-    lock = await admission(directory, signal).catch((error: unknown) => {
-      throw failure(error);
-    });
-
     try {
+      // a stopped caller still has to record its request before it leaves
+      lock = await admission(
+        directory,
+        record ? AbortSignal.timeout(5000) : signal,
+      );
+
+      await record?.();
+      signal?.throwIfAborted();
       const active = await readJson(state, attemptSchema);
 
       if (active) receipt = await unlessGone(open(pathFor(active.id), 'r'));
@@ -216,6 +227,8 @@ export async function sharedRebuild(
       error = cause === signal?.reason ? cause : failure(cause);
 
       outcome = {
+        ...(cause !== signal?.reason &&
+          isFetchRefConflict(cause) && { fetchRefConflict: true }),
         error:
           cause === signal?.reason
             ? "Another Witch's rebuild was interrupted."

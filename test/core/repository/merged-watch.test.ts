@@ -4,6 +4,7 @@ import { test, vi } from 'vitest';
 import type { Coordinator } from '../../../src/core/coordinator.js';
 import type { Snapshot } from '../../../src/core/snapshot.js';
 import { runCommand } from '../../../src/core/repository/command.js';
+import { installNotices } from '../../../src/core/repository/install-refresh.js';
 import { watchMerges } from '../../../src/core/repository/merge-watch.js';
 import { cleanUpMerge } from '../../../src/core/repository/merged.js';
 import type { MergeCleanup } from '../../../src/core/repository/merged.js';
@@ -113,6 +114,7 @@ function fixture(
   };
 
   const coordinator = {
+    installNotice: installNotices((text) => coordinator.notice(text)),
     snapshot: {
       phase: 'idle',
       queue: [],
@@ -721,6 +723,7 @@ test('a merge that lands with the checkout on the base is cleaned up through the
       return () => {};
     },
     notice: () => {},
+    installNotice: () => assert.fail('no install to report'),
     cleaning: async () => assert.fail('no install to retry'),
     cleanUpMerge: async (pullRequest, _install, progress = {}) => {
       coordinator.snapshot = { ...coordinator.snapshot, phase: 'cleaning' };
@@ -1303,14 +1306,28 @@ test('only the 30 s timer starts a recorded refresh, when one is due and nothing
   assert.deepEqual([retry.probes, retry.runs], [4, 3], 'after the stop');
 });
 
-test('a recorded refresh that keeps failing the same way says so once', async (t) => {
+test('each base reports a repeated failure once even across skipped retries', async (t) => {
   refreshTimers();
   const { retry, notices } = fixture(t.onTestFinished);
   retry.base = 'main';
-  retry.failures = ['boom', 'boom', 'other', undefined, 'other'];
+
+  retry.failures = [
+    'boom',
+    'boom',
+    'other',
+    undefined,
+    'other',
+    'other',
+    'other',
+  ];
 
   for (let fired = 0; fired < 5; fired++) await refreshTick();
 
-  assert.equal(retry.runs, 5);
+  assert.deepEqual(notices, ['boom', 'other']);
+  retry.base = 'release';
+  await refreshTick();
+  retry.base = 'main';
+  await refreshTick();
+  assert.equal(retry.runs, 7);
   assert.deepEqual(notices, ['boom', 'other', 'other']);
 });

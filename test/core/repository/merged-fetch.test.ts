@@ -1,9 +1,16 @@
 import assert from 'node:assert/strict';
+import { watch } from 'node:fs';
 import { chmod, open, readFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import { Memory } from '../../../src/memory/memory.js';
 import { StateStore } from '../../../src/persistence/store.js';
+import { isFetchRefConflict } from '../../../src/core/repository/checkout-git.js';
+import {
+  installNotices,
+  refreshInstall,
+} from '../../../src/core/repository/install-refresh.js';
 import { runMergeCleanup } from '../../../src/core/repository/merged.js';
 import type { MergeCleanup } from '../../../src/core/repository/merged.js';
 import type { PullRequest } from '../../../src/core/repository/pull-requests.js';
@@ -24,7 +31,7 @@ import {
   configureGitEnvironment,
   execute,
 } from '../../fixtures/merged-environment.js';
-import { exists } from '../../fixtures/within.js';
+import { exists, unlessAborted, within } from '../../fixtures/within.js';
 import { quote } from '../../../src/shell.js';
 
 configureGitEnvironment();
@@ -33,6 +40,8 @@ async function operation(root: string, cwd: string, install?: string) {
   const store = await StateStore.open(join(root, 'state'));
   const memory = new Memory(join(root, 'memory.git'));
   const notices: string[] = [];
+  const notice = (text: string) => notices.push(text);
+  const installNotice = installNotices(notice);
 
   return {
     notices,
@@ -47,7 +56,8 @@ async function operation(root: string, cwd: string, install?: string) {
         conversation: record('c', cwd),
         install,
         signal,
-        notice: (text) => notices.push(text),
+        notice,
+        installNotice,
       }),
   };
 }
@@ -79,10 +89,17 @@ test('a cleanup losing a real fetch race retries after the sibling cleanup and r
   const expected = await git(origin, 'rev-parse', 'main');
   const entered = join(root, 'entered');
   const release = join(root, 'release');
-  await execute('mkfifo', [entered, release]);
-  const ready = await open(entered, 'r+');
+  await execute('mkfifo', [release]);
+  await write(entered, '');
+  const ready = Promise.withResolvers<void>();
+
+  const watcher = watch(entered, () => ready.resolve()).on(
+    'error',
+    ready.reject,
+  );
+
+  t.onTestFinished(() => watcher.close());
   const resume = await open(release, 'r+');
-  t.onTestFinished(() => ready.close());
   t.onTestFinished(() => resume.close());
   const once = join(root, 'once');
   const output = join(root, 'fetch.json');
@@ -131,12 +148,16 @@ if (process.cwd() === ${JSON.stringify(checkout)} && args.includes('fetch') && !
       const pending = first.run(pullRequest(tip), progress, controller.signal);
 
       try {
-        await Promise.race([
-          ready.read(Buffer.alloc(1)),
-          pending.then(() =>
-            assert.fail('the first fetch ended before the peer started'),
-          ),
-        ]);
+        await within(
+          Promise.race([
+            ready.promise,
+            pending.then(() =>
+              assert.fail('the first fetch ended before the peer started'),
+            ),
+          ]),
+          5000,
+          'the first fetch asking for its objects',
+        );
 
         assert.equal(
           await second.run({
@@ -169,8 +190,8 @@ if (process.cwd() === ${JSON.stringify(checkout)} && args.includes('fetch') && !
 
         assert.equal(await first.run(pullRequest(tip), progress), true);
       } finally {
-        // unblock the reader even if the fetch failed before asking for objects
-        await ready.write('1');
+        // an assertion can fail while the uploader is still waiting for its byte
+        await resume.write('1');
         controller.abort();
         await pending.catch(() => {});
       }
@@ -270,6 +291,49 @@ if (args.includes('fetch') && args.at(-1) === ${JSON.stringify(phase === 'retain
         : ['refs/heads/feat/x'],
     );
   });
+
+test('a caller joining a failed fetch recognizes the same retryable ref conflict as its builder', async (t) => {
+  const { root, launcher } = await merged({}, [], true);
+  const entered = Promise.withResolvers<void>();
+  const joined = Promise.withResolvers<void>();
+
+  await withGit(
+    root,
+    ['fetch'],
+    `process.stderr.write(${JSON.stringify(mismatch())}); process.exit(1);`,
+    async () => {
+      const run = async () => assert.fail('a failed fetch must not start pnpm');
+
+      const builder = refreshInstall(launcher, 'main', run, {
+        held: async () => {
+          entered.resolve();
+          await unlessAborted(joined.promise, t.signal);
+
+          return undefined;
+        },
+      });
+
+      const failed = assert.rejects(builder, isFetchRefConflict);
+      await Promise.race([entered.promise, failed]);
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      syncBuiltinESMExports();
+
+      try {
+        const waiter = refreshInstall(launcher, 'main', run, {
+          notice: () => joined.resolve(),
+        });
+
+        await Promise.all([
+          failed.then(() => vi.advanceTimersToNextTimerAsync()),
+          assert.rejects(waiter, isFetchRefConflict),
+        ]);
+      } finally {
+        vi.useRealTimers();
+        syncBuiltinESMExports();
+      }
+    },
+  );
+});
 
 test('an install ref conflict retains cleanup and rebuilds once on retry', async () => {
   const { root, origin, launcher, checkout, other, tip } = await merged(

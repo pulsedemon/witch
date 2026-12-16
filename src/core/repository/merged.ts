@@ -29,7 +29,7 @@ import {
 } from './checkout-git.js';
 import type { CheckoutProgress, Git } from './checkout-git.js';
 import { refreshInstall } from './install-refresh.js';
-import type { InstallProgress } from './install-refresh.js';
+import type { installNotices, InstallProgress } from './install-refresh.js';
 import {
   baseHeadProblem,
   baseTracking,
@@ -93,6 +93,7 @@ export async function runMergeCleanup(
     install,
     signal,
     notice,
+    installNotice,
   }: {
     store: StateStore;
     memory: Memory;
@@ -100,6 +101,7 @@ export async function runMergeCleanup(
     install?: string;
     signal: AbortSignal;
     notice(text: string): void;
+    installNotice: ReturnType<typeof installNotices>;
   },
 ): Promise<CleanupResult> {
   delete progress.deferred;
@@ -131,13 +133,19 @@ export async function runMergeCleanup(
       (await memory.scopePaths(cwd)).project ===
         (await memory.scopePaths(install)).project
     ) {
-      notice(
-        await refreshInstall(install, pullRequest.base, undefined, {
-          signal,
-          progress: (progress.install ??= {}),
-          held: () => peerTurnIn(store, id, install, signal),
-          notice,
-        }),
+      const refresh: InstallProgress = (progress.install ??= {});
+
+      const text = await refreshInstall(install, pullRequest.base, undefined, {
+        signal,
+        progress: refresh,
+        held: () => peerTurnIn(store, id, install, signal),
+        notice,
+      });
+
+      installNotice(
+        pullRequest.base,
+        text,
+        refresh.built ? 'built' : refresh.retrying ? 'failed' : 'skipped',
       );
     }
 

@@ -1,6 +1,9 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { lstat, readdir, readFile, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import type { FileHandle } from 'node:fs/promises';
+import { basename, join } from 'node:path';
+import { z } from 'zod';
+import { joinStops } from '../../agents/shutdown.js';
 import { errorMessage } from '../../errors.js';
 import { replaceFile, unlessGone } from '../../persistence/json.js';
 import {
@@ -10,6 +13,7 @@ import {
   gitIn,
   isFetchRefConflict,
   lockCheckout,
+  lockInstall,
   read,
   reconcilePull,
   topLevel,
@@ -17,16 +21,21 @@ import {
 } from './checkout-git.js';
 import type { CheckoutProgress } from './checkout-git.js';
 import { runCommand } from './command.js';
+import {
+  parseStatus,
+  statusArgs,
+  statusSettings,
+  type Run,
+} from './repository.js';
 import { sharedRebuild } from './shared-rebuild.js';
 import type { RebuildResult } from './shared-rebuild.js';
-import type { Run } from './repository.js';
 
 export interface InstallProgress {
   result?: string;
   root?: string;
   checkout?: CheckoutProgress;
-  /** a retry must never recreate a record another Witch has consumed. */
-  recorded?: boolean;
+  /** the generation covered by this checkout, or true for a retry that hasn't read its record yet. */
+  recorded?: string | true;
   /** report the failure even though the refresh stays pending. */
   retrying?: boolean;
   installed?: boolean;
@@ -37,16 +46,41 @@ export interface InstallProgress {
 
 const pendingPrefix = 'witch-refresh-pending.';
 
-/** let git resolve linked worktrees, including paths with line breaks. */
+/** cleanup and the timer can encounter the same failure, with any number of busy ticks in between. */
+export function installNotices(notice: (text: string) => void) {
+  const failures = new Map<string, string>();
+
+  return (
+    base: string,
+    text: string,
+    outcome: 'built' | 'failed' | 'skipped',
+  ) => {
+    if (outcome === 'built') failures.delete(base);
+    else if (outcome === 'failed') {
+      if (failures.get(base) === text) return;
+
+      failures.set(base, text);
+    }
+
+    notice(text);
+  };
+}
+
+/** only a conventional checkout can skip git's directory lookup on every tick. */
 async function gitDirectory(
   root: string,
   signal?: AbortSignal,
 ): Promise<string> {
   const entry = join(root, '.git');
 
-  return (await lstat(entry)).isDirectory()
-    ? entry
-    : gitIn(root, signal)('rev-parse', '--absolute-git-dir');
+  if (
+    process.env.GIT_DIR === undefined &&
+    process.env.GIT_WORK_TREE === undefined &&
+    (await unlessGone(lstat(entry)))?.isDirectory()
+  )
+    return entry;
+
+  return gitIn(root, signal)('rev-parse', '--absolute-git-dir');
 }
 
 /** hash the base so branch names containing slashes still name a single file. */
@@ -55,6 +89,23 @@ const pendingFile = (directory: string, base: string) =>
     directory,
     `${pendingPrefix}${createHash('sha256').update(base).digest('hex').slice(0, 16)}`,
   );
+
+/** under the admission lock, no writer can still be replacing this record. */
+async function removeInterruptedWrites(directory: string, pending: string) {
+  const prefix = basename(pending) + '.';
+
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    const { name } = entry;
+
+    if (
+      entry.isFile() &&
+      name.startsWith(prefix) &&
+      name.endsWith('.tmp') &&
+      z.uuidv4().safeParse(name.slice(prefix.length, -4)).success
+    )
+      await rm(join(directory, name), { force: true });
+  }
+}
 
 /** an ordinary checkout with nothing pending needs no git command. */
 export async function retryDue(
@@ -71,14 +122,33 @@ export async function retryDue(
   )
     return undefined;
 
-  const git = gitIn(root, signal);
-  const status = await read(git);
+  const { env, filtersDisabled } = await statusSettings(
+    (command, args, options) =>
+      runCommand(command, args, { ...options, signal }),
+    root,
+  );
 
-  if (changed(status) || !status.upstream) return undefined;
+  const git = gitIn(root, signal, undefined, env);
+
+  // a submodule can have filters of its own. the locked refresh checks it before moving files.
+  const status = parseStatus(
+    await git(...statusArgs, '--ignore-submodules=dirty'),
+  );
+
+  if (
+    !status.upstream ||
+    status.staged ||
+    status.conflicts ||
+    (status.modified && !filtersDisabled)
+  )
+    return undefined;
 
   const pending = pendingFile(directory, status.branch);
 
-  if ((await unlessGone(readFile(pending, 'utf8'))) !== status.branch)
+  if (
+    (await unlessGone(readFile(pending, 'utf8')))?.split('\n')[0] !==
+    status.branch
+  )
     return undefined;
 
   return (await upstreamCommit(git, status.branch)) ? status.branch : undefined;
@@ -128,6 +198,7 @@ export async function refreshInstall(
   }
 
   const { recorded } = progress;
+  delete progress.retrying;
 
   // a fresh request needs its own deadline so a stop doesn't prevent recording it
   const directory = await gitDirectory(
@@ -138,21 +209,27 @@ export async function refreshInstall(
   });
 
   const pending = pendingFile(directory, base);
+  const current = () => unlessGone(readFile(pending, 'utf8'));
   let settled = false;
 
-  if (!recorded) {
-    await replaceFile(pending, base).catch((error: unknown) => {
-      throw failure(error);
-    });
-
-    progress.recorded = true;
-  }
-
-  signal?.throwIfAborted();
-
   const outcome = await sharedRebuild(directory, rebuild, {
+    record: recorded
+      ? undefined
+      : async () => {
+          const generation = `${base}\n${randomUUID()}`;
+          await replaceFile(pending, generation);
+          progress.recorded = generation;
+
+          await removeInterruptedWrites(directory, pending).catch(
+            (error: unknown) =>
+              notice?.(
+                `Witch couldn't remove an interrupted refresh write: ${errorMessage(error)}`,
+              ),
+          );
+        },
     settle: async () => {
-      if (settled) await rm(pending, { force: true });
+      if (settled && (await current()) === progress.recorded)
+        await rm(pending, { force: true });
     },
     signal,
     failure,
@@ -171,23 +248,27 @@ export async function refreshInstall(
   return outcome.text;
 
   async function rebuild(): Promise<RebuildResult> {
-    if (!recorded) {
-      // a previous owner can clear the first write while this request waits for admission
-      await replaceFile(pending, base);
-    } else if (!(await unlessGone(lstat(pending)))) {
+    const generation = await current();
+
+    if (generation === undefined) {
       progress.result = `The recorded rebuild of Witch's checkout at ${root} was already attempted.`;
 
       return { text: progress.result, built: false };
     }
 
+    // a resumed checkout that skips the fetch still covers only its original generation
+    if (!progress.checkout?.done) progress.recorded = generation;
+
+    const busy = {
+      text: `Witch's checkout at ${root} is busy, so it wasn't rebuilt.`,
+      built: false,
+    };
+
     const lock = await lockCheckout(git);
 
-    if (!lock)
-      return {
-        text: `Witch's checkout at ${root} is busy, so it wasn't rebuilt.`,
-        built: false,
-      };
+    if (!lock) return busy;
 
+    let writing: FileHandle | undefined;
     let failed = false;
 
     const occupied = async () => {
@@ -209,6 +290,10 @@ export async function refreshInstall(
       const taken = await occupied();
 
       if (taken) return taken;
+
+      writing = await lockInstall(root);
+
+      if (!writing) return busy;
 
       progress.root ??= await topLevel(git);
       const checkout = (progress.checkout ??= {});
@@ -305,9 +390,11 @@ export async function refreshInstall(
 
       throw error;
     } finally {
-      await lock.close().catch((error: unknown) => {
-        if (!failed) throw error;
-      });
+      await joinStops([writing?.close(), lock.close()]).catch(
+        (error: unknown) => {
+          if (!failed) throw error;
+        },
+      );
     }
   }
 }

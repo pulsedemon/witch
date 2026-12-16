@@ -1,11 +1,21 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { constants, promises as files } from 'node:fs';
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { tryOpenLocked } from '../../../src/persistence/lock.js';
+import { quote } from '../../../src/shell.js';
 import {
+  type InstallProgress,
   refreshInstall,
   retryDue,
   retryRefresh,
@@ -39,7 +49,10 @@ async function installed() {
     );
 
     return Promise.all(
-      names.map((name) => readFile(join(directory, name), 'utf8')),
+      names.map(
+        async (name) =>
+          (await readFile(join(directory, name), 'utf8')).split('\n')[0],
+      ),
     ).then((bases) => bases.sort());
   };
 
@@ -109,6 +122,89 @@ test('without a record the probe runs no git command', async () => {
   assert.equal(await retryDue(root), undefined);
   await writeFile(join(root, '.git', 'witch-refresh-pending.0'), 'main');
   await assert.rejects(retryDue(root));
+});
+
+test('the next request cleans up only interrupted writes for its base', async () => {
+  const { install, run } = await installed();
+  await git(install, 'switch', '-c', 'elsewhere');
+  await refreshInstall(install, 'main', run);
+  const directory = join(install, '.git');
+
+  const pending = (await readdir(directory)).find((name) =>
+    name.startsWith('witch-refresh-pending.'),
+  );
+
+  assert.ok(pending);
+  const abandoned = join(directory, `${pending}.${randomUUID()}.tmp`);
+  const unrelated = join(directory, `${pending}.note.tmp`);
+  await writeFile(abandoned, 'partial');
+  await writeFile(unrelated, 'keep');
+  await refreshInstall(install, 'release', run);
+  assert.equal(await readFile(abandoned, 'utf8'), 'partial');
+  await refreshInstall(install, 'main', run);
+  await assert.rejects(readFile(abandoned), { code: 'ENOENT' });
+  assert.equal(await readFile(unrelated, 'utf8'), 'keep');
+});
+
+test('the retry uses the configured Git directory with or without a local .git entry', async (t) => {
+  const { install, run, calls } = await installed();
+  const directory = join(install, '..', 'admin');
+  const local = join(install, '.git');
+  await rename(local, directory);
+
+  t.onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
+  vi.stubEnv('GIT_DIR', directory);
+  vi.stubEnv('GIT_WORK_TREE', install);
+  await git(install, 'switch', '-c', 'elsewhere');
+  assert.equal(await refreshInstall(install, 'main', run), skipped(install));
+  await git(install, 'switch', 'main');
+  assert.equal(await retryDue(install), 'main');
+  await mkdir(local);
+  assert.equal(await retryDue(install), 'main');
+  await retried(install, run);
+  assert.deepEqual(calls, ['install', 'build']);
+  assert.deepEqual(await readdir(local), []);
+  assert.equal(await retryDue(install), undefined);
+});
+
+test('the locked refresh distinguishes a clean filtered file from an actual edit', async () => {
+  const { install, run, calls, recorded } = await installed();
+  await git(install, 'switch', '-c', 'elsewhere');
+  await refreshInstall(install, 'main', run);
+  await git(install, 'switch', 'main');
+  const marker = join(install, '.git', 'filtered');
+
+  await writeFile(
+    join(install, '.git/info/attributes'),
+    'a.txt filter=probe\n',
+  );
+
+  await git(
+    install,
+    'config',
+    'filter.probe.clean',
+    `echo ran > ${quote(marker)} && tr A a`,
+  );
+
+  const file = join(install, 'a.txt');
+  // keep the size and change the timestamp so git checks the contents
+  await writeFile(file, 'b\n');
+  await utimes(file, 100000, 100000);
+  assert.equal(await retryDue(install), 'main');
+  await assert.rejects(readFile(marker), { code: 'ENOENT' });
+  await retried(install, run);
+  assert.equal(await readFile(marker, 'utf8'), 'ran\n');
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await recorded(), ['main']);
+  await writeFile(file, 'A\n');
+  await utimes(file, 200000, 200000);
+  assert.equal(await retryDue(install), 'main');
+  await retried(install, run);
+  assert.deepEqual(calls, ['install', 'build']);
+  assert.deepEqual(await recorded(), []);
 });
 
 test('each base keeps its own record, and a build clears only the base it built', async () => {
@@ -289,7 +385,7 @@ test('a refresh stopped before it starts is still recorded', async () => {
 
 test('a resumed refresh whose record another Witch settled reports that without building', async () => {
   const { install, calls, run, recorded } = await installed();
-  const progress = { recorded: true };
+  const progress: InstallProgress = { recorded: true };
   const text = await refreshInstall(install, 'main', run, { progress });
 
   assert.equal(
@@ -351,8 +447,8 @@ test('a turn starting during the fetch prevents both the fast-forward and the bu
   assert.equal(await retryDue(install), 'main');
 });
 
-test('a fresh request waiting for a previous build to publish stays recorded if its own attempt skips', async () => {
-  const { install, run, calls, recorded } = await installed();
+test('a build cannot settle a newer request stopped before admission', async () => {
+  const { install, other, run, calls, recorded, rebuilt } = await installed();
   const entered = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<void>();
 
@@ -365,10 +461,87 @@ test('a fresh request waiting for a previous build to publish stays recorded if 
     return { stdout: '' };
   });
 
-  await entered.promise;
-  const written = Promise.withResolvers<void>();
+  const progress = {};
+
+  try {
+    await within(entered.promise, 5000, 'the older build');
+    await git(other, 'commit', '--allow-empty', '-m', 'second merge');
+    await git(other, 'push');
+    const signal = AbortSignal.abort();
+
+    await assert.rejects(
+      refreshInstall(install, 'main', run, { progress, signal }),
+      (error) => error === signal.reason,
+    );
+  } finally {
+    finish.resolve();
+    await leader;
+  }
+
+  assert.deepEqual(await recorded(), ['main']);
+  assert.equal(await retryDue(install), 'main');
+
+  assert.equal(
+    await refreshInstall(install, 'main', run, { progress }),
+    await rebuilt(),
+  );
+
+  assert.equal(
+    await git(install, 'rev-parse', 'HEAD'),
+    await git(other, 'rev-parse', 'HEAD'),
+  );
+
+  assert.deepEqual(calls, ['install', 'build']);
+  assert.deepEqual(await recorded(), []);
+});
+
+test('resuming after the fast-forward cannot consume a request for a later merge', async () => {
+  const { install, other, run, recorded } = await installed();
+  const progress: InstallProgress = {};
+  const abort = new AbortController();
+  const first = await git(install, 'rev-parse', 'HEAD');
+
+  await assert.rejects(
+    refreshInstall(
+      install,
+      'main',
+      async () => {
+        abort.abort();
+
+        throw abort.signal.reason;
+      },
+      { progress, signal: abort.signal },
+    ),
+    (error) => error === abort.signal.reason,
+  );
+
+  await git(other, 'commit', '--allow-empty', '-m', 'later merge');
+  await git(other, 'push');
+  const signal = AbortSignal.abort();
+
+  await assert.rejects(
+    refreshInstall(install, 'main', run, { signal }),
+    (error) => error === signal.reason,
+  );
+
+  await refreshInstall(install, 'main', run, { progress });
+  assert.equal(await git(install, 'rev-parse', 'HEAD'), first);
+  assert.deepEqual(await recorded(), ['main']);
+  await retried(install, run);
+
+  assert.equal(
+    await git(install, 'rev-parse', 'HEAD'),
+    await git(other, 'rev-parse', 'HEAD'),
+  );
+
+  assert.deepEqual(await recorded(), []);
+});
+
+test('a fresh request waiting for a previous build to publish stays recorded if its own attempt skips', async () => {
+  const { install, run, calls, recorded } = await installed();
+  const cleared = Promise.withResolvers<void>();
   const resume = Promise.withResolvers<void>();
-  const { rename, rm } = files;
+  const { rm } = files;
   const directory = join(install, '.git');
   const pending = join(directory, 'witch-refresh-pending.');
   let locked = false;
@@ -376,6 +549,8 @@ test('a fresh request waiting for a previous build to publish stays recorded if 
   const clearing = vi
     .spyOn(files, 'rm')
     .mockImplementation(async (file, options) => {
+      await rm(file, options);
+
       if (String(file).startsWith(pending)) {
         const lock = await tryOpenLocked(
           join(directory, 'witch-rebuild.lock'),
@@ -384,29 +559,17 @@ test('a fresh request waiting for a previous build to publish stays recorded if 
 
         locked = !lock;
         await lock?.close();
-      }
-
-      return rm(file, options);
-    });
-
-  const recording = vi
-    .spyOn(files, 'rename')
-    .mockImplementation(async (from, to) => {
-      await rename(from, to);
-
-      if (String(to).startsWith(pending)) {
-        written.resolve();
+        cleared.resolve();
         await resume.promise;
       }
     });
 
   syncBuiltinESMExports();
-  const next = refreshInstall(install, 'main', run);
+  const leader = refreshInstall(install, 'main', async () => ({ stdout: '' }));
+  let next: Promise<string> | undefined;
 
   try {
-    await within(written.promise, 5000, 'the new request');
-    finish.resolve();
-    await leader;
+    await within(cleared.promise, 5000, 'the previous record being cleared');
 
     assert.equal(
       locked,
@@ -416,14 +579,14 @@ test('a fresh request waiting for a previous build to publish stays recorded if 
 
     assert.deepEqual(await recorded(), []);
     await git(install, 'switch', '-c', 'elsewhere');
+    next = refreshInstall(install, 'main', run);
     resume.resolve();
+    await leader;
     assert.equal(await next, skipped(install));
     assert.deepEqual(calls, []);
     assert.deepEqual(await recorded(), ['main']);
   } finally {
-    finish.resolve();
     resume.resolve();
-    recording.mockRestore();
     clearing.mockRestore();
     syncBuiltinESMExports();
     await Promise.allSettled([leader, next]);

@@ -35,6 +35,7 @@ import {
 } from './state.js';
 import type { ConversationOutput } from './conversation-output.js';
 import type { AccountUsage } from './runtime/usage.js';
+import { CheckoutUse } from './repository/checkout-git.js';
 import type { WorkTreeChanges } from './repository/work-tree-changes.js';
 
 export type LinkJobs = Pick<
@@ -137,6 +138,7 @@ export class SessionLink {
   private readonly changeFailures = new WeakMap<ConversationStore, string>();
   /** watches accepted Claude familiars' native children past each session's close. */
   readonly familiarCleanup = new FamiliarCleanup(() => this.postCleanups());
+  readonly checkout = new CheckoutUse((text) => this.host.notice(text));
 
   constructor(
     private readonly host: LinkHost,
@@ -407,6 +409,8 @@ export class SessionLink {
           : stored?.effort,
         memoryDirectories: workspace.directories(scope),
         reviewHold: () => this.host.reviewHold(),
+        checkoutReady: () =>
+          this.connection === connection && this.checkout.ready(),
         automaticCompaction: true,
         signal: this.aborter.signal,
         onEvent: (event) => {

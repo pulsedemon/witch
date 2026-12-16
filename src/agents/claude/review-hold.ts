@@ -66,7 +66,11 @@ export function reviewHold(
   /** runs only for a call the hold lets through, so a refusal here spends no memory warning. */
   otherwise: HookCallback | undefined,
   lookup = canonical,
+  checkoutReady?: SessionOptions['checkoutReady'],
 ): { tool: HookCallback; skillShell: HookCallback } {
+  const busy =
+    'Witch is updating this checkout. Wait for it to finish before using tools.';
+
   const waiting = ({ names }: ReviewHold) =>
     `A /review is reading ${names.join(', ')}. Edits to those files and every shell command are refused until it ends. Leave the files and the checked-out commit as they are, and take this work up again on a later prompt.`;
 
@@ -125,6 +129,9 @@ export function reviewHold(
     tool: async (input, id, options) => {
       if (input.hook_event_name !== 'PreToolUse') return {};
 
+      if (checkoutReady && !turnOpen() && !(await checkoutReady()))
+        return deny('PreToolUse', busy);
+
       const reason = await refusal(
         input.tool_name,
         input.tool_input,
@@ -140,27 +147,39 @@ export function reviewHold(
       return (await otherwise?.(input, id, options)) ?? {};
     },
     skillShell: async (input) => {
+      if (input.hook_event_name !== 'PreSkillShellCommand' || turnOpen())
+        return {};
+
+      if (checkoutReady && !(await checkoutReady()))
+        return deny('PreSkillShellCommand', busy);
+
       const hold = held();
 
-      return input.hook_event_name === 'PreSkillShellCommand' &&
-        hold &&
-        !turnOpen()
-        ? deny('PreSkillShellCommand', waiting(hold))
-        : {};
+      return hold ? deny('PreSkillShellCommand', waiting(hold)) : {};
     },
   };
 }
 
-/** the tool-call hooks of a session: `first`, then the review hold and the memory warnings where the session has them. */
+/** checkout access and the review hold are checked before spending a memory warning. */
 export function toolGuards(
-  options: Pick<SessionOptions, 'reviewHold' | 'memoryDirectories' | 'cwd'>,
+  options: Pick<
+    SessionOptions,
+    'reviewHold' | 'checkoutReady' | 'memoryDirectories' | 'cwd'
+  >,
   turnOpen: () => boolean,
   first: HookCallbackMatcher[],
 ) {
   const warnings = memoryWarnings(options);
 
   const hold =
-    options.reviewHold && reviewHold(options.reviewHold, turnOpen, warnings);
+    (options.reviewHold || options.checkoutReady) &&
+    reviewHold(
+      options.reviewHold ?? (() => undefined),
+      turnOpen,
+      warnings,
+      canonical,
+      options.checkoutReady,
+    );
 
   const guard = hold?.tool ?? warnings;
 

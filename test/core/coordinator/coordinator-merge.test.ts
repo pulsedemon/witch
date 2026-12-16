@@ -1,13 +1,12 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
-import { promisify } from 'node:util';
 import { Coordinator } from '../../../src/core/coordinator.js';
+import * as commands from '../../../src/core/repository/command.js';
 import { watchMerges } from '../../../src/core/repository/merge-watch.js';
 import { refreshInstall } from '../../../src/core/repository/install-refresh.js';
 import type { MergeCleanup } from '../../../src/core/repository/merged.js';
@@ -21,9 +20,10 @@ import {
   fixture,
   notices,
   turns,
+  when,
 } from '../../fixtures/coordinator.js';
 import { record } from '../../fixtures/store.js';
-import { until, within } from '../../fixtures/within.js';
+import { within } from '../../fixtures/within.js';
 import { git } from '../../fixtures/git.js';
 import { repositoryRead } from '../../fixtures/repository.js';
 import { mergedOrigin, pullRequest, withGit } from '../../fixtures/merged.js';
@@ -60,7 +60,7 @@ test('a merge cleanup holds the phase and spins the pentacle, a prompt sent duri
     assert.ok(spinning.length > 0 && spinning.every(Boolean));
     await sent;
 
-    await until('the queued prompt', () =>
+    await when(coordinator, () =>
       turns(a).some(([prompt]) => prompt === 'After'),
     );
 
@@ -95,7 +95,7 @@ test('a turn that ends with a prompt queued runs that prompt before the merge cl
     await coordinator.send('second');
     gate.open();
     await within(sending, 2000, 'the queued turn');
-    await until('the notice', () => notices(coordinator).length > 0);
+    await when(coordinator, () => notices(coordinator).length > 0);
 
     assert.deepEqual(turns(a), [
       ['first', undefined],
@@ -719,11 +719,7 @@ test('a merge cleanup reports the shared rebuild waiting notice and its complete
     cleanup = coordinator.cleanUpMerge(pullRequest(tip), install);
     void cleanup.catch(() => {});
     const waiting = `Another Witch is rebuilding Witch at ${install}; waiting for its result.`;
-
-    await until('the waiting notice', () =>
-      notices(coordinator).includes(waiting),
-    );
-
+    await when(coordinator, () => notices(coordinator).includes(waiting));
     assert.equal(coordinator.snapshot.phase, 'cleaning');
     release.resolve();
     const rebuilt = `Rebuilt Witch at ${await git(install, 'rev-parse', '--short', tip)}, for its next start.`;
@@ -748,63 +744,57 @@ test("a merge cleanup stops before switching when another Witch's turn starts in
   ]);
 
   const gate = new TurnGate();
-  const previousPath = process.env.PATH;
+  const fetching = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let cleanup: ReturnType<Coordinator['cleanUpMerge']> | undefined;
   let sending: Promise<void> | undefined;
 
   try {
     const { tip } = await mergedOrigin(root, project);
     await other.initialize(project);
-    const bin = join(root, 'bin');
+    const run = commands.runCommand;
 
-    const realGit = (
-      await promisify(execFile)('/usr/bin/which', ['git'])
-    ).stdout.trim();
+    vi.spyOn(commands, 'runCommand').mockImplementation(async (...args) => {
+      if (
+        args[0] === 'git' &&
+        args[1].includes('fetch') &&
+        args[2].cwd === project
+      ) {
+        fetching.resolve();
+        await release.promise;
+      }
 
-    await mkdir(bin);
+      return run(...args);
+    });
 
-    // a node shim's startup on every git call would push the peer's turn past its deadline under load
-    await writeFile(
-      join(bin, 'git'),
-      `#!/bin/sh
-for arg; do
-  if [ "$arg" = fetch ]; then
-    : > '${join(root, 'fetching')}'
-    while [ ! -e '${join(root, 'release')}' ]; do sleep 0.02; done
-  fi
-done
-exec '${realGit}' "$@"
-`,
-      { mode: 0o755 },
-    );
+    cleanup = coordinator.cleanUpMerge(pullRequest(tip));
 
-    process.env.PATH = `${bin}:${previousPath}`;
-    const cleanup = coordinator.cleanUpMerge(pullRequest(tip));
-
-    await until('the fetch', () =>
-      readFile(join(root, 'fetching')).then(
-        () => true,
-        () => false,
-      ),
-    );
+    await Promise.race([
+      fetching.promise,
+      cleanup.then(() => assert.fail('cleanup ended before the fetch')),
+    ]);
 
     agent.gate = gate;
     sending = other.send('Start');
-    await within(gate.entered, 2000, 'the other turn');
-    await writeFile(join(root, 'release'), '');
+
+    await Promise.race([
+      gate.entered,
+      when(other, () =>
+        notices(other).some((text) => text.includes('updating this checkout')),
+      ).then(() =>
+        assert.fail('an ordinary fetch must allow the peer turn to start'),
+      ),
+    ]);
+
+    release.resolve();
     assert.equal(await cleanup, false);
     assert.deepEqual(notices(coordinator), []);
     assert.equal(await git(project, 'branch', '--show-current'), 'feat/x');
     assert.equal(await git(project, 'rev-parse', 'feat/x'), tip);
   } finally {
-    await writeFile(join(root, 'release'), '');
-
-    if (previousPath === undefined) delete process.env.PATH;
-    else process.env.PATH = previousPath;
-
+    release.resolve();
     gate.open();
-
-    if (sending) await within(sending, 2000, 'the other turn');
-
+    await Promise.allSettled([sending, cleanup]);
     await other.close();
     await coordinator.close();
   }

@@ -262,6 +262,7 @@ test('a busy continuation after interrupted revision reporting waits without cac
   const { coordinator, install, tip, expectedHead, entered, commands } =
     await interruptedCleanup('report', t.onTestFinished, true);
 
+  await git(install, 'config', 'core.abbrev', '12');
   const progress: MergeCleanup = {};
   const cleanup = coordinator.cleanUpMerge(pullRequest(tip), install, progress);
   void cleanup.catch(() => {});
@@ -299,7 +300,7 @@ test('a busy continuation after interrupted revision reporting waits without cac
 
   assert.equal(
     notices(coordinator).at(-1),
-    `Rebuilt Witch at ${expectedHead.slice(0, 7)}, for its next start.`,
+    `Rebuilt Witch at ${await git(install, 'rev-parse', '--short', expectedHead)}, for its next start.`,
   );
 
   assert.deepEqual(
