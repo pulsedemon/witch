@@ -12,7 +12,7 @@ import { PentacleActivity } from '../../src/core/pentacle-activity.js';
 import { MouseInput } from '../../src/ui/terminal/mouse.js';
 import { Sidebar } from '../../src/ui/status/Sidebar.js';
 import { sidebarWidth } from '../../src/ui/status/sidebar-layout.js';
-import { until } from './within.js';
+import { onChange } from './within.js';
 
 /** not a TTY, so every write is a whole frame. */
 class Terminal extends EventEmitter {
@@ -30,6 +30,7 @@ class Terminal extends EventEmitter {
   }
   write = (frame: string) => {
     this.frames.push(frame);
+    this.emit('frame');
 
     return true;
   };
@@ -76,6 +77,20 @@ export function show(element: ReactElement, columns = 100, rows = 40) {
     frame: () => stdout.frames.at(-1) ?? '',
     frames: (): readonly string[] => stdout.frames,
     text: () => stripAnsi(stdout.frames.at(-1) ?? ''),
+    async rendered(what: string, ready: () => boolean) {
+      await onChange(
+        (notify) => {
+          stdout.on('frame', notify);
+
+          return () => stdout.off('frame', notify);
+        },
+        ready,
+        what,
+      );
+
+      // Ink attaches the new view's input listeners in an effect after the frame.
+      await setImmediate();
+    },
     resize: (columns: number, rows?: number) => stdout.resize(columns, rows),
     unmount: () => instance.unmount(),
   };
@@ -269,7 +284,7 @@ export const CTRL_P = '\u001b[112;5u';
 
 /** waits for the empty chat composer; its input listeners attach in an effect after the first frame. */
 export const composerReady = (ui: ReturnType<typeof show>) =>
-  until('the composer', () =>
+  ui.rendered('the composer', () =>
     ui.text().includes('Ask the agent, or type /help'),
   );
 
@@ -288,7 +303,10 @@ export async function requestReady() {
 /** types `text` and waits for the composer to show it, so a following key acts on all of it. */
 export async function draft(ui: ReturnType<typeof show>, text: string) {
   ui.stdin.write(text);
-  await until(`${text} in the composer`, () => ui.text().includes(`┃ ${text}`));
+
+  await ui.rendered(`${text} in the composer`, () =>
+    ui.text().includes(`┃ ${text}`),
+  );
 }
 
 /** types `command`, submits it and waits for its view to show `text`. */
@@ -299,7 +317,10 @@ export async function openCommand(
 ) {
   await draft(ui, command);
   ui.stdin.write(ENTER);
-  await until(`${command} to show ${text}`, () => ui.text().includes(text));
+
+  await ui.rendered(`${command} to show ${text}`, () =>
+    ui.text().includes(text),
+  );
 }
 
 export const tools = (prefix: string) =>
@@ -322,7 +343,7 @@ export const approval = {
 /** opens the command picker and waits for it. */
 export async function commands(ui: ReturnType<typeof show>) {
   ui.stdin.write('\u0010');
-  await until('the command picker', () => ui.text().includes('Commands'));
+  await ui.rendered('the command picker', () => ui.text().includes('Commands'));
 }
 
 /** an SGR report of the left button at a zero-based cell: down, held moving there, or up. */
