@@ -4,6 +4,7 @@ import type { FileHandle } from 'node:fs/promises';
 import {
   lstat,
   mkdir,
+  opendir,
   readdir,
   readFile,
   realpath,
@@ -53,7 +54,7 @@ interface Spawned {
   error?: string;
 }
 
-// the path arrives as an argument, so a space or quote in it never becomes script text, with the line the tab types
+// AppleScript receives the directory and the line the tab types as arguments, so neither's spaces or quotes become script text
 const openTab = `on run {typed, directory}
   tell application "Ghostty"
     set surface to new surface configuration
@@ -259,13 +260,14 @@ function commandFailure(command: string, error: unknown): string {
  * as the original: a Godot `.godot`, where a project's tooling can mark the main checkout's running engine, a worktree
  * or submodule, whose `.git` file names a git directory the copy doesn't own, and a virtualenv, whose scripts run the
  * main checkout's interpreter. a nested clone with its own `.git` directory comes along. the merge cleanup's plans and
- * ledgers stay with their checkout.
+ * ledgers stay with their checkout. `copied` gains where in the worktree each copy lands, whether or not it finishes.
  */
 async function seed(
   run: Run,
   main: string,
   worktree: string,
   path: string,
+  copied: string[],
 ): Promise<void> {
   const source = join(main, path).replace(/\/$/, '');
   const target = join(worktree, path).replace(/\/$/, '');
@@ -285,11 +287,12 @@ async function seed(
 
   if (!listed) return;
 
-  // lstat, since a symlink the upstream tracks would carry the copy outside the worktree
-  const placed = await lstat(target).catch(() => undefined);
+  // lstat, since a symlink the upstream tracks would carry the copy outside the worktree. a target that can't be looked
+  // at is reported, not copied over, since a copy is later removed as one
+  const placed = await unlessGone(lstat(target));
 
   if (placed) {
-    // the upstream tracks something in this directory, so its other contents go in one by one
+    // the directory is already there, tracked upstream or made by a hook, so the main checkout's contents go in one by one
     if (path.endsWith('/') && placed.isDirectory()) {
       const failed: string[] = [];
 
@@ -299,6 +302,7 @@ async function seed(
           main,
           worktree,
           `${path}${entry.name}${entry.isDirectory() ? '/' : ''}`,
+          copied,
         ).catch((error: unknown) => {
           failed.push(commandFailure('copy', error));
         });
@@ -330,6 +334,8 @@ async function seed(
     throw new Error(`${path} would land outside the worktree, at ${real}`);
 
   await mkdir(dirname(target), { recursive: true });
+  // through the resolved parent, so a copy behind a symlink the upstream tracks goes by the name git lists it under
+  copied.push(join(relative(root, real), relative(parent, target)));
 
   // node's copyFile can't clone on macOS, so cp -c does, and dependencies and assets cost no space until a copy changes
   const copy = run('cp', ['-c', '-R', source, target], {
@@ -396,8 +402,9 @@ async function seed(
 /**
  * fetches the main worktree's upstream and fills slots 1 to `count` with worktrees detached at it: the registered
  * worktree `slots` names, wherever it moved, else a new `<main>-<i>`, or `<main>-<i>-2` and on when another slot holds
- * that name. a new one gets copies of the main checkout's ignored files and directories, except what `seed` leaves
- * behind, then loses any copy its own rules don't ignore. a slot where `live` finds a session, or where a Witch holds
+ * that name. a new one, or one git left registered when its post-checkout hook failed the add, gets copies of the main
+ * checkout's ignored files and directories, except what `seed` leaves behind, then loses any copy its own rules don't
+ * ignore, and keeps what the hook wrote. a slot where `live` finds a session, or where a Witch holds
  * the lock of a prompt it took or is the process that took one, or where an earlier spawn's prompt still awaits its
  * tab, gets nothing more. each other one gets `pnpm install` if it has a `pnpm-lock.yaml` and a Ghostty tab, with a
  * `prompt` left in its Git directory for the Witch that tab starts, withheld from a slot with an error. never removes
@@ -446,6 +453,13 @@ async function fillSlots(
 
   // a signal would detach git from the terminal, where ssh asks for a passphrase, and a timeout would kill it mid-prompt
   await run('git', ['fetch', remote], { cwd: main, timeout: 0 });
+  let resolved: Promise<string> | undefined;
+
+  /** the commit every add starts at, read once a slot needs it, so a fetch during a hook can't move it under a failed add's check. */
+  const start = () =>
+    (resolved ??= git(main, 'rev-parse', `${ref}^{commit}`).then((commit) =>
+      commit.trim(),
+    ));
 
   const listing = await run(
     'git',
@@ -468,6 +482,205 @@ async function fillSlots(
   const selected = new Map<Spawned, Identity>();
   const held = new Set(slots.values());
 
+  /**
+   * whether a failed add left its worktree behind, as git does when the post-checkout hook fails. an add that timed out
+   * or was signaled doesn't count, since its hook may still be writing there, and neither does a worktree whose hook
+   * moved HEAD off the commit spawn reports it starts at.
+   */
+  const leftBy = async (error: unknown, path: string) => {
+    const { code, killed, signal } = error as {
+      code?: unknown;
+      killed?: unknown;
+      signal?: unknown;
+    };
+
+    if (typeof code !== 'number' || killed === true || signal) return false;
+
+    try {
+      return (
+        (await listWorktrees(run, cwd)).includes(path) &&
+        line(
+          await run('git', ['rev-parse', '--show-toplevel'], {
+            cwd: path,
+            timeout: 60_000,
+          }),
+        ) === (await realpath(path)) &&
+        (await git(path, 'rev-parse', '--symbolic-full-name', 'HEAD')) ===
+          'HEAD\n' &&
+        (await git(path, 'rev-parse', 'HEAD')).trim() === (await start())
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  /**
+   * seeds a worktree this spawn added, then removes the copies its own rules don't ignore. a listed path is a copy by
+   * the file it names, not its spelling, since git and the filesystem can spell one name two ways.
+   */
+  const fill = async (spawned: Spawned) => {
+    if (unread) report(spawned, `ignored files may be missing: ${unread}`);
+
+    const landed: string[] = [];
+
+    for (const path of local)
+      await seed(run, main, spawned.path, path, landed).catch(
+        (error: unknown) => {
+          report(spawned, commandFailure('copy', error));
+        },
+      );
+
+    /** whether a copied directory or one above a copy can't be listed, where the worktree's rules don't ignore it. */
+    const hidden = async () => {
+      const above = new Set<string>();
+
+      for (const copy of landed) {
+        for (let at = dirname(copy); at !== '.'; at = dirname(at))
+          above.add(at);
+
+        // a copied directory can land without its owner's read bit
+        if (
+          (
+            await lstat(join(spawned.path, copy)).catch(() => undefined)
+          )?.isDirectory()
+        )
+          above.add(copy);
+      }
+
+      for (const directory of above)
+        try {
+          await (await opendir(join(spawned.path, directory))).close();
+        } catch {
+          // check-ignore exits 1 for a path no rule covers
+          try {
+            await git(spawned.path, 'check-ignore', '-q', '--', directory);
+          } catch {
+            return true;
+          }
+        }
+
+      return false;
+    };
+
+    const removed: string[] = [];
+    const tried = new Set<string>();
+    const warnings = new Set<string>();
+
+    // the worktree's ignore rules are the upstream's, so a copy they don't cover, such as a secret, could get committed.
+    // what a post-checkout hook left untracked is listed too, and stays
+    try {
+      // removing a copied .gitignore uncovers what it ignored, so the listing repeats while it finds a copy not yet tried
+      for (;;) {
+        const looked = new Map<string, Promise<string | undefined>>();
+
+        /** the files a worktree path and each directory above it name, nearest first; undefined where none can be seen. */
+        const named = (path: string) => {
+          const files: Promise<string | undefined>[] = [];
+
+          for (let at = path; at !== '.'; at = dirname(at)) {
+            if (!looked.has(at))
+              looked.set(
+                at,
+                lstat(join(spawned.path, at), { bigint: true }).then(
+                  ({ dev, ino }) => `${dev}:${ino}`,
+                  () => undefined,
+                ),
+              );
+
+            files.push(looked.get(at)!);
+          }
+
+          return Promise.all(files);
+        };
+
+        const copies = new Set<string>();
+        const holding = new Map<string, string[]>();
+
+        for (const copy of landed) {
+          const [own, ...above] = await named(copy);
+
+          if (!own) continue;
+
+          copies.add(own);
+
+          for (const directory of above) {
+            if (!directory) continue;
+
+            if (!holding.has(directory)) holding.set(directory, []);
+
+            holding.get(directory)!.push(copy);
+          }
+        }
+
+        const scan = await run(
+          'git',
+          ['ls-files', '--others', '--exclude-standard', '-z'],
+          { cwd: spawned.path, timeout: 60_000 },
+        );
+
+        // git exits 0 when it can't read a directory, and a later pass can fall silent once an ignore rule covers it.
+        // only a directory above a copy can hide one: cp fills a copied directory from what it could read. any other
+        // is the hook's, and its warning is not about copies
+        const warning = oneLine(scan.stderr ?? '').trim();
+
+        if (warning && (await hidden())) warnings.add(warning);
+
+        const doomed: string[] = [];
+
+        for (const listed of scan.stdout.split('\0').filter(Boolean)) {
+          const files = await named(listed.replace(/\/$/, ''));
+
+          if (files.some((file) => file && copies.has(file)))
+            doomed.push(listed);
+          // a nested repository is listed as its directory, and nothing inside it is
+          else if (listed.endsWith('/') && files[0])
+            doomed.push(...(holding.get(files[0]) ?? []));
+        }
+
+        const fresh = doomed.filter((path) => !tried.has(path));
+
+        if (!fresh.length) {
+          // a name git's output respelled can answer to another file, which went in its place
+          const back = doomed.filter((path) => removed.includes(path));
+
+          if (back.length)
+            warnings.add(`still listed after removal: ${back.join(', ')}`);
+
+          break;
+        }
+
+        for (const path of fresh) {
+          tried.add(path);
+          const file = join(spawned.path, path);
+
+          try {
+            // a name git's output can't carry, such as one that isn't UTF-8, addresses nothing
+            if (await unlessGone(lstat(file))) {
+              await rm(file, { recursive: true, force: true });
+              removed.push(path);
+            } else warnings.add(`git lists ${path}, which names no file`);
+          } catch (error) {
+            warnings.add(failure(error));
+          }
+        }
+      }
+    } catch (error) {
+      warnings.add(commandFailure('ls-files', error));
+    }
+
+    if (removed.length)
+      report(
+        spawned,
+        `removed copies the worktree doesn't ignore: ${removed.join(', ')}`,
+      );
+
+    if (warnings.size)
+      report(
+        spawned,
+        `copies the worktree doesn't ignore may remain: ${[...warnings].join(', ')}`,
+      );
+  };
+
   for (let index = 1; index <= count; index++) {
     let path = slots.get(index);
 
@@ -489,64 +702,35 @@ async function fillSlots(
     results.push(spawned);
 
     if (!registered.includes(spawned.path)) {
+      // a worktree another command registered here since the first listing may still be checking out or in its hook
       try {
-        await git(main, 'worktree', 'add', '--detach', spawned.path, ref);
-        spawned.created = true;
+        if ((await listWorktrees(run, cwd)).includes(spawned.path))
+          throw new Error(
+            'another command added a worktree here; spawn again once it is ready',
+          );
       } catch (error) {
         spawned.error = failure(error);
 
         continue;
       }
 
-      if (unread) report(spawned, `ignored files may be missing: ${unread}`);
-
-      for (const path of local)
-        await seed(run, main, spawned.path, path).catch((error: unknown) => {
-          report(spawned, commandFailure('copy', error));
-        });
-
-      // the worktree's ignore rules are the upstream's, so a copy they don't cover, such as a secret, could get committed.
-      // a new worktree has nothing untracked of its own
       try {
-        const removed: string[] = [];
-
-        // removing a copied .gitignore uncovers what it ignored, so the listing repeats until it's empty
-        for (;;) {
-          const unignored = (
-            await git(
-              spawned.path,
-              'ls-files',
-              '--others',
-              '--exclude-standard',
-              '-z',
-            )
-          )
-            .split('\0')
-            .filter(Boolean);
-
-          if (!unignored.length) break;
-
-          // a nested clone is listed as its directory
-          for (const path of unignored)
-            await rm(join(spawned.path, path), {
-              recursive: true,
-              force: true,
-            });
-
-          removed.push(...unignored);
-        }
-
-        if (removed.length)
-          report(
-            spawned,
-            `removed copies the worktree doesn't ignore: ${removed.join(', ')}`,
-          );
-      } catch (error) {
-        report(
-          spawned,
-          `copies the worktree doesn't ignore may remain: ${commandFailure('ls-files', error)}`,
+        await git(
+          main,
+          'worktree',
+          'add',
+          '--detach',
+          spawned.path,
+          await start(),
         );
+      } catch (error) {
+        spawned.error = failure(error);
+
+        if (!(await leftBy(error, spawned.path))) continue;
       }
+
+      spawned.created = true;
+      await fill(spawned);
     }
 
     try {
@@ -623,7 +807,7 @@ async function fillSlots(
     // asked again, since a session can open in a slot while a later one installs
     if (!(await idle(spawned))) continue;
 
-    // one a slot, so a tab's token takes no other slot's prompt
+    // one per slot, so a tab's token takes no other slot's prompt
     const token = randomUUID();
     let file: string | undefined;
 
