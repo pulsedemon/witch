@@ -319,6 +319,7 @@ export class Coordinator {
     this.link = new SessionLink(
       {
         conversation: () => this.current(),
+        reviewHold: () => this.fileReviews.hold,
         record: () => this.record,
         files: () => this.files!,
         workspace: () => this.workspace!,
@@ -336,9 +337,8 @@ export class Coordinator {
         turnOpen: () => this.turns.turnOpen,
         unlistedRunStarted: (conversation) => this.runs.forget(conversation),
         publish: (update) => this.publish(update),
-        display: this.output.display,
+        output: this.output,
         notice: (text, options) => this.notice(text, options),
-        background: this.output.background,
         save: () => this.save(),
         persist: (operation) => this.persist(operation),
         retain: (id, context) => this.turns.retain(id, context),

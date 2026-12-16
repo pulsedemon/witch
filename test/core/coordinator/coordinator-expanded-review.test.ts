@@ -417,6 +417,7 @@ async function expanding(
       return [{ code: 1, status: 'failed', report: 'reviewer refused' }];
 
     if (deletions) {
+      assert.equal(x.a.a.sessions.at(-1)!.options.reviewHold!(), undefined);
       assert.match(brief, /deleted by the outgoing commits/);
       assert.match(brief, /^-export const limit = 2;/m);
       assert.match(brief, /^-export const expected = 1;/m);

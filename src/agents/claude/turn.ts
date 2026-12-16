@@ -29,6 +29,8 @@ export interface Turn {
     { prompt?: string; pending: boolean; contextOnly?: true }
   >;
   inputError?: string;
+  /** a result arrived and only context-only input has started since, so the run that took it is Claude Code's own. */
+  spent?: boolean;
   commandRecords: Map<string, { records: string[]; writeAttempted: boolean }>;
   initialInput?: string;
   /** the Witch context message sent ahead of a typed `initialInput`; its result isn't the turn's answer. */
@@ -444,7 +446,12 @@ export function acknowledgeInput(
   )
     turn.initialReportDelivery = delivery;
 
-  if (state === 'started' && input.pending) turn.result = undefined;
+  if (state === 'started' && input.pending) {
+    turn.spent =
+      input.contextOnly === true && (turn.spent === true || !!turn.result);
+
+    turn.result = undefined;
+  }
 
   input.pending = false;
 

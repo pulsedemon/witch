@@ -7,6 +7,7 @@ import type {
   AgentStopOptions,
   AnswerTokens,
   ExhaustedLimit,
+  ReviewHold,
 } from '../agents/types.js';
 import type { MemoryScope } from '../memory/memory.js';
 import type { Workspace } from '../memory/workspace.js';
@@ -31,8 +32,8 @@ import {
   clearConversationContext,
   recordSession,
   type ConversationRecord,
-  type DisplayUpdate,
 } from './state.js';
+import type { ConversationOutput } from './conversation-output.js';
 import type { AccountUsage } from './runtime/usage.js';
 import type { WorkTreeChanges } from './repository/work-tree-changes.js';
 
@@ -45,6 +46,8 @@ type ToolEvent = Extract<AgentEvent, { type: 'tool' }>;
 
 interface LinkHost {
   conversation(): ConversationRecord;
+
+  reviewHold(): ReviewHold | undefined;
 
   record(): ConversationRecord | undefined;
 
@@ -72,14 +75,9 @@ interface LinkHost {
 
   publish(update: Partial<Snapshot>): void;
 
-  display(update: DisplayUpdate): void;
+  output: Pick<ConversationOutput, 'display' | 'background'>;
 
   notice: Coordinator['notice'];
-
-  background(
-    event: Extract<AgentEvent, { type: 'subagent' | 'command' }>,
-    cwd?: string,
-  ): void;
 
   save(): Promise<void>;
 
@@ -181,7 +179,7 @@ export class SessionLink {
     this.host.publish({ completedTurn: undefined, completedRun: undefined });
     await this.host.save();
 
-    this.host.display({
+    this.host.output.display({
       id: randomUUID(),
       kind: 'notice',
       text: 'Context cleared. The agent cannot see anything above this line.',
@@ -408,6 +406,7 @@ export class SessionLink {
             ) ?? undefined)
           : stored?.effort,
         memoryDirectories: workspace.directories(scope),
+        reviewHold: () => this.host.reviewHold(),
         automaticCompaction: true,
         signal: this.aborter.signal,
         onEvent: (event) => {
@@ -663,7 +662,7 @@ export class SessionLink {
           .join('\n\n');
     }
 
-    for (const event of events) this.host.background(event);
+    for (const event of events) this.host.output.background(event);
 
     return {
       native: undefined,
@@ -741,11 +740,11 @@ export class SessionLink {
             ));
 
       if (this.live(agent) || finishing)
-        host.background(event, conversation.cwd);
+        host.output.background(event, conversation.cwd);
     } else if (event.type === 'command') {
       if (event.command.status === 'running') this.independentWrites++;
 
-      if (this.live(agent)) host.background(event, conversation.cwd);
+      if (this.live(agent)) host.output.background(event, conversation.cwd);
     } else if (event.type === 'running') {
       const live = this.live(agent);
 
@@ -775,7 +774,7 @@ export class SessionLink {
     } else if (event.type === 'reasoned') {
       if (this.live(agent)) host.publish({ reasonedAt: Date.now() });
     } else if (event.type === 'spell') {
-      host.display(castRow(event.cast, conversation.cwd));
+      host.output.display(castRow(event.cast, conversation.cwd));
     } else if (event.type === 'retracted') {
       for (const id of event.ids) {
         // found by suffix: a row can belong to an earlier activity, and a message streamed across a turn's start has one in each.
@@ -788,7 +787,7 @@ export class SessionLink {
           );
 
         for (const row of rows)
-          host.display({
+          host.output.display({
             id: row.id,
             kind: row.kind,
             text: '',
@@ -808,7 +807,7 @@ export class SessionLink {
         else tools.set(event.id, id);
       }
 
-      host.display(agentDisplay(event, id, agent, conversation.cwd));
+      host.output.display(agentDisplay(event, id, agent, conversation.cwd));
 
       if (event.type === 'tool')
         this.observe(event, id, conversation.cwd, commands, files);
@@ -864,7 +863,7 @@ export class SessionLink {
             this.host.snapshot().items.some((item) => item.id === id);
 
           if ((diff.length || text) && !files.closed && shown())
-            this.host.display({
+            this.host.output.display({
               id,
               kind: 'tool',
               title: '',

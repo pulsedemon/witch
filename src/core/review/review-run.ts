@@ -10,7 +10,7 @@ import {
   NativeStopTimeout,
   stopDeadline,
 } from '../../agents/shutdown.js';
-import type { AgentStopOptions } from '../../agents/types.js';
+import type { AgentStopOptions, ReviewHold } from '../../agents/types.js';
 import { ReviewLifetime } from './review-lifetime.js';
 import { errorMessage } from '../../errors.js';
 import type { SessionCoordination } from '../coordination/coordination.js';
@@ -178,6 +178,11 @@ export class FileReviews {
 
   get active(): boolean {
     return !!this.current;
+  }
+
+  /** the files the running review reads. reviewers retained past a stop have no outcome left to protect. */
+  get hold(): ReviewHold | undefined {
+    return this.current?.retained ? undefined : this.current?.held;
   }
 
   /** closes reviewer admission before preserving the batch, under the caller's stop deadline. */
@@ -765,7 +770,9 @@ async function runReview(
     await verifyDirectories();
 
     const snapshot = await bounded(() =>
-      snapshotTargets(cwd, files, roots, signal, control),
+      lifetime.reading(cwd, files, () =>
+        snapshotTargets(cwd, files, roots, signal, control),
+      ),
     );
 
     await verifyDirectories();
