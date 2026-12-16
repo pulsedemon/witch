@@ -10,7 +10,11 @@ Witch drives the Codex and Claude Code versions it pins, signed in under your ow
 
 ## Install
 
-Install Node.js (the version in `package.json` `engines`), pnpm and Git 2.43 or newer. `pnpm install` brings the pinned Claude Code, Codex and opencode. Sign in once with `pnpm exec codex login` and `node_modules/@anthropic-ai/claude-agent-sdk/../claude-agent-sdk-<platform>/claude auth login`, where `<platform>` is like `darwin-arm64`. Native installs share these logins. Connect OpenRouter for opencode with `pnpm exec opencode auth login` and choose "ZDR only" for "All other models" in OpenRouter's privacy settings; once it is connected, Witch offers opencode for familiar launches that meet [its launch requirements](docs/rules.md#witch-commands-and-compaction). VS Code handles file links other than images and memory editing, which needs it at `/Applications/Visual Studio Code.app`, and a signed-in `gh` adds the branch's pull request to the status line, or one whose branch the checkout left, when HEAD is detached or Witch confirms the checked-out branch has none, and no conflict is cached, and lets Witch clean up after it merges.
+Install Node.js (the version in `package.json` `engines`), pnpm and Git 2.43 or newer. `pnpm install` brings the pinned Claude Code, Codex and opencode. Sign in once with `pnpm exec codex login` and `node_modules/@anthropic-ai/claude-agent-sdk/../claude-agent-sdk-<platform>/claude auth login`, where `<platform>` is like `darwin-arm64`. Native installs share these logins.
+
+Connecting OpenRouter authorizes Witch to send task context for every familiar it routes there, including plan and code reviews, without asking again for each launch. Choose "ZDR only" for "All other models" in OpenRouter's privacy settings and connect with `pnpm exec opencode auth login`. Witch then offers opencode for familiar launches that meet [its launch requirements](docs/rules.md#witch-commands-and-compaction).
+
+VS Code handles file links other than images and memory editing, which needs it at `/Applications/Visual Studio Code.app`, and a signed-in `gh` adds the branch's pull request to the status line, or one whose branch the checkout left, when HEAD is detached or Witch confirms the checked-out branch has none, and no conflict is cached, and lets Witch clean up after it merges.
 
 Lock observation requires macOS's `/usr/bin/perl` with its core `Fcntl` module. Installing the native dependency requires Python 3 and Xcode Command Line Tools.
 
@@ -36,11 +40,13 @@ Other Witch sessions and exclusive task claims are described under [session coor
 
 Agents delegate work through the [familiar reporting path](docs/rules.md#native-adapters-and-execution) on Claude, Codex or opencode, with native identity, activity and a saved report. `/delegation` configures work placement, model families, review familiars' effort and the coordinator reserve threshold.
 
-Using Witch means accepting that its agents fix small flaws they find in the same pull request, even outside the request's scope, unless you ask for a narrow change or only for a review. [nativePrompt](src/core/prompts.ts) owns that rule and the precedence of Witch's rules over conflicting user-global rules, project instructions and spell instructions; native system and developer instructions and permission requirements still come first.
+When you authorize edits, Witch's agents fix small flaws they find in the same pull request, even outside the request's scope. They respect explicit requests for a narrow change, leave code claimed by another session to its owner and make no edits for review-only requests. [nativePrompt](src/core/prompts.ts) owns that rule and the precedence of Witch's rules over conflicting user-global rules, project instructions and spell instructions. Native system and developer instructions and permission requirements still come first.
 
-Witch repairs a directory moved on the same volume on its own the next time it starts there or anywhere else: its conversations, prompt history, spawned worktrees' Git links and shared-memory paths. For a move it can't prove, such as a copy to another volume, its startup notice gives the `--recover-directory` command to run from the new location.
+Witch automatically repairs conversations, prompt history, spawned worktrees' Git links and shared-memory paths the next time it starts after a directory moves on the same volume. If Witch can't verify the move, such as after a copy to another volume, run the startup notice's `--recover-directory` command from the new location to preview the repair. Check the proposed changes, then repeat the command with `--apply` to make them.
 
-Witch names each tab by its current task and repeats notifications while a request, memory recovery or fatal error waits for you. A successful settled turn gets a notification, and so does a successful run the agent starts on its own, such as after a familiar or brew reports, when it ends with no background command, a familiar's included, workflow or native subagent still running, no Witch turn other than a peer answer admitted when it ended and no stop asked while it ran. That alert waits for the session to settle and shares a turn's alert that hasn't shown yet. [Terminal attention](src/ui/terminal/terminal.ts) owns eligibility and title selection. [Desktop scheduling](src/persistence/notifications.ts) spaces alerts across sessions sharing a state directory; bursts can wait, and stale alerts cancel. Titles and bells keep their timing, except that a run's alert, bell included, waits while an alert just shown is still being saved.
+Witch names each tab by its current task and repeats notifications while a request, memory recovery or fatal error waits for you. Once a successful turn settles, Witch sends a completion notification if the turn handled your prompt, delivered a familiar report, resumed work after a handoff or accepted a steer from you.
+
+A successful run the agent starts on its own, such as after a familiar or brew reports, qualifies if no stop was requested while it ran and it ends with no background command (including a familiar's), workflow or native subagent still running and no Witch turn other than a peer answer in progress. That alert waits for the session to settle and shares a turn's alert that hasn't shown yet. [Terminal attention](src/ui/terminal/terminal.ts) owns eligibility and title selection. [Desktop scheduling](src/persistence/notifications.ts) spaces alerts across sessions sharing a state directory. Bursts can wait, and stale alerts cancel. Titles and bells keep their timing, except that a run's alert, bell included, waits while an alert just shown is still being saved.
 
 Ghostty controls banners, sound and dock attention. It suppresses notifications for its focused tab in the active window; macOS notification permission and Focus settings also apply. Other state directories and unrelated programs can still collide with Witch's sends. Terminal buffering or a crash between output and schedule persistence can also defeat spacing. Manual tab titles can override Witch's title, and notification forwarding through tmux is not guaranteed.
 
@@ -61,7 +67,7 @@ pnpm install --frozen-lockfile
 pnpm check
 ```
 
-Installing dependencies enables the [pre-commit hook](.husky/pre-commit), which runs ESLint, Prettier and the React Compiler check on the staged files. Fix reported errors, or run `pnpm format` for formatting, and retry the commit. The [ci workflow](.github/workflows/ci.yml) runs the complete `pnpm check` on Linux.
+Installing dependencies enables the [pre-commit hook](.husky/pre-commit). It selects staged paths and runs the applicable ESLint, Prettier and React Compiler checks on their working-tree contents. Fix reported errors, using `pnpm format` for formatting, then stage your fixes before retrying the commit. The [ci workflow](.github/workflows/ci.yml) runs the complete `pnpm check` on Linux.
 
 `pnpm check` also builds `dist`. Agents validating a checkout installed as `witch` must use a disposable copy unless an installed rebuild is authorized. Keep `TMPDIR` outside that copy so fixtures that model non-repositories do not inherit its Git identity. Running the app and native checks requires the [installation prerequisites](#install).
 
@@ -114,7 +120,7 @@ python3 scripts/check-scratch-lifetime.py "$PWD/src/cli.ts"
 python3 scripts/check-scratch-lifetime.py "$PWD/dist/cli.js"
 ```
 
-To add another installed agent, implement [AgentAdapter](src/agents/types.ts), register it in [registry.ts](src/agents/registry.ts), pin its package in [nativeExecutable](src/agents/executable.ts), and add protocol tests that prove its observable turn, approval, cancellation and resume behavior. The coordinator and UI consume the existing contract. What an adapter owns is in the [rules](docs/rules.md).
+To add another installed agent, pin its package in [package.json](package.json) and add its binary resolver to the [`pinned` map used by `nativeExecutable`](src/agents/executable.ts). Implement [AgentAdapter](src/agents/types.ts), register it in [registry.ts](src/agents/registry.ts) and add protocol tests that prove its observable turn, approval, cancellation and resume behavior. The coordinator and UI consume the existing contract. What an adapter owns is in the [rules](docs/rules.md).
 
 [package.json](package.json) pins the Claude Code (through `@anthropic-ai/claude-agent-sdk`), Codex and opencode (through `@opencode/cli`) versions Witch runs, and its lockfile owns the rest. The [native protocol manifest](test/fixtures/native/manifest.json) records the CLI version, model and launch arguments each capture used. A scenario recaptured on a later pin carries its own `version`, and `sdk` for Claude, over its runtime's.
 
@@ -155,7 +161,7 @@ The Claude recording verifies that a result waits for native idle. Its result al
 Dependabot opens one weekly pull request that bumps the Claude and Codex pins, and a separate one for `@opencode/cli`, which `native:check` doesn't cover: take that one after a live opencode familiar passes on it. To take the native-runtimes pull request:
 
 1. ci runs typecheck, the replays and the schema guard in [native-pins.test.ts](test/agents/native-pins.test.ts). When the guard fails, `pnpm native:schema`, run with `WITCH_CODEX_EXECUTABLE` unset, writes the pinned Codex's experimental schema over `test/fixtures/native/codex/protocol.schema.json`; compare the diff with the interface table above.
-2. From a checkout of the bump branch, run `pnpm native:check --runtime <runtime> --previous-root <a checkout on main> --out "$(mktemp -d -p "$TMPDIR")/check" --allow-account-usage` for each runtime. The two checkouts must differ, or both sides resolve to the same binary.
+2. Install dependencies in both the bump branch checkout and a separate checkout of `main`. Set `main_checkout` to the path of the `main` checkout. From the bump branch, run `pnpm native:check --runtime "$runtime" --previous-root "$main_checkout" --out "$(mktemp -d -p "$TMPDIR")/check" --allow-account-usage` once with `runtime=claude` and once with `runtime=codex`.
 3. Recapture fixtures only when a replay or live check fails, as below.
 4. After merging, run `/restart` in each open Witch session; [native runtime versions](docs/rules.md#native-runtime-versions) says what a session that hasn't restarted can lose.
 
@@ -168,7 +174,7 @@ codex=$(node --import tsx --input-type=module -e "const { nativeExecutable } = a
 "$codex" app-server generate-json-schema --out "$capture_root/stable"
 ```
 
-Capture `basic`, `control`, `background` and `spell` separately for each runtime, and `idle-run` for Claude, using explicit available models and a new output directory each time:
+Replay uses one model per runtime. For a partial recapture, pass that runtime's model from the [manifest](test/fixtures/native/manifest.json). To switch to another available model, recapture every scenario for that runtime. Record `basic`, `control`, `background` and `spell` separately, plus `idle-run` for Claude. Use a new output directory each time.
 
 ```sh
 pnpm test:record-native --runtime codex --model "$codex_model" --scenario basic --out "$capture_root/codex-basic"
