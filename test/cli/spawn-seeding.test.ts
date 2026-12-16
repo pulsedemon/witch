@@ -80,7 +80,7 @@ test('a copy that lands behind a symlink the upstream tracks is removed under th
   assert.equal(await git(slot(1), 'status', '--porcelain'), '');
 });
 
-test('a copy inside a repository the hook cloned is removed, and the repository stays', async () => {
+test('a copy inside a repository the hook initialized is removed, and the repository stays', async () => {
   const { main, slot } = await checkout();
   await writeFile(join(main, '.gitignore'), 'vendor/\n');
   await mkdir(join(main, 'vendor', 'lib'), { recursive: true });
@@ -229,7 +229,7 @@ test('a copy that cannot be removed is reported, and the others are still remove
   }
 });
 
-test('a decomposed copy inside a repository the hook cloned is removed', async () => {
+test('a decomposed copy inside a repository the hook initialized is removed', async () => {
   const { main, slot } = await checkout();
   await writeFile(join(main, '.gitignore'), 'vendor/\n');
   await mkdir(join(main, 'vendor', 'lib'), { recursive: true });
@@ -245,32 +245,42 @@ test('a decomposed copy inside a repository the hook cloned is removed', async (
 
 test('a warning from a pass that removes a copy is still reported when the next pass is silent', async () => {
   const { main, slot } = await checkout();
-  await writeFile(join(main, '.gitignore'), 'out/\n');
+  await writeFile(join(main, '.gitignore'), 'out/\nsecret\n');
   await mkdir(join(main, 'out'));
   await writeFile(join(main, 'out', 'a.bin'), 'secret');
+  await writeFile(join(main, 'secret'), 'token');
+  await hook(main, 'mkdir out && chmod 300 out');
   const { run: recorded } = recording();
   let scans = 0;
 
+  // as when the removed copy was a .gitignore, and an upstream rule covers the directory again
   const run: Run = async (command, args, options) => {
     const result = await recorded(command, args, options);
 
-    return options.cwd === slot(1) && args[0] === 'ls-files' && !scans++
-      ? { ...result, stderr: "warning: could not open directory 'out/sub/'\n" }
+    return options.cwd === slot(1) && args[0] === 'ls-files' && scans++
+      ? { ...result, stderr: '' }
       : result;
   };
 
-  const [spawned] = (await spawnWorktrees(main, 1, { run, live })).slots;
+  try {
+    const [spawned] = (await spawnWorktrees(main, 1, { run, live })).slots;
 
-  assert.equal(
-    spawned!.error,
-    "removed copies the worktree doesn't ignore: out/a.bin, copies the worktree doesn't ignore may remain: warning: could not open directory 'out/sub/'",
-  );
+    assert.equal(
+      spawned!.error,
+      "removed copies the worktree doesn't ignore: secret, copies the worktree doesn't ignore may remain: warning: could not open directory 'out/': Permission denied",
+    );
+
+    assert.equal(scans, 2);
+  } finally {
+    await chmod(join(slot(1), 'out'), 0o755);
+  }
 });
 
-test('a copy git still lists after its removal is reported, and the cleanup ends', async () => {
+test('a path in a copy that git still lists after its removal is reported, and the cleanup ends', async () => {
   const { main, slot } = await checkout();
-  await writeFile(join(main, '.gitignore'), 'secret\n');
-  await writeFile(join(main, 'secret'), 'token');
+  await writeFile(join(main, '.gitignore'), 'out/\n');
+  await mkdir(join(main, 'out'));
+  await writeFile(join(main, 'out', 'a.bin'), 'secret');
   const { run: recorded } = recording();
 
   // as for a name git's output can't carry, which addresses no file
@@ -278,7 +288,7 @@ test('a copy git still lists after its removal is reported, and the cleanup ends
     const result = await recorded(command, args, options);
 
     return options.cwd === slot(1) && args[0] === 'ls-files'
-      ? { ...result, stdout: 'secret\0' }
+      ? { ...result, stdout: 'out/ghost\0' }
       : result;
   };
 
@@ -286,7 +296,7 @@ test('a copy git still lists after its removal is reported, and the cleanup ends
 
   assert.equal(
     spawned!.error,
-    "removed copies the worktree doesn't ignore: secret, copies the worktree doesn't ignore may remain: still listed after removal: secret",
+    "removed copies the worktree doesn't ignore: out/ghost, copies the worktree doesn't ignore may remain: still listed after removal: out/ghost",
   );
 });
 
@@ -306,10 +316,10 @@ test('a worktree whose post-checkout hook failed is seeded by the spawn that add
   ]);
 });
 
-test('a worktree whose failing hook moved HEAD off the upstream is not seeded or opened', async () => {
+test('a worktree whose failing hook moved HEAD off the upstream commit is not seeded or opened', async () => {
   const { main, slot } = await checkout();
   await ignoredEnv(main);
-  await hook(main, 'git checkout -q -b elsewhere; exit 3');
+  await hook(main, 'git checkout -q --detach HEAD~1; exit 3');
   const { run, tabs } = recording();
   const [spawned] = (await spawnWorktrees(main, 1, { run, live })).slots;
   assert.match(spawned!.error!, /git worktree add /);
@@ -343,10 +353,10 @@ test('a worktree left by an add that timed out is not seeded or opened, since it
   assert.deepEqual(tabs(), []);
 });
 
-test("a worktree another command adds at a slot's path after spawn's first listing is reused, not seeded", async () => {
+test("a worktree another command adds at a slot's path after spawn's first listing is left alone, since it may not be ready", async () => {
   const { main, slot } = await checkout();
   await ignoredEnv(main);
-  const { run: recorded, tabs } = recording();
+  const { run: recorded, installs, tabs } = recording();
   let adds = 0;
 
   const run: Run = async (command, args, options) => {
@@ -362,12 +372,31 @@ test("a worktree another command adds at a slot's path after spawn's first listi
   };
 
   assert.deepEqual((await spawnWorktrees(main, 1, { run, live })).slots, [
-    { path: slot(1), slot: true, created: false, opened: true },
+    {
+      path: slot(1),
+      slot: false,
+      created: false,
+      opened: false,
+      error:
+        'another command added a worktree here; spawn again once it is ready',
+    },
   ]);
 
   assert.equal(adds, 0);
   assert.equal(await exists(join(slot(1), '.env.local')), false);
-  assert.deepEqual(tabs(), [[slot(1)]]);
+  assert.deepEqual(installs(), []);
+  assert.deepEqual(tabs(), []);
+});
+
+test('a copy whose name unicode normalization would respell is still removed', async () => {
+  const { main, slot } = await checkout();
+  await writeFile(join(main, '.gitignore'), 'out/\n');
+  await mkdir(join(main, 'out'));
+  // the angstrom sign, which NFC turns into another letter and macOS git lists unchanged
+  await writeFile(join(main, 'out', 'Å.env'), 'token');
+  await hook(main, 'mkdir out && echo own > out/own.txt');
+  await spawnWorktrees(main, 1, { run: recording().run, live });
+  assert.deepEqual(await readdir(join(slot(1), 'out')), ['own.txt']);
 });
 
 test('a worktree listing that fails before an add costs that slot alone', async () => {
@@ -393,4 +422,36 @@ test('a worktree listing that fails before an add costs that slot alone', async 
 
   assert.equal(created!.created, true);
   assert.deepEqual(tabs(), [[slot(2)]]);
+});
+
+test('an upstream commit that cannot be resolved costs only the slots that need a new worktree', async () => {
+  const { main, slot } = await checkout();
+  const { run: recorded, tabs } = recording();
+  await spawnWorktrees(main, 1, { run: recorded, live: async () => true });
+
+  const run: Run = (command, args, options) =>
+    args[0] === 'rev-parse' && args[1]?.endsWith('^{commit}')
+      ? Promise.reject(
+          Object.assign(new Error('fatal: bad revision'), { code: 128 }),
+        )
+      : recorded(command, args, options);
+
+  const [reused, failed] = (await spawnWorktrees(main, 2, { run, live })).slots;
+
+  assert.deepEqual(reused, {
+    path: slot(1),
+    slot: true,
+    created: false,
+    opened: true,
+  });
+
+  assert.deepEqual(failed, {
+    path: slot(2),
+    slot: false,
+    created: false,
+    opened: false,
+    error: 'fatal: bad revision',
+  });
+
+  assert.deepEqual(tabs(), [[slot(1)]]);
 });

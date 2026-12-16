@@ -4,6 +4,7 @@ import type { FileHandle } from 'node:fs/promises';
 import {
   lstat,
   mkdir,
+  opendir,
   readdir,
   readFile,
   realpath,
@@ -291,7 +292,7 @@ async function seed(
   const placed = await unlessGone(lstat(target));
 
   if (placed) {
-    // the upstream tracks something in this directory, so its other contents go in one by one
+    // the directory is already there, tracked upstream or made by a hook, so the main checkout's contents go in one by one
     if (path.endsWith('/') && placed.isDirectory()) {
       const failed: string[] = [];
 
@@ -452,6 +453,13 @@ async function fillSlots(
 
   // a signal would detach git from the terminal, where ssh asks for a passphrase, and a timeout would kill it mid-prompt
   await run('git', ['fetch', remote], { cwd: main, timeout: 0 });
+  let resolved: Promise<string> | undefined;
+
+  /** the commit every add starts at, read once a slot needs it, so a fetch during a hook can't move it under a failed add's check. */
+  const start = () =>
+    (resolved ??= git(main, 'rev-parse', `${ref}^{commit}`).then((commit) =>
+      commit.trim(),
+    ));
 
   const listing = await run(
     'git',
@@ -499,15 +507,17 @@ async function fillSlots(
         ) === (await realpath(path)) &&
         (await git(path, 'rev-parse', '--symbolic-full-name', 'HEAD')) ===
           'HEAD\n' &&
-        (await git(path, 'rev-parse', 'HEAD')) ===
-          (await git(main, 'rev-parse', `${ref}^{commit}`))
+        (await git(path, 'rev-parse', 'HEAD')).trim() === (await start())
       );
     } catch {
       return false;
     }
   };
 
-  /** seeds a worktree this spawn added, then removes the copies its own rules don't ignore. */
+  /**
+   * seeds a worktree this spawn added, then removes the copies its own rules don't ignore. a listed path is a copy by
+   * the file it names, not its spelling, since git and the filesystem can spell one name two ways.
+   */
   const fill = async (spawned: Spawned) => {
     if (unread) report(spawned, `ignored files may be missing: ${unread}`);
 
@@ -520,37 +530,23 @@ async function fillSlots(
         },
       );
 
-    // where git lists names composed, as on macOS, it does so whichever form readdir gave seed
-    const composed = await git(
-      spawned.path,
-      'config',
-      '--type=bool',
-      '--default=false',
-      '--get',
-      'core.precomposeUnicode',
-    ).then(
-      (answer) => answer.trim() === 'true',
-      () => false,
-    );
+    /** whether a directory above a copy can't be listed. */
+    const hidden = async () => {
+      const above = new Set<string>();
 
-    const listedAs = (path: string) =>
-      composed ? path.normalize('NFC') : path;
+      for (const copy of landed)
+        for (let at = dirname(copy); at !== '.'; at = dirname(at))
+          above.add(at);
 
-    /** a directory git couldn't read matters when it holds a copy or sits in one; any other is the hook's. */
-    const concerns = (warning: string) =>
-      landed.some((copy) => {
-        const name = listedAs(copy);
+      for (const directory of above)
+        try {
+          await (await opendir(join(spawned.path, directory))).close();
+        } catch {
+          return true;
+        }
 
-        return (
-          warning.includes(`'${name}/`) ||
-          name
-            .split('/')
-            .slice(0, -1)
-            .some((_, depth, parts) =>
-              warning.includes(`'${parts.slice(0, depth + 1).join('/')}/'`),
-            )
-        );
-      });
+      return false;
+    };
 
     const removed: string[] = [];
     const tried = new Set<string>();
@@ -561,31 +557,66 @@ async function fillSlots(
     try {
       // removing a copied .gitignore uncovers what it ignored, so the listing repeats while it finds a copy not yet tried
       for (;;) {
+        const looked = new Map<string, Promise<string | undefined>>();
+
+        /** the files a worktree path and each directory above it name, nearest first; undefined where none can be seen. */
+        const named = (path: string) => {
+          const files: Promise<string | undefined>[] = [];
+
+          for (let at = path; at !== '.'; at = dirname(at)) {
+            if (!looked.has(at))
+              looked.set(
+                at,
+                lstat(join(spawned.path, at), { bigint: true }).then(
+                  ({ dev, ino }) => `${dev}:${ino}`,
+                  () => undefined,
+                ),
+              );
+
+            files.push(looked.get(at)!);
+          }
+
+          return Promise.all(files);
+        };
+
+        const copies = new Set<string>();
+        const holding = new Map<string, string[]>();
+
+        for (const copy of landed) {
+          const [own, ...above] = await named(copy);
+
+          if (!own) continue;
+
+          copies.add(own);
+
+          for (const directory of above)
+            if (directory)
+              holding.set(directory, [...(holding.get(directory) ?? []), copy]);
+        }
+
         const scan = await run(
           'git',
           ['ls-files', '--others', '--exclude-standard', '-z'],
           { cwd: spawned.path, timeout: 60_000 },
         );
 
-        // git exits 0 when it can't read a directory, and a later pass can fall silent once an ignore rule covers it
-        for (const warning of (scan.stderr ?? '').split('\n'))
-          if (concerns(warning)) warnings.add(oneLine(warning).trim());
+        // git exits 0 when it can't read a directory, and a later pass can fall silent once an ignore rule covers it.
+        // only a directory above a copy can hide one: cp fills a copied directory from what it could read. any other
+        // is the hook's, and its warning is not about copies
+        const warning = oneLine(scan.stderr ?? '').trim();
+
+        if (warning && (await hidden())) warnings.add(warning);
 
         const doomed: string[] = [];
 
         for (const listed of scan.stdout.split('\0').filter(Boolean)) {
-          // a nested clone is listed as its directory, and nothing inside it is
-          const path = listed.replace(/\/$/, '');
+          const files = await named(listed.replace(/\/$/, ''));
 
-          if (landed.some((copy) => within(path, listedAs(copy))))
+          if (files.some((file) => file && copies.has(file)))
             doomed.push(listed);
-          else if (listed.endsWith('/'))
-            for (const copy of landed)
-              if (
-                within(listedAs(copy), path) &&
-                (await unlessGone(lstat(join(spawned.path, copy))))
-              )
-                doomed.push(copy);
+          // a nested repository is listed as its directory, and nothing inside it is
+          else if (listed.endsWith('/') && files[0])
+            doomed.push(...(holding.get(files[0]) ?? []));
         }
 
         const fresh = doomed.filter((path) => !tried.has(path));
@@ -650,29 +681,35 @@ async function fillSlots(
     results.push(spawned);
 
     if (!registered.includes(spawned.path)) {
-      let taken: boolean;
-
-      // a worktree another command registered here since the first listing is reused, not seeded
+      // a worktree another command registered here since the first listing may still be checking out or in its hook
       try {
-        taken = (await listWorktrees(run, cwd)).includes(spawned.path);
+        if ((await listWorktrees(run, cwd)).includes(spawned.path))
+          throw new Error(
+            'another command added a worktree here; spawn again once it is ready',
+          );
       } catch (error) {
         spawned.error = failure(error);
 
         continue;
       }
 
-      if (!taken) {
-        try {
-          await git(main, 'worktree', 'add', '--detach', spawned.path, ref);
-        } catch (error) {
-          spawned.error = failure(error);
+      try {
+        await git(
+          main,
+          'worktree',
+          'add',
+          '--detach',
+          spawned.path,
+          await start(),
+        );
+      } catch (error) {
+        spawned.error = failure(error);
 
-          if (!(await leftBy(error, spawned.path))) continue;
-        }
-
-        spawned.created = true;
-        await fill(spawned);
+        if (!(await leftBy(error, spawned.path))) continue;
       }
+
+      spawned.created = true;
+      await fill(spawned);
     }
 
     try {
