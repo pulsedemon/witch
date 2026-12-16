@@ -532,7 +532,7 @@ class CodexSession implements AgentSession {
 
   async send(prompt: string, options: SendOptions = {}): Promise<TurnResult> {
     const { skill, context, purpose = 'user', answer, images = [] } = options;
-    const pendingReports = options.familiarReports;
+    const { familiarReports: pendingReports, canInjectContext } = options;
     const receipt = pendingReportReceipt(pendingReports);
 
     if (purpose === 'peer-answer' && !this.options.answer) {
@@ -554,15 +554,29 @@ class CodexSession implements AgentSession {
     const path =
       skill && this.spellIndex.find(({ name }) => name === skill.name)?.path;
 
+    const spell = skill && path ? { name: skill.name, path } : undefined;
     const turn = this.beginTurn();
+    const active = () => this.turn === turn && !turn.interrupted;
+    const canWrite = () => active() && options.canDispatch?.() !== false;
     const thread = this.info.id;
     let submitted = false;
     const review = this.options.reviewControlDirectory;
+
+    const unsent = async () => {
+      if (this.turn === turn) this.finish('interrupted');
+
+      const result = await turn.finished.promise;
+
+      return { ...result, inputUnsent: true, ...receipt };
+    };
 
     try {
       await this.settings.saved;
 
       if ((await this.configureCompaction(turn)) && context !== undefined) {
+        if (canInjectContext && (!(await canInjectContext()) || !canWrite()))
+          return unsent();
+
         await injectContext(this.rpc, thread, context);
         this.recordHistory();
       }
@@ -572,17 +586,7 @@ class CodexSession implements AgentSession {
           ? await pendingReports()
           : (pendingReports ?? []);
 
-      const active = this.turn === turn && !turn.interrupted;
-
-      if (reports === false || !active || options.canDispatch?.() === false) {
-        if (this.turn === turn) this.finish('interrupted');
-
-        return {
-          ...(await turn.finished.promise),
-          inputUnsent: true,
-          ...receipt,
-        };
-      }
+      if (reports === false || !canWrite()) return unsent();
 
       submitted = true;
 
@@ -594,11 +598,7 @@ class CodexSession implements AgentSession {
         {
           threadId: thread,
           additionalContext: reportContext(reports),
-          input: turnInput(
-            prompt,
-            images,
-            skill && path ? { name: skill.name, path } : undefined,
-          ),
+          input: turnInput(prompt, images, spell),
           effort: this.info.effort,
           ...(this.options.answer
             ? { outputSchema: this.options.answer.outputSchema }

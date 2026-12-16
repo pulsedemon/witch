@@ -1,4 +1,5 @@
 import type { ConversationRecord } from './state.js';
+import type { Snapshot } from './snapshot.js';
 import type { Skill } from '../agents/types.js';
 import { shellCommand, skillCall } from './prompts.js';
 
@@ -78,6 +79,16 @@ export async function steerInOrder(
 /** a sent prompt, kept by identity so equal texts stay distinct. */
 export interface Pending {
   prompt: string;
+}
+
+/** a review retry can take an ordinary steer, but commands need their own turn even before admission queues them. */
+export function reviewInputWaiting(
+  { queue, skills }: Pick<Snapshot, 'queue' | 'skills'>,
+  arriving: readonly Pending[],
+): boolean {
+  return (
+    queue.length > 0 || arriving.some(({ prompt }) => alone(prompt, skills))
+  );
 }
 
 export function without(list: readonly Pending[], removed: readonly Pending[]) {

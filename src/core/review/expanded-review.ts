@@ -1,8 +1,10 @@
 import { isUtf8 } from 'node:buffer';
-import { mkdir, realpath, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { lstat, mkdir, realpath, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { joinStops, NativeStop, stopDeadline } from '../../agents/shutdown.js';
-import { errorMessage } from '../../errors.js';
+import { aborted, errorMessage } from '../../errors.js';
+import { unlessGone } from '../../persistence/json.js';
 import {
   commitAt,
   gitIn,
@@ -12,6 +14,8 @@ import {
 import { runCommand, streamCommand } from '../repository/command.js';
 import type { PullRequest } from '../repository/pull-requests.js';
 import type { ReviewBatch } from './feedback-receipts.js';
+import type { ReviewContinuation } from './review-continuation.js';
+import type { ReviewCorrectionDigests } from './review-run.js';
 import { readPublishedRefs } from './github-reviews.js';
 import { interruptibleRead, snapshotTargets } from './review-files.js';
 import type { DiscoveryBlockers, Texts } from './review.js';
@@ -34,6 +38,23 @@ const reviewGitEnv = () => ({
   GIT_ALLOW_PROTOCOL: '',
   GIT_TERMINAL_PROMPT: '0',
 });
+
+const historyGit =
+  (root: string, signal: AbortSignal) =>
+  async (...args: string[]) => {
+    const { stdout } = await runCommand(
+      'git',
+      ['--no-replace-objects', ...args],
+      {
+        cwd: root,
+        signal,
+        timeout: 60_000,
+        env: reviewGitEnv(),
+      },
+    );
+
+    return stdout.replace(/\n$/, '');
+  };
 
 const literalGit = (cwd: string, signal?: AbortSignal) => {
   const git = gitIn(cwd, signal, 'C');
@@ -105,16 +126,22 @@ export async function checkPublishedHead(
   pr: PullRequest,
   cwd: string,
   signal: AbortSignal,
+  checkout?: ExpandedCheckout,
 ) {
   const { pullRequest, baseCommit } = await readPublishedRefs(pr, cwd, signal);
+  const published = pullRequest.commit === checkout?.tip;
 
   if (
     pullRequest.state !== 'OPEN' ||
     pullRequest.branch !== pr.branch ||
     pullRequest.base !== pr.base ||
-    pullRequest.commit !== pr.commit
+    (pullRequest.commit !== pr.commit && !published) ||
+    (checkout?.published !== undefined && checkout.published !== published)
   )
     throw new ExpandedReviewRefusal('The published pull request head changed.');
+
+  // dispatch must see the same head that determined the retry instruction.
+  if (checkout) checkout.published ??= published;
 
   return baseCommit;
 }
@@ -123,6 +150,173 @@ export interface ReviewVerification {
   batch: ReviewBatch;
   tip: string;
   base?: string;
+}
+
+/** the interrupted follow-up can have committed work. its original verification evidence stays unchanged. */
+export interface ExpandedCheckout {
+  tip: string;
+  targets?: ReadonlyMap<string, string | undefined>;
+  published?: boolean;
+  pendingCorrection?: boolean;
+}
+
+async function expansionTargets(
+  { root, corrected }: ReviewExpansion,
+  signal: AbortSignal,
+  control?: string,
+) {
+  const targets = new Map<string, string | undefined>();
+
+  for (const path of Object.keys(corrected)) {
+    signal.throwIfAborted();
+    const entry = await unlessGone(lstat(resolve(root, path)));
+
+    // a directory replaces the old file with new paths the successor reviews separately.
+    const current =
+      !entry || entry.isDirectory()
+        ? undefined
+        : await snapshotTargets(root, [path], [root], signal, control);
+
+    targets.set(path, current?.texts[path]);
+  }
+
+  return targets;
+}
+
+async function checkCheckout(
+  stop: AbortSignal,
+  subject: string,
+  check: (signal: AbortSignal) => Promise<string | undefined>,
+) {
+  const timeout = new AbortController();
+
+  const timer = setTimeout(
+    () => timeout.abort(new NativeStop({ deadline: stopDeadline() })),
+    30_000,
+  );
+
+  const signal = AbortSignal.any([stop, timeout.signal]);
+
+  try {
+    return await check(signal);
+  } catch (error) {
+    if (stop.aborted && error !== signal.reason && !aborted(error)) throw error;
+
+    return `the ${subject} could not be checked: ${errorMessage(error)}`;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+class CommittedTextMismatch extends ExpandedReviewRefusal {}
+
+async function checkedCorrectionTexts(
+  root: string,
+  digests: ReviewCorrectionDigests,
+  signal: AbortSignal,
+  control?: string,
+) {
+  const { texts } = await interruptibleRead(
+    () => snapshotTargets(root, Object.keys(digests), [root], signal, control),
+    signal,
+  ).catch((error: unknown) => {
+    if (signal.aborted) throw error;
+
+    throw new ExpandedReviewRefusal(
+      `The correction requires a fresh /review because verification failed: ${errorMessage(error)}`,
+    );
+  });
+
+  for (const [path, text] of Object.entries(texts))
+    if (createHash('sha256').update(text).digest('hex') !== digests[path])
+      throw new ExpandedReviewRefusal(
+        'The checked correction changed and requires a fresh /review.',
+      );
+
+  return texts;
+}
+
+/** every edited path must match. the other digests cover both unchanged targets and fixes still in the checkout. */
+async function checkCorrection(
+  cwd: string,
+  original: string,
+  checkout: ExpandedCheckout,
+  digests: ReviewCorrectionDigests,
+  signal: AbortSignal,
+  control?: string,
+) {
+  const { tip } = checkout;
+
+  if (tip === original) {
+    checkout.pendingCorrection = true;
+
+    return;
+  }
+
+  const root = await literalGit(cwd, signal)('rev-parse', '--show-toplevel');
+  const paths = await correctionPaths(root, original, tip, digests, signal);
+
+  if (!paths?.length)
+    return 'the commit changed outside the checked final correction';
+
+  const texts = await checkedCorrectionTexts(root, digests, signal, control);
+  const edited = Object.fromEntries(paths.map((path) => [path, texts[path]!]));
+  await checkCommittedTexts(root, tip, edited, signal);
+
+  const remaining = Object.fromEntries(
+    Object.entries(texts).filter(([path]) => !Object.hasOwn(edited, path)),
+  );
+
+  try {
+    await checkCommittedTexts(root, tip, remaining, signal);
+  } catch (error) {
+    if (!(error instanceof CommittedTextMismatch)) throw error;
+
+    checkout.pendingCorrection = true;
+  }
+}
+
+export function captureExpandedCheckout(
+  continuation: ReviewContinuation,
+  cwd: string,
+  control: string | undefined,
+  stop: AbortSignal,
+) {
+  return checkCheckout(stop, 'interrupted review checkout', async (signal) => {
+    const { expansion, verification, correctionDigests } = continuation;
+    const tip = await reviewTip(cwd, signal);
+    const original = expansion?.tip ?? verification!.tip;
+    const checkout: ExpandedCheckout = { tip };
+
+    if (
+      tip !== original &&
+      (!(expansion || correctionDigests) ||
+        !(await isAncestor(historyGit(cwd, signal), original, tip)))
+    )
+      return 'the prepared review commit changed';
+
+    if (expansion)
+      checkout.targets = await interruptibleRead(
+        () => expansionTargets(expansion, signal, control),
+        signal,
+      );
+    else if (correctionDigests) {
+      const why = await checkCorrection(
+        cwd,
+        original,
+        checkout,
+        correctionDigests,
+        signal,
+        control,
+      );
+
+      if (why) return why;
+    }
+
+    continuation.handoff = { kind: 'retry', checkout };
+
+    return checkReviewTip(cwd, tip, signal);
+  });
 }
 
 export function verificationInstruction({
@@ -135,36 +329,40 @@ export function verificationInstruction({
     : `${tip ? 'Witch did not settle expanded verification.' : 'Witch could not verify the prepared commit.'} Do not push or post fix replies. Record the affected findings as blocked with the reason in the report.`;
 }
 
-export async function checkExpandedReviewBinding(
+export function checkExpandedReviewBinding(
   {
     cwd,
     expansion,
     verification,
+    handoff,
     control,
   }: {
     cwd: string;
     expansion?: ReviewExpansion;
     verification?: ReviewVerification;
+    handoff?: ReviewContinuation['handoff'];
     control?: string;
   },
   stop: AbortSignal,
+  dispatchDigests?: ReviewCorrectionDigests,
 ): Promise<string | undefined> {
-  const timeout = new AbortController();
-
-  const timer = setTimeout(
-    () => timeout.abort(new NativeStop({ deadline: stopDeadline() })),
-    30_000,
-  );
-
-  const signal = AbortSignal.any([stop, timeout.signal]);
-
-  try {
+  return checkCheckout(stop, 'expanded review binding', async (signal) => {
     const tip = await reviewTip(cwd, signal);
+    const checkout = handoff?.kind === 'retry' ? handoff.checkout : undefined;
 
-    if (tip !== (expansion?.tip ?? verification?.tip))
+    if (tip !== (checkout?.tip ?? expansion?.tip ?? verification?.tip))
       return 'the prepared review commit changed';
 
-    if (expansion) {
+    if (expansion && checkout?.targets) {
+      const current = await interruptibleRead(
+        () => expansionTargets(expansion, signal, control),
+        signal,
+      );
+
+      for (const [path, text] of checkout.targets)
+        if (current.get(path) !== text)
+          return 'the expansion targets changed during the runtime switch';
+    } else if (expansion) {
       const { root, corrected } = expansion;
 
       const current = await interruptibleRead(
@@ -186,30 +384,37 @@ export async function checkExpandedReviewBinding(
       )
         return 'the correction targets changed before expansion';
     } else if (verification) {
+      let recheck: (() => Promise<Texts>) | undefined;
+
+      // a queued prompt can edit a pending correction without moving HEAD, and the remote read can outlast another edit.
+      if (dispatchDigests && (!checkout || checkout.pendingCorrection)) {
+        const root = await literalGit(cwd, signal)(
+          'rev-parse',
+          '--show-toplevel',
+        );
+
+        recheck = () =>
+          checkedCorrectionTexts(root, dispatchDigests, signal, control);
+
+        await recheck();
+      }
+
       const currentBase = await checkPublishedHead(
         verification.batch.pullRequest,
         cwd,
         signal,
+        checkout,
       );
 
       if (currentBase !== verification.base)
         return 'the published base changed after verification';
+
+      if (recheck) await recheck();
     }
 
     if ((await reviewTip(cwd, signal)) !== tip)
       return 'the prepared review commit changed';
-  } catch (error) {
-    if (
-      stop.aborted &&
-      error !== signal.reason &&
-      !(error instanceof Error && error.name === 'AbortError')
-    )
-      throw error;
-
-    return `the expanded review binding could not be checked: ${errorMessage(error)}`;
-  } finally {
-    clearTimeout(timer);
-  }
+  });
 }
 
 export const checkoutTexts = (root: string, cwd: string, texts: Texts): Texts =>
@@ -246,6 +451,10 @@ class GitBytes {
 
     while (this.chunk.length || (await this.fill())) {
       const end = this.chunk.indexOf(delimiter);
+      size += end < 0 ? this.chunk.length : end;
+
+      if (size > 64 * 1024)
+        throw new ExpandedReviewRefusal('A Git tree record exceeded 64 KiB.');
 
       if (end >= 0) {
         const tail = this.chunk.subarray(0, end);
@@ -255,11 +464,6 @@ class GitBytes {
       }
 
       fragments.push(this.chunk);
-      size += this.chunk.length;
-
-      if (size > 64 * 1024)
-        throw new ExpandedReviewRefusal('A Git tree record exceeded 64 KiB.');
-
       this.chunk = Buffer.alloc(0);
     }
 
@@ -561,6 +765,76 @@ async function committedEntries(
   return entries;
 }
 
+async function* rawChanges(
+  root: string,
+  args: readonly string[],
+  signal: AbortSignal,
+) {
+  let commit: string | undefined;
+  let header: string | undefined;
+
+  for await (const record of gitRecords(root, args, signal)) {
+    if (header === undefined) {
+      if (record.startsWith('commit ')) commit = record;
+      else header = record.trimStart();
+
+      continue;
+    }
+
+    const parents = /^:+/.exec(header)?.[0].length;
+
+    if (!parents) throw new Error('Git returned an invalid raw diff record.');
+
+    const modes = header.slice(parents).split(' ', parents + 1);
+    yield { path: record, modes, commit, header };
+    header = undefined;
+  }
+
+  if (header !== undefined)
+    throw new Error('Git returned an incomplete raw diff record.');
+}
+
+/** the final digest covers one content edit per path. a merge can report that edit against several identical parents. */
+async function correctionPaths(
+  root: string,
+  original: string,
+  tip: string,
+  digests: ReviewCorrectionDigests,
+  signal: AbortSignal,
+) {
+  const history = [
+    'log',
+    '--root',
+    '--diff-merges=separate',
+    '--no-show-signature',
+    '--format=commit %H',
+    '--no-abbrev',
+    ...rawNames,
+    `${original}..${tip}`,
+    '--',
+  ];
+
+  const edits = new Map<string, string>();
+
+  for await (const { path, modes, commit, header } of rawChanges(
+    root,
+    history,
+    signal,
+  )) {
+    if (!commit || modes[0] !== modes[1] || !Object.hasOwn(digests, path))
+      return;
+
+    const edit = commit + header;
+    const previous = edits.get(path);
+
+    if (previous && previous !== edit) return;
+
+    edits.set(path, edit);
+  }
+
+  return [...edits.keys()];
+}
+
 async function addChangedPaths(
   root: string,
   args: readonly string[],
@@ -568,35 +842,16 @@ async function addChangedPaths(
   signal: AbortSignal,
   include?: ReadonlySet<string>,
 ): Promise<void> {
-  let modes: string[] | undefined;
+  for await (const { path, modes } of rawChanges(root, args, signal)) {
+    if (include && !include.has(path)) continue;
 
-  for await (const record of gitRecords(root, args, signal)) {
-    if (modes) {
-      if (include && !include.has(record)) {
-        modes = undefined;
+    if (modes.includes('160000'))
+      throw new ExpandedReviewRefusal(
+        `Expanded review cannot represent a changed submodule: ${path}`,
+      );
 
-        continue;
-      }
-
-      if (modes.includes('160000'))
-        throw new ExpandedReviewRefusal(
-          `Expanded review cannot represent a changed submodule: ${record}`,
-        );
-
-      paths.add(record);
-      modes = undefined;
-
-      continue;
-    }
-
-    const parents = /^:+/.exec(record)?.[0].length;
-
-    if (!parents) throw new Error('Git returned an invalid raw diff record.');
-
-    modes = record.slice(parents).split(' ', parents + 1);
+    paths.add(path);
   }
-
-  if (modes) throw new Error('Git returned an incomplete raw diff record.');
 }
 
 export async function checkCommittedTexts(
@@ -704,7 +959,7 @@ async function checkTexts(
       const entry = entries.get(path);
 
       const mismatch = () =>
-        new ExpandedReviewRefusal(
+        new CommittedTextMismatch(
           `The reviewed bytes do not match the prepared commit: ${path}`,
         );
 
@@ -734,6 +989,15 @@ async function checkTexts(
   });
 }
 
+const rawNames = [
+  '--raw',
+  '--ignore-submodules=none',
+  '--no-renames',
+  '--no-ext-diff',
+  '--no-textconv',
+  '-z',
+];
+
 /** include a changed path even when a later outgoing commit restores its original blob. */
 export async function expandedTargets(
   root: string,
@@ -743,20 +1007,7 @@ export async function expandedTargets(
   files: readonly string[],
   signal: AbortSignal,
 ) {
-  const git = async (...args: string[]) => {
-    const { stdout } = await runCommand(
-      'git',
-      ['--no-replace-objects', ...args],
-      {
-        cwd: root,
-        signal,
-        timeout: 60_000,
-        env: reviewGitEnv(),
-      },
-    );
-
-    return stdout.replace(/\n$/, '');
-  };
+  const git = historyGit(root, signal);
 
   const reads = [
     reviewTip(root, signal),
@@ -825,15 +1076,6 @@ export async function expandedTargets(
       'Expanded review cannot verify an outgoing merge with more than two parents.',
     );
 
-  const names = [
-    '--raw',
-    '--ignore-submodules=none',
-    '--no-renames',
-    '--no-ext-diff',
-    '--no-textconv',
-    '-z',
-  ];
-
   const touched = new Set<string>();
 
   await addChangedPaths(
@@ -844,7 +1086,7 @@ export async function expandedTargets(
       '--diff-merges=combined',
       '--no-show-signature',
       '--format=',
-      ...names,
+      ...rawNames,
       ...outgoing,
     ],
     touched,
@@ -867,7 +1109,7 @@ export async function expandedTargets(
   for (const ancestor of ancestors)
     await addChangedPaths(
       root,
-      ['diff', ...names, ancestor, tip, '--'],
+      ['diff', ...rawNames, ancestor, tip, '--'],
       touched,
       signal,
     );
@@ -896,7 +1138,7 @@ export async function expandedTargets(
 
     await addChangedPaths(
       root,
-      ['diff', ...names, pr.commit, tip, '--'],
+      ['diff', ...rawNames, pr.commit, tip, '--'],
       touched,
       signal,
       publishedPaths,

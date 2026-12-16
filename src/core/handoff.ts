@@ -57,13 +57,17 @@ interface HandoffOptions {
   prepared?: PreparedSummary;
   /** false skips asking the source, which usage exhaustion leaves unable to answer. */
   summarize?: boolean;
-  continueTask?: true;
+  /** a parked review supplies its own continuation, even if the last user turn was unfinished. */
+  continueTask?: boolean;
   workers?: WorkerContinuation;
   /** rechecks background idleness immediately before the source disconnects. */
   ready?(): boolean;
 
   /** a usage switch can be canceled while the destination connects. */
   stillRequested?(): boolean;
+
+  /** a review can lose its owner while the activation is being saved. */
+  reviewCurrent?(): boolean;
 }
 
 export async function handoff(
@@ -74,6 +78,7 @@ export async function handoff(
     continueTask,
     ready,
     stillRequested,
+    reviewCurrent,
     workers,
     prepared,
   }: HandoffOptions = {},
@@ -87,7 +92,7 @@ export async function handoff(
     !lastTurn?.continued &&
     (lastTurn?.status === 'interrupted' || lastTurn?.status === 'failed');
 
-  const unfinished = continueTask || resumeTurn;
+  const unfinished = continueTask ?? resumeTurn;
   const previous = conversation.sessions[agent];
   let activated = false;
   // the handoff this one replaced, which the source may already have consumed while summarizing
@@ -96,7 +101,7 @@ export async function handoff(
 
   try {
     let summary = prepared?.summary ?? '';
-    let fallback = prepared?.fallback ?? false;
+    let fallback = prepared?.fallback ?? continueTask === false;
     let summaryRows = prepared?.summaryRows;
     const { items } = host.snapshot();
     const context = items.slice(contextStart(items));
@@ -306,6 +311,10 @@ export async function handoff(
     delete conversation.handoff.previous;
     conversation.handoff.activated = true;
     await host.save();
+
+    if (reviewCurrent?.() === false)
+      throw new Refusal('Usage switch canceled', true);
+
     activated = true;
     host.publish({ conversation, native: host.session()?.info });
     const readyToContinue = stillRequested?.() !== false;

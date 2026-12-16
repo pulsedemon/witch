@@ -480,6 +480,8 @@ export type TurnPurpose =
 export interface SendOptions {
   skill?: SkillCall;
   context?: string;
+  /** recheck after setup when the adapter writes context to history separately from the prompt. */
+  canInjectContext?: () => Promise<boolean>;
   /** read once after native setup. false cancels dispatch when a stop or an empty report-only batch overtakes it. */
   familiarReports?:
     readonly string[] | (() => Promise<readonly string[] | false>);

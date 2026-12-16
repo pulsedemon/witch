@@ -153,8 +153,7 @@ export class Coordinator {
     record: () => this.record,
     coordination: () => this.coordination,
     ready: () =>
-      this.delivery.automaticReady() &&
-      !this.snapshot.queue.length &&
+      this.delivery.automaticTurnReady() &&
       !this.delivery.answerReady() &&
       !this.repair.ready(),
     save: () => this.save(),
@@ -167,7 +166,7 @@ export class Coordinator {
   readonly repair = new PullRequestRepair({
     record: () => this.record,
     coordination: () => this.coordination,
-    ready: () => this.delivery.automaticReady() && !this.snapshot.queue.length,
+    ready: () => this.delivery.automaticTurnReady(),
     queued: () => !!this.snapshot.queue.length,
     notice: this.noticeWhileOpen,
     changed: () => this.delivery.drainAfter(),
@@ -178,7 +177,7 @@ export class Coordinator {
   readonly merges = new MergeContinuation({
     record: () => this.record,
     coordination: () => this.coordination,
-    ready: () => this.delivery.automaticReady() && !this.snapshot.queue.length,
+    ready: () => this.delivery.automaticTurnReady(),
     queued: () => !!this.snapshot.queue.length,
     canRelease: () => !taskActivity(this.snapshot).running,
     notice: this.noticeWhileOpen,
@@ -295,18 +294,8 @@ export class Coordinator {
             'The familiar launch conversation is no longer open.',
           );
 
-        return launches.request(
-          record.cwd,
-          message,
-          authority,
-          (name, report, signal) =>
-            this.delivery.familiarReport(
-              record,
-              name,
-              report,
-              signal,
-              'Familiar report',
-            ),
+        return launches.request(record.cwd, message, authority, (...report) =>
+          this.delivery.familiarReport(record, ...report, 'Familiar report'),
         );
       };
     }
@@ -363,6 +352,7 @@ export class Coordinator {
         snapshot,
         conflict: () => this.conflict,
         cancelled: () => this.cancelled,
+        halted: this.halted,
         deliveryHeld: (joiningCompaction) =>
           this.delivery.holdsDelivery(joiningCompaction) ||
           this.runtimes.backgroundPending,
@@ -488,7 +478,7 @@ export class Coordinator {
     }
 
     // a failed connect leaves the conversation open, as a failed send does
-    const failure = await failureOf(this.link.connect(undefined, scope));
+    const failure = await failureOf(this.link.open(scope));
 
     if (moved) this.notice(moved, { save: false });
 
@@ -661,6 +651,10 @@ export class Coordinator {
     if (failed) this.delivery.haltRaised();
   }
 
+  get reviewFollowUpActive(): boolean {
+    return this.delivery.reviewFollowUpActive;
+  }
+
   /** without an agent, continues on this conversation's agent, model and effort. */
   async newConversation(agent?: string): Promise<void> {
     await this.operate('starting', async () => {
@@ -672,7 +666,7 @@ export class Coordinator {
         create: createConversation(source.cwd, chosen, source),
       });
 
-      await this.link.connect(undefined, scope);
+      await this.link.open(scope);
     });
   }
 
@@ -703,7 +697,7 @@ export class Coordinator {
     if (id === this.record?.id) return;
 
     await this.operate('starting', async () => {
-      await this.link.connect(undefined, await this.openConversation({ id }));
+      await this.link.open(await this.openConversation({ id }));
     });
   }
 
@@ -1043,7 +1037,7 @@ export class Coordinator {
       retain:
         request?.retain ?? ((text) => this.turns.retain(record.id, [text])),
       turn: (correction, delivered) =>
-        this.turns.reviewCorrection(correction, this.halted, delivered),
+        this.turns.reviewCorrection(correction, delivered),
       operate: (rounds) => this.operate('running', rounds),
       idle: () => !this.snapshot.error && this.snapshot.phase === 'idle',
     });
@@ -1187,7 +1181,7 @@ export class Coordinator {
 
   private enterError(error: unknown): Error {
     const text = `Restart Witch: ${errorMessage(error)}`;
-    this.publish({ phase: 'error', error: text });
+    this.publish({ phase: this.closed ? 'closing' : 'error', error: text });
 
     return new Error(text, { cause: error });
   }

@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { errorMessage } from '../../errors.js';
 import type { TurnResult } from '../../agents/types.js';
-import { readJson, unlessGone } from '../../persistence/json.js';
+import { gone, readJson } from '../../persistence/json.js';
+import { interruptibleRead } from './review-files.js';
 import {
   admit,
   blockReviewBatch,
@@ -209,6 +210,27 @@ export class FeedbackController {
     return !!batch && this.revoked === batch.id;
   }
 
+  private receiptSignal(stop?: AbortSignal) {
+    const signals = [this.abort.signal, AbortSignal.timeout(30_000)];
+
+    if (stop) signals.push(stop);
+
+    return AbortSignal.any(signals);
+  }
+
+  /** only a missing receipt allows another turn. reconciliation owns the contents and read errors. */
+  hasResult(batch: ReviewBatch, stop?: AbortSignal): Promise<boolean> {
+    const signal = this.receiptSignal(stop);
+
+    return interruptibleRead(
+      () => readFile(batch.result, { signal }),
+      signal,
+    ).then(
+      () => true,
+      (error: unknown) => signal.aborted || !gone(error),
+    );
+  }
+
   /** settles an awaiting batch once its review's continuation turn returns, unless that turn wrote no result and requested another review. */
   async reviewEnded(
     result: TurnResult | undefined,
@@ -220,7 +242,7 @@ export class FeedbackController {
 
     const waiting =
       this.review.pending === batch &&
-      (verificationWaiting || !(await written(batch)));
+      (verificationWaiting || !(await this.hasResult(batch)));
 
     if (waiting && this.review.pending === batch && this.revoked !== batch.id)
       return;
@@ -325,7 +347,10 @@ export class FeedbackController {
       return state;
 
     try {
-      const result = await readJson(batch.result, reviewResultSchema);
+      const result = await interruptibleRead(
+        () => readJson(batch.result, reviewResultSchema),
+        this.receiptSignal(),
+      );
 
       if (result)
         return await reconcileReviews(
@@ -694,7 +719,7 @@ export class FeedbackController {
     if (this.review.pending === batch) {
       // awaiting before the read keeps a poll from recovering the batch as abandoned meanwhile
       this.awaiting = batch;
-      const unwritten = !(await written(batch));
+      const unwritten = !(await this.hasResult(batch));
 
       // a drop or revocation during the read settled it already
       if (this.awaiting !== batch) return true;
@@ -844,10 +869,3 @@ export class FeedbackController {
     );
   }
 }
-
-/** a result the turn wrote, or one that can't be read, settles the batch now; reconciliation reports an unreadable one. */
-const written = (batch: ReviewBatch): Promise<boolean> =>
-  unlessGone(readFile(batch.result)).then(
-    (text) => text !== undefined,
-    () => true,
-  );

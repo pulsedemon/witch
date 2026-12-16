@@ -823,7 +823,9 @@ export function App({
       if (
         key.escape &&
         !modified &&
-        (state.pendingModel || coordinator.switchAwaitingRecovery)
+        (state.pendingModel ||
+          coordinator.switchAwaitingRecovery ||
+          coordinator.reviewFollowUpActive)
       ) {
         run(coordinator.interrupt());
         batches.cancel();
@@ -870,6 +872,7 @@ export function App({
       else if (
         busy ||
         batches.pending ||
+        coordinator.reviewFollowUpActive ||
         state.phase === 'cleaning' ||
         coordinator.snapshot.sourceReserved ||
         // a memory edit can start or leave its pending row for editing before the next render

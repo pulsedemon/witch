@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { errorMessage } from '../errors.js';
+import { errorMessage, Refusal } from '../errors.js';
 import { FamiliarCleanup } from '../agents/familiar-process.js';
 import type {
   AgentEvent,
@@ -44,6 +44,8 @@ export type LinkJobs = Pick<
 >;
 
 type ToolEvent = Extract<AgentEvent, { type: 'tool' }>;
+
+type ConnectionAdmission = 'opening' | (() => boolean);
 
 interface LinkHost {
   conversation(): ConversationRecord;
@@ -228,9 +230,9 @@ export class SessionLink {
     if (this.host.cancelled()) return;
 
     const stored = conversation.sessions[conversation.agent]!;
-    const session = await this.connect(undefined, scope);
+    const session = await this.open(scope);
 
-    if (this.host.cancelled() || session.closed) return;
+    if (!session || this.host.cancelled() || session.closed) return;
 
     if (stored.model) {
       // restore the resolved model without changing the saved alias
@@ -323,24 +325,17 @@ export class SessionLink {
       : undefined;
   }
 
+  /** the conversation already published its activation. stopping startup must leave it live. */
+  open(scope: MemoryScope): Promise<AgentSession | undefined> {
+    return this.connect(undefined, scope, undefined, 'opening');
+  }
+
   /** reuses the live session unless `scope` names project memory it was never granted. */
-  connect(
-    agent?: string,
-    scope?: MemoryScope,
-    selection?: ModelSelection,
-  ): Promise<AgentSession>;
-  connect(
-    agent: string | undefined,
-    scope: MemoryScope | undefined,
-    selection: ModelSelection | undefined,
-    ready: () => boolean,
-    pendingMemory?: () => void,
-  ): Promise<AgentSession | undefined>;
   async connect(
     agent = this.host.conversation().agent,
-    scope?: MemoryScope,
-    selection?: ModelSelection,
-    ready?: () => boolean,
+    scope: MemoryScope | undefined,
+    selection: ModelSelection | undefined,
+    admission: ConnectionAdmission,
     pendingMemory?: () => void,
   ): Promise<AgentSession | undefined> {
     const live = this.live(agent);
@@ -359,17 +354,21 @@ export class SessionLink {
     if (scope) await workspace.prepare(scope);
     else scope = await workspace.scope(conversation.cwd);
 
-    if (ready && !ready()) return;
+    let restoreAdmission;
 
-    const restoreAdmission =
-      ready && this.coordination
-        ? await this.coordination.quiesce()
-        : undefined;
+    if (admission === 'opening') {
+      if (this.host.cancelled()) return;
+    } else {
+      if (!admission()) return;
 
-    if (ready && !ready()) {
-      restoreAdmission?.();
+      if (this.coordination)
+        restoreAdmission = await this.coordination.quiesce();
 
-      return;
+      if (!admission()) {
+        restoreAdmission?.();
+
+        return;
+      }
     }
 
     // an initial connect keeps the activation published when its conversation opened; a runtime switch drops questions once it activates
@@ -402,7 +401,7 @@ export class SessionLink {
 
     if (await workspace.alignSettledRefusal()) await workspace.prepare(scope);
 
-    if (ready && this.host.cancelled()) return;
+    if (this.host.cancelled()) return;
 
     const connection = (this.connection = {});
     this.aborter = new AbortController();
@@ -563,7 +562,15 @@ export class SessionLink {
     const starting = !this.live(selection.agent);
 
     try {
-      const session = await this.connect(selection.agent, undefined, selection);
+      const session = await this.connect(
+        selection.agent,
+        undefined,
+        selection,
+        'opening',
+      );
+
+      if (!session) throw new Refusal('Model change canceled', true);
+
       conversation.sessions[selection.agent] = await apply(session);
 
       try {
