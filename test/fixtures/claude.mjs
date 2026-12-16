@@ -1,4 +1,5 @@
 import { turns } from './claude-turns.mjs';
+import { once } from './native-markers.mjs';
 import { peerAnswer } from './peer-answer.mjs';
 import { setInterval, clearInterval, setTimeout } from 'node:timers';
 import process from 'node:process';
@@ -120,18 +121,6 @@ const steered = [];
 /** the uuids of prompts the CLI holds unread for an interrupt receipt. */
 const held = [];
 
-/** calls `then` once `file` exists in the cwd; the poll alone doesn't keep the CLI running. */
-const once = (file, then) => {
-  const poll = setInterval(() => {
-    if (!existsSync(join(process.cwd(), file))) return;
-
-    clearInterval(poll);
-    then();
-  }, 5);
-
-  poll.unref();
-};
-
 const state = (state) => {
   if (
     !sessionState ||
@@ -151,7 +140,7 @@ const state = (state) => {
 const task = (subtype, fields) =>
   send({ type: 'system', subtype, ...fields, uuid: randomUUID(), session_id });
 
-if (['compaction', 'background', 'hold-initial', 'mcp'].includes(mode)) {
+function startScriptedFrames() {
   const read = (index) =>
     once(`events-${index}.json`, () => {
       for (const frame of JSON.parse(
@@ -328,19 +317,14 @@ const finish = () => {
   result(mode === 'spell-user' ? { user_message_uuids: [lastInput] } : {});
 
   if (run.lastPrompt === 'wait for idle') {
-    const states = ['running', 'requires_action', 'idle'];
+    void (async () => {
+      for (const next of ['running', 'requires_action', 'idle']) {
+        await new Promise((resolve) => once(`allow-${next}`, resolve, true));
+        state(next);
 
-    const interval = setInterval(() => {
-      const next = states[0];
-
-      if (!existsSync(join(process.cwd(), `allow-${next}`))) return;
-
-      states.shift();
-      state(next);
-
-      if (next === 'idle') clearInterval(interval);
-      else assistant(next);
-    }, 5);
+        if (next !== 'idle') assistant(next);
+      }
+    })();
   } else {
     state('idle');
 
@@ -465,6 +449,9 @@ const begin = (message) => {
     ...(mode === 'no-effort' ? { effort: null } : {}),
   });
 };
+
+if (['compaction', 'background', 'hold-initial', 'mcp'].includes(mode))
+  startScriptedFrames();
 
 for await (const line of lines) {
   const message = JSON.parse(line);

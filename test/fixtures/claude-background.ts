@@ -7,7 +7,7 @@ import type {
 } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentEvent } from '../../src/agents/types.js';
 import { fixture, frameWriter, jsonLines } from './claude-adapter.js';
-import { until } from './within.js';
+import { eventLog, written } from './within.js';
 
 export const state = (state: string) => ({
   type: 'system',
@@ -53,12 +53,12 @@ export async function runInit(
 }
 
 export async function background(sessionState = true) {
-  const events: AgentEvent[] = [];
+  const { events, record, received } = eventLog<AgentEvent>();
   let listener: ((event: AgentEvent) => void) | undefined;
 
   const f = await fixture(
     (e) => {
-      events.push(e);
+      record(e);
       listener?.(e);
     },
     'background',
@@ -68,7 +68,7 @@ export async function background(sessionState = true) {
   const emit = frameWriter(
     f.cwd,
     (name) =>
-      events.some((e) => e.type === 'skills' && e.skills[0]?.name === name),
+      received((e) => e.type === 'skills' && e.skills[0]?.name === name),
     f.child,
   );
 
@@ -80,12 +80,10 @@ export async function background(sessionState = true) {
     return outcome;
   });
 
-  await until('initial input', () =>
-    events.some((e) =>
-      sessionState
-        ? e.type === 'skills' && e.skills[0]?.name === 'result-1'
-        : e.type === 'text' && e.text === 'Working.',
-    ),
+  await received((e) =>
+    sessionState
+      ? e.type === 'skills' && e.skills[0]?.name === 'result-1'
+      : e.type === 'text' && e.text === 'Working.',
   );
 
   const inputs = async () =>
@@ -98,13 +96,15 @@ export async function background(sessionState = true) {
     text: string,
     options?: Parameters<typeof f.session.steer>[1],
   ) => {
+    const before = (await inputs()).length;
     assert.equal(await f.session.steer(text, options), true);
     let uuid = '';
 
-    await until('steered input', async () => {
+    await written(join(f.cwd, 'inputs.jsonl'), async () => {
       uuid =
-        (await inputs()).find((input) => input.message.content === text)
-          ?.uuid ?? '';
+        (await inputs())
+          .slice(before)
+          .find((input) => input.message.content === text)?.uuid ?? '';
 
       return !!uuid;
     });

@@ -65,7 +65,11 @@ export async function followUps(runtime: Runtime, checkout: string) {
   if (runtime === 'claude')
     return readFile(join(checkout, 'resend.json'), 'utf8').then(
       (text) => [JSON.parse(text) as string],
-      () => [],
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return [];
+
+        throw error;
+      },
     );
 
   if (runtime === 'codex')
@@ -162,6 +166,7 @@ export async function launch(
   runtime: Runtime,
   fault?: Fault,
 ) {
+  // exercise single-quote escaping in the generated shell scripts.
   const root = await scratch("witch-plan-review-'");
   const checkout = await scratch('witch-review-checkout-');
 
@@ -196,7 +201,12 @@ export async function launch(
     fileURLToPath(new URL(`./${name}`, import.meta.url));
 
   if (runtime === 'codex') {
-    for (const name of ['codex.mjs', 'codex-turns.mjs', 'peer-answer.mjs'])
+    for (const name of [
+      'codex.mjs',
+      'codex-turns.mjs',
+      'peer-answer.mjs',
+      'native-markers.mjs',
+    ])
       await copyFile(fixture(name), join(root, name));
 
     await writeFile(
@@ -480,7 +490,7 @@ export async function launch(
     WITCH_FAMILIAR_FIXTURE: claudeMode,
   };
 
-  // the successful reviews stay on the compiled CLI end to end, as do cases that patch or signal its process
+  // run the default case end to end. preloads and stop signals also need a separate CLI process.
   const child: Wrapper =
     fault && !probe && !deadline && fault !== 'stopped'
       ? reviewInProcess(args, cwd, env)
