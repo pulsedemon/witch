@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdir, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readdir, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
 import type { Run } from '../../src/core/repository/repository.js';
@@ -85,12 +85,7 @@ test('a copy inside a repository the hook cloned is removed, and the repository 
   await writeFile(join(main, '.gitignore'), 'vendor/\n');
   await mkdir(join(main, 'vendor', 'lib'), { recursive: true });
   await writeFile(join(main, 'vendor', 'lib', 'secret.env'), 'token');
-
-  // git exports its own repository to a hook
-  await hook(
-    main,
-    'env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git init -q vendor/lib && echo own > vendor/lib/own.js',
-  );
+  await hook(main, 'git init -q vendor/lib && echo own > vendor/lib/own.js');
 
   const [spawned] = (
     await spawnWorktrees(main, 1, { run: recording().run, live })
@@ -99,6 +94,11 @@ test('a copy inside a repository the hook cloned is removed, and the repository 
   assert.equal(
     spawned!.error,
     "removed copies the worktree doesn't ignore: vendor/lib/secret.env",
+  );
+
+  assert.equal(
+    await exists(join(slot(1), 'vendor', 'lib', 'secret.env')),
+    false,
   );
 
   assert.equal(await exists(join(slot(1), 'vendor', 'lib', 'own.js')), true);
@@ -125,32 +125,129 @@ test("what a directory copy got through before failing is removed when the workt
   assert.equal(await exists(join(slot(1), 'tools', 'a.txt')), false);
 });
 
-test("a directory git can't read while checking the copies is reported, and nothing is copied where spawn can't look", async () => {
+test("nothing is copied where spawn can't look, and a directory of the hook's that git can't read is no error of the copies", async () => {
   const { main, slot } = await checkout();
-  await writeFile(join(main, '.gitignore'), 'locked/\n');
+  await ignoredEnv(main);
+  await writeFile(join(main, '.gitignore'), '.env.local\nlocked/\n');
   await mkdir(join(main, 'locked'));
   await writeFile(join(main, 'locked', 'secret.env'), 'token');
   await hook(main, 'mkdir locked && chmod 000 locked');
-  const { run, tabs } = recording();
 
   try {
-    const [spawned] = (await spawnWorktrees(main, 1, { run, live })).slots;
+    const [spawned] = (
+      await spawnWorktrees(main, 1, { run: recording().run, live })
+    ).slots;
 
-    assert.match(
-      spawned!.error!,
-      /^EACCES: permission denied, lstat .*, copies the worktree doesn't ignore may remain: warning: could not open directory 'locked\/': Permission denied$/,
-    );
-
-    assert.deepEqual(tabs(), [[slot(1)]]);
+    assert.match(spawned!.error!, /^EACCES: permission denied, lstat [^,]*$/);
   } finally {
     await chmod(join(slot(1), 'locked'), 0o755);
   }
 });
 
+test("a directory of the hook's that git can't read, with every copy outside it, leaves the slot without an error", async () => {
+  const { main, slot } = await checkout();
+  await ignoredEnv(main);
+  await hook(main, 'mkdir locked && chmod 000 locked');
+
+  try {
+    assert.deepEqual(
+      (await spawnWorktrees(main, 1, { run: recording().run, live })).slots,
+      [{ path: slot(1), slot: true, created: true, opened: true }],
+    );
+
+    assert.equal(await exists(join(slot(1), '.env.local')), true);
+  } finally {
+    await chmod(join(slot(1), 'locked'), 0o755);
+  }
+});
+
+test("a copy in a directory git can't read is reported as one that may remain", async () => {
+  const { main, slot } = await checkout();
+  await writeFile(join(main, '.gitignore'), 'out/\n');
+  await mkdir(join(main, 'out'));
+  await writeFile(join(main, 'out', 'a.bin'), 'secret');
+  // writable and searchable, so the copy lands, but git can't list it
+  await hook(main, 'mkdir out && chmod 300 out');
+  const { run, tabs } = recording();
+
+  try {
+    const [spawned] = (await spawnWorktrees(main, 1, { run, live })).slots;
+
+    assert.equal(
+      spawned!.error,
+      "copies the worktree doesn't ignore may remain: warning: could not open directory 'out/': Permission denied",
+    );
+
+    assert.deepEqual(tabs(), [[slot(1)]]);
+  } finally {
+    await chmod(join(slot(1), 'out'), 0o755);
+  }
+});
+
+test('a copy whose name the main checkout holds decomposed is removed under the name git lists', async () => {
+  const { main, slot } = await checkout();
+  await writeFile(join(main, '.gitignore'), 'out/\n');
+  await mkdir(join(main, 'out'));
+  await writeFile(join(main, 'out', 'e\u0301.env'), 'token');
+  // the directory exists in the worktree, so seed reads the names inside it from the main checkout's directory
+  await hook(main, 'mkdir out && echo own > out/own.txt');
+
+  const [spawned] = (
+    await spawnWorktrees(main, 1, { run: recording().run, live })
+  ).slots;
+
+  assert.equal(
+    spawned!.error!.normalize('NFC'),
+    "removed copies the worktree doesn't ignore: out/\u00e9.env",
+  );
+
+  assert.deepEqual(await readdir(join(slot(1), 'out')), ['own.txt']);
+});
+
+test('a copy that cannot be removed is reported, and the others are still removed', async () => {
+  const { main, slot } = await checkout();
+  await writeFile(join(main, '.gitignore'), 'held/\nsecret\n');
+  await mkdir(join(main, 'held'));
+  await writeFile(join(main, 'held', 'a.txt'), '');
+  await chmod(join(main, 'held'), 0o555);
+  await writeFile(join(main, 'secret'), 'token');
+
+  try {
+    const [spawned] = (
+      await spawnWorktrees(main, 1, { run: recording().run, live })
+    ).slots;
+
+    assert.match(
+      spawned!.error!,
+      /^removed copies the worktree doesn't ignore: secret, copies the worktree doesn't ignore may remain: EACCES: permission denied, .*held\/a\.txt'$/,
+    );
+
+    assert.equal(await exists(join(slot(1), 'secret')), false);
+  } finally {
+    await chmod(join(main, 'held'), 0o755);
+    await chmod(join(slot(1), 'held'), 0o755);
+  }
+});
+
+test('a decomposed copy inside a repository the hook cloned is removed', async () => {
+  const { main, slot } = await checkout();
+  await writeFile(join(main, '.gitignore'), 'vendor/\n');
+  await mkdir(join(main, 'vendor', 'lib'), { recursive: true });
+  await writeFile(join(main, 'vendor', 'lib', 'é.env'), 'token');
+  await hook(main, 'git init -q vendor/lib && echo own > vendor/lib/own.js');
+  await spawnWorktrees(main, 1, { run: recording().run, live });
+
+  assert.deepEqual((await readdir(join(slot(1), 'vendor', 'lib'))).sort(), [
+    '.git',
+    'own.js',
+  ]);
+});
+
 test('a warning from a pass that removes a copy is still reported when the next pass is silent', async () => {
   const { main, slot } = await checkout();
-  await writeFile(join(main, '.gitignore'), 'secret\n');
-  await writeFile(join(main, 'secret'), 'token');
+  await writeFile(join(main, '.gitignore'), 'out/\n');
+  await mkdir(join(main, 'out'));
+  await writeFile(join(main, 'out', 'a.bin'), 'secret');
   const { run: recorded } = recording();
   let scans = 0;
 
@@ -158,7 +255,7 @@ test('a warning from a pass that removes a copy is still reported when the next 
     const result = await recorded(command, args, options);
 
     return options.cwd === slot(1) && args[0] === 'ls-files' && !scans++
-      ? { ...result, stderr: "warning: could not open directory 'out/'\n" }
+      ? { ...result, stderr: "warning: could not open directory 'out/sub/'\n" }
       : result;
   };
 
@@ -166,7 +263,30 @@ test('a warning from a pass that removes a copy is still reported when the next 
 
   assert.equal(
     spawned!.error,
-    "removed copies the worktree doesn't ignore: secret, copies the worktree doesn't ignore may remain: warning: could not open directory 'out/'",
+    "removed copies the worktree doesn't ignore: out/a.bin, copies the worktree doesn't ignore may remain: warning: could not open directory 'out/sub/'",
+  );
+});
+
+test('a copy git still lists after its removal is reported, and the cleanup ends', async () => {
+  const { main, slot } = await checkout();
+  await writeFile(join(main, '.gitignore'), 'secret\n');
+  await writeFile(join(main, 'secret'), 'token');
+  const { run: recorded } = recording();
+
+  // as for a name git's output can't carry, which addresses no file
+  const run: Run = async (command, args, options) => {
+    const result = await recorded(command, args, options);
+
+    return options.cwd === slot(1) && args[0] === 'ls-files'
+      ? { ...result, stdout: 'secret\0' }
+      : result;
+  };
+
+  const [spawned] = (await spawnWorktrees(main, 1, { run, live })).slots;
+
+  assert.equal(
+    spawned!.error,
+    "removed copies the worktree doesn't ignore: secret, copies the worktree doesn't ignore may remain: still listed after removal: secret",
   );
 });
 
@@ -184,6 +304,18 @@ test('a worktree whose post-checkout hook failed is seeded by the spawn that add
   assert.deepEqual((await spawnWorktrees(main, 1, { run, live })).slots, [
     { path: slot(1), slot: true, created: false, opened: true },
   ]);
+});
+
+test('a worktree whose failing hook moved HEAD off the upstream is not seeded or opened', async () => {
+  const { main, slot } = await checkout();
+  await ignoredEnv(main);
+  await hook(main, 'git checkout -q -b elsewhere; exit 3');
+  const { run, tabs } = recording();
+  const [spawned] = (await spawnWorktrees(main, 1, { run, live })).slots;
+  assert.match(spawned!.error!, /git worktree add /);
+  assert.equal(spawned!.slot, false);
+  assert.equal(await exists(join(slot(1), '.env.local')), false);
+  assert.deepEqual(tabs(), []);
 });
 
 test('a worktree left by an add that timed out is not seeded or opened, since its hook may still run', async () => {

@@ -474,18 +474,10 @@ async function fillSlots(
   const selected = new Map<Spawned, Identity>();
   const held = new Set(slots.values());
 
-  /** false where another command registered the path since the first listing; that worktree is reused, not seeded. */
-  const add = async (path: string) => {
-    if ((await listWorktrees(run, cwd)).includes(path)) return false;
-
-    await git(main, 'worktree', 'add', '--detach', path, ref);
-
-    return true;
-  };
-
   /**
    * whether a failed add left its worktree behind, as git does when the post-checkout hook fails. an add that timed out
-   * or was signaled doesn't count, since its hook may still be writing there.
+   * or was signaled doesn't count, since its hook may still be writing there, and neither does a worktree whose hook
+   * moved HEAD off the commit spawn reports it starts at.
    */
   const leftBy = async (error: unknown, path: string) => {
     const { code, killed, signal } = error as {
@@ -504,7 +496,11 @@ async function fillSlots(
             cwd: path,
             timeout: 60_000,
           }),
-        ) === (await realpath(path))
+        ) === (await realpath(path)) &&
+        (await git(path, 'rev-parse', '--symbolic-full-name', 'HEAD')) ===
+          'HEAD\n' &&
+        (await git(path, 'rev-parse', 'HEAD')) ===
+          (await git(main, 'rev-parse', `${ref}^{commit}`))
       );
     } catch {
       return false;
@@ -515,22 +511,55 @@ async function fillSlots(
   const fill = async (spawned: Spawned) => {
     if (unread) report(spawned, `ignored files may be missing: ${unread}`);
 
-    const copied: string[] = [];
+    const landed: string[] = [];
 
     for (const path of local)
-      await seed(run, main, spawned.path, path, copied).catch(
+      await seed(run, main, spawned.path, path, landed).catch(
         (error: unknown) => {
           report(spawned, commandFailure('copy', error));
         },
       );
 
+    // where git lists names composed, as on macOS, it does so whichever form readdir gave seed
+    const composed = await git(
+      spawned.path,
+      'config',
+      '--type=bool',
+      '--default=false',
+      '--get',
+      'core.precomposeUnicode',
+    ).then(
+      (answer) => answer.trim() === 'true',
+      () => false,
+    );
+
+    const listedAs = (path: string) =>
+      composed ? path.normalize('NFC') : path;
+
+    /** a directory git couldn't read matters when it holds a copy or sits in one; any other is the hook's. */
+    const concerns = (warning: string) =>
+      landed.some((copy) => {
+        const name = listedAs(copy);
+
+        return (
+          warning.includes(`'${name}/`) ||
+          name
+            .split('/')
+            .slice(0, -1)
+            .some((_, depth, parts) =>
+              warning.includes(`'${parts.slice(0, depth + 1).join('/')}/'`),
+            )
+        );
+      });
+
     const removed: string[] = [];
+    const tried = new Set<string>();
     const warnings = new Set<string>();
 
     // the worktree's ignore rules are the upstream's, so a copy they don't cover, such as a secret, could get committed.
     // what a post-checkout hook left untracked is listed too, and stays
     try {
-      // removing a copied .gitignore uncovers what it ignored, so the listing repeats while a pass removes a copy
+      // removing a copied .gitignore uncovers what it ignored, so the listing repeats while it finds a copy not yet tried
       for (;;) {
         const scan = await run(
           'git',
@@ -539,9 +568,8 @@ async function fillSlots(
         );
 
         // git exits 0 when it can't read a directory, and a later pass can fall silent once an ignore rule covers it
-        const warning = oneLine(scan.stderr ?? '').trim();
-
-        if (warning) warnings.add(warning);
+        for (const warning of (scan.stderr ?? '').split('\n'))
+          if (concerns(warning)) warnings.add(oneLine(warning).trim());
 
         const doomed: string[] = [];
 
@@ -549,22 +577,40 @@ async function fillSlots(
           // a nested clone is listed as its directory, and nothing inside it is
           const path = listed.replace(/\/$/, '');
 
-          if (copied.some((copy) => within(path, copy))) doomed.push(listed);
+          if (landed.some((copy) => within(path, listedAs(copy))))
+            doomed.push(listed);
           else if (listed.endsWith('/'))
-            for (const copy of copied)
+            for (const copy of landed)
               if (
-                within(copy, path) &&
+                within(listedAs(copy), path) &&
                 (await unlessGone(lstat(join(spawned.path, copy))))
               )
                 doomed.push(copy);
         }
 
-        if (!doomed.length) break;
+        const fresh = doomed.filter((path) => !tried.has(path));
 
-        for (const path of doomed)
-          await rm(join(spawned.path, path), { recursive: true, force: true });
+        if (!fresh.length) {
+          // a name git's output can't carry, such as one that isn't UTF-8, addresses nothing, so removing it changes nothing
+          const back = doomed.filter((path) => removed.includes(path));
 
-        removed.push(...doomed);
+          if (back.length)
+            warnings.add(`still listed after removal: ${back.join(', ')}`);
+
+          break;
+        }
+
+        for (const path of fresh) {
+          tried.add(path);
+
+          await rm(join(spawned.path, path), {
+            recursive: true,
+            force: true,
+          }).then(
+            () => removed.push(path),
+            (error: unknown) => warnings.add(failure(error)),
+          );
+        }
       }
     } catch (error) {
       warnings.add(commandFailure('ls-files', error));
@@ -604,19 +650,26 @@ async function fillSlots(
     results.push(spawned);
 
     if (!registered.includes(spawned.path)) {
-      let added: boolean;
+      let taken: boolean;
 
+      // a worktree another command registered here since the first listing is reused, not seeded
       try {
-        added = await add(spawned.path);
+        taken = (await listWorktrees(run, cwd)).includes(spawned.path);
       } catch (error) {
         spawned.error = failure(error);
 
-        if (!(await leftBy(error, spawned.path))) continue;
-
-        added = true;
+        continue;
       }
 
-      if (added) {
+      if (!taken) {
+        try {
+          await git(main, 'worktree', 'add', '--detach', spawned.path, ref);
+        } catch (error) {
+          spawned.error = failure(error);
+
+          if (!(await leftBy(error, spawned.path))) continue;
+        }
+
         spawned.created = true;
         await fill(spawned);
       }
@@ -696,7 +749,7 @@ async function fillSlots(
     // asked again, since a session can open in a slot while a later one installs
     if (!(await idle(spawned))) continue;
 
-    // one a slot, so a tab's token takes no other slot's prompt
+    // one per slot, so a tab's token takes no other slot's prompt
     const token = randomUUID();
     let file: string | undefined;
 
