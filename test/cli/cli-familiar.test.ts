@@ -712,8 +712,13 @@ for (const readOnlyReview of [false, true])
     );
 
     try {
-      assert.equal(await f.closed, 130, f.output().stderr);
-      assert.equal(f.updates().at(-1)!.progress.status, 'stopped');
+      const code = await f.closed;
+      const { stdout, stderr } = f.output();
+      assert.equal(code, 130, stderr || stdout);
+      const { progress } = f.updates().at(-1)!;
+      assert.equal(progress.status, 'stopped');
+      assert.match(progress.report ?? '', /Claude task stopped \(SIGTERM\)/);
+      assert.doesNotMatch(progress.report ?? '', /Could not send the prompt/);
     } finally {
       await f.close();
     }

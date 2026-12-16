@@ -85,9 +85,10 @@ if (mode === 'claude-signaled' || mode === 'claude-exit-mid-prompt') {
 
   if (mode === 'claude-exit-mid-prompt') process.exit(3);
 
-  // the broken pipe reaches the wrapper before the exit, as when a loaded host delivers the exit late
+  // start the watch before closing stdin so Linux can't reuse fd 0 for inotify.
+  const brokenPipe = marker('broken-pipe');
   closeSync(0);
-  await marker('broken-pipe');
+  await brokenPipe;
   process.kill(process.pid, 'SIGTERM');
 }
 
