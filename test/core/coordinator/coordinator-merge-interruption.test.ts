@@ -286,7 +286,7 @@ test('a busy continuation after interrupted revision reporting waits without cac
 
     assert.equal(
       notices(coordinator).at(-1),
-      `Witch's checkout at ${install} is busy, so it wasn't rebuilt. Witch rebuilds it once it is clean on main.`,
+      `Witch's checkout at ${install} is busy, so it wasn't rebuilt.`,
     );
   } finally {
     await lock.close();

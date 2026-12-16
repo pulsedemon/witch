@@ -670,7 +670,7 @@ test('merge cleanup preserves its notice when the install is absent, belongs to 
           : variant === 'busy'
             ? [
                 cleaned,
-                `Witch's checkout at ${install} is busy, so it wasn't rebuilt. Witch rebuilds it once it is clean on main.`,
+                `Witch's checkout at ${install} is busy, so it wasn't rebuilt.`,
               ]
             : [cleaned],
       );
@@ -726,7 +726,7 @@ test('a merge cleanup reports the shared rebuild waiting notice and its complete
 
     assert.equal(coordinator.snapshot.phase, 'cleaning');
     release.resolve();
-    const rebuilt = `Rebuilt Witch at ${tip.slice(0, 7)}, for its next start.`;
+    const rebuilt = `Rebuilt Witch at ${await git(install, 'rev-parse', '--short', tip)}, for its next start.`;
     assert.equal(await builder, rebuilt);
     assert.equal(await cleanup, true);
     assert.deepEqual(notices(coordinator).slice(-2), [waiting, rebuilt]);

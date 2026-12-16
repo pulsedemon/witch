@@ -109,6 +109,7 @@ function fixture(
     probes: 0,
     runs: 0,
     failures: [] as (string | undefined)[],
+    signal: undefined as AbortSignal | undefined,
   };
 
   const coordinator = {
@@ -182,11 +183,17 @@ function fixture(
     await tick();
   };
 
-  const stop = watchMerges(repository, coordinator, '/install', async () => {
-    retry.probes++;
+  const stop = watchMerges(
+    repository,
+    coordinator,
+    '/install',
+    async (_, signal) => {
+      retry.probes++;
+      retry.signal = signal;
 
-    return retry.base;
-  });
+      return retry.base;
+    },
+  );
 
   register(stop);
 
@@ -1289,7 +1296,9 @@ test('only the 30 s timer starts a recorded refresh, when one is due and nothing
   await publish({ conversation: { id: 'c' } as Snapshot['conversation'] });
   await refreshTick();
   assert.equal(retry.runs, 3, 'idle and saveable again');
+  assert.equal(retry.signal?.aborted, false);
   stop();
+  assert.equal(retry.signal?.aborted, true, "the stop ends a probe's command");
   await refreshTick();
   assert.deepEqual([retry.probes, retry.runs], [4, 3], 'after the stop');
 });

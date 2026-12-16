@@ -296,6 +296,7 @@ export function watchMerges(
   };
 
   let refreshing = false;
+  const probing = new AbortController();
   let failed: string | undefined;
 
   /**
@@ -309,7 +310,7 @@ export function watchMerges(
     refreshing = true;
 
     try {
-      const base = await due(install).catch(() => undefined);
+      const base = await due(install, probing.signal).catch(() => undefined);
 
       if (!base || stopped || gate(undefined) || unsaveable()) return;
 
@@ -337,6 +338,7 @@ export function watchMerges(
     stopped = true;
     clearImmediate(pending);
     clearInterval(refreshes);
+    probing.abort();
 
     for (const { timer, held } of merges.values()) {
       clearTimeout(timer);

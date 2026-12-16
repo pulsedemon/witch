@@ -1,12 +1,18 @@
-import { createHash } from 'node:crypto';
-import { lstat, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  lstat,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
+import { join } from 'node:path';
 import { errorMessage } from '../../errors.js';
 import {
   changed,
   fastForward,
   gitIn,
-  isFetchRefConflict,
   lockCheckout,
   read,
   reconcilePull,
@@ -36,17 +42,13 @@ export const unposted = (progress: InstallProgress) =>
 
 const pendingPrefix = 'witch-refresh-pending.';
 
-/** a checkout's Git directory read from disk, without a git command: `.git`, or where a linked worktree's `.git` file points. */
+/** a checkout's Git directory: `.git` itself, read without a git command, or where Git says a linked worktree's `.git` file points. */
 async function gitDirectory(root: string): Promise<string> {
   const entry = join(root, '.git');
 
-  if ((await lstat(entry)).isDirectory()) return entry;
-
-  const link = /^gitdir: (.+)$/m.exec(await readFile(entry, 'utf8'))?.[1];
-
-  if (!link) throw new Error(`${entry} names no Git directory`);
-
-  return resolve(root, link);
+  return (await lstat(entry)).isDirectory()
+    ? entry
+    : gitIn(root)('rev-parse', '--absolute-git-dir');
 }
 
 /** one file per base, so recording or clearing one base never rewrites another's. it holds the base its name hashes. */
@@ -56,11 +58,21 @@ const pendingFile = (directory: string, base: string) =>
     `${pendingPrefix}${createHash('sha256').update(base).digest('hex').slice(0, 16)}`,
   );
 
+/** renamed into place, so a Witch that dies mid-write never leaves a record empty. */
+async function record(directory: string, base: string): Promise<void> {
+  const writing = join(directory, `witch-refresh-writing.${randomUUID()}`);
+  await writeFile(writing, base);
+  await rename(writing, pendingFile(directory, base));
+}
+
 /**
  * the base a recorded refresh of the checkout at `root` can now be carried out for: the checkout sits on it with
- * nothing changed. without a record this reads one directory and runs no command.
+ * nothing changed. without a record an ordinary checkout is read from disk and no command runs.
  */
-export async function retryDue(root: string): Promise<string | undefined> {
+export async function retryDue(
+  root: string,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
   const directory = await gitDirectory(root);
 
   const records = (await readdir(directory)).filter((name) =>
@@ -75,7 +87,7 @@ export async function retryDue(root: string): Promise<string | undefined> {
     ),
   );
 
-  const status = await read(gitIn(root));
+  const status = await read(gitIn(root, signal));
 
   return !changed(status) && status.branch && bases.includes(status.branch)
     ? status.branch
@@ -86,7 +98,8 @@ export async function retryDue(root: string): Promise<string | undefined> {
  * pulls and rebuilds the checkout Witch runs from when it sits clean on `base`, the branch a pull request merged
  * into. joins another rebuild already running there; unrelated checkout work skips the refresh. running instances
  * keep their code until they restart. a refresh that is skipped or stopped leaves a record of `base` in the
- * checkout's Git directory, which `retryDue` reads; a build, or a failed one, clears it.
+ * checkout's Git directory, which `retryDue` reads; a build, or a failed install or build, clears it. `recorded`
+ * carries out a record that already exists and does nothing once another Witch has settled it.
  */
 export async function refreshInstall(
   root: string,
@@ -96,16 +109,14 @@ export async function refreshInstall(
     signal,
     progress = {},
     notice,
+    recorded = !!progress.recorded,
   }: {
     signal?: AbortSignal;
     progress?: InstallProgress;
     notice?(text: string): void;
+    recorded?: boolean;
   } = {},
 ): Promise<string> {
-  signal?.throwIfAborted();
-
-  if (progress.result) return progress.result;
-
   const git = gitIn(root, signal);
 
   const failure = (error: unknown): Error => {
@@ -125,20 +136,34 @@ export async function refreshInstall(
     );
   };
 
+  if (progress.result) {
+    signal?.throwIfAborted();
+
+    return progress.result;
+  }
+
+  const stored = await gitDirectory(root).catch((error: unknown) => {
+    throw failure(error);
+  });
+
+  const pending = pendingFile(stored, base);
+
+  if (!recorded) {
+    // before anything a stop can end, since the cleanup that asks has already reported its own work done
+    await record(stored, base).catch((error: unknown) => {
+      throw failure(error);
+    });
+
+    progress.recorded = true;
+  }
+
+  signal?.throwIfAborted();
+
   const directory = await git('rev-parse', '--absolute-git-dir').catch(
     (error: unknown) => {
       throw failure(error);
     },
   );
-
-  const pending = pendingFile(directory, base);
-
-  // before joining or building, so a caller that joins another base's attempt still leaves its own base wanted
-  await writeFile(pending, base).catch((error: unknown) => {
-    throw failure(error);
-  });
-
-  progress.recorded = true;
 
   const outcome = await sharedRebuild(directory, rebuild, {
     signal,
@@ -158,18 +183,27 @@ export async function refreshInstall(
   return outcome.text;
 
   async function rebuild(): Promise<RebuildResult> {
-    // again, since a build that ended just before this attempt began cleared it
-    await writeFile(pending, base);
+    if (!recorded)
+      // again, since a build that ended just before this attempt began cleared it
+      await record(stored, base);
+    else if (!(await lstat(pending).catch(() => undefined))) {
+      // another Witch built or failed it since this one read the record, so pnpm doesn't run for it twice
+      progress.result = `The recorded rebuild of Witch's checkout at ${root} was already attempted.`;
+
+      return { text: progress.result, built: false };
+    }
+
     const retried = `Witch rebuilds it once it is clean on ${base}.`;
     const lock = await lockCheckout(git);
 
     if (!lock)
       return {
-        text: `Witch's checkout at ${root} is busy, so it wasn't rebuilt. ${retried}`,
+        text: `Witch's checkout at ${root} is busy, so it wasn't rebuilt.`,
         built: false,
       };
 
     let failed = false;
+    let final = false;
 
     try {
       progress.root ??= await topLevel(git);
@@ -188,11 +222,24 @@ export async function refreshInstall(
           built: false,
         };
 
-      if (!checkout.done && !(await fastForward(git, base, checkout)))
+      const aimed = checkout.target;
+
+      const pulled =
+        checkout.done ||
+        (await fastForward(git, base, checkout).catch((error: unknown) => {
+          // the fetch worked and the fast-forward itself failed, which another try won't change
+          final = checkout.target !== aimed;
+
+          throw error;
+        }));
+
+      if (!pulled)
         return {
           text: `Witch's checkout at ${root} isn't clean on ${base}, so it wasn't rebuilt. ${retried}`,
           built: false,
         };
+
+      final = true;
 
       if (!progress.installed) {
         await run('pnpm', ['install', '--frozen-lockfile'], {
@@ -224,8 +271,8 @@ export async function refreshInstall(
     } catch (error) {
       failed = true;
 
-      // a failed rebuild isn't retried; an interrupted one, or one a shared remote ref's change stopped, is
-      if (error !== signal?.reason && !isFetchRefConflict(error))
+      // a stop or a failed fetch is retried; a failed fast-forward, install or build isn't
+      if (final && error !== signal?.reason)
         await rm(pending, { force: true }).catch(() => undefined);
 
       if (error === signal?.reason && progress.checkout?.target)
@@ -259,6 +306,7 @@ export async function retryRefresh(
     const text = await refreshInstall(root, base, run, {
       signal,
       progress,
+      recorded: true,
     });
 
     if (progress.built) notice(text);

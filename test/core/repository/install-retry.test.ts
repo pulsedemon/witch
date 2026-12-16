@@ -12,6 +12,7 @@ import { scratch } from '../../fixtures/scratch.js';
 import { merged } from '../../fixtures/merged.js';
 import { git } from '../../fixtures/git.js';
 import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
+import { within } from '../../fixtures/within.js';
 
 configureGitEnvironment();
 
@@ -85,6 +86,7 @@ test('a skipped refresh is recorded, comes due once the checkout is clean on its
 test('a retry that finds the checkout changed again posts nothing and stays recorded', async () => {
   const { install, calls, run, recorded } = await installed();
   await writeFile(join(install, 'a.txt'), 'changed\n');
+  await refreshInstall(install, 'main', run);
   const posted: string[] = [];
   const { signal } = new AbortController();
 
@@ -148,22 +150,23 @@ test("a refresh that joins another base's rebuild keeps its own base recorded", 
   });
 
   await entered.promise;
+  const waiting = Promise.withResolvers<void>();
 
-  const joining = refreshInstall(install, 'release', () =>
-    Promise.reject(new Error('the joiner ran its own build')),
+  const joining = refreshInstall(
+    install,
+    'release',
+    () => Promise.reject(new Error('the joiner ran its own build')),
+    { notice: () => waiting.resolve() },
   );
 
-  // the joiner's record is written before it waits for the build it joins
-  while (!(await recorded()).includes('release'))
-    await new Promise((resolve) => setImmediate(resolve));
-
+  await within(waiting.promise, 5000, "the joiner's waiting notice");
   release.resolve();
   assert.equal(await building, await rebuilt());
   assert.equal(await joining, await rebuilt());
   assert.deepEqual(await recorded(), ['release']);
 });
 
-test('a retry whose build fails returns the failure, posts nothing and is not recorded again', async () => {
+test('a retry whose build fails after its install returns the failure, posts nothing and is not recorded again', async () => {
   const { install, recorded } = await installed();
   await git(install, 'switch', '-c', 'elsewhere');
 
@@ -180,9 +183,12 @@ test('a retry whose build fails returns the failure, posts nothing and is not re
       'main',
       new AbortController().signal,
       (text) => posted.push(text),
-      () => Promise.reject(new Error('Command failed: pnpm install')),
+      (_, args) =>
+        args[0] === 'build'
+          ? Promise.reject(new Error('Command failed: pnpm build'))
+          : Promise.resolve({ stdout: '' }),
     ),
-    `Witch's checkout at ${install} wasn't rebuilt: Command failed: pnpm install`,
+    `Witch's checkout at ${install} wasn't rebuilt: Command failed: pnpm build`,
   );
 
   assert.deepEqual(posted, []);
@@ -190,7 +196,10 @@ test('a retry whose build fails returns the failure, posts nothing and is not re
 });
 
 test('an interrupted retry returns nothing, posts nothing and stays recorded', async () => {
-  const { install, recorded } = await installed();
+  const { install, run, recorded } = await installed();
+  await git(install, 'switch', '-c', 'elsewhere');
+  await refreshInstall(install, 'main', run);
+  await git(install, 'switch', 'main');
   const abort = new AbortController();
   const entered = Promise.withResolvers<void>();
   const posted: string[] = [];
@@ -217,4 +226,81 @@ test('an interrupted retry returns nothing, posts nothing and stays recorded', a
   assert.deepEqual(posted, []);
   assert.deepEqual(await recorded(), ['main']);
   assert.equal(await retryDue(install), 'main');
+});
+
+const retried = (install: string, run: Run, posted: string[] = []) =>
+  retryRefresh(
+    install,
+    'main',
+    new AbortController().signal,
+    (text) => posted.push(text),
+    run,
+  );
+
+test('a retry of a record another Witch already settled runs nothing and records nothing', async () => {
+  const { install, calls, run, recorded } = await installed();
+  const posted: string[] = [];
+  assert.equal(await retried(install, run, posted), undefined);
+  assert.deepEqual(posted, []);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await recorded(), []);
+});
+
+test('a retry whose fetch fails stays recorded, and one whose fast-forward fails does not', async () => {
+  const { origin, install, calls, run, recorded } = await installed();
+  await git(install, 'switch', '-c', 'elsewhere');
+  await refreshInstall(install, 'main', run);
+  await git(install, 'switch', 'main');
+  await git(install, 'remote', 'set-url', 'origin', join(install, 'absent'));
+
+  assert.match(
+    (await retried(install, run)) ?? '',
+    /^Witch's checkout at .* wasn't rebuilt:/,
+  );
+
+  assert.deepEqual(await recorded(), ['main']);
+  await git(install, 'remote', 'set-url', 'origin', origin);
+  // a local commit the base doesn't have, beside one it gained, so the checkout can't fast-forward
+  await git(install, 'commit', '--allow-empty', '-m', 'local');
+  await git(install, 'push', 'origin', 'HEAD~1:refs/heads/side');
+  await git(install, 'switch', '-c', 'ahead', 'HEAD~1');
+  await git(install, 'commit', '--allow-empty', '-m', 'remote');
+  await git(install, 'push', 'origin', 'ahead:main');
+  await git(install, 'switch', 'main');
+
+  assert.match(
+    (await retried(install, run)) ?? '',
+    /^Witch's checkout at .* wasn't rebuilt:/,
+  );
+
+  assert.deepEqual(await recorded(), []);
+  assert.deepEqual(calls, []);
+});
+
+test('a refresh stopped before it starts is still recorded', async () => {
+  const { install, run, recorded } = await installed();
+  const abort = new AbortController();
+  abort.abort();
+
+  await assert.rejects(
+    refreshInstall(install, 'main', run, { signal: abort.signal }),
+    (error) => error === abort.signal.reason,
+  );
+
+  assert.deepEqual(await recorded(), ['main']);
+});
+
+test('a resumed refresh whose record another Witch settled reports that without building', async () => {
+  const { install, calls, run, recorded } = await installed();
+  const progress = { recorded: true };
+  const text = await refreshInstall(install, 'main', run, { progress });
+
+  assert.equal(
+    text,
+    `The recorded rebuild of Witch's checkout at ${install} was already attempted.`,
+  );
+
+  assert.deepEqual(progress, { recorded: true, result: text });
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await recorded(), []);
 });
