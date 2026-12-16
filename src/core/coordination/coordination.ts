@@ -586,8 +586,8 @@ export class SessionCoordination {
     this.presence.schedule();
   }
 
-  observedPullRequest(project: string) {
-    return pullRequestForStatus(this.repository, project);
+  observedPullRequest(project: string, bound = false) {
+    return pullRequestForStatus(this.repository, project, bound);
   }
 
   updateRepository(repository: Repository | undefined): void {

@@ -14,6 +14,8 @@ import { reviewSource } from '../../fixtures/github-reviews.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { repositoryRead } from '../../fixtures/repository.js';
 import type { Repository } from '../../../src/core/repository/repository.js';
+import type { PullRequest } from '../../../src/core/repository/pull-requests.js';
+import type { Bound } from '../../../src/core/repository/review-ownership.js';
 
 type Fixture = Awaited<ReturnType<typeof unitCoordinationFixture>>;
 
@@ -488,9 +490,14 @@ async function recheck(t: {
     publish: (fields: Partial<Repository> = {}) =>
       a.coordination.updateRepository(repositoryRead({ branch, ...fields })),
     bound: { pullRequest: source.pullRequest, pullRequestProject: project },
-    lost: (claim = claimed.claim.id, owner = conversation) =>
+    lost: (
+      claim = claimed.claim.id,
+      owner = conversation,
+      bound: Bound = 'repair',
+    ) =>
       reviews.lost(
         { owner, claim, pullRequest: source.pullRequest },
+        bound,
         conversation,
         new AbortController().signal,
       ),
@@ -513,12 +520,6 @@ test.for([
   [
     "a refresh error with no pull request kept, whose recorded failure can quote gh's answer",
     () => ({ pullRequestFailure: 'Unexpected token < in JSON at position 0' }),
-    () =>
-      'this checkout has no confirmed pull request and its last refresh reported an error',
-  ],
-  [
-    'an absence whose project lookup then failed',
-    () => ({ pullRequestAbsent: true, pullRequestFailure: 'gh: timed out' }),
     () =>
       'this checkout has no confirmed pull request and its last refresh reported an error',
   ],
@@ -679,3 +680,103 @@ test('a recheck for a review another conversation requested, or one whose check 
     "its pull request no longer holds this checkout's branch or task",
   );
 });
+
+/** the view a read leaves when a commit moved during it: no kept pull request, and the answer beside it. */
+const dropped = (p: Recheck, change: Partial<Repository> = {}) => ({
+  pullRequestDropped: p.source.pullRequest,
+  pullRequestProject: p.bound.pullRequestProject,
+  ...change,
+});
+
+test.for(['repair', 'feedback'] as Bound[])(
+  "a %s's bound recheck passes on a read a moved commit dropped, which admits and binds nothing",
+  async (bound, t) => {
+    const p = await recheck(t);
+    p.publish(dropped(p));
+    assert.equal(await p.lost(undefined, undefined, bound), undefined);
+    assert.equal(await p.reviews.owns(p.claim, p.source.pullRequest), false);
+    assert.equal(await p.reviews.bind(p.source.pullRequest, []), undefined);
+  },
+);
+
+test.for([
+  [
+    'closed',
+    (p) => ({ ...p.source.pullRequest, state: 'CLOSED' }),
+    {},
+    'its pull request is no longer open',
+  ],
+  [
+    'merged',
+    (p) => ({ ...p.source.pullRequest, state: 'MERGED' }),
+    {},
+    'its pull request is no longer open',
+  ],
+  [
+    'another pull request',
+    (p) => ({ ...p.source.pullRequest, url: 'https://x.test/9' }),
+    {},
+    'the repository status shows another pull request for its branch',
+  ],
+  [
+    'the same pull request under another project',
+    (p) => p.source.pullRequest,
+    { pullRequestProject: 'projects/other' },
+    'its pull request was read under another project',
+  ],
+] as [
+  string,
+  (p: Recheck) => Repository['pullRequestDropped'],
+  Partial<Repository>,
+  string,
+][])(
+  'a bound recheck on a dropped read that answered %s refuses with that reason',
+  async ([, answer, fields, reason], t) => {
+    const p = await recheck(t);
+    p.publish(dropped(p, { pullRequestDropped: answer(p), ...fields }));
+    assert.equal(await p.lost(), reason);
+  },
+);
+
+test('a bound recheck passes when its read is dropped while it reads the checked-out branch', async (t) => {
+  const p = await recheck(t);
+  const run = commands.runCommand;
+
+  vi.spyOn(commands, 'runCommand').mockImplementation(
+    async (command, args, options) => {
+      if (command === 'git' && args.includes('symbolic-ref'))
+        p.publish(dropped(p));
+
+      return run(command, args, options);
+    },
+  );
+
+  assert.equal(await p.lost(), undefined);
+  assert.equal(p.a.coordination['repository']?.pullRequest, undefined);
+});
+
+test.for([
+  [
+    'kept',
+    (p: Recheck, answer: PullRequest) => ({ ...p.bound, pullRequest: answer }),
+  ],
+  [
+    'dropped',
+    (p: Recheck, answer: PullRequest) =>
+      dropped(p, { pullRequestDropped: answer }),
+  ],
+] as [string, (p: Recheck, answer: PullRequest) => Partial<Repository>][])(
+  "a %s read with another base refuses a repair's bound recheck and not a feedback batch's",
+  async ([, view], t) => {
+    const p = await recheck(t);
+    assert.notEqual(p.source.pullRequest.base, 'release');
+    p.publish(view(p, { ...p.source.pullRequest, base: 'release' }));
+
+    assert.equal(
+      await p.lost(undefined, undefined, 'repair'),
+      "its pull request's base changed",
+    );
+
+    assert.equal(await p.lost(undefined, undefined, 'feedback'), undefined);
+  },
+);

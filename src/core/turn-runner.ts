@@ -99,6 +99,8 @@ interface TurnOptions {
   /** a turn Witch composed, such as a /review correction, adds no user row and doesn't title the conversation. */
   silent?: 'correction' | 'reports';
   continuation?: 'review' | 'task';
+  /** the turn continues its repair's or feedback batch's /review, whose binding a read dropped for a moved commit still confirms. */
+  bound?: true;
   review?: ReviewBatch;
   repair?: Repair;
   /**
@@ -211,6 +213,8 @@ async function settleSteers(
 ): Promise<void> {
   for (let index = 0; index < pending.length; index++) await pending[index];
 }
+
+const headMoved = "its pull request's head changed";
 
 /** Witch's instruction for a review's continuation. it repeats the parked feedback turn's instruction, or gives a repair its pre-push steps, so a handoff meanwhile can't lose its pull request, batch or publication rules. */
 function resumed(
@@ -548,6 +552,7 @@ export class TurnRunner {
         result = await this.run(resumed(continuation, owner), kind, {
           ...owner,
           report,
+          bound: true,
           silent: 'correction',
         });
       });
@@ -724,6 +729,7 @@ export class TurnRunner {
       requests,
       silent,
       continuation,
+      bound,
       review,
       repair,
       refused,
@@ -855,15 +861,22 @@ export class TurnRunner {
               : this.host.conflict(),
           blockedRepair: repair?.blocked,
           usage: this.usage.context(this.host.snapshot().agents),
-          reviewWatch: this.feedback.context(),
+          reviewWatch: this.feedback.context(bound && !!review),
           pullRequest: this.coordination?.observedPullRequest(scope.project),
         });
 
       let input = await context();
       const owned = review ?? repair;
 
+      // its receipt has no head, so a blocked repair dispatched for a head already replaced would spend the new one's
+      const headChanged = () =>
+        !!repair?.blocked &&
+        this.coordination?.observedPullRequest(scope.project, bound)?.commit !==
+          repair.pullRequest.commit;
+
       if (owned) {
         let refusal: string | undefined;
+        let reason = '';
 
         try {
           if (
@@ -872,25 +885,24 @@ export class TurnRunner {
               owned.claim,
               owned.pullRequest,
               scope.project,
+              undefined,
+              // an initial turn's refusal keeps its general notice
+              bound && ((why) => (reason = why)),
+              bound && (review ? 'feedback' : 'repair'),
             ))
           )
-            refusal = '';
+            refusal = reason;
         } catch (error) {
           if (!refused) throw error;
 
           refusal = errorMessage(error);
         }
 
-        // its receipt has no head, so a blocked repair dispatched for a head already replaced would spend the new one's
-        const moved =
-          refusal === undefined &&
-          !!repair?.blocked &&
-          this.coordination?.observedPullRequest(scope.project)?.commit !==
-            repair.pullRequest.commit;
+        const moved = refusal === undefined && headChanged();
 
         if (refusal !== undefined || moved) {
           // a stop or restart also fails the check, and leaves the repair attempted
-          if (!over()) refused?.(refusal ?? '', moved);
+          if (!over()) refused?.(refusal ?? (bound ? headMoved : ''), moved);
 
           return { status: 'interrupted', text: '' };
         }
@@ -961,10 +973,21 @@ export class TurnRunner {
           if (silent === 'reports' && !eligible)
             return { status: 'interrupted', text: '', inputUnsent: true };
 
-          const refusal =
+          const tip =
             options.checkTip && !over() && !checking.aborted
               ? await options.checkTip()
               : undefined;
+
+          // a read published during an awaited check can have replaced the one that confirmed the pull request
+          const lost = () =>
+            bound && owned
+              ? (this.coordination?.reviews.unconfirmed(
+                  owned.pullRequest,
+                  review ? 'feedback' : 'repair',
+                ) ?? (headChanged() ? headMoved : undefined))
+              : undefined;
+
+          const refusal = tip ?? lost();
 
           if (refusal !== undefined && !over() && !checking.aborted)
             refused?.(refusal);
@@ -1015,8 +1038,19 @@ export class TurnRunner {
             const sending = session.send(input.prompt, {
               skill: skillCall(prompt, this.host.snapshot().skills),
               context: input.context,
-              ...((canDispatch || (queued && command === undefined)) && {
-                canDispatch: () => !over() && !held(),
+              ...((canDispatch ||
+                (bound && owned) ||
+                (queued && command === undefined)) && {
+                // the adapter awaits its own setup before it sends
+                canDispatch: () => {
+                  if (over() || held()) return false;
+
+                  const why = lost();
+
+                  if (why !== undefined) refused?.(why);
+
+                  return why === undefined;
+                },
               }),
               ...(reports
                 ? { familiarReports: reports.prepare }
