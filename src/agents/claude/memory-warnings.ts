@@ -77,7 +77,8 @@ export function memoryWarnings({
       () => undefined,
     );
 
-    if (!context) return {};
+    // an identical call can pass the first check while this one reads the notes
+    if (!context || refused.has(call)) return {};
 
     if (!context.refuse)
       return {

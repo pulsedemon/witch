@@ -11,7 +11,7 @@ import { RunInputs } from './run-inputs.js';
 import { content, readImages, userMessage } from './content.js';
 import type { MessageRole } from './content.js';
 import { pushInitialInput } from './initial-input.js';
-import { toolGuards } from './review-hold.js';
+import { launchable, ownsCalls, toolGuards } from './review-hold.js';
 import { spawn } from 'node:child_process';
 import { nativeLaunch } from '../native-launch.js';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -258,6 +258,8 @@ class ClaudeSession implements AgentSession {
       },
     ];
 
+    const owned = () => ownsCalls(this.turn, this.messageLifecycle);
+
     this.query = query({
       prompt: this.input,
       options: {
@@ -290,7 +292,7 @@ class ClaudeSession implements AgentSession {
           ? undefined
           : {
               ...(options.automaticCompaction && this.context.hooks),
-              ...toolGuards(options, () => !!this.turn, reportEffort),
+              ...toolGuards(options, owned, reportEffort),
               SubagentStop: reportEffort,
             },
         // a familiar's last message is its report, which the sidebar and transcript show
@@ -784,7 +786,8 @@ class ClaudeSession implements AgentSession {
       action: Parameters<ClaudeCommands['report']>[0],
       deadline: number,
       scope?: Parameters<ClaudeCommands['report']>[2],
-    ) => this.commands.report(action, deadline, scope),
+    ) =>
+      this.commands.report(launchable(action, this.options), deadline, scope),
   };
 
   interrupt(options: AgentStopOptions = {}): Promise<void> {

@@ -105,7 +105,7 @@ test('an edit a notification run attempts while reviewers read is refused, and t
       hookEventName: 'PreToolUse',
       permissionDecision: 'deny',
       permissionDecisionReason:
-        "A /review is reading plan.md. Edits to those files and every shell command are refused until it ends. Leave the files and the checked-out commit as they are, and continue this work in the turn that brings the review's outcome.",
+        'A /review is reading plan.md. Edits to those files and every shell command are refused until it ends. Leave the files and the checked-out commit as they are, and take this work up again on a later prompt.',
     },
   );
 

@@ -2,7 +2,12 @@ import assert from 'node:assert/strict';
 import { symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
-import { reviewHold } from '../../../src/agents/claude/review-hold.js';
+import {
+  launchable,
+  ownsCalls,
+  reviewHold,
+} from '../../../src/agents/claude/review-hold.js';
+import { createTurn } from '../../../src/agents/claude/turn.js';
 import type { ReviewHold } from '../../../src/agents/types.js';
 import { hookSession } from '../../fixtures/claude-hooks.js';
 import { scratch } from '../../fixtures/scratch.js';
@@ -127,6 +132,38 @@ test("the review's own turn edits and runs foreground commands, and a command th
     assert.equal(decision?.permissionDecision, 'deny');
     assert.match(decision.permissionDecisionReason!, /in the foreground/);
   }
+});
+
+test('a turn owns the calls from its input being taken until its result, or from sending it where input goes unacknowledged', () => {
+  const turn = createTurn();
+  assert.equal(ownsCalls(undefined, true), false);
+  // open, with its input not sent yet
+  assert.equal(ownsCalls(turn, true), false);
+  assert.equal(ownsCalls(turn, false), false);
+  turn.initialInput = 'input';
+  turn.inputs.set('input', { pending: true });
+  assert.equal(ownsCalls(turn, true), false);
+  assert.equal(ownsCalls(turn, false), true);
+  turn.inputs.get('input')!.pending = false;
+  assert.equal(ownsCalls(turn, true), true);
+  turn.result = { status: 'completed', text: '' };
+  assert.equal(ownsCalls(turn, true), false);
+  assert.equal(ownsCalls(turn, false), true);
+});
+
+test('a familiar registration is refused under a hold and other actions pass', () => {
+  const hold = { names: ['plan.md'], paths: ['/repo/plan.md'] };
+  const register = { kind: 'familiar-register' };
+
+  assert.throws(
+    () => launchable(register, { reviewHold: () => hold }),
+    /\/review is reading plan\.md\. Launch this familiar once it ends/,
+  );
+
+  assert.equal(launchable(register, { reviewHold: () => undefined }), register);
+  assert.equal(launchable(register, {}), register);
+  const progress = { kind: 'familiar-progress' };
+  assert.equal(launchable(progress, { reviewHold: () => hold }), progress);
 });
 
 test('with no hold every call runs and reaches the memory warnings', async () => {

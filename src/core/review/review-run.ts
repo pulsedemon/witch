@@ -770,14 +770,12 @@ async function runReview(
     await verifyDirectories();
 
     const snapshot = await bounded(() =>
-      snapshotTargets(cwd, files, roots, signal, control),
+      lifetime.reading(cwd, files, () =>
+        snapshotTargets(cwd, files, roots, signal, control),
+      ),
     );
 
     await verifyDirectories();
-
-    lifetime.held = files.length
-      ? { names: files, paths: Object.keys(snapshot.canonical) }
-      : undefined;
 
     return snapshot;
   };

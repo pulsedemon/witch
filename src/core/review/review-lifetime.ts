@@ -1,5 +1,8 @@
 import { beforeDeadline, joinStops } from '../../agents/shutdown.js';
+import { realpath } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { errorMessage } from '../../errors.js';
+import { ReviewInputError } from './review-files.js';
 import type { ReviewHold } from '../../agents/types.js';
 
 /** the reason a conversation switch gives for dropping a review. */
@@ -132,8 +135,31 @@ export class ReviewLifetime {
   private reviewersStarted = false;
   private isRetained = false;
 
-  /** the targets as the review last read them; a review with no live target holds none. */
+  /** the targets being read; a review with no live target holds none. */
   held?: ReviewHold;
+
+  /** holds the files the names resolve to before `read` opens them, and fails a read that opened any other file, as when a link was redirected in between. */
+  async reading<T extends { canonical: Readonly<Record<string, string>> }>(
+    cwd: string,
+    files: readonly string[],
+    read: () => Promise<T>,
+  ): Promise<T> {
+    const paths = new Set(
+      await Promise.all(files.map((file) => realpath(resolve(cwd, file)))),
+    );
+
+    this.held = files.length ? { names: files, paths: [...paths] } : undefined;
+    const snapshot = await read();
+    const opened = Object.keys(snapshot.canonical);
+
+    if (
+      opened.length !== paths.size ||
+      !opened.every((path) => paths.has(path))
+    )
+      throw new ReviewInputError('A review target moved while it was read');
+
+    return snapshot;
+  }
 
   get retained(): boolean {
     return this.isRetained;

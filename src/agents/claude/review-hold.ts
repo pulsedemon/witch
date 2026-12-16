@@ -8,15 +8,41 @@ import type {
 import { z } from 'zod';
 import type { ReviewHold, SessionOptions } from '../types.js';
 import { memoryWarnings, toolTarget } from './memory-warnings.js';
+import { pendingInput } from './turn.js';
+import type { Turn } from './turn.js';
 
 const background = z.object({ run_in_background: z.literal(true) });
 /** the file a path names once links resolve, or the path itself for one that doesn't exist yet. */
 const canonical = (path: string) => realpath(path).catch(() => path);
 
 /**
- * keeps a running /review's files as its reviewers read them. outside a turn, which only a run Claude Code started
- * on its own can be, an edit to one of them and every shell command is refused until the review ends. the review's
- * correction turn edits freely, but its shell commands stay in the foreground so none outlives the turn.
+ * whether a turn makes the calls. where Claude Code acknowledges input, a run it started on its own keeps making
+ * them until it takes the turn's input, and the turn stops once its result is in. elsewhere sending the input is
+ * all there is to go on.
+ */
+export const ownsCalls = (turn: Turn | undefined, acknowledges: boolean) =>
+  !!turn?.initialInput &&
+  (!acknowledges || (!turn.result && !pendingInput(turn)));
+
+/** the action, unless it registers a familiar under a hold: Witch moves that command to the background, where it could outlive the turn. */
+export function launchable<T extends { kind: string }>(
+  action: T,
+  { reviewHold }: Pick<SessionOptions, 'reviewHold'>,
+): T {
+  const hold = action.kind === 'familiar-register' && reviewHold?.();
+
+  if (hold)
+    throw new Error(
+      `A /review is reading ${hold.names.join(', ')}. Launch this familiar once it ends, since its command could change those files after the review reads them again.`,
+    );
+
+  return action;
+}
+
+/**
+ * keeps a running /review's files as its reviewers read them. a call no turn owns, which only a run Claude Code
+ * started on its own makes, is refused until the review ends when it edits one of them or runs a shell command. the
+ * review's correction turn edits freely, but its shell commands stay in the foreground so none outlives the turn.
  */
 export function reviewHold(
   held: () => ReviewHold | undefined,
@@ -25,7 +51,7 @@ export function reviewHold(
   otherwise: HookCallback | undefined,
 ): { tool: HookCallback; skillShell: HookCallback } {
   const waiting = ({ names }: ReviewHold) =>
-    `A /review is reading ${names.join(', ')}. Edits to those files and every shell command are refused until it ends. Leave the files and the checked-out commit as they are, and continue this work in the turn that brings the review's outcome.`;
+    `A /review is reading ${names.join(', ')}. Edits to those files and every shell command are refused until it ends. Leave the files and the checked-out commit as they are, and take this work up again on a later prompt.`;
 
   const foreground = ({ names }: ReviewHold) =>
     `Run this command in the foreground. A /review reads ${names.join(', ')} again when this turn ends, and a command still running then could change them.`;
