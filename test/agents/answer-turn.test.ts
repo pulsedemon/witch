@@ -37,6 +37,7 @@ function child(): AgentSession {
     info: { ...source, id: 'answer' },
     usage: {},
     closed: false,
+    checkoutStopped: Promise.resolve(),
     replied: false,
     takesModel: false,
     backgroundActive: false,

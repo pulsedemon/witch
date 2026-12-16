@@ -1,6 +1,9 @@
 import { constants } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
+import { joinStops } from '../../agents/shutdown.js';
+import { aborted, errorMessage, Refusal } from '../../errors.js';
 import { tryOpenLocked } from '../../persistence/lock.js';
 import { escapeRegExp } from '../../regexp.js';
 import { parseStatus, statusArgs } from './repository.js';
@@ -9,7 +12,12 @@ import { branchInOperation } from './branch-operations.js';
 import { runCommand } from './command.js';
 
 /** a password prompt would draw over the TUI, and nothing could answer it. */
-export const gitIn = (cwd: string, signal?: AbortSignal, locale?: string) =>
+export const gitIn = (
+  cwd: string,
+  signal?: AbortSignal,
+  locale?: string,
+  env = process.env,
+) =>
   Object.assign(
     async (...args: string[]) =>
       (
@@ -17,7 +25,7 @@ export const gitIn = (cwd: string, signal?: AbortSignal, locale?: string) =>
           cwd,
           timeout: 60_000,
           env: {
-            ...process.env,
+            ...env,
             GIT_TERMINAL_PROMPT: '0',
             ...(locale && { LC_ALL: locale }),
           },
@@ -43,7 +51,7 @@ export const unlessExit1 = <T>(promise: Promise<T>, absent: T): Promise<T> =>
 export const configValue = (git: Git, key: string) =>
   unlessExit1(git('config', key), '');
 
-class FetchRefConflict extends Error {}
+export class FetchRefConflict extends Error {}
 
 /** uses ssh batch mode to avoid passphrase and host key prompts unless the user configured an ssh command. */
 export const fetchRemote = async (git: Git, ...args: string[]) => {
@@ -139,25 +147,43 @@ export const read = async (git: Git) => parseStatus(await git(...statusArgs));
 export const changed = ({ staged, modified, conflicts }: Repository) =>
   !!(staged || modified || conflicts);
 
-/**
- * checks after fetching because another terminal can switch or edit the checkout meanwhile. the second status read is the
- * last read before the merge, which lands on whatever is checked out by then.
- */
+export const upstreamCommit = (git: Git, base: string) =>
+  unlessExit1(
+    git(
+      'rev-parse',
+      '--verify',
+      '--quiet',
+      '--end-of-options',
+      `${base}@{upstream}^{commit}`,
+    ),
+    undefined,
+  );
+
+interface FetchedUpstream {
+  upstream: string;
+  target: string;
+}
+
+/** an install fetches separately to recheck peer turns before moving files. both paths recheck the checkout before merging. */
 export async function fastForward(
   git: Git,
   base: string,
   progress: CheckoutProgress = {},
+  fetched?: FetchedUpstream,
 ): Promise<boolean> {
-  await fetchRemote(git);
+  if (!fetched) await fetchRemote(git);
 
   const left = (status: Repository) =>
-    status.branch !== base || changed(status);
+    status.branch !== base ||
+    changed(status) ||
+    (fetched && status.upstream !== fetched.upstream);
 
   const before = await read(git);
 
   if (left(before) || !before.commit) return false;
 
-  const target = await commitAt(git, `${base}@{upstream}^{commit}`);
+  const target =
+    fetched?.target ?? (await commitAt(git, `${base}@{upstream}^{commit}`));
 
   const ahead =
     target !== before.commit && (await isAncestor(git, target, before.commit));
@@ -193,12 +219,182 @@ export const symbolicTarget = (git: Git, branch: string) =>
     undefined,
   );
 
-/** skips a checkout another Witch is updating; locking the git directory leaves no file behind. */
-export async function lockCheckout(git: Git): Promise<FileHandle | undefined> {
-  return tryOpenLocked(
-    await git('rev-parse', '--absolute-git-dir'),
-    constants.O_RDONLY,
-  );
+/** serialize cleanup in the git directory. only exclude readers of the work tree once the operation needs to write. */
+export async function lockCheckout(git: Git) {
+  // separate reads keep newlines in either path from becoming separators
+  const [gitDir, top] = await Promise.all([
+    git('rev-parse', '--absolute-git-dir'),
+    git('rev-parse', '--path-format=absolute', '--show-toplevel'),
+  ]);
+
+  const metadata = await tryOpenLocked(gitDir, constants.O_RDONLY);
+
+  if (!metadata) return;
+
+  let writer: FileHandle | undefined;
+
+  return {
+    gitDir,
+    top,
+    async write() {
+      writer ??= await tryOpenLocked(top, constants.O_RDONLY);
+
+      return !!writer;
+    },
+    close: () => joinStops([writer?.close(), metadata.close()]),
+  };
+}
+
+interface CheckoutAccess {
+  controller: AbortController;
+  lock: Promise<FileHandle | undefined>;
+  ready: Promise<boolean>;
+  users: number;
+}
+
+/** turns and native work share a lock, but Escape cancels only the turn's wait for it. */
+export class CheckoutUse {
+  private turn?: PromiseWithResolvers<never>;
+  private native = false;
+  private access?: CheckoutAccess;
+
+  constructor(private readonly notice: (text: string) => void) {}
+
+  async enter(cwd: string): Promise<void> {
+    const turn = (this.turn ??= Promise.withResolvers<never>());
+    await Promise.race([this.acquire(cwd), turn.promise]);
+  }
+
+  /** a notification can start Claude without waiting for enter. refuse its tools while the writer holds the checkout. */
+  async ready(): Promise<boolean> {
+    const access = this.access;
+
+    return !!access && (await access.ready) && access === this.access;
+  }
+
+  /** a worker can outlive its turn and connection. its exit releases only the checkout it started in. */
+  retainUntil(exit: Promise<unknown>): void {
+    const access = this.access;
+
+    if (!access) return;
+
+    access.users++;
+    const release = () => this.drop(access);
+    void exit.then(release, release).catch(this.failed);
+  }
+
+  private readonly failed = (error: unknown) => {
+    if (!aborted(error))
+      this.notice(
+        `Witch couldn't update the checkout lock: ${errorMessage(error)}`,
+      );
+  };
+
+  observe(cwd: string | undefined): void {
+    if (this.native === !!cwd) return;
+
+    this.native = !!cwd;
+
+    if (this.turn) return;
+
+    const change = cwd ? this.acquire(cwd) : this.close();
+    void change?.catch(this.failed);
+  }
+
+  private acquire(cwd: string) {
+    if (!this.access) {
+      const controller = new AbortController();
+      const first = Promise.withResolvers<boolean>();
+
+      const lock = this.share(cwd, controller.signal, () =>
+        first.resolve(false),
+      );
+
+      const access = { controller, lock, ready: first.promise, users: 1 };
+      this.access = access;
+
+      void lock.then(
+        () => {
+          access.ready = Promise.resolve(true);
+          first.resolve(true);
+        },
+        () => first.resolve(false),
+      );
+    }
+
+    return this.access.lock;
+  }
+
+  private async share(
+    cwd: string,
+    signal: AbortSignal,
+    busy: () => void,
+  ): Promise<FileHandle | undefined> {
+    try {
+      const git = gitIn(cwd, signal, 'C');
+      const root = await topLevel(git);
+      let waiting = false;
+
+      for (;;) {
+        signal.throwIfAborted();
+
+        const lock = await tryOpenLocked(root, constants.O_RDONLY, {
+          shared: true,
+        });
+
+        if (lock) return lock;
+
+        if (!waiting) {
+          busy();
+
+          if (this.turn)
+            this.notice('Waiting for Witch to finish updating this checkout.');
+        }
+
+        waiting = true;
+        await delay(100, undefined, { signal });
+      }
+    } catch (error) {
+      signal.throwIfAborted();
+
+      if (
+        !outsideRepository(error) &&
+        fatalLine(error) !== 'fatal: this operation must be run in a work tree'
+      )
+        throw error;
+    }
+  }
+
+  cancel(): void {
+    this.turn?.reject(
+      new Refusal('Turn interrupted while waiting for the checkout.'),
+    );
+  }
+
+  release(): Promise<void> | undefined {
+    this.turn = undefined;
+
+    if (!this.native) return this.close();
+  }
+
+  private close() {
+    const access = this.access;
+    this.access = undefined;
+
+    if (access) return this.drop(access);
+  }
+
+  private drop(access: CheckoutAccess) {
+    if (--access.users) return;
+
+    access.controller.abort();
+
+    // enter or observe reports any acquisition failure
+    return access.lock.then(
+      (lock) => lock?.close(),
+      () => {},
+    );
+  }
 }
 
 /** an absent ref is expected after an interrupted deletion, but a Git failure is not absence. */

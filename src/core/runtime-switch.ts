@@ -105,7 +105,10 @@ interface PendingSwitch {
   source: AgentSession | undefined;
   stopWatchingBackground?: () => void;
   background: boolean;
-  review?: 'initial' | 'resumed';
+  review?: {
+    phase: 'initial' | 'resumed';
+    current(): boolean;
+  };
   recovering: boolean;
   moving: boolean;
   destinationRefusal?: { limit?: ExhaustedLimit };
@@ -657,6 +660,7 @@ export class RuntimeSwitch {
       ? () => {
           if (
             this.pending !== request ||
+            request.review?.current() === false ||
             host.snapshot().error ||
             unavailable ||
             commandBlocked
@@ -797,6 +801,7 @@ export class RuntimeSwitch {
           ? () => stillRequested?.() === true && !this.deferBackground(request)
           : undefined,
         stillRequested,
+        reviewCurrent: request?.review?.current,
       },
     ).finally(() => {
       if (!unavailable) return;
@@ -817,10 +822,7 @@ export class RuntimeSwitch {
   /** a requested review resumes through prompt delivery after activation, with its own instruction and report. */
   continueAfterExhaustion(
     result: TurnResult,
-    review?: {
-      phase: NonNullable<PendingSwitch['review']>;
-      prepare(): Promise<boolean>;
-    },
+    review?: PendingSwitch['review'] & { prepare(): Promise<boolean> },
   ): Promise<boolean> {
     const request = unreadAfterBackgroundExhaustion(result)
       ? this.backgroundPending
@@ -834,7 +836,7 @@ export class RuntimeSwitch {
       return Promise.resolve(false);
     }
 
-    request.review = review?.phase;
+    request.review = review;
 
     return this.run(request, review?.prepare);
   }
@@ -926,9 +928,10 @@ export class RuntimeSwitch {
     const { agent } = host.conversation();
     const from = agentLabel(this.host.snapshot().agents, agent);
 
-    if (host.closed() || error) return false;
+    if (host.closed() || error || request.review?.current() === false)
+      return false;
 
-    if (this.hopped || request.review === 'resumed') {
+    if (this.hopped || request.review?.phase === 'resumed') {
       this.alsoExhausted(from, request.limit);
 
       return false;
@@ -990,6 +993,7 @@ export class RuntimeSwitch {
       host.cancelled() ||
       host.snapshot().error ||
       this.pending !== request ||
+      request.review?.current() === false ||
       host.session() !== request.source
     )
       return;

@@ -210,6 +210,32 @@ async function checkCheckout(
 
 class CommittedTextMismatch extends ExpandedReviewRefusal {}
 
+async function checkedCorrectionTexts(
+  root: string,
+  digests: ReviewCorrectionDigests,
+  signal: AbortSignal,
+  control?: string,
+) {
+  const { texts } = await interruptibleRead(
+    () => snapshotTargets(root, Object.keys(digests), [root], signal, control),
+    signal,
+  ).catch((error: unknown) => {
+    if (signal.aborted) throw error;
+
+    throw new ExpandedReviewRefusal(
+      `The correction requires a fresh /review because verification failed: ${errorMessage(error)}`,
+    );
+  });
+
+  for (const [path, text] of Object.entries(texts))
+    if (createHash('sha256').update(text).digest('hex') !== digests[path])
+      throw new ExpandedReviewRefusal(
+        'The checked correction changed and requires a fresh /review.',
+      );
+
+  return texts;
+}
+
 /** every edited path must match. the other digests cover both unchanged targets and fixes still in the checkout. */
 async function checkCorrection(
   cwd: string,
@@ -233,15 +259,7 @@ async function checkCorrection(
   if (!paths?.length)
     return 'the commit changed outside the checked final correction';
 
-  const { texts } = await interruptibleRead(
-    () => snapshotTargets(root, Object.keys(digests), [root], signal, control),
-    signal,
-  );
-
-  for (const [path, text] of Object.entries(texts))
-    if (createHash('sha256').update(text).digest('hex') !== digests[path])
-      return 'the final correction no longer matches its checked digest';
-
+  const texts = await checkedCorrectionTexts(root, digests, signal, control);
   const edited = Object.fromEntries(paths.map((path) => [path, texts[path]!]));
   await checkCommittedTexts(root, tip, edited, signal);
 
@@ -326,6 +344,7 @@ export function checkExpandedReviewBinding(
     control?: string;
   },
   stop: AbortSignal,
+  dispatchDigests?: ReviewCorrectionDigests,
 ): Promise<string | undefined> {
   return checkCheckout(stop, 'expanded review binding', async (signal) => {
     const tip = await reviewTip(cwd, signal);
@@ -365,6 +384,21 @@ export function checkExpandedReviewBinding(
       )
         return 'the correction targets changed before expansion';
     } else if (verification) {
+      let recheck: (() => Promise<Texts>) | undefined;
+
+      // a queued prompt can edit a pending correction without moving HEAD, and the remote read can outlast another edit.
+      if (dispatchDigests && (!checkout || checkout.pendingCorrection)) {
+        const root = await literalGit(cwd, signal)(
+          'rev-parse',
+          '--show-toplevel',
+        );
+
+        recheck = () =>
+          checkedCorrectionTexts(root, dispatchDigests, signal, control);
+
+        await recheck();
+      }
+
       const currentBase = await checkPublishedHead(
         verification.batch.pullRequest,
         cwd,
@@ -374,6 +408,8 @@ export function checkExpandedReviewBinding(
 
       if (currentBase !== verification.base)
         return 'the published base changed after verification';
+
+      if (recheck) await recheck();
     }
 
     if ((await reviewTip(cwd, signal)) !== tip)
@@ -415,6 +451,10 @@ class GitBytes {
 
     while (this.chunk.length || (await this.fill())) {
       const end = this.chunk.indexOf(delimiter);
+      size += end < 0 ? this.chunk.length : end;
+
+      if (size > 64 * 1024)
+        throw new ExpandedReviewRefusal('A Git tree record exceeded 64 KiB.');
 
       if (end >= 0) {
         const tail = this.chunk.subarray(0, end);
@@ -424,11 +464,6 @@ class GitBytes {
       }
 
       fragments.push(this.chunk);
-      size += this.chunk.length;
-
-      if (size > 64 * 1024)
-        throw new ExpandedReviewRefusal('A Git tree record exceeded 64 KiB.');
-
       this.chunk = Buffer.alloc(0);
     }
 

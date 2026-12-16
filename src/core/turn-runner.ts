@@ -86,7 +86,7 @@ const purposes = {
 } as const satisfies Record<TurnKind, TurnPurpose>;
 
 interface TurnOptions {
-  /** rechecks a pending usage switch after continuation setup. */
+  /** after setup, cancel dispatch for a superseding switch or review, or input a retry must yield to. */
   canDispatch?: () => boolean;
   delivered?: () => void;
   /** the user row is shown, just before the save that records it. */
@@ -109,8 +109,14 @@ interface TurnOptions {
   refused?: (error: string, moved?: boolean) => void;
   checkTip?: () => Promise<string | undefined>;
   merge?: MergeFollowup;
-  /** a retry or successor consumes the handoff only after rechecking its checkout at dispatch. */
-  report?: { text: string; receipt?: TurnResult; handoff?: boolean };
+  /** untrusted review text sent through the familiar-report channel. */
+  report?: {
+    text: string;
+    /** the native result once a bound turn sends the report, used to settle or retain it. */
+    receipt?: TurnResult;
+    /** recheck the checkout at dispatch before sending a retry or successor's report. */
+    handoff?: boolean;
+  };
   /** saved images the turn sends as they are, as a handoff's continuation resends its unfinished turn's. */
   images?: readonly string[];
 }
@@ -173,6 +179,8 @@ interface TurnHost {
   conflict(): Conflict | undefined;
 
   cancelled(): boolean;
+
+  halted(): boolean;
 
   deliveryHeld(joiningCompaction?: boolean): boolean;
 
@@ -427,7 +435,6 @@ export class TurnRunner {
   /** the turn's final answer once it and its memory publication settle. */
   async reviewCorrection(
     { instruction, report }: Correction,
-    halted: () => boolean,
     delivered?: () => void,
   ): Promise<string | undefined> {
     const conversation = this.host.conversation();
@@ -441,7 +448,7 @@ export class TurnRunner {
     if (
       done?.status !== 'completed' ||
       this.host.cancelled() ||
-      halted() ||
+      this.host.halted() ||
       conversation.activity
     )
       return;
@@ -512,6 +519,8 @@ export class TurnRunner {
     owner: {
       checkTip?: () => Promise<string | undefined>;
       pending(): boolean;
+
+      inputWaiting(): boolean;
       review?: ReviewBatch;
       repair?: Repair;
       refused: (error: string) => void;
@@ -526,6 +535,7 @@ export class TurnRunner {
     const conversation = this.host.conversation().id;
     const pending = owner.pending();
     let recompose = false;
+    let yieldedToInput = false;
 
     // the outcome quotes reviewer output, so it goes as an untrusted report beside Witch's own instruction
     const report: NonNullable<TurnOptions['report']> = {
@@ -536,18 +546,31 @@ export class TurnRunner {
     let result: TurnResult | undefined;
     let parked = false;
     let feedbackFinished = false;
+    const stop = this.reportSignal;
 
     try {
       await this.steerableTurn(async () => {
+        // queued work may have finished the batch. expanded verification has its own result path.
+        if (
+          report.handoff &&
+          owner.review &&
+          (await this.feedback.hasResult(owner.review, stop))
+        )
+          return;
+
         result = await this.run(
           continuationInstruction(continuation, { ...owner, pending }),
           kind,
           {
             ...owner,
             canDispatch: () => {
+              if (this.host.halted()) return false;
+
               if (!pending && owner.pending()) recompose = true;
 
-              return !recompose;
+              if (report.handoff && owner.inputWaiting()) yieldedToInput = true;
+
+              return !recompose && !yieldedToInput;
             },
             report,
             bound: true,
@@ -561,34 +584,36 @@ export class TurnRunner {
           result.exhausted &&
           owner.review &&
           !owner.pending() &&
-          (await this.feedback.hasResult(owner.review))
+          (await this.feedback.hasResult(owner.review, stop))
         ) {
           feedbackFinished = true;
           this.host.failed(true);
         }
       });
 
-      if (
-        !feedbackFinished &&
-        !this.host.cancelled() &&
-        !this.host.snapshot().error
-      ) {
-        if (recompose && result?.status === 'interrupted' && owner.pending()) {
+      if (!feedbackFinished && !this.host.snapshot().error) {
+        const exhausted =
+          result?.status === 'failed' && result.exhausted ? result : undefined;
+
+        const started =
+          !!report.receipt &&
+          !result?.inputUnsent &&
+          report.receipt.familiarReportDelivery !== 'unread';
+
+        if (this.host.cancelled()) {
+          // no switch holds the queue after source settlement or during destination setup.
+          if (exhausted || (report.handoff && !started)) this.host.failed(true);
+        } else if (
+          result?.status === 'interrupted' &&
+          (yieldedToInput || (recompose && owner.pending()))
+        ) {
           parked = true;
 
           return { recompose: true };
-        }
-
-        if (result?.status === 'failed' && result.exhausted) {
+        } else if (exhausted) {
           parked = true;
 
-          return {
-            exhausted: result,
-            started:
-              !!report.receipt &&
-              !result.inputUnsent &&
-              result.familiarReportDelivery !== 'unread',
-          };
+          return { exhausted, started };
         }
       }
 
@@ -1022,6 +1047,14 @@ export class TurnRunner {
               : undefined;
 
           const checked = async () => {
+            // the checkout can change while the receipt lookup is pending.
+            if (
+              report?.handoff &&
+              review &&
+              (await this.feedback.hasResult(review, checking))
+            )
+              return false;
+
             const tip =
               options.checkTip && !over() && !checking.aborted
                 ? await options.checkTip()
@@ -1345,10 +1378,7 @@ export class TurnRunner {
     const admitted = () => !queued || !this.host.deliveryHeld(true);
 
     const result = await compactSession(
-      () =>
-        queued
-          ? this.link.connect(undefined, scope, undefined, admitted)
-          : this.link.connect(undefined, scope),
+      () => this.connectForTurn(scope, queued ? admitted : undefined),
       () => this.host.cancelled(),
       (text) => this.host.notice(text),
       admitted,
@@ -1418,9 +1448,14 @@ export class TurnRunner {
     if (completed) this.usage.others(activity.agent, conversation.cwd);
   }
 
-  private async connectForTurn(scope?: MemoryScope) {
+  private async connectForTurn(scope: MemoryScope, ready?: () => boolean) {
     try {
-      return await this.link.connect(this.host.conversation().agent, scope);
+      return await this.link.connect(
+        undefined,
+        scope,
+        undefined,
+        ready ?? 'opening',
+      );
     } catch (error) {
       if (!this.host.cancelled() || !aborted(error)) throw error;
     }

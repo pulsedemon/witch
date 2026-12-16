@@ -1,0 +1,121 @@
+import assert from 'node:assert/strict';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { vi, type TestContext } from 'vitest';
+import type { AgentSession } from '../../src/agents/types.js';
+import { callControl } from '../../src/persistence/control.js';
+import { close, fixture as codexFixture } from './codex-adapter.js';
+import { coordinationFixture, git } from './coordination.js';
+import { models, reading } from './coordinator-exhaustion.js';
+import { reviewSource } from './github-reviews.js';
+import { repositoryRead } from './repository.js';
+import { follow, harness } from './review-harness.js';
+
+export async function setup(t: TestContext, memory = false) {
+  const h = await harness(t, {}, memory ? coordinationFixture : undefined);
+  const { coordinator, claude, codex } = h;
+  const model = 'claude-fable-5-2';
+  claude.catalog.push(...models([model, 'claude-opus-5-5']));
+  claude.latest = async () => ({ opus: 'claude-opus-5-5' });
+  codex.catalog.push(...models(['gpt-6.1-astra']));
+  codex.accountRead = reading(40);
+  await coordinator.refreshModels();
+  await coordinator.selectModel({ agent: 'claude', id: model });
+  claude.exhaust = (prompt) => prompt.startsWith(follow);
+  claude.exhaustLimit = { window: '7D', model: 'Fable' };
+  const request = () => h.coordination.requestReview!('plan.md');
+
+  claude.onSend = async (prompt) => {
+    if (prompt === 'Work') await request();
+  };
+
+  return { ...h, request };
+}
+
+export async function setupFeedback(t: TestContext, memory = false) {
+  const h = await setup(t, memory);
+  const { coordinator, coordination, cwd } = h;
+  const source = reviewSource();
+  const pr = source.pullRequest;
+
+  const at = async (...args: string[]) =>
+    (
+      await git(
+        '-C',
+        cwd,
+        '-c',
+        'user.name=test',
+        '-c',
+        'user.email=test@example.invalid',
+        ...args,
+      )
+    ).stdout.trim();
+
+  const commit = async (message: string) => {
+    await at('add', '-A');
+    await at('commit', '-qm', message);
+
+    return at('rev-parse', 'HEAD');
+  };
+
+  await at('symbolic-ref', 'HEAD', 'refs/heads/' + pr.branch);
+  pr.commit = await commit('published');
+
+  const repository = repositoryRead({
+    branch: pr.branch,
+    pullRequest: pr,
+    pullRequestProject: (await h.f.memory.scopePaths(cwd)).project,
+  });
+
+  coordination.updateRepository(repository);
+  coordinator.feedback.updateRepository(repository);
+
+  const claim = await callControl(await h.binding(), {
+    kind: 'claim',
+    input: { reference: pr.url, summary: 'Handle feedback' },
+  });
+
+  assert.equal(claim.kind, 'claimed');
+
+  return { ...h, source, at, commit, claim: claim.claim };
+}
+
+/** observe the two native writes separately, including a stop after context but before the prompt. */
+export async function codexWrites(t: TestContext, onContext?: () => void) {
+  const writes: string[] = [];
+
+  const { session, cwd } = await codexFixture(
+    (event) => {
+      if (event.type === 'request')
+        session.respond(event.request.id, { decision: 'accept' });
+    },
+    {
+      onClient({ method }) {
+        if (method === 'thread/inject_items' || method === 'turn/start')
+          writes.push(method);
+
+        if (method === 'thread/inject_items') onContext?.();
+      },
+    },
+  );
+
+  t.onTestFinished(() => close(session, cwd));
+  await writeFile(join(cwd, 'release'), 'yes');
+
+  return { session, cwd, writes };
+}
+
+export function firstDestinationSend(
+  h: Awaited<ReturnType<typeof setup>>,
+  wrap: (send: AgentSession['send']) => AgentSession['send'],
+) {
+  const connect = h.codex.connect.bind(h.codex);
+
+  vi.spyOn(h.codex, 'connect').mockImplementationOnce(async (options) => {
+    const session = await connect(options);
+    const send = session.send.bind(session);
+    vi.spyOn(session, 'send').mockImplementationOnce(wrap(send));
+
+    return session;
+  });
+}

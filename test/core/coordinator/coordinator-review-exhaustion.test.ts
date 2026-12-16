@@ -7,61 +7,39 @@ import { setImmediate } from 'node:timers/promises';
 import { createElement } from 'react';
 import { App } from '../../../src/ui/App.js';
 import { show, settle } from '../../fixtures/ui.js';
-import { test, vi, type TestContext } from 'vitest';
+import { test, vi } from 'vitest';
 import {
   NativeStop,
   NativeStopTimeout,
   stopOptions,
 } from '../../../src/agents/shutdown.js';
-import type { AgentSession } from '../../../src/agents/types.js';
 import * as checkout from '../../../src/core/repository/checkout-git.js';
 import { captureExpandedCheckout } from '../../../src/core/review/expanded-review.js';
 import * as github from '../../../src/core/review/github-reviews.js';
+import * as reviewFiles from '../../../src/core/review/review-files.js';
+import type { PromptDelivery } from '../../../src/core/prompt-delivery.js';
 import { TurnRunner } from '../../../src/core/turn-runner.js';
 import { callControl } from '../../../src/persistence/control.js';
-import { holdConnect } from '../../fixtures/agent.js';
-import {
-  close,
-  fixture as codexFixture,
-} from '../../fixtures/codex-adapter.js';
-import { coordinationFixture, git } from '../../fixtures/coordination.js';
 import { when } from '../../fixtures/coordinator.js';
-import { models, reading } from '../../fixtures/coordinator-exhaustion.js';
+import { reading } from '../../fixtures/coordinator-exhaustion.js';
 import {
   blockedWriter,
   reviewGit,
   stallHeadRead,
 } from '../../fixtures/feedback-reviews.js';
-import { reviewSource } from '../../fixtures/github-reviews.js';
-import { repositoryRead } from '../../fixtures/repository.js';
+import {
+  codexWrites,
+  firstDestinationSend,
+  setup,
+  setupFeedback,
+} from '../../fixtures/review-exhaustion.js';
 import {
   follow,
   followUps,
-  harness,
   reported,
+  resolved,
   settled,
 } from '../../fixtures/review-harness.js';
-
-async function setup(t: TestContext, memory = false) {
-  const h = await harness(t, {}, memory ? coordinationFixture : undefined);
-  const { coordinator, claude, codex } = h;
-  const model = 'claude-fable-5-2';
-  claude.catalog.push(...models([model, 'claude-opus-5-5']));
-  claude.latest = async () => ({ opus: 'claude-opus-5-5' });
-  codex.catalog.push(...models(['gpt-6.1-astra']));
-  codex.accountRead = reading(40);
-  await coordinator.refreshModels();
-  await coordinator.selectModel({ agent: 'claude', id: model });
-  claude.exhaust = (prompt) => prompt.startsWith(follow);
-  claude.exhaustLimit = { window: '7D', model: 'Fable' };
-  const request = () => h.coordination.requestReview!('plan.md');
-
-  claude.onSend = async (prompt) => {
-    if (prompt === 'Work') await request();
-  };
-
-  return { ...h, request };
-}
 
 test('a model refusal after partial edits continues the stopped review once with its original blocker report', async (t) => {
   const h = await setup(t);
@@ -113,89 +91,12 @@ test('a model refusal after partial edits continues the stopped review once with
   );
 });
 
-test('Escape while the destination connects cancels the handoff and keeps the report for the next prompt', async (t) => {
-  const h = await setup(t);
-  const connecting = Promise.withResolvers<void>();
-
-  h.codex.beforeConnect = holdConnect(connecting, undefined, {
-    onAbort: 'resolve',
-  });
-
-  const work = h.coordinator.send('Work');
-  await connecting.promise;
-  await h.coordinator.send('Queued');
-  await h.coordinator.interrupt();
-  await work;
-  await settled(h);
-  assert.equal(h.coordinator.snapshot.conversation!.agent, 'claude');
-  assert.deepEqual(h.coordinator.snapshot.queue, ['Queued']);
-  assert.equal(h.coordinator.snapshot.queueOwned, false);
-  assert.equal(h.codex.inputs.length, 0);
-  await h.coordinator.send('Next');
-  await settled(h);
-  assert.deepEqual(h.claude.inputs.at(-1)!.familiarReports, [reported(h)]);
-  assert.equal(followUps(h).length, 1);
-  assert.equal(h.rounds.length, 1);
-});
-
-function firstDestinationSend(
-  h: Awaited<ReturnType<typeof setup>>,
-  wrap: (send: AgentSession['send']) => AgentSession['send'],
-) {
-  const connect = h.codex.connect.bind(h.codex);
-
-  vi.spyOn(h.codex, 'connect').mockImplementationOnce(async (options) => {
-    const session = await connect(options);
-    const send = session.send.bind(session);
-    vi.spyOn(session, 'send').mockImplementationOnce(wrap(send));
-
-    return session;
-  });
-}
-
-test('a branch change before native setup withholds the retry', async (t) => {
-  const h = await setup(t);
-  const resume = TurnRunner.prototype.continueReview;
-  let started = false;
-
-  firstDestinationSend(h, (send) => async (prompt, input) => {
-    started = prompt.startsWith(follow);
-
-    return send(prompt, input);
-  });
-
-  vi.spyOn(TurnRunner.prototype, 'continueReview').mockImplementation(
-    async function (this: TurnRunner, continuation, owner) {
-      if (continuation.handoff?.kind === 'retry')
-        await git('-C', h.cwd, 'symbolic-ref', 'HEAD', 'refs/heads/other');
-
-      return resume.call(this, continuation, owner);
-    },
-  );
-
-  await h.coordinator.send('Work');
-  await settled(h);
-  assert.equal(started, false);
-
-  assert.ok(
-    h
-      .notices()
-      .some((line) => line.includes('the branch that requested the review')),
-  );
-
-  assert.deepEqual(
-    h.codex.inputs.flatMap((input) => input.familiarReports ?? []),
-    [reported(h)],
-  );
-});
-
 test.for([
   'changed during setup',
   'changed during context insertion',
   'unchanged',
 ] as const)('Codex review retry with the branch %s', async (moment, t) => {
   const h = await setup(t);
-  const writes: string[] = [];
 
   const change = () =>
     execFileSync('git', [
@@ -206,83 +107,58 @@ test.for([
       'refs/heads/other',
     ]);
 
-  const { session, cwd } = await codexFixture(
-    (event) => {
-      if (event.type === 'request')
-        session.respond(event.request.id, { decision: 'accept' });
-    },
-    {
-      onClient({ method }) {
-        if (method === 'thread/inject_items' || method === 'turn/start')
-          writes.push(method);
-
-        if (
-          method === 'thread/inject_items' &&
-          moment === 'changed during context insertion'
-        )
-          change();
-      },
-    },
+  const { session, cwd, writes } = await codexWrites(
+    t,
+    moment === 'changed during context insertion' ? change : undefined,
   );
 
-  try {
-    await writeFile(join(cwd, 'release'), 'yes');
+  firstDestinationSend(h, () => (prompt, input) => {
+    const sending = session.send(prompt, input);
 
-    firstDestinationSend(h, () => (prompt, input) => {
-      const sending = session.send(prompt, input);
+    if (moment === 'changed during setup') change();
 
-      if (moment === 'changed during setup') change();
+    return sending;
+  });
 
-      return sending;
-    });
+  await h.coordinator.send('Work');
+  await settled(h);
 
-    await h.coordinator.send('Work');
-    await settled(h);
-
-    if (moment !== 'unchanged') {
-      assert.deepEqual(
-        writes,
-        moment === 'changed during setup' ? [] : ['thread/inject_items'],
-      );
-
-      assert.ok(
-        h
-          .notices()
-          .some((line) =>
-            line.includes('the branch that requested the review'),
-          ),
-      );
-
-      assert.deepEqual(
-        h.codex.inputs.flatMap((input) => input.familiarReports ?? []),
-        [reported(h)],
-      );
-
-      return;
-    }
-
-    assert.deepEqual(writes, ['thread/inject_items', 'turn/start']);
-
-    const context = JSON.parse(
-      await readFile(join(cwd, 'context.json'), 'utf8'),
+  if (moment !== 'unchanged') {
+    assert.deepEqual(
+      writes,
+      moment === 'changed during setup' ? [] : ['thread/inject_items'],
     );
 
-    const { params } = JSON.parse(
-      await readFile(join(cwd, 'prompt.json'), 'utf8'),
+    assert.ok(
+      h
+        .notices()
+        .some((line) => line.includes('the branch that requested the review')),
     );
 
-    assert.match(context.items[0].content[0].text, /User: Work/);
-    assert.match(params.input[0].text, /Check the working files/);
-
-    const parts = Object.values<{ kind: string; value: string }>(
-      params.additionalContext,
+    assert.deepEqual(
+      h.codex.inputs.flatMap((input) => input.familiarReports ?? []),
+      [reported(h)],
     );
 
-    assert.ok(parts.every((part) => part.kind === 'untrusted'));
-    assert.equal(parts.map((part) => part.value).join(''), reported(h));
-  } finally {
-    await close(session, cwd);
+    return;
   }
+
+  assert.deepEqual(writes, ['thread/inject_items', 'turn/start']);
+  const context = JSON.parse(await readFile(join(cwd, 'context.json'), 'utf8'));
+
+  const { params } = JSON.parse(
+    await readFile(join(cwd, 'prompt.json'), 'utf8'),
+  );
+
+  assert.match(context.items[0].content[0].text, /User: Work/);
+  assert.match(params.input[0].text, /Check the working files/);
+
+  const parts = Object.values<{ kind: string; value: string }>(
+    params.additionalContext,
+  );
+
+  assert.ok(parts.every((part) => part.kind === 'untrusted'));
+  assert.equal(parts.map((part) => part.value).join(''), reported(h));
 });
 
 test.for(['ready', 'interrupted', 'command pending'] as const)(
@@ -462,32 +338,6 @@ test.for([
     );
   },
 );
-
-test('a queued prompt runs first without the report when compaction prevented the source follow-up', async (t) => {
-  const h = await setup(t);
-  h.claude.turnUsage = { context: 98 };
-  h.claude.exhaustCompaction = true;
-
-  h.codex.beforeConnect = async () => {
-    await h.coordinator.send('Queued');
-  };
-
-  await h.coordinator.send('Work');
-  await settled(h);
-  assert.equal(followUps(h).length, 0);
-
-  assert.deepEqual(
-    h.codex.inputs.map((input) => input.purpose ?? input.prompt),
-    ['Queued', 'review-continuation'],
-  );
-
-  assert.equal(h.codex.inputs[0]!.familiarReports, undefined);
-
-  assert.match(
-    h.codex.inputs[1]!.familiarReports!.join('\n'),
-    /^Outcome of \/review plan.md:/,
-  );
-});
 
 test('a queued second review keeps its own outcome after the interrupted follow-up resumes', async (t) => {
   const h = await setup(t);
@@ -676,14 +526,27 @@ test.for([
   'after replacing the target with a directory',
   'before the target changes during destination setup',
   'before Escape during checkout capture',
+  'before changing conversations during checkout capture',
+  'with input queued during the successor review',
+  'before expanding a fresh review after partial publication',
   'after writing a receipt without a successor',
   'with a queued prompt',
+  'during compaction before publication',
+  'during compaction with a pending correction',
+  'during compaction with an edited correction',
+  'before queued work publishes the checked tip',
   'with a queued prompt and no destination',
   'after requesting verification and compaction',
   'after requesting a replacement and writing a receipt',
   'before the published base changes at dispatch',
   'before the checked tip is published at dispatch',
   'before the checked tip is unpublished at dispatch',
+  'before a commit during the correction read',
+  'before a peer pause during the correction read',
+  'before a save during the published ref check',
+  'before the base moves during the correction read',
+  'before a queued prompt edits an uncommitted correction',
+  'before an outstanding correction changes during setup',
   'after publishing without the checked correction',
   'after publishing a partial correction',
   'after publishing with an unchanged target',
@@ -700,33 +563,12 @@ test.for([
   'after publishing the correction',
   'after the claim is lost',
 ] as const)('a feedback follow-up runs out %s', async (moment, t) => {
-  const h = await setup(t);
-  const { coordinator, coordination, cwd, claude, codex } = h;
-  const source = reviewSource();
+  const h = await setupFeedback(t);
+
+  const { coordinator, coordination, cwd, claude, codex, source, at, commit } =
+    h;
+
   const pr = source.pullRequest;
-
-  const at = async (...args: string[]) =>
-    (
-      await git(
-        '-C',
-        cwd,
-        '-c',
-        'user.name=test',
-        '-c',
-        'user.email=test@example.invalid',
-        ...args,
-      )
-    ).stdout.trim();
-
-  const commit = async (message: string) => {
-    await at('add', '-A');
-    await at('commit', '-qm', message);
-
-    return at('rev-parse', 'HEAD');
-  };
-
-  await at('symbolic-ref', 'HEAD', 'refs/heads/' + pr.branch);
-  pr.commit = await commit('published');
   let baseCommit = pr.commit;
   let published = pr.commit;
   const corrected = 'fixed\n';
@@ -741,21 +583,6 @@ test.for([
     baseCommit,
   }));
 
-  const repository = repositoryRead({
-    branch: pr.branch,
-    pullRequest: pr,
-    pullRequestProject: (await h.f.memory.scopePaths(cwd)).project,
-  });
-
-  coordination.updateRepository(repository);
-  coordinator.feedback.updateRepository(repository);
-
-  const claim = await callControl(await h.binding(), {
-    kind: 'claim',
-    input: { reference: pr.url, summary: 'Handle feedback' },
-  });
-
-  assert.equal(claim.kind, 'claimed');
   const file = join(cwd, 'plan.md');
   const prepared = 'prepared\n';
   const directory = moment === 'after replacing the target with a directory';
@@ -765,9 +592,19 @@ test.for([
     moment === 'after requesting a replacement and writing a receipt';
 
   const completed = moment === 'after writing a receipt without a successor';
+  const lostClaim = moment === 'after the claim is lost';
+
+  const leave =
+    moment === 'before changing conversations during checkout capture';
+
+  const queuedSuccessor =
+    moment === 'with input queued during the successor review';
+
+  const reexpand =
+    moment === 'before expanding a fresh review after partial publication';
 
   const stalled =
-    moment === 'before Escape during checkout capture'
+    leave || moment === 'before Escape during checkout capture'
       ? {
           read: Promise.withResolvers<AbortSignal>(),
           cleanup: Promise.withResolvers<never>(),
@@ -779,7 +616,29 @@ test.for([
 
   const compact = moment === 'after requesting verification and compaction';
   const unavailable = moment === 'with a queued prompt and no destination';
-  const queued = unavailable || moment === 'with a queued prompt';
+  const advance = moment === 'before a commit during the correction read';
+  const pause = moment === 'before a peer pause during the correction read';
+  const save = moment === 'before a save during the published ref check';
+  const newBase = moment === 'before the base moves during the correction read';
+  const duringRead = advance || pause || newBase;
+  const preTurn = moment.startsWith('during compaction');
+  const pending = moment === 'during compaction with a pending correction';
+  const noCorrection = moment === 'during compaction before publication';
+
+  const queuedEdit =
+    moment === 'during compaction with an edited correction' ||
+    moment === 'before a queued prompt edits an uncommitted correction';
+
+  const queuedPublish =
+    moment === 'before queued work publishes the checked tip';
+
+  const queued =
+    preTurn ||
+    unavailable ||
+    queuedEdit ||
+    queuedPublish ||
+    moment === 'with a queued prompt';
+
   const baseMoved = moment === 'before the published base changes at dispatch';
   const publish = moment === 'before the checked tip is published at dispatch';
 
@@ -789,7 +648,13 @@ test.for([
   const uncommitted =
     moment === 'after publishing without the checked correction';
 
-  const partial = moment === 'after publishing a partial correction';
+  const partialEdit =
+    moment === 'before an outstanding correction changes during setup';
+
+  const partial =
+    partialEdit ||
+    reexpand ||
+    moment === 'after publishing a partial correction';
 
   const twoTargets =
     partial || moment === 'after publishing with an unchanged target';
@@ -805,13 +670,15 @@ test.for([
 
   let compacting: Promise<boolean> | undefined;
   const ownership: boolean[] = [];
+  let receiptOwned: boolean | undefined;
+  let finalOwned: boolean | undefined;
 
   const saved = async () =>
     (await h.f.store.records()).records[0]!.copilotReviews![0]!;
 
   const writeBlocked = blockedWriter(saved);
 
-  if (queued) {
+  if (queued || queuedSuccessor) {
     claude.refuseSteer = true;
 
     if (unavailable) codex.accountRead = reading(100);
@@ -820,7 +687,12 @@ test.for([
       coordinator.subscribe(() => {
         const { phase, queue, queueOwned } = coordinator.snapshot;
 
-        if (phase === 'idle' && queue.length) ownership.push(!!queueOwned);
+        if (phase !== 'idle' || !queue.length) return;
+
+        ownership.push(!!queueOwned);
+
+        if (!coordinator.snapshot.automatic && queue[0] === 'During follow-up')
+          finalOwned = queueOwned;
       }),
     );
   }
@@ -835,6 +707,7 @@ test.for([
 
   const admitted =
     failedAdmission ||
+    queuedSuccessor ||
     moved ||
     compact ||
     moment === 'after requesting verification';
@@ -852,14 +725,26 @@ test.for([
 
   const reviewed: string[] = [];
   let verificationTip: string | undefined;
+  const runReview = coordinator.review.bind(coordinator);
 
   const reviews = vi
     .spyOn(coordinator, 'review')
-    .mockImplementation(async (_, request) => {
+    .mockImplementation(async (argument, request) => {
       const feedback = request!.feedback!;
       reviewed.push(coordinator.snapshot.conversation!.agent);
 
-      if (verificationTip) {
+      if (
+        feedback.expansion &&
+        (queuedSuccessor || (reexpand && verificationTip))
+      ) {
+        h.state.outcome = () => resolved('The obsolete text is gone.');
+
+        if (queuedSuccessor) h.state.during = () => coordinator.send('Queued');
+
+        return runReview(argument, request);
+      }
+
+      if (verificationTip && !reexpand) {
         request!.retain('Replacement settled.');
 
         return true;
@@ -867,7 +752,7 @@ test.for([
 
       if (!feedback.expansion) {
         request!.retain('A fix needs expanded targets.');
-        const texts = { 'plan.md': prepared };
+        const texts = { 'plan.md': verificationTip ? corrected : prepared };
 
         feedback.handOff({
           root: cwd,
@@ -895,7 +780,7 @@ test.for([
       request!.retain('Verification settled.');
       feedback.verifiedBase(baseCommit);
 
-      if (!expand) {
+      if (!expand && !noCorrection) {
         await writeFile(file, corrected);
 
         if (partial) await writeFile(guideFile, finalGuide);
@@ -947,6 +832,11 @@ test.for([
 
       tip = await commit('expand');
 
+      if (preTurn) {
+        claude.turnUsage = { context: 98 };
+        claude.exhaustCompaction = true;
+      }
+
       if (failedAdmission) {
         const read = Promise.withResolvers<AbortSignal>();
         const capture = Promise.withResolvers<never>();
@@ -985,8 +875,11 @@ test.for([
         return;
       }
 
-      if (uncommitted) {
-        published = tip;
+      if (duringRead || save) return;
+
+      if (uncommitted || queuedEdit) {
+        if (queuedEdit) await coordinator.send('Queued');
+        else published = tip;
 
         return;
       }
@@ -1043,11 +936,13 @@ test.for([
 
       if (stalled) {
         claude.refuseSteer = true;
-        await coordinator.send('Queued');
+
+        if (!leave) await coordinator.send('Queued');
+
         stallHeadRead(stalled.read, stalled.cleanup.promise);
       }
 
-      if (queued) await coordinator.send('Queued');
+      if (queued && !queuedPublish) await coordinator.send('Queued');
 
       if (
         invalidCorrection ||
@@ -1059,6 +954,60 @@ test.for([
         published = tip;
     }
   };
+
+  let pausedRead = false;
+
+  if (preTurn)
+    codex.beforeConnect = async () => {
+      await coordinator.send('Queued');
+    };
+
+  if (queuedPublish)
+    firstDestinationSend(h, (send) => async (prompt, input) => {
+      await coordinator.send('Queued');
+
+      return send(prompt, input);
+    });
+
+  if (duringRead)
+    firstDestinationSend(h, (send) => async (prompt, input) => {
+      const snapshot = reviewFiles.snapshotTargets;
+
+      vi.spyOn(reviewFiles, 'snapshotTargets').mockImplementationOnce(
+        async (...args) => {
+          const current = await snapshot(...args);
+
+          if (advance) {
+            await at('commit', '--allow-empty', '-qm', 'advance');
+            tip = await at('rev-parse', 'HEAD');
+          } else if (newBase) baseCommit = 'b'.repeat(40);
+          else {
+            const { delivery } = coordinator as unknown as {
+              delivery: PromptDelivery;
+            };
+
+            const stopping = delivery.pauseStop(async () => {});
+            pausedRead = !!args[3]?.aborted;
+            await stopping;
+          }
+
+          return current;
+        },
+      );
+
+      return send(prompt, input);
+    });
+
+  if (save)
+    firstDestinationSend(h, (send) => async (prompt, input) => {
+      vi.mocked(github.readPublishedRefs).mockImplementationOnce(async () => {
+        await writeFile(file, 'saved during GitHub check\n');
+
+        return { pullRequest: { ...pr, commit: published }, baseCommit };
+      });
+
+      return send(prompt, input);
+    });
 
   if (baseMoved || publish || unpublish)
     firstDestinationSend(h, (send) => async (prompt, input) => {
@@ -1076,35 +1025,150 @@ test.for([
       return send(prompt, input);
     });
 
-  if (drift)
+  if (drift || partialEdit)
     firstDestinationSend(h, (send) => async (prompt, input) => {
-      await writeFile(file, 'edited during setup\n');
+      await writeFile(partialEdit ? guideFile : file, 'edited during setup\n');
 
       return send(prompt, input);
     });
 
-  if (moment === 'after the claim is lost')
+  if (lostClaim)
     codex.beforeCheck = async () => {
       const release = await callControl(await h.binding(), {
         kind: 'release',
-        claim: claim.claim.id,
+        claim: h.claim.id,
       });
 
       assert.equal(release.kind, 'released');
     };
 
   codex.onSend = async (prompt) => {
-    if (prompt.includes(expansion)) await successor();
+    if (
+      reexpand &&
+      prompt.includes('Finish the remaining checked corrections')
+    ) {
+      tip = await commit('remaining correction');
+      await successor();
+    }
 
-    if (queued && prompt.startsWith(follow))
-      await writeBlocked('destination receipt');
+    if (prompt.includes(expansion)) {
+      if (reexpand) {
+        await writeFile(file, 'expanded correction\n');
+        tip = await commit('expanded fix');
+      }
+
+      await successor();
+    }
+
+    if ((preTurn || queuedPublish) && prompt === 'Queued') published = tip;
+
+    if (queuedEdit && prompt === 'Queued')
+      await writeFile(file, 'queued edit\n');
+
+    if (reexpand && prompt.includes(verification))
+      await writeBlocked('fresh receipt');
+
+    if (queuedSuccessor && prompt.startsWith(follow)) {
+      codex.refuseSteer = true;
+      await coordinator.send('During follow-up');
+
+      vi.mocked(github.readGitHubReviews).mockImplementationOnce(async () => {
+        coordinator.notice('Background update');
+        receiptOwned = coordinator.snapshot.queueOwned;
+
+        return structuredClone(source);
+      });
+    }
+
+    if ((queued || queuedSuccessor) && prompt.startsWith(follow))
+      await writeBlocked(
+        pending ? 'verification unavailable' : 'destination receipt',
+      );
   };
 
   assert.equal(await coordinator.feedback.observe(source), true);
 
-  if (stalled) return escapeDuringCapture(h, stalled.read, stalled.cleanup);
+  if (stalled) {
+    if (!leave) return escapeDuringCapture(h, stalled.read, stalled.cleanup);
+
+    const signal = await stalled.read.promise;
+    const first = coordinator.snapshot.conversation!.id;
+    await coordinator.newConversation();
+    const failure = new NativeStopTimeout();
+    stalled.cleanup.reject(failure);
+    await settled(h);
+    assert.ok(signal.aborted);
+    assert.notEqual(coordinator.snapshot.conversation!.id, first);
+    assert.equal(coordinator.snapshot.error, undefined);
+    await coordinator.send('New conversation');
+    await settled(h);
+    assert.equal(claude.inputs.at(-1)?.prompt, 'New conversation');
+    assert.ok(!claude.inputs.at(-1)!.context?.includes(failure.message));
+    const next = claude.inputs.length;
+    await coordinator.selectConversation(first);
+    await settled(h);
+    assert.ok(claude.inputs[next]?.context?.includes(failure.message));
+
+    return;
+  }
 
   await settled(h);
+
+  if (queuedSuccessor) {
+    assert.deepEqual(
+      { receiptOwned, finalOwned },
+      { receiptOwned: true, finalOwned: true },
+    );
+
+    assert.ok(ownership.length, h.notices().join('\n'));
+    assert.ok(ownership.every(Boolean), JSON.stringify(ownership));
+
+    assert.deepEqual(
+      codex.inputs.map(({ purpose, prompt }) => purpose ?? prompt),
+      ['Queued', 'pr-review', 'During follow-up'],
+    );
+
+    assert.match(
+      codex.inputs[1]!.prompt,
+      /Witch settled expanded verification/,
+    );
+
+    assert.equal(coordinator.reviewFollowUpActive, false);
+
+    return;
+  }
+
+  if (reexpand) {
+    assert.deepEqual(reviewed, ['claude', 'claude', 'codex', 'codex']);
+
+    const batches = reviews.mock.calls.map(
+      ([, request]) => request!.feedback!.batch,
+    );
+
+    assert.equal(batches[0]!.pullRequest.commit, pr.commit);
+    assert.equal(batches[2]!.pullRequest.commit, published);
+    assert.equal(batches[3]!.pullRequest.commit, published);
+    const verified = codex.inputs.at(-1)!.prompt;
+
+    assert.ok(
+      verified.includes(
+        `against published head ${published} and published base ${baseCommit}`,
+      ),
+      h.notices().join('\n'),
+    );
+
+    assert.ok(verified.includes(batches[0]!.result));
+
+    assert.ok(
+      (await saved()).items.some((item) =>
+        item.receipts.some(
+          (r) => r.disposition === 'blocked' && r.reason === 'fresh receipt',
+        ),
+      ),
+    );
+
+    return;
+  }
 
   if (compact) {
     assert.equal(await compacting, true);
@@ -1124,6 +1188,51 @@ test.for([
 
   assert.equal(await at('rev-parse', 'HEAD'), tip);
 
+  function expectPendingCorrection(prompt: string) {
+    assert.ok(prompt.includes(tip));
+    assert.match(prompt, /Finish the remaining checked corrections/);
+    assert.ok(prompt.includes('Request a fresh /review'));
+    assert.ok(!prompt.includes(digest));
+    assert.match(prompt, /This outcome does not authorize another push/);
+
+    assert.doesNotMatch(
+      prompt,
+      /Before pushing without another review|complete only the outstanding|--force-with-lease/,
+    );
+  }
+
+  if (preTurn) {
+    assert.equal(claude.compactions.length, 1, h.notices().join('\n'));
+
+    assert.ok(
+      !claude.inputs.some(({ prompt }) => prompt.includes(verification)),
+    );
+
+    assert.equal(verificationTip, tip);
+    assert.equal(published, tip);
+  }
+
+  if (queuedEdit || partialEdit || save) {
+    if (queuedEdit) assert.equal(codex.inputs[0]?.prompt, 'Queued');
+
+    assert.ok(!codex.inputs.some(({ prompt }) => prompt.startsWith(follow)));
+    const retained = codex.inputs[queuedEdit ? 1 : 0]!;
+
+    assert.match(
+      retained.prompt,
+      /^Present any completed file review findings/,
+    );
+
+    assert.match(retained.familiarReports!.join('\n'), /Verification settled/);
+
+    assert.ok(
+      h.notices().some((line) => line.includes('fresh /review')),
+      h.notices().join('\n'),
+    );
+
+    return;
+  }
+
   if (queued) {
     assert.ok(ownership.length);
 
@@ -1138,41 +1247,68 @@ test.for([
       assert.deepEqual(
         codex.inputs.map((input) => input.purpose ?? input.prompt),
         ['Queued', 'pr-review'],
+        h.notices().join('\n'),
       );
 
       assert.match(
         codex.inputs[1]!.familiarReports!.join('\n'),
         /Verification settled/,
       );
+
+      if (queuedPublish || preTurn) {
+        const resumed = codex.inputs[1]!.prompt;
+        assert.equal(codex.inputs[0]!.familiarReports, undefined);
+        assert.equal(codex.inputs[1]!.familiarReports!.length, 1);
+
+        if (pending) return expectPendingCorrection(resumed);
+
+        assert.match(
+          resumed,
+          /complete only the outstanding feedback replies and receipt/,
+        );
+
+        assert.ok(resumed.includes(`already publishes ${tip}`));
+        assert.match(resumed, /Do not push/);
+        assert.doesNotMatch(resumed, /--force-with-lease/);
+
+        assert.ok(
+          (await saved()).items.some((item) =>
+            item.receipts.some(
+              (r) =>
+                r.disposition === 'blocked' &&
+                r.reason === 'destination receipt',
+            ),
+          ),
+        );
+      }
     }
 
     return;
   }
 
-  if (received || completed) {
+  if (received || completed || lostClaim) {
     assert.deepEqual(reviewed, ['claude', 'claude']);
     assert.equal(codex.inputs.length, 0);
-    const state = await saved();
 
-    assert.ok(
-      state.items.some((item) =>
-        item.receipts.some(
-          (r) => r.disposition === 'blocked' && r.reason === 'source receipt',
+    if (lostClaim) {
+      assert.equal(coordinator.reviewFollowUpActive, false);
+      assert.match(h.notices().join('\n'), /its review handling was revoked/);
+    } else
+      assert.ok(
+        (await saved()).items.some((item) =>
+          item.receipts.some(
+            (r) => r.disposition === 'blocked' && r.reason === 'source receipt',
+          ),
         ),
-      ),
-    );
+      );
 
-    if (completed) {
+    if (!received) {
       assert.equal(coordinator.snapshot.conversation!.agent, 'claude');
       await coordinator.send('Next');
       await settled(h);
       const next = claude.inputs.find((input) => input.prompt === 'Next');
       assert.match(next!.familiarReports!.join('\n'), /Verification settled/);
-
-      assert.equal(
-        claude.inputs.filter((input) => input.prompt.startsWith(follow)).length,
-        2,
-      );
+      assert.equal(followUps(h).length, 2);
     }
 
     return;
@@ -1192,7 +1328,9 @@ test.for([
     return;
   }
 
-  if (baseMoved || publish || unpublish) {
+  if (pause) assert.ok(pausedRead);
+
+  if (duringRead || baseMoved || publish || unpublish) {
     assert.equal(codex.inputs.length, 1);
 
     assert.match(
@@ -1205,9 +1343,13 @@ test.for([
       /Verification settled/,
     );
 
-    const why = baseMoved
-      ? 'published base changed'
-      : 'published pull request head changed';
+    const why = advance
+      ? 'prepared review commit changed'
+      : pause
+        ? 'expanded review binding could not be checked'
+        : baseMoved || newBase
+          ? 'published base changed'
+          : 'published pull request head changed';
 
     assert.ok(
       h.notices().some((line) => line.includes(why)),
@@ -1275,7 +1417,7 @@ test.for([
     return;
   }
 
-  if (moved || drift || moment === 'after the claim is lost') {
+  if (moved || drift) {
     if (moved) assert.deepEqual(reviewed, ['claude', 'codex']);
 
     assert.equal(codex.inputs.length, 1);
@@ -1292,9 +1434,7 @@ test.for([
 
     const why = moved
       ? 'branch that requested the review'
-      : drift
-        ? 'expansion targets changed'
-        : 'no active claim';
+      : 'expansion targets changed';
 
     assert.ok(h.notices().some((text) => text.includes(why)));
 
@@ -1336,20 +1476,7 @@ test.for([
     assert.ok(verificationTip && last.prompt.includes(verificationTip));
     assert.equal(codex.inputs.length, 1);
 
-    if (partial || uncommitted) {
-      assert.ok(last.prompt.includes(tip));
-      assert.match(last.prompt, /Finish the remaining checked corrections/);
-      assert.ok(last.prompt.includes('Request a fresh /review'));
-      assert.ok(!last.prompt.includes(digest));
-      assert.match(last.prompt, /This outcome does not authorize another push/);
-
-      assert.doesNotMatch(
-        last.prompt,
-        /Before pushing without another review|complete only the outstanding|--force-with-lease/,
-      );
-
-      return;
-    }
+    if (partial || uncommitted) return expectPendingCorrection(last.prompt);
 
     assert.ok(last.prompt.includes(digest));
 

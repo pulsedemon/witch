@@ -44,13 +44,48 @@ export const readRequestBinding = async (
   signal: AbortSignal,
 ): Promise<RequestBinding> => ({ cwd, head: await headIdentity(cwd, signal) });
 
-/** what a waiting review binds at admission. `tip` is a feedback batch's prepared commit, or the one a patch review outside a batch stages. */
-export interface PendingCapture {
+export interface BoundReview extends ReviewContinuation {
+  /** the last publication verified for this chain of feedback reviews. */
+  publishedHead?: string;
+}
+
+export interface ReviewOrigin {
   batch?: ReviewBatch;
-  read: Promise<{ binding?: RequestBinding; tip?: string } | undefined>;
   expansion?: ReviewExpansion;
+  publishedHead?: string;
+}
+
+export function reviewOrigin(
+  batch: ReviewBatch | undefined,
+  { handoff, expansion, publishedHead }: BoundReview,
+): ReviewOrigin {
+  const checkout = handoff?.kind === 'retry' ? handoff.checkout : undefined;
+
+  return {
+    batch,
+    expansion,
+    publishedHead:
+      checkout?.published && checkout.pendingCorrection
+        ? checkout.tip
+        : publishedHead,
+  };
+}
+
+/** what a waiting review binds at admission. `tip` is a feedback batch's prepared commit, or the one a patch review outside a batch stages. */
+export interface PendingCapture extends ReviewOrigin {
+  read: Promise<{ binding?: RequestBinding; tip?: string } | undefined>;
   priorOutcome?: string;
   capture: AbortController;
+}
+
+/** only review checks follow a partial publication. receipt preparation and reconciliation keep the original batch. */
+export function reviewAtPublishedHead(pending?: PendingCapture) {
+  if (!pending?.batch || !pending.publishedHead) return pending;
+
+  const { batch, publishedHead } = pending;
+  const pullRequest = { ...batch.pullRequest, commit: publishedHead };
+
+  return { ...pending, batch: { ...batch, pullRequest } };
 }
 
 /** reads the binding, and the checked-out commit for a `tipped` request, within the control request's `deadline`. */
@@ -124,10 +159,19 @@ export async function reviewCheckoutLost(
   continuation: ReviewContinuation,
   control: () => string | undefined,
 ) {
-  const { binding } = continuation;
+  const { binding, handoff, verification } = continuation;
   const lost = binding && (await requestBindingLost(binding, cwd, signal));
 
   if (lost || !expandedReview(continuation)) return lost;
+
+  // compaction can stop the source before it runs. queued work can publish the verified tip between attempts.
+  if (handoff?.kind === 'retry' && verification?.base)
+    handoff.checkout = handoff.checkout
+      ? { ...handoff.checkout, published: undefined }
+      : {
+          tip: verification.tip,
+          pendingCorrection: !!continuation.correctionDigests,
+        };
 
   return checkExpandedReviewBinding(
     { ...continuation, cwd, control: control() },
@@ -156,6 +200,7 @@ export function dispatchCheck(
         ? await checkExpandedReviewBinding(
             { ...continuation, cwd, control },
             signal,
+            continuation.correctionDigests,
           )
         : tip && (await checkReviewTip(cwd, tip, signal));
 

@@ -65,6 +65,9 @@ interface HandoffOptions {
 
   /** a usage switch can be canceled while the destination connects. */
   stillRequested?(): boolean;
+
+  /** a review can lose its owner while the activation is being saved. */
+  reviewCurrent?(): boolean;
 }
 
 export async function handoff(
@@ -75,6 +78,7 @@ export async function handoff(
     continueTask,
     ready,
     stillRequested,
+    reviewCurrent,
     workers,
     prepared,
   }: HandoffOptions = {},
@@ -307,6 +311,10 @@ export async function handoff(
     delete conversation.handoff.previous;
     conversation.handoff.activated = true;
     await host.save();
+
+    if (reviewCurrent?.() === false)
+      throw new Refusal('Usage switch canceled', true);
+
     activated = true;
     host.publish({ conversation, native: host.session()?.info });
     const readyToContinue = stillRequested?.() !== false;

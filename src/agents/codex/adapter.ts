@@ -189,6 +189,7 @@ export class CodexAdapter implements AgentAdapter {
 }
 
 class CodexSession implements AgentSession {
+  readonly checkoutStopped: Promise<void>;
   private readonly answers: AnswerTurn;
   readonly answerUsage?: AnswerUsage;
   info: SessionInfo;
@@ -240,6 +241,7 @@ class CodexSession implements AgentSession {
     connect: (options: SessionOptions) => Promise<AgentSession>,
     private readonly contextCatalog: typeof readContextCatalog,
   ) {
+    this.checkoutStopped = rpc.closed;
     this.answers = new AnswerTurn(options, connect);
     this.settings = new CodexModelSettings(rpc, () => this.info.id);
     this.answerUsage = options.answer ? new AnswerUsage() : undefined;
@@ -555,6 +557,7 @@ class CodexSession implements AgentSession {
     const spell = skill && path ? { name: skill.name, path } : undefined;
     const turn = this.beginTurn();
     const active = () => this.turn === turn && !turn.interrupted;
+    const canWrite = () => active() && options.canDispatch?.() !== false;
     const thread = this.info.id;
     let submitted = false;
     const review = this.options.reviewControlDirectory;
@@ -571,7 +574,7 @@ class CodexSession implements AgentSession {
       await this.settings.saved;
 
       if ((await this.configureCompaction(turn)) && context !== undefined) {
-        if (canInjectContext && (!(await canInjectContext()) || !active()))
+        if (canInjectContext && (!(await canInjectContext()) || !canWrite()))
           return unsent();
 
         await injectContext(this.rpc, thread, context);
@@ -583,8 +586,7 @@ class CodexSession implements AgentSession {
           ? await pendingReports()
           : (pendingReports ?? []);
 
-      if (reports === false || !active() || options.canDispatch?.() === false)
-        return unsent();
+      if (reports === false || !canWrite()) return unsent();
 
       submitted = true;
 

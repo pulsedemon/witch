@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { errorMessage } from '../../errors.js';
 import type { TurnResult } from '../../agents/types.js';
-import { readJson, unlessGone } from '../../persistence/json.js';
+import { gone, readJson } from '../../persistence/json.js';
+import { interruptibleRead } from './review-files.js';
 import {
   admit,
   blockReviewBatch,
@@ -209,11 +210,24 @@ export class FeedbackController {
     return !!batch && this.revoked === batch.id;
   }
 
-  /** an unreadable receipt also ends the turn so reconciliation can report the error. */
-  hasResult(batch: ReviewBatch): Promise<boolean> {
-    return unlessGone(readFile(batch.result)).then(
-      (text) => text !== undefined,
+  private receiptSignal(stop?: AbortSignal) {
+    const signals = [this.abort.signal, AbortSignal.timeout(30_000)];
+
+    if (stop) signals.push(stop);
+
+    return AbortSignal.any(signals);
+  }
+
+  /** only a missing receipt allows another turn. reconciliation owns the contents and read errors. */
+  hasResult(batch: ReviewBatch, stop?: AbortSignal): Promise<boolean> {
+    const signal = this.receiptSignal(stop);
+
+    return interruptibleRead(
+      () => readFile(batch.result, { signal }),
+      signal,
+    ).then(
       () => true,
+      (error: unknown) => signal.aborted || !gone(error),
     );
   }
 
@@ -333,7 +347,10 @@ export class FeedbackController {
       return state;
 
     try {
-      const result = await readJson(batch.result, reviewResultSchema);
+      const result = await interruptibleRead(
+        () => readJson(batch.result, reviewResultSchema),
+        this.receiptSignal(),
+      );
 
       if (result)
         return await reconcileReviews(
