@@ -143,19 +143,20 @@ test('witch --spawn leaves the joined prompt for the tab it opens', async () => 
   assert.equal(code, 0, stderr);
   const entry = (await readFile(`${shim}.line`, 'utf8')).trimEnd();
   assert.match(entry, /^WITCH_SPAWNED=[0-9a-f-]{36}$/);
+  const token = entry.slice('WITCH_SPAWNED='.length);
 
-  assert.deepEqual(
-    JSON.parse(
-      await readFile(
-        join(main, '.git/worktrees/repo-1/witch-spawn-prompt'),
-        'utf8',
+  const left = z
+    .object({ prompt: z.string() })
+    .parse(
+      JSON.parse(
+        await readFile(
+          join(main, `.git/worktrees/repo-1/witch-spawn-prompt.${token}`),
+          'utf8',
+        ),
       ),
-    ),
-    {
-      token: entry.slice('WITCH_SPAWNED='.length),
-      prompt: 'plan the next task',
-    },
-  );
+    );
+
+  assert.equal(left.prompt, 'plan the next task');
 });
 
 test('witch --recover-directory previews, applies and reports a blocked record without loading the app or launching an agent', async () => {

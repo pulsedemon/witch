@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import {
   chmod,
   mkdir,
@@ -6,12 +7,14 @@ import {
   readFile,
   readlink,
   rm,
+  stat,
   symlink,
   writeFile,
 } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { test } from 'vitest';
 import type { Run } from '../../src/core/repository/repository.js';
+import { identify } from '../../src/persistence/directories.js';
 import { StateStore } from '../../src/persistence/store.js';
 import {
   runSpawn,
@@ -75,7 +78,7 @@ test("spawn creates the missing worktrees detached at the main checkout's upstre
     ],
   );
 
-  assert.deepEqual(tabs(), [[slot(1), slot(2)]]);
+  assert.deepEqual(tabs(), [[slot(1)], [slot(2)]]);
 });
 
 test("spawn starts worktrees at the main checkout's own upstream, not origin's main", async () => {
@@ -132,7 +135,7 @@ test('spawn reuses existing worktrees, installs and opens tabs only where no ses
   ]);
 
   assert.deepEqual(installs(), [slot(3), slot(4)]);
-  assert.deepEqual(tabs(), [[slot(3), slot(4)]]);
+  assert.deepEqual(tabs(), [[slot(3)], [slot(4)]]);
 });
 
 test("spawn leaves a non-empty directory that isn't a worktree alone", async () => {
@@ -247,7 +250,7 @@ test('slots whose install fails report what pnpm printed and still get their tab
     },
   );
 
-  assert.deepEqual(tabs(), [[slot(1), slot(2), slot(3)]]);
+  assert.deepEqual(tabs(), [[slot(1)], [slot(2)], [slot(3)]]);
 });
 
 test('spawn names slots from the main worktree when run inside one', async () => {
@@ -284,15 +287,21 @@ test('spawn passes paths with spaces and quotes to osascript as arguments', asyn
   assert.equal(script!.includes("it's"), false);
 });
 
-/** where a spawn leaves slot 1's prompt. */
-const left = (main: string) =>
-  join(main, '.git/worktrees', `${basename(main)}-1`, 'witch-spawn-prompt');
+/** the prompts spawns left for slot 1, by file name. */
+async function leftPrompts(main: string) {
+  const directory = join(main, '.git/worktrees', `${basename(main)}-1`);
 
-const leftPrompt = async (main: string) =>
-  JSON.parse(await readFile(left(main), 'utf8')) as {
-    token: string;
-    prompt: string;
-  };
+  return Object.fromEntries(
+    await Promise.all(
+      (await readdir(directory))
+        .filter((name) => name.startsWith('witch-spawn-prompt.'))
+        .map(async (name) => [
+          name,
+          JSON.parse(await readFile(join(directory, name), 'utf8')) as unknown,
+        ]),
+    ),
+  );
+}
 
 test('spawn without a prompt types witch with no environment entry and leaves no prompt', async () => {
   const { main } = await checkout();
@@ -301,70 +310,68 @@ test('spawn without a prompt types witch with no environment entry and leaves no
   const [, script, entry] = osascriptArgs()[0]!;
   assert.equal(entry, '');
   assert.match(script!, /set initial input of surface to "witch" & return/);
-  assert.equal(await exists(left(main)), false);
+  assert.deepEqual(await leftPrompts(main), {});
 });
 
-test('a prompt reaches only a Witch started in its worktree, once, and never the command line', async () => {
+test('a prompt reaches only a Witch started in its slot with its token, once', async () => {
   const { root, main, slot } = await checkout();
   const { run, osascriptArgs } = recording();
   const prompt = '-it\'s "next" $HOME `x` !1 \\\nsecond line\\';
   await spawnWorktrees(main, 1, { run, live: async () => false, prompt });
-  const [, , entry, ...paths] = osascriptArgs()[0]!;
+  const [, , entry, path] = osascriptArgs()[0]!;
   assert.match(entry!, /^WITCH_SPAWNED=[0-9a-f-]{36}$/);
   const token = entry!.slice('WITCH_SPAWNED='.length);
-  assert.deepEqual(paths, [slot(1)]);
-  assert.deepEqual(await leftPrompt(main), { token, prompt });
+  const name = `witch-spawn-prompt.${token}`;
+  const file = join(main, '.git/worktrees', basename(slot(1)), name);
+  const left = { directory: await identify(slot(1)), prompt };
+  assert.equal(path, slot(1));
+  assert.deepEqual(await leftPrompts(main), { [name]: left });
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
   // a tab Ghostty opened elsewhere, since the slot's directory was gone
   assert.equal(await takePrompt(root, token), undefined);
   assert.equal(await takePrompt(main, token), undefined);
-  // a tab of another spawn, or a file this spawn didn't write
-  assert.equal(await takePrompt(slot(1), 'another token'), undefined);
-  assert.equal(await takePrompt(slot(1), token), prompt);
-  assert.equal(await takePrompt(slot(1), token), undefined);
-});
+  // a tab of another spawn
+  assert.equal(await takePrompt(slot(1), randomUUID()), undefined);
+  assert.equal(await takePrompt(slot(1), `../${name}`), undefined);
 
-test('a spawn opens no tab in a slot whose prompt a running Witch took', async () => {
-  const { main, slot } = await checkout();
-  const { run, osascriptArgs } = recording();
-  const options = { run, live: async () => false, prompt: 'first' };
-  await spawnWorktrees(main, 1, options);
-  const { token } = await leftPrompt(main);
-  assert.equal(await takePrompt(slot(1), token), 'first');
-  const { slots } = await spawnWorktrees(main, 1, options);
-  assert.equal(slots[0]!.opened, false);
-  assert.equal(osascriptArgs().length, 1);
-  assert.equal(await exists(left(main)), false);
-});
-
-test('a spawn opens a slot whose prompt was taken by a Witch that has exited', async () => {
-  const { main } = await checkout();
-  const { run } = recording();
-  const options = { run, live: async () => false, prompt: 'first' };
-  await spawnWorktrees(main, 1, options);
-  const marker = `${left(main)}.taken.${process.pid}`;
-
+  // a copy that replaced the slot while its tab opened
   await writeFile(
-    marker,
-    JSON.stringify({ pid: process.pid, started: 'Thu Jan  1 00:00:00 1970' }),
+    file,
+    JSON.stringify({ ...left, directory: await identify(main) }),
   );
 
-  const { slots } = await spawnWorktrees(main, 1, options);
-  assert.equal(slots[0]!.opened, true);
-  assert.equal(await exists(marker), false);
-  assert.equal((await leftPrompt(main)).prompt, 'first');
+  assert.equal(await takePrompt(slot(1), token), undefined);
+  await writeFile(file, JSON.stringify(left));
+  assert.equal(await takePrompt(slot(1), token), prompt);
+  assert.equal(await takePrompt(slot(1), token), undefined);
+  assert.deepEqual(await leftPrompts(main), {});
 });
 
-test('a slot with an error gets its tab without the prompt, or an earlier one', async () => {
+test('a slot whose Witch took a prompt gets no install, tab or second prompt while it runs', async () => {
+  const { main, slot } = await checkout();
+  const { run, osascriptArgs, installs } = recording();
+  const options = { run, live: async () => false, prompt: 'first' };
+  await spawnWorktrees(main, 1, options);
+  const token = osascriptArgs()[0]![2]!.slice('WITCH_SPAWNED='.length);
+  assert.equal(await takePrompt(slot(1), token), 'first');
+
+  for (const prompt of ['second', '']) {
+    const { slots } = await spawnWorktrees(main, 1, { ...options, prompt });
+
+    assert.deepEqual(slots, [
+      { path: slot(1), slot: true, created: false, opened: false },
+    ]);
+  }
+
+  assert.equal(osascriptArgs().length, 1);
+  assert.deepEqual(installs(), [slot(1)]);
+  assert.deepEqual(await leftPrompts(main), {});
+});
+
+test('a slot with an error gets its tab without the prompt', async () => {
   const { main, slot } = await checkout();
 
-  await spawnWorktrees(main, 1, {
-    run: recording().run,
-    live: async () => false,
-  });
-
-  await writeFile(left(main), 'earlier');
-
-  const { run, tabs } = recording((command) =>
+  const { run, osascriptArgs } = recording((command) =>
     command === 'pnpm' ? { stdout: 'Cannot install\n' } : undefined,
   );
 
@@ -379,23 +386,50 @@ test('a slot with an error gets its tab without the prompt, or an earlier one', 
     'pnpm install failed: Cannot install, prompt withheld',
   );
 
-  assert.deepEqual(tabs(), [[slot(1)]]);
-  assert.equal(await exists(left(main)), false);
-});
-
-test('a failed osascript leaves no prompt behind', async () => {
-  const { main } = await checkout();
-
-  const { run } = recording((command) =>
-    command === 'osascript' ? { stderr: 'Not authorized.\n' } : undefined,
+  assert.deepEqual(
+    osascriptArgs().map((args) => args.slice(2)),
+    [['', slot(1)]],
   );
 
-  await spawnWorktrees(main, 1, { run, live: async () => false, prompt: 'x' });
-  assert.equal(await exists(left(main)), false);
+  assert.deepEqual(await leftPrompts(main), {});
+});
+
+test('a tab that fails to open takes back only its own prompt', async () => {
+  const { main, slot } = await checkout();
+  let tabs = 0;
+
+  const { run } = recording((command) =>
+    command === 'osascript' && ++tabs === 2
+      ? { stderr: 'Not authorized.\n' }
+      : undefined,
+  );
+
+  const { slots } = await spawnWorktrees(main, 2, {
+    run,
+    live: async () => false,
+    prompt: 'x',
+  });
+
+  assert.deepEqual(
+    slots.map(({ opened, error }) => ({ opened, error })),
+    [
+      { opened: true, error: undefined },
+      { opened: false, error: 'osascript failed: Not authorized.' },
+    ],
+  );
+
+  assert.equal(Object.keys(await leftPrompts(main)).length, 1);
+
+  assert.deepEqual(
+    (await readdir(join(main, '.git/worktrees', basename(slot(2))))).filter(
+      (name) => name.startsWith('witch-spawn-prompt.'),
+    ),
+    [],
+  );
 });
 
 test('runSpawn leaves its prompt for the slot it opens', async () => {
-  const { root, main } = await checkout();
+  const { root, main, slot } = await checkout();
   const { run } = recording();
 
   const { code, output } = await printed(() =>
@@ -403,7 +437,10 @@ test('runSpawn leaves its prompt for the slot it opens', async () => {
   );
 
   assert.equal(code, 0, output);
-  assert.equal((await leftPrompt(main)).prompt, 'review the branch');
+
+  assert.deepEqual(Object.values(await leftPrompts(main)), [
+    { directory: await identify(slot(1)), prompt: 'review the branch' },
+  ]);
 });
 
 test('spawn fails before creating anything when the main checkout is detached', async () => {
@@ -685,7 +722,7 @@ test('a lockfile spawn cannot look at skips that install and nothing else', asyn
   ]);
 
   assert.deepEqual(installs(), [slot(2)]);
-  assert.deepEqual(tabs(), [[slot(1), slot(2)]]);
+  assert.deepEqual(tabs(), [[slot(1)], [slot(2)]]);
 });
 
 test('an ignored symlink whose target spawn cannot reach is still copied as the link', async () => {
@@ -1111,7 +1148,7 @@ test('a repository without pnpm-lock.yaml gets its worktrees and tabs without pn
   await spawnWorktrees(main, 2, { run, live: async () => false });
   assert.deepEqual(await worktrees(main), [main, slot(1), slot(2)]);
   assert.deepEqual(installs(), []);
-  assert.deepEqual(tabs(), [[slot(1), slot(2)]]);
+  assert.deepEqual(tabs(), [[slot(1)], [slot(2)]]);
 });
 
 test('a slot whose session opens while a later slot installs gets no tab', async () => {
@@ -1148,5 +1185,5 @@ test('spawn runs no osascript when every slot has an open session', async () => 
   ]);
 
   assert.deepEqual(calls, []);
-  assert.equal(await exists(left(main)), false);
+  assert.deepEqual(await leftPrompts(main), {});
 });

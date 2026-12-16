@@ -79,12 +79,12 @@ Delegated tasks (use the familiar prefix supplied in the current Witch context):
                       report a native Claude task as a familiar; read its prompt from stdin
   --familiar-codex <name> --report-file <file> [--lean] -- <native app-server options>
                       report a Codex task as a familiar; read its prompt from stdin
-  --familiar-opencode <name> --report-file <file> [--lean] -- --model <model> [--effort <effort>]
+  --familiar-opencode <name> --report-file <file> -- --model <model> [--effort <effort>]
                       report a read-only opencode task on an OpenRouter model as a familiar; read its prompt from stdin
   --familiar-codex <name> --report-file <file> --review-plan <file>
       --review-brief <file> --review-model <model> --review-effort <effort>
                       use the read-only preset; --familiar-claude and --familiar-opencode also accept this form
-                      --lean starts either familiar without MCP servers or the spell catalog, on Codex with every spell disabled, and on Claude without hooks
+                      --lean starts a Claude or Codex familiar without MCP servers or the spell catalog, on Codex with every spell disabled, and on Claude without hooks
 
 Every word that starts with - is read as an option, so quote a prompt that
 contains one, and put -- before a prompt that starts with -.
@@ -205,13 +205,20 @@ if (familiar) {
     if (production) delete process.env.NODE_ENV;
   });
 
+  let prompt;
+
   // a tab of a spawn with a prompt takes the one left for its worktree
-  const prompt =
-    spawned && !command.positionals.length
-      ? await (
-          await import('./cli/spawn.js')
-        ).takePrompt(process.cwd(), spawned)
-      : undefined;
+  if (spawned && !command.positionals.length)
+    try {
+      const { takePrompt } = await import('./cli/spawn.js');
+      prompt = await takePrompt(process.cwd(), spawned);
+    } catch (error) {
+      process.stderr.write(
+        `witch: could not take the spawn prompt: ${errorMessage(error)}\n`,
+      );
+
+      process.exit(1);
+    }
 
   await runWitch(
     prompt === undefined ? command : { ...command, positionals: [prompt] },

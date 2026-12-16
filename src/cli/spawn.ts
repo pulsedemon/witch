@@ -1,14 +1,14 @@
 import { randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
 import {
   lstat,
   mkdir,
   readdir,
   readFile,
   realpath,
-  rename,
   rm,
   stat,
-  writeFile,
 } from 'node:fs/promises';
 import { basename, dirname, join, relative } from 'node:path';
 import { z } from 'zod';
@@ -17,7 +17,6 @@ import { within } from '../paths.js';
 import { runCommand } from '../core/repository/command.js';
 import { planDirectories } from '../core/repository/merged-plans.js';
 import type { Run } from '../core/repository/repository.js';
-import { processIdentity } from '../core/state.js';
 import {
   describeMoves,
   repairMoves,
@@ -28,14 +27,15 @@ import { Memory, memoryRepository } from '../memory/memory.js';
 import {
   adoptIdentity,
   identify,
+  identitySchema,
   mapper,
   present,
   readLedger,
   sameIdentity,
   updateLedger,
 } from '../persistence/directories.js';
-import { unlessGone } from '../persistence/json.js';
-import { identifyProcess, runs } from '../persistence/process.js';
+import { unlessGone, writeJson } from '../persistence/json.js';
+import { lockedFiles, tryOpenLocked } from '../persistence/lock.js';
 import { StateStore } from '../persistence/store.js';
 import { oneLine } from '../ui/links.js';
 
@@ -48,30 +48,23 @@ interface Spawned {
   error?: string;
 }
 
-// paths arrive as argv, so a space or quote in one never becomes script text. the first argument is an environment
-// entry for the tabs, or empty
-const openTabs = `on run argv
-  set entry to item 1 of argv
+// the path arrives as an argument, so a space or quote in it never becomes script text, with an environment entry for
+// the tab, or an empty one
+const openTab = `on run {entry, directory}
   tell application "Ghostty"
-    set destination to missing value
-    if (count of windows) > 0 then set destination to front window
-    repeat with directory in (rest of argv)
-      set surface to new surface configuration
-      set initial working directory of surface to contents of directory
-      if entry is not "" then set environment variables of surface to {entry}
-      set initial input of surface to "witch" & return
-      if destination is missing value then
-        set destination to new window with configuration surface
-      else
-        new tab in destination with configuration surface
-      end if
-    end repeat
+    set surface to new surface configuration
+    set initial working directory of surface to directory
+    if entry is not "" then set environment variables of surface to {entry}
+    set initial input of surface to "witch" & return
+    if (count of windows) > 0 then
+      new tab in front window with configuration surface
+    else
+      new window with configuration surface
+    end if
   end tell
 end run`;
 
 const failure = (error: unknown) => oneLine(errorMessage(error)).trim();
-const promptFile = 'witch-spawn-prompt';
-const takenPrefix = `${promptFile}.taken.`;
 
 /** the Git directory of the worktree holding `cwd`, which no other worktree, checkout or copy of ignored files shares. */
 const gitDirectory = async (run: Run, cwd: string) =>
@@ -82,79 +75,54 @@ const gitDirectory = async (run: Run, cwd: string) =>
     })
   ).stdout.trim();
 
-const leftPrompt = z.object({ token: z.string(), prompt: z.string() });
+/** one spawn's prompt for one slot, named for the token its tab holds, so overlapping spawns never share a file. */
+const promptFile = (directory: string, token: string) =>
+  join(directory, `witch-spawn-prompt.${token}`);
+
+/** locked by the Witch that took a slot's prompt until it exits, so a slot works on one spawned prompt at a time. */
+const takerFile = (directory: string) => join(directory, 'witch-spawn-taker');
+const leftPrompt = z.object({ directory: identitySchema, prompt: z.string() });
+// kept open, since closing one releases its lock
+const takers: FileHandle[] = [];
 
 /**
- * the prompt a spawn left for the worktree holding `cwd`, taken once however many Witches start there, and only by a
- * Witch holding the `token` that spawn gave its tabs, so no other file at that path is ever submitted. its marker stays,
- * so a spawn sees this Witch starting before its conversation shows as open.
+ * the prompt a spawn left for the directory `cwd`, for the Witch its tab starts with that spawn's `token`. undefined
+ * without one, in any other directory, such as a copy that replaced the slot, and while a Witch that took an earlier
+ * prompt still runs there. any other failure throws.
  */
 export async function takePrompt(
   cwd: string,
   token: string,
-  run: Run = runCommand,
 ): Promise<string | undefined> {
-  try {
-    const directory = await gitDirectory(run, cwd);
-    const identity = await identifyProcess(process.pid);
+  // it becomes part of a path
+  if (!/^[0-9a-f-]{36}$/.test(token)) return undefined;
 
-    if (!identity) return undefined;
+  // a tab whose directory was gone opens outside any repository
+  const directory = await gitDirectory(runCommand, cwd).catch(() => undefined);
 
-    const file = join(directory, promptFile);
-    const marker = join(directory, `${takenPrefix}${identity.pid}`);
-    const mine = join(directory, `${promptFile}.${identity.pid}`);
+  if (!directory) return undefined;
 
-    const read = async (path: string) =>
-      leftPrompt.parse(JSON.parse(await readFile(path, 'utf8')));
+  const file = promptFile(directory, token);
+  const text = await unlessGone(readFile(file, 'utf8'));
 
-    // another spawn's prompt stays for its own tab
-    if ((await read(file)).token !== token) return undefined;
+  if (text === undefined) return undefined;
 
-    // marked before the take, so no spawn finds the prompt gone and nobody starting
-    await writeFile(marker, JSON.stringify(identity));
+  const left = leftPrompt.parse(JSON.parse(text));
 
-    try {
-      await rename(file, mine);
-      const { token: taken, prompt } = await read(mine);
+  if (!sameIdentity(left.directory, await identify(cwd))) return undefined;
 
-      if (taken === token) {
-        await rm(mine);
+  const taker = await tryOpenLocked(
+    takerFile(directory),
+    constants.O_RDWR | constants.O_CREAT,
+    { mode: 0o600 },
+  );
 
-        return prompt;
-      }
+  if (taker) takers.push(taker);
 
-      // a later spawn replaced it between the read and the take
-      await rename(mine, file);
-    } catch {
-      // taken by another Witch of the same spawn
-    }
+  // the prompt was read, so a file that stays costs less than losing it
+  await rm(file, { force: true }).catch(() => {});
 
-    await rm(marker, { force: true });
-
-    return undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-/** whether a Witch that took the worktree's prompt still runs, removing the markers of those that don't. */
-async function taken(directory: string): Promise<boolean> {
-  let starting = false;
-
-  for (const name of await readdir(directory)) {
-    if (!name.startsWith(takenPrefix)) continue;
-
-    const file = join(directory, name);
-
-    const identity = processIdentity.parse(
-      JSON.parse(await readFile(file, 'utf8')),
-    );
-
-    if (await runs(identity)) starting = true;
-    else await rm(file, { force: true });
-  }
-
-  return starting;
+  return taker && left.prompt;
 }
 
 /** adds to a slot's error, since its copies, session check, install and tab can each fail. */
@@ -329,9 +297,10 @@ async function seed(
  * fetches the main worktree's upstream and fills slots 1 to `count` with worktrees detached at it: the registered
  * worktree `slots` names, wherever it moved, else a new `<main>-<i>`, or `<main>-<i>-2` and on when another slot holds
  * that name. a new one gets copies of the main checkout's ignored files and directories, except what `seed` leaves
- * behind, then loses any copy its own rules don't ignore. in each one where `live` finds no session, runs `pnpm install`
- * if it has a `pnpm-lock.yaml` and opens a Ghostty tab. a `prompt` is left in each such slot's Git directory for the
- * Witch its tab starts, and withheld from a slot with an error. never removes or moves a worktree.
+ * behind, then loses any copy its own rules don't ignore. in each one where `live` finds no session,
+ * or a Witch that took an earlier prompt, runs `pnpm install` if it has a `pnpm-lock.yaml` and opens a Ghostty tab. a
+ * `prompt` is left in each such slot's Git directory for the Witch its tab starts, and withheld from a slot with an
+ * error. never removes or moves a worktree.
  */
 export async function spawnWorktrees(
   cwd: string,
@@ -488,7 +457,9 @@ export async function spawnWorktrees(
 
   const idle = async (spawned: Spawned) => {
     try {
-      return !(await live(spawned.path));
+      const taking = takerFile(await gitDirectory(run, spawned.path));
+
+      return !(await live(spawned.path)) && !(await lockedFiles([taking])).size;
     } catch (error) {
       report(spawned, failure(error));
 
@@ -520,76 +491,45 @@ export async function spawnWorktrees(
       });
   }
 
-  // asked again, since a session can open in a slot while a later one installs
-  const awaiting: Spawned[] = [];
-  const left: string[] = [];
   const token = randomUUID();
 
-  const leave = async (spawned: Spawned) => {
-    try {
-      const file = join(await gitDirectory(run, spawned.path), promptFile);
+  for (const spawned of installed) {
+    // asked again, since a session can open in a slot while a later one installs
+    if (!(await idle(spawned))) continue;
 
-      if (!spawned.error) {
-        await writeFile(file, JSON.stringify({ token, prompt }));
+    let file: string | undefined;
 
-        return file;
+    if (prompt && spawned.error) report(spawned, 'prompt withheld');
+    else if (prompt)
+      try {
+        file = promptFile(await gitDirectory(run, spawned.path), token);
+
+        await writeJson(file, {
+          directory: await identify(spawned.path),
+          prompt,
+        });
+      } catch (error) {
+        file = undefined;
+        report(spawned, `prompt withheld: ${failure(error)}`);
       }
 
-      // an earlier spawn's prompt would otherwise start in this tab
-      await rm(file, { force: true });
-      report(spawned, 'prompt withheld');
-    } catch (error) {
-      report(spawned, `prompt withheld: ${failure(error)}`);
-    }
-
-    return undefined;
-  };
-
-  for (const spawned of installed) {
-    // left before the checks, so a Witch another spawn started either takes this prompt or shows in them
-    const file = prompt ? await leave(spawned) : undefined;
-
-    const free = await (async () =>
-      (await idle(spawned)) && !(file && (await taken(dirname(file)))))().catch(
-      (error: unknown) => {
-        report(spawned, failure(error));
-
-        return false;
-      },
-    );
-
-    if (free) awaiting.push(spawned);
-
-    if (file && free) left.push(file);
-    else if (file) await rm(file, { force: true });
-  }
-
-  if (awaiting.length)
-    // no timeout, since the first Apple Events permission prompt waits for the user
+    // one tab a call, so a tab that fails takes only its own prompt back. no timeout, since the first Apple Events
+    // permission prompt waits for the user
     await run(
       'osascript',
-      [
-        '-e',
-        openTabs,
-        prompt ? `WITCH_SPAWNED=${token}` : '',
-        ...awaiting.map(({ path }) => path),
-      ],
-      {
-        cwd: main,
-        timeout: 0,
-      },
+      ['-e', openTab, file ? `WITCH_SPAWNED=${token}` : '', spawned.path],
+      { cwd: main, timeout: 0 },
     ).then(
       () => {
-        for (const spawned of awaiting) spawned.opened = true;
+        spawned.opened = true;
       },
       async (error: unknown) => {
-        const reason = commandFailure('osascript', error);
+        report(spawned, commandFailure('osascript', error));
 
-        for (const spawned of awaiting) report(spawned, reason);
-
-        for (const file of left) await rm(file, { force: true });
+        if (file) await rm(file, { force: true });
       },
     );
+  }
 
   return { base, slots: results };
 }
