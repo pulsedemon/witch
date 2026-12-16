@@ -11,7 +11,6 @@ import {
   usePointer,
 } from '../../../src/ui/terminal/mouse.js';
 import { show } from '../../fixtures/ui.js';
-import { until } from '../../fixtures/within.js';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
@@ -323,6 +322,8 @@ test('a disabled raw-mode timer cannot flush a new activation', () => {
 });
 
 test('Ink receives keys once after fragmented mouse input', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
   for (const split of [1, 2]) {
     const ui = await showInput();
 
@@ -348,10 +349,8 @@ test('Ink receives keys once after fragmented mouse input', async () => {
           '\u001b',
         ])
           ui.stdin.write(chunk);
-      });
 
-      await act(async () => {
-        await until('legacy Escape', () => ui.events.length >= 4);
+        vi.advanceTimersByTime(40);
       });
 
       assert.deepEqual(ui.events, [
@@ -365,10 +364,7 @@ test('Ink receives keys once after fragmented mouse input', async () => {
 
       await act(async () => {
         ui.stdin.write('\u001b\u001b');
-      });
-
-      await act(async () => {
-        await until('double Escape', () => ui.events.length > 0);
+        vi.advanceTimersByTime(40);
       });
 
       assert.deepEqual(ui.events, [['key', '\u001b', ['escape', 'meta']]]);
@@ -382,17 +378,12 @@ test('Ink receives keys once after fragmented mouse input', async () => {
 
 test('Ink preserves Escape before a slow mouse body', async () => {
   const ui = await showInput();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
   try {
     await act(async () => {
       ui.stdin.write('\u001b\u001b[<0;4');
-    });
-
-    await act(async () => {
-      await until(
-        'Escape before completing mouse body',
-        () => ui.events.length > 0,
-      );
+      vi.advanceTimersByTime(20);
     });
 
     assert.deepEqual(ui.events, [['key', '', ['escape']]]);
@@ -539,6 +530,19 @@ test('a wheel step while the button is down keeps its release from clicking', ()
   source.emit('data', '\u001b[<0;5;5M\u001b[<65;5;5M\u001b[<0;5;5m');
   assert.deepEqual(wheel, [[1, { column: 4, row: 4 }]]);
   assert.equal(clicks(), 0);
+});
+
+test('motion without a button cancels an unfinished click and its repeat count', () => {
+  vi.useFakeTimers({ toFake: ['performance'] });
+  const hover = '\u001b[<35;5;7M';
+
+  for (const lateRelease of ['', release]) {
+    const { source, presses, clicked } = input();
+    source.emit('data', press + release + hover + press + hover);
+    source.emit('data', lateRelease + press + release);
+    assert.deepEqual(presses, [1, 2, 1]);
+    assert.deepEqual(clicked, [1, 1]);
+  }
 });
 
 test('motion with no button held and middle or right reports are hovers at their cell, and neither click nor reach the input', () => {

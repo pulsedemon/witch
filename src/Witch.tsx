@@ -345,6 +345,7 @@ export async function runWitch(
     {
       stdin: stdin as unknown as NodeJS.ReadStream,
       stdout: recorded(process.stdout, screen),
+      onRender: stdin.onRender,
       alternateScreen: true,
       exitOnCtrlC: false,
       kittyKeyboard: {

@@ -14,6 +14,49 @@ import {
 } from '../../fixtures/coordinator-exhaustion.js';
 import { until, within } from '../../fixtures/within.js';
 
+test('accepting a forwarded approval with question fields sends the decision without adding a user reply', async () => {
+  const { coordinator, a } = await unitFixture();
+  const run = randomUUID();
+
+  try {
+    const { session, options } = a.sessions[0]!;
+
+    const familiar = new FamiliarRun(
+      { kind: 'familiar-register', run, name: 'review', runtime: 'codex' },
+      options.onEvent,
+    );
+
+    session.respond = (id, response) => {
+      assert.ok(familiar.requests.respond(id, response));
+    };
+
+    familiar.report({
+      kind: 'familiar-request',
+      run,
+      request: {
+        id: 'approval',
+        kind: 'approval',
+        title: 'Allow command?',
+        detail: 'List files',
+        questions: [{ id: 'extra', title: 'Unrelated question', options: [] }],
+      },
+    });
+
+    await coordinator.respond(coordinator.snapshot.requests[0]!.id, {
+      decision: 'accept',
+    });
+
+    assert.deepEqual(
+      familiar.report({ kind: 'familiar-request-poll', run, id: 'approval' }),
+      { kind: 'familiar-response', response: { decision: 'accept' } },
+    );
+
+    assert.ok(!coordinator.snapshot.items.some((item) => item.kind === 'user'));
+  } finally {
+    await coordinator.close();
+  }
+});
+
 test('an exhausted source retains stopped familiar identities outside the transcript budget', async () => {
   const { coordinator, claude, codex, store } = await exhaustion();
   const gate = new TurnGate();
