@@ -1,6 +1,7 @@
 import type { Writable } from 'node:stream';
 import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { Refusal } from '../../errors.js';
+import type { InputQueue } from '../input-queue.js';
 import type { AgentSession, SkillCall, SendOptions } from '../types.js';
 import { content } from './content.js';
 import type { Content, ImageBlock, MessageRole } from './content.js';
@@ -74,7 +75,25 @@ export function pushInitialInput(
 export class InputWrites {
   private readonly pending = new Map<string, () => void | false>();
 
-  constructor(private readonly current: () => Turn | undefined) {}
+  constructor(
+    private readonly session: {
+      current(): Turn | undefined;
+
+      closed(): boolean;
+
+      unsent(turn: Turn): void;
+
+      idle(turn: Turn): void;
+    },
+  ) {}
+
+  active(turn: Turn) {
+    return (
+      this.session.current() === turn &&
+      !this.session.closed() &&
+      !turn.interrupted
+    );
+  }
 
   observe(stdin: Writable) {
     const write = stdin.write;
@@ -84,7 +103,8 @@ export class InputWrites {
 
       if (message.type === 'user' && message.uuid) {
         const uuid = message.uuid;
-        const input = this.current()?.commandRecords.get(uuid);
+        // the SDK can drain unguarded input after close has stopped admission.
+        const input = this.session.current()?.commandRecords.get(uuid);
         const submit = this.pending.get(uuid);
         this.pending.delete(uuid);
 
@@ -107,12 +127,38 @@ export class InputWrites {
     this.before(turn, uuid, () => onWrite('input'));
   }
 
-  before(turn: Turn, uuid: string, onWrite: () => void) {
-    this.pending.set(uuid, () => {
-      if (this.current() !== turn || turn.interrupted)
-        throw new Error('Claude input was stopped before submission.');
+  /** followers of an unsent request must not run on their own when the SDK resumes draining. */
+  withdraw(turn: Turn, input: InputQueue<SDKUserMessage & { uuid: string }>) {
+    const withdrawn = input.withdraw(({ uuid }) => turn.inputs.has(uuid));
 
-      onWrite();
+    return withdrawn.map(({ uuid }) => {
+      this.pending.delete(uuid);
+
+      return uuid;
+    });
+  }
+
+  before(
+    turn: Turn,
+    uuid: string,
+    onWrite: () => void,
+    refused = this.session.unsent,
+  ) {
+    this.pending.set(uuid, () => {
+      if (this.active(turn)) {
+        try {
+          onWrite();
+
+          return;
+        } catch (error) {
+          if (!(error instanceof Refusal)) throw error;
+        }
+      }
+
+      // throwing here would make the SDK tear down the whole session.
+      if (this.session.current() === turn) refused(turn);
+
+      return false;
     });
   }
 
@@ -134,24 +180,20 @@ export class InputWrites {
 
     const written = Promise.withResolvers<boolean>();
 
-    this.pending.set(uuid, () => {
-      if (this.current() === turn && !turn.interrupted) {
-        try {
-          onWrite();
-          input.prompt = contextOnly ? undefined : prompt;
-          written.resolve(true);
-
-          return;
-        } catch (error) {
-          if (!(error instanceof Refusal)) throw error;
-        }
-      }
-
-      input.pending = false;
-      written.resolve(false);
-
-      return false;
-    });
+    this.before(
+      turn,
+      uuid,
+      () => {
+        onWrite();
+        input.prompt = contextOnly ? undefined : prompt;
+        written.resolve(true);
+      },
+      () => {
+        input.pending = false;
+        written.resolve(false);
+        this.session.idle(turn);
+      },
+    );
 
     return Promise.race([
       written.promise,

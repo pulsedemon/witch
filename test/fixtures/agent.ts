@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { readFile, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pendingReportReceipt } from '../../src/agents/familiar-report.js';
+import { Placement } from '../../src/agents/placement.js';
 import type {
   AgentAdapter,
   AgentSession,
@@ -257,6 +259,21 @@ export class FixtureAgent implements AgentAdapter {
     }
 
     let closed = false;
+    let placement: Placement | undefined;
+
+    // placement can be interrupted before a turn is available for steering.
+    const beginPlacement = () => {
+      if (closed) throw new Error('Session closed');
+
+      return (placement = new Placement());
+    };
+
+    const unsent = {
+      status: 'interrupted',
+      text: '',
+      inputUnsent: true,
+    } as const;
+
     let turn: PromiseWithResolvers<TurnResult> | undefined;
     // apart from `turn`, so steering is refused while a command runs, as the real agents refuse it
     let shell: PromiseWithResolvers<TurnResult> | undefined;
@@ -300,10 +317,10 @@ export class FixtureAgent implements AgentAdapter {
         (!turn || ((this.takesModel || replied()) && !this.reloads.has(model))),
       contextUsage: async () => usage.context,
       compact: async (canStart, onWrite) => {
-        if (closed) throw new Error('Session closed');
+        const attempt = beginPlacement();
 
-        if (canStart && !(await canStart()))
-          return { status: 'interrupted', text: '', inputUnsent: true };
+        if ((canStart && !(await attempt.wait(canStart))) || attempt.stopped)
+          return unsent;
 
         onWrite?.('compact');
         this.compactions.push(info.id);
@@ -443,6 +460,8 @@ export class FixtureAgent implements AgentAdapter {
 
         if (this.failInterrupt) throw new Error('Interrupt failed');
 
+        placement?.stop();
+
         shell?.resolve({
           status: this.finishShellOnInterrupt ? 'completed' : 'interrupted',
           text: '',
@@ -457,6 +476,7 @@ export class FixtureAgent implements AgentAdapter {
       close: async (stop) => {
         this.stops.push({ operation: 'close', options: stop });
         closed = true;
+        placement?.stop();
         turn?.resolve({ status: 'failed', text: '', error: 'Session closed' });
 
         try {
@@ -483,18 +503,17 @@ export class FixtureAgent implements AgentAdapter {
           canDispatch,
         } = {},
       ): Promise<TurnResult> => {
-        if (closed) throw new Error('Session closed');
-
+        const attempt = beginPlacement();
         const beforeReports = this.id === 'codex' && context !== undefined;
 
-        const unsent = {
-          status: 'interrupted',
-          text: '',
-          inputUnsent: true,
-        } as const;
+        const refused = () => ({
+          ...unsent,
+          ...pendingReportReceipt(pendingReports),
+        });
 
         if (beforeReports) {
-          if (canStart && !(await canStart())) return unsent;
+          if ((canStart && !(await attempt.wait(canStart))) || attempt.stopped)
+            return refused();
 
           onWrite?.('context');
         }
@@ -504,19 +523,13 @@ export class FixtureAgent implements AgentAdapter {
             ? await pendingReports()
             : pendingReports;
 
-        if (familiarReports === false)
-          return {
-            status: 'interrupted',
-            text: '',
-            inputUnsent: true,
-            familiarReportDelivery: 'unread',
-          };
-
         if (
-          (!beforeReports && canStart && !(await canStart())) ||
-          (onWrite && canDispatch?.() === false)
+          familiarReports === false ||
+          (!beforeReports && canStart && !(await attempt.wait(canStart))) ||
+          attempt.stopped ||
+          canDispatch?.() === false
         )
-          return unsent;
+          return refused();
 
         if (!beforeReports && typed && context !== undefined)
           onWrite?.('context');

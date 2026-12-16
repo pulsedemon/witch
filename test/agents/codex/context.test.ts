@@ -66,49 +66,31 @@ test('an ended Codex operation never submits compaction', async () => {
   }
 });
 
-for (const operation of ['context', 'plain input', 'compact'])
-  test(`an interrupt during the placement save prevents Codex ${operation}`, async () => {
+for (const phase of ['placement', 'write guard'])
+  test(`a rejected Codex compact ${phase} leaves the request unsent`, async (t) => {
     const writes: string[] = [];
-    const entered = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<boolean>();
 
-    const { session, cwd } = await fixture(undefined, {
+    const { session } = await fixture(undefined, {
       onClient({ method }) {
-        if (
-          method === 'thread/inject_items' ||
-          method === 'thread/compact/start' ||
-          method === 'turn/start'
-        )
-          writes.push(method);
+        if (method === 'thread/compact/start') writes.push(method);
       },
     });
 
-    const canStart = () => {
-      entered.resolve();
+    t.onTestFinished(() => session.close());
 
-      return release.promise;
+    const fail = () => {
+      throw new Error(`${phase} refused`);
     };
 
-    try {
-      const pending =
-        operation === 'compact'
-          ? session.compact(canStart)
-          : session.send('request', {
-              canStart,
-              context: operation === 'context' ? 'Prior work' : undefined,
-            });
+    const result = await session.compact(
+      phase === 'placement' ? async () => fail() : () => true,
+      phase === 'write guard' ? fail : undefined,
+    );
 
-      await entered.promise;
-      const stopping = session.interrupt();
-      release.resolve(true);
-      const result = await pending;
-      await stopping;
-      assert.equal(result.inputUnsent, true);
-      assert.deepEqual(writes, []);
-    } finally {
-      release.resolve(false);
-      await close(session, cwd);
-    }
+    assert.equal(result.status, 'failed');
+    assert.equal(result.inputUnsent, true);
+    assert.equal(result.error, `${phase} refused`);
+    assert.deepEqual(writes, []);
   });
 
 test('placement is checked at the first persistent write for compaction, context and plain input', async () => {
@@ -328,6 +310,12 @@ for (const mode of ['context-error', 'context-exit', 'context-refused']) {
 
       assert.equal(result.status, 'failed');
       assert.equal(result.inputUnsent, true);
+
+      assert.equal(
+        result.contextUnread,
+        mode === 'context-refused' ? true : undefined,
+      );
+
       assert.equal(result.familiarReportDelivery, 'unread');
       await assert.rejects(access(join(cwd, 'prompt.json')));
     } finally {

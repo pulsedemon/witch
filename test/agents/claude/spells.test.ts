@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
+import type { TestContext } from 'vitest';
 import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import type {
   AgentEvent,
@@ -17,7 +18,7 @@ import {
   launcher,
 } from '../../fixtures/claude-adapter.js';
 import type { ClaudeChild } from '../../fixtures/claude-adapter.js';
-import { eventLog, within } from '../../fixtures/within.js';
+import { eventLog, unlessAborted, within } from '../../fixtures/within.js';
 import { lifecycle } from '../../fixtures/claude-background.js';
 import { running } from '../../../src/agents/shutdown.js';
 
@@ -451,12 +452,42 @@ const named = (skills: Skill[], name: string) =>
 const listed = (events: AgentEvent[]) =>
   events.flatMap((event) => (event.type === 'skills' ? [event.skills] : []));
 
+async function heldReload(t: TestContext, mode = '') {
+  const f = await launcher(mode, 'reload-late');
+  const closed = Promise.withResolvers<void>();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+  const session = await f.connect({
+    onEvent(event) {
+      if (event.type === 'closed') closed.resolve();
+    },
+  });
+
+  const reload = f.sideChildren[0]!.child;
+
+  t.onTestFinished(async () => {
+    vi.useRealTimers();
+
+    if (running(reload)) reload.kill('SIGKILL');
+
+    await reload.finished;
+    await session.close();
+  });
+
+  await reload.reached('reload-held');
+
+  return { session, reload, main: f.children[0]!, closed: closed.promise };
+}
+
 /** the SDK schedules SIGTERM once the stopped query ends its input. */
 async function finishReload(child: ClaudeChild) {
-  if (!child.stdin.writableFinished) await once(child.stdin, 'finish');
+  const signal = AbortSignal.timeout(5000);
+
+  if (!child.stdin.writableFinished)
+    await once(child.stdin, 'finish', { signal });
 
   await vi.advanceTimersByTimeAsync(2000);
-  await child.finished;
+  await unlessAborted(child.finished, signal);
 }
 
 test("a built-in the session's skill reload lists is marked bundled before the first turn", async () => {
@@ -525,21 +556,13 @@ test("a resumed session's skill reload marks a built-in bundled before the first
   }
 });
 
-test("a turn's init stops a skill reload Claude Code has not answered", async () => {
-  const f = await launcher('reload-late', 'reload-late');
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-  const session = await f.connect();
-
-  try {
-    await f.sideChildren[0]!.child.reached('reload-held');
-    assert.equal((await session.send('hello')).status, 'completed');
-    await finishReload(f.sideChildren[0]!.child);
-    const skills = await session.skills();
-    assert.equal(named(skills, 'autocompact')?.bundled, true);
-    assert.equal(named(skills, 'simplify')?.bundled, undefined);
-  } finally {
-    await session.close();
-  }
+test("a turn's init stops a skill reload Claude Code has not answered", async (t) => {
+  const { session, reload } = await heldReload(t, 'reload-late');
+  assert.equal((await session.send('hello')).status, 'completed');
+  await finishReload(reload);
+  const skills = await session.skills();
+  assert.equal(named(skills, 'autocompact')?.bundled, true);
+  assert.equal(named(skills, 'simplify')?.bundled, undefined);
 });
 
 test("a skill reload that finishes after an empty turn init leaves that init's set", async () => {
@@ -589,65 +612,28 @@ test("a refused skill reload leaves the first turn's init to name the bundled sk
   }
 });
 
-test('closing a session stops a skill reload Claude Code has not answered', async () => {
-  const f = await launcher('', 'reload-late');
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-  const session = await f.connect();
-
-  try {
-    await f.sideChildren[0]!.child.reached('reload-held');
-    const closing = session.close();
-    await finishReload(f.sideChildren[0]!.child);
-    await closing;
-  } finally {
-    await session.close();
-  }
-
-  assert.ok(!running(f.sideChildren[0]!.child));
+test('closing a session stops a skill reload Claude Code has not answered', async (t) => {
+  const { session, reload } = await heldReload(t);
+  await Promise.all([session.close(), finishReload(reload)]);
+  assert.ok(!running(reload));
 });
 
-test('a skill reload Claude Code leaves unanswered stops at its deadline', async () => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-  const f = await launcher('', 'reload-late');
-  const session = await f.connect();
-
-  try {
-    await f.sideChildren[0]!.child.reached('reload-held');
-    const reload = f.sideChildren[0]!.child;
-    // the SDK ends the reload's input as soon as it aborts
-    vi.advanceTimersByTime(59_999);
-    assert.equal(reload.stdin.writableEnded, false);
-    vi.advanceTimersByTime(1);
-    assert.equal(reload.stdin.writableEnded, true);
-    await finishReload(reload);
-    assert.ok(!running(reload));
-    assert.equal(session.closed, false);
-  } finally {
-    vi.useRealTimers();
-    await session.close();
-  }
+test('a skill reload Claude Code leaves unanswered stops at its deadline', async (t) => {
+  const { session, reload } = await heldReload(t);
+  vi.advanceTimersByTime(59_999);
+  assert.equal(reload.stdin.writableEnded, false);
+  vi.advanceTimersByTime(1);
+  assert.equal(reload.stdin.writableEnded, true);
+  await finishReload(reload);
+  assert.ok(!running(reload));
+  assert.equal(session.closed, false);
 });
 
-test('a skill reload Claude Code has not answered stops when Claude Code exits cleanly', async () => {
-  const closed = Promise.withResolvers<void>();
-  const f = await launcher('', 'reload-late');
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-
-  const session = await f.connect({
-    onEvent: (event) => {
-      if (event.type === 'closed') closed.resolve();
-    },
-  });
-
-  try {
-    await f.sideChildren[0]!.child.reached('reload-held');
-    // ending its input exits Claude Code with status 0 before any turn's init can stop the reload
-    f.children[0]!.stdin.end();
-    await within(closed.promise, 5000, 'session exit');
-    await f.children[0]!.finished;
-    assert.equal(f.children[0]!.exitCode, 0);
-    await finishReload(f.sideChildren[0]!.child);
-  } finally {
-    await session.close();
-  }
+test('a skill reload Claude Code has not answered stops when Claude Code exits cleanly', async (t) => {
+  const { main, closed, reload } = await heldReload(t);
+  // exit before a turn's init can stop the reload
+  main.stdin.end();
+  await unlessAborted(Promise.all([closed, main.finished]), t.signal);
+  assert.equal(main.exitCode, 0);
+  await finishReload(reload);
 });

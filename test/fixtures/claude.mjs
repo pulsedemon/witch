@@ -755,7 +755,7 @@ for await (const line of lines) {
         continue;
       }
 
-      if (mode === 'background') {
+      if (mode === 'background' || (mode === 'hold-initial' && held.length)) {
         response = {
           still_queued: existsSync(join(process.cwd(), 'receipt.json'))
             ? JSON.parse(
@@ -776,10 +776,7 @@ for await (const line of lines) {
 
             if (existsSync('hold-idle')) process.send?.('idle-held');
           });
-      } else if (
-        (mode === 'hold-initial' || run.lastPrompt === 'reporting familiar') &&
-        held.length
-      )
+      } else if (run.lastPrompt === 'reporting familiar' && held.length)
         response = {
           still_queued: mode === 'first-reply-read' ? held.slice(1) : held,
         };

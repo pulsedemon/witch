@@ -31,7 +31,7 @@ import type {
 import { z } from 'zod';
 import { InputQueue } from '../input-queue.js';
 import * as turns from './turn.js';
-import { accountReading, ClaudeUsage, readAccount } from './usage.js';
+import { ClaudeUsage, readAccount, usageUpdate } from './usage.js';
 import { ClaudeCompaction } from './compaction.js';
 import { ClaudeContext } from './context.js';
 import {
@@ -42,7 +42,6 @@ import {
 } from './side.js';
 import type { ClaudeLaunch } from './side.js';
 import { ClaudeCommands, type ClaudeTaskControl } from './commands.js';
-import { sessionUsage, type UsageSource } from './usage.js';
 import { errorMessage } from '../../errors.js';
 import { watchChild, withTail, type ChildExit } from '../stderr.js';
 import {
@@ -145,9 +144,12 @@ class ClaudeSession implements AgentSession {
   initialUsage?: Promise<void>;
   closed = false;
   private readonly input = new InputQueue<SDKUserMessage & { uuid: string }>();
-  private readonly writes = new InputWrites(() =>
-    this.closed ? undefined : this.turn,
-  );
+  private readonly writes = new InputWrites({
+    current: () => this.turn,
+    closed: () => this.closed,
+    unsent: (turn) => void this.unsent(turn),
+    idle: (turn) => this.finishIdle(turn),
+  });
   private readonly query: Query;
   private readonly usageReader: ClaudeUsage;
   private readonly reading: Promise<void>;
@@ -337,7 +339,11 @@ class ClaudeSession implements AgentSession {
       options,
       start,
       this.query,
-      (report, source) => this.applyUsage(report, source),
+      (report, source) => {
+        const update = usageUpdate(report, source, this.usage.account);
+
+        if (update) this.report(update);
+      },
     );
 
     this.reading = this.read();
@@ -455,7 +461,7 @@ class ClaudeSession implements AgentSession {
   }
 
   async send(prompt: string, options: SendOptions = {}): Promise<TurnResult> {
-    const { skill, context, purpose = 'user', answer, images = [] } = options;
+    const { skill, purpose = 'user', images = [] } = options;
     const pendingReports = options.familiarReports;
     const unread = pendingReportReceipt(pendingReports);
 
@@ -464,8 +470,7 @@ class ClaudeSession implements AgentSession {
         { closed: this.closed, running: !!this.turn, label: 'Claude' },
         this.info,
         prompt,
-        context,
-        answer,
+        options,
       );
 
       return { ...result, ...unread };
@@ -492,10 +497,8 @@ class ClaudeSession implements AgentSession {
 
       if (
         reports === false ||
-        (options.canStart && !(await options.canStart())) ||
-        this.turn !== turn ||
-        this.closed ||
-        turn.interrupted ||
+        (options.canStart && !(await turn.placement.wait(options.canStart))) ||
+        !this.writes.active(turn) ||
         options.canDispatch?.() === false
       )
         return this.unsent(turn);
@@ -523,12 +526,18 @@ class ClaudeSession implements AgentSession {
   }
 
   private async unsent(turn: turns.Turn, error?: string) {
-    this.finish(
-      turn,
-      error === undefined
-        ? { status: 'interrupted', text: '' }
-        : { status: 'failed', text: '', error },
-    );
+    const withdrawn = this.writes.withdraw(turn, this.input);
+    this.runInputs.reports.withdraw(() => withdrawn);
+
+    if (turns.awaitingContextReceipt(turn)) return turn.finished.promise;
+
+    this.finish(turn, {
+      status: error === undefined ? 'interrupted' : 'failed',
+      text: '',
+      ...(error !== undefined && { error }),
+      ...turns.unwrittenInput(turn),
+      inputUnsent: true,
+    });
 
     return { ...(await turn.finished.promise), inputUnsent: true };
   }
@@ -546,10 +555,7 @@ class ClaudeSession implements AgentSession {
     try {
       if (
         canStart &&
-        (!(await canStart()) ||
-          turn.interrupted ||
-          this.turn !== turn ||
-          this.closed)
+        (!(await turn.placement.wait(canStart)) || !this.writes.active(turn))
       )
         return this.unsent(turn);
     } catch (error) {
@@ -801,6 +807,9 @@ class ClaudeSession implements AgentSession {
     if (this.interrupting) return this.interrupting;
 
     turn.interrupted = true;
+
+    if (turn.placement.stop()) return turn.finished.promise.then(() => {});
+
     this.stopUntil ??= stopDeadline(options.deadline);
     const deadline = this.stopUntil;
 
@@ -849,30 +858,33 @@ class ClaudeSession implements AgentSession {
       receipt = await this.interruptReceipt();
     } catch (error) {
       // the SDK rejects once closed, and when the CLI dies with the interrupt pending
-      if (!this.closed && !this.child?.exited) throw error;
+      if (!this.closed && !this.child?.exited) {
+        if (turns.awaitingContextReceipt(turn))
+          this.finish(turn, turns.interruptResult(turn, []));
+
+        throw error;
+      }
 
       await turn.finished.promise;
 
       return;
     }
 
+    const queued = receipt?.still_queued ?? [];
+
     // the CLI would run what it still holds after this turn, outside any turn
-    if (receipt?.still_queued?.length) {
-      void this.markClosed().catch(() => {});
+    if (queued.length) void this.markClosed().catch(() => {});
 
-      this.finish(turn, {
-        status: 'interrupted',
-        text: turn.messages.text,
-        ...turns.unreadInput(turn, receipt.still_queued),
-      });
+    if (queued.length || turns.awaitingContextReceipt(turn))
+      this.finish(turn, turns.interruptResult(turn, queued));
 
-      this.query.close();
-    }
+    if (queued.length) this.query.close();
 
     await turn.finished.promise;
   }
 
   close(options: AgentStopOptions = {}): Promise<void> {
+    this.turn?.placement.stop();
     this.stopUntil ??= stopDeadline(options.deadline);
 
     return (this.closeTask ??= this.closeSession(this.stopUntil));
@@ -1349,28 +1361,6 @@ class ClaudeSession implements AgentSession {
     return this.usageReader.refresh();
   }
 
-  private applyUsage(report: unknown, source: UsageSource): void {
-    const update: Usage = {};
-
-    const session =
-      source === 'main' ? sessionUsage.safeParse(report) : undefined;
-
-    if (session?.success) {
-      update.lines = {
-        added: session.data.session.total_lines_added,
-        removed: session.data.session.total_lines_removed,
-      };
-    }
-
-    const unread: AccountReading = { limits: [] };
-    const account = accountReading(report, this.usage.account ?? unread);
-
-    // the placeholder back means the reply had no native rows, and publishing it would clear the account's rate-limit windows
-    if (account && account !== unread) update.account = account;
-
-    if (Object.keys(update).length) this.report(update);
-  }
-
   /** ends the turn a stopped CLI leaves, once its stderr is complete. */
   private async end(error: string): Promise<void> {
     const closed = this.closed;
@@ -1440,6 +1430,7 @@ class ClaudeSession implements AgentSession {
       (turn.result || turn.inputError !== undefined) &&
       !turn.held &&
       !turn.exhausting &&
+      !turns.awaitingContextReceipt(turn) &&
       !this.compacting &&
       (!this.messageLifecycle ||
         ![...turn.inputs.values()].some(({ pending }) => pending))

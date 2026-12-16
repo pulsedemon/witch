@@ -464,6 +464,9 @@ test(
     await f.main.barrier();
     assert.equal(f.helpers.length, 0);
     const id = await f.main.reply();
+    await f.main.pending(id);
+    await initial(f);
+    assert.deepEqual(untimed(f.session.usage.account?.limits), firstLimits);
     await f.main.reply(report(true), id);
     assert.equal((await f.main.requests()).length, 2);
     assert.deepEqual(untimed(f.session.usage.account?.limits), nextLimits);

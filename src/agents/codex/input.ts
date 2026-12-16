@@ -1,5 +1,7 @@
 import { familiarReportPrompt } from '../familiar-report.js';
 import { randomUUID } from 'node:crypto';
+import { Placement } from '../placement.js';
+import { TurnText } from '../turn-text.js';
 import { errorMessage } from '../../errors.js';
 import { readTurnStart } from './items.js';
 import {
@@ -17,6 +19,34 @@ import type {
 } from '../types.js';
 import { RpcResponseError, type JsonRpc } from './json-rpc.js';
 
+export interface Turn extends ReviewTurn {
+  placement: Placement;
+  started: PromiseWithResolvers<string>;
+  finished: PromiseWithResolvers<TurnResult>;
+  messages: TurnText;
+  interrupted: boolean;
+  submitted: boolean;
+  compaction?: { item?: string; completed: boolean };
+  /** the user's `!` command this turn runs, as typed. */
+  command?: string;
+}
+
+export function createTurn(reviewModel?: string): Turn {
+  return {
+    placement: new Placement(),
+    started: Promise.withResolvers<string>(),
+    finished: Promise.withResolvers<TurnResult>(),
+    messages: new TurnText(),
+    ...(reviewModel !== undefined && {
+      reviewAnswers: new Map(),
+      reviewModels: new Map(),
+      reviewInitialModel: reviewModel,
+    }),
+    interrupted: false,
+    submitted: false,
+  };
+}
+
 export interface SteeringInput {
   text: string;
   images?: readonly string[];
@@ -24,22 +54,19 @@ export interface SteeringInput {
   onWrite?: () => void;
 }
 
-const reportDeadline = {
-  milliseconds: 10_000,
-  message: 'Codex did not acknowledge the report steer.',
-};
-
 /** context injection persists even when a later check cancels turn/start. */
 export async function prepareInput(
   rpc: JsonRpc,
   threadId: string,
   { context, familiarReports, canStart, onWrite }: SendOptions,
   receipt: Pick<TurnResult, 'contextUnread'>,
+  placement: Placement,
   active: () => boolean,
   recordHistory: () => void,
 ): Promise<readonly string[] | false> {
   if (context !== undefined) {
-    if ((canStart && !(await canStart())) || !active()) return false;
+    if ((canStart && !(await placement.wait(canStart))) || !active())
+      return false;
 
     await rpc
       .request(
@@ -57,7 +84,7 @@ export async function prepareInput(
         { onWrite: () => onWrite?.('context') },
       )
       .catch((error: unknown) => {
-        if (onWrite && error instanceof RpcResponseError && error.refused)
+        if (error instanceof RpcResponseError && error.refused)
           receipt.contextUnread = true;
 
         throw error;
@@ -66,9 +93,20 @@ export async function prepareInput(
     recordHistory();
   }
 
-  return typeof familiarReports === 'function'
-    ? familiarReports()
-    : (familiarReports ?? []);
+  const reports =
+    typeof familiarReports === 'function'
+      ? await familiarReports()
+      : (familiarReports ?? []);
+
+  if (
+    reports !== false &&
+    context === undefined &&
+    canStart &&
+    !(await placement.wait(canStart))
+  )
+    return false;
+
+  return reports;
 }
 
 /** Codex bounds each context value at 4000 UTF-8 bytes. A Unicode scalar takes at most four. */
@@ -114,7 +152,7 @@ function turnInput(
 
 export function startInput(
   rpc: JsonRpc,
-  turn: ReviewTurn & { started: PromiseWithResolvers<string> },
+  turn: Turn,
   {
     thread,
     prompt,
@@ -125,7 +163,6 @@ export function startInput(
     info,
     review,
     answer,
-    onWrite,
   }: {
     thread: string;
     prompt: string;
@@ -136,7 +173,6 @@ export function startInput(
     info: SessionInfo;
     review?: string;
     answer: SessionOptions['answer'];
-    onWrite(): void;
   },
 ) {
   return rpc.request(
@@ -154,7 +190,8 @@ export function startInput(
     },
     {
       onWrite() {
-        onWrite();
+        input.onWrite?.('input');
+        turn.submitted = true;
 
         if (reports.length) receipt.familiarReportDelivery = 'unconfirmed';
         else delete receipt.familiarReportDelivery;
@@ -185,6 +222,7 @@ export async function steerTurn(
   // Codex expands tool and plugin mentions in steers. defer these reports to the next turn.
   if (report && /[$@]/u.test(text)) return 'unread';
 
+  const kind = report ? 'report steer' : 'steer';
   let attempted = false;
 
   try {
@@ -197,7 +235,10 @@ export async function steerTurn(
         input: turnInput(report ? familiarReportPrompt : text, images),
       },
       {
-        deadline: report ? reportDeadline : undefined,
+        deadline: {
+          milliseconds: 10_000,
+          message: `Codex did not acknowledge the ${kind}.`,
+        },
         onWrite: () => {
           onWrite?.();
           attempted = true;
@@ -209,12 +250,16 @@ export async function steerTurn(
   } catch (error) {
     const outcome = reportErrorDelivery(error);
 
-    if (onWrite && !attempted) throw error;
+    if (!attempted) {
+      if (onWrite) throw error;
 
-    if ((report || onWrite) && outcome === 'unconfirmed')
+      return 'unread';
+    }
+
+    if (outcome === 'unconfirmed')
       onEvent({
         type: 'notice',
-        text: `Codex did not confirm the ${report ? 'report ' : ''}steer: ${errorMessage(error)}`,
+        text: `Codex did not confirm the ${kind}: ${errorMessage(error)}`,
         transient: true,
       });
 

@@ -19,11 +19,12 @@ import type {
   ModelLimit,
   AgentStopOptions,
   SessionOptions,
+  Usage,
 } from '../types.js';
 
-export type UsageSource = 'main' | 'usage';
+type UsageSource = 'main' | 'usage';
 
-export const sessionUsage = z.object({
+const sessionUsage = z.object({
   session: z.object({
     total_lines_added: z.number(),
     total_lines_removed: z.number(),
@@ -211,6 +212,32 @@ export function accountReading(
   };
 }
 
+export function usageUpdate(
+  report: unknown,
+  source: UsageSource,
+  previous?: AccountReading,
+): Usage | undefined {
+  const update: Usage = {};
+
+  const session =
+    source === 'main' ? sessionUsage.safeParse(report) : undefined;
+
+  if (session?.success) {
+    update.lines = {
+      added: session.data.session.total_lines_added,
+      removed: session.data.session.total_lines_removed,
+    };
+  }
+
+  const unread: AccountReading = { limits: [] };
+  const account = accountReading(report, previous ?? unread);
+
+  // publishing the placeholder for a reply without native rows would clear the account's windows.
+  if (account && account !== unread) update.account = account;
+
+  return Object.keys(update).length ? update : undefined;
+}
+
 function usageReport(query: Query) {
   return query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({
     skipBehaviors: true,
@@ -264,9 +291,9 @@ export class ClaudeUsage {
 
     clearTimeout(this.timer);
     this.timer = undefined;
-    this.requested = true;
 
-    if (!this.busy) return this.read('main');
+    if (this.busy) this.requested = true;
+    else return this.read('main');
   }
 
   close(options: AgentStopOptions = {}): Promise<void> {
@@ -286,29 +313,23 @@ export class ClaudeUsage {
     this.busy = true;
 
     try {
-      do {
-        this.requested = false;
+      const stream = source === 'main' ? this.main : await this.connect();
 
-        try {
-          const stream = source === 'main' ? this.main : await this.connect();
+      if (!stream || this.closed) return;
 
-          if (this.closed) break;
+      const report = await usageReport(stream);
 
-          if (stream) {
-            const report = await usageReport(stream);
-
-            if (!this.closed) this.onReport(report, source);
-          }
-        } catch {
-          // a failed optional read leaves the last valid snapshot visible until another refresh
-        }
-
-        source = 'main';
-      } while (this.requested && !this.closed);
+      if (!this.closed) this.onReport(report, source);
+    } catch {
+      // a failed optional read leaves the last valid snapshot visible until another refresh
     } finally {
       this.busy = false;
 
-      if (!this.closed) {
+      if (this.requested) {
+        this.requested = false;
+        // the connection only waits for its own read, even if a turn queued another.
+        void this.read('main');
+      } else if (!this.closed) {
         this.timer = setTimeout(() => {
           this.timer = undefined;
           void this.read('usage');

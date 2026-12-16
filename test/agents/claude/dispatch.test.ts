@@ -35,51 +35,152 @@ test('command admission matches Claude shell executions', async () => {
   }
 });
 
-test('a balanced Claude steer waits for stdin and an unread context receipt applies to its own UUID', async () => {
-  const f = await fixture(undefined, 'background');
-  const observed: string[] = [];
-  const attempts: string[] = [];
-  const original = f.child.stdin.write;
-  const first = Promise.withResolvers<void>();
+for (const queued of ['context', 'prompt'])
+  test(`a balanced steer waits for stdin and only the queued ${queued} comes back unread`, async () => {
+    const { session, child, cwd } = await fixture(undefined, 'hold-initial');
+    const attempts: string[] = [];
 
-  f.child.stdin.write = (...args) => {
-    const msg = JSON.parse(args[0] as string) as { type: string; uuid: string };
+    try {
+      const current = session.send('initial', {
+        typed: true,
+        canStart: async () => true,
+        context: 'summary',
+        onWrite: (kind) => attempts.push(kind),
+      });
 
-    if (msg.type === 'user') {
-      observed.push(msg.uuid);
-      first.resolve();
+      const accepted = await session.steer('follower', {
+        typed: true,
+        onWrite: () => attempts.push('steer'),
+      });
+
+      assert.equal(accepted, true);
+      assert.deepEqual(attempts, ['context', 'input', 'steer']);
+      const frames = await child.inputs(3);
+
+      assert.deepEqual(
+        frames.map((frame) => frame.message.content),
+        ['summary', 'initial', 'follower'],
+      );
+
+      const unread = [
+        frames[queued === 'context' ? 0 : 1]!.uuid,
+        frames[2]!.uuid,
+      ];
+
+      await writeFile(join(cwd, 'receipt.json'), JSON.stringify(unread));
+      await session.interrupt();
+      const outcome = await current;
+
+      assert.equal(
+        outcome.contextUnread,
+        queued === 'context' ? true : undefined,
+      );
+
+      assert.equal(outcome.inputUnread, queued === 'prompt' ? true : undefined);
+      assert.deepEqual(outcome.unread, ['follower']);
+    } finally {
+      await session.close();
     }
+  });
 
-    return Reflect.apply(original, f.child.stdin, args) as boolean;
-  };
+test('a locally refused steer at native idle releases the completed turn', async () => {
+  const f = await background();
+  let accepted: Promise<boolean> | undefined;
 
   try {
-    const current = f.session.send('initial', {
-      typed: true,
-      canStart: async () => true,
-      context: 'summary',
-      onWrite: (kind) => attempts.push(kind),
+    f.listen((event) => {
+      if (event.type === 'running' && !event.running)
+        accepted = f.session.steer('held', {
+          onWrite() {
+            throw new Refusal('held');
+          },
+        });
     });
 
-    await first.promise;
-
-    const accepted = await f.session.steer('follower', {
-      typed: true,
-      onWrite: () => attempts.push('steer'),
-    });
-
-    assert.equal(accepted, true);
-    assert.deepEqual(attempts, ['context', 'input', 'steer']);
-    assert.equal(observed.length, 3);
-    await writeFile(join(f.cwd, 'receipt.json'), JSON.stringify(observed));
-    await f.session.interrupt();
-    const outcome = await current;
-    assert.equal(outcome.contextUnread, true);
-    assert.equal(outcome.inputUnread, true);
-    assert.deepEqual(outcome.unread, ['follower']);
+    await f.emit(state('idle'));
+    assert.equal(await accepted, false);
+    await f.session.contextUsage();
+    assert.equal(f.completions(), 1);
+    assert.equal((await f.turn).status, 'completed');
+    assert.equal((await f.inputs()).length, 1);
   } finally {
     await f.session.close();
   }
+});
+
+test('a prompt written while Claude closes cannot return as unsent with its shell record', async () => {
+  const { session, cwd } = await fixture(undefined, 'hold-initial');
+
+  try {
+    assert.equal((await session.shell('printf alpha')).status, 'completed');
+    const sending = session.send('request');
+    await session.close();
+    const outcome = await sending;
+    const inputs = await jsonLines(join(cwd, 'inputs.jsonl'));
+    assert.equal(inputs.length, 1);
+
+    assert.match(
+      JSON.stringify(inputs[0]),
+      /<bash-stdout>alpha<\/bash-stdout>/,
+    );
+
+    assert.equal(outcome.inputUnsent, undefined);
+    assert.equal(outcome.unreadContext, undefined);
+  } finally {
+    await session.close();
+  }
+});
+
+for (const operation of ['send', 'compact'])
+  test(`interrupting Claude before the queued ${operation} reaches stdin keeps the session usable`, async () => {
+    const { session, child } = await fixture();
+    const writes: string[] = [];
+    const onWrite = (kind: string) => writes.push(kind);
+
+    try {
+      const pending =
+        operation === 'compact'
+          ? session.compact(undefined, onWrite)
+          : session.send('request', {
+              typed: true,
+              context: 'summary',
+              familiarReports: ['report'],
+              onWrite,
+            });
+
+      await session.interrupt();
+      const result = await pending;
+      assert.equal(result.status, 'interrupted');
+      assert.equal(result.inputUnsent, true);
+      assert.deepEqual(writes, []);
+
+      if (operation === 'send')
+        assert.equal(result.familiarReportDelivery, 'unread');
+
+      assert.equal(session.closed, false);
+      assert.equal((await session.send('again')).status, 'completed');
+      assert.equal((await child.inputs(1))[0]!.message.content, 'again');
+    } finally {
+      await session.close();
+    }
+  });
+
+test('a canceled initial write takes back the steer and report queued behind it', async (t) => {
+  const f = await background();
+  t.onTestFinished(() => f.session.close());
+  await f.emit(state('idle'));
+  await f.turn;
+  const sending = f.session.send('request', { onWrite() {} });
+  const steer = f.session.steer('following');
+  const report = f.session.steerReport!('worker result');
+  await f.session.interrupt();
+  const result = await sending;
+  assert.equal(result.inputUnsent, true);
+  assert.equal(await steer, true);
+  assert.deepEqual(result.unread, ['following']);
+  await f.session.contextUsage();
+  assert.equal((await f.inputs()).length, 1);
+  assert.equal(await report, 'unread');
 });
 
 test('an interrupted correction restores its inline summary without queuing a held steer or policy text', async () => {
@@ -181,36 +282,57 @@ test('a Claude steer that never reaches stdin is refused without an unread dupli
   }
 });
 
-for (const operation of ['send', 'compact'])
-  test(`an interrupt during the placement save prevents Claude ${operation}`, async () => {
-    const { session, cwd } = await fixture();
-    const entered = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<boolean>();
+for (const queued of [true, false])
+  test(`interrupting between Claude frames recovers the context only when still queued (${queued})`, async (t) => {
+    const { session, cwd } = await fixture(undefined, 'hold-initial');
+    t.onTestFinished(() => session.close());
+    await session.shell('printf alpha');
 
-    const canStart = () => {
-      entered.resolve();
+    if (!queued) await writeFile(join(cwd, 'receipt.json'), '[]');
 
-      return release.promise;
-    };
+    const written = Promise.withResolvers<void>();
+    const writes: string[] = [];
 
-    try {
-      const pending =
-        operation === 'compact'
-          ? session.compact(canStart)
-          : session.send('request', { canStart });
+    const sending = session.send('request', {
+      typed: true,
+      context: 'summary',
+      familiarReports: ['report'],
+      onWrite(kind) {
+        writes.push(kind);
+        written.resolve();
+      },
+    });
 
-      await entered.promise;
-      const stopping = session.interrupt();
-      release.resolve(true);
-      const result = await pending;
-      await stopping;
-      assert.equal(result.inputUnsent, true);
-      assert.equal((await session.send('think')).status, 'completed');
-      assert.equal((await jsonLines(join(cwd, 'inputs.jsonl'))).length, 1);
-    } finally {
-      release.resolve(false);
-      await session.close();
-    }
+    const follower = session.steer('following');
+    await written.promise;
+    await session.interrupt();
+    const result = await sending;
+    assert.equal(result.inputUnsent, true);
+    assert.equal(await follower, true);
+    assert.deepEqual(result.unread, ['following']);
+    assert.deepEqual(writes, ['context']);
+    assert.equal(result.contextUnread, queued ? true : undefined);
+
+    assert.equal(
+      result.familiarReportDelivery,
+      queued ? 'unread' : 'unconfirmed',
+    );
+
+    assert.deepEqual(
+      result.unreadContext,
+      queued
+        ? [
+            '<bash-input>printf alpha</bash-input>\n<bash-stdout>alpha</bash-stdout><bash-stderr></bash-stderr>',
+          ]
+        : undefined,
+    );
+
+    assert.equal(
+      await readFile(join(cwd, 'interrupts.log'), 'utf8'),
+      'interrupt\n',
+    );
+
+    assert.equal((await jsonLines(join(cwd, 'inputs.jsonl'))).length, 1);
   });
 
 test('a placement veto after report preparation leaves both compact and native input unwritten', async () => {

@@ -75,7 +75,7 @@ test('cancellation during connection aborts startup and waits for its cleanup', 
     throw connected.signal!.reason;
   });
 
-  const running = turn.run(open, source, 'answer', undefined, input);
+  const running = turn.run(open, source, 'answer', { answer: input });
   const connected = await entered.promise;
   let stopped = false;
 
@@ -116,7 +116,7 @@ test('startup cleanup failures remain visible after cancellation', async () => {
   });
 
   const rejected = assert.rejects(
-    turn.run(open, source, 'answer', undefined, input),
+    turn.run(open, source, 'answer', { answer: input }),
     (error) => error === failure,
   );
 
@@ -151,7 +151,7 @@ test('connected cancellation interrupts before close without aborting the native
     return session;
   });
 
-  const running = turn.run(open, source, 'answer', undefined, input);
+  const running = turn.run(open, source, 'answer', { answer: input });
   await sending.promise;
   const stop = { deadline: 456, restart: true };
   await turn.interrupt(stop);
@@ -171,7 +171,7 @@ test('cancellation during child close discards an otherwise completed answer', a
   };
 
   const turn = new AnswerTurn(options, async () => session);
-  const running = turn.run(open, source, 'answer', undefined, input);
+  const running = turn.run(open, source, 'answer', { answer: input });
   await closing.promise;
   const stopping = turn.interrupt();
   assert.equal(turn.busy, true);
@@ -191,7 +191,7 @@ test('failed send and failed close both release the answer slot', async () => {
     const turn = new AnswerTurn(options, async () => session);
 
     await assert.rejects(
-      turn.run(open, source, 'answer', undefined, input),
+      turn.run(open, source, 'answer', { answer: input }),
       new RegExp(failure),
     );
 
@@ -219,7 +219,7 @@ test('a refused interrupt closes the child and joins the pending answer before r
   });
 
   const turn = new AnswerTurn(options, async () => session);
-  const running = turn.run(open, source, 'answer', undefined, input);
+  const running = turn.run(open, source, 'answer', { answer: input });
   await sending.promise;
   const stop = { deadline: 789 };
   await assert.rejects(turn.interrupt(stop), /Native interrupt refused/);
@@ -259,7 +259,7 @@ test('the answer hands over its spend when close rejects, and the rejection stil
   );
 
   await assert.rejects(
-    turn.run(open, source, 'answer', undefined, input),
+    turn.run(open, source, 'answer', { answer: input }),
     /close/,
   );
 
@@ -283,13 +283,13 @@ test('a completed answer returns before its spend is recorded, and nothing is ha
   const turn = new AnswerTurn(recording, async () => session);
 
   assert.deepEqual(
-    await turn.run(open, source, 'answer', undefined, input),
+    await turn.run(open, source, 'answer', { answer: input }),
     completed,
   );
 
   assert.deepEqual(handed, [[spent]]);
   recorded.resolve();
   const idle = new AnswerTurn(recording, async () => child());
-  await idle.run(open, source, 'answer', undefined, input);
+  await idle.run(open, source, 'answer', { answer: input });
   assert.equal(handed.length, 1);
 });

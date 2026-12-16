@@ -33,13 +33,14 @@ import {
   type RpcMessage,
 } from './json-rpc.js';
 import {
+  createTurn,
   prepareInput,
   startInput,
   reportErrorDelivery,
   steerTurn,
   type SteeringInput,
+  type Turn,
 } from './input.js';
-import { TurnText } from '../turn-text.js';
 import { CodexCommands, type Notification } from './commands.js';
 import { CodexAccount, probeAccountUsage, rateLimits } from './limits.js';
 import { pendingReportReceipt } from '../familiar-report.js';
@@ -195,15 +196,7 @@ class CodexSession implements AgentSession {
   /** a turn ends at its own `turn/completed`, which no familiar holds back. */
   readonly replied = false;
   private reviewed?: ReviewTurn;
-  private turn?: ReviewTurn & {
-    started: ReturnType<typeof Promise.withResolvers<string>>;
-    finished: ReturnType<typeof Promise.withResolvers<TurnResult>>;
-    messages: TurnText;
-    interrupted: boolean;
-    compaction?: { item?: string; completed: boolean };
-    /** the user's `!` command this turn runs, as typed. */
-    command?: string;
-  };
+  private turn?: Turn;
   private requests = new Map<string, RpcMessage>();
   /** the notice last posted for each failed MCP server, so a repeated report stays quiet. */
   private readonly mcpFailures = new Map<string, string>();
@@ -500,24 +493,16 @@ class CodexSession implements AgentSession {
     });
   }
 
-  private beginTurn(): NonNullable<CodexSession['turn']> {
+  private beginTurn(): Turn {
     if (this.closed || this.closing)
       throw new Error('The Codex session is closed');
 
     if (this.turn || this.answers.busy)
       throw new Error('This agent is already running');
 
-    const turn: NonNullable<CodexSession['turn']> = {
-      started: Promise.withResolvers<string>(),
-      finished: Promise.withResolvers<TurnResult>(),
-      messages: new TurnText(),
-      ...(this.options.reviewControlDirectory && {
-        reviewAnswers: new Map(),
-        reviewModels: new Map(),
-        reviewInitialModel: this.info.model,
-      }),
-      interrupted: false,
-    };
+    const turn = createTurn(
+      this.options.reviewControlDirectory ? this.info.model : undefined,
+    );
 
     this.turn = turn;
     // read before any choice this turn, so `takesModel` never has to wait on it
@@ -527,7 +512,7 @@ class CodexSession implements AgentSession {
   }
 
   async send(prompt: string, options: SendOptions = {}): Promise<TurnResult> {
-    const { skill, context, purpose = 'user', answer } = options;
+    const { skill, purpose = 'user' } = options;
 
     const receipt: Pick<
       TurnResult,
@@ -543,8 +528,7 @@ class CodexSession implements AgentSession {
         },
         this.info,
         prompt,
-        context,
-        answer,
+        options,
       );
 
       return { ...result, ...receipt };
@@ -555,27 +539,26 @@ class CodexSession implements AgentSession {
 
     const turn = this.beginTurn();
     const thread = this.info.id;
-    let submitted = false;
     const review = this.options.reviewControlDirectory;
 
     try {
       await this.settings.saved;
-      const ready = await this.configureCompaction(turn);
-      const start = context === undefined && options.canStart;
-      const active = () => this.turn === turn && !turn.interrupted;
+      await this.configureCompaction();
+      const active = () => this.active(turn);
 
       const reports =
-        ready &&
-        (await prepareInput(this.rpc, thread, options, receipt, active, () =>
-          this.recordHistory(),
+        active() &&
+        (await prepareInput(
+          this.rpc,
+          thread,
+          options,
+          receipt,
+          turn.placement,
+          active,
+          () => this.recordHistory(),
         ));
 
-      if (
-        reports === false ||
-        (start && !(await start())) ||
-        !active() ||
-        options.canDispatch?.() === false
-      ) {
+      if (reports === false || !active() || options.canDispatch?.() === false) {
         if (this.turn === turn) this.finish('interrupted');
 
         return {
@@ -595,16 +578,13 @@ class CodexSession implements AgentSession {
         info: this.info,
         review,
         answer: this.options.answer,
-        onWrite: () => {
-          options.onWrite?.('input');
-          submitted = true;
-        },
       });
 
       this.recordHistory();
     } catch (error) {
       // an explicit refusal of turn/start proves the input never reached the thread
-      if (error instanceof RpcResponseError && error.refused) submitted = false;
+      if (error instanceof RpcResponseError && error.refused)
+        turn.submitted = false;
 
       if (receipt.familiarReportDelivery === 'unconfirmed')
         receipt.familiarReportDelivery = reportErrorDelivery(error);
@@ -618,7 +598,11 @@ class CodexSession implements AgentSession {
 
     if (reviewed) return { ...reviewed, ...receipt };
 
-    return { ...result, ...(!submitted && { inputUnsent: true }), ...receipt };
+    return {
+      ...result,
+      ...(!turn.submitted && { inputUnsent: true }),
+      ...receipt,
+    };
   }
 
   async contextUsage(): Promise<number | undefined> {
@@ -629,9 +613,13 @@ class CodexSession implements AgentSession {
     return this.commands.active || this.familiars.active;
   }
 
-  private async configureCompaction(
-    turn?: NonNullable<CodexSession['turn']>,
-  ): Promise<boolean> {
+  private active(turn: Turn) {
+    return (
+      this.turn === turn && !this.closed && !this.closing && !turn.interrupted
+    );
+  }
+
+  private async configureCompaction(): Promise<void> {
     const response = await this.automaticCompaction?.apply(
       this.info,
       this.native,
@@ -641,12 +629,6 @@ class CodexSession implements AgentSession {
     if (response) this.updateInfo(response);
 
     this.publishContext();
-
-    if (!turn || (!turn.interrupted && this.turn === turn)) return true;
-
-    if (this.turn === turn) this.finish('interrupted');
-
-    return false;
   }
 
   private publishContext(): void {
@@ -675,12 +657,12 @@ class CodexSession implements AgentSession {
 
     try {
       await this.settings.saved;
+      await this.configureCompaction();
 
       if (
-        !(await this.configureCompaction(turn)) ||
-        (canStart && !(await canStart())) ||
-        this.turn !== turn ||
-        turn.interrupted
+        !this.active(turn) ||
+        (canStart &&
+          (!(await turn.placement.wait(canStart)) || !this.active(turn)))
       ) {
         if (this.turn === turn) this.finish('interrupted');
 
@@ -689,16 +671,21 @@ class CodexSession implements AgentSession {
 
       await this.rpc.request(
         'thread/compact/start',
+        { threadId: this.info.id },
         {
-          threadId: this.info.id,
+          onWrite: () => {
+            onWrite?.('compact');
+            turn.submitted = true;
+          },
         },
-        { onWrite: () => onWrite?.('compact') },
       );
     } catch (error) {
       if (this.turn === turn) this.finish('failed', errorMessage(error));
     }
 
-    return turn.finished.promise;
+    return turn.submitted
+      ? turn.finished.promise
+      : { ...(await turn.finished.promise), inputUnsent: true };
   }
 
   /** Codex records the command and its output in the thread, and its turn ends without a reply. */
@@ -707,7 +694,13 @@ class CodexSession implements AgentSession {
     turn.command = command;
 
     try {
-      if (!(await this.configureCompaction(turn))) return turn.finished.promise;
+      await this.configureCompaction();
+
+      if (!this.active(turn)) {
+        if (this.turn === turn) this.finish('interrupted');
+
+        return turn.finished.promise;
+      }
 
       await this.rpc.request(
         'thread/shellCommand',
@@ -739,28 +732,23 @@ class CodexSession implements AgentSession {
       onWrite: options.onWrite,
     });
 
-    return (
-      outcome === 'consumed' || (!!options.onWrite && outcome === 'unconfirmed')
-    );
+    return outcome !== 'unread';
   }
 
   private async steerInput(input: SteeringInput): Promise<ReportDelivery> {
     const turn = this.turn;
 
     if (
-      this.closed ||
-      this.closing ||
       !turn ||
       turn.command !== undefined ||
       turn.compaction ||
-      (input.report && turn.interrupted)
+      !this.active(turn)
     )
       return 'unread';
 
     const id = input.report ? turn.id : await turn.started.promise;
 
-    if (!id || this.turn !== turn || (input.onWrite && turn.interrupted))
-      return 'unread';
+    if (!id || !this.active(turn)) return 'unread';
 
     return steerTurn(this.rpc, this.info.id, id, input, this.options.onEvent);
   }
@@ -775,6 +763,7 @@ class CodexSession implements AgentSession {
     if (this.interrupting) return this.interrupting;
 
     turn.interrupted = true;
+    turn.placement.stop();
     this.stopUntil ??= stopDeadline(options.deadline);
 
     return (this.interrupting = this.interruptTurn(turn, {
@@ -788,7 +777,7 @@ class CodexSession implements AgentSession {
   }
 
   private async interruptTurn(
-    turn: NonNullable<CodexSession['turn']>,
+    turn: Turn,
     options: AgentStopOptions & { deadline: number },
   ): Promise<void> {
     const stopped = (async () => {
@@ -849,6 +838,7 @@ class CodexSession implements AgentSession {
 
   close(options: AgentStopOptions = {}): Promise<void> {
     this.closing = true;
+    this.turn?.placement.stop();
     this.stopUntil ??= stopDeadline(options.deadline);
 
     return (this.closeTask ??= this.closeSession({
@@ -1456,6 +1446,7 @@ class CodexSession implements AgentSession {
     }
 
     this.turn = undefined;
+    turn?.placement.stop();
     // a shell command's turn that never reported its start would hold an interrupt waiting for it
     turn?.started.resolve('');
 
