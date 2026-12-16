@@ -724,25 +724,20 @@ export class PromptDelivery {
   }
 
   private async bindingLost(signal: AbortSignal): Promise<string | undefined> {
-    const bound = this.feedback.reviewBinding() ?? this.repair.reviewBinding();
+    const batch = this.feedback.reviewBinding();
+    const binding = batch ?? this.repair.reviewBinding();
     const record = this.host.record();
 
-    if (!bound || !record) return;
+    if (!binding || !record) return;
 
-    try {
-      if (!this.coordination) return unbound;
+    if (!this.coordination) return unbound;
 
-      return await this.coordination.reviews.lost(bound, record.id, signal);
-    } catch (error) {
-      if (
-        signal.aborted &&
-        error !== signal.reason &&
-        !(error instanceof Error && error.cause === signal.reason)
-      )
-        throw error;
-
-      return `its ownership check failed: ${errorMessage(error)}`;
-    }
+    return this.coordination.reviews.lost(
+      binding,
+      batch ? 'feedback' : 'repair',
+      record.id,
+      signal,
+    );
   }
 
   interrupted(options: AgentStopOptions): Promise<void> {

@@ -1383,7 +1383,7 @@ test("a failed-check repair's review refused for a view with no pull request rea
   s.x.a.onSend = async (prompt) => {
     if (!prompt.startsWith(checkPrefix)) return;
 
-    // what the watcher publishes once the repair's commit discards the read in flight
+    // a view with no answer at all, as after the read that follows a dropped one fails
     s.x.coordination.updateRepository(repositoryRead({ commit: head(2) }));
     await s.x.coordination.requestReview!('plan.md');
   };
@@ -1451,7 +1451,7 @@ test("a base change while a repair's continuation is parked stops only that cont
       .notices()
       .some((text) =>
         text.startsWith(
-          'Witch stopped /review plan.md before its continuation: its review handling was revoked',
+          "Witch stopped /review plan.md before its continuation: its pull request's base changed",
         ),
       ),
   );

@@ -94,6 +94,8 @@ interface TurnOptions {
   /** a turn Witch composed, such as a /review correction, adds no user row and doesn't title the conversation. */
   silent?: 'correction' | 'reports';
   continuation?: 'review' | 'task';
+  /** the turn continues its repair's or feedback batch's /review, whose binding a read dropped for a moved commit still confirms. */
+  bound?: true;
   review?: ReviewBatch;
   repair?: Repair;
   /**
@@ -535,6 +537,7 @@ export class TurnRunner {
         result = await this.run(resumed(prompt, owner), kind, {
           ...owner,
           report,
+          bound: true,
           silent: 'correction',
         });
       });
@@ -711,6 +714,7 @@ export class TurnRunner {
       requests,
       silent,
       continuation,
+      bound,
       review,
       repair,
       refused,
@@ -842,7 +846,7 @@ export class TurnRunner {
               : this.host.conflict(),
           blockedRepair: repair?.blocked,
           usage: this.usage.context(this.host.snapshot().agents),
-          reviewWatch: this.feedback.context(),
+          reviewWatch: this.feedback.context(bound),
           pullRequest: this.coordination?.observedPullRequest(scope.project),
         });
 
@@ -859,6 +863,9 @@ export class TurnRunner {
               owned.claim,
               owned.pullRequest,
               scope.project,
+              undefined,
+              undefined,
+              bound && (review ? 'feedback' : 'repair'),
             ))
           )
             refusal = '';
@@ -872,8 +879,8 @@ export class TurnRunner {
         const moved =
           refusal === undefined &&
           !!repair?.blocked &&
-          this.coordination?.observedPullRequest(scope.project)?.commit !==
-            repair.pullRequest.commit;
+          this.coordination?.observedPullRequest(scope.project, bound)
+            ?.commit !== repair.pullRequest.commit;
 
         if (refusal !== undefined || moved) {
           // a stop or restart also fails the check, and leaves the repair attempted

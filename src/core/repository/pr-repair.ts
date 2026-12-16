@@ -3,6 +3,7 @@ import type { TurnResult } from '../../agents/types.js';
 import { claimReference } from '../coordination/coordination-state.js';
 import type { SessionCoordination } from '../coordination/coordination.js';
 import type { Coordinator } from '../coordinator.js';
+import { confirmed } from './repository.js';
 import type { Conflict, Repository, RepositoryWatch } from './repository.js';
 import type { PullRequest } from './pull-requests.js';
 import {
@@ -476,7 +477,8 @@ export class PullRequestRepair {
 
     if (!repair || this.revoked === repair) return;
 
-    const current = this.repository?.pullRequest;
+    const bound = this.reviewBinding() === repair;
+    const current = confirmed(this.repository, bound);
 
     if (
       !bindingChanged(
@@ -484,6 +486,7 @@ export class PullRequestRepair {
         this.host.record()?.id,
         this.repository,
         this.host.coordination(),
+        bound,
       ) &&
       (!current || current.base === repair.pullRequest.base)
     )

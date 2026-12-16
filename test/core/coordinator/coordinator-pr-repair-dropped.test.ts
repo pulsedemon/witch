@@ -1,0 +1,221 @@
+import assert from 'node:assert/strict';
+import { test, vi } from 'vitest';
+import { watchConflicts } from '../../../src/core/repository/pr-repair.js';
+import { RepositoryWatch } from '../../../src/core/repository/repository.js';
+import type { Repository } from '../../../src/core/repository/repository.js';
+import type { PullRequest } from '../../../src/core/repository/pull-requests.js';
+import { until } from '../../fixtures/within.js';
+import {
+  blockedPrefix,
+  head,
+  repairPrefix,
+  setup,
+} from '../../fixtures/pr-repair.js';
+
+const follow = 'Continue the task that requested /review';
+
+test("a repair's review and its continuation run on the real watcher's view of a read a commit moved under, with no new query", async (t) => {
+  const s = await setup(t);
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+  let commit = head(1);
+  let queries = 0;
+  let held: PromiseWithResolvers<void> | undefined;
+  const asked: number[] = [];
+
+  const watch = new RepositoryWatch(
+    '/work',
+    async (command, args) => {
+      if (command !== 'gh')
+        return {
+          stdout: args.includes('status')
+            ? `# branch.head feat/x\n# branch.oid ${commit}\n`
+            : '',
+        };
+
+      if (args[0] === 'api') return { stdout: 'f00\n' };
+
+      queries++;
+      await held?.promise;
+
+      return {
+        stdout: JSON.stringify({
+          number: 7,
+          url: s.pullRequest().url,
+          state: 'OPEN',
+          headRefName: 'feat/x',
+          headRefOid: head(1),
+          baseRefName: 'main',
+          mergeable: 'CONFLICTING',
+          statusCheckRollup: [],
+        }),
+      };
+    },
+    async () => s.read().pullRequestProject!,
+  );
+
+  t.onTestFinished(() => watch.close());
+
+  t.onTestFinished(
+    watch.subscribe(() => s.x.coordination.updateRepository(watch.snapshot)),
+  );
+
+  t.onTestFinished(watchConflicts(watch, s.c));
+  const views: (Repository | undefined)[] = [];
+
+  vi.spyOn(s.x.coordinator, 'review').mockImplementation(async () => {
+    views.push(watch.snapshot);
+
+    return true;
+  });
+
+  s.x.a.onSend = async (prompt) => {
+    if (prompt.startsWith(follow)) {
+      views.push(watch.snapshot);
+      asked.push(queries);
+    }
+
+    if (!prompt.startsWith(repairPrefix)) return;
+
+    // a read is in flight when the repair commits, and the watcher sees the commit before the read answers
+    held = Promise.withResolvers();
+    const before = queries;
+    watch.refreshPullRequest();
+    await vi.advanceTimersByTimeAsync(5000);
+    await until('the read in flight', () => queries === before + 1);
+    commit = head(2);
+    await vi.advanceTimersByTimeAsync(5000);
+    await until('the commit', () => watch.snapshot?.commit === head(2));
+    const answered = held;
+    held = Promise.withResolvers();
+    answered.resolve();
+    await until('the dropped read', () => !!watch.snapshot?.pullRequestDropped);
+    asked.push(queries);
+    await s.x.coordination.requestReview!('plan.md');
+  };
+
+  await until('the repair', () => s.repairs().length === 1);
+
+  await s.afterAutomatic(() =>
+    s.x.a.inputs.some(({ prompt }) => prompt.startsWith(follow)),
+  );
+
+  held?.resolve();
+  // the review, then its continuation at native input
+  assert.equal(views.length, 2, s.notices().join('\n'));
+
+  for (const view of views) {
+    assert.equal(view?.pullRequest, undefined);
+    assert.equal(view?.pullRequestDropped?.url, s.pullRequest().url);
+    assert.equal(view?.commit, head(2));
+  }
+
+  // neither the recheck nor the continuation's check started a query
+  assert.equal(asked.length, 2);
+  assert.equal(asked[1], asked[0]);
+  assert.equal(s.repairs().length, 1);
+});
+
+/** a repair turn that requests its review on `view`, which the status holds from then on. */
+async function reviewOn(
+  s: Awaited<ReturnType<typeof setup>>,
+  prefix: string,
+  view: () => Repository,
+) {
+  const review = vi.spyOn(s.x.coordinator, 'review').mockResolvedValue(true);
+  let requested = false;
+
+  s.x.a.onSend = async (prompt) => {
+    if (!prompt.startsWith(prefix) || requested) return;
+
+    requested = true;
+    s.x.coordination.updateRepository(view());
+    await s.x.coordination.requestReview!('plan.md');
+  };
+
+  return review;
+}
+
+const continued = (s: Awaited<ReturnType<typeof setup>>) =>
+  s.x.a.inputs.filter(({ prompt }) => prompt.startsWith(follow)).length;
+
+test.for([
+  ['the same head', head(1), 1],
+  ['another head', head(3), 0],
+] as const)(
+  "a blocked-merge repair's continuation on a dropped read that answered %s is checked against that head",
+  async ([, answered, expected], t) => {
+    const s = await setup(t);
+    const blocked = s.blockedRead();
+
+    const review = await reviewOn(s, blockedPrefix, () => ({
+      ...blocked,
+      commit: head(2),
+      pullRequest: undefined,
+      pullRequestDropped: { ...blocked.pullRequest!, commit: answered },
+    }));
+
+    s.observe(blocked);
+    await s.afterAutomatic(() => review.mock.calls.length === 1);
+    assert.equal(continued(s), expected, s.notices().join('\n'));
+  },
+);
+
+test('a repair turn first dispatched on a dropped read is refused as before', async (t) => {
+  const s = await setup(t);
+  const read = s.read();
+
+  s.losePullRequestBeforeInput({
+    ...read,
+    pullRequestDropped: read.pullRequest,
+  });
+
+  s.observe(read);
+  await s.afterAutomatic();
+  assert.equal(s.repairs().length, 0);
+});
+
+const stopped = 'Conflict repair stopped';
+
+/** a conflict repair whose turn sees a dropped read answering its pull request changed by `answer`, after requesting its review when `request` says so. */
+async function dropping(
+  s: Awaited<ReturnType<typeof setup>>,
+  answer: Partial<PullRequest>,
+  request: boolean,
+) {
+  const read = s.read();
+  vi.spyOn(s.x.coordinator, 'review').mockResolvedValue(true);
+
+  s.x.a.onSend = async (prompt) => {
+    if (!prompt.startsWith(repairPrefix)) return;
+
+    if (request) await s.x.coordination.requestReview!('plan.md');
+
+    s.observe({
+      ...read,
+      commit: head(2),
+      pullRequest: undefined,
+      pullRequestDropped: { ...read.pullRequest!, ...answer },
+    });
+  };
+
+  s.observe(read);
+  await until('the repair', () => s.repairs().length === 1);
+  await s.afterAutomatic();
+
+  return s.notices().filter((text) => text.startsWith(stopped)).length;
+}
+
+test.for([
+  ['another pull request', { url: 'https://github.com/o/r/pull/99' }],
+  ['a merged pull request', { state: 'MERGED' }],
+  ['another base', { base: 'release' }],
+] as [string, Partial<PullRequest>][])(
+  'a dropped read that answered %s revokes a repair whose review waits',
+  async ([, answer], t) => {
+    assert.equal(await dropping(await setup(t), answer, true), 1);
+  },
+);
+
+test('a dropped read that answered another base leaves a repair turn that requested no review running', async (t) => {
+  assert.equal(await dropping(await setup(t), { base: 'release' }, false), 0);
+});

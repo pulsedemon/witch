@@ -18,6 +18,7 @@ import { recordTaskAssignment } from '../coordination/github-assignment.js';
 import type { assignGitHubTask } from '../coordination/github-assignment.js';
 import type { Verify } from '../../persistence/coordination.js';
 import type { SessionCoordination } from '../coordination/coordination.js';
+import { confirmed } from './repository.js';
 import type { Repository } from './repository.js';
 import type { PullRequest } from './pull-requests.js';
 
@@ -86,6 +87,12 @@ const reprojected =
   "this checkout's project differs from the one the check started with";
 
 /**
+ * whose already-bound review a check is for. such a check takes a read a moved commit dropped as confirming the pull
+ * request, and a repair's also holds the pull request to its base, which the repair's own guard hears of a tick later.
+ */
+export type Bound = 'feedback' | 'repair';
+
+/**
  * which condition of the current view fails a binding checked from `scope`, or nothing when it holds. the reasons reach
  * the agent as Witch's own text, so they quote no branch name, URL or `gh` output.
  */
@@ -93,6 +100,7 @@ function mismatch(
   { owner, repository }: ReviewScope,
   scope: ReviewScope,
   pr: PullRequest,
+  bound?: Bound,
 ): string | undefined {
   if (pr.state !== 'OPEN') return 'its pull request is no longer open';
 
@@ -108,17 +116,17 @@ function mismatch(
   if (repository.branch !== pr.branch)
     return "the repository status shows another branch than its pull request's";
 
-  const cached = repository.pullRequest;
+  const cached = confirmed(repository, !!bound);
 
   if (!cached) {
-    // a failed project lookup can sit beside an absence, and beside a read discarded for a commit that moved
+    // a failed project lookup can sit beside an absence, and beside a read a moved commit dropped when the check needs a kept one
     if (repository.pullRequestFailure !== undefined)
       return 'this checkout has no confirmed pull request and its last refresh reported an error';
 
     if (repository.pullRequestAbsent)
       return 'the repository status shows no pull request for its branch';
 
-    // in flight, discarded for a commit that moved, or failed while `gh` had no answer: the view doesn't say which
+    // in flight, discarded for a project or config change, failed while `gh` had no answer, or dropped for a moved commit when the check needs a kept read
     return 'the repository status has no confirmed pull request for its branch';
   }
 
@@ -129,24 +137,31 @@ function mismatch(
     return 'its pull request was read under another project';
 
   if (cached.state !== 'OPEN') return 'its pull request is no longer open';
+
+  if (bound === 'repair' && cached.base !== pr.base)
+    return "its pull request's base changed";
 }
 
-/** a missing repository or pull request read, or a coordination error, leaves the binding in place. */
+/**
+ * a missing repository or pull request read, or a coordination error, leaves the binding in place. `bound` is whether
+ * the binding's review waits or is followed, so a read a moved commit dropped counts as its pull request's.
+ */
 export function bindingChanged(
   binding: PullRequestBinding,
   conversation: string | undefined,
   repository: Repository | undefined,
   coordination: SessionCoordination | undefined,
+  bound = false,
 ): boolean {
   const scope = coordination?.snapshot;
+  const read = confirmed(repository, bound);
 
   return (
     conversation !== binding.owner ||
     (!!repository &&
       (repository.branch !== binding.pullRequest.branch ||
-        (!!repository.pullRequest &&
-          (repository.pullRequest.url !== binding.pullRequest.url ||
-            repository.pullRequest.state !== 'OPEN')))) ||
+        (!!read &&
+          (read.url !== binding.pullRequest.url || read.state !== 'OPEN')))) ||
     (!!scope &&
       coordination.reviews.observed &&
       !scope.error &&
@@ -228,6 +243,7 @@ export class ReviewOwnership {
     pr: PullRequest,
     project?: string,
     signal?: AbortSignal,
+    bound?: Bound,
   ) {
     let scope = this.port.current();
     let claim: TaskClaim | undefined;
@@ -249,7 +265,7 @@ export class ReviewOwnership {
 
     if (!active(claim, scope)) return unclaimed;
 
-    const changed = mismatch(this.port.current(), scope, pr);
+    const changed = mismatch(this.port.current(), scope, pr, bound);
 
     if (changed) return changed;
 
@@ -262,7 +278,7 @@ export class ReviewOwnership {
     if (stdout.trim() !== `refs/heads/${pr.branch}`)
       return "the checkout is on another branch than its pull request's";
 
-    return mismatch(this.port.current(), scope, pr) ?? { scope, claim };
+    return mismatch(this.port.current(), scope, pr, bound) ?? { scope, claim };
   }
 
   /** `project` is the one the caller's turn just read, which saves reading it again. `report` gets the condition that failed. */
@@ -272,8 +288,9 @@ export class ReviewOwnership {
     project?: string,
     signal?: AbortSignal,
     report?: (reason: string) => void,
+    bound?: Bound,
   ): Promise<boolean> {
-    const found = await this.inspect(pr, project, signal);
+    const found = await this.inspect(pr, project, signal, bound);
     let reason: string | undefined;
 
     if (typeof found === 'string') reason = found;
@@ -291,26 +308,39 @@ export class ReviewOwnership {
     return !reason;
   }
 
-  /** why a review bound to a repair or feedback batch can't run or continue, or nothing while the binding holds. */
+  /** why a review bound to a repair or feedback batch can't run or continue, a failed check included, or nothing while the binding holds. */
   async lost(
-    bound: PullRequestBinding,
+    binding: PullRequestBinding,
+    bound: Bound,
     conversation: string,
     signal: AbortSignal,
   ): Promise<string | undefined> {
-    if (bound.owner !== conversation)
+    if (binding.owner !== conversation)
       return 'it was requested in another conversation';
 
     let reason = unbound;
 
-    const owned = await this.owns(
-      bound.claim,
-      bound.pullRequest,
-      undefined,
-      signal,
-      (why) => (reason = why),
-    );
+    try {
+      const owned = await this.owns(
+        binding.claim,
+        binding.pullRequest,
+        undefined,
+        signal,
+        (why) => (reason = why),
+        bound,
+      );
 
-    return owned ? undefined : reason;
+      return owned ? undefined : reason;
+    } catch (error) {
+      if (
+        signal.aborted &&
+        error !== signal.reason &&
+        !(error instanceof Error && error.cause === signal.reason)
+      )
+        throw error;
+
+      return `its ownership check failed: ${errorMessage(error)}`;
+    }
   }
 
   async bind(
