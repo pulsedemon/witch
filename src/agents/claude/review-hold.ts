@@ -16,33 +16,43 @@ const background = z.object({ run_in_background: z.literal(true) });
 const canonical = (path: string) => realpath(path).catch(() => path);
 
 /**
- * whether a turn makes the calls. where Claude Code acknowledges input, a run it started on its own keeps making
- * them until it takes the turn's input. the turn stops making them at its result, at an interrupt, and when Claude
- * Code refuses, discards or cancels the input, before or after taking it. elsewhere sending the input is all there
- * is to go on.
+ * whether a turn makes the calls: from sending its input until its result, an interrupt, or Claude Code refusing,
+ * discarding or cancelling that input. where Claude Code acknowledges input the span starts later, at the
+ * acknowledgement, since a run it started on its own keeps making the calls until then. a context-only update taken
+ * after the result reopens the turn without giving it the calls back.
  */
 export const ownsCalls = (turn: Turn | undefined, acknowledges: boolean) =>
   !!turn?.initialInput &&
-  (!acknowledges ||
-    (!turn.result &&
-      !pendingInput(turn) &&
-      !turn.interrupted &&
-      turn.inputError === undefined));
+  !turn.result &&
+  !turn.spent &&
+  !turn.interrupted &&
+  turn.inputError === undefined &&
+  !(acknowledges && pendingInput(turn));
 
-/** the action, unless it registers a familiar under a hold: Witch moves that command to the background, where it could outlive the turn. */
-export function launchable<T extends { kind: string }>(
-  action: T,
-  { reviewHold }: Pick<SessionOptions, 'reviewHold'>,
-): T {
-  const hold = action.kind === 'familiar-register' && reviewHold?.();
+/** the lookups' results, or undefined once the hold is released or the call is cancelled: a lookup on a stalled filesystem can outlast both. */
+const whileWanted = <T>(
+  lookups: Promise<T>,
+  released: () => boolean,
+  signal: AbortSignal,
+) =>
+  new Promise<T | undefined>((resolve) => {
+    const settle = (value?: T) => {
+      clearInterval(poll);
+      signal.removeEventListener('abort', cancel);
+      resolve(value);
+    };
 
-  if (hold)
-    throw new Error(
-      `A /review is reading ${hold.names.join(', ')}. Launch this familiar once it ends, since its command could change those files after the review reads them again.`,
-    );
+    const cancel = () => settle();
 
-  return action;
-}
+    const poll = setInterval(() => {
+      if (released()) settle();
+    }, 50);
+
+    signal.addEventListener('abort', cancel);
+    void lookups.then(settle);
+
+    if (signal.aborted) settle();
+  });
 
 /**
  * keeps a running /review's files as its reviewers read them. a call no turn owns, which only a run Claude Code
@@ -55,6 +65,7 @@ export function reviewHold(
   turnOpen: () => boolean,
   /** runs only for a call the hold lets through, so a refusal here spends no memory warning. */
   otherwise: HookCallback | undefined,
+  lookup = canonical,
 ): { tool: HookCallback; skillShell: HookCallback } {
   const waiting = ({ names }: ReviewHold) =>
     `A /review is reading ${names.join(', ')}. Edits to those files and every shell command are refused until it ends. Leave the files and the checked-out commit as they are, and take this work up again on a later prompt.`;
@@ -66,27 +77,31 @@ export function reviewHold(
     name: string,
     input: unknown,
     cwd: string,
+    signal: AbortSignal,
   ): Promise<string | undefined> => {
     const target = held() && toolTarget(name, input);
 
     if (!target) return undefined;
 
-    const paths =
-      'paths' in target
-        ? await Promise.all(
-            target.paths.map((path) => canonical(resolve(cwd, path))),
-          )
-        : undefined;
+    if ('paths' in target) {
+      const paths = await whileWanted(
+        Promise.all(target.paths.map((path) => lookup(resolve(cwd, path)))),
+        () => !held(),
+        signal,
+      );
 
-    // read again after the lookups, so a hold released meanwhile refuses nothing
-    const hold = held();
+      // read after the lookups, so the call answers to the hold in force by then, and to none once it was released
+      const hold = held();
 
-    if (!hold) return undefined;
+      if (!hold || turnOpen()) return undefined;
 
-    if (paths)
-      return !turnOpen() && paths.some((path) => hold.paths.includes(path))
+      // a cancelled call never ran its lookups to the end, so it stays refused
+      return !paths || paths.some((path) => hold.paths.includes(path))
         ? waiting(hold)
         : undefined;
+    }
+
+    const hold = held()!;
 
     if (!turnOpen()) return waiting(hold);
 
@@ -107,18 +122,22 @@ export function reviewHold(
   });
 
   return {
-    tool: async (input, ...rest) => {
+    tool: async (input, id, options) => {
       if (input.hook_event_name !== 'PreToolUse') return {};
 
       const reason = await refusal(
         input.tool_name,
         input.tool_input,
         input.cwd,
+        options.signal,
       );
 
       if (reason) return deny('PreToolUse', reason);
 
-      return (await otherwise?.(input, ...rest)) ?? {};
+      // a cancelled call's answer is discarded, and a memory warning spent on it would be missing from the live retry
+      if (options.signal.aborted) return {};
+
+      return (await otherwise?.(input, id, options)) ?? {};
     },
     skillShell: async (input) => {
       const hold = held();

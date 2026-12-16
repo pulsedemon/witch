@@ -1,13 +1,19 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'vitest';
+import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
+import { test, vi } from 'vitest';
+import { ClaudeCommands } from '../../../src/agents/claude/commands.js';
 import {
-  launchable,
   ownsCalls,
   reviewHold,
 } from '../../../src/agents/claude/review-hold.js';
-import { createTurn } from '../../../src/agents/claude/turn.js';
+import {
+  acknowledgeInput,
+  createTurn,
+} from '../../../src/agents/claude/turn.js';
+import { familiarMarker } from '../../../src/agents/familiar-report.js';
 import type { ReviewHold } from '../../../src/agents/types.js';
 import { hookSession } from '../../fixtures/claude-hooks.js';
 import { scratch } from '../../fixtures/scratch.js';
@@ -20,7 +26,7 @@ interface Decision {
 }
 
 /** a checkout with `plan.md`, reviewed under the name `alias.md` that links to it. */
-async function reviewed() {
+async function reviewed(lookup?: (path: string) => Promise<string>) {
   const cwd = await scratch('witch-review-hold-');
   const plan = join(cwd, 'plan.md');
   await writeFile(plan, 'plan\n');
@@ -37,6 +43,7 @@ async function reviewed() {
 
       return Promise.resolve({});
     },
+    lookup,
   );
 
   const decide = async (
@@ -44,6 +51,7 @@ async function reviewed() {
     tool_name: string,
     tool_input: object,
     directory = cwd,
+    signal = new AbortController().signal,
   ) =>
     (
       (await hooks[hook](
@@ -55,7 +63,7 @@ async function reviewed() {
           tool_input,
         } as never,
         undefined,
-        { signal: new AbortController().signal },
+        { signal },
       )) as Decision
     ).hookSpecificOutput;
 
@@ -148,7 +156,7 @@ test('a turn owns the calls from its input being taken until its result, or from
   assert.equal(ownsCalls(turn, true), true);
   turn.result = { status: 'completed', text: '' };
   assert.equal(ownsCalls(turn, true), false);
-  assert.equal(ownsCalls(turn, false), true);
+  assert.equal(ownsCalls(turn, false), false);
 });
 
 test('a turn whose input Claude Code refused or that was interrupted does not own the calls', () => {
@@ -162,6 +170,7 @@ test('a turn whose input Claude Code refused or that was interrupted does not ow
   interrupted.inputs.set('input', { pending: false });
   interrupted.interrupted = true;
   assert.equal(ownsCalls(interrupted, true), false);
+  assert.equal(ownsCalls(interrupted, false), false);
 });
 
 test('with no hold an edit is let through without resolving its path', async () => {
@@ -187,19 +196,163 @@ test('an edit is judged by the hold in force once its path has resolved', async 
   assert.equal(await pending, undefined);
 });
 
-test('a familiar registration is refused under a hold and other actions pass', () => {
-  const hold = { names: ['plan.md'], paths: ['/repo/plan.md'] };
-  const register = { kind: 'familiar-register' };
+test('an edit whose path lookup stalls runs once the hold is released', async () => {
+  vi.useFakeTimers();
 
-  assert.throws(
-    () => launchable(register, { reviewHold: () => hold }),
-    /\/review is reading plan\.md\. Launch this familiar once it ends/,
+  try {
+    const r = await reviewed(() => new Promise(() => {}));
+    const pending = r.call('Edit', { file_path: 'other.md' });
+    r.state.hold = undefined;
+    await vi.advanceTimersByTimeAsync(50);
+    assert.equal(await pending, undefined);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('a cancelled edit stays refused whether or not its path lookup ends, and spends no memory warning', async () => {
+  let resolved!: (path: string) => void;
+  const r = await reviewed(() => new Promise((done) => (resolved = done)));
+  const cancel = new AbortController();
+
+  const edit = (signal?: AbortSignal) =>
+    r.decide('tool', 'Edit', { file_path: 'other.md' }, r.cwd, signal);
+
+  const pending = edit(cancel.signal);
+  cancel.abort();
+  resolved(join(r.cwd, 'other.md'));
+  refused(await pending);
+  refused(await edit(cancel.signal));
+  assert.deepEqual(r.warned, []);
+  const live = edit();
+  resolved(join(r.cwd, 'other.md'));
+  assert.equal(await live, undefined);
+  assert.equal(r.warned.length, 1);
+});
+
+test('a call cancelled before the hold lets it through spends no memory warning', async () => {
+  const r = await reviewed();
+  r.state.turnOpen = true;
+  const cancel = new AbortController();
+  cancel.abort();
+
+  assert.equal(
+    await r.decide('tool', 'Bash', { command: 'true' }, r.cwd, cancel.signal),
+    undefined,
   );
 
-  assert.equal(launchable(register, { reviewHold: () => undefined }), register);
-  assert.equal(launchable(register, {}), register);
-  const progress = { kind: 'familiar-progress' };
-  assert.equal(launchable(progress, { reviewHold: () => hold }), progress);
+  assert.deepEqual(r.warned, []);
+});
+
+test('an edit whose path resolves under a later hold answers to that hold', async () => {
+  let resolved!: (path: string) => void;
+  const r = await reviewed(() => new Promise((done) => (resolved = done)));
+  const pending = r.call('Edit', { file_path: 'other.md' });
+  const other = join(r.cwd, 'other.md');
+  r.state.hold = { names: ['other.md'], paths: [other] };
+  resolved(other);
+  const decision = await pending;
+  assert.equal(decision?.permissionDecision, 'deny');
+  assert.match(decision.permissionDecisionReason!, /reading other\.md\./);
+});
+
+test('a context-only update taken after the result does not give the turn its calls back, and a prompt does', () => {
+  const turn = createTurn();
+  const run = { acknowledge() {} } as never;
+  turn.initialInput = 'input';
+  turn.inputs.set('input', { pending: false });
+  turn.result = { status: 'completed', text: '' };
+  turn.inputs.set('policy', { pending: true, contextOnly: true });
+  acknowledgeInput(turn, 'policy', 'started', run);
+  assert.equal(turn.result, undefined);
+  assert.equal(ownsCalls(turn, true), false);
+  assert.equal(ownsCalls(turn, false), false);
+  turn.inputs.set('again', { pending: true, contextOnly: true });
+  acknowledgeInput(turn, 'again', 'started', run);
+  assert.equal(ownsCalls(turn, true), false);
+  turn.inputs.set('steer', { pending: true });
+  acknowledgeInput(turn, 'steer', 'started', run);
+  assert.equal(ownsCalls(turn, true), true);
+});
+
+/** a command registry with one running command whose output carries a familiar's marker; `read` runs during each output read. */
+function familiarCommand(background: boolean, read: () => void) {
+  const binding = {
+    directory: '/control',
+    conversation: 'owner',
+    activation: randomUUID(),
+  };
+
+  const run = randomUUID();
+  const state: { hold?: ReviewHold } = {};
+  const backgrounded: string[] = [];
+
+  const owner = new ClaudeCommands(
+    {
+      getTaskOutput: () => {
+        read();
+
+        return Promise.resolve({
+          output: `${familiarMarker({ version: 1, ...binding, run })}\n`,
+        });
+      },
+      backgroundTasks: (toolUse) => {
+        backgrounded.push(toolUse);
+
+        return Promise.resolve(true);
+      },
+      stopTask: () => Promise.resolve(),
+    },
+    binding,
+    () => 'session',
+    () => false,
+    () => {},
+    { held: () => state.hold },
+  );
+
+  owner.receive({
+    type: 'system',
+    session_id: 'session',
+    uuid: randomUUID(),
+    subtype: 'task_started',
+    task_id: 'review',
+    run_id: '2',
+    task_type: 'local_bash',
+    tool_use_id: 'toolu_review',
+    description: 'review',
+    is_backgrounded: background,
+  } as SDKMessage);
+
+  const register = () =>
+    owner.report(
+      { kind: 'familiar-register', run, name: 'review', runtime: 'codex' },
+      Date.now() + 5000,
+    );
+
+  return { state, backgrounded, register };
+}
+
+const held = { names: ['plan.md'], paths: ['/repo/plan.md'] };
+const launchRefused = /\/review is reading plan\.md\. Launch this familiar/;
+
+test('a hold that begins while a registration reads its command refuses the familiar before it is admitted', async () => {
+  const f = familiarCommand(true, () => (f.state.hold = held));
+  await assert.rejects(f.register(), launchRefused);
+  f.state.hold = undefined;
+  assert.equal((await f.register()).kind, 'familiar-registered');
+});
+
+test('a hold that begins while a registration reads its command keeps a foreground command from moving to the background', async () => {
+  const f = familiarCommand(false, () => (f.state.hold = held));
+  await assert.rejects(f.register(), launchRefused);
+  assert.deepEqual(f.backgrounded, []);
+});
+
+test('a familiar registered before a hold keeps its registration under it', async () => {
+  const f = familiarCommand(true, () => {});
+  assert.equal((await f.register()).kind, 'familiar-registered');
+  f.state.hold = held;
+  assert.equal((await f.register()).kind, 'familiar-registered');
 });
 
 test('with no hold every call runs and reaches the memory warnings', async () => {

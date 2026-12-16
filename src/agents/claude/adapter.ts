@@ -11,7 +11,7 @@ import { RunInputs } from './run-inputs.js';
 import { content, readImages, userMessage } from './content.js';
 import type { MessageRole } from './content.js';
 import { pushInitialInput } from './initial-input.js';
-import { launchable, ownsCalls, toolGuards } from './review-hold.js';
+import { ownsCalls, toolGuards } from './review-hold.js';
 import { spawn } from 'node:child_process';
 import { nativeLaunch } from '../native-launch.js';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -358,6 +358,7 @@ class ClaudeSession implements AgentSession {
       {
         prefix: options.commandPrefixes?.familiar,
         cleanup: options.familiarCleanup,
+        held: options.reviewHold,
       },
     );
 
@@ -782,12 +783,8 @@ class ClaudeSession implements AgentSession {
   }
 
   readonly familiar = {
-    report: (
-      action: Parameters<ClaudeCommands['report']>[0],
-      deadline: number,
-      scope?: Parameters<ClaudeCommands['report']>[2],
-    ) =>
-      this.commands.report(launchable(action, this.options), deadline, scope),
+    report: (...args: Parameters<ClaudeCommands['report']>) =>
+      this.commands.report(...args),
   };
 
   interrupt(options: AgentStopOptions = {}): Promise<void> {
