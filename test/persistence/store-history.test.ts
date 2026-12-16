@@ -450,9 +450,7 @@ for (const kind of ['assistant', 'tool'] as const) {
       { cwd: store.root, stdio: ['pipe', 'pipe', 'pipe'] },
     );
 
-    const ended = new Promise<void>((resolve) =>
-      child.once('close', () => resolve()),
-    );
+    const ended = once(child, 'close');
 
     t.onTestFinished(async () => {
       if (child.exitCode === null && child.signalCode === null)
@@ -461,15 +459,19 @@ for (const kind of ['assistant', 'tool'] as const) {
       await ended;
     });
 
-    const [ready] = await within(
-      once(child.stdout, 'data'),
+    const ready = await within(
+      Promise.race([
+        once(child.stdout, 'data').then(([data]) => String(data)),
+        ended.then(() => undefined),
+      ]),
       5000,
       'timer-written history',
     );
 
-    assert.equal(String(ready), 'written\n');
+    assert.equal(ready, 'written\n');
     child.kill('SIGKILL');
-    await within(ended, 5000, 'history writer exit');
+    const [, signal] = await within(ended, 5000, 'history writer exit');
+    assert.equal(signal, 'SIGKILL');
     const reopened = await store.claim('crash');
 
     try {
