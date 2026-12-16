@@ -8,10 +8,9 @@ import type {
 import { Refusal } from '../../errors.js';
 import type { ConversationStore } from '../../persistence/store.js';
 import { prepareSubmission } from '../../persistence/submission.js';
-import { activate } from '../handoff.js';
+import { activate, type TurnPlacement } from '../handoff.js';
 import { ranCommand } from '../prompts.js';
 import { holdFollowers, type Pending } from '../queue.js';
-import type { TurnPlacement } from '../runtime-switch.js';
 
 /** context and compaction choose the native session. only the request spends a shown batch. */
 export function turnSubmission(

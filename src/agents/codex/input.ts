@@ -58,14 +58,25 @@ export interface SteeringInput {
 export async function prepareInput(
   rpc: JsonRpc,
   threadId: string,
-  { context, familiarReports, canStart, onWrite }: SendOptions,
+  options: SendOptions,
   receipt: Pick<TurnResult, 'contextUnread'>,
   placement: Placement,
   active: () => boolean,
   recordHistory: () => void,
 ): Promise<readonly string[] | false> {
+  const { context, familiarReports, canStart, canInjectContext, onWrite } =
+    options;
+
   if (context !== undefined) {
     if ((canStart && !(await placement.wait(canStart))) || !active())
+      return false;
+
+    if (
+      canInjectContext &&
+      (!(await placement.wait(canInjectContext)) ||
+        !active() ||
+        options.canDispatch?.() === false)
+    )
       return false;
 
     await rpc

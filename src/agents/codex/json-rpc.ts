@@ -160,6 +160,10 @@ export class JsonRpc {
     this.write({ id, error: { code: -32601, message } });
   }
 
+  get closed(): Promise<void> {
+    return this.child.closed;
+  }
+
   close(options: AgentStopOptions = {}): Promise<boolean> {
     return (this.closing ??= this.stop(options));
   }

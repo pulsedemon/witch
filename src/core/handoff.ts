@@ -1,4 +1,5 @@
-import type { AgentSession, Subagent } from '../agents/types.js';
+import type { Activity } from './activity.js';
+import type { AgentSession, Subagent, TurnResult } from '../agents/types.js';
 import { NativeStopTimeout } from '../agents/shutdown.js';
 import { errorMessage, Refusal } from '../errors.js';
 import { nativeProcessKeys } from '../persistence/process.js';
@@ -70,13 +71,17 @@ interface HandoffOptions {
   balancing?: HandoffReplies;
   /** false skips asking the source, which usage exhaustion leaves unable to answer. */
   summarize?: boolean;
-  continueTask?: true;
+  /** a parked review supplies its own continuation, even if the last user turn was unfinished. */
+  continueTask?: boolean;
   workers?: WorkerContinuation;
   /** rechecks background idleness immediately before the source disconnects. */
   ready?(): boolean;
 
   /** a usage switch can be canceled while the destination connects. */
   stillRequested?(): boolean;
+
+  /** a review can lose its owner while the activation is being saved. */
+  reviewCurrent?(): boolean;
 }
 
 interface ProvisionalHandoff {
@@ -124,6 +129,89 @@ export class HandoffReplies {
     this.refused ||= this.missingQuestion;
 
     return !this.refused;
+  }
+}
+
+/** the first write fixes the destination. its included usage must still cover the request. */
+export class TurnPlacement {
+  private denied = false;
+  private announced = false;
+  private sendingQuestion = false;
+  waitingForUsage = false;
+
+  constructor(
+    private readonly move: Handoff,
+    private readonly replies: HandoffReplies,
+    private readonly notice: SwitchHost['notice'],
+    private readonly eligible: () => boolean,
+    private readonly verify?: (own?: Activity) => string | undefined,
+  ) {}
+
+  get vetoed(): boolean {
+    return this.denied;
+  }
+
+  /** only this send can rely on the summary it is injecting. */
+  writingContext(): void {
+    this.sendingQuestion = this.replies.due;
+  }
+
+  get carriesQuestion(): boolean {
+    return this.sendingQuestion || this.replies.due;
+  }
+
+  /** a confirmed refusal restores the input check without undoing the native write. */
+  restoreInput(): void {
+    this.move.awaitingInput = true;
+  }
+
+  canStart(own?: Activity): boolean {
+    if (this.denied) return false;
+
+    if (this.move.activated) {
+      if (!this.move.awaitingInput) return true;
+
+      if (!this.carriesQuestion && this.replies.blocked) {
+        this.denied = true;
+
+        this.notice(
+          'The original question could not be delivered. Edit the queued reply or clear it and press Enter to remove it.',
+        );
+
+        return false;
+      }
+
+      // a resumed turn may still need to connect before its activity can check the live reading.
+      if (!own || this.eligible()) return true;
+
+      this.denied = true;
+      this.waitingForUsage = true;
+
+      this.notice(
+        `No request was sent. ${this.move.to} could no longer confirm included usage.`,
+      );
+
+      return false;
+    }
+
+    const reason = this.verify?.(own);
+
+    if (!reason) this.denied = true;
+    else if (own && !this.announced) {
+      this.announced = true;
+      this.notice(reason);
+    }
+
+    return !this.denied;
+  }
+
+  /** setup can throw or return a failure without an input receipt. */
+  unwritten(result?: TurnResult): boolean {
+    return (
+      !this.move.activated &&
+      result?.status !== 'completed' &&
+      !result?.inputUnread
+    );
   }
 }
 
@@ -220,6 +308,7 @@ export async function handoff(
     continueTask,
     ready,
     stillRequested,
+    reviewCurrent,
     workers,
     prepared,
   }: HandoffOptions = {},
@@ -234,7 +323,7 @@ export async function handoff(
     !lastTurn?.continued &&
     (lastTurn?.status === 'interrupted' || lastTurn?.status === 'failed');
 
-  const unfinished = continueTask || resumeTurn;
+  const unfinished = continueTask ?? resumeTurn;
   const previous = conversation.sessions[agent];
   let destinationSaved = false;
   // the handoff this one replaced, which the source may already have consumed while summarizing
@@ -243,7 +332,10 @@ export async function handoff(
 
   try {
     let summary = prepared?.summary ?? '';
-    let fallback = prepared?.fallback ?? !!balancing;
+
+    let fallback =
+      prepared?.fallback ?? (!!balancing || continueTask === false);
+
     let summaryRows = prepared?.summaryRows;
     const { items } = host.snapshot();
     const context = items.slice(contextStart(items));
@@ -504,6 +596,10 @@ export async function handoff(
     } else activate(move);
 
     await host.save();
+
+    if (reviewCurrent?.() === false)
+      throw new Refusal('Usage switch canceled', true);
+
     destinationSaved = true;
     host.publish({ conversation, native: host.session()?.info });
 

@@ -7,13 +7,14 @@ import type { AgentEvent } from '../../../src/agents/types.js';
 import { InputQueue } from '../../../src/agents/input-queue.js';
 import { familiarMarker } from '../../../src/agents/familiar-report.js';
 import { frameWriter, launcher } from '../../fixtures/claude-adapter.js';
-import { eventLog, within } from '../../fixtures/within.js';
+import { eventLog, settled, within } from '../../fixtures/within.js';
 
 for (const phase of ['dispatch', 'response', 'idle', 'late response'])
   test(`Claude interruption bounds missing input ${phase} without replaying uncertain input`, async () => {
     const f = await launcher('background');
     const { events, record, received } = eventLog<AgentEvent>();
     const session = await f.connect({ onEvent: record });
+    const exited = settled(session.checkoutStopped);
 
     try {
       const turn = session.send('initial');
@@ -22,6 +23,8 @@ for (const phase of ['dispatch', 'response', 'idle', 'late response'])
         (event) =>
           event.type === 'skills' && event.skills[0]?.name === 'result-1',
       );
+
+      assert.equal(exited(), false);
 
       if (phase !== 'idle') {
         assert.equal(await session.steer('uncertain follow-up'), true);
@@ -55,7 +58,14 @@ for (const phase of ['dispatch', 'response', 'idle', 'late response'])
 
       // the interrupt uses the first 200 ms. close inherits the same deadline and schedules its expired timer on the next tick
       await vi.advanceTimersByTimeAsync(201);
-      await Promise.all([first, second]);
+      vi.useRealTimers();
+
+      await within(
+        Promise.all([first, second]),
+        2500,
+        'bounded SDK interruption',
+      );
+
       const result = await within(turn, 1000, 'interrupted turn');
 
       if (phase === 'late response')
@@ -69,6 +79,7 @@ for (const phase of ['dispatch', 'response', 'idle', 'late response'])
       assert.deepEqual(result.unread ?? [], []);
       assert.equal(result.inputUnsent, undefined);
       assert.equal(session.closed, true);
+      assert.equal(exited(), true);
 
       assert.ok(
         f.children[0]!.exitCode !== null || f.children[0]!.signalCode !== null,
@@ -86,8 +97,8 @@ for (const phase of ['dispatch', 'response', 'idle', 'late response'])
 
       await within(session.close(), 1000, 'repeated close');
     } finally {
-      vi.restoreAllMocks();
       vi.useRealTimers();
+      vi.restoreAllMocks();
       await session.close();
     }
   });
@@ -190,7 +201,8 @@ test('Claude closure bounds a missing familiar stop acknowledgment and resolves 
     const closing = session.close({ deadline: performance.now() + 3200 });
     await f.children[0]!.reached('stop-held');
     await vi.advanceTimersByTimeAsync(200);
-    await closing;
+    vi.useRealTimers();
+    await within(closing, 2500, 'bounded familiar cleanup');
     assert.equal(session.closed, true);
 
     assert.ok(

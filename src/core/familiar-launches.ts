@@ -49,6 +49,7 @@ export class FamiliarLaunches {
     private readonly track: (
       group: number,
       stopped: (signal: NodeJS.Signals) => void,
+      exit: Promise<unknown>,
     ) => void | (() => void),
     private readonly failed: (error: unknown) => void,
   ) {}
@@ -193,7 +194,12 @@ export class FamiliarLaunches {
     );
 
     const cancelReport = new AbortController();
-    const forgetStop = this.track(worker.group, worker.signalled);
+
+    const forgetStop = this.track(
+      worker.group,
+      worker.signalled,
+      worker.finished,
+    );
 
     const done = worker.finished
       .finally(() => forgetStop?.())

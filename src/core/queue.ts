@@ -84,6 +84,16 @@ export interface Pending {
   spent?: boolean;
 }
 
+/** a review retry can take an ordinary steer, but commands need their own turn even before admission queues them. */
+export function reviewInputWaiting(
+  { queue, skills }: Pick<Snapshot, 'queue' | 'skills'>,
+  arriving: readonly Pending[],
+): boolean {
+  return (
+    queue.length > 0 || arriving.some(({ prompt }) => alone(prompt, skills))
+  );
+}
+
 export function without(list: readonly Pending[], removed: readonly Pending[]) {
   return list.filter((entry) => !removed.includes(entry));
 }

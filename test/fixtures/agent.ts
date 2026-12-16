@@ -253,6 +253,10 @@ export class FixtureAgent implements AgentAdapter {
       ? spawn('/bin/sleep', ['30'], { stdio: 'ignore' })
       : undefined;
 
+    const checkoutStopped = sleeper
+      ? new Promise<void>((resolve) => sleeper.once('close', () => resolve()))
+      : Promise.resolve();
+
     if (sleeper) {
       sleeper.unref();
       await options.onProcess(sleeper.pid);
@@ -295,6 +299,7 @@ export class FixtureAgent implements AgentAdapter {
       !closed && !!turn && !shell && (this.takesModel || replied());
 
     const session: AgentSession = {
+      checkoutStopped,
       get info() {
         return info;
       },

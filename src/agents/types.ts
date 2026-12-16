@@ -482,6 +482,8 @@ export type TurnPurpose =
 export interface SendOptions {
   skill?: SkillCall;
   context?: string;
+  /** recheck after setup when the adapter writes context to history separately from the prompt. */
+  canInjectContext?: () => Promise<boolean>;
   /** read once after native setup. false cancels dispatch when a stop or an empty report-only batch overtakes it. */
   familiarReports?:
     readonly string[] | (() => Promise<readonly string[] | false>);
@@ -524,6 +526,8 @@ export interface AgentSession {
   readonly initialUsage?: Promise<void>;
 
   readonly closed: boolean;
+  /** resolves on actual native process and shell exit, even when close times out first. */
+  readonly checkoutStopped: Promise<unknown>;
   /** the turn in flight has replied and stays open only while familiars or workflows run, as Claude Code's does. it then takes a command. */
   readonly replied: boolean;
   /** the turn in flight takes a model change before it ends. */
@@ -685,6 +689,8 @@ export interface SessionOptions {
   memoryDirectories: string[];
   /** Claude only: the files a running /review reads, which a run outside a turn may not change. */
   reviewHold?: () => ReviewHold | undefined;
+  /** Claude only. a notification run must have checkout access before its first tool call. */
+  checkoutReady?: () => boolean | Promise<boolean>;
   /** owned conversations use Witch's policy; isolated probes and answers retain native defaults. */
   automaticCompaction?: true;
   /** Codex only: starts the thread with no MCP server and every spell disabled, and fails if it can't list the spells or Codex still exposes a server. */

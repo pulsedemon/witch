@@ -1,3 +1,5 @@
+import type { SessionLink } from './session-link.js';
+import type { CoordinationSnapshot } from './coordination/coordination-state.js';
 import { waitWhile } from './snapshot.js';
 import { errorMessage } from '../errors.js';
 import type { AgentSession, SendOptions, TurnResult } from '../agents/types.js';
@@ -77,6 +79,94 @@ export async function compactSession(
 
   // a snapshot listener can cancel from inside the notice
   return cancelled() ? interrupted : result;
+}
+
+/** native hooks restore context before continuation; a context-only steer covers missing hook restoration. */
+export function resendAfterCompaction(
+  session: AgentSession,
+  {
+    link,
+    compaction,
+    host,
+    resends,
+  }: {
+    link: SessionLink;
+    compaction: Compaction;
+    host: {
+      cancelled(): boolean;
+
+      notice(text: string): void;
+    };
+    resends: Set<Promise<void>>;
+  },
+  context: () => Promise<{ text?: string; policy?: CoordinationSnapshot }>,
+  delivered: (policy: CoordinationSnapshot) => void,
+): () => void {
+  let stopped = false;
+  let restored: { policy?: CoordinationSnapshot } | undefined;
+  const ended = Promise.withResolvers<void>();
+  const live = () => !stopped && !host.cancelled() && link.session === session;
+
+  const stopHook = session.restoreCompactionContext?.(async () => {
+    const { text, policy } = await context();
+
+    if (!live()) return;
+
+    restored = text === undefined ? undefined : { policy };
+
+    return text;
+  });
+
+  const resend = async () => {
+    const { text, policy } = await context();
+
+    if (!text || !live()) return;
+
+    const steer = () =>
+      session.steer(
+        `Witch context, sent again after the conversation compacted:\n\n${text}`,
+        { contextOnly: true },
+      );
+
+    // Claude takes no steer until a manual compaction completes
+    let accepted = await steer();
+
+    if (!accepted) {
+      await compaction.busy;
+      accepted = live() && (await steer());
+    }
+
+    if (accepted && policy) delivered(policy);
+  };
+
+  const unsubscribe = link.onCompacted(() => {
+    if (restored) {
+      const { policy } = restored;
+      restored = undefined;
+
+      // the hook's context is in place by now, and Claude takes no correction until a manual compaction completes
+      if (policy)
+        void Promise.resolve(compaction.busy).then(() => {
+          if (live()) delivered(policy);
+        });
+
+      return;
+    }
+
+    const resending: Promise<void> = Promise.race([
+      resend().catch((error: unknown) => host.notice(errorMessage(error))),
+      ended.promise,
+    ]).finally(() => resends.delete(resending));
+
+    resends.add(resending);
+  });
+
+  return () => {
+    stopped = true;
+    ended.resolve();
+    stopHook?.();
+    unsubscribe();
+  };
 }
 
 /** a manual request blocks delivery until native completion and the next command's admission window. */

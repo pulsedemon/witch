@@ -1,5 +1,7 @@
 import type { Coordinator } from '../coordinator.js';
 import { changed } from './checkout-git.js';
+import { retryDue, retryRefresh } from './install-refresh.js';
+import { peerTurnIn } from './merged.js';
 import type { MergeCleanup } from './merged.js';
 import type { Repository, RepositoryWatch } from './repository.js';
 import type { PullRequest } from './pull-requests.js';
@@ -47,9 +49,15 @@ export function watchMerges(
   repository: Pick<RepositoryWatch, 'snapshot' | 'subscribe' | 'unfollow'>,
   coordinator: Pick<
     Coordinator,
-    'snapshot' | 'subscribe' | 'cleanUpMerge' | 'notice'
+    | 'snapshot'
+    | 'subscribe'
+    | 'cleanUpMerge'
+    | 'cleaning'
+    | 'notice'
+    | 'installNotice'
   >,
   install?: string,
+  due: typeof retryDue = retryDue,
 ): () => void {
   const merges = new Map<string, Merge>();
   let pending: NodeJS.Immediate | undefined;
@@ -293,12 +301,56 @@ export function watchMerges(
     schedule();
   };
 
+  let refreshing = false;
+  const probing = new AbortController();
+
+  /**
+   * retries a recorded refresh of the checkout Witch runs from. only this timer starts one, so a retry's own publishes
+   * can't schedule the next, and a tick that finds none due leaves the conversation alone.
+   */
+  const refresh = async () => {
+    // the session checkout's own changes say nothing about the install checkout
+    if (!install || refreshing || gate(undefined) || unsaveable()) return;
+
+    refreshing = true;
+
+    try {
+      const base = await due(install, probing.signal).catch(() => undefined);
+      const { conversation } = coordinator.snapshot;
+
+      if (!base || !conversation || stopped || gate(undefined)) return;
+
+      const failure = await coordinator.cleaning((signal, store) =>
+        retryRefresh(
+          install,
+          base,
+          signal,
+          (text) => coordinator.installNotice(base, text, 'built'),
+          {
+            held: () => peerTurnIn(store, conversation.id, install, signal),
+          },
+        ),
+      );
+
+      if (failure && !stopped && !unsaveable())
+        coordinator.installNotice(base, failure, 'failed');
+    } finally {
+      refreshing = false;
+    }
+  };
+
+  const refreshes = install
+    ? setInterval(() => void refresh().catch(() => undefined), 30_000).unref()
+    : undefined;
+
   const stops = [repository.subscribe(retry), coordinator.subscribe(schedule)];
   schedule();
 
   return () => {
     stopped = true;
     clearImmediate(pending);
+    clearInterval(refreshes);
+    probing.abort();
 
     for (const { timer, held } of merges.values()) {
       clearTimeout(timer);

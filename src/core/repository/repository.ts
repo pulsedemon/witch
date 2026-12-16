@@ -106,11 +106,21 @@ export async function statusEnv(
   run: Run,
   cwd: string,
 ): Promise<NodeJS.ProcessEnv> {
+  return (await statusSettings(run, cwd)).env;
+}
+
+/** without a local clean filter, a working copy that matches the index after filtering can look modified. */
+export async function statusSettings(run: Run, cwd: string) {
+  const overrides = await filterless(run, cwd);
+
   return {
-    ...((await filterless(run, cwd)) ?? process.env),
-    GIT_NO_LAZY_FETCH: '1',
-    // older Git ignores GIT_NO_LAZY_FETCH, so transports stay disabled too
-    GIT_ALLOW_PROTOCOL: '',
+    filtersDisabled: !!overrides,
+    env: {
+      ...(overrides ?? process.env),
+      GIT_NO_LAZY_FETCH: '1',
+      // older Git ignores GIT_NO_LAZY_FETCH, so transports stay disabled too
+      GIT_ALLOW_PROTOCOL: '',
+    },
   };
 }
 

@@ -11,20 +11,9 @@ import {
   answerNotice,
   type PeerRequest,
 } from './coordination/peer-requests.js';
-import {
-  checkLabel,
-  repairContinuation,
-  type Repair,
-} from './repository/pr-repair.js';
+import { checkLabel, type Repair } from './repository/pr-repair.js';
 import type { MergeFollowup } from './repository/merge-continuation.js';
-import {
-  continuationInstruction,
-  type ReviewContinuation,
-} from './review/review-continuation.js';
-import {
-  reviewInstruction,
-  type ReviewBatch,
-} from './review/feedback-receipts.js';
+import type { ReviewBatch } from './review/feedback-receipts.js';
 
 export interface TurnNotice {
   requests?: readonly PeerRequest[];
@@ -58,21 +47,6 @@ export function turnNotice(
       : `Continuing after #${merge.pullRequest.number} merged.`;
 
   return prompt;
-}
-
-/** Witch's instruction for a review's continuation. it repeats the parked feedback turn's instruction, or gives a repair its pre-push steps, so a handoff meanwhile can't lose its pull request, batch or publication rules. */
-export function resumed(
-  continuation: ReviewContinuation,
-  { review, repair }: TurnNotice,
-): string {
-  const prompt = continuationInstruction(continuation, !!review, !!repair);
-
-  if (review)
-    return `${prompt}\n\nThe review-feedback turn this continues had this instruction:\n${reviewInstruction(review)}`;
-
-  return repair
-    ? `${prompt}\n\n${repairContinuation(repair, continuation.limit)}`
-    : prompt;
 }
 
 interface OutputHost {

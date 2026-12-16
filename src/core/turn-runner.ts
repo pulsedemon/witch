@@ -1,4 +1,4 @@
-import { resumed, turnNotice, type TurnNotice } from './conversation-output.js';
+import { turnNotice, type TurnNotice } from './conversation-output.js';
 import { submitShell, turnSubmission } from './runtime/submission.js';
 import { settleMemory } from './memory-settlement.js';
 import { randomUUID } from 'node:crypto';
@@ -10,15 +10,19 @@ import type { Memory, MemoryScope } from '../memory/memory.js';
 import type { Workspace } from '../memory/workspace.js';
 import type { ConversationStore } from '../persistence/store.js';
 import { endActivity, type Activity } from './activity.js';
-import { compactSession, type Compaction } from './compaction.js';
+import {
+  compactSession,
+  resendAfterCompaction,
+  type Compaction,
+} from './compaction.js';
 import type { SessionCoordination } from './coordination/coordination.js';
 import {
   watchClaimPolicy,
   type ClaimPolicyWatch,
 } from './coordination/coordination-policy.js';
-import type { CoordinationSnapshot } from './coordination/coordination-state.js';
 import type { FeedbackController } from './review/feedback-controller.js';
 import {
+  continuationInstruction,
   reviewReport,
   type ReviewContinuation,
 } from './review/review-continuation.js';
@@ -43,7 +47,8 @@ import {
 import { repairInstruction, type Repair } from './repository/pr-repair.js';
 import type { Conflict } from './repository/repository.js';
 import type { SessionLink } from './session-link.js';
-import type { RuntimeSwitch, TurnPlacement } from './runtime-switch.js';
+import type { RuntimeSwitch } from './runtime-switch.js';
+import type { TurnPlacement } from './handoff.js';
 import type { Snapshot } from './snapshot.js';
 import {
   recordDelivery,
@@ -79,7 +84,7 @@ const unsentInput = (): TurnResult => ({
 
 interface TurnOptions extends TurnNotice {
   placement?: TurnPlacement;
-  /** rechecks a pending usage switch after continuation setup. */
+  /** after setup, cancel dispatch for a superseding switch or review, or input a retry must yield to. */
   canDispatch?: () => boolean;
   delivered?: () => void;
   /** takes the batch out of the saved queue when publishing its row. */
@@ -98,11 +103,19 @@ interface TurnOptions extends TurnNotice {
    */
   refused?: (error: string, moved?: boolean) => void;
   checkTip?: () => Promise<string | undefined>;
-  /** untrusted text sent through the familiar-report channel, as a /review continuation's outcome or a correction's findings, marked once sent. */
-  report?: { text: string; sent?: true };
+  /** untrusted review text sent through the familiar-report channel. */
+  report?: {
+    text: string;
+    /** the native result once a bound turn sends the report, used to settle or retain it. */
+    receipt?: TurnResult;
+    /** recheck the checkout at dispatch before sending a retry or successor's report. */
+    handoff?: boolean;
+  };
   /** saved images the turn sends as they are, as a handoff's continuation resends its unfinished turn's. */
   images?: readonly string[];
 }
+
+type CompactOptions = Pick<TurnOptions, 'queued' | 'bound' | 'placement'>;
 
 interface FamiliarReport {
   text: string;
@@ -132,6 +145,8 @@ interface TurnHost {
   conflict(): Conflict | undefined;
 
   cancelled(): boolean;
+
+  halted(): boolean;
 
   deliveryHeld(joiningCompaction?: boolean): boolean;
 
@@ -393,7 +408,6 @@ export class TurnRunner {
   /** the turn's final answer once it and its memory publication settle. */
   async reviewCorrection(
     { instruction, report }: Correction,
-    halted: () => boolean,
     delivered?: () => void,
   ): Promise<string | undefined> {
     const conversation = this.host.conversation();
@@ -407,7 +421,7 @@ export class TurnRunner {
     if (
       done?.status !== 'completed' ||
       this.host.cancelled() ||
-      halted() ||
+      this.host.halted() ||
       conversation.activity
     )
       return;
@@ -475,11 +489,14 @@ export class TurnRunner {
     continuation: ReviewContinuation,
     owner: {
       checkTip?: () => Promise<string | undefined>;
+      pending(): boolean;
+
+      inputWaiting(): boolean;
       review?: ReviewBatch;
       repair?: Repair;
       refused: (error: string) => void;
     },
-  ): Promise<TurnResult | undefined> {
+  ) {
     const kind = owner.repair
       ? 'repair'
       : owner.review
@@ -487,29 +504,99 @@ export class TurnRunner {
         : 'continuation';
 
     const conversation = this.host.conversation().id;
+    const pending = owner.pending();
+    let recompose = false;
+    let yieldedToInput = false;
 
     // the outcome quotes reviewer output, so it goes as an untrusted report beside Witch's own instruction
     const report: NonNullable<TurnOptions['report']> = {
       text: reviewReport(continuation),
+      handoff: !!continuation.handoff,
     };
 
     let result: TurnResult | undefined;
+    let parked = false;
+    let feedbackFinished = false;
+    const stop = this.reportSignal;
 
     try {
       await this.steerableTurn(async () => {
-        result = await this.run(resumed(continuation, owner), kind, {
-          ...owner,
-          report,
-          bound: true,
-          silent: 'correction',
-        });
-      });
-    } finally {
-      // a sent report settles with the native result; one never sent waits for a later turn
-      if (!report.sent) this.retainReport(conversation, report.text);
-    }
+        // queued work may have finished the batch. expanded verification has its own result path.
+        if (
+          report.handoff &&
+          owner.review &&
+          (await this.feedback.hasResult(owner.review, stop))
+        )
+          return;
 
-    return result;
+        result = await this.run(
+          continuationInstruction(continuation, { ...owner, pending }),
+          kind,
+          {
+            ...owner,
+            canDispatch: () => {
+              if (this.host.halted()) return false;
+
+              if (!pending && owner.pending()) recompose = true;
+
+              if (report.handoff && owner.inputWaiting()) yieldedToInput = true;
+
+              return !recompose && !yieldedToInput;
+            },
+            report,
+            bound: true,
+            silent: 'correction',
+          },
+        );
+
+        // a pending successor has its own receipt check. otherwise a written result leaves only reconciliation.
+        if (
+          result?.status === 'failed' &&
+          result.exhausted &&
+          owner.review &&
+          !owner.pending() &&
+          (await this.feedback.hasResult(owner.review, stop))
+        ) {
+          feedbackFinished = true;
+          this.host.failed(true);
+        }
+      });
+
+      if (!feedbackFinished && !this.host.snapshot().error) {
+        const exhausted =
+          result?.status === 'failed' && result.exhausted ? result : undefined;
+
+        const started =
+          !!report.receipt &&
+          !result?.inputUnsent &&
+          report.receipt.familiarReportDelivery !== 'unread';
+
+        if (this.host.cancelled()) {
+          // no switch holds the queue after source settlement or during destination setup.
+          if (exhausted || (report.handoff && !started)) this.host.failed(true);
+        } else if (
+          result?.status === 'interrupted' &&
+          (yieldedToInput || (recompose && owner.pending()))
+        ) {
+          parked = true;
+
+          return { recompose: true };
+        } else if (exhausted) {
+          parked = true;
+
+          return { exhausted, started };
+        }
+      }
+
+      return { result };
+    } finally {
+      // the parked review owns the report until its instruction is current and can run.
+      if (!parked) {
+        if (report.receipt && !feedbackFinished)
+          this.settleReport(conversation, report.text, report.receipt);
+        else this.retainReport(conversation, report.text);
+      }
+    }
   }
 
   /** settled as inbox reports are: unread waits for a later turn, unconfirmed shows in a notice. */
@@ -644,12 +731,7 @@ export class TurnRunner {
 
     if (usage !== undefined && usage >= compactAt) {
       this.host.publish({ phase: 'compacting' });
-
-      const compacted = await this.compact(
-        scope,
-        options.queued,
-        options.placement,
-      );
+      const compacted = await this.compact(scope, options);
 
       if (compacted.status !== 'completed' && !compacted.inputUnsent)
         return compacted;
@@ -774,12 +856,9 @@ export class TurnRunner {
     if (!session || over()) return interrupted();
 
     const command = kind === 'turn' ? shellCommand(prompt) : undefined;
+    const typed = queued && command === undefined;
 
-    if (!answer)
-      this.coordination?.beginTurn(
-        activity.id,
-        queued && command === undefined,
-      );
+    if (!answer) this.coordination?.beginTurn(activity.id, typed);
 
     let batch: PeerAnswerBatch | undefined;
     const direct: Promise<boolean>[] = [];
@@ -903,7 +982,7 @@ export class TurnRunner {
       // aborted an earlier controller, so a cancelled turn starts none
       const images = options.images
         ? [...options.images]
-        : queued && command === undefined && !over()
+        : typed && !over()
           ? await this.host.prepareImages(prompt).catch((error: unknown) => {
               if (over()) return [];
 
@@ -984,11 +1063,6 @@ export class TurnRunner {
 
           if (silent === 'reports' && !eligible) return unsentInput();
 
-          const tip =
-            options.checkTip && !over() && !checking.aborted
-              ? await options.checkTip()
-              : undefined;
-
           // a read published during an awaited check can have replaced the one that confirmed the pull request
           const lost = () =>
             bound && owned
@@ -998,16 +1072,32 @@ export class TurnRunner {
                 ) ?? (headChanged() ? headMoved : undefined))
               : undefined;
 
-          const refusal = tip ?? lost();
+          const checked = async () => {
+            // the checkout can change while the receipt lookup is pending.
+            if (
+              report?.handoff &&
+              review &&
+              (await this.feedback.hasResult(review, checking))
+            )
+              return false;
 
-          if (refusal !== undefined && !over() && !checking.aborted)
-            refused?.(refusal);
+            const tip =
+              options.checkTip && !over() && !checking.aborted
+                ? await options.checkTip()
+                : undefined;
+
+            const refusal = tip ?? lost();
+
+            if (refusal !== undefined && !over() && !checking.aborted)
+              refused?.(refusal);
+
+            return refusal === undefined && !over() && !checking.aborted;
+          };
 
           if (
             over() ||
             blocked() ||
-            refusal !== undefined ||
-            (options.checkTip && checking.aborted)
+            ((options.checkTip || (bound && owned)) && !(await checked()))
           )
             result =
               review || blocked() || eligible
@@ -1020,8 +1110,14 @@ export class TurnRunner {
             generation = this.link.generation;
             let watch: ClaimPolicyWatch | undefined = undefined;
 
-            const stopResend = this.resendAfterCompaction(
+            const stopResend = resendAfterCompaction(
               session,
+              {
+                link: this.link,
+                compaction: this.compaction,
+                host: this.host,
+                resends: this.resends,
+              },
               async () => {
                 const current = await this.coordination?.context(scope.project);
 
@@ -1041,10 +1137,9 @@ export class TurnRunner {
                 silent === 'reports',
               );
 
-            if (report && !reports) report.sent = true;
-
             const dispatch = () => {
-              if (over() || blocked()) return false;
+              if (over() || blocked() || (bound && checking.aborted))
+                return false;
 
               const why = lost();
 
@@ -1054,8 +1149,7 @@ export class TurnRunner {
             };
 
             const join = () => {
-              if (queued && command === undefined)
-                steering = this.host.steerQueued();
+              if (typed) steering = this.host.steerQueued();
             };
 
             const submission =
@@ -1078,22 +1172,24 @@ export class TurnRunner {
               ...submission,
               skill: skillCall(prompt, this.host.snapshot().skills),
               context: input.context,
-              ...((placement ||
-                canDispatch ||
-                (bound && owned) ||
-                (queued && command === undefined)) && {
+              ...(report?.handoff && { canInjectContext: checked }),
+              ...((placement || canDispatch || typed) && {
                 canDispatch: dispatch,
               }),
               ...(reports
                 ? { familiarReports: reports.prepare }
-                : report && { familiarReports: [report.text] }),
+                : report && {
+                    familiarReports: report.handoff
+                      ? async () => ((await checked()) ? [report.text] : false)
+                      : [report.text],
+                  }),
               purpose: purposes[kind],
               answer: batch && {
                 outputSchema: peerAnswerOutputSchema,
                 requestFile: batch.file,
               },
               images,
-              ...(queued && command === undefined && { typed: true as const }),
+              ...(typed && { typed }),
             });
 
             inputSent = true;
@@ -1142,11 +1238,8 @@ export class TurnRunner {
       const vetoed =
         result.inputUnsent && (placement?.vetoed || closedBeforeStart());
 
-      if (vetoed && report) delete report.sent;
-
-      // a correction's findings belong to its /review, which counts them on `delivered` and never retains them
-      if (report?.sent && kind !== 'correction')
-        this.settleReport(conversation.id, report.text, result);
+      // a later memory failure cannot undo delivery of the outcome
+      if (bound && report && inputSent && !vetoed) report.receipt = result;
 
       // first, so the prompts the turn left unread go ahead of those a refused steer gives back
       await steering;
@@ -1231,6 +1324,7 @@ export class TurnRunner {
           activity,
           this.compaction.failure ?? result,
           this.compaction.failure ? undefined : ownsWrites,
+          bound,
         );
 
       if (result.status === 'completed' && !answer && !back) {
@@ -1243,7 +1337,7 @@ export class TurnRunner {
 
         if (
           kind !== 'handoff' &&
-          (!automatic || pendingHandoff?.balanced) &&
+          (!automatic || pendingHandoff?.balanced || report?.handoff) &&
           pendingHandoff === conversation.handoff
         )
           delete conversation.handoff;
@@ -1271,97 +1365,16 @@ export class TurnRunner {
     }
   }
 
-  /** native hooks restore context before continuation; a context-only steer covers missing hook restoration. */
-  private resendAfterCompaction(
-    session: AgentSession,
-    context: () => Promise<{ text?: string; policy?: CoordinationSnapshot }>,
-    delivered: (policy: CoordinationSnapshot) => void,
-  ): () => void {
-    let stopped = false;
-    let restored: { policy?: CoordinationSnapshot } | undefined;
-    const ended = Promise.withResolvers<void>();
-
-    const live = () =>
-      !stopped && !this.host.cancelled() && this.link.session === session;
-
-    const stopHook = session.restoreCompactionContext?.(async () => {
-      const { text, policy } = await context();
-
-      if (!live()) return;
-
-      restored = text === undefined ? undefined : { policy };
-
-      return text;
-    });
-
-    const resend = async () => {
-      const { text, policy } = await context();
-
-      if (!text || !live()) return;
-
-      const steer = () =>
-        session.steer(
-          `Witch context, sent again after the conversation compacted:\n\n${text}`,
-          { contextOnly: true },
-        );
-
-      // Claude takes no steer until a manual compaction completes
-      let accepted = await steer();
-
-      if (!accepted) {
-        await this.compaction.busy;
-        accepted = live() && (await steer());
-      }
-
-      if (accepted && policy) delivered(policy);
-    };
-
-    const unsubscribe = this.link.onCompacted(() => {
-      if (restored) {
-        const { policy } = restored;
-        restored = undefined;
-
-        // the hook's context is in place by now, and Claude takes no correction until a manual compaction completes
-        if (policy)
-          void Promise.resolve(this.compaction.busy).then(() => {
-            if (live()) delivered(policy);
-          });
-
-        return;
-      }
-
-      const resending: Promise<void> = Promise.race([
-        resend().catch((error: unknown) =>
-          this.host.notice(errorMessage(error)),
-        ),
-        ended.promise,
-      ]).finally(() => this.resends.delete(resending));
-
-      this.resends.add(resending);
-    });
-
-    return () => {
-      stopped = true;
-      ended.resolve();
-      stopHook?.();
-      unsubscribe();
-    };
-  }
-
   compact(
     read?: MemoryScope,
-    queued = false,
-    placement?: TurnPlacement,
+    options: CompactOptions = {},
   ): Promise<TurnResult> {
-    return this.compaction.automatic(() =>
-      this.compactActivity(read, queued, placement),
-    );
+    return this.compaction.automatic(() => this.compactActivity(read, options));
   }
 
   private async compactActivity(
     read: MemoryScope | undefined,
-    queued: boolean,
-    placement?: TurnPlacement,
+    { queued, bound, placement }: CompactOptions,
   ): Promise<TurnResult> {
     const { activity, scope } = await this.host.beginActivity('turn', read);
 
@@ -1370,10 +1383,7 @@ export class TurnRunner {
       (!queued || !this.host.deliveryHeld(true));
 
     const result = await compactSession(
-      () =>
-        queued
-          ? this.link.connect(undefined, scope, undefined, admitted)
-          : this.link.connect(undefined, scope),
+      () => this.connectForTurn(scope, queued ? admitted : undefined),
       () => this.host.cancelled(),
       (text) => this.host.notice(text),
       admitted,
@@ -1397,8 +1407,11 @@ export class TurnRunner {
     if (result.inputUnsent && result.status !== 'failed') return result;
 
     this.recordExhaustion(activity, result);
-    this.host.failed(result.status !== 'completed');
-    await this.finishActivity(activity, result);
+
+    if (result.status !== 'failed')
+      this.host.failed(result.status !== 'completed');
+
+    await this.finishActivity(activity, result, undefined, bound);
     await this.host.save();
 
     if (this.host.cancelled()) this.host.failed(true);
@@ -1423,6 +1436,7 @@ export class TurnRunner {
     activity: Activity,
     result: TurnResult,
     ownsWrites?: () => boolean,
+    bound = false,
   ): Promise<void> {
     const conversation = this.host.conversation();
     const completed = result.status === 'completed';
@@ -1431,7 +1445,9 @@ export class TurnRunner {
     if (!completed) {
       this.host.notice(result.error ?? 'Turn interrupted');
 
-      if (result.status === 'failed') this.host.failed(true);
+      // a terminal failure drops any successor review this follow-up has already admitted
+      if (result.status === 'failed' && !(bound && result.exhausted))
+        this.host.failed(true);
     }
 
     await endActivity(
@@ -1452,9 +1468,14 @@ export class TurnRunner {
     if (completed) this.usage.others(activity.agent, conversation.cwd);
   }
 
-  private async connectForTurn(scope?: MemoryScope) {
+  private async connectForTurn(scope: MemoryScope, ready?: () => boolean) {
     try {
-      return await this.link.connect(this.host.conversation().agent, scope);
+      return await this.link.connect(
+        undefined,
+        scope,
+        undefined,
+        ready ?? 'opening',
+      );
     } catch (error) {
       if (!this.host.cancelled() || !aborted(error)) throw error;
     }
