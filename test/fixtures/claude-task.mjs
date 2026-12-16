@@ -88,13 +88,19 @@ if (mode === 'claude-signaled' || mode === 'claude-exit-mid-prompt') {
   // start the watch before closing stdin so Linux can't reuse fd 0 for inotify.
   const brokenPipe = marker('broken-pipe');
   closeSync(0);
+  // the wrapper must observe the write error before the child exits.
   await brokenPipe;
   process.kill(process.pid, 'SIGTERM');
 }
 
 const emit = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const session_id = 'native-review';
-// a plan review keeps stdin open after its task input, so the input is its frame count: the prompt, plus a lean launch's settings request
+const argv = process.argv.slice(2);
+
+const { hooks, disableAllHooks } = JSON.parse(
+  argv[argv.indexOf('--settings') + 1],
+);
+
 const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
 
 const nextFrame = async () => {
@@ -109,7 +115,8 @@ const nextFrame = async () => {
 
 const input = [];
 
-while (input.length < (process.argv.includes('--strict-mcp-config') ? 2 : 1)) {
+// reviews keep stdin open. only a lean launch sends a settings request after the prompt.
+while (input.length < (disableAllHooks ? 2 : 1)) {
   const frame = await nextFrame();
 
   if (!frame) break;
@@ -136,16 +143,12 @@ const responseModel =
 
 const launch = {
   pid: process.pid,
-  argv: process.argv.slice(2),
+  argv,
   prompt: input.find((frame) => frame.type === 'user')?.message.content,
   input,
   mark: process.env.WITCH_FAMILIAR_MARK,
   tmp: process.env.TMPDIR,
 };
-
-const { hooks } = JSON.parse(
-  launch.argv[launch.argv.indexOf('--settings') + 1],
-);
 
 const effort = mode === 'claude-effort-gated';
 const report = effort && hooks && gate('report');
@@ -188,7 +191,7 @@ if (settings)
           },
   });
 
-for (const id of ['read-a', 'read-a', 'read-b'])
+const read = (id) =>
   emit({
     type: 'assistant',
     session_id,
@@ -205,6 +208,11 @@ for (const id of ['read-a', 'read-a', 'read-b'])
       ],
     },
   });
+
+read('read-a');
+read('read-a');
+
+if (mode !== 'later-turn') read('read-b');
 
 process.stderr.write('native stderr\n');
 const answer = '{"verdict":"final"}';
@@ -319,6 +327,9 @@ if (release) await release;
 if (mode === 'send-deadline') await marker('send-deadline-fired');
 
 emit(result);
+
+// the second tool's progress tells the test that the wrapper consumed the first result.
+if (mode === 'later-turn') read('read-b');
 
 if (mode === 'claude-denied-then-result')
   emit({ ...result, permission_denials: [] });
