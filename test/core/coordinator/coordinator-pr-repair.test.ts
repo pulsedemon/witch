@@ -1345,7 +1345,7 @@ test("losing the claim during a repair's pre-push review stops it before its con
 test.for([
   [
     'conflict',
-    "Follow the push review rule's scope and exemptions, reviewing the files whose conflicts the repair resolved.",
+    "Follow the push review rule's scope and exemptions, reviewing the files whose conflicts the repair resolved and every other file the repair edited.",
   ],
   [
     'check',
