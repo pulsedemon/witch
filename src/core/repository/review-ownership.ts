@@ -281,6 +281,13 @@ export class ReviewOwnership {
     return mismatch(this.port.current(), scope, pr, bound) ?? { scope, claim };
   }
 
+  /** which condition of the status as it stands fails a bound review's pull request, or nothing while it confirms it. reads nothing. */
+  unconfirmed(pr: PullRequest, bound: Bound): string | undefined {
+    const scope = this.port.current();
+
+    return mismatch(scope, scope, pr, bound);
+  }
+
   /** `project` is the one the caller's turn just read, which saves reading it again. `report` gets the condition that failed. */
   async owns(
     id: string,

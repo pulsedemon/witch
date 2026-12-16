@@ -49,8 +49,6 @@ import {
   repairInstruction,
   type Repair,
 } from './repository/pr-repair.js';
-import type { PullRequest } from './repository/pull-requests.js';
-import { unbound } from './repository/review-ownership.js';
 import type { Conflict } from './repository/repository.js';
 import type { SessionLink } from './session-link.js';
 import type { Snapshot } from './snapshot.js';
@@ -217,21 +215,6 @@ async function settleSteers(
 }
 
 const headMoved = "its pull request's head changed";
-
-/** why the status no longer confirms a blocked-merge repair's open pull request, base and published head, or nothing while it does. */
-function blockedLost(
-  { pullRequest }: Repair,
-  read?: PullRequest,
-): string | undefined {
-  if (
-    read?.url !== pullRequest.url ||
-    read.state !== 'OPEN' ||
-    read.base !== pullRequest.base
-  )
-    return unbound;
-
-  if (read.commit !== pullRequest.commit) return headMoved;
-}
 
 /** Witch's instruction for a review's continuation. it repeats the parked feedback turn's instruction, or gives a repair its pre-push steps, so a handoff meanwhile can't lose its pull request, batch or publication rules. */
 function resumed(
@@ -885,6 +868,12 @@ export class TurnRunner {
       let input = await context();
       const owned = review ?? repair;
 
+      // its receipt has no head, so a blocked repair dispatched for a head already replaced would spend the new one's
+      const headChanged = () =>
+        !!repair?.blocked &&
+        this.coordination?.observedPullRequest(scope.project, bound)?.commit !==
+          repair.pullRequest.commit;
+
       if (owned) {
         let refusal: string | undefined;
         let reason = '';
@@ -909,12 +898,7 @@ export class TurnRunner {
           refusal = errorMessage(error);
         }
 
-        // its receipt has no head, so a blocked repair dispatched for a head already replaced would spend the new one's
-        const moved =
-          refusal === undefined &&
-          !!repair?.blocked &&
-          this.coordination?.observedPullRequest(scope.project, bound)
-            ?.commit !== repair.pullRequest.commit;
+        const moved = refusal === undefined && headChanged();
 
         if (refusal !== undefined || moved) {
           // a stop or restart also fails the check, and leaves the repair attempted
@@ -994,15 +978,16 @@ export class TurnRunner {
               ? await options.checkTip()
               : undefined;
 
-          // a read published during the checks above can have replaced the one the head guard compared
-          const refusal =
-            tip ??
-            (bound && repair?.blocked
-              ? blockedLost(
-                  repair,
-                  this.coordination?.observedPullRequest(scope.project, bound),
-                )
-              : undefined);
+          // a read published during an awaited check can have replaced the one that confirmed the pull request
+          const lost = () =>
+            bound && owned
+              ? (this.coordination?.reviews.unconfirmed(
+                  owned.pullRequest,
+                  review ? 'feedback' : 'repair',
+                ) ?? (headChanged() ? headMoved : undefined))
+              : undefined;
+
+          const refusal = tip ?? lost();
 
           if (refusal !== undefined && !over() && !checking.aborted)
             refused?.(refusal);
@@ -1053,8 +1038,19 @@ export class TurnRunner {
             const sending = session.send(input.prompt, {
               skill: skillCall(prompt, this.host.snapshot().skills),
               context: input.context,
-              ...((canDispatch || (queued && command === undefined)) && {
-                canDispatch: () => !over() && !held(),
+              ...((canDispatch ||
+                (bound && owned) ||
+                (queued && command === undefined)) && {
+                // the adapter awaits its own setup before it sends
+                canDispatch: () => {
+                  if (over() || held()) return false;
+
+                  const why = lost();
+
+                  if (why !== undefined) refused?.(why);
+
+                  return why === undefined;
+                },
               }),
               ...(reports
                 ? { familiarReports: reports.prepare }

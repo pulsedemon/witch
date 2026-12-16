@@ -49,7 +49,14 @@ test("a repair's review and its continuation run on the real watcher's view of a
           headRefOid: head(1),
           baseRefName: 'main',
           mergeable: 'CONFLICTING',
-          statusCheckRollup: [],
+          statusCheckRollup: [
+            {
+              __typename: 'CheckRun',
+              name: 'ci',
+              status: 'COMPLETED',
+              conclusion: 'SUCCESS',
+            },
+          ],
         }),
       };
     },
@@ -305,6 +312,92 @@ test("a blocked-merge repair's continuation stops when a read changes the head d
     s.notices().filter((text) => text.startsWith('Witch stopped /review')),
     [
       "Witch stopped /review plan.md before its continuation: its pull request's head changed",
+    ],
+  );
+
+  assert.equal(continued(s), 0);
+});
+
+test("a conflict repair's continuation stops when a failed read replaces its pull request during its final checkout check", async (t) => {
+  const s = await setup(t);
+  const reviews = s.x.coordination.reviews;
+  const owns = reviews.owns.bind(reviews);
+  const gitIn = checkoutGit.gitIn;
+  const review = await reviewOn(s, repairPrefix, () => s.read());
+  let checks = 0;
+  let guarded = false;
+
+  // after the review, delivery's recheck comes first and the continuation turn's own check second
+  vi.spyOn(reviews, 'owns').mockImplementation(async (...args) => {
+    const owned = await owns(...args);
+
+    if (review.mock.calls.length && ++checks === 2) guarded = true;
+
+    return owned;
+  });
+
+  vi.spyOn(checkoutGit, 'gitIn').mockImplementation((...args) => {
+    if (guarded) {
+      guarded = false;
+
+      s.x.coordination.updateRepository({
+        ...s.read(),
+        pullRequest: undefined,
+        pullRequestFailure: 'HTTP 502',
+      });
+    }
+
+    return gitIn(...args);
+  });
+
+  s.observe(s.read());
+
+  await s.afterAutomatic(() =>
+    s.notices().some((text) => text.startsWith('Witch stopped /review')),
+  );
+
+  assert.deepEqual(
+    s.notices().filter((text) => text.startsWith('Witch stopped /review')),
+    [
+      'Witch stopped /review plan.md before its continuation: this checkout has no confirmed pull request and its last refresh reported an error',
+    ],
+  );
+
+  assert.equal(continued(s), 0);
+});
+
+test("a conflict repair's continuation stays unsent when a failed read replaces its pull request during the native runtime's setup", async (t) => {
+  const s = await setup(t);
+  await reviewOn(s, repairPrefix, () => s.read());
+  const { session } = s.x.a.sessions.at(-1)!;
+  const send = session.send.bind(session);
+
+  vi.spyOn(session, 'send').mockImplementation(async (prompt, options) => {
+    if (!prompt.startsWith(follow)) return send(prompt, options);
+
+    s.x.coordination.updateRepository({
+      ...s.read(),
+      pullRequest: undefined,
+      pullRequestFailure: 'HTTP 502',
+    });
+
+    // as the adapters do once their setup ends
+    if (options?.canDispatch?.() === false)
+      return { status: 'interrupted', text: '', inputUnsent: true };
+
+    return send(prompt, options);
+  });
+
+  s.observe(s.read());
+
+  await s.afterAutomatic(() =>
+    s.notices().some((text) => text.startsWith('Witch stopped /review')),
+  );
+
+  assert.deepEqual(
+    s.notices().filter((text) => text.startsWith('Witch stopped /review')),
+    [
+      'Witch stopped /review plan.md before its continuation: this checkout has no confirmed pull request and its last refresh reported an error',
     ],
   );
 

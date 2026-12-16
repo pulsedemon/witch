@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
+import * as checkoutGit from '../../../src/core/repository/checkout-git.js';
 import type { PullRequest } from '../../../src/core/repository/pull-requests.js';
 import { reply, setup } from '../../fixtures/feedback-reviews.js';
 import { until } from '../../fixtures/within.js';
@@ -123,4 +124,60 @@ test('a turn gets no review watch for a pull request its kept read reports close
       state,
     );
   }
+});
+
+test('a feedback continuation stops when a failed read replaces its pull request during its final checkout check', async (t) => {
+  const x = await setup(t);
+  const review = vi.spyOn(x.c, 'review').mockResolvedValue(true);
+  const reviews = x.a.coordination.reviews;
+  const owns = reviews.owns.bind(reviews);
+  const gitIn = checkoutGit.gitIn;
+  let checks = 0;
+  let guarded = false;
+
+  x.a.a.onSend = async (prompt) => {
+    if (prompt.startsWith(feedbackTurn))
+      await x.a.coordination.requestReview!('plan.md');
+  };
+
+  // after the review, delivery's recheck comes first and the continuation turn's own check second
+  vi.spyOn(reviews, 'owns').mockImplementation(async (...args) => {
+    const owned = await owns(...args);
+
+    if (review.mock.calls.length && ++checks === 2) guarded = true;
+
+    return owned;
+  });
+
+  vi.spyOn(checkoutGit, 'gitIn').mockImplementation((...args) => {
+    if (guarded) {
+      guarded = false;
+
+      const view = {
+        ...x.repository,
+        pullRequest: undefined,
+        pullRequestFailure: 'HTTP 502',
+      };
+
+      x.a.coordination.updateRepository(view);
+      x.c.feedback.updateRepository(view);
+    }
+
+    return gitIn(...args);
+  });
+
+  await x.observe();
+
+  const stops = () =>
+    x.c.snapshot.items
+      .map(({ text }) => text)
+      .filter((text) => text.startsWith('Witch stopped /review'));
+
+  await until('the stop', () => stops().length > 0);
+
+  assert.deepEqual(stops(), [
+    'Witch stopped /review plan.md before its continuation: this checkout has no confirmed pull request and its last refresh reported an error',
+  ]);
+
+  assert.ok(!x.a.a.inputs.some(({ prompt }) => prompt.startsWith(followUp)));
 });
