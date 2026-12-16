@@ -108,6 +108,18 @@ test("only a repair that merges the base names the merge collision check, in its
     assert.doesNotMatch(text, /merge-collisions/);
 });
 
+test('only a conflict or check repair says what follows a blocker stop that leaves the review loop open', () => {
+  const binding = { owner: 'o', claim: 'c', pullRequest: openPullRequest() };
+
+  const again =
+    " When the review stopped on blockers and Witch's instruction above doesn't end the review loop, fix or decline each outstanding blocker, commit any fixes, apply the push review rule to the resulting change, and end this turn once Witch admits a /review that rule calls for. ";
+
+  for (const repair of [binding, { ...binding, failed: [{ name: 'verify' }] }])
+    assert.ok(repairContinuation(repair).includes(again));
+
+  assert.ok(!repairContinuation({ ...binding, blocked: true }).includes(again));
+});
+
 test('a conflict on the claimed pull request starts one repair turn per head and base, with its own instruction', async (t) => {
   const s = await setup(t);
   s.observe(s.read());

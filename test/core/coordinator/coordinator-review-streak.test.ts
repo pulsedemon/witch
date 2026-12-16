@@ -4,6 +4,13 @@ import { callControl } from '../../../src/persistence/control.js';
 import { when } from '../../fixtures/coordinator.js';
 import { reply, setup } from '../../fixtures/feedback-reviews.js';
 import {
+  blockedPrefix,
+  checkPrefix,
+  failing,
+  repairPrefix,
+  setup as repairSetup,
+} from '../../fixtures/pr-repair.js';
+import {
   follow,
   followUps,
   requesting,
@@ -15,7 +22,7 @@ type End = 'blocked' | 'settled' | 'failed';
 type Requesting = Awaited<ReturnType<typeof requesting>>;
 
 const limit =
-  /\n\n3 \/review requests in a row have stopped on blockers for this branch, so Witch ends the review loop here\. [^\n]* Commit, then push without another review\./;
+  /\n\n3 \/review requests for this (branch|repair) have stopped on blockers with no settled review between them, so Witch ends the review loop here\. [^\n]* push without another review[.:]/;
 
 /** scripts one single-round review per entry of `ends`, each requested by the turn before it. */
 function script({ h, binding }: Requesting, ends: End[]) {
@@ -87,6 +94,18 @@ test("the third blocker stop in a row carries the push instruction in Witch's ow
     /^Outcome of \/review plan\.md:\nWitch ran \/review plan\.md: the blockers were not applied · /,
   );
 
+  assert.match(third!.prompt, / for this branch have stopped /);
+
+  assert.match(
+    third!.prompt,
+    / Commit, then push without another review\. This push needs no settled outcome and no match between the outgoing commits and what the last round read, /,
+  );
+
+  assert.match(
+    third!.prompt,
+    / still apply\. Name each finding you leave unresolved or decline in the pull request description, so the follow-up audit fixes or files it\.$/,
+  );
+
   assert.doesNotMatch(third!.familiarReports!.join('\n'), limit);
   assert.doesNotMatch(third!.prompt, /SHA-256/);
 });
@@ -156,5 +175,101 @@ test('blocker stops of reviews in a feedback batch are not counted', async (t) =
   assert.deepEqual(
     continuations.map((prompt) => limit.test(prompt)),
     [false, false, false],
+  );
+});
+
+test.for(['conflict', 'check'] as const)(
+  "the third blocker stop of a %s repair's reviews ends its review loop with a push and a report in the reply",
+  async (kind, t) => {
+    const s = await repairSetup(t);
+    const continuations: string[] = [];
+
+    vi.spyOn(s.x.coordinator, 'review').mockImplementation(
+      (_argument, request) => {
+        request?.blockerStop?.();
+
+        return Promise.resolve(false);
+      },
+    );
+
+    s.x.a.onSend = async (prompt) => {
+      if (prompt.startsWith(follow)) continuations.push(prompt);
+      else if (
+        !prompt.startsWith(kind === 'check' ? checkPrefix : repairPrefix)
+      )
+        return;
+
+      if (continuations.length < 3)
+        await s.x.coordination.requestReview!('plan.md');
+    };
+
+    s.observe(kind === 'check' ? failing(s) : s.read());
+    await s.afterAutomatic(() => continuations.length === 3);
+
+    const rule =
+      / When the review stopped on blockers and Witch's instruction above doesn't end the review loop, fix or decline each outstanding blocker, commit any fixes, apply the push review rule to the resulting change, and end this turn once Witch admits a \/review that rule calls for\. /;
+
+    const [first, , third] = continuations as [string, string, string];
+    assert.match(first, rule);
+
+    assert.match(
+      third,
+      /\n\n3 \/review requests for this repair have stopped on blockers with no settled review between them, so Witch ends the review loop here\. [^\n]* The reviewer reports in that directory carry each finding's blocking flag and, when verification ran, its verdicts\. Together with the declines the review's correction turns recorded in their replies, [^\n]* Commit\. This loop end covers only the repair as this review read it, the fixes to its outstanding blockers and merges of the base without conflict edits\. When the outgoing change holds nothing else, push without another review: [^\n]* When it holds anything else, [^.]*, as when you can't tell which blockers remain outstanding, this instruction ends no review loop for that push and grants it no exception: take it through the push review rule's ordinary review before pushing\. [^\n]* List each finding you leave unresolved or decline in your reply with its reason, since a repair doesn't edit the pull request\. [^\n]* link it in the reply\.\n\nWitch started this turn to finish the /,
+    );
+
+    for (const guard of [
+      / its head commit is no longer [0-9a-f]{40} or its base branch is no longer main\. Push only the repair: /,
+      /Witch's instruction above ends the review loop for this repair, within the scope it states\./,
+      /Don't merge or edit the pull request/,
+    ])
+      assert.match(third, guard);
+
+    assert.doesNotMatch(third, /pull request description/);
+
+    assert.doesNotMatch(
+      third,
+      /the updated outgoing change|the resulting change/,
+    );
+
+    // the conflict continuation spells out what later conflict resolutions do to the loop end; a check repair's leaves merges to the project's procedure
+    assert.equal(
+      third.includes(
+        " A merge of main made after that review that adds conflict resolutions is outside that scope, so the whole repair goes through the push review rule's ordinary review again. ",
+      ),
+      kind === 'conflict',
+    );
+  },
+);
+
+test("blocker stops of a blocked-merge repair's reviews are not counted, since it pushes only its merges", async (t) => {
+  const s = await repairSetup(t);
+  const continuations: string[] = [];
+
+  vi.spyOn(s.x.coordinator, 'review').mockImplementation(
+    (_argument, request) => {
+      request?.blockerStop?.();
+
+      return Promise.resolve(false);
+    },
+  );
+
+  s.x.a.onSend = async (prompt) => {
+    if (prompt.startsWith(follow)) continuations.push(prompt);
+    else if (!prompt.startsWith(blockedPrefix)) return;
+
+    if (continuations.length < 3)
+      await s.x.coordination.requestReview!('plan.md');
+  };
+
+  s.observe(s.blockedRead());
+  await s.afterAutomatic(() => continuations.length === 3);
+
+  assert.deepEqual(
+    continuations.map(
+      (prompt) =>
+        prompt.includes('to finish the blocked merge repair on ') &&
+        !/ends the review loop/.test(prompt),
+    ),
+    [true, true, true],
   );
 });

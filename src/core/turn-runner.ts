@@ -16,6 +16,11 @@ import {
 } from './coordination/coordination-policy.js';
 import type { CoordinationSnapshot } from './coordination/coordination-state.js';
 import type { FeedbackController } from './review/feedback-controller.js';
+import {
+  continuationInstruction,
+  reviewReport,
+  type ReviewContinuation,
+} from './review/review-continuation.js';
 import type { RetainedReview } from './review/review-run.js';
 import type { Correction } from './review/review.js';
 import {
@@ -207,20 +212,24 @@ async function settleSteers(
   for (let index = 0; index < pending.length; index++) await pending[index];
 }
 
-/** repeats the parked feedback turn's instruction, or gives a repair its pre-push steps, so a handoff meanwhile can't lose its pull request, batch or publication rules. */
+/** Witch's instruction for a review's continuation. it repeats the parked feedback turn's instruction, or gives a repair its pre-push steps, so a handoff meanwhile can't lose its pull request, batch or publication rules. */
 function resumed(
-  prompt: string,
+  continuation: ReviewContinuation,
   { review, repair }: { review?: ReviewBatch; repair?: Repair },
 ): string {
+  const prompt = continuationInstruction(continuation, !!review, !!repair);
+
   if (review)
     return `${prompt}\n\nThe review-feedback turn this continues had this instruction:\n${reviewInstruction(review)}`;
 
-  return repair ? `${prompt}\n\n${repairContinuation(repair)}` : prompt;
+  return repair
+    ? `${prompt}\n\n${repairContinuation(repair, continuation.limit)}`
+    : prompt;
 }
 
 /** runs the open conversation's turns and compactions, and holds the Witch context they have yet to deliver. */
 export class TurnRunner {
-  /** the repair, review-feedback or merge turn in flight, which takes the user's ordinary prompts; each pending steer settles to whether the agent took it. */
+  /** the repair, review-feedback, merge or /review continuation turn in flight, which takes the user's ordinary prompts; each pending steer settles to whether the agent took it. */
   steerable?: { pending: Promise<boolean>[]; taken: boolean };
   /** steers into the user's own turn in flight; the turn records its images only after their rows are shown. */
   private directSteers?: Promise<boolean>[];
@@ -511,9 +520,8 @@ export class TurnRunner {
    * turn, so its binding is rechecked before native input.
    */
   async continueReview(
-    prompt: string,
+    continuation: ReviewContinuation,
     owner: {
-      report: string;
       checkTip?: () => Promise<string | undefined>;
       review?: ReviewBatch;
       repair?: Repair;
@@ -527,12 +535,17 @@ export class TurnRunner {
         : 'continuation';
 
     const conversation = this.host.conversation().id;
-    const report: NonNullable<TurnOptions['report']> = { text: owner.report };
+
+    // the outcome quotes reviewer output, so it goes as an untrusted report beside Witch's own instruction
+    const report: NonNullable<TurnOptions['report']> = {
+      text: reviewReport(continuation),
+    };
+
     let result: TurnResult | undefined;
 
     try {
       await this.steerableTurn(async () => {
-        result = await this.run(resumed(prompt, owner), kind, {
+        result = await this.run(resumed(continuation, owner), kind, {
           ...owner,
           report,
           silent: 'correction',
