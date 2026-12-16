@@ -151,6 +151,42 @@ test('a turn owns the calls from its input being taken until its result, or from
   assert.equal(ownsCalls(turn, false), true);
 });
 
+test('a turn whose input Claude Code refused or that was interrupted does not own the calls', () => {
+  const refusedTurn = createTurn();
+  refusedTurn.initialInput = 'input';
+  refusedTurn.inputs.set('input', { pending: false });
+  refusedTurn.inputError = 'Claude discarded a prompt';
+  assert.equal(ownsCalls(refusedTurn, true), false);
+  const interrupted = createTurn();
+  interrupted.initialInput = 'input';
+  interrupted.inputs.set('input', { pending: false });
+  interrupted.interrupted = true;
+  assert.equal(ownsCalls(interrupted, true), false);
+});
+
+test('with no hold an edit is let through without resolving its path', async () => {
+  const r = await reviewed();
+  r.state.hold = undefined;
+  let settled = false;
+
+  const call = r
+    .call('Edit', { file_path: r.plan })
+    .then(() => (settled = true));
+
+  // a path lookup needs the event loop, which microtasks alone never reach
+  for (let tick = 0; tick < 20; tick++) await Promise.resolve();
+
+  assert.equal(settled, true);
+  await call;
+});
+
+test('an edit is judged by the hold in force once its path has resolved', async () => {
+  const r = await reviewed();
+  const pending = r.call('Edit', { file_path: r.plan });
+  r.state.hold = undefined;
+  assert.equal(await pending, undefined);
+});
+
 test('a familiar registration is refused under a hold and other actions pass', () => {
   const hold = { names: ['plan.md'], paths: ['/repo/plan.md'] };
   const register = { kind: 'familiar-register' };

@@ -17,12 +17,17 @@ const canonical = (path: string) => realpath(path).catch(() => path);
 
 /**
  * whether a turn makes the calls. where Claude Code acknowledges input, a run it started on its own keeps making
- * them until it takes the turn's input, and the turn stops once its result is in. elsewhere sending the input is
- * all there is to go on.
+ * them until it takes the turn's input. the turn stops making them at its result, at an interrupt, and when Claude
+ * Code refuses, discards or cancels the input, before or after taking it. elsewhere sending the input is all there
+ * is to go on.
  */
 export const ownsCalls = (turn: Turn | undefined, acknowledges: boolean) =>
   !!turn?.initialInput &&
-  (!acknowledges || (!turn.result && !pendingInput(turn)));
+  (!acknowledges ||
+    (!turn.result &&
+      !pendingInput(turn) &&
+      !turn.interrupted &&
+      turn.inputError === undefined));
 
 /** the action, unless it registers a familiar under a hold: Witch moves that command to the background, where it could outlive the turn. */
 export function launchable<T extends { kind: string }>(
@@ -42,7 +47,8 @@ export function launchable<T extends { kind: string }>(
 /**
  * keeps a running /review's files as its reviewers read them. a call no turn owns, which only a run Claude Code
  * started on its own makes, is refused until the review ends when it edits one of them or runs a shell command. the
- * review's correction turn edits freely, but its shell commands stay in the foreground so none outlives the turn.
+ * review's correction turn edits freely, but a shell command it launches in the background, and a Monitor command,
+ * is refused. a foreground command Claude Code moves to the background later is not caught.
  */
 export function reviewHold(
   held: () => ReviewHold | undefined,
@@ -61,24 +67,32 @@ export function reviewHold(
     input: unknown,
     cwd: string,
   ): Promise<string | undefined> => {
-    const hold = held();
-    const target = hold && toolTarget(name, input);
+    const target = held() && toolTarget(name, input);
 
     if (!target) return undefined;
 
-    if ('command' in target) {
-      if (!turnOpen()) return waiting(hold);
-
-      return name === 'Monitor' || background.safeParse(input).success
-        ? foreground(hold)
+    const paths =
+      'paths' in target
+        ? await Promise.all(
+            target.paths.map((path) => canonical(resolve(cwd, path))),
+          )
         : undefined;
-    }
 
-    if (turnOpen()) return undefined;
+    // read again after the lookups, so a hold released meanwhile refuses nothing
+    const hold = held();
 
-    for (const path of target.paths)
-      if (hold.paths.includes(await canonical(resolve(cwd, path))))
-        return waiting(hold);
+    if (!hold) return undefined;
+
+    if (paths)
+      return !turnOpen() && paths.some((path) => hold.paths.includes(path))
+        ? waiting(hold)
+        : undefined;
+
+    if (!turnOpen()) return waiting(hold);
+
+    return name === 'Monitor' || background.safeParse(input).success
+      ? foreground(hold)
+      : undefined;
   };
 
   const deny = (
