@@ -1,15 +1,18 @@
 /**
  * leads a command's process group and holds the lock descriptors it inherited until no other member of the group lives,
- * so a lock outlasts a Witch that exits or execs before its command stops. Linux also passes the descriptors to the
- * command, whose processes then hold the lock until they close them. it signals the group only once stdin names a stop
- * signal, which it catches itself, then repeats that signal every 50 ms. self-contained, so it never loads files a
- * rebuild replaces. argv[1] is the JSON of the membership query, the command and its arguments; it exits with the
- * command's result.
+ * so a lock outlasts a Witch that exits or execs before its command stops. its children get /dev/null in those slots,
+ * since Linux would otherwise pass the locks on. it signals the group only once stdin names a stop signal, which it
+ * catches itself, then repeats that signal every 50 ms. self-contained, so it never loads files a rebuild replaces.
+ * argv[1] is the JSON of the membership query, the command, its arguments, the number of lock descriptors and the
+ * command's `NODE_OPTIONS`, which the guard starts without; it exits with the command's result.
  */
 export const lockGuard = `
 const { spawn } = require('node:child_process');
+const { openSync } = require('node:fs');
 const { constants } = require('node:os');
-const [query, command, args] = JSON.parse(process.argv[1]);
+const [query, command, args, held, nodeOptions] = JSON.parse(process.argv[1]);
+const slots = Array(held).fill(openSync('/dev/null', 'r'));
+const env = nodeOptions === null ? process.env : { ...process.env, NODE_OPTIONS: nodeOptions };
 for (const name of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(name, () => {});
 let stop;
 let result;
@@ -25,7 +28,7 @@ process.stdin.setEncoding('utf8').on('error', () => {}).on('data', (text) => {
 });
 // a slow or stuck listing must not hold back the stop
 setInterval(signalGroup, 50);
-const leader = spawn(command, args, { stdio: ['ignore', 'inherit', 'inherit'] });
+const leader = spawn(command, args, { env, stdio: ['ignore', 'inherit', 'inherit', ...slots] });
 leader.on('error', (error) => {
   process.stderr.write(error.message + '\\n');
   result ??= 127;
@@ -35,12 +38,15 @@ leader.on('exit', (code, signal) => {
 });
 // the listing runs in its own group, outside the one it watches. a failed or hung listing counts as a live member
 const members = () => new Promise((resolve) => {
-  const listing = spawn(query[0], query.slice(1), { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+  const listing = spawn(query[0], query.slice(1), { detached: true, stdio: ['ignore', 'pipe', 'ignore', ...slots] });
   let output = '';
+  // a listing stuck in the kernel may never close, so the next probe starts afresh
   const timer = setTimeout(() => {
     try {
       process.kill(-listing.pid, 'SIGKILL');
     } catch {}
+    listing.stdout.destroy();
+    resolve(true);
   }, 10000);
   listing.on('error', () => {});
   listing.stdout.setEncoding('utf8').on('data', (chunk) => (output += chunk));

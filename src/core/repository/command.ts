@@ -197,13 +197,26 @@ function cancellableProcess(
   if (guarded && (stopSignal === 'SIGKILL' || stopSignal === 'SIGSTOP'))
     throw new Error(`A command holding locks can't stop with ${stopSignal}.`);
 
+  // a preload would treat the guard's JSON argument as a script path
+  const { NODE_OPTIONS, ...guardEnv } = options.env ?? process.env;
+
   const child = guarded
     ? spawn(
         process.execPath,
-        ['-e', lockGuard, JSON.stringify([membershipQuery, command, args])],
+        [
+          '-e',
+          lockGuard,
+          JSON.stringify([
+            membershipQuery,
+            command,
+            args,
+            options.locks!.length,
+            NODE_OPTIONS ?? null,
+          ]),
+        ],
         {
           cwd: options.cwd,
-          env: options.env,
+          env: guardEnv,
           detached: true,
           stdio: [
             'pipe',

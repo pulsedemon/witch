@@ -46,14 +46,22 @@ export function memberScript(
   return `${quote(process.execPath)} -e ${quote(member)} &${leave ? '' : ' wait'}`;
 }
 
-/** kills each member `log` names, so a failed test leaves no member holding its lock. */
+/** kills each member `log` names that still runs the member script, so a failed test leaves none holding its lock. */
 export async function killMembers(log: string) {
   const text = await readFile(log, 'utf8').catch(() => '');
 
-  for (const [, pid] of text.matchAll(/^member (\d+)$/gm))
-    try {
-      process.kill(Number(pid), 'SIGKILL');
-    } catch {
-      // already gone
-    }
+  for (const [, pid] of text.matchAll(/^member (\d+)$/gm)) {
+    // an exited member's pid can belong to another process by now; only a member's arguments name this log
+    const args = await execute('ps', ['-ww', '-o', 'args=', '-p', pid!]).then(
+      ({ stdout }) => stdout,
+      () => '',
+    );
+
+    if (args.includes(JSON.stringify(log)))
+      try {
+        process.kill(Number(pid), 'SIGKILL');
+      } catch {
+        // exited since
+      }
+  }
 }

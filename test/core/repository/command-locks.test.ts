@@ -137,8 +137,7 @@ test('a member left unreaped by a parent outside the group does not hold the loc
   const command = await guarded(
     signal,
     (log) =>
-      // Linux passes the guard's descriptors down, so the parent drops them as a process outside the build would
-      `perl -MPOSIX -e 'my $c = fork; exit 0 unless $c; setpgrp(0, 0); POSIX::close($_) for 3 .. 255; open my $l, ">>", "${log}"; print $l "parent $$\\n"; close $l; sleep 60' >/dev/null 2>&1 &`,
+      `perl -e 'my $c = fork; exit 0 unless $c; setpgrp(0, 0); open my $l, ">>", "${log}"; print $l "parent $$\\n"; close $l; sleep 60' >/dev/null 2>&1 &`,
   );
 
   const parent = Number(
@@ -250,4 +249,34 @@ test('a release ends the wait for a command run without a stop signal', async ()
     runCommand('sleep', ['1'], { cwd, timeout: 0, release: release.signal }),
     NativeStopTimeout,
   );
+});
+
+test('a guarded command gets the NODE_OPTIONS its guard starts without', async () => {
+  const cwd = await scratch('witch-command-locks-options-');
+
+  const lock = await openLocked(
+    join(cwd, 'lock'),
+    constants.O_RDWR | constants.O_CREAT,
+  );
+
+  // a missing preload would stop a guard that started with it
+  const options = `--require ${join(cwd, 'missing.cjs')}`;
+
+  try {
+    const { stdout } = await runCommand(
+      'sh',
+      ['-c', 'printf %s "$NODE_OPTIONS"'],
+      {
+        cwd,
+        timeout: 0,
+        killSignal: 'SIGTERM',
+        locks: [lock],
+        env: { ...process.env, NODE_OPTIONS: options },
+      },
+    );
+
+    assert.equal(stdout, options);
+  } finally {
+    await lock.close();
+  }
 });
