@@ -745,11 +745,12 @@ for (const readOnlyReview of [false, true])
     // the broken-pipe preload marks the failure timer just before scheduling it. only the child may send SIGTERM here.
     await writeFile(
       hook,
-      `import { existsSync } from 'node:fs';
+      `import { existsSync, writeFileSync } from 'node:fs';
 const timeout = globalThis.setTimeout;
 globalThis.setTimeout = (callback, ms, ...args) => {
   if (!existsSync('broken-pipe')) return timeout(callback, ms, ...args);
   globalThis.setTimeout = timeout;
+  writeFileSync('stop', 'yes', { flag: 'r+' });
 };
 `,
     );
