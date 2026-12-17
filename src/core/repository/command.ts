@@ -225,7 +225,7 @@ function cancellableProcess(
           cwd: options.cwd,
           env: guardEnv,
           detached: true,
-          // the fourth pipe reports the command's own exit
+          // the fourth pipe reports the command's own exit and the guard's timeout
           stdio: [
             'pipe',
             'pipe',
@@ -308,9 +308,18 @@ function cancellableProcess(
 
     (child.stdio[3] as Readable)
       .on('error', () => {})
-      .on('data', () => {
-        leaderExited = true;
-        release();
+      .setEncoding('utf8')
+      .on('data', (text: string) => {
+        // the guard's own timer can stop the command before this one fires
+        if (text.includes('timed out')) {
+          timedOut = true;
+          interrupt();
+        }
+
+        if (text.includes('exited')) {
+          leaderExited = true;
+          release();
+        }
       });
   }
 

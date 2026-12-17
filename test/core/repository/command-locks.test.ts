@@ -6,7 +6,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { onTestFinished, test } from 'vitest';
+import { onTestFinished, test, vi } from 'vitest';
 import { NativeStop, NativeStopTimeout } from '../../../src/agents/shutdown.js';
 import { runCommand } from '../../../src/core/repository/command.js';
 import { openLocked, tryOpenLocked } from '../../../src/persistence/lock.js';
@@ -130,22 +130,59 @@ test('the guard repeats the stop after the caller is released', async ({
   assert.equal(await command.free(), true);
 });
 
-test('the guard stops its command at the timeout after a release without a stop', async ({
+test('the guard stops its command at its timeout after a release without a stop', async ({
   signal,
 }) => {
+  const timeout = 500;
+  const started = performance.now();
+
   const command = await guarded(
     signal,
     (log) => memberScript(log, { exitOn: 1 }),
     'sh',
-    100,
+    timeout,
   );
 
-  // released at once, before the caller's own timeout can stop the command
+  await command.member();
   command.close.abort(new NativeStop({ deadline: performance.now() }));
   await assert.rejects(command.run, NativeStopTimeout);
+  await command.terms(1);
+
+  assert.ok(
+    performance.now() - started >= timeout,
+    'the release itself stopped the command',
+  );
+
   await command.lock.close();
   await command.exited();
   assert.equal(await command.free(), true);
+});
+
+test('a command the guard stops at its timeout fails even when it exits cleanly', async () => {
+  const cwd = await scratch('witch-command-locks-timeout-');
+
+  const lock = await openLocked(
+    join(cwd, 'lock'),
+    constants.O_RDWR | constants.O_CREAT,
+  );
+
+  onTestFinished(() => lock.close().catch(() => {}));
+  // only the guard's timer fires, as when the caller's is late
+  vi.useFakeTimers({ toFake: ['setTimeout'] });
+  onTestFinished(() => void vi.useRealTimers());
+
+  const run = runCommand(
+    'sh',
+    ['-c', `trap 'exit 0' TERM; while :; do sleep 0.05; done`],
+    {
+      cwd,
+      timeout: 100,
+      killSignal: 'SIGTERM',
+      locks: [lock],
+    },
+  );
+
+  await assert.rejects(run, /Timed out after 100 ms/);
 });
 
 test('a guard outlives the command it leads while a member the command left lives', async ({

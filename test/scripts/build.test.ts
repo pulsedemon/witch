@@ -6,7 +6,7 @@ import { cp, readFile, readdir, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { test } from 'vitest';
+import { onTestFinished, test } from 'vitest';
 import { runCommand } from '../../src/core/repository/command.js';
 import { openLocked, tryOpenLocked } from '../../src/persistence/lock.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
@@ -127,6 +127,8 @@ for (const guarded of [false, true])
         lockPath,
         constants.O_RDWR | constants.O_CREAT,
       );
+
+      onTestFinished(() => lock.close().catch(() => {}));
 
       const run = runCommand(process.execPath, [script, output], {
         cwd: repository,
