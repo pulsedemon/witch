@@ -56,15 +56,18 @@ test('closing a Codex session posts no exit notice', async () => {
 });
 
 test('a Codex that exits during a model change fails the change without a notice', async () => {
-  const notices: AgentEvent[] = [];
-
-  const { session, cwd } = await fixture((event) => {
-    if (event.type === 'notice') notices.push(event);
-  });
+  const { session, cwd, events } = await fixture();
 
   try {
-    await assert.rejects(within(session.selectModel('exit'), 2000, 'exit'));
-    assert.deepEqual(notices, []);
+    await assert.rejects(
+      within(session.selectModel('exit'), 2000, 'exit'),
+      /Agent process exited \(1\)/,
+    );
+
+    assert.deepEqual(
+      events.filter((event) => event.type === 'notice'),
+      [],
+    );
   } finally {
     await close(session, cwd).catch(() => {});
   }
