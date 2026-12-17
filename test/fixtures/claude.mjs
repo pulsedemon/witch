@@ -417,6 +417,11 @@ const context = {
   stateCommands,
 };
 
+const initSkills = new Map([
+  ['swap skills', ['advisor']],
+  ['repeat skills', ['advisor', 'advisor']],
+]);
+
 /** acknowledges a pushed input and reports the init that starts its run. */
 const begin = (message) => {
   // Claude Code starts a pushed input before init advertises lifecycle acknowledgements
@@ -445,10 +450,7 @@ const begin = (message) => {
     agents: [],
     skills: !['init-skills', 'reload-late', 'reload-refused'].includes(mode)
       ? []
-      : ({
-          'swap skills': ['advisor'],
-          'repeat skills': ['advisor', 'advisor'],
-        }[run.lastPrompt] ?? ['autocompact']),
+      : (initSkills.get(run.lastPrompt) ?? ['autocompact']),
     plugins: [],
     uuid: randomUUID(),
     claude_code_version: nativeVersion,

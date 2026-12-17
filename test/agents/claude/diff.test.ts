@@ -11,7 +11,7 @@ import { writeMarker } from '../../fixtures/codex-markers.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { eventLog, within } from '../../fixtures/within.js';
 
-test('reported home paths keep repeated separators under home', () => {
+test('reported home paths collapse repeated separators under home', () => {
   assert.deepEqual(
     reportedDiff(
       {

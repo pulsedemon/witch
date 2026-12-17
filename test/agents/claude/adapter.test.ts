@@ -158,7 +158,8 @@ test("a built-in the turn's init lists as a skill is marked bundled through a na
       undefined,
     );
 
-    assert.equal((await session.send('hello')).status, 'completed');
+    // prompts matching Object.prototype names still select the default skill list.
+    assert.equal((await session.send('__proto__')).status, 'completed');
     await received((event) => event.type === 'skills' && listed().length > 0);
 
     assert.deepEqual(named(listed()[0]!, 'autocompact'), {
@@ -183,9 +184,10 @@ test("a built-in the turn's init lists as a skill is marked bundled through a na
     assert.equal(named(listed()[2]!, 'autocompact')?.bundled, undefined);
     // a repeated name doesn't make the same set look new
     assert.equal((await session.send('repeat skills')).status, 'completed');
-    assert.equal((await session.send('hello')).status, 'completed');
+    assert.equal((await session.send('toString')).status, 'completed');
     await received((event) => event.type === 'skills' && listed().length > 3);
     assert.equal(listed().length, 4);
+    assert.equal(named(listed()[3]!, 'autocompact')?.bundled, true);
   } finally {
     await session.close();
   }
