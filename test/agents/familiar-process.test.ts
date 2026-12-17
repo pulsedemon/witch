@@ -20,7 +20,6 @@ import type { ReportedProcesses } from '../../src/agents/familiar-process.js';
 import { familiarMarker } from '../../src/agents/familiar-report.js';
 import type { AgentEvent } from '../../src/agents/types.js';
 import type { ProcessIdentity } from '../../src/core/state.js';
-import { writeJson } from '../../src/persistence/json.js';
 import type * as Process from '../../src/persistence/process.js';
 import {
   identifyProcess,
@@ -756,7 +755,6 @@ test('a Claude familiar under a Codex session has its native child stopped once 
 }) => {
   patientCleanup(onTestFinished, true);
   await using w = await wrapper();
-  const events: AgentEvent[] = [];
 
   const binding = {
     directory: '/control/familiars',
@@ -764,7 +762,7 @@ test('a Claude familiar under a Codex session has its native child stopped once 
     activation: randomUUID(),
   };
 
-  const { session, cwd } = await fixture((event) => events.push(event), {
+  const { session, cwd, emit } = await fixture(undefined, {
     mode: 'brews',
     familiarBinding: binding,
     commandPrefixes: { control: 'witch', familiar: w.prefix },
@@ -774,9 +772,8 @@ test('a Claude familiar under a Codex session has its native child stopped once 
   try {
     const run = randomUUID();
     const params = { threadId: 'native-thread', turnId: 'reported-turn' };
-    const text = 'process fixture barrier';
 
-    await writeJson(join(cwd, 'events-1.json'), [
+    await emit(
       {
         method: 'item/started',
         params: {
@@ -809,14 +806,6 @@ test('a Claude familiar under a Codex session has its native child stopped once 
           }),
         },
       },
-      {
-        method: 'error',
-        params: { error: { message: text }, willRetry: true },
-      },
-    ]);
-
-    await eventually(signal, text, () =>
-      events.some((event) => event.type === 'notice' && event.text === text),
     );
 
     const report = (action: object) =>

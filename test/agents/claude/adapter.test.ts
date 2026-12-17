@@ -23,6 +23,7 @@ import {
 } from '../../fixtures/claude-adapter.js';
 import { eventLog, settled, within, written } from '../../fixtures/within.js';
 import { untimed } from '../../fixtures/limits.js';
+import { writeMarker } from '../../fixtures/codex-markers.js';
 
 vi.mock('node:timers/promises', { spy: true });
 
@@ -307,7 +308,7 @@ test('discovered aliases use native routing while text aliases stay text on init
     );
 
     for (const name of ['allow-report', 'allow-idle'])
-      await writeFile(join(cwd, name), 'yes');
+      await writeMarker(cwd, name);
 
     assert.equal(
       (await within(held, 2000, 'the held turn')).status,
@@ -438,12 +439,12 @@ test(
       });
 
       for (const [state, observed] of progress) {
-        await writeFile(join(cwd, `allow-${state}`), 'yes');
+        await writeMarker(cwd, `allow-${state}`);
         await observed.promise;
         assert.equal(completed, false, `turn completed at ${state}`);
       }
 
-      await writeFile(join(cwd, 'allow-idle'), 'yes');
+      await writeMarker(cwd, 'allow-idle');
       assert.deepEqual(await turn, { status: 'completed', text: 'Finished.' });
     } finally {
       await session.close();
@@ -654,12 +655,12 @@ test('a prompt steered into a turn reaches Claude Code, and none is taken with n
     ]);
 
     const waiting = session.send('wait for idle');
-    await writeFile(join(cwd, 'allow-running'), 'yes');
+    await writeMarker(cwd, 'allow-running');
     await within(awaitingIdle.promise, 2000, 'the result');
     assert.equal(await session.steer('too late'), false);
 
     for (const state of ['requires_action', 'idle'])
-      await writeFile(join(cwd, `allow-${state}`), 'yes');
+      await writeMarker(cwd, `allow-${state}`);
 
     await within(waiting, 2000, 'idle');
   } finally {
@@ -698,7 +699,7 @@ test('without message lifecycle a command steer is refused until the turn has re
     );
 
     for (const file of ['allow-report', 'allow-idle'])
-      await writeFile(join(cwd, file), 'yes');
+      await writeMarker(cwd, file);
 
     assert.equal((await within(second, 2000, 'turn')).status, 'completed');
   } finally {
@@ -744,7 +745,7 @@ for (const [kind, reply, report] of [
       await reported(report);
       assert.equal(finished(), false);
       assert.equal(await session.steer('after the report'), false);
-      await writeFile(join(cwd, 'allow-idle'), 'yes');
+      await writeMarker(cwd, 'allow-idle');
       assert.equal((await within(turn, 2000, 'turn')).status, 'completed');
 
       if (kind === 'workflow')
@@ -778,7 +779,7 @@ test('a background familiar, workflow or brew that leaves the live set with no n
         event.skills.some((skill) => skill.name === 'result-1'),
     );
 
-    await writeFile(join(cwd, 'allow-drop'), 'yes');
+    await writeMarker(cwd, 'allow-drop');
 
     await received(
       (event) =>
@@ -788,7 +789,7 @@ test('a background familiar, workflow or brew that leaves the live set with no n
     );
 
     assert.equal(await session.steer('after the drop'), false);
-    await writeFile(join(cwd, 'allow-idle'), 'yes');
+    await writeMarker(cwd, 'allow-idle');
     assert.equal((await within(turn, 2000, 'turn')).status, 'completed');
 
     assert.deepEqual(subagents, [

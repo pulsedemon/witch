@@ -7,8 +7,9 @@ import { setImmediate as tick } from 'node:timers/promises';
 import { proposedDiff, reportedDiff } from '../../../src/agents/claude/diff.js';
 import type { AgentEvent, UserRequest } from '../../../src/agents/types.js';
 import { fixture } from '../../fixtures/claude-adapter.js';
+import { writeMarker } from '../../fixtures/codex-markers.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { until, within } from '../../fixtures/within.js';
+import { eventLog, within } from '../../fixtures/within.js';
 
 test('reported home paths keep repeated separators under home', () => {
   assert.deepEqual(
@@ -447,8 +448,7 @@ for (const action of ['withdraw', 'close'] as const)
 
       await within(entered.promise, 2000, 'preview read');
 
-      if (action === 'withdraw')
-        await fs.writeFile(join(cwd, 'withdraw-preview'), 'yes');
+      if (action === 'withdraw') await writeMarker(cwd, 'withdraw-preview');
       else await within(session.close(), 2000, 'close during preview');
 
       await within(turn, 2000, 'cancelled turn');
@@ -472,8 +472,8 @@ for (const action of ['withdraw', 'close'] as const)
   });
 
 test('a previewed approval passes the original decision and input', async () => {
-  const events: AgentEvent[] = [];
-  const { session, cwd } = await fixture((event) => events.push(event));
+  const { events, record, received } = eventLog<AgentEvent>();
+  const { session, cwd } = await fixture(record);
   const path = join(cwd, 'original.txt');
 
   const input = {
@@ -494,11 +494,7 @@ test('a previewed approval passes the original decision and input', async () => 
     for (const decision of ['accept', 'decline'] as const) {
       events.length = 0;
       const turn = session.send('preview');
-
-      await until('previewed request', () =>
-        events.some((event) => event.type === 'request'),
-      );
-
+      await received((event) => event.type === 'request', 'previewed request');
       const request = events.find((event) => event.type === 'request');
       assert.ok(request?.type === 'request');
 

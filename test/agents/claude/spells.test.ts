@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
-import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
@@ -18,6 +17,7 @@ import {
   launcher,
 } from '../../fixtures/claude-adapter.js';
 import type { ClaudeChild } from '../../fixtures/claude-adapter.js';
+import { writeMarker } from '../../fixtures/codex-markers.js';
 import { eventLog, unlessAborted, within } from '../../fixtures/within.js';
 import { lifecycle } from '../../fixtures/claude-background.js';
 import { running } from '../../../src/agents/shutdown.js';
@@ -578,7 +578,7 @@ test("a skill reload that finishes after an empty turn init leaves that init's s
       await reload.child.reached('reload-closing');
       assert.equal((await session.send('hello')).status, 'completed');
     } finally {
-      await writeFile(join(reload.cwd, 'release-reload'), '');
+      await writeMarker(reload.cwd, 'release-reload');
     }
 
     await reload.child.finished;
