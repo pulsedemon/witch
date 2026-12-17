@@ -162,7 +162,8 @@ async function controlled(
     vi.useRealTimers();
 
     try {
-      await session?.close();
+      if (session)
+        await within(session.close(), timeout, 'Claude session cleanup');
     } finally {
       for (const child of [
         ...f.children,
@@ -305,6 +306,7 @@ test('closing Claude uses the same stop budget for a usage helper that ignores S
     1,
   );
 
+  vi.useRealTimers();
   await within(f.session.close(), 1000, 'repeated close');
 });
 
@@ -687,7 +689,8 @@ test(
     const helper = await poll(f);
     assert.equal(await f.session.contextUsage(), 12.5);
     assert.equal(await f.session.steer('extra context'), true);
-    await f.main.barrier();
+    const [, steered] = await f.main.child.inputs(2);
+    assert.equal(steered!.message.content, 'extra context');
     await f.session.interrupt();
     assert.equal((await turn).status, 'interrupted');
     assert.equal((await helper.requests()).length, 1);
@@ -706,10 +709,13 @@ for (const phase of ['initialization', 'registration'] as const) {
       const f = await controlled(
         t.onTestFinished,
         {
-          onUsageProcess: (pid) =>
-            pid === undefined || phase !== 'registration'
-              ? Promise.resolve()
-              : registered.promise,
+          onUsageProcess: async (pid): Promise<void> => {
+            if (pid === undefined) return;
+
+            vi.spyOn(f.helpers[0]!.child.stdin, 'write');
+
+            if (phase === 'registration') await registered.promise;
+          },
         },
         'background',
         phase === 'initialization' ? 'hang-on-init' : 'background',
@@ -721,8 +727,16 @@ for (const phase of ['initialization', 'registration'] as const) {
         vi.advanceTimersByTime(60_000);
         const helper = await f.helperAt();
         await helper.child.reached('initialized');
+        await helper.barrier();
         assert.equal(await f.session.contextUsage(), 12.5);
-        assert.equal((await helper.requests()).length, 0);
+
+        const writes = vi
+          .mocked(helper.child.stdin.write)
+          .mock.calls.map(([chunk]) => String(chunk))
+          .join('');
+
+        assert.match(writes, /"initialize"/);
+        assert.doesNotMatch(writes, /"get_usage"/);
         let closed = false;
 
         const closing = f.session.close().then(() => {
@@ -770,6 +784,7 @@ test(
       const helper = await f.helperAt();
       await helper.child.reached('initialized');
       await complete(f);
+      await f.main.barrier();
       assert.equal((await f.main.requests()).length, 1);
       const closed = once(helper.child, 'close');
       registered.reject(new Error('Cannot register helper'));
@@ -882,7 +897,7 @@ for (const reason of [
   'unread interruption',
 ] as const) {
   test(
-    `helper shutdown joins both children and cancels the scheduled callback on ${reason}`,
+    `session shutdown joins the usage helper and cancels polling on ${reason}`,
     { timeout },
     async (t) => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -905,10 +920,20 @@ for (const reason of [
       );
 
       try {
-        const f = await controlled(t.onTestFinished);
+        const childrenClosed: string[] = [];
+        const atClosed = Promise.withResolvers<string[]>();
+
+        const f = await controlled(t.onTestFinished, {
+          onEvent(event) {
+            if (event.type === 'closed') atClosed.resolve([...childrenClosed]);
+          },
+        });
+
         await initial(f);
         const helper = await poll(f);
         await helper.reply();
+        f.main.child.once('close', () => childrenClosed.push('main'));
+        helper.child.once('close', () => childrenClosed.push('helper'));
         let turn: ReturnType<AgentSession['send']> | undefined;
 
         if (reason === 'active exit' || reason === 'unread interruption') {
@@ -930,7 +955,15 @@ for (const reason of [
           assert.deepEqual((await turn!).unread, ['queued input']);
         } else f.children[0]!.kill('SIGTERM');
 
-        await Promise.all([f.main.child.finished, helper.child.finished]);
+        const joined =
+          reason === 'close' ? childrenClosed : await atClosed.promise;
+
+        assert.ok(joined.includes('helper'));
+
+        // interrupt closes the SDK stream before the main process necessarily exits.
+        if (reason === 'unread interruption') await f.main.child.finished;
+        else assert.ok(joined.includes('main'));
+
         assert.equal(f.session.closed, true);
         await f.cleared();
 
@@ -990,8 +1023,16 @@ test(
     await f.session.close();
     const events = f.events.length;
     const usage = structuredClone(f.session.usage);
-    delayed.resolve(report(true));
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    const scheduled = vi.spyOn(globalThis, 'setTimeout');
+
+    try {
+      delayed.resolve(report(true));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.ok(!scheduled.mock.calls.some(([, ms]) => ms === 60_000));
+    } finally {
+      scheduled.mockRestore();
+    }
+
     assert.equal(f.events.length, events);
     assert.deepEqual(f.session.usage, usage);
     vi.advanceTimersByTime(60_000);
