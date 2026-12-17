@@ -48,18 +48,21 @@ const fs = require('node:fs');
 const log = process.argv[1];
 let terms = 0;
 
-process.on('SIGTERM', () => {
+// a member that starts or is signalled after teardown removed the log must not recreate it
+const append = (line) => {
   try {
-    // a late signal must not recreate the log after teardown
-    fs.appendFileSync(log, 'term\n', { flag: fs.constants.O_WRONLY | fs.constants.O_APPEND });
+    fs.appendFileSync(log, line + '\n', { flag: fs.constants.O_WRONLY | fs.constants.O_APPEND });
   } catch {
     process.exit(0);
   }
+};
 
+process.on('SIGTERM', () => {
+  append('term');
   if (++terms >= ${exitOn}) process.exit(0);
 });
 
-fs.appendFileSync(log, 'member ' + process.pid + '\n');
+append('member ' + process.pid);
 setInterval(() => {
   if (!fs.existsSync(log)) process.exit(0);
   if (${chatty}) process.stdout.write('.');
