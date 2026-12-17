@@ -43,5 +43,7 @@ for (const closes of [false, true])
     settle.resolve();
     // the stop and the task's settlement are awaited in microtasks, which all run before the next immediate
     await setImmediate();
+    // disconnecting publishes the end of the native run, which confirms again
+    pauses.confirm();
     assert.deepEqual(confirmed, closes ? [] : [pause.id]);
   });

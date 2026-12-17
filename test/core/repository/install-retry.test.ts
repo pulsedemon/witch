@@ -11,7 +11,7 @@ import {
 } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
-import { test, vi } from 'vitest';
+import { onTestFinished, test, vi } from 'vitest';
 import { NativeStop } from '../../../src/agents/shutdown.js';
 import { runCommand } from '../../../src/core/repository/command.js';
 import { tryOpenLocked } from '../../../src/persistence/lock.js';
@@ -27,7 +27,11 @@ import { scratch } from '../../fixtures/scratch.js';
 import { merged } from '../../fixtures/merged.js';
 import { git } from '../../fixtures/git.js';
 import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
-import { guardExit, memberScript } from '../../fixtures/lock-guard.js';
+import {
+  guardExit,
+  killMembers,
+  memberScript,
+} from '../../fixtures/lock-guard.js';
 import { within, written } from '../../fixtures/within.js';
 
 configureGitEnvironment();
@@ -737,6 +741,12 @@ test("a close during the build returns at its deadline, stays recorded, and leav
   const log = join(cwd, 'log');
   await writeFile(log, '');
   const guard = await guardExit(cwd);
+
+  onTestFinished(async () => {
+    await killMembers(log);
+    await guard.writer.close().catch(() => {});
+  });
+
   const stop = new AbortController();
   const close = new AbortController();
   const posted: string[] = [];

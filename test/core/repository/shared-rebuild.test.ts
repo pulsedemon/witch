@@ -836,65 +836,84 @@ for (const mode of ['acquisition', 'collision'])
       assert.equal(await files.readFile(collision, 'utf8'), 'must stay');
   });
 
-test('after a close, an interrupted attempt publishes its receipt while another process holds admission', async () => {
-  const root = await scratch('witch-rebuild-closed-');
-  const entered = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
-  const waiting = Promise.withResolvers<void>();
-  const stop = new AbortController();
-  const closing = new AbortController();
-  const reason = new Error('build stopped');
-  const failure = (error: unknown) => error as Error;
+for (const when of ['before', 'while'])
+  test(`a close ${when} an interrupted attempt waits for admission lets it publish its receipt while another process holds admission`, async () => {
+    const root = await scratch('witch-rebuild-closed-');
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const waiting = Promise.withResolvers<void>();
+    const stop = new AbortController();
+    const closing = new AbortController();
+    const reason = new Error('build stopped');
+    const failure = (error: unknown) => error as Error;
 
-  const builder = sharedRebuild(
-    root,
-    async () => {
-      entered.resolve();
-      await release.promise;
-      stop.signal.throwIfAborted();
+    const builder = sharedRebuild(
+      root,
+      async () => {
+        entered.resolve();
+        await release.promise;
+        stop.signal.throwIfAborted();
 
-      return { text: 'rebuilt', built: true };
-    },
-    {
-      signal: stop.signal,
-      closing: closing.signal,
-      waiting: () => assert.fail('the builder must not wait'),
-      failure,
-    },
-  );
-
-  void builder.catch(() => {});
-  await entered.promise;
-
-  const waiter = sharedRebuild(
-    root,
-    async () => assert.fail('the waiter must not rebuild'),
-    { waiting: () => waiting.resolve(), failure },
-  );
-
-  void waiter.catch(() => {});
-  await waiting.promise;
-
-  const admission = await openLocked(
-    join(root, 'witch-rebuild.lock'),
-    constants.O_RDWR,
-  );
-
-  try {
-    closing.abort();
-    stop.abort(reason);
-    release.resolve();
-
-    await assert.rejects(
-      within(builder, 5000, 'the closed builder'),
-      (error) => error === reason,
+        return { text: 'rebuilt', built: true };
+      },
+      {
+        signal: stop.signal,
+        closing: closing.signal,
+        waiting: () => assert.fail('the builder must not wait'),
+        failure,
+      },
     );
 
-    await assert.rejects(
-      within(waiter, 5000, 'the waiter'),
-      InterruptedRebuild,
+    void builder.catch(() => {});
+    await entered.promise;
+
+    const waiter = sharedRebuild(
+      root,
+      async () => assert.fail('the waiter must not rebuild'),
+      { waiting: () => waiting.resolve(), failure },
     );
-  } finally {
-    await admission.close();
-  }
-});
+
+    void waiter.catch(() => {});
+    await waiting.promise;
+    const lock = join(root, 'witch-rebuild.lock');
+    const admission = await openLocked(lock, constants.O_RDWR);
+    const actual = files.open;
+    const polled = Promise.withResolvers<void>();
+
+    vi.spyOn(files, 'open').mockImplementation(async (...args) => {
+      if (String(args[0]) === lock) polled.resolve();
+
+      return actual(...args);
+    });
+
+    syncBuiltinESMExports();
+
+    onTestFinished(() => {
+      vi.restoreAllMocks();
+      syncBuiltinESMExports();
+    });
+
+    try {
+      if (when === 'before') closing.abort();
+
+      stop.abort(reason);
+      release.resolve();
+
+      if (when === 'while') {
+        await polled.promise;
+        closing.abort();
+      }
+
+      await assert.rejects(
+        within(builder, 5000, 'the closed builder'),
+        (error) => error === reason,
+      );
+
+      await assert.rejects(
+        within(waiter, 5000, 'the waiter'),
+        InterruptedRebuild,
+      );
+    } finally {
+      await admission.close();
+    }
+  });

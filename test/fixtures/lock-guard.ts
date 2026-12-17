@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
-import { open } from 'node:fs/promises';
+import { open, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { quote } from '../../src/shell.js';
 
 const execute = promisify(execFile);
 
@@ -42,5 +43,17 @@ export function memberScript(
 ) {
   const member = `const fs = require('node:fs'); let terms = 0; process.on('SIGTERM', () => { fs.appendFileSync(${JSON.stringify(log)}, 'term\\n'); if (++terms >= ${exitOn}) process.exit(0); }); fs.appendFileSync(${JSON.stringify(log)}, 'member ' + process.pid + '\\n'); setInterval(() => {}, 1000);`;
 
-  return `'${process.execPath}' -e "${member.replaceAll('"', '\\"')}" &${leave ? '' : ' wait'}`;
+  return `${quote(process.execPath)} -e ${quote(member)} &${leave ? '' : ' wait'}`;
+}
+
+/** kills each member `log` names, so a failed test leaves no member holding its lock. */
+export async function killMembers(log: string) {
+  const text = await readFile(log, 'utf8').catch(() => '');
+
+  for (const [, pid] of text.matchAll(/^member (\d+)$/gm))
+    try {
+      process.kill(Number(pid), 'SIGKILL');
+    } catch {
+      // already gone
+    }
 }

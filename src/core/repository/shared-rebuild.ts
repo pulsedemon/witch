@@ -250,11 +250,16 @@ export async function sharedRebuild(
     }
 
     try {
-      // an interrupted attempt has nothing to settle, and a close can't wait for another Witch's admission
-      if (!(closing?.aborted && 'interrupted' in outcome)) {
-        lock = await admission(directory);
-        await settle?.();
-      }
+      // a close can't wait for another Witch's admission, so an interrupted attempt publishes without it
+      const closed = 'interrupted' in outcome ? closing : undefined;
+
+      lock = await admission(directory, closed).catch((cause: unknown) => {
+        if (closed?.aborted) return undefined;
+
+        throw cause;
+      });
+
+      if (lock) await settle?.();
 
       // the final newline publishes a complete receipt. already-open readers survive its unlink.
       await receipt.writeFile(`${JSON.stringify(outcome)}\n`);

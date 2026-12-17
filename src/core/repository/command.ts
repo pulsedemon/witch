@@ -25,7 +25,7 @@ export async function runCommand(
   options: Parameters<Run>[2],
   input?: CommandInput,
 ): ReturnType<Run> {
-  if (options.signal || input || options.locks)
+  if (options.signal || input || options.locks || options.release)
     return cancellable(
       command,
       args,
@@ -181,7 +181,6 @@ export function streamCommand(
   };
 }
 
-/** execFile cannot create a process group; cancellation must stop children before checkout changes resume. */
 function cancellableProcess(
   command: string,
   args: string[],
@@ -192,6 +191,11 @@ function cancellableProcess(
   signal.throwIfAborted();
   // the guard alone signals and watches its group, and its exit confirms the group has stopped
   const guarded = mode === 'buffered' && !!options.locks?.length;
+  const stopSignal = options.killSignal ?? 'SIGKILL';
+
+  // the guard is a member of the group it signals, so it must survive the stop
+  if (guarded && (stopSignal === 'SIGKILL' || stopSignal === 'SIGSTOP'))
+    throw new Error(`A command holding locks can't stop with ${stopSignal}.`);
 
   const child = guarded
     ? spawn(
@@ -240,8 +244,6 @@ function cancellableProcess(
     child.stdout?.destroy();
     child.stderr?.destroy();
   };
-
-  const stopSignal = options.killSignal ?? 'SIGKILL';
 
   const interrupt = () => {
     stopped = true;

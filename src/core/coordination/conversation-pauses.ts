@@ -165,10 +165,11 @@ export class ConversationPauses {
       return this.stopForPause(paused);
     }
 
-    paused.stopping = false;
+    // a close releases a stopped rebuild before its build ends, so a closing session's pause stays stopping and unconfirmed
+    if (this.host.closed()) return;
 
-    // a close releases a stopped rebuild before its build ends, so the closing session can't confirm the pause
-    if (!this.host.closed()) this.confirm();
+    paused.stopping = false;
+    this.confirm();
   }
 
   /** Escape can't stop a native run outside a turn, so confirmation waits for it to end. */

@@ -6,11 +6,15 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { test } from 'vitest';
+import { onTestFinished, test } from 'vitest';
 import { NativeStop, NativeStopTimeout } from '../../../src/agents/shutdown.js';
 import { runCommand } from '../../../src/core/repository/command.js';
 import { openLocked, tryOpenLocked } from '../../../src/persistence/lock.js';
-import { guardExit, memberScript } from '../../fixtures/lock-guard.js';
+import {
+  guardExit,
+  killMembers,
+  memberScript,
+} from '../../fixtures/lock-guard.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { settled, written } from '../../fixtures/within.js';
 
@@ -39,6 +43,14 @@ async function guarded(
   });
 
   run.catch(() => {});
+  const done = settled(run);
+
+  onTestFinished(async () => {
+    await killMembers(log);
+    await lock.close().catch(() => {});
+    await guard.writer.close().catch(() => {});
+  });
+
   const lines = async () => (await readFile(log, 'utf8')).split('\n');
 
   const logged = async (match: (line: string) => boolean) => {
@@ -52,6 +64,7 @@ async function guarded(
 
   return {
     run,
+    settled: done,
     stop,
     close,
     lock,
@@ -74,7 +87,7 @@ test('a released command leaves its lock with the guard until a member ignoring 
   const member = await command.member();
   command.stop.abort();
   await command.logged((line) => line === 'term');
-  assert.equal(settled(command.run)(), false, 'a stop without a release waits');
+  assert.equal(command.settled(), false, 'a stop without a release waits');
   command.close.abort(new NativeStop({ deadline: performance.now() }));
   await assert.rejects(command.run, NativeStopTimeout);
   await command.lock.close();
@@ -110,7 +123,7 @@ test('a command whose leader exits settles only once the member it left exits', 
 
   const member = await command.member();
   await command.logged((line) => line === 'leader');
-  assert.equal(settled(command.run)(), false);
+  assert.equal(command.settled(), false);
   process.kill(member, 'SIGKILL');
   await command.run;
   await command.lock.close();
@@ -205,5 +218,36 @@ for (const mode of ['exit', 'execve'])
       await free!.close();
     } finally {
       child.kill('SIGKILL');
+      await killMembers(log);
+      await guard.writer.close().catch(() => {});
     }
   });
+
+test('a command holding locks refuses a stop signal its guard cannot catch', async () => {
+  const cwd = await scratch('witch-command-locks-kill-');
+
+  const lock = await openLocked(
+    join(cwd, 'lock'),
+    constants.O_RDWR | constants.O_CREAT,
+  );
+
+  try {
+    await assert.rejects(
+      runCommand('sh', ['-c', 'true'], { cwd, timeout: 0, locks: [lock] }),
+      /can't stop with SIGKILL/,
+    );
+  } finally {
+    await lock.close();
+  }
+});
+
+test('a release ends the wait for a command run without a stop signal', async () => {
+  const cwd = await scratch('witch-command-release-');
+  const release = new AbortController();
+  release.abort(new NativeStop({ deadline: performance.now() }));
+
+  await assert.rejects(
+    runCommand('sleep', ['1'], { cwd, timeout: 0, release: release.signal }),
+    NativeStopTimeout,
+  );
+});
