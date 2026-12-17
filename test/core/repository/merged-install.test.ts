@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { constants } from 'node:fs';
-import { chmod, readFile, symlink, writeFile } from 'node:fs/promises';
+import { chmod, readFile, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
 import { fileURLToPath } from 'node:url';
@@ -26,17 +26,26 @@ test('the install pulls, installs and builds when clean on the base, and stays p
   await git(root, 'clone', origin, install);
   await git(other, 'commit', '--allow-empty', '-m', 'ahead');
   await git(other, 'push');
-  const calls: [string, string[], { cwd: string; timeout: number }][] = [];
+  const calls: Parameters<Run>[] = [];
+  // the inodes of the lock descriptors each build holds, while they are open
+  const held: number[][] = [];
 
-  const run = async (
-    command: string,
-    args: string[],
-    options: { cwd: string; timeout: number },
-  ) => {
-    calls.push([command, args, options]);
+  const run: Run = async (command, args, options) => {
+    const { locks, ...rest } = options;
+    calls.push([command, args, rest]);
+
+    if (locks)
+      held.push(
+        await Promise.all(locks.map(async (lock) => (await lock.stat()).ino)),
+      );
 
     return { stdout: '' };
   };
+
+  const checkout = [
+    (await stat(join(install, '.git'))).ino,
+    (await stat(install)).ino,
+  ];
 
   const head = await git(origin, 'rev-parse', 'main');
   const short = await git(origin, 'rev-parse', '--short', head);
@@ -68,6 +77,7 @@ test('the install pulls, installs and builds when clean on the base, and stays p
   await git(install, 'switch', '-c', 'elsewhere');
   assert.equal(await refreshInstall(install, 'main', run), kept);
   assert.equal(calls.length, 2);
+  assert.deepEqual(held, [checkout]);
   assert.equal(await git(install, 'rev-parse', 'HEAD'), head);
   await git(install, 'switch', 'main');
 
@@ -88,6 +98,8 @@ test('the install pulls, installs and builds when clean on the base, and stays p
       { cwd: install, timeout: 300_000, killSignal: 'SIGTERM' },
     ],
   ]);
+
+  assert.deepEqual(held, [checkout, checkout]);
 });
 
 test('a busy install is skipped before fetching', async () => {

@@ -241,6 +241,8 @@ export async function lockCheckout(git: Git) {
 
       return !!writer;
     },
+    /** the open lock descriptors, for a command that must keep them held past this process. */
+    handles: () => (writer ? [metadata, writer] : [metadata]),
     close: () => joinStops([writer?.close(), metadata.close()]),
   };
 }

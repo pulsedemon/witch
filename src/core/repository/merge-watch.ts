@@ -320,7 +320,7 @@ export function watchMerges(
 
       if (!base || !conversation || stopped || gate(undefined)) return;
 
-      const failure = await coordinator.cleaning((signal, store) =>
+      const failure = await coordinator.cleaning((signal, store, closing) =>
         retryRefresh(
           install,
           base,
@@ -328,6 +328,7 @@ export function watchMerges(
           (text) => coordinator.installNotice(base, text, 'built'),
           {
             held: () => peerTurnIn(store, conversation.id, install, signal),
+            closing,
           },
         ),
       );

@@ -42,6 +42,7 @@ import { MergeContinuation } from './repository/merge-continuation.js';
 import { installNotices } from './repository/install-refresh.js';
 import { runMergeCleanup, type MergeCleanup } from './repository/merged.js';
 import { PentacleActivity } from './pentacle-activity.js';
+import { CleanupStops, type CleanupWork } from './cleanup-stops.js';
 import {
   adoptMoved,
   commitNotes,
@@ -258,7 +259,7 @@ export class Coordinator {
   });
   private opening = false;
   private editorCancellation?: AbortController;
-  private cleanupCancellation?: AbortController;
+  private readonly cleanupStops = new CleanupStops();
   readonly installNotice = installNotices(this.notice);
   private readonly fileReviews = new FileReviews(
     (error) => this.report(error),
@@ -887,13 +888,13 @@ export class Coordinator {
     this.link.connecting?.abort(new NativeStop(stop));
     this.catalog.cancel(new NativeStop(stop));
     this.editorCancellation?.abort();
-    this.cleanupCancellation?.abort();
+    this.cleanupStops.stop();
     this.link.checkout.cancel();
     const stoppingReview = this.fileReviews.stop(new NativeStop(stop));
 
     const results = await Promise.allSettled([
       stoppingReview,
-      (this.cleanupCancellation || this.fileReviews.active) && this.task,
+      (this.cleanupStops.active || this.fileReviews.active) && this.task,
       this.coordination?.endTurn(),
       (async () => {
         if (refresh && !this.closed) return;
@@ -998,30 +999,25 @@ export class Coordinator {
     });
   }
 
-  cleaning<T>(work: (signal: AbortSignal, store: StateStore) => Promise<T>) {
+  cleaning<T>(work: CleanupWork<T>) {
     let result: T;
 
     return this.operate('cleaning', async () => {
-      const abort = (this.cleanupCancellation = new AbortController());
-
-      if (this.cancelled) abort.abort();
-
-      try {
-        result = await work(abort.signal, this.store);
-      } finally {
-        this.cleanupCancellation = undefined;
-      }
+      result = await this.cleanupStops.run(this.cancelled, (signal, closing) =>
+        work(signal, this.store, closing),
+      );
     }).then(() => result);
   }
 
   cleanUpMerge(pr: PullRequest, install?: string, progress?: MergeCleanup) {
-    return this.cleaning((signal, store) =>
+    return this.cleaning((signal, store, closing) =>
       runMergeCleanup(pr, progress ?? {}, {
         store,
         memory: this.memory,
         conversation: this.current(),
         install,
         signal,
+        closing,
         notice: this.notice,
         installNotice: this.installNotice,
       }),
@@ -1096,6 +1092,7 @@ export class Coordinator {
     this.feedback.close();
     this.merges.close();
     const stop = { ...options, deadline: stopDeadline() };
+    this.cleanupStops.close(stop);
     this.coordination?.attach(undefined);
     const quiescing = this.coordination?.quiesce();
     // interrupt() reads the phase before `closing` replaces it

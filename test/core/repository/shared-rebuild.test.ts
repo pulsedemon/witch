@@ -9,7 +9,10 @@ import { onTestFinished, test, vi } from 'vitest';
 import type { MockInstance } from 'vitest';
 import { refreshInstall } from '../../../src/core/repository/install-refresh.js';
 import type { MergeCleanup } from '../../../src/core/repository/merged.js';
-import { sharedRebuild } from '../../../src/core/repository/shared-rebuild.js';
+import {
+  InterruptedRebuild,
+  sharedRebuild,
+} from '../../../src/core/repository/shared-rebuild.js';
 import { openLocked } from '../../../src/persistence/lock.js';
 import { git } from '../../fixtures/git.js';
 import { merged } from '../../fixtures/merged.js';
@@ -831,4 +834,86 @@ for (const mode of ['acquisition', 'collision'])
 
     if (collision)
       assert.equal(await files.readFile(collision, 'utf8'), 'must stay');
+  });
+
+for (const when of ['before', 'while'])
+  test(`a close ${when} an interrupted attempt waits for admission lets it publish its receipt while another process holds admission`, async () => {
+    const root = await scratch('witch-rebuild-closed-');
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const waiting = Promise.withResolvers<void>();
+    const stop = new AbortController();
+    const closing = new AbortController();
+    const reason = new Error('build stopped');
+    const failure = (error: unknown) => error as Error;
+
+    const builder = sharedRebuild(
+      root,
+      async () => {
+        entered.resolve();
+        await release.promise;
+        stop.signal.throwIfAborted();
+
+        return { text: 'rebuilt', built: true };
+      },
+      {
+        signal: stop.signal,
+        closing: closing.signal,
+        waiting: () => assert.fail('the builder must not wait'),
+        failure,
+      },
+    );
+
+    void builder.catch(() => {});
+    await entered.promise;
+
+    const waiter = sharedRebuild(
+      root,
+      async () => assert.fail('the waiter must not rebuild'),
+      { waiting: () => waiting.resolve(), failure },
+    );
+
+    void waiter.catch(() => {});
+    await waiting.promise;
+    const lock = join(root, 'witch-rebuild.lock');
+    const admission = await openLocked(lock, constants.O_RDWR);
+    const actual = files.open;
+    const polled = Promise.withResolvers<void>();
+
+    vi.spyOn(files, 'open').mockImplementation(async (...args) => {
+      if (String(args[0]) === lock) polled.resolve();
+
+      return actual(...args);
+    });
+
+    syncBuiltinESMExports();
+
+    onTestFinished(() => {
+      vi.restoreAllMocks();
+      syncBuiltinESMExports();
+    });
+
+    try {
+      if (when === 'before') closing.abort();
+
+      stop.abort(reason);
+      release.resolve();
+
+      if (when === 'while') {
+        await polled.promise;
+        closing.abort();
+      }
+
+      await assert.rejects(
+        within(builder, 5000, 'the closed builder'),
+        (error) => error === reason,
+      );
+
+      await assert.rejects(
+        within(waiter, 5000, 'the waiter'),
+        InterruptedRebuild,
+      );
+    } finally {
+      await admission.close();
+    }
   });

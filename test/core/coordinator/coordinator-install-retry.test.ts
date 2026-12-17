@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import timers from 'node:timers/promises';
 import { test, vi } from 'vitest';
 import { toolGuards } from '../../../src/agents/claude/review-hold.js';
+import { stopOptions } from '../../../src/agents/shutdown.js';
 import * as locks from '../../../src/persistence/lock.js';
 import { identifyProcess } from '../../../src/persistence/process.js';
 import { Coordinator } from '../../../src/core/coordinator.js';
@@ -813,4 +814,26 @@ process.exit(1);
 
   assert.equal(notices(coordinator).length, 2);
   assert.equal(await retryDue(install), undefined);
+});
+
+test('closing gives running cleanup work its stop and the close deadline', async () => {
+  const { coordinator } = await fixture();
+  const entered = Promise.withResolvers<[AbortSignal, AbortSignal]>();
+
+  const work = coordinator.cleaning(
+    (signal, _, closing) =>
+      new Promise<void>((resolve) => {
+        entered.resolve([signal, closing]);
+        signal.addEventListener('abort', () => resolve());
+      }),
+  );
+
+  const [signal, closing] = await entered.promise;
+  assert.equal(closing.aborted, false);
+  const before = performance.now();
+  await coordinator.close();
+  await work;
+  assert.equal(signal.aborted, true);
+  const deadline = stopOptions(closing)?.deadline;
+  assert.ok(deadline !== undefined && deadline > before);
 });
