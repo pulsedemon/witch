@@ -175,7 +175,7 @@ test('a Claude familiar argv must start with the session prefix, select Claude m
   );
 });
 
-/** a stand-in wrapper whose argv selects Claude familiar mode and whose child runs `script` once it prints. */
+/** a Claude familiar wrapper that reports its child's pid on the child's first stdout write. */
 async function wrapper(
   script = "console.log('ready'); setInterval(() => {}, 1000);",
 ) {
@@ -199,23 +199,28 @@ setInterval(() => {}, 1000);
     { stdio: ['ignore', 'pipe', 'ignore'] },
   );
 
-  const [line] = (await once(launched.stdout, 'data')) as [Buffer];
-
-  const reported: ReportedProcesses = {
-    wrapper: launched.pid!,
-    child: Number(String(line).trim()),
-  };
-
+  let reported: ReportedProcesses;
   let child: ProcessIdentity;
 
   try {
+    const [line] = (await within(
+      once(launched.stdout, 'data'),
+      5000,
+      'the stand-in wrapper reporting its child',
+    )) as [Buffer];
+
+    reported = {
+      wrapper: launched.pid!,
+      child: Number(String(line).trim()),
+    };
+
     const found = await identifyProcess(reported.child);
 
     if (!found) throw new Error('The stand-in wrapper’s child is gone.');
 
     child = found;
   } catch (error) {
-    launched.kill('SIGTERM');
+    if (launched.kill('SIGTERM')) await once(launched, 'close');
 
     throw error;
   }
@@ -454,8 +459,8 @@ test('a wrapper lost after its command ended still has its native child stopped'
   onTestFinished,
 }) => {
   patientCleanup(onTestFinished, true);
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   await using w = await wrapper();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   const f = claude(w.prefix, { signal });
   await f.register();
   await accept(signal, f.report, w.reported);
@@ -475,8 +480,8 @@ test('a wrapper lost after its command ended still has its native child stopped'
 test('a live wrapper keeps its own cleanup, so Witch leaves the accepted native child running', async ({
   signal,
 }) => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   await using w = await wrapper();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   const f = claude(w.prefix, { signal });
   await f.register();
   await accept(signal, f.report, w.reported);
@@ -561,18 +566,18 @@ test('a process lookup slower than 5 s is still accepted within the control wind
     return actual.ps(...args);
   });
 
-  const deadline = Date.now() + 5000;
-  const first = await f.report(w.reported, deadline);
-  vi.advanceTimersByTime(5500);
-  lookup.resolve();
-  assert.equal(first.kind, 'familiar-pending');
-  await assert.rejects(f.report(w.reported, deadline), /request expired/);
-
-  await eventually(
-    signal,
-    'the accepted process report',
-    async () => (await f.report(w.reported)).kind === 'familiar-updated',
-  );
+  try {
+    const deadline = Date.now() + 5000;
+    const first = await f.report(w.reported, deadline);
+    vi.advanceTimersByTime(5500);
+    lookup.resolve();
+    assert.equal(first.kind, 'familiar-pending');
+    await assert.rejects(f.report(w.reported, deadline), /request expired/);
+    await vi.mocked(inspectFamiliarProcesses).mock.results.at(-1)!.value;
+    assert.equal((await f.report(w.reported)).kind, 'familiar-updated');
+  } finally {
+    await f.cleanup.join();
+  }
 });
 
 /**
