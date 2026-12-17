@@ -926,7 +926,7 @@ export class Coordinator {
       return;
     }
 
-    const { questions, replyAsPrompt } = request;
+    const { kind, questions, replyAsPrompt } = request;
 
     if (replyAsPrompt)
       this.publish({
@@ -934,8 +934,8 @@ export class Coordinator {
       });
     else this.link.session?.respond(id, response);
 
-    // the request view closes on answering, so the transcript keeps what was asked and chosen
-    if (questions && response.decision === 'accept') {
+    // forwarded approvals can include questions the user was never shown.
+    if (kind !== 'approval' && questions && response.decision === 'accept') {
       const text = questionReply(questions, response);
 
       if (replyAsPrompt) await this.send(text);

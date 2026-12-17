@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +9,7 @@ import {
   coordinatorFrames,
   unreportedContextCatalog,
 } from '../../fixtures/codex-adapter.js';
+import { writeMarker } from '../../fixtures/codex-markers.js';
 import type { UserRequest } from '../../../src/agents/types.js';
 import { Coordinator } from '../../../src/core/coordinator.js';
 import { StateStore } from '../../../src/persistence/store.js';
@@ -17,7 +17,7 @@ import { holdConnect, TurnGate } from '../../fixtures/agent.js';
 import { unitFixture, turns } from '../../fixtures/coordinator.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { seededMemory } from '../../fixtures/seeded-memory.js';
-import { until, within } from '../../fixtures/within.js';
+import { eventLog, onChange, within } from '../../fixtures/within.js';
 
 const question = (id = 'choice'): UserRequest => ({
   id,
@@ -56,19 +56,25 @@ async function codexFixture() {
   const project = join(root, 'project');
   await mkdir(project);
   const store = await StateStore.open(join(root, 'state'));
+  const files = eventLog<string>();
 
-  const adapter = new CodexAdapter(
-    (_, cwd, signal) =>
-      spawn(
-        process.execPath,
-        [
-          fileURLToPath(new URL('../../fixtures/codex.mjs', import.meta.url)),
-          'file-approvals',
-        ],
-        { cwd, stdio: 'pipe', signal },
-      ),
-    unreportedContextCatalog,
-  );
+  const written = (name: string) =>
+    files.received((file) => file === name, name);
+
+  const adapter = new CodexAdapter((_, cwd, signal) => {
+    const child = spawn(
+      process.execPath,
+      [
+        fileURLToPath(new URL('../../fixtures/codex.mjs', import.meta.url)),
+        'file-approvals',
+      ],
+      { cwd, stdio: ['pipe', 'pipe', 'pipe', 'ipc'], signal },
+    ) as ChildProcessWithoutNullStreams;
+
+    child.on('message', files.record);
+
+    return child;
+  }, unreportedContextCatalog);
 
   const memory = await seededMemory(join(root, 'state', 'memory.git'));
 
@@ -79,37 +85,39 @@ async function codexFixture() {
   const emit = coordinatorFrames(project, coordinator);
 
   const receipt = async (id: number): Promise<unknown> => {
-    const file = join(project, `response-${id}.json`);
+    const name = `response-${id}.json`;
+    await written(name);
 
-    await until(`response ${id}`, () =>
-      readFile(file).then(
-        () => true,
-        () => false,
-      ),
-    );
-
-    return JSON.parse(await readFile(file, 'utf8')) as unknown;
+    return JSON.parse(await readFile(join(project, name), 'utf8')) as unknown;
   };
 
   const close = async () => {
-    await writeFile(join(project, 'release'), 'yes');
+    await writeMarker(project, 'release');
     await coordinator.close();
   };
 
-  return { project, coordinator, emit, receipt, close };
+  return { project, coordinator, emit, written, receipt, close };
 }
+
+const nativeExit = (coordinator: Coordinator) =>
+  onChange(
+    coordinator.subscribe,
+    () =>
+      coordinator.snapshot.items.some(
+        (item) =>
+          item.kind === 'notice' && item.text.includes('Agent process exited'),
+      ),
+    'the native exit notice',
+  );
 
 for (const completed of [false, true])
   test(`a native connection exit keeps async questions ${completed ? 'after' : 'during'} their turn`, async () => {
-    const { project, coordinator, emit, close } = await codexFixture();
+    const { project, coordinator, emit, written, close } = await codexFixture();
 
     try {
       await coordinator.initialize(project);
       const sending = coordinator.send('Start');
-
-      await until('the native turn', () =>
-        existsSync(join(project, 'prompt.json')),
-      );
+      await written('prompt.json');
 
       const frames = [
         {
@@ -143,25 +151,21 @@ for (const completed of [false, true])
 
       await emit(...frames);
 
-      await until('the async question', () =>
-        coordinator.snapshot.requests.some(
-          (request) => request.id === 'question/choice',
-        ),
+      await onChange(
+        coordinator.subscribe,
+        () =>
+          coordinator.snapshot.requests.some(
+            (request) => request.id === 'question/choice',
+          ),
+        'the async question',
       );
 
       if (completed) await within(sending, 3000, 'the completed turn');
 
       assert.equal(coordinator.snapshot.phase, completed ? 'idle' : 'running');
-      await writeFile(join(project, 'exit'), '');
+      await writeMarker(project, 'exit');
       await within(sending, 3000, 'the exited turn');
-
-      await until('the native exit notice', () =>
-        coordinator.snapshot.items.some(
-          (item) =>
-            item.kind === 'notice' &&
-            item.text.includes('Agent process exited'),
-        ),
-      );
+      await nativeExit(coordinator);
 
       assert.deepEqual(coordinator.snapshot.requests, [
         {
@@ -188,8 +192,11 @@ for (const ending of ['answer', 'resolve', 'exit'])
       await coordinator.initialize(project);
       const sending = coordinator.send('Start');
 
-      await until('the main request', () =>
-        coordinator.snapshot.requests.some((request) => request.id === '77'),
+      await onChange(
+        coordinator.subscribe,
+        () =>
+          coordinator.snapshot.requests.some((request) => request.id === '77'),
+        'the main request',
       );
 
       await emit(
@@ -240,16 +247,8 @@ for (const ending of ['answer', 'resolve', 'exit'])
       );
 
       if (ending === 'exit') {
-        await writeFile(join(project, 'exit'), '');
-
-        await until('the native exit', () =>
-          coordinator.snapshot.items.some(
-            (item) =>
-              item.kind === 'notice' &&
-              item.text.includes('Agent process exited'),
-          ),
-        );
-
+        await writeMarker(project, 'exit');
+        await nativeExit(coordinator);
         assert.deepEqual(coordinator.snapshot.requests, []);
         await coordinator.respond('902', { decision: 'accept' });
 

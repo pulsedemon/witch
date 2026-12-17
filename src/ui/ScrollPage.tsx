@@ -1,9 +1,9 @@
 import { useLayoutEffect, useMemo, useRef } from 'react';
-import type { Dispatch, SetStateAction } from 'react';
+import type { Dispatch, RefObject, SetStateAction } from 'react';
 import { Box, Text, measureElement, useInput } from 'ink';
 import type { DOMElement } from 'ink';
-import { usePointer, useWheel } from './terminal/mouse.js';
-import type { Cell } from './terminal/mouse.js';
+import { usePointer } from './terminal/mouse.js';
+import type { PreviewHandle } from './Preview.js';
 import { useSelection } from './useSelection.js';
 import { pageSelection } from './page-selection.js';
 import { highlightRow } from './selection.js';
@@ -24,8 +24,7 @@ interface Props {
   setScroll: Dispatch<SetStateAction<PagePosition>>;
   arrows?: boolean;
   active?: boolean;
-  /** takes a wheel step before the page does, returning true when it scrolled something else. */
-  wheel?(rows: number, cell: Cell): boolean;
+  previewHandle?: RefObject<PreviewHandle | null>;
 }
 
 export function ScrollPage({
@@ -39,7 +38,7 @@ export function ScrollPage({
   setScroll,
   arrows = false,
   active = true,
-  wheel,
+  previewHandle,
 }: Props) {
   const source = useMemo(() => pageSelection(lines), [lines]);
   const rows = source.lines;
@@ -56,6 +55,8 @@ export function ScrollPage({
 
   /** steps from the shown top, so movement still works after the page shrinks. */
   const scrollBy = (amount: number) => {
+    if (height <= 0) return false;
+
     const shown = Math.min(pageRowOf(lines, liveScroll.current), last);
     const next = Math.max(0, Math.min(last, shown + amount));
 
@@ -75,6 +76,7 @@ export function ScrollPage({
     width,
     bodyWidth: width,
     box,
+    top,
     shown,
     viewport: () => ({
       top: Math.min(pageRowOf(lines, liveScroll.current), last),
@@ -83,16 +85,11 @@ export function ScrollPage({
     scrollBy,
     covers: ({ column }) =>
       !!box.current && column < measureElement(box.current).x,
+    previewHandle,
     copy,
   });
 
   usePointer(selection.point);
-
-  // request input guards do not block scrolling.
-  useWheel((rows, cell) => {
-    if (shown() && !wheel?.(rows, cell) && scrollBy(rows))
-      selection.point('wheel', cell);
-  });
 
   useInput((input, key) => {
     if (!shown() || key.eventType === 'release') return;

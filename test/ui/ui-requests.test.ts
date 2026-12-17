@@ -4,32 +4,24 @@ import { createElement } from 'react';
 import { App } from '../../src/ui/App.js';
 import { sidebarWidth } from '../../src/ui/status/sidebar-layout.js';
 import type { UserRequest } from '../../src/agents/types.js';
+import { fake, ENTER, DOWN, CTRL_P, approval } from '../fixtures/ui.js';
 import {
-  show,
-  fake,
-  ENTER,
-  DOWN,
-  CTRL_P,
-  approval,
-  commands,
+  advance,
+  change,
+  mount,
   openCommand,
-  composerReady,
-  settle,
-  requestReady,
-} from '../fixtures/ui.js';
-import { eventually, until } from '../fixtures/within.js';
+  write,
+} from '../fixtures/ui-act.js';
+import type { Terminal } from '../fixtures/ui-act.js';
 
-// the App's timers keep real pace, so only the 500 ms in which a new request ignores keys is stepped
 beforeEach(() => {
-  vi.useFakeTimers({
-    toFake: ['setTimeout', 'clearTimeout'],
-    shouldAdvanceTime: true,
-  });
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
 });
 
-/** a clock only the test advances, so a guard's deadline can't pass under load. a published snapshot renders after a 40 ms advance. */
-const frozenClock = () =>
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+async function commands(ui: Terminal) {
+  await write(ui, CTRL_P);
+  assert.ok(ui.text().includes('Commands'));
+}
 
 const fileApproval = (id: string, title: string): UserRequest => ({
   ...approval,
@@ -66,33 +58,30 @@ test('a short question keeps its selected option visible and submits that option
     ],
   });
 
-  const ui = show(createElement(App, { coordinator: app, onExit() {} }), 20, 8);
+  const ui = await mount(
+    createElement(App, { coordinator: app, onExit() {} }),
+    20,
+    8,
+  );
 
   try {
-    await until('first visible option', () => ui.text().includes('› 1. first'));
-    await requestReady();
-    ui.stdin.write(DOWN);
-
-    await until('second visible option', () =>
-      ui.text().includes('› 2. second'),
-    );
-
+    assert.ok(ui.text().includes('› 1. first'), 'first visible option');
+    await advance(500);
+    await write(ui, DOWN);
+    assert.ok(ui.text().includes('› 2. second'), 'second visible option');
     assert.equal(ui.text().split('\n').length, 8);
-    ui.stdin.write(ENTER);
-    await until('selected answer', () => calls.length > 0);
+    await write(ui, ENTER);
 
     assert.deepEqual(calls, [
       ['respond', 'q', { decision: 'accept', answers: { answer: ['second'] } }],
     ]);
   } finally {
-    ui.unmount();
+    await change(ui.unmount);
   }
 });
 
 for (const height of [8, 12]) {
-  test(`a free-form question stays visible at 20 by ${height}`, async ({
-    signal,
-  }) => {
+  test(`a free-form question stays visible at 20 by ${height}`, async () => {
     const { app, calls } = fake({
       requests: [
         {
@@ -105,47 +94,22 @@ for (const height of [8, 12]) {
       ],
     });
 
-    const ui = show(
+    const ui = await mount(
       createElement(App, { coordinator: app, onExit() {} }),
       20,
       height,
     );
 
     try {
-      await until('question text', () =>
-        ui.text().includes('What is your name?'),
-      );
-
-      await requestReady();
-      // keys reaching the input before it commits as active are dropped, so probes confirm it first; deleting one per probe
-      // sent clears every one it took, since deleting from an empty input does nothing
-      let probes = 0;
-
-      await eventually(signal, 'an active input', () => {
-        if (ui.text().includes('~')) return true;
-
-        ui.stdin.write('~');
-        probes++;
-
-        return false;
-      });
-
-      for (let i = 0; i < probes; i++) ui.stdin.write('\u007f');
-
-      await eventually(
-        signal,
-        'cleared probes',
-        () => !ui.text().includes('~'),
-      );
-
-      ui.stdin.write('Ada' + ENTER);
-      await eventually(signal, 'typed answer', () => calls.length > 0);
+      assert.ok(ui.text().includes('What is your name?'), 'question text');
+      await advance(500);
+      await write(ui, 'Ada' + ENTER);
 
       assert.deepEqual(calls, [
         ['respond', 'q', { decision: 'accept', answers: { name: ['Ada'] } }],
       ]);
     } finally {
-      ui.unmount();
+      await change(ui.unmount);
     }
   });
 }
@@ -173,37 +137,36 @@ test('a question preserves manual scrolling across resize and follows a changed 
     ],
   });
 
-  const ui = show(createElement(App, { coordinator: app, onExit() {} }));
+  const ui = await mount(createElement(App, { coordinator: app, onExit() {} }));
   const firstOption = () => ui.text().match(/\d+\. option \d+/)?.[0];
 
   try {
-    await until('question options', () => firstOption() === '1. option 1');
-    await requestReady();
-    ui.stdin.write('\u001b[6~');
-    await until('next page', () => firstOption() === '29. option 29');
+    assert.equal(firstOption(), '1. option 1', 'question options');
+    await advance(500);
+    await write(ui, '\u001b[6~');
+    assert.equal(firstOption(), '29. option 29', 'next page');
 
     for (const [width, height] of [
       [100, 35],
       [20, 40],
       [100, 40],
     ] as const) {
-      ui.resize(width, height);
+      await change(() => ui.resize(width, height));
 
-      await until(
-        'resized question',
-        () =>
-          ui.text().split('\n').length === height &&
+      assert.ok(
+        ui.text().split('\n').length === height &&
           ui.text().includes('option 29 with a description') ===
             (width === 100),
+        'resized question',
       );
 
       assert.equal(firstOption(), '29. option 29');
     }
 
-    ui.stdin.write(DOWN);
-    await until('changed selection', () => ui.text().includes('› 2. option 2'));
+    await write(ui, DOWN);
+    assert.ok(ui.text().includes('› 2. option 2'), 'changed selection');
   } finally {
-    ui.unmount();
+    await change(ui.unmount);
   }
 });
 
@@ -214,22 +177,21 @@ for (const [width, allow, decline] of [
   test(`an approval distinguishes the selected decision at ${width} columns`, async () => {
     const { app, calls } = fake({ requests: [approval] });
 
-    const ui = show(
+    const ui = await mount(
       createElement(App, { coordinator: app, onExit() {} }),
       width,
       1,
     );
 
     try {
-      await until('allow selection', () => ui.text() === allow);
-      await requestReady();
-      ui.stdin.write(DOWN);
-      await until('decline selection', () => ui.text() === decline);
-      ui.stdin.write(ENTER);
-      await until('declined', () => calls.length > 0);
+      assert.equal(ui.text(), allow, 'allow selection');
+      await advance(500);
+      await write(ui, DOWN);
+      assert.equal(ui.text(), decline, 'decline selection');
+      await write(ui, ENTER);
       assert.deepEqual(calls, [['respond', 'r1', { decision: 'decline' }]]);
     } finally {
-      ui.unmount();
+      await change(ui.unmount);
     }
   });
 }
@@ -247,110 +209,133 @@ test('approval diffs scroll and expand without responding', async () => {
 
   const { app, calls } = fake({ phase: 'running', requests: [request] });
 
-  const ui = show(
+  const ui = await mount(
     createElement(App, { coordinator: app, onExit: () => {} }),
     120,
     30,
   );
 
   try {
-    await until('the proposal', () => ui.text().includes('2 +added marker'));
+    assert.ok(ui.text().includes('2 +added marker'), 'the proposal');
     assert.match(ui.text(), /2 -removed marker/);
     assert.ok(ui.frame().includes('\u001b[48;2;34;92;43m'));
     assert.ok(ui.frame().includes('\u001b[48;2;122;41;54m'));
-    ui.stdin.write('\u001b[111;5u');
-    await until('full mode', () => ui.text().includes('CTRL+O SHOW PREVIEW'));
-    ui.stdin.write('\u001b[<65;1;1M');
-    ui.stdin.write('\u001b[6~'.repeat(4));
-
-    await until('last supplied line', () =>
-      ui.text().includes('45 +proposal_45'),
-    );
-
+    await write(ui, '\u001b[111;5u');
+    assert.ok(ui.text().includes('CTRL+O SHOW PREVIEW'), 'full mode');
+    await write(ui, '\u001b[<65;1;1M');
+    await write(ui, '\u001b[6~'.repeat(4));
+    assert.ok(ui.text().includes('45 +proposal_45'), 'last supplied line');
     assert.match(ui.text(), /reason: review this change/);
     assert.match(ui.text(), /grant_root: \/work/);
     assert.match(ui.text(), /Allow once.*Decline.*Cancel turn/);
     const frames = ui.frames().length;
-    ui.resize(80);
-    await until('the resized frame', () => ui.frames().length > frames);
-    await settle();
+    await change(() => ui.resize(80));
+    assert.ok(ui.frames().length > frames, 'the resized frame');
     assert.match(ui.text(), /45 \+proposal_45/);
     assert.deepEqual(calls, []);
-    ui.stdin.write('\u001b[111;5u');
+    await write(ui, '\u001b[111;5u');
 
-    await until(
-      'preview at the top',
-      () =>
-        ui.text().includes('2 +added marker') &&
+    assert.ok(
+      ui.text().includes('2 +added marker') &&
         ui.text().includes('CTRL+O SHOW ALL LINES'),
+      'preview at the top',
     );
 
     assert.doesNotMatch(ui.text(), /proposal_45/);
-    await requestReady();
-    ui.stdin.write(DOWN + ENTER);
-    await until('decline', () => calls.length > 0);
+    await advance(500);
+    await write(ui, DOWN + ENTER);
 
     assert.deepEqual(calls, [
       ['respond', 'file-approval', { decision: 'decline' }],
     ]);
   } finally {
-    ui.unmount();
+    await change(ui.unmount);
   }
 });
 
 test('file approval expansion resets for the next request', async () => {
-  frozenClock();
-
   const { app, coordinator, calls } = fake({
     phase: 'running',
     requests: [fileApproval('first', 'first')],
   });
 
-  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+  const ui = await mount(
+    createElement(App, { coordinator: app, onExit: () => {} }),
+  );
 
   try {
-    await until('first preview', () => ui.text().includes('first_10'));
-    ui.stdin.write('\u001b[111;5u');
-
-    await until('first full mode', () =>
-      ui.text().includes('CTRL+O SHOW PREVIEW'),
-    );
-
-    ui.stdin.write('\u001b[6~'.repeat(3));
-    await until('first final line', () => ui.text().includes('45 +first_45'));
+    assert.ok(ui.text().includes('first_10'), 'first preview');
+    await write(ui, '\u001b[111;5u');
+    assert.ok(ui.text().includes('CTRL+O SHOW PREVIEW'), 'first full mode');
+    await write(ui, '\u001b[6~'.repeat(3));
+    assert.ok(ui.text().includes('45 +first_45'), 'first final line');
     coordinator.publish({ requests: [fileApproval('second', 'second')] });
-    await vi.advanceTimersByTimeAsync(40);
+    await advance(40);
 
-    await until(
-      'second preview',
-      () =>
-        ui.text().includes('second_10') &&
+    assert.ok(
+      ui.text().includes('second_10') &&
         ui.text().includes('CTRL+O SHOW ALL LINES'),
+      'second preview',
     );
 
-    ui.stdin.write('y');
-    await settle();
+    await write(ui, 'y');
     assert.deepEqual(calls, []);
     assert.doesNotMatch(ui.text(), /first_45|second_11|second_45/);
   } finally {
-    ui.unmount();
+    await change(ui.unmount);
+  }
+});
+
+test('a pending approval accepts a new decision after a failed response', async () => {
+  const { app, calls } = fake({ phase: 'running', requests: [approval] });
+  const response = Promise.withResolvers<void>();
+
+  const respond = vi
+    .spyOn(app, 'respond')
+    .mockReturnValueOnce(response.promise);
+
+  const ui = await mount(createElement(App, { coordinator: app, onExit() {} }));
+
+  try {
+    await advance(500);
+    await write(ui, ENTER + ENTER);
+
+    assert.deepEqual(respond.mock.calls, [
+      [approval.id, { decision: 'accept' }],
+    ]);
+
+    await change(() => response.reject(new Error('Invalid permissions')));
+    assert.deepEqual(calls, [['report', 'Error: Invalid permissions']]);
+    assert.ok(ui.text().includes('Approval required'));
+    await write(ui, 'n');
+
+    assert.deepEqual(calls.at(-1), [
+      'respond',
+      approval.id,
+      { decision: 'decline' },
+    ]);
+
+    assert.equal(respond.mock.calls.length, 2);
+  } finally {
+    await change(ui.unmount);
   }
 });
 
 test('modified approval letters do not answer', async () => {
   const { app, calls } = fake({ phase: 'running', requests: [approval] });
-  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+
+  const ui = await mount(
+    createElement(App, { coordinator: app, onExit: () => {} }),
+  );
 
   try {
-    await requestReady();
-    ui.stdin.write('\u001b[121;5u\u001b[110;3u\u001b[121;9u');
-    await settle();
+    await advance(500);
+    await write(ui, '\u001b[121;5u\u001b[110;3u\u001b[121;9u');
     assert.deepEqual(calls, []);
-    ui.stdin.write('y');
-    await until('plain approval', () => calls.length > 0);
+    await write(ui, 'y');
     assert.deepEqual(calls, [['respond', 'r1', { decision: 'accept' }]]);
   } finally {
-    ui.unmount();
+    await change(ui.unmount);
   }
 });
 
@@ -362,15 +347,17 @@ for (const [name, keys, decision] of [
 ] as const)
   test(`${name} an approval`, async () => {
     const { app, calls } = fake({ phase: 'running', requests: [approval] });
-    const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+
+    const ui = await mount(
+      createElement(App, { coordinator: app, onExit: () => {} }),
+    );
 
     try {
-      await requestReady();
-      ui.stdin.write(keys);
-      await until('the response', () => calls.length > 0);
+      await advance(500);
+      await write(ui, keys);
       assert.deepEqual(calls, [['respond', 'r1', { decision }]]);
     } finally {
-      ui.unmount();
+      await change(ui.unmount);
     }
   });
 
@@ -391,12 +378,13 @@ test('two questions answered in one read each get their own option', async () =>
     ],
   });
 
-  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+  const ui = await mount(
+    createElement(App, { coordinator: app, onExit: () => {} }),
+  );
 
   try {
-    await requestReady();
-    ui.stdin.write(`1${ENTER}${DOWN}${ENTER}`);
-    await until('the response', () => calls.length > 0);
+    await advance(500);
+    await write(ui, `1${ENTER}${DOWN}${ENTER}`);
 
     assert.deepEqual(calls, [
       [
@@ -406,7 +394,7 @@ test('two questions answered in one read each get their own option', async () =>
       ],
     ]);
   } finally {
-    ui.unmount();
+    await change(ui.unmount);
   }
 });
 
@@ -421,59 +409,54 @@ for (const [columns, body] of [
       requests: [{ ...approval, detail: 'x'.repeat(body + 5) }],
     });
 
-    const ui = show(
+    const ui = await mount(
       createElement(App, { coordinator: app, onExit: () => {} }),
       columns,
     );
 
     try {
-      await until('the request', () => ui.text().includes('Approval required'));
+      assert.ok(ui.text().includes('Approval required'), 'the request');
       assert.ok(ui.text().includes('x'.repeat(body)), ui.text());
       // the rest makes a row of 5, where Ink would re-wrap a wider wrap into rows of 2 and 3
       assert.match(ui.text(), /(?<!x)x{5}(?!x)/);
     } finally {
-      ui.unmount();
+      await change(ui.unmount);
     }
   });
 
 test('a new request ignores keys for its first 500 ms', async () => {
-  frozenClock();
-
   const { app, coordinator, calls } = fake({
     phase: 'running',
     requests: [approval],
   });
 
-  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+  const ui = await mount(
+    createElement(App, { coordinator: app, onExit: () => {} }),
+  );
 
   try {
-    await until('the request', () => ui.text().includes('Approval required'));
-    ui.stdin.write('y');
-    ui.stdin.write('\u001b');
-    await vi.advanceTimersByTimeAsync(499);
+    assert.ok(ui.text().includes('Approval required'), 'the request');
+    await write(ui, 'y');
+    await write(ui, '\u001b');
+    await advance(499);
     // a guard shorter than 500 ms would have lifted by this render
-    await settle();
-    ui.stdin.write('y');
-    await settle();
+    await write(ui, 'y');
     assert.deepEqual(calls, []);
-    await vi.advanceTimersByTimeAsync(1);
-    await settle();
-    ui.stdin.write('y');
-    await until('the accept', () => calls.length > 0);
+    await advance(1);
+    await write(ui, 'y');
+    assert.deepEqual(calls, [['respond', 'r1', { decision: 'accept' }]]);
 
     coordinator.publish({
       requests: [{ ...approval, id: 'r2', title: 'rm -rf dist' }],
     });
 
-    await vi.advanceTimersByTimeAsync(40);
-    await until('the next request', () => ui.text().includes('rm -rf dist'));
-    await vi.advanceTimersByTimeAsync(499);
-    await settle();
-    ui.stdin.write('y');
-    await settle();
+    await advance(40);
+    assert.ok(ui.text().includes('rm -rf dist'), 'the next request');
+    await advance(499);
+    await write(ui, 'y');
     assert.deepEqual(calls, [['respond', 'r1', { decision: 'accept' }]]);
   } finally {
-    ui.unmount();
+    await change(ui.unmount);
   }
 
   const question = fake({
@@ -489,19 +472,17 @@ test('a new request ignores keys for its first 500 ms', async () => {
     ],
   });
 
-  const asked = show(
+  const asked = await mount(
     createElement(App, { coordinator: question.app, onExit: () => {} }),
   );
 
   try {
-    await until('the question', () => asked.text().includes('Pick?'));
-    await vi.advanceTimersByTimeAsync(499);
-    await settle();
-    asked.stdin.write(ENTER);
-    await settle();
+    assert.ok(asked.text().includes('Pick?'), 'the question');
+    await advance(499);
+    await write(asked, ENTER);
     assert.deepEqual(question.calls, []);
   } finally {
-    asked.unmount();
+    await change(asked.unmount);
   }
 });
 
@@ -516,7 +497,9 @@ test('a new request scrolls with PageDown before its other keys work', async () 
     ],
   });
 
-  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+  const ui = await mount(
+    createElement(App, { coordinator: app, onExit: () => {} }),
+  );
 
   const rows = () =>
     ui
@@ -525,19 +508,14 @@ test('a new request scrolls with PageDown before its other keys work', async () 
       .map((row) => row.trim());
 
   try {
-    await until('the request', () => ui.text().includes('Approval required'));
-    ui.stdin.write('\u001b[6~y');
-
+    assert.ok(ui.text().includes('Approval required'), 'the request');
+    await write(ui, '\u001b[6~y');
     // one 30-row page down from the top, as in the page key test above
-    await until('the page down', () => {
-      const all = rows();
-
-      return all[all.indexOf('Approval required') + 1] === 'd28';
-    });
-
+    const all = rows();
+    assert.equal(all[all.indexOf('Approval required') + 1], 'd28');
     assert.deepEqual(calls, []);
   } finally {
-    ui.unmount();
+    await change(ui.unmount);
   }
 });
 
@@ -555,15 +533,17 @@ test('Escape declines a question and the turn continues', async () => {
     ],
   });
 
-  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+  const ui = await mount(
+    createElement(App, { coordinator: app, onExit: () => {} }),
+  );
 
   try {
-    await requestReady();
-    ui.stdin.write('\u001b');
-    await until('the decline', () => calls.length > 0);
+    await advance(500);
+    await write(ui, '\u001b');
+    await advance(40);
     assert.deepEqual(calls, [['respond', 'q', { decision: 'decline' }]]);
   } finally {
-    ui.unmount();
+    await change(ui.unmount);
   }
 });
 
@@ -586,7 +566,7 @@ test('Ctrl+C cancels an idle question without exiting Witch', async () => {
 
   let exited = false;
 
-  const ui = show(
+  const ui = await mount(
     createElement(App, {
       coordinator: app,
       onExit: () => {
@@ -596,13 +576,12 @@ test('Ctrl+C cancels an idle question without exiting Witch', async () => {
   );
 
   try {
-    await until('the idle question', () => ui.text().includes('Which target?'));
-    ui.stdin.write('\u0003');
-    await until('the interrupt', () => calls.length > 0 || exited);
+    assert.ok(ui.text().includes('Which target?'), 'the idle question');
+    await write(ui, '\u0003');
     assert.equal(exited, false);
     assert.deepEqual(calls, [['interrupt']]);
   } finally {
-    ui.unmount();
+    await change(ui.unmount);
   }
 });
 
@@ -610,7 +589,7 @@ test('a request preserves the page it covers and keeps arrows for selection', as
   const wheelDown = '\u001b[<65;10;10M';
   const { app, coordinator, calls } = fake({});
 
-  const ui = show(
+  const ui = await mount(
     createElement(App, { coordinator: app, onExit() {} }),
     100,
     24,
@@ -636,10 +615,10 @@ test('a request preserves the page it covers and keeps arrows for selection', as
   };
 
   try {
-    await composerReady(ui);
+    assert.ok(ui.text().includes('Ask the agent, or type /help'));
     await openCommand(ui, '/help', '/new  New');
-    ui.stdin.write(wheelDown.repeat(5));
-    await until('scrolled help', () => !ui.text().includes('/new  New'));
+    await write(ui, wheelDown.repeat(5));
+    assert.ok(!ui.text().includes('/new  New'), 'scrolled help');
     const before = helpBody();
     assert.equal(before.length, 10);
 
@@ -654,35 +633,36 @@ test('a request preserves the page it covers and keeps arrows for selection', as
       ],
     });
 
-    await until('request', () => ui.text().includes('d1\n'));
-    ui.stdin.write(wheelDown.repeat(5));
-    await until('request scrolled', () => requestTop() === 'd3');
-    await requestReady();
-    ui.stdin.write(DOWN);
-    await until('decline selected', () => ui.text().includes('› Decline'));
+    await advance(40);
+    assert.ok(ui.text().includes('d1\n'), 'request');
+    await write(ui, wheelDown.repeat(5));
+    assert.equal(requestTop(), 'd3', 'request scrolled');
+    await advance(500);
+    await write(ui, DOWN);
+    assert.ok(ui.text().includes('› Decline'), 'decline selected');
     assert.equal(requestTop(), 'd3');
     assert.deepEqual(calls, []);
-    ui.stdin.write(ENTER);
-    await until('response', () => calls.length > 0);
+    await write(ui, ENTER);
     assert.deepEqual(calls, [['respond', 'cover', { decision: 'decline' }]]);
     coordinator.publish({ phase: 'idle', requests: [] });
-    await until('restored help', () => ui.text().includes('Keyboard help'));
+    await advance(40);
+    assert.ok(ui.text().includes('Keyboard help'), 'restored help');
     assert.deepEqual(helpBody(), before);
   } finally {
-    ui.unmount();
+    await change(ui.unmount);
   }
 });
 
 /** opens Commands over the approval and chooses /model, leaving the model refresh to the caller. */
-async function chooseModels(ui: ReturnType<typeof show>) {
-  await until('approval', () => ui.text().includes('Decline'));
-  await requestReady();
+async function chooseModels(ui: Terminal) {
+  assert.ok(ui.text().includes('Decline'), 'approval');
+  await advance(500);
   await commands(ui);
-  ui.stdin.write(`model${ENTER}`);
+  await write(ui, `model${ENTER}`);
 
-  await until(
+  assert.ok(
+    !ui.text().includes('Commands') && !ui.text().includes('Decline'),
     'the approval covered while Models opens',
-    () => !ui.text().includes('Commands') && !ui.text().includes('Decline'),
   );
 }
 
@@ -690,23 +670,23 @@ test('keys typed while Models opens over an approval never answer it', async () 
   const { app, coordinator, calls } = fake({ requests: [approval] });
   const refreshed = Promise.withResolvers<boolean>();
   coordinator.refreshModels = () => refreshed.promise;
-  const ui = show(createElement(App, { coordinator: app, onExit() {} }));
+  const ui = await mount(createElement(App, { coordinator: app, onExit() {} }));
 
   try {
     await chooseModels(ui);
-    await requestReady();
-    ui.stdin.write('y');
-    ui.stdin.write(ENTER);
-    await settle();
+    await advance(500);
+    await write(ui, 'y');
+    await write(ui, ENTER);
     assert.ok(!ui.text().includes('Decline'));
-    refreshed.resolve(true);
-    await until('Models picker', () => ui.text().includes('Models ·'));
-    ui.stdin.write('\u001b');
-    await until('approval restored', () => ui.text().includes('Decline'));
+    await change(() => refreshed.resolve(true));
+    assert.ok(ui.text().includes('Models ·'), 'Models picker');
+    await write(ui, '\u001b');
+    await advance(40);
+    assert.ok(ui.text().includes('Decline'), 'approval restored');
     assert.ok(!calls.some(([name]) => name === 'respond'));
   } finally {
-    refreshed.resolve(true);
-    ui.unmount();
+    await change(() => refreshed.resolve(true));
+    await change(ui.unmount);
   }
 });
 
@@ -714,40 +694,41 @@ test('Escape while Models opens over an approval uncovers it unanswered', async 
   const { app, coordinator, calls } = fake({ requests: [approval] });
   const refreshed = Promise.withResolvers<boolean>();
   coordinator.refreshModels = () => refreshed.promise;
-  const ui = show(createElement(App, { coordinator: app, onExit() {} }));
+  const ui = await mount(createElement(App, { coordinator: app, onExit() {} }));
 
   try {
     await chooseModels(ui);
-    ui.stdin.write('\u001b');
-    await until('approval restored', () => ui.text().includes('Decline'));
-    refreshed.resolve(true);
-    await settle();
+    await write(ui, '\u001b');
+    await advance(40);
+    assert.ok(ui.text().includes('Decline'), 'approval restored');
+    await change(() => refreshed.resolve(true));
     assert.ok(!ui.text().includes('Models ·'));
     assert.ok(!calls.some(([name]) => name === 'respond'));
   } finally {
-    refreshed.resolve(true);
-    ui.unmount();
+    await change(() => refreshed.resolve(true));
+    await change(ui.unmount);
   }
 });
 
 test('Ctrl+P in Models over an approval keeps it covered', async () => {
   const { app, calls } = fake({ requests: [approval] });
-  const ui = show(createElement(App, { coordinator: app, onExit() {} }));
+  const ui = await mount(createElement(App, { coordinator: app, onExit() {} }));
 
   try {
-    await until('approval', () => ui.text().includes('Decline'));
+    assert.ok(ui.text().includes('Decline'), 'approval');
     await commands(ui);
-    ui.stdin.write(`model${ENTER}`);
-    await until('Models picker', () => ui.text().includes('Models ·'));
-    ui.stdin.write(CTRL_P);
-    await until('Commands', () => ui.text().includes('Commands'));
+    await write(ui, `model${ENTER}`);
+    assert.ok(ui.text().includes('Models ·'), 'Models picker');
+    await write(ui, CTRL_P);
+    assert.ok(ui.text().includes('Commands'), 'Commands');
     assert.ok(!ui.text().includes('Decline'));
     assert.ok(!ui.text().includes('/jobs'));
-    ui.stdin.write('\u001b');
-    await until('approval restored', () => ui.text().includes('Decline'));
+    await write(ui, '\u001b');
+    await advance(40);
+    assert.ok(ui.text().includes('Decline'), 'approval restored');
     assert.ok(!calls.some(([name]) => name === 'respond'));
   } finally {
-    ui.unmount();
+    await change(ui.unmount);
   }
 });
 
@@ -758,7 +739,7 @@ test('Ctrl+C in Commands over an idle approval interrupts instead of arming exit
 
   let exited = false;
 
-  const ui = show(
+  const ui = await mount(
     createElement(App, {
       coordinator: app,
       onExit: () => {
@@ -768,40 +749,41 @@ test('Ctrl+C in Commands over an idle approval interrupts instead of arming exit
   );
 
   try {
-    await until('approval', () => ui.text().includes('Decline'));
+    assert.ok(ui.text().includes('Decline'), 'approval');
     await commands(ui);
-    ui.stdin.write('\u0003');
+    await write(ui, '\u0003');
 
-    await until('interrupt', () =>
+    assert.ok(
       calls.some(([name]) => name === 'interrupt'),
+      'interrupt',
     );
 
-    ui.stdin.write('\u0003');
-    await settle();
+    await write(ui, '\u0003');
     assert.equal(exited, false);
     assert.ok(!calls.some(([name]) => name === 'respond'));
   } finally {
-    ui.unmount();
+    await change(ui.unmount);
   }
 });
 
 test('a request that arrives while Models covers an approval waits behind it unanswered', async () => {
   const { app, coordinator, calls } = fake({ requests: [approval] });
-  const ui = show(createElement(App, { coordinator: app, onExit() {} }));
+  const ui = await mount(createElement(App, { coordinator: app, onExit() {} }));
 
   try {
-    await until('approval', () => ui.text().includes('Decline'));
+    assert.ok(ui.text().includes('Decline'), 'approval');
     await commands(ui);
-    ui.stdin.write(`model${ENTER}`);
-    await until('Models picker', () => ui.text().includes('Models ·'));
+    await write(ui, `model${ENTER}`);
+    assert.ok(ui.text().includes('Models ·'), 'Models picker');
     coordinator.publish({ requests: [approval, { ...approval, id: 'r2' }] });
-    await settle();
+    await advance(40);
     assert.ok(ui.text().includes('Models ·'));
     assert.ok(!ui.text().includes('Decline'));
-    ui.stdin.write('\u001b');
-    await until('approval restored', () => ui.text().includes('Decline'));
+    await write(ui, '\u001b');
+    await advance(40);
+    assert.ok(ui.text().includes('Decline'), 'approval restored');
     assert.ok(!calls.some(([name]) => name === 'respond'));
   } finally {
-    ui.unmount();
+    await change(ui.unmount);
   }
 });

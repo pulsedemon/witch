@@ -19,6 +19,7 @@ import {
   content,
 } from '../../fixtures/claude-adapter.js';
 import { scratch } from '../../fixtures/scratch.js';
+import { writeMarker } from '../../fixtures/codex-markers.js';
 import { drainShell, shellGate } from '../../fixtures/shell-gate.js';
 import {
   eventLog,
@@ -636,7 +637,13 @@ const replyBlocks = (command: string, stdout: string) => [
 ];
 
 const allow = (cwd: string, ...names: string[]) =>
-  Promise.all(names.map((name) => writeFile(join(cwd, name), 'yes\n')));
+  Promise.all(
+    names.map((name) =>
+      name === 'go'
+        ? writeFile(join(cwd, name), 'yes\n')
+        : writeMarker(cwd, name),
+    ),
+  );
 
 const gated = 'read -r answer <go; echo held';
 const waiting = 'echo $$ >shell.pid; echo started; read -r answer <go';

@@ -1,5 +1,10 @@
 import { turns } from './claude-turns.mjs';
-import { checkMarkers, marker, once } from './native-markers.mjs';
+import {
+  checkMarkers,
+  marker,
+  once,
+  watchMarkerWrites,
+} from './native-markers.mjs';
 import { peerAnswer } from './peer-answer.mjs';
 import { setInterval, clearInterval, setImmediate } from 'node:timers';
 import process from 'node:process';
@@ -19,6 +24,8 @@ import { URL } from 'node:url';
 // modes that a prompt can't reach come from the command line
 const mode = process.argv[2] ?? '';
 const sessionState = !process.argv.includes('--no-session-state');
+
+if (process.channel) watchMarkerWrites();
 
 if (mode === 'ignore-term') {
   process.on('SIGTERM', () => {});
@@ -410,6 +417,11 @@ const context = {
   stateCommands,
 };
 
+const initSkills = new Map([
+  ['swap skills', ['advisor']],
+  ['repeat skills', ['advisor', 'advisor']],
+]);
+
 /** acknowledges a pushed input and reports the init that starts its run. */
 const begin = (message) => {
   // Claude Code starts a pushed input before init advertises lifecycle acknowledgements
@@ -438,10 +450,7 @@ const begin = (message) => {
     agents: [],
     skills: !['init-skills', 'reload-late', 'reload-refused'].includes(mode)
       ? []
-      : ({
-          'swap skills': ['advisor'],
-          'repeat skills': ['advisor', 'advisor'],
-        }[run.lastPrompt] ?? ['autocompact']),
+      : (initSkills.get(run.lastPrompt) ?? ['autocompact']),
     plugins: [],
     uuid: randomUUID(),
     claude_code_version: nativeVersion,

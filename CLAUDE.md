@@ -8,7 +8,12 @@ Witch is a full-screen Ink terminal app that drives pinned Codex and Claude Code
 
 Setup, local checks and focused test commands are in [README.md](README.md#development).
 
-Scope local checks to the change and leave the full suite to [ci](.github/workflows/ci.yml). For a change confined to source and tests, run `pnpm typecheck` and `pnpm exec vitest related --run <changed files>`; the [pre-commit hook](.husky/pre-commit) lints the staged files, and ci lints the whole repository. `vitest related` follows imports, not spawned processes, and exits 0 when it selects nothing; that is not a pass, so run the tests that exercise the change by name. Run the full `pnpm check` locally when the change touches configuration, dependencies or the build, or macOS-only behavior that Linux ci can't exercise (locks, process identity, `sips`), or when the affected scope is uncertain.
+Scope local checks to the change and leave the full suite to [ci](.github/workflows/ci.yml). For source and test changes, run `pnpm typecheck` and the affected tests.
+
+- Use `pnpm exec vitest related --run <source files>` for imported source. A zero exit with no tests selected leaves the change unverified.
+- Use `pnpm exec vitest run <test files>` for changed tests and tests that use a changed fixture or spawn the changed code. Passing any `test/fixtures/` path to `related` selects the entire suite through [Vitest's rerun triggers](vitest.config.ts).
+
+The [pre-commit hook](.husky/pre-commit) lints staged files, and ci lints the whole repository. Run the full `pnpm check` locally when the change touches configuration, dependencies or the build, or macOS-only behavior that Linux ci can't exercise (locks, process identity, `sips`), or when the affected scope is uncertain. For a checkout installed as `witch`, follow the [README's disposable-copy instructions](README.md#development) before running the full check.
 
 Run each check once, capturing its exit code and complete log, and never rerun it to recover output. After a failure, rerun the failed step, the steps after it and any earlier step whose inputs the fix changed.
 

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { access, readFile, writeFile } from 'node:fs/promises';
+import { access, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
 import type {
@@ -7,10 +7,11 @@ import type {
   SessionInfo,
   Usage,
 } from '../../../src/agents/types.js';
-import { appears, settled, until, within } from '../../fixtures/within.js';
+import { settled, within } from '../../fixtures/within.js';
 import type { RpcMessage } from '../../../src/agents/codex/json-rpc.js';
 import { untimed } from '../../fixtures/limits.js';
 import { fixture, close, replyTo } from '../../fixtures/codex-adapter.js';
+import { writeMarker } from '../../fixtures/codex-markers.js';
 
 test("threads start with the mark in Codex's shell environment policy", async () => {
   const { session, cwd } = await fixture(undefined, {
@@ -55,15 +56,18 @@ test('closing a Codex session posts no exit notice', async () => {
 });
 
 test('a Codex that exits during a model change fails the change without a notice', async () => {
-  const notices: AgentEvent[] = [];
-
-  const { session, cwd } = await fixture((event) => {
-    if (event.type === 'notice') notices.push(event);
-  });
+  const { session, cwd, events } = await fixture();
 
   try {
-    await assert.rejects(within(session.selectModel('exit'), 2000, 'exit'));
-    assert.deepEqual(notices, []);
+    await assert.rejects(
+      within(session.selectModel('exit'), 2000, 'exit'),
+      /Agent process exited \(1\)/,
+    );
+
+    assert.deepEqual(
+      events.filter((event) => event.type === 'notice'),
+      [],
+    );
   } finally {
     await close(session, cwd).catch(() => {});
   }
@@ -99,20 +103,20 @@ test('a missing stored thread fails the connect with no exit notice', async () =
 });
 
 test('a request Codex resolves itself leaves the queue before the turn ends', async () => {
-  const events: AgentEvent[] = [];
-  const { session, cwd } = await fixture((event) => events.push(event));
+  const { session, cwd, events, received } = await fixture();
 
   try {
     const turn = session.send('withdrawn');
-    const types = () => events.map((event) => event.type);
-    await until('resolved', () => types().includes('request-resolved'));
+    await received((event) => event.type === 'request-resolved');
 
     assert.deepEqual(
-      types().filter((type) => type.startsWith('request')),
+      events
+        .map((event) => event.type)
+        .filter((type) => type.startsWith('request')),
       ['request', 'request-resolved'],
     );
 
-    await writeFile(join(cwd, 'release'), 'yes');
+    await writeMarker(cwd, 'release');
     assert.equal((await turn).status, 'completed');
   } finally {
     await close(session, cwd);
@@ -341,13 +345,13 @@ test('a skill send names the first listed path, and a plain send names none', as
 });
 
 test('a prompt steered into a turn goes to Codex for that turn, and one Codex refuses or with no turn open is left to the next turn', async () => {
-  const { session, cwd } = await fixture();
+  const { session, cwd, written } = await fixture();
 
   try {
     assert.equal(await session.steer('too early'), false);
     await assert.rejects(access(join(cwd, 'steer.json')));
     const turn = session.send('hold');
-    await appears(join(cwd, 'prompt.json'));
+    await written('prompt.json');
     assert.equal(await session.steer('also this'), true);
 
     const request = JSON.parse(
@@ -378,7 +382,7 @@ test('a prompt steered into a turn goes to Codex for that turn, and one Codex re
     });
 
     assert.equal(await session.steer('refused'), false);
-    await writeFile(join(cwd, 'release'), 'yes');
+    await writeMarker(cwd, 'release');
     await within(session.interrupt(), 2000, 'interrupt');
     assert.equal((await turn).status, 'interrupted');
   } finally {
@@ -387,11 +391,11 @@ test('a prompt steered into a turn goes to Codex for that turn, and one Codex re
 });
 
 test('a steered spell is refused and Codex gets no turn/steer', async () => {
-  const { session, cwd } = await fixture();
+  const { session, cwd, written } = await fixture();
 
   try {
     const turn = session.send('hold');
-    await appears(join(cwd, 'prompt.json'));
+    await written('prompt.json');
 
     assert.equal(
       await session.steer('/review', { skill: { name: 'review', args: '' } }),
@@ -400,7 +404,7 @@ test('a steered spell is refused and Codex gets no turn/steer', async () => {
 
     await assert.rejects(access(join(cwd, 'steer.json')));
     assert.equal(await session.steer('plain'), true);
-    await writeFile(join(cwd, 'release'), 'yes');
+    await writeMarker(cwd, 'release');
     await within(session.interrupt(), 2000, 'interrupt');
     assert.equal((await turn).status, 'interrupted');
   } finally {
@@ -410,16 +414,16 @@ test('a steered spell is refused and Codex gets no turn/steer', async () => {
 
 test('interrupt waits for the native turn to complete', async () => {
   const reply = replyTo('turn/interrupt');
-  const { session, cwd } = await fixture(undefined, reply);
+  const { session, cwd, written } = await fixture(undefined, reply);
 
   try {
     const turn = session.send('hold');
-    await appears(join(cwd, 'prompt.json'));
+    await written('prompt.json');
     const interrupting = session.interrupt();
     const done = settled(interrupting);
     await reply.replied;
     assert.equal(done(), false);
-    await writeFile(join(cwd, 'release'), 'yes');
+    await writeMarker(cwd, 'release');
     await within(interrupting, 2000, 'interrupt');
     assert.equal((await turn).status, 'interrupted');
   } finally {
@@ -429,11 +433,11 @@ test('interrupt waits for the native turn to complete', async () => {
 
 for (const prompt of ['die on interrupt', 'die after interrupt'])
   test(`a Codex that exits during an interrupt ends the turn interrupted, and the interrupt resolves (${prompt})`, async () => {
-    const { session, cwd } = await fixture();
+    const { session, cwd, written } = await fixture();
 
     try {
       const turn = session.send(prompt);
-      await appears(join(cwd, 'prompt.json'));
+      await written('prompt.json');
       await within(session.interrupt(), 2000, 'interrupt');
       assert.equal((await within(turn, 2000, 'turn')).status, 'interrupted');
     } finally {
@@ -442,18 +446,18 @@ for (const prompt of ['die on interrupt', 'die after interrupt'])
   });
 
 test('an interrupt a running Codex refuses rejects, and the turn goes on', async () => {
-  const { session, cwd } = await fixture();
+  const { session, cwd, written } = await fixture();
 
   try {
     const turn = session.send('refuse interrupt');
-    await appears(join(cwd, 'prompt.json'));
+    await written('prompt.json');
 
     await assert.rejects(
       within(session.interrupt(), 2000, 'interrupt'),
       /no active turn to interrupt/,
     );
 
-    await writeFile(join(cwd, 'release'), 'yes');
+    await writeMarker(cwd, 'release');
     assert.equal((await within(turn, 2000, 'turn')).status, 'completed');
   } finally {
     await close(session, cwd);
@@ -461,11 +465,11 @@ test('an interrupt a running Codex refuses rejects, and the turn goes on', async
 });
 
 test('an interrupt answered after the turn completed resolves with the completed turn', async () => {
-  const { session, cwd } = await fixture();
+  const { session, cwd, written } = await fixture();
 
   try {
     const turn = session.send('complete before interrupt');
-    await appears(join(cwd, 'prompt.json'));
+    await written('prompt.json');
     await within(session.interrupt(), 2000, 'interrupt');
     assert.equal((await within(turn, 2000, 'turn')).status, 'completed');
   } finally {
@@ -482,7 +486,7 @@ test('model selection waits for the settings notification', async () => {
     const done = settled(selecting);
     await reply.replied;
     assert.equal(done(), false);
-    await writeFile(join(cwd, 'release'), 'yes');
+    await writeMarker(cwd, 'release');
     await within(selecting, 2000, 'model selection');
   } finally {
     await close(session, cwd);
@@ -833,16 +837,14 @@ test('a Codex that exits during initialize fails the connect without a notice', 
 });
 
 test('a Codex MCP server that fails to start posts one notice naming it', async () => {
-  const events: AgentEvent[] = [];
-
-  const { session, cwd } = await fixture((event) => events.push(event), {
+  const { session, cwd, events, received } = await fixture(undefined, {
     mode: 'mcp-failed',
   });
 
   const notices = () => events.filter((event) => event.type === 'notice');
 
   try {
-    await until('the MCP notices', () => notices().length >= 2);
+    await received(() => notices().length >= 2, 'the MCP notices');
 
     assert.deepEqual(notices(), [
       {
@@ -1241,12 +1243,16 @@ test('native secret questions and MCP form answers reach their protocol consumer
 test("reports context, lines summed over the thread's turns and limits merged from sparse updates, leaving out other threads and limits", async () => {
   const reported: Usage[] = [];
 
-  const { session, cwd } = await fixture((event) => {
+  const { session, cwd, received } = await fixture((event) => {
     if (event.type === 'usage') reported.push(event.usage);
   });
 
   try {
-    await until('the limits', () => !!session.usage.account?.limits);
+    await received(
+      (event) => event.type === 'usage' && !!event.usage.account?.limits,
+      'the limits',
+    );
+
     assert.equal((await session.send('usage')).status, 'completed');
     const { account, ...usage } = session.usage;
 
@@ -1315,7 +1321,7 @@ test('a Codex that cannot read its limits still connects, and leaves limits out'
 test('reading limits again joins the read in flight', async () => {
   const reads: RpcMessage[] = [];
 
-  const { session, cwd } = await fixture(() => {}, {
+  const { session, cwd, received } = await fixture(undefined, {
     onClient: (message) => {
       if ('method' in message && message.method === 'account/rateLimits/read')
         reads.push(message);
@@ -1325,9 +1331,9 @@ test('reading limits again joins the read in flight', async () => {
   try {
     assert.ok(session.readAccountUsage);
 
-    await until(
+    await received(
+      (event) => event.type === 'usage' && !!event.usage.account?.limits,
       'the read connect starts',
-      () => !!session.usage.account?.limits,
     );
 
     assert.equal(reads.length, 1);
@@ -1397,15 +1403,11 @@ test('a shell command runs through thread/shellCommand as its own turn and shows
 });
 
 test('a prompt steered while a shell command runs is refused, and an interrupt ends it by the id turn/started gave', async () => {
-  const tools: Extract<AgentEvent, { type: 'tool' }>[] = [];
-
-  const { session, cwd } = await fixture((event) => {
-    if (event.type === 'tool') tools.push(event);
-  });
+  const { session, cwd, received } = await fixture();
 
   try {
     const shell = session.shell('hold');
-    await until('the command row', () => tools.length > 0);
+    await received((event) => event.type === 'tool', 'the command row');
     assert.equal(await session.steer('more'), false);
     await assert.rejects(access(join(cwd, 'steer.json')));
     await within(session.interrupt(), 3000, 'interrupt');
@@ -1428,7 +1430,7 @@ test('a prompt steered while a shell command runs is refused, and an interrupt e
 test('a shell request refused after its turn completed leaves a later turn alone', async () => {
   const barrier = Promise.withResolvers<void>();
 
-  const { session, cwd } = await fixture((event) => {
+  const { session, cwd, written } = await fixture((event) => {
     if (event.type === 'notice' && event.text === 'shell refusal barrier')
       barrier.resolve();
   });
@@ -1437,8 +1439,8 @@ test('a shell request refused after its turn completed leaves a later turn alone
     const shell = session.shell('late refusal');
     await within(barrier.promise, 3000, 'shell completion barrier');
     const turn = session.send('hold');
-    await appears(join(cwd, 'prompt.json'));
-    await writeFile(join(cwd, 'release-refusal'), 'yes');
+    await written('prompt.json');
+    await writeMarker(cwd, 'release-refusal');
 
     assert.equal(
       (await within(shell, 3000, 'late refusal')).status,
@@ -1446,7 +1448,7 @@ test('a shell request refused after its turn completed leaves a later turn alone
     );
 
     const interrupted = session.interrupt();
-    await writeFile(join(cwd, 'release'), 'yes');
+    await writeMarker(cwd, 'release');
     await within(interrupted, 3000, 'interrupt');
 
     assert.equal(
@@ -1454,7 +1456,7 @@ test('a shell request refused after its turn completed leaves a later turn alone
       'interrupted',
     );
   } finally {
-    await writeFile(join(cwd, 'release-refusal'), 'yes');
+    await writeMarker(cwd, 'release-refusal');
     await close(session, cwd);
   }
 });

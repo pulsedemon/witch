@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
-import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
@@ -18,8 +17,9 @@ import {
   launcher,
 } from '../../fixtures/claude-adapter.js';
 import type { ClaudeChild } from '../../fixtures/claude-adapter.js';
+import { writeMarker } from '../../fixtures/codex-markers.js';
 import { eventLog, unlessAborted, within } from '../../fixtures/within.js';
-import { lifecycle } from '../../fixtures/claude-background.js';
+import { lifecycle, result } from '../../fixtures/claude-background.js';
 import { running } from '../../../src/agents/shutdown.js';
 
 const probe: SkillCall = { name: 'probe', args: 'later' };
@@ -55,7 +55,7 @@ const assistant = (
 });
 
 /** a `background` session whose first turn has replied and stays open, with lifecycle acknowledgements on. */
-async function background(initial = 'initial', initialSkill?: SkillCall) {
+async function background() {
   const { events, record, received } = eventLog<AgentEvent>();
   const f = await launcher('background');
   const session = await f.connect({ onEvent: record });
@@ -64,8 +64,15 @@ async function background(initial = 'initial', initialSkill?: SkillCall) {
     received((e) => e.type === 'skills' && e.skills[0]?.name === name, name);
 
   const emit = frameWriter(f.cwd, reported, f.children[0]!);
-  const turn = session.send(initial, { skill: initialSkill });
-  await reported('result-1');
+  const turn = session.send('initial');
+
+  try {
+    await reported('result-1');
+  } catch (error) {
+    await session.close();
+
+    throw error;
+  }
 
   const pushed = async (count: number) =>
     (await f.children.at(-1)!.inputs(count))[count - 1]!.uuid!;
@@ -97,6 +104,11 @@ test('a sent spell is announced once with its input uuid when Claude Code starts
 
     assert.deepEqual(spells(events), [{ id: input!.uuid, name: 'probe' }]);
 
+    assert.ok(
+      events.findIndex((event) => event.type === 'spell') <
+        events.findIndex((event) => event.type === 'info'),
+    );
+
     assert.equal(
       (
         await session.send('/probe now', {
@@ -112,13 +124,15 @@ test('a sent spell is announced once with its input uuid when Claude Code starts
   }
 });
 
-test('a sent spell is announced when a frame lists its input uuid, without lifecycle frames', async () => {
-  const f = await background('/probe now', { name: 'probe', args: 'now' });
+test('a steered spell is announced when a result lists its input uuid without lifecycle frames', async () => {
+  const f = await background();
 
   try {
-    assert.deepEqual(spells(f.events), [
-      { id: await f.pushed(1), name: 'probe' },
-    ]);
+    assert.equal(await f.session.steer('/probe later', { skill: probe }), true);
+    const uuid = await f.pushed(2);
+    assert.deepEqual(spells(f.events), []);
+    await f.emit(result('Probed.', [uuid]));
+    assert.deepEqual(spells(f.events), [{ id: uuid, name: 'probe' }]);
   } finally {
     await f.session.close();
   }
@@ -132,14 +146,10 @@ test('a steered spell is announced once Claude Code starts it, not while it is q
     const uuid = await f.pushed(2);
     await f.emit(lifecycle(uuid, 'queued'));
     assert.deepEqual(spells(f.events), []);
-
-    await f.emit(lifecycle(uuid, 'started'), {
-      type: 'result',
-      result: 'Probed.',
-      user_message_uuids: [uuid],
-    });
-
+    await f.emit(lifecycle(uuid, 'started'));
     assert.deepEqual(spells(f.events), [{ id: uuid, name: 'probe' }]);
+    await f.emit(result('Probed.', [uuid]));
+    assert.equal(spells(f.events).length, 1);
   } finally {
     await f.session.close();
   }
@@ -331,11 +341,7 @@ test('a forked native command Witch sends is a running row until its task ends, 
       lifecycle(sent, 'started'),
       // the model's own Skill call forks a worker of the same name first
       fork('model', '/code-review', 'skill-call'),
-      {
-        type: 'result',
-        result: 'Other.',
-        user_message_uuids: [original],
-      },
+      result('Other.', [original]),
       fork('fork', '/code-review'),
     );
 
@@ -345,18 +351,20 @@ test('a forked native command Witch sends is a running row until its task ends, 
       { title: '/code-review high', done: false, failed: undefined },
     ]);
 
+    await f.emit({
+      type: 'system',
+      subtype: 'task_notification',
+      task_id: 'fork',
+      status: 'completed',
+      output_file: '',
+      summary: '/code-review',
+      ambient: true,
+    });
+
+    assert.equal(rows('fork').at(-1)?.done, true);
     const parent = 'forked-command-code-review';
 
     await f.emit(
-      {
-        type: 'system',
-        subtype: 'task_notification',
-        task_id: 'fork',
-        status: 'completed',
-        output_file: '',
-        summary: '/code-review',
-        ambient: true,
-      },
       assistant(
         [
           {
@@ -371,7 +379,7 @@ test('a forked native command Witch sends is a running row until its task ends, 
       ),
       assistant([{ type: 'text', text: 'draft findings' }], parent, 'fork'),
       assistant([{ type: 'text', text: '1 finding' }]),
-      { type: 'result', result: '1 finding', user_message_uuids: [sent] },
+      result('1 finding', [sent]),
       fork('late', '/code-review'),
     );
 
@@ -393,7 +401,7 @@ test('a forked native command Witch sends is a running row until its task ends, 
 
     await f.emit(
       lifecycle(listed, 'started'),
-      { type: 'result', result: 'Context.', user_message_uuids: [listed] },
+      result('Context.', [listed]),
       fork('context', '/context'),
     );
 
@@ -412,7 +420,7 @@ test('a forked native command Witch sends is a running row until its task ends, 
     await f.emit(
       lifecycle(unnotified, 'started'),
       fork('unnotified', '/code-review'),
-      { type: 'result', result: 'Review.', user_message_uuids: [unnotified] },
+      result('Review.', [unnotified]),
     );
 
     assert.deepEqual(rows('unnotified'), [
@@ -578,7 +586,7 @@ test("a skill reload that finishes after an empty turn init leaves that init's s
       await reload.child.reached('reload-closing');
       assert.equal((await session.send('hello')).status, 'completed');
     } finally {
-      await writeFile(join(reload.cwd, 'release-reload'), '');
+      await writeMarker(reload.cwd, 'release-reload');
     }
 
     await reload.child.finished;

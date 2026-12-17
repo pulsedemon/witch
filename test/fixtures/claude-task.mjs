@@ -30,7 +30,7 @@ function marker(file) {
   });
 }
 
-/** open both ends before publishing the launch. a release can arrive before its turn reads it. */
+/** open both ends before the wrapper can release the pipe, even if the child hasn't started reading. */
 function gate(file) {
   execFileSync('mkfifo', [file]);
 
@@ -85,10 +85,9 @@ if (mode === 'claude-signaled' || mode === 'claude-exit-mid-prompt') {
 
   if (mode === 'claude-exit-mid-prompt') process.exit(3);
 
-  // start the watch before closing stdin so Linux can't reuse fd 0 for inotify.
-  const brokenPipe = marker('broken-pipe');
+  // the wrapper releases the child as soon as it sees the broken write.
+  const brokenPipe = gate('stop');
   closeSync(0);
-  // the wrapper must observe the write error before the child exits.
   await brokenPipe;
   process.kill(process.pid, 'SIGTERM');
 }

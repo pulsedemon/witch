@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { constants, watch } from 'node:fs';
+import { constants } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
@@ -35,7 +35,7 @@ import {
 } from '../../fixtures/coordinator-peer-requests.js';
 import { git } from '../../fixtures/git.js';
 import { mergedOrigin, pullRequest, withGit } from '../../fixtures/merged.js';
-import { exists } from '../../fixtures/within.js';
+import { exists, written } from '../../fixtures/within.js';
 
 async function watched(register: RegisterCleanup, script = '') {
   const { coordinator, root, store, project, memory, a } = await fixture();
@@ -148,20 +148,20 @@ test("a recorded rebuild that fails posts its failure without becoming the conve
 });
 
 test('closing stops a recorded rebuild in flight and leaves it recorded', async (t) => {
-  const { coordinator, install, root } = await recorded(
+  const { coordinator, install, calls } = await recorded(
     t.onTestFinished,
     `exec "${process.execPath}" -e "require('node:fs').watch('.')"`,
   );
 
-  const running = Promise.withResolvers<void>();
-
-  const watcher = watch(root, (_, file) => {
-    if (file === 'pnpm-calls') running.resolve();
-  });
-
-  t.onTestFinished(() => watcher.close());
+  await writeFile(calls, '');
   vi.advanceTimersByTime(30_000);
-  await running.promise;
+
+  await written(
+    calls,
+    async () => (await readFile(calls, 'utf8')).endsWith('\n'),
+    t.signal,
+  );
+
   await coordinator.close();
   assert.deepEqual(notices(coordinator), []);
   assert.equal(await retryDue(install), 'main');
