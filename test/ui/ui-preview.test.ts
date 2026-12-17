@@ -30,6 +30,12 @@ import { advance, change, mount, write } from '../fixtures/ui-act.js';
 vi.mock('wrap-ansi', { spy: true });
 
 beforeEach(() => {
+  vi.stubEnv('INK_SCREEN_READER', undefined);
+
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
   vi.setSystemTime(100_000);
 });
@@ -198,7 +204,7 @@ test('a minimized chat preview keeps its position across a question without dist
   assert.ok(ui.text().includes('Unsent message'));
 });
 
-test('a replacement opens at its top and placement follows the visible view even at the same dimensions', async () => {
+test('a replacement for a minimized preview opens expanded and reports placement for the active view', async () => {
   const { ui, owner, publish } = await fixture();
   await change(() => owner.show(tall(24)));
   const previous = owner.snapshot!.status;
@@ -341,7 +347,12 @@ test('a request with a URL and required fields asks for JSON before submitting',
 
   await change(() => owner.show(tall(10)));
   await advance(500);
-  assert.ok(ui.text().includes(url));
+  const rows = ui.text().split('\n');
+
+  assert.ok(
+    rows.some((line) => line.trim() === url),
+    ui.text(),
+  );
 
   assert.ok(
     ui.text().includes('Enter a JSON object with the requested fields.'),
@@ -515,6 +526,14 @@ test('a wheel step and Restore in one read keep the new transcript position', as
   assert.ok(!ui.text().includes('+ ✓ alpha tool 1'));
 });
 
+function queueRows(ui: Terminal) {
+  return ui
+    .text()
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith('❯ '));
+}
+
 test('queued prompts fit complete graphemes beside the prompt marker', async () => {
   const family = '👩‍👩‍👧‍👦';
   const fits = family.repeat(9) + ' end';
@@ -526,22 +545,14 @@ test('queued prompts fit complete graphemes beside the prompt marker', async () 
   });
 
   await change(() => ui.resize(42, 24));
-  assert.ok(ui.text().includes(`❯ ${fits}`), ui.text());
-  assert.ok(ui.text().includes(`❯ ${prefix}zz…`), ui.text());
+  assert.deepEqual(queueRows(ui), [`❯ ${fits}`, `❯ ${prefix}zz…`]);
 });
 
 test('the queue drops an oversized grapheme whole and shows one ellipsis', async () => {
   const cluster = 'X' + '\u0301'.repeat(220_000);
   const queue = [cluster + ' after', 'before ' + cluster + ' after'];
   const { ui } = await fixture(24, { phase: 'running', queue });
-
-  const rows = ui
-    .text()
-    .split('\n')
-    .map((line) => line.trim())
-    .filter((line) => line.startsWith('❯ '));
-
-  assert.deepEqual(rows, ['❯ …', '❯ before …']);
+  assert.deepEqual(queueRows(ui), ['❯ …', '❯ before …']);
   assert.deepEqual(queue, [cluster + ' after', 'before ' + cluster + ' after']);
 });
 
