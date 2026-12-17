@@ -2,16 +2,17 @@
  * leads a command's process group and holds the lock descriptors it inherited until no other member of the group lives,
  * so a lock outlasts a Witch that exits or execs before its command stops. it writes a line to descriptor 3 when the
  * command itself exits. its children get /dev/null in descriptor 3 and the lock slots, since Linux would otherwise pass
- * them on. it signals the group only once stdin names a stop signal, which it catches itself, then repeats that signal
- * every 50 ms. self-contained, so it never loads files a rebuild replaces. argv[1] is the JSON of the membership query,
- * the command, its arguments and the number of descriptors after stderr. the guard starts without `NODE_OPTIONS` and
- * restores the variables the JSON in `WITCH_GUARD_ENV` holds for the command; it exits with the command's result.
+ * them on. it signals the group once stdin names a stop signal, or with the given stop signal once the timeout passes,
+ * catches that signal itself and repeats it every 50 ms. self-contained, so it never loads files a rebuild replaces.
+ * argv[1] is the JSON of the membership query, the command, its arguments, the number of descriptors after stderr, the
+ * timeout in milliseconds, 0 for none, and the stop signal. the guard starts without `NODE_OPTIONS` and restores the
+ * variables the JSON in `WITCH_GUARD_ENV` holds for the command; it exits with the command's result.
  */
 export const lockGuard = `
 const { spawn } = require('node:child_process');
 const { openSync, write } = require('node:fs');
 const { constants } = require('node:os');
-const [query, command, args, extra] = JSON.parse(process.argv[1]);
+const [query, command, args, extra, timeout, timeoutSignal] = JSON.parse(process.argv[1]);
 const slots = Array(extra).fill(openSync('/dev/null', 'r'));
 const exited = () => write(3, 'exited\\n', () => {});
 const { WITCH_GUARD_ENV: saved, ...inherited } = process.env;
@@ -24,11 +25,14 @@ const signalGroup = () => {
     if (stop) process.kill(-process.pid, stop);
   } catch {}
 };
-process.stdin.setEncoding('utf8').on('error', () => {}).on('data', (text) => {
-  stop = text.trim() || stop;
+const stopWith = (name) => {
+  stop = name || stop;
   process.on(stop, () => {});
   signalGroup();
-});
+};
+process.stdin.setEncoding('utf8').on('error', () => {}).on('data', (text) => stopWith(text.trim()));
+// a caller released before the timeout can no longer stop the command
+if (timeout > 0) setTimeout(() => stopWith(timeoutSignal), timeout);
 // a slow or stuck listing must not hold back the stop
 setInterval(signalGroup, 50);
 const leader = spawn(command, args, { env, stdio: ['ignore', 'inherit', 'inherit', ...slots] });
@@ -41,28 +45,27 @@ leader.on('exit', (code, signal) => {
   result ??= code ?? 128 + constants.signals[signal];
   exited();
 });
-// the listing runs in its own group, outside the one it watches, and without the command's environment, whose
-// settings could break it. a failed or hung listing counts as a live member
+// the listing moves to a group of its own, outside the one it watches, without leading a session, which job discovery
+// would list. it runs without the command's environment, whose settings could break it. a failed or hung listing
+// counts as a live member
 const members = () => new Promise((resolve) => {
-  const listing = spawn(query[0], query.slice(1), {
-    detached: true,
+  const listing = spawn('/usr/bin/perl', ['-e', 'setpgrp(0, 0); exec { $ARGV[0] } @ARGV; exit 127', ...query], {
     env: {},
     stdio: ['ignore', 'pipe', 'ignore', ...slots],
   });
   let output = '';
-  // a listing stuck in the kernel may never close, so the next probe starts afresh
+  let hung = false;
+  // the next listing waits for a killed one to exit, so listings stuck in the kernel can't pile up
   const timer = setTimeout(() => {
-    try {
-      process.kill(-listing.pid, 'SIGKILL');
-    } catch {}
+    hung = true;
+    listing.kill('SIGKILL');
     listing.stdout.destroy();
-    resolve(true);
   }, 10000);
   listing.on('error', () => {});
   listing.stdout.setEncoding('utf8').on('data', (chunk) => (output += chunk));
   listing.on('close', (code) => {
     clearTimeout(timer);
-    resolve(code !== 0 || output.split('\\n').some((line) => {
+    resolve(hung || code !== 0 || output.split('\\n').some((line) => {
       const [pid, pgid, state = 'Z'] = line.trim().split(/\\s+/);
       return Number(pgid) === process.pid && Number(pid) !== process.pid && !state.startsWith('Z');
     }));

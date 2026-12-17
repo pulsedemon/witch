@@ -24,11 +24,12 @@ import {
   written,
 } from '../../fixtures/within.js';
 
-/** runs `script` under `sh` with a held lock and a FIFO that reports the guard's exit; `free` says whether the lock can be taken. */
+/** runs `script` under `sh`, or `command`, with a held lock and a FIFO that reports the guard's exit; `free` says whether the lock can be taken. */
 async function guarded(
   signal: AbortSignal,
   script: (log: string) => string,
   command = 'sh',
+  timeout = 0,
 ) {
   const cwd = await scratch('witch-command-locks-');
   const log = join(cwd, 'log');
@@ -41,7 +42,7 @@ async function guarded(
 
   const run = runCommand(command, ['-c', script(log)], {
     cwd,
-    timeout: 0,
+    timeout,
     signal: stop.signal,
     release: close.signal,
     killSignal: 'SIGTERM',
@@ -123,6 +124,24 @@ test('the guard repeats the stop after the caller is released', async ({
   await command.member();
   command.close.abort(new NativeStop({ deadline: performance.now() }));
   command.stop.abort();
+  await assert.rejects(command.run, NativeStopTimeout);
+  await command.lock.close();
+  await command.exited();
+  assert.equal(await command.free(), true);
+});
+
+test('the guard stops its command at the timeout after a release without a stop', async ({
+  signal,
+}) => {
+  const command = await guarded(
+    signal,
+    (log) => memberScript(log, { exitOn: 1 }),
+    'sh',
+    100,
+  );
+
+  // released at once, before the caller's own timeout can stop the command
+  command.close.abort(new NativeStop({ deadline: performance.now() }));
   await assert.rejects(command.run, NativeStopTimeout);
   await command.lock.close();
   await command.exited();

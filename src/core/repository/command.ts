@@ -217,6 +217,8 @@ function cancellableProcess(
             command,
             args,
             options.locks!.length + 1,
+            options.timeout,
+            stopSignal,
           ]),
         ],
         {
@@ -328,7 +330,7 @@ function cancellableProcess(
         if (mode === 'streaming' || guarded)
           for (const pipe of child.stdio) pipe?.destroy();
 
-        // the guard holds the locks from here, so nothing of the command may keep Witch running
+        // the guard holds the locks and enforces the timeout from here, so nothing of the command may keep Witch running
         if (guarded) {
           clearTimeout(timer);
           child.unref();
