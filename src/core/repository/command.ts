@@ -197,12 +197,14 @@ function cancellableProcess(
   if (guarded && (stopSignal === 'SIGKILL' || stopSignal === 'SIGSTOP'))
     throw new Error(`A command holding locks can't stop with ${stopSignal}.`);
 
-  // the command's preloads must not run in the guard, which would read its JSON argument as a script path. the value
-  // reaches the command through the environment, off the guard's command line
-  const { NODE_OPTIONS, ...guardEnv } = options.env ?? process.env;
+  // the command's preloads must not run in the guard, which would read its JSON argument as a script path. the guard
+  // restores NODE_OPTIONS, and any variable named like its envelope, from WITCH_GUARD_ENV, off its command line
+  const { NODE_OPTIONS, WITCH_GUARD_ENV, ...rest } = options.env ?? process.env;
 
-  if (NODE_OPTIONS !== undefined)
-    guardEnv.WITCH_GUARD_NODE_OPTIONS = NODE_OPTIONS;
+  const guardEnv = {
+    ...rest,
+    WITCH_GUARD_ENV: JSON.stringify({ NODE_OPTIONS, WITCH_GUARD_ENV }),
+  };
 
   const child = guarded
     ? spawn(

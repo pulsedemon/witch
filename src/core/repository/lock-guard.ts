@@ -5,7 +5,7 @@
  * them on. it signals the group only once stdin names a stop signal, which it catches itself, then repeats that signal
  * every 50 ms. self-contained, so it never loads files a rebuild replaces. argv[1] is the JSON of the membership query,
  * the command, its arguments and the number of descriptors after stderr. the guard starts without `NODE_OPTIONS` and
- * restores it for the command from `WITCH_GUARD_NODE_OPTIONS`; it exits with the command's result.
+ * restores the variables the JSON in `WITCH_GUARD_ENV` holds for the command; it exits with the command's result.
  */
 export const lockGuard = `
 const { spawn } = require('node:child_process');
@@ -14,8 +14,8 @@ const { constants } = require('node:os');
 const [query, command, args, extra] = JSON.parse(process.argv[1]);
 const slots = Array(extra).fill(openSync('/dev/null', 'r'));
 const exited = () => write(3, 'exited\\n', () => {});
-const { WITCH_GUARD_NODE_OPTIONS: nodeOptions, ...inherited } = process.env;
-const env = nodeOptions === undefined ? inherited : { ...inherited, NODE_OPTIONS: nodeOptions };
+const { WITCH_GUARD_ENV: saved, ...inherited } = process.env;
+const env = { ...inherited, ...JSON.parse(saved) };
 for (const name of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(name, () => {});
 let stop;
 let result;

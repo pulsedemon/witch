@@ -65,6 +65,15 @@ async function guarded(
     return (await lines()).find(match)!;
   };
 
+  /** resolves once the member has logged `count` SIGTERMs. */
+  const terms = (count: number) =>
+    written(
+      log,
+      async () =>
+        (await lines()).filter((line) => line === 'term').length >= count,
+      signal,
+    );
+
   const member = async () =>
     Number((await logged((line) => line.startsWith('member '))).slice(7));
 
@@ -76,6 +85,7 @@ async function guarded(
     lock,
     exited: guard.exited,
     logged,
+    terms,
     member,
     free: async () => {
       const probe = await tryOpenLocked(path, constants.O_RDONLY);
@@ -119,7 +129,7 @@ test('the guard repeats the stop after the caller is released', async ({
   assert.equal(await command.free(), true);
 });
 
-test('a command whose leader exits settles only once the member it left exits', async ({
+test('a guard outlives the command it leads while a member the command left lives', async ({
   signal,
 }) => {
   // the member's output goes elsewhere, so only the guard can keep the command pending
@@ -145,11 +155,15 @@ test('a command whose leader exits settles only once the member it left exits', 
     }
   });
 
+  // the guard stops its group every 50 ms. a guard that let go at the leader's exit would be gone by its next check of
+  // the group, within one period, so a third stop means it has checked and found the member
+  command.stop.abort();
+  await command.terms(3);
   await command.lock.close();
   assert.equal(command.settled(), false);
   assert.equal(await command.free(), false, 'the guard holds the lock');
   process.kill(member, 'SIGKILL');
-  await command.run;
+  await assert.rejects(command.run, { name: 'AbortError' });
   await command.exited();
   assert.equal(await command.free(), true);
 });
@@ -286,35 +300,42 @@ test('a release ends the wait for a command run without a stop signal', async ()
   );
 });
 
-test('a guarded command gets the NODE_OPTIONS its guard starts without', async () => {
-  const cwd = await scratch('witch-command-locks-options-');
+for (const supplied of [true, false])
+  test(`a guarded command gets ${supplied ? 'the NODE_OPTIONS its guard starts without' : 'no NODE_OPTIONS when none is supplied'}, and its own guard envelope variable`, async () => {
+    const cwd = await scratch('witch-command-locks-options-');
 
-  const lock = await openLocked(
-    join(cwd, 'lock'),
-    constants.O_RDWR | constants.O_CREAT,
-  );
-
-  // a missing preload would stop a guard that started with it
-  const options = `--require ${join(cwd, 'missing.cjs')}`;
-
-  try {
-    const { stdout } = await runCommand(
-      'sh',
-      ['-c', 'printf %s/%s "$NODE_OPTIONS" "$WITCH_GUARD_NODE_OPTIONS"'],
-      {
-        cwd,
-        timeout: 0,
-        killSignal: 'SIGTERM',
-        locks: [lock],
-        env: { ...process.env, NODE_OPTIONS: options },
-      },
+    const lock = await openLocked(
+      join(cwd, 'lock'),
+      constants.O_RDWR | constants.O_CREAT,
     );
 
-    assert.equal(stdout, `${options}/`);
-  } finally {
-    await lock.close();
-  }
-});
+    // a missing preload would stop a guard that started with it
+    const options = `--require ${join(cwd, 'missing.cjs')}`;
+    const env = { ...process.env };
+    delete env.NODE_OPTIONS;
+
+    try {
+      const { stdout } = await runCommand(
+        'sh',
+        ['-c', 'printf %s/%s "${NODE_OPTIONS-unset}" "$WITCH_GUARD_ENV"'],
+        {
+          cwd,
+          timeout: 0,
+          killSignal: 'SIGTERM',
+          locks: [lock],
+          env: {
+            ...env,
+            WITCH_GUARD_ENV: options,
+            ...(supplied ? { NODE_OPTIONS: options } : {}),
+          },
+        },
+      );
+
+      assert.equal(stdout, `${supplied ? options : 'unset'}/${options}`);
+    } finally {
+      await lock.close();
+    }
+  });
 
 test("a guarded command's environment cannot break the guard's membership listing", async ({
   signal,
