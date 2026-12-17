@@ -2,7 +2,13 @@ import { isUtf8 } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, realpath, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
-import { joinStops, NativeStop, stopDeadline } from '../../agents/shutdown.js';
+import { buffer } from 'node:stream/consumers';
+import {
+  joinStops,
+  NativeStop,
+  NativeStopTimeout,
+  stopDeadline,
+} from '../../agents/shutdown.js';
 import { aborted, errorMessage } from '../../errors.js';
 import { unlessGone } from '../../persistence/json.js';
 import {
@@ -724,6 +730,91 @@ async function* treeEntries(
   }
 }
 
+const regular = (mode: string) => /^100(?:644|755)$/.test(mode);
+
+/** each check and each staged checkout has its own allowance. */
+function contextBudget() {
+  let remaining = 256 * 1024 * 1024;
+
+  return (size: number) => {
+    if (size > remaining)
+      throw new ExpandedReviewRefusal(
+        'The staged review tree exceeds the 256 MiB limit.',
+      );
+
+    remaining -= size;
+  };
+}
+
+/** an unconfirmed Git exit must never authorize an alternate review. */
+export function stagingFailure(error: unknown, signal: AbortSignal): never {
+  if (
+    signal.aborted ||
+    error instanceof NativeStopTimeout ||
+    error instanceof ExpandedReviewRefusal
+  )
+    throw error;
+
+  throw new ExpandedReviewRefusal(
+    `The committed review context could not be staged: ${errorMessage(error)}`,
+  );
+}
+
+/** pin the original repair targets and the regular files visible beside them in both passes. */
+export async function checkRepairTree(
+  root: string,
+  tip: string,
+  texts: Texts,
+  signal: AbortSignal,
+) {
+  const entries = new Map<string, Entry>();
+  const directories = new Set<string>();
+
+  try {
+    for await (const [path, entry] of treeEntries(root, tip, signal)) {
+      entries.set(path, entry);
+
+      if (!regular(entry.mode)) continue;
+
+      for (
+        let dir = dirname(path);
+        dir !== '.' && !directories.has(dir);
+        dir = dirname(dir)
+      )
+        directories.add(dir);
+    }
+
+    await checkTexts(root, entries, texts, signal);
+  } catch (error) {
+    stagingFailure(error, signal);
+  }
+
+  return () => {
+    const account = contextBudget();
+
+    return async (path: string, content: boolean) => {
+      signal.throwIfAborted();
+
+      if (directories.has(path)) return content ? null : '';
+
+      const entry = entries.get(path);
+
+      if (!entry) return;
+
+      if (!regular(entry.mode)) return null;
+
+      if (!content) return '';
+
+      return withGitBlobs(root, signal, async (read) => {
+        const { size, bytes } = await read(entry.oid, path);
+        account(size);
+
+        return (await buffer(bytes)).toString('utf8');
+      }).catch((error: unknown) => stagingFailure(error, signal));
+    };
+  };
+}
+
 /** stage raw regular blobs without checkout filters, archive attributes or links outside the commit. */
 export async function committedReviewContext(
   root: string,
@@ -750,7 +841,7 @@ export async function committedReviewContext(
     });
 
   const directories = new Set<string>();
-  let remainingBytes = 256 * 1024 * 1024;
+  const account = contextBudget();
 
   await withGitBlobs(
     root,
@@ -762,7 +853,7 @@ export async function committedReviewContext(
         signal,
         track,
       )) {
-        if (!/^100(?:644|755)$/.test(mode)) continue;
+        if (!regular(mode)) continue;
 
         if (
           isAbsolute(path) ||
@@ -781,13 +872,7 @@ export async function committedReviewContext(
           );
 
         const { size, bytes } = await read(oid, path);
-
-        if (size > remainingBytes)
-          throw new ExpandedReviewRefusal(
-            'The staged review tree exceeds the 256 MiB limit.',
-          );
-
-        remainingBytes -= size;
+        account(size);
         const file = resolve(directory, path);
         const parent = dirname(file);
 
@@ -1094,7 +1179,7 @@ async function checkTexts(
           `The reviewed bytes do not match the prepared commit: ${path}`,
         );
 
-      if (!entry || !/^100(?:644|755)$/.test(entry.mode)) throw mismatch();
+      if (!entry || !regular(entry.mode)) throw mismatch();
 
       const raw = Buffer.from(text);
       const chunks: Buffer[] = [];

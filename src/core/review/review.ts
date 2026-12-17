@@ -550,6 +550,26 @@ export function interruptsWithHtml(line: string): boolean {
   );
 }
 
+export function committedFiles(
+  root: string,
+  commit: string,
+  signal?: AbortSignal,
+) {
+  return async (path: string, readContent: boolean) => {
+    const result = await committedReference(
+      root,
+      commit,
+      path,
+      readContent,
+      signal,
+    );
+
+    if (result === null) return null;
+
+    return result && 'text' in result ? result.text : undefined;
+  };
+}
+
 /** missing paths produce a finding. an unavailable revision has no local content to check. */
 export async function committedReference(
   cwd: string,
@@ -665,7 +685,24 @@ function unknownRevision(error: unknown): boolean {
 
 /** a text's lines, not counting the empty one after a final newline. */
 export function lineCount(text: string): number {
-  return text ? text.split('\n').length - Number(text.endsWith('\n')) : 0;
+  let count = text && !text.endsWith('\n') ? 1 : 0;
+
+  for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) count++;
+
+  return count;
+}
+
+/** the range has already passed the line count check. keep only the cited slice of large blobs. */
+export function citedLines(text: string, start: number, end: number): string {
+  let from = 0;
+
+  for (let i = 1; i < start; i++) from = text.indexOf('\n', from) + 1;
+
+  let to = from - 1;
+
+  for (let i = start; i <= end; i++) to = text.indexOf('\n', to + 1);
+
+  return text.slice(from, to === -1 ? undefined : to);
 }
 
 /** the targets' contents by cwd-relative path. */

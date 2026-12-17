@@ -4,12 +4,7 @@ import { realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { setImmediate as yieldToEvents } from 'node:timers/promises';
 import { opencodeConnected } from '../../agents/opencode/connection.js';
-import {
-  joinStops,
-  NativeStop,
-  NativeStopTimeout,
-  stopDeadline,
-} from '../../agents/shutdown.js';
+import { joinStops, NativeStop, stopDeadline } from '../../agents/shutdown.js';
 import type { AgentStopOptions, ReviewHold } from '../../agents/types.js';
 import { ReviewLifetime } from './review-lifetime.js';
 import { errorMessage } from '../../errors.js';
@@ -18,11 +13,13 @@ import type { SessionCoordination } from '../coordination/coordination.js';
 import {
   checkCommittedTexts,
   checkRepairComparisons,
+  checkRepairTree,
   checkoutTexts,
   committedReviewContext,
   expandedTargets,
   ExpandedReviewRefusal,
   reviewTip,
+  stagingFailure,
 } from './expanded-review.js';
 import type { ReviewExpansion } from './expanded-review.js';
 import type { ReviewBatch } from './feedback-receipts.js';
@@ -729,6 +726,8 @@ async function runReview(
     return snapshot;
   };
 
+  let repairReferences: Awaited<ReturnType<typeof checkRepairTree>> | undefined;
+
   const check = async (
     snapshot: Awaited<ReturnType<typeof read>>,
     commit?: string,
@@ -740,6 +739,7 @@ async function runReview(
       signal,
       control,
       commit,
+      repair: repairReferences?.(),
     });
 
     await verifyDirectories();
@@ -915,7 +915,7 @@ async function runReview(
     }
 
     if (conflict && number === 1)
-      await checkCommittedTexts(
+      repairReferences = await checkRepairTree(
         root,
         conflict.head,
         checkoutTexts(root, cwd, snapshot.texts),
@@ -927,8 +927,7 @@ async function runReview(
         ? snapshot.texts
         : undefined;
 
-    const referenceCommit = conflict?.head ?? committed;
-    let failures = await check(snapshot, referenceCommit);
+    let failures = await check(snapshot, committed);
     // before each correction, so one that doesn't settle still reports what the check found
     known = failures;
 
@@ -1141,19 +1140,9 @@ async function runReview(
             signal,
             (finished) => processes.push(finished),
           ).catch((error: unknown) => {
-            if (
-              committed ||
-              signal.aborted ||
-              // Git's exit is unconfirmed, so nothing may continue as if staging had ended
-              error instanceof NativeStopTimeout ||
-              error instanceof ExpandedReviewRefusal
-            )
-              throw error;
+            if (committed) throw error;
 
-            // a Git failure reading the pushed commit's tree stops the review with a reason, as an unreadable HEAD does
-            throw new ExpandedReviewRefusal(
-              `The committed review context could not be staged: ${errorMessage(error)}`,
-            );
+            stagingFailure(error, signal);
           });
 
         try {
@@ -1388,7 +1377,7 @@ async function runReview(
           ),
         };
 
-      const final = await check(finalSnapshot, referenceCommit);
+      const final = await check(finalSnapshot, committed);
       const before = known;
       known = final;
 
