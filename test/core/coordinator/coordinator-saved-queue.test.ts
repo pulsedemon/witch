@@ -7,20 +7,17 @@ import type { ConversationRecord } from '../../../src/core/state.js';
 import { ConversationStore } from '../../../src/persistence/store.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { unitFixture, readRecord, turns } from '../../fixtures/coordinator.js';
-import { until, within } from '../../fixtures/within.js';
+import { within } from '../../fixtures/within.js';
 
 const review = { name: 'review', description: 'Review changes' };
 
 type Context = Awaited<ReturnType<typeof unitFixture>>;
 
-const saved = async (
-  f: Context,
-  id = f.coordinator.snapshot.conversation!.id,
-) => {
-  const { queue, draft } = await readRecord(f.root, id);
+async function saved(f: Context, owner = f.coordinator) {
+  await owner['files']!.flush();
 
-  return { queue, draft };
-};
+  return readRecord(f.root, owner.snapshot.conversation!.id);
+}
 
 /** every record saved from now on, as it was when saved. */
 function captureSaves() {
@@ -80,11 +77,7 @@ test('prompts queued when Witch stops come back queued, stay held through other 
 
   try {
     await queueBehind(f, gate, ['p1', 'p2']);
-
-    await until(
-      'the saved queue',
-      async () => (await saved(f)).queue?.join() === 'p1,p2',
-    );
+    assert.deepEqual((await saved(f)).queue, ['p1', 'p2']);
   } finally {
     // closing interrupts the held turn before its queue can run
     await f.coordinator.close();
@@ -110,32 +103,24 @@ test('prompts queued when Witch stops come back queued, stay held through other 
 test('a prompt waiting on a steer is saved until the steer is accepted', async () => {
   const f = await unitFixture();
   const gate = new TurnGate();
+  let steer: ReturnType<typeof holdSteer> | undefined;
 
   try {
     f.a.gate = gate;
     const sending = f.coordinator.send('Start');
     await within(gate.entered, 2000, 'the gated turn');
-    const steer = holdSteer(f.a.sessions.at(-1)!.session);
+    steer = holdSteer(f.a.sessions.at(-1)!.session);
     const following = f.coordinator.send('follow');
     await within(steer.entered, 2000, 'the held steer');
-
-    await until(
-      'the arriving prompt saved',
-      async () => (await saved(f)).queue?.join() === 'follow',
-    );
-
+    assert.deepEqual((await saved(f)).queue, ['follow']);
     steer.accept();
     await following;
     assert.deepEqual(f.a.steers, ['follow']);
-
-    await until(
-      'the steered prompt gone',
-      async () => (await saved(f)).queue === undefined,
-    );
-
+    assert.equal((await saved(f)).queue, undefined);
     gate.open();
     await sending;
   } finally {
+    steer?.refuse();
     gate.open();
     await f.coordinator.close();
   }
@@ -163,13 +148,9 @@ test('a composer submission moves its draft into the queue in one save, and anot
 
     f.coordinator.draft(id, 'kept');
     await f.coordinator.send('kept');
-
-    await until('the send saved', async () => {
-      const { queue, draft } = await saved(f);
-
-      return queue?.join() === '/x-two,kept' && draft === 'kept';
-    });
-
+    const { queue, draft } = await saved(f);
+    assert.deepEqual(queue, ['/x-two', 'kept']);
+    assert.equal(draft, 'kept');
     gate.open();
     await sending;
   } finally {
@@ -192,19 +173,16 @@ test('a batch is saved until its row is, through pre-turn compaction, and comes 
     start.open();
     await within(compaction.entered, 2000, 'the pre-turn compaction');
     assert.deepEqual(f.coordinator.snapshot.queue, []);
-
-    await until(
-      'the taken batch saved',
-      async () => (await saved(f)).queue?.join() === 'A',
-    );
-
+    assert.deepEqual((await saved(f)).queue, ['A']);
     f.a.gate = turn;
     compaction.open();
     await within(turn.entered, 2000, 'the queued turn');
+    assert.equal((await saved(f)).queue, undefined);
+    const history = await f.coordinator['files']!.history();
 
-    await until(
-      'the shown batch gone',
-      async () => (await saved(f)).queue === undefined,
+    assert.deepEqual(
+      history.filter(({ kind }) => kind === 'user').map(({ text }) => text),
+      ['Start', 'A'],
     );
 
     turn.open();
@@ -215,13 +193,8 @@ test('a batch is saved until its row is, through pre-turn compaction, and comes 
     f.a.failConnect = true;
     failing.open();
     await next;
-
     // closing the session also ends the held turn before its input was written, so both come back
-    await until(
-      'the failed batches requeued',
-      () => f.coordinator.snapshot.queue.join() === 'Start,B',
-    );
-
+    assert.deepEqual(f.coordinator.snapshot.queue, ['Start', 'B']);
     assert.deepEqual((await saved(f)).queue, ['Start', 'B']);
   } finally {
     for (const gate of [start, compaction, turn]) gate.open();
@@ -265,13 +238,10 @@ for (const unread of [['follow'], undefined])
       await within(sending, 2000, 'the failed turn');
       const expected = ['Start', ...(unread ?? []), 'later'];
       assert.deepEqual(f.coordinator.snapshot.queue, expected);
-      const after = saves.records.slice(from).map(({ queue }) => queue);
+      const after = saves.records.slice(from);
       assert.ok(after.length > 0);
 
-      assert.ok(
-        after.every((queue) => queue?.join() === expected.join()),
-        JSON.stringify(after),
-      );
+      for (const { queue } of after) assert.deepEqual(queue, expected);
     } finally {
       saves.restore();
       gate.open();
@@ -296,8 +266,8 @@ test('a ! command whose reply was never written stays off the saved queue', asyn
 
     gate.open();
     await sending;
-    await until('the command ran', () => f.a.shells.includes('echo hi'));
-    await until('settled', () => f.coordinator.snapshot.phase !== 'running');
+    assert.ok(f.a.shells.includes('echo hi'));
+    assert.notEqual(f.coordinator.snapshot.phase, 'running');
     assert.deepEqual(f.coordinator.snapshot.queue, []);
     assert.equal((await saved(f)).queue, undefined);
   } finally {
@@ -314,33 +284,31 @@ for (const outcome of ['accepted', 'refused'] as const)
 
     const first = new TurnGate();
     const second = new TurnGate();
+    let steer: ReturnType<typeof holdSteer> | undefined;
 
     try {
       const { sending } = await queueBehind(f, first, ['/review now', 'B']);
       f.a.refuseSteer = false;
       f.a.gate = second;
-      const steer = holdSteer(f.a.sessions.at(-1)!.session);
+      steer = holdSteer(f.a.sessions.at(-1)!.session);
       first.open();
       await within(steer.entered, 2000, 'the follower steer');
-
-      await until(
-        'the follower saved',
-        async () => (await saved(f)).queue?.join() === 'B',
-      );
+      assert.deepEqual((await saved(f)).queue, ['B']);
 
       if (outcome === 'accepted') steer.accept();
       else steer.refuse();
 
-      await until(
-        'the steer settled',
-        async () =>
-          (await saved(f)).queue?.join() ===
-          (outcome === 'accepted' ? undefined : 'B'),
+      await f.coordinator['delivery'].admitted;
+
+      assert.deepEqual(
+        (await saved(f)).queue,
+        outcome === 'accepted' ? undefined : ['B'],
       );
 
       second.open();
       await sending;
     } finally {
+      steer?.refuse();
       first.open();
       second.open();
       await f.coordinator.close();
@@ -385,7 +353,7 @@ test("a draft is saved as typed, reopens with an unused conversation, and anothe
   const f = await unitFixture();
   const id = f.coordinator.snapshot.conversation!.id;
   f.coordinator.draft(id, 'x');
-  await until('the saved draft', async () => (await saved(f)).draft === 'x');
+  assert.equal((await saved(f)).draft, 'x');
   await f.coordinator.close();
   const reopened = await f.reopen();
 
@@ -398,13 +366,8 @@ test("a draft is saved as typed, reopens with an unused conversation, and anothe
     reopened.draft(id, 'y');
     const other = reopened.snapshot.conversation!.id;
     reopened.draft(other, 'z');
-
-    await until(
-      'the new draft',
-      async () => (await saved(f, other)).draft === 'z',
-    );
-
-    assert.equal((await saved(f, id)).draft, 'x');
+    assert.equal((await saved(f, reopened)).draft, 'z');
+    assert.equal((await readRecord(f.root, id)).draft, 'x');
   } finally {
     await reopened.close();
   }
@@ -450,22 +413,15 @@ test('a taken-back prompt is kept apart from the draft through a send, typing an
   try {
     f.coordinator.draft(id, 'before');
     f.coordinator.takeBack('look [Image #1]');
-
-    await until('the slot saved beside the earlier draft', async () => {
-      const { takenBack, draft } = await readRecord(f.root, id);
-
-      return takenBack === 'look [Image #1]' && draft === 'before';
-    });
-
+    const before = await saved(f);
+    assert.equal(before.takenBack, 'look [Image #1]');
+    assert.equal(before.draft, 'before');
     await f.coordinator.send('other', { composer: true });
     assert.deepEqual(turns(f.a), [['other', undefined]]);
     f.coordinator.draft(id, 'typed');
-
-    await until('the slot saved beside the draft', async () => {
-      const { takenBack, draft } = await readRecord(f.root, id);
-
-      return takenBack === 'look [Image #1]' && draft === 'typed';
-    });
+    const typed = await saved(f);
+    assert.equal(typed.takenBack, 'look [Image #1]');
+    assert.equal(typed.draft, 'typed');
   } finally {
     await f.coordinator.close();
   }
@@ -507,12 +463,9 @@ test("a handoff to another conversation's composer, or once the conversation's f
     assert.deepEqual(f.coordinator.unqueue('other', 'p1'), []);
     assert.equal(f.coordinator.snapshot.takenBack, 'taken');
     assert.deepEqual(f.coordinator.snapshot.queue, ['p1']);
-
-    await until('the slot and queue saved', async () => {
-      const { takenBack, queue } = await readRecord(f.root, id);
-
-      return takenBack === 'taken' && queue?.join() === 'p1';
-    });
+    const record = await saved(f);
+    assert.equal(record.takenBack, 'taken');
+    assert.deepEqual(record.queue, ['p1']);
   } finally {
     // closing interrupts the held turn before its queue can run
     await f.coordinator.close();

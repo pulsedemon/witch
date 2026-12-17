@@ -26,7 +26,6 @@ import {
   ReviewPreflights,
 } from './review/review-lifetime.js';
 import { interruptibleRead } from './review/review-files.js';
-import type { ConversationStore } from '../persistence/store.js';
 import type { Attachments } from './attachments.js';
 import type { Compaction } from './compaction.js';
 import type { SessionCoordination } from './coordination/coordination.js';
@@ -47,8 +46,11 @@ import { ReviewStreak } from './review/review-streak.js';
 import type { MergeContinuation } from './repository/merge-continuation.js';
 import type { PullRequestRepair } from './repository/pr-repair.js';
 import { unbound } from './repository/review-ownership.js';
-import { shellCommand, skillCall, ranCommand } from './prompts.js';
+import { shellCommand, skillCall } from './prompts.js';
 import {
+  heldAnswer,
+  QueueComposer,
+  type ComposerHost,
   joining,
   nextTurn,
   reviewInputWaiting,
@@ -58,21 +60,15 @@ import {
   without,
   type Pending,
 } from './queue.js';
+import { steerPrompt } from './runtime/submission.js';
+import { confirmed } from './runtime/balancing.js';
 import type { RuntimeSwitch } from './runtime-switch.js';
 import type { SessionLink } from './session-link.js';
 import type { Snapshot } from './snapshot.js';
 import type { ConversationRecord } from './state.js';
 import type { TurnRunner } from './turn-runner.js';
 
-interface DeliveryHost {
-  snapshot(): Snapshot;
-
-  record(): ConversationRecord | undefined;
-
-  current(): ConversationRecord;
-
-  files(): ConversationStore | undefined;
-
+interface DeliveryHost extends ComposerHost {
   task(): Promise<unknown> | undefined;
 
   opening(): boolean;
@@ -87,19 +83,11 @@ interface DeliveryHost {
 
   halted(): boolean;
 
-  publish(update: Partial<Snapshot>): void;
-
-  persist(operation: Promise<void>): void;
-
-  save(): Promise<void>;
-
-  userRow(text: string, images?: string[]): () => void;
+  userRow(text: string, images?: string[], id?: string): () => void;
 
   report(error: unknown): void;
 
   operate(operation: () => Promise<void>): Promise<void>;
-
-  notice(text: string, options?: { save?: boolean }): void;
 
   reviews: Pick<FileReviews, 'request' | 'requested' | 'takeRequest'>;
 
@@ -108,6 +96,7 @@ interface DeliveryHost {
 }
 
 export class PromptDelivery {
+  readonly composer: QueueComposer;
   /** prompts taken from the queue's head whose user row isn't saved yet. */
   private taken: Pending[] = [];
   /** prompts `send` is admitting, which neither steered nor queued yet. */
@@ -155,6 +144,15 @@ export class PromptDelivery {
     private readonly merges: MergeContinuation,
     private readonly coordination?: SessionCoordination,
   ) {
+    this.composer = new QueueComposer(host, (resume) => {
+      const restored = this.restoredQueue;
+      this.restoredQueue = false;
+
+      if (!this.admissions) this.relinquished = false;
+
+      if (resume || restored) this.drainAfter(true);
+    });
+
     if (coordination)
       coordination.requestReview = this.requestReview.bind(this);
   }
@@ -202,8 +200,36 @@ export class PromptDelivery {
     );
   }
 
+  queueSnapshot(snapshot: Snapshot): Snapshot {
+    const record = this.host.record();
+    const commandsPending = this.commandsPending;
+    const pendingCompaction = this.compaction.pending;
+
+    const waitingForUsage =
+      !snapshot.error &&
+      record?.handoff?.awaitingInput &&
+      snapshot.waitingForUsage;
+
+    const answer =
+      record &&
+      snapshot.phase === 'idle' &&
+      !commandsPending &&
+      !pendingCompaction
+        ? heldAnswer(record, snapshot.queue)
+        : undefined;
+
+    return {
+      ...snapshot,
+      commandsPending,
+      pendingCompaction,
+      waitingForUsage,
+      heldAnswer: answer,
+      queueOwned: !!waitingForUsage || this.queueOwned(snapshot),
+    };
+  }
+
   /** whether delivery will send `snapshot`'s queue without the user acting, so the composer leaves it queued. */
-  queueOwned(snapshot: Snapshot): boolean {
+  private queueOwned(snapshot: Snapshot): boolean {
     const { queue, phase, error, nativeRunning, sourceReserved } = snapshot;
 
     if (
@@ -743,19 +769,24 @@ export class PromptDelivery {
     const checked = this.reviewPreflights.get(owner)?.checked;
     const deadline = stopDeadline(options.deadline);
     const captures = this.reviewCaptures.stopping(owner, deadline);
+    const { phase, waitingForUsage } = this.host.snapshot();
 
     // dropping a parked review can publish idle before an earlier admission finishes.
     if (
+      waitingForUsage ||
       this.deferred ||
       (this.admissions && this.holdsForNativeRun()) ||
-      (this.reviewFollowUpActive && this.host.snapshot().phase === 'idle')
+      (this.reviewFollowUpActive && phase === 'idle')
     )
       this.relinquished = true;
 
     this.dropReviewRequest('the work was stopped', undefined, options);
     this.automaticHeld = true;
 
-    if (this.relinquished) this.defer(undefined);
+    if (this.relinquished) {
+      this.deferred = undefined;
+      this.host.publish({ waitingForUsage: undefined });
+    }
 
     return joinStops([checked, captures]);
   }
@@ -859,7 +890,7 @@ export class PromptDelivery {
             this.host.snapshot().queue,
             this.host.snapshot().skills,
           ) &&
-          (await this.steer(prompt, { direct: true }));
+          (await this.steer(arriving, true));
 
         this.arriving = without(this.arriving, [arriving]);
 
@@ -910,76 +941,6 @@ export class PromptDelivery {
     }
   }
 
-  /** the record conversation `id`'s composer may write: none for another conversation's composer, or once its files close. */
-  private composing(id: string): ConversationRecord | undefined {
-    const record = this.host.record();
-
-    return record?.id === id && this.host.files()?.closed === false
-      ? record
-      : undefined;
-  }
-
-  /** hands the queue to conversation `id`'s composer, saving the composer's resulting text in the same save; refused as `composing` is. */
-  unqueue(id: string, draft: string): string[] {
-    const record = this.composing(id);
-    const queue = [...this.host.snapshot().queue];
-
-    if (!record || !queue.length) return [];
-
-    if (draft) record.draft = draft;
-    else delete record.draft;
-
-    if (!this.admissions) this.relinquished = false;
-
-    this.host.publish({ queue: [] });
-
-    if (this.restoredQueue) {
-      this.restoredQueue = false;
-      this.drainAfter(true);
-    }
-
-    return queue;
-  }
-
-  /** saves the composer's text with its conversation; a write for another conversation, or after it closed, is dropped. */
-  draft(id: string, text: string): void {
-    const record = this.composing(id);
-
-    if (!record || (record.draft ?? '') === text) return;
-
-    if (text) record.draft = text;
-    else delete record.draft;
-
-    this.host.persist(this.host.save());
-  }
-
-  /** keeps a prompt Claude took back unread for the composer, saved apart from the draft so typing can't overwrite it; once the conversation's files close it is kept only in memory. */
-  takeBack(text: string): void {
-    const record = this.host.current();
-    record.takenBack = text;
-    this.host.publish({ takenBack: text });
-
-    if (this.host.files()?.closed === false)
-      this.host.persist(this.host.save());
-  }
-
-  /** hands the taken-back prompt to conversation `id`'s composer, clearing the slot in the save of the composer's resulting text; refused as `composing` is, which leaves the slot unchanged. */
-  giveBack(id: string, draft: string): boolean {
-    const record = this.composing(id);
-
-    if (record?.takenBack === undefined) return false;
-
-    delete record.takenBack;
-
-    if (draft) record.draft = draft;
-    else delete record.draft;
-
-    this.host.publish({ takenBack: undefined });
-    this.host.persist(this.host.save());
-
-    return true;
-  }
-
   holdPromptDelivery(compacting?: () => boolean): () => void {
     const hold = { compacting };
     this.deliveryHolds.add(hold);
@@ -1011,11 +972,16 @@ export class PromptDelivery {
   }
 
   /** `direct` marks a prompt the user just sent, rather than one leaving the queue. */
-  private async steer(
-    prompt: string,
-    { direct = false }: { direct?: boolean } = {},
-  ): Promise<boolean> {
-    if (this.runtimes.backgroundPending) return false;
+  private async steer(entry: Pending, direct = false): Promise<boolean> {
+    const { prompt } = entry;
+    const move = this.host.record()?.handoff;
+
+    if (
+      this.runtimes.backgroundPending ||
+      (move?.balanced &&
+        (!move.activated || move.unsubmitted || move.submission))
+    )
+      return false;
 
     const session = this.link.session;
     const turn = this.turns.steerable;
@@ -1038,21 +1004,9 @@ export class PromptDelivery {
       if (moved()) return false;
     }
 
-    if (command !== undefined) {
-      if (!this.host.replied()) return false;
+    if (command !== undefined && !this.host.replied()) return false;
 
-      // shown first, since a command's output streams as soon as it starts. a refused command stays queued and its own turn shows it
-      const retract = this.host.userRow(prompt);
-
-      if (await session.steer(`${prompt}\n\n${ranCommand}`, { command }))
-        return true;
-
-      retract();
-
-      return false;
-    }
-
-    const ids = this.attachments.resolve(prompt);
+    const ids = command === undefined ? this.attachments.resolve(prompt) : [];
     let images: string[] | undefined;
 
     if (ids.length) {
@@ -1064,17 +1018,22 @@ export class PromptDelivery {
       if (!images || moved()) return false;
     }
 
-    const steering = skill
-      ? session.steer(prompt.trimStart(), { skill, images, typed: true })
-      : session.steer(prompt, { images, typed: true });
+    const steering = steerPrompt({
+      files: this.host.files()!,
+      entry,
+      session,
+      moved,
+      images,
+      skill,
+      command,
+      record: () => this.recordQueue(),
+      show: (id) => this.host.userRow(prompt, images, id),
+      report: (error) => this.host.report(error),
+    });
 
-    this.turns.steered(steering);
+    if (command === undefined || move?.balanced) this.turns.steered(steering);
 
-    if (!(await steering)) return false;
-
-    this.host.userRow(prompt, images);
-
-    return true;
+    return steering;
   }
 
   private steerable(ordinary = false): boolean {
@@ -1217,6 +1176,30 @@ export class PromptDelivery {
     )
       return;
 
+    const snapshot = this.host.snapshot();
+
+    if (snapshot.waitingForUsage) {
+      const session = this.link.session;
+
+      if (
+        this.draining ||
+        snapshot.phase !== 'idle' ||
+        snapshot.heldAnswer !== undefined ||
+        !session
+      )
+        return;
+
+      const { agent, model: id } = session.info;
+
+      if (
+        !record?.sessions[agent]?.nextTurnChoice &&
+        !confirmed(snapshot, session, { agent, id }, Date.now())
+      )
+        return;
+
+      this.host.publish({ waitingForUsage: undefined });
+    }
+
     const draining = this.host.replied() ? this.steerQueued() : this.drain();
     draining.catch((error: unknown) => this.host.report(error));
   }
@@ -1319,9 +1302,10 @@ export class PromptDelivery {
           continue;
         }
 
-        if (this.relinquished) return;
+        const { queue, heldAnswer, waitingForUsage } = this.host.snapshot();
 
-        const queue = this.host.snapshot().queue;
+        if (this.relinquished || heldAnswer !== undefined || waitingForUsage)
+          return;
 
         const batch = nextTurn(
           queue,
@@ -1336,15 +1320,17 @@ export class PromptDelivery {
 
         try {
           await this.host.operate(async () => {
-            result = await this.turns.run(batch.join('\n'), 'turn', {
+            result = await this.turns.run(batch, 'turn', {
               delivered: () => (delivered = true),
-              // the save after the row carries the queue without the batch
-              showing: () => {
+              showing: (row) => {
+                const move = this.host.record()?.handoff;
+
+                if (move?.balanced) move.unsubmitted = { row, prompts: batch };
+
                 this.taken = without(this.taken, taken);
                 this.recordQueue();
               },
               unsent: () => this.taken.unshift(...taken),
-              queued: true,
             });
           });
         } finally {
@@ -1382,6 +1368,7 @@ export class PromptDelivery {
 
       // a repair or merge that became ready while this drain ran had its wake dropped
       if (
+        this.host.snapshot().waitingForUsage ||
         (this.reviewWaiting && this.automaticTurnReady()) ||
         this.repair.ready() ||
         this.merges.ready() ||
@@ -1457,10 +1444,10 @@ export class PromptDelivery {
       await steerInOrder(
         followers,
         this.host.snapshot().skills,
-        async (prompt) => {
+        async () => {
           const follower = taken[next++]!;
 
-          if (!(await this.steer(prompt))) return false;
+          if (!(await this.steer(follower))) return false;
 
           this.taken = without(this.taken, [follower]);
           this.saveQueue();

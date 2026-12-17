@@ -6,7 +6,10 @@ import { join } from 'node:path';
 import { test } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import { CodexAdapter } from '../../../src/agents/codex/adapter.js';
-import { unreportedContextCatalog } from '../../fixtures/codex-adapter.js';
+import {
+  coordinatorFrames,
+  unreportedContextCatalog,
+} from '../../fixtures/codex-adapter.js';
 import type { UserRequest } from '../../../src/agents/types.js';
 import { Coordinator } from '../../../src/core/coordinator.js';
 import { StateStore } from '../../../src/persistence/store.js';
@@ -15,7 +18,6 @@ import { unitFixture, turns } from '../../fixtures/coordinator.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { seededMemory } from '../../fixtures/seeded-memory.js';
 import { until, within } from '../../fixtures/within.js';
-import { frameWriter } from '../../fixtures/codex-adapter.js';
 
 const question = (id = 'choice'): UserRequest => ({
   id,
@@ -74,11 +76,7 @@ async function codexFixture() {
     { adapter, executable: 'fixture' },
   ]);
 
-  const emit = frameWriter(project, (text) =>
-    coordinator.snapshot.items.some(
-      (item) => item.kind === 'notice' && item.text === text,
-    ),
-  );
+  const emit = coordinatorFrames(project, coordinator);
 
   const receipt = async (id: number): Promise<unknown> => {
     const file = join(project, `response-${id}.json`);

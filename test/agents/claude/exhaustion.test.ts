@@ -3,14 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
-import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
-import type { AgentEvent } from '../../../src/agents/types.js';
-import {
-  fixture,
-  frameWriter,
-  jsonLines,
-} from '../../fixtures/claude-adapter.js';
-import { until, within } from '../../fixtures/within.js';
+import { scriptedFixture } from '../../fixtures/claude-adapter.js';
+import { within } from '../../fixtures/within.js';
 import {
   background,
   lifecycle,
@@ -35,13 +29,8 @@ const failure = [failed, idle];
 
 /** the last scripted turn's result on a sonnet session, once that turn failed or was interrupted. */
 async function lastResult(...turns: Step[][]) {
-  const events: AgentEvent[] = [];
-  const f = await fixture((event) => events.push(event), 'background');
-
-  const reported = (name: string) =>
-    events.some((e) => e.type === 'skills' && e.skills[0]?.name === name);
-
-  const emit = frameWriter(f.cwd, reported, f.child);
+  const f = await scriptedFixture('background');
+  const { emit } = f;
 
   try {
     await f.session.selectModel('claude-sonnet-4-5');
@@ -49,16 +38,10 @@ async function lastResult(...turns: Step[][]) {
 
     for (const [index, steps] of turns.entries()) {
       const turn = f.session.send('limited');
-      let uuid = '';
+      const uuid = (await f.child.inputs(index + 1))[index]!.uuid!;
+      assert.ok(uuid);
 
-      await until('turn input', async () => {
-        const inputs = await jsonLines(join(f.cwd, 'inputs.jsonl'));
-        uuid = (inputs[index] as SDKUserMessage | undefined)?.uuid ?? '';
-
-        return !!uuid;
-      });
-
-      if (!index) await until('initial reply', () => reported('result-1'));
+      if (!index) await f.reported('result-1');
 
       for (const step of steps)
         if (step === 'kill') f.child.kill();
@@ -74,14 +57,8 @@ async function lastResult(...turns: Step[][]) {
           );
         else {
           assert.equal(await f.session.steer('also'), true);
-          let id = '';
-
-          await until('steered input', async () => {
-            const [, input] = await jsonLines(join(f.cwd, 'inputs.jsonl'));
-            id = (input as SDKUserMessage | undefined)?.uuid ?? '';
-
-            return !!id;
-          });
+          const id = (await f.child.inputs(2))[1]!.uuid!;
+          assert.ok(id);
 
           await emit(
             { type: 'command_lifecycle', command_uuid: id, state: 'started' },
@@ -252,10 +229,7 @@ for (const stop of ['interrupt', 'exit'] as const)
         await f.emit(failed, idle);
       } else {
         f.child.kill();
-
-        await until('native closure', () =>
-          f.events.some((event) => event.type === 'closed'),
-        );
+        await f.received((event) => event.type === 'closed');
       }
 
       assert.equal(
@@ -279,21 +253,11 @@ test('background exhaustion recovers receipt-proven waiting input without treati
       familiarReports: ['initial report'],
     });
 
-    await until(
-      'waiting request sent',
-      async () => (await f.inputs()).length === 2,
-    );
-
+    await f.child.inputs(2);
     const followup = await f.steer('waiting follow-up');
     const held = f.session.steerReport!('receipt-listed report');
     const unknown = f.session.steerReport!('other report');
-
-    await until(
-      'both reports sent',
-      async () => (await f.inputs()).length === 5,
-    );
-
-    const inputs = await f.inputs();
+    const inputs = await f.child.inputs(5);
 
     await writeFile(
       join(f.cwd, 'receipt.json'),
@@ -328,8 +292,7 @@ test('background exhaustion preserves a correlated reply that consumed the waiti
     await f.turn;
     await f.emit(state('running'));
     const next = f.session.send('consumed request');
-    await until('next input sent', async () => (await f.inputs()).length === 2);
-    const uuid = (await f.inputs())[1]!.uuid!;
+    const uuid = (await f.child.inputs(2))[1]!.uuid!;
 
     await f.emit(
       limit(),
@@ -356,7 +319,7 @@ test('unverified waiting input stays failed without a speculative replay', async
     await f.turn;
     await f.emit(state('running'));
     const next = f.session.send('uncertain request');
-    await until('next input sent', async () => (await f.inputs()).length === 2);
+    await f.child.inputs(2);
     await writeFile(join(f.cwd, 'receipt.json'), '[]');
     await f.emit(limit(), { ...failed, user_message_uuids: [] });
     const outcome = await within(next, 3000, 'unverified input');
@@ -377,7 +340,7 @@ test('an exit with unverified waiting input keeps its end reason and stderr with
     await f.turn;
     await f.emit(state('running'));
     const next = f.session.send('uncertain request');
-    await until('next input sent', async () => (await f.inputs()).length === 2);
+    await f.child.inputs(2);
     await writeFile(join(f.cwd, 'exit-now'), '');
     const outcome = await within(next, 3000, 'exit with unverified input');
     assert.equal(outcome.status, 'failed');
@@ -395,25 +358,16 @@ test('an exit with unverified waiting input keeps its end reason and stderr with
 });
 
 test("an exit after an allowed rate limit in a launch's first turn reports the exit", async () => {
-  const events: AgentEvent[] = [];
-
-  const f = await fixture((event) => events.push(event), 'background', {
-    sessionState: false,
-  });
+  const f = await scriptedFixture('background', false);
 
   try {
     const turn = f.session.send('initial');
 
-    await until('initial reply', () =>
-      events.some(
-        (event) => event.type === 'text' && event.text === 'Working.',
-      ),
+    await f.received(
+      (event) => event.type === 'text' && event.text === 'Working.',
     );
 
-    const reported = (name: string) =>
-      events.some((e) => e.type === 'skills' && e.skills[0]?.name === name);
-
-    await frameWriter(f.cwd, reported, f.child)(limit({ status: 'allowed' }));
+    await f.emit(limit({ status: 'allowed' }));
     f.child.kill();
     const outcome = await within(turn, 3000, 'killed first turn');
     assert.equal(outcome.status, 'failed');
@@ -434,8 +388,7 @@ test('background work from an automatic review does not switch the parent runtim
     await f.emit(idle);
     await f.turn;
     const automatic = f.session.send('review', { purpose: 'pr-review' });
-    await until('review input', async () => (await f.inputs()).length === 2);
-    const uuid = (await f.inputs())[1]!.uuid!;
+    const uuid = (await f.child.inputs(2))[1]!.uuid!;
     await f.emit(lifecycle(uuid, 'started'), result('Reviewed.', [uuid]), idle);
     await automatic;
     await f.emit(state('running'), limit(), failed, idle);
@@ -450,17 +403,8 @@ test('background work from an automatic review does not switch the parent runtim
 });
 
 test('a fresh connection cannot switch from an unsolicited background rejection', async () => {
-  const events: AgentEvent[] = [];
-  const f = await fixture((event) => events.push(event), 'background');
-
-  const emit = frameWriter(
-    f.cwd,
-    (name) =>
-      events.some(
-        (event) => event.type === 'skills' && event.skills[0]?.name === name,
-      ),
-    f.child,
-  );
+  const f = await scriptedFixture('background');
+  const { events, emit } = f;
 
   try {
     await emit(state('running'), limit(), failed, idle);
@@ -482,8 +426,7 @@ test('background recovery preserves an earlier correlated failure', async () => 
     await f.turn;
     await f.emit(state('running'));
     const next = f.session.send('waiting initial');
-    await until('waiting input', async () => (await f.inputs()).length === 2);
-    const initial = (await f.inputs())[1]!.uuid!;
+    const initial = (await f.child.inputs(2))[1]!.uuid!;
     const follow = await f.steer('later follow-up');
     await writeFile(join(f.cwd, 'receipt.json'), '[]');
 

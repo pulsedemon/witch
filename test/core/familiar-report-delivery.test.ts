@@ -27,9 +27,10 @@ import { TurnRunner } from '../../src/core/turn-runner.js';
 import type { Memory } from '../../src/memory/memory.js';
 import type { Workspace } from '../../src/memory/workspace.js';
 import type { ConversationStore } from '../../src/persistence/store.js';
-import { claudeRoute, harness } from '../fixtures/review-harness.js';
+import { when } from '../fixtures/coordinator.js';
+import { claudeRoute, harness, settled } from '../fixtures/review-harness.js';
 import { record } from '../fixtures/store.js';
-import { until, within } from '../fixtures/within.js';
+import { within } from '../fixtures/within.js';
 
 const report = 'The example uses @fixture-reference.';
 const attributed = `File review from reader:\n${report}`;
@@ -137,7 +138,12 @@ function fixture(
     isDirty: () => Promise.resolve(false),
   } satisfies Pick<Workspace, 'root' | 'commit' | 'isDirty'>;
 
-  const files = { closed: false, flush: done } as ConversationStore;
+  const files = {
+    record: conversation,
+    closed: false,
+    flush: done,
+  } as ConversationStore;
+
   const compaction = { pending: false } as Compaction;
   const watch = { ready: no, resume: noop, context: none };
   const feedback = watch as unknown as FeedbackController;
@@ -172,6 +178,7 @@ function fixture(
   const turns = new TurnRunner(
     {
       ...host,
+      balance: (_, run) => run(),
       conversation: host.record,
       workspace: () => workspace as unknown as Workspace,
       conflict: none,
@@ -628,9 +635,11 @@ test.for(['send', 'clear', 'reopen'] as const)(
   async (action, t) => {
     const h = await harness(t);
     const held = Promise.withResolvers<void>();
+    const dispatched = Promise.withResolvers<void>();
     const originalReport = 'First review.\n```json\n{"findings":[]}\n```';
     h.state.routes = () => [claudeRoute];
     h.state.hold = held.promise;
+    h.state.during = async () => dispatched.resolve();
 
     h.state.outcome = (round) =>
       round === 2
@@ -640,14 +649,14 @@ test.for(['send', 'clear', 'reopen'] as const)(
     const reviewing = h.coordinator.review('plan.md');
 
     try {
-      await until('first review dispatched', () => h.rounds.length === 1);
+      await dispatched.promise;
       await h.coordinator.selectModel({ agent: 'codex', id: 'codex-model' });
       await h.coordinator.interrupt();
       await reviewing;
       held.resolve();
       const reviewer = h.rounds[0]!.reviewers[0]!;
 
-      await until('report held', () =>
+      await when(h.coordinator, () =>
         h.notices().includes(`File review received from ${reviewer.name}`),
       );
 
@@ -698,10 +707,8 @@ test.for(['send', 'clear', 'reopen'] as const)(
           release();
         }
 
-        await until(
-          'queued user prompt delivered',
-          () => h.codex.inputs.at(-1)?.prompt === 'Next user prompt.',
-        );
+        await settled(h);
+        assert.equal(h.codex.inputs.at(-1)?.prompt, 'Next user prompt.');
       } else await h.coordinator.send('Next user prompt.');
 
       const expected = `File review from ${reviewer.name}:\n${originalReport}`;

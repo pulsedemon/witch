@@ -60,8 +60,10 @@ export const policySchema = z.object({
 
 export type Policy = z.infer<typeof policySchema>;
 
+export const reserveAt = 90;
+
 export const defaultPolicy: Policy = {
-  shiftAt: 90,
+  shiftAt: reserveAt,
   families: { claude: 'opus', codex: 'sol', ...familiarOnlyFamilies },
   work: {},
   efforts: { ...reviewEfforts },
@@ -119,11 +121,21 @@ export function comparable(
   name: string,
   to: string,
 ): string | undefined {
+  return comparableFamilies(from, name, to)[0];
+}
+
+export function comparableFamilies(
+  from: string,
+  name: string,
+  to: string,
+): readonly string[] {
   const segments = name.split('-');
 
-  return Object.values(tiers).find((row) =>
-    row[from]?.some((family) => segments.includes(family)),
-  )?.[to]?.[0];
+  return (
+    Object.values(tiers).find((row) =>
+      row[from]?.some((family) => segments.includes(family)),
+    )?.[to] ?? []
+  );
 }
 
 export interface Catalog {
@@ -226,7 +238,7 @@ export function family(
     : resolve(runtime, name, catalog);
 }
 
-function standing(
+export function standing(
   runtime: string,
   account: AccountReading,
   now: number,

@@ -5,12 +5,43 @@ import {
   readFileSync,
   writeFileSync,
   existsSync,
+  openSync,
+  watch,
 } from 'node:fs';
+import { once } from 'node:events';
+import { Socket } from 'node:net';
 import { join } from 'node:path';
 import process from 'node:process';
 import { createInterface } from 'node:readline';
-import { clearInterval, setInterval, setTimeout } from 'node:timers';
+import { setInterval } from 'node:timers';
 import { execFileSync, spawn } from 'node:child_process';
+
+function marker(file) {
+  return new Promise((resolve) => {
+    const check = () => {
+      if (!existsSync(file)) return;
+
+      watcher.close();
+      resolve();
+    };
+
+    const watcher = watch('.', check);
+    check();
+  });
+}
+
+/** open both ends before publishing the launch. a release can arrive before its turn reads it. */
+function gate(file) {
+  execFileSync('mkfifo', [file]);
+
+  const pipe = new Socket({
+    fd: openSync(file, 'r+'),
+    readable: true,
+    writable: false,
+  });
+
+  return once(pipe, 'data').finally(() => pipe.destroy());
+}
 
 const mode = process.env.WITCH_FAMILIAR_FIXTURE;
 // written before reading input, so a test can tell the wrapper never started Claude
@@ -54,15 +85,22 @@ if (mode === 'claude-signaled' || mode === 'claude-exit-mid-prompt') {
 
   if (mode === 'claude-exit-mid-prompt') process.exit(3);
 
-  // the broken pipe reaches the wrapper before the exit, as when a loaded host delivers the exit late
+  // start the watch before closing stdin so Linux can't reuse fd 0 for inotify.
+  const brokenPipe = marker('broken-pipe');
   closeSync(0);
-  setTimeout(() => process.kill(process.pid, 'SIGTERM'), 300);
-  await new Promise(() => {});
+  // the wrapper must observe the write error before the child exits.
+  await brokenPipe;
+  process.kill(process.pid, 'SIGTERM');
 }
 
 const emit = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const session_id = 'native-review';
-// a plan review keeps stdin open after its task input, so the input is its frame count: the prompt, plus a lean launch's settings request
+const argv = process.argv.slice(2);
+
+const { hooks, disableAllHooks } = JSON.parse(
+  argv[argv.indexOf('--settings') + 1],
+);
+
 const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
 
 const nextFrame = async () => {
@@ -77,7 +115,8 @@ const nextFrame = async () => {
 
 const input = [];
 
-while (input.length < (process.argv.includes('--strict-mcp-config') ? 2 : 1)) {
+// reviews keep stdin open. only a lean launch sends a settings request after the prompt.
+while (input.length < (disableAllHooks ? 2 : 1)) {
   const frame = await nextFrame();
 
   if (!frame) break;
@@ -104,14 +143,27 @@ const responseModel =
 
 const launch = {
   pid: process.pid,
-  argv: process.argv.slice(2),
+  argv,
   prompt: input.find((frame) => frame.type === 'user')?.message.content,
   input,
   mark: process.env.WITCH_FAMILIAR_MARK,
   tmp: process.env.TMPDIR,
 };
 
-writeFileSync('launched.json', JSON.stringify(launch));
+const effort = mode === 'claude-effort-gated';
+const report = effort && hooks && gate('report');
+const release = effort && gate('release');
+
+const exit =
+  [
+    'gated',
+    'ignore-term',
+    'later-turn',
+    'repeat-turn',
+    'claude-bad-state',
+  ].includes(mode) && gate('exit');
+
+writeFileSync('launched.json', JSON.stringify(launch) + '\n');
 
 if (mode === 'ignore-term') process.on('SIGTERM', () => {});
 
@@ -139,7 +191,7 @@ if (settings)
           },
   });
 
-for (const id of ['read-a', 'read-a', 'read-b'])
+const read = (id) =>
   emit({
     type: 'assistant',
     session_id,
@@ -156,6 +208,11 @@ for (const id of ['read-a', 'read-a', 'read-b'])
       ],
     },
   });
+
+read('read-a');
+read('read-a');
+
+if (mode !== 'later-turn') read('read-b');
 
 process.stderr.write('native stderr\n');
 const answer = '{"verdict":"final"}';
@@ -230,15 +287,9 @@ if (mode !== 'claude-unreported-model')
     },
   });
 
-const { hooks } = JSON.parse(
-  launch.argv[launch.argv.indexOf('--settings') + 1],
-);
-
 // a hooked launch runs the wrapper's own Stop hook as Claude would, once the test has seen the turn without a report
-if (mode === 'claude-effort-gated' && hooks) {
-  while (!existsSync('report'))
-    await new Promise((resolve) => setTimeout(resolve, 10));
-
+if (report) {
+  await report;
   const [{ command, args }] = hooks.Stop[0].hooks;
 
   const stdout = execFileSync(command, args, {
@@ -270,16 +321,15 @@ if (mode === 'claude-effort-gated' && hooks) {
   });
 }
 
-if (mode === 'claude-effort-gated')
-  while (!existsSync('release'))
-    await new Promise((resolve) => setTimeout(resolve, 10));
+if (release) await release;
 
 // a plan review's send deadline fires while its result is still pending
-if (mode === 'send-deadline')
-  while (!existsSync('send-deadline-fired'))
-    await new Promise((resolve) => setTimeout(resolve, 10));
+if (mode === 'send-deadline') await marker('send-deadline-fired');
 
 emit(result);
+
+// the second tool's progress tells the test that the wrapper consumed the first result.
+if (mode === 'later-turn') read('read-b');
 
 if (mode === 'claude-denied-then-result')
   emit({ ...result, permission_denials: [] });
@@ -351,21 +401,9 @@ else if (mode === 'held-pipe') {
 
   writeFileSync('descendant.pid', String(child.pid));
   child.unref();
-} else if (
-  [
-    'gated',
-    'ignore-term',
-    'later-turn',
-    'repeat-turn',
-    'claude-bad-state',
-  ].includes(mode)
-) {
-  // exits once stdout drains: on macOS pipe writes are async, so process.exit would drop an unread result
-  const timer = setInterval(() => {
-    if (!existsSync('exit')) return;
-
-    clearInterval(timer);
-
+} else if (exit) {
+  // let stdout drain before exit so the wrapper receives the full result.
+  void exit.then(() => {
     // a finished background task starts a turn after the first result
     if (mode === 'later-turn' || mode === 'repeat-turn')
       emit({
@@ -376,7 +414,7 @@ else if (mode === 'held-pipe') {
         result: answer,
         permission_denials: [],
       });
-  }, 10);
+  });
 }
 
 // a plan review's resend request gets review-resend.txt, or the first reply again

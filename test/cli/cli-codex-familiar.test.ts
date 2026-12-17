@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process';
 import type { ChildProcessByStdio } from 'node:child_process';
 import type { Readable, Writable } from 'node:stream';
 import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import {
   chmod,
   copyFile,
@@ -13,6 +14,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { join } from 'node:path';
+import { writeMarker } from '../fixtures/codex-markers.js';
 import { fileURLToPath } from 'node:url';
 import { test } from 'vitest';
 import { codexArguments } from '../../src/cli/cli-codex-familiar.js';
@@ -32,17 +34,26 @@ import {
   turnStarted,
 } from '../fixtures/codex-native.js';
 import { identifyProcess } from '../../src/persistence/process.js';
-import { cliDeadlineHook } from '../fixtures/cli-deadline.js';
+import {
+  cliDeadlineHook,
+  shortControlWindow,
+} from '../fixtures/cli-deadline.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
-import { eventually, exists, within } from '../fixtures/within.js';
+import {
+  exists,
+  onChange,
+  unlessAborted,
+  within,
+  written,
+} from '../fixtures/within.js';
 
 async function fixture(
   options: {
     mode?: string;
     prompt?: string;
     openStdin?: boolean;
-    pauseIntervals?: boolean;
+    manualHeartbeat?: boolean;
     preload?: string[];
     startupDeadline?: 'stalled';
     response?: UserResponse;
@@ -63,7 +74,12 @@ async function fixture(
   const bin = join(root, 'bin');
   await mkdir(bin);
 
-  for (const name of ['codex.mjs', 'codex-turns.mjs', 'peer-answer.mjs'])
+  for (const name of [
+    'codex.mjs',
+    'codex-turns.mjs',
+    'peer-answer.mjs',
+    'native-markers.mjs',
+  ])
     await copyFile(
       fileURLToPath(new URL(`../fixtures/${name}`, import.meta.url)),
       join(root, name),
@@ -78,13 +94,14 @@ async function fixture(
   const report = join(root, 'report.txt');
   const preload = [...(options.preload ?? [])];
 
-  if (options.pauseIntervals) {
-    const hook = join(root, 'pause-intervals.mjs');
+  if (options.manualHeartbeat) {
+    const hook = join(root, 'heartbeat.mjs');
 
     await writeFile(
       hook,
-      `const interval = globalThis.setInterval;
-globalThis.setInterval = (_callback, milliseconds) => interval(() => {}, milliseconds);
+      `import { mock } from 'node:test';
+mock.timers.enable({ apis: ['setInterval'] });
+process.on('SIGUSR2', () => mock.timers.tick(2000));
 `,
     );
 
@@ -94,22 +111,36 @@ globalThis.setInterval = (_callback, milliseconds) => interval(() => {}, millise
   if (options.startupDeadline) {
     const hook = join(root, 'startup-deadline.mjs');
 
-    const stalled = options.openStdin
-      ? "process.stdin.readableEncoding === 'utf8'"
-      : "existsSync('startup-stalled')";
-
     await writeFile(
       hook,
-      `import { existsSync, writeFileSync } from 'node:fs';
+      `import { existsSync, watch, writeFileSync } from 'node:fs';
+const now = Date.now;
+if (${options.mode === 'gated-completion'})
+  Date.now = () => now() + (existsSync('startup-stalled') ? ${shortControlWindow} : 0);
 const timeout = globalThis.setTimeout;
 globalThis.setTimeout = (callback, milliseconds, ...rest) => {
   if (milliseconds !== ${startupDeadlineMs}) return timeout(callback, milliseconds, ...rest);
-  const gate = setInterval(() => {
-    if (!(${stalled})) return;
-    clearInterval(gate);
+  const gate = timeout(callback, milliseconds, ...rest);
+  const fire = () => {
+    if (gate._destroyed) return;
+    clearTimeout(gate);
     callback(...rest);
     writeFileSync('startup-deadline-fired', '');
-  }, 20);
+  };
+  if (${!!options.openStdin}) {
+    setImmediate(() => {
+      if (process.stdin.readableEncoding === 'utf8') fire();
+    });
+  } else {
+    const check = () => {
+      if (!existsSync('startup-stalled')) return;
+      watcher.close();
+      fire();
+      writeFileSync('startup-stalled', 'checked');
+    };
+    const watcher = watch('.', { persistent: false }, check);
+    check();
+  }
   return gate;
 };
 `,
@@ -160,6 +191,19 @@ syncBuiltinESMExports();
   };
 
   const requests: ControlRequest[] = [];
+  const changes = new EventEmitter();
+
+  const waitFor = (signal: AbortSignal, ready: () => boolean) =>
+    onChange(
+      (notify) => {
+        changes.on('change', notify);
+
+        return () => changes.off('change', notify);
+      },
+      ready,
+      signal,
+    );
+
   const errors: unknown[] = [];
   let rejectUpdates = false;
 
@@ -171,6 +215,7 @@ syncBuiltinESMExports();
     binding.directory,
     async (request): Promise<ControlOutcome> => {
       requests.push(request);
+      changes.emit('change');
       await beforeReply?.(request);
 
       switch (request.action.kind) {
@@ -243,6 +288,7 @@ syncBuiltinESMExports();
 
   child.stdout?.on('data', (chunk: Buffer) => {
     stdout += chunk.toString();
+    changes.emit('change');
   });
 
   child.stderr.on('data', (chunk: Buffer) => {
@@ -270,12 +316,14 @@ syncBuiltinESMExports();
     closed,
     requests,
     updates,
+    waitFor,
     answer: (value: UserResponse) => {
       response = value;
     },
     output: () => ({ stdout, stderr }),
     rejectUpdates: () => {
       rejectUpdates = true;
+      assert.ok(child.kill('SIGUSR2'));
     },
     launch: async () =>
       JSON.parse(await readFile(join(root, 'launched.json'), 'utf8')) as {
@@ -283,13 +331,17 @@ syncBuiltinESMExports();
         argv: string[];
         mark: string;
       },
-    ready: (signal: AbortSignal) =>
-      eventually(
+    ready: async (signal: AbortSignal) => {
+      await waitFor(signal, () => updates().length > 0);
+      const prompts = join(root, 'prompts.jsonl');
+      await writeFile(prompts, '', { flag: 'a' });
+
+      await written(
+        prompts,
+        async () => (await readFile(prompts, 'utf8')).endsWith('\n'),
         signal,
-        'Codex turn and initial report',
-        async () =>
-          (await exists(join(root, 'prompt.json'))) && updates().length > 0,
-      ),
+      );
+    },
     close: async () => {
       if (child.exitCode === null && child.signalCode === null)
         child.kill('SIGTERM');
@@ -308,22 +360,26 @@ test('a Codex familiar reports progress before stdin ends without waiting for a 
   const f = await fixture({
     prompt: 'implement ',
     openStdin: true,
-    pauseIntervals: true,
+    manualHeartbeat: true,
   });
 
   try {
-    await eventually(signal, 'progress while stdin remains open', () =>
+    await f.waitFor(signal, () =>
       f.updates().some((progress) => progress.status === 'running'),
     );
 
-    assert.equal(f.requests[0]!.action.kind, 'familiar-register');
+    const registration = f.requests[0]!.action;
+    assert.equal(registration.kind, 'familiar-register');
+    assert.equal(registration.runtime, 'codex');
 
-    assert.equal(
-      (f.requests[0]!.action as { runtime: string }).runtime,
-      'codex',
-    );
+    const marker = familiarMarker({
+      version: 1,
+      conversation: f.binding.conversation,
+      activation: f.binding.activation,
+      run: registration.run,
+    });
 
-    assert.match(f.output().stdout, /WITCH_FAMILIAR /);
+    await f.waitFor(signal, () => f.output().stdout.includes(marker));
     assert.deepEqual(f.updates()[0], { status: 'running', tools: 0 });
     await assert.rejects(f.launch(), { code: 'ENOENT' });
     f.child.stdin.end('this');
@@ -344,10 +400,10 @@ for (const cause of ['signal', 'connection'] as const)
   test(`a Codex familiar waiting for stdin closes after ${cause} and saves its report`, async ({
     signal,
   }) => {
-    const f = await fixture({ openStdin: true });
+    const f = await fixture({ openStdin: true, manualHeartbeat: true });
 
     try {
-      await eventually(signal, 'progress while stdin remains open', () =>
+      await f.waitFor(signal, () =>
         f.updates().some((progress) => progress.status === 'running'),
       );
 
@@ -490,16 +546,12 @@ test('a Codex familiar relays only live bound command markers', async ({
     );
 
     f.child.stdin.end();
-
-    await eventually(signal, 'bound markers before command completion', () =>
-      f.output().stdout.includes(relayed[1]!),
-    );
-
+    await f.waitFor(signal, () => f.output().stdout.includes(relayed[1]!));
     assert.equal(f.output().stdout.split(relayed[0]!).length - 1, 1);
     assert.equal(f.child.exitCode, null);
     assert.equal(f.output().stdout.includes('Saved report:'), false);
     assert.equal(f.output().stdout.includes('ordinary command output'), false);
-    await writeFile(join(f.root, 'release'), 'finish');
+    await writeMarker(f.root, 'release');
     assert.equal(await f.closed, 0);
     const prefix = 'WITCH_FAMILIAR ';
 
@@ -604,17 +656,17 @@ for (const when of ['after', 'during'] as const)
     });
 
     try {
-      await eventually(signal, 'question forwarded', () =>
+      await f.waitFor(signal, () =>
         f.requests.some(
           (request) => request.action.kind === 'familiar-request',
         ),
       );
 
       if (when === 'after')
-        await eventually(
-          signal,
-          'first turn report saved',
+        await written(
+          f.report,
           async () => (await readFile(f.report, 'utf8')) === 'Which target?',
+          signal,
         );
 
       assert.equal(f.child.exitCode, null);
@@ -670,10 +722,10 @@ for (const cause of ['cancel', 'signal', 'native-exit'] as const)
     try {
       await f.ready(signal);
 
-      await eventually(
-        signal,
-        'question turn ended',
+      await written(
+        f.report,
         async () => (await readFile(f.report, 'utf8')) === 'Which target?',
+        signal,
       );
 
       const launch = await f.launch();
@@ -757,7 +809,7 @@ test('a Codex familiar reports the effort Codex confirms for its thread, not the
   });
 
   try {
-    await eventually(signal, 'a running update with the confirmed effort', () =>
+    await f.waitFor(signal, () =>
       f
         .updates()
         .some(
@@ -789,18 +841,12 @@ test("a running Codex familiar follows its thread's effort changes, a cleared on
     f.updates().filter((progress) => progress.status === 'running');
 
   try {
-    await eventually(signal, 'a running update with the changed effort', () =>
+    await f.waitFor(signal, () =>
       running().some((progress) => progress.effort === 'high'),
     );
 
     await writeFile(join(f.root, 'release'), 'yes');
-
-    await eventually(
-      signal,
-      'a running update after the effort clears',
-      () => !('effort' in running().at(-1)!),
-    );
-
+    await f.waitFor(signal, () => !('effort' in running().at(-1)!));
     f.child.kill('SIGTERM');
     assert.equal(await f.closed, 130);
   } finally {
@@ -835,7 +881,7 @@ test('a Codex familiar shows its effort only beside the model it was reported fo
   const step = async (index: number, expected: (string | undefined)[]) => {
     await writeFile(join(f.root, `go${index}`), 'yes');
 
-    await eventually(signal, `running ${expected.join('/')}`, () => {
+    await f.waitFor(signal, () => {
       const [model, effort] = pair();
 
       return model === expected[0] && effort === expected[1];
@@ -843,12 +889,7 @@ test('a Codex familiar shows its effort only beside the model it was reported fo
   };
 
   // the fixture's own reroute to another model, before any settings; it can replace the thread's pair before that is sent
-  await eventually(
-    signal,
-    'the rerouted model',
-    () => f.updates().at(-1)?.model === 'observed-codex',
-  );
-
+  await f.waitFor(signal, () => f.updates().at(-1)?.model === 'observed-codex');
   assert.equal(pair()[1], undefined);
   await step(0, ['model-a', 'high']);
   // the reroute away from the configured model
@@ -893,7 +934,7 @@ test("a native child's model and effort stay out of its wrapper's progress", asy
   const f = await fixture({ prompt: 'scripted frames', frames });
   onTestFinished(f.close);
 
-  await eventually(signal, 'the running turn', () =>
+  await f.waitFor(signal, () =>
     f.updates().some((progress) => progress.model === 'observed-codex'),
   );
 
@@ -921,17 +962,17 @@ test('a follow-up Codex turn keeps the rerouted model without its effort until a
 
   onTestFinished(f.close);
 
-  await eventually(signal, 'the rerouted model', () =>
+  await f.waitFor(signal, () =>
     f.updates().some((progress) => progress.model === 'rr-2'),
   );
 
-  await eventually(signal, 'the forwarded question', () =>
+  await f.waitFor(signal, () =>
     f.requests.some((request) => request.action.kind === 'familiar-request'),
   );
 
   f.answer({ decision: 'accept', answers: { '0': ['preview'] } });
 
-  await eventually(signal, 'the follow-up turn tool', () =>
+  await f.waitFor(signal, () =>
     f.updates().some((progress) => progress.tools === 1),
   );
 
@@ -951,7 +992,7 @@ test('a silent Codex task stops on interruption or loss of its reporting connect
   onTestFinished,
 }) => {
   for (const cause of ['signal', 'connection'] as const) {
-    const f = await fixture({ prompt: 'hold' });
+    const f = await fixture({ prompt: 'hold', manualHeartbeat: true });
     onTestFinished(f.close);
     await f.ready(signal);
     const launch = await f.launch();
@@ -976,12 +1017,14 @@ test('a Codex familiar survives an exhausted progress timeout and delivers its p
 }) => {
   const gate = Promise.withResolvers<void>();
   const timedOut = join(await scratch('witch-progress-timeout-'), 'marker');
-  let entered = false;
+  const entered = Promise.withResolvers<void>();
+  await writeFile(timedOut, 'pending');
   let approvalResolved = false;
 
   const f = await fixture(
     {
       mode: 'gated-completion',
+      manualHeartbeat: true,
       startupDeadline: 'stalled',
       preload: ['--import', cliDeadlineHook('progress-report', timedOut)],
     },
@@ -994,7 +1037,7 @@ test('a Codex familiar survives an exhausted progress timeout and delivers its p
         request.action.kind === 'familiar-update' &&
         request.action.progress.status === 'running'
       ) {
-        entered = true;
+        entered.resolve();
         await gate.promise;
       }
     },
@@ -1006,23 +1049,38 @@ test('a Codex familiar survives an exhausted progress timeout and delivers its p
     await f.close();
   });
 
-  await eventually(signal, 'stalled progress after approval', () => entered);
+  await f.waitFor(signal, () => approvalResolved);
+  assert.ok(f.child.kill('SIGUSR2'));
+  await unlessAborted(entered.promise, signal);
   // a startup deadline still armed mid-turn would fire on this marker and end the turn
-  await writeFile(join(f.root, 'startup-stalled'), '');
+  const stalled = join(f.root, 'startup-stalled');
+  await writeFile(stalled, '');
   const launch = await f.launch();
   const native = await identifyProcess(launch.pid);
   assert.ok(native);
-  await eventually(signal, 'the progress timeout', () => exists(timedOut));
+
+  await written(
+    timedOut,
+    async () => (await readFile(timedOut, 'utf8')) === '',
+    signal,
+  );
+
+  await written(
+    stalled,
+    async () => (await readFile(stalled, 'utf8')) === 'checked',
+    signal,
+  );
+
   assert.equal(await exists(join(f.root, 'startup-deadline-fired')), false);
   assert.equal(f.child.exitCode, null);
   assert.deepEqual(await identifyProcess(launch.pid), native);
   await writeFile(join(f.root, 'release'), 'yes');
   const expected = 'Completed implementation.\n'.repeat(5000);
 
-  await eventually(
-    signal,
-    'final report saved during the outage',
+  await written(
+    f.report,
     async () => (await readFile(f.report, 'utf8')) === expected,
+    signal,
   );
 
   gate.resolve();
@@ -1153,18 +1211,13 @@ for (const stall of [
   },
   { step: 'the spell listing', options: { mode: 'hang-on-skills' } },
 ])
-  test(`a Codex familiar stalled waiting for ${stall.step} fails at its startup deadline and names the step`, async ({
-    signal,
-  }) => {
+  test(`a Codex familiar stalled waiting for ${stall.step} fails at its startup deadline and names the step`, async () => {
     const f = await fixture({ ...stall.options, startupDeadline: 'stalled' });
 
     try {
-      await eventually(signal, 'the startup deadline', () =>
-        exists(join(f.root, 'startup-deadline-fired')),
-      );
-
-      // the fixture exits on its own after 30 s
+      // finish before the native startup and spell-list fixtures exit on their own at 30 s.
       assert.equal(await within(f.closed, 20_000, 'startup cleanup'), 1);
+      assert.ok(await exists(join(f.root, 'startup-deadline-fired')));
       const report = await readFile(f.report, 'utf8');
 
       assert.match(

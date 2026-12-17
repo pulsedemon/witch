@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { writeFile } from 'node:fs/promises';
 import { setImmediate } from 'node:timers/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CodexAdapter } from '../../src/agents/codex/adapter.js';
+import { readLines } from '../../src/agents/stderr.js';
 import type { readContextCatalog } from '../../src/agents/codex/compaction-policy.js';
 import type {
   AgentEvent,
@@ -14,7 +14,9 @@ import type {
 } from '../../src/agents/types.js';
 import type { RpcMessage } from '../../src/agents/codex/json-rpc.js';
 import { writeJson } from '../../src/persistence/json.js';
-import { appears, until } from './within.js';
+import { eventLog, onChange, within } from './within.js';
+import { writeMarker } from './codex-markers.js';
+import type { Coordinator } from '../../src/core/coordinator.js';
 import { scratch } from './scratch.js';
 import type { ControlBinding } from '../../src/persistence/control.js';
 import type { CommandPrefixes } from '../../src/agents/tool-title.js';
@@ -37,6 +39,7 @@ export async function fixture(
     commandPrefixes,
     familiarCleanup,
     onClient,
+    onServer,
     onAnswerProcess,
     onAnswerUsage,
     model,
@@ -53,10 +56,8 @@ export async function fixture(
     familiarBinding?: ControlBinding;
     commandPrefixes?: CommandPrefixes;
     familiarCleanup?: SessionOptions['familiarCleanup'];
-    onClient?: (
-      message: RpcMessage,
-      child: ChildProcessWithoutNullStreams,
-    ) => void;
+    onClient?: (message: RpcMessage) => void;
+    onServer?: (message: RpcMessage) => void;
     onAnswerProcess?: SessionOptions['onAnswerProcess'];
     onAnswerUsage?: SessionOptions['onAnswerUsage'];
     model?: string;
@@ -71,19 +72,28 @@ export async function fixture(
   if (configuration) await writeJson(join(cwd, 'config.json'), configuration);
 
   let child: ChildProcessWithoutNullStreams;
+  const files = eventLog<string>();
+  const { events, record, received } = eventLog<AgentEvent>();
 
   const adapter = new CodexAdapter((_, directory, signal) => {
     child = spawn(process.execPath, [codex, ...(mode ? [mode] : [])], {
       cwd: directory,
-      stdio: 'pipe',
+      stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
       signal,
-    });
+    }) as ChildProcessWithoutNullStreams;
+
+    child.on('message', files.record);
+
+    if (onServer)
+      readLines(child.stdout, (line) =>
+        onServer(JSON.parse(line) as RpcMessage),
+      );
 
     if (onClient) {
       const write = child.stdin.write;
 
       child.stdin.write = (...args) => {
-        onClient(JSON.parse(args[0] as string) as RpcMessage, child);
+        onClient(JSON.parse(args[0] as string) as RpcMessage);
 
         return Reflect.apply(write, child.stdin, args) as boolean;
       };
@@ -102,7 +112,10 @@ export async function fixture(
     resume,
     signal,
     memoryDirectories: ['/shared/global', '/shared/project'],
-    onEvent,
+    onEvent(event) {
+      record(event);
+      onEvent(event);
+    },
     onProcess: async () => {},
     onAnswerProcess,
     onAnswerUsage,
@@ -112,12 +125,24 @@ export async function fixture(
     familiarCleanup,
   });
 
-  return { session, cwd, child: child!, adapter };
+  return {
+    session,
+    cwd,
+    child: child!,
+    adapter,
+    events,
+    received,
+    emit: frameWriter(cwd, (text) =>
+      received((event) => event.type === 'notice' && event.text === text, text),
+    ),
+    written: (path: string, signal?: AbortSignal) =>
+      files.received((name) => name === path, signal ?? path),
+  };
 }
 
 /** lets a held fixture event go, so a reverted guard can't hang cleanup. */
 export async function close(session: AgentSession, cwd: string) {
-  await writeFile(join(cwd, 'release'), 'yes');
+  await writeMarker(cwd, 'release');
   await session.close();
 }
 
@@ -162,10 +187,10 @@ export const turnFrame = (
   params: { threadId, turn: { id, status, error: null } },
 });
 
-/** writes each batch of native frames as the fixture's next events file, then waits until its barrier notice is `noticed`. */
-export function frameWriter(
+/** wait for the consumer to process the notice following the entire batch. */
+function frameWriter(
   cwd: string,
-  noticed: (text: string) => boolean,
+  noticed: (text: string) => Promise<unknown>,
 ): (...frames: RpcMessage[]) => Promise<void> {
   let sequence = 0;
 
@@ -173,7 +198,7 @@ export function frameWriter(
     const index = ++sequence;
     const text = `fixture barrier ${index}`;
 
-    await writeJson(join(cwd, `events-${index}.json`), [
+    await writeMarker(cwd, `events-${index}.json`, [
       ...frames,
       {
         method: 'error',
@@ -181,8 +206,21 @@ export function frameWriter(
       },
     ]);
 
-    await until(text, () => noticed(text));
+    await noticed(text);
   };
+}
+
+export function coordinatorFrames(cwd: string, coordinator: Coordinator) {
+  return frameWriter(cwd, (text) =>
+    onChange(
+      coordinator.subscribe,
+      () =>
+        coordinator.snapshot.items.some(
+          (item) => item.kind === 'notice' && item.text === text,
+        ),
+      text,
+    ),
+  );
 }
 
 export async function controlledFixture(
@@ -190,38 +228,28 @@ export async function controlledFixture(
   commandPrefixes?: CommandPrefixes,
   familiarBinding?: ControlBinding,
 ) {
-  const events: AgentEvent[] = [];
-
-  const context = await fixture((event) => events.push(event), {
+  const context = await fixture(undefined, {
     mode,
     commandPrefixes,
     familiarBinding,
   });
 
-  const { session, cwd } = context;
-
-  const write = (name: string, value: unknown) =>
-    writeJson(join(cwd, name), value);
-
-  const frames = frameWriter(cwd, (text) =>
-    events.some((event) => event.type === 'notice' && event.text === text),
-  );
+  const { session, cwd, events } = context;
 
   const emit = async (...batch: RpcMessage[]) => {
-    await frames(...batch);
+    await context.emit(...batch);
     await session.skills();
   };
 
   const reply = async (index: number, response: unknown, kind = 'list') => {
-    await appears(join(cwd, `${kind}-${index}.json`));
-    await write(`${kind}-reply-${index}.json`, response);
-    await appears(join(cwd, `${kind}-replied-${index}`));
+    await context.written(`${kind}-${index}.json`);
+    await writeMarker(cwd, `${kind}-reply-${index}.json`, response);
+    await context.written(`${kind}-replied-${index}`);
     await emit();
   };
 
   return {
     ...context,
-    events,
     emit,
     reply,
     commands: () =>
@@ -235,15 +263,22 @@ export function replyTo(method: string) {
   let id: RpcMessage['id'];
 
   return {
-    onClient(message: RpcMessage, child: ChildProcessWithoutNullStreams) {
-      if (message.method !== method || id !== undefined) return;
-
-      id = message.id;
-
-      child.stdout.on('data', (chunk: string) => {
-        if (chunk.includes(`"id":${id},`)) done.resolve();
-      });
+    onClient(message: RpcMessage) {
+      if (message.method === method) id ??= message.id;
     },
-    replied: done.promise.then(() => setImmediate()),
+    onServer(message: RpcMessage) {
+      if (
+        id !== undefined &&
+        message.id === id &&
+        message.method === undefined &&
+        ('result' in message || 'error' in message)
+      )
+        done.resolve();
+    },
+    get replied() {
+      return within(done.promise, 3000, `the ${method} reply`).then(() =>
+        setImmediate(),
+      );
+    },
   };
 }

@@ -4,7 +4,6 @@ import { pathToFileURL } from 'node:url';
 
 export const shortControlWindow = 4000;
 export const shortStopWindow = 4000;
-const reviewCheckWindow = 1500;
 
 const patches = {
   'progress-report': {
@@ -35,7 +34,7 @@ const patches = {
   'draft-check': {
     file: 'cli/familiar-run',
     match: /(review\.draftError\(\),\s*)stopDeadline\(\)/,
-    replacement: `$1stopDeadline(performance.now() + ${reviewCheckWindow})`,
+    replacement: '$1globalThis.reviewDeadline(stopDeadline())',
   },
   'stop-window': {
     file: 'agents/shutdown',
@@ -51,7 +50,7 @@ const patches = {
   'receipt-check': {
     file: 'cli/familiar-run',
     match: /(review\.verifyReceipt\(expected\),\s*)stopDeadline\(\)/,
-    replacement: `$1stopDeadline(performance.now() + ${reviewCheckWindow})`,
+    replacement: '$1globalThis.reviewDeadline(stopDeadline())',
   },
   // a process report's reply validates just before its cutoff, however long the host took
   'validated-cutoff': {
@@ -65,12 +64,22 @@ const patches = {
       replacement: '$1 if (timer._destroyed) MARK',
     },
   },
-  // the send deadline fires once the native has read its input, then writes `send-deadline-fired` in the cwd
   'send-deadline': {
     file: 'cli/cli-familiar',
     match: /sending = setTimeout\(/,
-    replacement:
-      "sending = ((callback) => { const fs = process.getBuiltinModule('node:fs'); const gate = setInterval(() => { if (!fs.existsSync('launched.json')) return; clearInterval(gate); callback(); fs.writeFileSync('send-deadline-fired', ''); }, 10); return gate; })(",
+    replacement: 'sending = globalThis.sendDeadline(',
+  },
+  'closed-input': {
+    file: 'cli/cli-familiar',
+    match: /unsent \?\?= setTimeout\(/,
+    replacement: 'unsent ??= ((expire) => setImmediate(expire))(',
+  },
+  'broken-pipe': {
+    file: 'cli/cli-familiar',
+    marker: {
+      match: /unsent \?\?= setTimeout\(/,
+      replacement: 'MARK unsent ??= setTimeout(',
+    },
   },
   // marks only: the terminal snapshot is pushed once this point is passed
   'terminal-report': {

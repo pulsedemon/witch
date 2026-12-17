@@ -50,12 +50,10 @@ import {
   repairCorrections,
   reviewDiff,
   reviewerCommand,
-} from './review.js';
-import type {
-  Correction,
-  DiscoveryBlockers,
-  FileReview,
-  Texts,
+  type Correction,
+  type DiscoveryBlockers,
+  type FileReview,
+  type Texts,
 } from './review.js';
 import { checkTargets, reviewRoot } from './review-checks.js';
 import type { CheckFailure } from './review-checks.js';
@@ -76,6 +74,7 @@ export interface ReviewRequest {
   /** the checked-out commit a review outside a feedback batch stages. */
   admittedHead?: string;
 
+  /** keeps context for the agent's next turn. */
   retain(text: string): void;
 
   finalCorrection(digests: ReviewCorrectionDigests): void;
@@ -93,8 +92,7 @@ export interface ReviewRequest {
   };
 }
 
-/** what a review needs from the coordinator. */
-interface ReviewHost extends Partial<ReviewRequest> {
+interface ReviewHost extends Omit<ReviewRequest, 'finalCorrection'> {
   conversation: ConversationRecord;
 
   /** the agent asked for it, so a run that never started tells the agent why. */
@@ -126,8 +124,7 @@ interface ReviewHost extends Partial<ReviewRequest> {
 
   display(update: DisplayUpdate): void;
 
-  /** keeps context for the agent's next turn. */
-  retain(text: string): void;
+  finalCorrection?: ReviewRequest['finalCorrection'];
 
   retainedReport(
     name: string,
@@ -693,13 +690,14 @@ async function runReview(
     cwd,
   });
 
-  const model = conversation.sessions[conversation.agent]?.model;
+  const producer = () => {
+    const runtime = conversation.agent;
+    const model = conversation.sessions[runtime]?.model;
 
-  const action = {
-    kind: 'route' as const,
-    work: 'review' as const,
-    ...(model ? { of: { runtime: conversation.agent, model } } : {}),
+    return model ? { runtime, model } : undefined;
   };
+
+  let author = producer();
 
   const staged = await interruptibleDirectory(
     join(host.staging, 'review-'),
@@ -714,7 +712,7 @@ async function runReview(
     signal.throwIfAborted();
   };
 
-  const read = async () => {
+  const read = async (beforeCorrection?: Texts) => {
     await verifyDirectories();
 
     const snapshot = await bounded(() =>
@@ -724,6 +722,9 @@ async function runReview(
     );
 
     await verifyDirectories();
+
+    if (beforeCorrection && !same(beforeCorrection, snapshot.texts))
+      author = producer();
 
     return snapshot;
   };
@@ -948,7 +949,7 @@ async function runReview(
       )
         return stopped(incomplete);
 
-      snapshot = await read();
+      snapshot = await read(snapshot.texts);
       failures = await check(snapshot);
       known = failures;
     }
@@ -975,7 +976,11 @@ async function runReview(
     signal.addEventListener('abort', cancel, { once: true });
 
     const reply = await Promise.race([
-      router(action, signal, context ? directory : cwd),
+      router(
+        { kind: 'route', work: 'review', ...(author && { of: author }) },
+        signal,
+        context ? directory : cwd,
+      ),
       cancelled.promise,
     ]).finally(() => signal.removeEventListener('abort', cancel));
 
@@ -1345,9 +1350,9 @@ async function runReview(
 
     if (answer === undefined) return stopped(incomplete);
 
-    // read before settling, so a correction that removed a target fails the review. with no correction, the text
-    // just compared is what settles, so an edit landing after that compare can't pass unreviewed
-    const corrected = findings.length ? await read() : afterReviewers;
+    // without a correction, settle only the bytes just compared so a later edit can't pass unreviewed.
+    const corrected = findings.length ? await read(checkedOut) : afterReviewers;
+    const unchanged = same(corrected.texts, checkedOut);
     const repairCorrection = conflict && findings.length > 0;
 
     const declined = repairCorrection
@@ -1361,7 +1366,7 @@ async function runReview(
     if (repairCorrection) {
       screenedCorrection = corrected;
 
-      if (!sentBlockers.length && !same(corrected.texts, checkedOut)) {
+      if (!sentBlockers.length && !unchanged) {
         verification = { texts: checkedOut, blockers: [], declined: [] };
 
         continue;
@@ -1370,7 +1375,6 @@ async function runReview(
 
     if (!sentBlockers.length) {
       const settled = `settled: round ${number} found no blockers in a ${scope} pass`;
-      const unchanged = same(corrected.texts, checkedOut);
       let finalSnapshot = unchanged ? snapshot : corrected;
 
       if (committed && !unchanged)
@@ -1484,13 +1488,13 @@ async function runReview(
     // the checkout as discovery found it, so a CRLF checkout of the committed text shows no edit
     verification = { texts: checkedOut, blockers: sentBlockers, declined };
 
-    if (
-      declined.length < sentBlockers.length &&
-      same(corrected.texts, checkedOut)
-    ) {
+    if (declined.length < sentBlockers.length && unchanged) {
+      const outcome = stopped('the blockers were not applied');
       host.blockerStop?.();
 
-      return stopped('the blockers were not applied');
+      if (host.requested) host.retain(describeDiscoveryBlockers(verification));
+
+      return outcome;
     }
   }
 }

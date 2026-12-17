@@ -428,6 +428,8 @@ export interface TurnResult {
   inputUnsent?: boolean;
   /** the input passed to send() was written, but the agent reports it never read it. */
   inputUnread?: true;
+  /** the runtime confirmed it never read the message carrying context. */
+  contextUnread?: true;
   /** required when send() carries familiar reports, including on interruption or failure. */
   familiarReportDelivery?: ReportDelivery;
   /** the adapter confirmed native usage exhaustion. */
@@ -485,6 +487,10 @@ export interface SendOptions {
   /** read once after native setup. false cancels dispatch when a stop or an empty report-only batch overtakes it. */
   familiarReports?:
     readonly string[] | (() => Promise<readonly string[] | false>);
+  /** wait for durable placement before the first native write, including context injection. */
+  canStart?: () => boolean | Promise<boolean>;
+  /** synchronous at the native write attempt, after all asynchronous setup and final admission checks. */
+  onWrite?: (kind: 'context' | 'input' | 'compact') => void;
   /** runs after native setup, immediately before writing the turn's input. false leaves it unsent. */
   canDispatch?: () => boolean;
   purpose?: TurnPurpose;
@@ -516,6 +522,8 @@ export interface AgentSession {
 
   /** reads the account again, joining a read already in flight; the result arrives as a `usage` event. */
   readAccountUsage?(): Promise<void>;
+  /** the connection's own account read, independent of cached observations. */
+  readonly initialUsage?: Promise<void>;
 
   readonly closed: boolean;
   /** resolves on actual native process and shell exit, even when close times out first. */
@@ -542,7 +550,10 @@ export interface AgentSession {
   ): () => void;
 
   /** replaces native history in place; resolves after native completion, independently of replacement events. */
-  compact(): Promise<TurnResult>;
+  compact(
+    canStart?: SendOptions['canStart'],
+    onWrite?: SendOptions['onWrite'],
+  ): Promise<TurnResult>;
 
   /** queues native compaction within an ordinary turn without interrupting it; undefined refuses delivery. */
   compactDuringTurn?(): Promise<TurnResult> | undefined;
@@ -557,7 +568,7 @@ export interface AgentSession {
    * runs a command the user typed after `!`, unsandboxed in the session's directory, and gives it and its output to
    * the agent without a reply. its output streams as tool events, the first marked `shell`.
    */
-  shell(command: string): Promise<TurnResult>;
+  shell(command: string, onWrite?: () => void): Promise<TurnResult>;
 
   /**
    * adds the prompt to the turn in flight, which the agent reads at its next
@@ -575,6 +586,8 @@ export interface AgentSession {
   steer(
     prompt: string,
     options?: {
+      /** a shell command is spent when admitted, before its output is sent. */
+      onWrite?: () => void;
       command?: string;
       skill?: SkillCall;
       contextOnly?: true;

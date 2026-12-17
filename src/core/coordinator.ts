@@ -1,6 +1,7 @@
 import { tmpdir } from 'node:os';
 import { publishOnClose, settleMemory } from './memory-settlement.js';
 import { RuntimeSwitch } from './runtime-switch.js';
+import { recoverHandoff } from './handoff.js';
 import { SessionLink, type LinkJobs } from './session-link.js';
 import { TurnRunner } from './turn-runner.js';
 import { PromptDelivery } from './prompt-delivery.js';
@@ -8,7 +9,12 @@ import { FeedbackController } from './review/feedback-controller.js';
 import { PullRequestRepair } from './repository/pr-repair.js';
 import { Compaction } from './compaction.js';
 import { Attachments, unnumbered } from './attachments.js';
-import { agentLabel, initialSnapshot, type Snapshot } from './snapshot.js';
+import {
+  agentLabel,
+  initialSnapshot,
+  updatedSnapshot,
+  type Snapshot,
+} from './snapshot.js';
 import { randomUUID } from 'node:crypto';
 import type { AgentRegistration } from '../agents/registry.js';
 import { aborted, errorMessage, failureOf, Refusal } from '../errors.js';
@@ -28,7 +34,6 @@ import { questionReply } from './prompts.js';
 import type { WorkTreeChanges } from './repository/work-tree-changes.js';
 import type { SessionCoordination } from './coordination/coordination.js';
 import {
-  agentActive,
   sessionWorking,
   taskActivity,
   witchWorking,
@@ -186,6 +191,7 @@ export class Coordinator {
   });
   private readonly runtimes: RuntimeSwitch = new RuntimeSwitch({
     conversation: () => this.current(),
+    workspace: () => this.workspace!,
     snapshot: () => this.snapshot,
     memory: () => this.memory,
     coordination: () => this.coordination,
@@ -193,6 +199,7 @@ export class Coordinator {
     cancelled: () => this.cancelled,
     closed: () => this.closed,
     session: () => this.link.session,
+    reviewPending: () => !!this.fileReviews.requested,
     retainReviewers: () => this.reviewers.retain(this.current().id),
     subscribe: this.subscribe,
     send: (prompt, kind, options) =>
@@ -201,8 +208,9 @@ export class Coordinator {
         continuation: this.runtimes.continuing,
       }),
     connect: (choice, ready = () => true, pendingMemory) =>
-      this.link.connect(choice.agent, undefined, choice, ready, pendingMemory),
-    disconnect: () => this.link.disconnect({ keepQuestions: true }),
+      this.link.connect(choice?.agent, undefined, choice, ready, pendingMemory),
+    disconnect: (quiesced) =>
+      this.link.disconnect({ keepQuestions: true, quiesced }),
     save: () => this.save(),
     publish: (update) => this.publish(update),
     notice: this.notice,
@@ -223,6 +231,7 @@ export class Coordinator {
       closed: this.closed,
       halted: this.halted(),
       replied: this.replied,
+      awaitingInput: this.record?.handoff?.awaitingInput,
       parent: this.task,
       reserved: this.snapshot.sourceReserved,
       draining: this.delivery.drained,
@@ -349,6 +358,7 @@ export class Coordinator {
         conversation: () => this.current(),
         workspace: () => this.workspace!,
         files: () => this.files!,
+        balance: this.runtimes.balance,
         snapshot,
         conflict: () => this.conflict,
         cancelled: () => this.cancelled,
@@ -440,7 +450,7 @@ export class Coordinator {
     try {
       await this.task;
     } catch (error) {
-      throw this.enterError(error);
+      throw this.link.shutdownError ?? this.enterError(error);
     } finally {
       this.task = undefined;
       this.delivery.drainAfter();
@@ -479,6 +489,8 @@ export class Coordinator {
 
     // a failed connect leaves the conversation open, as a failed send does
     const failure = await failureOf(this.link.open(scope));
+
+    if (this.link.shutdownError) throw this.link.shutdownError;
 
     if (moved) this.notice(moved, { save: false });
 
@@ -519,36 +531,34 @@ export class Coordinator {
 
       const workspace = this.memory.workspace(files.directory, files.record.id);
       let items;
+      let failure: unknown;
 
       try {
+        await recoverHandoff(files);
         items = await files.items();
 
         if ('id' in target) await workspace.repairWorktree();
 
         await this.familiarLaunches?.close(stopDeadline());
+        this.delivery.dropReviewRequest('the conversation changed');
+
+        await this.link.disconnect().catch((error: unknown) => {
+          if (this.link.shutdownError) throw error;
+
+          failure = error;
+        });
       } catch (error) {
         await files.close().catch(() => {});
 
         throw error;
       }
 
-      this.delivery.dropReviewRequest('the conversation changed');
-      let failure: unknown;
-
-      try {
-        await this.link.disconnect();
-      } catch (error) {
-        failure = error;
-      } finally {
-        if (this.record)
-          await this.coordination
-            ?.releaseConversation(this.record.id)
-            .catch((error: unknown) => (failure ??= error));
-
-        await this.files
-          ?.close()
+      if (this.record)
+        await this.coordination
+          ?.releaseConversation(this.record.id)
           .catch((error: unknown) => (failure ??= error));
-      }
+
+      await this.files?.close().catch((error: unknown) => (failure ??= error));
 
       if (!this.record) items.push(...this.snapshot.items);
 
@@ -559,15 +569,12 @@ export class Coordinator {
       this.repair.resume();
       this.merges.resume();
       this.workspace = workspace;
-
-      if (!this.record.handoff?.activated)
-        this.record.handoff = this.record.handoff?.previous;
-
       const queue = (this.record.queue ?? []).map(unnumbered);
       this.delivery.restore(queue);
 
       this.publish({
         conversation: this.record,
+        waitingForUsage: undefined,
         queue,
         draft: this.record.draft && unnumbered(this.record.draft),
         takenBack: this.record.takenBack && unnumbered(this.record.takenBack),
@@ -601,10 +608,14 @@ export class Coordinator {
     return this.delivery.send(prompt, options);
   };
 
-  unqueue = (id: string, draft: string): string[] =>
-    this.delivery.unqueue(id, draft);
+  get composer() {
+    return this.delivery.composer;
+  }
 
-  draft = (id: string, text: string): void => this.delivery.draft(id, text);
+  unqueue = (id: string, draft: string): string[] =>
+    this.composer.unqueue(id, draft);
+
+  draft = (id: string, text: string): void => this.composer.draft(id, text);
 
   reserveSource(): () => void {
     if (
@@ -630,10 +641,10 @@ export class Coordinator {
     };
   }
 
-  takeBack = (text: string): void => this.delivery.takeBack(text);
+  takeBack = (text: string): void => this.composer.takeBack(text);
 
   giveBack = (id: string, draft: string): boolean =>
-    this.delivery.giveBack(id, draft);
+    this.composer.giveBack(id, draft);
 
   holdPromptDelivery = (compacting?: () => boolean): (() => void) =>
     this.delivery.holdPromptDelivery(compacting);
@@ -1194,7 +1205,7 @@ export class Coordinator {
 
   /** `run` settles the save of the native run counted then, which ends no turn and can't publish under a newer run. */
   private async settle(report?: string, run?: number): Promise<void> {
-    if (this.closed) return;
+    if (this.closed || this.link.shutdownError) return;
 
     if (this.snapshot.sourceReserved) {
       this.publish({ phase: 'idle' });
@@ -1448,22 +1459,12 @@ export class Coordinator {
       update.nativeRunning === true && !this.snapshot.nativeRunning;
 
     this.runtimes.observe(update);
-    const merged = { ...this.snapshot, ...update };
-
-    const next = {
-      ...merged,
-      activityStartedAt:
-        agentActive(merged) && !agentActive(this.snapshot)
-          ? Date.now()
-          : this.snapshot.activityStartedAt,
-      commandsPending: this.delivery.commandsPending,
-      pendingCompaction: this.compaction.pending,
-    };
+    const next = updatedSnapshot(this.snapshot, update);
 
     // a report halts like a failed turn, so a prompt held before it waits for the user
     if (update.error) this.delivery.haltRaised(true);
 
-    this.snapshot = { ...next, queueOwned: this.delivery.queueOwned(next) };
+    this.snapshot = this.delivery.queueSnapshot(next);
 
     if (update.error) this.delivery.dropReviewRequest('an error was reported');
 
@@ -1488,6 +1489,9 @@ export class Coordinator {
       if (this.runtimes.backgroundPending) this.delivery.drainAfter();
       else this.delivery.replayDeferred();
     }
+
+    if ((update.usage || update.accounts) && this.snapshot.waitingForUsage)
+      this.delivery.drainAfter();
 
     for (const listener of this.listeners) listener();
   }

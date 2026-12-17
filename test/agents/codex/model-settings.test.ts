@@ -1,16 +1,12 @@
 import assert from 'node:assert/strict';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { writeMarker } from '../../fixtures/codex-markers.js';
 import { test } from 'vitest';
-import type { AgentEvent, TurnResult } from '../../../src/agents/types.js';
+import type { TurnResult } from '../../../src/agents/types.js';
 import type { RpcMessage } from '../../../src/agents/codex/json-rpc.js';
-import {
-  close,
-  fixture,
-  frameWriter,
-  turnFrame,
-} from '../../fixtures/codex-adapter.js';
-import { appears, until, within } from '../../fixtures/within.js';
+import { close, fixture, turnFrame } from '../../fixtures/codex-adapter.js';
+import { eventLog, within } from '../../fixtures/within.js';
 
 const catalog = async () => ({
   models: [
@@ -37,40 +33,23 @@ const catalog = async () => ({
 
 /** a Codex session whose turns stay open until the test completes them, with the wire in the order it crossed. */
 async function codex(files: string[] = [], compaction = false) {
-  const events: AgentEvent[] = [];
-  const sent: RpcMessage[] = [];
+  const sending = eventLog<RpcMessage>();
+  const sent = sending.events;
   const wire: string[] = [];
-  const answered = new Set<unknown>();
-  let partial = '';
-  let watching = false;
+  const replies = eventLog<RpcMessage>();
 
-  const f = await fixture((event) => events.push(event), {
+  const f = await fixture(undefined, {
     mode: 'brews',
-    onClient(message, child) {
-      sent.push(message);
+    onClient(message) {
+      sending.record(message);
       wire.push(`sent ${message.method}`);
+    },
+    onServer(message) {
+      const { method, id } = message;
 
-      if (watching) return;
+      if (method === 'thread/settings/updated') wire.push(`received ${method}`);
 
-      watching = true;
-
-      child.stdout.on('data', (chunk: Buffer) => {
-        const text = chunk.toString();
-
-        for (const method of text.matchAll(
-          /"method":"(thread\/settings\/updated)"/g,
-        ))
-          wire.push(`received ${method[1]}`);
-
-        const lines = (partial + text).split('\n');
-        partial = lines.pop()!;
-
-        for (const line of lines) {
-          const reply = /^\{"id":(\d+),/.exec(line);
-
-          if (reply) answered.add(Number(reply[1]));
-        }
-      });
+      if (method === undefined && id !== undefined) replies.record(message);
     },
     ...(compaction && {
       model: 'model-a',
@@ -82,32 +61,56 @@ async function codex(files: string[] = [], compaction = false) {
 
   for (const name of files) await writeFile(join(f.cwd, name), 'yes');
 
-  const emit = frameWriter(f.cwd, (text) =>
-    events.some((event) => event.type === 'notice' && event.text === text),
-  );
-
   const requests = (method: string) =>
     sent.filter((message) => message.method === method);
 
-  /** waits until Codex has answered every feature read sent so far and the session has taken the answers in. */
-  const featureRead = async () => {
-    await until('the feature read', () => {
-      const reads = requests('experimentalFeature/list');
+  const assertChoiceRefused = async (state: string) => {
+    assert.equal(f.session.takesModel, false, state);
+    assert.equal(f.session.canSelectModel('model-b'), false, state);
 
-      return reads.length > 0 && reads.every(({ id }) => answered.has(id));
+    await assert.rejects(
+      f.session.selectModel('model-b', 'high'),
+      /Stop the current turn/,
+      state,
+    );
+
+    assert.deepEqual(requests('turn/settings/update'), [], state);
+    assert.deepEqual(requests('thread/settings/update'), [], state);
+  };
+
+  /** a page with a cursor can arrive before the adapter requests its successor. */
+  const featureRead = async () => {
+    await replies.received(({ id, result, error }) => {
+      if (id !== requests('experimentalFeature/list').at(-1)?.id) return false;
+
+      return (
+        error !== undefined ||
+        (result as { nextCursor: string | null }).nextCursor === null
+      );
     });
+
+    await f.emit();
   };
 
   /** starts an ordinary turn and waits until Codex has named it and the session has read the feature. */
   const turn = async (index = 1): Promise<{ running: Promise<TurnResult> }> => {
     const running = f.session.send(`turn ${index}`);
-    await appears(join(f.cwd, `turn-${index}.json`));
+    await f.written(`turn-${index}.json`);
     await featureRead();
 
     return { running };
   };
 
-  return { ...f, events, sent, wire, emit, requests, turn, featureRead };
+  return {
+    ...f,
+    sent,
+    wire,
+    requests,
+    assertChoiceRefused,
+    turn,
+    featureRead,
+    sending,
+  };
 }
 
 test('a choice during a Codex turn reaches the turn, then the thread, and shows while the turn runs', async () => {
@@ -160,16 +163,7 @@ for (const [files, read] of [
 
     try {
       await f.turn();
-      assert.equal(f.session.takesModel, false);
-      assert.equal(f.session.canSelectModel('model-b'), false);
-
-      await assert.rejects(
-        f.session.selectModel('model-b', 'high'),
-        /Stop the current turn/,
-      );
-
-      assert.deepEqual(f.requests('turn/settings/update'), []);
-      assert.deepEqual(f.requests('thread/settings/update'), []);
+      await f.assertChoiceRefused(read);
     } finally {
       await close(f.session, f.cwd);
     }
@@ -208,7 +202,7 @@ test('a Codex turn that is compacting, running a command, being interrupted or n
       async (f) => {
         await writeFile(join(f.cwd, 'hold-start'), 'yes');
         void f.session.send('unnamed');
-        await appears(join(f.cwd, 'prompt.json'));
+        await f.written('prompt.json');
         await f.featureRead();
       },
     ],
@@ -216,7 +210,7 @@ test('a Codex turn that is compacting, running a command, being interrupted or n
       'running a command',
       async (f) => {
         void f.session.shell('hold');
-        await appears(join(f.cwd, 'replied'));
+        await f.written('replied');
         await f.featureRead();
       },
     ],
@@ -240,7 +234,7 @@ test('a Codex turn that is compacting, running a command, being interrupted or n
       async (f) => {
         await f.turn();
         void f.session.interrupt();
-        await appears(join(f.cwd, 'interrupt.json'));
+        await f.written('interrupt.json');
       },
     ],
   ];
@@ -250,9 +244,13 @@ test('a Codex turn that is compacting, running a command, being interrupted or n
 
     try {
       await start(f);
-      assert.equal(f.session.takesModel, false, name);
-      assert.equal(f.session.canSelectModel('model-b'), false, name);
-      assert.deepEqual(f.requests('turn/settings/update'), [], name);
+      await f.assertChoiceRefused(name);
+
+      if (name === 'not yet named')
+        await f.emit({
+          id: f.requests('turn/start')[0]!.id,
+          error: { code: -32602, message: 'Turn refused' },
+        });
     } finally {
       await close(f.session, f.cwd);
     }
@@ -263,11 +261,17 @@ test('a Codex compaction turn takes no choice', async () => {
   const f = await codex(['step-switching']);
 
   try {
-    void f.session.compact();
+    const compacting = f.session.compact();
+    await f.written('compact.json');
     await f.emit(turnFrame('compact-1', 'inProgress'));
     await f.featureRead();
-    assert.equal(f.session.takesModel, false);
-    assert.deepEqual(f.requests('turn/settings/update'), []);
+    await f.assertChoiceRefused('manual compaction');
+    await f.emit(turnFrame('compact-1', 'interrupted'));
+
+    assert.equal(
+      (await within(compacting, 2000, 'interrupted compaction')).status,
+      'interrupted',
+    );
   } finally {
     await close(f.session, f.cwd);
   }
@@ -320,17 +324,13 @@ test('a turn that starts while Codex is refusing a choice still runs', async () 
       /admitted safety settings/,
     );
 
-    await until(
-      'the held turn update',
-      () => f.requests('turn/settings/update').length === 1,
-    );
-
+    await f.sending.received(({ method }) => method === 'turn/settings/update');
     await f.emit(turnFrame());
     await within(running, 2000, 'the first turn');
     const next = f.session.send('turn 2');
-    await writeFile(join(f.cwd, 'release'), 'yes');
+    await writeMarker(f.cwd, 'release');
     await refused;
-    await appears(join(f.cwd, 'turn-2.json'));
+    await f.written('turn-2.json');
     await f.emit(turnFrame('turn-2'));
 
     assert.equal(
@@ -476,7 +476,7 @@ for (const next of ['send', 'compact'] as const)
       const { running } = await f.turn();
       const selecting = f.session.selectModel('held', 'high');
       // the fixture holds the thread's settings notification until `release`
-      await appears(join(f.cwd, 'replied'));
+      await f.written('replied');
       await f.emit(turnFrame());
       await within(running, 2000, 'the first turn');
 
@@ -484,16 +484,13 @@ for (const next of ['send', 'compact'] as const)
         next === 'send' ? f.session.send('turn 2') : f.session.compact();
 
       const method = next === 'send' ? 'turn/start' : 'thread/compact/start';
-      await writeFile(join(f.cwd, 'release'), 'yes');
+      await writeMarker(f.cwd, 'release');
       await within(selecting, 2000, 'the choice');
-
-      await appears(
-        join(f.cwd, next === 'send' ? 'turn-2.json' : 'compact.json'),
-      );
+      await f.written(next === 'send' ? 'turn-2.json' : 'compact.json');
+      const updated = f.wire.indexOf('received thread/settings/updated');
 
       assert.ok(
-        f.wire.indexOf('received thread/settings/updated') <
-          f.wire.lastIndexOf(`sent ${method}`),
+        updated >= 0 && updated < f.wire.lastIndexOf(`sent ${method}`),
         f.wire.join('\n'),
       );
 
@@ -506,6 +503,16 @@ for (const next of ['send', 'compact'] as const)
         assert.equal(f.session.info.model, 'held');
         await f.emit(turnFrame('turn-2'));
         await within(following, 2000, 'the second turn');
+      } else {
+        await f.emit(
+          turnFrame('compact-2', 'inProgress'),
+          turnFrame('compact-2', 'interrupted'),
+        );
+
+        assert.equal(
+          (await within(following, 2000, 'interrupted compaction')).status,
+          'interrupted',
+        );
       }
     } finally {
       await close(f.session, f.cwd);

@@ -9,7 +9,7 @@ import { App } from '../../src/ui/App.js';
 import { CodexAdapter } from '../../src/agents/codex/adapter.js';
 import { Coordinator } from '../../src/core/coordinator.js';
 import { StateStore } from '../../src/persistence/store.js';
-import { frameWriter } from '../fixtures/codex-adapter.js';
+import { coordinatorFrames } from '../fixtures/codex-adapter.js';
 import { EmptyMemory } from '../fixtures/empty-memory.js';
 import { scratch } from '../fixtures/scratch.js';
 import {
@@ -1141,10 +1141,7 @@ test('after a Codex reroute the status line drops the effort until the shown mod
   );
 
   await coordinator.initialize(cwd);
-
-  const emit = frameWriter(cwd, (text) =>
-    coordinator.snapshot.items.some((item) => item.text === text),
-  );
+  const emit = coordinatorFrames(cwd, coordinator);
 
   const settings = (model: string, effort: string | null) => ({
     method: 'thread/settings/updated',
