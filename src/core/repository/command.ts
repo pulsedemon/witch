@@ -197,7 +197,8 @@ function cancellableProcess(
   if (guarded && (stopSignal === 'SIGKILL' || stopSignal === 'SIGSTOP'))
     throw new Error(`A command holding locks can't stop with ${stopSignal}.`);
 
-  // a preload would treat the guard's JSON argument as a script path. the environment keeps it off the command line
+  // the command's preloads must not run in the guard, which would read its JSON argument as a script path. the value
+  // reaches the command through the environment, off the guard's command line
   const { NODE_OPTIONS, ...guardEnv } = options.env ?? process.env;
 
   if (NODE_OPTIONS !== undefined)
@@ -213,14 +214,16 @@ function cancellableProcess(
             membershipQuery,
             command,
             args,
-            options.locks!.length,
+            options.locks!.length + 1,
           ]),
         ],
         {
           cwd: options.cwd,
           env: guardEnv,
           detached: true,
+          // the fourth pipe reports the command's own exit
           stdio: [
+            'pipe',
             'pipe',
             'pipe',
             'pipe',
@@ -235,10 +238,9 @@ function cancellableProcess(
         stdio: [mode === 'buffered' ? 'ignore' : 'pipe', 'pipe', 'pipe'],
       });
 
-  if (guarded) child.stdin!.on('error', () => {});
-
   let error: Error | undefined;
   let stopped = false;
+  let leaderExited = false;
   let timedOut = false;
   /** the command's group, until a signal finds it without a member, since an empty group's id can be reused. */
   let group = guarded ? undefined : child.pid;
@@ -254,7 +256,7 @@ function cancellableProcess(
 
   /** stops reading once a stopped command has exited, since a descendant outside the group can hold the pipes open. */
   const release = () => {
-    if (!stopped || running(child)) return;
+    if (!stopped || (!leaderExited && running(child))) return;
 
     child.stdout?.destroy();
     child.stderr?.destroy();
@@ -296,6 +298,18 @@ function cancellableProcess(
   };
 
   child.once('exit', exited);
+
+  if (guarded) {
+    child.stdin!.on('error', () => {});
+
+    (child.stdio[3] as Readable)
+      .on('error', () => {})
+      .on('data', () => {
+        leaderExited = true;
+        release();
+      });
+  }
+
   const overdue = Promise.withResolvers<never>();
   let overdueTimer: ReturnType<typeof setTimeout> | undefined;
   // a stop that carries a deadline gets the command's cleanup result or a timeout by then
@@ -309,11 +323,8 @@ function cancellableProcess(
 
     overdueTimer = setTimeout(
       () => {
-        if (mode === 'streaming' || guarded) {
-          child.stdin?.destroy();
-          child.stdout?.destroy();
-          child.stderr?.destroy();
-        }
+        if (mode === 'streaming' || guarded)
+          for (const pipe of child.stdio) pipe?.destroy();
 
         // the guard holds the locks from here, so nothing of the command may keep Witch running
         if (guarded) {

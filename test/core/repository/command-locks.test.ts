@@ -17,7 +17,12 @@ import {
 } from '../../fixtures/lock-guard.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { quote } from '../../../src/shell.js';
-import { settled, written } from '../../fixtures/within.js';
+import {
+  eventually,
+  settled,
+  unlessAborted,
+  written,
+} from '../../fixtures/within.js';
 
 /** runs `script` under `sh` with a held lock and a FIFO that reports the guard's exit; `free` says whether the lock can be taken. */
 async function guarded(
@@ -117,19 +122,55 @@ test('the guard repeats the stop after the caller is released', async ({
 test('a command whose leader exits settles only once the member it left exits', async ({
   signal,
 }) => {
+  // the member's output goes elsewhere, so only the guard can keep the command pending
   const command = await guarded(
     signal,
-    (log) => `${memberScript(log, { leave: true })}\necho leader >> '${log}'`,
+    (log) =>
+      `${memberScript(log, { leave: true, quiet: true })}\necho leader $$ >> ${quote(log)}`,
   );
 
   const member = await command.member();
-  await command.logged((line) => line === 'leader');
+
+  const leader = Number(
+    (await command.logged((line) => line.startsWith('leader '))).slice(7),
+  );
+
+  await eventually(signal, 'the leader to exit', () => {
+    try {
+      process.kill(leader, 0);
+
+      return false;
+    } catch {
+      return true;
+    }
+  });
+
+  await command.lock.close();
   assert.equal(command.settled(), false);
+  assert.equal(await command.free(), false, 'the guard holds the lock');
   process.kill(member, 'SIGKILL');
   await command.run;
-  await command.lock.close();
-  assert.equal(await command.free(), true);
   await command.exited();
+  assert.equal(await command.free(), true);
+});
+
+test('a stopped command lets go of its output once its leader exits, so a member that exits on a broken pipe ends', async ({
+  signal,
+}) => {
+  const command = await guarded(signal, (log) =>
+    memberScript(log, { chatty: true }),
+  );
+
+  await command.member();
+  command.stop.abort();
+
+  await assert.rejects(unlessAborted(command.run, signal), {
+    name: 'AbortError',
+  });
+
+  await command.lock.close();
+  await command.exited();
+  assert.equal(await command.free(), true);
 });
 
 test('a member left unreaped by a parent outside the group does not hold the lock', async ({
@@ -270,6 +311,33 @@ test('a guarded command gets the NODE_OPTIONS its guard starts without', async (
     );
 
     assert.equal(stdout, `${options}/`);
+  } finally {
+    await lock.close();
+  }
+});
+
+test("a guarded command's environment cannot break the guard's membership listing", async ({
+  signal,
+}) => {
+  const cwd = await scratch('witch-command-locks-env-');
+
+  const lock = await openLocked(
+    join(cwd, 'lock'),
+    constants.O_RDWR | constants.O_CREAT,
+  );
+
+  try {
+    // perl dies at startup on a module it can't load
+    await unlessAborted(
+      runCommand('true', [], {
+        cwd,
+        timeout: 0,
+        killSignal: 'SIGTERM',
+        locks: [lock],
+        env: { ...process.env, PERL5OPT: '-MWitch::Missing' },
+      }),
+      signal,
+    );
   } finally {
     await lock.close();
   }

@@ -36,15 +36,18 @@ export async function guardExit(cwd: string) {
 /**
  * a shell script whose background member logs `member <pid>` and each SIGTERM as `term` to `log`. the member ignores
  * SIGTERM, or exits at its `exitOn`th, and exits once `log` is gone; the script waits for it unless `leave` lets the
- * leader exit first.
+ * leader exit first. `quiet` sends the member's output to /dev/null; `chatty` has it write to stdout until a write
+ * fails.
  */
 export function memberScript(
   log: string,
-  { exitOn = Infinity, leave = false } = {},
+  { exitOn = Infinity, leave = false, quiet = false, chatty = false } = {},
 ) {
-  const member = `const fs = require('node:fs'); let terms = 0; process.on('SIGTERM', () => { fs.appendFileSync(${JSON.stringify(log)}, 'term\\n'); if (++terms >= ${exitOn}) process.exit(0); }); fs.appendFileSync(${JSON.stringify(log)}, 'member ' + process.pid + '\\n'); setInterval(() => { if (!fs.existsSync(${JSON.stringify(log)})) process.exit(0); }, 100);`;
+  const path = JSON.stringify(log);
+  // a SIGTERM after teardown removed the log must not create it again
+  const member = `const fs = require('node:fs'); let terms = 0; process.on('SIGTERM', () => { try { fs.appendFileSync(${path}, 'term\\n', { flag: fs.constants.O_WRONLY | fs.constants.O_APPEND }); } catch { process.exit(0); } if (++terms >= ${exitOn}) process.exit(0); }); fs.appendFileSync(${path}, 'member ' + process.pid + '\\n'); setInterval(() => { if (!fs.existsSync(${path})) process.exit(0); ${chatty ? "process.stdout.write('.');" : ''} }, 100);`;
 
-  return `${quote(process.execPath)} -e ${quote(member)} &${leave ? '' : ' wait'}`;
+  return `${quote(process.execPath)} -e ${quote(member)}${quiet ? ' >/dev/null 2>&1' : ''} &${leave ? '' : ' wait'}`;
 }
 
 /** removes `log`, which ends every member writing to it, so a failed test leaves none holding its lock. */

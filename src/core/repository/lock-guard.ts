@@ -1,18 +1,19 @@
 /**
  * leads a command's process group and holds the lock descriptors it inherited until no other member of the group lives,
- * so a lock outlasts a Witch that exits or execs before its command stops. its children get /dev/null in those slots,
- * since Linux would otherwise pass the locks on. it signals the group only once stdin names a stop signal, which it
- * catches itself, then repeats that signal every 50 ms. self-contained, so it never loads files a rebuild replaces.
- * argv[1] is the JSON of the membership query, the command, its arguments and the number of lock descriptors. the
- * guard starts without `NODE_OPTIONS` and restores it for the command from `WITCH_GUARD_NODE_OPTIONS`; it exits with
- * the command's result.
+ * so a lock outlasts a Witch that exits or execs before its command stops. it writes a line to descriptor 3 when the
+ * command itself exits. its children get /dev/null in descriptor 3 and the lock slots, since Linux would otherwise pass
+ * them on. it signals the group only once stdin names a stop signal, which it catches itself, then repeats that signal
+ * every 50 ms. self-contained, so it never loads files a rebuild replaces. argv[1] is the JSON of the membership query,
+ * the command, its arguments and the number of descriptors after stderr. the guard starts without `NODE_OPTIONS` and
+ * restores it for the command from `WITCH_GUARD_NODE_OPTIONS`; it exits with the command's result.
  */
 export const lockGuard = `
 const { spawn } = require('node:child_process');
-const { openSync } = require('node:fs');
+const { openSync, write } = require('node:fs');
 const { constants } = require('node:os');
-const [query, command, args, held] = JSON.parse(process.argv[1]);
-const slots = Array(held).fill(openSync('/dev/null', 'r'));
+const [query, command, args, extra] = JSON.parse(process.argv[1]);
+const slots = Array(extra).fill(openSync('/dev/null', 'r'));
+const exited = () => write(3, 'exited\\n', () => {});
 const { WITCH_GUARD_NODE_OPTIONS: nodeOptions, ...inherited } = process.env;
 const env = nodeOptions === undefined ? inherited : { ...inherited, NODE_OPTIONS: nodeOptions };
 for (const name of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(name, () => {});
@@ -34,13 +35,20 @@ const leader = spawn(command, args, { env, stdio: ['ignore', 'inherit', 'inherit
 leader.on('error', (error) => {
   process.stderr.write(error.message + '\\n');
   result ??= 127;
+  exited();
 });
 leader.on('exit', (code, signal) => {
   result ??= code ?? 128 + constants.signals[signal];
+  exited();
 });
-// the listing runs in its own group, outside the one it watches. a failed or hung listing counts as a live member
+// the listing runs in its own group, outside the one it watches, and without the command's environment, whose
+// settings could break it. a failed or hung listing counts as a live member
 const members = () => new Promise((resolve) => {
-  const listing = spawn(query[0], query.slice(1), { detached: true, stdio: ['ignore', 'pipe', 'ignore', ...slots] });
+  const listing = spawn(query[0], query.slice(1), {
+    detached: true,
+    env: {},
+    stdio: ['ignore', 'pipe', 'ignore', ...slots],
+  });
   let output = '';
   // a listing stuck in the kernel may never close, so the next probe starts afresh
   const timer = setTimeout(() => {
