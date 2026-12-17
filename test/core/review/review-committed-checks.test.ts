@@ -13,6 +13,7 @@ import { checkTargets } from '../../../src/core/review/review-checks.js';
 import { readPublishedRefs } from '../../../src/core/review/github-reviews.js';
 import {
   checkExpandedReviewBinding,
+  checkRepairTree,
   committedReviewContext,
   expandedTargets,
 } from '../../../src/core/review/expanded-review.js';
@@ -79,6 +80,95 @@ test('a blob link checks existence without reading content unless it cites a lin
       ([, args]) => args[0] === 'cat-file' && args[1] === 'blob',
     ),
   );
+});
+
+test('a citation in a link label uses only the linked revision, even across lines', async () => {
+  const { root, commit } = await committed({ 'a.ts': 'one\ntwo\n' });
+  const blob = `https://github.com/owner/repo/blob/${commit}/a.ts`;
+  await writeFile(join(root, 'a.ts'), 'short\n');
+
+  await writeFile(
+    join(root, 'plan.md'),
+    `[\`a.ts:2\`](${blob}#L2)\n[older\n\`a.ts:2\`][ref] and \`a.ts:2\`\n[\`a.ts:2\`](${blob}#L3)\n\n[ref]: ${blob}#L2\n`,
+  );
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+  const failures = await checkTargets(root, snapshot, { root });
+
+  assert.deepEqual(
+    failures.map(({ line, message }) => [line, message]),
+    [
+      [3, 'a.ts:2 is past the end of a.ts (1 lines)'],
+      [4, 'a.ts:3 is past the end of a.ts (2 lines)'],
+    ],
+  );
+});
+
+test('full, collapsed and shortcut references keep the code in their labels', async () => {
+  const { root, commit } = await committed({
+    'plan.md':
+      '[go][`ref`]\n[`abc`][]\n[`Ref`]\n\n[`ref`]: gone.md\n[`abc`]: missing.md\n[`xxx`]: plan.md\n',
+  });
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+  const failures = await checkTargets(root, snapshot, { root, commit });
+
+  assert.deepEqual(
+    failures.map(({ line, message }) => [line, message]),
+    [
+      [1, 'link target gone.md does not exist'],
+      [2, 'link target missing.md does not exist'],
+      [3, 'link target gone.md does not exist'],
+    ],
+  );
+});
+
+test('a slash after yield starts a regex but a slash after a yield property divides', async () => {
+  const { root, commit } = await committed({
+    'plan.md': '`g.ts:2-3`\n`g.ts:1-3`\n`g.ts:5-6`\n',
+    'g.ts':
+      'function* matches(input: string) {\n  const text = input.trim();\n  yield /[{]/u.test(text);\n}\nconst ratio = item.yield / total(\n  1,\n  2,\n);\n',
+  });
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+  const failures = await checkTargets(root, snapshot, { root, commit });
+
+  assert.deepEqual(
+    failures.map(({ line, message }) => [line, message]),
+    [
+      [2, 'range ends at line 3, but a block it opens closes at line 4'],
+      [3, 'range ends at line 6, but a block it opens closes at line 8'],
+    ],
+  );
+});
+
+test('blob checks require an exact GitHub host in URL and scp-style origins', async () => {
+  const { root, commit } = await committed({ 'a.ts': 'one\n' });
+
+  await writeFile(
+    join(root, 'plan.md'),
+    `[line](https://github.com/owner/repo/blob/${commit}/a.ts#L2)\n`,
+  );
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+  const missing = ['a.ts:2 is past the end of a.ts (1 lines)'];
+
+  for (const [origin, expected] of [
+    ['ssh://git@notgithub.com/owner/repo.git', []],
+    ['git@notgithub.com:owner/repo.git', []],
+    ['https://example.com/github.com/owner/repo', []],
+    ['ssh://git@GitHub.com:22/owner/repo.git', missing],
+    ['git@GITHUB.COM:owner/repo.git', missing],
+  ] as const) {
+    await git(root, 'remote', 'set-url', 'origin', origin);
+    const failures = await checkTargets(root, snapshot, { root });
+
+    assert.deepEqual(
+      failures.map(({ message }) => message),
+      expected,
+      origin,
+    );
+  }
 });
 
 test('committed mechanical checks ignore the untracked alias of a reviewed file', async () => {
@@ -578,9 +668,74 @@ test('quoted HTML ends at the container boundary and quote markers separate inli
   );
 });
 
-test('context staging refuses a blob larger than the remaining budget before creating its file', async () => {
+test('checkout, feedback and repair checks resolve dense headings and exact cited lines alike', async () => {
+  const { root, commit } = await committed({
+    'plan.md':
+      '[guide](guide.md#guide)\n[repeat](guide.md#guide-1)\n[section](guide.md#two-lines)\n[bad](guide.md#missing)\n`last` in `data.txt:2-3`\n`first` in `data.txt:2-3`\n[end](data.txt#L4)\n',
+    'guide.md':
+      '# [Guide][ref]\n' +
+      'x\n'.repeat(4100) +
+      '\n'.repeat(32768) +
+      'Two\nlines\n===\n\n# Guide\n\n[ref]:\n  https://example.com\n',
+    'data.txt': 'first\nsecond\nlast',
+  });
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+
+  const checks = await checkRepairTree(
+    root,
+    commit,
+    snapshot.texts,
+    new AbortController().signal,
+  );
+
+  for (const scope of [
+    { root },
+    { root, commit },
+    { root, repair: checks() },
+  ]) {
+    const failures = await checkTargets(root, snapshot, scope);
+
+    assert.deepEqual(
+      failures.map(({ line, message }) => [line, message]),
+      [
+        [4, 'no heading in guide.md has the anchor #missing'],
+        [6, '`first` does not appear at data.txt:2-3'],
+        [7, 'data.txt:4 is past the end of data.txt (3 lines)'],
+      ],
+    );
+  }
+});
+
+test('repair reference reads preserve cancellation and unconfirmed Git cleanup', async () => {
+  const { root, commit } = await committed({ a: 'x' });
+  const controller = new AbortController();
+  const checks = await checkRepairTree(root, commit, {}, controller.signal);
+  const timeout = new NativeStopTimeout();
+
+  vi.mocked(streamCommand).mockImplementationOnce(() => ({
+    input: new PassThrough(),
+    output: Readable.from([]),
+    finished: Promise.resolve(),
+    close: async () => {
+      throw timeout;
+    },
+  }));
+
+  await assert.rejects(checks()('a', true), (error) => error === timeout);
+  controller.abort();
+
+  await assert.rejects(
+    checks()('a', true),
+    (error) => error === controller.signal.reason,
+  );
+});
+
+test('staging and each repair check reject a blob larger than their remaining budget before reading its body', async () => {
   const { root, commit } = await committed({ a: 'x', b: 'y' });
   const stage = join(await scratch('review-tree-budget-'), 'stage');
+  const { signal } = new AbortController();
+  const checks = await checkRepairTree(root, commit, {}, signal);
 
   const native = await vi.importActual<{ streamCommand: typeof streamCommand }>(
     '../../../src/core/repository/command.js',
@@ -599,11 +754,8 @@ test('context staging refuses a blob larger than the remaining budget before cre
         const oid = chunk.toString().trim();
         requests++;
 
-        output.write(
-          requests === 1
-            ? `${oid} blob 1\nx\n`
-            : `${oid} blob ${256 * 1024 * 1024}\n`,
-        );
+        if (requests === 1) output.write(`${oid} blob 1\nx\n`);
+        else output.end(`${oid} blob ${256 * 1024 * 1024}\n`);
 
         done();
       },
@@ -622,11 +774,17 @@ test('context staging refuses a blob larger than the remaining budget before cre
 
   try {
     await assert.rejects(
-      committedReviewContext(root, commit, stage, new AbortController().signal),
+      committedReviewContext(root, commit, stage, signal),
       /256 MiB limit/,
     );
 
     assert.deepEqual(await readdir(stage), ['a']);
+    requests = 0;
+    const read = checks();
+    assert.equal(await read('a', true), 'x');
+    await assert.rejects(read('b', true), /256 MiB limit/);
+    // a fresh pass can read the full allowance, so it reaches the missing body
+    await assert.rejects(checks()('b', true), /incomplete blob/);
   } finally {
     vi.mocked(streamCommand).mockImplementation(native.streamCommand);
   }

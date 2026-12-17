@@ -3,7 +3,7 @@ import processes, { execFileSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { constants, promises as files, readFileSync, watch } from 'node:fs';
+import { constants, promises as files, readFileSync } from 'node:fs';
 import {
   access,
   chmod,
@@ -737,32 +737,25 @@ test('a reviewer that outlives the stop deadline ends the run at the deadline', 
 
 test('an aborted reviewer behind a shell redirect gets its SIGTERM grace', async () => {
   const root = await scratch('witch-reviewers-');
+  const signalled = join(root, 'signalled');
+  const received = async () => (await readFile(signalled, 'utf8')) === 'yes';
+  await writeFile(signalled, '');
   await writeFile(join(root, 'brief'), '');
 
   await writeFile(
     join(root, 'handler.mjs'),
-    `import { renameSync, writeFileSync } from 'node:fs';
+    `import { writeFileSync } from 'node:fs';
 process.on('SIGTERM', () => writeFileSync('signalled', 'yes'));
 process.on('SIGUSR1', () => {
   writeFileSync('stopped', 'yes');
   process.exit(0);
 });
-writeFileSync('ready.tmp', String(process.pid));
-renameSync('ready.tmp', 'ready');
+writeFileSync('launched.json', JSON.stringify({ pid: process.pid }) + '\\n');
 setInterval(() => {}, 1000);
 `,
   );
 
   const controller = new AbortController();
-  const ready = Promise.withResolvers<void>();
-  const signalled = Promise.withResolvers<void>();
-
-  const watcher = watch(root, (_event, name) => {
-    if (name === 'ready') ready.resolve();
-
-    if (name === 'signalled') signalled.resolve();
-  });
-
   const spawned = vi.spyOn(processes, 'spawn');
   syncBuiltinESMExports();
 
@@ -784,34 +777,37 @@ setInterval(() => {}, 1000);
   spawned.mockRestore();
   syncBuiltinESMExports();
   let pid: number | undefined;
-  let completed = false;
+  const completed = settled(running);
 
   try {
     const deadline = AbortSignal.timeout(5000);
-    await unlessAborted(ready.promise, deadline);
-    pid = Number(await readFile(join(root, 'ready'), 'utf8'));
+    pid = await nativePid(root, deadline);
     assert.ok(pid > 0);
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
     controller.abort();
-    await unlessAborted(Promise.all([exited, signalled.promise]), deadline);
+    await unlessAborted(exited, deadline);
+    await written(signalled, received, deadline);
     process.kill(pid, 'SIGUSR1');
     await unlessAborted(running, deadline);
-    completed = true;
     assert.equal(await readFile(join(root, 'stopped'), 'utf8'), 'yes');
   } finally {
     vi.useRealTimers();
-    watcher.close();
 
-    if (!completed) {
+    if (!completed()) {
+      controller.abort();
+
       if (shell.pid && alive(shell.pid)) await killIfPresent(-shell.pid);
       else if (pid) await killIfPresent(pid);
+
+      await running;
     }
   }
 });
 
-test('an abort after the commands exit ends cleanup at its own deadline and stops probing', async () => {
+test('an abort after the commands exit ends cleanup at its own deadline and stops probing', async (t) => {
   const kill = process.kill.bind(process);
   const sent: (string | number | undefined)[] = [];
+  const probing = Promise.withResolvers<void>();
 
   // the group outlives every signal, as for a member stuck in the kernel
   const spy = vi
@@ -820,6 +816,8 @@ test('an abort after the commands exit ends cleanup at its own deadline and stop
       if (pid >= 0) return kill(pid, signal);
 
       sent.push(signal);
+
+      if (signal === 0) probing.resolve();
 
       return true;
     });
@@ -847,7 +845,7 @@ test('an abort after the commands exit ends cleanup at its own deadline and stop
       signal: controller.signal,
     });
 
-    await until('the cleanup wait', () => sent.includes(0));
+    await unlessAborted(probing.promise, t.signal);
     controller.abort(new NativeStop({ deadline: performance.now() + 500 }));
     await assertStopTimeout(running, 500);
     const probes = sent.length;

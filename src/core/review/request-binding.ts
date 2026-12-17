@@ -13,6 +13,7 @@ import {
   reviewTip,
   type ReviewExpansion,
 } from './expanded-review.js';
+import type { ConflictReview } from '../repository/pr-repair.js';
 import type { ReviewBatch } from './feedback-receipts.js';
 import type { ReviewContinuation } from './review-continuation.js';
 
@@ -51,6 +52,7 @@ export interface BoundReview extends ReviewContinuation {
 
 export interface ReviewOrigin {
   batch?: ReviewBatch;
+  conflict?: ConflictReview;
   expansion?: ReviewExpansion;
   publishedHead?: string;
 }
@@ -71,7 +73,7 @@ export function reviewOrigin(
   };
 }
 
-/** what a waiting review binds at admission. `tip` is a feedback batch's prepared commit, or the one a patch review outside a batch stages. */
+/** a review that stages repository context captures its tip before queued work resumes. */
 export interface PendingCapture extends ReviewOrigin {
   read: Promise<{ binding?: RequestBinding; tip?: string } | undefined>;
   priorOutcome?: string;

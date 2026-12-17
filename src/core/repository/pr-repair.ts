@@ -1,6 +1,10 @@
 import { errorMessage } from '../../errors.js';
 import type { TurnResult } from '../../agents/types.js';
-import { claimReference } from '../coordination/coordination-state.js';
+import {
+  claimReference,
+  outgoingPatchBytes,
+  type ReviewCarried,
+} from '../coordination/coordination-state.js';
 import type { SessionCoordination } from '../coordination/coordination.js';
 import type { Coordinator } from '../coordinator.js';
 import { confirmed } from './repository.js';
@@ -13,6 +17,8 @@ import {
 } from './review-ownership.js';
 import type { ConversationRecord } from '../state.js';
 import { FollowedReview } from '../review/followed-review.js';
+import { repairDiff, repairHistory } from '../review/expanded-review.js';
+import { repairCause } from '../review/review.js';
 
 function conflictNotice(conflict: Conflict): string {
   const { number, url, commit, base } = conflict.pullRequest;
@@ -40,6 +46,12 @@ export interface Repair extends PullRequestBinding {
   blocked?: true;
 }
 
+export interface ConflictReview {
+  published: string;
+  head: string;
+  context?: string;
+}
+
 const untouched =
   "Leave uncommitted changes not made in this turn untouched; if they would block the merge, or the project's rules for checks before publication require a clean checkout, stop and report them before merging.";
 
@@ -53,6 +65,21 @@ const boundaries =
 const publish = (base: string) =>
   `Run the checks the project requires before publishing, following its pre-publication procedure where it has one and substituting ${base} for main in its fetch, merge and freshness commands; whenever ${base} has advanced again, merge it the same way and refresh the affected checks before pushing. Push without force. ${boundaries}`;
 
+function conflictReviewInstructions(published: string) {
+  const git =
+    'GIT_GRAFT_FILE=/dev/null GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL= git --no-replace-objects';
+
+  return [
+    'Keep the merge and later corrections in distinct commits. Apply the push rule for intermediate versions and modes. Before each review screen all targets and the entire intended commit for secrets, even without a patch. If either holds a secret, stop without requesting review or pushing.',
+    `Pass --repair-head <full screened commit ID> to --review. Keep ${published} as the published head for --outgoing and the destination check. Build a separate --repair-context <file> in scratch from the checkout root. Use ${git} ${repairHistory.join(' ')} ${published}..<screened-head> -- to read commits in order with their parents. Start with an empty file. Process one commit at a time. Append first-parent from its first parent to the commit, skipping this only for the initial merge with --outgoing. For a merge, immediately append merged-base from its second parent to that merge before processing the next commit. If the last commit is not a merge, finish with latest-base from the last merge's second parent to the screened head.`,
+    `For each comparison append printf '%s %s %s\\n' <role> <from> <to> >> <file> followed by ${git} diff ${repairDiff.join(' ')} <from> <to> -- >> <file> using full IDs. Read the whole file. Omit --repair-context if incomplete, over ${outgoingPatchBytes / 1024} KiB, invalid UTF-8 or containing NUL or any secret. Screen it independently of --outgoing. Never submit partial comparisons.`,
+    `Apply this rule to both /review and any exact-change spell review. Give the spell the available screened evidence. ${repairCause}`,
+    'Check suspected inheritance against current local history before acting, including at a blocker stop. Recheck prior inheritance declines even when they cite a tracking issue. If you cannot safely support a decline, leave the finding blocking. Withheld evidence does not authorize a spell fallback. Report inherited defects and non-blocking verification findings separately in your reply. Do not edit them in this repair. Follow the issue rules for verified bugs. Fix actual repair blockers even when the cause is outside the original targets. Include every edited file in any new review.',
+    'Screen the entire --declined file independently for secrets before passing it to --review. Send only screened summaries of the findings and reasons. Omit unsafe details and leave a finding blocking if no safe summary supports the decline.',
+    'If Witch explicitly ends the review loop and its stated exception covers the entire push, follow that instruction without another review. Otherwise, push only the exact reviewed repair and request fresh review of the whole repair after committing any later edits. For a settled Witch review, verify the staged commit named in the outcome against all paths outside the targets and the last reviewed bytes against every target under the push rule. If staging failed and the push rule requires an exact-change spell instead, verify the exact outgoing commit and its contents against what that spell reviewed. Never use a final correction digest exception for this repair.',
+  ].join(' ');
+}
+
 export function repairInstruction(repair: Repair): string {
   if (repair.failed) return checkRepairInstruction(repair);
 
@@ -61,7 +88,7 @@ export function repairInstruction(repair: Repair): string {
   const { url, commit, base } = repair.pullRequest;
   const { baseTip } = repair;
 
-  return `Witch started this turn to repair the merge conflict on your existing task's pull request ${url}: head ${commit} conflicts with ${base}${baseTip ? `, whose tip was ${baseTip}` : ''}. This is not a new user request. First run gh pr view and stop if the pull request is no longer open, its head commit or base branch changed, or GitHub reports it MERGEABLE, or if the local branch isn't at ${commit}. ${untouched} Without switching branches, fetch ${base}. ${collisionCheck(base)} Then merge ${base} into the pull request branch without rebasing. Resolve each conflict so both sides' changes survive; stop on one that needs a product decision. ${publish(base)} When the repair can't finish, keep the merge and its resolution in the checkout unpushed and report the specific blocker. Report the merge commit and check results.`;
+  return `Witch started this turn to repair the merge conflict on your existing task's pull request ${url}: head ${commit} conflicts with ${base}${baseTip ? `, whose tip was ${baseTip}` : ''}. This is not a new user request. First run gh pr view and stop if the pull request is no longer open, its head commit or base branch changed, or GitHub reports it MERGEABLE, or if the local branch isn't at ${commit}. ${untouched} Without switching branches, fetch ${base}. ${collisionCheck(base)} Then merge ${base} into the pull request branch without rebasing. Resolve each conflict so both sides' changes survive; stop on one that needs a product decision. ${publish(base)} When the repair can't finish, keep the merge and its resolution in the checkout unpushed and report the specific blocker. Report the merge commit and check results. ${conflictReviewInstructions(commit)}`;
 }
 
 /** the admission conditions of a blocked repair, as an agent reads them; the published head stays put until its push. */
@@ -115,7 +142,6 @@ export function repairContinuation(repair: Repair, limit = false): string {
       ? `The repair's merge is already in the checkout, so of the steps that follow, merge only when ${base} has advanced again, and run the rest whether or not it has. ${blockedSteps(repair.pullRequest)}`
       : `Before settling a failed check the change does not fix, confirm its latest run on ${commit} still fails, then settle it as the repair turn would: rerun a transient failure, and for another cause outside the change fix it here or match it to an issue before rerunning. ${checks}`;
 
-  // the push review rule owns when a change needs /review, a spell review or a stop, so these only send the agent to it
   const again = repair.blocked
     ? ''
     : " When the review stopped on blockers and Witch's instruction above doesn't end the review loop, that outcome authorizes no push: fix or decline each outstanding blocker, commit any fixes and apply the push review rule to the resulting change. End this turn once Witch admits a /review that rule calls for, and where the rule sends the change to a spell review of the exact outgoing change, push only after that review.";
@@ -124,7 +150,7 @@ export function repairContinuation(repair: Repair, limit = false): string {
     ? `Witch's instruction above ends the review loop for this repair, within the scope it states.${conflict ? ` A merge of ${base} made after that review that adds conflict resolutions is outside that scope, so the whole repair goes through the push review rule's ordinary review again.` : ''}`
     : `When the outcome is ${repair.blocked ? 'a refused or incomplete review' : 'a refused review, or one left incomplete by anything but its blockers'}, report it and leave the repair unpushed, unless the review stopped because Witch can't stage the commit's tree, which the push review rule sends to a spell review of the exact outgoing change; when a settled review's last round no longer matches what the repair would push, apply the push review rule to the updated outgoing change, and end this turn once Witch admits a /review that rule calls for.${again}`;
 
-  return `Witch started this turn to finish ${work}, after the /review it requested. This is not a new user request. First run gh pr view and stop if the pull request is no longer open, its head commit is no longer ${commit} or its base branch is no longer ${base}. Push only the repair: when an outgoing commit isn't part of it, such as one a queued prompt added, stop and leave the branch unpushed. Follow the push review rule's scope and exemptions${conflict ? ', reviewing the files whose conflicts the repair resolved and every other file the repair edited' : ''}. ${outcome} Leave uncommitted changes not made by the repair untouched. ${steps} Don't merge or edit the pull request, and don't release the task. Stop and report anything that needs new authorization, within native permissions. When the repair can't finish, keep its change in the checkout unpushed and report the specific blocker. Report the ${merge ? 'merge commit' : 'commit, issue or rerun that settles each check'} and the check results.`;
+  return `Witch started this turn to finish ${work}, after the /review it requested. This is not a new user request. First run gh pr view and stop if the pull request is no longer open, its head commit is no longer ${commit} or its base branch is no longer ${base}. Push only the repair: when an outgoing commit isn't part of it, such as one a queued prompt added, stop and leave the branch unpushed. Follow the push review rule's scope and exemptions${conflict ? ', reviewing the files whose conflicts the repair resolved and every other file the repair edited' : ''}. ${outcome} Leave uncommitted changes not made by the repair untouched. ${steps} Don't merge or edit the pull request, and don't release the task. Stop and report anything that needs new authorization, within native permissions. When the repair can't finish, keep its change in the checkout unpushed and report the specific blocker. Report the ${merge ? 'merge commit' : 'commit, issue or rerun that settles each check'} and the check results.${conflict ? ` ${conflictReviewInstructions(commit)}` : ''}`;
 }
 
 /** names a failed check as GitHub's checks page does, marking a commit status apart from a same-named check run. */
@@ -433,6 +459,33 @@ export class PullRequestRepair {
     }
 
     return true;
+  }
+
+  conflictReview({
+    repairHead,
+    repairContext,
+  }: ReviewCarried): ConflictReview | undefined {
+    const repair = this.executing ?? this.review.active;
+
+    if (!repair || repair.failed || repair.blocked) {
+      if (repairHead !== undefined || repairContext !== undefined)
+        throw new Error(
+          'Only a conflict repair can supply --repair-head or --repair-context.',
+        );
+
+      return;
+    }
+
+    if (!repairHead)
+      throw new Error(
+        'A conflict repair requires --repair-head with the screened commit ID.',
+      );
+
+    return {
+      published: repair.pullRequest.commit,
+      head: repairHead,
+      context: repairContext,
+    };
   }
 
   /** delivery admitted a /review request, which belongs to a repair whose turn or review continuation is running. */

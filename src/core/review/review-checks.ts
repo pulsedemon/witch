@@ -19,7 +19,9 @@ import {
 import type { TargetSnapshot } from './review-files.js';
 import {
   checkWriting,
+  citedLines,
   committedReference,
+  committedFiles,
   interruptsWithHtml,
   htmlBlockEnd,
   blankHtmlEnd,
@@ -60,6 +62,7 @@ export async function checkTargets(
     signal?: AbortSignal;
     control?: string;
     commit?: string;
+    repair?: ReturnType<typeof committedFiles>;
   } = {},
 ): Promise<CheckFailure[]> {
   const { signal } = scope;
@@ -78,12 +81,17 @@ export async function checkTargets(
     scope.root ??
     (await interruptibleRead(() => realpath(repository.root), signal));
 
+  const committed =
+    scope.repair ??
+    (scope.commit && committedFiles(root, scope.commit, signal));
+
   const references = new Map<string, Promise<string | undefined>>();
 
   const cache = new Map<string, ReturnType<typeof readText>>(
-    Object.entries(scope.commit ? {} : snapshot.canonical).map(
-      ([path, text]) => [path, Promise.resolve(text)],
-    ),
+    Object.entries(committed ? {} : snapshot.canonical).map(([path, text]) => [
+      path,
+      Promise.resolve(text),
+    ]),
   );
 
   for (const [file, text] of Object.entries(snapshot.texts))
@@ -92,23 +100,11 @@ export async function checkTargets(
   const local = async (path: string, readContent = true) => {
     const cached = cache.get(path);
 
-    if (cached && (readContent || !scope.commit || (await cached) !== null))
+    if (cached && (readContent || !committed || (await cached) !== null))
       return cached;
 
-    const text = scope.commit
-      ? committedReference(
-          root,
-          scope.commit,
-          relative(root, path),
-          readContent,
-          signal,
-        ).then((result) =>
-          result && 'text' in result
-            ? result.text
-            : result === null
-              ? null
-              : undefined,
-        )
+    const text = committed
+      ? committed(relative(root, path), readContent)
       : readText(path, { ...scope, root }, readContent);
 
     if (readContent) cache.set(path, text);
@@ -125,7 +121,7 @@ export async function checkTargets(
     )
       return;
 
-    if (scope.commit) return target;
+    if (committed) return target;
 
     let path = references.get(target);
 
@@ -148,9 +144,8 @@ export async function checkTargets(
   for (const [file, text] of targets) {
     signal?.throwIfAborted();
     const path = resolve(cwd, file);
-    const lines = text.split('\n');
     const quotedLines = new Set<number>();
-    const parsed = markdownLines(lines, quotedLines);
+    const parsed = markdownLines(text, quotedLines);
 
     for (const [index, { parts, links, prose }] of parsed.entries()) {
       const fail: Fail = (number, message) =>
@@ -221,7 +216,7 @@ export async function checkTargets(
           if (read == null) {
             if (read === undefined)
               fail(number, `link target ${shown} does not exist`);
-            else if (scope.commit)
+            else if (committed)
               fail(number, `link target ${shown} is not a regular file`);
 
             continue;
@@ -251,7 +246,7 @@ export async function checkTargets(
 
         const content = await local(path);
 
-        if (content === null && scope.commit)
+        if (content === null && committed)
           fail(number, `citation target ${cited[1]} is not a regular file`);
 
         if (content == null) continue;
@@ -270,17 +265,15 @@ export async function checkTargets(
 }
 
 /** visible prose after removing code blocks, front matter and literal HTML. */
-function proseLines(lines: readonly string[], quoted?: Set<number>) {
-  const containers = new Map<number, { content: string; starts: boolean }>();
-  const prose: (string | undefined)[] = [];
-
+function* proseLines(source: string, quoted?: Set<number>) {
   let fence:
     { mark: string; length: number; depth: number; indent: number } | undefined;
 
-  // the last line of leading front matter, or -1 when there is none
+  const boundary = /(?<=^|\n)---[^\S\n]*(?=\n|$)/g;
+
   const front =
-    lines[0]?.trimEnd() === '---'
-      ? lines.findIndex((line, index) => index > 0 && line.trimEnd() === '---')
+    source.startsWith('---') && boundary.exec(source)?.index === 0
+      ? (boundary.exec(source)?.index ?? -1)
       : -1;
 
   let raw: { depth: number; indent: number; end: RegExp } | undefined;
@@ -290,14 +283,20 @@ function proseLines(lines: readonly string[], quoted?: Set<number>) {
   // a backtick fence's info string has no backticks, so ```x``` is a code span
   const fenceStart = /^\s*(`{3,}(?!.*`)|~{3,})/;
   const listItem = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/;
+  let at = 0;
 
-  for (const [index, line] of lines.entries()) {
-    if (index <= front) {
-      prose.push(undefined);
+  for (let index = 0; at <= source.length; index++) {
+    const start = at;
+    const end = source.indexOf('\n', at);
+    at = (end === -1 ? source.length : end) + 1;
+
+    if (start <= front) {
+      yield undefined;
 
       continue;
     }
 
+    const line = source.slice(start, at - 1);
     let text = line;
     let offset = 0;
     let starts = false;
@@ -308,7 +307,7 @@ function proseLines(lines: readonly string[], quoted?: Set<number>) {
       const close = line.indexOf('-->');
 
       if (close === -1) {
-        prose.push(undefined);
+        yield undefined;
 
         continue;
       }
@@ -334,7 +333,7 @@ function proseLines(lines: readonly string[], quoted?: Set<number>) {
       if (raw && raw.end !== blankHtmlEnd) {
         if (raw.end.test(rest)) raw = undefined;
 
-        prose.push(undefined);
+        yield undefined;
         blockStart = true;
 
         continue;
@@ -368,7 +367,7 @@ function proseLines(lines: readonly string[], quoted?: Set<number>) {
         fence = undefined;
 
       if (fence) {
-        prose.push(undefined);
+        yield undefined;
         const closing = /^[ \t]*(`{3,}|~{3,})[ \t]*\r?$/.exec(rest);
 
         if (
@@ -407,7 +406,7 @@ function proseLines(lines: readonly string[], quoted?: Set<number>) {
         const offset = listColumns.at(-1) ?? 0;
 
         if (blockStart && indent >= offset + 4) {
-          prose.push(undefined);
+          yield undefined;
 
           continue;
         }
@@ -447,7 +446,7 @@ function proseLines(lines: readonly string[], quoted?: Set<number>) {
         if (!end.test(content)) raw = { depth, indent: containerIndent, end };
 
         if (end !== blankHtmlEnd) {
-          prose.push(undefined);
+          yield undefined;
           blockStart = true;
 
           continue;
@@ -467,7 +466,7 @@ function proseLines(lines: readonly string[], quoted?: Set<number>) {
           indent: containerIndent,
         };
 
-        prose.push(undefined);
+        yield undefined;
 
         continue;
       }
@@ -485,11 +484,9 @@ function proseLines(lines: readonly string[], quoted?: Set<number>) {
       }
     }
 
-    containers.set(index, { content: visible.slice(offset), starts });
-    prose.push(visible.slice(offset).trim() ? visible : undefined);
+    const content = visible.slice(offset);
+    yield { content, starts, text: content.trim() ? visible : undefined };
   }
-
-  return { prose, containers };
 }
 
 interface MarkdownLine {
@@ -501,22 +498,31 @@ interface MarkdownLine {
 const singleLineBlock =
   /^ {0,3}(?:#{1,6}(?:\s|$)|([-*_])(?:[ \t]*\1){2,}[ \t]*$|[-=]+[ \t]*$)/;
 
-function markdownProse(lines: readonly string[], quoted?: Set<number>) {
-  const definitions = new Map<string, string>();
-  const { prose, containers } = proseLines(lines, quoted);
-  // a definition can't interrupt a paragraph, so a code span running across lines holds none either
+function* markdownProse(
+  text: string,
+  definitions: Map<string, string>,
+  quoted?: Set<number>,
+) {
+  const rows = proseLines(text, quoted);
+  let row = rows.next();
   let opens = true;
 
-  for (let index = 0; index < prose.length; index++) {
-    const current = containers.get(index);
-    const next = containers.get(index + 1);
-    const probe = `${current?.content ?? ''}\n${next?.starts ? '' : (next?.content ?? '')}`;
+  while (!row.done) {
+    const current = row.value;
+    row = rows.next();
+    const next = row.done ? undefined : row.value;
 
+    // a definition can continue onto the next line but cannot interrupt a paragraph
     const definition =
-      (opens || current?.starts) && prose[index] && linkDefinition.exec(probe);
+      (opens || current?.starts) &&
+      current?.text &&
+      linkDefinition.exec(
+        `${current.content}\n${next?.starts ? '' : (next?.content ?? '')}`,
+      );
 
     if (!definition) {
       opens = !current?.content.trim() || singleLineBlock.test(current.content);
+      yield current;
 
       continue;
     }
@@ -525,21 +531,21 @@ function markdownProse(lines: readonly string[], quoted?: Set<number>) {
 
     if (!definitions.has(label)) definitions.set(label, definition[2]!);
 
-    prose[index] = undefined;
     opens = true;
+    yield undefined;
 
-    if (definition[0].includes('\n')) prose[++index] = undefined;
+    if (definition[0].includes('\n')) {
+      row = rows.next();
+      yield undefined;
+    }
   }
-
-  return { prose, definitions, containers };
 }
 
 /** each prose line's segments and links. a code span runs across the lines of its block. */
-function markdownLines(
-  lines: readonly string[],
-  quoted: Set<number>,
-): MarkdownLine[] {
-  const { prose, definitions, containers } = markdownProse(lines, quoted);
+function markdownLines(text: string, quoted: Set<number>): MarkdownLine[] {
+  const definitions = new Map<string, string>();
+  const lines = [...markdownProse(text, definitions, quoted)];
+  const prose = lines.map((line) => line?.text);
   const blocks: number[][] = [];
 
   for (const [index, line] of prose.entries()) {
@@ -549,7 +555,7 @@ function markdownLines(
 
     if (
       previous === undefined ||
-      containers.get(index)?.starts ||
+      lines[index]?.starts ||
       /^ {0,3}(?:[-*+]|\d+[.)])(?:\s|$)/.test(unquoted(line)) ||
       [line, previous].some((text) => singleLineBlock.test(unquoted(text)))
     )
@@ -569,14 +575,22 @@ function markdownLines(
     const blockLinks = links(joined, definitions);
     const visible = writable(joined, blockLinks).split('\n');
     const split: Segment[][] = [[]];
+    // an image can close before its enclosing link. exclude the whole link from standalone citations.
+    const spans = blockLinks.toSorted((a, b) => b.offset - a.offset);
+    let start = 0;
 
     for (const part of joined) {
+      while (spans.length && spans.at(-1)!.end <= start) spans.pop();
+
+      const link = spans.at(-1);
+      const linked = part.code && link && link.offset < start;
+      start += part.raw.length;
       const pieces = part.raw.split('\n');
 
       for (const [position, raw] of pieces.entries()) {
         if (position) split.push([]);
 
-        if (raw)
+        if (raw && !linked)
           split.at(-1)!.push(
             // a code span keeps its whole text, so no one line of it reads as a citation
             pieces.length === 1 || part.code
@@ -629,6 +643,9 @@ interface Segment {
 
 /** splits a line into code spans and the text between them, by CommonMark's equal-length backtick runs. */
 function segments(line: string): Segment[] {
+  if (line && !/[<`]/.test(line))
+    return [{ code: false, text: line, raw: line }];
+
   const parts: Segment[] = [];
   let text = '';
   let index = 0;
@@ -814,7 +831,7 @@ function links(
       const to = explicit ? referenceEnd : i;
 
       if (explicit || canBeShortcut)
-        written = definitions.get(normalizeLabel(masked.slice(from, to)));
+        written = definitions.get(normalizeLabel(raw.slice(from, to)));
 
       if (referenceEnd !== undefined) end = referenceEnd + 1;
     }
@@ -908,11 +925,7 @@ function checkIdentifier(
   line: number,
 ): void {
   const word = name.replace(/\(\)$/, '').split('.').pop()!;
-
-  const cited = text
-    .split('\n')
-    .slice(start - 1, end)
-    .join('\n');
+  const cited = citedLines(text, start, end);
 
   if (
     !new RegExp(`(?<![\\w$])${word.replace(/\$/g, '\\$')}(?![\\w$])`).test(
@@ -1026,7 +1039,8 @@ function openBlock(
     previous === '' ||
     '(,=:[!&|?{};'.includes(previous) ||
     (previous === '>' && text[before(text, index) - 1] === '=') ||
-    word === 'return';
+    word === 'return' ||
+    word === 'yield';
 
   const settled = () =>
     line < end ? false : depth === 0 ? (line === end ? 'ok' : line) : false;
@@ -1160,6 +1174,7 @@ function openBlock(
 
     if (char === "'" || char === '"' || char === '`') {
       state = char;
+      word = '';
 
       continue;
     }
@@ -1179,6 +1194,7 @@ function openBlock(
 
     if (char === '/' && next !== '>' && previous !== '<' && operand(index)) {
       state = 'regex';
+      word = '';
       klass = false;
 
       continue;
@@ -1190,11 +1206,10 @@ function openBlock(
       continue;
     }
 
-    word = /[\w$]/.test(char)
-      ? !gap && /[\w$]/.test(previous)
-        ? word + char
-        : char
-      : '';
+    if (!/[\w$]/.test(char)) word = '';
+    else if (previous === '.') word = '.' + char;
+    else if (!gap && /[\w$]/.test(previous)) word += char;
+    else word = char;
 
     gap = false;
     previous = char;
@@ -1230,10 +1245,8 @@ function before(text: string, index: number): number {
 
 /** GitHub's heading anchors, plus HTML id attributes and <a> name attributes, from a markdown file's prose. */
 function anchors(text: string): Set<string> {
-  const { prose: lines, definitions } = markdownProse(text.split('\n'));
-  // a heading in a blockquote gets an anchor too, and a setext heading's lines share one quote depth
-  const prose = lines.map((line) => line && unquoted(line));
-  const depths = lines.map((line) => line && quoteDepth(line));
+  const definitions = new Map<string, string>();
+  const titles: string[] = [];
   const headings = new Set<string>();
   const ids = new Set<string>();
   const counts = new Map<string, number>();
@@ -1255,10 +1268,27 @@ function anchors(text: string): Set<string> {
   const underline = /^ {0,3}(=+|-+)\s*$/;
   // the content column of the list item the lines are in, -1 outside one
   let column = -1;
+  let depth = 0;
+  let paragraph = '';
+  const parts: string[] = [];
 
-  for (const [index, line] of prose.entries()) {
-    if (line === undefined) continue;
+  // only headings need their rendered text, and a later definition can change the slug
+  for (const row of markdownProse(
+    text.replace(/\n{3,}/g, '\n\n'),
+    definitions,
+  )) {
+    const current = row?.text;
+    const level = current ? quoteDepth(current) : 0;
 
+    if (!current || level !== depth) {
+      paragraph = '';
+      parts.length = 0;
+    }
+
+    if (!current) continue;
+
+    depth = level;
+    const line = unquoted(current);
     // a heading can open a list item or sit indented under one
     const item = /^\s*(?:[-*+]|\d+[.)])(?:[ \t]+|$)/.exec(line);
 
@@ -1269,36 +1299,26 @@ function anchors(text: string): Set<string> {
       line.slice(item ? item[0].length : Math.max(column, 0)),
     );
 
-    if (atx) add(atx[1]!);
+    if (atx) titles.push(atx[1]!);
 
-    const paragraph = (at: number) => {
-      const text = prose[at];
+    if (underline.test(line) && (paragraph || parts.length))
+      titles.push((paragraph + parts.join(' ')).trimEnd());
 
-      return (
-        depths[at] === depths[index] &&
-        text?.trim() &&
-        !/^ {0,3}(#|[-*+]\s|\d+[.)]\s|>)/.test(text) &&
-        !/^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/.test(text) &&
-        !underline.test(text)
-      );
-    };
+    if (
+      !line.trim() ||
+      /^ {0,3}(#|[-*+]\s|\d+[.)]\s|>)/.test(line) ||
+      /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/.test(line) ||
+      underline.test(line)
+    ) {
+      paragraph = '';
+      parts.length = 0;
+    } else if (paragraph || parts.length || !/^(?: {4}| {0,3}\t)/.test(line)) {
+      parts.push(line.trim());
 
-    if (underline.test(line) && paragraph(index - 1)) {
-      // a setext heading's text is every paragraph line above its underline
-      let first = index - 1;
-
-      while (paragraph(first - 1)) first--;
-
-      // indented lines that open the run are code, since no paragraph line comes before them
-      while (first < index && /^(?: {4}| {0,3}\t)/.test(prose[first]!)) first++;
-
-      if (first < index)
-        add(
-          prose
-            .slice(first, index)
-            .map((text) => text!.trim())
-            .join(' '),
-        );
+      if (parts.length === 4096) {
+        paragraph += parts.join(' ') + ' ';
+        parts.length = 0;
+      }
     }
 
     for (const part of segments(line))
@@ -1318,6 +1338,8 @@ function anchors(text: string): Set<string> {
             ids.add(decodeHTMLStrict(value));
         }
   }
+
+  for (const title of titles) add(title);
 
   return new Set([...headings, ...ids]);
 }
@@ -1432,13 +1454,16 @@ async function repositoryOf(
     ),
   ]);
 
-  const match =
-    origin && /github\.com[:/]([^/]+)\/(.+?)(?:\.git)?$/.exec(origin);
+  const url =
+    origin &&
+    URL.parse(origin.replace(/^(?:[^/:@]+@)?([^/:@]+):(?!\/\/)/, 'ssh://$1/'));
 
-  return {
-    root,
-    ...(match ? { slug: `${match[1]}/${match[2]}` } : {}),
-  };
+  const slug =
+    url && url.hostname.toLowerCase() === 'github.com'
+      ? /^\/+([^/]+\/[^/]+?)(?:\.git)?\/?$/.exec(url.pathname)?.[1]
+      : undefined;
+
+  return { root, slug };
 }
 
 /** an absent file is undefined; null skips nonregular and out-of-scope references. */

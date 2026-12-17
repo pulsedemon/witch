@@ -4,23 +4,22 @@ import { realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { setImmediate as yieldToEvents } from 'node:timers/promises';
 import { opencodeConnected } from '../../agents/opencode/connection.js';
-import {
-  joinStops,
-  NativeStop,
-  NativeStopTimeout,
-  stopDeadline,
-} from '../../agents/shutdown.js';
+import { joinStops, NativeStop, stopDeadline } from '../../agents/shutdown.js';
 import type { AgentStopOptions, ReviewHold } from '../../agents/types.js';
 import { ReviewLifetime } from './review-lifetime.js';
 import { errorMessage } from '../../errors.js';
+import type { ConflictReview } from '../repository/pr-repair.js';
 import type { SessionCoordination } from '../coordination/coordination.js';
 import {
   checkCommittedTexts,
+  checkRepairComparisons,
+  checkRepairTree,
   checkoutTexts,
   committedReviewContext,
   expandedTargets,
   ExpandedReviewRefusal,
   reviewTip,
+  stagingFailure,
 } from './expanded-review.js';
 import type { ReviewExpansion } from './expanded-review.js';
 import type { ReviewBatch } from './feedback-receipts.js';
@@ -41,15 +40,17 @@ import {
   lineCount,
   parseDeclines,
   parseExpansion,
-  parseFileReview,
+  parseRepairCorrection,
+  reviewerFindings,
+  reviewerProblem,
+  reviewNames,
+  repairCorrections,
   reviewDiff,
   reviewerCommand,
-} from './review.js';
-import type {
-  Correction,
-  DiscoveryBlockers,
-  FileReview,
-  Texts,
+  type Correction,
+  type DiscoveryBlockers,
+  type FileReview,
+  type Texts,
 } from './review.js';
 import { checkTargets, reviewRoot } from './review-checks.js';
 import type { CheckFailure } from './review-checks.js';
@@ -66,7 +67,8 @@ export type ReviewCorrectionDigests = Readonly<Record<string, string>>;
 export interface ReviewRequest {
   declined?: string;
   outgoingPatch?: string;
-  /** the commit checked out when a patch review outside a feedback batch was admitted. */
+  conflict?: ConflictReview;
+  /** the checked-out commit a review outside a feedback batch stages. */
   admittedHead?: string;
 
   /** keeps context for the agent's next turn. */
@@ -87,7 +89,6 @@ export interface ReviewRequest {
   };
 }
 
-/** what a review needs from the coordinator. */
 interface ReviewHost extends Omit<ReviewRequest, 'finalCorrection'> {
   conversation: ConversationRecord;
 
@@ -116,6 +117,8 @@ interface ReviewHost extends Omit<ReviewRequest, 'finalCorrection'> {
 
   failed(error: unknown): void;
 
+  summary(text: string): void;
+
   display(update: DisplayUpdate): void;
 
   finalCorrection?: ReviewRequest['finalCorrection'];
@@ -138,21 +141,6 @@ interface ReviewHost extends Omit<ReviewRequest, 'finalCorrection'> {
 
   /** whether the operation settled without an error and left Witch idle. */
   idle(): boolean;
-}
-
-const reviewName = /(?:[^\s"'\\]|\\[^]|"[^"]*"|'[^']*')+/g;
-
-/** `/review`'s file names: quotes or a backslash keep a space inside one name. none when a quote or a final backslash is left open. */
-function reviewNames(argument: string): string[] {
-  if (argument.replace(reviewName, '').trim()) return [];
-
-  return [...argument.matchAll(reviewName)].map(([name]) =>
-    name.replace(
-      /\\([^])|"([^"]*)"|'([^']*)'/g,
-      (_, escaped?: string, double?: string, single?: string) =>
-        escaped ?? double ?? single!,
-    ),
-  );
 }
 
 export class FileReviews {
@@ -253,12 +241,12 @@ export class FileReviews {
 
   async run(
     argument: string,
-    host: Omit<ReviewHost, 'lifetime' | 'failed'>,
+    host: Omit<ReviewHost, 'lifetime' | 'failed' | 'summary'>,
   ): Promise<boolean> {
     const lifetime = new ReviewLifetime();
     this.current ??= lifetime;
     const reasons: string[] = [];
-    let retained = false;
+    let summarized = false;
 
     try {
       return await runReviewCommand(argument, {
@@ -269,8 +257,8 @@ export class FileReviews {
           reasons.push(text);
           host.notice(text);
         },
-        retain: (text) => {
-          retained = true;
+        summary: (text) => {
+          summarized = true;
           host.retain(text);
         },
       });
@@ -285,7 +273,7 @@ export class FileReviews {
       if (this.current === lifetime) this.current = undefined;
 
       // this can follow reviewers or a correction turn, so it doesn't say the review never ran
-      if (host.requested && !retained)
+      if (host.requested && !summarized)
         host.retain(
           `Witch could not complete /review ${argument}: ${lifetime.signal.aborted ? 'it was stopped' : (reasons.at(-1) ?? 'it did not start')}`,
         );
@@ -357,45 +345,6 @@ async function runReviewCommand(
     host.finalCorrection?.(outcome.correctionDigests);
 
   return true;
-}
-
-/** retained reports use the same verdict contract but keep their raw citations. */
-function reviewerFindings(
-  result: ReviewerResult,
-  route: Routed,
-  cwd: string,
-  files: readonly string[],
-  options?: Parameters<typeof parseFileReview>[3],
-): FileReview | { failure: string } {
-  let reason: string;
-
-  if (result.status !== 'completed') {
-    const lastLine = result.report.trim().split('\n').at(-1);
-
-    reason = [
-      result.status ? `ended ${result.status}` : 'ended without registering',
-      !lastLine?.startsWith('```') && lastLine?.slice(0, 500),
-    ]
-      .filter(Boolean)
-      .join(' · ');
-  } else if (result.code !== 0) reason = `exited with code ${result.code}`;
-  else if (result.model !== route.model)
-    reason = `ran on ${result.model ?? 'an unreported model'}, not ${route.model}`;
-  else {
-    const report = parseFileReview(result.report, cwd, files, options);
-
-    if (!('invalid' in report)) return report;
-
-    reason = `did not report ${options?.verificationBlockers === undefined ? 'findings' : 'verification'}: ${report.invalid}`;
-  }
-
-  return {
-    failure: result.diagnostics ? `${reason}: ${result.diagnostics}` : reason,
-  };
-}
-
-function reviewerProblem({ name, reportFile }: Reviewer, reason: string) {
-  return `${name} ${reason} · report ${reportFile}`;
 }
 
 export interface RetainedReview {
@@ -545,7 +494,7 @@ async function deliverRetainedReview(
 
   try {
     const review = reviewerFindings(result, reviewer.route, cwd, files, {
-      verificationBlockers: discovery?.blockers.length,
+      verificationBlockers: discovery?.blockers.length || undefined,
     });
 
     if ('failure' in review) {
@@ -654,7 +603,7 @@ async function runReview(
   argument: string,
   host: ReviewHost,
 ): Promise<ReviewOutcome | undefined> {
-  const { conversation, coordination, feedback, lifetime } = host;
+  const { conversation, coordination, feedback, conflict, lifetime } = host;
   const { signal, workerSignal } = lifetime;
   const { cwd: requestedDirectory } = conversation;
   const expansion = feedback?.expansion;
@@ -777,6 +726,8 @@ async function runReview(
     return snapshot;
   };
 
+  let repairReferences: Awaited<ReturnType<typeof checkRepairTree>> | undefined;
+
   const check = async (
     snapshot: Awaited<ReturnType<typeof read>>,
     commit?: string,
@@ -788,6 +739,7 @@ async function runReview(
       signal,
       control,
       commit,
+      repair: repairReferences?.(),
     });
 
     await verifyDirectories();
@@ -847,6 +799,7 @@ async function runReview(
   };
 
   let verification = expansion?.discovery;
+  let screenedCorrection: Awaited<ReturnType<typeof read>> | undefined;
   let mechanicalDiff = '';
   let rounds = 0;
   let blockers = 0;
@@ -858,7 +811,7 @@ async function runReview(
     remaining = known.length,
     correctionDigests?: ReviewCorrectionDigests,
   ): ReviewOutcome => {
-    host.retain(
+    host.summary(
       `Witch ran /review ${argument}: ${stop} · ${counted(rounds, 'round')} · ${counted(blockers, 'blocker')} sent for correction · ${verification?.declined.length ?? 0} declined · ${counted(nonBlocking, 'non-blocking finding')} sent · ${counted(remaining, 'mechanical failure')} ${ok ? (remaining === 1 ? 'remains' : 'remain') : 'at the last completed check'} · reports in ${directory}`,
     );
 
@@ -894,10 +847,10 @@ async function runReview(
     return outcome(reason, false);
   };
 
-  /** a patch review outside a feedback batch stages this commit for its reviewers in both passes. */
+  /** both passes use the same screened commit for context. */
   let pushed: string | undefined;
 
-  if (!feedback && outgoingPatch !== undefined) {
+  if (!feedback && (outgoingPatch !== undefined || conflict)) {
     try {
       pushed = await reviewTip(root, signal);
     } catch (error) {
@@ -914,10 +867,13 @@ async function runReview(
       return stopped(
         `the checked-out commit ${pushed} is not the commit the review was requested for`,
       );
+
+    if (conflict)
+      await checkRepairComparisons(root, conflict, outgoingPatch, signal);
   }
 
   for (const number of prepared ? [2] : [1, 2]) {
-    const verificationBlockers = verification?.blockers.length;
+    const verificationBlockers = verification?.blockers.length || undefined;
     const incomplete = `round ${number} did not complete`;
 
     const committed =
@@ -936,7 +892,7 @@ async function runReview(
       ? resolve(context.directory, relative(root, cwd))
       : cwd;
 
-    let snapshot = await read();
+    let snapshot = screenedCorrection ?? (await read());
     const committedCheckout = committed ? snapshot.texts : undefined;
 
     if (committed) {
@@ -958,8 +914,18 @@ async function runReview(
       };
     }
 
+    if (conflict && number === 1)
+      repairReferences = await checkRepairTree(
+        root,
+        conflict.head,
+        checkoutTexts(root, cwd, snapshot.texts),
+        signal,
+      );
+
     const beforeChecks =
-      number === 1 && outgoingPatch !== undefined ? snapshot.texts : undefined;
+      number === 1 && outgoingPatch !== undefined && !conflict
+        ? snapshot.texts
+        : undefined;
 
     let failures = await check(snapshot, committed);
     // before each correction, so one that doesn't settle still reports what the check found
@@ -968,7 +934,7 @@ async function runReview(
     if (committed) committedFailures = failures;
 
     // a second pass sends failures the first correction introduced
-    for (let pass = 0; !committed && pass < 2; pass++) {
+    for (let pass = 0; !committed && !conflict && pass < 2; pass++) {
       const { counts, failures: fresh } = unsent(failures, snapshot.texts);
 
       if (!fresh.length) break;
@@ -995,9 +961,10 @@ async function runReview(
     const checkedOut = committedCheckout ?? texts;
     const unreported = new Set(unsent(failures, texts).failures);
 
-    const reported = committed
-      ? failures
-      : failures.filter((failure) => !unreported.has(failure));
+    const reported =
+      committed || conflict
+        ? failures
+        : failures.filter((failure) => !unreported.has(failure));
 
     const scope = verification ? 'verification' : 'full';
 
@@ -1120,6 +1087,7 @@ async function runReview(
         const text = brief({
           texts,
           known: reported,
+          conflict,
           declined: host.declined,
           outgoingPatch,
           mechanicalDiff,
@@ -1172,19 +1140,9 @@ async function runReview(
             signal,
             (finished) => processes.push(finished),
           ).catch((error: unknown) => {
-            if (
-              committed ||
-              signal.aborted ||
-              // Git's exit is unconfirmed, so nothing may continue as if staging had ended
-              error instanceof NativeStopTimeout ||
-              error instanceof ExpandedReviewRefusal
-            )
-              throw error;
+            if (committed) throw error;
 
-            // a Git failure reading the pushed commit's tree stops the review with a reason, as an unreadable HEAD does
-            throw new ExpandedReviewRefusal(
-              `The committed review context could not be staged: ${errorMessage(error)}`,
-            );
+            stagingFailure(error, signal);
           });
 
         try {
@@ -1250,6 +1208,7 @@ async function runReview(
         citations,
         {
           lines,
+          allowInherited: !!conflict?.context,
           verificationBlockers,
         },
       );
@@ -1259,7 +1218,7 @@ async function runReview(
       else reviews.push(review);
     }
 
-    const findings = reviews.flatMap((review) => review.findings);
+    let findings = reviews.flatMap((review) => review.findings);
     const sentBlockers = findings.filter(({ blocking }) => blocking);
     const discovery = verification;
 
@@ -1309,11 +1268,12 @@ async function runReview(
             )
             .join('; ');
 
-      if (!verification) return stopped(reason, diagnostics);
+      if (!verification && !findings.some((finding) => finding.inherited))
+        return stopped(reason, diagnostics);
 
       const stale = same((await read()).texts, checkedOut)
         ? undefined
-        : 'the targets changed during verification';
+        : `the targets changed during ${verification ? 'verification' : 'discovery'}`;
 
       if (!stale && committed) await preparedHead(signal);
 
@@ -1324,7 +1284,10 @@ async function runReview(
         `${details} · reports in ${directory}`,
       );
 
-      if (!stale && !signal.aborted) retainVerification(verification, true);
+      if (!stale && !signal.aborted) {
+        if (verification) retainVerification(verification, true);
+        else repairCorrections(findings, false, host.retain);
+      }
 
       return outcome;
     }
@@ -1337,6 +1300,9 @@ async function runReview(
     if (committed) await preparedHead(signal);
 
     rounds++;
+
+    if (conflict)
+      findings = repairCorrections(findings, !!verification, host.retain);
 
     if (verification && (sentBlockers.length || outstanding.length)) {
       const reason = 'verification found unresolved or new blockers';
@@ -1353,6 +1319,7 @@ async function runReview(
       ? await host.turn(
           correctionPrompt({
             targets: files,
+            conflict,
             findings,
             declined: host.declined,
             outgoingPatch,
@@ -1372,13 +1339,31 @@ async function runReview(
 
     if (answer === undefined) return stopped(incomplete);
 
-    // read before settling, so a correction that removed a target fails the review. with no correction, the text
-    // just compared is what settles, so an edit landing after that compare can't pass unreviewed
+    // without a correction, settle only the bytes just compared so a later edit can't pass unreviewed.
     const corrected = findings.length ? await read(checkedOut) : afterReviewers;
+    const unchanged = same(corrected.texts, checkedOut);
+    const repairCorrection = conflict && findings.length > 0;
+
+    const declined = repairCorrection
+      ? parseRepairCorrection(answer, sentBlockers, checkedOut, corrected.texts)
+      : sentBlockers.length
+        ? parseDeclines(answer, sentBlockers)
+        : [];
+
+    if ('invalid' in declined) return stopped(declined.invalid);
+
+    if (repairCorrection) {
+      screenedCorrection = corrected;
+
+      if (!sentBlockers.length && !unchanged) {
+        verification = { texts: checkedOut, blockers: [], declined: [] };
+
+        continue;
+      }
+    }
 
     if (!sentBlockers.length) {
       const settled = `settled: round ${number} found no blockers in a ${scope} pass`;
-      const unchanged = same(corrected.texts, checkedOut);
       let finalSnapshot = unchanged ? snapshot : corrected;
 
       if (committed && !unchanged)
@@ -1424,7 +1409,7 @@ async function runReview(
         );
       }
 
-      if (!host.finalCorrection || introduced !== -1)
+      if (conflict || !host.finalCorrection || introduced !== -1)
         return outcome(stop, true, final.length);
 
       const digests = Object.fromEntries(
@@ -1437,7 +1422,12 @@ async function runReview(
       return outcome(stop, true, final.length, digests);
     }
 
-    const declined = parseDeclines(answer, sentBlockers);
+    if (conflict)
+      for (const { finding, reason } of declined)
+        host.retain(
+          `Declined in conflict repair: ${describeFinding(finding)}\n  Reason: ${reason}`,
+        );
+
     const expanded = allowExpansion ? parseExpansion(answer, sentBlockers) : [];
 
     if ('invalid' in expanded) return stopped(expanded.invalid);
@@ -1486,9 +1476,8 @@ async function runReview(
 
     // the checkout as discovery found it, so a CRLF checkout of the committed text shows no edit
     verification = { texts: checkedOut, blockers: sentBlockers, declined };
-    const unapplied = declined.length < sentBlockers.length;
 
-    if (unapplied && same(corrected.texts, checkedOut)) {
+    if (declined.length < sentBlockers.length && unchanged) {
       const outcome = stopped('the blockers were not applied');
       host.blockerStop?.();
 

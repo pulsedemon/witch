@@ -30,6 +30,7 @@ import {
   checkTaskRelease,
   checkTaskTake,
   conversationSummarySchema,
+  isReviewAction,
   sessionList,
   taskReference,
   unregisteredList,
@@ -296,8 +297,7 @@ export async function dispatchControl(
       action.kind === 'preview' ||
       action.kind === 'preview-status' ||
       action.kind === 'preview-close' ||
-      action.kind === 'review' ||
-      action.kind === 'review-declined'
+      isReviewAction(action)
     )
       throw new Error('This action is answered before dispatch.');
 
