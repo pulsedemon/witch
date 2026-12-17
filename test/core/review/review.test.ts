@@ -20,6 +20,7 @@ import {
   parseFileReview,
   parseDeclines,
   parseFindings,
+  parseRepairCorrection,
   readCompletedReceipt,
   reviewerCommand,
   reviewDiff,
@@ -286,6 +287,31 @@ test('a file review rejects trailing prose and blank findings', () => {
     assert.ok('invalid' in parseFileReview(report, '/w/repo', ['plan.md']));
 });
 
+test('only evidenced repairs accept inherited evidence on non-blocking file findings', () => {
+  const findings = [finding(1, false), finding(2, true), finding(3, false)];
+
+  const report = json({
+    findings: findings.map((f) => ({
+      ...f,
+      inherited: f.line === 3 ? ' ' : ' on base ',
+    })),
+  });
+
+  assert.deepEqual(parseFindings(report, '/w/repo', ['plan.md']), findings);
+
+  assert.deepEqual(
+    parseFileReview(report, '/w/repo', ['plan.md'], { allowInherited: true }),
+    {
+      findings: [
+        { ...findings[0], inherited: 'on base' },
+        findings[1],
+        findings[2],
+      ],
+      verdicts: [],
+    },
+  );
+});
+
 test('verification reports account for each blocker exactly once', () => {
   const first = {
     blocker: 1,
@@ -326,6 +352,26 @@ test('verification reports account for each blocker exactly once', () => {
         'plan.md',
       ]),
   );
+});
+
+test('both file review passes preserve inheritance evidence when a malformed reply leaves the key unquoted', () => {
+  const findings = [{ ...finding(1, false), inherited: 'already on the base' }];
+
+  const verdicts = [
+    { blocker: 1, verdict: 'resolved', evidence: 'the correction fixed it' },
+  ];
+
+  for (const count of [undefined, 1]) {
+    const resend = findingsResend(['plan.md'], '/w/repo', 'routed', count);
+    const report = json(count ? { findings, verdicts } : { findings });
+    const malformed = report.replace('"inherited":', 'inherited:');
+    const prompt = resend('routed', malformed);
+
+    assert.match(
+      prompt!,
+      /original brief requested inheritance evidence, preserve it in the "inherited" field on non-blocking findings/,
+    );
+  }
 });
 
 test('the verifier requests a resend when a findings-only reply omits its verdict', () => {
@@ -406,6 +452,37 @@ test('parseDeclines maps numbers to the blockers sent and ignores anything else'
     ),
     [],
   );
+});
+
+test('a repair screens exactly the changed literal paths and raw checkout bytes', () => {
+  const file = '__proto__';
+  const before = { [file]: 'original', unchanged: 'same' };
+  const after = { ...before, [file]: 'revision\r\n' };
+
+  const digest =
+    '6ccd8aad6389e2164ecbf3da997ee925b9def0a18d807b3e89934342938f60cd';
+
+  const reply = json({ declined: [], screened: { [file]: digest } });
+  assert.deepEqual(parseRepairCorrection(reply, [], before, after), []);
+
+  for (const text of [before, { ...before, [file]: 'revision\n' }])
+    assert.ok('invalid' in parseRepairCorrection(reply, [], before, text));
+});
+
+test('screening rejects malformed replies and duplicate or unknown blocker numbers', () => {
+  const before = { 'plan.md': 'same' };
+  const reason = { blocker: 1, reason: 'already on base' };
+
+  for (const block of [
+    { declined: [], screened: [] },
+    { declined: [reason, reason], screened: {} },
+    { declined: [{ ...reason, blocker: 2 }], screened: {} },
+    { screened: {} },
+  ])
+    assert.ok(
+      'invalid' in
+        parseRepairCorrection(json(block), [finding(1, true)], before, before),
+    );
 });
 
 test("reviewerCommand builds each wrapper's command", () => {
@@ -660,6 +737,112 @@ test('both the brief and the correction report mark a patch without a final newl
 
   assert.ok(discovery.includes(section));
   assert.ok(report.includes(section));
+});
+
+test('a checked repair comparison supports a cause decline without an outgoing patch', () => {
+  const conflict = {
+    published: 'a'.repeat(40),
+    head: 'b'.repeat(40),
+    context: 'merged-base comparison',
+  };
+
+  const declined = 'plan.md:1 already fails on the base';
+  const blocker = finding(1, true);
+
+  const input = {
+    texts: { 'plan.md': 'title' },
+    known: [{ file: 'plan.md', line: 1, message: 'missing link' }],
+    conflict,
+    declined,
+  };
+
+  const verification = {
+    diff: '',
+    blockers: [blocker],
+    declined: [{ finding: blocker, reason: declined }],
+  };
+
+  const verified = brief({ ...input, verification });
+
+  const correction = correctionPrompt({
+    targets: ['plan.md'],
+    findings: [blocker],
+    conflict,
+    declined,
+  });
+
+  for (const prompt of [brief(input), verified, correction.instruction])
+    assert.match(prompt, /holds a repair comparison that still supports it/);
+
+  assert.match(
+    verified,
+    /inheritance decline holds only if the repair comparisons and review edits support its reason/,
+  );
+
+  assert.match(
+    correction.instruction,
+    /decline a blocker as inherited only with evidence/,
+  );
+
+  assert.ok(correction.report.includes(conflict.context));
+
+  assert.match(
+    verified,
+    /Assess these mechanical findings .*before any edit.*\n- plan\.md:1: missing link/,
+  );
+
+  const withheld = brief({
+    ...input,
+    conflict: { ...conflict, context: undefined },
+    verification,
+  });
+
+  assert.match(
+    withheld,
+    /A decline that rests only on what caused the defect does not hold/,
+  );
+
+  assert.doesNotMatch(withheld, /optional inherited field/);
+
+  assert.match(
+    verified,
+    /even when it cites an issue, requires proof from the current comparisons/,
+  );
+});
+
+test('without parent comparisons, an interaction with uncertain cause stays blocking in either pass', () => {
+  const input = {
+    texts: { 'ratio.js': 'const label = "combined";\n' },
+    known: [],
+    conflict: { published: 'a'.repeat(40), head: 'b'.repeat(40) },
+    outgoingPatch:
+      'diff --git a/helper.js b/helper.js\n--- a/helper.js\n+++ b/helper.js\n@@ -1 +1 @@\n-export const scale = 1;\n+export const scale = 3;\n',
+  };
+
+  const verification = {
+    diff: '@@ -1 +1 @@\n-const label = "combined";\n+const label = "corrected";\n',
+    blockers: [],
+    declined: [],
+  };
+
+  const texts = { 'ratio.js': 'const label = "corrected";\n' };
+
+  for (const prompt of [
+    brief(input),
+    brief({ ...input, texts, verification }),
+  ]) {
+    assert.match(
+      prompt,
+      /Keep verified interaction defects blocking while their cause is uncertain/,
+    );
+
+    assert.match(
+      prompt,
+      /line 0 of the first target, even when the merge cause is uncertain\. Cite the actual paths and lines in the summary/,
+    );
+
+    assert.doesNotMatch(prompt, /outgoing change .*introduces the defect/);
+  }
 });
 
 test('a correction with an outgoing patch can decline a blocker on cause and handle it as non-blocking', () => {

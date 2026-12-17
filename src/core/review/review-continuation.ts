@@ -39,7 +39,8 @@ export async function runRequestedReview(
   run: (options: ReviewRequest) => Promise<boolean>,
 ) {
   const batch = pending?.batch;
-  const tipped = !!batch || outgoingPatch !== undefined;
+  const conflict = pending?.conflict;
+  const tipped = !!batch || !!conflict || outgoingPatch !== undefined;
   const { outcome } = continuation;
 
   if (pending?.priorOutcome) {
@@ -50,11 +51,19 @@ export async function runRequestedReview(
   if (!continuation.binding || (tipped && !tip)) {
     outcome.push(
       tipped && !tip
-        ? `Witch could not capture the ${batch ? 'prepared commit for the feedback review' : 'checked-out commit for the patch review'}.`
+        ? `Witch could not capture the ${batch ? 'prepared commit for the feedback review' : conflict ? 'screened conflict repair commit' : 'checked-out commit for the patch review'}.`
         : "Witch could not read the requesting checkout's branch.",
     );
 
     if (batch) continuation.verification = { batch, tip: '' };
+
+    return { settled: false, blocked: false };
+  }
+
+  if (conflict && tip !== conflict.head) {
+    outcome.push(
+      'The captured HEAD differs from the screened conflict repair commit. Request a fresh review.',
+    );
 
     return { settled: false, blocked: false };
   }
@@ -65,6 +74,7 @@ export async function runRequestedReview(
   const settled = await run({
     declined,
     outgoingPatch,
+    conflict,
     retain: (text) => outcome.push(text),
     finalCorrection: (digests) => (continuation.correctionDigests = digests),
     blockerStop: () => (blocked = true),

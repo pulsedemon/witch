@@ -24,6 +24,7 @@ import { controlWindow } from '../persistence/control-window.js';
 import {
   coordinationActionSchema,
   outgoingPatchBytes,
+  repairHead,
   reviewDeclinesBytes,
   selectionStatus,
 } from '../core/coordination/coordination-state.js';
@@ -373,6 +374,8 @@ export function parseCommand(args = process.argv.slice(2)) {
     ...actionOptions,
     'declined',
     'outgoing',
+    'repair-head',
+    'repair-context',
     'summary',
     'alias',
     'opened-pr',
@@ -399,9 +402,20 @@ export function parseCommand(args = process.argv.slice(2)) {
 
   const flags = actionOptions.map((name) => `--${name}`);
 
-  for (const option of ['declined', 'outgoing'] as const)
+  for (const option of [
+    'declined',
+    'outgoing',
+    'repair-head',
+    'repair-context',
+  ] as const)
     if (values[option] !== undefined && values.review === undefined)
       throw new Error(`--${option} requires --review.`);
+
+  if (
+    values['repair-context'] !== undefined &&
+    values['repair-head'] === undefined
+  )
+    throw new Error('--repair-context requires --repair-head.');
 
   if (values.reference && values.release === undefined)
     throw new Error('--reference requires --release.');
@@ -495,6 +509,8 @@ export function parseCommand(args = process.argv.slice(2)) {
             files: values.review!,
             declined: values.declined,
             outgoing: values.outgoing,
+            head: repairHead.optional().parse(values['repair-head']),
+            context: values['repair-context'],
           }
         : coordinationActionSchema.parse(controlAction(name, values));
 
@@ -770,6 +786,17 @@ export async function readReviewText(
   return text;
 }
 
+async function readPatch(path: string | undefined, option: string) {
+  if (path === undefined) return;
+
+  const text = await readReviewText(path, outgoingPatchBytes, option);
+
+  if (text.includes('\0'))
+    throw new Error(`The ${option} file contains a NUL byte.`);
+
+  return text;
+}
+
 export function writeControl(outcome: ControlOutcome, json: boolean): number {
   const code =
     outcome.kind === 'conflict' ? 2 : outcome.kind === 'error' ? 1 : 0;
@@ -823,42 +850,48 @@ export async function runControl(
         document: JSON.parse(bytes.toString('utf8')),
       };
     } else if (call.action.kind === 'review-files') {
-      const { files, declined, outgoing } = call.action;
+      const { files, outgoing, head, context } = call.action;
+      const outgoingPatch = await readPatch(outgoing, '--outgoing');
 
-      const outgoingPatch =
-        outgoing === undefined
+      const declined =
+        call.action.declined === undefined
           ? undefined
-          : await readReviewText(outgoing, outgoingPatchBytes, '--outgoing');
-
-      if (outgoingPatch?.includes('\0'))
-        throw new Error('The --outgoing file contains a NUL byte.');
+          : await readReviewText(
+              call.action.declined,
+              reviewDeclinesBytes,
+              '--declined',
+            );
 
       action =
-        declined === undefined
-          ? { kind: 'review' as const, files, outgoingPatch }
-          : {
-              kind: 'review-declined' as const,
+        head !== undefined
+          ? {
+              kind: 'review-repair' as const,
               files,
               outgoingPatch,
-              declined: await readReviewText(
+              declined,
+              repairHead: head,
+              repairContext: await readPatch(context, '--repair-context'),
+            }
+          : declined === undefined
+            ? { kind: 'review' as const, files, outgoingPatch }
+            : {
+                kind: 'review-declined' as const,
+                files,
+                outgoingPatch,
                 declined,
-                reviewDeclinesBytes,
-                '--declined',
-              ),
-            };
+              };
     } else action = call.action;
 
     let outcome: ControlOutcome = await send(action);
 
     if (
-      action.kind === 'review-declined' &&
+      (action.kind === 'review-declined' || action.kind === 'review-repair') &&
       outcome.kind === 'error' &&
       refusedActionKind(outcome.message)
     )
       outcome = {
         ...outcome,
-        message:
-          'This Witch predates --declined. Ask your user to run /restart, then request the review again.',
+        message: `This Witch predates ${action.kind === 'review-repair' ? '--repair-head' : '--declined'}. Ask your user to run /restart, then request the review again.`,
       };
 
     let position: number | undefined;

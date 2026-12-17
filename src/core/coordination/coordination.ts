@@ -26,6 +26,7 @@ import {
   checkTaskRelease,
   checkTaskTake,
   emptySnapshot,
+  isReviewAction,
   type ClaimOwner,
   type CoordinationAction,
   type CoordinationSnapshot,
@@ -1159,7 +1160,7 @@ export class SessionCoordination {
       return Promise.resolve(this.preview.answer(action));
     }
 
-    if (action.kind === 'review' || action.kind === 'review-declined') {
+    if (isReviewAction(action)) {
       this.admit(request);
       checkAnswering(this.state?.answering, action);
 

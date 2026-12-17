@@ -838,11 +838,21 @@ test('--review sends its file argument through the bound mailbox and prints the 
     const outgoingPatch = '@@ -1 +1 @@\r\n-before\r\n+café \t';
     await writeFile(patch, outgoingPatch);
     const outgoing = `${prefix} --review c.md --outgoing`;
+    const repairHead = 'a4'.repeat(20);
+    const repair = `${prefix} --review c.md --repair-head ${repairHead}`;
+    const context = join(directory, 'repair.diff');
+
+    const repairContext =
+      'merged-base before after\n@@ -1 +1 @@\n-drop\n+keep\n';
+
+    await writeFile(context, repairContext);
 
     for (const command of [
       `${outgoing} ${quote(patch)}`,
       `${declined} ${quote(declines)}`,
       `${declined} ${quote(declines)} --outgoing ${quote(patch)}`,
+      repair,
+      `${repair} --repair-context ${quote(context)} --outgoing ${quote(patch)} --declined ${quote(declines)}`,
     ]) {
       const carried = await run(`${command} --json`);
       assert.equal(carried.code, 0, carried.stderr);
@@ -859,6 +869,15 @@ test('--review sends its file argument through the bound mailbox and prints the 
         files: 'c.md',
         declined: declinedText,
         outgoingPatch,
+      },
+      { kind: 'review-repair', files: 'c.md', repairHead },
+      {
+        kind: 'review-repair',
+        files: 'c.md',
+        repairHead,
+        repairContext,
+        outgoingPatch,
+        declined: declinedText,
       },
     ]);
 
@@ -886,6 +905,31 @@ test('--review sends its file argument through the bound mailbox and prints the 
       [`${outgoing} ${quote(directory)}`, /--outgoing file .*regular file/],
       [`${outgoing} ${quote(fifo)}`, /--outgoing file .*regular file/],
       [`${outgoing} ${quote(missing)}`, /ENOENT/],
+      [
+        `${prefix} --repair-head ${repairHead}`,
+        /--repair-head requires --review/,
+      ],
+      [`${prefix} --review c.md --repair-head f00`, /full commit ID/],
+      [
+        `${prefix} --review c.md --repair-context ${quote(context)}`,
+        /requires --repair-head/,
+      ],
+      [
+        `${repair} --repair-context ${quote(directory)}`,
+        /--repair-context file .*regular file/,
+      ],
+      [
+        `${repair} --repair-context ${quote(binary)}`,
+        /--repair-context file must use UTF-8/,
+      ],
+      [
+        `${repair} --repair-context ${quote(largePatch)}`,
+        /--repair-context file .*512 KiB/,
+      ],
+      [
+        `${repair} --repair-context ${quote(nul)}`,
+        /--repair-context file contains a NUL byte/,
+      ],
       [`${declined} ${quote(blank)}`, /is blank/],
       [`${declined} ${quote(binary)}`, /UTF-8/],
       [`${declined} ${quote(large)}`, /64 KiB/],
@@ -899,7 +943,7 @@ test('--review sends its file argument through the bound mailbox and prints the 
       assert.match(refused.stdout + refused.stderr, reason);
     }
 
-    assert.equal(seen.length, 5);
+    assert.equal(seen.length, 7);
 
     // the second host predates `--review` too
     for (const kinds of [['review'], ['preview-status']] as const) {
@@ -913,6 +957,15 @@ test('--review sends its file argument through the bound mailbox and prints the 
       );
     }
 
+    older = ['review', 'review-declined'];
+    const refusedRepair = await run(repair);
+    assert.equal(refusedRepair.code, 1);
+
+    assert.match(
+      refusedRepair.stdout + refusedRepair.stderr,
+      /predates --repair-head.*\/restart/,
+    );
+
     older = undefined;
 
     waiting =
@@ -922,7 +975,7 @@ test('--review sends its file argument through the bound mailbox and prints the 
     assert.equal(pending.code, 1);
     assert.match(pending.stdout + pending.stderr, /That request stands/);
     assert.doesNotMatch(pending.stdout + pending.stderr, /restart/);
-    assert.equal(seen.length, 5);
+    assert.equal(seen.length, 7);
   } finally {
     await host.close();
   }
