@@ -82,6 +82,95 @@ test('a blob link checks existence without reading content unless it cites a lin
   );
 });
 
+test('a citation in a link label uses only the linked revision, even across lines', async () => {
+  const { root, commit } = await committed({ 'a.ts': 'one\ntwo\n' });
+  const blob = `https://github.com/owner/repo/blob/${commit}/a.ts`;
+  await writeFile(join(root, 'a.ts'), 'short\n');
+
+  await writeFile(
+    join(root, 'plan.md'),
+    `[\`a.ts:2\`](${blob}#L2)\n[older\n\`a.ts:2\`][ref] and \`a.ts:2\`\n[\`a.ts:2\`](${blob}#L3)\n\n[ref]: ${blob}#L2\n`,
+  );
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+  const failures = await checkTargets(root, snapshot, { root });
+
+  assert.deepEqual(
+    failures.map(({ line, message }) => [line, message]),
+    [
+      [3, 'a.ts:2 is past the end of a.ts (1 lines)'],
+      [4, 'a.ts:3 is past the end of a.ts (2 lines)'],
+    ],
+  );
+});
+
+test('full, collapsed and shortcut references keep the code in their labels', async () => {
+  const { root, commit } = await committed({
+    'plan.md':
+      '[go][`ref`]\n[`abc`][]\n[`Ref`]\n\n[`ref`]: gone.md\n[`abc`]: missing.md\n[`xxx`]: plan.md\n',
+  });
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+  const failures = await checkTargets(root, snapshot, { root, commit });
+
+  assert.deepEqual(
+    failures.map(({ line, message }) => [line, message]),
+    [
+      [1, 'link target gone.md does not exist'],
+      [2, 'link target missing.md does not exist'],
+      [3, 'link target gone.md does not exist'],
+    ],
+  );
+});
+
+test('a slash after yield starts a regex but a slash after a yield property divides', async () => {
+  const { root, commit } = await committed({
+    'plan.md': '`g.ts:2-3`\n`g.ts:1-3`\n`g.ts:5-6`\n',
+    'g.ts':
+      'function* matches(input: string) {\n  const text = input.trim();\n  yield /[{]/u.test(text);\n}\nconst ratio = item.yield / total(\n  1,\n  2,\n);\n',
+  });
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+  const failures = await checkTargets(root, snapshot, { root, commit });
+
+  assert.deepEqual(
+    failures.map(({ line, message }) => [line, message]),
+    [
+      [2, 'range ends at line 3, but a block it opens closes at line 4'],
+      [3, 'range ends at line 6, but a block it opens closes at line 8'],
+    ],
+  );
+});
+
+test('blob checks require an exact GitHub host in URL and scp-style origins', async () => {
+  const { root, commit } = await committed({ 'a.ts': 'one\n' });
+
+  await writeFile(
+    join(root, 'plan.md'),
+    `[line](https://github.com/owner/repo/blob/${commit}/a.ts#L2)\n`,
+  );
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+  const missing = ['a.ts:2 is past the end of a.ts (1 lines)'];
+
+  for (const [origin, expected] of [
+    ['ssh://git@notgithub.com/owner/repo.git', []],
+    ['git@notgithub.com:owner/repo.git', []],
+    ['https://example.com/github.com/owner/repo', []],
+    ['ssh://git@GitHub.com:22/owner/repo.git', missing],
+    ['git@GITHUB.COM:owner/repo.git', missing],
+  ] as const) {
+    await git(root, 'remote', 'set-url', 'origin', origin);
+    const failures = await checkTargets(root, snapshot, { root });
+
+    assert.deepEqual(
+      failures.map(({ message }) => message),
+      expected,
+      origin,
+    );
+  }
+});
+
 test('committed mechanical checks ignore the untracked alias of a reviewed file', async () => {
   const text = '[obsolete](obsolete.md)\n';
 

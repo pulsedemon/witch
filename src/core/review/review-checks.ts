@@ -575,14 +575,22 @@ function markdownLines(text: string, quoted: Set<number>): MarkdownLine[] {
     const blockLinks = links(joined, definitions);
     const visible = writable(joined, blockLinks).split('\n');
     const split: Segment[][] = [[]];
+    // an image can close before its enclosing link. exclude the whole link from standalone citations.
+    const spans = blockLinks.toSorted((a, b) => b.offset - a.offset);
+    let start = 0;
 
     for (const part of joined) {
+      while (spans.length && spans.at(-1)!.end <= start) spans.pop();
+
+      const link = spans.at(-1);
+      const linked = part.code && link && link.offset < start;
+      start += part.raw.length;
       const pieces = part.raw.split('\n');
 
       for (const [position, raw] of pieces.entries()) {
         if (position) split.push([]);
 
-        if (raw)
+        if (raw && !linked)
           split.at(-1)!.push(
             // a code span keeps its whole text, so no one line of it reads as a citation
             pieces.length === 1 || part.code
@@ -823,7 +831,7 @@ function links(
       const to = explicit ? referenceEnd : i;
 
       if (explicit || canBeShortcut)
-        written = definitions.get(normalizeLabel(masked.slice(from, to)));
+        written = definitions.get(normalizeLabel(raw.slice(from, to)));
 
       if (referenceEnd !== undefined) end = referenceEnd + 1;
     }
@@ -1031,7 +1039,8 @@ function openBlock(
     previous === '' ||
     '(,=:[!&|?{};'.includes(previous) ||
     (previous === '>' && text[before(text, index) - 1] === '=') ||
-    word === 'return';
+    word === 'return' ||
+    word === 'yield';
 
   const settled = () =>
     line < end ? false : depth === 0 ? (line === end ? 'ok' : line) : false;
@@ -1165,6 +1174,7 @@ function openBlock(
 
     if (char === "'" || char === '"' || char === '`') {
       state = char;
+      word = '';
 
       continue;
     }
@@ -1184,6 +1194,7 @@ function openBlock(
 
     if (char === '/' && next !== '>' && previous !== '<' && operand(index)) {
       state = 'regex';
+      word = '';
       klass = false;
 
       continue;
@@ -1195,11 +1206,10 @@ function openBlock(
       continue;
     }
 
-    word = /[\w$]/.test(char)
-      ? !gap && /[\w$]/.test(previous)
-        ? word + char
-        : char
-      : '';
+    if (!/[\w$]/.test(char)) word = '';
+    else if (previous === '.') word = '.' + char;
+    else if (!gap && /[\w$]/.test(previous)) word += char;
+    else word = char;
 
     gap = false;
     previous = char;
@@ -1444,13 +1454,16 @@ async function repositoryOf(
     ),
   ]);
 
-  const match =
-    origin && /github\.com[:/]([^/]+)\/(.+?)(?:\.git)?$/.exec(origin);
+  const url =
+    origin &&
+    URL.parse(origin.replace(/^(?:[^/:@]+@)?([^/:@]+):(?!\/\/)/, 'ssh://$1/'));
 
-  return {
-    root,
-    ...(match ? { slug: `${match[1]}/${match[2]}` } : {}),
-  };
+  const slug =
+    url && url.hostname.toLowerCase() === 'github.com'
+      ? /^\/+([^/]+\/[^/]+?)(?:\.git)?\/?$/.exec(url.pathname)?.[1]
+      : undefined;
+
+  return { root, slug };
 }
 
 /** an absent file is undefined; null skips nonregular and out-of-scope references. */
