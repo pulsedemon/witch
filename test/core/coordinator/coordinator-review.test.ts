@@ -10,7 +10,6 @@ import {
   symlink,
   unlink,
   writeFile,
-  watch,
 } from 'node:fs/promises';
 import { getEventListeners } from 'node:events';
 import { promises as files } from 'node:fs';
@@ -31,7 +30,7 @@ import { coordinationFixture } from '../../fixtures/coordination.js';
 import { png } from '../../fixtures/png.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { withGit } from '../../fixtures/merged.js';
-import { until, within } from '../../fixtures/within.js';
+import { until, within, written } from '../../fixtures/within.js';
 import type { Outcome } from '../../fixtures/review-harness.js';
 import {
   claudeRoute,
@@ -874,6 +873,7 @@ for (const lookup of ['origin', 'blob'] as const) {
 
     const probe = await scratch('witch-review-git-');
     const started = join(h.cwd, 'mechanical-git-started');
+    await writeFile(started, '');
 
     await withGit(
       probe,
@@ -887,22 +887,23 @@ if (args.includes('ls-tree')) {
   return;
 }
 if (args.join(' ') === 'remote get-url origin' || (args[0] === 'cat-file' && args[1] === 'blob')) {
-  writeFileSync('mechanical-git-pid', String(process.pid));
-  require('node:fs').renameSync('mechanical-git-pid', 'mechanical-git-started');
+  writeFileSync('mechanical-git-started', process.pid + '\\n');
   setInterval(() => {}, 1000);
   return;
 }`,
       async () => {
-        const events = watch(h.cwd, { signal: t.signal });
-
-        const ready = (async () => {
-          for await (const event of events)
-            if (event.filename === basename(started)) return;
-        })();
-
         const reviewing = h.coordinator.review('plan.md');
-        await ready;
-        const pid = Number(await readFile(started, 'utf8'));
+        let text = '';
+
+        const ready = async () => {
+          text = await readFile(started, 'utf8');
+
+          return text.endsWith('\n');
+        };
+
+        await written(started, ready, t.signal);
+        const pid = Number(text);
+        assert.ok(pid > 0);
         await h.coordinator.interrupt();
 
         assert.equal(
