@@ -2,26 +2,19 @@ import { quote } from '../../src/shell.js';
 import assert from 'node:assert/strict';
 import stripAnsi from 'strip-ansi';
 import { execFile, spawn } from 'node:child_process';
-import { once } from 'node:events';
-import { existsSync } from 'node:fs';
-import {
-  mkdir,
-  readFile,
-  realpath,
-  rename,
-  symlink,
-  writeFile,
-} from 'node:fs/promises';
+import { existsSync, watch } from 'node:fs';
+import { mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
-import { eventually, unlessAborted, within } from '../fixtures/within.js';
+import { onChange, unlessAborted, within } from '../fixtures/within.js';
 import { StateStore } from '../../src/persistence/store.js';
 import { Screen } from '../../src/ui/terminal/screen.js';
 import { turnFrame } from '../fixtures/codex-adapter.js';
+import { writeMarker } from '../fixtures/codex-markers.js';
 import { png } from '../fixtures/png.js';
 
 interface DesktopEvent {
@@ -34,14 +27,48 @@ interface DesktopEvent {
   requested?: string;
 }
 
+/** the CLI records only Ink's output. Kitty image transmissions bypass its Screen. */
+function screenWriter(screen: Screen) {
+  let pending = '';
+
+  return (chunk: string) => {
+    const text = pending + chunk;
+    const open = text.lastIndexOf('\u001b_G');
+    let end = text.length;
+
+    if (open >= 0 && !text.includes('\u001b\\', open)) end = open;
+    else if (text.endsWith('\u001b_')) end -= 2;
+    else if (text.endsWith('\u001b')) end--;
+
+    pending = text.slice(end);
+    // eslint-disable-next-line no-control-regex
+    screen.write(text.slice(0, end).replace(/\u001b_G[^\u001b]*\u001b\\/g, ''));
+  };
+}
+
+test('splitting a Kitty transmission across writes keeps the next link in its column', () => {
+  const image = '\u001b_Gm=0;abcd\u001b\\';
+  const url = 'https://example.com/';
+  const link = `\u001b]8;;${url}\u0007X\u001b]8;;\u0007`;
+
+  for (let split = 1; split < image.length; split++) {
+    const screen = new Screen({ columns: 80, rows: 2 });
+    const write = screenWriter(screen);
+    write(image.slice(0, split));
+    write(image.slice(split) + link);
+    assert.equal(screen.linkAt(0, 0), url, `split at ${split}`);
+  }
+});
+
 test('the CLI opens the pressed link or image, copies selected text and runs queued prompts after desktop failures', async ({
   signal,
   annotate,
+  onTestFinished,
 }) => {
   const repository = fileURLToPath(new URL('../../', import.meta.url));
   const root = await scratch('witch-cli-desktop-');
   const cli = await compiledCli();
-  const project = join(root, 'project');
+  const project = join(root, 'test project');
   const bin = join(root, 'bin');
   await mkdir(project, { recursive: true });
   await mkdir(bin, { recursive: true });
@@ -92,6 +119,8 @@ test('the CLI opens the pressed link or image, copies selected text and runs que
     images: [`data:image/png;base64,${toolImage.toString('base64')}`],
   });
 
+  const badLink = `vscode://file${pathToFileURL(project).pathname}/bad%.md`;
+
   await files.append({
     id: 'text',
     kind: 'assistant',
@@ -99,11 +128,14 @@ test('the CLI opens the pressed link or image, copies selected text and runs que
     text: Array.from(
       { length: 80 },
       (_, i) =>
-        `[label${String(i + 1).padStart(3, '0')}](https://example.com/${i + 1}) [bad](vscode://file${project}/bad%.md) [memory](missing-note.md)`,
+        `[label${String(i + 1).padStart(3, '0')}](https://example.com/${i + 1}) [bad](<${badLink}>) [memory](missing-note.md)`,
     ).join('\n'),
   });
 
   await files.close();
+  signal.throwIfAborted();
+  const records = watch(project, { persistent: false });
+  onTestFinished(() => records.close());
   const spawned = performance.now();
 
   const child = spawn(
@@ -134,31 +166,46 @@ test('the CLI opens the pressed link or image, copies selected text and runs que
         FORCE_COLOR: '3',
         TERM: 'xterm-256color',
         CI: undefined,
+        CONTINUOUS_INTEGRATION: undefined,
+        INK_SCREEN_READER: undefined,
       },
       stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
     },
   );
 
-  const closed = once(child, 'close');
-  void closed.catch(() => {});
+  const failed = new AbortController();
+  child.on('error', (error) => failed.abort(error));
+  const waitSignal = AbortSignal.any([signal, failed.signal]);
+
+  const closed = new Promise<number | null>((resolve) =>
+    child.once('close', resolve),
+  );
+
+  // Vitest awaits these hooks in reverse order, even after a timeout or a failed release.
+  onTestFinished(async () => {
+    if (child.exitCode === null && child.signalCode === null)
+      child.kill('SIGTERM');
+
+    try {
+      await within(closed, 5000, 'CLI cleanup');
+    } catch (error) {
+      if (child.exitCode !== null || child.signalCode !== null) throw error;
+
+      child.kill('SIGKILL');
+      await within(closed, 5000, 'CLI kill');
+    }
+  });
+
+  onTestFinished(() => writeMarker(project, 'release'));
   const messages: DesktopEvent[] = [];
   const screen = new Screen({ columns: 80, rows: 30 });
+  const writeScreen = screenWriter(screen);
   let output = '';
   let stderr = '';
-  // the CLI's own Screen records only what Ink draws, so image transmissions, which go around Ink, are left out
-  let transmission = '';
 
-  child.stdout!.on('data', (chunk) => {
-    output += chunk.toString();
-    const text = transmission + chunk.toString();
-    const open = text.lastIndexOf('\u001b_G');
-
-    const end =
-      open >= 0 && !text.includes('\u001b\\', open) ? open : text.length;
-
-    transmission = text.slice(end);
-    // eslint-disable-next-line no-control-regex
-    screen.write(text.slice(0, end).replace(/\u001b_G[^\u001b]*\u001b\\/g, ''));
+  child.stdout!.setEncoding('utf8').on('data', (chunk: string) => {
+    output += chunk;
+    writeScreen(chunk);
   });
 
   child.stderr!.on('data', (chunk) => (stderr += chunk.toString()));
@@ -172,18 +219,34 @@ test('the CLI opens the pressed link or image, copies selected text and runs que
     } else messages.push(message);
   });
 
-  const wait = (name: string, check: () => unknown) => {
+  const subscribe = (notify: () => void) => {
+    child.stdout!.on('data', notify);
+    child.on('message', notify);
+    child.on('exit', notify);
+    records.on('change', notify);
+
+    return () => {
+      child.stdout!.off('data', notify);
+      child.off('message', notify);
+      child.off('exit', notify);
+      records.off('change', notify);
+    };
+  };
+
+  const wait = async (name: string, check: () => unknown) => {
     const started = performance.now();
 
-    return eventually(signal, name, async () => {
-      assert.equal(
-        child.exitCode,
-        null,
-        `${name}: exited ${child.exitCode}; ${stderr}`,
-      );
+    try {
+      await onChange(
+        subscribe,
+        async () => {
+          assert.equal(child.exitCode ?? child.signalCode, null, name);
 
-      return Boolean(await check());
-    }).catch((error: unknown) => {
+          return Boolean(await check());
+        },
+        waitSignal,
+      );
+    } catch (error) {
       const report = `${name}: ${stripAnsi(output)}\n${stderr}\n${JSON.stringify(
         {
           pid: child.pid,
@@ -199,7 +262,7 @@ test('the CLI opens the pressed link or image, copies selected text and runs que
       if (signal.aborted) void annotate(report);
 
       throw new Error(report, { cause: error });
-    });
+    }
   };
 
   const mouse = (
@@ -246,16 +309,8 @@ test('the CLI opens the pressed link or image, copies selected text and runs que
     );
   };
 
-  const finish = async (turn: number) => {
-    const path = join(project, `events-${turn}.json`);
-
-    await writeFile(
-      `${path}.next`,
-      JSON.stringify([turnFrame(`turn-${turn}`)]),
-    );
-
-    await rename(`${path}.next`, path);
-  };
+  const finish = (turn: number) =>
+    writeMarker(project, `events-${turn}.json`, [turnFrame(`turn-${turn}`)]);
 
   const linkCell = (matches: (url: string) => boolean) => {
     for (let row = 0; row < 30; row++)
@@ -268,258 +323,254 @@ test('the CLI opens the pressed link or image, copies selected text and runs que
     return undefined;
   };
 
-  try {
-    await wait(
-      'idle transcript',
-      () =>
-        output.includes('IDLE') &&
-        screen.linkAt(1, 4)?.startsWith('https://example.com/'),
-    );
+  await wait(
+    'idle transcript',
+    () =>
+      output.includes('IDLE') &&
+      screen.linkAt(1, 4)?.startsWith('https://example.com/'),
+  );
 
-    const first = screen.linkAt(1, 4)!;
-    const start = output.length;
-    write(mouse('press', 1, 4));
+  const first = screen.linkAt(1, 4)!;
+  const start = output.length;
+  write(mouse('press', 1, 4));
 
-    // the pointer handler writes the hand and records the pressed link in one call
-    await wait('the pressed link', () =>
-      output.slice(start).includes('\u001b]22;pointer\u0007'),
-    );
+  // the pointer handler writes the hand and records the pressed link in one call
+  await wait('the pressed link', () =>
+    output.slice(start).includes('\u001b]22;pointer\u0007'),
+  );
 
-    write('\u001b[5~');
+  write('\u001b[5~');
 
-    await wait(
-      'changed link',
-      () =>
-        screen.linkAt(1, 4)?.startsWith('https://example.com/') &&
-        screen.linkAt(1, 4) !== first,
-    );
+  await wait(
+    'changed link',
+    () =>
+      screen.linkAt(1, 4)?.startsWith('https://example.com/') &&
+      screen.linkAt(1, 4) !== first,
+  );
 
-    const changed = screen.linkAt(1, 4)!;
-    write(mouse('release', 1, 4));
+  const changed = screen.linkAt(1, 4)!;
+  write(mouse('release', 1, 4));
 
-    await wait('opened captured link', () =>
-      messages.some((m) => m.file === '/usr/bin/open'),
-    );
+  await wait('opened captured link', () =>
+    messages.some((m) => m.file === '/usr/bin/open'),
+  );
 
-    assert.deepEqual(messages.find((m) => m.file === '/usr/bin/open')!.args, [
-      first,
-    ]);
+  assert.deepEqual(messages.find((m) => m.file === '/usr/bin/open')!.args, [
+    first,
+  ]);
 
-    // the rows are labeled links, so the copy carries the address the pointer found
-    const expected = `label${changed.split('/').at(-1)!.padStart(3, '0')} (${changed})`;
+  // the rows are labeled links, so the copy carries the address the pointer found
+  const expected = `label${changed.split('/').at(-1)!.padStart(3, '0')} (${changed})`;
 
-    write(
-      mouse('press', 1, 4) +
-        mouse('drag', 8, 4) +
-        mouse('release', 8, 4) +
-        '\u001b[99;9u',
-    );
+  write(
+    mouse('press', 1, 4) +
+      mouse('drag', 8, 4) +
+      mouse('release', 8, 4) +
+      '\u001b[99;9u',
+  );
 
-    await wait('copied payload', () =>
-      messages.some((m) => m.file === '/usr/bin/pbcopy'),
-    );
+  await wait('copied payload', () =>
+    messages.some((m) => m.file === '/usr/bin/pbcopy'),
+  );
 
-    assert.equal(
-      messages.find((m) => m.file === '/usr/bin/pbcopy')!.text,
-      expected,
-    );
+  assert.equal(
+    messages.find((m) => m.file === '/usr/bin/pbcopy')!.text,
+    expected,
+  );
 
-    await wait('the copy sign', () => stripAnsi(output).includes('COPIED'));
+  await wait('the copy sign', () => stripAnsi(output).includes('COPIED'));
+  child.send('expire-copy');
 
-    // a complete phase row drawn after the last sign, so this copy's sign can't pass for a later copy's
-    await wait('the copy sign lapsed', () => {
-      const text = stripAnsi(output);
+  // a complete phase row drawn after the last sign, so this copy's sign can't pass for a later copy's
+  await wait('the copy sign lapsed', () => {
+    const text = stripAnsi(output);
 
-      return /IDLE[^\n]*\n/.test(text.slice(text.lastIndexOf('COPIED')));
+    return /IDLE[^\n]*\n/.test(text.slice(text.lastIndexOf('COPIED')));
+  });
+
+  const opens = () => messages.filter((m) => m.file === '/usr/bin/open').length;
+  assert.equal(opens(), 1);
+
+  const openRequests = (url?: string) =>
+    messages.filter(
+      (m) =>
+        m.requested === '/usr/bin/open' &&
+        (url === undefined || m.args?.[0] === url),
+    ).length;
+
+  const next = screen.linkAt(1, 5);
+  assert.ok(next);
+  const click = mouse('press', 1, 4) + mouse('release', 1, 4);
+  // the next row's link is requested after anything the double click opened
+  write(click + click + mouse('press', 1, 5) + mouse('release', 1, 5));
+  await wait('the next link requested', () => openRequests(next) > 0);
+  assert.equal(openRequests(changed), 1);
+  await wait('both links opened', () => opens() === 3);
+  let turn = 0;
+
+  for (const [kind, failure, errorText] of [
+    ['copy', '/usr/bin/pbcopy', 'fixture /usr/bin/pbcopy failed'],
+    ['open', '/usr/bin/open', 'fixture /usr/bin/open failed'],
+    ['malformed', 'none', 'URI malformed'],
+    ['memory', 'memoryDirectories', 'fixture memory lookup failed'],
+  ] as const) {
+    const held = ++turn;
+    await submit(`hold for ${kind}`);
+    await wait('held native turn', () => request(`turn-${held}`));
+    const queuedAt = output.length;
+    await submit('refused');
+
+    await wait('refused steer stays queued', async () => {
+      const steer = await request('steer');
+
+      return (
+        steer?.params.expectedTurnId === `turn-${held}` &&
+        steer.params.input[0].text === 'refused' &&
+        stripAnsi(output.slice(queuedAt)).includes('edit queued messages')
+      );
     });
 
-    const opens = () =>
-      messages.filter((m) => m.file === '/usr/bin/open').length;
+    await configure(failure);
 
-    assert.equal(opens(), 1);
+    const matches = (url: string) =>
+      kind === 'malformed'
+        ? url.includes('bad%.md')
+        : kind === 'memory'
+          ? url.endsWith('/missing-note.md')
+          : url.startsWith('https://example.com/');
 
-    const requests = (url: string) =>
-      messages.filter(
-        (m) => m.requested === '/usr/bin/open' && m.args?.[0] === url,
-      ).length;
+    // a drag in the same read as Page Up would target the previous page.
+    if (!linkCell(matches)) write('\u001b[5~');
 
-    const next = screen.linkAt(1, 5)!;
-    const click = mouse('press', 1, 4) + mouse('release', 1, 4);
-    // the next row's link is requested after anything the double click opened
-    write(click + click + mouse('press', 1, 5) + mouse('release', 1, 5));
-    await wait('the next link requested', () => requests(next) > 0);
-    assert.equal(requests(changed), 1);
-    await wait('both links opened', () => opens() === 3);
-    let turn = 0;
+    await wait('clickable target', () => linkCell(matches));
+    const cell = linkCell(matches)!;
+    const failedAt = output.length;
+    const requested = openRequests();
 
-    for (const [kind, failure, errorText] of [
-      ['copy', '/usr/bin/pbcopy', 'fixture /usr/bin/pbcopy failed'],
-      ['open', '/usr/bin/open', 'fixture /usr/bin/open failed'],
-      ['malformed', 'none', 'URI malformed'],
-      ['memory', 'memoryDirectories', 'fixture memory lookup failed'],
-    ] as const) {
-      const held = ++turn;
-      await submit(`hold for ${kind}`);
-      await wait('held native turn', () => request(`turn-${held}`));
-      const queuedAt = output.length;
-      await submit('refused');
-
-      await wait('refused steer stays queued', async () => {
-        const steer = await request('steer');
-
-        return (
-          steer?.params.expectedTurnId === `turn-${held}` &&
-          steer.params.input[0].text === 'refused' &&
-          stripAnsi(output.slice(queuedAt)).includes('edit queued messages')
-        );
-      });
-
-      await configure(failure);
-
-      const matches = (url: string) =>
-        kind === 'malformed'
-          ? url.includes('bad%.md')
-          : kind === 'memory'
-            ? url.endsWith('/missing-note.md')
-            : url.startsWith('https://example.com/');
-
-      write('\u001b[5~');
-      await wait('clickable target', () => linkCell(matches));
-      const cell = linkCell(matches)!;
-      const failedAt = output.length;
-      const opened = opens();
-
-      if (kind === 'copy')
-        write(
-          mouse('press', cell.column, cell.row) +
-            mouse('drag', cell.column + 7, cell.row) +
-            mouse('release', cell.column + 7, cell.row) +
-            '\u001b[99;9u',
-        );
-      else
-        write(
-          mouse('press', cell.column, cell.row) +
-            mouse('release', cell.column, cell.row),
-        );
-
-      write('\u001b[6~\u001b[6~');
-
-      await wait(`${kind} failure reported`, () =>
-        stripAnsi(output.slice(failedAt)).includes(errorText),
+    if (kind === 'copy')
+      write(
+        mouse('press', cell.column, cell.row) +
+          mouse('drag', cell.column + 7, cell.row) +
+          mouse('release', cell.column + 7, cell.row) +
+          '\u001b[99;9u',
       );
-
-      if (kind === 'copy')
-        assert.equal(
-          messages.filter((m) => m.file === '/usr/bin/pbcopy').length,
-          2,
-        );
-
-      if (kind === 'malformed' || kind === 'memory')
-        assert.equal(opens(), opened);
-
-      await configure('none');
-
-      if (kind === 'copy')
-        assert.ok(!stripAnsi(output.slice(failedAt)).includes('COPIED'));
-
-      await finish(held);
-      const next = ++turn;
-
-      await wait(`${kind} failure allows the followup`, () =>
-        request(`turn-${next}`),
-      );
-
-      assert.equal(
-        (await request(`turn-${next}`)).params.input[0].text,
-        'refused',
-      );
-
-      const idleAt = output.length;
-      await finish(next);
-
-      await wait('followup completed', () =>
-        output.slice(idleAt).includes('IDLE'),
-      );
-    }
-
-    /** clicks the bottom row of an image whose link `matches` accepts, resolving to the target the CLI opened. */
-    const open = async (name: string, matches: (url: string) => boolean) => {
-      // only a loaded image links to its file
-      const bottom = () => {
-        let found: { column: number; row: number } | undefined;
-
-        for (let row = 0; row < 30; row++)
-          for (let column = 0; column < 80; column++) {
-            const url = screen.linkAt(column, row);
-
-            if (url && matches(url)) found = { column, row };
-          }
-
-        return found;
-      };
-
-      await wait(name, bottom);
-      const cell = bottom()!;
-
+    else
       write(
         mouse('press', cell.column, cell.row) +
           mouse('release', cell.column, cell.row),
       );
 
-      // an earlier open's report can arrive after the notice its failure showed
-      const opened = () =>
-        messages.find(
-          (m) => m.file === '/usr/bin/open' && matches(m.args![0]!),
-        );
+    write('\u001b[6~\u001b[6~');
 
-      await wait(`${name} opened`, opened);
+    await wait(`${kind} failure reported`, () =>
+      stripAnsi(output.slice(failedAt)).includes(errorText),
+    );
 
-      return opened()!.args![0]!;
+    if (kind === 'copy') {
+      await wait('failed copy returned', () =>
+        messages.some((m) => m.file === '/usr/bin/pbcopy' && m.failed),
+      );
+
+      assert.equal(
+        messages.filter((m) => m.file === '/usr/bin/pbcopy').length,
+        2,
+      );
+    }
+
+    await configure('none');
+
+    if (kind === 'malformed' || kind === 'memory')
+      assert.equal(openRequests(), requested);
+
+    if (kind === 'copy')
+      assert.ok(!stripAnsi(output.slice(failedAt)).includes('COPIED'));
+
+    await finish(held);
+    const next = ++turn;
+
+    await wait(`${kind} failure allows the followup`, () =>
+      request(`turn-${next}`),
+    );
+
+    assert.equal(
+      (await request(`turn-${next}`)).params.input[0].text,
+      'refused',
+    );
+
+    const idleAt = output.length;
+    await finish(next);
+
+    await wait('followup completed', () =>
+      output.slice(idleAt).includes('IDLE'),
+    );
+  }
+
+  const shotLink = pathToFileURL(shot).href;
+
+  const open = async (name: string, matches: (url: string) => boolean) => {
+    const bottom = () => {
+      let found: { column: number; row: number; url: string } | undefined;
+
+      for (let row = 0; row < 30; row++)
+        for (let column = 0; column < 80; column++) {
+          const url = screen.linkAt(column, row);
+
+          if (url && matches(url)) found = { column, row, url };
+        }
+
+      return found;
     };
 
-    write('\u001b[5~'.repeat(10));
-    // open gets the real path, which differs where TMPDIR sits under a symlink such as macOS /var
-    const shotLink = pathToFileURL(await realpath(shot)).href;
-    await open('screenshot image', (url) => url === shotLink);
-    const focused = output.length;
-    write('\t');
+    await wait(name, bottom);
+    const cell = bottom()!;
 
-    await wait('tool focus', () =>
-      stripAnsi(output.slice(focused)).includes('TOOLS'),
+    assert.equal(
+      existsSync(fileURLToPath(cell.url)),
+      cell.url === shotLink,
+      cell.url,
     );
 
-    write('\r');
-
-    const saved = await open('tool image', (url) =>
-      url.includes('witch-images-'),
+    write(
+      mouse('press', cell.column, cell.row) +
+        mouse('release', cell.column, cell.row),
     );
 
-    assert.deepEqual(await readFile(fileURLToPath(saved)), toolImage);
-
-    assert.ok(
-      fileURLToPath(saved).startsWith(
-        join(store.root, 'staging', String(child.pid), 'witch-images-'),
+    await wait(`${name} opened`, () =>
+      messages.some(
+        (m) => m.file === '/usr/bin/open' && m.args?.[0] === cell.url,
       ),
-      saved,
     );
 
-    // an idle Ctrl+C asks for a second press before exiting
-    write('\u0003\u0003');
-    const [code, exitSignal] = await unlessAborted(closed, signal);
-    assert.equal(code, 0, `${stderr} ${exitSignal}`);
-    assert.equal(existsSync(fileURLToPath(saved)), false);
-  } finally {
-    await writeFile(join(project, 'release'), 'yes');
+    return cell.url;
+  };
 
-    if (child.exitCode === null && child.signalCode === null) {
-      child.kill('SIGTERM');
+  write('\u001b[5~'.repeat(10));
+  await open('screenshot image', (url) => url === shotLink);
+  const focused = output.length;
+  write('\t');
 
-      try {
-        await within(closed, 5000, 'CLI cleanup');
-      } catch {
-        child.kill('SIGKILL');
-        await within(closed, 5000, 'CLI kill');
-      }
-    }
-  }
+  await wait('tool focus', () =>
+    stripAnsi(output.slice(focused)).includes('TOOLS'),
+  );
+
+  write('\r');
+
+  const saved = await open('tool image', (url) =>
+    url.includes('witch-images-'),
+  );
+
+  assert.deepEqual(await readFile(fileURLToPath(saved)), toolImage);
+
+  assert.ok(
+    fileURLToPath(saved).startsWith(
+      join(store.root, 'staging', String(child.pid), 'witch-images-'),
+    ),
+    saved,
+  );
+
+  // an idle Ctrl+C asks for a second press before exiting
+  write('\u0003\u0003');
+  const code = await unlessAborted(closed, waitSignal);
+  assert.equal(code, 0, `${stderr} ${child.signalCode}`);
+  assert.equal(existsSync(fileURLToPath(saved)), false);
 });
