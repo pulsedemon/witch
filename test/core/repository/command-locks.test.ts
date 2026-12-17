@@ -12,10 +12,11 @@ import { runCommand } from '../../../src/core/repository/command.js';
 import { openLocked, tryOpenLocked } from '../../../src/persistence/lock.js';
 import {
   guardExit,
-  killMembers,
+  endMembers,
   memberScript,
 } from '../../fixtures/lock-guard.js';
 import { scratch } from '../../fixtures/scratch.js';
+import { quote } from '../../../src/shell.js';
 import { settled, written } from '../../fixtures/within.js';
 
 /** runs `script` under `sh` with a held lock and a FIFO that reports the guard's exit; `free` says whether the lock can be taken. */
@@ -46,7 +47,7 @@ async function guarded(
   const done = settled(run);
 
   onTestFinished(async () => {
-    await killMembers(log);
+    await endMembers(log);
     await lock.close().catch(() => {});
     await guard.writer.close().catch(() => {});
   });
@@ -137,21 +138,14 @@ test('a member left unreaped by a parent outside the group does not hold the loc
   const command = await guarded(
     signal,
     (log) =>
-      `perl -e 'my $c = fork; exit 0 unless $c; setpgrp(0, 0); open my $l, ">>", "${log}"; print $l "parent $$\\n"; close $l; sleep 60' >/dev/null 2>&1 &`,
+      `perl -e 'my $c = fork; exit 0 unless $c; setpgrp(0, 0); open my $l, ">>", $ARGV[0]; print $l "parent $$\\n"; close $l; sleep 1 while -e $ARGV[0]' ${quote(log)} >/dev/null 2>&1 &`,
   );
 
-  const parent = Number(
-    (await command.logged((line) => line.startsWith('parent '))).slice(7),
-  );
-
-  try {
-    await command.run;
-    await command.lock.close();
-    assert.equal(await command.free(), true);
-    await command.exited();
-  } finally {
-    process.kill(parent, 'SIGKILL');
-  }
+  await command.logged((line) => line.startsWith('parent '));
+  await command.run;
+  await command.lock.close();
+  assert.equal(await command.free(), true);
+  await command.exited();
 });
 
 test('a command that cannot start fails and frees its lock', async ({
@@ -217,7 +211,7 @@ for (const mode of ['exit', 'execve'])
       await free!.close();
     } finally {
       child.kill('SIGKILL');
-      await killMembers(log);
+      await endMembers(log);
       await guard.writer.close().catch(() => {});
     }
   });
@@ -265,7 +259,7 @@ test('a guarded command gets the NODE_OPTIONS its guard starts without', async (
   try {
     const { stdout } = await runCommand(
       'sh',
-      ['-c', 'printf %s "$NODE_OPTIONS"'],
+      ['-c', 'printf %s/%s "$NODE_OPTIONS" "$WITCH_GUARD_NODE_OPTIONS"'],
       {
         cwd,
         timeout: 0,
@@ -275,7 +269,7 @@ test('a guarded command gets the NODE_OPTIONS its guard starts without', async (
       },
     );
 
-    assert.equal(stdout, options);
+    assert.equal(stdout, `${options}/`);
   } finally {
     await lock.close();
   }

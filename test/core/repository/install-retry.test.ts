@@ -29,7 +29,7 @@ import { git } from '../../fixtures/git.js';
 import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
 import {
   guardExit,
-  killMembers,
+  endMembers,
   memberScript,
 } from '../../fixtures/lock-guard.js';
 import { within, written } from '../../fixtures/within.js';
@@ -743,7 +743,7 @@ test("a close during the build returns at its deadline, stays recorded, and leav
   const guard = await guardExit(cwd);
 
   onTestFinished(async () => {
-    await killMembers(log);
+    await endMembers(log);
     await guard.writer.close().catch(() => {});
   });
 

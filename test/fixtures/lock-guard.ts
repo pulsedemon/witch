@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { open, readFile } from 'node:fs/promises';
+import { open, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { quote } from '../../src/shell.js';
@@ -35,33 +35,19 @@ export async function guardExit(cwd: string) {
 
 /**
  * a shell script whose background member logs `member <pid>` and each SIGTERM as `term` to `log`. the member ignores
- * SIGTERM, or exits at its `exitOn`th; the script waits for it unless `leave` lets the leader exit first.
+ * SIGTERM, or exits at its `exitOn`th, and exits once `log` is gone; the script waits for it unless `leave` lets the
+ * leader exit first.
  */
 export function memberScript(
   log: string,
   { exitOn = Infinity, leave = false } = {},
 ) {
-  const member = `const fs = require('node:fs'); let terms = 0; process.on('SIGTERM', () => { fs.appendFileSync(${JSON.stringify(log)}, 'term\\n'); if (++terms >= ${exitOn}) process.exit(0); }); fs.appendFileSync(${JSON.stringify(log)}, 'member ' + process.pid + '\\n'); setInterval(() => {}, 1000);`;
+  const member = `const fs = require('node:fs'); let terms = 0; process.on('SIGTERM', () => { fs.appendFileSync(${JSON.stringify(log)}, 'term\\n'); if (++terms >= ${exitOn}) process.exit(0); }); fs.appendFileSync(${JSON.stringify(log)}, 'member ' + process.pid + '\\n'); setInterval(() => { if (!fs.existsSync(${JSON.stringify(log)})) process.exit(0); }, 100);`;
 
   return `${quote(process.execPath)} -e ${quote(member)} &${leave ? '' : ' wait'}`;
 }
 
-/** kills each member `log` names that still runs the member script, so a failed test leaves none holding its lock. */
-export async function killMembers(log: string) {
-  const text = await readFile(log, 'utf8').catch(() => '');
-
-  for (const [, pid] of text.matchAll(/^member (\d+)$/gm)) {
-    // an exited member's pid can belong to another process by now; only a member's arguments name this log
-    const args = await execute('ps', ['-ww', '-o', 'args=', '-p', pid!]).then(
-      ({ stdout }) => stdout,
-      () => '',
-    );
-
-    if (args.includes(JSON.stringify(log)))
-      try {
-        process.kill(Number(pid), 'SIGKILL');
-      } catch {
-        // exited since
-      }
-  }
+/** removes `log`, which ends every member writing to it, so a failed test leaves none holding its lock. */
+export async function endMembers(log: string) {
+  await rm(log, { force: true });
 }

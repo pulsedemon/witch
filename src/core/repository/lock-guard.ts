@@ -3,16 +3,18 @@
  * so a lock outlasts a Witch that exits or execs before its command stops. its children get /dev/null in those slots,
  * since Linux would otherwise pass the locks on. it signals the group only once stdin names a stop signal, which it
  * catches itself, then repeats that signal every 50 ms. self-contained, so it never loads files a rebuild replaces.
- * argv[1] is the JSON of the membership query, the command, its arguments, the number of lock descriptors and the
- * command's `NODE_OPTIONS`, which the guard starts without; it exits with the command's result.
+ * argv[1] is the JSON of the membership query, the command, its arguments and the number of lock descriptors. the
+ * guard starts without `NODE_OPTIONS` and restores it for the command from `WITCH_GUARD_NODE_OPTIONS`; it exits with
+ * the command's result.
  */
 export const lockGuard = `
 const { spawn } = require('node:child_process');
 const { openSync } = require('node:fs');
 const { constants } = require('node:os');
-const [query, command, args, held, nodeOptions] = JSON.parse(process.argv[1]);
+const [query, command, args, held] = JSON.parse(process.argv[1]);
 const slots = Array(held).fill(openSync('/dev/null', 'r'));
-const env = nodeOptions === null ? process.env : { ...process.env, NODE_OPTIONS: nodeOptions };
+const { WITCH_GUARD_NODE_OPTIONS: nodeOptions, ...inherited } = process.env;
+const env = nodeOptions === undefined ? inherited : { ...inherited, NODE_OPTIONS: nodeOptions };
 for (const name of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(name, () => {});
 let stop;
 let result;
