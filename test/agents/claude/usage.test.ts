@@ -853,7 +853,7 @@ test(
     await f.cleared();
     await f.main.emit(idle);
     await turn;
-    await f.main.barrier();
+    await f.totals();
     assert.equal(f.helpers.length, 1);
     assert.equal(f.session.closed, false);
     assert.equal(f.session.info.id, sessionId);
