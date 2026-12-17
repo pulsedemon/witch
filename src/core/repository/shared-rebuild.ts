@@ -130,12 +130,15 @@ export async function sharedRebuild(
   rebuild: () => Promise<RebuildResult>,
   {
     signal,
+    closing,
     waiting,
     failure,
     record,
     settle,
   }: {
     signal?: AbortSignal;
+    /** Witch's close, after which an interrupted attempt publishes its receipt without waiting for admission. */
+    closing?: AbortSignal;
     waiting(): void;
 
     failure(error: unknown): Error;
@@ -247,8 +250,12 @@ export async function sharedRebuild(
     }
 
     try {
-      lock = await admission(directory);
-      await settle?.();
+      // an interrupted attempt has nothing to settle, and a close can't wait for another Witch's admission
+      if (!(closing?.aborted && 'interrupted' in outcome)) {
+        lock = await admission(directory);
+        await settle?.();
+      }
+
       // the final newline publishes a complete receipt. already-open readers survive its unlink.
       await receipt.writeFile(`${JSON.stringify(outcome)}\n`);
     } catch (cause) {

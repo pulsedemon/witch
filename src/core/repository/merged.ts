@@ -93,6 +93,7 @@ export async function runMergeCleanup(
     conversation: { id, cwd },
     install,
     signal,
+    closing,
     notice,
     installNotice,
   }: {
@@ -101,6 +102,7 @@ export async function runMergeCleanup(
     conversation: Conversation;
     install?: string;
     signal: AbortSignal;
+    closing?: AbortSignal;
     notice(text: string): void;
     installNotice: ReturnType<typeof installNotices>;
   },
@@ -138,6 +140,7 @@ export async function runMergeCleanup(
 
       const text = await refreshInstall(install, pullRequest.base, undefined, {
         signal,
+        closing,
         progress: refresh,
         held: () => peerTurnIn(store, id, install, signal),
         notice,
@@ -980,8 +983,7 @@ async function leaveBranch(
       stopped,
     );
 
-  // after the fetch, which can take a while: the watch's status is seconds old, and a commit made meanwhile would
-  // go with the branch
+  // after the fetch, which can be slow: the watch's status is seconds old, and a newer commit would go with the branch
   const status = await read(git).catch(stopped);
 
   if (status.branch !== branch || changed(status)) return 'changed';

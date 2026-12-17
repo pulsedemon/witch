@@ -11,7 +11,8 @@ import {
   stopDeadline,
   stopOptions,
 } from '../../agents/shutdown.js';
-import { processTable } from '../../persistence/process.js';
+import { membershipQuery, processTable } from '../../persistence/process.js';
+import { lockGuard } from './lock-guard.js';
 import type { Run } from './repository.js';
 
 const execute = promisify(execFile);
@@ -24,7 +25,7 @@ export async function runCommand(
   options: Parameters<Run>[2],
   input?: CommandInput,
 ): ReturnType<Run> {
-  if (options.signal || input)
+  if (options.signal || input || options.locks)
     return cancellable(
       command,
       args,
@@ -189,19 +190,39 @@ function cancellableProcess(
   mode: 'buffered' | 'input' | 'streaming',
 ) {
   signal.throwIfAborted();
+  // the guard alone signals and watches its group, and its exit confirms the group has stopped
+  const guarded = mode === 'buffered' && !!options.locks?.length;
 
-  const child = spawn(command, args, {
-    cwd: options.cwd,
-    env: options.env,
-    detached: true,
-    stdio: [mode === 'buffered' ? 'ignore' : 'pipe', 'pipe', 'pipe'],
-  });
+  const child = guarded
+    ? spawn(
+        process.execPath,
+        ['-e', lockGuard, JSON.stringify([membershipQuery, command, args])],
+        {
+          cwd: options.cwd,
+          env: options.env,
+          detached: true,
+          stdio: [
+            'pipe',
+            'pipe',
+            'pipe',
+            ...options.locks!.map(({ fd }) => fd),
+          ],
+        },
+      )
+    : spawn(command, args, {
+        cwd: options.cwd,
+        env: options.env,
+        detached: true,
+        stdio: [mode === 'buffered' ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+      });
+
+  if (guarded) child.stdin!.on('error', () => {});
 
   let error: Error | undefined;
   let stopped = false;
   let timedOut = false;
   /** the command's group, until a signal finds it without a member, since an empty group's id can be reused. */
-  let group = child.pid;
+  let group = guarded ? undefined : child.pid;
   let watch: ReturnType<typeof setInterval> | undefined;
   let escalate: ReturnType<typeof setTimeout> | undefined;
 
@@ -225,6 +246,8 @@ function cancellableProcess(
   const interrupt = () => {
     stopped = true;
     signalOwned(stopSignal);
+
+    if (guarded && child.stdin!.writable) child.stdin!.end(`${stopSignal}\n`);
 
     if (mode === 'input' && group !== undefined)
       escalate ??= setTimeout(() => signalOwned('SIGKILL'), 250);
@@ -269,10 +292,16 @@ function cancellableProcess(
 
     overdueTimer = setTimeout(
       () => {
-        if (mode === 'streaming') {
+        if (mode === 'streaming' || guarded) {
           child.stdin?.destroy();
           child.stdout?.destroy();
           child.stderr?.destroy();
+        }
+
+        // the guard holds the locks from here, so nothing of the command may keep Witch running
+        if (guarded) {
+          clearTimeout(timer);
+          child.unref();
         }
 
         overdue.reject(new NativeStopTimeout());
@@ -290,6 +319,15 @@ function cancellableProcess(
   };
 
   signal.addEventListener('abort', stop, { once: true });
+
+  const released = () => {
+    const deadline = stopOptions(options.release)?.deadline;
+
+    if (deadline !== undefined) expire(deadline);
+  };
+
+  if (options.release?.aborted) released();
+  else options.release?.addEventListener('abort', released, { once: true });
 
   const settling = (async () => {
     const closed = await new Promise<{
@@ -357,6 +395,7 @@ function cancellableProcess(
     .finally(() => {
       clearTimeout(overdueTimer);
       signal.removeEventListener('abort', stop);
+      options.release?.removeEventListener('abort', released);
     });
 
   return {

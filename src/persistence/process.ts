@@ -39,6 +39,23 @@ for my $record (@records) {
 }
 `;
 
+/** a command printing each process as a `pid pgid state` line, the state starting with Z for a zombie, from the kernel on macOS. */
+export const membershipQuery: readonly string[] =
+  process.platform === 'linux'
+    ? ['/bin/ps', '-A', '-o', 'pid=,pgid=,stat=']
+    : [
+        '/usr/bin/perl',
+        '-e',
+        `${kernelProcesses}
+for my $record (@records) {
+  print join(' ',
+    unpack('i', substr($record, 40, 4)),
+    unpack('i', substr($record, 564, 4)),
+    unpack('C', substr($record, 36, 1)) == 5 ? 'Z' : 'R'), "\\n";
+}
+`,
+      ];
+
 // argc, then the saved executable path padded to eight bytes on 64-bit macOS, then argv, the environment and the
 // kernel's own strings. ps replaces argument separators with spaces; KERN_PROCARGS2 preserves them.
 const argumentsReader = `

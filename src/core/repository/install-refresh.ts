@@ -173,8 +173,11 @@ export async function refreshInstall(
     progress = {},
     notice,
     held,
+    closing,
   }: {
     signal?: AbortSignal;
+    /** Witch's close, whose `NativeStop` deadline releases a stopped build. */
+    closing?: AbortSignal;
     progress?: InstallProgress;
     notice?(text: string): void;
 
@@ -241,6 +244,7 @@ export async function refreshInstall(
         await rm(pending, { force: true });
     },
     signal,
+    closing,
     failure,
     waiting: () =>
       notice?.(
@@ -278,6 +282,7 @@ export async function refreshInstall(
     if (!lock) return busy;
 
     let failed = false;
+    let building = false;
 
     const occupied = async () => {
       const reason = await held?.();
@@ -400,14 +405,22 @@ export async function refreshInstall(
       }
 
       if (!progress.built) {
+        building = true;
+
         await run('pnpm', ['build'], {
           cwd: root,
           timeout: 300_000,
           ...(signal ? { signal } : {}),
+          ...(closing ? { release: closing } : {}),
           // the build defers SIGTERM across the two dist renames so a stop can't leave dist missing
           killSignal: 'SIGTERM',
+          // a build member that outlives a stop keeps the checkout locked
+          locks: lock.handles(),
+        }).catch((error: unknown) => {
+          throw signal?.aborted ? signal.reason : error;
         });
 
+        building = false;
         progress.built = true;
       }
 
@@ -418,7 +431,8 @@ export async function refreshInstall(
       if (error === signal?.reason) {
         settled = false;
 
-        if (progress.checkout?.target)
+        // a build follows a confirmed fast-forward, and its stop leaves no time to spare
+        if (progress.checkout?.target && !building)
           await gitIn(root, AbortSignal.timeout(1000))('rev-parse', 'HEAD')
             .then((head) => reconcilePull(progress.checkout!, head))
             .catch(() => (progress.unconfirmed = true));
@@ -446,7 +460,15 @@ export async function retryRefresh(
   base: string,
   signal: AbortSignal,
   notice: (text: string) => void,
-  { run, held }: { run?: Run; held?: () => Promise<string | undefined> } = {},
+  {
+    run,
+    held,
+    closing,
+  }: {
+    run?: Run;
+    held?: () => Promise<string | undefined>;
+    closing?: AbortSignal;
+  } = {},
 ): Promise<string | undefined> {
   const progress: InstallProgress = { recorded: true };
 
@@ -455,6 +477,7 @@ export async function retryRefresh(
       signal,
       progress,
       held,
+      closing,
     });
 
     if (progress.built) notice(text);

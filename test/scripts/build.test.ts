@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { constants } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { cp, readFile, readdir, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
@@ -7,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { test } from 'vitest';
 import { runCommand } from '../../src/core/repository/command.js';
+import { openLocked, tryOpenLocked } from '../../src/persistence/lock.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
 import { eventually, exists } from '../fixtures/within.js';
@@ -96,57 +98,78 @@ test(
   },
 );
 
-test(
-  'a build stopped with SIGTERM between its two renames still publishes the complete new build',
-  buildTimeout,
-  async ({ signal }) => {
-    const { root, output } = await previousBuild();
-    const expected = await snapshot(output);
-    await writeFile(join(output, 'stale.js'), '// removed source file\n');
-    await symlink(join(repository, 'node_modules'), join(root, 'node_modules'));
-    await symlink(join(repository, 'package.json'), join(root, 'package.json'));
-    const marks = await scratch('witch-build-marks-');
-    const held = join(marks, 'held');
-    const terminated = join(marks, 'terminated');
-    const controller = new AbortController();
+for (const guarded of [false, true])
+  test(
+    `a build stopped with SIGTERM between its two renames still publishes the complete new build${guarded ? ' and frees its lock once it exits' : ''}`,
+    buildTimeout,
+    async ({ signal }) => {
+      const { root, output } = await previousBuild();
+      const expected = await snapshot(output);
+      await writeFile(join(output, 'stale.js'), '// removed source file\n');
 
-    const run = runCommand(process.execPath, [script, output], {
-      cwd: repository,
-      timeout: buildTimeout.timeout,
-      signal: controller.signal,
-      killSignal: 'SIGTERM',
-      env: {
-        ...process.env,
-        BUILD_HOLD_MARKS: marks,
-        NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=data:text/javascript,${encodeURIComponent(holdSecondRename)}`,
-      },
-    });
+      await symlink(
+        join(repository, 'node_modules'),
+        join(root, 'node_modules'),
+      );
 
-    run.catch(() => {});
+      await symlink(
+        join(repository, 'package.json'),
+        join(root, 'package.json'),
+      );
 
-    await eventually(signal, 'the build to reach its second rename', () =>
-      exists(held),
-    );
+      const marks = await scratch('witch-build-marks-');
+      const held = join(marks, 'held');
+      const terminated = join(marks, 'terminated');
+      const controller = new AbortController();
+      const lockPath = join(marks, 'lock');
 
-    controller.abort();
-    await assert.rejects(run, { name: 'AbortError' });
-    assert.equal(await exists(terminated), true);
-    assert.deepEqual(await snapshot(output), expected);
+      const lock = await openLocked(
+        lockPath,
+        constants.O_RDWR | constants.O_CREAT,
+      );
 
-    assert.deepEqual((await readdir(root)).sort(), [
-      'dist',
-      'node_modules',
-      'package.json',
-    ]);
+      const run = runCommand(process.execPath, [script, output], {
+        cwd: repository,
+        timeout: buildTimeout.timeout,
+        signal: controller.signal,
+        killSignal: 'SIGTERM',
+        ...(guarded ? { locks: [lock] } : {}),
+        env: {
+          ...process.env,
+          BUILD_HOLD_MARKS: marks,
+          NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=data:text/javascript,${encodeURIComponent(holdSecondRename)}`,
+        },
+      });
 
-    const { stdout } = await execute(process.execPath, [
-      join(output, 'cli.js'),
-      '--help',
-    ]);
+      run.catch(() => {});
 
-    assert.match(stdout, /^Usage: witch\b/);
-  },
-);
+      await eventually(signal, 'the build to reach its second rename', () =>
+        exists(held),
+      );
+
+      controller.abort();
+      await assert.rejects(run, { name: 'AbortError' });
+      await lock.close();
+      const free = await tryOpenLocked(lockPath, constants.O_RDONLY);
+      assert.notEqual(free, undefined);
+      await free!.close();
+      assert.equal(await exists(terminated), true);
+      assert.deepEqual(await snapshot(output), expected);
+
+      assert.deepEqual((await readdir(root)).sort(), [
+        'dist',
+        'node_modules',
+        'package.json',
+      ]);
+
+      const { stdout } = await execute(process.execPath, [
+        join(output, 'cli.js'),
+        '--help',
+      ]);
+
+      assert.match(stdout, /^Usage: witch\b/);
+    },
+  );
 
 test(
   'a failed build preserves the completed build and removes its staging directory',

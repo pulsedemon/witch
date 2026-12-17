@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { realpathSync, watch } from 'node:fs';
 import type { FSWatcher } from 'node:fs';
 import { stat } from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
@@ -222,6 +223,10 @@ export type Run = (
     maxBuffer?: number;
     /** what stops the command on abort, timeout or overflow; SIGKILL unless given. */
     killSignal?: NodeJS.Signals;
+    /** held by a guard leading the command's group until no member lives, even after Witch exits; buffered commands only. */
+    locks?: FileHandle[];
+    /** a `NativeStop` here releases the caller at its deadline, even after an earlier stop without one. */
+    release?: AbortSignal;
   },
 ) => Promise<{ stdout: string; stderr?: string }>;
 

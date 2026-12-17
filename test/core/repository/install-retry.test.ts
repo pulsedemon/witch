@@ -12,6 +12,8 @@ import {
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
+import { NativeStop } from '../../../src/agents/shutdown.js';
+import { runCommand } from '../../../src/core/repository/command.js';
 import { tryOpenLocked } from '../../../src/persistence/lock.js';
 import { quote } from '../../../src/shell.js';
 import {
@@ -25,7 +27,8 @@ import { scratch } from '../../fixtures/scratch.js';
 import { merged } from '../../fixtures/merged.js';
 import { git } from '../../fixtures/git.js';
 import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
-import { within } from '../../fixtures/within.js';
+import { guardExit, memberScript } from '../../fixtures/lock-guard.js';
+import { within, written } from '../../fixtures/within.js';
 
 configureGitEnvironment();
 
@@ -717,4 +720,72 @@ test('a fresh request waiting for a previous build to publish stays recorded if 
     syncBuiltinESMExports();
     await Promise.allSettled([leader, next]);
   }
+});
+
+test("a close during the build returns at its deadline, stays recorded, and leaves the checkout locked until the build's member exits", async ({
+  signal,
+}) => {
+  const { install, recorded } = await installed();
+  await git(install, 'switch', '-c', 'elsewhere');
+
+  await refreshInstall(install, 'main', async () =>
+    assert.fail('off the base'),
+  );
+
+  await git(install, 'switch', 'main');
+  const cwd = await scratch('witch-refresh-member-');
+  const log = join(cwd, 'log');
+  await writeFile(log, '');
+  const guard = await guardExit(cwd);
+  const stop = new AbortController();
+  const close = new AbortController();
+  const posted: string[] = [];
+
+  const retry = retryRefresh(
+    install,
+    'main',
+    stop.signal,
+    (text) => posted.push(text),
+    {
+      closing: close.signal,
+      run: async (_, args, options) =>
+        args[0] === 'build'
+          ? runCommand('sh', ['-c', memberScript(log)], {
+              ...options,
+              locks: [...options.locks!, guard.writer],
+            })
+          : { stdout: '' },
+    },
+  );
+
+  const lines = async () => (await readFile(log, 'utf8')).split('\n');
+
+  await written(
+    log,
+    async () => (await lines()).some((line) => line.startsWith('member ')),
+    signal,
+  );
+
+  const member = Number(
+    (await lines()).find((line) => line.startsWith('member '))!.slice(7),
+  );
+
+  close.abort(new NativeStop({ deadline: performance.now() }));
+  stop.abort();
+  assert.equal(await retry, undefined);
+  assert.deepEqual(posted, []);
+  assert.deepEqual(await recorded(), ['main']);
+
+  const checkout = await tryOpenLocked(
+    join(install, '.git'),
+    constants.O_RDONLY,
+  );
+
+  assert.equal(checkout, undefined, 'the guard still holds the checkout');
+  process.kill(member, 'SIGKILL');
+  await guard.exited();
+  assert.equal(await retryDue(install), 'main');
+  const free = await tryOpenLocked(join(install, '.git'), constants.O_RDONLY);
+  assert.notEqual(free, undefined);
+  await free!.close();
 });

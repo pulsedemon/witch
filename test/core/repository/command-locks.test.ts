@@ -1,0 +1,209 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { constants } from 'node:fs';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { test } from 'vitest';
+import { NativeStop, NativeStopTimeout } from '../../../src/agents/shutdown.js';
+import { runCommand } from '../../../src/core/repository/command.js';
+import { openLocked, tryOpenLocked } from '../../../src/persistence/lock.js';
+import { guardExit, memberScript } from '../../fixtures/lock-guard.js';
+import { scratch } from '../../fixtures/scratch.js';
+import { settled, written } from '../../fixtures/within.js';
+
+/** runs `script` under `sh` with a held lock and a FIFO that reports the guard's exit; `free` says whether the lock can be taken. */
+async function guarded(
+  signal: AbortSignal,
+  script: (log: string) => string,
+  command = 'sh',
+) {
+  const cwd = await scratch('witch-command-locks-');
+  const log = join(cwd, 'log');
+  await writeFile(log, '');
+  const path = join(cwd, 'lock');
+  const lock = await openLocked(path, constants.O_RDWR | constants.O_CREAT);
+  const guard = await guardExit(cwd);
+  const stop = new AbortController();
+  const close = new AbortController();
+
+  const run = runCommand(command, ['-c', script(log)], {
+    cwd,
+    timeout: 0,
+    signal: stop.signal,
+    release: close.signal,
+    killSignal: 'SIGTERM',
+    locks: [lock, guard.writer],
+  });
+
+  run.catch(() => {});
+  const lines = async () => (await readFile(log, 'utf8')).split('\n');
+
+  const logged = async (match: (line: string) => boolean) => {
+    await written(log, async () => (await lines()).some(match), signal);
+
+    return (await lines()).find(match)!;
+  };
+
+  const member = async () =>
+    Number((await logged((line) => line.startsWith('member '))).slice(7));
+
+  return {
+    run,
+    stop,
+    close,
+    lock,
+    exited: guard.exited,
+    logged,
+    member,
+    free: async () => {
+      const probe = await tryOpenLocked(path, constants.O_RDONLY);
+      await probe?.close();
+
+      return probe !== undefined;
+    },
+  };
+}
+
+test('a released command leaves its lock with the guard until a member ignoring SIGTERM exits', async ({
+  signal,
+}) => {
+  const command = await guarded(signal, (log) => memberScript(log));
+  const member = await command.member();
+  command.stop.abort();
+  await command.logged((line) => line === 'term');
+  assert.equal(settled(command.run)(), false, 'a stop without a release waits');
+  command.close.abort(new NativeStop({ deadline: performance.now() }));
+  await assert.rejects(command.run, NativeStopTimeout);
+  await command.lock.close();
+  assert.equal(await command.free(), false);
+  process.kill(member, 'SIGKILL');
+  await command.exited();
+  assert.equal(await command.free(), true);
+});
+
+test('the guard repeats the stop after the caller is released', async ({
+  signal,
+}) => {
+  const command = await guarded(signal, (log) =>
+    memberScript(log, { exitOn: 2 }),
+  );
+
+  await command.member();
+  command.close.abort(new NativeStop({ deadline: performance.now() }));
+  command.stop.abort();
+  await assert.rejects(command.run, NativeStopTimeout);
+  await command.lock.close();
+  await command.exited();
+  assert.equal(await command.free(), true);
+});
+
+test('a command whose leader exits settles only once the member it left exits', async ({
+  signal,
+}) => {
+  const command = await guarded(
+    signal,
+    (log) => `${memberScript(log, { leave: true })}\necho leader >> '${log}'`,
+  );
+
+  const member = await command.member();
+  await command.logged((line) => line === 'leader');
+  assert.equal(settled(command.run)(), false);
+  process.kill(member, 'SIGKILL');
+  await command.run;
+  await command.lock.close();
+  assert.equal(await command.free(), true);
+  await command.exited();
+});
+
+test('a member left unreaped by a parent outside the group does not hold the lock', async ({
+  signal,
+}) => {
+  const command = await guarded(
+    signal,
+    (log) =>
+      // Linux passes the guard's descriptors down, so the parent drops them as a process outside the build would
+      `perl -MPOSIX -e 'my $c = fork; exit 0 unless $c; setpgrp(0, 0); POSIX::close($_) for 3 .. 255; open my $l, ">>", "${log}"; print $l "parent $$\\n"; close $l; sleep 60' >/dev/null 2>&1 &`,
+  );
+
+  const parent = Number(
+    (await command.logged((line) => line.startsWith('parent '))).slice(7),
+  );
+
+  try {
+    await command.run;
+    await command.lock.close();
+    assert.equal(await command.free(), true);
+    await command.exited();
+  } finally {
+    process.kill(parent, 'SIGKILL');
+  }
+});
+
+test('a command that cannot start fails and frees its lock', async ({
+  signal,
+}) => {
+  const command = await guarded(signal, () => '', './missing');
+  await assert.rejects(command.run, /Command failed/);
+  await command.lock.close();
+  assert.equal(await command.free(), true);
+  await command.exited();
+});
+
+for (const mode of ['exit', 'execve'])
+  test(`a guarded command keeps its lock after its Witch ${mode === 'exit' ? 'exits' : 'replaces itself'}`, async ({
+    signal,
+  }) => {
+    const cwd = await scratch('witch-command-locks-exit-');
+    const log = join(cwd, 'log');
+    await writeFile(log, '');
+    const guard = await guardExit(cwd);
+
+    const child = spawn(
+      process.execPath,
+      [
+        '--import',
+        import.meta.resolve('tsx'),
+        fileURLToPath(
+          new URL('../../fixtures/guarded-exit.mts', import.meta.url),
+        ),
+        mode,
+      ],
+      { cwd, stdio: ['pipe', 'pipe', 'inherit'] },
+    );
+
+    try {
+      const lines = async () => (await readFile(log, 'utf8')).split('\n');
+
+      await written(
+        log,
+        async () => (await lines()).some((line) => line.startsWith('member ')),
+        signal,
+      );
+
+      const member = Number(
+        (await lines()).find((line) => line.startsWith('member '))!.slice(7),
+      );
+
+      const replaced = once(createInterface({ input: child.stdout }), 'line');
+      const exited = once(child, 'exit');
+      child.stdin.write('go\n');
+
+      assert.deepEqual(
+        await (mode === 'exit' ? exited : replaced),
+        mode === 'exit' ? [0, null] : ['replaced'],
+      );
+
+      const lock = join(cwd, 'lock');
+      assert.equal(await tryOpenLocked(lock, constants.O_RDONLY), undefined);
+      process.kill(member, 'SIGKILL');
+      await guard.exited();
+      const free = await tryOpenLocked(lock, constants.O_RDONLY);
+      assert.notEqual(free, undefined);
+      await free!.close();
+    } finally {
+      child.kill('SIGKILL');
+    }
+  });
