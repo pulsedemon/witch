@@ -86,7 +86,7 @@ async function idle(register: RegisterCleanup, signal: AbortSignal) {
   return { ...fixture, a, own };
 }
 
-/** a peer in project A's project whose process is a child that can be ended. */
+/** a peer in A's project whose child process the test can stop. */
 async function livePeer(
   register: RegisterCleanup,
   f: Awaited<ReturnType<typeof idle>>,
@@ -339,6 +339,7 @@ test('a refresh that publishes nothing is retried on the next unchanged tick', a
   );
 
   t.onTestFinished(() => {
+    held.resolve();
     vi.restoreAllMocks();
   });
 
@@ -426,6 +427,7 @@ test('a standing project failure retries one project read at a time', async (t) 
   });
 
   t.onTestFinished(() => {
+    held.resolve();
     vi.restoreAllMocks();
   });
 
@@ -487,6 +489,7 @@ test('project reads land in the order they started', async (t) => {
   });
 
   t.onTestFinished(() => {
+    first.resolve();
     vi.restoreAllMocks();
   });
 
