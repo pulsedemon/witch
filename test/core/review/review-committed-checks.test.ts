@@ -13,6 +13,7 @@ import { checkTargets } from '../../../src/core/review/review-checks.js';
 import { readPublishedRefs } from '../../../src/core/review/github-reviews.js';
 import {
   checkExpandedReviewBinding,
+  checkRepairTree,
   committedReviewContext,
   expandedTargets,
 } from '../../../src/core/review/expanded-review.js';
@@ -578,9 +579,74 @@ test('quoted HTML ends at the container boundary and quote markers separate inli
   );
 });
 
-test('context staging refuses a blob larger than the remaining budget before creating its file', async () => {
+test('checkout, feedback and repair checks resolve dense headings and exact cited lines alike', async () => {
+  const { root, commit } = await committed({
+    'plan.md':
+      '[guide](guide.md#guide)\n[repeat](guide.md#guide-1)\n[section](guide.md#two-lines)\n[bad](guide.md#missing)\n`last` in `data.txt:2-3`\n`first` in `data.txt:2-3`\n[end](data.txt#L4)\n',
+    'guide.md':
+      '# [Guide][ref]\n' +
+      'x\n'.repeat(4100) +
+      '\n'.repeat(32768) +
+      'Two\nlines\n===\n\n# Guide\n\n[ref]:\n  https://example.com\n',
+    'data.txt': 'first\nsecond\nlast',
+  });
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+
+  const checks = await checkRepairTree(
+    root,
+    commit,
+    snapshot.texts,
+    new AbortController().signal,
+  );
+
+  for (const scope of [
+    { root },
+    { root, commit },
+    { root, repair: checks() },
+  ]) {
+    const failures = await checkTargets(root, snapshot, scope);
+
+    assert.deepEqual(
+      failures.map(({ line, message }) => [line, message]),
+      [
+        [4, 'no heading in guide.md has the anchor #missing'],
+        [6, '`first` does not appear at data.txt:2-3'],
+        [7, 'data.txt:4 is past the end of data.txt (3 lines)'],
+      ],
+    );
+  }
+});
+
+test('repair reference reads preserve cancellation and unconfirmed Git cleanup', async () => {
+  const { root, commit } = await committed({ a: 'x' });
+  const controller = new AbortController();
+  const checks = await checkRepairTree(root, commit, {}, controller.signal);
+  const timeout = new NativeStopTimeout();
+
+  vi.mocked(streamCommand).mockImplementationOnce(() => ({
+    input: new PassThrough(),
+    output: Readable.from([]),
+    finished: Promise.resolve(),
+    close: async () => {
+      throw timeout;
+    },
+  }));
+
+  await assert.rejects(checks()('a', true), (error) => error === timeout);
+  controller.abort();
+
+  await assert.rejects(
+    checks()('a', true),
+    (error) => error === controller.signal.reason,
+  );
+});
+
+test('staging and each repair check reject a blob larger than their remaining budget before reading its body', async () => {
   const { root, commit } = await committed({ a: 'x', b: 'y' });
   const stage = join(await scratch('review-tree-budget-'), 'stage');
+  const { signal } = new AbortController();
+  const checks = await checkRepairTree(root, commit, {}, signal);
 
   const native = await vi.importActual<{ streamCommand: typeof streamCommand }>(
     '../../../src/core/repository/command.js',
@@ -599,11 +665,8 @@ test('context staging refuses a blob larger than the remaining budget before cre
         const oid = chunk.toString().trim();
         requests++;
 
-        output.write(
-          requests === 1
-            ? `${oid} blob 1\nx\n`
-            : `${oid} blob ${256 * 1024 * 1024}\n`,
-        );
+        if (requests === 1) output.write(`${oid} blob 1\nx\n`);
+        else output.end(`${oid} blob ${256 * 1024 * 1024}\n`);
 
         done();
       },
@@ -622,11 +685,17 @@ test('context staging refuses a blob larger than the remaining budget before cre
 
   try {
     await assert.rejects(
-      committedReviewContext(root, commit, stage, new AbortController().signal),
+      committedReviewContext(root, commit, stage, signal),
       /256 MiB limit/,
     );
 
     assert.deepEqual(await readdir(stage), ['a']);
+    requests = 0;
+    const read = checks();
+    assert.equal(await read('a', true), 'x');
+    await assert.rejects(read('b', true), /256 MiB limit/);
+    // a fresh pass can read the full allowance, so it reaches the missing body
+    await assert.rejects(checks()('b', true), /incomplete blob/);
   } finally {
     vi.mocked(streamCommand).mockImplementation(native.streamCommand);
   }

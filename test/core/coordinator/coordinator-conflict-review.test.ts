@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi, type TestContext } from 'vitest';
 import * as expanded from '../../../src/core/review/expanded-review.js';
 import type { FileReview, Finding } from '../../../src/core/review/review.js';
 import { callControl } from '../../../src/persistence/control.js';
 import { git } from '../../fixtures/coordination.js';
+import { when } from '../../fixtures/coordinator.js';
 import { identity } from '../../fixtures/git.js';
 import { repairPrefix, setup } from '../../fixtures/pr-repair.js';
 import {
@@ -137,6 +138,7 @@ async function review(
   m: Merge,
   report: (brief: string, round: number) => Report | Promise<Report>,
   {
+    files = file,
     repairHead = m.tip,
     repairContext = m.repairContext,
     outgoingPatch = m.outgoingPatch,
@@ -146,6 +148,7 @@ async function review(
     failRound,
     drift,
   }: {
+    files?: string;
     repairHead?: string;
     repairContext?: string | null;
     outgoingPatch?: string | null;
@@ -230,7 +233,7 @@ async function review(
     if (prompt.startsWith(repairPrefix)) {
       const result = await callControl(binding, {
         kind: 'review-repair',
-        files: file,
+        files,
         declined,
         repairHead,
         repairContext: repairContext ?? undefined,
@@ -247,7 +250,17 @@ async function review(
   };
 
   s.observe(s.read({ commit: m.published }));
-  await s.afterAutomatic(() => !!continuation());
+
+  await when(
+    s.c,
+    () =>
+      !!s.c.snapshot.error ||
+      (s.c.snapshot.phase === 'idle' &&
+        !s.c.snapshot.automatic &&
+        !!continuation()),
+  );
+
+  assert.ifError(s.c.snapshot.error);
   const outcome = continuation()!;
 
   const corrections = inputs.filter((i) =>
@@ -261,6 +274,84 @@ async function review(
     result: outcome.familiarReports!.join('\n'),
   };
 }
+
+test('repair links see only regular files and their directories in the screened commit', async (t) => {
+  const m = await merge(t);
+  const path = (name: string) => join(m.s.cwd, name);
+  await mkdir(path('docs'));
+  await mkdir(path('hidden'));
+  await m.write('docs/guide.md', '# Guide\n');
+  await symlink('missing', path('alias'));
+  await symlink('missing', path('hidden/alias'));
+
+  await m.write(
+    'plan.md',
+    '[guide](docs/guide.md#guide)\n[folder](docs)\n[alias](alias)\n[module](module)\n[hidden](hidden)\n`alias:1`\n',
+  );
+
+  await m.at('add', '.');
+
+  await m.at(
+    'update-index',
+    '--add',
+    '--cacheinfo',
+    '160000,' + m.published + ',module',
+  );
+
+  await m.at('commit', '-qm', 'add local references');
+  await m.write('docs/guide.md', '# Only on disk\n');
+
+  const { rounds, result } = await review(m, () => ({ findings: [] }), {
+    files: 'plan.md',
+    repairHead: await m.head(),
+    repairContext: null,
+    outgoingPatch: null,
+  });
+
+  assert.equal(rounds.length, 1);
+  const { brief } = rounds[0]!;
+  assert.match(brief, /link target alias is not a regular file/);
+  assert.match(brief, /link target module is not a regular file/);
+  assert.match(brief, /link target hidden does not exist/);
+  assert.match(brief, /citation target alias is not a regular file/);
+  assert.match(result, /4 mechanical failures remain/);
+});
+
+test.for(['HEAD^{tree}', 'HEAD:plan.md', 'HEAD:guide.md'])(
+  'a missing %s stops a repair with a staging refusal before reviewer launch',
+  async (revision, t) => {
+    const m = await merge(t);
+    await m.write('plan.md', '[Guide](guide.md#guide)\n');
+    await m.write('guide.md', '# Guide\n');
+    const repairHead = await m.commit('add linked guide');
+    const oid = (await m.at('rev-parse', revision)).trim();
+
+    await rename(
+      join(m.s.cwd, '.git/objects', oid.slice(0, 2), oid.slice(2)),
+      join(m.s.cwd, 'parked-object'),
+    );
+
+    // without comparisons, the first read of the missing object belongs to staging
+    const { rounds, corrections, result } = await review(
+      m,
+      () => ({ findings: [] }),
+      {
+        files: 'plan.md',
+        repairHead,
+        repairContext: null,
+        outgoingPatch: null,
+      },
+    );
+
+    assert.deepEqual(rounds, []);
+    assert.deepEqual(corrections, []);
+
+    assert.match(
+      result,
+      /committed review context could not (?:read|be staged)/,
+    );
+  },
+);
 
 test('only an active conflict repair can supply a screened head and it cannot omit it', async (t) => {
   const s = await setup(t);

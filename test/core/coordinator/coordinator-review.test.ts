@@ -27,12 +27,13 @@ import { Workspace } from '../../../src/memory/workspace.js';
 import { ConversationStore } from '../../../src/persistence/store.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { coordinationFixture } from '../../fixtures/coordination.js';
+import { git } from '../../fixtures/git.js';
 import { png } from '../../fixtures/png.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { withGit } from '../../fixtures/merged.js';
 import { until, within, written } from '../../fixtures/within.js';
-import type { Outcome } from '../../fixtures/review-harness.js';
 import {
+  type Outcome,
   claudeRoute,
   codexRoute,
   target,
@@ -157,18 +158,21 @@ test('reviewers read the brief Witch wrote with the target text inline, and get 
   }
 });
 
+type Harness = Awaited<ReturnType<typeof harness>>;
+
+const verifyLineFive: Harness['state']['outcome'] = (round, { runtime }) =>
+  round === 2
+    ? resolved('line 5 now has the expected value')
+    : runtime === 'claude'
+      ? { findings: [{ line: 5, blocking: true }] }
+      : {};
+
 test("each round's reviewers use the familiar prefix current when it starts", async (t) => {
   const h = await harness(t);
   const prefixes = h.coordination.commandPrefixes.bind(h.coordination);
   let familiar = '/before';
   h.coordination.commandPrefixes = () => ({ ...prefixes(), familiar });
-
-  h.state.outcome = (round, { runtime }) =>
-    round === 1 && runtime === 'claude'
-      ? { findings: [{ line: 5, blocking: true }] }
-      : round === 2
-        ? resolved('line 5 now has the expected value')
-        : {};
+  h.state.outcome = verifyLineFive;
 
   h.corrections.push(async () => {
     familiar = '/after';
@@ -190,24 +194,21 @@ test("each round's reviewers use the familiar prefix current when it starts", as
 
 test('a round leaves no abort listener on the review behind', async (t) => {
   const h = await harness(t);
-
-  h.state.outcome = (round, { runtime }) =>
-    round === 2
-      ? resolved('line 5 now has the expected value')
-      : runtime === 'claude'
-        ? { findings: [{ line: 5, blocking: true }] }
-        : {};
-
+  h.state.outcome = verifyLineFive;
   h.corrections.push(() => h.setLines({ 5: 'fixed five' }));
+  const route = vi.fn(h.coordination.router!);
+  h.coordination.router = route;
   const listeners: number[] = [];
+  const pending = () => getEventListeners(route.mock.lastCall![1]!, 'abort');
 
   h.state.during = async () => {
-    listeners.push(getEventListeners(h.rounds.at(-1)!.signal, 'abort').length);
+    listeners.push(pending().length);
   };
 
   assert.equal(await h.coordinator.review('plan.md'), true);
   assert.equal(listeners.length, 2);
   assert.equal(listeners[1], listeners[0]);
+  assert.deepEqual(pending(), []);
 });
 
 test("a settling round's non-blocking findings get a final turn", async (t) => {
@@ -320,13 +321,7 @@ test('verification can settle on a reviewer that found no discovery blockers', a
   h.state.routes = (round) =>
     round === 1 ? [claudeRoute, codexRoute] : [codexRoute];
 
-  h.state.outcome = (round, { runtime }) =>
-    round === 1 && runtime === 'claude'
-      ? { findings: [{ line: 5, blocking: true }] }
-      : round === 2
-        ? resolved('line 5 now has the expected value')
-        : {};
-
+  h.state.outcome = verifyLineFive;
   h.corrections.push(() => h.setLines({ 5: 'fixed five' }));
   assert.equal(await h.coordinator.review('plan.md'), true);
   assert.deepEqual(h.rounds.map(names), [['claude', 'codex'], ['codex']]);
@@ -339,13 +334,7 @@ test('verification can settle on a reviewer that found no discovery blockers', a
 
 test('a large correction still reviews the diff and discovery blocker', async (t) => {
   const h = await harness(t);
-
-  h.state.outcome = (round, { runtime }) =>
-    round === 1 && runtime === 'claude'
-      ? { findings: [{ line: 5, blocking: true }] }
-      : round === 2
-        ? resolved('the revised text implements the requirement at line 5')
-        : {};
+  h.state.outcome = verifyLineFive;
 
   h.corrections.push(() =>
     h.setLines(
@@ -767,6 +756,30 @@ test('failed mechanical checks get one correction turn before any reviewer', asy
   assert.match(h.notice('Review finished')!, /1 mechanical failure remains/);
 });
 
+test('ordinary patch reviews check checkout links before and after corrections', async (t) => {
+  const h = await harness(t, { plan: '[Guide](guide.md) [bad](missing.md)\n' });
+  await git(h.cwd, 'add', 'plan.md');
+  await git(h.cwd, 'commit', '-qm', 'plan');
+  await writeFile(join(h.cwd, 'guide.md'), '# Guide\n');
+  await writeFile(join(h.cwd, 'other.md'), '# Other\n');
+  h.corrections.push(() => h.setLines({ 1: '[Other](other.md#other)' }));
+
+  const settled = await h.coordinator.review('plan.md', {
+    admittedHead: await git(h.cwd, 'rev-parse', 'HEAD'),
+    outgoingPatch: await git(h.cwd, 'show', '--format=', 'HEAD'),
+    retain: () => {},
+    finalCorrection: () => {},
+  });
+
+  assert.equal(settled, true);
+
+  assert.deepEqual(h.correctionReports(), [
+    'Review targets:\n- plan.md\n\n- plan.md:1: link target missing.md does not exist',
+  ]);
+
+  assert.match(h.notice('Review finished')!, /0 mechanical failures remain/);
+});
+
 test('a failure the mechanical correction introduces gets its own correction', async (t) => {
   const h = await harness(t, {
     plan: `${['one', 'two — dash', ...target.slice(2)].join('\n')}\n`,
@@ -966,8 +979,6 @@ test('closing Witch fails when a reviewer outlives the stop deadline', async (t)
   await assert.rejects(h.coordinator.close(), NativeStopTimeout);
   assert.ok((await reviewing) instanceof NativeStopTimeout);
 });
-
-type Harness = Awaited<ReturnType<typeof harness>>;
 
 for (const [stall, step, plan, blocks] of [
   [
@@ -1304,14 +1315,7 @@ test("a final turn's memory publication failure fails the review", async (t) => 
 
 test('prompts typed during a review wait for it', async (t) => {
   const h = await harness(t);
-
-  h.state.outcome = (round, { runtime }) =>
-    round === 1 && runtime === 'claude'
-      ? { findings: [{ line: 5, blocking: true }] }
-      : round === 2
-        ? resolved('line 5 now has the expected value')
-        : {};
-
+  h.state.outcome = verifyLineFive;
   h.corrections.push(() => h.setLines({ 5: 'fixed five' }));
   const gate = new TurnGate();
   h.claude.gate = gate;
