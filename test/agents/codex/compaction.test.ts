@@ -1,41 +1,27 @@
 import assert from 'node:assert/strict';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { writeMarker } from '../../fixtures/codex-markers.js';
 import { test } from 'vitest';
-import type { AgentEvent } from '../../../src/agents/types.js';
 import type { RpcMessage } from '../../../src/agents/codex/json-rpc.js';
-import { close, fixture, frameWriter } from '../../fixtures/codex-adapter.js';
-import { settled, until, within } from '../../fixtures/within.js';
+import { close, fixture } from '../../fixtures/codex-adapter.js';
+import { settled, within } from '../../fixtures/within.js';
 
 async function scripted() {
-  const events: AgentEvent[] = [];
-  const f = await fixture((e) => events.push(e), { mode: 'compaction' });
-
-  const emit = frameWriter(f.cwd, (text) =>
-    events.some((e) => e.type === 'notice' && e.text === text),
-  );
+  const f = await fixture(undefined, { mode: 'compaction' });
 
   const compact = async () => {
     const result = f.session.compact();
     const isSettled = settled(result);
-
-    await until('compact request', async () =>
-      readFile(join(f.cwd, 'compact.json'), 'utf8').then(
-        (s) => {
-          assert.deepEqual(JSON.parse(s), { threadId: 'native-thread' });
-
-          return true;
-        },
-        () => false,
-      ),
-    );
-
-    await emit();
+    await f.written('compact.json');
+    const request = await readFile(join(f.cwd, 'compact.json'), 'utf8');
+    assert.deepEqual(JSON.parse(request), { threadId: 'native-thread' });
+    await f.emit();
 
     return { result, settled: isSettled };
   };
 
-  return { ...f, events, emit, compact };
+  return { ...f, compact };
 }
 
 const turn = (
@@ -95,7 +81,7 @@ test('Codex compaction waits for its matching item and turn after acknowledgemen
       [true, false],
     );
   } finally {
-    await writeFile(join(f.cwd, 'exit'), '');
+    await writeMarker(f.cwd, 'exit');
     await close(f.session, f.cwd);
   }
 });
@@ -115,7 +101,7 @@ test('Codex does not accept another compaction item as its own completion', asyn
 
     assert.equal((await pending.result).status, 'failed');
   } finally {
-    await writeFile(join(f.cwd, 'exit'), '');
+    await writeMarker(f.cwd, 'exit');
     await close(f.session, f.cwd);
   }
 });
@@ -147,7 +133,7 @@ test('Codex compaction that runs out of usage reports exhaustion', async () => {
       exhausted: true,
     });
   } finally {
-    await writeFile(join(f.cwd, 'exit'), '');
+    await writeMarker(f.cwd, 'exit');
     await close(f.session, f.cwd);
   }
 });
@@ -168,7 +154,7 @@ test('Codex replacement is reported even when a later hook interrupts the compac
     assert.equal((await pending.result).status, 'interrupted');
     assert.equal(f.events.filter((e) => e.type === 'compacted').length, 1);
   } finally {
-    await writeFile(join(f.cwd, 'exit'), '');
+    await writeMarker(f.cwd, 'exit');
     await close(f.session, f.cwd);
   }
 });
@@ -195,7 +181,7 @@ test('Codex reports automatic replacement and drops context sampled for another 
     assert.equal(await f.session.contextUsage(), undefined);
     assert.equal(f.session.usage.contextWindow, undefined);
   } finally {
-    await writeFile(join(f.cwd, 'exit'), '');
+    await writeMarker(f.cwd, 'exit');
     await close(f.session, f.cwd);
   }
 });
@@ -203,7 +189,7 @@ test('Codex reports automatic replacement and drops context sampled for another 
 test('Codex process closure settles a compact request that never started', async () => {
   const f = await scripted();
   const pending = await f.compact();
-  await writeFile(join(f.cwd, 'exit'), '');
+  await writeMarker(f.cwd, 'exit');
 
   assert.equal(
     (await within(pending.result, 2000, 'closed compaction')).status,
@@ -246,7 +232,7 @@ test('Codex automatic compaction ignores other threads, items and turns when cle
 
     assert.equal(f.events.filter((e) => e.type === 'tool').length, 0);
   } finally {
-    await writeFile(join(f.cwd, 'exit'), '');
+    await writeMarker(f.cwd, 'exit');
     await close(f.session, f.cwd);
   }
 });
@@ -270,7 +256,7 @@ for (const status of ['completed', 'interrupted', 'failed']) {
 
       assert.ok(!f.events.some((e) => e.type === 'compacted'));
     } finally {
-      await writeFile(join(f.cwd, 'exit'), '');
+      await writeMarker(f.cwd, 'exit');
       await close(f.session, f.cwd);
     }
   });
@@ -281,8 +267,9 @@ test('Codex clears automatic compaction when its process closes without a turn e
 
   try {
     await f.emit(item('item/started', 'auto', 'ordinary-turn'));
-    await writeFile(join(f.cwd, 'exit'), '');
-    await until('native process closed', () => f.session.closed);
+    await writeMarker(f.cwd, 'exit');
+    await f.received((event) => event.type === 'closed');
+    assert.equal(f.session.closed, true);
 
     assert.deepEqual(
       f.events.filter((e) => e.type === 'compacting').map((e) => e.compacting),

@@ -6,52 +6,29 @@ import { test, vi } from 'vitest';
 import type { AgentEvent } from '../../../src/agents/types.js';
 import { InputQueue } from '../../../src/agents/input-queue.js';
 import { familiarMarker } from '../../../src/agents/familiar-report.js';
-import {
-  frameWriter,
-  jsonLines,
-  launcher,
-} from '../../fixtures/claude-adapter.js';
-import { settled, within } from '../../fixtures/within.js';
-
-function nativeEvents() {
-  const events: AgentEvent[] = [];
-  const skills = new Map<string, PromiseWithResolvers<true>>();
-
-  function skill(name: string) {
-    const seen = skills.get(name) ?? Promise.withResolvers<true>();
-    skills.set(name, seen);
-
-    return seen;
-  }
-
-  return {
-    events,
-    onEvent(event: AgentEvent) {
-      events.push(event);
-
-      if (event.type === 'skills' && event.skills[0])
-        skill(event.skills[0].name).resolve(true);
-    },
-    received: (name: string) => skill(name).promise,
-  };
-}
+import { frameWriter, launcher } from '../../fixtures/claude-adapter.js';
+import { eventLog, settled, within } from '../../fixtures/within.js';
 
 for (const phase of ['dispatch', 'response', 'idle', 'late response'])
   test(`Claude interruption bounds missing input ${phase} without replaying uncertain input`, async () => {
     const f = await launcher('background');
-    const { events, onEvent, received } = nativeEvents();
-    const session = await f.connect({ onEvent });
+    const { events, record, received } = eventLog<AgentEvent>();
+    const session = await f.connect({ onEvent: record });
     const exited = settled(session.checkoutStopped);
 
     try {
       const turn = session.send('initial');
-      await received('result-1');
+
+      await received(
+        (event) =>
+          event.type === 'skills' && event.skills[0]?.name === 'result-1',
+      );
+
       assert.equal(exited(), false);
 
       if (phase !== 'idle') {
         assert.equal(await session.steer('uncertain follow-up'), true);
-        await session.contextUsage();
-        assert.equal((await jsonLines(join(f.cwd, 'inputs.jsonl'))).length, 2);
+        await f.children[0]!.inputs(2);
       }
 
       if (phase === 'dispatch')
@@ -74,8 +51,12 @@ for (const phase of ['dispatch', 'response', 'idle', 'late response'])
       const first = session.interrupt({ deadline: performance.now() + 3200 });
       const second = session.interrupt();
 
-      if (phase !== 'dispatch') await session.contextUsage();
+      if (phase !== 'dispatch')
+        await f.children[0]!.reached(
+          phase === 'idle' ? 'idle-held' : 'interrupt-held',
+        );
 
+      // the interrupt uses the first 200 ms. close inherits the same deadline and schedules its expired timer on the next tick
       await vi.advanceTimersByTimeAsync(201);
       vi.useRealTimers();
 
@@ -124,7 +105,7 @@ for (const phase of ['dispatch', 'response', 'idle', 'late response'])
 
 test('Claude closure bounds a missing familiar stop acknowledgment and resolves its request', async () => {
   const f = await launcher('background');
-  const { events, onEvent, received } = nativeEvents();
+  const { events, record, received } = eventLog<AgentEvent>();
 
   const binding = {
     directory: '/control',
@@ -134,15 +115,27 @@ test('Claude closure bounds a missing familiar stop acknowledgment and resolves 
 
   const session = await f.connect({
     familiarBinding: binding,
-    onEvent,
+    onEvent: record,
   });
 
-  const emit = frameWriter(f.cwd, received, f.children[0]!);
+  const emit = frameWriter(
+    f.cwd,
+    (name) =>
+      received(
+        (event) => event.type === 'skills' && event.skills[0]?.name === name,
+      ),
+    f.children[0]!,
+  );
+
   const run = randomUUID();
 
   try {
     const turn = session.send('initial');
-    await received('result-1');
+
+    await received(
+      (event) =>
+        event.type === 'skills' && event.skills[0]?.name === 'result-1',
+    );
 
     await emit({
       type: 'system',
@@ -206,6 +199,7 @@ test('Claude closure bounds a missing familiar stop acknowledgment and resolves 
     await writeFile(join(f.cwd, 'hold-stop'), '');
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
     const closing = session.close({ deadline: performance.now() + 3200 });
+    await f.children[0]!.reached('stop-held');
     await vi.advanceTimersByTimeAsync(200);
     vi.useRealTimers();
     await within(closing, 2500, 'bounded familiar cleanup');

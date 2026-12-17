@@ -1,7 +1,7 @@
 import process from 'node:process';
 import { existsSync, readFileSync } from 'node:fs';
+import { marker } from './native-markers.mjs';
 import { setInterval } from 'node:timers';
-import { setTimeout as delay } from 'node:timers/promises';
 
 /** a schema-valid reroute of the main thread's first turn. */
 export function firstTurnReroute(notify, fromModel, toModel) {
@@ -151,7 +151,7 @@ export function exitFamiliar(process, mode, threadId) {
   else process.exit();
 }
 
-export function reviewEnvelope(mode, threadId) {
+function reviewEnvelope(mode, threadId) {
   if (mode === 'bad-envelope') return {};
 
   if (mode === 'fractional-id') return { id: 1.5, result: null };
@@ -1058,10 +1058,7 @@ async function effortChanges(context) {
 async function scriptedFrames(context) {
   const { notify, finish, file } = context;
   const frames = JSON.parse(readFileSync(file('frames.json'), 'utf8'));
-
-  const release = async (index) => {
-    while (!existsSync(file(`go${index}`))) await delay(5);
-  };
+  const release = (index) => marker(file(`go${index}`));
 
   for (const [index, frame] of frames.entries()) {
     await release(index);
@@ -1195,8 +1192,7 @@ export async function modelSettings(request, { reply, reject, file }) {
 
   turnUpdates++;
 
-  if (existsSync(file('hold-turn-settings')))
-    while (!existsSync(file('release'))) await delay(5);
+  if (existsSync(file('hold-turn-settings'))) await marker(file('release'));
 
   if (turnUpdates > 1 && existsSync(file('turn-restore-refused'))) {
     reject(-32600, 'the turn can no longer change');
@@ -1216,7 +1212,7 @@ export async function modelSettings(request, { reply, reject, file }) {
   return true;
 }
 
-/** a timed-out test can lose the fixture; once its scratch is removed the test is over, so stop polling for frames. */
+/** exit when the fixture's scratch directory disappears after a test times out. */
 export function exitWithScratch() {
   setInterval(
     (directory) => existsSync(directory) || process.exit(0),

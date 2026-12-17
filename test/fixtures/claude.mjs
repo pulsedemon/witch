@@ -1,6 +1,7 @@
 import { turns } from './claude-turns.mjs';
+import { checkMarkers, marker, once } from './native-markers.mjs';
 import { peerAnswer } from './peer-answer.mjs';
-import { setInterval, clearInterval, setTimeout } from 'node:timers';
+import { setInterval, clearInterval, setImmediate } from 'node:timers';
 import process from 'node:process';
 import { Buffer } from 'node:buffer';
 import readline from 'node:readline';
@@ -8,7 +9,6 @@ import { spawn } from 'node:child_process';
 import {
   appendFileSync,
   writeFileSync,
-  renameSync,
   existsSync,
   readFileSync,
 } from 'node:fs';
@@ -115,22 +115,11 @@ const run = {
 };
 
 let lastInput = '';
+let inputsStarted = false;
 /** the uuids of prompts sent during a steerable turn. */
 const steered = [];
 /** the uuids of prompts the CLI holds unread for an interrupt receipt. */
 const held = [];
-
-/** calls `then` once `file` exists in the cwd; the poll alone doesn't keep the CLI running. */
-const once = (file, then) => {
-  const poll = setInterval(() => {
-    if (!existsSync(join(process.cwd(), file))) return;
-
-    clearInterval(poll);
-    then();
-  }, 5);
-
-  poll.unref();
-};
 
 const state = (state) => {
   if (
@@ -151,7 +140,12 @@ const state = (state) => {
 const task = (subtype, fields) =>
   send({ type: 'system', subtype, ...fields, uuid: randomUUID(), session_id });
 
-if (['compaction', 'background', 'hold-initial', 'mcp'].includes(mode)) {
+function startScriptedFrames() {
+  if (process.channel) {
+    process.on('message', checkMarkers);
+    process.channel.unref();
+  }
+
   const read = (index) =>
     once(`events-${index}.json`, () => {
       for (const frame of JSON.parse(
@@ -328,19 +322,14 @@ const finish = () => {
   result(mode === 'spell-user' ? { user_message_uuids: [lastInput] } : {});
 
   if (run.lastPrompt === 'wait for idle') {
-    const states = ['running', 'requires_action', 'idle'];
+    void (async () => {
+      for (const next of ['running', 'requires_action', 'idle']) {
+        await new Promise((resolve) => once(`allow-${next}`, resolve, true));
+        state(next);
 
-    const interval = setInterval(() => {
-      const next = states[0];
-
-      if (!existsSync(join(process.cwd(), `allow-${next}`))) return;
-
-      states.shift();
-      state(next);
-
-      if (next === 'idle') clearInterval(interval);
-      else assistant(next);
-    }, 5);
+        if (next !== 'idle') assistant(next);
+      }
+    })();
   } else {
     state('idle');
 
@@ -466,6 +455,9 @@ const begin = (message) => {
   });
 };
 
+if (['compaction', 'background', 'hold-initial', 'mcp'].includes(mode))
+  startScriptedFrames();
+
 for await (const line of lines) {
   const message = JSON.parse(line);
 
@@ -498,6 +490,8 @@ for await (const line of lines) {
         join(process.cwd(), 'initialize.json'),
         JSON.stringify(request),
       );
+
+      process.send?.('initialized');
 
       if (mode === 'hang-on-init') continue;
 
@@ -553,25 +547,10 @@ for await (const line of lines) {
     }
 
     if (
-      request.subtype === 'get_context_usage' &&
-      existsSync(join(process.cwd(), 'hold-context'))
+      (request.subtype === 'get_context_usage' && existsSync('hold-context')) ||
+      (request.subtype === 'get_usage' && existsSync('hold-usage'))
     ) {
-      writeFileSync(
-        join(process.cwd(), 'context-request.json'),
-        JSON.stringify(message),
-      );
-
-      continue;
-    }
-
-    if (
-      request.subtype === 'get_usage' &&
-      existsSync(join(process.cwd(), 'hold-usage'))
-    ) {
-      writeFileSync(
-        join(process.cwd(), 'usage-request.json'),
-        JSON.stringify(message),
-      );
+      process.send?.(message);
 
       continue;
     }
@@ -589,7 +568,10 @@ for await (const line of lines) {
         },
       });
 
-      continue;
+      // finish stderr with the refusal so Witch can collect it before the deadline
+      process.stdin.destroy();
+
+      break;
     }
 
     if (request.subtype === 'reload_skills') {
@@ -599,12 +581,10 @@ for await (const line of lines) {
           : [],
       };
 
-      if (mode === 'reload-linger')
-        writeFileSync(join(process.cwd(), 'reload-answered'), '');
+      if (mode === 'reload-linger') process.send?.('reload-answered');
 
-      // like a stalled skill sync, `reload-late` holds the input loop with the request unanswered, marked by `reload-held`
       if (mode === 'reload-late') {
-        writeFileSync(join(process.cwd(), 'reload-held'), '');
+        process.send?.('reload-held');
         await new Promise(() => setInterval(() => {}, 1000));
       }
     }
@@ -646,8 +626,11 @@ for await (const line of lines) {
     if (
       request.subtype === 'stop_task' &&
       existsSync(join(process.cwd(), 'hold-stop'))
-    )
+    ) {
+      process.send?.('stop-held');
+
       continue;
+    }
 
     if (request.subtype === 'stop_task')
       task('task_notification', {
@@ -772,10 +755,12 @@ for await (const line of lines) {
           });
         }
 
+        process.send?.('interrupt-held');
+
         continue;
       }
 
-      if (mode === 'background') {
+      if (mode === 'background' || (mode === 'hold-initial' && held.length)) {
         response = {
           still_queued: existsSync(join(process.cwd(), 'receipt.json'))
             ? JSON.parse(
@@ -785,7 +770,7 @@ for await (const line of lines) {
         };
 
         if (!response.still_queued.length)
-          setTimeout(() => {
+          setImmediate(() => {
             result({
               subtype: 'error_during_execution',
               is_error: true,
@@ -793,11 +778,10 @@ for await (const line of lines) {
             });
 
             state('idle');
+
+            if (existsSync('hold-idle')) process.send?.('idle-held');
           });
-      } else if (
-        (mode === 'hold-initial' || run.lastPrompt === 'reporting familiar') &&
-        held.length
-      )
+      } else if (run.lastPrompt === 'reporting familiar' && held.length)
         response = {
           still_queued: mode === 'first-reply-read' ? held.slice(1) : held,
         };
@@ -815,7 +799,7 @@ for await (const line of lines) {
           summary: '',
         });
 
-        setTimeout(() => state('idle'));
+        setImmediate(() => state('idle'));
       } else {
         result();
         state('idle');
@@ -832,6 +816,11 @@ for await (const line of lines) {
     });
   } else if (message.type === 'user') {
     appendFileSync(join(process.cwd(), 'inputs.jsonl'), `${line}\n`);
+
+    if (!inputsStarted) {
+      inputsStarted = true;
+      process.send?.('inputs.jsonl');
+    }
 
     // a message that starts no turn still starts a run of its own and gets a zero-turn result, with no idle after it
     if (message.shouldQuery === false && mode !== 'hold-initial') {
@@ -857,20 +846,8 @@ for await (const line of lines) {
 
     lastInput = message.uuid;
 
-    if (mode === 'compaction' && message.message.content === '/compact') {
-      // whole, through a rename, since the test polls for it and parses what it reads
-      writeFileSync(
-        join(process.cwd(), 'compact.json.next'),
-        JSON.stringify(message),
-      );
-
-      renameSync(
-        join(process.cwd(), 'compact.json.next'),
-        join(process.cwd(), 'compact.json'),
-      );
-
+    if (mode === 'compaction' && message.message.content === '/compact')
       continue;
-    }
 
     if (mode === 'hold-initial') {
       held.push(message.uuid);
@@ -934,6 +911,8 @@ for await (const line of lines) {
         join(process.cwd(), 'steered.jsonl'),
         `${JSON.stringify(message.message.content)}\n`,
       );
+
+      if (steered.length === 2) process.send?.('both-steered');
 
       if (message.message.content === 'wrap up') {
         run.lastPrompt = '';
@@ -1017,10 +996,7 @@ for await (const line of lines) {
   }
 }
 
-// `reload-linger` marks its answer with `reload-answered` and its closed input with `reload-closing`, then lingers until the test writes `release-reload` or the SDK kills it
 if (mode === 'reload-linger') {
-  writeFileSync(join(process.cwd(), 'reload-closing'), '');
-
-  while (!existsSync(join(process.cwd(), 'release-reload')))
-    await new Promise((resolve) => setTimeout(resolve, 10));
+  process.send?.('reload-closing');
+  await marker('release-reload');
 }

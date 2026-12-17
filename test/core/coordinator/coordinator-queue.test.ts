@@ -4,16 +4,45 @@ import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
+import { setImmediate as tick } from 'node:timers/promises';
 import { test, vi } from 'vitest';
 import { Memory } from '../../../src/memory/memory.js';
 import { ConversationStore } from '../../../src/persistence/store.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { fixture, unitFixture, turns } from '../../fixtures/coordinator.js';
+import { idleClaude } from '../../fixtures/idle-claude.js';
 import { png } from '../../fixtures/png.js';
-import { until, within } from '../../fixtures/within.js';
+import { within } from '../../fixtures/within.js';
 import { hangingSips } from '../../fixtures/sips.js';
 
 const review = { name: 'review', description: 'Review changes' };
+
+test('idle Claude settles when delivery finishes without publishing another snapshot', async (t) => {
+  const f = await idleClaude(t);
+  const drain = Promise.withResolvers<void>();
+  const observed = Promise.withResolvers<void>();
+  const delivery = f.coordinator['delivery'];
+
+  const pending = vi
+    .spyOn(delivery, 'drained', 'get')
+    .mockImplementation(() => {
+      observed.resolve();
+
+      return drain.promise;
+    });
+
+  const quiet = f.quiet();
+
+  try {
+    await within(observed.promise, 3000, 'the busy check');
+    await tick();
+  } finally {
+    pending.mockRestore();
+    drain.resolve();
+  }
+
+  await within(quiet, 3000, 'idle after delivery');
+});
 
 type Context = Awaited<ReturnType<typeof fixture>>;
 
@@ -68,7 +97,7 @@ for (const [source, expectedError] of [
   ['spell discovery', 'Skills unavailable'],
   ['inactive discovery', 'b: Discovery failed'],
 ] as const)
-  test(`a ${source} failure during reconnect leaves queued prompts runnable`, async () => {
+  test(`${source} failure during reconnect leaves queued prompts runnable`, async () => {
     const { coordinator, a } = await unitFixture(undefined, (_a, b) => {
       b.failDiscovery = source === 'inactive discovery';
     });
@@ -256,7 +285,7 @@ test('prompts queued behind a queued prompt steer into the turn it starts, and a
     a.replied = true;
     first.open();
     await within(second.entered, 2000, "the spell's turn");
-    await until('the steer behind it', () => a.steers.length > 0);
+    await coordinator['delivery'].admitted;
     assert.deepEqual(a.steers, ['B']);
     assert.deepEqual(coordinator.snapshot.queue, ['!ls', 'C']);
     second.open();
@@ -299,7 +328,7 @@ test('a spell refused behind a queued turn stays queued while the prompts after 
     a.gate = second;
     first.open();
     await within(second.entered, 2000, "A's turn");
-    await until('the steer behind it', () => a.steers.length > 0);
+    await coordinator['delivery'].admitted;
     assert.deepEqual(a.steers, ['B']);
     assert.deepEqual(coordinator.snapshot.queue, ['/review now']);
     second.open();
@@ -348,7 +377,8 @@ test('an ordinary prompt refused behind a queued turn keeps the prompts after it
     a.refuseSteer = false;
     first.open();
     await within(second.entered, 2000, "the spell's turn");
-    await until('the refused steer', () => asked.length > 0);
+    await coordinator['delivery'].admitted;
+    assert.deepEqual(asked, ['B']);
     assert.deepEqual(a.steers, []);
     assert.deepEqual(coordinator.snapshot.queue, ['B', 'C']);
     second.open();
@@ -721,7 +751,7 @@ test('a delivery hold that starts while a steer saves its image refuses the stee
     release();
     gate.open();
     await within(sending, 2000, 'the first turn');
-    await until('the queued turn', () => f.a.inputs.length === 2);
+    await f.coordinator['delivery'].drained;
 
     assert.deepEqual(turns(f.a), [
       ['Start', undefined],

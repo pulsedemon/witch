@@ -1,42 +1,16 @@
 import assert from 'node:assert/strict';
-import { watch } from 'node:fs';
 import { readFile, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { onTestFinished, test, vi } from 'vitest';
-import type { AgentEvent } from '../../../src/agents/types.js';
+import { writeMarker } from '../../fixtures/codex-markers.js';
+import { test, vi } from 'vitest';
 import { fixture, close } from '../../fixtures/codex-adapter.js';
 import { settled, within } from '../../fixtures/within.js';
 
-/** subscribe before sending. the child publishes prompt and interrupt records by renaming them into place. */
-function markers(cwd: string) {
-  const prompt = Promise.withResolvers<void>();
-  const interrupt = Promise.withResolvers<void>();
-  const replied = Promise.withResolvers<void>();
-
-  const watcher = watch(cwd, (_, name) => {
-    if (name === 'prompt.json') prompt.resolve();
-
-    if (name === 'interrupt.json') interrupt.resolve();
-
-    if (name === 'replied') replied.resolve();
-  });
-
-  onTestFinished(() => watcher.close());
-
-  return {
-    prompt: prompt.promise,
-    interrupt: interrupt.promise,
-    replied: replied.promise,
-  };
-}
-
 for (const phase of ['start', 'response', 'completion', 'late response'])
-  test(`Codex interruption closes a session stuck waiting for turn ${phase}`, async () => {
-    const events: AgentEvent[] = [];
-
-    const { session, cwd, child } = await fixture((event) =>
-      events.push(event),
-    );
+  test(`Codex interruption closes a session stuck waiting for turn ${phase}`, async ({
+    signal,
+  }) => {
+    const { session, cwd, child, written, events } = await fixture();
 
     try {
       if (phase !== 'completion')
@@ -48,10 +22,9 @@ for (const phase of ['start', 'response', 'completion', 'late response'])
       if (phase === 'late response')
         await writeFile(join(cwd, 'late-interrupt'), '');
 
-      const seen = markers(cwd);
       const exited = settled(session.checkoutStopped);
       const turn = session.send('hold');
-      await seen.prompt;
+      await written('prompt.json', signal);
       assert.equal(exited(), false);
 
       vi.useFakeTimers({
@@ -61,8 +34,8 @@ for (const phase of ['start', 'response', 'completion', 'late response'])
       const started = performance.now();
       const interruption = session.interrupt({ deadline: started + 3200 });
 
-      if (phase === 'completion') await seen.replied;
-      else if (phase !== 'start') await seen.interrupt;
+      if (phase === 'completion') await written('replied', signal);
+      else if (phase !== 'start') await written('interrupt.json', signal);
 
       if (phase === 'late response') child.stdin.end();
 
@@ -98,13 +71,14 @@ for (const phase of ['start', 'response', 'completion', 'late response'])
     }
   });
 
-test('Codex restart does not acquire the interrupt escalation deadline', async () => {
-  const { session, cwd, child } = await fixture();
+test('Codex restart does not acquire the interrupt escalation deadline', async ({
+  signal,
+}) => {
+  const { session, cwd, child, written } = await fixture();
 
   try {
-    const seen = markers(cwd);
     const turn = session.send('hold');
-    await seen.prompt;
+    await written('prompt.json', signal);
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
     const interrupting = session.interrupt({
@@ -113,13 +87,13 @@ test('Codex restart does not acquire the interrupt escalation deadline', async (
     });
 
     const done = settled(interrupting);
-    await seen.replied;
+    await written('replied', signal);
     await vi.advanceTimersByTimeAsync(150);
     vi.useRealTimers();
     assert.equal(done(), false);
     assert.equal(child.killed, false);
     assert.equal(session.closed, false);
-    await writeFile(join(cwd, 'release'), '');
+    await writeMarker(cwd, 'release');
     await within(interrupting, 2000, 'released restart interrupt');
     assert.equal((await turn).status, 'interrupted');
   } finally {
@@ -127,23 +101,24 @@ test('Codex restart does not acquire the interrupt escalation deadline', async (
   }
 });
 
-test('a successful Codex interruption leaves a fresh budget for the next turn', async () => {
-  const { session, cwd, child } = await fixture();
+test('a successful Codex interruption leaves a fresh budget for the next turn', async ({
+  signal,
+}) => {
+  const { session, cwd, child, written } = await fixture();
 
   try {
     vi.useFakeTimers({
       toFake: ['setTimeout', 'clearTimeout', 'performance'],
     });
 
-    const seen = markers(cwd);
     const first = session.send('hold');
-    await seen.prompt;
+    await written('prompt.json', signal);
 
     const interrupting = session.interrupt({
       deadline: performance.now() + 3200,
     });
 
-    await writeFile(join(cwd, 'release'), '');
+    await writeMarker(cwd, 'release');
     await interrupting;
     assert.equal((await first).status, 'interrupted');
     await unlink(join(cwd, 'release'));
@@ -155,7 +130,7 @@ test('a successful Codex interruption leaves a fresh budget for the next turn', 
     vi.useRealTimers();
     assert.equal(child.killed, false);
     assert.equal(session.closed, false);
-    await writeFile(join(cwd, 'release'), '');
+    await writeMarker(cwd, 'release');
     await within(stopping, 2000, 'second interrupt');
     assert.equal((await second).status, 'interrupted');
     assert.equal(session.closed, false);

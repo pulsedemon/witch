@@ -176,6 +176,7 @@ export function App({
   );
 
   const state = useSyncExternalStore(subscription, () => coordinator.snapshot);
+  const held = state.heldAnswer;
   const native = state.native;
   const model = native?.model;
 
@@ -338,7 +339,7 @@ export function App({
   const agent = agentActivity(state);
 
   const completion = useCompletion({
-    open: view.kind === 'chat' && composerPhase,
+    open: view.kind === 'chat' && composerPhase && held === undefined,
     focused: toolFocus.focused,
     focusedRef: toolFocus.focusedRef,
     liveAgent,
@@ -721,6 +722,7 @@ export function App({
     const text = snapshot.takenBack;
 
     if (
+      snapshot.heldAnswer !== undefined ||
       text === undefined ||
       (snapshot.phase !== 'error' &&
         !queueMerges({ ...snapshot, queue: [text] }, draftToAppend()))
@@ -731,6 +733,12 @@ export function App({
   };
 
   const changeComposer = (value: string, cursor: number) => {
+    if (held !== undefined) {
+      setBuffer({ value, cursor });
+
+      return;
+    }
+
     const previous = bufferRef.current;
     const next = { value, cursor };
     setDraft(shownConversation, value);
@@ -755,6 +763,29 @@ export function App({
   const submitComposer = (text: string) => {
     // the Enter that follows a picker choice in one read was typed before the chosen command's view could open
     if (commandViews.chosenInRead.current) return false;
+
+    if (held !== undefined) {
+      if (parseCommands(text, coordinator.snapshot.skills)) return false;
+
+      const original = state.queue[held]!;
+
+      if (
+        coordinator.composer.resolve(shownConversation, held, original, text)
+      ) {
+        reset();
+
+        // withdrawing the first of two identical answers leaves the same editor mounted.
+        if (
+          coordinator.snapshot.heldAnswer === held &&
+          coordinator.snapshot.queue[held] === original
+        )
+          composer.current?.set({ value: original, cursor: original.length });
+      }
+
+      return false;
+    }
+
+    if (coordinator.snapshot.heldAnswer !== undefined) return false;
 
     const open = shownList(bufferRef.current);
 
@@ -809,7 +840,7 @@ export function App({
   useEffect(() => {
     if (
       (state.phase === 'error' ||
-        (state.phase === 'idle' && !state.queueOwned)) &&
+        (state.phase === 'idle' && !state.queueOwned && held === undefined)) &&
       state.queue.length
     )
       unqueue();
@@ -872,7 +903,12 @@ export function App({
     if (key.ctrl && input === 'c') {
       // a second Ctrl+C while closing quits without waiting for the agent; a request can outlive its turn into recovery
       if (state.phase === 'closing' || state.phase === 'recovery') onExit();
-      else if (busy || state.requests.length || batches.pending) {
+      else if (
+        busy ||
+        state.requests.length ||
+        batches.pending ||
+        coordinator.snapshot.waitingForUsage
+      ) {
         run(coordinator.interrupt());
         batches.cancel();
         dismissPicker(false);
@@ -951,6 +987,7 @@ export function App({
       else if (
         busy ||
         batches.pending ||
+        coordinator.snapshot.waitingForUsage ||
         coordinator.reviewFollowUpActive ||
         state.phase === 'cleaning' ||
         coordinator.snapshot.sourceReserved ||
@@ -1108,7 +1145,9 @@ export function App({
           <Box height={queueRows} flexDirection="column" overflow="hidden">
             {queued.slice(0, queueRows).map((prompt, index) => (
               <Text key={index} dimColor wrap="truncate-end">
-                {`❯ ${prompt}`}
+                {index === held
+                  ? `Edit reply without its question ❯ ${prompt}`
+                  : `❯ ${prompt}`}
               </Text>
             ))}
           </Box>
@@ -1155,23 +1194,35 @@ export function App({
           flexShrink={0}
         >
           <Input
-            key={state.conversation?.id ?? 'initial'}
+            key={
+              held === undefined
+                ? shownConversation
+                : JSON.stringify([shownConversation, held, state.queue[held]])
+            }
             width={composerWidth}
             height={composerRows}
-            shell
+            shell={held === undefined}
             active={!toolFocus.focused && composerPhase}
             ref={composer}
-            initialValue={draftOf(drafts, state) ?? ''}
+            initialValue={
+              held === undefined
+                ? (draftOf(drafts, state) ?? '')
+                : state.queue[held]
+            }
             placeholder={
-              state.queue.length
-                ? queueMerges(state, draft)
-                  ? 'Press ↑ to edit queued messages'
-                  : 'Messages remain queued'
-                : undefined
+              held !== undefined
+                ? 'Press Enter to remove this reply'
+                : state.waitingForUsage
+                  ? 'Waiting for included usage. Esc stops delivery.'
+                  : state.queue.length
+                    ? queueMerges(state, draft)
+                      ? 'Press ↑ to edit queued messages'
+                      : 'Messages remain queued'
+                    : undefined
             }
             onChange={changeComposer}
             onSubmit={submitComposer}
-            onArrow={arrow}
+            onArrow={held === undefined ? arrow : undefined}
             shiftArrows={selection.active}
             onPaste={coordinator.paste}
           />

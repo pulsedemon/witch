@@ -1,4 +1,8 @@
-import type { SkillCall, SendOptions } from '../types.js';
+import type { Writable } from 'node:stream';
+import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import { Refusal } from '../../errors.js';
+import type { InputQueue } from '../input-queue.js';
+import type { AgentSession, SkillCall, SendOptions } from '../types.js';
 import { content } from './content.js';
 import type { Content, ImageBlock, MessageRole } from './content.js';
 import type { Turn } from './turn.js';
@@ -48,8 +52,9 @@ export function pushInitialInput(
     typed && 'typed',
   );
 
+  turn.context = lead ?? (context === undefined ? undefined : uuid);
+
   if (lead) {
-    turn.context = lead;
     // a refused context message fails the turn, as the single message it replaces did
     turn.inputs.set(lead, { pending: true });
     turn.commandRecords.set(lead, { records, writeAttempted: false });
@@ -64,4 +69,135 @@ export function pushInitialInput(
   });
 
   return uuid;
+}
+
+/** the SDK consumes its queue asynchronously. only a matching stdin write can spend a prompt. */
+export class InputWrites {
+  private readonly pending = new Map<string, () => void | false>();
+
+  constructor(
+    private readonly session: {
+      current(): Turn | undefined;
+
+      closed(): boolean;
+
+      unsent(turn: Turn): void;
+
+      idle(turn: Turn): void;
+    },
+  ) {}
+
+  active(turn: Turn) {
+    return (
+      this.session.current() === turn &&
+      !this.session.closed() &&
+      !turn.interrupted
+    );
+  }
+
+  observe(stdin: Writable) {
+    const write = stdin.write;
+
+    stdin.write = (...args) => {
+      const message = JSON.parse(args[0] as string) as SDKUserMessage;
+
+      if (message.type === 'user' && message.uuid) {
+        const uuid = message.uuid;
+        // the SDK can drain unguarded input after close has stopped admission.
+        const input = this.session.current()?.commandRecords.get(uuid);
+        const submit = this.pending.get(uuid);
+        this.pending.delete(uuid);
+
+        if (submit?.() === false) return true;
+
+        // a writer can throw after accepting bytes, so record the attempt first.
+        if (input) input.writeAttempted = true;
+      }
+
+      return Reflect.apply(write, stdin, args) as boolean;
+    };
+  }
+
+  initial(turn: Turn, uuid: string, onWrite: SendOptions['onWrite']) {
+    if (!onWrite) return;
+
+    if (turn.context && turn.context !== uuid)
+      this.before(turn, turn.context, () => onWrite('context'));
+
+    this.before(turn, uuid, () => onWrite('input'));
+  }
+
+  /** followers of an unsent request must not run on their own when the SDK resumes draining. */
+  withdraw(turn: Turn, input: InputQueue<SDKUserMessage & { uuid: string }>) {
+    const withdrawn = input.withdraw(({ uuid }) => turn.inputs.has(uuid));
+
+    return withdrawn.map(({ uuid }) => {
+      this.pending.delete(uuid);
+
+      return uuid;
+    });
+  }
+
+  before(
+    turn: Turn,
+    uuid: string,
+    onWrite: () => void,
+    refused = this.session.unsent,
+  ) {
+    this.pending.set(uuid, () => {
+      if (this.active(turn)) {
+        try {
+          onWrite();
+
+          return;
+        } catch (error) {
+          if (!(error instanceof Refusal)) throw error;
+        }
+      }
+
+      // throwing here would make the SDK tear down the whole session.
+      if (this.session.current() === turn) refused(turn);
+
+      return false;
+    });
+  }
+
+  steer(
+    turn: Turn,
+    uuid: string,
+    prompt: string,
+    { contextOnly, onWrite }: NonNullable<Parameters<AgentSession['steer']>[1]>,
+  ) {
+    const input = {
+      prompt: contextOnly || onWrite ? undefined : prompt,
+      pending: true,
+      contextOnly,
+    };
+
+    turn.inputs.set(uuid, input);
+
+    if (!onWrite) return true;
+
+    const written = Promise.withResolvers<boolean>();
+
+    this.before(
+      turn,
+      uuid,
+      () => {
+        onWrite();
+        input.prompt = contextOnly ? undefined : prompt;
+        written.resolve(true);
+      },
+      () => {
+        input.pending = false;
+        written.resolve(false);
+        this.session.idle(turn);
+      },
+    );
+
+    return Promise.race([
+      written.promise,
+      turn.finished.promise.then(() => false),
+    ]);
+  }
 }

@@ -13,7 +13,16 @@ import type {
 } from '../../src/persistence/control.js';
 import { compiledCli } from './compiled-cli.js';
 import { scratch } from './scratch.js';
-import { until, within } from './within.js';
+import { cliDeadlineHook } from './cli-deadline.js';
+import { eventLog, written, within } from './within.js';
+
+/** keep a reader open during the write so a child that already exited cannot block cleanup. */
+export function releaseClaude(
+  root: string,
+  gate: 'exit' | 'report' | 'release',
+) {
+  return writeFile(join(root, gate), 'yes', { flag: 'r+' });
+}
 
 /** runs the compiled familiar wrapper for Claude against the scripted `claude-task.mjs`, with a control host answering its reports. */
 export async function claudeFamiliar(
@@ -47,13 +56,13 @@ export async function claudeFamiliar(
     activation: randomUUID(),
   };
 
-  const requests: ControlRequest[] = [];
+  const { events: requests, record, received } = eventLog<ControlRequest>();
   const errors: unknown[] = [];
 
   const host = await ControlHost.open(
     binding.directory,
     async (request) => {
-      requests.push(request);
+      record(request);
 
       if (handle) return handle(request);
 
@@ -67,10 +76,19 @@ export async function claudeFamiliar(
     (error) => errors.push(error),
   );
 
+  const sent = join(root, 'result-sent');
+  await writeFile(sent, '');
+
   const child = spawn(
     process.execPath,
     [
       ...preload,
+      ...(mode === 'claude-signaled'
+        ? [
+            '--import',
+            cliDeadlineHook('broken-pipe', join(root, 'broken-pipe')),
+          ]
+        : []),
       await compiledCli(),
       '--control-dir',
       binding.directory,
@@ -126,22 +144,18 @@ export async function claudeFamiliar(
     root,
     child,
     requests,
+    received,
     closed,
     output: () => ({ stdout, stderr }),
     updates: () =>
       requests.flatMap((request) =>
         request.action.kind === 'familiar-update' ? [request.action] : [],
       ),
-    // about 30 s, since a spawned wrapper's startup on a loaded machine outlasts the default 3 s
     ready: () =>
-      until(
-        'native result before exit',
-        () =>
-          readFile(join(root, 'result-sent')).then(
-            () => true,
-            () => false,
-          ),
-        1500,
+      written(
+        sent,
+        async () => (await readFile(sent)).length > 0,
+        AbortSignal.timeout(30_000),
       ),
     launch: async () =>
       JSON.parse(await readFile(join(root, 'launched.json'), 'utf8')) as {

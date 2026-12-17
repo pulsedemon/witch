@@ -2,7 +2,7 @@ import { dirname } from 'node:path';
 import type {
   AgentSession,
   AgentStopOptions,
-  AnswerInput,
+  SendOptions,
   SessionInfo,
   SessionOptions,
   TurnResult,
@@ -36,8 +36,7 @@ export class AnswerTurn {
     guard: { closed: boolean; running: boolean; label: string },
     source: SessionInfo,
     prompt: string,
-    context?: string,
-    input?: AnswerInput,
+    { answer: input, context, canStart, canDispatch, onWrite }: SendOptions,
   ): Promise<TurnResult> {
     if (guard.closed) throw new Error(`The ${guard.label} session is closed`);
     if (guard.running) throw new Error('This agent is already running');
@@ -95,6 +94,9 @@ export class AnswerTurn {
         result = await active.session.send(prompt, {
           context,
           purpose: 'peer-answer',
+          canStart,
+          canDispatch,
+          onWrite,
         });
     } catch (error) {
       if (!active.cancelled || !(error instanceof NativeStop)) throw error;
@@ -111,7 +113,17 @@ export class AnswerTurn {
       }
     }
 
-    return active.cancelled ? { status: 'interrupted', text: '' } : result;
+    if (!active.cancelled) return result;
+
+    // cancellation discards the answer, but cannot undo evidence of undelivered input.
+    return {
+      status: 'interrupted',
+      text: '',
+      ...(result.inputUnsent && { inputUnsent: true }),
+      ...(result.inputUnread && { inputUnread: true }),
+      ...(result.contextUnread && { contextUnread: true }),
+      ...(result.unreadContext && { unreadContext: result.unreadContext }),
+    };
   }
 
   async interrupt(options: AgentStopOptions = {}): Promise<void> {
