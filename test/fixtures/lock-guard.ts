@@ -43,11 +43,30 @@ export function memberScript(
   log: string,
   { exitOn = Infinity, leave = false, quiet = false, chatty = false } = {},
 ) {
-  const path = JSON.stringify(log);
-  // a SIGTERM after teardown removed the log must not create it again
-  const member = `const fs = require('node:fs'); let terms = 0; process.on('SIGTERM', () => { try { fs.appendFileSync(${path}, 'term\\n', { flag: fs.constants.O_WRONLY | fs.constants.O_APPEND }); } catch { process.exit(0); } if (++terms >= ${exitOn}) process.exit(0); }); fs.appendFileSync(${path}, 'member ' + process.pid + '\\n'); setInterval(() => { if (!fs.existsSync(${path})) process.exit(0); ${chatty ? "process.stdout.write('.');" : ''} }, 100);`;
+  const member = String.raw`
+const fs = require('node:fs');
+const log = process.argv[1];
+let terms = 0;
 
-  return `${quote(process.execPath)} -e ${quote(member)}${quiet ? ' >/dev/null 2>&1' : ''} &${leave ? '' : ' wait'}`;
+process.on('SIGTERM', () => {
+  try {
+    // a late signal must not recreate the log after teardown
+    fs.appendFileSync(log, 'term\n', { flag: fs.constants.O_WRONLY | fs.constants.O_APPEND });
+  } catch {
+    process.exit(0);
+  }
+
+  if (++terms >= ${exitOn}) process.exit(0);
+});
+
+fs.appendFileSync(log, 'member ' + process.pid + '\n');
+setInterval(() => {
+  if (!fs.existsSync(log)) process.exit(0);
+  if (${chatty}) process.stdout.write('.');
+}, 100);
+`;
+
+  return `${quote(process.execPath)} -e ${quote(member)} -- ${quote(log)}${quiet ? ' >/dev/null 2>&1' : ''} &${leave ? '' : ' wait'}`;
 }
 
 /** removes `log`, which ends every member writing to it, so a failed test leaves none holding its lock. */
