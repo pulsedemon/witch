@@ -172,16 +172,16 @@ test('a slash after a variable or parameter named yield outside a generator divi
   );
 });
 
-test('blob checks require an exact GitHub host, in any letter case, in links and URL and scp-style origins', async () => {
+test('blob checks require an exact GitHub host, in any letter case and with its default port, in links and URL and scp-style origins', async () => {
   const { root, commit } = await committed({ 'a.ts': 'one\n' });
 
   await writeFile(
     join(root, 'plan.md'),
-    `[line](https://github.com/owner/repo/blob/${commit}/a.ts#L2)\n[line](HTTPS://GitHub.com/owner/repo/blob/${commit}/a.ts#L2)\n`,
+    `[line](https://github.com/owner/repo/blob/${commit}/a.ts#L2)\n[line](HTTPS://GitHub.com/owner/repo/blob/${commit}/a.ts#L2)\n[line](https://github.com:443/owner/repo/blob/${commit}/a.ts#L2)\n`,
   );
 
   const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
-  const missing = Array(2).fill('a.ts:2 is past the end of a.ts (1 line)');
+  const missing = Array(3).fill('a.ts:2 is past the end of a.ts (1 line)');
 
   for (const [origin, expected] of [
     ['ssh://git@notgithub.com/owner/repo.git', []],

@@ -859,7 +859,7 @@ function resolveLink(
   repository: Repository,
 ): { path: string } | { revision: string; path: string } | undefined {
   // the scheme and host are case-insensitive, the path isn't
-  const host = /^https:\/\/github\.com\//i.exec(target);
+  const host = /^https:\/\/github\.com(?::443)?\//i.exec(target);
 
   const blob =
     host &&
