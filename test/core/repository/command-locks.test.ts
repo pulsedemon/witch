@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { constants } from 'node:fs';
 import { appendFile, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -110,6 +111,7 @@ async function guarded(
 
   const path = join(cwd, 'lock');
   const lock = await openLocked(path, constants.O_RDWR | constants.O_CREAT);
+  onTestFinished(() => lock.close().catch(() => {}));
   const guard = await guardExit(cwd);
   const stop = new AbortController();
   const close = new AbortController();
@@ -127,7 +129,6 @@ async function guarded(
 
   onTestFinished(async () => {
     await endMembers(log);
-    await lock.close().catch(() => {});
     await guard.writer.close().catch(() => {});
   });
 
@@ -139,17 +140,33 @@ async function guarded(
     return (await lines()).find(match)!;
   };
 
-  /** resolves once the member has logged `count` SIGTERMs. */
-  const terms = (count: number) =>
+  /** resolves once a line matching `match` follows the first `marker` line. */
+  const follows = (marker: string, match: (line: string) => boolean) =>
     written(
       log,
-      async () =>
-        (await lines()).filter((line) => line === 'term').length >= count,
+      async () => {
+        const all = await lines();
+        const at = all.indexOf(marker);
+
+        return at !== -1 && all.slice(at + 1).some(match);
+      },
       signal,
     );
 
-  const member = async () =>
-    Number((await logged((line) => line.startsWith('member '))).slice(7));
+  const member = async () => {
+    // a command that ends first settles the run instead of logging its member
+    const line = await Promise.race([
+      logged((line) => line.startsWith('member ')),
+      run.then(
+        () => new Error('the command ended before its member started'),
+        (error: unknown) => error,
+      ),
+    ]);
+
+    if (typeof line !== 'string') throw line;
+
+    return Number(line.slice(7));
+  };
 
   return {
     run,
@@ -161,7 +178,7 @@ async function guarded(
     lock,
     exited: guard.exited,
     logged,
-    terms,
+    follows,
     member,
     free: async () => {
       const probe = await tryOpenLocked(path, constants.O_RDONLY);
@@ -192,15 +209,17 @@ test('a released command leaves its lock with the guard until a member ignoring 
 test('the guard repeats the stop after the caller is released', async ({
   signal,
 }) => {
-  const command = await guarded(signal, (log) =>
-    memberScript(log, { exitOn: 2 }),
-  );
+  const command = await guarded(signal, (log) => memberScript(log), {
+    probe: true,
+  });
 
-  await command.member();
+  const member = await command.member();
   command.close.abort(new NativeStop({ deadline: performance.now() }));
   command.stop.abort();
   await assert.rejects(command.run, NativeStopTimeout);
+  await command.follows('released', (line) => line === 'stop');
   await command.lock.close();
+  process.kill(member, 'SIGKILL');
   await command.exited();
   assert.equal(await command.free(), true);
 });
@@ -222,7 +241,7 @@ test('the guard stops its command at its timeout after a release without a stop'
   await assert.rejects(command.run, NativeStopTimeout);
   await command.logged((line) => line === 'released');
   await command.deadline();
-  await command.terms(1);
+  await command.logged((line) => line === 'term');
   const lines = await command.lines();
   const reached = lines.indexOf(`deadline ${timeout}`);
   assert.notEqual(reached, -1, 'the guard reached its deadline');
@@ -248,7 +267,7 @@ test('a command the guard stops at its timeout fails even when it exits cleanly'
   const command = await guarded(
     signal,
     (log) =>
-      `trap 'exit 0' TERM; echo ready >> ${quote(log)}; while :; do sleep 0.05; done`,
+      `trap 'exit 0' TERM; echo ready >> ${quote(log)}; while [ -e ${quote(log)} ]; do sleep 0.05; done`,
     { timeout: 100, probe: true },
   );
 
@@ -285,11 +304,13 @@ test('a guard outlives the command it leads while a member the command left live
     gone.then(() => assert.fail('the guard exited while its member lived')),
   ]);
 
+  command.stop.abort();
+  await command.logged((line) => line === 'term');
   await command.lock.close();
   assert.equal(command.settled(), false);
   assert.equal(await command.free(), false, 'the guard holds the lock');
   process.kill(member, 'SIGKILL');
-  await unlessAborted(command.run, signal);
+  await assert.rejects(command.run, { name: 'AbortError' });
   await gone;
   assert.equal(await command.free(), true);
 });
@@ -364,14 +385,23 @@ for (const mode of ['exit', 'execve'])
       { cwd, stdio: ['pipe', 'pipe', 'inherit'] },
     );
 
+    // registered at spawn, so a helper that fails to start or exits early ends the waits below
+    const exited = once(child, 'exit');
+
     try {
       const lines = async () => (await readFile(log, 'utf8')).split('\n');
 
-      await written(
-        log,
-        async () => (await lines()).some((line) => line.startsWith('member ')),
-        signal,
-      );
+      const started = await Promise.race([
+        written(
+          log,
+          async () =>
+            (await lines()).some((line) => line.startsWith('member ')),
+          signal,
+        ),
+        exited.then(() => false),
+      ]);
+
+      assert.ok(started, 'the helper exited before its member started');
 
       const member = Number(
         (await lines()).find((line) => line.startsWith('member '))!.slice(7),
@@ -381,7 +411,7 @@ for (const mode of ['exit', 'execve'])
       const outcome = new Promise<unknown[]>((resolve, reject) => {
         child.stdin.on('error', reject);
 
-        if (mode === 'exit') child.once('exit', (...result) => resolve(result));
+        if (mode === 'exit') exited.then(resolve, reject);
         else
           createInterface({ input: child.stdout })
             .once('line', (line) => resolve([line]))
